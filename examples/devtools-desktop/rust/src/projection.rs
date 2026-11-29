@@ -1057,12 +1057,12 @@ pub(crate) fn read_tracks(
     series
         .into_iter()
         .filter_map(|series| {
-            let points = series
+            let mut points = series
                 .points
                 .into_iter()
                 .filter(|(at, _)| (start..=end).contains(at));
             let (at_ms, value) = if overview && series.color == 22 {
-                points.filter(|(at, _)| *at <= time).last()?
+                points.rfind(|(at, _)| *at <= time)?
             } else {
                 points.min_by(|a, b| (a.0 - time).abs().total_cmp(&(b.0 - time).abs()))?
             };

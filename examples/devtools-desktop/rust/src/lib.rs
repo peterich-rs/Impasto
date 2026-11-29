@@ -1416,6 +1416,10 @@ impl Desktop {
         projection::heap(&self.read().data, width, height, start, end)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the viewport projection export takes canvas coordinates and selected records"
+    )]
     pub async fn project_flamegraph(
         &self,
         width: f64,
@@ -2002,6 +2006,10 @@ impl Desktop {
             .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the exported query passes the body identity, search and page bounds"
+    )]
     pub fn query_json_rows(
         &self,
         token: String,
@@ -2330,7 +2338,8 @@ impl Desktop {
                 f64::from(b_stats.dropped_frames),
                 "",
             );
-            let distributions: [(&str, fn(&devtools_protocol::FrameRecord) -> Option<f64>); 3] = [
+            type FrameSample = fn(&devtools_protocol::FrameRecord) -> Option<f64>;
+            let distributions: [(&str, FrameSample); 3] = [
                 ("UI", |frame| Some(frame.ui_ms)),
                 ("Raster", |frame| Some(frame.raster_ms)),
                 ("GPU", |frame| frame.gpu.frame_span_us.map(|us| us / 1000.)),
