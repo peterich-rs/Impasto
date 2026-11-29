@@ -2,7 +2,7 @@ import { createSignal } from "solid-js";
 
 export type NavigationIntent =
   | { kind: "overview" }
-  | { kind: "frame"; frameId?: string; tab?: "breakdown" | "repaints" | "js" }
+  | { kind: "frame"; frameId?: string; range?: [string, string]; tab?: "breakdown" | "repaints" | "js" }
   | { kind: "view"; nodeId?: string; mode?: "tree" | "leaderboard" | "layout" | "layers"; highlight?: boolean; fromFrameId?: string }
   | { kind: "js"; subTab?: "flamegraph" | "memory" | "resources" | "console"; frameId?: string; search?: string }
   | { kind: "network"; token?: string; tab?: "timing" | "headers" | "body" | "ws"; status?: string }

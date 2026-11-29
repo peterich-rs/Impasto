@@ -1,4 +1,4 @@
-import { Show, createSignal, createTrackedEffect, onCleanup } from "solid-js";
+import { Show, createSignal, createTrackedEffect, onCleanup, untrack } from "solid-js";
 import { Canvas, RepaintBoundary, View, type CanvasController, type CanvasRenderingContext2D } from "@impasto/solid-ui";
 import { onLayout, scene, type NodeHandle } from "@impasto/solid-renderer";
 import type { ProjectedCanvas } from "@app/devtools-core";
@@ -52,21 +52,27 @@ export function paint(ctx: CanvasRenderingContext2D, plot: ProjectedCanvas, colo
 
 export function InteractiveCanvas(props: {
   label: string;
-  height: number;
+  height?: number;
   project: (width: number, height: number) => ProjectedCanvas | undefined;
   onSize?: (size: PlotSize) => void;
   onClick?: (point: Position) => void;
   onPress?: (point: Position) => void;
+  onContext?: (point: Position, scenePoint: { x: number; y: number }) => void;
   onHover?: (point: Position) => void;
   onLeave?: () => void;
   onDrag?: (point: Position, dx: number, dy: number) => void;
   onDragEnd?: () => void;
   onWheel?: (dx: number, dy: number, size: PlotSize) => void;
-  onZoom?: (scale: number, size: PlotSize) => void;
+  onZoom?: (scale: number, point: Position) => void;
+  onViewport?: (start: number, end: number) => void;
+  verticalDrag?: boolean;
   onKey?: (key: string) => void;
+  onKeyUp?: (key: string) => void;
+  onBlur?: () => void;
   onReset?: () => void;
   tip?: string;
   cursor?: number;
+  range?: [number, number];
   interactive?: boolean;
 }) {
   const colors = useTokens();
@@ -75,6 +81,7 @@ export function InteractiveCanvas(props: {
   const [dragging, setDragging] = createSignal(false);
   let binding: CanvasController | null = null;
   let node: NodeHandle | null = null;
+  let view: NodeHandle | null = null;
   onCleanup(onLayout(() => {
     if (!node) return;
     const { w, h } = scene.rect(node);
@@ -95,22 +102,35 @@ export function InteractiveCanvas(props: {
     if (nextPlot === projected && nextPalette === palette) return;
     palette = nextPalette;
     projected = nextPlot;
+    if (nextPlot) untrack(() => props.onViewport?.(nextPlot.minX, nextPlot.maxX));
     binding?.invalidate();
   });
-  const pointer = () => {
-    const p = binding?.toLocal(scene.pointerPosition());
+  const pointer = (scenePoint = scene.pointerPosition()) => {
+    const p = binding?.toLocal(scenePoint);
     if (!p) return;
     return { ...p, ...size() };
   };
   return <View
     accessibilityLabel={props.label}
     focusable={!!props.onKey}
-    style={{ width: "100%", height: props.height, position: "relative", flexShrink: 0,
+    style={{ width: "100%", height: props.height, flex: props.height == null ? 1 : "none", minHeight: 0, position: "relative", flexShrink: 0,
       backgroundColor: colors().canvas, overflow: "hidden",
       cursor: dragging() ? "grabbing" : props.interactive ? "grab" : "default" }}
-    ref={element => { if (element && props.onDrag) scene.setDragClaim(element, "horizontal"); }}
+    ref={element => { view = element; if (element && props.onDrag) scene.setDragClaim(element, props.verticalDrag ? "free" : "horizontal"); }}
     onKey={props.onKey}
-    onPress={() => { const p = pointer(); if (p) props.onPress?.(p); }}
+    onKeyUp={props.onKeyUp}
+    onText={props.onKey ? text => { if (text.length === 1) props.onKey?.(text); } : undefined}
+    onBlur={props.onBlur}
+    onSecondaryClick={props.onContext ? () => {
+      const scenePoint = scene.pointerPosition();
+      const point = pointer(scenePoint);
+      if (point) props.onContext?.(point, scenePoint);
+    } : undefined}
+    onPress={() => {
+      if (view !== null && props.onKey) scene.focus(view);
+      const point = pointer();
+      if (point) props.onPress?.(point);
+    }}
     onClick={() => { const p = pointer(); if (p) props.onClick?.(p); }}
     onHover={() => { const p = pointer(); if (p) { if (props.tip !== undefined) setPosition(p); props.onHover?.(p); } }}
     onLeave={() => { setPosition(undefined); props.onLeave?.(); }}
@@ -118,7 +138,11 @@ export function InteractiveCanvas(props: {
     onDragBy={(dx, dy) => { const p = pointer(); if (p) props.onDrag?.(p, dx, dy); }}
     onDragEnd={() => { setDragging(false); props.onDragEnd?.(); }}
     onWheel={(dx, dy) => props.onWheel?.(dx, dy, size())}
-    onZoom={scale => props.onZoom?.(scale, size())}
+    onZoom={(scale, x, y) => {
+      if (!props.onZoom || !Number.isFinite(scale) || scale <= 0) return;
+      const point = binding?.toLocal({ x, y }) ?? pointer();
+      if (point) props.onZoom(scale, { ...point, ...size() });
+    }}
     onDoubleTap={() => props.onReset?.()}>
     <Canvas
       ref={element => { node = element; }}
@@ -130,16 +154,20 @@ export function InteractiveCanvas(props: {
       }}
       draw={ctx => { if (projected) paint(ctx, projected, palette.buckets, palette.primary); }}
     />
+    <Show when={props.range}>{range => <RepaintBoundary style={{
+      position: "absolute", top: 0, height: size().height, left: range()[0] * size().width,
+      width: (range()[1] - range()[0]) * size().width, backgroundColor: "#3989e93d",
+    }} />}</Show>
     <Show when={props.cursor != null}>
-      <RepaintBoundary style={{ position: "absolute", width: 1, height: props.height, top: 0, left: 0,
+      <RepaintBoundary style={{ position: "absolute", width: 1, height: size().height, top: 0, left: 0,
         translateX: (props.cursor ?? 0) * size().width, backgroundColor: colors().secondary }} />
     </Show>
     <Show when={props.tip && position()}>
       <RepaintBoundary style={{ position: "absolute", left: 0, top: 0, width: Math.min(300, size().width),
         translateX: Math.min((position()?.x ?? 0) + 12, Math.max(0, size().width - 300)),
-        translateY: Math.min(Math.max(0, (position()?.y ?? 0) + 12), Math.max(0, props.height - 26)),
+        translateY: Math.min(Math.max(0, (position()?.y ?? 0) + 12), Math.max(0, size().height - 26)),
         padding: 6, backgroundColor: colors().elevated, borderRadius: 4 }}>
-        <Label size={11} mono>{props.tip}</Label>
+        <Label size={11} mono lines={8}>{props.tip}</Label>
       </RepaintBoundary>
     </Show>
   </View>;

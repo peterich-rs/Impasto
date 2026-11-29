@@ -170,6 +170,10 @@ fn frame_window(data: &Recording, start: u32, visible: u32) -> impl Iterator<Ite
         .take(visible.clamp(1, 2400) as usize)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "projection takes both a frame window and its selection"
+)]
 pub(crate) fn frame_strip(
     data: &Recording,
     width: f64,
@@ -178,6 +182,7 @@ pub(crate) fn frame_strip(
     visible: u32,
     selected: Option<u64>,
     range: Option<(u64, u64)>,
+    problem: Option<&str>,
 ) -> ProjectedCanvas {
     let mut plot = Plot::new(width, height);
     let pitch = plot.width / f64::from(visible.clamp(1, 2400));
@@ -221,12 +226,8 @@ pub(crate) fn frame_strip(
             let split = frames::is_split(frame);
             let gpu = frames::gpu_duration(frame);
             let (sub_w, gap) = strip_halves(w);
-            let parts = [frame.script_ms, frame.layout_ms, frame.record_ms];
-            let total: f64 = parts.iter().sum();
+            let [script, layout, record, other_ui] = gantt::ui_totals(frame);
             let ui = frames::ui_duration(frame);
-            let ratio = if total > ui { ui / total } else { 1. };
-            let [script, layout, record] = parts.map(|ms| ms * ratio);
-            let other_ui = (ui - total).max(0.);
             if split {
                 bar(
                     x,
@@ -289,6 +290,17 @@ pub(crate) fn frame_strip(
                     y: 0.,
                     w: pitch,
                     h: bottom,
+                },
+            );
+        }
+        if problem.is_some_and(|kind| gantt::matches_problem(frame, fallback_budget, kind)) {
+            plot.rect(
+                84,
+                Rect {
+                    x,
+                    y: bottom + 1.,
+                    w,
+                    h: 2.,
                 },
             );
         }
@@ -363,7 +375,12 @@ pub(crate) struct Viewport {
 
 const GANTT_HEAD: f64 = 92.;
 
-fn gantt_rect(bar: &gantt::Bar, lane_height: f64, viewport: Viewport) -> Option<Rect> {
+fn gantt_rect(
+    bar: &gantt::Bar,
+    lane_height: f64,
+    levels: usize,
+    viewport: Viewport,
+) -> Option<Rect> {
     let x_scale = (viewport.width - GANTT_HEAD - 4.).max(0.) / (viewport.end - viewport.start);
     let right = viewport.width - 4.;
     let mut x = (GANTT_HEAD + (bar.start - viewport.start) * x_scale).max(GANTT_HEAD);
@@ -373,13 +390,13 @@ fn gantt_rect(bar: &gantt::Bar, lane_height: f64, viewport: Viewport) -> Option<
         end = (x + 2.).min(right);
     }
     let depth = bar.depth as f64;
-    let row = ((lane_height - 10.) / 9.).max(1.);
-    let y = bar.lane as f64 * lane_height + 7. + depth * row + 16.;
+    let row = ((lane_height - 8.) / levels as f64).max(1.);
+    let y = 20. + bar.lane as f64 * lane_height + depth * row;
     (end > x).then_some(Rect {
         x,
         y,
         w: (end - x).max(1.).min(viewport.width - x),
-        h: (lane_height - depth * row - 12.).clamp(1., 18.),
+        h: (row - 2.).clamp(1., 18.),
     })
 }
 
@@ -426,8 +443,12 @@ pub(crate) fn gantt(
             68.,
         );
     }
+    let mut levels = [1; 5];
+    for bar in &bars {
+        levels[bar.lane] = levels[bar.lane].max(bar.depth + 1);
+    }
     for bar in bars {
-        let Some(rect) = gantt_rect(&bar, lane_height, viewport) else {
+        let Some(rect) = gantt_rect(&bar, lane_height, levels[bar.lane], viewport) else {
             continue;
         };
         if hit.is_some_and(|(x, y)| rect.contains(x, y))
@@ -437,7 +458,13 @@ pub(crate) fn gantt(
             picked = Some(Hit {
                 id: bar.id,
                 name: bar.label.clone(),
-                detail: format!("{:.3} ms", bar.duration),
+                detail: format!(
+                    "{:.3} ms · {:.3}–{:.3} ms · {:.1}%",
+                    bar.duration,
+                    bar.start,
+                    bar.start + bar.duration,
+                    bar.duration * 100. / frame.e2e_ms.max(frame.ui_ms).max(0.001)
+                ),
                 fields: fields(&bar.fields),
                 path: Vec::new(),
             });
@@ -447,7 +474,7 @@ pub(crate) fn gantt(
         } else {
             plot.rect(bar.color, rect);
         }
-        if rect.w >= 48. {
+        if rect.w >= 48. && rect.h >= 10. {
             plot.label(bar.label, rect.x + 4., rect.y + rect.h / 2., rect.w - 8.);
         }
     }
@@ -461,27 +488,37 @@ pub(crate) fn gantt(
 
 pub(crate) fn flamegraph(
     tree: &flamegraph::Tree,
-    width: f64,
-    height: f64,
+    viewport: Viewport,
     zoom: u32,
     search: &str,
     hit: Option<(f64, f64)>,
 ) -> (ProjectedCanvas, Option<Hit>) {
-    let mut plot = Plot::new(width, height);
+    let mut plot = Plot::new(viewport.width, viewport.height);
+    let start = viewport.start.clamp(0., 0.999);
+    let end = viewport.end.clamp(start + 0.001, 1.);
+    let width = plot.width / (end - start);
+    plot.canvas.min_x = start;
+    plot.canvas.max_x = end;
     let query = search.to_lowercase();
     let mut selected = None;
-    for block in tree.blocks(zoom, 0.75 / plot.width.max(1.)) {
+    for block in tree.blocks(zoom, 0.75 / width.max(1.)) {
         let level = if zoom == 0 {
             block.depth.saturating_sub(1)
         } else {
             block.depth
         };
+        let right = ((block.end - start) * width).min(plot.width);
+        let left = ((block.start - start) * width).max(0.);
+        if right <= left {
+            continue;
+        }
         let rect = Rect {
-            x: block.start * plot.width,
+            x: left,
             y: f64::from(level) * 23. + 1.,
-            w: ((block.end - block.start) * plot.width - 1.).max(0.),
+            w: (right - left - 1.).max(0.),
             h: 21.,
         };
+        plot.canvas.max_y = plot.canvas.max_y.max(rect.y + rect.h);
         if rect.y >= plot.height {
             continue;
         }
@@ -490,7 +527,7 @@ pub(crate) fn flamegraph(
                 id: block.id.to_string(),
                 name: block.symbol.to_owned(),
                 detail: format!("{} self · {} total samples", block.own, block.total),
-                path: Vec::new(),
+                path: tree.path(block.id),
                 fields: fields(
                     &json!({"symbol": block.symbol, "self_samples": block.own, "total_samples": block.total,
                     "self_percent_of_total": f64::from(block.own) / f64::from(block.total) * 100.}),
@@ -710,10 +747,20 @@ pub(crate) fn overview_track(
     track: u32,
     width: f64,
     height: f64,
-    seconds: u32,
+    start: f64,
     end: f64,
 ) -> Option<ProjectedCanvas> {
-    let start = end - f64::from(seconds.clamp(1, 120)) * 1000.;
+    let (series, budget) = overview_series(data, track, start, end)?;
+    (budget.is_some() || series.iter().any(|series| !series.points.is_empty()))
+        .then(|| tracks(width, height, start, end, &series, budget))
+}
+
+fn overview_series(
+    data: &Recording,
+    track: u32,
+    start: f64,
+    end: f64,
+) -> Option<(Vec<Series>, Option<f64>)> {
     let frames = data.frames.entries();
     let frame_points = || {
         frames
@@ -762,8 +809,7 @@ pub(crate) fn overview_track(
         3 => (overview_network(data, start, end), None),
         _ => return None,
     };
-    (budget.is_some() || series.iter().any(|series| !series.points.is_empty()))
-        .then(|| tracks(width, height, start, end, &series, budget))
+    Some((series, budget))
 }
 
 fn overview_network(data: &Recording, start: f64, end: f64) -> Vec<Series> {
@@ -798,7 +844,13 @@ fn overview_network(data: &Recording, start: f64, end: f64) -> Vec<Series> {
     vec![series(22, points), series(23, durations)]
 }
 
-pub(crate) fn heap(data: &Recording, width: f64, height: f64) -> ProjectedCanvas {
+pub(crate) fn heap(
+    data: &Recording,
+    width: f64,
+    height: f64,
+    start: f64,
+    end: f64,
+) -> ProjectedCanvas {
     let points: Vec<_> = data
         .runtime
         .iter()
@@ -809,13 +861,17 @@ pub(crate) fn heap(data: &Recording, width: f64, height: f64) -> ProjectedCanvas
         })
         .collect();
     let mut plot = Plot::new(width, height);
-    let Some((start, _)) = points.first() else {
+    let Some(&(first, _)) = points.first() else {
         return plot.finish();
     };
-    let end = points
-        .last()
-        .map_or(*start, |entry| entry.0)
-        .max(start + 1.);
+    let (start, end) = if end > start {
+        (start, end)
+    } else {
+        (
+            first,
+            points.last().map_or(first, |entry| entry.0).max(first + 1.),
+        )
+    };
     let max = points
         .iter()
         .map(|(_, values)| values.iter().sum::<f64>())
@@ -826,6 +882,9 @@ pub(crate) fn heap(data: &Recording, width: f64, height: f64) -> ProjectedCanvas
         let right = points.get(index + 1).map_or(plot.width, |(time, _)| {
             (time - start) / (end - start) * plot.width
         });
+        if right <= 0. || x > plot.width {
+            continue;
+        }
         let mut y = plot.height;
         for (class, amount) in amounts.iter().enumerate() {
             let h = amount / max * plot.height;
@@ -841,7 +900,7 @@ pub(crate) fn heap(data: &Recording, width: f64, height: f64) -> ProjectedCanvas
             );
         }
     }
-    plot.canvas.min_x = *start;
+    plot.canvas.min_x = start;
     plot.canvas.max_x = end;
     plot.canvas.max_y = max;
     plot.finish()
@@ -863,107 +922,157 @@ pub(crate) fn heap_values(value: &Value) -> [f64; 7] {
     amounts
 }
 
-pub(crate) fn resources(data: &Recording, width: f64, height: f64) -> Vec<ProjectedCanvas> {
+pub(crate) fn resources(
+    data: &Recording,
+    width: f64,
+    height: f64,
+    start: f64,
+    end: f64,
+) -> Vec<ProjectedCanvas> {
     let samples = &data.resource_samples;
-    let start = samples.front().map_or(0., |sample| sample.at_ms);
-    let end = samples
-        .back()
-        .map_or(start, |sample| sample.at_ms)
-        .max(start + 1.);
-    vec![
-        tracks(
-            width,
-            height,
+    let (start, end) = if end > start {
+        (start, end)
+    } else {
+        let start = samples.front().map_or(0., |sample| sample.at_ms);
+        (
             start,
-            end,
-            &[
-                series(
-                    48,
-                    samples
-                        .iter()
-                        .map(|sample| (sample.at_ms, sample.atlas_bytes as f64 / 1048576.)),
-                ),
-                series(
-                    51,
-                    samples.iter().map(|sample| {
-                        (sample.at_ms, sample.offscreen_peak_bytes as f64 / 1048576.)
-                    }),
-                ),
-                series(
-                    49,
-                    samples.iter().map(|sample| {
-                        (sample.at_ms, sample.image_resident_bytes as f64 / 1048576.)
-                    }),
-                ),
-                series(
-                    52,
-                    data.runtime.iter().map(|entry| {
-                        (
-                            number(entry, "at_ms"),
-                            number(&entry["value"]["detail"], "memory_used_size") / 1048576.,
-                        )
-                    }),
-                ),
-            ],
-            None,
-        ),
-        tracks(
-            width,
-            height,
-            start,
-            end,
-            &[
-                series(
-                    48,
-                    samples
-                        .iter()
-                        .map(|sample| (sample.at_ms, f64::from(sample.atlas_entries))),
-                ),
-                series(
-                    51,
-                    samples
-                        .iter()
-                        .map(|sample| (sample.at_ms, f64::from(sample.textures))),
-                ),
-                series(
-                    49,
-                    samples
-                        .iter()
-                        .map(|sample| (sample.at_ms, f64::from(sample.pictures))),
-                ),
-                series(
-                    52,
-                    samples
-                        .iter()
-                        .map(|sample| (sample.at_ms, f64::from(sample.layers))),
-                ),
-            ],
-            None,
-        ),
-        tracks(
-            width,
-            height,
-            start,
-            end,
-            &[
-                series(
-                    49,
-                    samples.iter().map(|sample| {
-                        let hits = f64::from(sample.atlas_hits);
-                        let rate = hits / (hits + f64::from(sample.atlas_misses)).max(1.) * 100.;
-                        (sample.at_ms, rate)
-                    }),
-                ),
-                series(
-                    52,
-                    samples
-                        .iter()
-                        .map(|sample| (sample.at_ms, f64::from(sample.atlas_evictions))),
-                ),
-            ],
-            None,
-        ),
-    ]
+            samples
+                .back()
+                .map_or(start, |sample| sample.at_ms)
+                .max(start + 1.),
+        )
+    };
+    (0..3)
+        .map(|track| {
+            tracks(
+                width,
+                height,
+                start,
+                end,
+                &resource_series(data, track),
+                None,
+            )
+        })
+        .collect()
+}
+
+fn resource_series(data: &Recording, track: u32) -> Vec<Series> {
+    let samples = &data.resource_samples;
+    match track {
+        0 => vec![
+            series(
+                48,
+                samples
+                    .iter()
+                    .map(|sample| (sample.at_ms, sample.atlas_bytes as f64 / 1048576.)),
+            ),
+            series(
+                51,
+                samples
+                    .iter()
+                    .map(|sample| (sample.at_ms, sample.offscreen_peak_bytes as f64 / 1048576.)),
+            ),
+            series(
+                49,
+                samples
+                    .iter()
+                    .map(|sample| (sample.at_ms, sample.image_resident_bytes as f64 / 1048576.)),
+            ),
+            series(
+                52,
+                data.runtime.iter().map(|entry| {
+                    (
+                        number(entry, "at_ms"),
+                        number(&entry["value"]["detail"], "memory_used_size") / 1048576.,
+                    )
+                }),
+            ),
+        ],
+        1 => vec![
+            series(
+                48,
+                samples
+                    .iter()
+                    .map(|sample| (sample.at_ms, f64::from(sample.atlas_entries))),
+            ),
+            series(
+                51,
+                samples
+                    .iter()
+                    .map(|sample| (sample.at_ms, f64::from(sample.textures))),
+            ),
+            series(
+                49,
+                samples
+                    .iter()
+                    .map(|sample| (sample.at_ms, f64::from(sample.pictures))),
+            ),
+            series(
+                52,
+                samples
+                    .iter()
+                    .map(|sample| (sample.at_ms, f64::from(sample.layers))),
+            ),
+        ],
+        2 => vec![
+            series(
+                49,
+                samples.iter().map(|sample| {
+                    let hits = f64::from(sample.atlas_hits);
+                    let rate = hits / (hits + f64::from(sample.atlas_misses)).max(1.) * 100.;
+                    (sample.at_ms, rate)
+                }),
+            ),
+            series(
+                52,
+                samples
+                    .iter()
+                    .map(|sample| (sample.at_ms, f64::from(sample.atlas_evictions))),
+            ),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+#[derive(ImpastoType)]
+pub struct TrackReading {
+    pub color: u16,
+    pub value: f64,
+    pub at_ms: f64,
+}
+
+pub(crate) fn read_tracks(
+    data: &Recording,
+    overview: bool,
+    track: u32,
+    time: f64,
+    start: f64,
+    end: f64,
+) -> Vec<TrackReading> {
+    let series = if overview {
+        overview_series(data, track, start, end).map_or_else(Vec::new, |(series, _)| series)
+    } else {
+        resource_series(data, track)
+    };
+    series
+        .into_iter()
+        .filter_map(|series| {
+            let points = series
+                .points
+                .into_iter()
+                .filter(|(at, _)| (start..=end).contains(at));
+            let (at_ms, value) = if overview && series.color == 22 {
+                points.filter(|(at, _)| *at <= time).last()?
+            } else {
+                points.min_by(|a, b| (a.0 - time).abs().total_cmp(&(b.0 - time).abs()))?
+            };
+            Some(TrackReading {
+                color: series.color,
+                value,
+                at_ms,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -994,7 +1103,7 @@ mod tests {
                 ..FrameRecord::default()
             }],
         );
-        let chart = frame_strip(&data, 100., 100., 0, 1, None, None);
+        let chart = frame_strip(&data, 100., 100., 0, 1, None, None, None);
         let y_budget = 86. - 16. * 86. / chart.max_y;
         let rect = |color| {
             let bytes = &chart
@@ -1049,7 +1158,7 @@ mod tests {
                 },
             ],
         );
-        let plot = frame_strip(&data, 100., 100., 0, 2, Some(9), None);
+        let plot = frame_strip(&data, 100., 100., 0, 2, Some(9), None, None);
         for bucket in &plot.rect_buckets {
             assert_eq!(bucket.rects.0.len() % 32, 0);
             for rect in bucket.rects.0.as_chunks::<32>().0 {

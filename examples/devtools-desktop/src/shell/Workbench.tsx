@@ -1,6 +1,6 @@
 import { For, Show, createMemo, createSignal, createTrackedEffect } from "solid-js";
-import { Column, Pressable, RepaintBoundary, Row, ScrollArea, View } from "@impasto/solid-ui";
-import { scene } from "@impasto/solid-renderer";
+import { Column, Menu, Pressable, RepaintBoundary, Row, ScrollArea, View } from "@impasto/solid-ui";
+import { scene, type NodeHandle } from "@impasto/solid-renderer";
 import * as core from "@app/devtools-core";
 import { Bar, Divider, Empty, Label, Spacer, Tool, ms } from "../components/ui";
 import { Icon } from "../components/Icons";
@@ -20,11 +20,15 @@ import { ResourcesPage } from "../pages/ResourcesPage";
 const profiles = [{ id: "off", label: "Off" }, { id: "counters", label: "Counters" },
   { id: "gpu_timeline", label: "GPU timeline" }, { id: "deep_inspect", label: "Deep Inspect" }];
 
+const fill = { position: "absolute", top: 0, left: 0, right: 0, bottom: 0 } as const;
+
 export function Workbench() {
   const ws = useWorkspace();
   const c = useTokens();
   const [targets, showTargets] = createSignal(false);
-  const [consoleHeight, setConsoleHeight] = createSignal(225);
+  const [shortcuts, showShortcuts] = createSignal(false);
+  const [menuAnchor, setMenuAnchor] = createSignal<NodeHandle | null>(null);
+  let workbench: NodeHandle | null = null;
   const state = ws.state;
   const hasSession = createMemo(() => !!ws.session());
   const name = createMemo(() => ws.session()?.appName || "");
@@ -44,8 +48,10 @@ export function Workbench() {
     : state() === "offline_snapshot" ? "Offline playback" : "No session";
   const color = () => state() === "connected" ? ws.tick()?.paused ? c().warn : c().ok
     : state() === "reconnecting" || state() === "offline_snapshot" ? c().warn : c().muted;
-  const toggleCommands = () => { showTargets(false); ws.setCommand(!ws.command()); };
+  const toggleCommands = () => { ws.dismissMenu(); showTargets(false); ws.setCommand(!ws.command()); };
   const shortcut = (key: string, action: () => void) => scene.onShortcut(key, action);
+  shortcut("mod+c", ws.copySelected);
+  shortcut("mod+/", () => showShortcuts(!shortcuts()));
   shortcut("mod+k", toggleCommands);
   shortcut("mod+f", () => ws.focusSearch());
   shortcut("mod+o", () => void ws.openArtifact());
@@ -56,7 +62,9 @@ export function Workbench() {
   shortcut("mod+]", () => ws.nav.step(1));
   for (const [index, page] of pages.entries()) shortcut(`mod+${index + 1}`, () => ws.nav.go({ kind: page.id }));
   shortcut("escape", () => {
-    if (ws.command()) ws.setCommand(false);
+    if (ws.menu()) ws.dismissMenu();
+    else if (shortcuts()) showShortcuts(false);
+    else if (ws.command()) ws.setCommand(false);
     else if (targets()) showTargets(false);
     else if (ws.overlay().pickMode && ws.live()) void ws.updateOverlay({ pickMode: false });
     else ws.setNotice("");
@@ -64,6 +72,7 @@ export function Workbench() {
   createTrackedEffect(() => { if (ws.busy()) showTargets(false); });
 
   return <Column style={{ width: "100%", height: "100%", minHeight: 0, backgroundColor: c().canvas, position: "relative" }}
+    ref={node => { workbench = node; }}
     focusable
     onKey={key => {
       if (ws.command()) return;
@@ -92,6 +101,7 @@ export function Workbench() {
       <Tool label="Open artifact" icon="open" iconOnly onClick={() => void ws.openArtifact()} />
       <Tool label="Export session" icon="export" iconOnly disabled={!hasSession()} onClick={() => void ws.saveSession()} />
       <Tool label="Inspector" icon="panel" iconOnly active={ws.inspector()} onClick={() => ws.showInspector(!ws.inspector())} />
+      <Tool label="Shortcuts" onClick={() => showShortcuts(true)} />
       <Tool label="Cmd K" icon="search" active={ws.command()} onClick={toggleCommands} />
     </Row>
     <Divider />
@@ -144,8 +154,8 @@ export function Workbench() {
         <Show when={ws.page() === "resources"}><ResourcesPage /></Show>
     </Row>
     <Show when={ws.drawer()}>
-      <SplitHandle resize={delta => setConsoleHeight(height => Math.max(110, Math.min(360, height + delta)))} />
-      <ConsoleDrawer height={consoleHeight()} />
+      <SplitHandle resize={delta => ws.setConsoleHeight(height => Math.max(110, Math.min(360, height + delta)))} />
+      <ConsoleDrawer height={ws.consoleHeight()} />
     </Show>
     <Divider />
     <Row style={{ height: 27, flexShrink: 0, paddingLeft: 8, paddingRight: 9, backgroundColor: c().panel, alignItems: "center", gap: 9 }}>
@@ -163,6 +173,34 @@ export function Workbench() {
       </Show>
     </Row>
 
+    <Show when={ws.menu()}>{menu => {
+      const origin = workbench === null ? { x: 0, y: 0 } : scene.rect(workbench);
+      return <>
+        <Pressable accessibilityLabel="Dismiss context menu" onClick={ws.dismissMenu} onSecondaryClick={ws.dismissMenu}
+          style={{ ...fill, zIndex: 11 }} />
+        <View ref={setMenuAnchor} style={{ position: "absolute", width: 1, height: 1,
+          left: menu().point.x - origin.x, top: menu().point.y - origin.y }} />
+        <Show when={menuAnchor()}>{anchor => <Menu open={true} anchor={anchor()} onClose={ws.dismissMenu}
+          contentProps={{ style: { backgroundColor: c().panel, borderColor: c().strong, borderWidth: 1, borderRadius: 5, padding: 4 } }}>
+          <Column style={{ alignItems: "stretch" }}>
+            <For each={menu().actions}>{action => <Tool label={action.label} onClick={() => { ws.dismissMenu(); action.run(); }} />}</For>
+          </Column>
+        </Menu>}</Show>
+      </>;
+    }}</Show>
+    <Show when={shortcuts()}>
+      <Pressable accessibilityLabel="Close shortcuts" onClick={() => showShortcuts(false)}
+        style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 15, backgroundColor: "#00000077" }} />
+      <Column style={{ position: "absolute", top: 70, left: 170, width: 420, zIndex: 16, backgroundColor: c().panel, borderRadius: 6, padding: 12, gap: 5 }}>
+        <Bar><Label weight={600}>Keyboard shortcuts</Label><Spacer /><Tool label="Close" onClick={() => showShortcuts(false)} /></Bar>
+        <For each={[
+          ["⌘K", "Command palette"], ["⌘F", "Focus search"], ["⌘O", "Open artifact"], ["⌘E", "Export session"],
+          ["⌘J", "Toggle console"], ["⌘I", "Toggle inspector"], ["⌘1–6", "Switch panels"], ["⌘[ / ⌘]", "Navigate history"],
+          ["⌘C", "Copy selection or inspected item"], ["← / →", "Step frames"], ["J / K", "Jump between problem frames"],
+          ["W / S", "Zoom focused timeline"], ["A / D", "Pan focused timeline"], ["0", "Fit focused timeline"],
+        ]}>{([key, action]) => <Row style={{ justifyContent: "space-between", padding: 4 }}><Label mono>{key}</Label><Label>{action}</Label></Row>}</For>
+      </Column>
+    </Show>
     <Show when={targets()}>
       <Pressable onClick={() => showTargets(false)} accessibilityLabel="Close target selector"
         style={{ position: "absolute", top: 46, bottom: 0, left: 0, right: 0, backgroundColor: "#00000018", zIndex: 8 }} />
@@ -180,7 +218,7 @@ export function Workbench() {
                 backgroundColor: target().id === ws.current() ? c().selected : c().panel, cursor: "pointer" }}>
               <Icon name="target" /><Label>{target().name}</Label><Spacer />
               <Show when={target().isSelf}><Label subtle size={10}>This DevTools</Label></Show>
-              <Label mono subtle size={10}>{target().platform} · {target().id}</Label>
+              <Label mono subtle size={10}>{target().platform} · {target().pid == null ? target().id : `PID ${target().pid}`}</Label>
               <Show when={target().hasSourceMap}><Label subtle size={10}>Symbols</Label></Show>
             </Pressable>}</For>
           </ScrollArea>
@@ -188,9 +226,9 @@ export function Workbench() {
       </Column>
     </Show>
     <Show when={ws.command()}>
-      <View style={{ position: "absolute", inset: 0, zIndex: 12, alignItems: "center", paddingTop: 76 }}>
+      <View style={{ ...fill, zIndex: 12, alignItems: "center", paddingTop: 76 }}>
         <Pressable onClick={() => ws.setCommand(false)} accessibilityLabel="Dismiss command palette"
-          style={{ position: "absolute", inset: 0, backgroundColor: "#00000060" }} />
+          style={{ ...fill, backgroundColor: "#00000060" }} />
         <CommandPalette />
       </View>
     </Show>

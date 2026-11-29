@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use devtools_protocol::{DeviceKind, DeviceSessionEntry, LocalSessionEntry};
+use devtools_protocol::{DeviceKind, DeviceSessionEntry, LocalSessionEntry, SessionInfo};
 use impasto::ImpastoType;
 use serde::de::DeserializeOwned;
 
@@ -61,6 +61,16 @@ impl Target {
                     is_self: false,
                 }
             }
+        }
+    }
+
+    pub(crate) fn label_legacy_session(&self, info: &mut SessionInfo) {
+        if let Self::Local(entry) = self
+            && info.pid == entry.pid
+            && info.platform == "macos"
+            && info.app_name == "impasto"
+        {
+            info.app_name.clone_from(&entry.app_name);
         }
     }
 
@@ -141,14 +151,7 @@ pub(crate) fn targets() -> Vec<Target> {
                 == Some(entry.pid)
         })
         .into_iter()
-        .filter(|session| {
-            Command::new("/bin/ps")
-                .args(["-p", &session.pid.to_string(), "-o", "pid="])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success())
-        })
+        .filter_map(live_local_entry)
         .collect();
     local.sort_by_key(|entry| std::cmp::Reverse(entry.started_at_ms));
     let devices = registrations::<DeviceSessionEntry>(&root.join("devices"), |_, entry| {
@@ -162,6 +165,41 @@ pub(crate) fn targets() -> Vec<Target> {
         .map(Target::Local)
         .chain(devices.into_iter().map(Target::Device))
         .collect()
+}
+
+fn live_local_entry(mut entry: LocalSessionEntry) -> Option<LocalSessionEntry> {
+    let process = Command::new("/bin/ps")
+        .args(["-ww", "-p", &entry.pid.to_string(), "-o", "comm="])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !process.status.success() {
+        return None;
+    }
+    if entry.platform == "macos" && entry.app_name == "impasto" {
+        let executable = std::str::from_utf8(&process.stdout).ok().map(str::trim);
+        if let Some(name) = executable
+            .and_then(|path| macos_bundle_stem(Path::new(path)))
+            .or_else(|| entry.project_root.as_deref().and_then(Path::file_name))
+            .and_then(|name| name.to_str())
+        {
+            entry.app_name = name.to_owned();
+        }
+    }
+    Some(entry)
+}
+
+fn macos_bundle_stem(executable: &Path) -> Option<&std::ffi::OsStr> {
+    let macos = executable.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    if macos.file_name()? != "MacOS"
+        || contents.file_name()? != "Contents"
+        || bundle.extension()? != "app"
+    {
+        return None;
+    }
+    bundle.file_stem()
 }
 
 fn private_directory(path: &Path) -> bool {
@@ -314,5 +352,24 @@ impl Drop for Tunnel {
                 let _ = child.wait();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    #[test]
+    fn distinguishes_legacy_agents_by_their_macos_bundle() {
+        for name in ["Impasto Gallery", "Impasto DevTools"] {
+            let executable = format!("/Applications/{name}.app/Contents/MacOS/impasto");
+            assert_eq!(
+                macos_bundle_stem(Path::new(&executable)),
+                Some(OsStr::new(name))
+            );
+        }
+        assert_eq!(macos_bundle_stem(Path::new("/usr/local/bin/impasto")), None);
     }
 }

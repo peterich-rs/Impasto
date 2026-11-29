@@ -549,7 +549,8 @@ impl Worker {
     }
 
     fn connect(&mut self, candidate: Target) -> Result<SessionOverview, DesktopError> {
-        let (connection, info, capabilities) = Connection::open(&candidate)?;
+        let (connection, mut info, capabilities) = Connection::open(&candidate)?;
+        candidate.label_legacy_session(&mut info);
         let (project, framework) = candidate.roots();
         let target = candidate.summary();
         let mut store = self
@@ -946,12 +947,16 @@ impl Worker {
             }
             Some(Action::Subscribe) => self.ingest(payload?.json(None)?),
             Some(Action::SessionInfo) => {
-                if let Ok(info) = payload
-                    .and_then(|payload| payload.json(None))
-                    .and_then(|value| {
-                        serde_json::from_value::<SessionInfo>(value).map_err(Into::into)
-                    })
+                if let Ok(mut info) =
+                    payload
+                        .and_then(|payload| payload.json(None))
+                        .and_then(|value| {
+                            serde_json::from_value::<SessionInfo>(value).map_err(Into::into)
+                        })
                 {
+                    if let Some(target) = &self.target {
+                        target.label_legacy_session(&mut info);
+                    }
                     let mut state = self
                         .store
                         .write()

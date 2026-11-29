@@ -25,7 +25,7 @@ use analyzer::{audits::Finding, flamegraph};
 use archive::{Artifact, ArtifactSummary};
 use client::{Client, Payload};
 use discovery::TargetSummary;
-use projection::{Hit, ProjectedCanvas, Viewport};
+use projection::{Hit, ProjectedCanvas, TrackReading, Viewport};
 use store::{
     ConnectionState, Shared, Store, frames,
     network::{self, Body, BodySummary, NetworkSlice, Side},
@@ -306,7 +306,10 @@ fn log_rows<'a>(
 ) -> RowSlice {
     let search = search.to_lowercase();
     let entries = entries.filter(|entry| {
-        (level.is_empty() || string(entry, "level").eq_ignore_ascii_case(level))
+        (level.is_empty()
+            || level
+                .split(',')
+                .any(|level| string(entry, "level").eq_ignore_ascii_case(level)))
             && (source.is_empty() || entry["source"] == source)
             && (frame.is_empty() || id(&entry["frame"]) == frame)
             && (matches(string(entry, "message"), &search)
@@ -440,6 +443,7 @@ impl Desktop {
         selected: Option<String>,
         range_start: Option<String>,
         range_end: Option<String>,
+        problem: Option<String>,
     ) -> ProjectedCanvas {
         projection::frame_strip(
             &self.read().data,
@@ -451,6 +455,7 @@ impl Desktop {
             range_start
                 .and_then(|id| id.parse().ok())
                 .zip(range_end.and_then(|id| id.parse().ok())),
+            problem.as_deref(),
         )
     }
 
@@ -475,6 +480,121 @@ impl Desktop {
                     .map(|frame| json_fields(frame.as_ref()))
             })
             .unwrap_or_default()
+    }
+
+    pub fn frame_phase_table(&self, frame: String) -> Vec<DetailField> {
+        let Some(id) = frame.parse().ok() else {
+            return Vec::new();
+        };
+        let state = self.read();
+        let Some(frame) = state.data.frame(id) else {
+            return Vec::new();
+        };
+        analyzer::gantt::bars(&frame, None)
+            .into_iter()
+            .map(|stage| DetailField {
+                name: stage.label,
+                value: format!("{:.3} ms", stage.duration),
+                depth: 0,
+            })
+            .collect()
+    }
+
+    pub fn frame_span_json(&self, frame: String, span: String) -> Option<String> {
+        let frame = frame.parse().ok()?;
+        let state = self.read();
+        let record = state.data.frame(frame)?;
+        let stages = analyzer::gantt::bars(&record, state.data.spans.get(&frame));
+        serde_json::to_string_pretty(&stages.iter().find(|stage| stage.id == span)?.fields).ok()
+    }
+
+    pub fn frame_json(&self, id: String) -> String {
+        self.read()
+            .data
+            .frame(id.parse().unwrap_or_default())
+            .and_then(|frame| serde_json::to_string_pretty(frame.as_ref()).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn diff_frames(&self, baseline: String, current: String) -> Vec<DetailField> {
+        let state = self.read();
+        let Some((a, b)) = baseline
+            .parse()
+            .ok()
+            .zip(current.parse().ok())
+            .and_then(|(a, b)| state.data.frame(a).zip(state.data.frame(b)))
+        else {
+            return Vec::new();
+        };
+        [
+            ("UI ms", a.ui_ms, b.ui_ms),
+            ("Script ms", a.script_ms, b.script_ms),
+            (
+                "Layout ms",
+                a.laywork_ms.max(a.layout_ms),
+                b.laywork_ms.max(b.layout_ms),
+            ),
+            ("Record ms", a.record_ms, b.record_ms),
+            ("Queue ms", a.queue_ms, b.queue_ms),
+            ("Raster ms", a.raster_ms, b.raster_ms),
+            ("GPU ms", frames::gpu_duration(&a), frames::gpu_duration(&b)),
+            ("E2E ms", a.e2e_ms, b.e2e_ms),
+            (
+                "Nodes created",
+                f64::from(a.nodes_created),
+                f64::from(b.nodes_created),
+            ),
+            (
+                "Style resolves",
+                f64::from(a.style_resolves),
+                f64::from(b.style_resolves),
+            ),
+            (
+                "Text shaped",
+                f64::from(a.text_shaped),
+                f64::from(b.text_shaped),
+            ),
+            (
+                "Pictures rebuilt",
+                a.picture_rebuilt as f64,
+                b.picture_rebuilt as f64,
+            ),
+        ]
+        .into_iter()
+        .map(|(name, a, b)| DetailField {
+            name: name.to_owned(),
+            value: format!("{a:.2} → {b:.2} ({:+.2})", b - a),
+            depth: 0,
+        })
+        .collect()
+    }
+
+    pub fn step_problem_frame(
+        &self,
+        frame_id: Option<String>,
+        direction: f64,
+        kind: String,
+    ) -> Option<String> {
+        let state = self.read();
+        let entries = state.data.frames.entries();
+        let current = frame_id.and_then(|id| id.parse::<u64>().ok());
+        let budget = state.data.frame_budget();
+        let matches = |frame: &&devtools_protocol::FrameRecord| {
+            analyzer::gantt::matches_problem(frame, budget, &kind)
+        };
+        let frame = if direction.is_sign_negative() {
+            entries
+                .iter()
+                .rev()
+                .filter(|frame| current.is_none_or(|id| frame.id < id))
+                .find(matches)
+        } else {
+            entries
+                .iter()
+                .filter(|frame| current.is_none_or(|id| frame.id > id))
+                .find(matches)
+        };
+        frame.map(|frame| frame.id.to_string())
     }
 
     pub fn frame_revision(&self, frame_id: String) -> Option<String> {
@@ -545,6 +665,18 @@ impl Desktop {
                     .total_cmp(&(right.at_ms - time).abs())
             })
             .map(|frame| frame.id.to_string())
+    }
+
+    pub fn locate_frame(&self, id: String) -> Option<u32> {
+        let id = id.parse().ok()?;
+        let state = self.read();
+        let index = state
+            .data
+            .frames
+            .entries()
+            .binary_search_by_key(&id, |frame| frame.id)
+            .ok()?;
+        u32::try_from(index).ok()
     }
 
     pub fn frame_at(&self, index: u32) -> Option<String> {
@@ -787,6 +919,14 @@ impl Desktop {
         .await
     }
 
+    pub fn frame_span_capture(&self, frame_id: String) -> Option<String> {
+        let state = self.read();
+        let spans = state.data.spans.get(&frame_id.parse().ok()?)?;
+        analyzer::gantt::capture_has_spans(Some(spans))
+            .then(|| spans["capture_id"].as_u64().map(|id| id.to_string()))
+            .flatten()
+    }
+
     pub fn omitted_spans(&self, frame_id: String) -> f64 {
         frame_id
             .parse::<u64>()
@@ -866,6 +1006,11 @@ impl Desktop {
     pub fn locate_view(&self, node: String, expanded: Vec<String>) -> Option<u32> {
         let state = self.read();
         state.data.view.position(&node, expanded)
+    }
+
+    pub fn view_node_json(&self, node: String, section: Option<String>) -> Option<String> {
+        let detail = self.read().data.view.detail(&node)?;
+        serde_json::to_string_pretty(section.as_deref().map_or(&detail, |key| &detail[key])).ok()
     }
 
     pub fn get_view_node_detail(&self, node: String) -> Vec<DetailField> {
@@ -1231,8 +1376,44 @@ impl Desktop {
         )
     }
 
-    pub fn project_js_memory_chart(&self, width: f64, height: f64) -> ProjectedCanvas {
-        projection::heap(&self.read().data, width, height)
+    pub fn heap_sample(&self, time: Option<f64>) -> Vec<f64> {
+        let state = self.read();
+        if let Some(time) = time {
+            let nearby = state
+                .data
+                .runtime
+                .iter()
+                .filter(|row| row["value"]["detail"].is_object())
+                .min_by(|a, b| {
+                    (number(a, "at_ms") - time)
+                        .abs()
+                        .total_cmp(&(number(b, "at_ms") - time).abs())
+                });
+            return nearby.map_or_else(Vec::new, |row| {
+                projection::heap_values(&row["value"]["detail"]).into()
+            });
+        }
+        let detail = &state.data.memory;
+        if detail.is_object() {
+            return projection::heap_values(detail).into();
+        }
+        state
+            .data
+            .runtime
+            .iter()
+            .rev()
+            .find_map(|row| row["value"].get("detail"))
+            .map_or_else(Vec::new, |detail| projection::heap_values(detail).into())
+    }
+
+    pub fn project_js_memory_chart(
+        &self,
+        width: f64,
+        height: f64,
+        start: f64,
+        end: f64,
+    ) -> ProjectedCanvas {
+        projection::heap(&self.read().data, width, height, start, end)
     }
 
     pub async fn project_flamegraph(
@@ -1242,11 +1423,25 @@ impl Desktop {
         frame_id: Option<String>,
         zoom: u32,
         search: String,
+        start: f64,
+        end: f64,
     ) -> Result<ProjectedCanvas, DesktopError> {
         let tree = self
             .build_profile(frame_id.as_deref().map(parse_id).transpose()?)
             .await?;
-        Ok(projection::flamegraph(&tree, width, height, zoom, &search, None).0)
+        Ok(projection::flamegraph(
+            &tree,
+            Viewport {
+                width,
+                height,
+                start,
+                end,
+            },
+            zoom,
+            &search,
+            None,
+        )
+        .0)
     }
 
     #[expect(
@@ -1262,11 +1457,65 @@ impl Desktop {
         frame_id: Option<String>,
         zoom: u32,
         search: String,
+        start: f64,
+        end: f64,
     ) -> Result<Option<Hit>, DesktopError> {
         let tree = self
             .build_profile(frame_id.as_deref().map(parse_id).transpose()?)
             .await?;
-        Ok(projection::flamegraph(&tree, width, height, zoom, &search, Some((x, y))).1)
+        Ok(projection::flamegraph(
+            &tree,
+            Viewport {
+                width,
+                height,
+                start,
+                end,
+            },
+            zoom,
+            &search,
+            Some((x, y)),
+        )
+        .1)
+    }
+
+    pub async fn profile_breadcrumbs(
+        &self,
+        frame: Option<String>,
+        identity: u32,
+    ) -> Result<Vec<Row>, DesktopError> {
+        let tree = self
+            .build_profile(frame.as_deref().map(parse_id).transpose()?)
+            .await?;
+        Ok(tree
+            .ancestors(identity)
+            .into_iter()
+            .map(|(id, symbol)| Row {
+                id: id.to_string(),
+                name: symbol.to_owned(),
+                ..Row::default()
+            })
+            .collect())
+    }
+
+    pub async fn search_profile(
+        &self,
+        frame: Option<String>,
+        search: String,
+        after: u32,
+        direction: i32,
+    ) -> Result<Option<Hit>, DesktopError> {
+        let tree = self
+            .build_profile(frame.as_deref().map(parse_id).transpose()?)
+            .await?;
+        Ok(tree
+            .search_node(&search, after, direction)
+            .map(|(id, symbol)| Hit {
+                id: id.to_string(),
+                name: symbol.to_owned(),
+                path: tree.path(id),
+                detail: String::new(),
+                fields: Vec::new(),
+            }))
     }
 
     pub async fn query_profile_table(
@@ -1281,6 +1530,95 @@ impl Desktop {
             .build_profile(frame_id.as_deref().map(parse_id).transpose()?)
             .await?;
         Ok(tree.table(&mode, &search, offset, limit))
+    }
+
+    pub async fn eval_console(&self, source: String) -> Result<String, DesktopError> {
+        let (_, reply) = self.rpc("js.eval", json!({"source": source})).await?;
+        Ok(string(&reply.json(None)?, "result").to_owned())
+    }
+
+    pub async fn stage_console_export(
+        &self,
+        format: String,
+        errors: bool,
+    ) -> Result<String, DesktopError> {
+        let entries = {
+            let state = self.read();
+            if errors {
+                state.data.errors.clone()
+            } else {
+                state.data.logs.clone()
+            }
+        };
+        match format.as_str() {
+            "json" => {
+                self.stage(".json", move |file| {
+                    serde_json::to_writer_pretty(file, &entries)?;
+                    Ok(())
+                })
+                .await
+            }
+            "log" => {
+                self.stage(".log", move |mut file| {
+                    for entry in entries {
+                        writeln!(
+                            file,
+                            "{:.3}ms [{}] {} {}",
+                            number(&entry, "at_ms"),
+                            string(&entry, "level"),
+                            string(&entry, "source"),
+                            string(&entry, "message")
+                        )?;
+                        if let Some(stack) = entry["stack"].as_str() {
+                            writeln!(file, "{stack}")?;
+                        }
+                    }
+                    Ok(())
+                })
+                .await
+            }
+            _ => Err(DesktopError::new("Invalid console export format")),
+        }
+    }
+
+    pub fn console_entry_json(&self, key: String, error: bool) -> Option<String> {
+        let state = self.read();
+        let entries = if error {
+            &state.data.errors
+        } else {
+            &state.data.logs
+        };
+        entries
+            .iter()
+            .find(|entry| id(&entry["seq"]) == key)
+            .and_then(|entry| serde_json::to_string_pretty(entry).ok())
+    }
+
+    pub fn load_preferences(&self) -> Result<String, DesktopError> {
+        let path = self
+            .paths
+            .data_dir()
+            .map_err(DesktopError::new)?
+            .join("workbench.json");
+        match std::fs::read_to_string(path) {
+            Ok(text) if text.len() <= 65_536 => Ok(text),
+            Ok(_) => Err(DesktopError::new("Workbench preferences exceed 64 KiB")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok("{}".to_owned()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn save_preferences(&self, text: String) -> Result<(), DesktopError> {
+        if text.len() > 65_536 {
+            return Err(DesktopError::new("Workbench preferences exceed 64 KiB"));
+        }
+        let directory = self.paths.data_dir().map_err(DesktopError::new)?;
+        std::fs::create_dir_all(directory)?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        file.write_all(text.as_bytes())?;
+        file.persist(directory.join("workbench.json"))
+            .map_err(DesktopError::new)?;
+        Ok(())
     }
 
     pub fn query_logs_slice(
@@ -1592,6 +1930,45 @@ impl Desktop {
         }
     }
 
+    pub fn query_body_rows(
+        &self,
+        token: String,
+        side: String,
+        hex: bool,
+        offset: u32,
+        limit: u32,
+    ) -> Result<RowSlice, DesktopError> {
+        let key = (parse_id(&token)?, parse_side(&side)?);
+        Ok(self
+            .read()
+            .bodies
+            .get(key)
+            .map_or_else(RowSlice::default, |body| body.rows(hex, offset, limit)))
+    }
+
+    pub async fn copy_json_node(
+        &self,
+        token: String,
+        side: String,
+        index: u32,
+        path: bool,
+    ) -> Result<String, DesktopError> {
+        let key = (parse_id(&token)?, parse_side(&side)?);
+        let body = self
+            .read()
+            .bodies
+            .get(key)
+            .cloned()
+            .ok_or_else(|| DesktopError::new("Load a body before copying it"))?;
+        self.io(move || {
+            body.json
+                .as_ref()
+                .and_then(|json| json.copy(index as usize, &body.bytes, path))
+                .ok_or_else(|| DesktopError::new("JSON node no longer available"))
+        })
+        .await
+    }
+
     pub fn read_body_chunk(
         &self,
         token: String,
@@ -1630,6 +2007,7 @@ impl Desktop {
         token: String,
         side: String,
         expanded: Vec<u32>,
+        all: bool,
         search: String,
         offset: u32,
         limit: u32,
@@ -1641,7 +2019,7 @@ impl Desktop {
                 total: 0,
                 rows: Vec::new(),
             },
-            |index| index.slice(expanded, &search, offset, limit),
+            |index| index.slice(expanded, all, &search, offset, limit),
         ))
     }
 
@@ -1697,6 +2075,48 @@ impl Desktop {
         ))
     }
 
+    pub fn format_fetch(&self, token: String) -> Result<String, DesktopError> {
+        let token = parse_id(&token)?;
+        let state = self.read();
+        let record = state
+            .data
+            .network
+            .get(&token)
+            .ok_or_else(|| DesktopError::new("Request unavailable"))?;
+        let mut options = json!({"method": record["method"], "headers": record["request_headers"]});
+        if let Some(body) = state
+            .bodies
+            .get((token, Side::Request))
+            .filter(|body| !body.truncated && !body.preview_only)
+            && let Ok(text) = std::str::from_utf8(&body.bytes)
+            && !text.is_empty()
+        {
+            options["body"] = json!(text);
+        }
+        Ok(format!(
+            "fetch({}, {})",
+            record["url"],
+            serde_json::to_string_pretty(&options)?
+        ))
+    }
+
+    pub async fn stage_har_export(&self, origin: f64) -> Result<String, DesktopError> {
+        let (data, origin) = {
+            let state = self.read();
+            (state.data.network.clone(), origin - state.now_ms())
+        };
+        self.stage(".har", move |file| {
+            let entries: Vec<_> = data.values().filter(|record| record["kind"] != "socket")
+                .map(|record| network::har_entry(record, origin)).collect();
+            serde_json::to_writer_pretty(file, &json!({"log": {
+                "version": "1.2", "creator": {"name": "Impasto DevTools", "version": env!("CARGO_PKG_VERSION")},
+                "pages": [], "entries": entries,
+                "comment": "Requests without recorded wall-clock timestamps use an export-time anchor."
+            }}))?;
+            Ok(())
+        }).await
+    }
+
     pub fn format_curl(&self, token: String) -> Result<String, DesktopError> {
         let state = self.read();
         let record = state
@@ -1716,10 +2136,10 @@ impl Desktop {
         track: u32,
         width: f64,
         height: f64,
-        seconds: u32,
+        start_ms: f64,
         end_ms: f64,
     ) -> Option<ProjectedCanvas> {
-        projection::overview_track(&self.read().data, track, width, height, seconds, end_ms)
+        projection::overview_track(&self.read().data, track, width, height, start_ms, end_ms)
     }
 
     pub fn get_live_audits(&self) -> Vec<Finding> {
@@ -1730,8 +2150,25 @@ impl Desktop {
         analyzer::audits::evidence(&self.read().data, &finding)
     }
 
-    pub fn project_resource_trends(&self, width: f64, height: f64) -> Vec<ProjectedCanvas> {
-        projection::resources(&self.read().data, width, height)
+    pub fn project_resource_trends(
+        &self,
+        width: f64,
+        height: f64,
+        start: f64,
+        end: f64,
+    ) -> Vec<ProjectedCanvas> {
+        projection::resources(&self.read().data, width, height, start, end)
+    }
+
+    pub fn track_readings(
+        &self,
+        overview: bool,
+        track: u32,
+        time: f64,
+        start: f64,
+        end: f64,
+    ) -> Vec<TrackReading> {
+        projection::read_tracks(&self.read().data, overview, track, time, start, end)
     }
 
     pub fn resource_detail(&self) -> Vec<DetailField> {
@@ -1834,6 +2271,91 @@ impl Desktop {
             ),
             ..Row::default()
         })
+    }
+
+    pub async fn compare_recordings(
+        &self,
+        baseline: String,
+        candidate: String,
+    ) -> Result<Vec<Row>, DesktopError> {
+        let paths = self.paths.clone();
+        self.io(move || {
+            let read = |path: &str| -> Result<_, DesktopError> {
+                let (_, artifact) =
+                    impasto_file_system::consume_import(&paths, path, archive::read)?;
+                if let Artifact::Session(data, _) = artifact {
+                    Ok(data)
+                } else {
+                    Err(DesktopError::new("Select two DevTools session recordings"))
+                }
+            };
+            let a = read(&baseline)?;
+            let b = read(&candidate)?;
+            let stats = |data: &store::Recording| {
+                frames::stats(data.frames.entries().iter(), data.frame_budget())
+            };
+            let a_stats = stats(&a);
+            let b_stats = stats(&b);
+            let mut rows = Vec::new();
+            let mut add = |title: &str, a: f64, b: f64, unit: &str| {
+                rows.push(Row {
+                    id: title.to_owned(),
+                    name: title.to_owned(),
+                    detail: format!("{a:.2}{unit} → {b:.2}{unit}  ({:+.2}{unit})", b - a),
+                    ..Row::default()
+                });
+            };
+            add(
+                "Frames",
+                f64::from(a_stats.count),
+                f64::from(b_stats.count),
+                "",
+            );
+            add(
+                "Hitch rate",
+                a_stats.hitch_ms_per_sec,
+                b_stats.hitch_ms_per_sec,
+                " ms/s",
+            );
+            add("Frame P95", a_stats.p95_ms, b_stats.p95_ms, " ms");
+            add(
+                "End-to-end P95",
+                a_stats.p95_e2e_ms,
+                b_stats.p95_e2e_ms,
+                " ms",
+            );
+            add(
+                "Dropped frames",
+                f64::from(a_stats.dropped_frames),
+                f64::from(b_stats.dropped_frames),
+                "",
+            );
+            let distributions: [(&str, fn(&devtools_protocol::FrameRecord) -> Option<f64>); 3] = [
+                ("UI", |frame| Some(frame.ui_ms)),
+                ("Raster", |frame| Some(frame.raster_ms)),
+                ("GPU", |frame| frame.gpu.frame_span_us.map(|us| us / 1000.)),
+            ];
+            for (name, sample) in distributions {
+                let mut left: Vec<_> = a.frames.entries().iter().filter_map(sample).collect();
+                let mut right: Vec<_> = b.frames.entries().iter().filter_map(sample).collect();
+                left.sort_by(f64::total_cmp);
+                right.sort_by(f64::total_cmp);
+                if left.is_empty() || right.is_empty() {
+                    continue;
+                }
+                for (p, label) in [(50, "P50"), (95, "P95"), (100, "Max")] {
+                    let quantile = |series: &[f64]| series[(series.len() * p).div_ceil(100) - 1];
+                    add(
+                        &format!("{name} {label}"),
+                        quantile(&left),
+                        quantile(&right),
+                        " ms",
+                    );
+                }
+            }
+            Ok(rows)
+        })
+        .await
     }
 
     pub async fn import_artifact(

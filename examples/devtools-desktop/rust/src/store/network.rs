@@ -1,7 +1,7 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use impasto::ImpastoType;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::analyzer::json_index;
 use crate::types::{Row, RowSlice, clip, id, matches, number, string};
@@ -53,6 +53,7 @@ pub(crate) struct Body {
     pub(crate) truncated: bool,
     pub(crate) evicted: bool,
     pub(crate) preview_only: bool,
+    lines: Vec<(usize, usize)>,
     cost: usize,
 }
 
@@ -65,9 +66,26 @@ impl Body {
         preview_only: bool,
     ) -> Self {
         let json = json_index::Index::parse(&bytes);
-        let cost = bytes.capacity() + json.as_ref().map_or(0, json_index::Index::memory_cost);
+        let mut lines = Vec::new();
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            let mut start = 0;
+            for line in text.split_inclusive('\n') {
+                let end = start + line.trim_end_matches(['\r', '\n']).len();
+                while start + 160 < end {
+                    let split = text.floor_char_boundary(start + 160);
+                    lines.push((start, split));
+                    start = split;
+                }
+                lines.push((start, end));
+                start = end + line.len() - line.trim_end_matches(['\r', '\n']).len();
+            }
+        }
+        let cost = bytes.capacity()
+            + json.as_ref().map_or(0, json_index::Index::memory_cost)
+            + lines.capacity() * size_of::<(usize, usize)>();
         Self {
             preview_only,
+            lines,
             cost,
             bytes,
             json,
@@ -129,6 +147,35 @@ impl Body {
             pixels: preview.into_raw(),
         };
         Ok((frame, size))
+    }
+
+    pub(crate) fn rows(&self, hex: bool, offset: u32, limit: u32) -> RowSlice {
+        let total = if hex {
+            self.bytes.len().div_ceil(16)
+        } else {
+            self.lines.len()
+        };
+        let start = (offset as usize).min(total);
+        let end = (start + limit.min(256) as usize).min(total);
+        let mut rows = Vec::with_capacity(end - start);
+        for line in start..end {
+            let name = if hex {
+                let at = u32::try_from(line * 16).unwrap_or(u32::MAX);
+                self.chunk(at, 16, true).trim_end().to_owned()
+            } else {
+                let (start, end) = self.lines[line];
+                String::from_utf8_lossy(&self.bytes[start..end]).into_owned()
+            };
+            rows.push(Row {
+                id: line.to_string(),
+                name,
+                ..Row::default()
+            });
+        }
+        RowSlice {
+            total: u32::try_from(total).unwrap_or(u32::MAX),
+            rows,
+        }
     }
 
     pub(crate) fn chunk(&self, offset: u32, limit: u32, hex: bool) -> String {
@@ -309,14 +356,24 @@ pub(crate) fn slice<'a>(
     let mut filtered: Vec<_> = records
         .filter(|record| filter(record, &query, kind, status))
         .collect();
-    if sort != "start" {
+    let (sort, ascending) = sort
+        .strip_suffix(":asc")
+        .map_or((sort, false), |sort| (sort, true));
+    if sort != "start" || ascending {
         let score = |record: &Value| match sort {
             "time" => elapsed(record),
             "size" => number(record, "response_bytes"),
             "status" => number(record, "status"),
             _ => number(record, "at_ms"),
         };
-        filtered.sort_by(|a, b| score(b).total_cmp(&score(a)));
+        filtered.sort_by(|a, b| {
+            let by_score = score(a).total_cmp(&score(b));
+            if ascending {
+                by_score
+            } else {
+                by_score.reverse()
+            }
+        });
     }
     let mut sum = 0.;
     let mut timed = 0;
@@ -403,20 +460,26 @@ pub(crate) fn ws_rows<'a>(
     limit: u32,
 ) -> RowSlice {
     let query = query.to_lowercase();
+    let mut previous: Option<f64> = None;
     let entries = entries.filter_map(|entry| {
+        let at = number(entry, "at_ms");
+        let delta = previous.replace(at).map(|previous| (at - previous).max(0.));
         if !direction.is_empty() && entry["direction"] != direction {
             return None;
         }
         let bytes = preview(&entry["preview"]);
-        let preview = String::from_utf8_lossy(&bytes);
-        (matches(&preview, &query) || matches(string(entry, "opcode"), &query))
-            .then(|| (entry, clip(&preview, 160)))
+        let text = String::from_utf8_lossy(&bytes);
+        let shown = serde_json::from_slice::<Value>(&bytes)
+            .map_or_else(|_| text.into_owned(), |value| value.to_string());
+        (matches(&shown, &query) || matches(string(entry, "opcode"), &query))
+            .then(|| (entry, clip(&shown, 160), delta))
     });
-    RowSlice::page(entries, offset, limit, |(entry, preview)| Row {
+    RowSlice::page(entries, offset, limit, |(entry, preview, delta)| Row {
         id: id(&entry["seq"]),
         name: string(entry, "opcode").to_owned(),
         kind: string(entry, "direction").to_owned(),
         detail: preview,
+        meta: delta.map_or_else(String::new, |ms| format!("(+{ms:.1} ms)")),
         at_ms: number(entry, "at_ms"),
         count: number(entry, "bytes_len"),
         ..Row::default()
@@ -455,4 +518,57 @@ pub(crate) fn content_type(record: &Value, side: Side) -> String {
 
 fn count(value: usize) -> f64 {
     f64::from(u32::try_from(value).unwrap_or(u32::MAX))
+}
+
+pub(crate) fn har_entry(record: &Value, origin: f64) -> Value {
+    let when = record["wall_time_ms"]
+        .as_f64()
+        .unwrap_or_else(|| origin + number(record, "at_ms"));
+    let iso = chrono::DateTime::from_timestamp_millis(when as i64)
+        .unwrap_or_default()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let url = string(record, "url");
+    let query: Vec<_> = url::Url::parse(url)
+        .ok()
+        .into_iter()
+        .flat_map(|url| {
+            url.query_pairs()
+                .map(|(name, value)| json!({"name": name, "value": value}))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let headers = |key: &str| {
+        record[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|header| {
+                Some(json!({"name": header[0].as_str()?, "value": header[1].as_str()?}))
+            })
+            .collect::<Vec<_>>()
+    };
+    let phase = |key: &str| record["timing"][key].as_f64().filter(|value| *value >= 0.);
+    let blocked = phase("queue_ms").unwrap_or(0.) + phase("proxy_ms").unwrap_or(0.);
+    let ssl = phase("tls_ms");
+    let connect = phase("tcp_ms").map(|tcp| tcp + ssl.unwrap_or(0.));
+    let dns = phase("dns_ms");
+    let send = phase("request_sent_ms").unwrap_or(0.);
+    let wait = phase("waiting_ttfb_ms").unwrap_or(0.);
+    let receive = phase("download_ms").unwrap_or(0.);
+    let total = blocked + dns.unwrap_or(0.) + connect.unwrap_or(0.) + send + wait + receive;
+    let http = string(record, "protocol");
+    let response_bytes = record["response_bytes"].as_u64();
+    json!({
+        "startedDateTime": iso, "time": total,
+        "request": {"method": record["method"].as_str().unwrap_or("GET"), "url": url, "httpVersion": http,
+            "cookies": [], "headers": headers("request_headers"), "queryString": query,
+            "headersSize": -1, "bodySize": record["request_bytes"].as_i64().unwrap_or(-1)},
+        "response": {"status": record["status"].as_u64().unwrap_or(0), "statusText": "", "httpVersion": http,
+            "cookies": [], "headers": headers("response_headers"),
+            "content": {"size": response_bytes.unwrap_or(0), "mimeType": content_type(record, Side::Response)},
+            "redirectURL": "", "headersSize": -1, "bodySize": record["response_bytes"].as_i64().unwrap_or(-1)},
+        "cache": {}, "timings": {"blocked": blocked, "dns": dns.unwrap_or(-1.), "connect": connect.unwrap_or(-1.),
+            "ssl": ssl.unwrap_or(-1.), "send": send, "wait": wait, "receive": receive},
+        "_impastoAtMs": record["at_ms"], "_impastoElapsedMs": elapsed(record), "_impastoEstimatedWallClock": record["wall_time_ms"].is_null()
+    })
 }
