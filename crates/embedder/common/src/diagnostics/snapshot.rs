@@ -213,7 +213,7 @@ fn phase_map(phase: PhaseSample) -> PluginValue {
 
 fn frames_channel(hub: &DiagnosticsHub, args: &[PluginValue]) -> Result<PluginValue, String> {
     let since = since_arg(args);
-    let refresh_rate = *hub.refresh_rate.lock().unwrap_or_else(|p| p.into_inner());
+    let refresh_rate = hub.refresh_rate();
     let guard = hub.frames.lock().unwrap_or_else(|p| p.into_inner());
     let entries: Vec<PluginValue> = guard
         .tail(since)

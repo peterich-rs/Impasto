@@ -232,6 +232,7 @@ pub struct FrameSample {
 }
 
 impl FrameSample {
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(super) fn input_events(&self) -> u32 {
         let phase = self.phases;
         [
@@ -462,7 +463,7 @@ pub struct TelemetryHub {
     /// Latest window metrics. The platform page reads this.
     metrics: Mutex<engine::session::Metrics>,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    pub(super) refresh_rate: Mutex<Option<f32>>,
+    refresh_rate: Mutex<Option<f32>>,
     /// Overflow report JSON from the last frame that scanned, or `"[]"`.
     layout_report: Mutex<String>,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
@@ -789,6 +790,17 @@ impl TelemetryHub {
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(crate) fn note_refresh_rate(&self, refresh_rate: Option<f32>) {
         *lock(&self.refresh_rate) = refresh_rate;
+    }
+
+    pub(super) fn refresh_rate(&self) -> Option<f32> {
+        #[cfg(any(debug_assertions, feature = "devtools-server"))]
+        {
+            *lock(&self.refresh_rate)
+        }
+        #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
+        {
+            None
+        }
     }
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]

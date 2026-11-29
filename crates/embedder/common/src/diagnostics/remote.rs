@@ -170,11 +170,6 @@ impl Agent {
     fn info(&self) -> SessionInfo {
         let metrics = self.hub.metrics();
         let frame = self.hub.latest_frame();
-        let refresh_rate = *self
-            .hub
-            .refresh_rate
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         #[expect(
             clippy::cast_possible_truncation,
             reason = "window refresh rates use the existing f32 display contract"
@@ -192,7 +187,7 @@ impl Agent {
             width: metrics.width,
             height: metrics.height,
             dpr: metrics.device_pixel_ratio,
-            refresh_rate: refresh_rate.or(inferred_refresh_rate),
+            refresh_rate: self.hub.refresh_rate().or(inferred_refresh_rate),
             topology: frame
                 .and_then(|frame| frame.schedule.topology)
                 .map(str::to_owned),
