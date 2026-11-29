@@ -7,14 +7,16 @@ use engine::scene::{
     Layer, LayerId, LayerKind, LayerTree, PathVerb, Picture, PictureId,
 };
 
-use super::{
-    ROBOTO, bench_text, benchmark, canvas, fill_path, gradient, path, rect, rounded, shadowed, tree,
+use super::super::{
+    ROBOTO, harness as benchmark,
+    p0::{bench_text, canvas, fill_path, gradient, path, rounded, shadowed},
+    rect, tree,
 };
 use crate::{FontLibrary, ImagePixels, ParleyShaper, PixelSize};
 
 #[test]
 #[ignore = "GPU microbenchmark"]
-fn bench_hetero_cards_50() {
+fn micro_wave_hetero_cards_50() {
     let fonts = FontLibrary::new();
     let mut shaper = ParleyShaper::new(fonts.clone());
     assert!(shaper.register("Sans", ROBOTO));
@@ -104,7 +106,7 @@ fn bench_hetero_cards_50() {
 
 #[test]
 #[ignore = "GPU microbenchmark"]
-fn bench_opaque_modal_stack() {
+fn micro_wave_opaque_modal_stack() {
     let mut commands = Vec::new();
     for level in 0..4u8 {
         let inset = f32::from(level) * 24.0;
@@ -151,7 +153,7 @@ fn bench_opaque_modal_stack() {
 
 #[test]
 #[ignore = "GPU microbenchmark"]
-fn bench_text_scale_and_cjk() {
+fn micro_wave_text_scale_and_cjk() {
     let fonts = FontLibrary::new();
     let mut shaper = ParleyShaper::new(fonts.clone());
     assert!(shaper.register("Sans", ROBOTO));
@@ -223,7 +225,8 @@ fn bench_text_scale_and_cjk() {
 
 #[test]
 #[ignore = "GPU microbenchmark"]
-fn bench_blur_and_mip_matrix() {
+fn micro_wave_blur_and_mip_matrix() {
+    canvas_mixed_paths();
     const SIDE: u32 = 1024;
     let pixels = vec![[162, 78, 30, 180]; (SIDE * SIDE) as usize];
     let matrix = Arc::new([
@@ -300,9 +303,7 @@ fn bench_blur_and_mip_matrix() {
     );
 }
 
-#[test]
-#[ignore = "GPU microbenchmark"]
-fn bench_canvas_mixed_paths() {
+fn canvas_mixed_paths() {
     let mut host = benchmark::headless(FontLibrary::new());
     benchmark::run(
         &mut host,

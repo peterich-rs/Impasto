@@ -25,6 +25,9 @@ pub(super) struct FrameMarks {
     pub(super) mutation_equal: Cell<u32>,
     pub(super) text_writes: Cell<u32>,
     pub(super) mutation_time: Cell<Duration>,
+    pub(super) sync_layout_ms: Cell<f64>,
+    pub(super) sync_layout_work_ms: Cell<f64>,
+    pub(super) sync_layout_count: Cell<u32>,
 }
 
 impl FrameMarks {
@@ -51,6 +54,9 @@ impl FrameMarks {
         self.mutation_equal.set(0);
         self.text_writes.set(0);
         self.mutation_time.set(Duration::ZERO);
+        self.sync_layout_ms.set(0.0);
+        self.sync_layout_work_ms.set(0.0);
+        self.sync_layout_count.set(0);
     }
 }
 
@@ -77,6 +83,9 @@ impl Default for FrameMarks {
             mutation_equal: Cell::new(0),
             text_writes: Cell::new(0),
             mutation_time: Cell::new(Duration::ZERO),
+            sync_layout_ms: Cell::new(0.0),
+            sync_layout_work_ms: Cell::new(0.0),
+            sync_layout_count: Cell::new(0),
         }
     }
 }
@@ -99,4 +108,19 @@ pub(super) fn note_gesture(marks: &FrameMarks, gesture: &crate::tree::Gesture) {
 
 pub(super) fn elapsed_ms(start: std::time::Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
+}
+
+pub(super) fn measure<T>(total: &mut f64, run: impl FnOnce() -> T) -> T {
+    let start = std::time::Instant::now();
+    let result = run();
+    *total += elapsed_ms(start);
+    result
+}
+
+pub(super) fn measure_script<T>(marks: &FrameMarks, total: &mut f64, run: impl FnOnce() -> T) -> T {
+    let sync = marks.sync_layout_ms.get();
+    let start = std::time::Instant::now();
+    let result = run();
+    *total += (elapsed_ms(start) - (marks.sync_layout_ms.get() - sync)).max(0.);
+    result
 }

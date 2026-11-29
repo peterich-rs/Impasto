@@ -331,13 +331,20 @@ impl A11yHost {
             }
         }
         let elements = self.elements.borrow();
+        let mut children_by_parent: HashMap<u64, Vec<Retained<A11yNode>>> = HashMap::new();
+        for node in &visible {
+            if let Some(parent) = node.parent
+                && let Some(element) = elements.get(&node.id.0)
+            {
+                children_by_parent
+                    .entry(parent.0)
+                    .or_default()
+                    .push(element.clone());
+            }
+        }
         let mut roots = Vec::new();
         for node in &visible {
-            let children: Vec<Retained<A11yNode>> = visible
-                .iter()
-                .filter(|child| child.parent == Some(node.id))
-                .filter_map(|child| elements.get(&child.id.0).cloned())
-                .collect();
+            let children = children_by_parent.remove(&node.id.0).unwrap_or_default();
             let parent = match node.parent {
                 None => host.cast::<AnyObject>(),
                 Some(id) => elements

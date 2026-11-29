@@ -12,6 +12,7 @@ impl Rt {
             .worker_threads(2)
             .enable_all()
             .thread_name("rt")
+            .on_thread_start(|| crate::task_runner::ThreadRole::Background.apply())
             .build()
             .map_err(|error| error.to_string())?;
         Ok(Self { runtime })

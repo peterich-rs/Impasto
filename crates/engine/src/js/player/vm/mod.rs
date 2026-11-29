@@ -36,6 +36,7 @@ struct References {
     reactive: Option<Saved>,
     callbacks: HashMap<(u64, i32), Saved>,
     hooks: HashMap<&'static str, Saved>,
+    layout_watch: Option<LayoutWatch>,
     backs: Vec<(u64, Saved)>,
     shortcuts: Vec<(String, Saved)>,
     settings: Vec<(u64, Saved)>,
@@ -238,6 +239,22 @@ impl Host {
                 Ok(())
             }
         }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn devtools_eval(&self, expression: &str) -> Result<String, String> {
+        let _budget = self.budget("console", 0);
+        let source = format!(
+            "((value) => {{ if (typeof value === 'string') return value.slice(0, 32768);              try {{ const json = JSON.stringify(value, null, 2); if (json !== undefined) return json.slice(0, 32768); }} catch {{}}              return String(value).slice(0, 32768); }})(({expression}\n))"
+        );
+        self.with(|ctx| {
+            let mut options = rquickjs::context::EvalOptions::default();
+            options.filename = Some("<devtools console>".to_owned());
+            match ctx.eval_with_options::<String, _>(source, options) {
+                Ok(value) => Ok(value),
+                Err(error) => Err(self.stash_fault(&ctx, "console", error)),
+            }
+        })
     }
 
     fn eval(&self, source: &[u8], name: &str, module: bool) -> Result<(), Error> {
@@ -609,6 +626,11 @@ fn host_from_ctx(ctx: &Ctx<'_>) -> rquickjs::Result<Rc<Host>> {
     ctx.userdata::<HostRef>()
         .and_then(|host| host.0.upgrade())
         .ok_or_else(|| type_error(ctx, "session is closed"))
+}
+
+struct LayoutWatch {
+    viewport: Option<(f32, f32)>,
+    nodes: Vec<(crate::tree::NodeId, Option<crate::Rect>)>,
 }
 
 #[cfg(test)]

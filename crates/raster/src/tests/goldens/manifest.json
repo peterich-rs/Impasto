@@ -1,0 +1,129 @@
+{
+  "schema": 1,
+  "sheets": {
+    "sheet_canvas_2d": {
+      "dpr": 1.0,
+      "height": 480,
+      "sha256": "0119b54327d3709021e408bfa0ef1c907fc5c86b594c9a2df5e0bac5146db5f0",
+      "thresholds": {
+        "edge_outlier_ratio": 0.001,
+        "edge_tol": 6,
+        "flat_max_diff": 2,
+        "hard_max_diff": 16,
+        "psnr_db": 42.0
+      },
+      "tile_grid": [
+        5,
+        4
+      ],
+      "tile_names": [
+        "convex_fringe",
+        "fill_rules",
+        "self_intersecting",
+        "bezier_hole",
+        "acute_fill",
+        "line_caps",
+        "line_joins",
+        "dash_phase",
+        "translucent_join",
+        "analytic_stroke_clip",
+        "gradient_brushes",
+        "rect_batch",
+        "vector_assets",
+        "compressed_canvas_text",
+        "source_rect_and_ctm",
+        "clip_intersection",
+        "isolated_clear",
+        "destination_blends",
+        "separable_blends",
+        "nested_canvas_isolation"
+      ],
+      "width": 800
+    },
+    "sheet_core_ui": {
+      "dpr": 1.0,
+      "height": 600,
+      "sha256": "4dfbec259fc9f897fb9713e1440e5557dc6e39a9fa00ce7818c2ba1dc993a894",
+      "thresholds": {
+        "edge_outlier_ratio": 0.001,
+        "edge_tol": 6,
+        "flat_max_diff": 2,
+        "hard_max_diff": 16,
+        "psnr_db": 42.0
+      },
+      "tile_grid": [
+        5,
+        5
+      ],
+      "tile_names": [
+        "rect_strokes",
+        "asymmetric_superellipse",
+        "degenerate_rects",
+        "subpixel_geometry",
+        "translucent_overlap",
+        "linear_gradient",
+        "radial_gradient",
+        "sweep_gradient",
+        "box_shadows",
+        "material_shadow",
+        "analytic_clip_stack",
+        "clip_mask_overflow",
+        "rotated_clip",
+        "continuous_clip",
+        "empty_clip",
+        "font_sizes",
+        "subpixel_text",
+        "decorated_text",
+        "transformed_text",
+        "clipped_text",
+        "image_modes",
+        "nine_slice",
+        "checker_mips",
+        "nearest_and_linear",
+        "inline_hashes"
+      ],
+      "width": 800
+    },
+    "sheet_effects_color": {
+      "dpr": 2.0,
+      "flat_max_diff_by_tile": {
+        "anisotropic_blur": 3,
+        "expanded_blur": 3,
+        "gaussian_and_compute_blur": 4,
+        "opacity_before_blur": 3
+      },
+      "height": 480,
+      "sha256": "ac9f7b121993f76fd7b553fa50850f3f11971034587617993add05f717a2c437",
+      "thresholds": {
+        "edge_outlier_ratio": 0.001,
+        "edge_tol": 6,
+        "flat_max_diff": 2,
+        "hard_max_diff": 16,
+        "psnr_db": 42.0
+      },
+      "tile_grid": [
+        4,
+        4
+      ],
+      "tile_names": [
+        "gaussian_and_compute_blur",
+        "local_backdrop",
+        "material",
+        "tapered_material",
+        "color_matrix",
+        "multiply_screen",
+        "opacity_before_blur",
+        "expanded_blur",
+        "shader_texture_uniform",
+        "shader_backdrop",
+        "shader_clip_ctm",
+        "invalid_wgsl",
+        "display_p3_stops",
+        "bgra_linear_output",
+        "anisotropic_blur",
+        "dpr_geometry"
+      ],
+      "width": 640
+    }
+  }
+}

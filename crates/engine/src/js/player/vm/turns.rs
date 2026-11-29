@@ -5,7 +5,7 @@ fn number<'js>(ctx: &Ctx<'js>, number: impl Into<f64>) -> Value<'js> {
     Value::new_float(ctx.clone(), number.into())
 }
 
-const KINDS: [&str; 23] = [
+const KINDS: [&str; 24] = [
     "click",
     "press",
     "release",
@@ -29,6 +29,7 @@ const KINDS: [&str; 23] = [
     "zoom",
     "scrollPhase",
     "scrollOffset",
+    "keyUp",
 ];
 fn dispatch_kind(kind: i32) -> &'static str {
     usize::try_from(kind)
@@ -71,6 +72,51 @@ impl Host {
             };
             self.listener_result(&ctx, self.call(&ctx, &callback, args), "listener")
         })
+    }
+
+    pub(in crate::js::player) fn dispatch_zoom(
+        &self,
+        id: u64,
+        scale: f32,
+        x: f32,
+        y: f32,
+    ) -> Result<(), String> {
+        let _budget = self.budget("zoom", id);
+        let callback = self.refs.borrow().callbacks.get(&(id, 20)).cloned();
+        let Some(callback) = callback else {
+            return Ok(());
+        };
+        self.with(|ctx| {
+            let args = [scale, x, y].map(|value| number(&ctx, value)).to_vec();
+            self.listener_result(&ctx, self.call(&ctx, &callback, args), "listener")
+        })
+    }
+
+    pub(in crate::js::player) fn edit_shortcut(
+        &self,
+        node: Option<u64>,
+        action: &str,
+        shortcut: &str,
+    ) -> Result<(), String> {
+        let callback = node.and_then(|id| self.refs.borrow().callbacks.get(&(id, 8)).cloned());
+        if let Some(callback) = callback {
+            let _budget = self.budget("input", node.unwrap_or_default());
+            let handled = self.with(|ctx| {
+                let result = action
+                    .into_js(&ctx)
+                    .and_then(|key| self.call(&ctx, &callback, vec![key]));
+                match result {
+                    Ok(result) => Ok(result.as_bool() == Some(true)),
+                    Err(error) => self
+                        .listener_result(&ctx, Err(error), "input")
+                        .map(|()| true),
+                }
+            })?;
+            if handled {
+                return Ok(());
+            }
+        }
+        self.try_shortcut(shortcut).map(|_| ())
     }
 
     pub(in crate::js::player) fn dispatch_input(
@@ -118,6 +164,29 @@ impl Host {
         self.hook_turn("frame", |ctx| {
             vec![number(ctx, target), number(ctx, interval)]
         })
+    }
+
+    pub(in crate::js::player) fn layout_due(
+        &self,
+        tree: &crate::tree::Tree,
+        changed: bool,
+    ) -> bool {
+        let mut refs = self.refs.borrow_mut();
+        if !refs.hooks.contains_key("layout") {
+            return false;
+        }
+        let Some(watch) = &mut refs.layout_watch else {
+            return changed;
+        };
+        let viewport = Some(tree.viewport_size());
+        let mut notify = watch.viewport != viewport;
+        watch.viewport = viewport;
+        for (node, previous) in &mut watch.nodes {
+            let current = tree.rect(*node).ok();
+            notify |= *previous != current;
+            *previous = current;
+        }
+        notify
     }
 
     pub(in crate::js::player) fn layout(&self) -> Result<(), String> {
@@ -231,7 +300,14 @@ impl Host {
     pub(in crate::js::player) fn run_updates(&self) -> Result<(), String> {
         let _budget = self.budget("reactive", 0);
         self.reactive_failed.set(false);
-        self.with(|_| self.inner().graph.run_updates(reactive::JsEval));
+        self.with(|ctx| {
+            self.api(&ctx, false, "_beginMutationBatch", vec![])
+                .map_err(|error| self.stash_fault(&ctx, "reactive", error))?;
+            self.inner().graph.run_updates(reactive::JsEval);
+            self.api(&ctx, false, "_endMutationBatch", vec![])
+                .map_err(|error| self.stash_fault(&ctx, "reactive", error))?;
+            Ok::<_, String>(())
+        })?;
         if self.reactive_failed.get() {
             Err(self.record_fault("reactive", None))
         } else {

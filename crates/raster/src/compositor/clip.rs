@@ -1,12 +1,19 @@
 //! Scissor, analytic clip, and stencil or texture mask coverage.
 
 use super::{
-    Coverage, Frame, FullPass, Image, MASK_LIMIT, MaskKey, MaskMeshKey, MaskShapeKey, intersect,
-    intersect_pixels,
+    Coverage, Frame, FullPass, Image, MaskKey, MaskShapeKey,
+    canvas::{AtlasShelf, Meshes},
+    intersect, intersect_pixels,
+    passes::DrawPass,
 };
 use crate::Status;
-use crate::batch;
 use crate::compiler::{self, Affine, Clip, ClipShape, PictureBounds};
+
+pub(super) struct MaskAtlas {
+    pub(super) image: Image,
+    pub(super) pass: Option<DrawPass>,
+    shelf: AtlasShelf,
+}
 
 impl Frame<'_> {
     pub(super) fn coverage(&mut self, target: &Image, clip: &Clip) -> Result<Coverage, Status> {
@@ -21,8 +28,8 @@ impl Frame<'_> {
             };
             area = clipped;
         }
-        let mut complex = Vec::new();
-        for shape in &clip.shapes {
+        let mut complex = smallvec::SmallVec::<[&ClipShape; 4]>::new();
+        for shape in clip.shapes.iter() {
             let shape_bounds = PictureBounds::rect(shape.rect).transform(shape.transform);
             let Some(clipped) = self
                 .area(shape_bounds, target)
@@ -64,6 +71,7 @@ impl Frame<'_> {
         if complex.is_empty() {
             return Ok(coverage);
         }
+        self.compositor.render_stats.clip_masks += 1;
         let key = MaskKey {
             area,
             scale: self.scene.scale.to_bits(),
@@ -77,23 +85,23 @@ impl Frame<'_> {
                         [tl, tr, br, bl, shape.curve.to_bits()]
                     }),
                     transform: shape.transform.map(f32::to_bits),
-                    mesh: shape.mesh.as_deref().and_then(|mesh| {
-                        let key = match mesh.buffer.get()? {
-                            batch::MeshBuffer::Resident(buffer) => {
-                                MaskMeshKey::Resident(buffer.indices.clone())
-                            }
-                            batch::MeshBuffer::Streamed { id, .. } => MaskMeshKey::Streamed(*id),
-                        };
-                        Some((key, mesh.indices.clone()))
-                    }),
+                    mesh: shape.mesh.as_ref().map(|mesh| mesh.key.clone()),
                 })
                 .collect(),
         };
-        if let Some(image) = self.compositor.masks.get(&key) {
-            if target.view == self.main {
-                self.main_inputs.read(image.view.clone());
-            }
-            coverage.mask = Some(image.clone());
+        if let Some(mask) = self.compositor.masks.get(&key) {
+            coverage.mask = Some(mask.image.clone());
+            coverage.mask_offset = mask.offset;
+            return Ok(coverage);
+        }
+        if target.view == self.main
+            && let [shape] = complex.as_slice()
+            && shape.mesh.is_none()
+            && let Some((image, offset)) = self.atlas_mask(area, shape)?
+        {
+            self.compositor.cache_mask(key, &image, offset);
+            coverage.mask = Some(image);
+            coverage.mask_offset = offset;
             return Ok(coverage);
         }
         let mut intersection = None;
@@ -102,7 +110,12 @@ impl Frame<'_> {
             let next = self.take_area(area, wgpu::TextureFormat::R8Unorm, 1);
             self.clear(&next.view);
             if let Some(mesh) = shape.mesh.as_deref() {
-                self.meshes(&next, shape.transform, &unclipped, &[mesh])?;
+                self.meshes(
+                    &next,
+                    shape.transform,
+                    &unclipped,
+                    Meshes::new(&mesh.mesh, &[]),
+                )?;
             } else {
                 let mut rect = compiler::solid_rect(shape.rect, [1.0; 4]);
                 rect.radius = shape.radius;
@@ -127,19 +140,88 @@ impl Frame<'_> {
             }
         }
         if let Some(image) = intersection {
-            if self.compositor.masks.len() >= MASK_LIMIT
-                && let Some(old) = self.compositor.masks.keys().next().cloned()
-                && let Some(evicted) = self.compositor.masks.remove(&old)
-            {
-                self.release(evicted);
-            }
             if target.view == self.main {
                 self.main_inputs.read(image.view.clone());
             }
-            self.compositor.masks.insert(key, image.clone());
+            if !self.compositor.cache_mask(key, &image, [0; 2]) {
+                // The coverage still holds the view for this draw. Delay pool
+                // reuse until the draw has been encoded, including offscreen.
+                if target.view == self.main {
+                    self.release(image.clone());
+                } else {
+                    self.frame_masks.push(image.clone());
+                }
+            }
             coverage.mask = Some(image);
         }
         Ok(coverage)
+    }
+
+    fn atlas_mask(
+        &mut self,
+        area: [u32; 4],
+        shape: &ClipShape,
+    ) -> Result<Option<(Image, [u32; 2])>, Status> {
+        let [x, y, width, height] = area;
+        let padded = [width + 2, height + 2];
+        let size = [2048, 1024].map(|dim| dim.min(self.gpu.caps.max_texture_2d));
+        if padded[0] > size[0] || padded[1] > size[1] {
+            return Ok(None);
+        }
+        let tile = self
+            .mask_atlas
+            .as_mut()
+            .and_then(|atlas| atlas.shelf.place(size, padded));
+        let [left, top, ..] = if let Some(tile) = tile {
+            tile
+        } else {
+            self.flush_mask_atlas();
+            let image = self.take(size, wgpu::TextureFormat::R8Unorm);
+            self.clear(&image.view);
+            let mut shelf = AtlasShelf::default();
+            let tile = shelf.place(size, padded).ok_or(Status::BadScene)?;
+            self.mask_atlas = Some(MaskAtlas {
+                image,
+                pass: None,
+                shelf,
+            });
+            tile
+        };
+        let offset = [left + 1, top + 1];
+        let image = self
+            .mask_atlas
+            .as_ref()
+            .ok_or(Status::BadScene)?
+            .image
+            .clone();
+        let mut transform = shape.transform;
+        let scale = self.scene.scale;
+        transform[4] += (offset[0] as f32 - x as f32) / scale;
+        transform[5] += (offset[1] as f32 - y as f32) / scale;
+        let clip = Coverage {
+            scissor: Some([offset[0], offset[1], width, height]),
+            ..Coverage::default()
+        };
+        let mut rect = compiler::solid_rect(shape.rect, [1.0; 4]);
+        rect.radius = shape.radius;
+        rect.corners = shape.corners;
+        self.rects(&image, transform, &clip, &[rect], &[])?;
+
+        self.main_inputs.read(image.view.clone());
+        let mut mask = image;
+        mask.origin = [x, y];
+        Ok(Some((mask, offset)))
+    }
+
+    pub(super) fn flush_mask_atlas(&mut self) {
+        if let Some(atlas) = self.mask_atlas.take() {
+            if let Some(batch) = atlas.pass {
+                self.encode_draws(batch);
+            }
+            if !self.compositor.mask_views.contains(&atlas.image.view) {
+                self.release(atlas.image);
+            }
+        }
     }
 
     pub(super) fn area(&self, bounds: PictureBounds, target: &Image) -> Option<[u32; 4]> {
@@ -184,7 +266,7 @@ pub(super) fn add_corner_clip(
         );
     }
     if radius > 0.0 || corners.is_some() || !aligned {
-        clip.shapes.push(ClipShape {
+        std::sync::Arc::make_mut(&mut clip.shapes).push(ClipShape {
             rect,
             radius,
             corners: corners.map(|shape| shape.fitted(rect[2], rect[3])),
@@ -215,12 +297,18 @@ pub(super) fn merge_clip(parent: &Clip, child: &Clip, transform: Affine) -> Clip
             add_rect_clip(&mut result, exact, 0.0, transform);
         }
     }
-    result
-        .shapes
-        .extend(child.shapes.iter().map(|shape| ClipShape {
-            transform: compiler::compose(transform, shape.transform),
-            ..shape.clone()
-        }));
+    if !child.shapes.is_empty() {
+        if result.shapes.is_empty() && transform == compiler::IDENTITY {
+            result.shapes = std::sync::Arc::clone(&child.shapes);
+        } else {
+            std::sync::Arc::make_mut(&mut result.shapes).extend(child.shapes.iter().map(|shape| {
+                ClipShape {
+                    transform: compiler::compose(transform, shape.transform),
+                    ..shape.clone()
+                }
+            }));
+        }
+    }
     result
 }
 

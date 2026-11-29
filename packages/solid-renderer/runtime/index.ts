@@ -6,9 +6,9 @@ import { bindText } from "./text.ts";
 import { bindImage } from "./image.ts";
 import {
   bindFrames,
+  bindLayouts,
   onFrame,
   onLayout as listenLayout,
-  runLayouts,
 } from "./frames.ts";
 import { bindSlot } from "./slot.ts";
 import { deliverScrollState } from "./scroll-state.ts";
@@ -36,7 +36,7 @@ const options = {
   styles: scene,
   createElement: scene.createElement,
   createTextNode: scene.createTextNode,
-  replaceText: scene.setText,
+  replaceText: queueText,
   isTextNode: scene.isText,
   setProperty: scene.setProp,
   insertNode: scene.insertNode,
@@ -119,6 +119,10 @@ import {
   setProp,
   patchInlineStyle,
   patchScalarStyle,
+  queueText,
+  queueClass,
+  queueInlineStyle,
+  queueScalarStyle,
   applyStaticClass,
   applyStaticClassList,
   instantiateTemplate,
@@ -142,12 +146,14 @@ export function bindTemplate(
 
 export function bindProp(node: Node, name: string, read: () => unknown): void {
   sceneEffect(read, (next, previous) => {
-    if (next !== undefined || previous !== undefined) setProp(node, name, next, previous);
+    if (typeof next === "string" && name === "value") queueText(node, next);
+    else if (typeof next === "string" && name === "class") queueClass(node, next);
+    else if (next !== undefined || previous !== undefined) setProp(node, name, next, previous);
   });
 }
 
 export function bindTextValue(node: Node, read: () => string): void {
-  sceneEffect(read, (next) => scene.setText(node, next));
+  sceneEffect(read, (next) => queueText(node, next));
 }
 
 export function bindInlineStyle(
@@ -155,11 +161,11 @@ export function bindInlineStyle(
   selector: string | readonly string[],
   read: () => unknown,
 ): void {
-  sceneEffect(read, (next) => patchInlineStyle(node, selector, next));
+  sceneEffect(read, (next) => queueInlineStyle(patchInlineStyle, node, selector, next));
 }
 
 export function bindScalarStyle(node: Node, op: number, read: () => unknown): void {
-  sceneEffect(read, next => patchScalarStyle(node, op, next));
+  sceneEffect(read, next => queueScalarStyle(patchScalarStyle, node, op, next));
 }
 
 export function bindStaticClass(node: Node, read: () => number): void {
@@ -362,9 +368,7 @@ export function boot(component: () => Node) {
   overlayId = overlay;
   // The shell flushes the graph around these listeners. They only write signals.
   bindFrames((callback) => scene.onFrame(callback));
-  scene.onLayout(() => {
-    runLayouts();
-  });
+  bindLayouts((callback, nodes) => scene.onLayout(callback, nodes));
   if (typeof scene.onScrollState === "function") {
     scene.onScrollState((node, phase, vx, vy, ox, oy) => {
       deliverScrollState(node, phase, vx, vy, ox, oy);

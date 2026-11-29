@@ -14,6 +14,7 @@ use crate::textures::Load;
 
 const PICTURE_THRESHOLD: usize = 4;
 const PATH_THRESHOLD: usize = 64;
+const SEGMENT_THRESHOLD: usize = 256;
 
 /// A process-wide pool bounds contention when several windows prepare scenes.
 pub(crate) fn pool() -> Option<&'static ThreadPool> {
@@ -46,6 +47,18 @@ pub(crate) fn path_count(ops: &[CanvasOp]) -> usize {
         .count()
 }
 
+fn segment_count(ops: &[CanvasOp]) -> usize {
+    ops.iter()
+        .map(|op| match op {
+            CanvasOp::Fill { path, .. } | CanvasOp::Clip { path } => path.verbs.len(),
+            CanvasOp::Vector { asset, .. } => asset.verbs.len(),
+            CanvasOp::StrokeSegments { points, .. } => points.len(),
+            CanvasOp::RectBatch { bounds, .. } => bounds.len(),
+            _ => 1,
+        })
+        .sum()
+}
+
 /// Compiles CPU-only pictures in parallel. Image resolution and all buffer
 /// creation stay on the raster queue in the original picture order.
 pub(crate) fn pictures<'a>(
@@ -57,21 +70,21 @@ pub(crate) fn pictures<'a>(
 ) {
     let mut jobs = Vec::new();
     let mut paths = 0;
+    let mut segments = 0;
     for (picture, scale) in pending {
         jobs.push((picture, scale));
-        if jobs.len() < PICTURE_THRESHOLD && paths < PATH_THRESHOLD {
-            paths += picture
-                .commands()
-                .iter()
-                .filter_map(|command| match command {
-                    Command::Canvas { list, .. } => Some(path_count(list.ops())),
-                    _ => None,
-                })
-                .sum::<usize>();
+        if jobs.len() < PICTURE_THRESHOLD && paths < PATH_THRESHOLD && segments < SEGMENT_THRESHOLD
+        {
+            for command in picture.commands().iter() {
+                if let Command::Canvas { list, .. } = command {
+                    paths += path_count(list.ops());
+                    segments += segment_count(list.ops());
+                }
+            }
         }
     }
     let rebuilt = jobs.len();
-    if rebuilt < PICTURE_THRESHOLD && paths < PATH_THRESHOLD {
+    if rebuilt < PICTURE_THRESHOLD && paths < PATH_THRESHOLD && segments < SEGMENT_THRESHOLD {
         return (None, HashMap::new());
     }
     let Some(pool) = pool() else {

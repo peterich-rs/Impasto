@@ -50,6 +50,9 @@ pub enum DevtoolsQuery {
     JsMemoryDetail,
     JsResources,
     JsRunGc,
+    JsEval {
+        source: String,
+    },
     SetSampler {
         owner: u64,
         config: engine::session::SamplerConfig,

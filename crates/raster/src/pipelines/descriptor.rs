@@ -26,6 +26,7 @@ enum Bindings {
 #[derive(Clone, Copy)]
 enum Vertices {
     Rect,
+    Stroke,
     Mesh,
     Glyph,
     Image,
@@ -53,6 +54,12 @@ fn stages(kind: PipelineKind) -> (Shader, Bindings, Vertices, [&'static str; 2])
             Bindings::Paint,
             Vertices::Rect,
             ["vs_shadow", "fs_shadow"],
+        ),
+        K::Stroke => (
+            Shader::Ui,
+            Bindings::Paint,
+            Vertices::Stroke,
+            ["vs_stroke", "fs_stroke"],
         ),
         K::Mesh => (
             Shader::Ui,
@@ -161,7 +168,7 @@ pub(super) fn build(
     kind: PipelineKind,
     blend: BlendKey,
 ) -> wgpu::RenderPipeline {
-    use crate::batch::{GlyphVertex, ImageVertex, RectVertex};
+    use crate::batch::{GlyphVertex, ImageVertex, MeshVertex, RectVertex, StrokeInstance};
     use PipelineKind as K;
 
     let [ui, text, image, blur] = shaders;
@@ -171,7 +178,10 @@ pub(super) fn build(
         3 => Uint32, 4 => Uint32];
     let image_attrs =
         wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Uint32x4];
-    let mesh_attrs = wgpu::vertex_attr_array![0 => Float32x3];
+    let stroke_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4,
+        2 => Float32x4, 3 => Float16x4, 4 => Uint32, 5 => Float32];
+    let mesh_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Uint32];
+    let mesh_paint_attrs = wgpu::vertex_attr_array![2 => Uint32x2];
     let instance = |array_stride, attributes| {
         Some(wgpu::VertexBufferLayout {
             array_stride,
@@ -183,7 +193,7 @@ pub(super) fn build(
     let glyph = instance(size_of::<GlyphVertex>() as u64, &text_attrs);
     let quad = instance(size_of::<ImageVertex>() as u64, &image_attrs);
     let geometry = Some(wgpu::VertexBufferLayout {
-        array_stride: size_of::<[f32; 3]>() as u64,
+        array_stride: size_of::<MeshVertex>() as u64,
         attributes: &mesh_attrs,
         step_mode: wgpu::VertexStepMode::Vertex,
     });
@@ -246,11 +256,16 @@ pub(super) fn build(
         Bindings::ColorFilter => color_filter.as_slice(),
     };
     let rect_buffers = [rect.clone()];
-    let mesh_buffers = [geometry, rect];
+    let mesh_buffers = [
+        geometry,
+        instance(size_of::<[u32; 2]>() as u64, &mesh_paint_attrs),
+    ];
+    let stroke_buffers = [instance(size_of::<StrokeInstance>() as u64, &stroke_attrs)];
     let glyph_buffers = [glyph];
     let image_buffers = [quad];
     let buffers = match vertices {
         Vertices::Rect => rect_buffers.as_slice(),
+        Vertices::Stroke => stroke_buffers.as_slice(),
         Vertices::Mesh => mesh_buffers.as_slice(),
         Vertices::Glyph => glyph_buffers.as_slice(),
         Vertices::Image => image_buffers.as_slice(),
@@ -319,6 +334,7 @@ fn color_blend(kind: PipelineKind, blend: BlendKey) -> wgpu::BlendState {
         | K::RectShadow
         | K::RectCircularShadow
         | K::Mesh
+        | K::Stroke
         | K::Text
         | K::TextUnclipped
         | K::TextMask

@@ -36,6 +36,7 @@ pub enum Capability {
     NetworkBodies,
     JsRuntimeDetail,
     SourceMapSymbols,
+    JsEval,
 }
 
 /// Independently resumed telemetry streams.

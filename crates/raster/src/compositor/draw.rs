@@ -1,17 +1,17 @@
 //! Ordered draw dispatch and adjacent batches.
 
-use std::{iter::Peekable, slice::Iter};
+use std::slice::Iter;
 
 use engine::scene::{CanvasComposite, LayerId};
 
-use super::{Coverage, Frame, Image, ImageSource};
+use super::{Coverage, Frame, Image, ImageSource, canvas::Meshes};
 use crate::Status;
 use crate::arena::{Extra, FrameArena, PaintPage};
-use crate::batch::{self, ImageInstance, Mesh, RectInstance, RectVertex};
+use crate::batch::{self, ImageInstance, RectInstance, RectVertex};
 use crate::compiler::{self, Affine, Draw, IDENTITY, RectRun};
 use crate::pipelines::{BlendKey, PipelineKind, ViewUniform};
 
-type Draws<'a> = Peekable<Iter<'a, Draw>>;
+type Draws<'a> = Iter<'a, Draw>;
 
 impl Frame<'_> {
     pub(super) fn draws(
@@ -22,8 +22,9 @@ impl Frame<'_> {
         clip: &Coverage,
         draws: &[Draw],
     ) -> Result<(), Status> {
-        let mut draws = draws.iter().peekable();
-        while let Some(draw) = draws.next() {
+        let mut draws = draws.iter();
+        while let Some((draw, rest)) = draws.as_slice().split_first() {
+            draws = rest.iter();
             match draw {
                 Draw::Rects(run) => self.draw_rect_runs(target, transform, clip, run, &mut draws),
                 Draw::Fill(color) => self.draw_fill(target, clip, *color),
@@ -57,7 +58,61 @@ impl Frame<'_> {
                     textures,
                     self.scene.shader_uniforms.get(&layer),
                 ),
-                Draw::Mesh(mesh) => self.draw_mesh_runs(target, transform, clip, mesh, &mut draws),
+                Draw::Mesh(mesh) => {
+                    let count = if mesh.composite == CanvasComposite::SourceOver {
+                        rest.iter()
+                            .take_while(|draw| {
+                                matches!(draw, Draw::Mesh(next)
+                            if next.composite == mesh.composite)
+                            })
+                            .count()
+                    } else {
+                        0
+                    };
+                    draws = rest[count..].iter();
+                    self.meshes(target, transform, clip, Meshes::new(mesh, &rest[..count]))
+                }
+                Draw::Strokes {
+                    instances,
+                    gradient,
+                    bounds,
+                } => {
+                    self.track_main_bounds(
+                        target,
+                        clip.scissor,
+                        bounds.transform(transform).expand(2.0 / self.scene.scale),
+                    );
+                    self.read_mask(target, clip);
+                    let mask = self.mask_group(clip);
+                    let (page, brush) = if let Some(gradient) = gradient {
+                        let mut rect = compiler::solid_rect([0.0; 4], [1.0; 4]);
+                        super::set_rect_gradient(&mut rect, gradient);
+                        let stops = self.stops(&gradient.stops)?;
+                        let (page, index) =
+                            self.paint(stops, rect.extra(FrameArena::stop_index(stops)))?;
+                        (page, (index + 1) as f32)
+                    } else {
+                        let stops = self.stops(&[])?;
+                        (self.paint(stops, None)?.0, 0.0)
+                    };
+                    let mut view = self.geometry_view(target, transform, clip, brush);
+                    // The stroke shader owns z=0 vertices and uses the unused z column
+                    // to evaluate both sides of each join in framebuffer coordinates.
+                    view.transform[2][0] = target.size[0] as f32;
+                    view.transform[2][1] = target.size[1] as f32;
+                    self.record_instances(
+                        target,
+                        view,
+                        clip.scissor,
+                        PipelineKind::Stroke,
+                        BlendKey::SrcOver,
+                        Extra::Paint(page),
+                        mask,
+                        None,
+                        instances,
+                        6,
+                    )
+                }
             }?;
         }
         Ok(())
@@ -72,13 +127,19 @@ impl Frame<'_> {
         draws: &mut Draws<'_>,
     ) -> Result<(), Status> {
         let next = std::iter::from_fn(|| {
-            let Draw::Glyphs(glyphs) = *draws.peek()? else {
+            let Draw::Glyphs(glyphs) = draws.as_slice().first()? else {
                 return None;
             };
             draws.next();
             Some(glyphs.as_slice())
         });
-        self.glyphs(target, transform, clip, glyphs.iter().chain(next.flatten()))
+        self.glyphs(
+            target,
+            transform,
+            clip,
+            glyphs.iter().chain(next.flatten()),
+            1.0,
+        )
     }
 
     fn draw_rect_runs(
@@ -95,7 +156,7 @@ impl Frame<'_> {
             if first.is_some() {
                 return first.take();
             }
-            let Draw::Rects(next) = *draws.peek()? else {
+            let Draw::Rects(next) = draws.as_slice().first()? else {
                 return None;
             };
             if next.blend != blend {
@@ -121,7 +182,7 @@ impl Frame<'_> {
             } else {
                 self.pending.is_none()
             }
-            && let Some(clear) = self.clears.get_mut(&target.view)
+            && let Some(clear) = self.clear_color(&target.view)
             && (clear.a == 0.0 || color[3] == 1.0)
         {
             *clear = wgpu::Color {
@@ -159,7 +220,7 @@ impl Frame<'_> {
                 source: next_source,
                 instances,
                 blend: next_blend,
-            }) = draws.peek()
+            }) = draws.as_slice().first()
                 && next_source.as_ref() == source
                 && *next_blend == blend
             {
@@ -178,30 +239,10 @@ impl Frame<'_> {
                 instances.iter().chain(next.flatten()),
                 ImageSource::External(image),
                 blend,
+                1.0,
             )?;
         }
         Ok(())
-    }
-
-    fn draw_mesh_runs(
-        &mut self,
-        target: &Image,
-        transform: Affine,
-        clip: &Coverage,
-        mesh: &Mesh,
-        draws: &mut Draws<'_>,
-    ) -> Result<(), Status> {
-        let mut meshes = vec![mesh];
-        if mesh.composite == CanvasComposite::SourceOver {
-            while let Some(Draw::Mesh(next)) = draws.peek() {
-                if next.composite != mesh.composite {
-                    break;
-                }
-                meshes.push(next);
-                draws.next();
-            }
-        }
-        self.meshes(target, transform, clip, &meshes)
     }
 
     pub(super) fn rects(
@@ -212,7 +253,7 @@ impl Frame<'_> {
         rects: &[RectInstance],
         stops: &[[f32; 4]],
     ) -> Result<(), Status> {
-        self.rect_batch_from_paint(target, transform, clip, BlendKey::SrcOver, (rects, stops))
+        self.rect_batch_from_paint(target, transform, clip, (rects, stops), 1.0)
     }
 
     fn prepared_rects<'a>(
@@ -224,56 +265,112 @@ impl Frame<'_> {
         runs: impl IntoIterator<Item = &'a RectRun>,
     ) -> Result<(), Status> {
         let view = self.rect_view(target, transform, clip, blend);
-        let mut batch = Vec::new();
-        let mut active: Option<PaintPage> = None;
-        let mut addresses = Vec::new();
-        for run in runs {
-            let stops = self.stops(run.stops())?;
-            let empty = self.paint(stops, None)?;
-            addresses.clear();
-            addresses.resize(run.paints.len(), None);
-            for &vertex in &run.vertices {
-                let (page, index) = if vertex.paint == u32::MAX {
-                    if active.is_some_and(|page| page.same_bindings(empty.0)) {
-                        (active.unwrap_or(empty.0), u32::MAX)
-                    } else {
-                        empty
+        let mut batch = std::mem::take(&mut self.compositor.rect_scratch);
+        let mut addresses = std::mem::take(&mut self.compositor.paint_scratch);
+        let result = (|| {
+            let mut active: Option<PaintPage> = None;
+            for run in runs {
+                if let Some(id) = run.resident_id {
+                    if let Some(previous) = active.take() {
+                        self.rect_batch(target, clip, view, previous, &batch, blend)?;
+                        batch.clear();
                     }
-                } else {
-                    let offset = vertex.paint as usize;
-                    if let Some(address) = addresses[offset] {
-                        address
-                    } else {
-                        let mut paint = run.paints[offset];
-                        paint.gradient[1] = FrameArena::stop_index(stops);
-                        let address = if self.gpu.caps.paint_storage {
-                            self.compositor
-                                .arena
-                                .compiled_paint(self.gpu, stops, paint)?
-                        } else {
-                            self.paint(stops, Some(paint))?
-                        };
-                        addresses[offset] = Some(address);
-                        address
-                    }
-                };
-                if let Some(previous) = active
-                    && !page.same_bindings(previous)
-                {
-                    self.rect_batch(target, clip, view, previous, &batch, blend)?;
-                    batch.clear();
+                    self.static_rects(target, clip, view, run, id)?;
+                    continue;
                 }
-                active = Some(page);
-                batch.push(RectVertex {
-                    paint: index,
-                    ..vertex
-                });
+                let stops = self.stops(run.stops())?;
+                let empty = self.paint(stops, None)?;
+                addresses.clear();
+                addresses.resize(run.paints.len(), None);
+                for &vertex in &run.vertices {
+                    let (page, index) = if vertex.paint == u32::MAX {
+                        if active.is_some_and(|page| page.same_bindings(empty.0)) {
+                            (active.unwrap_or(empty.0), u32::MAX)
+                        } else {
+                            empty
+                        }
+                    } else {
+                        let offset = vertex.paint as usize;
+                        if let Some(address) = addresses[offset] {
+                            address
+                        } else {
+                            let mut paint = run.paints[offset];
+                            paint.gradient[1] = FrameArena::stop_index(stops);
+                            let address = if self.gpu.caps.paint_storage {
+                                self.compositor
+                                    .arena
+                                    .compiled_paint(self.gpu, stops, paint)?
+                            } else {
+                                self.paint(stops, Some(paint))?
+                            };
+                            addresses[offset] = Some(address);
+                            address
+                        }
+                    };
+                    if let Some(previous) = active
+                        && !page.same_bindings(previous)
+                    {
+                        self.rect_batch(target, clip, view, previous, &batch, blend)?;
+                        batch.clear();
+                    }
+                    active = Some(page);
+                    batch.push(RectVertex {
+                        paint: index,
+                        ..vertex
+                    });
+                }
             }
-        }
-        if let Some(page) = active {
-            self.rect_batch(target, clip, view, page, &batch, blend)?;
-        }
-        Ok(())
+            if let Some(page) = active {
+                self.rect_batch(target, clip, view, page, &batch, blend)?;
+            }
+            Ok(())
+        })();
+        batch.clear();
+        self.compositor.rect_scratch = batch;
+        addresses.clear();
+        self.compositor.paint_scratch = addresses;
+        result
+    }
+
+    fn static_rects(
+        &mut self,
+        target: &Image,
+        clip: &Coverage,
+        view: ViewUniform,
+        run: &RectRun,
+        id: u64,
+    ) -> Result<(), Status> {
+        let stops = self.stops(&[])?;
+        let (paint, _) = self.paint(stops, None)?;
+        let Some(slice) = self
+            .compositor
+            .arena
+            .resident_rects(self.gpu, id, &run.vertices)?
+        else {
+            return self.rect_batch(target, clip, view, paint, &run.vertices, run.blend);
+        };
+        self.read_mask(target, clip);
+        let solid = self.compositor.specialize_paint && run.solid_only;
+        let kind = self.rect_pipeline(target, clip, &[], run.blend, solid);
+        let extra = if solid {
+            Extra::None
+        } else {
+            Extra::Paint(paint)
+        };
+        let mask = self.mask_group(clip);
+        self.track_rects(target, clip, view, &run.vertices);
+        self.record_resident_instances(
+            target,
+            view,
+            clip.scissor,
+            kind,
+            run.blend,
+            extra,
+            mask,
+            None,
+            slice,
+            run.vertices.len(),
+        )
     }
 
     fn rect_view(
@@ -293,28 +390,36 @@ impl Frame<'_> {
         target: &Image,
         transform: Affine,
         clip: &Coverage,
-        blend: BlendKey,
         (rects, stops): (&[RectInstance], &[[f32; 4]]),
+        opacity: f32,
     ) -> Result<(), Status> {
+        let blend = BlendKey::SrcOver;
         let view = self.rect_view(target, transform, clip, blend);
-        let mut batch = Vec::new();
-        let mut active = None;
-        let stops = self.stops(stops)?;
-        for rect in rects {
-            let (page, index) = self.paint(stops, rect.extra(FrameArena::stop_index(stops)))?;
-            if let Some(previous) = active
-                && !page.same_bindings(previous)
-            {
-                self.rect_batch(target, clip, view, previous, &batch, blend)?;
-                batch.clear();
+        let mut batch = std::mem::take(&mut self.compositor.rect_scratch);
+        let result = (|| {
+            let mut active = None;
+            let stops = self.stops(stops)?;
+            for rect in rects {
+                let (page, index) = self.paint(stops, rect.extra(FrameArena::stop_index(stops)))?;
+                if let Some(previous) = active
+                    && !page.same_bindings(previous)
+                {
+                    self.rect_batch(target, clip, view, previous, &batch, blend)?;
+                    batch.clear();
+                }
+                active = Some(page);
+                let mut vertex = rect.vertex(index);
+                vertex.opacity *= opacity;
+                batch.push(vertex);
             }
-            active = Some(page);
-            batch.push(rect.vertex(index));
-        }
-        if let Some(page) = active {
-            self.rect_batch(target, clip, view, page, &batch, blend)?;
-        }
-        Ok(())
+            if let Some(page) = active {
+                self.rect_batch(target, clip, view, page, &batch, blend)?;
+            }
+            Ok(())
+        })();
+        batch.clear();
+        self.compositor.rect_scratch = batch;
+        result
     }
 
     fn rect_batch(
@@ -326,6 +431,7 @@ impl Frame<'_> {
         vertices: &[RectVertex],
         blend: BlendKey,
     ) -> Result<(), Status> {
+        self.track_rects(target, clip, view, vertices);
         for run in batch::rect_pipeline_runs(vertices) {
             let solid = self.compositor.specialize_paint
                 && run
@@ -359,6 +465,24 @@ impl Frame<'_> {
         Ok(())
     }
 
+    fn track_rects(
+        &mut self,
+        target: &Image,
+        clip: &Coverage,
+        view: ViewUniform,
+        rects: &[RectVertex],
+    ) {
+        let aa = view.meta[0].max(0.001).recip();
+        self.track_instance_rects(
+            target,
+            clip.scissor,
+            view,
+            rects
+                .iter()
+                .map(|rect| (rect.rect, aa + rect.shape[1].abs() * 0.5)),
+        );
+    }
+
     pub(super) fn rect_pipeline(
         &self,
         target: &Image,
@@ -387,6 +511,10 @@ impl Frame<'_> {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "an image run carries its source, blend and opacity"
+    )]
     pub(super) fn images<'a>(
         &mut self,
         target: &Image,
@@ -395,6 +523,7 @@ impl Frame<'_> {
         images: impl IntoIterator<Item = &'a ImageInstance>,
         image: ImageSource<'_>,
         blend: BlendKey,
+        opacity: f32,
     ) -> Result<(), Status> {
         let view = self.geometry_view(target, transform, clip, 0.0);
         let mask = self.mask_group(clip);
@@ -405,38 +534,56 @@ impl Frame<'_> {
         } else {
             PipelineKind::Image
         };
-        let mut vertices = Vec::new();
-        let mut images = images.into_iter().peekable();
-        while let Some(first) = images.next() {
-            let nearest = first.flags & batch::IMAGE_NEAREST;
-            vertices.push(first.vertex(image.premultiplied_srgb()));
-            while let Some(next) =
-                images.next_if(|next| next.flags & batch::IMAGE_NEAREST == nearest)
-            {
-                vertices.push(next.vertex(image.premultiplied_srgb()));
+        let mut vertices = std::mem::take(&mut self.compositor.image_scratch);
+        let result = (|| {
+            let mut images = images.into_iter().peekable();
+            let vertex = |image_instance: &ImageInstance| {
+                let mut vertex = image_instance.vertex(image.premultiplied_srgb());
+                if opacity != 1.0 {
+                    vertex.color = vertex.color.map(|channel| channel * opacity);
+                }
+                vertex
+            };
+            while let Some(first) = images.next() {
+                let nearest = first.flags & batch::IMAGE_NEAREST;
+                vertices.push(vertex(first));
+                while let Some(next) =
+                    images.next_if(|next| next.flags & batch::IMAGE_NEAREST == nearest)
+                {
+                    vertices.push(vertex(next));
+                }
+                if target.view == self.main
+                    && let ImageSource::Pooled(input) = image
+                {
+                    self.main_inputs.read(input.view.clone());
+                }
+                self.read_mask(target, clip);
+                let material = image.material(self, nearest != 0);
+                self.track_instance_rects(
+                    target,
+                    clip.scissor,
+                    view,
+                    vertices.iter().map(|vertex| (vertex.rect, 0.0)),
+                );
+                self.record_instances(
+                    target,
+                    view,
+                    clip.scissor,
+                    kind,
+                    blend,
+                    Extra::None,
+                    material,
+                    Some(mask.clone()),
+                    &vertices,
+                    6,
+                )?;
+                vertices.clear();
             }
-            if target.view == self.main
-                && let ImageSource::Pooled(input) = image
-            {
-                self.main_inputs.read(input.view.clone());
-            }
-            self.read_mask(target, clip);
-            let material = image.material(self, nearest != 0);
-            self.record_instances(
-                target,
-                view,
-                clip.scissor,
-                kind,
-                blend,
-                Extra::None,
-                material,
-                Some(mask.clone()),
-                &vertices,
-                6,
-            )?;
-            vertices.clear();
-        }
-        Ok(())
+            Ok(())
+        })();
+        vertices.clear();
+        self.compositor.image_scratch = vertices;
+        result
     }
 }
 

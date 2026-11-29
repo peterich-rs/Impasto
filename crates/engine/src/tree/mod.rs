@@ -96,6 +96,8 @@ pub struct Tree {
     back_progress: f32,
     scroll_bindings:
         HashMap<NodeId, std::collections::BTreeMap<u32, scroll_rules::NodeScrollBinding>>,
+    scroll_geometry_epoch: u64,
+    scroll_threshold_epoch: Option<(u64, u64)>,
     scroll_thresholds: std::collections::BTreeMap<u32, scroll_rules::ThresholdState>,
     motion_layers: HashMap<NodeId, compositor_motion::MotionLayers>,
     list_compositor_windows: HashMap<NodeId, Option<compositor_motion::ListCompositorWindow>>,
@@ -127,12 +129,19 @@ pub struct Tree {
     /// Bumps when a picture is rebuilt or a layer property changes.
     layer_epoch: u64,
     canvas_geometry_epoch: u64,
+    layout_geometry_epoch: u64,
     layers: crate::scene::LayerTree,
     retained_layers: record::RetainedLayers,
     /// Shader effects are sparse. Regular nodes do not carry a shader slot.
     shader_effects: HashMap<NodeId, crate::scene::ShaderEffect>,
     /// Last semantics nodes. A clean node reuses its strings.
-    semantics_cache: HashMap<crate::semantics::SemanticsId, crate::semantics::SemanticsNode>,
+    semantics_cache:
+        rustc_hash::FxHashMap<crate::semantics::SemanticsId, semantics::CachedSemantics>,
+    semantics_generation: u64,
+    semantics_mode_seen: crate::semantics::SemanticsMode,
+    semantics_autofill_seen: bool,
+    semantics_dirty: Vec<NodeId>,
+    semantics_dirty_subtrees: Vec<NodeId>,
     semantics_order: Vec<crate::semantics::SemanticsId>,
     platform_views: HashMap<NodeId, platform_view::PlatformViewSpec>,
     /// Image sources still on the tree. Maintained on insert and removal.
@@ -169,8 +178,6 @@ pub struct Tree {
     text_shaped: Cell<u32>,
     trace_text_probes: bool,
     text_probes: TextProbeTrace,
-    /// `layout_passes` already published by [`Tree::semantics_patch`].
-    semantics_layout_seen: u64,
     /// Scroll nodes whose offset changed since the last full semantics walk.
     scroll_semantics: Vec<NodeId>,
     /// Hint or structure changed. The next patch walks the whole tree.
@@ -205,7 +212,9 @@ pub struct Tree {
     style_source_owners: HashMap<crate::style::StyleSourceId, NodeId>,
     next_style_source: u32,
     style_applying: bool,
-    style_env: crate::style::Environment,
+    defer_style_writes: bool,
+    style_env: std::rc::Rc<crate::style::Environment>,
+    resolved_classes: style::ResolvedClassCache,
     class_cache: crate::style::ClassCache,
     style_gestures: Vec<Gesture>,
     style_resolves: u32,
@@ -687,7 +696,8 @@ mod canvas_tests {
     fn canvas_surface_uses_the_content_box_and_inherited_direction() -> Result<(), Error> {
         let mut tree = Tree::new(MonoShaper::default());
         let parent = tree.sized(100.0, 80.0)?;
-        tree.node_mut(parent)?.style.direction = taffy::style::Direction::Rtl;
+        std::rc::Rc::make_mut(&mut tree.node_mut(parent)?.style).direction =
+            taffy::style::Direction::Rtl;
         let child = tree.sized(40.0, 30.0)?;
         tree.set_padding(child, 4.0)?;
         tree.add_child(parent, child)?;
@@ -701,12 +711,14 @@ mod canvas_tests {
         assert_eq!(surface.height, tree.node(child)?.content_h);
         assert!(surface.width < 40.0 && surface.height < 30.0);
 
-        tree.node_mut(parent)?.style.direction = taffy::style::Direction::Ltr;
+        std::rc::Rc::make_mut(&mut tree.node_mut(parent)?.style).direction =
+            taffy::style::Direction::Ltr;
         let Some(ltr) = tree.canvas_surface(child) else {
             panic!("missing ltr surface");
         };
         assert!(!ltr.rtl);
-        tree.node_mut(parent)?.style.direction = taffy::style::Direction::Rtl;
+        std::rc::Rc::make_mut(&mut tree.node_mut(parent)?.style).direction =
+            taffy::style::Direction::Rtl;
 
         tree.node_mut(parent)?.flags.insert(NodeFlags::HIDDEN);
         let Some(hidden) = tree.canvas_surface(child) else {

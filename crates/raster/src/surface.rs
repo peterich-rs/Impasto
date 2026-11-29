@@ -206,7 +206,10 @@ impl Rasterizer {
         if !matches!(&acquired, Frame::Success(_) | Frame::Suboptimal(_))
             && let Some(discarded) = prepared.take()
         {
-            drop(discarded);
+            // Atlas entries already reference these uploads. Commit the copies even
+            // when there is no drawable, and release the staging pages after submission.
+            gpu.submit(discarded.uploads.prelude);
+            state.compositor.submitted(gpu);
             state.compositor.discard_frame();
         }
         let texture = match acquired {
@@ -451,7 +454,7 @@ fn configure(
         .or(build_latency)
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|value| (1..=3).contains(value))
-        .unwrap_or(2);
+        .unwrap_or(if cfg!(target_os = "macos") { 1 } else { 2 });
     let present = std::env::var("IMPASTO_PRESENT_MODE").ok();
     config.present_mode = present_mode(present.as_deref(), &caps.present_modes);
     resize(gpu, &raw, &mut config, pixels)?;

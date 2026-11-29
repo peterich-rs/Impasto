@@ -71,8 +71,14 @@ pub(super) fn network(hub: &TelemetryHub, source: &str, event: &str, value: Plug
         }
     };
     if start {
+        let elapsed_ms = record.elapsed_ms.unwrap_or_default();
+        let wall_time_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|age| age.as_secs_f64() * 1000. - elapsed_ms);
         let mut entry = NetEntry {
-            at_ms: now - record.elapsed_ms.unwrap_or_default(),
+            at_ms: now - elapsed_ms,
+            wall_time_ms,
             kind,
             token,
             method: record.method.unwrap_or_default(),

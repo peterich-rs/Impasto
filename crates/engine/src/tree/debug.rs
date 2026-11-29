@@ -329,10 +329,19 @@ impl Tree {
         self.debug_snapshot_limited(usize::MAX)
     }
 
-    pub(crate) fn debug_snapshot_limited(&self, mut remaining: usize) -> String {
+    pub(crate) fn debug_snapshot_limited(&self, remaining: usize) -> String {
+        self.write_snapshot(remaining, false)
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn debug_inspector_snapshot(&self, remaining: usize) -> String {
+        self.write_snapshot(remaining, true)
+    }
+
+    fn write_snapshot(&self, mut remaining: usize, inspect_styles: bool) -> String {
         let mut out = String::from("{\"root\":");
         match self.root {
-            Some(root) => self.write_snapshot_node(root, &mut out, &mut remaining),
+            Some(root) => self.write_snapshot_node(root, &mut out, &mut remaining, inspect_styles),
             None => out.push_str("null"),
         }
         out.push('}');
@@ -350,7 +359,13 @@ impl Tree {
         Ok(())
     }
 
-    fn write_snapshot_node(&self, id: NodeId, out: &mut String, remaining: &mut usize) {
+    fn write_snapshot_node(
+        &self,
+        id: NodeId,
+        out: &mut String,
+        remaining: &mut usize,
+        inspect_styles: bool,
+    ) {
         let Ok(node) = self.node(id) else {
             out.push_str("null");
             return;
@@ -374,6 +389,40 @@ impl Tree {
         push_f32(out, rect.w);
         out.push_str(",\"h\":");
         push_f32(out, rect.h);
+        if let Some(layout) = node.taffy.and_then(|taffy| self.taffy.layout(taffy).ok()) {
+            out.push_str(",\"box_model\":{");
+            for (index, (name, sides)) in [
+                ("margin", layout.margin),
+                ("border", layout.border),
+                ("padding", layout.padding),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if index != 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                out.push_str(name);
+                out.push_str("\":[");
+                push_f32(out, sides.top);
+                out.push(',');
+                push_f32(out, sides.right);
+                out.push(',');
+                push_f32(out, sides.bottom);
+                out.push(',');
+                push_f32(out, sides.left);
+                out.push(']');
+            }
+            out.push_str(",\"content\":[");
+            push_f32(out, node.content_w);
+            out.push(',');
+            push_f32(out, node.content_h);
+            out.push_str("]}");
+        }
+        if inspect_styles {
+            self.inspect_style_origins(id, out);
+        }
         let focusable = node.flags.contains(super::node::NodeFlags::FOCUSABLE);
         out.push_str(",\"focusable\":");
         out.push_str(if focusable { "true" } else { "false" });
@@ -425,7 +474,7 @@ impl Tree {
                 // Skip the devtool layer itself but keep walking siblings.
                 out.push_str("null");
             } else {
-                self.write_snapshot_node(cid, out, remaining);
+                self.write_snapshot_node(cid, out, remaining, inspect_styles);
             }
             child = child_node.next;
         }
@@ -527,4 +576,47 @@ fn push_escaped(out: &mut String, text: &str) {
             c => out.push(c),
         }
     }
+}
+
+pub(super) fn write_style_origins(
+    out: &mut String,
+    computed: &crate::style::Resolved,
+    origins: &std::collections::BTreeMap<crate::style::Key, &'static str>,
+) {
+    use std::fmt::Write as _;
+    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for (key, value) in &computed.values {
+        groups
+            .entry(origins.get(key).copied().unwrap_or("inherited"))
+            .or_default()
+            .push((key, value));
+    }
+    out.push_str(",\"style_origins\":{");
+    for (index, (origin, values)) in groups.into_iter().enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "\"{origin}\":{{");
+        for (index, (key, value)) in values.into_iter().enumerate() {
+            if index != 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "\"{}\":\"", key.name());
+            let text = match value {
+                crate::style::WinningDeclaration::Value(value) => {
+                    let debug = format!("{value:?}");
+                    debug
+                        .split_once('(')
+                        .and_then(|(_, value)| value.strip_suffix(')'))
+                        .map_or(debug.clone(), str::to_owned)
+                }
+                crate::style::WinningDeclaration::Initial => "Initial".to_owned(),
+                crate::style::WinningDeclaration::Inherit => "Inherit".to_owned(),
+            };
+            push_escaped(out, &text);
+            out.push('"');
+        }
+        out.push('}');
+    }
+    out.push('}');
 }

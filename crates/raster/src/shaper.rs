@@ -202,7 +202,7 @@ impl ParleyShaper {
         spans: &[SpanMetrics],
         font_size: f32,
     ) -> (Layout<SpanBrush>, parley::ContentWidths) {
-        let family = style.family.clone().unwrap_or_else(|| "Sans".to_owned());
+        let family = style.family.as_deref().unwrap_or("Sans");
         // Layout units are scene points. The font size is a style property;
         // the raster applies the device pixel ratio when it scales glyphs.
         let mut builder = self
@@ -213,7 +213,7 @@ impl ParleyShaper {
         } else {
             BaseDirection::Ltr
         });
-        builder.push_default(StyleProperty::FontFamily(font_families(&family)));
+        builder.push_default(StyleProperty::FontFamily(font_families(family)));
         builder.push_default(StyleProperty::FontSize(font_size));
         builder.push_default(StyleProperty::FontWeight(FontWeight::new(f32::from(
             style.weight,
@@ -277,7 +277,7 @@ impl ParleyShaper {
         &mut self,
         key: &MetricsKey,
         shape: ShapeId,
-        shaped: &ShapedText,
+        shaped: Arc<ShapedText>,
     ) -> (Arc<Frozen>, bool) {
         let max_width = f32::from_bits(key.max_width);
         let cache_key = FrozenKey {
@@ -288,21 +288,11 @@ impl ParleyShaper {
             return (Arc::clone(frozen), true);
         }
         let font_size = f32::from_bits(key.font_size);
-        let (visible, spans, source_end) = visible_prefix(
-            &shaped.layout,
-            key,
-            max_width,
-            font_size,
-            &mut self.layout,
-            &mut self.fonts,
-        );
-        let mut layout = if visible == key.text {
-            shaped.layout.clone()
-        } else {
-            let (layout, _) = self.shape(&visible, &key.style, &spans, font_size);
-            self.stats.built = self.stats.built.saturating_add(1);
-            layout
+        let mut layout = match Arc::try_unwrap(shaped) {
+            Ok(shaped) => shaped.layout,
+            Err(shared) => shared.layout.clone(),
         };
+        let constraint = width_constraint(max_width);
         layout.set_alignment(
             physical_alignment(key.style.align),
             AlignmentOptions {
@@ -310,7 +300,27 @@ impl ParleyShaper {
                 last_line_alignment: None,
             },
         );
-        layout.break_all_lines(width_constraint(max_width));
+        layout.break_all_lines(constraint);
+        let (visible, spans, source_end) = visible_prefix(
+            &layout,
+            key,
+            max_width,
+            font_size,
+            &mut self.layout,
+            &mut self.fonts,
+        );
+        if visible != key.text {
+            (layout, _) = self.shape(&visible, &key.style, &spans, font_size);
+            self.stats.built = self.stats.built.saturating_add(1);
+            layout.set_alignment(
+                physical_alignment(key.style.align),
+                AlignmentOptions {
+                    align_when_overflowing: true,
+                    last_line_alignment: None,
+                },
+            );
+            layout.break_all_lines(constraint);
+        }
         let map = Utf8ToUtf16::new(&visible);
         let source_end = map.unit_at(source_end);
         let lines = read_lines(&layout, &visible, &map, source_end);
@@ -346,7 +356,7 @@ impl ParleyShaper {
     ) -> Option<R> {
         let id = shape_id(&self.library, key);
         let (shaped, _) = self.shaped(&id);
-        let (frozen, _) = self.frozen(key, id, &shaped);
+        let (frozen, _) = self.frozen(key, id, shaped);
         Some(read(&frozen.layout, &frozen.map, frozen.source_end))
     }
 }
@@ -375,14 +385,21 @@ fn physical_alignment(align: TextAlign) -> Alignment {
 }
 
 fn font_families(family: &str) -> FontFamily<'_> {
-    FontFamily::List(
-        vec![
+    use std::borrow::Cow;
+    static DEFAULT: [FontFamilyName<'static>; 3] = [
+        FontFamilyName::Named(Cow::Borrowed("Sans")),
+        FontFamilyName::Named(Cow::Borrowed("SansCJK")),
+        FontFamilyName::Generic(parley::style::GenericFamily::SansSerif),
+    ];
+    if family == "Sans" {
+        FontFamily::List(Cow::Borrowed(&DEFAULT))
+    } else {
+        FontFamily::List(Cow::Owned(vec![
             FontFamilyName::named(family),
-            FontFamilyName::named("SansCJK"),
-            FontFamilyName::Generic(parley::style::GenericFamily::SansSerif),
-        ]
-        .into(),
-    )
+            DEFAULT[1].clone(),
+            DEFAULT[2].clone(),
+        ]))
+    }
 }
 
 fn width_constraint(max_width: f32) -> Option<f32> {
@@ -391,7 +408,7 @@ fn width_constraint(max_width: f32) -> Option<f32> {
 }
 
 fn visible_prefix(
-    unbroken: &Layout<SpanBrush>,
+    lines: &Layout<SpanBrush>,
     key: &MetricsKey,
     max_width: f32,
     font_size: f32,
@@ -405,15 +422,13 @@ fn visible_prefix(
     if style.overflow == TextOverflow::Visible || text.is_empty() {
         return full();
     }
-    let mut probe = unbroken.clone();
-    probe.break_all_lines(width_constraint(max_width));
     let limit = style.max_lines.filter(|&max| max > 0).unwrap_or(u32::MAX) as usize;
-    let index = limit.min(probe.len()).saturating_sub(1);
-    let Some(last) = probe.get(index) else {
+    let index = limit.min(lines.len()).saturating_sub(1);
+    let Some(last) = lines.get(index) else {
         return full();
     };
     let mark = style.ellipsis_str();
-    if probe.len() <= limit && (mark.is_none() || last.metrics().advance <= max_width) {
+    if lines.len() <= limit && (mark.is_none() || last.metrics().advance <= max_width) {
         return full();
     }
 
@@ -479,9 +494,9 @@ fn mark_width(
     lcx: &mut LayoutContext<SpanBrush>,
     fcx: &mut FontContext,
 ) -> f32 {
-    let family = style.family.clone().unwrap_or_else(|| "Sans".to_owned());
+    let family = style.family.as_deref().unwrap_or("Sans");
     let mut builder = lcx.ranged_builder(fcx, mark, 1.0, false);
-    builder.push_default(StyleProperty::FontFamily(font_families(&family)));
+    builder.push_default(StyleProperty::FontFamily(font_families(family)));
     builder.push_default(StyleProperty::FontSize(font_size));
     builder.push_default(StyleProperty::FontWeight(FontWeight::new(f32::from(
         style.weight,
@@ -572,7 +587,7 @@ impl Shaper for ParleyShaper {
         let id = shape_id(&self.library, key);
         let (shaped, hit) = self.shaped(&id);
         self.stats.note_shape(hit);
-        let (frozen, hit) = self.frozen(key, id, &shaped);
+        let (frozen, hit) = self.frozen(key, id, shaped);
         self.stats.note_freeze(hit);
         Arc::clone(&frozen.metrics)
     }
@@ -587,9 +602,10 @@ impl Shaper for ParleyShaper {
         let id = shape_id(&self.library, key);
         let (shaped, hit) = self.shaped(&id);
         self.stats.note_shape(hit);
-        let (frozen, hit) = self.frozen(key, id, &shaped);
+        let min_width = shaped.widths.min;
+        let (frozen, hit) = self.frozen(key, id, shaped);
         self.stats.note_freeze(hit);
-        (shaped.widths.min, Arc::clone(&frozen.metrics))
+        (min_width, Arc::clone(&frozen.metrics))
     }
 
     fn touch(&mut self, _key: &MetricsKey) {}

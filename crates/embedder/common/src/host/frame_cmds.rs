@@ -34,13 +34,22 @@ fn wake(runtime: &mut UiHost, acks: &Arc<Acks>) -> Result<bool, BootError> {
         super::skipped_frame("wake_coalesced");
         return Ok(false);
     }
+    let now = runtime.wake.runner.monotonic_ms();
+    if (runtime.interaction.is_some() || runtime.input.has_pointer_activity())
+        && runtime.active_surface.is_some()
+        && runtime
+            .last_vsync
+            .is_some_and(|last| now >= last.mono_ms && now - last.mono_ms <= last.interval_ms)
+    {
+        arm(runtime);
+        return Ok(false);
+    }
     let Some(token) = runtime.scheduler.request() else {
         return Ok(false);
     };
     if !runtime.scheduler.accept(token) {
         return Ok(false);
     }
-    let now = runtime.wake.runner.monotonic_ms();
     on_frame(
         runtime,
         wake_time(now, runtime.last_vsync),

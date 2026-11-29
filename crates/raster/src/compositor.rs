@@ -14,6 +14,7 @@ mod picture;
 mod runtime_effect;
 
 use crate::profiler::Capture;
+use rustc_hash::FxHashMap;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -21,11 +22,10 @@ use engine::scene::{LayerId, LayerTree, PictureId};
 
 use bytemuck::Zeroable;
 
-use crate::arena::{Address, DynamicGroup, Extra, FrameArena, PaintPage, VertexSlice};
+use crate::arena::{Address, DynamicGroup, Extra, FrameArena, PaintPage};
 use crate::atlas::{Atlas, AtlasBinding, AtlasStats, SubpixelPosition};
 use crate::batch::{self, GlyphVertex, PaintExtra, RectInstance};
 use crate::compiler::{self, Affine, CompiledPicture, Group, PictureBounds};
-use crate::compute_blur::ComputeBlur;
 use crate::gpu::Gpu;
 use crate::pipelines::{
     self, BlendKey, ParamsUniform, PipelineCache, PipelineId, PipelineKind, Target, ViewUniform,
@@ -39,8 +39,9 @@ pub(crate) use output::{OutputFormat, PreparedOutput};
 use passes::{DeferredRootPass, DrawPass, PassInputs, frame_encoder, pass_timestamps};
 type Attachment = wgpu::TextureView;
 
-const POOL_LIMIT: usize = 48;
-const MASK_LIMIT: usize = 16;
+const POOL_LIMIT: usize = 96;
+const MASK_LIMIT: usize = 192;
+const MASK_BYTES: u64 = 8 * 1024 * 1024;
 const POOL_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(crate) struct Compositor {
@@ -58,22 +59,28 @@ pub(crate) struct Compositor {
     render_stats: RenderStats,
     arena: FrameArena,
     draw_lists: Vec<DrawList>,
+    rect_scratch: Vec<batch::RectVertex>,
+    paint_scratch: Vec<Option<(PaintPage, u32)>>,
+    glyph_scratch: Vec<GlyphVertex>,
+    image_scratch: Vec<batch::ImageVertex>,
     last_viewport: Option<[u32; 2]>,
     runtime_effects: crate::runtime_effect::RuntimeEffects,
-    runtime_texture_groups: HashMap<
+    runtime_texture_groups: FxHashMap<
         [wgpu::TextureView; engine::scene::MAX_SHADER_TEXTURES],
         runtime_effect::TextureGroup,
     >,
     pub(super) effect_seconds: f32,
-    image_groups: HashMap<(Vec<wgpu::TextureView>, bool), wgpu::BindGroup>,
-    composites: HashMap<(wgpu::TextureView, wgpu::TextureView), wgpu::BindGroup>,
-    masks: HashMap<MaskKey, Image>,
+    image_groups: FxHashMap<(Vec<wgpu::TextureView>, bool), wgpu::BindGroup>,
+    composites: FxHashMap<(wgpu::TextureView, wgpu::TextureView), wgpu::BindGroup>,
+    masks: FxHashMap<MaskKey, CachedMask>,
+    mask_views: rustc_hash::FxHashSet<Attachment>,
+    masks_pending_submission: bool,
+    masks_full: bool,
     offscreen_live_bytes: u64,
     frame_active: bool,
     trim_pending: bool,
     specialize_paint: bool,
-    compute_blur: [Option<Option<ComputeBlur>>; 2],
-    blur_groups: HashMap<(wgpu::TextureView, wgpu::TextureView, wgpu::Buffer), wgpu::BindGroup>,
+    blur_groups: FxHashMap<(wgpu::TextureView, wgpu::TextureView, wgpu::Buffer), wgpu::BindGroup>,
     transient: bool,
 }
 
@@ -81,7 +88,12 @@ pub(crate) struct Compositor {
 struct MaskKey {
     area: [u32; 4],
     scale: u32,
-    shapes: Vec<MaskShapeKey>,
+    shapes: smallvec::SmallVec<[MaskShapeKey; 4]>,
+}
+
+struct CachedMask {
+    image: Image,
+    offset: [u32; 2],
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -90,13 +102,7 @@ struct MaskShapeKey {
     radius: u32,
     corners: Option<[u32; 5]>,
     transform: [u32; 6],
-    mesh: Option<(MaskMeshKey, std::ops::Range<u32>)>,
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum MaskMeshKey {
-    Resident(VertexSlice),
-    Streamed(u64),
+    mesh: Option<compiler::ClipPathKey>,
 }
 
 /// CPU-side encoding counters from the last rendered frame.
@@ -104,6 +110,16 @@ enum MaskMeshKey {
 pub struct RenderStats {
     pub draws: u32,
     pub passes: u32,
+    pub main_passes: u32,
+    pub canvas_msaa_passes: u32,
+    pub clip_mask_passes: u32,
+    pub clip_masks: u32,
+    /// Backdrop snapshots, blur and composition operations.
+    pub backdrop_passes: u32,
+    /// Successfully recorded effect draws, including draws sharing a pass.
+    pub shader_effect_passes: u32,
+    pub resident_draws: u32,
+    pub streamed_draws: u32,
     pub pooled_texture_bytes: u64,
     pub buffers_created: u32,
     pub bind_groups_created: u32,
@@ -127,6 +143,7 @@ pub struct RenderStats {
 
 pub(crate) struct Scene<'a> {
     pub tree: &'a LayerTree,
+    pub sibling_tails: &'a [LayerId],
     pub sampled_layers: &'a HashMap<LayerId, engine::scene::Layer>,
     pub pictures: &'a HashMap<PictureId, Arc<CompiledPicture>>,
     pub fonts: &'a FontLibrary,
@@ -208,7 +225,11 @@ impl Image {
                 })),
             )
         } else {
-            (texture.create_view(&Default::default()), None)
+            let view = texture.create_view(&Default::default());
+            let storage = usage
+                .contains(wgpu::TextureUsages::STORAGE_BINDING)
+                .then(|| view.clone());
+            (view, storage)
         };
         Self {
             view,
@@ -289,9 +310,11 @@ impl Compositor {
         );
         let mut pipelines = PipelineCache::new(gpu);
         let specialize_paint = true;
+        let mut warm_formats = Vec::new();
         if std::env::var("IMPASTO_PREWARM").as_deref() != Ok("0") {
             let format = surface_format.unwrap_or(wgpu::TextureFormat::Rgba8UnormSrgb);
             pipelines.prewarm(gpu, format, specialize_paint, surface_format.is_some())?;
+            warm_formats.push(format);
         }
         let linear = pipelines::linear_sampler(gpu);
         let white_mask_group = pipelines::bind_group(
@@ -308,7 +331,7 @@ impl Compositor {
             glyph_prefetch_deadline: None,
             has_submitted: false,
             pipelines,
-            warm_formats: Vec::new(),
+            warm_formats,
             pool: AttachmentPool::default(),
             white: white_view,
             white_mask_group,
@@ -317,19 +340,25 @@ impl Compositor {
             render_stats: RenderStats::default(),
             arena: FrameArena::new(gpu),
             draw_lists: Vec::new(),
+            rect_scratch: Vec::new(),
+            paint_scratch: Vec::new(),
+            glyph_scratch: Vec::new(),
+            image_scratch: Vec::new(),
             last_viewport: None,
             runtime_effects: crate::runtime_effect::RuntimeEffects::default(),
-            runtime_texture_groups: HashMap::new(),
+            runtime_texture_groups: FxHashMap::default(),
             effect_seconds: 0.0,
-            image_groups: HashMap::new(),
-            composites: HashMap::new(),
-            masks: HashMap::new(),
+            image_groups: FxHashMap::default(),
+            composites: FxHashMap::default(),
+            masks: FxHashMap::default(),
+            mask_views: rustc_hash::FxHashSet::default(),
+            masks_pending_submission: false,
+            masks_full: false,
             offscreen_live_bytes: 0,
             frame_active: false,
             trim_pending: false,
             specialize_paint,
-            compute_blur: [None, None],
-            blur_groups: HashMap::new(),
+            blur_groups: FxHashMap::default(),
             transient: gpu.adapter.get_info().transient_saves_memory == Some(true),
         })
     }
@@ -392,7 +421,9 @@ impl Compositor {
         self.frame_active = true;
         self.atlas.begin_frame();
         self.arena.reset();
-        self.recycle_masks();
+        if self.masks_pending_submission || self.masks_full {
+            self.clear_masks();
+        }
         self.offscreen_live_bytes = 0;
         self.render_stats = RenderStats::default();
         self.pipelines.reset_frame_compiles();
@@ -405,27 +436,30 @@ impl Compositor {
         let mut prelude = None;
         self.arena.flush(gpu, &mut prelude)?;
         self.atlas.flush(gpu, &mut prelude);
-        self.recycle_masks();
-        let pooled = |view: &wgpu::TextureView| {
-            *view == self.white
-                || self
-                    .pool
-                    .iter()
-                    .any(|image| image.view == *view || image.storage_view.as_ref() == Some(view))
-        };
-        self.composites
-            .retain(|(backdrop, mask), _| pooled(backdrop) && pooled(mask));
-        self.runtime_texture_groups.retain(|views, group| {
-            std::mem::take(&mut group.used)
-                && views
+        let pool_changed = self.pool.finish_frame();
+        let uniforms_replaced = self.arena.take_uniform_replacements();
+        if pool_changed {
+            let pooled = |view: &wgpu::TextureView| {
+                *view == self.white
+                    || self.pool.views.contains(view)
+                    || self.mask_views.contains(view)
+            };
+            self.composites
+                .retain(|(backdrop, mask), _| pooled(backdrop) && pooled(mask));
+            self.runtime_texture_groups.retain(|views, group| {
+                views
                     .iter()
                     .zip(group.backdrops)
                     .all(|(view, backdrop)| !backdrop || pooled(view))
-        });
-        self.blur_groups.retain(|(source, target, buffer), _| {
-            pooled(source) && pooled(target) && self.arena.owns_uniform_buffer(buffer)
-        });
-        self.render_stats.pooled_texture_bytes = self.pool.bytes;
+            });
+            self.blur_groups
+                .retain(|(source, target, _), _| pooled(source) && pooled(target));
+        }
+        if uniforms_replaced {
+            self.blur_groups
+                .retain(|(_, _, buffer), _| self.arena.owns_uniform_buffer(buffer));
+        }
+        self.render_stats.pooled_texture_bytes = self.pool.bytes + self.pool.mask_bytes;
         self.render_stats.buffers_created += self.arena.buffers_created;
         self.render_stats.mesh_upload_bytes += self.arena.mesh_upload_bytes;
         self.render_stats.bind_groups_created += self.arena.bind_groups_created;
@@ -445,8 +479,14 @@ impl Compositor {
         Ok((atlas_stats, prelude.map(wgpu::CommandEncoder::finish)))
     }
 
+    #[cfg(test)]
+    pub(crate) fn wait_for_pipeline_warmers(&mut self) {
+        self.pipelines.wait_for_warmers();
+    }
+
     pub fn submitted(&mut self, gpu: &Gpu) {
         self.has_submitted = true;
+        self.masks_pending_submission = false;
         self.arena.submitted(gpu);
         // Drive StagingBelt recall callbacks even without strict frame validation.
         let _ = gpu.device.poll(wgpu::PollType::Poll);
@@ -511,13 +551,48 @@ impl Compositor {
         self.runtime_texture_groups.clear();
         self.blur_groups.clear();
         self.arena.trim();
-        self.masks.clear();
+        self.rect_scratch = Vec::new();
+        self.paint_scratch = Vec::new();
+        self.glyph_scratch = Vec::new();
+        self.image_scratch = Vec::new();
+        self.clear_masks();
     }
 
-    fn recycle_masks(&mut self) {
-        for (_, image) in self.masks.drain() {
-            self.pool.recycle(image);
+    fn clear_masks(&mut self) {
+        self.composites
+            .retain(|(_, mask), _| !self.mask_views.contains(mask));
+        self.masks.clear();
+        self.mask_views.clear();
+        self.pool.mask_bytes = 0;
+        self.masks_pending_submission = false;
+        self.masks_full = false;
+    }
+
+    fn cache_mask(&mut self, key: MaskKey, image: &Image, offset: [u32; 2]) -> bool {
+        let new_view = !self.mask_views.contains(&image.view);
+        let bytes = if new_view { image.bytes() } else { 0 };
+        // Large, one-off masks still use the regular frame attachment pool.
+        if bytes > MASK_BYTES {
+            return false;
         }
+        if self.masks.len() == MASK_LIMIT || self.pool.mask_bytes + bytes > MASK_BYTES {
+            self.masks_full = true;
+            return false;
+        }
+        if new_view {
+            self.mask_views.insert(image.view.clone());
+            self.pool.leased.remove(&image.view);
+            self.pool.keep_mask(bytes);
+        }
+        self.masks.insert(
+            key,
+            CachedMask {
+                image: image.clone(),
+                offset,
+            },
+        );
+        self.masks_pending_submission = true;
+        true
     }
 }
 
@@ -595,10 +670,14 @@ struct Frame<'a> {
     // Keep the main target open logically while encoding its input textures.
     // A target read or an incompatible attachment ends the current segment.
     main_pass: Option<DrawPass>,
+    track_main_damage: bool,
     main_inputs: PassInputs,
     late_acquire: bool,
     deferred_root: Option<DeferredRootPass>,
-    clears: HashMap<Attachment, wgpu::Color>,
+    canvas_atlas: Option<canvas::CanvasAtlas>,
+    mask_atlas: Option<clip::MaskAtlas>,
+    frame_masks: Vec<Image>,
+    clears: smallvec::SmallVec<[(Attachment, wgpu::Color); 4]>,
     root: Attachment,
     main: Attachment,
     capture: Option<(&'a mut Capture, Option<usize>)>,
@@ -689,6 +768,7 @@ impl CompositeDraw {
 
 #[derive(Clone, Copy)]
 struct GlyphTransform {
+    unsnapped: Affine,
     matrix: Affine,
     scale: f32,
     pixels: f32,
@@ -699,6 +779,7 @@ struct GlyphTransform {
 
 impl GlyphTransform {
     fn new(mut matrix: Affine, scale: f32) -> Self {
+        let unsnapped = matrix;
         let [a, b, c, d, x, y] = matrix;
         let aligned = b.abs() < 0.0001
             && c.abs() < 0.0001
@@ -720,6 +801,7 @@ impl GlyphTransform {
             matrix[5] = (y * scale + 0.5).floor() / scale;
         }
         Self {
+            unsnapped,
             matrix,
             scale,
             pixels: scale * a.hypot(b).max(c.hypot(d)).max(0.001),
@@ -727,6 +809,29 @@ impl GlyphTransform {
             phase_x,
             buckets,
         }
+    }
+
+    fn translated(self, offset: [f32; 2]) -> (Self, [f32; 2]) {
+        if offset == [0.0; 2] {
+            return (self, offset);
+        }
+        let translated = Self::new(
+            compiler::compose(self.unsnapped, translation(offset[0], offset[1])),
+            self.scale,
+        );
+        if !self.aligned {
+            return (translated, offset);
+        }
+        // Preserve the original scope's snapped origin and atlas phase while
+        // expressing its glyph quad in the enclosing scope's coordinate space.
+        let [a, b, c, d, x, y] = self.matrix;
+        let dx = translated.matrix[4] - x;
+        let dy = translated.matrix[5] - y;
+        let det = a * d - b * c;
+        (
+            translated,
+            [(d * dx - c * dy) / det, (a * dy - b * dx) / det],
+        )
     }
 
     fn position(self, glyph: &compiler::GlyphDraw) -> Option<SubpixelPosition> {
@@ -769,6 +874,7 @@ impl GlyphTransform {
 struct Coverage {
     scissor: Option<[u32; 4]>,
     mask: Option<Image>,
+    mask_offset: [u32; 2],
     empty: bool,
     boxes: [[f32; 4]; 4],
     radii: [[f32; 4]; 4],
@@ -788,8 +894,8 @@ impl Coverage {
             target_info: [target.origin[0] as f32, target.origin[1] as f32, 0.0, 0.0],
             mask_rect: self.mask.as_ref().map_or([0.0; 4], |mask| {
                 [
-                    mask.origin[0] as f32,
-                    mask.origin[1] as f32,
+                    mask.origin[0] as f32 - self.mask_offset[0] as f32,
+                    mask.origin[1] as f32 - self.mask_offset[1] as f32,
                     1.0 / mask.size[0] as f32,
                     1.0 / mask.size[1] as f32,
                 ]
@@ -809,102 +915,128 @@ impl Frame<'_> {
         transform: Affine,
         clip: &Coverage,
         glyphs: impl IntoIterator<Item = &'a compiler::GlyphDraw>,
+        opacity: f32,
     ) -> Result<(), Status> {
-        let mut batch = Vec::new();
-        let mut key = AtlasBinding::default();
-        let empty = self.stops(&[])?;
-        let (mut active, _) = self.paint(empty, None)?;
-        let atlas_scale = self.compositor.atlas.inverse_page_size();
-        let geometry = GlyphTransform::new(transform, self.scene.scale);
-        let view = self.geometry_view(target, geometry.matrix, clip, atlas_scale);
-        let mut last_gradient: Option<(&batch::PackedGradient, PaintPage, u32)> = None;
-        for glyph in glyphs {
-            if self
-                .area(
-                    glyph
-                        .bounds()
-                        .transform(geometry.matrix)
-                        .expand(1.0 / self.scene.scale),
-                    target,
-                )
-                .is_none()
-            {
-                continue;
-            }
-            let (mut vertex, binding, placement) = if let Some(rect) = glyph.decoration {
-                (
-                    GlyphVertex {
-                        rect,
-                        uv: [0; 4],
-                        color: glyph.color,
-                        flags_and_layer: batch::GLYPH_DECORATION,
-                        paint: u32::MAX,
-                    },
-                    key,
-                    None,
-                )
-            } else {
-                let Some((vertex, binding, placement)) = self.glyph_quad(glyph, geometry)? else {
-                    continue;
-                };
-                (vertex, binding, Some(placement))
-            };
-            let color = placement.is_some_and(|placement| placement.color);
-            let (page, index) = if let Some(gradient) = glyph.gradient.as_deref().filter(|_| !color)
-            {
-                vertex.flags_and_layer |= batch::GLYPH_GRADIENT;
-                match last_gradient {
-                    Some((last, page, index))
-                        if std::ptr::eq(last, gradient) && page.same_bindings(active) =>
-                    {
-                        (page, index)
-                    }
-                    _ => {
-                        let inline = gradient.inline_pair();
-                        let pairs = if inline.is_some() {
-                            &[][..]
-                        } else {
-                            gradient.stops.as_slice()
-                        };
-                        let stops = self.stops(pairs)?;
-                        let [start, end] = inline.unwrap_or([
-                            [0.0; 4],
-                            [gradient.radial_radii[0], gradient.radial_radii[1], 0.0, 0.0],
-                        ]);
-                        let (page, index) = self.paint(
-                            stops,
-                            Some(PaintExtra {
-                                geometry: gradient.a,
-                                gradient: [
-                                    inline.map_or(gradient.kind, |_| batch::INLINE_LINEAR_GRADIENT)
-                                        as f32,
-                                    FrameArena::stop_index(stops),
-                                    (pairs.len() / 2) as f32,
-                                    0.0,
-                                ],
-                                shadow: end,
-                                stroke: start,
-                                corners: [0.0; 4],
-                            }),
-                        )?;
-                        last_gradient = Some((gradient, page, index));
-                        (page, index)
-                    }
+        let mut batch = std::mem::take(&mut self.compositor.glyph_scratch);
+        let result = (|| {
+            let mut key = AtlasBinding::default();
+            let empty = self.stops(&[])?;
+            let (mut active, _) = self.paint(empty, None)?;
+            let atlas_scale = self.compositor.atlas.inverse_page_size();
+            let geometry = GlyphTransform::new(transform, self.scene.scale);
+            let view = self.geometry_view(target, geometry.matrix, clip, atlas_scale);
+            let mut last_gradient: Option<(&batch::PackedGradient, [f32; 2], PaintPage, u32)> =
+                None;
+            let mut last_offset = [0.0; 2];
+            let mut translated = (geometry, last_offset);
+            for glyph in glyphs {
+                if glyph.offset != last_offset {
+                    last_offset = glyph.offset;
+                    translated = geometry.translated(last_offset);
                 }
-            } else {
-                // Solid glyphs can share any currently bound page.
-                (active, u32::MAX)
-            };
-            if key != binding || !active.same_bindings(page) {
-                self.glyph_batch(target, clip, view, active, &batch, key)?;
-                batch.clear();
+                let (glyph_geometry, offset) = translated;
+                if self
+                    .area(
+                        glyph
+                            .local_bounds()
+                            .transform(glyph_geometry.matrix)
+                            .expand(1.0 / self.scene.scale),
+                        target,
+                    )
+                    .is_none()
+                {
+                    continue;
+                }
+                let (mut vertex, binding, placement) = if let Some(rect) = glyph.decoration {
+                    (
+                        GlyphVertex {
+                            rect,
+                            uv: [0; 4],
+                            color: glyph.color,
+                            flags_and_layer: batch::GLYPH_DECORATION,
+                            paint: u32::MAX,
+                        },
+                        key,
+                        None,
+                    )
+                } else {
+                    let Some((vertex, binding, placement)) =
+                        self.glyph_quad(glyph, glyph_geometry)?
+                    else {
+                        continue;
+                    };
+                    (vertex, binding, Some(placement))
+                };
+                vertex.rect[0] += offset[0];
+                vertex.rect[1] += offset[1];
+                if opacity != 1.0 {
+                    vertex.color = vertex.color.map(|bits| {
+                        half::f16::from_f32(half::f16::from_bits(bits).to_f32() * opacity).to_bits()
+                    });
+                }
+                let color = placement.is_some_and(|placement| placement.color);
+                let (page, index) =
+                    if let Some(gradient) = glyph.gradient.as_deref().filter(|_| !color) {
+                        vertex.flags_and_layer |= batch::GLYPH_GRADIENT;
+                        match last_gradient {
+                            Some((last, last_offset, page, index))
+                                if std::ptr::eq(last, gradient)
+                                    && last_offset == offset
+                                    && page.same_bindings(active) =>
+                            {
+                                (page, index)
+                            }
+                            _ => {
+                                let inline = gradient.inline_pair();
+                                let pairs = if inline.is_some() {
+                                    &[][..]
+                                } else {
+                                    gradient.stops.as_slice()
+                                };
+                                let stops = self.stops(pairs)?;
+                                let [start, end] = inline.unwrap_or([
+                                    [0.0; 4],
+                                    [gradient.radial_radii[0], gradient.radial_radii[1], 0.0, 0.0],
+                                ]);
+                                let (page, index) = self.paint(
+                                    stops,
+                                    Some(PaintExtra {
+                                        geometry: gradient.geometry_at(offset),
+                                        gradient: [
+                                            inline.map_or(gradient.kind, |_| {
+                                                batch::INLINE_LINEAR_GRADIENT
+                                            }) as f32,
+                                            FrameArena::stop_index(stops),
+                                            (pairs.len() / 2) as f32,
+                                            0.0,
+                                        ],
+                                        shadow: end,
+                                        stroke: start,
+                                        corners: [0.0; 4],
+                                    }),
+                                )?;
+                                last_gradient = Some((gradient, offset, page, index));
+                                (page, index)
+                            }
+                        }
+                    } else {
+                        // Solid glyphs can share any currently bound page.
+                        (active, u32::MAX)
+                    };
+                if key != binding || !active.same_bindings(page) {
+                    self.glyph_batch(target, clip, view, active, &batch, key)?;
+                    batch.clear();
+                }
+                key = binding;
+                active = page;
+                vertex.paint = index;
+                batch.push(vertex);
             }
-            key = binding;
-            active = page;
-            vertex.paint = index;
-            batch.push(vertex);
-        }
-        self.glyph_batch(target, clip, view, active, &batch, key)
+            self.glyph_batch(target, clip, view, active, &batch, key)
+        })();
+        batch.clear();
+        self.compositor.glyph_scratch = batch;
+        result
     }
 
     fn glyph_quad(
@@ -983,17 +1115,38 @@ impl Frame<'_> {
         } else {
             PipelineKind::Text
         };
+        let extra = if matches!(kind, PipelineKind::TextMask) {
+            Extra::None
+        } else {
+            Extra::Paint(page)
+        };
+        self.track_instance_rects(
+            target,
+            clip.scissor,
+            view,
+            glyphs.iter().map(|glyph| (glyph.rect, 0.0)),
+        );
+        if let Some(vertices) = self.compositor.arena.resident_glyphs(self.gpu, glyphs)? {
+            return self.record_resident_instances(
+                target,
+                view,
+                clip.scissor,
+                kind,
+                BlendKey::SrcOver,
+                extra,
+                material,
+                Some(mask),
+                vertices,
+                glyphs.len(),
+            );
+        }
         self.record_instances(
             target,
             view,
             clip.scissor,
             kind,
             BlendKey::SrcOver,
-            if matches!(kind, PipelineKind::TextMask) {
-                Extra::None
-            } else {
-                Extra::Paint(page)
-            },
+            extra,
             material,
             Some(mask),
             glyphs,
@@ -1123,7 +1276,11 @@ impl Frame<'_> {
 #[derive(Default)]
 struct AttachmentPool {
     images: Vec<Image>,
+    views: rustc_hash::FxHashSet<wgpu::TextureView>,
+    leased: rustc_hash::FxHashSet<wgpu::TextureView>,
+    evicted: bool,
     bytes: u64,
+    mask_bytes: u64,
 }
 
 impl AttachmentPool {
@@ -1134,36 +1291,82 @@ impl AttachmentPool {
         samples: u32,
         usage: wgpu::TextureUsages,
     ) -> Option<Image> {
-        let index = self.images.iter().rposition(|image| {
-            image.size == size
-                && image.format == format
-                && image.samples == samples
-                && image.usage == usage
-        })?;
-        let image = self.images.remove(index);
-        self.bytes -= image.bytes();
+        let compatible = |image: &Image| {
+            image.format == format && image.samples == samples && image.usage == usage
+        };
+        let requested = u64::from(size[0]) * u64::from(size[1]);
+        let area = |image: &Image| u64::from(image.size[0]) * u64::from(image.size[1]);
+        let fits = |image: &Image| {
+            compatible(image)
+                && (image.size == size
+                    || samples == 1
+                        && image.size[0] >= size[0]
+                        && image.size[1] >= size[1]
+                        && area(image) <= 2 * requested)
+        };
+        let index = self
+            .images
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, image)| fits(image))
+            .min_by_key(|(_, image)| area(image))
+            .map(|(index, _)| index)?;
+        let image = self.remove(index);
+        self.leased.insert(image.view.clone());
         Some(image)
     }
 
     fn recycle(&mut self, image: Image) {
         let bytes = image.bytes();
-        if bytes > POOL_BYTES {
+        self.leased.remove(&image.view);
+        if bytes > POOL_BYTES - self.mask_bytes {
+            self.evicted = true;
             return;
         }
-        while self.images.len() >= POOL_LIMIT || self.bytes + bytes > POOL_BYTES {
-            self.bytes -= self.images.remove(0).bytes();
+        while self.images.len() >= POOL_LIMIT || self.bytes + self.mask_bytes + bytes > POOL_BYTES {
+            self.remove(0);
+            self.evicted = true;
+        }
+        self.views.insert(image.view.clone());
+        if let Some(storage) = &image.storage_view {
+            self.views.insert(storage.clone());
         }
         self.images.push(image);
         self.bytes += bytes;
     }
 
-    fn iter(&self) -> impl Iterator<Item = &Image> {
-        self.images.iter()
+    fn keep_mask(&mut self, bytes: u64) {
+        self.mask_bytes += bytes;
+        while self.bytes + self.mask_bytes > POOL_BYTES {
+            self.remove(0);
+            self.evicted = true;
+        }
+    }
+
+    fn remove(&mut self, index: usize) -> Image {
+        let image = self.images.remove(index);
+        self.views.remove(&image.view);
+        if let Some(storage) = &image.storage_view {
+            self.views.remove(storage);
+        }
+        self.bytes -= image.bytes();
+        image
+    }
+
+    fn finish_frame(&mut self) -> bool {
+        let lost_lease = !self.leased.is_empty();
+        self.leased.clear();
+        std::mem::take(&mut self.evicted) || lost_lease
     }
 
     fn clear(&mut self) {
         self.images.clear();
+        self.views.clear();
+        self.leased.clear();
+        self.evicted = false;
         self.bytes = 0;
+        self.mask_bytes = 0;
     }
 }
 

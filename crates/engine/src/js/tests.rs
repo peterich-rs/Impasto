@@ -3762,6 +3762,35 @@ import * as core from "scene";
     );
 }
 
+#[test]
+fn staged_renderer_writes_are_visible_to_synchronous_scene_reads() {
+    let source = r#"
+import * as core from "scene";
+import { createSignal } from "reactive";
+const root = core.createElement("view");
+const box = core.createElement("view", { style: { height: 8 } });
+const label = core.createElement("text", { value: "initial" });
+core.append(root, box);
+core.append(root, label);
+const [step, set] = createSignal(0);
+core.effect(step, (value) => {
+    if (!value) return;
+    core.queueInlineStyle(core.patchInlineStyle, box, "width", 31);
+    core.queueText(label, "first");
+    core.queueText(label, "final");
+    if (core.rect(box).w !== 31) throw new Error("scene read preceded the mutation batch");
+});
+core.onFrame((at) => { if (at !== 0) set(1); });
+"#;
+    let mut session = open_canvas(source, "mutation-batch.js");
+    session.metrics(&metrics());
+    session.frame(session::FrameTime::at(0.0));
+    let updated = session.frame(session::FrameTime::at(16.0));
+    assert!(session.take_script_error().is_none());
+    assert!(texts(&updated).contains(&"final".to_owned()));
+    assert_eq!(updated.phases.unwrap().trace.ffi_batches, 1);
+}
+
 fn canvas_fills(frame: &session::FrameOutput) -> usize {
     let mut count = 0;
     visit_commands(frame, &mut |command, _, _| {
@@ -3774,6 +3803,8 @@ fn canvas_fills(frame: &session::FrameOutput) -> usize {
                         op,
                         crate::scene::CanvasOp::Fill { .. }
                             | crate::scene::CanvasOp::SolidRect { .. }
+                            | crate::scene::CanvasOp::RectBatch { .. }
+                            | crate::scene::CanvasOp::StrokeSegments { .. }
                     )
                 })
                 .count();
@@ -3831,7 +3862,7 @@ core.append(root, scroll);
 core.append(scroll, content);
 core.append(content, canvas);
 core.append(content, spacer);
-const binding = core.bindCanvas(canvas, (ctx) => ctx.fillText(String(value()), 0, 12), null, true);
+const binding = core.bindCanvas(canvas, (ctx) => ctx.fillText(String(value()), 0, 12));
 core.onFrame((target) => {
     const step = Math.round(target / 16);
     if (step === 1 || step === 104) core.setScrollOffset(scroll, 0, 120);
@@ -3943,7 +3974,32 @@ for (const bulk of [false, true]) {
         }
     });
     assert_eq!(lists.len(), 2);
-    assert_eq!(lists[0], lists[1]);
+    let expanded =
+        |ops: &[crate::scene::CanvasOp]| {
+            let mut expanded = Vec::new();
+            for op in ops {
+                if let crate::scene::CanvasOp::RectBatch {
+                    bounds,
+                    radius,
+                    color,
+                    alpha,
+                } = op
+                {
+                    expanded.extend(bounds.iter().map(|&bounds| {
+                        crate::scene::CanvasOp::SolidRect {
+                            bounds,
+                            radius: *radius,
+                            color: *color,
+                            alpha: *alpha,
+                        }
+                    }));
+                } else {
+                    expanded.push(op.clone());
+                }
+            }
+            expanded
+        };
+    assert_eq!(expanded(&lists[0]), expanded(&lists[1]));
     assert!(session.take_script_error().is_none());
 }
 

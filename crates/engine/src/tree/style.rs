@@ -1,13 +1,15 @@
 //! Per-node style sources. One flush writes Taffy at most once per node.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::num::NonZeroUsize;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::Error;
 use crate::style::{
-    Interaction, Key, LineHeightValue, ParsedClass, Patch, Property, Style, StyleError,
-    StyleOrigin, StyleSourceId, StyleSurface, WinningDeclaration, author_key_allowed, flatten,
-    merge_layers,
+    Declaration, DepMask, Interaction, Key, LineHeightValue, ParsedClass, Patch, Property, Style,
+    StyleError, StyleOrigin, StyleSourceId, StyleSurface, WinningDeclaration, author_key_allowed,
+    flatten, merge_layers,
 };
 
 use super::NodeId;
@@ -17,7 +19,7 @@ use super::node::{Kind, NodeFlags, PaintProps, Role, TransformGeom};
 #[derive(Clone)]
 pub(super) struct NodeStyle {
     pub(super) generation: u32,
-    pub(super) preset: taffy::Style,
+    pub(super) preset: Rc<taffy::Style>,
     component: Style,
     class_text: Arc<str>,
     compiled_class: Option<Arc<ParsedClass>>,
@@ -29,14 +31,15 @@ pub(super) struct NodeStyle {
     animation: Style,
     extra: Vec<ExtraSource>,
     /// Winning values after inheritance. Children read this, not the raw layers.
-    computed: crate::style::Resolved,
+    computed: Rc<crate::style::Resolved>,
     computed_ready: bool,
+    queued: bool,
     /// Text color before any style write. Reset restores it.
     initial: Presentation,
     initial_clip: bool,
     /// Layout longhands last submitted. Paint-only flushes leave Taffy alone.
     /// Class variants and tokens this node must see again when the environment changes.
-    deps: crate::style::DepMask,
+    deps: DepMask,
     /// Explicit surface. Stack and scroll kinds still win unless this is list content.
     surface: StyleSurface,
 }
@@ -46,18 +49,17 @@ struct ExtraSource {
     source: StyleSourceId,
     class_text: String,
     origin: StyleOrigin,
-    order: u32,
     style: Style,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct TextPresentation {
     size: f32,
     color: [u8; 4],
     style: Arc<crate::scene::TextStyle>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Presentation {
     paint: PaintProps,
     transform: Option<TransformGeom>,
@@ -65,11 +67,122 @@ struct Presentation {
     image: Option<crate::scene::ContentMode>,
 }
 
+#[derive(Clone)]
 struct Prepared {
-    resolved: crate::style::Resolved,
-    layout: taffy::Style,
-    presentation: Presentation,
-    deps: crate::style::DepMask,
+    resolved: Rc<crate::style::Resolved>,
+    layout: Rc<taffy::Style>,
+    presentation: Rc<Presentation>,
+    deps: DepMask,
+}
+
+impl Prepared {
+    fn with_inline_dimensions(
+        mut self,
+        inline: &Style,
+        env: &crate::style::Environment,
+    ) -> Result<Self, Error> {
+        for declaration in inline.fragments().iter().flatten() {
+            if let Declaration::Set(property) = declaration {
+                crate::style::taffy::apply_layout(
+                    Rc::make_mut(&mut self.layout),
+                    property,
+                    env,
+                    false,
+                )?;
+                Rc::make_mut(&mut self.resolved)
+                    .values
+                    .insert(property.key(), WinningDeclaration::Value(property.clone()));
+                self.deps |= crate::style::dependencies(property);
+            }
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ClassVariant {
+    class: usize,
+    states: DepMask,
+    breakpoints: u8,
+}
+
+impl ClassVariant {
+    fn new(class: &Arc<ParsedClass>, env: &crate::style::Environment, state: Interaction) -> Self {
+        let states = [
+            (DepMask::HOVER, state.hover),
+            (DepMask::FOCUS, state.focus),
+            (DepMask::ACTIVE, state.active),
+            (DepMask::DISABLED, state.disabled),
+            (DepMask::DARK, env.dark),
+        ]
+        .into_iter()
+        .fold(
+            DepMask::empty(),
+            |mask, (flag, enabled)| {
+                if enabled { mask | flag } else { mask }
+            },
+        ) & class.deps;
+        let mut breakpoints = 0;
+        if class.deps.contains(DepMask::WINDOW) {
+            for index in 0..env.breakpoints.len() {
+                breakpoints |= u8::from(env.breakpoint_matches(index)) << index;
+            }
+        }
+        Self {
+            class: Arc::as_ptr(class) as usize,
+            states,
+            breakpoints,
+        }
+    }
+}
+
+struct ResolvedClassStyle {
+    // Keep the allocation alive while its address is used as a cache key.
+    _class: Arc<ParsedClass>,
+    selected: Style,
+    prepared: Option<CachedClassStyle>,
+}
+
+struct SelectedSources<'a> {
+    sources: Cow<'a, NodeStyle>,
+    class: Style,
+    deps: DepMask,
+    variant: Option<ClassVariant>,
+}
+
+struct CachedClassStyle {
+    preset: Rc<taffy::Style>,
+    initial: Presentation,
+    ancestor: Rc<crate::style::Resolved>,
+    window: [u32; 4],
+    prepared: Prepared,
+}
+
+pub(super) struct ResolvedClassCache(
+    lru::LruCache<ClassVariant, ResolvedClassStyle, rustc_hash::FxBuildHasher>,
+);
+
+impl Default for ResolvedClassCache {
+    fn default() -> Self {
+        Self(lru::LruCache::with_hasher(
+            NonZeroUsize::new(4096).unwrap_or(NonZeroUsize::MIN),
+            rustc_hash::FxBuildHasher,
+        ))
+    }
+}
+
+fn style_window(env: &crate::style::Environment, deps: DepMask) -> [u32; 4] {
+    if deps.contains(DepMask::WINDOW) {
+        [
+            env.window_width,
+            env.window_height,
+            env.root_rem,
+            env.spacing,
+        ]
+        .map(f32::to_bits)
+    } else {
+        [0; 4]
+    }
 }
 
 impl Presentation {
@@ -139,10 +252,7 @@ impl Presentation {
                 }
             }
             P::FontSize(length) => {
-                let size = env.resolve_font_size(length)?;
-                if !size.is_finite() || size < 0.0 {
-                    return Err(Error::BadNumber);
-                }
+                let size = font_size(env, length)?;
                 if let Some(text) = &mut self.text {
                     text.size = size;
                 }
@@ -281,7 +391,6 @@ impl Tree {
             source,
             class_text: String::new(),
             origin,
-            order: slot,
             style: Style::new(),
         });
         self.style_source_owners.insert(source, id);
@@ -385,13 +494,52 @@ impl Tree {
         &mut self,
         id: NodeId,
         keys: &[Key],
-        declarations: Vec<crate::style::Declaration>,
+        declarations: Vec<Declaration>,
     ) -> Result<(), Error> {
-        self.update_sources(id, |next| {
-            clear_keys(&mut next.inline, keys);
-            next.inline.push_fragment(declarations)?;
-            Ok(())
-        })
+        if keys.contains(&Key::Display) {
+            return self.update_sources(id, |next| {
+                clear_keys(&mut next.inline, keys);
+                next.inline.push_fragment(declarations)?;
+                Ok(())
+            });
+        }
+        self.ensure_style(id)?;
+        let kind = self.node(id)?.kind;
+        let sources = self.style_nodes.get(&id.index).ok_or(Error::UnknownNode)?;
+        let surface = effective_surface(kind, sources.surface);
+        let mut validation = sources.initial.clone();
+        let mut layout = sources.preset.as_ref().clone();
+        for declaration in &declarations {
+            declaration.validate()?;
+            if !author_key_allowed(surface, declaration) {
+                return Err(StyleError::Forbidden {
+                    node: Some(id.to_raw()),
+                    origin: StyleOrigin::Inline.name(),
+                    key: declaration.key().name(),
+                }
+                .into());
+            }
+            if let Declaration::Set(property) = declaration {
+                if declaration
+                    .key()
+                    .impact()
+                    .contains(crate::style::Impact::LAYOUT)
+                {
+                    crate::style::taffy::apply_layout(
+                        &mut layout,
+                        property,
+                        &self.style_env,
+                        false,
+                    )?;
+                }
+                validation.apply(property, &self.style_env)?;
+            }
+        }
+        let source = &mut self.style_slot_mut(id)?.inline;
+        clear_keys(source, keys);
+        source.push_fragment(declarations)?;
+        self.enqueue_style(id);
+        Ok(())
     }
 
     /// Resolve and validate the complete candidate before accepting its source.
@@ -403,7 +551,18 @@ impl Tree {
         self.ensure_style(id)?;
         let mut next = self.style_slot_mut(id)?.clone();
         write(&mut next)?;
-        let env = self.style_env.clone();
+        let env = Rc::clone(&self.style_env);
+        if self.defer_style_writes {
+            let hidden = self.validate_deferred_sources(id, &next, &env)?;
+            let changes_visibility = hidden != self.node(id)?.flags.contains(NodeFlags::HIDDEN);
+            self.style_nodes.insert(id.index, next);
+            self.enqueue_style(id);
+            return if changes_visibility {
+                self.flush_styles()
+            } else {
+                Ok(())
+            };
+        }
         let prepared = self.prepare_style(id, &next, &env)?;
         let can_apply = self.style_queue.is_empty() && !self.style_applying;
         let inherited = inherited_changed(&next.computed, &prepared.resolved);
@@ -417,6 +576,16 @@ impl Tree {
             self.enqueue_style(id);
         }
         self.flush_styles()
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn has_pending_styles(&self) -> bool {
+        !self.style_queue.is_empty()
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn defer_style_writes(&mut self) {
+        self.defer_style_writes = true;
     }
 
     /// Merge `patch` into the imperative source. A reset blocks lower sources.
@@ -517,7 +686,7 @@ impl Tree {
             .cloned()
             .ok_or(Error::UnknownNode)?;
         next.surface = surface;
-        let env = self.style_env.clone();
+        let env = Rc::clone(&self.style_env);
         let _ = self.prepare_style(id, &next, &env)?;
         if let Some(slot) = self.style_nodes.get_mut(&id.index) {
             slot.surface = surface;
@@ -534,7 +703,7 @@ impl Tree {
         })
     }
 
-    pub(super) fn invalidate_style_deps(&mut self, changed: crate::style::DepMask) {
+    pub(super) fn invalidate_style_deps(&mut self, changed: DepMask) {
         if changed.is_empty() {
             return;
         }
@@ -602,6 +771,7 @@ impl Tree {
     /// Validate every affected candidate before replacing the shared environment.
     pub fn set_style_environment(&mut self, env: crate::style::Environment) -> Result<(), Error> {
         env.validate()?;
+        self.flush_styles()?;
         let changed = environment_delta(&self.style_env, &env);
         let nodes: Vec<NodeId> = self
             .style_nodes
@@ -620,7 +790,10 @@ impl Tree {
                 .clone();
             let _ = self.prepare_style(*id, &source, &env)?;
         }
-        self.style_env = env;
+        if changed.contains(DepMask::THEME) {
+            self.resolved_classes.0.clear();
+        }
+        self.style_env = Rc::new(env);
         for id in nodes {
             self.enqueue_style(id);
         }
@@ -641,18 +814,33 @@ impl Tree {
 
     /// Resolve dirty nodes and submit Taffy when a layout value changed.
     pub fn flush_styles(&mut self) -> Result<(), Error> {
-        if self.style_queue.is_empty() {
+        if self.style_queue.is_empty() || self.style_applying {
             return Ok(());
         }
-        let mut pending = std::mem::take(&mut self.style_queue);
-        pending.sort_by_key(|id| self.depth_of(*id));
-        pending.dedup();
         self.style_applying = true;
-        let result = self.flush_ids(&pending);
+        let result = (|| {
+            let mut pending = Vec::new();
+            while !self.style_queue.is_empty() {
+                std::mem::swap(&mut pending, &mut self.style_queue);
+                pending.sort_by_key(|id| self.depth_of(*id));
+                for (index, &id) in pending.iter().enumerate() {
+                    if let Some(slot) = self
+                        .style_nodes
+                        .get_mut(&id.index)
+                        .filter(|slot| slot.generation == id.generation)
+                    {
+                        slot.queued = false;
+                    }
+                    if let Err(error) = self.flush_one(id) {
+                        self.style_queue.extend_from_slice(&pending[index + 1..]);
+                        return Err(error);
+                    }
+                }
+                pending.clear();
+            }
+            Ok(())
+        })();
         self.style_applying = false;
-        if result.is_ok() && !self.style_queue.is_empty() {
-            return self.flush_styles();
-        }
         result
     }
 
@@ -663,24 +851,73 @@ impl Tree {
         self.style_queue.retain(|id| id.index != index);
     }
 
-    fn flush_ids(&mut self, ids: &[NodeId]) -> Result<(), Error> {
-        for id in ids {
-            if self.node(*id).is_err() {
-                self.style_nodes.remove(&id.index);
-                continue;
+    pub(super) fn inspect_style_origins(&self, id: NodeId, out: &mut String) {
+        let Some(sources) = self
+            .style_nodes
+            .get(&id.index)
+            .filter(|slot| slot.generation == id.generation && slot.computed_ready)
+        else {
+            return;
+        };
+        let env = &self.style_env;
+        let interaction = self.interaction(id);
+        let combined;
+        let base = if let Some(parsed) = &sources.compiled_class
+            && sources.class_list.is_empty()
+        {
+            Some(parsed.as_ref())
+        } else if !sources.class_text.is_empty() || !sources.class_list.is_empty() {
+            combined = crate::style::parse_class(&combined_class(
+                &sources.class_text,
+                &sources.class_list,
+            ))
+            .ok();
+            combined.as_ref()
+        } else {
+            None
+        };
+        let class = ParsedClass::select_sources(
+            base.into_iter()
+                .chain(sources.compiled_class_list.iter().map(Arc::as_ref)),
+            env,
+            interaction,
+        )
+        .unwrap_or_default();
+        let mut origins = std::collections::BTreeMap::new();
+        for (origin, style) in [
+            (StyleOrigin::Component, &sources.component),
+            (StyleOrigin::Classes, &class),
+            (StyleOrigin::Inline, &sources.inline),
+            (StyleOrigin::Imperative, &sources.imperative),
+            (StyleOrigin::Animation, &sources.animation),
+        ] {
+            origins.extend(flatten(style).into_keys().map(|key| (key, origin.name())));
+            for extra in sources.extra.iter().filter(|extra| extra.origin == origin) {
+                let selected = if extra.class_text.is_empty() {
+                    Cow::Borrowed(&extra.style)
+                } else {
+                    Cow::Owned(
+                        crate::style::parse_class(&extra.class_text)
+                            .and_then(|class| class.select(env, interaction))
+                            .unwrap_or_default(),
+                    )
+                };
+                origins.extend(
+                    flatten(&selected)
+                        .into_keys()
+                        .map(|key| (key, origin.name())),
+                );
             }
-            self.flush_one(*id)?;
         }
-        Ok(())
+        super::debug::write_style_origins(out, &sources.computed, &origins);
     }
 
-    fn prepare_style(
+    fn select_sources<'a>(
         &mut self,
         id: NodeId,
-        sources: &NodeStyle,
+        sources: &'a NodeStyle,
         env: &crate::style::Environment,
-    ) -> Result<Prepared, Error> {
-        self.style_resolves = self.style_resolves.saturating_add(1);
+    ) -> Result<SelectedSources<'a>, Error> {
         let list_bytes = sources.compiled_class_list_bytes;
         if list_bytes != 0
             && !sources.class_text.is_empty()
@@ -706,32 +943,201 @@ impl Tree {
         let classes = base_class.iter().chain(&sources.compiled_class_list);
         let mut deps = classes
             .clone()
-            .fold(crate::style::DepMask::empty(), |deps, class| {
-                deps | class.deps
-            });
-        let class_style =
-            ParsedClass::select_sources(classes.map(Arc::as_ref), env, self.interaction(id))?;
-        let mut sources = sources.clone();
-        for extra in &mut sources.extra {
-            if !extra.class_text.is_empty() {
-                let parsed = self.class_cache.get(&extra.class_text)?;
-                deps |= parsed.deps;
-                extra.style = parsed.select(env, self.interaction(id))?;
+            .fold(DepMask::empty(), |deps, class| deps | class.deps);
+        let state = self.interaction(id);
+        let cacheable = std::ptr::eq(self.style_env.as_ref(), env);
+        let variant = cacheable
+            .then_some(())
+            .and(
+                base_class
+                    .as_ref()
+                    .filter(|_| sources.compiled_class_list.is_empty()),
+            )
+            .map(|class| ClassVariant::new(class, env, state));
+        let class_style = if let Some(key) = variant
+            && let Some(class) = base_class.as_ref()
+        {
+            if let Some(hit) = self.resolved_classes.0.get(&key) {
+                hit.selected.clone()
+            } else {
+                let selected = class.select(env, state)?;
+                self.resolved_classes.0.put(
+                    key,
+                    ResolvedClassStyle {
+                        _class: Arc::clone(class),
+                        selected: selected.clone(),
+                        prepared: None,
+                    },
+                );
+                selected
+            }
+        } else {
+            ParsedClass::select_sources(classes.map(Arc::as_ref), env, state)?
+        };
+        let sources = if sources
+            .extra
+            .iter()
+            .any(|extra| !extra.class_text.is_empty())
+        {
+            let mut owned = sources.clone();
+            for extra in &mut owned.extra {
+                if !extra.class_text.is_empty() {
+                    let parsed = self.class_cache.get(&extra.class_text)?;
+                    deps |= parsed.deps;
+                    extra.style = parsed.select(env, state)?;
+                }
+            }
+            Cow::Owned(owned)
+        } else {
+            Cow::Borrowed(sources)
+        };
+        reject_surface(id, self.node(id)?.kind, &sources, &class_style)?;
+        Ok(SelectedSources {
+            sources,
+            class: class_style,
+            deps,
+            variant,
+        })
+    }
+
+    fn validate_deferred_sources(
+        &mut self,
+        id: NodeId,
+        sources: &NodeStyle,
+        env: &crate::style::Environment,
+    ) -> Result<bool, Error> {
+        let selected = self.select_sources(id, sources, env)?;
+        let mut winners = [None; Key::Cursor as usize + 1];
+        for (origin, layer) in source_layers(&selected.sources, &selected.class) {
+            for style in std::iter::once(layer).chain(
+                selected
+                    .sources
+                    .extra
+                    .iter()
+                    .filter_map(|extra| (extra.origin == origin).then_some(&extra.style)),
+            ) {
+                for declaration in style.fragments().iter().flatten() {
+                    winners[declaration.key() as usize] = Some(declaration);
+                }
             }
         }
-        reject_surface(id, self.node(id)?.kind, &sources, &class_style)?;
+        let ancestor = winners
+            .iter()
+            .any(|winner| matches!(winner, Some(Declaration::Inherit(_))))
+            .then(|| self.ancestor_computed(id, env).0);
+        let mut properties = [None; Key::Cursor as usize + 1];
+        for declaration in winners.into_iter().flatten() {
+            let key = declaration.key();
+            properties[key as usize] = match declaration {
+                Declaration::Set(property) => Some(property),
+                Declaration::Inherit(_) => {
+                    ancestor.as_ref().and_then(|parent| parent.property(key))
+                }
+                Declaration::Reset(_) => None,
+            };
+        }
+
+        // Only fallible conversions need to run before the write is accepted.
+        // Inherited values and layout are built with the current parent at flush.
+        for property in properties.into_iter().flatten() {
+            let key = property.key();
+            property.validate()?;
+            if key.impact().contains(crate::style::Impact::LAYOUT)
+                && (!crate::style::dependencies(property).is_empty()
+                    || matches!(
+                        key,
+                        Key::GridTemplateColumns
+                            | Key::GridTemplateRows
+                            | Key::GridAutoColumns
+                            | Key::GridAutoRows
+                    ))
+                && !skips_logical(key, |key| properties[key as usize].is_some())
+            {
+                crate::style::taffy::apply_layout(
+                    &mut taffy::Style::default(),
+                    property,
+                    env,
+                    false,
+                )?;
+            }
+            validate_presentation(property, env)?;
+        }
+        Ok(matches!(
+            properties[Key::Display as usize],
+            Some(Property::Display(crate::style::DisplayMode::None))
+        ))
+    }
+
+    fn prepare_style(
+        &mut self,
+        id: NodeId,
+        sources: &NodeStyle,
+        env: &crate::style::Environment,
+    ) -> Result<Prepared, Error> {
+        self.style_resolves = self.style_resolves.saturating_add(1);
+        let SelectedSources {
+            sources,
+            class: class_style,
+            mut deps,
+            variant,
+        } = self.select_sources(id, sources, env)?;
+        let sources = sources.as_ref();
         let (ancestor, environment_root) = self.ancestor_computed(id, env);
         if environment_root {
-            deps |= crate::style::DepMask::THEME;
+            deps |= DepMask::THEME;
         }
-        let resolved = merge_owned(&sources, &class_style).with_inheritance(Some(&ancestor));
-        let mut layout = sources.preset.clone();
+        let inline_dimensions = sources
+            .inline
+            .fragments()
+            .iter()
+            .flatten()
+            .all(|declaration| {
+                matches!(
+                    declaration,
+                    Declaration::Set(Property::Width(_) | Property::Height(_))
+                )
+            });
+        let prepared_key = variant.filter(|_| {
+            sources.extra.is_empty()
+                && sources.component.is_empty()
+                && inline_dimensions
+                && sources.imperative.is_empty()
+                && sources.animation.is_empty()
+        });
+        if let Some(key) = prepared_key
+            && let Some(hit) = self
+                .resolved_classes
+                .0
+                .get(&key)
+                .and_then(|hit| hit.prepared.as_ref())
+            && hit.preset == sources.preset
+            && hit.initial == sources.initial
+            && hit.ancestor == ancestor
+            && hit.window == style_window(env, hit.prepared.deps)
+        {
+            return hit
+                .prepared
+                .clone()
+                .with_inline_dimensions(&sources.inline, env);
+        }
+        let resolved = if prepared_key.is_some() {
+            merge_layers(&[&class_style])
+        } else {
+            merge_owned(sources, &class_style)
+        }
+        .inherit(Some(&ancestor));
+        let mut layout = sources.preset.as_ref().clone();
         let rtl = matches!(
             resolved.property(Key::LayoutDirection),
             Some(Property::LayoutDirection(crate::style::DirectionMode::Rtl))
         );
-        for property in layout_map(&resolved).values() {
-            crate::style::taffy::apply_layout(&mut layout, property, env, rtl)?;
+        for (&key, winning) in &resolved.values {
+            if key.impact().contains(crate::style::Impact::LAYOUT)
+                && !skips_logical(key, |key| resolved.property(key).is_some())
+                && let WinningDeclaration::Value(property) = winning
+            {
+                crate::style::taffy::apply_layout(&mut layout, property, env, rtl)?;
+            }
         }
         let mut presentation = sources.initial.clone();
         for winning in resolved.values.values() {
@@ -741,12 +1147,28 @@ impl Tree {
                 presentation.apply(property, env)?;
             }
         }
-        Ok(Prepared {
-            resolved,
-            layout,
-            presentation,
+        let prepared = Prepared {
+            resolved: Rc::new(resolved),
+            layout: Rc::new(layout),
+            presentation: Rc::new(presentation),
             deps,
-        })
+        };
+        if let Some(key) = prepared_key
+            && let Some(entry) = self.resolved_classes.0.get_mut(&key)
+        {
+            entry.prepared = Some(CachedClassStyle {
+                preset: Rc::clone(&sources.preset),
+                initial: sources.initial.clone(),
+                ancestor,
+                window: style_window(env, deps),
+                prepared: prepared.clone(),
+            });
+        }
+        if prepared_key.is_some() {
+            prepared.with_inline_dimensions(&sources.inline, env)
+        } else {
+            Ok(prepared)
+        }
     }
 
     fn flush_one(&mut self, id: NodeId) -> Result<(), Error> {
@@ -758,7 +1180,7 @@ impl Tree {
         else {
             return Ok(());
         };
-        let env = self.style_env.clone();
+        let env = Rc::clone(&self.style_env);
         let prepared = self.prepare_style(id, &sources, &env)?;
         let inherited = inherited_changed(&sources.computed, &prepared.resolved);
         self.apply_prepared(id, prepared, inherited)
@@ -770,10 +1192,18 @@ impl Tree {
         prepared: Prepared,
         inherited: bool,
     ) -> Result<(), Error> {
-        if prepared.layout != self.node(id)?.style {
-            self.write_style(id, prepared.layout)?;
+        let current = &self.node(id)?.style;
+        if !Rc::ptr_eq(&prepared.layout, current) {
+            if prepared.layout != *current {
+                self.write_shared_style(id, Rc::clone(&prepared.layout))?;
+            } else {
+                self.node_mut(id)?.style = Rc::clone(&prepared.layout);
+                if let Some(taffy) = self.node(id)?.taffy {
+                    self.taffy.set_style(taffy, Rc::clone(&prepared.layout))?;
+                }
+            }
         }
-        self.apply_presentation(id, prepared.presentation)?;
+        self.apply_presentation(id, prepared.presentation.as_ref().clone())?;
         self.apply_box_flags(id, &prepared.resolved)?;
         match prepared.resolved.property(Key::Cursor) {
             Some(Property::Cursor(cursor)) if *cursor != crate::style::CursorStyle::Auto => {
@@ -874,6 +1304,9 @@ impl Tree {
         if let (Some(image), Some(mode)) = (node.image_mut(), next.image) {
             image.mode = mode;
         }
+        if transform_changed {
+            self.semantics_geometry_changed(Some(id));
+        }
         if measure_changed {
             self.touch_measure(id)?;
         }
@@ -904,14 +1337,14 @@ impl Tree {
         &self,
         id: NodeId,
         env: &crate::style::Environment,
-    ) -> (crate::style::Resolved, bool) {
+    ) -> (Rc<crate::style::Resolved>, bool) {
         let mut current = self.node(id).ok().and_then(|node| node.parent);
         while let Some(parent) = current {
             if let Some(slot) = self.style_nodes.get(&parent.index)
                 && slot.generation == parent.generation
                 && slot.computed_ready
             {
-                return (slot.computed.clone(), false);
+                return (Rc::clone(&slot.computed), false);
             }
             current = self.node(parent).ok().and_then(|node| node.parent);
         }
@@ -924,7 +1357,7 @@ impl Tree {
                 .values
                 .insert(property.key(), WinningDeclaration::Value(property));
         }
-        (resolved, true)
+        (Rc::new(resolved), true)
     }
 
     fn apply_box_flags(
@@ -932,13 +1365,11 @@ impl Tree {
         id: NodeId,
         resolved: &crate::style::Resolved,
     ) -> Result<(), Error> {
-        let hidden = matches!(
-            resolved.property(Key::Display),
-            Some(Property::Display(crate::style::DisplayMode::None))
-        );
+        let hidden = resolved_hidden(resolved);
         let was_hidden = self.node(id)?.flags.contains(NodeFlags::HIDDEN);
         if hidden != was_hidden {
             self.node_mut(id)?.flags.set(NodeFlags::HIDDEN, hidden);
+            self.mark_semantics_chain(id);
             self.repaint_ancestors(id);
             if hidden {
                 let notices = self.conceal(id);
@@ -1017,7 +1448,7 @@ impl Tree {
         if known {
             return Ok(());
         }
-        let preset = self.node(id)?.style.clone();
+        let preset = Rc::clone(&self.node(id)?.style);
         let initial = Presentation::capture(self.node(id)?);
         self.style_nodes.insert(
             id.index,
@@ -1034,11 +1465,12 @@ impl Tree {
                 imperative: Style::new(),
                 animation: Style::new(),
                 extra: Vec::new(),
-                computed: crate::style::Resolved::default(),
+                computed: Rc::default(),
                 computed_ready: false,
+                queued: false,
                 initial,
                 initial_clip: self.node(id)?.role.contains(Role::CLIP),
-                deps: crate::style::DepMask::empty(),
+                deps: DepMask::empty(),
                 surface: StyleSurface::General,
             },
         );
@@ -1053,7 +1485,12 @@ impl Tree {
     }
 
     fn enqueue_style(&mut self, id: NodeId) {
-        if !self.style_queue.contains(&id) {
+        if let Some(slot) = self
+            .style_nodes
+            .get_mut(&id.index)
+            .filter(|slot| slot.generation == id.generation)
+            && !std::mem::replace(&mut slot.queued, true)
+        {
             self.style_queue.push(id);
         }
     }
@@ -1080,51 +1517,43 @@ impl Tree {
     }
 }
 
-fn merge_owned(sources: &NodeStyle, class_style: &Style) -> crate::style::Resolved {
-    let mut owned = Vec::new();
-    for origin in [
-        StyleOrigin::Component,
-        StyleOrigin::Classes,
-        StyleOrigin::Inline,
-        StyleOrigin::Imperative,
-        StyleOrigin::Animation,
-    ] {
-        owned.push(match origin {
-            StyleOrigin::Component => sources.component.clone(),
-            StyleOrigin::Classes => class_style.clone(),
-            StyleOrigin::Inline => sources.inline.clone(),
-            StyleOrigin::Imperative => sources.imperative.clone(),
-            StyleOrigin::Animation => sources.animation.clone(),
-        });
-        let mut extras: Vec<&ExtraSource> = sources
-            .extra
-            .iter()
-            .filter(|extra| extra.origin == origin)
-            .collect();
-        extras.sort_by_key(|extra| extra.order);
-        for extra in extras {
-            owned.push(extra.style.clone());
-        }
-    }
-    let refs: Vec<&Style> = owned.iter().collect();
-    merge_layers(&refs)
+fn resolved_hidden(resolved: &crate::style::Resolved) -> bool {
+    matches!(
+        resolved.property(Key::Display),
+        Some(Property::Display(crate::style::DisplayMode::None))
+    )
 }
 
-fn layout_map(resolved: &crate::style::Resolved) -> BTreeMap<Key, Property> {
-    let mut map = BTreeMap::new();
-    for (key, winning) in &resolved.values {
-        if !key.impact().contains(crate::style::Impact::LAYOUT) {
-            continue;
-        }
-        let WinningDeclaration::Value(property) = winning else {
-            continue;
-        };
-        if skips_logical(*key, resolved) {
-            continue;
-        }
-        map.insert(*key, property.clone());
+fn source_layers<'a>(
+    sources: &'a NodeStyle,
+    class_style: &'a Style,
+) -> [(StyleOrigin, &'a Style); 5] {
+    [
+        (StyleOrigin::Component, &sources.component),
+        (StyleOrigin::Classes, class_style),
+        (StyleOrigin::Inline, &sources.inline),
+        (StyleOrigin::Imperative, &sources.imperative),
+        (StyleOrigin::Animation, &sources.animation),
+    ]
+}
+
+fn merge_owned(sources: &NodeStyle, class_style: &Style) -> crate::style::Resolved {
+    let origins = source_layers(sources, class_style);
+    if sources.extra.is_empty() {
+        return merge_layers(&origins.map(|(_, layer)| layer));
     }
-    map
+    let mut layers = Vec::with_capacity(origins.len() + sources.extra.len());
+    for (origin, layer) in origins {
+        layers.push(layer);
+        // Extra sources are inserted in source order and never reordered.
+        layers.extend(
+            sources
+                .extra
+                .iter()
+                .filter_map(|extra| (extra.origin == origin).then_some(&extra.style)),
+        );
+    }
+    merge_layers(&layers)
 }
 
 fn motion_properties(prop: crate::motion::AnimProp, value: f32) -> Option<Vec<Property>> {
@@ -1152,8 +1581,7 @@ fn motion_properties(prop: crate::motion::AnimProp, value: f32) -> Option<Vec<Pr
 fn environment_delta(
     previous: &crate::style::Environment,
     next: &crate::style::Environment,
-) -> crate::style::DepMask {
-    use crate::style::DepMask;
+) -> DepMask {
     let mut changed = DepMask::empty();
     if previous.window_width != next.window_width
         || previous.window_height != next.window_height
@@ -1239,18 +1667,59 @@ fn reject_surface(
     Ok(())
 }
 
-fn combined_class(class_text: &str, class_list: &str) -> String {
+fn combined_class<'a>(class_text: &'a str, class_list: &'a str) -> Cow<'a, str> {
     if class_list.is_empty() {
-        return class_text.to_owned();
+        return Cow::Borrowed(class_text);
     }
     if class_text.is_empty() {
-        return class_list.to_owned();
+        return Cow::Borrowed(class_list);
     }
     let mut combined = String::with_capacity(class_text.len() + class_list.len() + 1);
     combined.push_str(class_text);
     combined.push(' ');
     combined.push_str(class_list);
-    combined
+    Cow::Owned(combined)
+}
+
+fn validate_presentation(
+    property: &Property,
+    env: &crate::style::Environment,
+) -> Result<(), Error> {
+    use Property as P;
+    match property {
+        P::BackgroundColor(color)
+        | P::BorderColor(color)
+        | P::OutlineColor(color)
+        | P::Color(color) => {
+            env.resolve_color(color)?;
+        }
+        P::BorderWidth(length)
+        | P::OutlineWidth(length)
+        | P::BorderRadius(length)
+        | P::TranslateX(length)
+        | P::TranslateY(length) => {
+            env.resolve_points(length)?;
+        }
+        P::TransformOriginX(length) | P::TransformOriginY(length) => {
+            origin_parts(length, env)?;
+        }
+        P::FontSize(length) => {
+            font_size(env, length)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn font_size(
+    env: &crate::style::Environment,
+    length: &crate::style::AbsoluteLength,
+) -> Result<f32, Error> {
+    let size = env.resolve_font_size(length)?;
+    if !size.is_finite() || size < 0.0 {
+        return Err(Error::BadNumber);
+    }
+    Ok(size)
 }
 
 fn origin_parts(
@@ -1282,8 +1751,7 @@ fn clear_keys(style: &mut Style, keys: &[Key]) {
     }
 }
 
-fn skips_logical(key: Key, resolved: &crate::style::Resolved) -> bool {
-    let set = |key: Key| resolved.property(key).is_some();
+fn skips_logical(key: Key, set: impl Fn(Key) -> bool) -> bool {
     match key {
         Key::PaddingInlineStart | Key::PaddingInlineEnd => {
             set(Key::PaddingLeft) || set(Key::PaddingRight)
@@ -1358,7 +1826,7 @@ mod tests {
     fn a_new_view_shrinks_nothing_and_has_no_parent_max() -> Result<(), Error> {
         let mut tree = Tree::new(MonoShaper::default());
         let view = tree.view()?;
-        let style = tree.node(view)?.style.clone();
+        let style = &tree.node(view)?.style;
         assert_eq!(style.flex_shrink, 0.0);
         assert_eq!(style.flex_grow, 0.0);
         assert_eq!(style.min_size.width, taffy::prelude::length(0.0));
@@ -1439,6 +1907,42 @@ mod tests {
                 .flags
                 .contains(super::super::node::NodeFlags::HIDDEN)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_sources_validate_synchronously_and_resolve_once() -> Result<(), Error> {
+        use super::super::node::NodeFlags;
+        use crate::style::{Length, SizeValue};
+
+        let mut tree = Tree::new(MonoShaper::default());
+        let view = tree.view()?;
+        let before = tree.style_resolves;
+        tree.defer_style_writes = true;
+        let width = |points| {
+            Style::fragment(vec![Declaration::set(Property::Width(SizeValue::Length(
+                Length::points(points),
+            )))])
+        };
+        tree.set_style(view, width(20.0)?)?;
+        tree.set_style(view, width(30.0)?)?;
+        let invalid = Style::fragment(vec![Declaration::set(Property::Width(SizeValue::Length(
+            Length::token("test-missing-token"),
+        )))])?;
+        assert!(tree.set_style(view, invalid).is_err());
+        assert_eq!(tree.style_resolves, before);
+        tree.flush_styles()?;
+        assert_eq!(tree.style_resolves, before + 1);
+        tree.layout()?;
+        assert_eq!(tree.rect(view)?.w, 30.0);
+
+        tree.set_style(
+            view,
+            Style::fragment(vec![Declaration::set(Property::Display(DisplayMode::None))])?,
+        )?;
+        assert!(tree.node(view)?.flags.contains(NodeFlags::HIDDEN));
+        tree.set_style(view, Style::new())?;
+        assert!(!tree.node(view)?.flags.contains(NodeFlags::HIDDEN));
         Ok(())
     }
 

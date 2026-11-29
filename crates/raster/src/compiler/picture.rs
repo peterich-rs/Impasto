@@ -11,12 +11,15 @@ use super::{
     CompiledPicture, Compiler, Draw, Effect, Group, IDENTITY, PictureBounds, SCOPES_PER_BLOCK,
     Scope, root_state, summarize_bounds,
 };
-use crate::batch::{GpuMeshBuffer, MeshBuffer};
+use crate::batch::{GpuMeshBuffer, MeshBuffer, MeshVertex};
 use crate::gpu::Gpu;
 use crate::status::Status;
 use crate::textures::Load;
 
-static NEXT_COMPILED_PICTURE: AtomicU64 = AtomicU64::new(1);
+pub(super) fn next_geometry_id() -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Inputs used while resolving picture images.
 pub struct CompileContext<'a, 'store, 'pixels> {
@@ -43,7 +46,7 @@ pub fn compile(
 /// Upload-free geometry prepared on a worker and installed in paint order.
 pub struct PreparedPicture {
     compiled: CompiledPicture,
-    vertices: Vec<[f32; 3]>,
+    vertices: Vec<MeshVertex>,
     indices: Vec<u32>,
 }
 
@@ -55,11 +58,11 @@ impl PreparedPicture {
         stream_mesh: bool,
     ) -> Result<CompiledPicture, Status> {
         self.compiled.device = device;
-        self.compiled.resident_id = NEXT_COMPILED_PICTURE.fetch_add(1, Ordering::Relaxed);
+        self.compiled.resident_id = next_geometry_id();
         if !self.indices.is_empty() {
             use crate::arena::FrameArena;
             let mesh = if stream_mesh
-                && self.vertices.len() <= FrameArena::vertex_limit::<[f32; 3]>(gpu)
+                && self.vertices.len() <= FrameArena::vertex_limit::<MeshVertex>(gpu)
                 && self.indices.len() <= FrameArena::vertex_limit::<u32>(gpu)
             {
                 MeshBuffer::Streamed {
@@ -92,6 +95,8 @@ pub fn prepare(
         pool,
         point_scale,
         stack: vec![root_state()],
+        folded_offset: [0.0; 2],
+        folded_commands: 0,
         scopes: vec![Scope {
             state: root_state(),
             draws: Vec::new(),
@@ -104,13 +109,40 @@ pub fn prepare(
         meshes: Arc::new(OnceLock::new()),
         vertices: Vec::new(),
         indices: Vec::new(),
+        fringe_indices: Vec::new(),
+        mesh_paint_slot: 0,
     };
-    for command in picture.commands().iter() {
-        compiler.command(command)?;
+    let mut commands = picture.commands().as_ref();
+    while let Some((command, rest)) = commands.split_first() {
+        let folded = compiler.fold_translation(commands)?;
+        if folded == 0 {
+            compiler.command(command)?;
+            commands = rest;
+        } else {
+            commands = &commands[folded..];
+        }
     }
     if compiler.stack.len() != 1 {
         // An unbalanced push was rejected at record time. Nothing to do.
         return Err(Status::BadScene);
+    }
+    let first_fringe = u32::try_from(compiler.indices.len()).map_err(|_| Status::BadScene)?;
+    if !compiler.fringe_indices.is_empty() {
+        compiler.indices.append(&mut compiler.fringe_indices);
+        u32::try_from(compiler.indices.len()).map_err(|_| Status::BadScene)?;
+        for draw in compiler
+            .scopes
+            .iter_mut()
+            .flat_map(|scope| &mut scope.draws)
+        {
+            if let Draw::Mesh(mesh) = draw
+                && Arc::ptr_eq(&mesh.buffer, &compiler.meshes)
+                && let Some(fringe) = &mut mesh.fringe
+            {
+                fringe.indices.start += first_fringe;
+                fringe.indices.end += first_fringe;
+            }
+        }
     }
     let DrawSummary {
         has_glyphs,
@@ -124,6 +156,21 @@ pub fn prepare(
         generation: picture.generation,
         has_glyphs,
         has_shader_effect,
+        has_opaque_cover: compiler.groups.is_empty()
+            && compiler.scopes.iter().any(|scope| {
+                scope.state.clip.shapes.is_empty()
+                    && scope.draws.iter().any(|draw| match draw {
+                        Draw::Fill(color) => color[3] == 1.0,
+                        Draw::Rects(run) => run.rects.iter().any(|rect| {
+                            rect.kind == crate::batch::RECT_FILL
+                                && rect.color[3] == 1.0
+                                && rect.gradient_b[3] == 1.0
+                                && rect.flags == 0
+                                && rect.corners.is_none()
+                        }),
+                        _ => false,
+                    })
+            }),
         supports_partial,
         device: 0,
         bounds,
@@ -189,6 +236,7 @@ fn summarize_draws(scopes: &mut [Scope], ungrouped: bool) -> Result<DrawSummary,
                     | Draw::Glyphs(_)
                     | Draw::Fill(_)
                     | Draw::Mesh(_)
+                    | Draw::Strokes { .. }
             ) && draw.source_over();
         }
     }

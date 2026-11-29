@@ -65,7 +65,11 @@ fn assemble(name: &str, variant: usize) -> String {
         "alias ReducedColor = vec4<f32>;\nalias ReducedScalar = f32;"
     };
     let source = match name {
-        "UI" => include_str!("src/pipelines/ui.wgsl").to_owned(),
+        "UI" => concat!(
+            include_str!("src/pipelines/ui.wgsl"),
+            include_str!("src/pipelines/stroke.wgsl"),
+        )
+        .to_owned(),
         "TEXT" => TEXT.to_owned(),
         "IMAGE" => IMAGE.to_owned(),
         "EXTERNAL_IMAGE" => {

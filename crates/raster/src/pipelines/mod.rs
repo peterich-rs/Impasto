@@ -86,6 +86,7 @@ pub enum PipelineKind {
     RectCircularShadow,
     ExternalImage,
     Mesh,
+    Stroke,
     Text,
     TextUnclipped,
     TextMask,
@@ -159,13 +160,20 @@ pub(crate) const INLINE_IMAGE: &str = INLINE_IMAGE_SOURCES[0];
 
 type PipelineKey = (Target, PipelineKind, BlendKey);
 
+enum WarmedPipeline {
+    Render(PipelineKey, wgpu::RenderPipeline),
+    Blur(usize, Option<crate::compute_blur::ComputeBlur>),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PipelineId(usize);
 
 pub struct PipelineCache {
     targets: IndexMap<PipelineKey, wgpu::RenderPipeline>,
     prewarmed: HashSet<wgpu::TextureFormat>,
-    warmers: Vec<Receiver<(PipelineKey, wgpu::RenderPipeline)>>,
+    warmers: Vec<Receiver<WarmedPipeline>>,
+    blur: [Option<Option<crate::compute_blur::ComputeBlur>>; 2],
+    blur_warming: [bool; 2],
     shaders: Shaders,
     pub layouts: Layouts,
     frame_compiles: u32,
@@ -262,6 +270,8 @@ impl PipelineCache {
             targets: IndexMap::new(),
             prewarmed: HashSet::new(),
             warmers: Vec::new(),
+            blur: [None, None],
+            blur_warming: [false; 2],
             shaders,
             layouts,
             frame_compiles: 0,
@@ -305,8 +315,11 @@ impl PipelineCache {
         self.warmers.retain(|receiver| {
             loop {
                 match receiver.try_recv() {
-                    Ok((key, pipeline)) => {
+                    Ok(WarmedPipeline::Render(key, pipeline)) => {
                         self.targets.entry(key).or_insert(pipeline);
+                    }
+                    Ok(WarmedPipeline::Blur(index, pipeline)) => {
+                        self.blur[index].get_or_insert(pipeline);
                     }
                     Err(mpsc::TryRecvError::Empty) => return true,
                     Err(mpsc::TryRecvError::Disconnected) => return false,
@@ -315,11 +328,44 @@ impl PipelineCache {
         });
     }
 
+    pub(crate) fn compute_blur(
+        &mut self,
+        gpu: &Gpu,
+        format: wgpu::TextureFormat,
+    ) -> Option<crate::compute_blur::ComputeBlur> {
+        self.install_warmed();
+        let index = usize::from(format == wgpu::TextureFormat::Rgba16Float);
+        if self.blur[index].is_none() {
+            let pipeline = crate::compute_blur::ComputeBlur::new(gpu, format);
+            self.frame_compiles += u32::from(pipeline.is_some());
+            self.blur[index] = Some(pipeline);
+        }
+        self.blur[index].clone().flatten()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_warmers(&mut self) {
+        for receiver in self.warmers.drain(..) {
+            for pipeline in receiver {
+                match pipeline {
+                    WarmedPipeline::Render(key, pipeline) => {
+                        self.targets.entry(key).or_insert(pipeline);
+                    }
+                    WarmedPipeline::Blur(index, pipeline) => {
+                        self.blur[index].get_or_insert(pipeline);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn prewarm_effects(&mut self, gpu: &Gpu, formats: &[wgpu::TextureFormat]) {
         use PipelineKind as K;
+        use wgpu::TextureFormat as F;
         let formats: Vec<_> = formats
             .iter()
             .copied()
+            .chain([F::Rgba8UnormSrgb, F::R8Unorm])
             .filter(|format| self.prewarmed.insert(*format))
             .collect();
         if formats.is_empty() {
@@ -328,14 +374,39 @@ impl PipelineCache {
         let mut keys = Vec::new();
         for &format in &formats {
             let target = Target { format, samples: 1 };
+            if format == F::R8Unorm {
+                keys.extend(
+                    [
+                        K::Rect,
+                        K::RectSolid,
+                        K::RectSolidUnclipped,
+                        K::RectUnclipped,
+                        K::Mesh,
+                        K::MaskIntersect,
+                    ]
+                    .map(|kind| (target, kind, BlendKey::SrcOver)),
+                );
+                let features = format.guaranteed_format_features(gpu.device.features());
+                if features.flags.contains(
+                    wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4
+                        | wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE,
+                ) {
+                    keys.push((Target { format, samples: 4 }, K::Mesh, BlendKey::SrcOver));
+                }
+                continue;
+            }
             let variants = [
                 K::RectSolid,
+                K::RectSolidUnclipped,
+                K::Stroke,
                 K::Rect,
                 K::RectUnclipped,
                 K::RectDither,
                 K::RectDitherUnclipped,
                 K::TextMask,
+                K::TextUnclipped,
                 K::Image,
+                K::ImageUnclipped,
                 K::Copy,
                 K::Text,
                 K::Over,
@@ -354,12 +425,38 @@ impl PipelineCache {
                     .into_iter()
                     .map(|kind| (target, kind, BlendKey::SrcOver)),
             );
-            if format == wgpu::TextureFormat::Rgba8UnormSrgb {
-                let samples = if gpu.caps.msaa4_srgb { 4 } else { 1 };
-                keys.push((Target { format, samples }, K::Mesh, BlendKey::SrcOver));
+            for blend in [
+                BlendKey::DstOver,
+                BlendKey::DstOut,
+                BlendKey::Lighter,
+                BlendKey::Xor,
+                BlendKey::Screen,
+            ] {
+                keys.push((target, K::Image, blend));
+                keys.push((target, K::ImageUnclipped, blend));
+            }
+            keys.push((target, K::Rect, BlendKey::DstOut));
+            keys.push((target, K::RectSolid, BlendKey::DstOut));
+            keys.push((target, K::Mesh, BlendKey::SrcOver));
+            let features = format.guaranteed_format_features(gpu.device.features());
+            if features.flags.contains(
+                wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4
+                    | wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE,
+            ) {
+                keys.push((Target { format, samples: 4 }, K::Mesh, BlendKey::SrcOver));
             }
         }
         keys.retain(|key| !self.targets.contains_key(key));
+        let blur_formats = [
+            Some(F::Rgba8UnormSrgb),
+            formats.contains(&F::Rgba16Float).then_some(F::Rgba16Float),
+        ]
+        .map(|format| {
+            format.filter(|format| {
+                let index = usize::from(*format == F::Rgba16Float);
+                self.blur[index].is_none() && !self.blur_warming[index]
+            })
+        });
         let (send, receive) = mpsc::channel();
         let gpu = gpu.clone();
         let shaders = self.shaders.clone();
@@ -367,18 +464,31 @@ impl PipelineCache {
         match std::thread::Builder::new()
             .name("impasto-pipelines".into())
             .spawn(move || {
+                for (index, format) in blur_formats.into_iter().enumerate() {
+                    if let Some(format) = format {
+                        let pipeline = crate::compute_blur::ComputeBlur::new(&gpu, format);
+                        if send.send(WarmedPipeline::Blur(index, pipeline)).is_err() {
+                            return;
+                        }
+                    }
+                }
                 for key in keys {
                     if gpu.is_lost() {
                         break;
                     }
                     if let Ok(pipeline) = shaders.compile(&gpu, &layouts, key)
-                        && send.send((key, pipeline)).is_err()
+                        && send.send(WarmedPipeline::Render(key, pipeline)).is_err()
                     {
                         break;
                     }
                 }
             }) {
-            Ok(_) => self.warmers.push(receive),
+            Ok(_) => {
+                for (index, format) in blur_formats.into_iter().enumerate() {
+                    self.blur_warming[index] |= format.is_some();
+                }
+                self.warmers.push(receive);
+            }
             Err(error) => {
                 for format in formats {
                     self.prewarmed.remove(&format);

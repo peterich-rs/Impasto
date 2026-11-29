@@ -100,7 +100,7 @@ impl Subscription {
                     "network",
                     changes(&hub.network, since, |entry| {
                         json!({
-                            "seq": entry.seq, "at_ms": entry.at_ms, "kind": entry.kind.name(),
+                            "seq": entry.seq, "at_ms": entry.at_ms, "wall_time_ms": entry.wall_time_ms, "kind": entry.kind.name(),
                             "token": entry.token, "method": entry.method, "url": entry.url,
                         "revision": entry.changed_at, "initiator": entry.initiator, "state": entry.state,
                         "final_url": entry.final_url, "redirected": entry.redirected, "head_elapsed_ms": entry.head_elapsed_ms,

@@ -1,9 +1,12 @@
 //! CPU glyph bitmap generation shared by synchronous replay and preparation workers.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use engine::scene::FontFaceId;
-use swash::scale::{Render, ScaleContext, Source};
+use swash::scale::{
+    Render, ScaleContext, Source,
+    image::{Content, Image},
+};
 use swash::zeno::{Angle, Fill, Format, Style, Transform, Vector};
 use swash::{CacheKey, FontRef, GlyphId};
 
@@ -13,24 +16,31 @@ use crate::fonts::FontLibrary;
 #[derive(Default)]
 pub(super) struct GlyphRasterizer {
     context: ScaleContext,
-    font_keys: HashMap<FontFaceId, CacheKey>,
+    faces: FxHashMap<FontFaceId, (CacheKey, bool)>,
+    scratch: Image,
 }
 
 impl GlyphRasterizer {
-    pub(super) fn clear_font_keys(&mut self) {
-        self.font_keys.clear();
-    }
-
-    pub(super) fn glyph(&mut self, library: &FontLibrary, key: &GlyphKey) -> Option<Bitmap> {
+    pub(super) fn glyph(&mut self, library: &FontLibrary, key: &GlyphKey) -> Option<Bitmap<'_>> {
         library.with_face(&key.face, |bytes, index| self.rasterize(bytes, index, key))?
     }
 
-    pub(super) fn rasterize(&mut self, bytes: &[u8], index: u32, key: &GlyphKey) -> Option<Bitmap> {
+    pub(super) fn rasterize(
+        &mut self,
+        bytes: &[u8],
+        index: u32,
+        key: &GlyphKey,
+    ) -> Option<Bitmap<'_>> {
         let mut font = FontRef::from_index(bytes, index as usize)?;
-        if self.font_keys.len() >= 1024 {
-            self.font_keys.clear();
+        if self.faces.len() >= 1024 {
+            self.faces.clear();
         }
-        font.key = *self.font_keys.entry(*key.face).or_insert(font.key);
+        let (cache_key, color) = *self.faces.entry(*key.face).or_insert_with(|| {
+            let color = font.table(swash::tag_from_bytes(b"COLR")).is_some()
+                || font.color_strikes().next().is_some();
+            (font.key, color)
+        });
+        font.key = cache_key;
         let ppem = key.variant.size as f32 / 64.0;
         let mut scaler = self
             .context
@@ -41,18 +51,19 @@ impl GlyphRasterizer {
             .build();
         let offset = Vector::new(key.variant.subpixel as f32 / SUBPIXEL_BUCKETS as f32, 0.0);
         let id = GlyphId::from(key.glyph);
-        // Color sources first: emoji and COLR glyphs keep their own pixels.
-        let mut image = swash::scale::image::Image::new();
-        let mut render = Render::new(&[
-            Source::ColorOutline(0),
-            Source::ColorBitmap(swash::scale::StrikeWith::BestFit),
-            Source::Bitmap(swash::scale::StrikeWith::ExactSize),
-        ]);
-        render.format(Format::Alpha).offset(offset);
-        if render.render_into(&mut scaler, id, &mut image)
-            && image.content == swash::scale::image::Content::Color
-        {
-            return Some(Bitmap::Color(image));
+        self.scratch.clear();
+        if color {
+            let mut render = Render::new(&[
+                Source::ColorOutline(0),
+                Source::ColorBitmap(swash::scale::StrikeWith::BestFit),
+            ]);
+            render.format(Format::Alpha).offset(offset);
+            if render.render_into(&mut scaler, id, &mut self.scratch)
+                && self.scratch.content == Content::Color
+            {
+                return Some(Bitmap::image(&self.scratch, true));
+            }
+            self.scratch.clear();
         }
         let mut render = Render::new(&[
             Source::Outline,
@@ -73,25 +84,27 @@ impl GlyphRasterizer {
                 Angle::ZERO,
             )));
         }
-        if render.render_into(&mut scaler, id, &mut image) {
-            return Some(Bitmap::Mask(image));
+        if render.render_into(&mut scaler, id, &mut self.scratch) {
+            return Some(Bitmap::image(&self.scratch, false));
         }
         // No outline: whitespace or a missing glyph. Cache an empty entry.
-        Some(Bitmap::Empty)
+        Some(Bitmap::default())
     }
 }
 
-pub(super) enum Bitmap {
-    Empty,
-    Mask(swash::scale::image::Image),
-    Color(swash::scale::image::Image),
+#[derive(Default)]
+pub(super) struct Bitmap<'a> {
+    pub placement: swash::zeno::Placement,
+    pub color: bool,
+    pub pixels: &'a [u8],
 }
 
-impl Bitmap {
-    pub(super) fn bytes(&self) -> usize {
-        match self {
-            Self::Empty => 0,
-            Self::Mask(image) | Self::Color(image) => image.data.len(),
+impl<'a> Bitmap<'a> {
+    fn image(image: &'a Image, color: bool) -> Self {
+        Self {
+            placement: image.placement,
+            color,
+            pixels: &image.data,
         }
     }
 }

@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{Declaration, Key, Property, Style, flatten};
+use super::{Declaration, Key, Property, Style};
 
 /// One key after every source layer has been applied, before inheritance.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,17 +24,22 @@ pub struct Resolved {
 }
 
 pub fn merge_layers(layers: &[&Style]) -> Resolved {
-    let mut values = BTreeMap::new();
-    for layer in layers {
-        for (key, declaration) in flatten(layer) {
+    let mut slots = [None; Key::Cursor as usize + 1];
+    for declaration in layers.iter().flat_map(|style| style.fragments()).flatten() {
+        slots[declaration.key() as usize] = Some(declaration);
+    }
+    let values = slots
+        .into_iter()
+        .flatten()
+        .map(|declaration| {
             let winning = match declaration {
                 Declaration::Reset(_) => WinningDeclaration::Initial,
                 Declaration::Inherit(_) => WinningDeclaration::Inherit,
-                Declaration::Set(property) => WinningDeclaration::Value(property),
+                Declaration::Set(property) => WinningDeclaration::Value(property.clone()),
             };
-            values.insert(key, winning);
-        }
-    }
+            (declaration.key(), winning)
+        })
+        .collect();
     Resolved { values }
 }
 
@@ -54,14 +59,23 @@ impl Resolved {
 
     /// Copy inherited keys from `parent` when this node did not set or reset them.
     pub fn with_inheritance(&self, parent: Option<&Resolved>) -> Resolved {
-        let mut values = self.values.clone();
-        for key in
-            KEYS_INHERITED
-                .iter()
-                .chain(self.values.iter().filter_map(|(key, value)| {
-                    matches!(value, WinningDeclaration::Inherit).then_some(key)
-                }))
+        self.clone().inherit(parent)
+    }
+
+    pub(crate) fn inherit(self, parent: Option<&Resolved>) -> Resolved {
+        let mut explicit = [None; Key::Cursor as usize + 1];
+        for (key, value) in &self.values {
+            if matches!(value, WinningDeclaration::Inherit) {
+                explicit[*key as usize] = Some(*key);
+            }
+        }
+        let mut values = self.values;
+        for key in KEYS_INHERITED
+            .iter()
+            .copied()
+            .chain(explicit.into_iter().flatten())
         {
+            let key = &key;
             match values.get(key) {
                 Some(WinningDeclaration::Value(_) | WinningDeclaration::Initial) => {}
                 Some(WinningDeclaration::Inherit) | None => {

@@ -30,9 +30,15 @@ pub(super) fn on_frame(
         .as_ref()
         .is_some_and(|hub| hub.collects_frames());
     let mut schedule = frame_schedule(runtime, time, frame_started, counters, from_vsync);
-    let raster_admitted =
-        prefetch_generation.is_some() || runtime.frames.has_room(FramePipeline::DEPTH);
-    if !raster_admitted && runtime.input.is_paused() {
+    if let Some(schedule) = schedule.as_mut()
+        && prefetch_generation.is_some()
+    {
+        schedule.trigger = FrameTrigger::Prefetch;
+    }
+    let interacting = runtime.interaction.is_some() || runtime.input.has_pointer_activity();
+    let depth = runtime.frames.depth(interacting);
+    let raster_admitted = prefetch_generation.is_some() || runtime.frames.has_room(depth);
+    if !raster_admitted && (depth == 1 || runtime.input.is_paused()) {
         note_admission_failure(runtime, schedule, time.interval_ms, "queue_full");
         return Ok(end_frame(runtime, false, false));
     }
@@ -117,6 +123,8 @@ pub(super) fn on_frame(
         number: runtime.frame_number,
         time,
         frame_started,
+        ui_work: frame_started.elapsed(),
+        interacting,
         schedule,
         telemetry: runtime.telemetry.clone().filter(|_| counters),
         runtime_sample,
@@ -147,6 +155,7 @@ pub(super) fn on_frame(
         schedule.ui_done_ns = mono_ns();
     }
     if let Some(generation) = prefetch_generation {
+        note_prefetch(&submission);
         if prefetch_wait && !leave && !placements_changed && submission.reloads.is_empty() {
             compositor_animation::defer_window(runtime, generation);
             return Ok(false);
@@ -168,7 +177,77 @@ pub(super) fn on_frame(
         arm(runtime);
         return Ok(false);
     }
-    submit_frame(runtime, submission, raster_admitted)
+    let result = submit_frame(runtime, submission, raster_admitted);
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    if result.is_ok() && raster_admitted {
+        refresh_inspector(runtime);
+    }
+    result
+}
+
+fn note_prefetch(submission: &FrameSubmission) {
+    let (Some(hub), Some(schedule)) = (&submission.telemetry, submission.schedule) else {
+        return;
+    };
+    let phases = submission.phases;
+    let measure = submission.measure;
+    crate::timing::record_frame(
+        hub,
+        &crate::FrameTiming {
+            number: submission.number,
+            work_ms: submission.ui_work.as_secs_f64() * 1000.0,
+            interval_ms: submission.time.interval_ms,
+            session_ms: submission.session_ms,
+            gesture_ms: submission.gesture_ms,
+            script_ms: phases.script_ms,
+            layout_ms: phases.layout_ms,
+            record_ms: phases.record_ms,
+            runtime: submission.runtime_sample,
+            shapes_built: measure.built,
+            shapes_measure_hit: measure.measure_hit,
+            shapes_measure_miss: measure.measure_miss,
+            shapes_paint_hit: measure.paint_hit,
+            shapes_paint_miss: measure.paint_miss,
+            schedule,
+            ..Default::default()
+        },
+        &phases,
+    );
+}
+
+#[cfg(any(debug_assertions, feature = "devtools-server"))]
+fn refresh_inspector(runtime: &mut UiHost) {
+    let (Some(hub), Some(session)) = (&runtime.telemetry, &runtime.session) else {
+        return;
+    };
+    let (layers, geometry) = session
+        .inspector_revision()
+        .unwrap_or((runtime.frame_number, 0));
+    let revision = (runtime.revision, layers, geometry);
+    match hub.inspector_refresh_delay(revision) {
+        Some(delay) if delay.is_zero() => {
+            let _span =
+                tracing::debug_span!(target: "impasto::frame", "inspector_snapshot").entered();
+            hub.refresh_inspector(revision, || session.inspector_snapshot());
+        }
+        Some(delay) if !runtime.inspector_refresh_pending => {
+            runtime.inspector_refresh_pending = true;
+            let inbox = Arc::downgrade(&runtime.inbox);
+            runtime.wake.runner.post_delayed(
+                delay,
+                Box::new(move || {
+                    if let Some(inbox) = inbox.upgrade() {
+                        inbox.complete(Box::new(|runtime| {
+                            runtime.inspector_refresh_pending = false;
+                            refresh_inspector(runtime);
+                            Ok(false)
+                        }));
+                    }
+                }),
+            );
+        }
+        _ => {}
+    }
 }
 
 fn raster_needed(runtime: &UiHost, submission: &FrameSubmission) -> bool {
@@ -211,11 +290,16 @@ fn submit_frame(
     } else {
         submission
     };
+    let rate = if matches!(runtime.graphics, RasterPort::Local(_)) {
+        super::ui_frame_rate(runtime)
+    } else {
+        crate::FrameRateHint::Display
+    };
     match &mut runtime.graphics {
         RasterPort::Local(graphics) => {
             let completion = raster_frame(graphics, submission, false, || {
                 if let Some(token) = runtime.scheduler.prepare_next() {
-                    runtime.vsync.request_frame(token);
+                    runtime.vsync.request_frame_with_rate(token, rate);
                 }
             });
             finish_raster_frame(runtime, completion, false)
@@ -228,7 +312,10 @@ fn submit_frame(
                 runtime,
                 compositor_epoch.is_none()
                     && again
-                    && runtime.frames.in_flight < FramePipeline::DEPTH,
+                    && runtime.frames.in_flight
+                        < runtime.frames.depth(
+                            runtime.interaction.is_some() || runtime.input.has_pointer_activity(),
+                        ),
                 false,
             ))
         }
@@ -302,7 +389,18 @@ fn finish_raster_frame(
         output,
         surface,
         retry_at,
+        raster_work,
     } = completion;
+    if split && submission.revision == runtime.revision {
+        runtime.frames.observe(
+            submission.time.interval_ms,
+            (submission.ui_work + raster_work).as_secs_f64() * 1_000.0,
+            submission.again && output.shown,
+            submission.interacting
+                || runtime.interaction.is_some()
+                || runtime.input.has_pointer_activity(),
+        );
+    }
     if !activated && output.gpu_pending {
         schedule_gpu_poll(runtime);
     }
@@ -372,14 +470,23 @@ fn finish_raster_frame(
         return Ok(false);
     }
     if split
+        && !waiting
         && !runtime.input.is_paused()
+        && runtime.frames.in_flight
+            < runtime
+                .frames
+                .depth(runtime.interaction.is_some() || runtime.input.has_pointer_activity())
+        && runtime.frames.pending.as_ref().is_some_and(|pending| {
+            runtime.interaction.is_none() || pending.interaction == runtime.interaction
+        })
         && let Some(pending) = runtime.frames.pending.take()
         && pending.revision == runtime.revision
         && let RasterPort::Remote(slot) = &runtime.graphics
     {
         post_raster_frame(slot, &runtime.inbox, &mut runtime.frames, *pending)?;
     }
-    let again = (waiting || output.again) && !runtime.input.is_paused();
+    let again =
+        (waiting || output.again || runtime.frames.pending.is_some()) && !runtime.input.is_paused();
     if split {
         refresh_wake(runtime);
         if again {
@@ -528,7 +635,6 @@ fn run_session(
                 if let Some(tree) = output.layers.as_ref().or(runtime.latest.as_ref()) {
                     hub.note_layers(runtime.frame_number, tree);
                 }
-                hub.refresh_inspector(!output.again, || session.inspector_snapshot());
             }
             #[cfg(any(debug_assertions, feature = "devtools-server"))]
             let reads_runtime = runtime
@@ -550,9 +656,12 @@ fn run_session(
                     .is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(1))
             {
                 runtime.last_runtime_sample = Some(Instant::now());
-                let memory = (counters || reads_runtime)
-                    .then(|| session.js_memory_detail())
-                    .flatten();
+                let recording = runtime
+                    .telemetry
+                    .as_deref()
+                    .is_some_and(crate::diagnostics::TelemetryHub::recording);
+                let needs_heap = reads_runtime || recording;
+                let memory = needs_heap.then(|| session.js_memory_detail()).flatten();
                 if counters {
                     runtime_sample = session.runtime_counters().map(|mut sample| {
                         sample.heap_bytes = memory
@@ -734,7 +843,9 @@ fn phase_name(phase: engine::input::Phase) -> &'static str {
 
 fn input_kind(event: &engine::session::InputEvent) -> &'static str {
     match event {
-        engine::session::InputEvent::Key(_) | engine::session::InputEvent::Back => "key",
+        engine::session::InputEvent::Key(_)
+        | engine::session::InputEvent::KeyUp(_)
+        | engine::session::InputEvent::Back => "key",
         engine::session::InputEvent::Text(_) | engine::session::InputEvent::Paste { .. } => "text",
         engine::session::InputEvent::Composing(_) | engine::session::InputEvent::DismissIme(_) => {
             "ime"
@@ -762,6 +873,7 @@ fn apply_session_updates(runtime: &mut UiHost, output: &mut FrameOutput) -> bool
         crate::ime::publish_update(&update, &runtime.services);
     }
     if let Some(patch) = output.semantics.take() {
+        let started = Instant::now();
         let _trace = tracing::debug_span!(target: "impasto::frame", "accessibility").entered();
         let services = runtime.services.borrow();
         let projection = runtime
@@ -769,6 +881,9 @@ fn apply_session_updates(runtime: &mut UiHost, output: &mut FrameOutput) -> bool
             .get_or_insert_with(|| crate::semantics::Projection::new(patch.root));
         if let Some(nodes) = projection.apply(&patch, services.semantics_include_platform_views()) {
             services.semantics(nodes);
+        }
+        if let Some(phases) = &mut output.phases {
+            phases.accessibility_ms += elapsed_ms(started);
         }
     }
     if let Some(placements) = output.platform_views.take() {

@@ -87,9 +87,20 @@ fn fs_solid(in: SolidOut) -> @location(0) vec4<f32> {
     return color * clip_coverage(in.position.xy);
 }
 
+struct MeshOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) local_coverage: vec3<f32>,
+    @location(1) @interpolate(flat) paint_index: u32,
+};
+
 @vertex
-fn vs_mesh(@location(0) vertex: vec3<f32>, data: RectVertex) -> VertexOut {
-    return vertex_out(data, vertex);
+fn vs_mesh(
+    @location(0) vertex: vec3<f32>,
+    @location(1) paint_slot: u32,
+    @location(2) paint_range: vec2<u32>,
+) -> MeshOut {
+    return MeshOut(view.transform * vec4(vertex.xy, 0.0, 1.0), vertex,
+        paint_range.x + (paint_slot - paint_range.y));
 }
 
 fn erf(x: f32) -> f32 {
@@ -343,10 +354,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 }
 
 @fragment
-fn fs_mesh(in: VertexOut) -> @location(0) vec4<f32> {
-    var color = in.color;
-    if ((u32(in.shape.w) & 1u) != 0u) {
-        color = paint_gradient(load_paint(in.paint_index), in.local_coverage.xy, in.color) * in.opacity;
+fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
+    let brush = load_paint(in.paint_index);
+    var color = brush.corners;
+    if brush.gradient.w != 0.0 {
+        color = paint_gradient(brush, in.local_coverage.xy, color);
     }
     return color * in.local_coverage.z * clip_coverage(in.position.xy);
 }

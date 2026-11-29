@@ -13,7 +13,6 @@ use crate::runtime_effect::EffectParams;
 
 pub(super) struct TextureGroup {
     group: wgpu::BindGroup,
-    pub used: bool,
     pub backdrops: [bool; MAX_SHADER_TEXTURES],
 }
 
@@ -105,6 +104,7 @@ impl Frame<'_> {
             self.flush_target(&target.view);
         }
         self.read_mask(target, clip);
+        self.track_main_write(target, area);
         self.record(
             target,
             DrawPipeline::Runtime(pipeline),
@@ -115,6 +115,7 @@ impl Frame<'_> {
             clip.scissor,
             6,
         )?;
+        self.compositor.render_stats.shader_effect_passes += 1;
         if measuring {
             self.pending_pass(target).shader = Some(id);
         }
@@ -132,6 +133,12 @@ impl Frame<'_> {
         backdrops: [bool; MAX_SHADER_TEXTURES],
     ) -> wgpu::BindGroup {
         let compositor = &mut self.compositor;
+        const MAX_TEXTURE_GROUPS: usize = 128;
+        if compositor.runtime_texture_groups.len() >= MAX_TEXTURE_GROUPS
+            && !compositor.runtime_texture_groups.contains_key(&views)
+        {
+            compositor.runtime_texture_groups.clear();
+        }
         let cached = compositor
             .runtime_texture_groups
             .entry(views)
@@ -149,11 +156,9 @@ impl Frame<'_> {
                             wgpu::BindingResource::Sampler(&compositor.linear),
                         ],
                     ),
-                    used: false,
                     backdrops,
                 }
             });
-        cached.used = true;
         cached.group.clone()
     }
 }

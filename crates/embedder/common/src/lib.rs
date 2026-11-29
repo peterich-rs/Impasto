@@ -122,6 +122,10 @@ pub enum Presented {
 
 pub trait Services: Send {
     fn font(&self, family: &str) -> Option<&[u8]>;
+    /// Application name supplied by the platform bundle, when available.
+    fn app_display_name(&self) -> Option<&str> {
+        None
+    }
     /// The current task's small saved-state snapshot, when the platform provides one.
     fn restoration(&self) -> Option<Restoration> {
         None
@@ -188,16 +192,46 @@ pub trait Surface {
     }
 }
 
-/// Preferred display cadence for a compositor-owned frame.
+/// Preferred display cadence for a UI or compositor frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FrameRateHint {
-    /// Use the display's interactive rate.
+    /// Prefer the display maximum with a high minimum for active interaction.
+    Interactive,
+    /// Use the platform's usual display cadence.
     #[default]
     Display,
     /// Prefer 60 frames per second.
     Hz60,
     /// Prefer 30 frames per second.
     Hz30,
+    /// Request infrequent redraws at up to 24 Hz.
+    Low,
+}
+
+impl FrameRateHint {
+    /// Minimum, maximum and preferred rates for a variable-refresh display.
+    pub fn range(self, display_maximum: f32) -> [f32; 3] {
+        let display_maximum = display_maximum.max(1.0);
+        let (minimum, maximum): (f32, f32) = match self {
+            Self::Interactive => (80.0, display_maximum),
+            Self::Display => (24.0, display_maximum),
+            Self::Hz60 => (30.0, 60.0),
+            Self::Hz30 => (24.0, 30.0),
+            Self::Low => (10.0, 24.0),
+        };
+        let maximum = maximum.min(display_maximum);
+        [minimum.min(maximum), maximum, maximum]
+    }
+
+    pub(crate) fn priority(self) -> u8 {
+        match self {
+            Self::Low => 0,
+            Self::Hz30 => 1,
+            Self::Hz60 => 2,
+            Self::Display => 3,
+            Self::Interactive => 4,
+        }
+    }
 }
 
 pub trait Vsync: Send + Sync {

@@ -189,41 +189,31 @@ impl Frame<'_> {
             for draw in &scope.draws {
                 match draw {
                     Draw::Rects(run) => {
-                        let mut rects = run.rects.clone();
-                        for rect in &mut rects {
-                            rect.gradient_b[3] *= group.opacity;
-                        }
-                        self.rects(target, transform, &coverage, &rects, run.stops())?;
+                        self.rect_batch_from_paint(
+                            target,
+                            transform,
+                            &coverage,
+                            (&run.rects, run.stops()),
+                            group.opacity,
+                        )?;
                     }
                     Draw::Images {
                         source, instances, ..
                     } => {
                         if let Some(image) = self.scene.textures.get(source) {
-                            let mut quads = instances.clone();
-                            for quad in &mut quads {
-                                quad.color = quad.color.map(|channel| channel * group.opacity);
-                            }
                             self.images(
                                 target,
                                 transform,
                                 &coverage,
-                                &quads,
+                                instances,
                                 ImageSource::External(image),
                                 BlendKey::SrcOver,
+                                group.opacity,
                             )?;
                         }
                     }
                     Draw::Glyphs(glyphs) => {
-                        let mut quads = glyphs.clone();
-                        for glyph in &mut quads {
-                            glyph.color = glyph.color.map(|bits| {
-                                half::f16::from_f32(
-                                    half::f16::from_bits(bits).to_f32() * group.opacity,
-                                )
-                                .to_bits()
-                            });
-                        }
-                        self.glyphs(target, transform, &coverage, &quads)?;
+                        self.glyphs(target, transform, &coverage, glyphs, group.opacity)?;
                     }
                     _ => return Err(Status::BadScene),
                 }
@@ -234,7 +224,7 @@ impl Frame<'_> {
 }
 
 fn can_fold_opacity(scopes: &[Scope], expected_groups: usize, origin: Affine, scale: f32) -> bool {
-    let mut bounds = Vec::new();
+    let mut bounds = smallvec::SmallVec::<[[f32; 4]; 32]>::new();
     for scope in scopes.iter().filter(|scope| !scope.draws.is_empty()) {
         if scope.state.groups.len() != expected_groups {
             return false;

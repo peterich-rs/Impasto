@@ -44,6 +44,8 @@ pub struct DriverSet {
     free_scrolls: Vec<u32>,
     events: Vec<DriverEvent>,
     pending: bool,
+    dirty: bool,
+    geometry_epoch: Option<(u64, u64)>,
 }
 
 impl DriverSet {
@@ -68,7 +70,9 @@ impl DriverSet {
     }
 
     pub fn list_release(&mut self, id: DriverId) -> bool {
-        release(&mut self.lists, &mut self.free_lists, id)
+        let removed = release(&mut self.lists, &mut self.free_lists, id);
+        self.dirty |= removed;
+        removed
     }
 
     pub fn list_bind(&mut self, id: DriverId, nodes: ListNodes) -> bool {
@@ -76,6 +80,7 @@ impl DriverSet {
             return false;
         };
         driver.bind(nodes);
+        self.dirty = true;
         true
     }
 
@@ -90,6 +95,7 @@ impl DriverSet {
             return false;
         };
         driver.configure(estimate, overscan, blocked);
+        self.dirty = true;
         true
     }
 
@@ -114,6 +120,7 @@ impl DriverSet {
             return false;
         };
         driver.end_items();
+        self.dirty = true;
         true
     }
 
@@ -122,6 +129,7 @@ impl DriverSet {
             return false;
         };
         driver.note_row(key, node);
+        self.dirty = true;
         true
     }
 
@@ -134,7 +142,9 @@ impl DriverSet {
     }
 
     pub fn scroll_release(&mut self, id: DriverId) -> bool {
-        release(&mut self.scrolls, &mut self.free_scrolls, id)
+        let removed = release(&mut self.scrolls, &mut self.free_scrolls, id);
+        self.dirty |= removed;
+        removed
     }
 
     pub fn scroll_bind(
@@ -148,6 +158,7 @@ impl DriverSet {
             return false;
         };
         controller.bind(viewport, content, tree);
+        self.dirty = true;
         true
     }
 
@@ -177,6 +188,7 @@ impl DriverSet {
                 generation: parent.generation,
             }),
         );
+        self.dirty = true;
         let Some(viewport) = controller.viewport() else {
             return true;
         };
@@ -259,6 +271,13 @@ impl DriverSet {
 
     pub fn tick(&mut self, tree: &mut Tree) {
         let pending = tree.take_refresh();
+        let epoch = tree.scroll_driver_epoch();
+        if pending.is_empty() && !self.pending && !self.dirty && self.geometry_epoch == Some(epoch)
+        {
+            return;
+        }
+        self.dirty = false;
+        self.geometry_epoch = Some(epoch);
         let mut refresh = Vec::new();
         for id in pending {
             if let Some(driver) = self.driver_for_scroll(id) {
@@ -332,7 +351,9 @@ impl DriverSet {
         for driver in self.lists.iter().filter_map(|entry| entry.value.as_ref()) {
             if let Some(node) = driver.viewport() {
                 let window = driver.compositor_window(tree);
-                tree.list_compositor_windows.insert(node, window);
+                if tree.list_compositor_windows.insert(node, window) != Some(window) {
+                    tree.canvas_geometry_changed();
+                }
             }
         }
     }

@@ -728,3 +728,141 @@ fn widened_layer_button_shifts_and_repaints_adjacent_sibling() -> Result<(), cra
     assert_eq!(copy_x_after, tree.rect(tool2)?.x);
     Ok(())
 }
+
+#[test]
+fn paint_slot_child_run_updates_origin_when_ancestor_moves() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    tree.set_viewport(0.0, 0.0, 700.0, 200.0)?;
+    let root = tree.row(0.0)?;
+    let left = tree.sized(400.0, 200.0)?;
+    let right = tree.column(0.0)?;
+    tree.set_size(right, 300.0, 200.0)?;
+    let button = tree.decorated([30, 50, 90, 255], 4.0)?;
+    tree.set_size(button, 120.0, 28.0)?;
+    let label = tree.text("Breakdown", 12.0, [100, 180, 255, 255])?;
+    tree.add_child(button, label)?;
+    tree.add_child(right, button)?;
+    tree.add_child(root, left)?;
+    tree.add_child(root, right)?;
+    tree.layout()?;
+    tree.record_layers()?;
+    let _ = tree.take_scene_delta();
+    tree.clear_paint();
+
+    // Promote button into retained paint_nodes (uses_paint_slot(button) == true).
+    let mut patch = crate::style::Patch::new();
+    patch.set(crate::style::Property::BackgroundColor(
+        crate::style::PaintColor::rgba([40, 60, 110, 255]),
+    ))?;
+    tree.patch_style(button, patch)?;
+    tree.record_layers()?;
+    let _ = tree.take_scene_delta();
+    tree.clear_paint();
+
+    let label_picture_id = crate::tree::picture_id::self_picture_id(label);
+    let initial = tree.layer_tree();
+    let initial_slot_x = initial
+        .layers
+        .iter()
+        .find_map(|layer| match &layer.kind {
+            crate::scene::LayerKind::Paint(slot) => Some(slot.bounds[0]),
+            _ => None,
+        })
+        .expect("initial PaintSlot");
+    assert_eq!(initial_slot_x, 400.0);
+    assert_eq!(
+        initial
+            .picture(label_picture_id)
+            .expect("initial label picture")
+            .origin
+            .0,
+        400.0
+    );
+
+    // Move right pane left by 100px without changing button's local geometry.
+    tree.set_size(left, 300.0, 200.0)?;
+    tree.set_size(right, 400.0, 200.0)?;
+    tree.layout()?;
+    tree.record_layers()?;
+
+    let updated = tree.layer_tree();
+    let updated_slot_x = updated
+        .layers
+        .iter()
+        .find_map(|layer| match &layer.kind {
+            crate::scene::LayerKind::Paint(slot) => Some(slot.bounds[0]),
+            _ => None,
+        })
+        .expect("updated PaintSlot");
+    assert_eq!(updated_slot_x, 300.0);
+    assert_eq!(
+        updated
+            .picture(label_picture_id)
+            .expect("updated label picture")
+            .origin
+            .0,
+        300.0
+    );
+    let delta = tree.take_scene_delta().expect("scene delta after resize");
+    assert_eq!(delta.changes, crate::scene::SceneChanges::Topology);
+    let picture_layer = updated
+        .layers
+        .iter()
+        .position(|layer| matches!(layer.kind, crate::scene::LayerKind::Picture { picture } if picture == label_picture_id))
+        .expect("picture layer");
+    assert!(
+        delta
+            .inserted_or_changed
+            .iter()
+            .any(|id| id.0 as usize == picture_layer),
+        "delta must mark moved picture layer dirty"
+    );
+    Ok(())
+}
+
+#[test]
+fn cached_scroll_picture_updates_origin_when_ancestor_moves() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    tree.set_viewport(0.0, 0.0, 700.0, 200.0)?;
+    let root = tree.row(0.0)?;
+    let left = tree.sized(400.0, 200.0)?;
+    let right = tree.column(0.0)?;
+    tree.set_size(right, 300.0, 200.0)?;
+    let scroll = tree.scroll()?;
+    tree.set_size(scroll, 200.0, 100.0)?;
+    let text = tree.text("Scrolled", 12.0, [255, 255, 255, 255])?;
+    tree.add_child(scroll, text)?;
+    tree.add_child(right, scroll)?;
+    tree.add_child(root, left)?;
+    tree.add_child(root, right)?;
+    tree.layout()?;
+    tree.record_layers()?;
+    let _ = tree.take_scene_delta();
+    tree.clear_paint();
+
+    let scroll_picture_id = crate::tree::picture_id::child_picture_id(scroll);
+    assert_eq!(
+        tree.layer_tree()
+            .picture(scroll_picture_id)
+            .expect("initial scroll picture")
+            .origin
+            .0,
+        400.0
+    );
+
+    // Move right pane left by 100px without changing scroll's local geometry.
+    tree.set_size(left, 300.0, 200.0)?;
+    tree.set_size(right, 400.0, 200.0)?;
+    tree.layout()?;
+    tree.record_layers()?;
+
+    assert_eq!(
+        tree.layer_tree()
+            .picture(scroll_picture_id)
+            .expect("updated scroll picture")
+            .origin
+            .0,
+        300.0
+    );
+    Ok(())
+}

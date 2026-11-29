@@ -1,5 +1,24 @@
 //! Accessibility tree produced from a laid-out render tree.
 
+/// How much of the scene the platform currently subscribes to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SemanticsMode {
+    #[default]
+    Off,
+    AutofillOnly,
+    Full,
+}
+
+impl SemanticsMode {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::AutofillOnly => "AutofillOnly",
+            Self::Full => "Full",
+        }
+    }
+}
+
 use crate::geometry::{NodeId, Rect};
 
 /// Stable id for one semantics node. The value is [`NodeId::to_raw`].

@@ -41,9 +41,7 @@ struct Active {
     window: ListWindow,
     surface: Option<SurfaceId>,
     retry_at: Option<i64>,
-    requested_rate: FrameRateHint,
-    candidate_rate: FrameRateHint,
-    rate_frames: u8,
+    cadence: FrameCadence,
 }
 
 enum ListWindow {
@@ -63,49 +61,58 @@ struct Plan {
     hub: Option<Arc<crate::diagnostics::DiagnosticsHub>>,
 }
 
-impl Active {
-    fn frame_rate(&mut self, target_ms: f64) -> FrameRateHint {
-        let hint = frame_rate(&self.plan.tree.tracks, target_ms);
-        if hint != self.candidate_rate {
-            self.candidate_rate = hint;
-            self.rate_frames = 0;
+#[derive(Default)]
+pub(super) struct FrameCadence {
+    requested: FrameRateHint,
+    candidate: FrameRateHint,
+    frames: u8,
+}
+
+impl FrameCadence {
+    pub(super) fn update(&mut self, hint: FrameRateHint) -> FrameRateHint {
+        if hint != self.candidate {
+            self.candidate = hint;
+            self.frames = 0;
         }
-        self.rate_frames = self.rate_frames.saturating_add(1);
-        if hint != self.requested_rate && (hint == FrameRateHint::Display || self.rate_frames >= 3)
+        self.frames = self.frames.saturating_add(1);
+        if hint != self.requested
+            && (hint.priority() > self.requested.priority() || self.frames >= 3)
         {
-            self.requested_rate = hint;
+            self.requested = hint;
             tracing::event!(
-                name: "compositor_cadence",
-                target: "impasto::compositor",
+                name: "frame_cadence",
+                target: "impasto::frame",
                 tracing::Level::DEBUG,
                 trace_event = true,
                 cadence = ?hint
             );
         }
-        self.requested_rate
+        self.requested
     }
 }
 
-fn frame_rate(tracks: &[CompositorTrack], target_ms: f64) -> FrameRateHint {
+pub(super) fn frame_rate(tracks: &[CompositorTrack], target_ms: f64) -> FrameRateHint {
     if tracks.is_empty() {
         return FrameRateHint::Display;
     }
-    let mut rate = FrameRateHint::Hz30;
-    for track in tracks {
-        let velocity = track.speed(target_ms);
-        match track.prop {
-            CompositorProp::ScrollX | CompositorProp::ScrollY if velocity < 80.0 => {
-                rate = FrameRateHint::Hz60;
-            }
-            CompositorProp::Opacity if velocity.is_finite() => {
-                if velocity > 90.0 {
-                    rate = FrameRateHint::Hz60;
+    tracks
+        .iter()
+        .map(|track| {
+            let velocity = track.speed(target_ms);
+            match track.prop {
+                CompositorProp::ScrollX | CompositorProp::ScrollY if velocity < 24.0 => {
+                    FrameRateHint::Hz30
                 }
+                CompositorProp::ScrollX | CompositorProp::ScrollY if velocity < 160.0 => {
+                    FrameRateHint::Hz60
+                }
+                CompositorProp::Opacity if velocity <= 0.9 => FrameRateHint::Hz30,
+                CompositorProp::Opacity => FrameRateHint::Hz60,
+                _ => FrameRateHint::Interactive,
             }
-            _ => return FrameRateHint::Display,
-        }
-    }
-    rate
+        })
+        .max_by_key(|rate| rate.priority())
+        .unwrap_or_default()
 }
 
 impl CompositorMode {
@@ -127,9 +134,10 @@ impl CompositorMode {
             window: ListWindow::Idle,
             surface,
             retry_at: None,
-            requested_rate: FrameRateHint::Display,
-            candidate_rate: FrameRateHint::Display,
-            rate_frames: 0,
+            cadence: FrameCadence {
+                requested: FrameRateHint::Interactive,
+                ..FrameCadence::default()
+            },
         });
         self.expected.store(token.0, Ordering::Release);
         token
@@ -270,7 +278,9 @@ impl CompositorMode {
             run.retry_at = completion.retry_at;
             if output.shown {
                 run.last_vsync = Some(time);
-                rate = run.frame_rate(time.target_ms);
+                rate = run
+                    .cadence
+                    .update(frame_rate(&run.plan.tree.tracks, time.target_ms));
                 if !snapshot.samples.is_empty() {
                     run.latest = Some(Arc::new(snapshot));
                 }
@@ -506,6 +516,8 @@ impl Plan {
             number: next_frame_number(),
             time,
             frame_started,
+            ui_work: std::time::Duration::ZERO,
+            interacting: false,
             schedule,
             telemetry,
             runtime_sample: None,
@@ -583,7 +595,9 @@ pub(super) fn activate(runtime: &mut UiHost, completion: &RasterCompletion) -> b
     );
     runtime.compositor_generation = Some(token.0);
     refresh_wake(runtime);
-    runtime.vsync.request_frame(token);
+    runtime
+        .vsync
+        .request_frame_with_rate(token, FrameRateHint::Interactive);
     true
 }
 

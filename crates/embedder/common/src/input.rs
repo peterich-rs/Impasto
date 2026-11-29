@@ -204,6 +204,14 @@ impl Input {
         true
     }
 
+    pub(crate) fn has_pointer_activity(&self) -> bool {
+        !self.active.is_empty()
+            || matches!(
+                self.events.back(),
+                Some(FrameInput::Pointer(_) | FrameInput::PointerMoves { .. })
+            )
+    }
+
     pub fn is_paused(&self) -> bool {
         self.paused
     }

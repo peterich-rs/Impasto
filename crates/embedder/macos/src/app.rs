@@ -3,8 +3,9 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use embedder::{
     Boot, BootError, Command, Launch as EmbedderLaunch, Link, NativePtr, Poster, Services,
@@ -23,16 +24,18 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSDictionary, NSDistributedNotificationCenter, NSLocale,
-    NSNotFound, NSNotification, NSNotificationSuspensionBehavior, NSPoint, NSRange, NSRect,
-    NSString, NSUInteger, NSURL,
+    NSArray, NSAttributedString, NSDictionary, NSDistributedNotificationCenter,
+    NSKeyValueObservingOptions, NSLocale, NSNotFound, NSNotification,
+    NSNotificationSuspensionBehavior, NSNumber, NSPoint, NSRange, NSRect, NSString, NSUInteger,
+    NSURL,
 };
 
 use crate::text_client::Marked;
+use objc2_foundation::NSObjectNSKeyValueObserverRegistration;
 use objc2_quartz_core::{CALayer, CAMetalLayer};
 
 use crate::menu;
-use crate::pointer::{PointerSample, pointer_event, scene_f32};
+use crate::pointer::{PointerSample, pointer_event, scene_f32, wheel_delta, wheel_zoom_delta};
 use crate::surface::MetalSurface;
 use crate::vsync::DisplayLink;
 use engine::input::{Button, Modifiers, Phase, PointerEvent, ScrollPhase};
@@ -98,12 +101,140 @@ fn shortcut_character(event: &NSEvent) -> Option<char> {
     Some(ch)
 }
 
+const AX_QUERY_LEASE: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct AccessibilityDemand {
+    subscribed: bool,
+    expires: Option<Instant>,
+}
+
+#[derive(Clone)]
+struct AccessibilitySubscription {
+    poster: Poster,
+    demand: Arc<Mutex<AccessibilityDemand>>,
+}
+
+impl AccessibilitySubscription {
+    fn refresh(&self) {
+        let workspace = NSWorkspace::sharedWorkspace();
+        let system = workspace.isVoiceOverEnabled() || workspace.isSwitchControlEnabled();
+        let mut demand = self
+            .demand
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let enabled = system || demand.expires.is_some();
+        if std::mem::replace(&mut demand.subscribed, enabled) != enabled {
+            self.poster.post(Command::SemanticsEnabled(enabled));
+        }
+    }
+
+    fn queried(&self) {
+        let start_timer = self
+            .demand
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .expires
+            .replace(Instant::now() + AX_QUERY_LEASE)
+            .is_none();
+        self.refresh();
+        if start_timer {
+            self.schedule_expiry(AX_QUERY_LEASE);
+        }
+    }
+
+    fn schedule_expiry(&self, delay: Duration) {
+        let subscription = self.clone();
+        dispatch_main_after(
+            delay,
+            Box::new(move || {
+                let remaining = {
+                    let mut demand = subscription
+                        .demand
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    demand.expires.and_then(|expires| {
+                        let remaining = expires.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            demand.expires = None;
+                            None
+                        } else {
+                            Some(remaining)
+                        }
+                    })
+                };
+                if let Some(remaining) = remaining {
+                    subscription.schedule_expiry(remaining);
+                } else {
+                    subscription.refresh();
+                }
+            }),
+        );
+    }
+}
+
+const AX_WORKSPACE_KEYS: [&str; 2] = ["voiceOverEnabled", "switchControlEnabled"];
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[ivars = AccessibilitySubscription]
+    struct AccessibilityObserver;
+
+    // SAFETY: NSObject provides the required protocol methods.
+    unsafe impl NSObjectProtocol for AccessibilityObserver {}
+
+    impl AccessibilityObserver {
+        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+        fn observed(
+            &self,
+            _key: Option<&NSString>,
+            _object: Option<&AnyObject>,
+            _change: Option<&NSDictionary<NSString, AnyObject>>,
+            _context: *mut c_void,
+        ) {
+            let subscription = self.ivars().clone();
+            on_main(Box::new(move || subscription.refresh()));
+        }
+    }
+);
+
+impl AccessibilityObserver {
+    fn watch(subscription: AccessibilitySubscription) -> Retained<Self> {
+        let observer = Self::alloc().set_ivars(subscription);
+        // SAFETY: The observer inherits NSObject's designated initializer.
+        let observer: Retained<Self> = unsafe { msg_send![super(observer), init] };
+        let workspace = NSWorkspace::sharedWorkspace();
+        for key in AX_WORKSPACE_KEYS {
+            // SAFETY: Both keys are documented as KVO-observable on NSWorkspace.
+            // The observer stays retained until both registrations are removed.
+            unsafe {
+                workspace.addObserver_forKeyPath_options_context(
+                    &observer,
+                    &NSString::from_str(key),
+                    NSKeyValueObservingOptions::empty(),
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+        observer
+    }
+
+    fn unwatch(&self) {
+        let workspace = NSWorkspace::sharedWorkspace();
+        for key in AX_WORKSPACE_KEYS {
+            // SAFETY: These are exactly the two registrations installed by watch.
+            unsafe { workspace.removeObserver_forKeyPath(self, &NSString::from_str(key)) };
+        }
+    }
+}
+
 struct ContentIvars {
     poster: Poster,
     wants_ime: Cell<bool>,
     marked: RefCell<Marked>,
     tracking: RefCell<Option<Retained<NSTrackingArea>>>,
     a11y: crate::a11y::A11yHost,
+    accessibility: AccessibilitySubscription,
 }
 
 define_class!(
@@ -245,7 +376,22 @@ define_class!(
 
         #[unsafe(method_id(accessibilityChildren))]
         fn accessibility_children(&self) -> Retained<NSArray<crate::a11y::A11yNode>> {
+            self.ivars().accessibility.queried();
             self.ivars().a11y.root_children()
+        }
+
+        #[unsafe(method_id(accessibilityHitTest:))]
+        fn accessibility_hit_test(&self, point: NSPoint) -> Option<Retained<AnyObject>> {
+            self.ivars().accessibility.queried();
+            // SAFETY: AppKit's inherited hit test takes a point in screen coordinates.
+            unsafe { msg_send![super(self), accessibilityHitTest: point] }
+        }
+
+        #[unsafe(method_id(accessibilityFocusedUIElement))]
+        fn accessibility_focused_element(&self) -> Option<Retained<AnyObject>> {
+            self.ivars().accessibility.queried();
+            // SAFETY: AppKit's inherited focus query returns an optional accessibility object.
+            unsafe { msg_send![super(self), accessibilityFocusedUIElement] }
         }
 
         #[unsafe(method(copy:))]
@@ -290,17 +436,19 @@ define_class!(
             self.interpretKeyEvents(&events);
         }
 
+        #[unsafe(method(keyUp:))]
+        fn key_up(&self, event: &NSEvent) {
+            if let Some(ch) = shortcut_character(event) {
+                let modifiers = modifiers_of(event);
+                self.post_edits(vec![InputEvent::KeyUp(engine::session::KeyPress {
+                    key: Key::Char(ch), shift: modifiers.contains(Modifiers::SHIFT), modifiers,
+                })]);
+            }
+        }
+
         #[unsafe(method(magnifyWithEvent:))]
         fn magnify_with_event(&self, event: &NSEvent) {
-            let local = self.convertPoint_fromView(event.locationInWindow(), None);
-            let (x, y) =
-                crate::pointer::scene_point(local.x, local.y, self.bounds().size.height);
-            self.ivars().poster.post(Command::Pointer(PointerEvent::zoom(
-                x,
-                y,
-                event.timestamp() * 1000.0,
-                scene_f32(event.magnification()),
-            )));
+            self.enqueue_zoom(event, scene_f32(event.magnification()));
         }
 
         #[unsafe(method(mouseDown:))]
@@ -355,7 +503,13 @@ define_class!(
 
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
-            self.enqueue(Phase::Wheel, event, Button::None);
+            let modifiers = event.modifierFlags();
+            if modifiers.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control) {
+                let dy = wheel_delta(event.scrollingDeltaY(), event.hasPreciseScrollingDeltas());
+                self.enqueue_zoom(event, wheel_zoom_delta(dy, event.isDirectionInvertedFromDevice()));
+            } else {
+                self.enqueue(Phase::Wheel, event, Button::None);
+            }
         }
     }
 );
@@ -363,6 +517,10 @@ define_class!(
 impl ContentView {
     fn new(mtm: MainThreadMarker, frame: CGRect, poster: Poster) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ContentIvars {
+            accessibility: AccessibilitySubscription {
+                poster: poster.clone(),
+                demand: Arc::default(),
+            },
             poster,
             wants_ime: Cell::new(false),
             marked: RefCell::new(Marked::default()),
@@ -418,21 +576,34 @@ impl ContentView {
         }));
     }
 
+    fn enqueue_zoom(&self, event: &NSEvent, delta: f32) {
+        if !delta.is_finite() {
+            return;
+        }
+        let scale = delta.exp().clamp(0.1, 10.0);
+        if scale != 1.0 {
+            let local = self.convertPoint_fromView(event.locationInWindow(), None);
+            let (x, y) = crate::pointer::scene_point(local.x, local.y, self.bounds().size.height);
+            self.ivars()
+                .poster
+                .post(Command::Pointer(PointerEvent::zoom(
+                    x,
+                    y,
+                    event.timestamp() * 1000.0,
+                    scale,
+                )));
+        }
+    }
+
     fn enqueue(&self, phase: Phase, event: &NSEvent, button: Button) {
         let local = self.convertPoint_fromView(event.locationInWindow(), None);
         let height = self.bounds().size.height;
         let modifiers = modifiers_of(event);
         let (dx, dy, scroll_phase) = if phase == Phase::Wheel {
-            // AppKit reports precise deltas in points and coarse deltas in lines.
-            const WHEEL_LINE_POINTS: f64 = 40.0;
-            let scale = if event.hasPreciseScrollingDeltas() {
-                1.0
-            } else {
-                WHEEL_LINE_POINTS
-            };
+            let precise = event.hasPreciseScrollingDeltas();
             (
-                scene_f32(-event.scrollingDeltaX() * scale),
-                scene_f32(-event.scrollingDeltaY() * scale),
+                wheel_delta(event.scrollingDeltaX(), precise),
+                wheel_delta(event.scrollingDeltaY(), precise),
                 scroll_phase_of(event.phase(), event.momentumPhase()),
             )
         } else {
@@ -574,10 +745,12 @@ struct HostState {
     window: Retained<NSWindow>,
     layer: Retained<CAMetalLayer>,
     surface: Cell<Option<embedder::SurfaceId>>,
+    vsync: Arc<DisplayLink>,
     link: Link,
     /// `--url` at process start. `set_launch_url` does not overwrite this copy.
     initial_url: Option<String>,
     native: RefCell<Option<crate::native::Host>>,
+    accessibility: AccessibilitySubscription,
     detached: Cell<bool>,
     launched: Cell<bool>,
 }
@@ -628,6 +801,11 @@ define_class!(
             self.detach();
         }
 
+        #[unsafe(method(applicationDidChangeScreenParameters:))]
+        fn display_parameters_changed(&self, _notification: &NSNotification) {
+            self.refresh_display();
+        }
+
         #[unsafe(method(applicationDidBecomeActive:))]
         fn did_become_active(&self, _notification: &NSNotification) {
             self.ivars()
@@ -657,6 +835,7 @@ define_class!(
         #[unsafe(method(themeChanged:))]
         fn theme_changed(&self, _notification: &NSNotification) {
             self.post_settings();
+            self.ivars().accessibility.refresh();
         }
 
         #[unsafe(method(applicationDidReceiveMemoryWarning:))]
@@ -678,6 +857,12 @@ define_class!(
             self.post_metrics();
         }
 
+        #[unsafe(method(windowDidChangeScreen:))]
+        fn window_did_change_screen(&self, _notification: &NSNotification) {
+            self.refresh_display();
+            self.post_metrics();
+        }
+
         #[unsafe(method(windowDidChangeBackingProperties:))]
         fn window_did_change_backing(&self, _notification: &NSNotification) {
             self.post_metrics();
@@ -685,6 +870,7 @@ define_class!(
 
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _notification: &NSNotification) {
+            self.ivars().accessibility.refresh();
             self.ivars().link.post(Command::WindowFocus(true));
         }
 
@@ -795,6 +981,38 @@ impl Host {
         layer.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), size));
         layer.setDrawableSize(CGSize::new(size.width * scale, size.height * scale));
         size
+    }
+
+    fn refresh_display(&self) {
+        let state = self.ivars();
+        state.vsync.attach(&state.window, self.mtm());
+        let screen = state
+            .window
+            .screen()
+            .or_else(|| NSScreen::mainScreen(self.mtm()));
+        let display_id = screen.as_ref().and_then(|screen| {
+            let number = screen
+                .deviceDescription()
+                .objectForKey(&NSString::from_str("NSScreenNumber"))?
+                .downcast::<NSNumber>()
+                .ok()?;
+            Some(number.as_i32())
+        });
+        let refresh_rate = screen.as_ref().and_then(|screen| {
+            if available!(macos = 12.0) {
+                let rate = screen.maximumFramesPerSecond();
+                (rate > 0).then_some(rate as f32)
+            } else {
+                None
+            }
+        });
+        state
+            .link
+            .post(Command::WindowDisplay(engine::session::WindowDisplay {
+                display_id,
+                refresh_rate,
+                features: Vec::new(),
+            }));
     }
 
     fn post_metrics(&self) {
@@ -936,6 +1154,7 @@ fn command_key(selector: &str) -> Option<engine::session::KeyPress> {
 }
 
 struct MacServices {
+    app_display_name: Option<String>,
     font: Vec<u8>,
     ime_view: Arc<AtomicPtr<c_void>>,
 }
@@ -953,6 +1172,10 @@ fn load_source_map(script: &str) -> Option<Arc<String>> {
 }
 
 impl Services for MacServices {
+    fn app_display_name(&self) -> Option<&str> {
+        self.app_display_name.as_deref()
+    }
+
     fn font(&self, family: &str) -> Option<&[u8]> {
         (family == FONT_FAMILY).then_some(self.font.as_slice())
     }
@@ -1167,6 +1390,7 @@ pub fn run(
         font_family: FONT_FAMILY.to_string(),
         launch: embedder_launch,
         services: Box::new(MacServices {
+            app_display_name: crate::window::bundled_app_name(),
             font: font.to_vec(),
             ime_view: Arc::clone(&ime_view),
         }),
@@ -1213,7 +1437,7 @@ pub fn run(
         inspect_dir,
         log_dir: log_directory(),
     };
-    let startup_error = Arc::new(std::sync::Mutex::new(None));
+    let startup_error = Arc::new(Mutex::new(None));
     let link = embedder::start_async(move || Ok(boot), {
         let startup_error = Arc::clone(&startup_error);
         move |result| {
@@ -1258,7 +1482,6 @@ pub fn run(
             false,
         )
     };
-    vsync.attach(&window, mtm);
     window.setTitle(&NSString::from_str(&options.title));
     window.setContentMinSize(CGSize::new(
         options.min_width.unwrap_or(0.0),
@@ -1299,9 +1522,11 @@ pub fn run(
             window,
             layer,
             surface: Cell::new(None),
+            vsync,
             link,
             initial_url,
             native: RefCell::new(Some(native)),
+            accessibility: view.ivars().accessibility.clone(),
             detached: Cell::new(false),
             launched: Cell::new(false),
         },
@@ -1310,8 +1535,12 @@ pub fn run(
         .window
         .setDelegate(Some(ProtocolObject::from_ref(&*host)));
     app.setDelegate(Some(ProtocolObject::from_ref(&*host)));
+    host.refresh_display();
     watch_appearance(&host);
+    let accessibility = AccessibilityObserver::watch(host.ivars().accessibility.clone());
+    host.ivars().accessibility.refresh();
     app.run();
+    accessibility.unwatch();
     host.detach();
     if let Some(error) = startup_error
         .lock()
@@ -1638,7 +1867,7 @@ pub(crate) fn dispatch_main(work: Box<dyn FnOnce() + Send>) {
     }
 }
 
-fn dispatch_main_after(delay: std::time::Duration, work: embedder::Task) {
+fn dispatch_main_after(delay: Duration, work: embedder::Task) {
     let nanos = i64::try_from(delay.as_nanos()).unwrap_or(i64::MAX);
     let context = Box::into_raw(Box::new(work));
     // SAFETY: Dispatch owns the boxed closure until its main-queue callback.

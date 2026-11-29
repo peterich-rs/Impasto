@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,8 +37,11 @@ impl Tree {
         let next_height = height.max(0.0);
         let window_changed = self.style_env.window_width != next_width
             || self.style_env.window_height != next_height;
-        self.style_env.window_width = next_width;
-        self.style_env.window_height = next_height;
+        if window_changed {
+            let env = Rc::make_mut(&mut self.style_env);
+            env.window_width = next_width;
+            env.window_height = next_height;
+        }
         if window_changed {
             self.invalidate_style_deps(crate::style::DepMask::WINDOW);
         }
@@ -411,7 +415,7 @@ impl Tree {
         if !self.node(id)?.is_flex_line() || !self.node(id)?.is_box() {
             return Err(Error::WrongKind);
         }
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         style.gap = Size {
             width: length(gap),
             height: length(gap),
@@ -428,7 +432,7 @@ impl Tree {
         if grow < 0.0 || grow.is_nan() {
             return Err(Error::NegativeGrow);
         }
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         style.flex_grow = grow;
         self.write_style(id, style)
     }
@@ -443,7 +447,7 @@ impl Tree {
         if !self.node(id)?.is_box() {
             return Err(Error::WrongKind);
         }
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         style.padding = padding;
         self.write_style(id, style)
     }
@@ -535,7 +539,7 @@ impl Tree {
     /// Margin on any node, in scene points.
     pub fn set_margin(&mut self, id: NodeId, edges: Edges) -> Result<(), Error> {
         let margin = margin_rect(edges)?;
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         style.margin = margin;
         self.write_style(id, style)
     }
@@ -549,7 +553,7 @@ impl Tree {
                 return Ok(());
             }
         }
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         style.min_size = Size {
             width: length(width),
             height: length(height),
@@ -565,7 +569,7 @@ impl Tree {
         width: AxisSize,
         height: AxisSize,
     ) -> Result<(), Error> {
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         if width != AxisSize::Auto {
             style.min_size.width = axis_dimension(width)?;
         }
@@ -583,7 +587,7 @@ impl Tree {
         width: AxisSize,
         height: AxisSize,
     ) -> Result<(), Error> {
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         if width != AxisSize::Auto {
             style.max_size.width = axis_dimension(width)?;
         }
@@ -597,7 +601,7 @@ impl Tree {
     pub fn set_max_size(&mut self, id: NodeId, width: f32, height: f32) -> Result<(), Error> {
         let width = finite_positive(width)?;
         let height = finite_positive(height)?;
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         style.max_size = Size {
             width: length(width),
             height: length(height),
@@ -611,20 +615,20 @@ impl Tree {
         if shrink < 0.0 {
             return Err(Error::BadNumber);
         }
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         style.flex_shrink = shrink;
         self.write_style(id, style)
     }
 
     pub fn set_basis(&mut self, id: NodeId, basis: f32) -> Result<(), Error> {
         let basis = finite_positive(basis)?;
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         style.flex_basis = length(basis);
         self.write_style(id, style)
     }
 
     pub fn set_align_self(&mut self, id: NodeId, alignment: Alignment) -> Result<(), Error> {
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         style.align_self = Some(align_self(alignment));
         self.write_style(id, style)
     }
@@ -654,6 +658,7 @@ impl Tree {
             }
             node.flags.set(NodeFlags::CULL_PAINT, cull);
         }
+        self.mark_semantics_chain(id);
         self.dirty_picture(id);
         self.mark_paint();
         Ok(())
@@ -690,7 +695,7 @@ impl Tree {
             return Err(Error::WrongKind);
         }
         let (cross, main) = align_axes(alignment);
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         style.align_items = cross;
         style.justify_content = main;
         self.write_style(id, style)
@@ -703,7 +708,7 @@ impl Tree {
             return Err(Error::WrongKind);
         }
         let column = node.is_column_flex();
-        let mut style = node.style.clone();
+        let mut style = node.style.as_ref().clone();
         style.flex_direction = match (column, reverse) {
             (true, true) => FlexDirection::ColumnReverse,
             (true, false) => FlexDirection::Column,
@@ -739,7 +744,7 @@ impl Tree {
             super::RowCrossAlign::End => AlignItems::END,
             super::RowCrossAlign::Stretch => AlignItems::STRETCH,
         };
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         style.align_items = cross;
         self.write_style(id, style)
     }
@@ -749,7 +754,7 @@ impl Tree {
         if !self.node(id)?.is_box() || !self.node(id)?.is_flex_line() {
             return Err(Error::WrongKind);
         }
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         style.justify_content = justify_content(justify);
         self.write_style(id, style)
     }
@@ -759,7 +764,7 @@ impl Tree {
         if !self.node(id)?.is_box() || !self.node(id)?.is_flex_line() {
             return Err(Error::WrongKind);
         }
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         style.flex_wrap = if wrap {
             FlexWrap::Wrap
         } else {
@@ -778,7 +783,7 @@ impl Tree {
     /// stack, clip, opacity, or transform uses `minmax(0, 1fr)`. A plain `1fr`
     /// track is `minmax(auto, 1fr)` and grows with the child past the box.
     pub fn set_fill(&mut self, id: NodeId) -> Result<(), Error> {
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         style.size = Size {
             width: percent(1.0_f32),
             height: percent(1.0_f32),
@@ -810,7 +815,7 @@ impl Tree {
                 return Ok(());
             }
         }
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         style.size = Size { width, height };
         self.write_style(id, style)
     }
@@ -830,7 +835,7 @@ impl Tree {
                 return Ok(());
             }
         }
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         style.size = Size { width, height };
         self.write_style(id, style)
     }
@@ -858,14 +863,14 @@ impl Tree {
         {
             return Err(Error::BadNumber);
         }
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         style.aspect_ratio = ratio;
         self.write_style(id, style)
     }
 
     /// `true` writes `Position::Absolute`. `false` restores `Relative`.
     pub fn set_position(&mut self, id: NodeId, absolute: bool) -> Result<(), Error> {
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         style.position = if absolute {
             Position::Absolute
         } else {
@@ -880,7 +885,7 @@ impl Tree {
         let right = inset_edge(inset.right)?;
         let bottom = inset_edge(inset.bottom)?;
         let left = inset_edge(inset.left)?;
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         style.inset = taffy::Rect {
             top,
             right,
@@ -909,7 +914,7 @@ impl Tree {
         let end_column = grid_placement(column_end)?;
         let start_row = grid_placement(row_start)?;
         let end_row = grid_placement(row_end)?;
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         style.grid_column = Line {
             start: start_column,
             end: end_column,
@@ -923,11 +928,11 @@ impl Tree {
 
     /// Replaces one grid line. The other three stay as stored on the node.
     pub fn set_grid_line(&mut self, id: NodeId, edge: u8, line: GridLine) -> Result<(), Error> {
-        let style = self.node(id)?.style.clone();
-        let mut column_start = grid_line_of(style.grid_column.start);
-        let mut column_end = grid_line_of(style.grid_column.end);
-        let mut row_start = grid_line_of(style.grid_row.start);
-        let mut row_end = grid_line_of(style.grid_row.end);
+        let style = Rc::clone(&self.node(id)?.style);
+        let mut column_start = grid_line_of(style.grid_column.start.clone());
+        let mut column_end = grid_line_of(style.grid_column.end.clone());
+        let mut row_start = grid_line_of(style.grid_row.start.clone());
+        let mut row_end = grid_line_of(style.grid_row.end.clone());
         match edge {
             0 => column_start = line,
             1 => column_end = line,
@@ -1239,6 +1244,7 @@ impl Tree {
             geom.scale_x = scale;
             geom.scale_y = scale;
         }
+        self.semantics_geometry_changed(Some(id));
         let is_identity = self.node(id)?.transform().is_identity();
         if was_identity == is_identity {
             if !self.update_transform_slot(id) {
@@ -1288,9 +1294,16 @@ impl Tree {
                 text_shaped: &self.text_shaped,
                 provisional: HashMap::new(),
             };
-            let mut measure = |inputs, context, style: &Style| {
+            let mut measure = |inputs, context, style: &Style, needs_baseline| {
                 leaf_output(inputs, style, |known, available| {
-                    measure_leaf(&mut env, known, available, context, &mut measured)
+                    measure_leaf(
+                        &mut env,
+                        known,
+                        available,
+                        context,
+                        &mut measured,
+                        needs_baseline,
+                    )
                 })
             };
             let (root_trigger, local) = self.taffy.relayout(!self.laid_out, &mut measure);
@@ -1308,11 +1321,13 @@ impl Tree {
             let _span = tracing::trace_span!(target: "impasto::layout", "place_boundary").entered();
             if let Some(trigger) = root_trigger {
                 self.place_boundary(root)?;
+                self.semantics_geometry_changed(None);
                 self.root_layout_trigger.get_or_insert(trigger);
                 self.root_layouts = self.root_layouts.saturating_add(1);
             } else {
                 for &id in &local {
                     self.place_boundary(id)?;
+                    self.semantics_geometry_changed(Some(id));
                 }
             }
         }
@@ -1323,9 +1338,9 @@ impl Tree {
             self.layout_passes = self.layout_passes.saturating_add(1);
             self.layout_entries = self.layout_entries.saturating_add(1);
             self.canvas_geometry_changed();
+            self.mark_paint();
         }
         self.needs_layout = false;
-        self.mark_paint();
         self.laid_out = true;
         self.pending_layout_cause = LayoutCause::None;
         {
@@ -1385,9 +1400,9 @@ impl Tree {
                 };
                 measurements.clear();
                 let trace = &mut self.text_probes;
-                let same = self
-                    .taffy
-                    .text_outputs_match(taffy, |inputs, context, style| {
+                let same = self.taffy.text_outputs_match(
+                    taffy,
+                    |inputs, context, style, needs_baseline| {
                         leaf_output(inputs, style, |known, available| {
                             let intrinsic = matches!(available.width, AvailableSpace::MinContent);
                             let key = (line_limit(available.width).to_bits(), intrinsic);
@@ -1415,6 +1430,7 @@ impl Tree {
                                     available,
                                     context,
                                     &mut Vec::new(),
+                                    needs_baseline,
                                 );
                                 if let Some(started) = measure_started {
                                     trace.measure_time += started.elapsed();
@@ -1430,7 +1446,8 @@ impl Tree {
                                 baseline,
                             )
                         })
-                    });
+                    },
+                );
                 text.max_width.set(width);
                 same
             } else {
@@ -1467,7 +1484,7 @@ impl Tree {
     /// Popovers and dropdowns declare this before [`Tree::measure_panel`] so
     /// the measurement does not dirty the rest of the tree.
     pub fn set_panel(&mut self, id: NodeId) -> Result<(), Error> {
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         // A boundary needs definite inputs on the panel itself; pin its own
         // size so the subtree resolves against a stable box.
         style.overflow = taffy::Point {
@@ -1517,9 +1534,16 @@ impl Tree {
         self.taffy.compute_layout_with_measure(
             taffy_id,
             Size { width, height },
-            |inputs, context, style| {
+            |inputs, context, style, needs_baseline| {
                 leaf_output(inputs, style, |known, available| {
-                    measure_leaf(&mut env, known, available, context, measured)
+                    measure_leaf(
+                        &mut env,
+                        known,
+                        available,
+                        context,
+                        measured,
+                        needs_baseline,
+                    )
                 })
             },
         );
@@ -1647,12 +1671,16 @@ impl Tree {
     }
 
     pub(super) fn write_style(&mut self, id: NodeId, style: Style) -> Result<(), Error> {
+        self.write_shared_style(id, Rc::new(style))
+    }
+
+    pub(super) fn write_shared_style(&mut self, id: NodeId, style: Rc<Style>) -> Result<(), Error> {
         let taffy_id = self.node(id)?.taffy;
         let kind = self.node(id)?.kind;
         let is_root = self.root == Some(id);
         {
             let node = self.node_mut(id)?;
-            node.style = style.clone();
+            node.style = Rc::clone(&style);
             let points = is_length(style.size.width) && is_length(style.size.height);
             node.flags.set(
                 NodeFlags::RELAYOUT_BOUNDARY,
@@ -1666,7 +1694,7 @@ impl Tree {
             }
         }
         if !self.style_applying {
-            let preset = self.node(id)?.style.clone();
+            let preset = Rc::clone(&self.node(id)?.style);
             let generation = id.generation;
             if let Some(slot) = self.style_nodes.get_mut(&id.index)
                 && slot.generation == generation
@@ -1691,6 +1719,11 @@ impl Tree {
 
     pub fn layout_timing(&self) -> (f64, f64) {
         (self.taffy_ms, self.sync_ms)
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn layout_work_ms(&self) -> f64 {
+        self.layout_work_ms
     }
 
     /// Marks `id` and the nearest relayout boundary. The boundary includes `id`
@@ -1738,18 +1771,23 @@ impl Tree {
                 .node(current)?
                 .taffy
                 .is_some_and(|taffy| self.taffy.subtree_changed(taffy));
-            let descend = changed
-                || flags.intersects(NodeFlags::LAYOUT_DIRTY | NodeFlags::BOUNDARY_DIRTY)
-                || !flags.contains(NodeFlags::RELAYOUT_BOUNDARY);
-            if descend {
+            if changed || flags.intersects(NodeFlags::LAYOUT_DIRTY | NodeFlags::BOUNDARY_DIRTY) {
                 self.place_boundary(current)?;
-            } else {
-                self.write_box_from_taffy(current)?;
             }
             child = next;
         }
         self.clear_layout_flags(id);
         Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn layout_geometry_epoch(&self) -> u64 {
+        self.layout_geometry_epoch
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn has_layout(&self) -> bool {
+        self.laid_out
     }
 
     pub(super) fn write_box_from_taffy(&mut self, id: NodeId) -> Result<(), Error> {
@@ -1786,6 +1824,7 @@ impl Tree {
         node.content_w = content_w;
         node.content_h = content_h;
         if changed {
+            self.layout_geometry_epoch = self.layout_geometry_epoch.wrapping_add(1);
             self.stage_repaint(id, super::RepaintReason::LAYOUT_GEOMETRY);
             self.dirty_picture(id);
             if (self.renders_layer_node(id) || self.is_picture_owner(id))
@@ -2165,6 +2204,7 @@ fn measure_leaf(
     available: Size<AvailableSpace>,
     context: Option<usize>,
     measured: &mut Vec<NodeId>,
+    needs_baseline: bool,
 ) -> (Size<f32>, Option<f32>) {
     let Some(index) = context else {
         return (Size::ZERO, None);
@@ -2189,7 +2229,7 @@ fn measure_leaf(
                 SINGLE_LINE_MAX,
             );
             let (width, metrics) = env.shaper.min_content_metrics(&key);
-            baseline = Some(metrics.first_baseline());
+            baseline = needs_baseline.then(|| metrics.first_baseline());
             let size = TextSize {
                 width,
                 height: metrics.size.height,
@@ -2212,7 +2252,7 @@ fn measure_leaf(
                 if let Some(cached) = cached {
                     env.shaper.touch(cached);
                 }
-                baseline = Some(metrics.first_baseline());
+                baseline = needs_baseline.then(|| metrics.first_baseline());
                 metrics.size
             } else if let Some((_, metrics)) =
                 env.provisional.get(&index).filter(|(width, metrics)| {
@@ -2228,7 +2268,7 @@ fn measure_leaf(
                         generation: slot.generation,
                     });
                 }
-                baseline = Some(metrics.first_baseline());
+                baseline = needs_baseline.then(|| metrics.first_baseline());
                 metrics.size
             } else {
                 let previous = text.max_width.get();
@@ -2248,7 +2288,7 @@ fn measure_leaf(
                 );
                 env.text_shaped.set(env.text_shaped.get().saturating_add(1));
                 let metrics = env.shaper.metrics(&key);
-                baseline = Some(metrics.first_baseline());
+                baseline = needs_baseline.then(|| metrics.first_baseline());
                 let size = metrics.size;
                 env.provisional.insert(index, (max_width, metrics));
                 size

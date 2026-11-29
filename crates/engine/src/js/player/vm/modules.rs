@@ -56,6 +56,10 @@ const SCENE_ADAPTER_NAMES: &[&str] = &[
     "applyStaticStyle",
     "patchInlineStyle",
     "patchScalarStyle",
+    "queueText",
+    "queueClass",
+    "queueInlineStyle",
+    "queueScalarStyle",
     "defineClass",
     "applyStaticClass",
     "applyStaticClassList",
@@ -115,7 +119,7 @@ impl ModuleDef for SceneModule {
                 if name == "scene" {
                     continue;
                 }
-                let value = match name {
+                let value: Value<'_> = match name {
                     "createElement"
                     | "createTextNode"
                     | "setProp"
@@ -133,12 +137,18 @@ impl ModuleDef for SceneModule {
                     | "effect"
                     | "memo"
                     | "createComponent" => {
-                        Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
-                            let host = host_from_ctx(&ctx)?;
-                            super::super::frame::bump(&host.inner().marks.ffi_calls);
-                            host.with_current(&ctx, || renderer::call(&host, &ctx, name, &args.0))
-                        })?
-                        .into_value()
+                        let function = Function::new(
+                            ctx.clone(),
+                            move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+                                let host = host_from_ctx(&ctx)?;
+                                super::super::frame::bump(&host.inner().marks.ffi_calls);
+                                host.with_current(&ctx, || {
+                                    renderer::call(&host, &ctx, name, &args.0)
+                                })
+                            },
+                        )?;
+                        let wrap: Function<'_> = original.get("_wrapRenderer")?;
+                        wrap.call((function,))?
                     }
                     "insert" => original.get("_insertRange")?,
                     "append" => original.get("_append")?,

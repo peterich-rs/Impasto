@@ -60,76 +60,13 @@ pub(super) fn call<'js>(
             )?;
             Ok(Value::new_undefined(ctx.clone()))
         }
-        "patchInlineStyle" => {
-            let id = node_id(ctx, args, 0)?;
-            let selector = value(ctx, args, 1);
-            let style = decode_style(ctx, value(ctx, args, 2), 0, &mut 0)?;
-            let error = |error: crate::style::StyleError| type_error(ctx, &error.to_string());
-            let (keys, declarations): (Vec<_>, _) = if selector.is_array() {
-                let properties = Vec::<String>::from_js(ctx, selector)?;
-                let mut keys = Vec::new();
-                for key in properties {
-                    keys.extend(
-                        codec::declarations(&key, &codec::Value::Null)
-                            .map_err(error)?
-                            .iter()
-                            .map(Declaration::key),
-                    );
-                }
-                let declarations =
-                    crate::style::flatten(&codec::from_value(&style).map_err(error)?);
-                if declarations.keys().any(|key| !keys.contains(key)) {
-                    return Err(type_error(
-                        ctx,
-                        "style patch defines a key outside its selector",
-                    ));
-                }
-                (keys, declarations.into_values().collect())
+        "patchInlineStyle" | "patchScalarStyle" => {
+            let mutation = if name == "patchInlineStyle" {
+                decode_inline_patch(ctx, args)?
             } else {
-                let name = String::from_js(ctx, selector)?;
-                let keys = codec::declarations(&name, &codec::Value::Null)
-                    .map_err(error)?
-                    .iter()
-                    .map(Declaration::key)
-                    .collect();
-                let declarations = codec::declarations(&name, &style).map_err(error)?;
-                (keys, declarations)
+                decode_scalar_patch(ctx, args)?
             };
-            apply(
-                host,
-                ctx,
-                Mutation::InlinePatch {
-                    id,
-                    keys: keys.into(),
-                    declarations,
-                },
-            )?;
-            Ok(Value::new_undefined(ctx.clone()))
-        }
-        "patchScalarStyle" => {
-            let id = node_id(ctx, args, 0)?;
-            let selector = value(ctx, args, 1);
-            let op = selector
-                .as_int()
-                .and_then(|code| u8::try_from(code).ok())
-                .and_then(codec::ScalarStyleOp::from_code)
-                .ok_or_else(|| type_error(ctx, "invalid scalar style opcode"))?;
-            let style = value(ctx, args, 2);
-            let declarations = if let Some(number) = style.as_number() {
-                op.number(number)
-            } else {
-                codec::declarations(op.name(), &decode_style(ctx, style, 0, &mut 0)?)
-            }
-            .map_err(|error| type_error(ctx, &error.to_string()))?;
-            apply(
-                host,
-                ctx,
-                Mutation::InlinePatch {
-                    id,
-                    keys: op.keys().into(),
-                    declarations,
-                },
-            )?;
+            apply(host, ctx, mutation)?;
             Ok(Value::new_undefined(ctx.clone()))
         }
         "defineClass" => {
@@ -640,6 +577,112 @@ fn scroll_axis(ctx: &Ctx<'_>, axis: Option<&str>) -> rquickjs::Result<ScrollAxis
         Some("horizontal") => Ok(ScrollAxis::Horizontal),
         _ => Err(type_error(ctx, "unknown scroll axis")),
     }
+}
+
+/// Decode before borrowing the tree because JavaScript coercion can run user code.
+pub(super) fn commit_mutations<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    value: Value<'js>,
+) -> rquickjs::Result<()> {
+    const MAX_BATCH: usize = 512;
+    let array = value
+        .as_array()
+        .ok_or_else(|| type_error(ctx, "expected a mutation batch"))?;
+    if array.len() > MAX_BATCH {
+        return Err(type_error(ctx, "mutation batch is too large"));
+    }
+    let mut ops = Vec::with_capacity(array.len());
+    for entry in array.iter::<Option<rquickjs::Array<'js>>>() {
+        let Some(entry) = entry? else { continue };
+        let tag: u8 = entry.get(0)?;
+        let node: Value<'_> = entry.get(1)?;
+        let first: Value<'_> = entry.get(2)?;
+        let second: Value<'_> = entry.get(3)?;
+        let args = [node, first, second];
+        let mutation = match tag {
+            0 => Mutation::SetText {
+                id: node_id(ctx, &args, 0)?,
+                text: string(ctx, &args, 1)?,
+            },
+            1 => decode_inline_patch(ctx, &args)?,
+            2 => decode_scalar_patch(ctx, &args)?,
+            3 => {
+                let id = node_id(ctx, &args, 0)?;
+                let value = decode_style(ctx, args[1].clone(), 0, &mut 0)?;
+                super::super::mutation::class_snapshot(id, false, value)
+                    .map_err(|_| type_error(ctx, "invalid class declaration"))?
+            }
+            _ => return Err(type_error(ctx, "unknown mutation batch operation")),
+        };
+        ops.push(mutation);
+    }
+    super::super::frame::bump(&host.inner().marks.ffi_batches);
+    super::super::mutation::apply_leaf_batch(host, ops)
+        .map_err(|error| type_error(ctx, &error.to_string()))
+}
+
+fn decode_inline_patch<'js>(ctx: &Ctx<'js>, args: &[Value<'js>]) -> rquickjs::Result<Mutation> {
+    let id = node_id(ctx, args, 0)?;
+    let selector = value(ctx, args, 1);
+    let style = decode_style(ctx, value(ctx, args, 2), 0, &mut 0)?;
+    let error = |error: crate::style::StyleError| type_error(ctx, &error.to_string());
+    let (keys, declarations): (Vec<_>, _) = if selector.is_array() {
+        let properties = Vec::<String>::from_js(ctx, selector)?;
+        let mut keys = Vec::new();
+        for key in properties {
+            keys.extend(
+                codec::declarations(&key, &codec::Value::Null)
+                    .map_err(error)?
+                    .iter()
+                    .map(Declaration::key),
+            );
+        }
+        let declarations = crate::style::flatten(&codec::from_value(&style).map_err(error)?);
+        if declarations.keys().any(|key| !keys.contains(key)) {
+            return Err(type_error(
+                ctx,
+                "style patch defines a key outside its selector",
+            ));
+        }
+        (keys, declarations.into_values().collect())
+    } else {
+        let name = String::from_js(ctx, selector)?;
+        let keys = codec::declarations(&name, &codec::Value::Null)
+            .map_err(error)?
+            .iter()
+            .map(Declaration::key)
+            .collect();
+        let declarations = codec::declarations(&name, &style).map_err(error)?;
+        (keys, declarations)
+    };
+    Ok(Mutation::InlinePatch {
+        id,
+        keys: keys.into(),
+        declarations,
+    })
+}
+
+fn decode_scalar_patch<'js>(ctx: &Ctx<'js>, args: &[Value<'js>]) -> rquickjs::Result<Mutation> {
+    let id = node_id(ctx, args, 0)?;
+    let selector = value(ctx, args, 1);
+    let op = selector
+        .as_int()
+        .and_then(|code| u8::try_from(code).ok())
+        .and_then(codec::ScalarStyleOp::from_code)
+        .ok_or_else(|| type_error(ctx, "invalid scalar style opcode"))?;
+    let style = value(ctx, args, 2);
+    let declarations = if let Some(number) = style.as_number() {
+        op.number(number)
+    } else {
+        codec::declarations(op.name(), &decode_style(ctx, style, 0, &mut 0)?)
+    }
+    .map_err(|error| type_error(ctx, &error.to_string()))?;
+    Ok(Mutation::InlinePatch {
+        id,
+        keys: op.keys().into(),
+        declarations,
+    })
 }
 
 fn set_prop<'js>(host: &Host, ctx: &Ctx<'js>, args: &[Value<'js>]) -> rquickjs::Result<Value<'js>> {

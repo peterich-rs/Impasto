@@ -52,5 +52,69 @@
     return core._insertRange(parent, child, 0);
   };
 
+  // The compiler queues pure leaf writes during a render-effect flush.
+  // Any synchronous scene operation drains them before accessing the tree.
+  var batch = null;
+  var last = null;
+  var commit = core._commitMutations;
+  function flush() {
+    if (!batch || !batch.length) return;
+    var pending = batch;
+    batch = [];
+    last = new Map();
+    commit(pending);
+  }
+  function enqueue(tag, node, key, value, group) {
+    if (batch.length === 512) flush();
+    var dedup = group + ":" + node + ":" + key;
+    var previous = last.get(dedup);
+    if (previous !== undefined) batch[previous] = null;
+    last.set(dedup, batch.length);
+    batch.push([tag, node, tag === 0 || tag === 3 ? value : key, value]);
+  }
+
+  // Inline patches can overlap scalar aliases. Flush across general style
+  // operations, and keep the order of the remaining writes within each group.
+  function primitive(value) {
+    return value == null || typeof value === "number" || typeof value === "string"
+      || typeof value === "boolean";
+  }
+  core._beginMutationBatch = function () {
+    batch = [];
+    last = new Map();
+  };
+  core._endMutationBatch = function () {
+    try { flush(); }
+    finally { batch = last = null; }
+  };
+  core._wrapRenderer = function (fn) {
+    return function (...args) {
+      flush();
+      return applyIntrinsic(fn, this, args);
+    };
+  };
+  for (const name of Object.keys(core)) {
+    if (name === "Path2D" || name === "_reactiveCall" || name === "_isNode" || name === "_commitMutations"
+      || name === "_beginMutationBatch" || name === "_endMutationBatch" || name === "_wrapRenderer") continue;
+    core[name] = core._wrapRenderer(core[name]);
+  }
+  core.queueText = function (node, value) {
+    if (batch && typeof value === "string") enqueue(0, node, "", value, "text");
+    else core.setText(node, value);
+  };
+  core.queueClass = function (node, value) {
+    if (batch && typeof value === "string") enqueue(3, node, "", value, "class");
+    else core.setClass(node, value);
+  };
+  core.queueInlineStyle = function (fn, node, selector, value) {
+    if (batch && typeof selector === "string" && primitive(value)) {
+      enqueue(1, node, selector, value, "inline");
+    } else fn(node, selector, value);
+  };
+  core.queueScalarStyle = function (fn, node, opcode, value) {
+    if (batch && primitive(value)) enqueue(2, node, opcode, value, "scalar");
+    else fn(node, opcode, value);
+  };
+
   delete global.__scene;
 })(globalThis);

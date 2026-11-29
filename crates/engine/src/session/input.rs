@@ -210,6 +210,7 @@ pub enum BackGesture {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputEvent {
     Key(KeyPress),
+    KeyUp(KeyPress),
     Text(String),
     Composing(Option<String>),
     /// The system back key, after the keyboard has been dismissed.

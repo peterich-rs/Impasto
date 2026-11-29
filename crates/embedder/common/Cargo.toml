@@ -33,6 +33,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["s
 base64 = "0.22"
 prost = { version = "0.14", default-features = false, features = ["std", "derive"] }
 
+[target.'cfg(any(target_vendor = "apple", target_os = "android"))'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "android")'.dependencies]
 ndk-sys = "=0.6.0"
 

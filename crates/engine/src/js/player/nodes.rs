@@ -128,7 +128,7 @@ pub(super) fn gesture_parts(gesture: crate::tree::Gesture) -> (NodeId, i32, f64,
         crate::tree::Gesture::ActivateLink { id, link } => (id, 17, f64::from(link), 0.0),
         crate::tree::Gesture::LongPress(id) => (id, 18, 0.0, 0.0),
         crate::tree::Gesture::DoubleTap(id) => (id, 19, 0.0, 0.0),
-        crate::tree::Gesture::Zoom { id, scale } => (id, 20, f64::from(scale), 0.0),
+        crate::tree::Gesture::Zoom { id, scale, .. } => (id, 20, f64::from(scale), 0.0),
         crate::tree::Gesture::ScrollPhaseChanged { id, .. } => (id, 21, 0.0, 0.0),
     }
 }
@@ -254,6 +254,9 @@ fn dispatch_gesture_list(host: &Host, gestures: Vec<crate::tree::Gesture>) -> Re
                 );
                 host.scroll_state(id.to_raw(), phase, (vx, vy), (ox, oy))?;
                 continue;
+            }
+            crate::tree::Gesture::Zoom { id, scale, x, y } => {
+                host.dispatch_zoom(id.to_raw(), scale, x, y)?;
             }
             other => {
                 let (id, kind, a, b) = gesture_parts(other);

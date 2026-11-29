@@ -20,7 +20,8 @@ pub mod text;
 
 pub use canvas::{
     CanvasBody, CanvasBrush, CanvasComposite, CanvasImageOp, CanvasImageRef, CanvasIsolation,
-    CanvasList, CanvasOp, CanvasPaint, CanvasPath, CanvasTextOp, FillRule, PathVerb,
+    CanvasList, CanvasOp, CanvasPaint, CanvasPath, CanvasTextOp, DashPattern, FillRule, LineCap,
+    LineJoin, PathVerb,
 };
 pub use command::{Command, DrawList, RectPaint};
 pub use compositor_track::{

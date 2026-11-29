@@ -63,6 +63,8 @@ final class ImpastoTextInput: NSObject, UITextViewDelegate {
     private var focusAllowed = false
     private var scribbleFocus: ScribbleFocus?
     private var scribbleTimeout: Task<Void, Never>?
+    private var scribbleQuery: (rect: CGRect, completion: ([UInt64]) -> Void)?
+    private var scribbleQueryTimeout: Task<Void, Never>?
 
     private struct ScribbleFocus {
         let node: UInt64
@@ -117,6 +119,7 @@ final class ImpastoTextInput: NSObject, UITextViewDelegate {
 
     func useNodes(_ nodes: [ImpastoSemanticsNode]) {
         self.nodes = nodes
+        finishScribbleQuery()
         updateGeometry()
         if let view, let state {
             configure(view, state: state)
@@ -430,7 +433,33 @@ extension ImpastoTextInput: @preconcurrency UIIndirectScribbleInteractionDelegat
         _ interaction: any UIInteraction, requestElementsIn rect: CGRect,
         completion: @escaping ([UInt64]) -> Void
     ) {
-        completion(nodes.filter { $0.editable && !$0.disabled && $0.rect.intersects(rect) }.map(\.id))
+        guard let controller, !controller.needsAccessibility else {
+            completion(scribbleElements(in: rect))
+            return
+        }
+        finishScribbleQuery()
+        scribbleQuery = (rect, completion)
+        controller.accessibilityQueried()
+        scribbleQueryTimeout = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 250_000_000)
+                self?.finishScribbleQuery()
+            } catch {
+                return
+            }
+        }
+    }
+
+    private func scribbleElements(in rect: CGRect) -> [UInt64] {
+        nodes.filter { $0.editable && !$0.disabled && $0.rect.intersects(rect) }.map(\.id)
+    }
+
+    private func finishScribbleQuery() {
+        guard let query = scribbleQuery else { return }
+        scribbleQuery = nil
+        scribbleQueryTimeout?.cancel()
+        scribbleQueryTimeout = nil
+        query.completion(scribbleElements(in: query.rect))
     }
 
     func indirectScribbleInteraction(_ interaction: any UIInteraction, isElementFocused node: UInt64) -> Bool {

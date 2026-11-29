@@ -1,5 +1,7 @@
 //! Frame uploads shared by every command buffer in a presentation.
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -14,6 +16,9 @@ use crate::{
 
 const MAX_SLAB: usize = 16 * 1024 * 1024;
 const MAX_GLOBAL_GROUPS: usize = 1024;
+const VIEW_CACHE_SLOTS: usize = 256;
+type ViewEntry = ([u32; size_of::<ViewUniform>() / 4], Address);
+
 const STOPS_BYTES: usize = crate::pipelines::MAX_STOPS * 32;
 
 struct Slab {
@@ -26,6 +31,12 @@ struct Slab {
 pub struct Address {
     slab: usize,
     offset: u32,
+}
+
+impl Address {
+    pub fn same_slab(self, other: Self) -> bool {
+        self.slab == other.slab
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -301,19 +312,111 @@ impl DynamicGroup {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ResidentVertexKey {
+    Rect(u64),
+    Glyph(u64, usize),
+}
+
+struct ResidentVertices {
+    slice: VertexSlice,
+    verified: Option<Box<[u8]>>,
+}
+
+struct ResidentVertexBlock {
+    buffer: wgpu::Buffer,
+    used: u64,
+    ids: Vec<ResidentVertexKey>,
+}
+
+#[derive(Default)]
+struct ResidentVertexPool {
+    blocks: VecDeque<ResidentVertexBlock>,
+    entries: FxHashMap<ResidentVertexKey, ResidentVertices>,
+    bytes: u64,
+}
+
+impl ResidentVertexPool {
+    const BLOCK_BYTES: u64 = 1024 * 1024;
+    const MAX_BYTES: u64 = 16 * Self::BLOCK_BYTES;
+    const MAX_RUNS: usize = 1024;
+
+    fn upload(
+        &mut self,
+        gpu: &Gpu,
+        id: ResidentVertexKey,
+        bytes: &[u8],
+    ) -> Result<(VertexSlice, u32), Status> {
+        let size = u64::try_from(bytes.len()).map_err(|_| Status::OutOfMemory)?;
+        let mut created = 0;
+        if self.entries.len() >= Self::MAX_RUNS
+            || self
+                .blocks
+                .back()
+                .is_none_or(|block| block.used + size > block.buffer.size())
+        {
+            let capacity = size.max(Self::BLOCK_BYTES);
+            while self.bytes + capacity > Self::MAX_BYTES || self.entries.len() >= Self::MAX_RUNS {
+                let block = self.blocks.pop_front().ok_or(Status::OutOfMemory)?;
+                self.bytes -= block.buffer.size();
+                for id in block.ids {
+                    self.entries.remove(&id);
+                }
+            }
+            let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("impasto resident vertex block"),
+                size: capacity,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.blocks.push_back(ResidentVertexBlock {
+                buffer,
+                used: 0,
+                ids: Vec::new(),
+            });
+            self.bytes += capacity;
+            created = 1;
+        }
+        let block = self.blocks.back_mut().ok_or(Status::OutOfMemory)?;
+        let slice = VertexSlice {
+            buffer: block.buffer.clone(),
+            start: block.used,
+            end: block.used + size,
+        };
+        gpu.queue.write_buffer(&block.buffer, slice.start, bytes);
+        block.used = slice.end;
+        block.ids.push(id);
+        self.entries.insert(
+            id,
+            ResidentVertices {
+                slice: slice.clone(),
+                verified: matches!(id, ResidentVertexKey::Glyph(..)).then(|| bytes.into()),
+            },
+        );
+        Ok((slice, created))
+    }
+}
+
 pub struct FrameArena {
     ring: FrameRing,
     vertices: Pool,
-    streamed_meshes: HashMap<u64, GpuMeshBuffer>,
-    previous_meshes: HashSet<u64>,
+    streamed_meshes: FxHashMap<u64, GpuMeshBuffer>,
+    previous_meshes: FxHashSet<u64>,
+    resident_vertices: ResidentVertexPool,
+    resident_vertex_bytes: u64,
+    seen_vertices: FxHashSet<ResidentVertexKey>,
+    previous_vertices: FxHashSet<ResidentVertexKey>,
     pub mesh_upload_bytes: u64,
     uniforms: Pool,
-    last_view: Option<([u32; size_of::<ViewUniform>() / 4], Address)>,
+    uniforms_replaced: bool,
+    views: [Option<ViewEntry>; VIEW_CACHE_SLOTS],
+    recent_view: Option<usize>,
     stops: Pool,
+    stop_entries: FxHashMap<(u64, usize), Address>,
     paint: Pool,
-    paint_entries: HashMap<[u32; size_of::<PaintExtra>() / 4], Address>,
-    groups: HashMap<(usize, Globals), wgpu::BindGroup>,
-    effect_value_groups: HashMap<usize, wgpu::BindGroup>,
+    paint_entries: FxHashMap<[u32; size_of::<PaintExtra>() / 4], Address>,
+    groups: FxHashMap<(usize, Globals), wgpu::BindGroup>,
+    effect_value_groups: FxHashMap<usize, wgpu::BindGroup>,
     pub buffers_created: u32,
     pub bind_groups_created: u32,
 }
@@ -345,50 +448,67 @@ impl FrameArena {
         Self {
             ring: FrameRing::new(gpu),
             vertices: Pool::new(
-                256 * 1024,
+                640 * 1024,
                 wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX,
             ),
-            streamed_meshes: HashMap::new(),
-            previous_meshes: HashSet::new(),
+            streamed_meshes: FxHashMap::default(),
+            previous_meshes: FxHashSet::default(),
+            resident_vertices: ResidentVertexPool::default(),
+            resident_vertex_bytes: 0,
+            seen_vertices: Default::default(),
+            previous_vertices: Default::default(),
             mesh_upload_bytes: 0,
-            uniforms: Pool::new(64 * 1024, wgpu::BufferUsages::UNIFORM),
-            last_view: None,
+            uniforms_replaced: false,
+            uniforms: Pool::new(256 * 1024, wgpu::BufferUsages::UNIFORM),
+            views: [None; VIEW_CACHE_SLOTS],
+            recent_view: None,
             stops: Pool {
                 max_slab: STOPS_BYTES,
                 ..Pool::new(STOPS_BYTES, wgpu::BufferUsages::UNIFORM)
             },
+            stop_entries: FxHashMap::default(),
             paint,
-            paint_entries: HashMap::new(),
-            groups: HashMap::new(),
-            effect_value_groups: HashMap::new(),
+            paint_entries: FxHashMap::default(),
+            groups: FxHashMap::default(),
+            effect_value_groups: FxHashMap::default(),
             buffers_created: 0,
             bind_groups_created: 0,
         }
     }
 
     pub fn reset(&mut self) {
+        std::mem::swap(&mut self.seen_vertices, &mut self.previous_vertices);
+        self.seen_vertices.clear();
+        self.resident_vertex_bytes = 0;
         self.previous_meshes.clear();
         self.previous_meshes
             .extend(self.streamed_meshes.drain().map(|(id, _)| id));
         self.mesh_upload_bytes = 0;
         self.vertices.reset();
-        self.last_view = None;
+        self.views.fill(None);
+        self.recent_view = None;
         let uniforms_changed = self.uniforms.reset();
         let paint_changed = self.paint.reset();
         if uniforms_changed {
+            self.uniforms_replaced = true;
             self.effect_value_groups.clear();
         }
-        if uniforms_changed || paint_changed {
+        let stops_changed = self.stops.reset();
+        if uniforms_changed || paint_changed || stops_changed {
             self.groups.clear();
         }
-        self.stops.reset();
+        self.stop_entries.clear();
         self.paint_entries.clear();
         self.buffers_created = 0;
         self.bind_groups_created = 0;
     }
 
     pub fn trim(&mut self) {
-        self.last_view = None;
+        self.resident_vertices = ResidentVertexPool::default();
+        self.seen_vertices.clear();
+        self.previous_vertices.clear();
+        self.views.fill(None);
+        self.recent_view = None;
         self.streamed_meshes.clear();
         self.previous_meshes.clear();
         for pool in [
@@ -413,6 +533,7 @@ impl FrameArena {
         }
         self.groups.clear();
         self.effect_value_groups.clear();
+        self.stop_entries.clear();
         self.paint_entries.clear();
     }
 
@@ -437,8 +558,10 @@ impl FrameArena {
     }
 
     pub fn bytes_uploaded(&self) -> [u64; 4] {
-        [&self.vertices, &self.uniforms, &self.stops, &self.paint]
-            .map(|pool| pool.slabs.iter().map(|slab| slab.data.len() as u64).sum())
+        let mut bytes = [&self.vertices, &self.uniforms, &self.stops, &self.paint]
+            .map(|pool| pool.slabs.iter().map(|slab| slab.data.len() as u64).sum());
+        bytes[0] += self.resident_vertex_bytes;
+        bytes
     }
 
     pub fn vertex_limit<T: bytemuck::Pod>(gpu: &Gpu) -> usize {
@@ -495,15 +618,94 @@ impl FrameArena {
         Ok(upload)
     }
 
+    pub fn resident_rects(
+        &mut self,
+        gpu: &Gpu,
+        id: u64,
+        rects: &[crate::batch::RectVertex],
+    ) -> Result<Option<VertexSlice>, Status> {
+        self.resident_slice(
+            gpu,
+            ResidentVertexKey::Rect(id),
+            bytemuck::cast_slice(rects),
+        )
+    }
+
+    pub fn resident_glyphs(
+        &mut self,
+        gpu: &Gpu,
+        glyphs: &[crate::batch::GlyphVertex],
+    ) -> Result<Option<VertexSlice>, Status> {
+        let bytes = bytemuck::cast_slice(glyphs);
+        if bytes.len() < 1024 || bytes.len() > MAX_SLAB {
+            return Ok(None);
+        }
+        // The complete vertex stream includes the UVs and atlas layers from
+        // this frame. Keep using its live bindings even when vertices repeat.
+        let mut hash = rustc_hash::FxHasher::default();
+        hash.write(bytes);
+        self.resident_slice(
+            gpu,
+            ResidentVertexKey::Glyph(hash.finish(), bytes.len()),
+            bytes,
+        )
+    }
+
+    fn resident_slice(
+        &mut self,
+        gpu: &Gpu,
+        id: ResidentVertexKey,
+        bytes: &[u8],
+    ) -> Result<Option<VertexSlice>, Status> {
+        if let Some(cached) = self.resident_vertices.entries.get(&id) {
+            return Ok(cached
+                .verified
+                .as_deref()
+                .is_none_or(|verified| verified == bytes)
+                .then(|| cached.slice.clone()));
+        }
+        if bytes.len() > MAX_SLAB {
+            return Ok(None);
+        }
+        if !self.previous_vertices.contains(&id) {
+            self.seen_vertices.insert(id);
+            return Ok(None);
+        }
+        let (slice, created) = self.resident_vertices.upload(gpu, id, bytes)?;
+        self.buffers_created += created;
+        self.resident_vertex_bytes += bytes.len() as u64;
+        Ok(Some(slice))
+    }
+
     pub fn view(&mut self, gpu: &Gpu, uniform: &ViewUniform) -> Result<Address, Status> {
-        let bits = bytemuck::cast(*uniform);
-        if let Some((previous, address)) = self.last_view
+        let bits: [u32; size_of::<ViewUniform>() / 4] = bytemuck::cast(*uniform);
+        if let Some(index) = self.recent_view
+            && let Some((previous, address)) = self.views[index]
             && previous == bits
         {
             return Ok(address);
         }
+        let mut hash = rustc_hash::FxHasher::default();
+        bits.hash(&mut hash);
+        let first = usize::try_from(hash.finish() % VIEW_CACHE_SLOTS as u64).unwrap_or_default();
+        let mut slot = first;
+        for offset in 0..VIEW_CACHE_SLOTS {
+            let index = (first + offset) % VIEW_CACHE_SLOTS;
+            match self.views[index] {
+                Some((previous, address)) if previous == bits => {
+                    self.recent_view = Some(index);
+                    return Ok(address);
+                }
+                None => {
+                    slot = index;
+                    break;
+                }
+                _ => {}
+            }
+        }
         let address = self.uniform(gpu, uniform)?;
-        self.last_view = Some((bits, address));
+        self.views[slot] = Some((bits, address));
+        self.recent_view = Some(slot);
         Ok(address)
     }
 
@@ -553,6 +755,10 @@ impl FrameArena {
         })
     }
 
+    pub fn take_uniform_replacements(&mut self) -> bool {
+        std::mem::take(&mut self.uniforms_replaced)
+    }
+
     pub fn owns_uniform_buffer(&self, buffer: &wgpu::Buffer) -> bool {
         self.uniforms
             .slabs
@@ -567,7 +773,22 @@ impl FrameArena {
                 offset: 0,
             });
         }
-        let (address, created) = self.stops.push(gpu, bytemuck::cast_slice(values), 16)?;
+        let bytes = bytemuck::cast_slice(values);
+        let mut hash = rustc_hash::FxHasher::default();
+        bytes.hash(&mut hash);
+        let key = (hash.finish(), bytes.len());
+        if let Some(&address) = self.stop_entries.get(&key) {
+            let start = address.offset as usize;
+            if self.stops.slabs[address.slab]
+                .data
+                .get(start..start + bytes.len())
+                == Some(bytes)
+            {
+                return Ok(address);
+            }
+        }
+        let (address, created) = self.stops.push(gpu, bytes, 16)?;
+        self.stop_entries.insert(key, address);
         self.buffers_created += u32::from(created);
         Ok(address)
     }
@@ -621,6 +842,17 @@ impl FrameArena {
         value: PaintExtra,
     ) -> Result<(PaintPage, u32), Status> {
         let extra = self.push_paint(gpu, &value)?;
+        Ok((PaintPage { stops, extra }, extra.offset / PAINT_EXTRA_BYTES))
+    }
+
+    pub fn mesh_paints(
+        &mut self,
+        gpu: &Gpu,
+        stops: Address,
+        values: &[PaintExtra],
+    ) -> Result<(PaintPage, u32), Status> {
+        let (extra, created) = self.paint.push(gpu, bytemuck::cast_slice(values), 16)?;
+        self.buffers_created += u32::from(created);
         Ok((PaintPage { stops, extra }, extra.offset / PAINT_EXTRA_BYTES))
     }
 

@@ -28,7 +28,7 @@ pub(super) struct MotionLayers {
 }
 
 /// Geometry exported by a settled list driver after verifying its mounted rows.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct ListCompositorWindow {
     pub bounds: [f32; 2],
     pub prefetch_edges: [Option<f32>; 2],
@@ -37,7 +37,7 @@ pub(super) struct ListCompositorWindow {
     pub sticky: Option<ListCompositorLink>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct ListCompositorLink {
     pub node: NodeId,
     pub factor: f32,

@@ -461,6 +461,7 @@ export function FieldShell(props: FieldProps): NodeHandle {
           );
           publish(true);
           paint();
+          return key === "Copy" || key === "SelectAll";
         }}
         onText={(value) => {
           if (frozen()) {

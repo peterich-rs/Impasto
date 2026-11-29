@@ -387,10 +387,15 @@ public final class ImpastoHost {
         externalTextures.setActive(true)
         platformViews.attach(over: view)
         candidate.showWaitingForFrame()
-        impasto_ios_semantics_enabled(handle, true, true)
+        updateSemanticsDemand(candidate)
         candidate.updateKeyboardGeometry()
         updateSettings(candidate)
         impasto_ios_invalidate(handle)
+    }
+
+    func updateSemanticsDemand(_ candidate: ImpastoViewController) {
+        guard controller === candidate, let handle = connection.handle else { return }
+        impasto_ios_semantics_enabled(handle, candidate.needsAccessibility, candidate.textInput.hasClient)
     }
 
     func updateSettings(_ candidate: ImpastoViewController) {
@@ -445,12 +450,18 @@ public final class ImpastoHost {
                   let update = try? JSONDecoder().decode(ImpastoEditingState.self, from: Data(message.utf8))
             else { return }
             controller.textInput.apply(update)
+            updateSemanticsDemand(controller)
             controller.accessibilityBridge.refresh()
         case IMPASTO_IOS_EVENT_SEMANTICS:
             guard state == .ready, surface?.id == value,
                   let snapshot = try? JSONDecoder().decode([ImpastoSemanticsNode].self, from: Data(message.utf8))
             else { return }
-            controller?.accessibilityBridge.apply(snapshot)
+            if let controller, controller.needsAccessibility {
+                controller.accessibilityBridge.apply(snapshot)
+            } else {
+                controller?.accessibilityBridge.clear()
+                controller?.textInput.useNodes(snapshot)
+            }
         case IMPASTO_IOS_EVENT_PLATFORM_VIEWS:
             guard state == .ready, surface?.id == value,
                   let placements = try? JSONDecoder().decode([ImpastoPlatformViewPlacement].self, from: Data(message.utf8))
@@ -481,7 +492,7 @@ public final class ImpastoHost {
             backEnabled = value != 0
         case IMPASTO_IOS_EVENT_FRAME_REQUESTED:
             if state == .ready && surface != nil {
-                frameClock.request(value, preferredRate: Float(message))
+                frameClock.request(value, cadence: message)
             }
         case IMPASTO_IOS_EVENT_FRAME_CANCELLED:
             frameClock.cancel(value)
@@ -919,7 +930,9 @@ private final class FrameClock: NSObject {
     private var lifetime: DisplayLinkLifetime?
     private var token: UInt64?
     private var maximumRate: Float = 60
-    private var preferredRate: Float?
+    private var cadence = ""
+    private var idleTicks = 0
+    private static let idleTickLimit = 4
     private let pulse: (UInt64, CFTimeInterval, CFTimeInterval) -> Void
 
     init(pulse: @escaping (UInt64, CFTimeInterval, CFTimeInterval) -> Void) {
@@ -946,6 +959,7 @@ private final class FrameClock: NSObject {
         link.isPaused = true
         link.add(to: .main, forMode: .common)
         lifetime = DisplayLinkLifetime(link)
+        configureRate()
     }
 
     func updateMaximumRate(_ rate: Int) {
@@ -954,24 +968,32 @@ private final class FrameClock: NSObject {
     }
 
     private func configureRate() {
-        let rate = min(preferredRate ?? maximumRate, maximumRate)
+        let rate = min(Float(cadence) ?? maximumRate, maximumRate)
+        let minimum: Float = switch cadence {
+        case "interactive": 80
+        case "60": 30
+        case "24": 10
+        default: 24
+        }
         lifetime?.link?.preferredFrameRateRange = CAFrameRateRange(
-            minimum: min(30, rate), maximum: rate, preferred: rate)
+            minimum: min(minimum, rate), maximum: rate, preferred: rate)
     }
 
-    func request(_ token: UInt64, preferredRate: Float?) {
+    func request(_ token: UInt64, cadence: String) {
         self.token = token
-        if self.preferredRate != preferredRate {
-            self.preferredRate = preferredRate
+        idleTicks = Self.idleTickLimit
+        if self.cadence != cadence {
+            self.cadence = cadence
             configureRate()
         }
-        lifetime?.link?.isPaused = false
+        if let link = lifetime?.link, link.isPaused {
+            link.isPaused = false
+        }
     }
 
     func cancel(_ request: UInt64) {
         guard token == request else { return }
         token = nil
-        lifetime?.link?.isPaused = true
     }
 
     func disconnect() {
@@ -982,8 +1004,12 @@ private final class FrameClock: NSObject {
 
     fileprivate func tick(_ link: CADisplayLink) {
         guard lifetime?.link === link else { return }
-        link.isPaused = true
-        guard let token else { return }
+        guard let token else {
+            idleTicks = max(0, idleTicks - 1)
+            if idleTicks == 0 { link.isPaused = true }
+            return
+        }
+        idleTicks = Self.idleTickLimit
         self.token = nil
         os_signpost(.event, log: renderLog, name: "Display Link", "token=%llu period_ms=%.2f", token, (link.targetTimestamp - link.timestamp) * 1000)
         pulse(token, link.timestamp, link.targetTimestamp)

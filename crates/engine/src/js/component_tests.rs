@@ -84,6 +84,7 @@ fn component_events_compose_and_update_with_native_disabled_state() {
         "component-events",
         Box::new(move |_, message| sink.borrow_mut().push(message.to_owned())),
     );
+    app.set_semantics_enabled(true);
     let initial = frame(app.as_mut(), 0.0);
     let patch = initial.semantics.as_ref().expect("boot semantics");
     let root = patch
@@ -119,10 +120,12 @@ fn component_events_compose_and_update_with_native_disabled_state() {
         frame(app.as_mut(), 48.0);
         app.input(InputEvent::Key(KeyPress::new(Key::Enter)));
         let disabled = frame(app.as_mut(), 64.0);
-        let semantics = disabled
-            .semantics
-            .as_ref()
-            .expect("disabled semantics patch");
+        let semantics = disabled.semantics.as_ref().unwrap_or_else(|| {
+            panic!(
+                "disabled semantics patch for {name}; events {:?}",
+                events.borrow()
+            )
+        });
         assert!(semantics.ops.iter().any(|op| matches!(op,
             SemanticsOp::Upsert(node) if node.label == name && node.flags.contains(SemanticsFlags::DISABLED)
                 && !node.flags.contains(SemanticsFlags::FOCUSABLE))), "disabled {name}: {semantics:?}");
@@ -163,6 +166,7 @@ fn component_events_compose_and_update_with_native_disabled_state() {
 #[test]
 fn component_environment_inherits_direction_tokens_and_clears_semantics() {
     let mut app = fixture("component-environment", Box::new(|_, _| {}));
+    app.set_semantics_enabled(true);
     let initial = frame(app.as_mut(), 0.0);
     let labeled = initial
         .semantics

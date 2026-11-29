@@ -1,8 +1,10 @@
 //! Storage and dispatch for Taffy's layout algorithms.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use taffy::prelude::*;
+use taffy::style::Overflow;
 use taffy::{
     BlockContext, Cache, CacheTree, DetailedGridInfo, DetailedLayoutInfo, Layout,
     LayoutBlockContainer, LayoutContainingBlock, LayoutFlexboxContainer, LayoutGridContainer,
@@ -43,9 +45,10 @@ impl Queries {
 
 #[derive(Default)]
 struct LayoutNode {
-    style: Style,
+    style: Rc<Style>,
     owner: Option<super::NodeId>,
     measure: bool,
+    needs_baseline: bool,
     parent: Option<NodeId>,
     containing: Option<NodeId>,
     children: Vec<NodeId>,
@@ -116,7 +119,12 @@ impl LayoutStore {
             .expect("live layout node")
     }
 
-    pub(super) fn new_node(&mut self, style: Style, owner: super::NodeId, measure: bool) -> NodeId {
+    pub(super) fn new_node(
+        &mut self,
+        style: Rc<Style>,
+        owner: super::NodeId,
+        measure: bool,
+    ) -> NodeId {
         let node = LayoutNode {
             style,
             owner: Some(owner),
@@ -276,8 +284,12 @@ impl LayoutStore {
         Ok(())
     }
 
-    pub(super) fn set_style(&mut self, id: NodeId, style: Style) -> Result<()> {
+    pub(super) fn set_style(&mut self, id: NodeId, style: Rc<Style>) -> Result<()> {
         let node = self.get_mut(id)?;
+        if Rc::ptr_eq(&node.style, &style) || node.style == style {
+            node.style = style;
+            return Ok(());
+        }
         node.style = style;
         node.cache.clear();
         node.latest_layout = None;
@@ -343,10 +355,18 @@ impl LayoutStore {
         let style = &node.style;
         let parent_style = &self.at(parent).style;
         let points = |dimension: Dimension| dimension.into_raw().tag() == CompactLength::LENGTH_TAG;
+        let absolute_size = points(style.size.width) && points(style.size.height);
+        let definite = |dimension: Dimension| !dimension.is_auto();
+        let specified_size = definite(style.size.width) && definite(style.size.height);
+        let flex_size = style.flex_grow > 0.0
+            && definite(style.flex_basis)
+            && (!style.min_size.width.is_auto() || style.overflow.x != Overflow::Visible)
+            && (!style.min_size.height.is_auto() || style.overflow.y != Overflow::Visible);
+        let clipped =
+            style.overflow.x != Overflow::Visible || style.overflow.y != Overflow::Visible;
         if style.display == Display::None
             || parent_style.display == Display::None
-            || !points(style.size.width)
-            || !points(style.size.height)
+            || !(specified_size || flex_size || clipped)
         {
             return false;
         }
@@ -356,16 +376,23 @@ impl LayoutStore {
         let baseline = |align: AlignItems| align.keyword() == AlignItemsKeyword::Baseline;
         parent_style.display == Display::Flex
             && style.position == Position::Relative
-            && style.flex_shrink == 0.0
-            && style.flex_basis == Dimension::auto()
+            && ((absolute_size && style.flex_shrink == 0.0 && style.flex_basis.is_auto())
+                || specified_size
+                || flex_size
+                || clipped)
             && !baseline(parent_style.align_items)
             && !style.align_self.is_some_and(baseline)
     }
 
     fn can_relayout(&self, id: NodeId) -> bool {
         let node = self.at(id);
+        let points = |dimension: Dimension| dimension.into_raw().tag() == CompactLength::LENGTH_TAG;
         self.eligible(id)
-            && node.latest_layout.is_some()
+            && node.latest_layout.is_some_and(|input| {
+                (points(node.style.size.width) && points(node.style.size.height))
+                    || (input.known_dimensions.width.is_some()
+                        && input.known_dimensions.height.is_some())
+            })
             && node.queries.complete
             && (node.style.position != Position::Absolute || node.containing == node.parent)
             && node
@@ -373,6 +400,33 @@ impl LayoutStore {
                 .entries
                 .iter()
                 .all(|(_, output)| output.oof_candidates.is_empty())
+    }
+
+    fn wants_baseline(&self, id: NodeId) -> bool {
+        let node = self.at(id);
+        let Some(parent) = node.parent else {
+            return false;
+        };
+        let style = &self.at(parent).style;
+        (style.display == Display::Grid
+            || (style.display == Display::Flex
+                && matches!(
+                    style.flex_direction,
+                    FlexDirection::Row | FlexDirection::RowReverse
+                )))
+            && node.style.align_self.unwrap_or(style.align_items).keyword()
+                == AlignItemsKeyword::Baseline
+    }
+
+    fn ancestor_baseline(&self, id: NodeId) -> bool {
+        let mut current = self.at(id).parent;
+        while let Some(ancestor) = current {
+            if self.wants_baseline(ancestor) {
+                return true;
+            }
+            current = self.at(ancestor).parent;
+        }
+        false
     }
 
     fn depth(&self, mut id: NodeId) -> usize {
@@ -404,11 +458,22 @@ impl LayoutStore {
     pub(super) fn text_outputs_match(
         &self,
         id: NodeId,
-        mut measure: impl FnMut(LayoutInput, Option<usize>, &Style) -> LayoutOutput,
+        mut measure: impl FnMut(LayoutInput, Option<usize>, &Style, bool) -> LayoutOutput,
     ) -> bool {
         let node = self.at(id);
         node.queries.entries.iter().all(|(input, previous)| {
-            let mut current = measure(*input, node.measure_index(), &node.style);
+            if input.run_mode == RunMode::ComputeSize
+                && input.known_dimensions.width.is_some()
+                && input.known_dimensions.height.is_some()
+            {
+                return true;
+            }
+            let mut current = measure(
+                *input,
+                node.measure_index(),
+                &node.style,
+                node.needs_baseline,
+            );
             if input.run_mode == RunMode::PerformLayout
                 && overflow_inside_box(&current)
                 && overflow_inside_box(previous)
@@ -425,7 +490,7 @@ impl LayoutStore {
     pub(super) fn relayout(
         &mut self,
         force_root: bool,
-        mut measure: impl FnMut(LayoutInput, Option<usize>, &Style) -> LayoutOutput,
+        mut measure: impl FnMut(LayoutInput, Option<usize>, &Style, bool) -> LayoutOutput,
     ) -> (Option<RootLayoutTrigger>, Vec<super::NodeId>) {
         let mut candidates: Vec<_> = self.pending.drain().collect();
         candidates.sort_unstable_by_key(|&id| std::cmp::Reverse(self.depth(id)));
@@ -441,9 +506,11 @@ impl LayoutStore {
                 continue;
             };
             let previous = std::mem::take(&mut node.queries);
+            let needs_baseline = self.ancestor_baseline(id);
             let mut view = View {
                 store: self,
                 measure: &mut measure,
+                needs_baseline,
                 rounding: None,
             };
             let same = previous.entries.iter().all(|(input, output)| {
@@ -491,11 +558,13 @@ impl LayoutStore {
         &mut self,
         id: NodeId,
         available: Size<AvailableSpace>,
-        mut measure: impl FnMut(LayoutInput, Option<usize>, &Style) -> LayoutOutput,
+        mut measure: impl FnMut(LayoutInput, Option<usize>, &Style, bool) -> LayoutOutput,
     ) {
+        let needs_baseline = self.ancestor_baseline(id);
         let mut view = View {
             store: self,
             measure: &mut measure,
+            needs_baseline,
             rounding: None,
         };
         compute_root_layout(&mut view, id, available);
@@ -539,6 +608,7 @@ fn same_output(input: LayoutInput, current: &LayoutOutput, previous: &LayoutOutp
 struct View<'a, M> {
     store: &'a mut LayoutStore,
     measure: &'a mut M,
+    needs_baseline: bool,
     // Taffy's rounding starts at (0, 0). A synthetic parent supplies the
     // same cumulative origin as a full pass, including fractional offsets.
     rounding: Option<(NodeId, Point<f32>)>,
@@ -585,7 +655,7 @@ impl<M> TraverseTree for View<'_, M> {}
 
 impl<M> View<'_, M>
 where
-    M: FnMut(LayoutInput, Option<usize>, &Style) -> LayoutOutput,
+    M: FnMut(LayoutInput, Option<usize>, &Style, bool) -> LayoutOutput,
 {
     fn compute(
         &mut self,
@@ -601,7 +671,16 @@ where
         if block.is_some() && input.run_mode == RunMode::PerformLayout {
             self.store.forget_parent_input(id);
         }
-        let display = self.store.at(id).style.display;
+        let inherited_baseline = self.needs_baseline;
+        let needs_baseline = inherited_baseline || self.store.wants_baseline(id);
+        self.needs_baseline = needs_baseline;
+        let node = self.store.at_mut(id);
+        if node.needs_baseline != needs_baseline {
+            node.needs_baseline = needs_baseline;
+            node.cache.clear();
+            node.queries = Queries::default();
+        }
+        let display = node.style.display;
         let track = block.is_none() && (self.store.at(id).measure || self.store.eligible(id));
         let output = compute_cached_layout(self, id, input, |tree, id, input| {
             let mut output = match (display, tree.child_count(id)) {
@@ -616,7 +695,7 @@ where
                         tree.clear_hoisted_children(id);
                     }
                     let node = tree.store.at(id);
-                    (tree.measure)(input, node.measure_index(), &node.style)
+                    (tree.measure)(input, node.measure_index(), &node.style, needs_baseline)
                 }
                 (Display::Block, _) => compute_block_layout(tree, id, input, block),
                 (Display::FlowRoot, _) => compute_block_layout(tree, id, input, None),
@@ -628,6 +707,7 @@ where
             }
             output
         });
+        self.needs_baseline = inherited_baseline;
         if track && display != Display::None {
             let node = self.store.at_mut(id);
             node.queries.push(input, &output);
@@ -641,7 +721,7 @@ where
 
 impl<M> LayoutPartialTree for View<'_, M>
 where
-    M: FnMut(LayoutInput, Option<usize>, &Style) -> LayoutOutput,
+    M: FnMut(LayoutInput, Option<usize>, &Style, bool) -> LayoutOutput,
 {
     type CoreContainerStyle<'a>
         = &'a Style
@@ -687,7 +767,7 @@ impl<M> CacheTree for View<'_, M> {
 
 impl<M> LayoutContainingBlock for View<'_, M>
 where
-    M: FnMut(LayoutInput, Option<usize>, &Style) -> LayoutOutput,
+    M: FnMut(LayoutInput, Option<usize>, &Style, bool) -> LayoutOutput,
 {
     type OofItemStyle<'a>
         = &'a Style
@@ -729,7 +809,7 @@ where
 
 impl<M> LayoutBlockContainer for View<'_, M>
 where
-    M: FnMut(LayoutInput, Option<usize>, &Style) -> LayoutOutput,
+    M: FnMut(LayoutInput, Option<usize>, &Style, bool) -> LayoutOutput,
 {
     type BlockContainerStyle<'a>
         = &'a Style
@@ -759,7 +839,7 @@ where
 
 impl<M> LayoutFlexboxContainer for View<'_, M>
 where
-    M: FnMut(LayoutInput, Option<usize>, &Style) -> LayoutOutput,
+    M: FnMut(LayoutInput, Option<usize>, &Style, bool) -> LayoutOutput,
 {
     type FlexboxContainerStyle<'a>
         = &'a Style
@@ -780,7 +860,7 @@ where
 
 impl<M> LayoutGridContainer for View<'_, M>
 where
-    M: FnMut(LayoutInput, Option<usize>, &Style) -> LayoutOutput,
+    M: FnMut(LayoutInput, Option<usize>, &Style, bool) -> LayoutOutput,
 {
     type GridContainerStyle<'a>
         = &'a Style
@@ -822,7 +902,7 @@ impl<M> RoundTree for View<'_, M> {
             return;
         }
         self.store.at_mut(id).rounded = *layout;
-        let mut current = self.store.at(id).parent;
+        let mut current = Some(id);
         while let Some(id) = current {
             if !self.store.rounded_changes.insert(id) {
                 break;

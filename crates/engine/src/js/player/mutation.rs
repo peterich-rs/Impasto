@@ -522,13 +522,57 @@ pub(super) fn mutate(host: &Host, mutation: Mutation) -> Result<u64, crate::Erro
         .unwrap_or(0))
 }
 
+/// Applies decoded writes whose tree setters cannot dispatch callbacks.
+pub(super) fn apply_leaf_batch(host: &Host, ops: Vec<Mutation>) -> Result<(), crate::Error> {
+    let inner = host.inner();
+    let trace = inner.marks.trace_enabled.get();
+    let started = trace.then(std::time::Instant::now);
+    let mut tree = inner.tree.borrow_mut();
+    let result = (|| {
+        for op in ops {
+            if trace {
+                super::frame::bump(&inner.marks.mutation_calls);
+            }
+            if let Mutation::SetText { id, text } = &op {
+                if tree.plain_text(*id)? == Some(text.as_str()) {
+                    if trace {
+                        super::frame::bump(&inner.marks.mutation_equal);
+                    }
+                    continue;
+                }
+                super::frame::bump(&inner.marks.sets);
+                if trace {
+                    super::frame::bump(&inner.marks.text_writes);
+                }
+            }
+            apply(&mut tree, op)?;
+        }
+        Ok(())
+    })();
+    if let Some(started) = started {
+        inner
+            .marks
+            .mutation_time
+            .set(inner.marks.mutation_time.get() + started.elapsed());
+    }
+    result
+}
+
 /// Commits pending style and layout work before reading a rectangle.
 pub(super) fn flush_for_read(host: &Host) -> bool {
     let inner = host.inner();
-    let _trace = tracing::debug_span!(target: "impasto::layout", "sync_geometry").entered();
+    let marks = &inner.marks;
     let notices = {
         let mut tree = inner.tree.borrow_mut();
-        if tree.flush_styles().is_err() {
+        let mut flush_ms = 0.;
+        let result = super::frame::measure(&mut flush_ms, || {
+            let _trace = tracing::trace_span!(target: "impasto::layout", "sync_styles").entered();
+            tree.flush_styles()
+        });
+        marks
+            .sync_layout_ms
+            .set(marks.sync_layout_ms.get() + flush_ms);
+        if result.is_err() {
             return false;
         }
         tree.take_style_gestures()
@@ -537,5 +581,22 @@ pub(super) fn flush_for_read(host: &Host) -> bool {
         return false;
     }
     let mut tree = inner.tree.borrow_mut();
-    !tree.needs_layout() || tree.layout().is_ok()
+    if !tree.needs_layout() {
+        return true;
+    }
+    let before = tree.layout_work_ms();
+    let mut sync_ms = 0.;
+    let result = super::frame::measure(&mut sync_ms, || {
+        let _trace = tracing::debug_span!(target: "impasto::layout", "sync_geometry").entered();
+        tree.layout()
+    });
+    let layout_ms = (tree.layout_work_ms() - before).max(0.);
+    marks
+        .sync_layout_ms
+        .set(marks.sync_layout_ms.get() + sync_ms);
+    marks
+        .sync_layout_work_ms
+        .set(marks.sync_layout_work_ms.get() + layout_ms);
+    super::frame::bump(&marks.sync_layout_count);
+    result.is_ok()
 }

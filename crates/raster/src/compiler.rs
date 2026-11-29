@@ -108,7 +108,7 @@ impl PictureBounds {
 }
 
 /// Clip state of one scope.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Clip {
     /// Intersection of axis-aligned clips in scene points, or `None`.
     pub scissor: Option<[f32; 4]>,
@@ -118,7 +118,18 @@ pub struct Clip {
     /// Rounded or transformed clips, each a rounded rect in the scene space
     /// of the scope that pushed it. The compositor renders these into a
     /// coverage mask when the scope is entered.
-    pub shapes: Vec<ClipShape>,
+    pub shapes: Arc<Vec<ClipShape>>,
+}
+
+impl Default for Clip {
+    fn default() -> Self {
+        static EMPTY: OnceLock<Arc<Vec<ClipShape>>> = OnceLock::new();
+        Self {
+            scissor: None,
+            hard_scissor: None,
+            shapes: Arc::clone(EMPTY.get_or_init(Arc::default)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -129,7 +140,15 @@ pub struct ClipShape {
     /// Transform from the clip's space into the current scope's space.
     pub transform: Affine,
     /// Tessellated path for a canvas clip, in the clip's space.
-    pub mesh: Option<Arc<Mesh>>,
+    pub mesh: Option<Arc<ClipMesh>>,
+}
+
+pub(crate) use path::ClipPathKey;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipMesh {
+    pub mesh: Mesh,
+    pub(crate) key: ClipPathKey,
 }
 
 /// State every draw in a scope runs under.
@@ -226,6 +245,11 @@ pub enum Draw {
         textures: Arc<[Arc<str>]>,
     },
     Mesh(Mesh),
+    Strokes {
+        instances: Vec<batch::StrokeInstance>,
+        bounds: PictureBounds,
+        gradient: Option<PackedGradient>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -236,6 +260,8 @@ pub struct RectRun {
     pub blend: BlendKey,
     pub vertices: Vec<batch::RectVertex>,
     pub paints: Vec<batch::PaintExtra>,
+    pub resident_id: Option<u64>,
+    pub solid_only: bool,
 }
 
 impl RectRun {
@@ -259,6 +285,13 @@ impl RectRun {
             };
             self.vertices.push(rect.vertex(index));
         }
+        if self.paints.is_empty()
+            && size_of_val(self.vertices.as_slice()) >= 1024
+            && self.vertices.iter().all(|vertex| !batch::is_shadow(vertex))
+        {
+            self.resident_id = Some(picture::next_geometry_id());
+            self.solid_only = self.vertices.iter().all(|rect| rect.shape[2] == 0.0);
+        }
         self.draws = u32::try_from(batch::rect_pipeline_runs(&self.vertices).count())
             .map_err(|_| Status::OutOfMemory)?;
         Ok(())
@@ -276,7 +309,7 @@ impl Draw {
             Self::Images { blend, .. } => *blend == BlendKey::SrcOver,
             Self::Mesh(mesh) => mesh.composite == CanvasComposite::SourceOver,
             Self::ShaderEffect { .. } => false,
-            Self::Fill(_) | Self::Glyphs(_) => true,
+            Self::Fill(_) | Self::Glyphs(_) | Self::Strokes { .. } => true,
         }
     }
 }
@@ -297,6 +330,7 @@ impl Draw {
                 .iter()
                 .fold(B::Empty, |bounds, image| bounds.union(rect(image.rect))),
             Self::Mesh(mesh) => rect(mesh.bounds),
+            Self::Strokes { bounds, .. } => *bounds,
             Self::ShaderEffect { bounds, .. } => rect(*bounds),
         }
     }
@@ -306,6 +340,7 @@ impl Draw {
 #[derive(Clone, Debug, PartialEq)]
 pub struct GlyphDraw {
     pub(crate) atlas_slot: crate::atlas::GlyphSlot,
+    pub(crate) offset: [f32; 2],
     pub face: Arc<engine::scene::FontFaceId>,
     pub glyph: u16,
     /// Baseline position in scene points, after the scope transform.
@@ -325,6 +360,11 @@ pub struct GlyphDraw {
 
 impl GlyphDraw {
     pub(crate) fn bounds(&self) -> PictureBounds {
+        self.local_bounds()
+            .transform([1.0, 0.0, 0.0, 1.0, self.offset[0], self.offset[1]])
+    }
+
+    pub(crate) fn local_bounds(&self) -> PictureBounds {
         // Include the font box, overhang, synthetic paint and subpixel placement.
         let pad = self.size * 2.0 + 1.0;
         PictureBounds::rect(self.decoration.unwrap_or([
@@ -348,6 +388,7 @@ pub struct CompiledPicture {
     pub reads_root: bool,
     pub has_glyphs: bool,
     pub has_shader_effect: bool,
+    pub has_opaque_cover: bool,
     pub supports_partial: bool,
     /// Picture origin in the parent layer's space.
     pub origin: (f32, f32),
@@ -431,13 +472,17 @@ struct Compiler<'a> {
     pool: Option<&'a rayon::ThreadPool>,
     point_scale: f32,
     stack: Vec<ScopeState>,
+    folded_offset: [f32; 2],
+    folded_commands: usize,
     scopes: Vec<Scope>,
     images: Vec<(Arc<str>, bool)>,
     waiting: Vec<Arc<str>>,
     groups: Vec<Group>,
     meshes: Arc<OnceLock<MeshBuffer>>,
-    vertices: Vec<[f32; 3]>,
+    vertices: Vec<batch::MeshVertex>,
     indices: Vec<u32>,
+    fringe_indices: Vec<u32>,
+    mesh_paint_slot: u32,
 }
 
 impl Compiler<'_> {
@@ -467,7 +512,27 @@ impl Compiler<'_> {
         if let Some(scope) = self.scopes.last_mut() {
             scope.bounds = scope.bounds.union(draw.bounds());
             scope.has_rects |= matches!(draw, Draw::Rects(..));
-            scope.draws.push(draw);
+            match (scope.draws.last_mut(), draw) {
+                (Some(Draw::Glyphs(previous)), Draw::Glyphs(mut glyphs)) => {
+                    previous.append(&mut glyphs);
+                }
+                (
+                    Some(Draw::Strokes {
+                        instances: previous,
+                        bounds,
+                        gradient,
+                    }),
+                    Draw::Strokes {
+                        mut instances,
+                        bounds: next,
+                        gradient: next_gradient,
+                    },
+                ) if *gradient == next_gradient => {
+                    previous.append(&mut instances);
+                    *bounds = bounds.union(next);
+                }
+                (_, draw) => scope.draws.push(draw),
+            }
         }
     }
 
@@ -500,6 +565,8 @@ impl Compiler<'_> {
                 blend,
                 vertices: Vec::new(),
                 paints: Vec::new(),
+                resident_id: None,
+                solid_only: false,
             }));
         }
     }
@@ -507,6 +574,7 @@ impl Compiler<'_> {
     /// Pushes a scope boundary: the state changed, so the next draw opens
     /// a new scope even if nothing is drawn in between.
     fn boundary(&mut self) {
+        self.folded_commands = 0;
         let state = self.current().clone();
         self.scopes.push(Scope {
             state,
@@ -516,7 +584,53 @@ impl Compiler<'_> {
         });
     }
 
+    // Fold a leaf translation only when every command can move into its
+    // parent scope without changing clips, effects or gradient coordinates.
+    fn fold_translation(&mut self, commands: &[Command]) -> Result<usize, Status> {
+        const COMMANDS_PER_SCOPE: usize = 64;
+        let [
+            Command::PushTransform {
+                translate_x,
+                translate_y,
+                rotate_rad,
+                scale_x,
+                scale_y,
+            },
+            rest @ ..,
+        ] = commands
+        else {
+            return Ok(0);
+        };
+        if *rotate_rad != 0.0 || *scale_x != 1.0 || *scale_y != 1.0 {
+            return Ok(0);
+        }
+        let drawable = |command: &Command| {
+            matches!(
+                command,
+                Command::Rect { .. }
+                    | Command::ShapedRect { .. }
+                    | Command::Image { .. }
+                    | Command::Text { .. }
+            )
+        };
+        let len = rest.iter().take_while(|command| drawable(command)).count();
+        if !matches!(rest.get(len), Some(Command::Pop)) {
+            return Ok(0);
+        }
+        self.folded_offset = [*translate_x, *translate_y];
+        for command in &rest[..len] {
+            if self.folded_commands == COMMANDS_PER_SCOPE {
+                self.boundary();
+            }
+            self.command(command)?;
+            self.folded_commands += 1;
+        }
+        self.folded_offset = [0.0; 2];
+        Ok(len + 2)
+    }
+
     fn command(&mut self, command: &Command) -> Result<(), Status> {
+        let [offset_x, offset_y] = self.folded_offset;
         match command {
             Command::Fill { color } => self.fill(*color),
             Command::Rect {
@@ -533,8 +647,8 @@ impl Compiler<'_> {
                 box_shadows,
             } => {
                 self.rect(
-                    *x,
-                    *y,
+                    *x + offset_x,
+                    *y + offset_y,
                     *w,
                     *h,
                     *corner_radius,
@@ -553,8 +667,8 @@ impl Compiler<'_> {
                 paint,
             } => {
                 self.rect(
-                    *x,
-                    *y,
+                    *x + offset_x,
+                    *y + offset_y,
                     *w,
                     *h,
                     0.0,
@@ -582,7 +696,15 @@ impl Compiler<'_> {
                 source,
                 mode,
                 required,
-            } => self.image(*x, *y, *w, *h, source, *mode, *required)?,
+            } => self.image(
+                *x + offset_x,
+                *y + offset_y,
+                *w,
+                *h,
+                source,
+                *mode,
+                *required,
+            )?,
             Command::ShaderEffect {
                 bounds,
                 shader,
@@ -844,6 +966,7 @@ impl Compiler<'_> {
             ];
             glyphs.push(GlyphDraw {
                 atlas_slot: Default::default(),
+                offset: [0.0; 2],
                 face: Arc::new(engine::scene::FontFaceId(u64::MAX)),
                 glyph: 0,
                 x: rect[0],
@@ -858,6 +981,9 @@ impl Compiler<'_> {
             });
         }
         if !glyphs.is_empty() {
+            for glyph in &mut glyphs {
+                glyph.offset = self.folded_offset;
+            }
             self.push_draw(Draw::Glyphs(glyphs));
         }
         Ok(())
@@ -975,7 +1101,7 @@ impl Compiler<'_> {
             }
         }
         if radius > 0.0 || corners.is_some() || !is_axis_aligned(transform) {
-            state.clip.shapes.push(ClipShape {
+            Arc::make_mut(&mut state.clip.shapes).push(ClipShape {
                 rect: [x, y, w, h],
                 radius,
                 corners: corners.map(|shape| shape.fitted(w, h)),
@@ -1075,6 +1201,7 @@ fn append_glyphs(out: &mut Vec<GlyphDraw>, run: &ShapedRun, x: f32, y: f32, pain
     let color = pack_glyph_color(paint.solid);
     out.extend(run.glyphs.iter().map(|glyph| GlyphDraw {
         atlas_slot: Default::default(),
+        offset: [0.0; 2],
         face: Arc::clone(&run.face),
         glyph: glyph.id,
         x: x + glyph.x,

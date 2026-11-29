@@ -100,12 +100,18 @@ fn simple_canvas_primitives_keep_their_geometry_and_paint_order() {
     ok(recorder.fill(FillRule::EvenOdd));
 
     let list = finish(recorder, &mut MonoShaper::new());
-    let [first, second, line, circle, compound] = list.ops() else {
+    let [rects, line, circle, compound] = list.ops() else {
         panic!("expected one operation per draw");
     };
+    let CanvasOp::RectBatch { bounds, radius, .. } = rects else {
+        panic!("expected one batch for both rectangles");
+    };
+    assert_eq!(
+        bounds.as_ref(),
+        &[[4.0, 7.0, 4.0, 2.0], [6.0, 10.0, 2.0, 3.0]]
+    );
+    assert_eq!(*radius, 0.0);
     for (op, expected_bounds, expected_radius) in [
-        (first, [4.0, 7.0, 4.0, 2.0], 0.0),
-        (second, [6.0, 10.0, 2.0, 3.0], 0.0),
         (line, [5.0, 7.5, 6.0, 1.0], 0.0),
         (circle, [9.0, 9.0, 4.0, 4.0], 2.0),
     ] {
@@ -157,10 +163,16 @@ fn fill_does_not_change_the_path_stroke_sees() {
             .iter()
             .any(|verb| matches!(verb, PathVerb::Close))
     );
-    let CanvasOp::Fill { path: stroke, .. } = &list.ops()[1] else {
-        panic!("stroke outline");
+    let CanvasOp::StrokeSegments {
+        points,
+        polyline: true,
+        closed: false,
+        ..
+    } = &list.ops()[1]
+    else {
+        panic!("expected the original open polyline");
     };
-    assert!(stroke.verbs.len() > path.verbs.len());
+    assert_eq!(points.as_ref(), &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]);
 }
 
 #[test]
@@ -428,6 +440,32 @@ fn empty_subpath_establishes_its_own_start() {
 }
 
 #[test]
+fn quadratic_and_cubic_strokes_keep_the_analytic_polyline_path() {
+    let budget = Budget::session();
+    let mut recorder = new_recorder(&budget);
+    ok(recorder.move_to(2.0, 18.0));
+    ok(recorder.quad_to(14.0, 0.0, 27.0, 16.0));
+    ok(recorder.cubic_to(35.0, 28.0, 43.0, 28.0, 51.0, 14.0));
+    ok(recorder.stroke());
+
+    let list = finish(recorder, &mut MonoShaper::new());
+    let [
+        CanvasOp::StrokeSegments {
+            points,
+            polyline: true,
+            ..
+        },
+    ] = list.ops()
+    else {
+        panic!("curve stroke must use analytic coverage: {:?}", list.ops());
+    };
+    assert_eq!(points.first(), Some(&[2.0, 18.0]));
+    assert_eq!(points.last(), Some(&[51.0, 14.0]));
+    assert!(points.contains(&[27.0, 16.0]));
+    assert!(points.len() > 3);
+}
+
+#[test]
 fn gradient_added_after_assignment_affects_the_next_draw() {
     let budget = Budget::session();
     let mut recorder = new_recorder(&budget);
@@ -490,7 +528,10 @@ fn dash_length_is_capped_before_the_copy() {
     ok(recorder.line_to(20.0, 0.0));
     ok(recorder.stroke());
     let list = finish(recorder, &mut MonoShaper::new());
-    assert!(matches!(list.ops()[0], CanvasOp::Fill { .. }));
+    assert!(
+        matches!(list.ops()[0], CanvasOp::StrokeSegments { dash: Some(pattern), .. }
+        if pattern.on == 4.0 && pattern.off == 2.0)
+    );
 }
 
 #[test]

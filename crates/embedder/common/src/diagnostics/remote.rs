@@ -45,6 +45,11 @@ const FRAME_SPAN_LIMIT: usize = 512;
 const REQUEST_LIMIT: usize = 64 * 1024;
 const CLIENT_LIMIT: usize = 4;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) fn console_eval_enabled() -> bool {
+    cfg!(debug_assertions)
+        && std::env::var_os("IMPASTO_DEVTOOLS_EVAL").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
 const UPDATE_INTERVAL: Duration = Duration::from_millis(100);
 const PENDING_RPC_LIMIT: usize = 8;
 
@@ -114,6 +119,7 @@ pub(crate) struct Server {
 impl Server {
     pub(crate) fn start(
         config: Config,
+        bundle_name: Option<&str>,
         hub: Arc<TelemetryHub>,
         poster: Poster,
     ) -> io::Result<Self> {
@@ -124,10 +130,11 @@ impl Server {
         socket.set_nonblocking(true)?;
         let listener = TcpListener::from_std(socket)?;
         let address = listener.local_addr()?;
+        let name = discovery::app_name(bundle_name);
         let register = cfg!(target_os = "macos")
             || std::env::var_os("IMPASTO_DEVTOOLS_DISCOVERY_DIR").is_some();
         let registration = if register {
-            match discovery::Registration::publish(address.port(), &config.token) {
+            match discovery::Registration::publish(address.port(), &config.token, &name) {
                 Ok(registration) => Some(registration),
                 Err(error) => {
                     tracing::warn!(target: "impasto::devtools", %error, "DevTools discovery unavailable");
@@ -142,7 +149,7 @@ impl Server {
             token: config.token,
             hub,
             poster: Some(poster),
-            name: discovery::app_name(),
+            name,
             os: crate::host::host_os_version(),
         });
         Ok(Self {
@@ -313,6 +320,9 @@ async fn serve(stream: TcpStream, agent: Arc<Agent>) {
         Capability::CaptureGpu,
         Capability::Inspector,
     ];
+    if v2 && console_eval_enabled() {
+        capabilities.push(Capability::JsEval);
+    }
     let result = if v2 {
         capabilities.extend([
             Capability::MultiChannelSubscribe,
@@ -640,6 +650,7 @@ fn request_v2(
         | "js.memory_detail"
         | "js.resources"
         | "js.run_gc"
+        | "js.eval"
         | "js.set_sampler_config" => {
             if pending.len() >= PENDING_RPC_LIMIT {
                 return Some(fail(-32002, "too many pending requests"));
@@ -677,6 +688,20 @@ fn request_v2(
                 "js.memory_detail" => DevtoolsQuery::JsMemoryDetail,
                 "js.resources" => DevtoolsQuery::JsResources,
                 "js.run_gc" => DevtoolsQuery::JsRunGc,
+                "js.eval" => {
+                    if !console_eval_enabled() {
+                        return Some(fail(-32601, "Console evaluation is disabled"));
+                    }
+                    let Some(source) = params["source"]
+                        .as_str()
+                        .filter(|source| !source.trim().is_empty() && source.len() <= 16_384)
+                    else {
+                        return Some(fail(-32602, "Expected a nonempty expression up to 16 KiB"));
+                    };
+                    DevtoolsQuery::JsEval {
+                        source: source.to_owned(),
+                    }
+                }
                 "js.set_sampler_config" => {
                     let Some(config) = sampler_config(params) else {
                         return Some(fail(-32602, "invalid sampler configuration"));

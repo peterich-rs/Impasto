@@ -30,7 +30,12 @@ impl Tree {
         std::mem::take(&mut self.scroll_paint_updates)
     }
 
+    pub(super) fn scroll_driver_epoch(&self) -> (u64, u64) {
+        (self.layout_geometry_epoch, self.scroll_geometry_epoch)
+    }
+
     fn mark_scroll_paint(&mut self) {
+        self.scroll_geometry_epoch = self.scroll_geometry_epoch.wrapping_add(1);
         self.scroll_paint_updates = self.scroll_paint_updates.saturating_add(1);
         self.canvas_geometry_changed();
         self.layer_epoch = self.layer_epoch.wrapping_add(1);
@@ -233,7 +238,12 @@ impl Tree {
         let Some(geom) = self.node_mut(id)?.scroll_mut() else {
             return Err(Error::WrongKind);
         };
-        geom.content_min = min.max(0.0);
+        let min = min.max(0.0);
+        if geom.content_min != min {
+            geom.content_min = min;
+            self.scroll_geometry_epoch = self.scroll_geometry_epoch.wrapping_add(1);
+            self.canvas_geometry_changed();
+        }
         Ok(())
     }
 
@@ -387,7 +397,7 @@ impl Tree {
     /// Match the grid tracks to the axis. See [`super::layout::scroll_style_for`].
     fn sync_scroll_tracks(&mut self, id: NodeId) -> Result<(), Error> {
         let next = super::layout::scroll_style_for(self.axis_of(id));
-        let mut style = self.node(id)?.style.clone();
+        let mut style = self.node(id)?.style.as_ref().clone();
         style.grid_template_columns = next.grid_template_columns;
         style.grid_template_rows = next.grid_template_rows;
         style.align_items = next.align_items;
@@ -1247,6 +1257,8 @@ impl Tree {
             (geom.overscroll_x, geom.overscroll_y, true)
         };
         if changed {
+            self.scroll_geometry_epoch = self.scroll_geometry_epoch.wrapping_add(1);
+            self.canvas_geometry_changed();
             let offset_y = self.scroll_offset(id).map(|pair| pair.1).unwrap_or(0.0);
             tracing::info!(
                 target: "impasto::gesture",
@@ -1314,8 +1326,6 @@ impl Tree {
         };
         geom.offset_x = nx;
         geom.offset_y = ny;
-        self.canvas_geometry_changed();
-        self.layer_epoch = self.layer_epoch.wrapping_add(1);
-        self.mark_paint();
+        self.mark_scroll_paint();
     }
 }
