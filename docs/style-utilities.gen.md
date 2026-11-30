@@ -10,6 +10,19 @@
 
 ## 属性
 
+- `_hover` / `hover:`
+- `_focus` / `focus:`
+- `_active` / `active:`
+- `_disabled` / `disabled:`
+- `_focusVisible` / `focus-visible:`
+- `_focusWithin` / `focus-within:`
+- `_selected` / `selected:`
+- `_checked` / `checked:`
+- `_groupHover` / `group-hover:`
+- `_groupActive` / `group-active:`
+- `_groupSelected` / `group-selected:`
+- `_groupDisabled` / `group-disabled:`
+
 - `width` (`box`): `SizeValue`
 - `height` (`box`): `SizeValue`
 - `minWidth` (`box`): `MinSize`
@@ -107,6 +120,8 @@
 - `textOverflow` (`text`): `"clip" | "ellipsis" | "visible"`
 - `underline` (`text`): `boolean`
 - `lineThrough` (`text`): `boolean`
+- `containerType` (`box`): `"normal" | "inline-size" | "size"`
+- `pointerEvents` (`paint`): `"auto" | "none" | "box-none" | "box-only" | "opaque"`
 - `cursor` (`paint`): `"auto" | "default" | "pointer" | "text" | "col-resize" | "row-resize" | "grab" | "grabbing" | "move" | "not-allowed" | "crosshair"`
 - `objectFit` (`paint`): `"fill" | "contain" | "cover"`
 

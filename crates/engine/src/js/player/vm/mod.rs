@@ -30,14 +30,23 @@ type Saved = Persistent<Value<'static>>;
 #[derive(JsLifetime)]
 struct HostRef(Weak<Host>);
 
+struct Keymap {
+    id: u64,
+    node: crate::tree::NodeId,
+    bindings: HashMap<String, String>,
+    callback: Saved,
+}
+
 #[derive(Default)]
 struct References {
     scene: Option<Saved>,
     reactive: Option<Saved>,
+    routed_counts: [usize; 32],
     callbacks: HashMap<(u64, i32), Saved>,
     hooks: HashMap<&'static str, Saved>,
     layout_watch: Option<LayoutWatch>,
     backs: Vec<(u64, Saved)>,
+    keymaps: Vec<Keymap>,
     shortcuts: Vec<(String, Saved)>,
     settings: Vec<(u64, Saved)>,
     window_metrics: Vec<(u64, Saved)>,

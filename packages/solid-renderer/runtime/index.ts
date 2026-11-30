@@ -212,7 +212,7 @@ export function bindBoxSemantics(node: Node, read: () => BoxSemantics): void {
 }
 
 export { bindNodeRef } from "./ref.ts";
-export type { NodeRef, UIChildren, ViewEvents } from "../src/jsx.ts";
+export type { NodeRef, UIChildren, ViewEvents, PointerEventData, KeyEventData } from "../src/jsx.ts";
 import type { Path2DConstructor } from "../src/canvas/types.ts";
 
 export { scene } from "./scene.ts";
@@ -471,3 +471,6 @@ export function Dynamic(props: {
   const { component: _component, ...rest } = props;
   return createComponent(component, rest as never);
 }
+
+export { Portal, PortalParentContext, Anchored, useNodeRect } from "./geometry.ts";
+export type { AnchorPlacement, AnchorSpec, NodeRect } from "../src/scene.ts";

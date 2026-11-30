@@ -24,7 +24,7 @@ pub struct Resolved {
 }
 
 pub fn merge_layers(layers: &[&Style]) -> Resolved {
-    let mut slots = [None; Key::Cursor as usize + 1];
+    let mut slots = [None; Key::ContainerType as usize + 1];
     for declaration in layers.iter().flat_map(|style| style.fragments()).flatten() {
         slots[declaration.key() as usize] = Some(declaration);
     }
@@ -63,7 +63,7 @@ impl Resolved {
     }
 
     pub(crate) fn inherit(self, parent: Option<&Resolved>) -> Resolved {
-        let mut explicit = [None; Key::Cursor as usize + 1];
+        let mut explicit = [None; Key::ContainerType as usize + 1];
         for (key, value) in &self.values {
             if matches!(value, WinningDeclaration::Inherit) {
                 explicit[*key as usize] = Some(*key);

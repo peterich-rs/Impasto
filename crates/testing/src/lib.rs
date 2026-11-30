@@ -659,6 +659,22 @@ fn role_name(role: SemanticsRole) -> &'static str {
         SemanticsRole::TextField => "textbox",
         SemanticsRole::SearchField => "searchbox",
         SemanticsRole::TextArea => "textarea",
+        SemanticsRole::TabList => "tablist",
+        SemanticsRole::Tab => "tab",
+        SemanticsRole::TabPanel => "tabpanel",
+        SemanticsRole::CheckBox => "checkbox",
+        SemanticsRole::Radio => "radio",
+        SemanticsRole::RadioGroup => "radiogroup",
+        SemanticsRole::Slider => "slider",
+        SemanticsRole::ListBox => "listbox",
+        SemanticsRole::Option => "option",
+        SemanticsRole::Tree => "tree",
+        SemanticsRole::TreeItem => "treeitem",
+        SemanticsRole::Table => "table",
+        SemanticsRole::ComboBox => "combobox",
+        SemanticsRole::Menu => "menu",
+        SemanticsRole::MenuItem => "menuitem",
+        SemanticsRole::Separator => "separator",
     }
 }
 

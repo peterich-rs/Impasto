@@ -25,6 +25,28 @@ bitflags::bitflags! {
         const FOCUS = 1 << 4;
         const DISABLED = 1 << 5;
         const THEME = 1 << 6;
+        const FOCUS_VISIBLE = 1 << 7;
+        const FOCUS_WITHIN = 1 << 8;
+        const SELECTED = 1 << 9;
+        const CHECKED = 1 << 10;
+        const CONTAINER = 1 << 12;
+        const GROUP_STATE = 1 << 11;
+    }
+}
+
+bitflags::bitflags! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct NodeState: u16 {
+        const HOVERED = 1 << 0;
+        const ACTIVE = 1 << 1;
+        const FOCUSED = 1 << 2;
+        const FOCUS_VISIBLE = 1 << 3;
+        const FOCUS_WITHIN = 1 << 4;
+        const DISABLED = 1 << 5;
+        const SELECTED = 1 << 6;
+        const CHECKED = 1 << 7;
+        const EXPANDED = 1 << 8;
+        const INVALID = 1 << 9;
     }
 }
 
@@ -35,6 +57,9 @@ pub struct Interaction {
     pub active: bool,
     pub focus: bool,
     pub disabled: bool,
+    pub container_breakpoints: u8,
+    pub extra: NodeState,
+    pub group: NodeState,
 }
 
 /// One semantic type role. `line_height` is a multiplier, not points.

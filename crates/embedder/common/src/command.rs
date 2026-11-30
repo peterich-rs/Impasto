@@ -106,6 +106,7 @@ pub enum Command {
     /// The platform asked the process to drop caches. The next frame resubmits.
     MemoryWarning,
     WindowFocus(bool),
+    PointerExit(PointerEvent),
     SemanticsEnabled(bool),
     AutofillEnabled(bool),
     SemanticsAction(engine::semantics::SemanticsAction),
@@ -177,6 +178,7 @@ pub(crate) fn command_tag(command: &Command) -> &'static str {
         Command::Invalidate => "invalidate",
         Command::MemoryWarning => "memory",
         Command::WindowFocus(_) => "focus",
+        Command::PointerExit(_) => "pointer-exit",
         Command::WindowStateChanged(_) => "window state",
         Command::SemanticsEnabled(_)
         | Command::AutofillEnabled(_)

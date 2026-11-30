@@ -1,131 +1,88 @@
-import { View as HostView } from "@impasto/solid-renderer/host";
-import { createTrackedEffect, createSignal } from "solid-js";
-import {
-  Text,
-  bindStyle,
-  scene,
-  type NodeHandle,
-} from "@impasto/solid-renderer";
-import { bindBox } from "./element.tsx";
-import { bindFocusRing } from "./focus.ts";
-import { bindPressable } from "./pressable.ts";
+import { createRenderEffect, createSignal } from "solid-js";
+import { Text, scene, spring, type NodeHandle } from "@impasto/solid-renderer";
+import { Switch as Toggle } from "./primitives/forms.tsx";
+import { View } from "./View.tsx";
 import { messagesFor } from "./i18n.ts";
 import type { SwitchProps } from "./props.ts";
-import { Role } from "./semantics.ts";
 import { useTheme } from "./use-theme.ts";
 
-/**
- * A boolean control. Pass `checked` to control it, or omit it and the switch
- * keeps its own signal. `onChange` hears the next value.
- */
 export function Switch(props: SwitchProps): NodeHandle {
   const theme = useTheme();
   const [local, setLocal] = createSignal(false);
-  const on = () => (props.checked === undefined ? local() : props.checked);
-  const msgs = () => messagesFor(theme().locale);
-  const onLabel = () => props.onLabel ?? msgs().switchOn;
-  const offLabel = () => props.offLabel ?? msgs().switchOff;
-  const phrase = () => (on() ? onLabel() : offLabel());
-  const label = () => {
-    const value = props.label ?? phrase();
-    return value.length > 0 ? value : phrase();
-  };
-  const blocked = () => !!props.disabled;
-  const [focused, setFocused] = createSignal(false);
-  let node = 0;
-  let box = 0;
-  bindFocusRing(() => box, focused);
-  function toggle(): void {
-    if (blocked()) {
-      return;
-    }
-    const next = !on();
-    if (props.checked === undefined) {
-      setLocal(next);
-    }
-    props.onChange?.(next);
-  }
-  const press = bindPressable({
-    events: {},
-    node: () => node,
-    disabled: blocked,
-    focused,
-    setPressed: () => {},
-    setFocused,
-    onActivate: toggle,
-  });
-  function writeSemantics(): void {
-    if (node === 0) {
-      return;
-    }
-    scene.setFocusable(node, !blocked());
-    scene.setSemantics(
-      node,
-      Role.Switch,
-      label(),
-      phrase(),
-      on() ? 1 : 0,
-      undefined,
-      undefined,
-      blocked() ? 1 : 0,
-    );
-  }
-  createTrackedEffect(() => {
-    writeSemantics();
-  });
+  const [thumb, setThumb] = createSignal<NodeHandle | null>(null);
+  const checked = () => props.checked ?? local();
+  const phrase = () =>
+    checked()
+      ? (props.onLabel ?? messagesFor(theme().locale).switchOn)
+      : (props.offLabel ?? messagesFor(theme().locale).switchOff);
+  createRenderEffect(
+    () => ({ id: thumb(), on: checked() }),
+    ({ id, on }, previous) => {
+      if (!id) return;
+      const to = on ? 14 : 0;
+      if (previous?.id !== id) {
+        scene.patchStyle(id, { translateX: to });
+        return;
+      }
+      return spring({
+        id,
+        prop: "translateX",
+        from: previous.on ? 14 : 0,
+        to,
+        write: (value) => scene.patchStyle(id, { translateX: value }),
+      });
+    },
+  );
   return (
-    <HostView
-      ref={(handle) => {
-        if (handle === null) return;
-        node = handle;
-        bindBox(handle, props, () => ({
-          padding: theme().space.s,
-          opacity: blocked() ? 0.4 : 1,
-          color: on() ? theme().color.bg : theme().color.text,
-          fontSize: theme().fontSize.body,
-          fontWeight: theme().weight.body,
-        }));
-        writeSemantics();
+    <Toggle
+      {...props}
+      checked={checked()}
+      accessibilityLabel={props.label || phrase()}
+      accessibilityValue={phrase()}
+      onChange={(value) => {
+        if (props.checked === undefined) setLocal(value);
+        props.onChange?.(value);
       }}
-      onClick={press.onClick}
-      onFocus={press.onFocus}
-      onBlur={press.onBlur}
-      onKey={press.onKey}
-      onText={press.onText}
+      componentStyle={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: theme().space.s,
+        padding: theme().space.s,
+        cursor: "pointer",
+        color: theme().color.text,
+        _disabled: { opacity: 0.4, cursor: "default" },
+        _focusVisible: {
+          outlineWidth: 2,
+          outlineColor: theme().color.focusRing,
+        },
+      }}
     >
-      <HostView
-        ref={(handle) => {
-          if (handle === null) return;
-          box = handle;
-          bindStyle(handle, {
-            get defaults() {
-              return {
-                backgroundColor: on()
-                  ? theme().color.accent
-                  : theme().color.surface,
-                borderRadius: theme().shape.m,
-              };
-            },
-            get class() {
-              return props.trackProps?.class;
-            },
-            get classList() {
-              return props.trackProps?.classList;
-            },
-            get style() {
-              return props.trackProps?.style;
-            },
-          });
-        }}
+      <View
+        {...props.trackProps}
+        style={[
+          {
+            width: 32,
+            height: 18,
+            padding: 2,
+            borderRadius: 9,
+            backgroundColor: checked()
+              ? theme().color.accent
+              : theme().color.surfaceContainer,
+          },
+          ...[props.trackProps?.style].flat(),
+        ]}
       >
-        <Text
-          class={props.labelProps?.class}
-          classList={props.labelProps?.classList}
-          style={props.labelProps?.style}
-        >
-          {phrase()}
-        </Text>
-      </HostView>
-    </HostView>
+        <View
+          ref={setThumb}
+          style={{
+            width: 14,
+            height: 14,
+            borderRadius: 7,
+            backgroundColor: theme().color.onPrimary,
+          }}
+        />
+      </View>
+      <Text {...props.labelProps}>{phrase()}</Text>
+    </Toggle>
   );
 }

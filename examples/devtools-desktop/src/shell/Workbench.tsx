@@ -1,5 +1,5 @@
 import { For, Show, createMemo, createSignal, createTrackedEffect } from "solid-js";
-import { Column, Menu, Pressable, RepaintBoundary, Row, ScrollArea, View } from "@impasto/solid-ui";
+import { Column, Dialog, Menu, Popover, Pressable, RepaintBoundary, Row, ScrollArea, View } from "@impasto/solid-ui";
 import { scene, type NodeHandle } from "@impasto/solid-renderer";
 import * as core from "@app/devtools-core";
 import { Bar, Divider, Empty, Label, Spacer, Tool, ms } from "../components/ui";
@@ -20,15 +20,14 @@ import { ResourcesPage } from "../pages/ResourcesPage";
 const profiles = [{ id: "off", label: "Off" }, { id: "counters", label: "Counters" },
   { id: "gpu_timeline", label: "GPU timeline" }, { id: "deep_inspect", label: "Deep Inspect" }];
 
-const fill = { position: "absolute", top: 0, left: 0, right: 0, bottom: 0 } as const;
+
 
 export function Workbench() {
   const ws = useWorkspace();
   const c = useTokens();
   const [targets, showTargets] = createSignal(false);
   const [shortcuts, showShortcuts] = createSignal(false);
-  const [menuAnchor, setMenuAnchor] = createSignal<NodeHandle | null>(null);
-  let workbench: NodeHandle | null = null;
+  const [targetAnchor, setTargetAnchor] = createSignal<NodeHandle | null>(null);
   const state = ws.state;
   const hasSession = createMemo(() => !!ws.session());
   const name = createMemo(() => ws.session()?.appName || "");
@@ -49,7 +48,8 @@ export function Workbench() {
   const color = () => state() === "connected" ? ws.tick()?.paused ? c().warn : c().ok
     : state() === "reconnecting" || state() === "offline_snapshot" ? c().warn : c().muted;
   const toggleCommands = () => { ws.dismissMenu(); showTargets(false); ws.setCommand(!ws.command()); };
-  const shortcut = (key: string, action: () => void) => scene.onShortcut(key, action);
+  const actions = new Map<string, () => void>();
+  const shortcut = (key: string, action: () => void) => actions.set(key, action);
   shortcut("mod+c", ws.copySelected);
   shortcut("mod+/", () => showShortcuts(!shortcuts()));
   shortcut("mod+k", toggleCommands);
@@ -72,8 +72,11 @@ export function Workbench() {
   createTrackedEffect(() => { if (ws.busy()) showTargets(false); });
 
   return <Column style={{ width: "100%", height: "100%", minHeight: 0, backgroundColor: c().canvas, position: "relative" }}
-    ref={node => { workbench = node; }}
-    focusable
+    focusable ref={node => {
+      if (!node) return;
+      scene.bindKeymap(node, [...actions.keys()].map(key => ({key, action:key})), key => actions.get(key)?.());
+      if (!scene.focused()) scene.focus(node);
+    }}
     onKey={key => {
       if (ws.command()) return;
       if ((key === " " || key === "Space") && ws.live()) void ws.togglePause();
@@ -86,7 +89,7 @@ export function Workbench() {
         <Label size={14} weight={600}>Impasto DevTools</Label>
       </Row>
       <View style={{ height: 20, width: 1, backgroundColor: c().border }} />
-      <Tool label={name() || "Select target"} icon="target" active={targets()} disabled={ws.busy()}
+      <Tool ref={setTargetAnchor} label={name() || "Select target"} icon="target" active={targets()} disabled={ws.busy()}
         onClick={() => { ws.setCommand(false); showTargets(!targets()); }} />
       <Show when={ws.live()}>
         <Tool label={ws.tick()?.paused ? "Resume" : "Pause"} icon={ws.tick()?.paused ? "play" : "pause"} onClick={() => void ws.togglePause()} />
@@ -127,12 +130,11 @@ export function Workbench() {
     <Row style={{ flex: 1, minHeight: 0, minWidth: 0 }}>
       <Column style={{ width: 72, flexShrink: 0, backgroundColor: c().panel, paddingTop: 6, alignItems: "center", gap: 3 }}>
         <For each={pages}>{page => {
-          const [hover, setHover] = createSignal(false);
           const active = () => ws.page() === page.id;
           return <Pressable role={1} accessibilityLabel={page.label} onClick={() => ws.nav.go({ kind: page.id })}
-            onHover={() => setHover(true)} onLeave={() => setHover(false)}
+            state={{selected:active()}}
             style={{ width: "100%", height: 48, alignItems: "center", justifyContent: "center", gap: 4,
-              position: "relative", backgroundColor: active() ? c().selected : hover() ? c().hover : c().panel, cursor: "pointer" }}>
+              position: "relative", backgroundColor: c().panel, _hover:{backgroundColor:active() ? c().selected : c().hover}, _selected:{backgroundColor:c().selected}, cursor: "pointer" }}>
             <View style={{ position: "absolute", left: 0, top: 6, bottom: 6, width: 2, backgroundColor: active() ? c().accent : "#00000000" }} />
             <Icon name={page.id} size={18} color={active() ? c().accent : c().secondary} />
             <Label size={9} tone={active() ? c().accent : c().secondary}>{page.label}</Label>
@@ -173,25 +175,13 @@ export function Workbench() {
       </Show>
     </Row>
 
-    <Show when={ws.menu()}>{menu => {
-      const origin = workbench === null ? { x: 0, y: 0 } : scene.rect(workbench);
-      return <>
-        <Pressable accessibilityLabel="Dismiss context menu" onClick={ws.dismissMenu} onSecondaryClick={ws.dismissMenu}
-          style={{ ...fill, zIndex: 11 }} />
-        <View ref={setMenuAnchor} style={{ position: "absolute", width: 1, height: 1,
-          left: menu().point.x - origin.x, top: menu().point.y - origin.y }} />
-        <Show when={menuAnchor()}>{anchor => <Menu open={true} anchor={anchor()} onClose={ws.dismissMenu}
-          contentProps={{ style: { backgroundColor: c().panel, borderColor: c().strong, borderWidth: 1, borderRadius: 5, padding: 4 } }}>
-          <Column style={{ alignItems: "stretch" }}>
-            <For each={menu().actions}>{action => <Tool label={action.label} onClick={() => { ws.dismissMenu(); action.run(); }} />}</For>
-          </Column>
-        </Menu>}</Show>
-      </>;
-    }}</Show>
-    <Show when={shortcuts()}>
-      <Pressable accessibilityLabel="Close shortcuts" onClick={() => showShortcuts(false)}
-        style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 15, backgroundColor: "#00000077" }} />
-      <Column style={{ position: "absolute", top: 70, left: 170, width: 420, zIndex: 16, backgroundColor: c().panel, borderRadius: 6, padding: 12, gap: 5 }}>
+    <Show when={ws.menu()}>{menu =>
+      <Menu open anchor={menu().point} onClose={ws.dismissMenu}
+        contentProps={{ style: { backgroundColor: c().panel, borderColor: c().strong, borderWidth: 1, borderRadius: 5, padding: 4 } }}>
+        <For each={menu().actions}>{action => <Tool label={action.label} onClick={() => { ws.dismissMenu(); action.run(); }} />}</For>
+      </Menu>}</Show>
+    <Dialog open={shortcuts()} onClose={() => showShortcuts(false)}
+      style={{width:420,backgroundColor:c().panel,borderRadius:6,padding:12,gap:5}}>
         <Bar><Label weight={600}>Keyboard shortcuts</Label><Spacer /><Tool label="Close" onClick={() => showShortcuts(false)} /></Bar>
         <For each={[
           ["⌘K", "Command palette"], ["⌘F", "Focus search"], ["⌘O", "Open artifact"], ["⌘E", "Export session"],
@@ -199,13 +189,9 @@ export function Workbench() {
           ["⌘C", "Copy selection or inspected item"], ["← / →", "Step frames"], ["J / K", "Jump between problem frames"],
           ["W / S", "Zoom focused timeline"], ["A / D", "Pan focused timeline"], ["0", "Fit focused timeline"],
         ]}>{([key, action]) => <Row style={{ justifyContent: "space-between", padding: 4 }}><Label mono>{key}</Label><Label>{action}</Label></Row>}</For>
-      </Column>
-    </Show>
-    <Show when={targets()}>
-      <Pressable onClick={() => showTargets(false)} accessibilityLabel="Close target selector"
-        style={{ position: "absolute", top: 46, bottom: 0, left: 0, right: 0, backgroundColor: "#00000018", zIndex: 8 }} />
-      <Column style={{ position: "absolute", zIndex: 9, top: 45, left: 154, width: 380,
-        maxHeight: 340, backgroundColor: c().panel, borderWidth: 1, borderRadius: 6, borderColor: c().strong, overflow: "hidden" }}>
+    </Dialog>
+    <Popover open={targets()} anchor={targetAnchor() ?? 0} onClose={() => showTargets(false)}
+      style={{ width:380,maxHeight:340,backgroundColor:c().panel,borderWidth:1,borderRadius:6,borderColor:c().strong,overflow:"hidden" }}>
         <Bar><Label weight={600}>Available targets</Label><Spacer />
           <Show when={hasSession()}><Tool label="Disconnect" onClick={() => { showTargets(false); void ws.run(core.disconnect); }} /></Show>
         </Bar>
@@ -223,14 +209,10 @@ export function Workbench() {
             </Pressable>}</For>
           </ScrollArea>
         </Show>
-      </Column>
-    </Show>
-    <Show when={ws.command()}>
-      <View style={{ ...fill, zIndex: 12, alignItems: "center", paddingTop: 76 }}>
-        <Pressable onClick={() => ws.setCommand(false)} accessibilityLabel="Dismiss command palette"
-          style={{ ...fill, backgroundColor: "#00000060" }} />
-        <CommandPalette />
-      </View>
-    </Show>
+    </Popover>
+    <Dialog open={ws.command()} onClose={() => ws.setCommand(false)}
+      scrimProps={{style:{backgroundColor:"#00000060"}}} style={{padding:0,backgroundColor:c().panel}}>
+      <CommandPalette />
+    </Dialog>
   </Column>;
 }

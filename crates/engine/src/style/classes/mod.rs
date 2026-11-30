@@ -23,11 +23,16 @@ struct ClassRule {
     order: u32,
     mask: u32,
     decls: Vec<Declaration>,
+    #[cfg_attr(feature = "style-binary", serde(skip))]
+    group: Option<Arc<str>>,
 }
 
 #[cfg(feature = "style-binary")]
 pub fn encode_static_class(text: &str) -> Result<String, String> {
     let parsed = parse_class(text).map_err(|error| error.to_string())?;
+    if parsed.named_groups() {
+        return super::static_pool::encode_version(text, "2:");
+    }
     super::static_pool::encode(&(text, parsed.rules))
 }
 
@@ -48,6 +53,11 @@ impl StaticClass {
 
 #[cfg(feature = "style-binary")]
 pub fn decode_static_class(blob: &str) -> Result<StaticClass, String> {
+    if blob.starts_with("2:") {
+        let text: Arc<str> = super::static_pool::decode_version(blob, "2:")?;
+        let parsed = Arc::new(parse_class(&text).map_err(|e| e.to_string())?);
+        return Ok(StaticClass { text, parsed });
+    }
     let (text, rules): (Arc<str>, Vec<ClassRule>) = super::static_pool::decode(blob)?;
     if text.len() > CLASS_BYTE_LIMIT {
         return Err(StyleError::ClassTooLong { node: None }.to_string());
@@ -78,20 +88,34 @@ pub struct ParsedClass {
 }
 
 impl ParsedClass {
+    pub(crate) fn named_groups(&self) -> bool {
+        self.rules.iter().any(|rule| rule.group.is_some())
+    }
+
     pub fn select(&self, env: &Environment, state: Interaction) -> Result<Style, StyleError> {
-        Self::select_sources(std::iter::once(self), env, state)
+        Self::select_sources(std::iter::once(self), env, state, |_| state.group)
     }
 
     pub(crate) fn select_sources<'a>(
         sources: impl IntoIterator<Item = &'a Self>,
         env: &Environment,
         state: Interaction,
+        group: impl Fn(&str) -> super::NodeState,
     ) -> Result<Style, StyleError> {
         let mut matched = sources
             .into_iter()
             .enumerate()
             .flat_map(|(source, parsed)| parsed.rules.iter().map(move |rule| (source, rule)))
-            .filter(|(_, rule)| variant_matches(rule.mask, env, state))
+            .filter(|(_, rule)| {
+                variant_matches(
+                    rule.mask,
+                    env,
+                    Interaction {
+                        group: rule.group.as_deref().map_or(state.group, &group),
+                        ..state
+                    },
+                )
+            })
             .collect::<Vec<_>>();
         matched.sort_by_key(|(source, rule)| (rank_key(rule.mask), *source, rule.order));
         let mut style = Style::new();
@@ -102,7 +126,7 @@ impl ParsedClass {
     }
 }
 
-fn variant_matches(mask: u32, env: &Environment, state: Interaction) -> bool {
+pub(super) fn variant_matches(mask: u32, env: &Environment, state: Interaction) -> bool {
     if mask & SM != 0 && !env.breakpoint_matches(0) {
         return false;
     }
@@ -121,31 +145,144 @@ fn variant_matches(mask: u32, env: &Environment, state: Interaction) -> bool {
     if mask & DARK != 0 && !env.dark {
         return false;
     }
-    if mask & HOVER != 0 && !state.hover {
+    let requested = (mask & CONTAINERS) >> 18;
+    if requested & u32::from(state.container_breakpoints) != requested {
         return false;
     }
-    if mask & FOCUS != 0 && !state.focus {
-        return false;
-    }
-    if mask & ACTIVE != 0 && !state.active {
-        return false;
-    }
-    if mask & DISABLED != 0 && !state.disabled {
-        return false;
-    }
-    true
+    CONDITIONS
+        .iter()
+        .all(|condition| mask & condition.mask == 0 || condition.matches(state))
 }
 
+const CONTAINERS: u32 = 7 << 18;
 const SM: u32 = 1 << 0;
 const MD: u32 = 1 << 1;
 const LG: u32 = 1 << 2;
 const XL: u32 = 1 << 3;
 const XL2: u32 = 1 << 4;
 const DARK: u32 = 1 << 5;
-const HOVER: u32 = 1 << 6;
-const FOCUS: u32 = 1 << 7;
-const ACTIVE: u32 = 1 << 8;
-const DISABLED: u32 = 1 << 9;
+pub(super) struct Condition {
+    pub field: &'static str,
+    pub(super) prefix: &'static str,
+    pub mask: u32,
+    pub dep: DepMask,
+    bit: super::NodeState,
+    rank: u32,
+}
+
+impl Condition {
+    fn matches(&self, state: Interaction) -> bool {
+        if self.dep == DepMask::GROUP_STATE {
+            return state.group.contains(self.bit);
+        }
+        match self.bit {
+            super::NodeState::HOVERED => state.hover,
+            super::NodeState::ACTIVE => state.active,
+            super::NodeState::FOCUSED => state.focus,
+            super::NodeState::DISABLED => state.disabled,
+            bit => state.extra.contains(bit),
+        }
+    }
+}
+
+pub(super) const CONDITIONS: &[Condition] = &[
+    Condition {
+        field: "_hover",
+        prefix: "hover",
+        mask: 1 << 6,
+        dep: DepMask::HOVER,
+        bit: super::NodeState::HOVERED,
+        rank: 3,
+    },
+    Condition {
+        field: "_focus",
+        prefix: "focus",
+        mask: 1 << 7,
+        dep: DepMask::FOCUS,
+        bit: super::NodeState::FOCUSED,
+        rank: 4,
+    },
+    Condition {
+        field: "_active",
+        prefix: "active",
+        mask: 1 << 8,
+        dep: DepMask::ACTIVE,
+        bit: super::NodeState::ACTIVE,
+        rank: 6,
+    },
+    Condition {
+        field: "_disabled",
+        prefix: "disabled",
+        mask: 1 << 9,
+        dep: DepMask::DISABLED,
+        bit: super::NodeState::DISABLED,
+        rank: 7,
+    },
+    Condition {
+        field: "_focusVisible",
+        prefix: "focus-visible",
+        mask: 1 << 10,
+        dep: DepMask::FOCUS_VISIBLE,
+        bit: super::NodeState::FOCUS_VISIBLE,
+        rank: 5,
+    },
+    Condition {
+        field: "_focusWithin",
+        prefix: "focus-within",
+        mask: 1 << 11,
+        dep: DepMask::FOCUS_WITHIN,
+        bit: super::NodeState::FOCUS_WITHIN,
+        rank: 4,
+    },
+    Condition {
+        field: "_selected",
+        prefix: "selected",
+        mask: 1 << 12,
+        dep: DepMask::SELECTED,
+        bit: super::NodeState::SELECTED,
+        rank: 2,
+    },
+    Condition {
+        field: "_checked",
+        prefix: "checked",
+        mask: 1 << 13,
+        dep: DepMask::CHECKED,
+        bit: super::NodeState::CHECKED,
+        rank: 2,
+    },
+    Condition {
+        field: "_groupHover",
+        prefix: "group-hover",
+        mask: 1 << 14,
+        dep: DepMask::GROUP_STATE,
+        bit: super::NodeState::HOVERED,
+        rank: 3,
+    },
+    Condition {
+        field: "_groupActive",
+        prefix: "group-active",
+        mask: 1 << 15,
+        dep: DepMask::GROUP_STATE,
+        bit: super::NodeState::ACTIVE,
+        rank: 6,
+    },
+    Condition {
+        field: "_groupSelected",
+        prefix: "group-selected",
+        mask: 1 << 16,
+        dep: DepMask::GROUP_STATE,
+        bit: super::NodeState::SELECTED,
+        rank: 2,
+    },
+    Condition {
+        field: "_groupDisabled",
+        prefix: "group-disabled",
+        mask: 1 << 17,
+        dep: DepMask::GROUP_STATE,
+        bit: super::NodeState::DISABLED,
+        rank: 7,
+    },
+];
 
 struct CacheEntry {
     parsed: Arc<ParsedClass>,
@@ -222,7 +359,7 @@ pub fn parse_class(input: &str) -> Result<ParsedClass, StyleError> {
     let mut rules = Vec::new();
     let mut deps = DepMask::empty();
     for (order, token) in class_tokens(input)?.into_iter().enumerate() {
-        let (mask, utility) = split_variants(token)?;
+        let (mask, group, utility) = split_variants(token)?;
         deps |= deps_for(mask);
         let decls = parse_utility(utility)?;
         for declaration in &decls {
@@ -231,7 +368,12 @@ pub fn parse_class(input: &str) -> Result<ParsedClass, StyleError> {
             }
         }
         let order = u32::try_from(order).unwrap_or(u32::MAX);
-        rules.push(ClassRule { order, mask, decls });
+        rules.push(ClassRule {
+            order,
+            mask,
+            decls,
+            group: group.map(Arc::from),
+        });
     }
     let bytes = input.len().saturating_add(estimate_rules(&rules));
     Ok(ParsedClass { rules, deps, bytes })
@@ -314,18 +456,13 @@ fn estimate_rules(rules: &[ClassRule]) -> usize {
 }
 
 /// Explicit order: state, then dark, then breakpoint, then how many conditions matched.
-fn rank_key(mask: u32) -> (u32, u32, u32, u32) {
-    let state = if mask & DISABLED != 0 {
-        6
-    } else if mask & ACTIVE != 0 {
-        5
-    } else if mask & FOCUS != 0 {
-        4
-    } else if mask & HOVER != 0 {
-        3
-    } else {
-        0
-    };
+pub(super) fn rank_key(mask: u32) -> (u32, u32, u32, u32) {
+    let state = CONDITIONS
+        .iter()
+        .filter(|c| mask & c.mask != 0)
+        .map(|c| c.rank)
+        .max()
+        .unwrap_or(0);
     let dark = u32::from(mask & DARK != 0);
     let breakpoint = if mask & XL2 != 0 {
         5
@@ -340,36 +477,51 @@ fn rank_key(mask: u32) -> (u32, u32, u32, u32) {
     } else {
         0
     };
-    (state, dark, breakpoint, mask.count_ones())
+    let container = (mask & CONTAINERS) >> 18;
+    (
+        state,
+        dark,
+        breakpoint.max(32 - container.leading_zeros()),
+        mask.count_ones(),
+    )
 }
 
-fn deps_for(mask: u32) -> DepMask {
+pub(super) fn deps_for(mask: u32) -> DepMask {
     let mut deps = DepMask::empty();
+    if mask & CONTAINERS != 0 {
+        deps |= DepMask::CONTAINER;
+    }
     if mask & (SM | MD | LG | XL | XL2) != 0 {
         deps |= DepMask::WINDOW;
     }
     if mask & DARK != 0 {
         deps |= DepMask::DARK;
     }
-    if mask & HOVER != 0 {
-        deps |= DepMask::HOVER;
-    }
-    if mask & FOCUS != 0 {
-        deps |= DepMask::FOCUS;
-    }
-    if mask & ACTIVE != 0 {
-        deps |= DepMask::ACTIVE;
-    }
-    if mask & DISABLED != 0 {
-        deps |= DepMask::DISABLED;
+    for condition in CONDITIONS {
+        if mask & condition.mask != 0 {
+            deps |= condition.dep;
+        }
     }
     deps
 }
 
-fn split_variants(token: &str) -> Result<(u32, &str), StyleError> {
+fn split_variants(token: &str) -> Result<(u32, Option<&str>, &str), StyleError> {
+    let mut group = None;
     let mut mask = 0u32;
     let mut rest = token;
     while let Some((head, tail)) = rest.split_once(':') {
+        let head = if let Some((variant, name)) = head.split_once('/') {
+            if !variant.starts_with("group-")
+                || !valid_group_name(name)
+                || group.is_some_and(|prior| prior != name)
+            {
+                return Err(unknown(token));
+            }
+            group = Some(name);
+            variant
+        } else {
+            head
+        };
         let bit = variant_bit(head).ok_or_else(|| unknown(token))?;
         let breakpoints = SM | MD | LG | XL | XL2;
         if bit & breakpoints != 0 && mask & breakpoints != 0 {
@@ -384,22 +536,28 @@ fn split_variants(token: &str) -> Result<(u32, &str), StyleError> {
     if rest.is_empty() {
         return Err(unknown(token));
     }
-    Ok((mask, rest))
+    Ok((mask, group, rest))
+}
+
+pub(super) fn valid_group_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 fn variant_bit(name: &str) -> Option<u32> {
     Some(match name {
+        "@sm" => 1 << 18,
+        "@md" => 1 << 19,
+        "@lg" => 1 << 20,
         "sm" => SM,
         "md" => MD,
         "lg" => LG,
         "xl" => XL,
         "2xl" => XL2,
         "dark" => DARK,
-        "hover" => HOVER,
-        "focus" => FOCUS,
-        "active" => ACTIVE,
-        "disabled" => DISABLED,
-        _ => return None,
+        name => CONDITIONS.iter().find(|c| c.prefix == name)?.mask,
     })
 }
 

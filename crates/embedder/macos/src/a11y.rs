@@ -9,8 +9,12 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
-    NSAccessibilityButtonRole, NSAccessibilityCheckBoxRole, NSAccessibilityImageRole,
-    NSAccessibilityRole, NSAccessibilityScrollAreaRole, NSAccessibilityStaticTextRole,
+    NSAccessibilityButtonRole, NSAccessibilityCheckBoxRole, NSAccessibilityComboBoxRole,
+    NSAccessibilityGroupRole, NSAccessibilityImageRole, NSAccessibilityListRole,
+    NSAccessibilityMenuItemRole, NSAccessibilityMenuRole, NSAccessibilityOutlineRole,
+    NSAccessibilityRadioButtonRole, NSAccessibilityRole, NSAccessibilityRowRole,
+    NSAccessibilityScrollAreaRole, NSAccessibilitySliderRole, NSAccessibilitySplitterRole,
+    NSAccessibilityStaticTextRole, NSAccessibilityTabGroupRole, NSAccessibilityTableRole,
     NSAccessibilityTextFieldRole, NSView,
 };
 use objc2_core_foundation::CGSize;
@@ -43,6 +47,18 @@ pub enum AxRole {
     TextField,
     SearchField,
     TextArea,
+    ComboBox,
+    Group,
+    List,
+    Menu,
+    MenuItem,
+    Outline,
+    RadioButton,
+    Row,
+    Slider,
+    Splitter,
+    TabGroup,
+    Table,
 }
 
 /// Stable slot for one [`engine::semantics::SemanticsId`]. Disappeared ids are dropped.
@@ -105,6 +121,22 @@ pub fn ax_role(role: engine::semantics::SemanticsRole) -> Option<AxRole> {
         engine::semantics::SemanticsRole::TextField => Some(AxRole::TextField),
         engine::semantics::SemanticsRole::SearchField => Some(AxRole::SearchField),
         engine::semantics::SemanticsRole::TextArea => Some(AxRole::TextArea),
+        engine::semantics::SemanticsRole::TabList => Some(AxRole::TabGroup),
+        engine::semantics::SemanticsRole::Tab => Some(AxRole::RadioButton),
+        engine::semantics::SemanticsRole::TabPanel => Some(AxRole::Group),
+        engine::semantics::SemanticsRole::CheckBox => Some(AxRole::CheckBox),
+        engine::semantics::SemanticsRole::Radio => Some(AxRole::RadioButton),
+        engine::semantics::SemanticsRole::RadioGroup => Some(AxRole::Group),
+        engine::semantics::SemanticsRole::Slider => Some(AxRole::Slider),
+        engine::semantics::SemanticsRole::ListBox => Some(AxRole::List),
+        engine::semantics::SemanticsRole::Option => Some(AxRole::Row),
+        engine::semantics::SemanticsRole::Tree => Some(AxRole::Outline),
+        engine::semantics::SemanticsRole::TreeItem => Some(AxRole::Row),
+        engine::semantics::SemanticsRole::Table => Some(AxRole::Table),
+        engine::semantics::SemanticsRole::ComboBox => Some(AxRole::ComboBox),
+        engine::semantics::SemanticsRole::Menu => Some(AxRole::Menu),
+        engine::semantics::SemanticsRole::MenuItem => Some(AxRole::MenuItem),
+        engine::semantics::SemanticsRole::Separator => Some(AxRole::Splitter),
     }
 }
 
@@ -183,6 +215,22 @@ define_class!(
                         Some(NSAccessibilityTextFieldRole.retain())
                     }
                     engine::semantics::SemanticsRole::Generic => None,
+                    engine::semantics::SemanticsRole::TabList => Some(NSAccessibilityTabGroupRole.retain()),
+                    engine::semantics::SemanticsRole::Tab => Some(NSAccessibilityRadioButtonRole.retain()),
+                    engine::semantics::SemanticsRole::TabPanel => Some(NSAccessibilityGroupRole.retain()),
+                    engine::semantics::SemanticsRole::CheckBox => Some(NSAccessibilityCheckBoxRole.retain()),
+                    engine::semantics::SemanticsRole::Radio => Some(NSAccessibilityRadioButtonRole.retain()),
+                    engine::semantics::SemanticsRole::RadioGroup => Some(NSAccessibilityGroupRole.retain()),
+                    engine::semantics::SemanticsRole::Slider => Some(NSAccessibilitySliderRole.retain()),
+                    engine::semantics::SemanticsRole::ListBox => Some(NSAccessibilityListRole.retain()),
+                    engine::semantics::SemanticsRole::Option => Some(NSAccessibilityRowRole.retain()),
+                    engine::semantics::SemanticsRole::Tree => Some(NSAccessibilityOutlineRole.retain()),
+                    engine::semantics::SemanticsRole::TreeItem => Some(NSAccessibilityRowRole.retain()),
+                    engine::semantics::SemanticsRole::Table => Some(NSAccessibilityTableRole.retain()),
+                    engine::semantics::SemanticsRole::ComboBox => Some(NSAccessibilityComboBoxRole.retain()),
+                    engine::semantics::SemanticsRole::Menu => Some(NSAccessibilityMenuRole.retain()),
+                    engine::semantics::SemanticsRole::MenuItem => Some(NSAccessibilityMenuItemRole.retain()),
+                    engine::semantics::SemanticsRole::Separator => Some(NSAccessibilitySplitterRole.retain()),
                 }
             }
         }
@@ -190,11 +238,21 @@ define_class!(
         #[unsafe(method_id(accessibilityValue))]
         fn accessibility_value(&self) -> Option<Retained<NSNumber>> {
             match self.ivars().role.get() {
-                engine::semantics::SemanticsRole::Switch => Some(NSNumber::numberWithInt(checked_value(
+                engine::semantics::SemanticsRole::Switch | engine::semantics::SemanticsRole::Radio | engine::semantics::SemanticsRole::CheckBox => Some(NSNumber::numberWithInt(checked_value(
                     engine::semantics::SemanticsFlags(self.ivars().flags.get()),
                 ))),
                 _ => None,
             }
+        }
+
+        #[unsafe(method(isAccessibilitySelected))]
+        fn accessibility_selected(&self) -> bool {
+            engine::semantics::SemanticsFlags(self.ivars().flags.get()).contains(engine::semantics::SemanticsFlags::SELECTED)
+        }
+
+        #[unsafe(method(isAccessibilityExpanded))]
+        fn accessibility_expanded(&self) -> bool {
+            engine::semantics::SemanticsFlags(self.ivars().flags.get()).contains(engine::semantics::SemanticsFlags::EXPANDED)
         }
 
         #[unsafe(method(accessibilitySelectedTextRange))]

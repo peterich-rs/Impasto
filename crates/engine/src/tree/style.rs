@@ -14,7 +14,7 @@ use crate::style::{
 
 use super::NodeId;
 use super::Tree;
-use super::node::{Kind, NodeFlags, PaintProps, Role, TransformGeom};
+use super::node::{Kind, LayoutFlags, PaintFlags, PaintProps, TransformGeom};
 
 #[derive(Clone)]
 pub(super) struct NodeStyle {
@@ -103,6 +103,8 @@ impl Prepared {
 struct ClassVariant {
     class: usize,
     states: DepMask,
+    container: u8,
+    group: super::NodeState,
     breakpoints: u8,
 }
 
@@ -114,6 +116,22 @@ impl ClassVariant {
             (DepMask::ACTIVE, state.active),
             (DepMask::DISABLED, state.disabled),
             (DepMask::DARK, env.dark),
+            (
+                DepMask::FOCUS_VISIBLE,
+                state.extra.contains(super::NodeState::FOCUS_VISIBLE),
+            ),
+            (
+                DepMask::FOCUS_WITHIN,
+                state.extra.contains(super::NodeState::FOCUS_WITHIN),
+            ),
+            (
+                DepMask::SELECTED,
+                state.extra.contains(super::NodeState::SELECTED),
+            ),
+            (
+                DepMask::CHECKED,
+                state.extra.contains(super::NodeState::CHECKED),
+            ),
         ]
         .into_iter()
         .fold(
@@ -131,6 +149,16 @@ impl ClassVariant {
         Self {
             class: Arc::as_ptr(class) as usize,
             states,
+            container: if class.deps.contains(DepMask::CONTAINER) {
+                state.container_breakpoints
+            } else {
+                0
+            },
+            group: if class.deps.contains(DepMask::GROUP_STATE) {
+                state.group
+            } else {
+                super::NodeState::empty()
+            },
             breakpoints,
         }
     }
@@ -554,7 +582,8 @@ impl Tree {
         let env = Rc::clone(&self.style_env);
         if self.defer_style_writes {
             let hidden = self.validate_deferred_sources(id, &next, &env)?;
-            let changes_visibility = hidden != self.node(id)?.flags.contains(NodeFlags::HIDDEN);
+            let changes_visibility =
+                hidden != self.node(id)?.layout_flags.contains(LayoutFlags::HIDDEN);
             self.style_nodes.insert(id.index, next);
             self.enqueue_style(id);
             return if changes_visibility {
@@ -881,6 +910,7 @@ impl Tree {
                 .chain(sources.compiled_class_list.iter().map(Arc::as_ref)),
             env,
             interaction,
+            |name| self.ancestor_group(id, Some(name)),
         )
         .unwrap_or_default();
         let mut origins = std::collections::BTreeMap::new();
@@ -945,7 +975,10 @@ impl Tree {
             .clone()
             .fold(DepMask::empty(), |deps, class| deps | class.deps);
         let state = self.interaction(id);
-        let cacheable = std::ptr::eq(self.style_env.as_ref(), env);
+        let cacheable = std::ptr::eq(self.style_env.as_ref(), env)
+            && base_class
+                .as_ref()
+                .is_none_or(|class| !class.named_groups());
         let variant = cacheable
             .then_some(())
             .and(
@@ -972,19 +1005,48 @@ impl Tree {
                 selected
             }
         } else {
-            ParsedClass::select_sources(classes.map(Arc::as_ref), env, state)?
+            ParsedClass::select_sources(classes.map(Arc::as_ref), env, state, |name| {
+                self.ancestor_group(id, Some(name))
+            })?
         };
-        let sources = if sources
-            .extra
-            .iter()
-            .any(|extra| !extra.class_text.is_empty())
+        let conditional = [
+            &sources.component,
+            &sources.inline,
+            &sources.imperative,
+            &sources.animation,
+        ]
+        .iter()
+        .any(|s| s.has_conditions())
+            || sources.extra.iter().any(|s| s.style.has_conditions());
+        let sources = if conditional
+            || sources
+                .extra
+                .iter()
+                .any(|extra| !extra.class_text.is_empty())
         {
             let mut owned = sources.clone();
+            for style in [
+                &mut owned.component,
+                &mut owned.inline,
+                &mut owned.imperative,
+                &mut owned.animation,
+            ] {
+                deps |= style
+                    .select_conditions(env, state, |name| self.ancestor_group(id, Some(name)))?;
+            }
             for extra in &mut owned.extra {
+                deps |= extra
+                    .style
+                    .select_conditions(env, state, |name| self.ancestor_group(id, Some(name)))?;
                 if !extra.class_text.is_empty() {
                     let parsed = self.class_cache.get(&extra.class_text)?;
                     deps |= parsed.deps;
-                    extra.style = parsed.select(env, state)?;
+                    extra.style = ParsedClass::select_sources(
+                        std::iter::once(parsed.as_ref()),
+                        env,
+                        state,
+                        |name| self.ancestor_group(id, Some(name)),
+                    )?;
                 }
             }
             Cow::Owned(owned)
@@ -996,7 +1058,7 @@ impl Tree {
             sources,
             class: class_style,
             deps,
-            variant,
+            variant: variant.filter(|_| !conditional),
         })
     }
 
@@ -1007,7 +1069,7 @@ impl Tree {
         env: &crate::style::Environment,
     ) -> Result<bool, Error> {
         let selected = self.select_sources(id, sources, env)?;
-        let mut winners = [None; Key::Cursor as usize + 1];
+        let mut winners = [None; Key::ContainerType as usize + 1];
         for (origin, layer) in source_layers(&selected.sources, &selected.class) {
             for style in std::iter::once(layer).chain(
                 selected
@@ -1025,7 +1087,7 @@ impl Tree {
             .iter()
             .any(|winner| matches!(winner, Some(Declaration::Inherit(_))))
             .then(|| self.ancestor_computed(id, env).0);
-        let mut properties = [None; Key::Cursor as usize + 1];
+        let mut properties = [None; Key::ContainerType as usize + 1];
         for declaration in winners.into_iter().flatten() {
             let key = declaration.key();
             properties[key as usize] = match declaration {
@@ -1205,6 +1267,24 @@ impl Tree {
         }
         self.apply_presentation(id, prepared.presentation.as_ref().clone())?;
         self.apply_box_flags(id, &prepared.resolved)?;
+        let is_container = matches!(prepared.resolved.property(Key::ContainerType),Some(Property::ContainerType(kind)) if *kind != crate::style::ContainerType::Normal);
+        if is_container != self.containers.contains_key(&id) {
+            if is_container {
+                self.containers.insert(id, None);
+            } else {
+                self.containers.remove(&id);
+            }
+            self.invalidate_container_children(id);
+        }
+        let policy = match prepared.resolved.property(Key::PointerEvents) {
+            Some(Property::PointerEvents(policy)) => *policy,
+            _ => super::PointerEvents::Auto,
+        };
+        if self.node(id)?.pointer_events != policy {
+            self.node_mut(id)?.pointer_events = policy;
+            self.arena.hit_dirty = true;
+        }
+        let previous_cursor = self.cursors.get(&id).copied();
         match prepared.resolved.property(Key::Cursor) {
             Some(Property::Cursor(cursor)) if *cursor != crate::style::CursorStyle::Auto => {
                 self.cursors.insert(id, *cursor);
@@ -1214,7 +1294,9 @@ impl Tree {
             }
             _ => {}
         }
+        self.arena.hit_dirty |= previous_cursor != self.cursors.get(&id).copied();
         if let Some(slot) = self.style_nodes.get_mut(&id.index) {
+            self.arena.hit_dirty |= (slot.deps ^ prepared.deps).contains(DepMask::HOVER);
             slot.computed = prepared.resolved;
             slot.computed_ready = true;
             slot.deps = prepared.deps;
@@ -1294,7 +1376,8 @@ impl Tree {
         }
         if transform_changed {
             node.transform = next.transform.map(Box::new);
-            node.role.set(Role::TRANSFORM, node.transform.is_some());
+            node.paint_flags
+                .set(PaintFlags::TRANSFORM, node.transform.is_some());
         }
         if let (Some(text), Some(initial)) = (node.text_mut(), next.text) {
             text.font_size = initial.size;
@@ -1366,9 +1449,11 @@ impl Tree {
         resolved: &crate::style::Resolved,
     ) -> Result<(), Error> {
         let hidden = resolved_hidden(resolved);
-        let was_hidden = self.node(id)?.flags.contains(NodeFlags::HIDDEN);
+        let was_hidden = self.node(id)?.layout_flags.contains(LayoutFlags::HIDDEN);
         if hidden != was_hidden {
-            self.node_mut(id)?.flags.set(NodeFlags::HIDDEN, hidden);
+            self.node_mut(id)?
+                .layout_flags
+                .set(LayoutFlags::HIDDEN, hidden);
             self.mark_semantics_chain(id);
             self.repaint_ancestors(id);
             if hidden {
@@ -1403,8 +1488,10 @@ impl Tree {
                 }
             }
         }
-        if !self.node(id)?.is_scroll() && self.node(id)?.role.contains(Role::CLIP) != clip {
-            self.node_mut(id)?.role.set(Role::CLIP, clip);
+        if !self.node(id)?.is_scroll()
+            && self.node(id)?.paint_flags.contains(PaintFlags::CLIP) != clip
+        {
+            self.node_mut(id)?.paint_flags.set(PaintFlags::CLIP, clip);
             self.repaint_ancestors(id);
         }
         Ok(())
@@ -1417,24 +1504,210 @@ impl Tree {
             .filter(|id| self.node(*id).is_ok())
     }
 
+    pub fn node_state(&self, id: NodeId) -> Result<super::NodeState, Error> {
+        Ok(self.node(id)?.state)
+    }
+
+    pub(super) fn has_pointer_style(&self, id: NodeId, deps: DepMask) -> bool {
+        self.style_nodes
+            .get(&id.index)
+            .is_some_and(|slot| slot.deps.intersects(deps))
+            || self.groups.contains_key(&id)
+    }
+
+    pub(super) fn set_state_bit(
+        &mut self,
+        id: NodeId,
+        bit: super::NodeState,
+        value: bool,
+        deps: DepMask,
+    ) {
+        if let Ok(node) = self.node_mut(id)
+            && node.state.contains(bit) != value
+        {
+            node.state.set(bit, value);
+            if self
+                .style_nodes
+                .get(&id.index)
+                .is_some_and(|slot| slot.deps.intersects(deps))
+            {
+                self.enqueue_style(id);
+            }
+            if let Some(group) = self.groups.get(&id).cloned() {
+                self.invalidate_group_children(id, Some(&group));
+            }
+        }
+    }
+
+    fn container_breakpoints(&self, id: NodeId) -> u8 {
+        if self.containers.is_empty() {
+            return 0;
+        }
+        let mut parent = self.get(id).and_then(|n| n.parent);
+        while let Some(node) = parent {
+            if let Some(width) = self.containers.get(&node) {
+                return width.map_or(0, |width| {
+                    self.style_env.breakpoints[..3]
+                        .iter()
+                        .enumerate()
+                        .fold(0, |bits, (index, threshold)| {
+                            bits | (u8::from(width >= *threshold) << index)
+                        })
+                });
+            }
+            parent = self.get(node).and_then(|n| n.parent);
+        }
+        0
+    }
+
+    pub(super) fn commit_container_sizes(&mut self) -> bool {
+        let changes: Vec<_> = self
+            .containers
+            .iter()
+            .filter_map(|(&id, &old)| {
+                let width = self.get(id)?.content_w;
+                (Some(width) != old).then_some((id, width))
+            })
+            .collect();
+        for (id, width) in changes {
+            self.containers.insert(id, Some(width));
+            self.invalidate_container_children(id);
+        }
+        !self.style_queue.is_empty()
+    }
+
+    fn invalidate_container_children(&mut self, parent: NodeId) {
+        let mut child = self.get(parent).and_then(|n| n.first_child);
+        while let Some(id) = child {
+            child = self.get(id).and_then(|n| n.next);
+            if self
+                .style_nodes
+                .get(&id.index)
+                .is_some_and(|s| s.deps.contains(DepMask::CONTAINER))
+            {
+                self.enqueue_style(id);
+            }
+            if !self.containers.contains_key(&id) {
+                self.invalidate_container_children(id);
+            }
+        }
+    }
+
+    fn ancestor_group(&self, id: NodeId, name: Option<&str>) -> super::NodeState {
+        if !self.groups.is_empty() {
+            let mut parent = self.get(id).and_then(|node| node.parent);
+            while let Some(id) = parent {
+                if self
+                    .groups
+                    .get(&id)
+                    .is_some_and(|group| name.is_none_or(|name| name == group.as_ref()))
+                {
+                    return self.node_state(id).unwrap_or_default();
+                }
+                parent = self.get(id).and_then(|node| node.parent);
+            }
+        }
+        super::NodeState::empty()
+    }
+
+    pub fn set_component_state(
+        &mut self,
+        id: NodeId,
+        state: super::NodeState,
+    ) -> Result<(), Error> {
+        use super::NodeState as S;
+        let node = self.node_mut(id)?;
+        if !state.is_empty() || node.behavior.is_some() {
+            node.behavior_mut().component_state = state;
+        }
+        let mut effective = state;
+        if let Some(hint) = node.semantics() {
+            if hint.disabled == Some(true) {
+                effective.insert(S::DISABLED);
+            }
+            if hint.checked == Some(true) {
+                effective.insert(S::CHECKED);
+            }
+        }
+        for (bit, dep) in [
+            (S::DISABLED, DepMask::DISABLED),
+            (S::CHECKED, DepMask::CHECKED),
+            (S::SELECTED, DepMask::SELECTED),
+            (S::EXPANDED, DepMask::empty()),
+            (S::INVALID, DepMask::empty()),
+        ] {
+            self.set_state_bit(id, bit, effective.contains(bit), dep);
+        }
+        self.mark_semantics_text(id);
+        Ok(())
+    }
+
+    pub fn set_group(&mut self, id: NodeId, group: Option<Arc<str>>) -> Result<(), Error> {
+        self.node(id)?;
+        if self.groups.get(&id) != group.as_ref() {
+            if let Some(name) = group {
+                self.groups.insert(id, name);
+            } else {
+                self.groups.remove(&id);
+            }
+            self.invalidate_group_children(id, None);
+        }
+        Ok(())
+    }
+
+    pub(super) fn refresh_ancestor_style_deps(&mut self, id: NodeId) {
+        if !self.containers.is_empty() {
+            if self
+                .style_nodes
+                .get(&id.index)
+                .is_some_and(|s| s.deps.contains(DepMask::CONTAINER))
+            {
+                self.enqueue_style(id);
+            }
+            if !self.containers.contains_key(&id) {
+                self.invalidate_container_children(id);
+            }
+        }
+        if self.groups.is_empty() {
+            return;
+        }
+        if self
+            .style_nodes
+            .get(&id.index)
+            .is_some_and(|slot| slot.deps.contains(DepMask::GROUP_STATE))
+        {
+            self.enqueue_style(id);
+        }
+        self.invalidate_group_children(id, None);
+    }
+
+    pub(super) fn invalidate_group_children(&mut self, parent: NodeId, group: Option<&str>) {
+        let mut child = self.get(parent).and_then(|node| node.first_child);
+        while let Some(id) = child {
+            child = self.get(id).and_then(|node| node.next);
+            if self
+                .style_nodes
+                .get(&id.index)
+                .is_some_and(|slot| slot.deps.contains(DepMask::GROUP_STATE))
+            {
+                self.enqueue_style(id);
+            }
+            if group.is_none() || self.groups.get(&id).map(Arc::as_ref) != group {
+                self.invalidate_group_children(id, group);
+            }
+        }
+    }
+
     fn interaction(&self, id: NodeId) -> Interaction {
+        let state = self.node_state(id).unwrap_or_default();
         Interaction {
-            hover: self
-                .arena
-                .hovered
-                .is_some_and(|node| self.is_under(node, id).unwrap_or(false)),
-            active: self.arena.routes.values().any(|route| {
-                route
-                    .pressed
-                    .is_some_and(|node| self.is_under(node, id).unwrap_or(false))
-            }),
-            focus: self.focused == Some(id),
-            disabled: self
-                .node(id)
-                .ok()
-                .and_then(|node| node.semantics.as_ref())
-                .and_then(|hint| hint.disabled)
-                .unwrap_or(false),
+            hover: state.contains(super::NodeState::HOVERED),
+            active: state.contains(super::NodeState::ACTIVE),
+            focus: state.contains(super::NodeState::FOCUSED),
+            disabled: state.contains(super::NodeState::DISABLED),
+            container_breakpoints: self.container_breakpoints(id),
+            extra: state,
+            group: self.ancestor_group(id, None),
         }
     }
 
@@ -1469,7 +1742,7 @@ impl Tree {
                 computed_ready: false,
                 queued: false,
                 initial,
-                initial_clip: self.node(id)?.role.contains(Role::CLIP),
+                initial_clip: self.node(id)?.paint_flags.contains(PaintFlags::CLIP),
                 deps: DepMask::empty(),
                 surface: StyleSurface::General,
             },
@@ -1745,7 +2018,7 @@ fn clear_keys(style: &mut Style, keys: &[Key]) {
         })
         .filter(|fragment| !fragment.is_empty())
         .collect::<Vec<_>>();
-    *style = Style::new();
+    style.clear_base();
     for fragment in kept {
         let _ = style.push_fragment(fragment);
     }
@@ -1896,23 +2169,23 @@ mod tests {
         assert!(
             !tree
                 .node(view)?
-                .flags
-                .contains(super::super::node::NodeFlags::HIDDEN)
+                .layout_flags
+                .contains(super::super::node::LayoutFlags::HIDDEN)
         );
         tree.set_style_environment(crate::style::Environment::dark())?;
         tree.flush_styles()?;
         tree.layout()?;
         assert!(
             tree.node(view)?
-                .flags
-                .contains(super::super::node::NodeFlags::HIDDEN)
+                .layout_flags
+                .contains(super::super::node::LayoutFlags::HIDDEN)
         );
         Ok(())
     }
 
     #[test]
     fn deferred_sources_validate_synchronously_and_resolve_once() -> Result<(), Error> {
-        use super::super::node::NodeFlags;
+        use super::super::node::LayoutFlags;
         use crate::style::{Length, SizeValue};
 
         let mut tree = Tree::new(MonoShaper::default());
@@ -1940,9 +2213,9 @@ mod tests {
             view,
             Style::fragment(vec![Declaration::set(Property::Display(DisplayMode::None))])?,
         )?;
-        assert!(tree.node(view)?.flags.contains(NodeFlags::HIDDEN));
+        assert!(tree.node(view)?.layout_flags.contains(LayoutFlags::HIDDEN));
         tree.set_style(view, Style::new())?;
-        assert!(!tree.node(view)?.flags.contains(NodeFlags::HIDDEN));
+        assert!(!tree.node(view)?.layout_flags.contains(LayoutFlags::HIDDEN));
         Ok(())
     }
 

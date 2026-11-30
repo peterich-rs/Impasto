@@ -1,142 +1,83 @@
-import { View as HostView } from "@impasto/solid-renderer/host";
-import { createTrackedEffect, createSignal } from "solid-js";
-import {
-  Text,
-  bindNodeRef,
-  bindStyle,
-  scene,
-  type NodeHandle,
-  type ViewStyle,
-} from "@impasto/solid-renderer";
-import { bindViewEvents } from "./element.tsx";
-import { bindFocusRing } from "./focus.ts";
-import { bindPressable } from "./pressable.ts";
+import { Text, type NodeHandle, type ViewStyle } from "@impasto/solid-renderer";
+import { PressableRoot } from "./Pressable.tsx";
 import type { ButtonProps } from "./props.ts";
-import { Role } from "./semantics.ts";
 import { minTarget } from "./theme.ts";
 import { useTheme } from "./use-theme.ts";
 
-function faded(hex: string, blocked: boolean): string {
-  if (!blocked) {
-    return hex;
-  }
-  const body = hex.startsWith("#") ? hex.slice(1) : hex;
-  return `#${body.slice(0, 6)}66`;
-}
-
 export function Button(props: ButtonProps): NodeHandle {
   const theme = useTheme();
-  const [pressed, setPressed] = createSignal(false);
-  const [focused, setFocused] = createSignal(false);
-  const blocked = () => !!props.disabled || !!props.loading;
   const size = () => props.size ?? "regular";
   const variant = () => props.variant ?? "quiet";
-  let node = 0;
-  bindFocusRing(() => node, focused);
   const scale = () => theme().textScale;
   const padX = () =>
     (size() === "compact" ? theme().space.m : theme().space.l) * scale();
   const padY = () =>
     (size() === "compact" ? theme().space.s : theme().space.l) * scale();
   const target = () => minTarget(size(), theme().density) * scale();
-  function face(): string {
-    const color = pressed()
-      ? variant() === "primary"
-        ? theme().color.primaryContainer
-        : theme().color.surfaceContainer
-      : variant() === "primary"
-        ? theme().color.accent
-        : theme().color.surface;
-    return faded(color, blocked());
-  }
-  function labelColor(): string {
-    const color =
+  const defaults = (): ViewStyle => ({
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: theme().space.s,
+    minWidth: target(),
+    minHeight: target(),
+    paddingLeft: props.iconOnly ? 0 : padX(),
+    paddingRight: props.iconOnly ? 0 : padX(),
+    paddingTop: theme().density === "desktop" || props.iconOnly ? 0 : padY(),
+    paddingBottom: theme().density === "desktop" || props.iconOnly ? 0 : padY(),
+    backgroundColor:
       variant() === "primary"
-        ? pressed()
-          ? theme().color.onPrimaryContainer
-          : theme().color.onPrimary
-        : theme().color.text;
-    return faded(color, blocked());
-  }
-  const press = bindPressable({
-    node: () => node,
-    disabled: blocked,
-    focused,
-    setPressed,
-    setFocused,
-    onActivate: () => props.onClick(),
-    events: props,
-  });
-  function writeSemantics(): void {
-    if (node === 0) {
-      return;
-    }
-    scene.setFocusable(node, !blocked());
-    scene.setSemantics(
-      node,
-      Role.Button,
-      props.accessibilityLabel ?? props.label,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      blocked() ? 1 : 0,
-      undefined,
-      undefined,
-      props.accessibilityHint,
-    );
-  }
-  createTrackedEffect(() => {
-    writeSemantics();
+        ? theme().color.accent
+        : variant() === "danger"
+          ? theme().color.danger
+          : variant() === "ghost"
+            ? "transparent"
+            : theme().color.surface,
+    cursor: "pointer",
+    _selected: {
+      backgroundColor: theme().color.primaryContainer,
+      color: theme().color.onPrimaryContainer,
+    },
+    _hover: {
+      backgroundColor: theme().color.surfaceContainer,
+      color: theme().color.text,
+    },
+    _active: {
+      backgroundColor: theme().color.primaryContainer,
+      color: theme().color.onPrimaryContainer,
+    },
+    _disabled: { opacity: 0.45, cursor: "default" },
+    _focusVisible: { outlineWidth: 2, outlineColor: theme().color.focusRing },
+    borderRadius: theme().density === "desktop" ? 4 : theme().shape.full,
+    color:
+      variant() === "primary" || variant() === "danger"
+        ? theme().color.onPrimary
+        : theme().color.text,
+    fontSize: theme().typography.label.size,
+    fontWeight: theme().typography.label.weight,
   });
   return (
-    <HostView
-      ref={(handle) => {
-        if (handle === null) return;
-        node = handle;
-        bindViewEvents(handle, props, press);
-        bindStyle(handle, {
-          get defaults(): ViewStyle {
-            return {
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: theme().space.s,
-              minWidth: target(),
-              minHeight: target(),
-              paddingLeft: padX(),
-              paddingRight: padX(),
-              paddingTop: padY(),
-              paddingBottom: padY(),
-              backgroundColor: face(),
-              borderRadius: theme().shape.full,
-              color: labelColor(),
-              fontSize: theme().typography.label.size,
-              fontWeight: theme().typography.label.weight,
-            };
-          },
-          get class() {
-            return props.class;
-          },
-          get classList() {
-            return props.classList;
-          },
-          get style() {
-            return props.style;
-          },
-        });
-        bindNodeRef(handle, () => props.ref);
-        writeSemantics();
+    <PressableRoot
+      {...props}
+      disabled={!!props.disabled || !!props.loading}
+      state={{
+        ...props.state,
+        selected: props.active ?? props.state?.selected,
+        disabled: !!props.disabled || !!props.loading,
       }}
+      accessibilityLabel={props.accessibilityLabel ?? props.label}
+      componentStyle={defaults()}
     >
       {props.icon}
-      <Text
-        class={props.labelProps?.class}
-        classList={props.labelProps?.classList}
-        style={props.labelProps?.style}
-      >
-        {props.label}
-      </Text>
-    </HostView>
+      {!props.iconOnly && (
+        <Text
+          class={props.labelProps?.class}
+          classList={props.labelProps?.classList}
+          style={props.labelProps?.style}
+        >
+          {props.label}
+        </Text>
+      )}
+    </PressableRoot>
   );
 }

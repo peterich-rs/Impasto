@@ -10,17 +10,52 @@ const MAX_ENCODED_BYTES: usize = 256 * 1024;
 
 /// Encode declarations after property validation and shorthand expansion.
 pub fn encode_style(style: &Style) -> Result<String, String> {
+    if let Some(rules) = &style.conditional {
+        if rules.iter().any(|r| r.group.is_some()) {
+            let groups: Vec<_> = rules.iter().map(|r| r.group.as_deref()).collect();
+            return encode_version(&(style.fragments(), rules.as_ref(), groups), "3:");
+        }
+        return encode_version(&(style.fragments(), rules.as_ref()), "2:");
+    }
     encode(style.fragments())
 }
 
 /// Decode compiled declarations without re-parsing author styles.
 pub fn decode_style(blob: &str) -> Result<Style, String> {
-    let fragments: Vec<Vec<Declaration>> = decode(blob)?;
+    let (fragments, rules): (Vec<Vec<Declaration>>, Vec<super::StateRule>) =
+        if blob.starts_with("3:") {
+            type NamedStyle = (
+                Vec<Vec<Declaration>>,
+                Vec<super::StateRule>,
+                Vec<Option<std::sync::Arc<str>>>,
+            );
+            let (fragments, mut rules, groups): NamedStyle = decode_version(blob, "3:")?;
+            if groups.len() != rules.len() {
+                return Err("invalid compiled group selectors".into());
+            }
+            for (rule, name) in rules.iter_mut().zip(groups) {
+                rule.group = name;
+            }
+            (fragments, rules)
+        } else if blob.starts_with("2:") {
+            decode_version(blob, "2:")?
+        } else {
+            (decode(blob)?, Vec::new())
+        };
     let mut style = Style::new();
     for fragment in fragments {
         style
             .push_fragment(fragment)
             .map_err(|error| error.to_string())?;
+    }
+    for rule in rules {
+        if !super::classes::CONDITIONS
+            .iter()
+            .any(|condition| condition.mask == rule.mask)
+        {
+            return Err("unknown compiled style condition".into());
+        }
+        style.push_rule(rule).map_err(|e| e.to_string())?;
     }
     Ok(style)
 }

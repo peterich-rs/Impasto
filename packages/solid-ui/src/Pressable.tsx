@@ -1,23 +1,62 @@
 import { View as HostView } from "@impasto/solid-renderer/host";
 import { createSignal } from "solid-js";
-import { type NodeHandle } from "@impasto/solid-renderer";
+import {
+  scene,
+  type NodeHandle,
+  type StyleInput,
+} from "@impasto/solid-renderer";
 import { bindBox, bindViewEvents } from "./element.tsx";
 import { bindPressable } from "./pressable.ts";
-import type { PressableProps } from "./props.ts";
+import { Role } from "./semantics.ts";
+import type { PressableState, PressableProps, ViewProps } from "./props.ts";
 
 /** One view. Keyboard and disabled behavior run before the author's callbacks. */
 export function Pressable(props: PressableProps): NodeHandle {
+  return PressableRoot(props);
+}
+
+export function PressableRoot(
+  props: PressableProps & { componentStyle?: StyleInput },
+): NodeHandle {
   const [pressed, setPressed] = createSignal(false);
   const [focused, setFocused] = createSignal(false);
   let node = 0;
   const blocked = () => !!props.disabled;
+  const [hovered, setHovered] = createSignal(false);
+  const [visible, setVisible] = createSignal(false);
+  const [observes, observe] = createSignal(false);
+  const state: PressableState = {
+    get hovered() {
+      return hovered();
+    },
+    get pressed() {
+      return pressed();
+    },
+    get focused() {
+      return focused();
+    },
+    get focusVisible() {
+      return visible();
+    },
+    get disabled() {
+      return blocked();
+    },
+  };
+  const content = () => {
+    const children = props.children;
+    observe(typeof children === "function" && children.length > 0);
+    return typeof children === "function" ? children(state) : children;
+  };
   const press = bindPressable({
     node: () => node,
     disabled: blocked,
     focused,
     setPressed,
-    setFocused,
-    onActivate: () => props.onClick?.(),
+    setFocused: (value) => {
+      setFocused(value);
+      setVisible(value && scene.isFocusVisible(node));
+    },
+    onActivate: (event) => props.onClick?.(event),
     events: props,
   });
   return (
@@ -25,11 +64,37 @@ export function Pressable(props: PressableProps): NodeHandle {
       ref={(handle) => {
         if (handle === null) return;
         node = handle;
-        bindViewEvents(handle, props, press);
-        bindBox(handle, props, undefined, blocked);
+        bindViewEvents(handle, props, press, observes, setHovered);
+        const box: ViewProps = {
+          get ref() {
+            return props.ref;
+          },
+          get role() {
+            return props.role ?? Role.Button;
+          },
+          get style() {
+            return props.style;
+          },
+          get class() {
+            return props.class;
+          },
+          get classList() {
+            return props.classList;
+          },
+          get accessibilityLabel() {
+            return props.accessibilityLabel;
+          },
+          get accessibilityHint() {
+            return props.accessibilityHint;
+          },
+          get accessibilityValue() {
+            return props.accessibilityValue;
+          },
+        };
+        bindBox(handle, box, () => props.componentStyle, blocked);
       }}
     >
-      {props.children}
+      {content()}
     </HostView>
   );
 }

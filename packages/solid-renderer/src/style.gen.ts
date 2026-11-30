@@ -84,6 +84,7 @@ export interface BoxStyle {
   overflowX?: "visible" | "clip" | "hidden" | null;
   overflowY?: "visible" | "clip" | "hidden" | null;
   layoutDirection?: Inherited<"ltr" | "rtl"> | null;
+  containerType?: "normal" | "inline-size" | "size" | null;
 }
 
 export interface PaintStyle {
@@ -112,6 +113,7 @@ export interface PaintStyle {
   blur?: number | null;
   backdrop?: number | null;
   blend?: "src-over" | "multiply" | "screen" | null;
+  pointerEvents?: "auto" | "none" | "box-none" | "box-only" | "opaque" | null;
   cursor?: "auto" | "default" | "pointer" | "text" | "col-resize" | "row-resize" | "grab" | "grabbing" | "move" | "not-allowed" | "crosshair" | null;
   objectFit?: "fill" | "contain" | "cover" | null;
 }
@@ -132,6 +134,23 @@ export interface TextStyle {
   lineThrough?: boolean | null;
 }
 
-export interface ViewStyle extends BoxStyle, PaintStyle, TextStyle {}
+export interface ViewStyle extends BoxStyle, PaintStyle, TextStyle {
+  _hover?: BoxStyle & PaintStyle & TextStyle;
+  _focus?: BoxStyle & PaintStyle & TextStyle;
+  _active?: BoxStyle & PaintStyle & TextStyle;
+  _disabled?: BoxStyle & PaintStyle & TextStyle;
+  _focusVisible?: BoxStyle & PaintStyle & TextStyle;
+  _focusWithin?: BoxStyle & PaintStyle & TextStyle;
+  _selected?: BoxStyle & PaintStyle & TextStyle;
+  _checked?: BoxStyle & PaintStyle & TextStyle;
+  _groupHover?: BoxStyle & PaintStyle & TextStyle;
+  [key: `_groupHover/${string}`]: (BoxStyle & PaintStyle & TextStyle) | undefined;
+  _groupActive?: BoxStyle & PaintStyle & TextStyle;
+  [key: `_groupActive/${string}`]: (BoxStyle & PaintStyle & TextStyle) | undefined;
+  _groupSelected?: BoxStyle & PaintStyle & TextStyle;
+  [key: `_groupSelected/${string}`]: (BoxStyle & PaintStyle & TextStyle) | undefined;
+  _groupDisabled?: BoxStyle & PaintStyle & TextStyle;
+  [key: `_groupDisabled/${string}`]: (BoxStyle & PaintStyle & TextStyle) | undefined;
+}
 
 export type StyleInput = ViewStyle | readonly (ViewStyle | false | null | undefined)[] | null | undefined;

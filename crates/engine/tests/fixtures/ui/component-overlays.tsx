@@ -39,7 +39,7 @@ createRoot((done) => {
     if (stage === 1) setOpen(true);
     if (stage === 2) {
       for (const [name, node] of refs) check(scene.rect(node).w === 80, `${name} initial width`);
-      check(refs.size === 5, "all delayed overlay panels attach");
+      check(refs.size === 5, `all delayed overlay panels attach: ${[...refs.keys()]} anchor=${anchor}`);
       setSize(120); setTextSize(30);
     }
     if (stage === 3) {

@@ -13,9 +13,42 @@ export type UIChildren =
   | readonly UIChildren[]
   | (() => UIChildren);
 
+export interface PointerEventData {
+  readonly target: Node;
+  readonly currentTarget: Node;
+  readonly pointerId: number;
+  readonly pointerType: "mouse" | "touch" | "pen" | "trackpad";
+  readonly button: number;
+  readonly buttons: number;
+  readonly sceneX: number;
+  readonly sceneY: number;
+  readonly localX: number;
+  readonly localY: number;
+  readonly shiftKey: boolean;
+  readonly ctrlKey: boolean;
+  readonly altKey: boolean;
+  readonly metaKey: boolean;
+  stopPropagation(): void;
+  preventDefault(): void;
+}
+type PointerHandler = (event: PointerEventData) => void;
+type PointerHandlers = Partial<Record<
+  | "onPointerDown" | "onPointerDownCapture" | "onPointerMove" | "onPointerMoveCapture"
+  | "onPointerUp" | "onPointerUpCapture" | "onPointerCancel" | "onPointerCancelCapture"
+  | "onPointerEnter" | "onPointerLeave" | "onClickCapture" | "onSecondaryClickCapture",
+  PointerHandler
+>>;
+export type KeyEventData = Pick<PointerEventData, "target" | "currentTarget" | "stopPropagation" | "preventDefault"> & { readonly key: string };
+export type BehaviorProps = {
+  focusGroup?: {orientation: "horizontal" | "vertical" | "both"; loop?: boolean};
+  pointerEvents?: import("./style.gen.ts").PaintStyle["pointerEvents"];
+  group?: boolean | string;
+  state?: { disabled?: boolean; selected?: boolean; checked?: boolean; expanded?: boolean; invalid?: boolean };
+};
+
 type Children = { children?: unknown };
 export type ClickEvent = {
-  onClick?: () => void;
+  onClick?: PointerHandler;
   onPress?: () => void;
   onRelease?: () => void;
 };
@@ -24,7 +57,10 @@ export type FocusEvent = {
   onFocus?: () => void;
   onBlur?: () => void;
   onKey?: (key: string) => void;
-  onKeyUp?: (key: string) => void;
+  onKeyUp?: (key: string, event: KeyEventData) => void;
+  onKeyUpCapture?: (key: string, event: KeyEventData) => void;
+  onKeyDown?: (event: KeyEventData) => void;
+  onKeyDownCapture?: (event: KeyEventData) => void;
   onText?: (text: string) => void;
   onTextReplaced?: (
     text: string,
@@ -42,15 +78,18 @@ export type DragEvent = {
   onDragEnd?: (vx: number, vy: number) => void;
 };
 export type HoverEvent = { onHover?: () => void; onLeave?: () => void };
-export type SecondaryEvent = { onSecondaryClick?: () => void };
+export type SecondaryEvent = { onSecondaryClick?: PointerHandler };
 export type ZoomEvent = { onZoom?: (scale: number, x: number, y: number) => void };
 export type GestureEvent = {
   recognizers?: RecognizerSpec;
   onLongPress?: () => void;
   onDoubleTap?: () => void;
 };
-export type WheelEvent = { onWheel?: (dx: number, dy: number) => void };
-export type ViewEvents = ClickEvent &
+export type WheelEvent = {
+  onWheel?: (dx: number, dy: number, event: PointerEventData) => void;
+  onWheelCapture?: (dx: number, dy: number, event: PointerEventData) => void;
+};
+export type ViewEvents = BehaviorProps & PointerHandlers & ClickEvent &
   FocusEvent &
   DragEvent &
   HoverEvent &

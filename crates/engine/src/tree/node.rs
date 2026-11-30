@@ -232,65 +232,45 @@ pub(super) enum Kind {
 }
 
 bitflags::bitflags! {
-    /// Capabilities that used to be their own node kind.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub(super) struct Role: u32 {
-        const CLIP = 1 << 0;
-        const POINTER = 1 << 1;
-        /// The node was created as a transform, even while the matrix is identity.
-        const TRANSFORM = 1 << 2;
-        /// Author grid. A stack's single cell does not set this.
-        const GRID = 1 << 3;
-        const ZOOM = 1 << 4;
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(super) struct LayoutFlags: u8 {
+        const LAYOUT_DIRTY = 1 << 0;
+        const BOUNDARY_DIRTY = 1 << 1;
+        const RELAYOUT_BOUNDARY = 1 << 2;
+        const HIDDEN = 1 << 3;
+        const TEXT_DIRTY = 1 << 4;
+        const GRID = 1 << 5;
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Hit {
-    /// The box itself is a target when no child takes the point.
-    Opaque,
-    /// Only children can be hit.
-    Defer,
-    /// The box is a click target. Children are tested first.
-    Region,
 }
 
 bitflags::bitflags! {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub(super) struct NodeFlags: u32 {
-        const LAYOUT_DIRTY = 1 << 0;
-        const BOUNDARY_DIRTY = 1 << 1;
-        const REPAINT_DIRTY = 1 << 2;
-        const SEMANTICS_DIRTY = 1 << 3;
-        const RELAYOUT_BOUNDARY = 1 << 4;
-        const REPAINT_BOUNDARY = 1 << 5;
-        const FOCUSABLE = 1 << 6;
-        /// Text metrics changed and [`super::text::Tree::sync_metrics`]
-        /// has not consumed it yet.
-        const TEXT_DIRTY = 1 << 8;
-        /// Skip paint and hit testing. Layout size stays, so a pinned list row
-        /// does not change the prefix sums.
-        const CULL_PAINT = 1 << 9;
-        /// List-row picture. A scroll does not fold this subtree into its child
-        /// picture, so a text edit rebuilds only the row. Canvas ownership is
-        /// [`Self::PICTURE_FROM_CANVAS`]; either bit makes a picture owner.
-        const PICTURE_OWNER = 1 << 10;
-        /// Canvas list installed on this node. Independent of [`Self::PICTURE_OWNER`].
-        const PICTURE_FROM_CANVAS = 1 << 11;
-        /// A shader owns its picture so scalar tracks can address it independently.
-        const PICTURE_FROM_SHADER = 1 << 12;
-        /// `display: none`. Layout, paint, hit, and semantics skip the subtree.
-        const HIDDEN = 1 << 13;
-        /// Keep the node drawable while omitting its subtree from accessibility.
-        const SEMANTICS_HIDDEN = 1 << 14;
-        /// App-requested picture boundary, independent of list/canvas ownership.
-        const PICTURE_FROM_BOUNDARY = 1 << 15;
-        const TRANSITION_SNAPSHOT = 1 << 16;
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(super) struct PaintFlags: u16 {
+        const REPAINT_DIRTY = 1 << 0;
+        const REPAINT_BOUNDARY = 1 << 1;
+        const CULL_PAINT = 1 << 2;
+        const PICTURE_OWNER = 1 << 3;
+        const PICTURE_FROM_CANVAS = 1 << 4;
+        const PICTURE_FROM_SHADER = 1 << 5;
+        const PICTURE_FROM_BOUNDARY = 1 << 6;
+        const TRANSITION_SNAPSHOT = 1 << 7;
+        const CLIP = 1 << 8;
+        const TRANSFORM = 1 << 9;
     }
 }
 
-pub(super) enum Payload {
+pub(super) struct ExternalContent {
+    pub(super) spec: super::platform_view::PlatformViewSpec,
+    fallback: Content,
+}
+pub(super) enum Content {
+    External(Box<ExternalContent>),
     Container,
+    Scroll(Box<ScrollGeom>),
+    Canvas {
+        list: crate::scene::CanvasList,
+        underlying: Option<Box<Content>>,
+    },
     Text(Box<TextPayload>),
     Image(ImagePayload),
 }
@@ -421,6 +401,7 @@ impl Default for PaintProps {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ScrollGeom {
+    pub(super) page_anchor: Option<u32>,
     pub(super) offset_x: f32,
     pub(super) offset_y: f32,
     pub(super) overscroll_x: f32,
@@ -453,6 +434,7 @@ pub(super) struct TransformGeom {
 impl ScrollGeom {
     pub(super) fn fresh(axis: crate::motion::ScrollAxis) -> Self {
         Self {
+            page_anchor: None,
             offset_x: 0.0,
             offset_y: 0.0,
             overscroll_x: 0.0,
@@ -524,14 +506,13 @@ impl TransformGeom {
 }
 
 pub(super) struct Node {
+    pub(super) state: super::NodeState,
+    pub(super) pointer_events: crate::style::PointerEvents,
     pub(super) kind: Kind,
-    pub(super) role: Role,
-    pub(super) payload: Payload,
+    pub(super) layout_flags: LayoutFlags,
+    pub(super) paint_flags: PaintFlags,
+    content: Content,
     pub(super) paint: Option<Box<PaintProps>>,
-    /// Installed canvas. Picture ownership is [`NodeFlags::PICTURE_FROM_CANVAS`].
-    pub(super) canvas: Option<crate::scene::CanvasList>,
-    /// Scroll state. Independent of [`Node::transform`], so a scroller can move.
-    pub(super) scroll: Option<Box<ScrollGeom>>,
     pub(super) transform: Option<Box<TransformGeom>>,
     /// Copied at creation. Revive and the setters read this, not the live Taffy style.
     pub(super) style: Rc<Style>,
@@ -552,9 +533,20 @@ pub(super) struct Node {
     pub(super) content_y: f32,
     pub(super) content_w: f32,
     pub(super) content_h: f32,
-    pub(super) flags: NodeFlags,
+    pub(super) semantics_dirty: bool,
     /// Paint and hit order among siblings. Zero keeps the tree order.
     pub(super) z_index: i32,
+    pub(super) behavior: Option<Box<BehaviorData>>,
+}
+
+#[derive(Default)]
+pub(super) struct BehaviorData {
+    pub(super) pointer: bool,
+    pub(super) zoom: bool,
+    pub(super) focusable: bool,
+    pub(super) semantics_hidden: bool,
+    pub(super) component_state: super::NodeState,
+    pub(super) event_mask: u64,
     /// Wins a drag from this region before the scroll chain does.
     pub(super) drag_claim: DragClaim,
     pub(super) recognizers: crate::input::RecognizerSet,
@@ -564,37 +556,124 @@ pub(super) struct Node {
 macro_rules! payload_accessors {
     ($name:ident, $name_mut:ident, $variant:ident, $ty:ty) => {
         pub(super) fn $name(&self) -> Option<&$ty> {
-            match &self.payload {
-                Payload::$variant(value) => Some(value),
+            match self.content.base() {
+                Content::$variant(value) => Some(value),
                 _ => None,
             }
         }
 
         pub(super) fn $name_mut(&mut self) -> Option<&mut $ty> {
-            match &mut self.payload {
-                Payload::$variant(value) => Some(value),
+            match self.content.base_mut() {
+                Content::$variant(value) => Some(value),
                 _ => None,
             }
         }
     };
 }
 
+impl Content {
+    fn base(&self) -> &Self {
+        match self {
+            Self::External(external) => external.fallback.base(),
+            Self::Canvas {
+                underlying: Some(base),
+                ..
+            } => base,
+            content => content,
+        }
+    }
+    fn base_mut(&mut self) -> &mut Self {
+        match self {
+            Self::External(external) => external.fallback.base_mut(),
+            Self::Canvas {
+                underlying: Some(base),
+                ..
+            } => base,
+            content => content,
+        }
+    }
+}
+
 impl Node {
-    pub(super) fn new(kind: Kind, style: Rc<Style>, taffy: TaffyId, payload: Payload) -> Self {
-        let mut flags = NodeFlags::LAYOUT_DIRTY;
-        let scroll = if kind == Kind::Scroll {
-            flags.insert(NodeFlags::RELAYOUT_BOUNDARY | NodeFlags::REPAINT_BOUNDARY);
-            Some(Box::new(ScrollGeom::fresh(crate::motion::ScrollAxis::Both)))
+    pub(super) fn canvas(&self) -> Option<&crate::scene::CanvasList> {
+        let content = match &self.content {
+            Content::External(external) => &external.fallback,
+            content => content,
+        };
+        if let Content::Canvas { list, .. } = content {
+            Some(list)
         } else {
             None
+        }
+    }
+
+    pub(super) fn replace_canvas(
+        &mut self,
+        next: Option<crate::scene::CanvasList>,
+    ) -> Option<crate::scene::CanvasList> {
+        let content = match &mut self.content {
+            Content::External(external) => &mut external.fallback,
+            content => content,
+        };
+        let old = std::mem::replace(content, Content::Container);
+        let (base, previous) = match old {
+            Content::Canvas { list, underlying } => (underlying, Some(list)),
+            Content::Container => (None, None),
+            other => {
+                if next.is_none() {
+                    *content = other;
+                    return None;
+                }
+                (Some(Box::new(other)), None)
+            }
+        };
+        *content = match next {
+            Some(list) => Content::Canvas {
+                list,
+                underlying: base,
+            },
+            None => base.map_or(Content::Container, |content| *content),
+        };
+        previous
+    }
+
+    pub(super) fn external(&self) -> Option<&super::platform_view::PlatformViewSpec> {
+        if let Content::External(view) = &self.content {
+            Some(&view.spec)
+        } else {
+            None
+        }
+    }
+    pub(super) fn set_external(&mut self, spec: Option<super::platform_view::PlatformViewSpec>) {
+        let old = std::mem::replace(&mut self.content, Content::Container);
+        let fallback = match old {
+            Content::External(view) => view.fallback,
+            other => other,
+        };
+        self.content = match spec {
+            Some(spec) => Content::External(Box::new(ExternalContent { spec, fallback })),
+            None => fallback,
+        };
+    }
+
+    pub(super) fn new(kind: Kind, style: Rc<Style>, taffy: TaffyId, payload: Content) -> Self {
+        let mut layout_flags = LayoutFlags::LAYOUT_DIRTY;
+        let mut paint_flags = PaintFlags::empty();
+        let content = if kind == Kind::Scroll {
+            layout_flags.insert(LayoutFlags::RELAYOUT_BOUNDARY);
+            paint_flags.insert(PaintFlags::REPAINT_BOUNDARY);
+            Content::Scroll(Box::new(ScrollGeom::fresh(crate::motion::ScrollAxis::Both)))
+        } else {
+            payload
         };
         Self {
             kind,
-            role: Role::empty(),
-            payload,
+            state: super::NodeState::empty(),
+            pointer_events: Default::default(),
+            layout_flags,
+            paint_flags,
+            content,
             paint: None,
-            canvas: None,
-            scroll,
             transform: None,
             style,
             taffy: Some(taffy),
@@ -611,11 +690,9 @@ impl Node {
             content_y: 0.0,
             content_w: 0.0,
             content_h: 0.0,
-            flags,
+            semantics_dirty: false,
             z_index: 0,
-            drag_claim: DragClaim::None,
-            recognizers: crate::input::RecognizerSet::default(),
-            semantics: None,
+            behavior: None,
         }
     }
 
@@ -644,12 +721,48 @@ impl Node {
         self.is_view() || self.is_stack() || self.is_scroll()
     }
 
+    pub(super) fn behavior_mut(&mut self) -> &mut BehaviorData {
+        self.behavior.get_or_insert_with(Default::default)
+    }
+
+    pub(super) fn recognizers(&self) -> crate::input::RecognizerSet {
+        self.behavior
+            .as_ref()
+            .map(|b| b.recognizers)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn semantics(&self) -> Option<&crate::semantics::SemanticsHint> {
+        self.behavior.as_ref()?.semantics.as_ref()
+    }
+
+    pub(super) fn drag_axis(&self) -> Option<crate::input::DragAxis> {
+        use crate::input::DragAxis;
+        let behavior = self.behavior.as_deref()?;
+        behavior.recognizers.drag.or(match behavior.drag_claim {
+            DragClaim::None => None,
+            DragClaim::Free => Some(DragAxis::Free),
+            DragClaim::Horizontal => Some(DragAxis::Horizontal),
+        })
+    }
+
+    pub(super) fn hidden_from_semantics(&self) -> bool {
+        self.layout_flags.contains(LayoutFlags::HIDDEN)
+            || self.paint_flags.contains(PaintFlags::CULL_PAINT)
+            || self.behavior.as_ref().is_some_and(|b| b.semantics_hidden)
+    }
+
     pub(super) fn is_pointer(&self) -> bool {
-        self.role.contains(Role::POINTER)
+        const POINTER_KINDS: u64 = 0x3f | (0xf << 11) | (0x7 << 18) | (0xf << 24);
+        self.behavior.as_ref().is_some_and(|b| b.pointer || b.zoom)
+            || self
+                .behavior
+                .as_ref()
+                .is_some_and(|b| b.event_mask & (POINTER_KINDS | POINTER_KINDS << 32) != 0)
     }
 
     pub(super) fn is_author_grid(&self) -> bool {
-        self.role.contains(Role::GRID)
+        self.layout_flags.contains(LayoutFlags::GRID)
     }
 
     pub(super) fn pushes_opacity(&self) -> bool {
@@ -689,8 +802,8 @@ impl Node {
             Kind::Text => "text",
             Kind::Image => "image",
             Kind::Scroll => "scroll",
-            Kind::Stack if self.role.contains(Role::CLIP) => "clip",
-            Kind::Stack if self.role.contains(Role::TRANSFORM) => "transform",
+            Kind::Stack if self.paint_flags.contains(PaintFlags::CLIP) => "clip",
+            Kind::Stack if self.paint_flags.contains(PaintFlags::TRANSFORM) => "transform",
             Kind::Stack if self.alpha().is_some() => "opacity",
             Kind::Stack => "stack",
             Kind::View if self.is_author_grid() => "grid",
@@ -712,7 +825,7 @@ impl Node {
         if self.is_scroll() || self.paints_transform() || self.pushes_opacity() {
             return true;
         }
-        if self.role.contains(Role::CLIP) {
+        if self.paint_flags.contains(PaintFlags::CLIP) {
             return false;
         }
         self.paints_effect()
@@ -738,7 +851,9 @@ impl Node {
         if self.alpha() == Some(0) {
             return false;
         }
-        self.paints_effect() || self.composites() || (self.role.contains(Role::CLIP) && subtree)
+        self.paints_effect()
+            || self.composites()
+            || (self.paint_flags.contains(PaintFlags::CLIP) && subtree)
     }
 
     /// Scroll keeps one child picture. Other layers keep runs.
@@ -746,22 +861,23 @@ impl Node {
         self.kind == Kind::Scroll
     }
 
-    pub(super) fn hit_role(&self) -> Hit {
-        if self.is_text() || self.is_image() {
-            Hit::Opaque
-        } else if self.is_pointer() {
-            Hit::Region
-        } else {
-            Hit::Defer
-        }
+    pub(super) fn accepts_press(&self) -> bool {
+        self.is_pointer()
+            || self.is_focusable()
+            || self.recognizers() != crate::input::RecognizerSet::default()
+            || self
+                .text()
+                .is_some_and(|text| text.editor.is_some() || !text.links.is_empty())
     }
 
     pub(super) fn is_focusable(&self) -> bool {
-        self.flags.contains(NodeFlags::FOCUSABLE)
+        self.behavior.as_ref().is_some_and(|b| b.focusable)
     }
 
     pub(super) fn set_focusable_flag(&mut self, focusable: bool) {
-        self.flags.set(NodeFlags::FOCUSABLE, focusable);
+        if focusable || self.behavior.is_some() {
+            self.behavior_mut().focusable = focusable;
+        }
     }
 
     pub(super) fn write_paint(&mut self, edit: impl FnOnce(&mut PaintProps)) {
@@ -857,16 +973,14 @@ impl Node {
     }
 
     pub(super) fn scroll_offset(&self) -> (f32, f32) {
-        self.scroll
-            .as_ref()
+        self.scroll_geom()
             .map(|geom| (geom.offset_x, geom.offset_y))
             .unwrap_or((0.0, 0.0))
     }
 
     /// Offset plus rubber-band. Record and hit testing use this pair.
     pub(super) fn scroll_paint(&self) -> (f32, f32) {
-        self.scroll
-            .as_ref()
+        self.scroll_geom()
             .map(|geom| {
                 (
                     geom.offset_x + geom.overscroll_x,
@@ -877,19 +991,12 @@ impl Node {
     }
 
     pub(super) fn overscroll(&self) -> (f32, f32) {
-        self.scroll
-            .as_ref()
+        self.scroll_geom()
             .map(|geom| (geom.overscroll_x, geom.overscroll_y))
             .unwrap_or((0.0, 0.0))
     }
 
-    pub(super) fn scroll_geom(&self) -> Option<&ScrollGeom> {
-        self.scroll.as_deref()
-    }
-
-    pub(super) fn scroll_mut(&mut self) -> Option<&mut ScrollGeom> {
-        self.scroll.as_deref_mut()
-    }
+    payload_accessors!(scroll_geom, scroll_mut, Scroll, ScrollGeom);
 
     pub(super) fn transform(&self) -> TransformGeom {
         self.transform

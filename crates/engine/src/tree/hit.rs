@@ -7,7 +7,7 @@
 //! transforms apply from the inside out. The inverse walks transforms from the
 //! outside in and adds the scroll offsets back.
 
-use super::node::{DragClaim, Hit, TransformGeom};
+use super::node::TransformGeom;
 use super::{NodeId, Tree};
 use crate::motion::{OverscrollMode, ScrollAccept, ScrollAxis};
 
@@ -29,7 +29,6 @@ struct HitQuery {
     y: f32,
     scroll_x: f32,
     scroll_y: f32,
-    cursor: bool,
     /// Maps a scroll-removed layout point through ancestor transforms to the scene.
     to_scene: Affine,
 }
@@ -41,7 +40,6 @@ impl HitQuery {
             y,
             scroll_x: 0.0,
             scroll_y: 0.0,
-            cursor: false,
             to_scene: Affine::identity(),
         }
     }
@@ -106,25 +104,18 @@ impl Tree {
 
     /// Returns a new cursor only when the pointer's resolved shape changes.
     pub fn take_cursor(&mut self) -> Option<crate::style::CursorStyle> {
-        use crate::style::CursorStyle;
-
-        let mut next = CursorStyle::Default;
-        if !self.cursors.is_empty()
-            && let (Some(root), Some((x, y))) = (self.root, self.cursor_pointer)
-        {
-            let mut path = std::mem::take(&mut self.cursor_hit);
-            path.clear();
-            let mut query = HitQuery::at_scene(x, y);
-            query.cursor = true;
-            self.hit(root, query, self.origin.0, self.origin.1, &mut path);
-            next = path
-                .entries()
-                .iter()
-                .rev()
-                .find_map(|entry| self.cursors.get(&entry.id).copied())
-                .unwrap_or_default();
-            self.cursor_hit = path;
+        if self.arena.hit_dirty {
+            let gestures = self.refresh_hover();
+            self.arena.pending.extend(gestures);
         }
+        let next = self
+            .arena
+            .hover_path
+            .entries()
+            .iter()
+            .rev()
+            .find_map(|entry| self.cursors.get(&entry.id).copied())
+            .unwrap_or_default();
         if next == self.cursor_sent {
             return None;
         }
@@ -147,14 +138,13 @@ impl Tree {
         path: &mut crate::input::HitPath,
     ) -> Option<NodeId> {
         let node = self.get(id)?;
-        if node.flags.contains(super::node::NodeFlags::CULL_PAINT)
-            || node.flags.contains(super::node::NodeFlags::HIDDEN)
+        let policy = node.pointer_events;
+        if policy == super::PointerEvents::None
+            || node
+                .paint_flags
+                .contains(super::node::PaintFlags::CULL_PAINT)
+            || node.layout_flags.contains(super::node::LayoutFlags::HIDDEN)
         {
-            return None;
-        }
-        // An empty text can be stretched across a stack cell. It is not drawn
-        // and must not sit in front of the scroll underneath it.
-        if node.is_text() && node.text().is_none_or(|text| text.utf8.is_empty()) {
             return None;
         }
         let abs_x = parent_x + node.x;
@@ -199,7 +189,8 @@ impl Tree {
                     || rounded_contains(abs_x, abs_y, node.w, node.h, node.corner_radius(), x, y),
                     |shape| shape.contains([node.w, node.h], [x - abs_x, y - abs_y]),
                 ));
-        if !inside && (node.is_scroll() || node.role.contains(super::node::Role::CLIP)) {
+        if !inside && (node.is_scroll() || node.paint_flags.contains(super::node::PaintFlags::CLIP))
+        {
             return None;
         }
         path.push(crate::input::HitEntry {
@@ -212,10 +203,14 @@ impl Tree {
             child_query.scroll_x += scroll.0;
             child_query.scroll_y += scroll.1;
         }
-        let role = node.hit_role();
-        let kind = node.kind;
+        if policy == super::PointerEvents::BoxOnly {
+            if inside {
+                return Some(id);
+            }
+            path.pop();
+            return None;
+        }
         let fallback = node.last_child;
-        let _ = node;
         if let Some(list) = self.ordered_children(id, true) {
             for current in list {
                 if let Some(hit) = self.hit(current, child_query, abs_x, abs_y, path) {
@@ -236,19 +231,20 @@ impl Tree {
             path.pop();
             return None;
         }
-        if query.cursor && self.cursors.contains_key(&id) {
-            return Some(id);
-        }
-        match role {
-            Hit::Opaque | Hit::Region => Some(id),
-            // The viewport is the drag target. A point in the box with no child
-            // still starts a scroll, and does not become a press: the role stays
-            // defer, so `region_of` walks through it.
-            Hit::Defer if kind == super::node::Kind::Scroll => Some(id),
-            Hit::Defer => {
-                path.pop();
-                None
-            }
+        if policy != super::PointerEvents::BoxNone
+            && (policy == super::PointerEvents::Opaque
+                || node.accepts_press()
+                || node.is_scroll()
+                || self.cursors.contains_key(&id)
+                || self.has_pointer_style(
+                    id,
+                    crate::style::DepMask::HOVER | crate::style::DepMask::ACTIVE,
+                ))
+        {
+            Some(id)
+        } else {
+            path.pop();
+            None
         }
     }
 
@@ -316,7 +312,7 @@ impl Tree {
     /// missing, hidden, or a transform on that path is singular.
     pub fn canvas_local(&self, id: NodeId, scene_x: f32, scene_y: f32) -> Option<(f32, f32)> {
         let node = self.get(id)?;
-        if node.flags.contains(super::node::NodeFlags::HIDDEN) {
+        if node.layout_flags.contains(super::node::LayoutFlags::HIDDEN) {
             return None;
         }
         let content_x = node.content_x;
@@ -351,6 +347,12 @@ impl Tree {
             x + scroll_x - origin_x - content_x,
             y + scroll_y - origin_y - content_y,
         ))
+    }
+
+    pub fn pointer_local(&self, id: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
+        let node = self.get(id)?;
+        let (cx, cy) = self.canvas_local(id, x, y)?;
+        Some((cx + node.content_x, cy + node.content_y))
     }
 
     fn ancestor_paint(&self, id: NodeId) -> Option<AncestorPaint> {
@@ -417,7 +419,7 @@ impl Tree {
         let mut current = self.node(id)?.parent;
         while let Some(ancestor) = current {
             let node = self.node(ancestor)?;
-            if node.is_scroll() || node.role.contains(super::node::Role::CLIP) {
+            if node.is_scroll() || node.paint_flags.contains(super::node::PaintFlags::CLIP) {
                 let clip = self.scene_rect(ancestor)?;
                 let right = (rect.x + rect.w).min(clip.x + clip.w);
                 let bottom = (rect.y + rect.h).min(clip.y + clip.h);
@@ -489,7 +491,15 @@ impl Tree {
                     .unwrap_or((ScrollAxis::Both, ScrollAccept::Content));
                 if accept != ScrollAccept::Never {
                     if self.can_consume(id, axis, accept, dx, dy) {
-                        return Some(id);
+                        // An elastic edge gets the drag only if no ancestor can actually scroll.
+                        let yield_edge = pointer.is_some()
+                            && accept == ScrollAccept::Overflow
+                            && node.scroll_geom().is_some_and(|scroll| scroll.chain)
+                            && !self.can_consume(id, axis, ScrollAccept::Content, dx, dy);
+                        if !yield_edge {
+                            return Some(id);
+                        }
+                        edge.get_or_insert(id);
                     }
                     if edge.is_none() && axis == ScrollAxis::Both && self.overflows(id, horizontal)
                     {
@@ -571,20 +581,6 @@ impl Tree {
         Some((width, height))
     }
 
-    pub(super) fn claims_drag(&self, id: NodeId, dx: f32, dy: f32) -> bool {
-        let Some(node) = self.get(id) else {
-            return false;
-        };
-        if let Some(axis) = node.recognizers.drag {
-            return axis.matches(dx, dy);
-        }
-        match node.drag_claim {
-            DragClaim::None => false,
-            DragClaim::Free => dx != 0.0 || dy != 0.0,
-            DragClaim::Horizontal => dx.abs() >= dy.abs() && dx != 0.0,
-        }
-    }
-
     pub(super) fn focusable_of(&self, mut id: NodeId) -> Option<NodeId> {
         loop {
             if !self.inside_scope(id) {
@@ -608,7 +604,10 @@ impl Tree {
     pub(super) fn region_of(&self, mut id: NodeId) -> Option<NodeId> {
         loop {
             let node = self.get(id)?;
-            if node.hit_role() == Hit::Region {
+            if node.pointer_events != super::PointerEvents::BoxNone
+                && (node.accepts_press()
+                    || self.has_pointer_style(id, crate::style::DepMask::ACTIVE))
+            {
                 return Some(id);
             }
             id = node.parent?;
@@ -697,7 +696,7 @@ impl Affine {
 }
 
 fn radius_shapes_hit(node: &super::node::Node) -> bool {
-    node.role.contains(super::node::Role::CLIP)
+    node.paint_flags.contains(super::node::PaintFlags::CLIP)
         || node.is_text()
         || node.is_image()
         || node.is_pointer()

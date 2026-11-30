@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use taffy::prelude::*;
 use taffy::style::{ExpandedDimension, ExpandedLengthPercentage, ExpandedLengthPercentageAuto};
 
-use super::node::{Kind, NodeFlags, Slot, SubtreeSpace};
+use super::node::{Kind, LayoutFlags, PaintFlags, Slot, SubtreeSpace};
 use super::{Alignment, AxisSize, Edges, GridLine, Inset, Justify, NodeId, Rect, TrackSize, Tree};
 use crate::{
     Error,
@@ -77,11 +77,13 @@ impl Tree {
         finite_number(right)?;
         finite_number(bottom)?;
         let window = (window_w.max(0.0), window_h.max(0.0));
-        if self.window != window {
+        let safe = (left.max(0.0), top.max(0.0), right.max(0.0), bottom.max(0.0));
+        if self.window != window || self.safe != safe {
+            self.safe = safe;
             self.window = window;
             self.canvas_geometry_changed();
         }
-        self.safe = (left.max(0.0), top.max(0.0), right.max(0.0), bottom.max(0.0));
+
         Ok(())
     }
 
@@ -202,11 +204,11 @@ impl Tree {
 
     pub(super) fn is_picture_owner(&self, id: NodeId) -> bool {
         self.get(id).is_some_and(|node| {
-            node.flags.intersects(
-                NodeFlags::PICTURE_OWNER
-                    | NodeFlags::PICTURE_FROM_CANVAS
-                    | NodeFlags::PICTURE_FROM_SHADER
-                    | NodeFlags::PICTURE_FROM_BOUNDARY,
+            node.paint_flags.intersects(
+                PaintFlags::PICTURE_OWNER
+                    | PaintFlags::PICTURE_FROM_CANVAS
+                    | PaintFlags::PICTURE_FROM_SHADER
+                    | PaintFlags::PICTURE_FROM_BOUNDARY,
             )
         })
     }
@@ -216,25 +218,25 @@ impl Tree {
     /// dirties `id` and its parent owner so the parent run drops the old commands.
     /// A repeat call does not.
     pub(crate) fn set_picture_owner(&mut self, id: NodeId, on: bool) -> Result<(), Error> {
-        self.set_picture_flag(id, NodeFlags::PICTURE_OWNER, on)
+        self.set_picture_flag(id, PaintFlags::PICTURE_OWNER, on)
     }
 
     /// Records this node's independent picture for application-driven repaints.
     pub fn set_repaint_boundary(&mut self, id: NodeId, on: bool) -> Result<(), Error> {
-        self.set_picture_flag(id, NodeFlags::PICTURE_FROM_BOUNDARY, on)
+        self.set_picture_flag(id, PaintFlags::PICTURE_FROM_BOUNDARY, on)
     }
 
     /// Allows the rasterizer to cache this node's subtree during its transitions.
     pub fn set_transition_snapshot(&mut self, id: NodeId, on: bool) -> Result<(), Error> {
         if self
             .node(id)?
-            .flags
-            .contains(NodeFlags::TRANSITION_SNAPSHOT)
+            .paint_flags
+            .contains(PaintFlags::TRANSITION_SNAPSHOT)
             != on
         {
             self.node_mut(id)?
-                .flags
-                .set(NodeFlags::TRANSITION_SNAPSHOT, on);
+                .paint_flags
+                .set(PaintFlags::TRANSITION_SNAPSHOT, on);
             self.invalidate_subtree_layers(id);
             self.layer_epoch = self.layer_epoch.wrapping_add(1);
             self.mark_paint();
@@ -242,11 +244,11 @@ impl Tree {
         Ok(())
     }
 
-    fn set_picture_flag(&mut self, id: NodeId, flag: NodeFlags, on: bool) -> Result<(), Error> {
-        if self.node(id)?.flags.contains(flag) == on {
+    fn set_picture_flag(&mut self, id: NodeId, flag: PaintFlags, on: bool) -> Result<(), Error> {
+        if self.node(id)?.paint_flags.contains(flag) == on {
             return Ok(());
         }
-        self.node_mut(id)?.flags.set(flag, on);
+        self.node_mut(id)?.paint_flags.set(flag, on);
         self.invalidate_subtree_layers(id);
         self.dirty_picture(id);
         if let Some(parent) = self.get(id).and_then(|node| node.parent) {
@@ -268,7 +270,7 @@ impl Tree {
         list: Option<crate::scene::CanvasList>,
     ) -> Result<(), Error> {
         let was_owner = self.is_picture_owner(id);
-        let previous = self.node_mut(id)?.canvas.take();
+        let previous = self.node_mut(id)?.replace_canvas(list.clone());
         if previous.is_none() && list.is_none() {
             return Ok(());
         }
@@ -278,16 +280,9 @@ impl Tree {
         if let Some(next) = list.as_ref() {
             self.note_canvas_images(next, 1);
         }
-        {
-            let node = self.node_mut(id)?;
-            match list {
-                Some(next) => {
-                    node.flags.insert(NodeFlags::PICTURE_FROM_CANVAS);
-                    node.canvas = Some(next);
-                }
-                None => node.flags.remove(NodeFlags::PICTURE_FROM_CANVAS),
-            }
-        }
+        self.node_mut(id)?
+            .paint_flags
+            .set(PaintFlags::PICTURE_FROM_CANVAS, list.is_some());
         self.stage_repaint(id, super::RepaintReason::CANVAS_CALLBACK);
         self.repaint_picture_owner(id, was_owner);
         Ok(())
@@ -313,7 +308,8 @@ impl Tree {
             .get(&id)
             .is_some_and(|value| value.requires_clip_layer());
         self.get(id).is_some_and(|node| {
-            node.renders_layers(subtree) || node.flags.contains(NodeFlags::PICTURE_FROM_BOUNDARY)
+            node.renders_layers(subtree)
+                || node.paint_flags.contains(PaintFlags::PICTURE_FROM_BOUNDARY)
         }) || self.uses_paint_slot(id)
             || self.motion_layers.get(&id).is_some_and(|layers| {
                 layers.linked_transform || layers.transition_opacity || layers.linked_effect
@@ -322,14 +318,14 @@ impl Tree {
 
     pub(super) fn is_repaint_dirty(&self, id: NodeId) -> bool {
         self.get(id)
-            .is_some_and(|node| node.flags.contains(NodeFlags::REPAINT_DIRTY))
+            .is_some_and(|node| node.paint_flags.contains(PaintFlags::REPAINT_DIRTY))
     }
 
     fn mark_picture_dirty(&mut self, id: NodeId) {
         let Ok(node) = self.node_mut(id) else { return };
-        let starts_repaint = node.flags.contains(NodeFlags::PICTURE_FROM_BOUNDARY)
-            && !node.flags.contains(NodeFlags::REPAINT_DIRTY);
-        node.flags.insert(NodeFlags::REPAINT_DIRTY);
+        let starts_repaint = node.paint_flags.contains(PaintFlags::PICTURE_FROM_BOUNDARY)
+            && !node.paint_flags.contains(PaintFlags::REPAINT_DIRTY);
+        node.paint_flags.insert(PaintFlags::REPAINT_DIRTY);
         if starts_repaint {
             self.repaint_boundaries_dirtied = self.repaint_boundaries_dirtied.saturating_add(1);
         }
@@ -653,10 +649,10 @@ impl Tree {
     pub fn set_cull_paint(&mut self, id: NodeId, cull: bool) -> Result<(), Error> {
         {
             let node = self.node_mut(id)?;
-            if node.flags.contains(NodeFlags::CULL_PAINT) == cull {
+            if node.paint_flags.contains(PaintFlags::CULL_PAINT) == cull {
                 return Ok(());
             }
-            node.flags.set(NodeFlags::CULL_PAINT, cull);
+            node.paint_flags.set(PaintFlags::CULL_PAINT, cull);
         }
         self.mark_semantics_chain(id);
         self.dirty_picture(id);
@@ -1001,6 +997,7 @@ impl Tree {
     /// Springs land on `target`. Friction lands on `x0 + v0 * tau`, clamped to
     /// the scroll limits. Overscroll lands on zero.
     pub fn finish_motions(&mut self) {
+        self.constraints.finish_motions();
         let motions = std::mem::take(&mut self.motions);
         for motion in motions {
             self.motion_ends.push((motion.node, motion.prop));
@@ -1027,7 +1024,7 @@ impl Tree {
     /// The session asks for another frame while this is true. Scroll coast is
     /// not the only motion that has to keep moving on a static page.
     pub fn motion_active(&self) -> bool {
-        !self.motions.is_empty()
+        !self.motions.is_empty() || self.constraints.animating()
     }
 
     /// Current sample of the motion on this property, if it is still running.
@@ -1050,7 +1047,7 @@ impl Tree {
     /// Samples every active motion at `target_ms`. Returns whether any remain.
     pub fn tick_motions(&mut self, target_ms: f64) -> bool {
         if !target_ms.is_finite() {
-            return !self.motions.is_empty();
+            return !self.motions.is_empty() || self.constraints.animating();
         }
         self.clock_ms = target_ms;
         let mut index = 0;
@@ -1106,7 +1103,7 @@ impl Tree {
                 index += 1;
             }
         }
-        !self.motions.is_empty()
+        !self.motions.is_empty() || self.constraints.animating()
     }
 
     /// Motions removed by [`Tree::tick_motions`] or [`Tree::finish_motions`] since the last take.
@@ -1221,7 +1218,7 @@ impl Tree {
         finite_number(translate_y)?;
         finite_number(rotate_rad)?;
         finite_number(scale)?;
-        if self.node(id)?.role.contains(super::node::Role::TRANSFORM) {
+        if self.node(id)?.paint_flags.contains(PaintFlags::TRANSFORM) {
             let geom = self.node(id)?.transform();
             if geom.translate_x == translate_x
                 && geom.translate_y == translate_y
@@ -1257,6 +1254,14 @@ impl Tree {
     }
 
     pub fn layout(&mut self) -> Result<(), Error> {
+        self.layout_flow()?;
+        if !self.containers.is_empty() && self.commit_container_sizes() {
+            self.layout_flow()?;
+        }
+        self.solve_post_layout_constraints()
+    }
+
+    fn layout_flow(&mut self) -> Result<(), Error> {
         self.flush_styles()?;
         if !self.needs_layout && self.laid_out {
             return Ok(());
@@ -1476,7 +1481,7 @@ impl Tree {
 
     /// The pointer region wins a drag on the claimed axis before scrolling does.
     pub fn set_drag_claim(&mut self, id: NodeId, claim: super::DragClaim) -> Result<(), Error> {
-        self.node_mut(id)?.drag_claim = claim;
+        self.node_mut(id)?.behavior_mut().drag_claim = claim;
         Ok(())
     }
 
@@ -1493,7 +1498,7 @@ impl Tree {
         };
         self.write_style(id, style)?;
         if let Ok(node) = self.node_mut(id) {
-            node.flags.insert(NodeFlags::RELAYOUT_BOUNDARY);
+            node.layout_flags.insert(LayoutFlags::RELAYOUT_BOUNDARY);
         }
         Ok(())
     }
@@ -1592,7 +1597,7 @@ impl Tree {
             self.note_text(id);
         }
         if let Ok(node) = self.node_mut(id) {
-            node.flags.insert(NodeFlags::BOUNDARY_DIRTY);
+            node.layout_flags.insert(LayoutFlags::BOUNDARY_DIRTY);
         }
         self.place_boundary(id)?;
         self.canvas_geometry_changed();
@@ -1682,8 +1687,8 @@ impl Tree {
             let node = self.node_mut(id)?;
             node.style = Rc::clone(&style);
             let points = is_length(style.size.width) && is_length(style.size.height);
-            node.flags.set(
-                NodeFlags::RELAYOUT_BOUNDARY,
+            node.layout_flags.set(
+                LayoutFlags::RELAYOUT_BOUNDARY,
                 kind == Kind::Scroll || is_root || points, // scroll, root, or a definite box
             );
         }
@@ -1730,7 +1735,7 @@ impl Tree {
     /// when `id` itself is one.
     pub(super) fn mark_layout_from(&mut self, id: NodeId) {
         if let Ok(node) = self.node_mut(id) {
-            node.flags.insert(NodeFlags::LAYOUT_DIRTY);
+            node.layout_flags.insert(LayoutFlags::LAYOUT_DIRTY);
         }
         self.mark_boundary(id);
         self.mark_layout();
@@ -1743,13 +1748,13 @@ impl Tree {
                 return;
             };
             let parent = node.parent;
-            let boundary = node.flags.contains(NodeFlags::RELAYOUT_BOUNDARY);
+            let boundary = node.layout_flags.contains(LayoutFlags::RELAYOUT_BOUNDARY);
             let is_root = parent.is_none() && self.root == Some(id);
             if boundary || parent.is_none() {
                 if let Ok(node) = self.node_mut(id) {
-                    node.flags.insert(NodeFlags::BOUNDARY_DIRTY);
+                    node.layout_flags.insert(LayoutFlags::BOUNDARY_DIRTY);
                     if is_root {
-                        node.flags.insert(NodeFlags::RELAYOUT_BOUNDARY);
+                        node.layout_flags.insert(LayoutFlags::RELAYOUT_BOUNDARY);
                     }
                 }
                 return;
@@ -1766,12 +1771,13 @@ impl Tree {
         let mut child = self.node(id)?.first_child;
         while let Some(current) = child {
             let next = self.node(current)?.next;
-            let flags = self.node(current)?.flags;
+            let flags = self.node(current)?.layout_flags;
             let changed = self
                 .node(current)?
                 .taffy
                 .is_some_and(|taffy| self.taffy.subtree_changed(taffy));
-            if changed || flags.intersects(NodeFlags::LAYOUT_DIRTY | NodeFlags::BOUNDARY_DIRTY) {
+            if changed || flags.intersects(LayoutFlags::LAYOUT_DIRTY | LayoutFlags::BOUNDARY_DIRTY)
+            {
                 self.place_boundary(current)?;
             }
             child = next;
@@ -1807,6 +1813,16 @@ impl Tree {
             )
         };
         let node = self.node_mut(id)?;
+        let resized_page = node
+            .scroll_geom()
+            .filter(|s| {
+                node.w != w
+                    && matches!(
+                        s.phase,
+                        crate::motion::ScrollPhase::Idle | crate::motion::ScrollPhase::Settling
+                    )
+            })
+            .and_then(|s| s.page_anchor);
         let changed = (node.x, node.y, node.w, node.h) != (x, y, w, h)
             || (
                 node.content_x,
@@ -1823,6 +1839,9 @@ impl Tree {
         node.content_y = content_y;
         node.content_w = content_w;
         node.content_h = content_h;
+        if let Some(page) = resized_page {
+            self.constraints.resized_pages.insert(id, page);
+        }
         if changed {
             self.layout_geometry_epoch = self.layout_geometry_epoch.wrapping_add(1);
             self.stage_repaint(id, super::RepaintReason::LAYOUT_GEOMETRY);
@@ -1839,8 +1858,8 @@ impl Tree {
 
     pub(super) fn clear_layout_flags(&mut self, id: NodeId) {
         if let Ok(node) = self.node_mut(id) {
-            node.flags
-                .remove(NodeFlags::LAYOUT_DIRTY | NodeFlags::BOUNDARY_DIRTY);
+            node.layout_flags
+                .remove(LayoutFlags::LAYOUT_DIRTY | LayoutFlags::BOUNDARY_DIRTY);
         }
     }
 }
@@ -2328,7 +2347,7 @@ fn child_ids(tree: &Tree, id: NodeId) -> Vec<NodeId> {
 #[cfg(test)]
 fn mark_descendants_dirty(tree: &mut Tree, id: NodeId) {
     if let Ok(node) = tree.node_mut(id) {
-        node.flags.insert(NodeFlags::LAYOUT_DIRTY);
+        node.layout_flags.insert(LayoutFlags::LAYOUT_DIRTY);
     }
     for child in child_ids(tree, id) {
         mark_descendants_dirty(tree, child);

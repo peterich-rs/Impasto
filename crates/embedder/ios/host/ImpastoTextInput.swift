@@ -183,8 +183,8 @@ final class ImpastoTextInput: NSObject, UITextViewDelegate {
             guard let proxy else { return }
             self?.scheduleEdit(for: proxy)
         }
-        proxy.onHardwarePress = { [weak self] press in
-            self?.handlePress(press) ?? false
+        proxy.onHardwarePress = { [weak self] press, released in
+            self?.handlePress(press, released: released) ?? false
         }
         container.addSubview(proxy)
         view = proxy
@@ -402,9 +402,10 @@ final class ImpastoTextInput: NSObject, UITextViewDelegate {
         return false
     }
 
-    private func handlePress(_ press: UIPress) -> Bool {
+    private func handlePress(_ press: UIPress, released: Bool) -> Bool {
         guard let controller, let key = press.key,
               let routed = ImpastoHardwareKey(key, editing: true) else { return false }
+        if released { return controller.host.key(controller, name: routed.name, modifiers: routed.modifiers, released: true) }
         if routed.name == "Escape" && dismissFromPlatform() {
             controller.focusDefaultInput()
             return true
@@ -526,7 +527,7 @@ private final class AutofillCompanion: UITextField {
 private final class EditingProxy: UITextView {
     var sceneCaret = CGRect.zero
     var onChange: (() -> Void)?
-    var onHardwarePress: ((UIPress) -> Bool)?
+    var onHardwarePress: ((UIPress, Bool) -> Bool)?
     private var routedPresses: Set<ObjectIdentifier> = []
     private var standaloneMenu: NSObject?
 
@@ -608,7 +609,7 @@ private final class EditingProxy: UITextView {
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         let forwarded = presses.filter { press in
-            if onHardwarePress?(press) == true {
+            if onHardwarePress?(press, false) == true {
                 routedPresses.insert(ObjectIdentifier(press))
                 return false
             }
@@ -623,6 +624,7 @@ private final class EditingProxy: UITextView {
     }
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        for press in presses where routedPresses.contains(ObjectIdentifier(press)) { _ = onHardwarePress?(press, true) }
         let forwarded = ending(presses)
         if !forwarded.isEmpty { super.pressesEnded(forwarded, with: event) }
     }

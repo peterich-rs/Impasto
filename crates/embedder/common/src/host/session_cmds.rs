@@ -29,6 +29,7 @@ pub(super) fn handle(runtime: &mut UiHost, command: Command) -> Result<bool, Boo
         | Command::WindowDisplay(_)
         | Command::WindowStateChanged(_)
         | Command::Settings(_)
+        | Command::PointerExit(_)
         | Command::WindowFocus(_)
         | Command::SemanticsEnabled(_)
         | Command::AutofillEnabled(_)
@@ -104,12 +105,21 @@ fn session(runtime: &mut UiHost, command: Command) -> Result<bool, BootError> {
             }
             io_done(runtime, |session| session.window_state_changed(key));
         }
+        Command::PointerExit(event) => {
+            if let Some(session) = runtime.session.as_mut() {
+                session_call(|| session.pointer_exit(event));
+                arm(runtime);
+            }
+        }
         Command::WindowFocus(focused) => {
             if let Some(plugins) = &runtime.plugins {
                 plugins.window_focus(focused);
             }
             if let Some(session) = runtime.session.as_mut() {
                 session_call(|| session.window_focus(focused));
+                if !focused {
+                    arm(runtime);
+                }
             }
         }
         Command::SemanticsEnabled(enabled) => {

@@ -50,6 +50,22 @@ pub fn role_ordinal(role: SemanticsRole) -> i32 {
         SemanticsRole::TextField => ROLE_TEXT_FIELD,
         SemanticsRole::SearchField => ROLE_SEARCH_FIELD,
         SemanticsRole::TextArea => ROLE_TEXT_AREA,
+        SemanticsRole::TabList => 9,
+        SemanticsRole::Tab => 10,
+        SemanticsRole::TabPanel => 11,
+        SemanticsRole::CheckBox => 12,
+        SemanticsRole::Radio => 13,
+        SemanticsRole::RadioGroup => 14,
+        SemanticsRole::Slider => 15,
+        SemanticsRole::ListBox => 16,
+        SemanticsRole::Option => 17,
+        SemanticsRole::Tree => 18,
+        SemanticsRole::TreeItem => 19,
+        SemanticsRole::Table => 20,
+        SemanticsRole::ComboBox => 21,
+        SemanticsRole::Menu => 22,
+        SemanticsRole::MenuItem => 23,
+        SemanticsRole::Separator => 24,
     }
 }
 

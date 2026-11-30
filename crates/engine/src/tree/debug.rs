@@ -154,7 +154,7 @@ impl Tree {
         let Ok(node) = self.node(id) else {
             return false;
         };
-        if node.is_scroll() || node.role.contains(super::node::Role::CLIP) {
+        if node.is_scroll() || node.paint_flags.contains(super::node::PaintFlags::CLIP) {
             return true;
         }
         node.is_text()
@@ -423,7 +423,7 @@ impl Tree {
         if inspect_styles {
             self.inspect_style_origins(id, out);
         }
-        let focusable = node.flags.contains(super::node::NodeFlags::FOCUSABLE);
+        let focusable = node.is_focusable();
         out.push_str(",\"focusable\":");
         out.push_str(if focusable { "true" } else { "false" });
         if let Some(stats) = self.repaint_stats(id) {

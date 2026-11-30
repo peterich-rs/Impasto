@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::scene::{Command, DrawList};
 
-use super::node::{Node, Role};
+use super::node::{Node, PaintFlags};
 use super::{NodeId, Tree};
 use crate::Error;
 
@@ -93,6 +93,7 @@ impl Tree {
     }
 
     pub(in crate::tree) fn canvas_geometry_changed(&mut self) {
+        self.arena.hit_dirty = true;
         self.canvas_geometry_epoch = self.canvas_geometry_epoch.wrapping_add(1);
     }
 
@@ -265,6 +266,7 @@ impl Tree {
             commands.clear();
         }
         self.sync_scroll_offsets();
+        self.solve_post_layout_constraints()?;
         self.sync_metrics();
         self.finish_measure();
         let had_overlay = self
@@ -1025,7 +1027,7 @@ impl Tree {
 
     fn clear_repaint(&mut self, id: NodeId) {
         if let Ok(node) = self.node_mut(id) {
-            node.flags.remove(super::node::NodeFlags::REPAINT_DIRTY);
+            node.paint_flags.remove(PaintFlags::REPAINT_DIRTY);
         }
     }
 
@@ -1095,7 +1097,7 @@ struct PaintKind {
 fn paint_kind(node: &Node) -> PaintKind {
     PaintKind {
         scroll: node.is_scroll(),
-        clip: node.role.contains(Role::CLIP),
+        clip: node.paint_flags.contains(PaintFlags::CLIP),
         opacity: node.pushes_opacity(),
         transform: node.paints_transform(),
     }

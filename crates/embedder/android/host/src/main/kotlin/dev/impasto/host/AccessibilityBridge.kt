@@ -168,7 +168,9 @@ internal class AccessibilityBridge(
         if (info.isEditable && node.selectionStart >= 0 && node.selectionEnd >= 0) {
             info.setTextSelection(node.selectionStart, node.selectionEnd)
         }
-        info.isCheckable = node.role == ROLE_SWITCH || node.flags and CHECKED != 0
+        info.isSelected = node.flags and SELECTED != 0
+        info.isContentInvalid = node.flags and INVALID != 0
+        info.isCheckable = node.role == ROLE_SWITCH || node.role == ROLE_CHECKBOX || node.role == ROLE_RADIO || node.flags and CHECKED != 0
         info.isChecked = node.flags and CHECKED != 0
         info.isClickable = info.isEnabled && node.actions and ACTIVATE != 0
         info.isScrollable = info.isEnabled && node.actions and SCROLL != 0
@@ -313,6 +315,10 @@ internal class AccessibilityBridge(
     companion object {
         private const val ROLE_IMAGE = 3
         private const val ROLE_SWITCH = 5
+        private const val ROLE_CHECKBOX = 12
+        private const val ROLE_RADIO = 13
+        private const val SELECTED = 256
+        private const val INVALID = 1024
         private const val ACTIVATE = 1
         private const val SCROLL = 2
         private const val SET_TEXT = 4
@@ -331,6 +337,22 @@ internal class AccessibilityBridge(
             4 -> "android.widget.ScrollView"
             ROLE_SWITCH -> "android.widget.Switch"
             6, 7, 8 -> "android.widget.EditText"
+            9 -> "android.widget.TabWidget"
+            10 -> "android.widget.Button"
+            11 -> "android.widget.FrameLayout"
+            ROLE_CHECKBOX -> "android.widget.CheckBox"
+            ROLE_RADIO -> "android.widget.RadioButton"
+            14 -> "android.widget.RadioGroup"
+            15 -> "android.widget.SeekBar"
+            16 -> "android.widget.ListView"
+            17 -> "android.widget.CheckedTextView"
+            18 -> "android.widget.ExpandableListView"
+            19 -> "android.widget.CheckedTextView"
+            20 -> "android.widget.TableLayout"
+            21 -> "android.widget.Spinner"
+            22 -> "android.widget.ListView"
+            23 -> "android.widget.Button"
+            24 -> "android.widget.SeekBar"
             else -> "android.view.View"
         }
     }

@@ -7,6 +7,7 @@ use crate::{
     tree::{AxisSize, Edges, Gesture, SubtreeSpace, TrackSize, Tree},
 };
 
+mod constraints;
 mod debug;
 mod flex;
 mod grid;

@@ -222,16 +222,17 @@ private final class ImpastoAccessibilityElement: UIAccessibilityElement {
 
         var traits: UIAccessibilityTraits = []
         switch node.role {
-        case "Button": traits.insert(.button)
+        case "Button", "Tab", "MenuItem", "ComboBox": traits.insert(.button)
         case "Image": traits.insert(.image)
         case "Text": traits.insert(.staticText)
         case "SearchField": traits.insert(.searchField)
-        case "Switch":
+        case "Switch", "Radio", "CheckBox":
             if #available(iOS 17.0, *) { traits.insert(.toggleButton) }
             else { traits.insert(.button) }
             accessibilityValue = node.checked ? String(localized: "On") : String(localized: "Off")
         default: break
         }
+        if node.flags & 256 != 0 { traits.insert(.selected) }
         if node.disabled { traits.insert(.notEnabled) }
         accessibilityTraits = traits
 

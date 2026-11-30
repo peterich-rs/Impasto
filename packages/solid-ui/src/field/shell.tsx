@@ -319,6 +319,13 @@ export function FieldShell(props: FieldProps): NodeHandle {
     }
     return theme().color.outline;
   };
+  function editKey(key: string): boolean {
+    const handled = controller.handleKey(key, multiline(), password(),
+      !enterInsertsNewline(multiline(), props.action), () => props.onSubmit?.(controller.text()));
+    if (handled) { publish(true); paint(); }
+    return handled;
+  }
+
   return (
     <HostView
       ref={(handle) => {
@@ -448,20 +455,17 @@ export function FieldShell(props: FieldProps): NodeHandle {
           );
           publish(true);
         }}
-        onKey={(key) => {
-          if (blocked() || props.onKeyDown?.(key)) {
-            return;
+        onKeyDown={event => {
+          if (blocked() || props.onKeyDown?.(event.key) || editKey(event.key)) {
+            event.preventDefault();
+            event.stopPropagation();
           }
-          controller.handleKey(
-            key,
-            multiline(),
-            password(),
-            !enterInsertsNewline(multiline(), props.action),
-            () => props.onSubmit?.(controller.text()),
-          );
-          publish(true);
-          paint();
-          return key === "Copy" || key === "SelectAll";
+        }}
+        onKey={key => {
+          // IME and clipboard commands can arrive without a hardware key event.
+          if (blocked()) return true;
+          if (["Copy","Cut","SelectAll"].includes(key) && props.onKeyDown?.(key)) return true;
+          return editKey(key);
         }}
         onText={(value) => {
           if (frozen()) {

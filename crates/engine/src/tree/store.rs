@@ -3,7 +3,7 @@
 use crate::geometry::MAX_GENERATION;
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use taffy::prelude::*;
@@ -12,7 +12,7 @@ use super::layout::{
     align_axes, content_box, finite_number, flex_style, scroll_style_for, stack_style, tracks,
 };
 use super::node::{
-    ImagePayload, Kind, Node, NodeFlags, Payload, Role, Slot, TextPayload, TransformGeom,
+    Content, ImagePayload, Kind, LayoutFlags, Node, PaintFlags, Slot, TextPayload, TransformGeom,
 };
 use super::{Alignment, Discarded, Gesture, NodeId, TextProbeTrace, TrackSize, Tree};
 use crate::{Error, text::Shaper};
@@ -54,6 +54,7 @@ impl Tree {
             picture_writes: 0,
             layer_record_visits: 0,
             layer_epoch: 0,
+            constraints: Default::default(),
             canvas_geometry_epoch: 0,
             layout_geometry_epoch: 0,
             layers: crate::scene::LayerTree::empty(),
@@ -66,7 +67,7 @@ impl Tree {
             semantics_dirty: Vec::new(),
             semantics_dirty_subtrees: Vec::new(),
             semantics_order: Vec::new(),
-            platform_views: HashMap::new(),
+            platform_views: HashSet::new(),
             image_counts: HashMap::new(),
             image_generation: 0,
             scroll_notices: Vec::new(),
@@ -108,6 +109,9 @@ impl Tree {
             safe: (0.0, 0.0, 0.0, 0.0),
             refresh_pending: Vec::new(),
             debug: super::debug::DebugState::default(),
+            containers: Default::default(),
+            focus_groups: Default::default(),
+            groups: Default::default(),
             cursors: Default::default(),
             cursor_pointer: None,
             cursor_hit: Default::default(),
@@ -143,18 +147,15 @@ impl Tree {
 
     pub fn grid(&mut self, columns: u16) -> Result<NodeId, Error> {
         let tracks = (0..columns).map(|_| min_content()).collect();
-        self.view_with_role(
-            Style {
-                display: Display::Grid,
-                grid_template_columns: tracks,
-                align_items: AlignItems::START,
-                justify_items: AlignItems::START,
-                flex_shrink: 0.0,
-                min_size: crate::style::defaults::zero_min(),
-                ..content_box()
-            },
-            Role::GRID,
-        )
+        self.grid_with_style(Style {
+            display: Display::Grid,
+            grid_template_columns: tracks,
+            align_items: AlignItems::START,
+            justify_items: AlignItems::START,
+            flex_shrink: 0.0,
+            min_size: crate::style::defaults::zero_min(),
+            ..content_box()
+        })
     }
 
     /// Grid with explicit column and row tracks. An empty list is [`Error::BadNumber`].
@@ -170,23 +171,20 @@ impl Tree {
         }
         let columns = tracks(columns)?;
         let rows = tracks(rows)?;
-        self.view_with_role(
-            Style {
-                display: Display::Grid,
-                grid_template_columns: columns,
-                grid_template_rows: rows,
-                gap: Size {
-                    width: length(gap),
-                    height: length(gap),
-                },
-                align_items: AlignItems::STRETCH,
-                justify_items: AlignItems::STRETCH,
-                flex_shrink: 0.0,
-                min_size: crate::style::defaults::zero_min(),
-                ..content_box()
+        self.grid_with_style(Style {
+            display: Display::Grid,
+            grid_template_columns: columns,
+            grid_template_rows: rows,
+            gap: Size {
+                width: length(gap),
+                height: length(gap),
             },
-            Role::GRID,
-        )
+            align_items: AlignItems::STRETCH,
+            justify_items: AlignItems::STRETCH,
+            flex_shrink: 0.0,
+            min_size: crate::style::defaults::zero_min(),
+            ..content_box()
+        })
     }
 
     /// Inset wrapper. A column, so several children stack and each one stretches
@@ -242,8 +240,8 @@ impl Tree {
             },
         )?;
         self.node_mut(id)?
-            .flags
-            .insert(NodeFlags::RELAYOUT_BOUNDARY);
+            .layout_flags
+            .insert(LayoutFlags::RELAYOUT_BOUNDARY);
         Ok(id)
     }
 
@@ -257,8 +255,8 @@ impl Tree {
     pub fn clip(&mut self, corner_radius: f32) -> Result<NodeId, Error> {
         let id = self.container(Kind::Stack, stack_style())?;
         let node = self.node_mut(id)?;
-        node.role.insert(Role::CLIP);
-        node.flags.insert(NodeFlags::REPAINT_BOUNDARY);
+        node.paint_flags.insert(PaintFlags::CLIP);
+        node.paint_flags.insert(PaintFlags::REPAINT_BOUNDARY);
         node.write_paint(|paint| paint.corner_radius = corner_radius);
         Ok(id)
     }
@@ -267,7 +265,7 @@ impl Tree {
     pub fn opacity(&mut self, alpha: u8) -> Result<NodeId, Error> {
         let id = self.container(Kind::Stack, stack_style())?;
         let node = self.node_mut(id)?;
-        node.flags.insert(NodeFlags::REPAINT_BOUNDARY);
+        node.paint_flags.insert(PaintFlags::REPAINT_BOUNDARY);
         node.write_paint(|paint| paint.alpha = Some(alpha));
         Ok(id)
     }
@@ -299,8 +297,8 @@ impl Tree {
     pub fn transform(&mut self) -> Result<NodeId, Error> {
         let id = self.container(Kind::Stack, stack_style())?;
         let node = self.node_mut(id)?;
-        node.role.insert(Role::TRANSFORM);
-        node.flags.insert(NodeFlags::REPAINT_BOUNDARY);
+        node.paint_flags.insert(PaintFlags::TRANSFORM);
+        node.paint_flags.insert(PaintFlags::REPAINT_BOUNDARY);
         node.transform = Some(Box::new(TransformGeom::identity()));
         Ok(id)
     }
@@ -324,7 +322,7 @@ impl Tree {
                 Kind::Text,
                 style,
                 taffy,
-                Payload::Text(Box::new(TextPayload::new(utf8, font_size, color))),
+                Content::Text(Box::new(TextPayload::new(utf8, font_size, color))),
             ),
         );
         self.note_text(id);
@@ -350,7 +348,7 @@ impl Tree {
                 Kind::Image,
                 style,
                 taffy,
-                Payload::Image(ImagePayload {
+                Content::Image(ImagePayload {
                     source: Arc::clone(&source),
                     width,
                     height,
@@ -378,23 +376,46 @@ impl Tree {
     }
 
     /// A view with pointer listeners participates in target selection.
+    #[cfg(feature = "js")]
+    pub(crate) fn set_event_listener(
+        &mut self,
+        id: NodeId,
+        kind: u32,
+        enabled: bool,
+    ) -> Result<(), Error> {
+        let node = self.node_mut(id)?;
+        let before = node.is_pointer();
+        let mask = 1u64.checked_shl(kind).ok_or(Error::BadNumber)?;
+        if enabled {
+            node.behavior_mut().event_mask |= mask;
+        } else if let Some(b) = &mut node.behavior {
+            b.event_mask &= !mask;
+        }
+        if before != node.is_pointer() {
+            self.arena.hit_dirty = true;
+            self.mark_semantics_text(id);
+        }
+        Ok(())
+    }
+
     pub fn set_pointer_target(&mut self, id: NodeId) -> Result<(), Error> {
-        self.node_mut(id)?.role.insert(Role::POINTER);
+        self.node_mut(id)?.behavior_mut().pointer = true;
         self.mark_semantics_text(id);
         Ok(())
     }
 
     pub fn set_zoom_target(&mut self, id: NodeId, enabled: bool) -> Result<(), Error> {
         if enabled {
-            self.node_mut(id)?.role.insert(Role::POINTER | Role::ZOOM);
-        } else if let Ok(node) = self.node_mut(id) {
-            node.role.remove(Role::ZOOM);
+            self.node_mut(id)?.behavior_mut().zoom = true;
+        } else if let Some(behavior) = self.node_mut(id)?.behavior.as_mut() {
+            behavior.zoom = false;
         }
         Ok(())
     }
 
     pub fn pointer_region(&mut self) -> Result<NodeId, Error> {
-        self.view_with_role(
+        let id = self.container(
+            Kind::View,
             Style {
                 display: Display::Flex,
                 flex_shrink: 0.0,
@@ -403,13 +424,14 @@ impl Tree {
                 justify_content: JustifyContent::START,
                 ..content_box()
             },
-            Role::POINTER,
-        )
+        )?;
+        self.set_pointer_target(id)?;
+        Ok(id)
     }
 
-    fn view_with_role(&mut self, style: Style, role: Role) -> Result<NodeId, Error> {
+    fn grid_with_style(&mut self, style: Style) -> Result<NodeId, Error> {
         let id = self.container(Kind::View, style)?;
-        self.node_mut(id)?.role.insert(role);
+        self.node_mut(id)?.layout_flags.insert(LayoutFlags::GRID);
         Ok(id)
     }
 
@@ -471,12 +493,13 @@ impl Tree {
         self.taffy
             .insert_child_at_index(parent_taffy, index, child_taffy)?;
         self.attach_links(parent, child, before)?;
+        self.refresh_ancestor_style_deps(child);
         self.stage_repaint(parent, super::RepaintReason::TREE_STRUCTURE);
         self.stage_repaint(child, super::RepaintReason::TREE_STRUCTURE);
 
         self.invalidate_subtree_layers(parent);
         if let Ok(node) = self.node_mut(child) {
-            node.flags.insert(NodeFlags::LAYOUT_DIRTY);
+            node.layout_flags.insert(LayoutFlags::LAYOUT_DIRTY);
         }
         self.note_text_tree(child);
         self.mark_layout_from(parent);
@@ -532,8 +555,6 @@ impl Tree {
         next: &[NodeId],
         before: Option<NodeId>,
     ) -> Result<Vec<Gesture>, Error> {
-        use std::collections::HashSet;
-
         let retained = next.iter().copied().collect::<HashSet<_>>();
         let mut attached = Vec::new();
         let mut fallback =
@@ -624,9 +645,9 @@ impl Tree {
         let mut gestures = Vec::new();
         for child in removed {
             self.drop_scopes_under(child);
-            self.detach_links(child)?;
             gestures.extend(self.blur_contained(child));
             self.drop_routes_in(child);
+            self.detach_links(child)?;
             self.pending_discard.push(child);
         }
         let node = self.node_mut(parent)?;
@@ -641,10 +662,13 @@ impl Tree {
             prev = Some(child);
         }
         for child in attached {
+            self.refresh_ancestor_style_deps(child);
             if self.root == Some(child) {
                 self.root = None;
             }
-            self.node_mut(child)?.flags.insert(NodeFlags::LAYOUT_DIRTY);
+            self.node_mut(child)?
+                .layout_flags
+                .insert(LayoutFlags::LAYOUT_DIRTY);
             self.note_text_tree(child);
         }
         self.invalidate_subtree_layers(parent);
@@ -700,9 +724,9 @@ impl Tree {
     fn unlink_kept(&mut self, parent: NodeId, child: NodeId) -> Result<Vec<Gesture>, Error> {
         self.stage_repaint(parent, super::RepaintReason::TREE_STRUCTURE);
         self.drop_scopes_under(child);
-        self.unlink(child)?;
         let mut gestures = self.blur_contained(child);
         self.drop_routes_in(child);
+        self.unlink(child)?;
         self.mark_layout_from(parent);
         self.mark_structure();
         gestures.extend(self.drain_pending());
@@ -738,6 +762,9 @@ impl Tree {
         let mut ids = Vec::new();
         self.retire_postorder(id, &mut ids)?;
         for id in &ids {
+            self.containers.remove(id);
+            self.focus_groups.remove(id);
+            self.constraints.forget(*id);
             self.platform_views.remove(id);
             self.autofill_nodes.remove(id);
             self.motions.retain(|motion| motion.node != *id);
@@ -817,7 +844,7 @@ impl Tree {
         Ok(self.occupy(
             index,
             generation,
-            Node::new(kind, style, taffy, Payload::Container),
+            Node::new(kind, style, taffy, Content::Container),
         ))
     }
 
@@ -829,8 +856,8 @@ impl Tree {
         if self.root.is_none() {
             self.root = Some(id);
             if let Some(node) = self.slots[index as usize].node.as_mut() {
-                node.flags
-                    .insert(NodeFlags::RELAYOUT_BOUNDARY | NodeFlags::REPAINT_BOUNDARY);
+                node.layout_flags.insert(LayoutFlags::RELAYOUT_BOUNDARY);
+                node.paint_flags.insert(PaintFlags::REPAINT_BOUNDARY);
             }
         }
         id
@@ -854,6 +881,10 @@ impl Tree {
     pub(super) fn retire(&mut self, index: u32) {
         self.debug.sources.remove(&index);
         if let Some(slot) = self.slots.get(index as usize) {
+            self.groups.remove(&NodeId {
+                index,
+                generation: slot.generation,
+            });
             self.cursors.remove(&NodeId {
                 index,
                 generation: slot.generation,
@@ -883,7 +914,7 @@ impl Tree {
             .slots
             .get_mut(index as usize)
             .and_then(|slot| slot.node.as_mut())
-            .and_then(|node| node.canvas.take())
+            .and_then(|node| node.replace_canvas(None))
         {
             self.note_canvas_images(&list, -1);
         }

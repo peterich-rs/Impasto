@@ -8,7 +8,7 @@ use crate::scene::{
     LayerKind, ScrollBinding, ScrollCurve, ScrollSource, ScrollTargetProp,
 };
 
-use super::node::NodeFlags;
+use super::node::PaintFlags;
 use super::picture_id::child_picture_id;
 use super::scroll_rules::BindingSource;
 use super::{ActiveMotion, NodeId, Tree};
@@ -61,7 +61,7 @@ impl Tree {
             for motion in &self.motions {
                 let freeze = self
                     .get(motion.node)
-                    .is_some_and(|node| node.flags.contains(NodeFlags::TRANSITION_SNAPSHOT));
+                    .is_some_and(|node| node.paint_flags.contains(PaintFlags::TRANSITION_SNAPSHOT));
                 let layers = self.motion_layers.entry(motion.node).or_default();
                 if freeze {
                     match motion.prop {
@@ -202,8 +202,8 @@ impl Tree {
         ) && self
             .node(motion.node)
             .ok()?
-            .flags
-            .contains(NodeFlags::TRANSITION_SNAPSHOT);
+            .paint_flags
+            .contains(PaintFlags::TRANSITION_SNAPSHOT);
         let window = self.list_compositor_windows.get(&motion.node);
         let mut bindings = Vec::new();
         match prop {
@@ -353,8 +353,14 @@ impl Tree {
         scroll_observed: impl Fn(NodeId) -> bool,
     ) -> crate::scene::CompositorEligibility {
         use crate::scene::CompositorBlockReason;
+        if self.constraints.animating() {
+            return Err(CompositorBlockReason::PendingUiWork);
+        }
 
         for motion in &self.motions {
+            if self.tracks_geometry_below(motion.node) {
+                return Err(CompositorBlockReason::PendingUiWork);
+            }
             if matches!(
                 motion.prop,
                 AnimProp::ScrollX

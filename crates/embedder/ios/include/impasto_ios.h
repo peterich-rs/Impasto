@@ -104,6 +104,11 @@ void impasto_ios_ime_replace(ImpastoIOSHost *host, uint64_t surface, uint64_t cl
 void impasto_ios_ime_dismiss(ImpastoIOSHost *host, uint64_t surface, uint64_t client);
 void impasto_ios_key(ImpastoIOSHost *host, uint64_t surface, const char *key,
                      uint32_t modifiers);
+/* Bits 0..3 are keyboard modifiers. Bit 31 marks a hardware release on the key ABI. */
+static inline void impasto_ios_key_up(ImpastoIOSHost *host, uint64_t surface, const char *key,
+                                      uint32_t modifiers) {
+    impasto_ios_key(host, surface, key, modifiers | (UINT32_C(1) << 31));
+}
 void impasto_ios_semantics_enabled(ImpastoIOSHost *host, bool enabled, bool autofill);
 void impasto_ios_semantics_action(ImpastoIOSHost *host, uint64_t surface, uint64_t id,
                                   uint32_t action, float dx, float dy, uint32_t start,

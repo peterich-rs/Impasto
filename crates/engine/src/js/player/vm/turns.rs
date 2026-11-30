@@ -40,6 +40,160 @@ fn dispatch_kind(kind: i32) -> &'static str {
 }
 
 impl Host {
+    pub(in crate::js::player) fn raw_pointer(
+        &self,
+        event: crate::input::PointerEvent,
+    ) -> Result<bool, String> {
+        use crate::input::Phase;
+        let kind: u8 = match event.phase {
+            Phase::Down => 24,
+            Phase::Move => 25,
+            Phase::Up => 26,
+            Phase::Cancel => 27,
+            Phase::Wheel => 13,
+            _ => return Ok(false),
+        };
+        if self.refs.borrow().routed_counts[usize::from(kind)] == 0 {
+            return Ok(false);
+        }
+        let tree = self.inner().tree.borrow();
+        let target = (event.phase != Phase::Wheel)
+            .then(|| tree.pointer_capture(event.pointer))
+            .flatten()
+            .or_else(|| {
+                (event.phase == Phase::Cancel)
+                    .then(|| tree.pressed_target(event.pointer))
+                    .flatten()
+            })
+            .or_else(|| {
+                let mut path = crate::input::HitPath::default();
+                tree.hit_path(event.x, event.y, &mut path);
+                path.leaf()
+            });
+        drop(tree);
+        if let Some(id) = target {
+            return self.route_event(
+                id,
+                i32::from(kind),
+                Some(event),
+                None,
+                [event.dx.into(), event.dy.into()],
+            );
+        }
+        Ok(false)
+    }
+
+    pub(in crate::js::player) fn route_event(
+        &self,
+        target: crate::tree::NodeId,
+        kind: i32,
+        pointer: Option<crate::input::PointerEvent>,
+        key: Option<&str>,
+        delta: [f64; 2],
+    ) -> Result<bool, String> {
+        use crate::input::{Button, Modifiers, PointerKind};
+        if self.refs.borrow().routed_counts[kind as usize] == 0 {
+            return Ok(false);
+        }
+        let direct = matches!(kind, 11 | 12);
+        let tree = self.inner().tree.borrow();
+        let refs = self.refs.borrow();
+        let mut capture = Vec::new();
+        let mut bubble = Vec::new();
+        let mut node = Some(target);
+        while let Some(id) = node {
+            let mut local = None;
+            for (phase, listeners) in [(kind + 32, &mut capture), (kind, &mut bubble)] {
+                if let Some(callback) = refs.callbacks.get(&(id.to_raw(), phase)) {
+                    let coords = *local.get_or_insert_with(|| {
+                        pointer
+                            .and_then(|p| tree.pointer_local(id, p.x, p.y))
+                            .unwrap_or_default()
+                    });
+                    listeners.push((id, coords, callback.clone()));
+                }
+            }
+            node = if direct {
+                None
+            } else {
+                tree.parent(id).ok().flatten()
+            };
+        }
+        drop(refs);
+        drop(tree);
+        if capture.is_empty() && bubble.is_empty() {
+            return Ok(false);
+        }
+        let _budget = self.budget(dispatch_kind(kind), target.to_raw());
+        self.with(|ctx| {
+            let run = || -> rquickjs::Result<bool> {
+                let event = Object::new(ctx.clone())?;
+                let stop = Rc::new(Cell::new(false));
+                let prevent = Rc::new(Cell::new(false));
+                for (name, flag) in [
+                    ("stopPropagation", Rc::clone(&stop)),
+                    ("preventDefault", Rc::clone(&prevent)),
+                ] {
+                    event.set(name, Function::new(ctx.clone(), move || flag.set(true))?)?;
+                }
+                event.set("target", target.to_raw() as f64)?;
+                if let Some(key) = key {
+                    event.set("key", key)?;
+                }
+                if let Some(p) = pointer {
+                    let kind = match p.kind {
+                        PointerKind::Mouse => "mouse",
+                        PointerKind::Touch => "touch",
+                        PointerKind::Pen => "pen",
+                        PointerKind::Trackpad => "trackpad",
+                    };
+                    let button = match p.button {
+                        Button::None => -1,
+                        Button::Primary => 0,
+                        Button::Auxiliary => 1,
+                        Button::Secondary => 2,
+                    };
+                    event.set("pointerId", p.pointer.0 as f64)?;
+                    event.set("pointerType", kind)?;
+                    event.set("button", button)?;
+                    event.set("buttons", p.buttons.bits())?;
+                    event.set("sceneX", p.x)?;
+                    event.set("sceneY", p.y)?;
+                    for (name, flag) in [
+                        ("shiftKey", Modifiers::SHIFT),
+                        ("ctrlKey", Modifiers::CONTROL),
+                        ("altKey", Modifiers::ALT),
+                        ("metaKey", Modifiers::META),
+                    ] {
+                        event.set(name, p.modifiers.contains(flag))?;
+                    }
+                }
+                for (id, (x, y), callback) in capture.into_iter().rev().chain(bubble) {
+                    event.set("currentTarget", id.to_raw() as f64)?;
+                    event.set("localX", x)?;
+                    event.set("localY", y)?;
+                    let mut args = match kind {
+                        13 => vec![number(&ctx, delta[0]), number(&ctx, delta[1])],
+                        23 => vec![key.unwrap_or_default().into_js(&ctx)?],
+                        _ => vec![],
+                    };
+                    args.push(event.clone().into_value());
+                    self.call(&ctx, &callback, args)?;
+                    if stop.get() {
+                        break;
+                    }
+                }
+                Ok(prevent.get())
+            };
+            match run() {
+                Ok(prevented) => Ok(prevented),
+                Err(e) => self
+                    .listener_result(&ctx, Err(e), "listener")
+                    .map(|()| false),
+            }
+        })
+    }
+
     pub(in crate::js::player) fn observes_frame(&self) -> bool {
         self.refs.borrow().hooks.contains_key("frame")
     }
@@ -56,6 +210,17 @@ impl Host {
         a: f64,
         b: f64,
     ) -> Result<(), String> {
+        if matches!(kind, 0 | 11 | 12 | 13 | 14) {
+            return self
+                .route_event(
+                    crate::tree::NodeId::from_raw(id),
+                    kind,
+                    self.inner().last_pointer.get(),
+                    None,
+                    [a, b],
+                )
+                .map(|_| ());
+        }
         if kind == 15 {
             self.dispatch(id, 22, a, b)?;
         }
@@ -187,6 +352,40 @@ impl Host {
             *previous = current;
         }
         notify
+    }
+
+    pub(in crate::js::player) fn rect_changes(
+        &self,
+        changes: &[(crate::tree::NodeId, crate::tree::NodeRectChange)],
+    ) -> Result<(), String> {
+        let Some(callback) = self.refs.borrow().hooks.get("rectChanges").cloned() else {
+            return Ok(());
+        };
+        let _budget = self.budget("rectChanges", 0);
+        self.with(|ctx| {
+            let result = (|| {
+                let entries = rquickjs::Array::new(ctx.clone())?;
+                for (i, (id, rect)) in changes.iter().enumerate() {
+                    let item = Object::new(ctx.clone())?;
+                    item.set("node", id.to_raw() as f64)?;
+                    for (key, value) in [
+                        ("x", rect.x),
+                        ("y", rect.y),
+                        ("w", rect.w),
+                        ("h", rect.h),
+                        ("sceneX", rect.scene_x),
+                        ("sceneY", rect.scene_y),
+                        ("contentW", rect.content_w),
+                        ("contentH", rect.content_h),
+                    ] {
+                        item.set(key, value)?;
+                    }
+                    entries.set(i, item)?;
+                }
+                self.call(&ctx, &callback, vec![entries.into_value()])
+            })();
+            self.listener_result(&ctx, result, "rectChanges")
+        })
     }
 
     pub(in crate::js::player) fn layout(&self) -> Result<(), String> {
@@ -338,9 +537,12 @@ impl Host {
             let mut refs = self.refs.borrow_mut();
             for &id in ids {
                 for &(_, kind) in bindings::GESTURES {
-                    refs.callbacks.remove(&(id, kind));
+                    if refs.callbacks.remove(&(id, kind)).is_some() {
+                        refs.routed_counts[(kind % 32) as usize] -= 1;
+                    }
                 }
             }
+            refs.keymaps.retain(|map| !ids.contains(&map.node.to_raw()));
             refs.motions.retain(|(_, id, _, _)| !ids.contains(id));
         }
         canvas::forget_nodes(self, ids);
@@ -408,6 +610,44 @@ impl Host {
 
     pub(in crate::js::player) fn try_shortcut(&self, spec: &str) -> Result<bool, String> {
         let _budget = self.budget("shortcut", 0);
+        let mut matches = Vec::new();
+        let scope = {
+            let refs = self.refs.borrow();
+            let tree = self.inner().tree.borrow();
+            let scope = tree.active_focus_scope();
+            let mut current = tree.focused().or(scope);
+            while !refs.keymaps.is_empty()
+                && let Some(node) = current
+            {
+                for map in refs.keymaps.iter().rev().filter(|map| map.node == node) {
+                    if let Some(action) = map.bindings.get(spec) {
+                        matches.push((map.callback.clone(), action.clone()));
+                    }
+                }
+                if Some(node) == scope {
+                    break;
+                }
+                current = tree.parent(node).ok().flatten();
+            }
+            scope
+        };
+        for (callback, action) in matches {
+            let handled = self.with(|ctx| {
+                let result = action
+                    .into_js(&ctx)
+                    .and_then(|arg| self.call(&ctx, &callback, vec![arg]));
+                match result {
+                    Ok(value) => Ok(value.as_bool() != Some(false)),
+                    Err(e) => self.listener_result(&ctx, Err(e), "keymap").map(|()| true),
+                }
+            })?;
+            if handled {
+                return Ok(true);
+            }
+        }
+        if scope.is_some() {
+            return Ok(false);
+        }
         let callback = self
             .refs
             .borrow()

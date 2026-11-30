@@ -1776,6 +1776,7 @@ fn dispatch_command(
         | Command::WindowStateChanged(_)
         | Command::Lifecycle(_)
         | Command::Settings(_)
+        | Command::PointerExit(_)
         | Command::WindowFocus(_)
         | Command::SemanticsEnabled(_)
         | Command::AutofillEnabled(_)

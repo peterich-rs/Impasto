@@ -80,7 +80,7 @@ export type FieldController = {
     password: boolean,
     submitEnter: boolean,
     onSubmit: () => void,
-  ): void;
+  ): boolean;
   caretAt(unit: number): void;
   extendCaret(unit: number): void;
   /**
@@ -357,11 +357,11 @@ export function createFieldController(options: {
       const name = shift ? key.slice("Shift+".length) : key;
       if (name === "Left") {
         controller.move(EDIT_LEFT, EDIT_EXTEND_LEFT, shift);
-        return;
+        return true;
       }
       if (name === "Right") {
         controller.move(EDIT_RIGHT, EDIT_EXTEND_RIGHT, shift);
-        return;
+        return true;
       }
       if (name === "Up") {
         if (multiline) {
@@ -369,7 +369,7 @@ export function createFieldController(options: {
         } else {
           options.onVertical?.("up");
         }
-        return;
+        return true;
       }
       if (name === "Down") {
         if (multiline) {
@@ -377,71 +377,71 @@ export function createFieldController(options: {
         } else {
           options.onVertical?.("down");
         }
-        return;
+        return true;
       }
       if (name === "Home") {
         controller.move(EDIT_LINE_START, EDIT_EXTEND_LINE_START, shift);
-        return;
+        return true;
       }
       if (name === "End") {
         controller.move(EDIT_LINE_END, EDIT_EXTEND_LINE_END, shift);
-        return;
+        return true;
       }
       if (name === "WordLeft") {
         controller.move(EDIT_WORD_LEFT, EDIT_EXTEND_WORD_LEFT, shift);
-        return;
+        return true;
       }
       if (name === "WordRight") {
         controller.move(EDIT_WORD_RIGHT, EDIT_EXTEND_WORD_RIGHT, shift);
-        return;
+        return true;
       }
       if (name === "DocumentStart") {
         controller.move(EDIT_DOCUMENT_START, EDIT_EXTEND_DOCUMENT_START, shift);
-        return;
+        return true;
       }
       if (name === "DocumentEnd") {
         controller.move(EDIT_DOCUMENT_END, EDIT_EXTEND_DOCUMENT_END, shift);
-        return;
+        return true;
       }
       if (name === "SelectAll") {
         controller.selectAll();
-        return;
+        return true;
       }
       if (name === "Copy") {
         if (!password) {
           apply(EDIT_COPY, "", "motion");
         }
-        return;
+        return true;
       }
       if (name === "Cut") {
         if (!password) {
           apply(EDIT_CUT, "", "change");
         }
-        return;
+        return true;
       }
       if (name === "Backspace") {
         apply(EDIT_BACKSPACE, "", "change");
-        return;
+        return true;
       }
       if (name === "Delete") {
         apply(EDIT_FORWARD_DELETE, "", "change");
-        return;
+        return true;
       }
       if (name === "DeleteWord") {
         apply(EDIT_DELETE_WORD, "", "change");
-        return;
+        return true;
       }
       if (name === "DeleteWordForward") {
         apply(EDIT_DELETE_WORD_FORWARD, "", "change");
-        return;
+        return true;
       }
       if (name === "DeleteToLineStart") {
         apply(EDIT_DELETE_TO_LINE_START, "", "change");
-        return;
+        return true;
       }
       if (name === "DeleteToLineEnd") {
         apply(EDIT_DELETE_TO_LINE_END, "", "change");
-        return;
+        return true;
       }
       if (name === "Enter") {
         if (submitEnter) {
@@ -449,7 +449,9 @@ export function createFieldController(options: {
         } else {
           apply(EDIT_NEWLINE, "", "change");
         }
+        return true;
       }
+      return false;
     },
   };
   return controller;

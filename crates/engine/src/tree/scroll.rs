@@ -447,6 +447,14 @@ impl Tree {
     }
 
     /// Springs the offset to `(x, y)` using this scroll's spring, or the given pair when set.
+    pub fn set_page_anchor(&mut self, id: NodeId, page: Option<u32>) -> Result<(), Error> {
+        self.node_mut(id)?
+            .scroll_mut()
+            .ok_or(Error::WrongKind)?
+            .page_anchor = page;
+        Ok(())
+    }
+
     pub fn scroll_to(
         &mut self,
         id: NodeId,

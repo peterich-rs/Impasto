@@ -343,7 +343,18 @@ pub unsafe extern "C" fn impasto_ios_key(
         let Some(key) = (unsafe { string(key) }) else {
             return;
         };
+        // The C key ABI reserves its top bit for hardware release.
+        let released = modifiers & (1 << 31) != 0;
         let modifiers = Modifiers::from_bits(u8::try_from(modifiers & 15).unwrap_or_default());
+        if released {
+            if let Some(key) = named_key(&key) {
+                host.link
+                    .post(Command::Input(InputEvent::KeyUp(KeyPress::with_modifiers(
+                        key, modifiers,
+                    ))));
+            }
+            return;
+        }
         let key = match key.as_str() {
             "Copy" => InputEvent::Copy,
             "Cut" => InputEvent::Cut,

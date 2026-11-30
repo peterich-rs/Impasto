@@ -58,6 +58,40 @@ impl CursorStyle {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "style-binary", derive(serde::Serialize, serde::Deserialize))]
+pub enum ContainerType {
+    #[default]
+    Normal,
+    InlineSize,
+    Size,
+}
+
+/// Which boxes participate in pointer hit testing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "style-binary", derive(serde::Serialize, serde::Deserialize))]
+pub enum PointerEvents {
+    #[default]
+    Auto,
+    None,
+    BoxNone,
+    BoxOnly,
+    Opaque,
+}
+
+impl PointerEvents {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "auto" => Self::Auto,
+            "none" => Self::None,
+            "box-none" => Self::BoxNone,
+            "box-only" => Self::BoxOnly,
+            "opaque" => Self::Opaque,
+            _ => return None,
+        })
+    }
+}
+
 /// Stable index used inside the style system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u16)]
@@ -155,6 +189,8 @@ pub enum Key {
     BorderRadii = 109,
     BorderCurve = 110,
     Cursor = 111,
+    PointerEvents = 112,
+    ContainerType = 113,
 }
 
 impl Key {
@@ -252,6 +288,8 @@ impl Key {
             Self::GridAutoRows => "gridAutoRows",
             Self::GridAutoFlow => "gridAutoFlow",
             Self::Cursor => "cursor",
+            Self::PointerEvents => "pointerEvents",
+            Self::ContainerType => "containerType",
         }
     }
 
@@ -303,7 +341,8 @@ impl Key {
             | Self::TextOverflow
             | Self::TextAlign => Impact::MEASURE | Impact::PAINT,
             Self::ObjectFit => Impact::PAINT,
-            Self::Cursor => Impact::HIT,
+            Self::Cursor | Self::PointerEvents => Impact::HIT,
+            Self::ContainerType => Impact::LAYOUT,
             Self::Display => Impact::LAYOUT | Impact::HIT | Impact::PAINT | Impact::SEMANTICS,
             Self::LayoutDirection => Impact::LAYOUT | Impact::HIT,
             _ => Impact::LAYOUT,
@@ -419,6 +458,8 @@ pub(super) const KEYS: &[Key] = &[
     Key::GridAutoRows,
     Key::GridAutoFlow,
     Key::Cursor,
+    Key::PointerEvents,
+    Key::ContainerType,
 ];
 
 /// One longhand value. Shorthands expand before a declaration is stored.
@@ -520,6 +561,8 @@ pub enum Property {
     GridAutoRows(TrackList),
     GridAutoFlow(GridFlow),
     Cursor(CursorStyle),
+    PointerEvents(PointerEvents),
+    ContainerType(ContainerType),
 }
 
 impl Property {
@@ -617,6 +660,8 @@ impl Property {
             Self::GridAutoRows(_) => Key::GridAutoRows,
             Self::GridAutoFlow(_) => Key::GridAutoFlow,
             Self::Cursor(_) => Key::Cursor,
+            Self::PointerEvents(_) => Key::PointerEvents,
+            Self::ContainerType(_) => Key::ContainerType,
         }
     }
 
@@ -1485,6 +1530,16 @@ const FIELDS: &[FieldMeta] = &[
         name: "lineThrough",
         ts_type: "boolean",
         group: "text",
+    },
+    FieldMeta {
+        name: "containerType",
+        ts_type: r#""normal" | "inline-size" | "size""#,
+        group: "box",
+    },
+    FieldMeta {
+        name: "pointerEvents",
+        ts_type: r#""auto" | "none" | "box-none" | "box-only" | "opaque""#,
+        group: "paint",
     },
     FieldMeta {
         name: "cursor",
