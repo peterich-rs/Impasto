@@ -8,13 +8,13 @@ use devtools_protocol::{LocalSessionEntry, PROTOCOL_VERSION_V2};
 pub(super) struct Registration(PathBuf);
 
 impl Registration {
-    pub(super) fn publish(port: u16, token: &str) -> io::Result<Self> {
+    pub(super) fn publish(port: u16, token: &str, app_name: &str) -> io::Result<Self> {
         let root = std::env::var_os("IMPASTO_DEVTOOLS_DISCOVERY_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join("impasto-devtools"));
         let entry = LocalSessionEntry {
             pid: std::process::id(),
-            app_name: app_name(),
+            app_name: app_name.to_owned(),
             platform: std::env::consts::OS.to_owned(),
             port,
             token: token.to_owned(),
@@ -79,9 +79,16 @@ fn private_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn app_name() -> String {
+pub(super) fn app_name(bundle_name: Option<&str>) -> String {
     std::env::var("IMPASTO_DEVTOOLS_APP_NAME")
         .ok()
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            bundle_name
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+        })
         .or_else(|| {
             std::env::current_exe().ok().and_then(|exe| {
                 exe.file_stem()

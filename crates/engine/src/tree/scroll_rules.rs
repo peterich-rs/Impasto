@@ -32,6 +32,7 @@ impl Tree {
             .checked_add(1)
             .ok_or(Error::BadNumber)?;
         let id = self.next_scroll_rule;
+        self.scroll_threshold_epoch = None;
         self.scroll_thresholds.insert(
             id,
             ThresholdState {
@@ -63,6 +64,11 @@ impl Tree {
 
     /// Initializes rules after layout and returns each edge once.
     pub fn update_scroll_thresholds(&mut self) -> Vec<(u32, bool)> {
+        let epoch = self.scroll_driver_epoch();
+        if self.scroll_thresholds.is_empty() || self.scroll_threshold_epoch == Some(epoch) {
+            return Vec::new();
+        }
+        self.scroll_threshold_epoch = Some(epoch);
         let mut changes = Vec::new();
         let mut rules = std::mem::take(&mut self.scroll_thresholds);
         rules.retain(|&id, state| {

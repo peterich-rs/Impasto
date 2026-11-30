@@ -97,7 +97,11 @@ impl Inner {
         config: ModuleConfig,
     ) -> Self {
         Self {
-            tree: RefCell::new(Tree::new(shaper)),
+            tree: RefCell::new({
+                let mut tree = Tree::new(shaper);
+                tree.defer_style_writes();
+                tree
+            }),
             log: Rc::from(log),
             ime: RefCell::new(ImeSlot::new()),
             text_scale: Cell::new(1.0),
@@ -248,6 +252,7 @@ pub struct JsSession {
     suppress_demand: Cell<bool>,
     ui_work_pending: bool,
     prefetching_list: bool,
+    layout_notified_epoch: Option<u64>,
     reload_frame: Option<crate::session::FrameOutput>,
     record_failing: bool,
     record_frames: u32,
@@ -320,6 +325,7 @@ impl JsSession {
             suppress_demand: Cell::new(false),
             ui_work_pending: false,
             prefetching_list: false,
+            layout_notified_epoch: None,
             reload_frame: None,
             record_failing: false,
             record_frames: 0,
@@ -466,6 +472,11 @@ impl Session for JsSession {
             queued_bytes: counts.queued_bytes,
             heap_bytes: None,
         })
+    }
+
+    #[cfg(debug_assertions)]
+    fn devtools_eval(&mut self, source: &str) -> Result<String, String> {
+        self.vm.host.devtools_eval(source)
     }
 
     fn js_memory_detail(&self) -> Option<crate::session::JsMemoryDetail> {
@@ -640,7 +651,7 @@ impl Session for JsSession {
             event => event,
         };
         match &event {
-            InputEvent::Key(_) | InputEvent::Back => bump(&inner.marks.keys),
+            InputEvent::Key(_) | InputEvent::KeyUp(_) | InputEvent::Back => bump(&inner.marks.keys),
             InputEvent::Text(_)
             | InputEvent::Composing(_)
             | InputEvent::Copy
@@ -652,8 +663,24 @@ impl Session for JsSession {
             | InputEvent::ReplaceIme { .. }
             | InputEvent::DismissIme(_) => bump(&inner.marks.edits),
         }
-        if let InputEvent::Key(press) = &event {
-            let spec = shortcut_spec(press);
+        let shortcut = match &event {
+            InputEvent::Key(press) => Some(shortcut_spec(press)),
+            InputEvent::Copy => Some("mod+c".to_owned()),
+            InputEvent::SelectAll => Some("mod+a".to_owned()),
+            _ => None,
+        };
+        if let Some(spec) = shortcut {
+            if let Some(action) = match spec.as_str() {
+                "mod+c" => Some("Copy"),
+                "mod+a" => Some("SelectAll"),
+                _ => None,
+            } {
+                let node = inner.tree.borrow().focused().map(NodeId::to_raw);
+                if let Err(message) = self.vm.host.edit_shortcut(node, action, &spec) {
+                    self.note_script_error(message);
+                }
+                return;
+            }
             if !spec.contains('\0') {
                 match self.vm.host.try_shortcut(&spec) {
                     Ok(true) => return,
@@ -735,6 +762,7 @@ impl Session for JsSession {
                 return;
             }
             InputEvent::Key(press) => (8, Some(key_name(press))),
+            InputEvent::KeyUp(press) => (23, Some(key_name(press))),
             InputEvent::Text(text) | InputEvent::Paste { plain: text, .. } => (9, Some(text)),
             InputEvent::Composing(text) => (10, text),
             InputEvent::Copy => (8, Some("Copy".to_string())),
@@ -931,6 +959,12 @@ impl Session for JsSession {
         let vm_host = Rc::clone(&self.vm.host);
         let host = &*vm_host;
         let inner = host.inner();
+        let input_sync_layout_ms = inner.marks.sync_layout_ms.get();
+        let mut io_ms = 0.0;
+        let mut job_checkpoints_ms = [0.; 4];
+        let mut cleanup_ms = 0.0;
+        let mut flush_before_callbacks_ms = 0.0;
+        let mut flush_after_callbacks_ms = 0.0;
         let stamp = std::time::Instant::now();
         {
             let motion_span =
@@ -954,88 +988,128 @@ impl Session for JsSession {
             drop(tree);
             drop(motion_span);
             let motion_ms = elapsed_ms(stamp);
-            let stamp = std::time::Instant::now();
-            {
+            let mut dispatch_ms = 0.;
+            if let Err(message) = measure_script(&inner.marks, &mut dispatch_ms, || {
                 let _dispatch_span =
                     tracing::trace_span!(target: "impasto::script", "dispatch_gestures").entered();
-                if let Err(message) = dispatch_gestures(host, notices) {
-                    return self.hold_frame(message);
-                }
-                if let Err(message) = host.drain_jobs() {
-                    return self.hold_frame(message);
-                }
+                dispatch_gestures(host, notices)
+            }) {
+                return self.hold_frame(message);
             }
-            let dispatch_ms = elapsed_ms(stamp);
+            if let Err(message) = measure_script(&inner.marks, &mut job_checkpoints_ms[0], || {
+                let _span =
+                    tracing::trace_span!(target: "impasto::script", "drain_jobs", checkpoint = 0)
+                        .entered();
+                host.drain_jobs()
+            }) {
+                return self.hold_frame(message);
+            }
             let paused = inner.paused.get();
             host.set_clock(time.mono_ms as i64, paused);
-            if !paused {
-                for message in deliver_errors(host) {
-                    self.note_script_error(message);
+            measure_script(&inner.marks, &mut io_ms, || {
+                let _span = tracing::trace_span!(target: "impasto::script", "local_io").entered();
+                if !paused {
+                    for message in deliver_errors(host) {
+                        self.note_script_error(message);
+                    }
                 }
-            }
-            self.vm.drain_local_io();
-            let timer_started = std::time::Instant::now();
-            {
+                self.vm.drain_local_io();
+            });
+            let mut timer_ms = 0.;
+            measure_script(&inner.marks, &mut timer_ms, || {
                 let _timer_span =
                     tracing::trace_span!(target: "impasto::script", "timers").entered();
                 if let Err(message) = host.fire_timers() {
                     self.note_script_error(message);
                 }
-            }
-            let timer_ms = elapsed_ms(timer_started);
-            if let Err(message) = host.drain_jobs() {
+            });
+            if let Err(message) = measure_script(&inner.marks, &mut job_checkpoints_ms[1], || {
+                let _span =
+                    tracing::trace_span!(target: "impasto::script", "drain_jobs", checkpoint = 1)
+                        .entered();
+                host.drain_jobs()
+            }) {
                 return self.hold_frame(message);
             }
-            let raf_started = std::time::Instant::now();
-            {
+            let mut raf_ms = 0.;
+            measure_script(&inner.marks, &mut raf_ms, || {
                 let _raf_span = tracing::trace_span!(target: "impasto::script", "raf").entered();
                 if let Err(message) = host.fire_raf() {
                     self.note_script_error(message);
                 }
-            }
-            let raf_ms = elapsed_ms(raf_started);
-            if let Err(message) = host.drain_jobs() {
+            });
+            if let Err(message) = measure_script(&inner.marks, &mut job_checkpoints_ms[2], || {
+                let _span =
+                    tracing::trace_span!(target: "impasto::script", "drain_jobs", checkpoint = 2)
+                        .entered();
+                host.drain_jobs()
+            }) {
                 return self.hold_frame(message);
             }
-            let ends = inner.tree.borrow_mut().take_motion_ends();
-            for (id, prop) in ends {
-                if let Err(message) = host.motion_end(id.to_raw(), prop.script_name()) {
-                    self.note_script_error(message);
+            measure_script(&inner.marks, &mut job_checkpoints_ms[2], || {
+                let _span = tracing::trace_span!(target: "impasto::script", "motion_end").entered();
+                let ends = inner.tree.borrow_mut().take_motion_ends();
+                for (id, prop) in ends {
+                    if let Err(message) = host.motion_end(id.to_raw(), prop.script_name()) {
+                        self.note_script_error(message);
+                    }
                 }
-            }
+            });
             // Frame listeners can read the graph updated by input, timers, and rAF.
             {
                 let _trace = tracing::debug_span!(target: "impasto::script", "reactive").entered();
-                if let Err(error) = self.run_reactive() {
+                if let Err(error) =
+                    measure_script(&inner.marks, &mut flush_before_callbacks_ms, || {
+                        self.run_reactive()
+                    })
+                {
                     return self.hold_frame(error);
                 }
             }
-            let callback_started = std::time::Instant::now();
-            let callback_trace =
-                tracing::debug_span!(target: "impasto::script", "frame_callbacks").entered();
-            if let Err(message) = host.frame(time.target_ms, time.interval_ms) {
+            let mut callback_ms = 0.;
+            if let Err(message) = measure_script(&inner.marks, &mut callback_ms, || {
+                let _trace =
+                    tracing::debug_span!(target: "impasto::script", "frame_callbacks").entered();
+                host.frame(time.target_ms, time.interval_ms)
+            }) {
                 return self.hold_frame(message);
             }
-            let callback_ms = elapsed_ms(callback_started);
-            drop(callback_trace);
-            if let Err(message) = host.drain_jobs() {
+            if let Err(message) = measure_script(&inner.marks, &mut job_checkpoints_ms[3], || {
+                let _span =
+                    tracing::trace_span!(target: "impasto::script", "drain_jobs", checkpoint = 3)
+                        .entered();
+                host.drain_jobs()
+            }) {
                 return self.hold_frame(message);
             }
             // Commit frame listeners' signal writes before layout reads the tree.
             {
                 let _trace =
                     tracing::debug_span!(target: "impasto::script", "reactive_post").entered();
-                if let Err(error) = self.run_reactive() {
+                if let Err(error) =
+                    measure_script(&inner.marks, &mut flush_after_callbacks_ms, || {
+                        self.run_reactive()
+                    })
+                {
                     return self.hold_frame(error);
                 }
             }
-            sweep_detached(host);
+            measure_script(&inner.marks, &mut cleanup_ms, || {
+                let _span =
+                    tracing::trace_span!(target: "impasto::script", "sweep_detached").entered();
+                sweep_detached(host);
+            });
             let script_ms = elapsed_ms(script_started);
+            let script_sync_layout_ms = inner.marks.sync_layout_ms.get() - input_sync_layout_ms;
+            let mut style_flush_ms = 0.0;
+            let mut layout_cb_sync_ms = 0.0;
             drop(script_trace);
             let style_trace = tracing::debug_span!(target: "impasto::layout", "styles").entered();
             let mut tree = inner.tree.borrow_mut();
-            drain_fonts(inner, &mut tree);
-            if let Err(error) = tree.flush_styles() {
+            if let Err(error) = measure(&mut style_flush_ms, || {
+                drain_fonts(inner, &mut tree);
+                tree.flush_styles()
+            }) {
                 let message = error.to_string();
                 drop(tree);
                 return self.hold_layout(message);
@@ -1047,8 +1121,8 @@ impl Session for JsSession {
             }
             drop(style_trace);
             let mut tree = inner.tree.borrow_mut();
-            let mut ran_layout = tree.needs_layout();
-            if ran_layout {
+            let before_layout = self.layout_notified_epoch;
+            if tree.needs_layout() {
                 let _trace = tracing::debug_span!(target: "impasto::layout", "layout").entered();
                 if let Err(error) = tree.layout() {
                     let message = error.to_string();
@@ -1060,6 +1134,8 @@ impl Session for JsSession {
             inner.tree.borrow_mut().sync_scroll_offsets();
             let driver_trace =
                 tracing::debug_span!(target: "impasto::layout", "list_driver").entered();
+            let driver_started = std::time::Instant::now();
+            let sync_before = inner.marks.sync_layout_ms.get();
             let mut list_ops = 0_u32;
             for event in driver::collect_driver_tick(inner) {
                 let _trace =
@@ -1071,10 +1147,19 @@ impl Session for JsSession {
                     self.note_script_error(message);
                 }
             }
+            let mut driver_ms =
+                elapsed_ms(driver_started) - (inner.marks.sync_layout_ms.get() - sync_before);
             drop(driver_trace);
             {
                 let mut tree = inner.tree.borrow_mut();
-                drain_fonts(inner, &mut tree);
+                if let Err(error) = measure(&mut style_flush_ms, || {
+                    drain_fonts(inner, &mut tree);
+                    tree.flush_styles()
+                }) {
+                    let message = error.to_string();
+                    drop(tree);
+                    return self.hold_layout(message);
+                }
                 if tree.needs_layout() {
                     let _trace =
                         tracing::debug_span!(target: "impasto::layout", "layout_after_drivers")
@@ -1084,14 +1169,26 @@ impl Session for JsSession {
                         drop(tree);
                         return self.hold_layout(message);
                     }
-                    ran_layout = true;
                 }
             }
+            let layout_epoch = || {
+                let tree = inner.tree.borrow();
+                tree.has_layout().then(|| tree.layout_geometry_epoch())
+            };
+            let changed_geometry = || layout_epoch() != before_layout;
+            let layout_due = || {
+                let changed = changed_geometry();
+                let tree = inner.tree.borrow();
+                tree.has_layout() && host.layout_due(&tree, changed)
+            };
+            let mut sent_layout = false;
             let mut layout_cb_ms = 0.0;
-            if ran_layout {
+            if layout_due() {
+                sent_layout = true;
                 let _trace =
                     tracing::debug_span!(target: "impasto::script", "layout_callbacks").entered();
                 let callback_started = std::time::Instant::now();
+                let sync_before = inner.marks.sync_layout_ms.get();
                 if let Err(message) = host.layout() {
                     return self.hold_frame(message);
                 }
@@ -1100,9 +1197,17 @@ impl Session for JsSession {
                     return self.hold_frame(error);
                 }
                 layout_cb_ms = elapsed_ms(callback_started);
+                layout_cb_sync_ms += inner.marks.sync_layout_ms.get() - sync_before;
             }
             let mut tree = inner.tree.borrow_mut();
-            drain_fonts(inner, &mut tree);
+            if let Err(error) = measure(&mut style_flush_ms, || {
+                drain_fonts(inner, &mut tree);
+                tree.flush_styles()
+            }) {
+                let message = error.to_string();
+                drop(tree);
+                return self.hold_layout(message);
+            }
             if tree.needs_layout() {
                 let _trace =
                     tracing::debug_span!(target: "impasto::layout", "layout_after_callbacks")
@@ -1114,8 +1219,12 @@ impl Session for JsSession {
                 }
             }
             drop(tree);
+            let driver_started = std::time::Instant::now();
+            let sync_before = inner.marks.sync_layout_ms.get();
             let thresholds = inner.tree.borrow_mut().update_scroll_thresholds();
-            if !thresholds.is_empty() {
+            if thresholds.is_empty() {
+                driver_ms += elapsed_ms(driver_started);
+            } else {
                 for (id, active) in thresholds {
                     if let Err(message) = host.scroll_threshold(id, active) {
                         self.note_script_error(message);
@@ -1124,8 +1233,10 @@ impl Session for JsSession {
                 if let Err(error) = self.run_reactive() {
                     return self.hold_frame(error);
                 }
+                driver_ms +=
+                    elapsed_ms(driver_started) - (inner.marks.sync_layout_ms.get() - sync_before);
                 let mut tree = inner.tree.borrow_mut();
-                let layout = tree.flush_styles().and_then(|()| {
+                let layout = measure(&mut style_flush_ms, || tree.flush_styles()).and_then(|()| {
                     if tree.needs_layout() {
                         tree.layout().map(|()| true)
                     } else {
@@ -1135,12 +1246,14 @@ impl Session for JsSession {
                 drop(tree);
                 match layout {
                     Err(error) => return self.hold_layout(error.to_string()),
-                    Ok(true) if !ran_layout => {
+                    Ok(true) if !sent_layout && layout_due() => {
                         let started = std::time::Instant::now();
+                        let sync_before = inner.marks.sync_layout_ms.get();
                         if let Err(error) = host.layout().and_then(|()| self.run_reactive()) {
                             return self.hold_frame(error);
                         }
                         layout_cb_ms += elapsed_ms(started);
+                        layout_cb_sync_ms += inner.marks.sync_layout_ms.get() - sync_before;
                         let mut tree = inner.tree.borrow_mut();
                         if tree.needs_layout()
                             && let Err(error) = tree.layout()
@@ -1149,25 +1262,27 @@ impl Session for JsSession {
                             drop(tree);
                             return self.hold_layout(message);
                         }
-                        ran_layout = true;
-                    }
-                    Ok(true) => {
-                        ran_layout = true;
                     }
                     _ => {}
                 }
             }
-            if ran_layout {
+            if changed_geometry() {
+                let driver_started = std::time::Instant::now();
+                let sync_before = inner.marks.sync_layout_ms.get();
                 let hover_gestures = inner.tree.borrow_mut().refresh_hover();
-                if !hover_gestures.is_empty() {
+                if hover_gestures.is_empty() {
+                    driver_ms += elapsed_ms(driver_started);
+                } else {
                     if let Err(message) = dispatch_gestures(host, hover_gestures) {
                         self.note_script_error(message);
                     }
                     if let Err(error) = self.run_reactive() {
                         return self.hold_frame(error);
                     }
+                    driver_ms += elapsed_ms(driver_started)
+                        - (inner.marks.sync_layout_ms.get() - sync_before);
                     let mut tree = inner.tree.borrow_mut();
-                    if let Err(error) = tree.flush_styles() {
+                    if let Err(error) = measure(&mut style_flush_ms, || tree.flush_styles()) {
                         let message = error.to_string();
                         drop(tree);
                         return self.hold_layout(message);
@@ -1181,6 +1296,13 @@ impl Session for JsSession {
                     }
                 }
             }
+            self.layout_notified_epoch = layout_epoch();
+            {
+                let mut tree = inner.tree.borrow_mut();
+                if tree.motion_active() {
+                    inner.drivers.borrow().refresh_compositor_windows(&mut tree);
+                }
+            }
             let canvas_stats = if paused {
                 CanvasStats::default()
             } else {
@@ -1190,9 +1312,6 @@ impl Session for JsSession {
             let mut tree = inner.tree.borrow_mut();
             tree.advance_overlay();
             let record_started = std::time::Instant::now();
-            if self.prefetching_list {
-                inner.drivers.borrow().refresh_compositor_windows(&mut tree);
-            }
             if tree.needs_paint() {
                 let _trace =
                     tracing::debug_span!(target: "impasto::render::record", "record_layers")
@@ -1230,6 +1349,9 @@ impl Session for JsSession {
             let epoch = tree.layer_epoch();
             let layers = if epoch != self.layer_epoch {
                 self.layer_epoch = epoch;
+                let _trace =
+                    tracing::debug_span!(target: "impasto::render::record", "publish_layer_tree")
+                        .entered();
                 Some(Arc::new(tree.layer_tree()))
             } else {
                 None
@@ -1248,6 +1370,9 @@ impl Session for JsSession {
             let semantics_span =
                 tracing::debug_span!(target: "impasto::layout", "semantics").entered();
             let semantics = tree.semantics_patch();
+            drop(semantics_span);
+            let semantics_ms = elapsed_ms(semantics_started);
+            let platform_views_started = std::time::Instant::now();
             let placements = tree.platform_views();
             let platform_views = if self.platform_views.as_ref() == placements.as_slice() {
                 None
@@ -1255,8 +1380,9 @@ impl Session for JsSession {
                 self.platform_views = placements.into();
                 Some(Arc::clone(&self.platform_views))
             };
-            drop(semantics_span);
-            let semantics_ms = elapsed_ms(semantics_started);
+            let platform_views_ms = elapsed_ms(platform_views_started);
+            let semantics_mode = tree.semantics_mode();
+            let semantics_nodes = tree.semantics_count();
             let (layout_ms, sync_ms) = tree.layout_timing();
             let (sync_visited, sync_synced) = tree.sync_stats();
             let scroll_paint_updates = tree.take_scroll_paint_updates();
@@ -1292,6 +1418,10 @@ impl Session for JsSession {
                 nodes_created: inner.marks.nodes_created.take(),
                 ffi_batches: inner.marks.ffi_batches.take(),
                 ffi_calls: inner.marks.ffi_calls.take(),
+                mutation_ms: inner.marks.mutation_time.get().as_secs_f64() * 1000.0,
+                sync_layout_ms: inner.marks.sync_layout_ms.get(),
+                sync_layout_work_ms: inner.marks.sync_layout_work_ms.get(),
+                sync_layout_count: inner.marks.sync_layout_count.get(),
                 style_resolves,
                 repaint_boundaries_dirtied,
                 laywork_ms: layout_trace.laywork_ms,
@@ -1417,16 +1547,30 @@ impl Session for JsSession {
                     script_ms,
                     layout_ms,
                     layout_cb_ms,
+                    layout_cb_sync_ms,
+                    style_flush_ms,
+                    driver_ms,
                     sync_ms,
                     record_ms,
                     semantics_ms,
+                    platform_views_ms,
+                    accessibility_ms: 0.0,
+                    semantics_mode,
+                    semantics_nodes,
                     script: crate::session::ScriptPhases {
                         motion_ms,
                         dispatch_ms,
                         timer_ms,
                         raf_ms,
                         callback_ms,
-                        flush_ms: 0.0,
+                        flush_ms: flush_before_callbacks_ms + flush_after_callbacks_ms,
+                        flush_before_callbacks_ms,
+                        io_ms,
+                        microtask_ms: job_checkpoints_ms.iter().sum(),
+                        job_checkpoints_ms,
+                        cleanup_ms,
+                        input_sync_layout_ms,
+                        script_sync_layout_ms,
                     },
                     trace,
                 }),
@@ -1455,6 +1599,7 @@ impl Session for JsSession {
         let inner = &self.inner;
         let tree = inner.tree.borrow();
         if tree.needs_layout()
+            || tree.has_pending_styles()
             || tree.semantics_pending()
             || tree
                 .next_gesture_deadline_ms()
@@ -1495,7 +1640,11 @@ impl Session for JsSession {
         let (visual, motion) = {
             let tree = inner.tree.borrow();
             (
-                tree.needs_layout() || tree.needs_paint() || tree.overlay_animating(),
+                tree.needs_layout()
+                    || tree.needs_paint()
+                    || tree.has_pending_styles()
+                    || tree.semantics_pending()
+                    || tree.overlay_animating(),
                 tree.motion_active(),
             )
         };
@@ -1522,9 +1671,6 @@ impl Session for JsSession {
         }
         if host.observes_frame() {
             return Err(CompositorBlockReason::GlobalFrameHook);
-        }
-        if inner.canvas.borrow().observes_visibility() {
-            return Err(CompositorBlockReason::CanvasVisibilityObserver);
         }
         inner
             .tree
@@ -1609,12 +1755,17 @@ impl Session for JsSession {
         self.inner.tree.borrow_mut().take_picked_view()
     }
 
+    fn inspector_revision(&self) -> Option<(u64, u64)> {
+        let tree = self.inner.tree.borrow();
+        Some((tree.layer_epoch(), tree.canvas_geometry_epoch()))
+    }
+
     fn inspector_snapshot(&self) -> Option<String> {
-        self.inspector_snapshot_limited(512)
+        Some(self.inner.tree.borrow().debug_snapshot_limited(512))
     }
 
     fn inspector_snapshot_limited(&self, max_nodes: usize) -> Option<String> {
-        Some(self.inner.tree.borrow().debug_snapshot_limited(max_nodes))
+        Some(self.inner.tree.borrow().debug_inspector_snapshot(max_nodes))
     }
 
     fn inspect_layout_issues(&mut self) -> Option<String> {

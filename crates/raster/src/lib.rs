@@ -95,6 +95,7 @@ static NEXT_DEVICE: AtomicU64 = AtomicU64::new(1);
 /// Counts from scene submission and the most recent encoding.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SubmitStats {
+    pub delta_applied: bool,
     pub picture_rebuilt: u32,
     pub picture_reused: u32,
     pub picture_workers: u32,
@@ -164,11 +165,32 @@ struct FrameWork {
 struct PreparedSurfaceFrame {
     work: FrameWork,
     output: compositor::PreparedOutput,
+    uploads: FrameUploads,
+}
+
+struct FrameUploads {
+    atlas: AtlasStats,
+    prelude: Option<wgpu::CommandBuffer>,
+    elapsed: Duration,
+}
+
+impl FrameUploads {
+    fn flush(compositor: &mut Compositor, gpu: &Gpu) -> Result<Self, Status> {
+        let started = Instant::now();
+        let _span = tracing::debug_span!(target: "impasto::render", "flush_arena").entered();
+        let (atlas, prelude) = compositor.flush(gpu)?;
+        Ok(Self {
+            atlas,
+            prelude,
+            elapsed: started.elapsed(),
+        })
+    }
 }
 
 struct Frame {
     tree: Arc<LayerTree>,
     order: Vec<LayerId>,
+    sibling_tails: Vec<LayerId>,
     sampled_layers: HashMap<LayerId, engine::scene::Layer>,
     scale: f32,
     pictures: HashMap<PictureId, Arc<CompiledPicture>>,
@@ -177,7 +199,6 @@ struct Frame {
     shader_uniforms: runtime_effect::ShaderUniformOverrides,
     damage: DamageRect,
     complex_damage: bool,
-    pending_images: bool,
     has_images: bool,
     has_glyphs: bool,
     revision: u64,
@@ -521,7 +542,7 @@ impl Rasterizer {
             .then(|| self.resources_ready.clone())
             .flatten();
         let deadline = self.resource_prepare_deadline;
-        self.submit_frame(work, |compositor, gpu, scene, capture| {
+        self.submit_frame(work, None, |compositor, gpu, scene, capture| {
             surface::check_size(gpu, pixels)?;
             compositor.begin_frame(wake.as_ref(), deadline);
             compositor.encode(
@@ -568,8 +589,13 @@ impl Rasterizer {
             .inspect_err(|_| device.compositor.discard_frame())?;
         let encode_elapsed = encode_started.elapsed();
         self.stats.encode = encode_elapsed;
+        let uploads = device
+            .gpu
+            .hot_validation(|| FrameUploads::flush(&mut device.compositor, &device.gpu))
+            .inspect_err(|_| device.compositor.discard_frame())?;
         Ok(PreparedSurfaceFrame {
             output,
+            uploads,
             work: FrameWork {
                 capture,
                 producers,
@@ -584,14 +610,17 @@ impl Rasterizer {
         target: &wgpu::TextureView,
         prepared: PreparedSurfaceFrame,
     ) -> Result<(), Status> {
-        self.submit_frame(prepared.work, |compositor, _, _, _| {
-            Ok(prepared.output.finish(target, compositor))
-        })
+        self.submit_frame(
+            prepared.work,
+            Some(prepared.uploads),
+            |compositor, _, _, _| Ok(prepared.output.finish(target, compositor)),
+        )
     }
 
     fn submit_frame(
         &mut self,
         work: FrameWork,
+        uploads: Option<FrameUploads>,
         encode: impl FnOnce(
             &mut Compositor,
             &Gpu,
@@ -621,23 +650,26 @@ impl Rasterizer {
                     if gpu.backend != RasterBackend::Metal
                         && let Some(capture) = &capture
                     {
-                        capture.resolve(&mut tail);
+                        gpu::command_allocations(|| capture.resolve(&mut tail));
                     }
-                    tail.finish()
+                    gpu::command_allocations(|| tail.finish())
                 };
                 let encode = encode_elapsed + stage.elapsed();
-                let stage = Instant::now();
-                let (atlas, prelude) = {
-                    let _span =
-                        tracing::debug_span!(target: "impasto::render", "flush_arena").entered();
-                    compositor.flush(gpu)?
+                let FrameUploads {
+                    atlas,
+                    prelude,
+                    elapsed: flush,
+                } = match uploads {
+                    Some(uploads) => uploads,
+                    None => FrameUploads::flush(compositor, gpu)?,
                 };
-                let flush = stage.elapsed();
                 let stage = Instant::now();
                 {
                     let _span =
                         tracing::debug_span!(target: "impasto::render", "queue_submit").entered();
-                    gpu.submit(producers.into_iter().chain(prelude).chain([command]));
+                    gpu::command_allocations(|| {
+                        gpu.submit(producers.into_iter().chain(prelude).chain([command]));
+                    });
                     compositor.submitted(gpu);
                 }
                 let done = Instant::now();
@@ -668,6 +700,7 @@ impl Frame {
     ) -> Scene<'a> {
         Scene {
             tree: &self.tree,
+            sibling_tails: &self.sibling_tails,
             sampled_layers: &self.sampled_layers,
             pictures: &self.pictures,
             fonts,

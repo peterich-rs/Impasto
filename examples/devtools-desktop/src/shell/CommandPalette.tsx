@@ -24,7 +24,7 @@ export function CommandPalette() {
   const [selected, setSelected] = createSignal(0);
   const commands = createMemo(() => [
     ...pages.map((page, index) => ({ label: `Go to ${page.label}`, hint: `Cmd ${index + 1}`, act: () => ws.nav.go({ kind: page.id }) })),
-    ...ws.sessions().map(target => ({ label: `Attach to ${target.name}`, hint: `${target.platform} · ${target.id}`, act: () => void ws.attach(target.id) })),
+    ...ws.sessions().map(target => ({ label: `Attach to ${target.name}`, hint: `${target.platform} · ${target.pid == null ? target.id : `PID ${target.pid}`}`, act: () => void ws.attach(target.id) })),
     { label: "Open artifact", hint: "Cmd O", act: () => void ws.openArtifact() },
     { label: "Export session", hint: "Cmd E", act: () => void ws.saveSession() },
     { label: ws.drawer() ? "Hide console" : "Show console", hint: "Cmd J", act: () => ws.showDrawer(!ws.drawer()) },

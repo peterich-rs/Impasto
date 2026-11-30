@@ -19,6 +19,7 @@ struct Node {
     own: u32,
     depth: u32,
     identity: u32,
+    parent: usize,
 }
 
 pub(crate) struct Block<'a> {
@@ -84,6 +85,7 @@ impl Tree {
                         identity,
                         symbol: frame.clone(),
                         depth,
+                        parent: node,
                         ..Node::default()
                     });
                     tree.nodes[node].children.insert(frame, id);
@@ -95,6 +97,60 @@ impl Tree {
             tree.nodes[node].own += 1;
         }
         tree
+    }
+
+    pub(crate) fn ancestors(&self, identity: u32) -> Vec<(u32, &str)> {
+        let mut key = self.identities.get(&identity).copied().unwrap_or(0);
+        let mut path = Vec::new();
+        while key != 0 {
+            let node = &self.nodes[key];
+            path.push((node.identity, node.symbol.as_str()));
+            key = node.parent;
+        }
+        path.reverse();
+        path
+    }
+
+    pub(crate) fn path(&self, identity: u32) -> Vec<String> {
+        self.ancestors(identity)
+            .into_iter()
+            .map(|(_, symbol)| symbol.to_owned())
+            .collect()
+    }
+
+    pub(crate) fn search_node(
+        &self,
+        query: &str,
+        after: u32,
+        direction: i32,
+    ) -> Option<(u32, &str)> {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return None;
+        }
+        let found: Vec<_> = self
+            .nodes
+            .iter()
+            .skip(1)
+            .filter(|node| matches(&node.symbol, &query))
+            .collect();
+        let previous = found.iter().position(|node| node.identity == after);
+        let index = previous.map_or(
+            if direction < 0 {
+                found.len().saturating_sub(1)
+            } else {
+                0
+            },
+            |index| {
+                if direction < 0 {
+                    (index + found.len() - 1) % found.len()
+                } else {
+                    (index + 1) % found.len()
+                }
+            },
+        );
+        let node = found.get(index)?;
+        Some((node.identity, &node.symbol))
     }
 
     pub(crate) fn blocks(&self, identity: u32, min_ratio: f64) -> Vec<Block<'_>> {

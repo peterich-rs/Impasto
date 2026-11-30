@@ -254,6 +254,7 @@ export interface SceneModule {
   onFocus(node: NodeHandle, fn: () => void): void;
   onBlur(node: NodeHandle, fn: () => void): void;
   onKey(node: NodeHandle, fn: (key: string) => void): void;
+  onKeyUp(node: NodeHandle, fn: (key: string) => void): void;
   onText(node: NodeHandle, fn: (text: string) => void): void;
   onTextReplaced(node: NodeHandle, fn: (text: string) => void): void;
   onLink(node: NodeHandle, fn: (link: number) => void): void;
@@ -295,7 +296,7 @@ export interface SceneModule {
   ): { text: string; start: number; end: number };
   onFrame(fn?: (targetMs: number, intervalMs: number) => void): void;
   /** One callback, installed by `boot`, run after layout. */
-  onLayout(fn: () => void): void;
+  onLayout(fn?: () => void, nodes?: readonly NodeHandle[]): void;
   setDragClaim(node: NodeHandle, claim: "none" | "horizontal" | "free"): void;
   caretAt(
     node: NodeHandle,
@@ -338,7 +339,8 @@ export interface SceneModule {
   onMotionEnd(id: NodeHandle, prop: string, fn: () => void): number;
   offMotionEnd(id: number): void;
   /** Pinch scale along the hit path. Older hosts omit it. */
-  onZoom(node: NodeHandle, fn: (scale: number) => void): void;
+  onZoom(node: NodeHandle, fn: (scale: number, x: number, y: number) => void): void;
+  copyText(value: string): void;
   /** Spec is `mod+k` style. Older hosts omit it. */
   onShortcut(spec: string, cb: () => void): void;
   scrollIntoView(id: NodeHandle, edge: number): void;

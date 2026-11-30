@@ -12,6 +12,42 @@ public final class ImpastoViewController: UIViewController {
     let drawableView = MetalView()
     lazy var textInput = ImpastoTextInput(self)
     lazy var accessibilityBridge = ImpastoAccessibility(self)
+    private var accessibilityExpiry: UInt64?
+    private var accessibilityLease: Task<Void, Never>?
+
+    var needsAccessibility: Bool {
+        accessibilityExpiry != nil || UIAccessibility.isVoiceOverRunning
+            || UIAccessibility.isSwitchControlRunning || UIAccessibility.isAssistiveTouchRunning
+    }
+
+    func accessibilityQueried() {
+        let keepAlive: UInt64 = 10_000_000_000
+        let activating = !needsAccessibility
+        accessibilityExpiry = DispatchTime.now().uptimeNanoseconds + keepAlive
+        if activating { host.updateSemanticsDemand(self) }
+        guard accessibilityLease == nil else { return }
+        accessibilityLease = Task { [weak self] in
+            while let expiry = self?.accessibilityExpiry {
+                do {
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    if expiry > now { try await Task.sleep(nanoseconds: expiry - now) }
+                } catch {
+                    return
+                }
+                if self?.accessibilityExpiry == expiry {
+                    self?.accessibilityExpiry = nil
+                    self?.accessibilityLease = nil
+                    self?.accessibilityStatusChanged()
+                    return
+                }
+            }
+        }
+    }
+
+    @objc private func accessibilityStatusChanged() {
+        host.updateSemanticsDemand(self)
+    }
+
     private var backGesture: (fromRight: Bool, progress: Float)?
 
     public var systemUI = ImpastoSystemUI() {
@@ -90,7 +126,9 @@ public final class ImpastoViewController: UIViewController {
     }
 
     public override func loadView() {
-        view = UIView()
+        let root = AccessibilityContainerView()
+        root.owner = self
+        view = root
         view.backgroundColor = .systemBackground
         drawableView.owner = self
         textInput.attach(to: drawableView)
@@ -158,6 +196,13 @@ public final class ImpastoViewController: UIViewController {
     public override func viewDidLoad() {
         super.viewDidLoad()
         let notifications = NotificationCenter.default
+        for name in [
+            UIAccessibility.voiceOverStatusDidChangeNotification,
+            UIAccessibility.switchControlStatusDidChangeNotification,
+            UIAccessibility.assistiveTouchStatusDidChangeNotification,
+        ] {
+            notifications.addObserver(self, selector: #selector(accessibilityStatusChanged), name: name, object: nil)
+        }
         for name in [
             UIScene.didActivateNotification,
             UIScene.willDeactivateNotification,
@@ -464,6 +509,34 @@ final class ImpastoDrawableLayer: CAMetalLayer {
         let observer = observerLock.withLock { drawableObserver }
         observer?(drawable)
         return drawable
+    }
+}
+
+@MainActor
+private final class AccessibilityContainerView: UIView {
+    weak var owner: ImpastoViewController?
+
+    override var accessibilityElements: [Any]? {
+        get {
+            owner?.accessibilityQueried()
+            return super.accessibilityElements
+        }
+        set { super.accessibilityElements = newValue }
+    }
+
+    override func accessibilityElementCount() -> Int {
+        owner?.accessibilityQueried()
+        return super.accessibilityElementCount()
+    }
+
+    override func accessibilityElement(at index: Int) -> Any? {
+        owner?.accessibilityQueried()
+        return super.accessibilityElement(at: index)
+    }
+
+    override func index(ofAccessibilityElement element: Any) -> Int {
+        owner?.accessibilityQueried()
+        return super.index(ofAccessibilityElement: element)
     }
 }
 

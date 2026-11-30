@@ -84,9 +84,10 @@ impl Bridge {
     fn schedule_frame(&self, order: u64, request: Option<(embedder::FrameToken, FrameRateHint)>) {
         let (token, hint) = request.unwrap_or((embedder::FrameToken(0), FrameRateHint::Display));
         let preferred_rate = match hint {
-            FrameRateHint::Display => 0,
+            FrameRateHint::Interactive | FrameRateHint::Display => 0,
             FrameRateHint::Hz60 => 60,
             FrameRateHint::Hz30 => 30,
+            FrameRateHint::Low => 24,
         };
         self.call(|env, view| {
             env.call_method(

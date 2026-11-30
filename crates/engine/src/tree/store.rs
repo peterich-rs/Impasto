@@ -4,6 +4,7 @@ use crate::geometry::MAX_GENERATION;
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use taffy::prelude::*;
 
@@ -34,6 +35,8 @@ impl Tree {
             next_scroll_rule: 0,
             back_progress: 0.0,
             scroll_bindings: HashMap::new(),
+            scroll_geometry_epoch: 0,
+            scroll_threshold_epoch: None,
             scroll_thresholds: Default::default(),
             motion_layers: HashMap::new(),
             list_compositor_windows: HashMap::new(),
@@ -52,10 +55,16 @@ impl Tree {
             layer_record_visits: 0,
             layer_epoch: 0,
             canvas_geometry_epoch: 0,
+            layout_geometry_epoch: 0,
             layers: crate::scene::LayerTree::empty(),
             retained_layers: Default::default(),
             shader_effects: HashMap::new(),
-            semantics_cache: HashMap::new(),
+            semantics_cache: Default::default(),
+            semantics_generation: 0,
+            semantics_mode_seen: crate::semantics::SemanticsMode::Off,
+            semantics_autofill_seen: false,
+            semantics_dirty: Vec::new(),
+            semantics_dirty_subtrees: Vec::new(),
             semantics_order: Vec::new(),
             platform_views: HashMap::new(),
             image_counts: HashMap::new(),
@@ -83,10 +92,9 @@ impl Tree {
             text_shaped: Cell::new(0),
             trace_text_probes: false,
             text_probes: TextProbeTrace::default(),
-            semantics_layout_seen: 0,
             scroll_semantics: Vec::new(),
             semantics_full: false,
-            semantics_enabled: true,
+            semantics_enabled: false,
             autofill_enabled: false,
             autofill_nodes: Default::default(),
             sweep_stack: Vec::new(),
@@ -109,7 +117,9 @@ impl Tree {
             style_source_owners: HashMap::new(),
             next_style_source: 0,
             style_applying: false,
-            style_env: crate::style::Environment::default(),
+            defer_style_writes: false,
+            style_env: Rc::default(),
+            resolved_classes: Default::default(),
             class_cache: crate::style::ClassCache::default(),
             style_gestures: Vec::new(),
             style_resolves: 0,
@@ -302,11 +312,11 @@ impl Tree {
         color: [u8; 4],
     ) -> Result<NodeId, Error> {
         let utf8 = utf8.into();
-        let style = content_box();
+        let style = Rc::new(content_box());
         let (index, generation) = self.reserve();
         let taffy = self
             .taffy
-            .new_node(style.clone(), NodeId { index, generation }, true);
+            .new_node(Rc::clone(&style), NodeId { index, generation }, true);
         let id = self.occupy(
             index,
             generation,
@@ -327,11 +337,11 @@ impl Tree {
         width: f32,
         height: f32,
     ) -> Result<NodeId, Error> {
-        let style = content_box();
+        let style = Rc::new(content_box());
         let (index, generation) = self.reserve();
         let taffy = self
             .taffy
-            .new_node(style.clone(), NodeId { index, generation }, true);
+            .new_node(Rc::clone(&style), NodeId { index, generation }, true);
         let source = Arc::<str>::from(source.into());
         let id = self.occupy(
             index,
@@ -370,6 +380,7 @@ impl Tree {
     /// A view with pointer listeners participates in target selection.
     pub fn set_pointer_target(&mut self, id: NodeId) -> Result<(), Error> {
         self.node_mut(id)?.role.insert(Role::POINTER);
+        self.mark_semantics_text(id);
         Ok(())
     }
 
@@ -643,6 +654,7 @@ impl Tree {
             self.laid_out = false;
         }
         self.mark_structure();
+        self.mark_semantics_chain(parent);
         self.pending_discard.retain(|id| !retained.contains(id));
         gestures.extend(self.drain_pending());
         Ok(gestures)
@@ -797,10 +809,11 @@ impl Tree {
     }
 
     pub(super) fn container(&mut self, kind: Kind, style: Style) -> Result<NodeId, Error> {
+        let style = Rc::new(style);
         let (index, generation) = self.reserve();
         let taffy = self
             .taffy
-            .new_node(style.clone(), NodeId { index, generation }, false);
+            .new_node(Rc::clone(&style), NodeId { index, generation }, false);
         Ok(self.occupy(
             index,
             generation,
@@ -1087,6 +1100,7 @@ impl Tree {
         } else {
             self.node_mut(parent)?.last_child = Some(child);
         }
+        self.mark_semantics_chain(parent);
         Ok(index)
     }
 
@@ -1109,6 +1123,9 @@ impl Tree {
         node.parent = None;
         node.prev = None;
         node.next = None;
+        if let Some(parent) = parent {
+            self.mark_semantics_chain(parent);
+        }
         Ok(())
     }
 
@@ -1116,7 +1133,7 @@ impl Tree {
         if !pins_children(self.node(parent)?.kind) {
             return Ok(());
         }
-        let mut style = self.node(child)?.style.clone();
+        let mut style = self.node(child)?.style.as_ref().clone();
         style.grid_row = line(1);
         style.grid_column = line(1);
         self.write_style(child, style)
@@ -1135,7 +1152,7 @@ impl Tree {
         for child in &children {
             self.revive(*child)?;
         }
-        let style = self.node(id)?.style.clone();
+        let style = Rc::clone(&self.node(id)?.style);
         let kind = self.node(id)?.kind;
         let taffy_id = self
             .taffy
@@ -1190,6 +1207,7 @@ impl Tree {
 
     pub(super) fn mark_structure(&mut self) {
         self.note_layout(super::LayoutCause::Structure);
+        self.semantics_geometry_changed(None);
         self.mark_layout();
     }
 }

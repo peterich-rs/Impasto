@@ -54,9 +54,16 @@ pub struct FramePhases {
     pub layout_ms: f64,
     /// Script that ran after the first `layout` and before `record`.
     pub layout_cb_ms: f64,
+    pub layout_cb_sync_ms: f64,
+    pub style_flush_ms: f64,
+    pub driver_ms: f64,
     pub sync_ms: f64,
     pub record_ms: f64,
     pub semantics_ms: f64,
+    pub platform_views_ms: f64,
+    pub accessibility_ms: f64,
+    pub semantics_mode: crate::semantics::SemanticsMode,
+    pub semantics_nodes: u32,
     pub script: ScriptPhases,
     pub trace: FrameTrace,
 }
@@ -70,6 +77,14 @@ pub struct ScriptPhases {
     pub raf_ms: f64,
     pub callback_ms: f64,
     pub flush_ms: f64,
+    pub flush_before_callbacks_ms: f64,
+    pub io_ms: f64,
+    pub microtask_ms: f64,
+    /// Jobs after dispatch, timers, rAF (including motion completion), and frame callbacks.
+    pub job_checkpoints_ms: [f64; 4],
+    pub cleanup_ms: f64,
+    pub script_sync_layout_ms: f64,
+    pub input_sync_layout_ms: f64,
 }
 
 /// Layout and input counts for one frame. Zeros mean that stage did not run.
@@ -81,6 +96,10 @@ pub struct FrameTrace {
     pub ffi_batches: u32,
     /// JavaScript calls into the native scene bindings.
     pub ffi_calls: u32,
+    pub mutation_ms: f64,
+    pub sync_layout_ms: f64,
+    pub sync_layout_work_ms: f64,
+    pub sync_layout_count: u32,
     /// Source cascades resolved against the node environment.
     pub style_resolves: u32,
     /// Explicit repaint boundaries newly marked dirty.
@@ -201,6 +220,11 @@ pub trait Session {
     }
 
     /// Detailed memory breakdown available between script turns.
+    /// Evaluates an explicitly requested development console expression.
+    fn devtools_eval(&mut self, _source: &str) -> Result<String, String> {
+        Err("Console evaluation is unavailable".to_owned())
+    }
+
     fn js_memory_detail(&self) -> Option<JsMemoryDetail> {
         None
     }
@@ -402,6 +426,11 @@ pub trait Session {
 
     /// Returns the hit-test route at a point in scene coordinates.
     fn inspector_probe(&self, _x: f32, _y: f32) -> Option<String> {
+        None
+    }
+
+    /// Scene changes relevant to caching the inspector snapshot.
+    fn inspector_revision(&self) -> Option<(u64, u64)> {
         None
     }
 

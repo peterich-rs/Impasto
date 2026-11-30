@@ -22,6 +22,7 @@ javascript = { workspace = true }
 rquickjs = { workspace = true, optional = true }
 bitflags = "2"
 taffy = { version = "0.15.1", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size", "parse"] }
+rustc-hash = "2"
 lru = { version = "0.18.5", default-features = false }
 thiserror = { workspace = true }
 tracing = { version = "0.1", default-features = false, features = ["std"] }

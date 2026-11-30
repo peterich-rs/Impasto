@@ -117,7 +117,7 @@ fn session(runtime: &mut UiHost, command: Command) -> Result<bool, BootError> {
                 if let Some(session) = runtime.session.as_mut() {
                     session_call(|| session.set_semantics_enabled(enabled));
                 }
-                renew_semantics(runtime);
+                arm(runtime);
             }
         }
         Command::AutofillEnabled(enabled) => {
@@ -125,7 +125,7 @@ fn session(runtime: &mut UiHost, command: Command) -> Result<bool, BootError> {
                 if let Some(session) = runtime.session.as_mut() {
                     session_call(|| session.set_autofill_enabled(enabled));
                 }
-                renew_semantics(runtime);
+                arm(runtime);
             }
         }
         Command::SemanticsAction(action) => {
@@ -138,15 +138,6 @@ fn session(runtime: &mut UiHost, command: Command) -> Result<bool, BootError> {
         _ => {}
     }
     Ok(false)
-}
-
-fn renew_semantics(runtime: &mut UiHost) {
-    if runtime.semantics.take().is_some() {
-        runtime.services.borrow().semantics(&[]);
-    }
-    if runtime.semantics_enabled || runtime.autofill_enabled {
-        arm(runtime);
-    }
 }
 
 fn metrics_cmd(runtime: &mut UiHost, metrics: Metrics) {
@@ -260,6 +251,15 @@ fn devtools(runtime: &mut UiHost, query: crate::command::DevtoolsQuery) -> Resul
                 .js_resources_snapshot()
                 .map(|snapshot| remote_runtime::resources(snapshot).to_string());
         }),
+        DevtoolsQuery::JsEval { source } => {
+            if !crate::diagnostics::remote::console_eval_enabled() {
+                return Err("Console evaluation is disabled".to_owned());
+            }
+            let mut output = Err("Console evaluation interrupted".to_owned());
+            session_call(|| output = session.devtools_eval(&source));
+            arm(runtime);
+            value = Some(serde_json::json!({"result": output?}).to_string());
+        }
         DevtoolsQuery::JsRunGc => session_call(|| {
             value = session
                 .run_js_gc()

@@ -365,12 +365,13 @@ impl Tree {
             .subtree_layers
             .get(&id)
             .is_some_and(|value| value.picture_owners);
+        let fresh = self.picture_fresh(id, abs);
         if self.platform_views.is_empty()
             && caches
             && !hosts_rows
-            && (self.picture_fresh(id) || self.subtree_flat(id))
+            && (fresh || self.subtree_flat(id))
         {
-            if !self.picture_fresh(id) {
+            if !fresh {
                 self.fill_children(id, abs);
             } else if let Some(picture) = self.pictures.get(&id).cloned() {
                 self.adopt_picture(picture);

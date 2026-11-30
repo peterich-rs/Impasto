@@ -190,6 +190,8 @@ impl TestHarness {
             #[cfg(any(debug_assertions, feature = "devtools-server"))]
             sampler_owner: None,
             last_runtime_sample: None,
+            #[cfg(any(debug_assertions, feature = "devtools-server"))]
+            inspector_refresh_pending: false,
             shaper,
             graphics: RasterPort::Local(Box::new(RasterHost {
                 raster,
@@ -233,6 +235,7 @@ impl TestHarness {
             scheduler: FrameScheduler::new(),
             vsync: Arc::clone(&vsync) as Arc<dyn Vsync>,
             last_vsync: None,
+            frame_cadence: Default::default(),
             compositor_mode: Arc::default(),
             compositor_enabled: false,
             compositor_epoch: 0,
@@ -341,9 +344,10 @@ fn queued_pointer_uses_the_frame_time_before_dispatch() {
 fn a_full_frame_pipeline_runs_ui_and_keeps_the_latest_submission() {
     let mut harness = TestHarness::new();
     harness.open_dummy();
-    assert!(harness.runtime.frames.has_room(FramePipeline::DEPTH));
+    harness.runtime.frames.throughput = true;
+    assert!(harness.runtime.frames.has_room(FramePipeline::MAX_DEPTH));
     harness.runtime.frames.submit();
-    assert!(harness.runtime.frames.has_room(FramePipeline::DEPTH));
+    assert!(harness.runtime.frames.has_room(FramePipeline::MAX_DEPTH));
     harness.runtime.frames.submit();
     let token = harness
         .vsync
@@ -351,7 +355,7 @@ fn a_full_frame_pipeline_runs_ui_and_keeps_the_latest_submission() {
         .expect("surface requests a frame");
     assert!(!harness.command(Command::Frame { token, time: now() }));
     assert_eq!(harness.frame_count(), 1);
-    assert_eq!(harness.runtime.frames.in_flight, FramePipeline::DEPTH);
+    assert_eq!(harness.runtime.frames.in_flight, FramePipeline::MAX_DEPTH);
     assert_eq!(
         harness
             .runtime
@@ -362,7 +366,7 @@ fn a_full_frame_pipeline_runs_ui_and_keeps_the_latest_submission() {
         Some(harness.runtime.frame_number)
     );
     assert!(harness.runtime.frames.complete());
-    assert!(harness.runtime.frames.has_room(FramePipeline::DEPTH));
+    assert!(harness.runtime.frames.has_room(FramePipeline::MAX_DEPTH));
     assert!(!harness.runtime.frames.complete());
 }
 

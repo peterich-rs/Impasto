@@ -215,6 +215,7 @@ impl Tree {
     /// Clearing it on the focused node blurs.
     pub fn set_focusable(&mut self, id: NodeId, focusable: bool) -> Result<Vec<Gesture>, Error> {
         self.node_mut(id)?.set_focusable_flag(focusable);
+        self.mark_semantics_text(id);
         if !focusable && self.focused == Some(id) {
             Ok(self.move_focus(None))
         } else {
@@ -465,6 +466,8 @@ impl Tree {
         vec![Gesture::Zoom {
             id,
             scale: event.zoom,
+            x: event.x,
+            y: event.y,
         }]
     }
 
@@ -1306,12 +1309,12 @@ impl Tree {
         }
         let mut gestures = Vec::new();
         if let Some(old) = self.focused.take() {
-            self.mark_semantics_chain(old);
+            self.mark_semantics_text(old);
             gestures.push(Gesture::Blur(old));
         }
         if let Some(id) = next {
             self.focused = Some(id);
-            self.mark_semantics_chain(id);
+            self.mark_semantics_text(id);
             gestures.push(Gesture::Focus(id));
         }
         self.invalidate_style_deps(crate::style::DepMask::FOCUS);

@@ -129,6 +129,30 @@ pub struct CanvasTextOp {
     pub paint: CanvasPaint,
 }
 
+/// Shape of an open stroke endpoint or dash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LineCap {
+    Butt,
+    Round,
+    Square,
+}
+
+/// Shape of the outer corner between consecutive stroke segments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LineJoin {
+    Miter,
+    Round,
+    Bevel,
+}
+
+/// One repeating on/off dash pair in canvas points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DashPattern {
+    pub on: f32,
+    pub off: f32,
+    pub offset: f32,
+}
+
 /// One local operation. A list never contains another list.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CanvasOp {
@@ -141,7 +165,6 @@ pub enum CanvasOp {
         path: CanvasPath,
         paint: CanvasPaint,
     },
-    /// Solid source-over rectangle in canvas space, optionally with circular corners.
     /// A reusable vector asset with both canonical and mapped geometry.
     Vector {
         path: CanvasPath,
@@ -149,11 +172,31 @@ pub enum CanvasOp {
         transform: [f32; 6],
         paint: CanvasPaint,
     },
+    /// Solid source-over rectangle in canvas space, optionally with circular corners.
     SolidRect {
         bounds: [f32; 4],
         radius: f32,
         color: [u8; 4],
         alpha: u8,
+    },
+    /// Rectangles with shared paint in drawing order.
+    RectBatch {
+        bounds: Arc<[[f32; 4]]>,
+        radius: f32,
+        color: [u8; 4],
+        alpha: u8,
+    },
+    /// Consecutive points for a polyline, or two points per independent line.
+    StrokeSegments {
+        points: Arc<[[f32; 2]]>,
+        polyline: bool,
+        closed: bool,
+        width: f32,
+        cap: LineCap,
+        join: LineJoin,
+        miter_limit: f32,
+        dash: Option<DashPattern>,
+        paint: CanvasPaint,
     },
     Text(CanvasTextOp),
     Image(CanvasImageOp),

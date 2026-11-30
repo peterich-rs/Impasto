@@ -45,9 +45,45 @@ pub struct FrameRecord {
     pub raf_ms: f64,
     pub callback_ms: f64,
     pub flush_ms: f64,
+    #[serde(default)]
+    pub flush_before_callbacks_ms: f64,
+    #[serde(default)]
+    pub io_ms: f64,
+    #[serde(default)]
+    pub microtask_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_checkpoints_ms: Option<[f64; 4]>,
+    #[serde(default)]
+    pub cleanup_ms: f64,
+    #[serde(default)]
+    pub input_sync_layout_ms: f64,
+    #[serde(default)]
+    pub script_sync_layout_ms: f64,
+    #[serde(default)]
+    pub layout_cb_sync_ms: f64,
+    #[serde(default)]
+    pub style_flush_ms: f64,
+    #[serde(default)]
+    pub driver_ms: f64,
+    #[serde(default)]
+    pub mutation_ms: f64,
+    #[serde(default)]
+    pub sync_layout_ms: f64,
+    #[serde(default)]
+    pub sync_layout_work_ms: f64,
+    #[serde(default)]
+    pub sync_layout_count: u32,
     pub layout_cb_ms: f64,
     pub sync_ms: f64,
     pub semantics_ms: f64,
+    #[serde(default)]
+    pub platform_views_ms: f64,
+    #[serde(default)]
+    pub accessibility_ms: f64,
+    #[serde(default = "semantics_off")]
+    pub semantics_mode: String,
+    #[serde(default)]
+    pub semantics_nodes: u32,
     pub laywork_ms: f64,
     pub canvas_record_ms: f64,
     pub canvas_prepare_ms: f64,
@@ -98,6 +134,10 @@ pub struct FrameRecord {
     pub offscreen_peak_bytes: u64,
     pub offscreen_passes: u32,
     pub direct_present: bool,
+}
+
+fn semantics_off() -> String {
+    "Off".to_owned()
 }
 
 /// Cause and optional node that blocked a compositor-only frame.

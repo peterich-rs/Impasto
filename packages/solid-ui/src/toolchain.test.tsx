@@ -64,7 +64,8 @@ test("a direct keyed list reorders reused fragments around duplicate keys", asyn
     await advanceFrames();
   });
   assert.equal(change.createdNodes, 0);
-  assert.equal(change.ffiBatches, 1);
+  // Range reconciliation and the surviving rows' text updates each cross once.
+  assert.equal(change.ffiBatches, 2);
   assert.equal(scene.firstChild(list), await screen.byText("Start"));
   assert.equal(scene.nextSibling(scene.firstChild(list)), b);
   assert.equal(scene.nextSibling(b), a);

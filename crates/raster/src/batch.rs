@@ -6,6 +6,25 @@
 
 use engine::scene::{BlendMode, ColorStop, ContentMode, FillRule, Gradient, PathVerb};
 
+/// A segment with adjacent unit bisectors, or zero vectors at open ends.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct StrokeInstance {
+    pub start: [f32; 2],
+    pub end: [f32; 2],
+    pub half_width: f32,
+    pub arc_offset: f32,
+    pub dash_period: f32,
+    pub dash_on: f32,
+    pub previous: [f32; 2],
+    pub next: [f32; 2],
+    pub color: [u16; 4],
+    pub flags: u32,
+    pub miter_limit: f32,
+}
+
+const _: () = assert!(size_of::<StrokeInstance>() == 64);
+
 /// Compiled rectangle paint in scene points.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RectInstance {
@@ -177,6 +196,14 @@ pub const IMAGE_BASE_LEVEL: u32 = 4;
 
 impl ImageVertex {}
 
+/// Position and coverage with a paint slot local to the compiled picture.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct MeshVertex {
+    pub position: [f32; 3],
+    pub paint_slot: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuMeshBuffer {
     pub vertices: crate::arena::VertexSlice,
@@ -186,7 +213,7 @@ pub struct GpuMeshBuffer {
 impl GpuMeshBuffer {
     pub fn upload(
         gpu: &crate::gpu::Gpu,
-        vertices: &[[f32; 3]],
+        vertices: &[MeshVertex],
         indices: &[u32],
     ) -> Result<Self, crate::Status> {
         use crate::{arena::VertexSlice, pipelines};
@@ -214,7 +241,7 @@ pub enum MeshBuffer {
     Resident(GpuMeshBuffer),
     Streamed {
         id: u64,
-        vertices: Box<[[f32; 3]]>,
+        vertices: Box<[MeshVertex]>,
         indices: Box<[u32]>,
         resident: std::sync::OnceLock<GpuMeshBuffer>,
     },
@@ -244,10 +271,24 @@ impl MeshBuffer {
 pub struct Mesh {
     pub buffer: std::sync::Arc<std::sync::OnceLock<MeshBuffer>>,
     pub indices: std::ops::Range<u32>,
-    pub fringe: Option<Box<[[f32; 2]]>>,
+    pub paint_slot: u32,
+    pub fringe: Option<MeshFringe>,
     pub bounds: [f32; 4],
     pub brush: Brush,
     pub composite: engine::scene::CanvasComposite,
+}
+
+/// Precomputed coverage geometry keyed by its local-to-pixel linear transform.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshFringe {
+    pub indices: std::ops::Range<u32>,
+    pub axes: [f32; 4],
+}
+
+impl MeshFringe {
+    pub fn axes(transform: crate::compiler::Affine, scale: f32) -> [f32; 4] {
+        [transform[0], transform[1], transform[2], transform[3]].map(|value| value * scale)
+    }
 }
 
 /// Brush of a mesh or decoration.
@@ -288,6 +329,15 @@ impl PackedGradient {
             a,
             radial_radii,
             stops,
+        }
+    }
+
+    pub fn geometry_at(&self, [x, y]: [f32; 2]) -> [f32; 4] {
+        let [left, top, right, bottom] = self.a;
+        if matches!(self.kind, 0 | 3) {
+            [left + x, top + y, right + x, bottom + y]
+        } else {
+            [left + x, top + y, right, bottom]
         }
     }
 

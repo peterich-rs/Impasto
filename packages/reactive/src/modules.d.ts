@@ -26,6 +26,14 @@ declare module "scene" {
   export function setProp(node: Node, name: string, value: unknown, previous?: unknown): void;
   export function patchInlineStyle(node: Node, selector: string | readonly string[], value: unknown): void;
   export function patchScalarStyle(node: Node, op: number, value: unknown): void;
+  export function queueText(node: Node, value: string): void;
+  export function queueClass(node: Node, value: string): void;
+  export function queueInlineStyle(
+    apply: typeof patchInlineStyle, node: Node, selector: string | readonly string[], value: unknown,
+  ): void;
+  export function queueScalarStyle(
+    apply: typeof patchScalarStyle, node: Node, op: number, value: unknown,
+  ): void;
   export function applyStaticClass(node: Node, id: number): void;
   export function applyStaticClassList(node: Node, ids: readonly (number | undefined)[]): void;
   export { createRenderEffect as effect, createMemo as memo } from "reactive";

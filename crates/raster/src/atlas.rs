@@ -10,12 +10,9 @@
 //!
 //! Blank glyphs (whitespace, missing outlines) cache an empty entry.
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 
 use engine::scene::FontFaceId;
@@ -26,12 +23,13 @@ use crate::compiler::GlyphDraw;
 use crate::fonts::FontLibrary;
 use crate::gpu::Gpu;
 use crate::prepare::Background;
-use rayon::prelude::{IntoParallelIterator, ParallelIterator};
+use rayon::prelude::{ParallelIterator, ParallelSlice};
 
 mod pages;
 mod rasterize;
 
 use rasterize::{Bitmap, GlyphRasterizer};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Quarter-pixel horizontal positions.
 pub(crate) const SUBPIXEL_BUCKETS: u32 = 4;
@@ -280,18 +278,60 @@ pub enum AtlasBinding {
     },
 }
 
+#[derive(Default)]
+struct BitmapBatch {
+    pixels: Vec<u8>,
+    glyphs: Vec<(GlyphKey, GlyphPixels)>,
+}
+
+struct GlyphPixels {
+    placement: swash::zeno::Placement,
+    color: bool,
+    range: std::ops::Range<usize>,
+}
+
+struct PreparedBitmap {
+    pixels: Arc<[u8]>,
+    glyph: GlyphPixels,
+}
+
+impl BitmapBatch {
+    fn push(&mut self, key: GlyphKey, bitmap: Bitmap<'_>) {
+        let start = self.pixels.len();
+        self.pixels.extend_from_slice(bitmap.pixels);
+        self.glyphs.push((
+            key,
+            GlyphPixels {
+                placement: bitmap.placement,
+                color: bitmap.color,
+                range: start..self.pixels.len(),
+            },
+        ));
+    }
+}
+
+impl PreparedBitmap {
+    fn bitmap(&self) -> Bitmap<'_> {
+        Bitmap {
+            placement: self.glyph.placement,
+            color: self.glyph.color,
+            pixels: &self.pixels[self.glyph.range.clone()],
+        }
+    }
+}
+
 /// Rasterizer for glyph bitmaps and the pages that hold them.
 pub struct Atlas {
-    rasterizer: GlyphRasterizer,
-    prepared: HashMap<GlyphKey, Bitmap>,
+    rasterizer: Option<GlyphRasterizer>,
+    prepared: FxHashMap<GlyphKey, PreparedBitmap>,
     prepared_bytes: usize,
     preparation_owner: Option<u64>,
-    pending_masks: Background<Vec<(GlyphKey, Bitmap)>>,
-    deferred: HashSet<GlyphKey>,
+    pending_masks: Background<Vec<BitmapBatch>>,
+    deferred: FxHashSet<GlyphKey>,
     deadline: Option<std::time::Instant>,
     mask: AtlasArray,
     color: AtlasArray,
-    entries: HashMap<GlyphKey, DefaultKey>,
+    entries: FxHashMap<GlyphKey, DefaultKey>,
     slots: SlotMap<DefaultKey, Entry>,
     clock: u64,
     page_size: u32,
@@ -302,7 +342,7 @@ pub struct Atlas {
     stats: AtlasStats,
     scratch: Vec<u8>,
     darken_small: bool,
-    pinned: HashSet<(bool, usize)>,
+    pinned: FxHashSet<(bool, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -327,8 +367,8 @@ pub struct AtlasStats {
 impl Atlas {
     pub fn new(gpu: &Gpu) -> Self {
         Self {
-            rasterizer: GlyphRasterizer::default(),
-            prepared: HashMap::new(),
+            rasterizer: None,
+            prepared: FxHashMap::default(),
             prepared_bytes: 0,
             preparation_owner: None,
             pending_masks: Background::default(),
@@ -344,7 +384,7 @@ impl Atlas {
                 ..AtlasArray::default()
             },
             color: AtlasArray::default(),
-            entries: HashMap::new(),
+            entries: FxHashMap::default(),
             slots: SlotMap::new(),
             clock: 0,
             page_size: gpu.max_texture_size().min(PAGE_SIZE),
@@ -355,7 +395,7 @@ impl Atlas {
             stats: AtlasStats::default(),
             scratch: Vec::new(),
             darken_small: true,
-            pinned: HashSet::new(),
+            pinned: FxHashSet::default(),
         }
     }
 
@@ -366,7 +406,7 @@ impl Atlas {
         self.material = None;
         self.entries.clear();
         self.slots.clear();
-        self.rasterizer.clear_font_keys();
+        self.rasterizer = None;
         self.set_prepare_owner(None);
         self.scratch = Vec::new();
         self.pinned.clear();
@@ -484,25 +524,26 @@ impl Atlas {
             return self.hit(slot);
         }
         self.stats.misses = self.stats.misses.saturating_add(1);
-        let bitmap = self
-            .prepared
-            .remove(&key)
-            .inspect(|bitmap| {
-                self.prepared_bytes -= bitmap.bytes();
-            })
-            .or_else(|| {
-                let started = std::time::Instant::now();
-                if self.deadline.is_some_and(|deadline| started >= deadline) {
-                    if library.snapshot(&key.face).is_some() {
-                        self.deferred.insert(key.clone());
-                    }
-                    return None;
+        let (slot, placement) = if let Some(prepared) = self.prepared.remove(&key) {
+            if Arc::strong_count(&prepared.pixels) == 1 {
+                self.prepared_bytes -= prepared.pixels.len();
+            }
+            self.store(gpu, key, prepared.bitmap())?
+        } else {
+            let started = std::time::Instant::now();
+            if self.deadline.is_some_and(|deadline| started >= deadline) {
+                if library.snapshot(&key.face).is_some() {
+                    self.deferred.insert(key);
                 }
-                let bitmap = self.rasterizer.glyph(library, &key);
-                self.stats.mask_raster += started.elapsed();
-                bitmap
-            })?;
-        let (slot, placement) = self.store(gpu, key, bitmap)?;
+                return None;
+            }
+            let mut rasterizer = self.rasterizer.take().unwrap_or_default();
+            let bitmap = rasterizer.glyph(library, &key);
+            self.stats.mask_raster += started.elapsed();
+            let placed = bitmap.and_then(|bitmap| self.store(gpu, key, bitmap));
+            self.rasterizer = Some(rasterizer);
+            placed?
+        };
         draw.atlas_slot.set(slot);
         if placement.rect.page != usize::MAX {
             self.stats.uploads = self.stats.uploads.saturating_add(1);
@@ -568,13 +609,19 @@ impl Atlas {
                 self.prepare_background(library, keys.by_ref().take(parallel), notify);
             }
         }
+        let mut batch = BitmapBatch::default();
+        let rasterizer = self.rasterizer.get_or_insert_with(GlyphRasterizer::default);
         while std::time::Instant::now() < deadline
             && let Some(key) = keys.next()
         {
-            if let Some(bitmap) = self.rasterizer.glyph(library, &key) {
-                self.cache_prepared(key, bitmap);
+            if let Some(bitmap) = rasterizer.glyph(library, &key) {
+                batch.push(key, bitmap);
+            }
+            if batch.pixels.len() >= PREPARED_BYTES || batch.glyphs.len() == PREPARED_MASK_LIMIT {
+                break;
             }
         }
+        self.cache_batch(batch);
         if let Some(notify) = notify {
             self.prepare_background(library, keys, notify);
         }
@@ -627,36 +674,49 @@ impl Atlas {
         self.pending_masks
             .offer(Arc::clone(notify), move |cancelled| {
                 snapshots
-                    .into_par_iter()
-                    .map_init(
-                        GlyphRasterizer::default,
-                        |rasterizer, ((font, index), key)| {
+                    .par_chunks(16)
+                    .map_init(GlyphRasterizer::default, |rasterizer, chunk| {
+                        let mut batch = BitmapBatch::default();
+                        for ((font, index), key) in chunk {
                             if cancelled() {
-                                return None;
+                                break;
                             }
-                            Some((
-                                key.clone(),
-                                rasterizer
-                                    .rasterize(font.data(), index, &key)
-                                    .unwrap_or(Bitmap::Empty),
-                            ))
-                        },
-                    )
-                    .flatten()
+                            let bitmap = rasterizer
+                                .rasterize(font.data(), *index, key)
+                                .unwrap_or_default();
+                            batch.push(key.clone(), bitmap);
+                        }
+                        batch
+                    })
                     .collect()
             });
     }
 
-    fn cache_prepared(&mut self, key: GlyphKey, bitmap: Bitmap) {
-        let bytes = bitmap.bytes();
-        if self.prepared.len() < PREPARED_MASK_LIMIT
-            && (self.prepared.is_empty() || self.prepared_bytes + bytes <= PREPARED_BYTES)
-            && !self.entries.contains_key(&key)
-            && let std::collections::hash_map::Entry::Vacant(entry) = self.prepared.entry(key)
+    fn cache_batch(&mut self, batch: BitmapBatch) {
+        if batch.glyphs.is_empty()
+            || (!self.prepared.is_empty()
+                && self.prepared_bytes + batch.pixels.len() > PREPARED_BYTES)
         {
-            entry.insert(bitmap);
-            self.prepared_bytes += bytes;
-            self.stats.prerasterized = self.stats.prerasterized.saturating_add(1);
+            return;
+        }
+        let pixels: Arc<[u8]> = batch.pixels.into();
+        let before = self.prepared.len();
+        for (key, glyph) in batch.glyphs {
+            if self.prepared.len() == PREPARED_MASK_LIMIT {
+                break;
+            }
+            if !self.entries.contains_key(&key)
+                && let std::collections::hash_map::Entry::Vacant(entry) = self.prepared.entry(key)
+            {
+                entry.insert(PreparedBitmap {
+                    pixels: Arc::clone(&pixels),
+                    glyph,
+                });
+                self.stats.prerasterized = self.stats.prerasterized.saturating_add(1);
+            }
+        }
+        if self.prepared.len() != before {
+            self.prepared_bytes += pixels.len();
         }
     }
 
@@ -664,9 +724,9 @@ impl Atlas {
         let Some(ready) = self.pending_masks.take_ready() else {
             return false;
         };
-        let had_glyphs = !ready.is_empty();
-        for (key, bitmap) in ready {
-            self.cache_prepared(key, bitmap);
+        let had_glyphs = ready.iter().any(|batch| !batch.glyphs.is_empty());
+        for batch in ready {
+            self.cache_batch(batch);
         }
         had_glyphs
     }
@@ -685,10 +745,10 @@ impl Atlas {
         &mut self,
         gpu: &Gpu,
         key: GlyphKey,
-        bitmap: Bitmap,
+        bitmap: Bitmap<'_>,
     ) -> Option<(DefaultKey, Placement)> {
-        let placement = match bitmap {
-            Bitmap::Empty => Placement {
+        let placement = if bitmap.pixels.is_empty() {
+            Placement {
                 rect: AtlasRect {
                     page: usize::MAX,
                     x: 0,
@@ -701,9 +761,9 @@ impl Atlas {
                 top: 0,
                 color: false,
                 page_generation: 0,
-            },
-            Bitmap::Mask(image) => self.store_image(gpu, false, image)?,
-            Bitmap::Color(image) => self.store_image(gpu, true, image)?,
+            }
+        } else {
+            self.store_image(gpu, bitmap)?
         };
         let slot = self.insert(key, placement, self.clock);
         self.stats.entries = self.entries.len();
@@ -722,29 +782,23 @@ impl Atlas {
         slot
     }
 
-    fn store_image(
-        &mut self,
-        gpu: &Gpu,
-        color: bool,
-        image: swash::scale::image::Image,
-    ) -> Option<Placement> {
-        {
-            let (w, h) = (image.placement.width, image.placement.height);
-            let rect = self.allocate(gpu, color, w, h)?;
-            if w > 0 && h > 0 {
-                self.upload(gpu, color, rect, &image.data)?;
-            }
-            Some(Placement {
-                rect,
-                left: image.placement.left,
-                top: image.placement.top,
-                color,
-                page_generation: self
-                    .pages_for_ref(color)
-                    .get(rect.page)
-                    .map_or(0, |page| page.generation),
-            })
+    fn store_image(&mut self, gpu: &Gpu, bitmap: Bitmap<'_>) -> Option<Placement> {
+        let color = bitmap.color;
+        let (w, h) = (bitmap.placement.width, bitmap.placement.height);
+        let rect = self.allocate(gpu, color, w, h)?;
+        if w > 0 && h > 0 {
+            self.upload(gpu, color, rect, bitmap.pixels)?;
         }
+        Some(Placement {
+            rect,
+            left: bitmap.placement.left,
+            top: bitmap.placement.top,
+            color,
+            page_generation: self
+                .pages_for_ref(color)
+                .get(rect.page)
+                .map_or(0, |page| page.generation),
+        })
     }
 
     pub fn binding(&self, placement: Placement) -> (AtlasBinding, u32) {

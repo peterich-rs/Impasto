@@ -68,10 +68,18 @@ jobs:
             exit 1
           fi
           export VK_DRIVER_FILES="${icds[0]}"
-          cargo test --locked -p raster -- --test-threads=1
+          cargo test --locked -p raster --features bench-alloc -- --test-threads=1
           IMPASTO_EARLY_Z=1 cargo test --locked -p raster --lib depth_ -- --test-threads=1
           IMPASTO_PAINT_UNIFORM=1 IMPASTO_RENDER_GRAPH=0 IMPASTO_TEXT_MSDF=0 IMPASTO_CANVAS_MSDF=0 IMPASTO_CANVAS_DIRECT=0 \
             cargo test --locked -p raster -- --test-threads=1
+
+      - name: Upload raster golden differences
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: raster-golden-failures
+          path: target/raster-golden-failures/
+          if-no-files-found: ignore
 
   rust-macos:
     name: cargo test (macos)

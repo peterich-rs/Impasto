@@ -18,6 +18,7 @@ export function eventsOf(props: ViewEvents): ViewEvents {
     onFocus: props.onFocus,
     onBlur: props.onBlur,
     onKey: props.onKey,
+    onKeyUp: props.onKeyUp,
     onText: props.onText,
     onTextReplaced: props.onTextReplaced,
     onLink: props.onLink,
@@ -30,6 +31,7 @@ export function eventsOf(props: ViewEvents): ViewEvents {
     onSecondaryClick: props.onSecondaryClick,
     onZoom: props.onZoom,
     onLongPress: props.onLongPress,
+    onDoubleTap: props.onDoubleTap,
     onWheel: props.onWheel,
     recognizers: props.recognizers,
     focusable: props.focusable,
@@ -42,7 +44,7 @@ type PressEvents = Required<Pick<ViewEvents,
 
 const forwardedPressEvents = [
   "onTextReplaced", "onLink", "onComposing", "onDragBegin", "onDragBy", "onDragEnd",
-  "onHover", "onLeave", "onSecondaryClick", "onZoom", "onLongPress", "onWheel", "recognizers",
+  "onHover", "onLeave", "onSecondaryClick", "onZoom", "onLongPress", "onDoubleTap", "onWheel", "onKeyUp", "recognizers",
 ] as const satisfies readonly (keyof ViewEvents)[];
 
 export function bindViewEvents(node: NodeHandle, props: ViewEvents, press: PressEvents): void {

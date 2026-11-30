@@ -10,7 +10,7 @@ use std::{
 
 use engine::scene::{LayerId, LayerKind, LayerTree, PictureId};
 
-use super::{Compositor, GlyphTransform};
+use super::{Compositor, GlyphTransform, layers::covers_viewport};
 use crate::atlas::GlyphKey;
 use crate::compiler::{self, CompiledPicture, Draw, GlyphDraw, IDENTITY, PictureBounds, Scope};
 use crate::gpu::Gpu;
@@ -22,6 +22,7 @@ pub(super) const COLD_MASK_BUDGET: Duration = Duration::from_millis(5);
 
 pub(crate) struct GlyphScene<'scene> {
     pub tree: &'scene LayerTree,
+    pub sibling_tails: &'scene [LayerId],
     pub pictures: &'scene HashMap<PictureId, Arc<CompiledPicture>>,
     pub fonts: &'scene crate::FontLibrary,
     pub scale: f32,
@@ -105,8 +106,8 @@ impl Compositor {
         if scene.notify.is_some() {
             self.glyph_prefetch_deadline = Some(deadline);
         }
-        let aa = 1.0 / scene.scale;
-        let viewport = PictureBounds::rect([0.0, 0.0, width as f32 * aa, height as f32 * aa]);
+        let [w, h] = [width, height].map(|value| value as f32 / scene.scale);
+        let viewport = PictureBounds::rect([0.0, 0.0, w, h]);
         let root = Visibility {
             transform: IDENTITY,
             bounds: viewport,
@@ -117,7 +118,21 @@ impl Compositor {
             scene,
             deadline,
         };
-        let layers = VisibleLayers::new(context.scene.tree, root, &changes, deadline);
+        let tree = context.scene.tree;
+        let start = context
+            .scene
+            .sibling_tails
+            .get(tree.root.0 as usize)
+            .copied()
+            .filter(|&tail| {
+                tail != tree.root
+                    && matches!(tree.layers.get(tail.0 as usize).map(|layer| &layer.kind),
+                        Some(LayerKind::Picture { picture }) if context.scene.pictures
+                            .get(picture)
+                            .is_some_and(|picture| covers_viewport(picture, [w, h])))
+            })
+            .unwrap_or(tree.root);
+        let layers = VisibleLayers::new(tree, start, root, &changes, deadline);
         let mut jobs = GlyphJobs::default();
         for (id, visible) in layers {
             if let GlyphChanges::Rebuilt(rebuilt) = &changes
@@ -156,12 +171,13 @@ struct VisibleLayers<'tree> {
 impl<'tree> VisibleLayers<'tree> {
     fn new(
         tree: &'tree LayerTree,
+        start: LayerId,
         root: Visibility,
         changes: &GlyphChanges<'_>,
         deadline: Instant,
     ) -> Self {
         let remaining = match changes {
-            GlyphChanges::All | GlyphChanges::Rebuilt(_) => vec![(tree.root, root, true)],
+            GlyphChanges::All | GlyphChanges::Rebuilt(_) => vec![(start, root, true)],
             GlyphChanges::Layers(layers) => layers
                 .iter()
                 .take(VISIT_LIMIT)
@@ -342,14 +358,20 @@ impl GlyphJobs {
             fringe,
             transform,
         } = *clip;
+        let mut last_offset = [0.0; 2];
+        let mut translated = transform;
         for glyph in glyphs {
             self.glyphs_checked = self.glyphs_checked.wrapping_add(1);
             if self.glyphs_checked.is_multiple_of(64) && Instant::now() >= context.deadline {
                 return ControlFlow::Break(());
             }
+            if glyph.offset != last_offset {
+                last_offset = glyph.offset;
+                translated = transform.translated(last_offset).0;
+            }
             if glyph.decoration.is_some()
                 || matches!(bounds, PictureBounds::Rect(rect)
-                    if glyph.bounds().transform(transform.matrix)
+                    if glyph.local_bounds().transform(translated.matrix)
                         .expand(fringe).clip(rect) == PictureBounds::Empty)
             {
                 continue;
@@ -357,8 +379,8 @@ impl GlyphJobs {
             if self.masks.len() >= VISIBLE_MASK_SCAN_LIMIT {
                 continue;
             }
-            let position = transform.position(glyph);
-            let size = glyph.size * transform.pixels;
+            let position = translated.position(glyph);
+            let size = glyph.size * translated.pixels;
             if let Some(key) = compositor
                 .atlas
                 .missing_glyph(context.gpu, glyph, size, position)

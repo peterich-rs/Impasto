@@ -71,7 +71,6 @@ impl Rasterizer {
             pictures,
             mut stats,
             has_glyphs,
-            pending_images,
             has_images,
             rebuilt_atlas_pictures,
         } = prepare_pictures(
@@ -130,10 +129,18 @@ impl Rasterizer {
                         }
                 )
             });
+        let mut sibling_tails = vec![LayerId(0); tree.layers.len()];
+        for &id in order.iter().rev() {
+            let index = id.0 as usize;
+            sibling_tails[index] = tree.layers[index]
+                .next
+                .map_or(id, |next| sibling_tails[next.0 as usize]);
+        }
         let mut frame = Frame {
             shader_uniforms: tree.shader_uniforms.clone(),
             tree,
             order,
+            sibling_tails,
             sampled_layers: HashMap::new(),
             scale: point_scale,
             pictures,
@@ -141,7 +148,6 @@ impl Rasterizer {
             gpu_view_requests,
             damage: DamageRect::Full,
             complex_damage,
-            pending_images,
             has_images,
             has_glyphs,
             revision: previous_revision.wrapping_add(1),
@@ -190,6 +196,7 @@ impl Rasterizer {
                 gpu,
                 GlyphScene {
                     tree: &frame.tree,
+                    sibling_tails: &frame.sibling_tails,
                     pictures: &frame.pictures,
                     fonts: &self.fonts,
                     scale: frame.scale,
@@ -249,10 +256,16 @@ impl Rasterizer {
                 && frame.tree.epoch == delta.base_epoch
                 && frame.scale == scale
                 && frame.tree.layers.len() == tree.layers.len()
-                && frame.tree.tracks.is_empty()
-                && tree.tracks.is_empty()
+                && (Arc::ptr_eq(&frame.tree.tracks, &tree.tracks)
+                    || (frame.tree.tracks.len() == tree.tracks.len()
+                        && frame.tree.tracks.iter().zip(tree.tracks.iter()).all(
+                            |(before, after)| {
+                                before.id == after.id
+                                    && before.layer == after.layer
+                                    && before.prop == after.prop
+                            },
+                        )))
                 && frame.gpu_view_requests.is_empty()
-                && !frame.pending_images
                 && delta.removed_or_changed == delta.inserted_or_changed
         }) else {
             return Ok(None);
@@ -281,12 +294,24 @@ impl Rasterizer {
             let Some(before) = frame.pictures.get(&update.id) else {
                 return Ok(None);
             };
-            if picture.id != update.id || !picture.images().is_empty() || !before.images.is_empty()
+            if picture.id != update.id
+                || picture.images().iter().any(|(source, _)| {
+                    source.starts_with(engine::scene::image::GPU_VIEW_TEXTURE_PREFIX)
+                        || device.textures.get(source).is_none()
+                })
             {
                 return Ok(None);
             }
-            let compiled = compiler::prepare(picture, before.scale, pool, &mut |_| {
-                crate::textures::Load::Failed
+            let compiled = compiler::prepare(picture, before.scale, pool, &mut |source| {
+                device
+                    .textures
+                    .get(source)
+                    .map_or(crate::textures::Load::Failed, |image| {
+                        crate::textures::Load::Ready {
+                            width: image.width as f32,
+                            height: image.height as f32,
+                        }
+                    })
             })?
             .install(&device.gpu, device.generation, true)?;
             if let Some(mesh) = compiled
@@ -316,6 +341,7 @@ impl Rasterizer {
             delta,
         );
         frame.complex_damage = complex_damage;
+        frame.has_images |= prepared.values().any(|picture| !picture.images.is_empty());
         frame.has_glyphs |= prepared.values().any(|picture| picture.has_glyphs);
         frame.pictures.extend(prepared);
         frame.shader_uniforms.clone_from(&tree.shader_uniforms);
@@ -329,6 +355,7 @@ impl Rasterizer {
                 &device.gpu,
                 GlyphScene {
                     tree: &frame.tree,
+                    sibling_tails: &frame.sibling_tails,
                     pictures: &frame.pictures,
                     fonts: &self.fonts,
                     scale: frame.scale,
@@ -340,6 +367,7 @@ impl Rasterizer {
         }
         let pictures = u32::try_from(frame.pictures.len()).unwrap_or(u32::MAX);
         stats.damage = damage;
+        stats.delta_applied = true;
         stats.pictures = pictures;
         stats.picture_rebuilt = u32::try_from(updates.len()).unwrap_or(u32::MAX);
         stats.picture_reused = pictures.saturating_sub(stats.picture_rebuilt);
@@ -364,7 +392,6 @@ struct PreparedPictures {
     pictures: HashMap<PictureId, Arc<CompiledPicture>>,
     stats: SubmitStats,
     has_glyphs: bool,
-    pending_images: bool,
     has_images: bool,
     rebuilt_atlas_pictures: HashSet<PictureId>,
 }
@@ -407,7 +434,6 @@ fn prepare_pictures(
     };
     let mut pictures = HashMap::with_capacity(tree.pictures.len());
     let mut has_glyphs = false;
-    let mut pending_images = false;
     let mut has_images = false;
     let mut rebuilt_atlas_pictures = HashSet::new();
     for picture in &tree.pictures {
@@ -467,7 +493,6 @@ fn prepare_pictures(
             Arc::new(result)
         };
         has_glyphs |= compiled.has_glyphs;
-        pending_images |= !compiled.waiting.is_empty();
         has_images |= !picture.images().is_empty();
         if pictures.insert(picture.id, compiled).is_some() {
             return Err(Status::BadScene);
@@ -477,7 +502,6 @@ fn prepare_pictures(
         pictures,
         stats,
         has_glyphs,
-        pending_images,
         has_images,
         rebuilt_atlas_pictures,
     })
@@ -491,7 +515,10 @@ fn same_picture(
 ) -> bool {
     cached.device == context.device_generation
         && cached.generation == picture.generation
-        && cached.scale == scale
+        // A one-bucket hysteresis keeps scale animations from rebuilding
+        // paths at a bucket boundary while bounding the scale drift.
+        // Direct fringes still require an exact axes match at replay.
+        && cached.scale.min(scale) * std::f32::consts::SQRT_2 >= cached.scale.max(scale)
         && cached.origin == picture.origin
         && cached
             .images

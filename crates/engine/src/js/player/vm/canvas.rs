@@ -70,7 +70,7 @@ struct Binding {
     revision: u64,
     alive: bool,
     pending: bool,
-    geometry_epoch: Option<u64>,
+    geometry_epoch: Option<(u64, bool)>,
     defer_when_offscreen: bool,
     snap: Snap,
     serial: f64,
@@ -80,21 +80,17 @@ struct Binding {
 
 #[derive(Clone)]
 struct Labels {
-    fill: String,
-    stroke: String,
-    font: String,
-    fill_gradient: Option<Persistent<Value<'static>>>,
-    stroke_gradient: Option<Persistent<Value<'static>>>,
+    fill: PaintLabel,
+    stroke: PaintLabel,
+    font: PaintLabel,
 }
 
 impl Labels {
     fn fresh() -> Self {
         Self {
-            fill: "#000000".to_owned(),
-            stroke: "#000000".to_owned(),
-            font: "10px Sans".to_owned(),
-            fill_gradient: None,
-            stroke_gradient: None,
+            fill: PaintLabel::Default("#000000"),
+            stroke: PaintLabel::Default("#000000"),
+            font: PaintLabel::Default("10px Sans"),
         }
     }
 }
@@ -129,6 +125,7 @@ pub(in crate::js::player) struct CanvasSession {
     bindings: Vec<Binding>,
     free: Vec<u32>,
     active: Option<ActiveDraw>,
+    recorder: Option<Recorder<'static>>,
     epoch: u64,
     stop: bool,
     retried: bool,
@@ -146,6 +143,7 @@ impl CanvasSession {
             bindings: Vec::new(),
             free: Vec::new(),
             active: None,
+            recorder: None,
             epoch: 0,
             stop: false,
             retried: false,
@@ -169,9 +167,19 @@ struct GradientState {
     charged: usize,
 }
 
+#[derive(Clone)]
 enum PaintLabel {
-    Color(String),
-    Gradient(Persistent<Value<'static>>),
+    Default(&'static str),
+    Authored(Persistent<Value<'static>>),
+}
+
+impl PaintLabel {
+    fn restore<'js>(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+        match self {
+            Self::Default(text) => text.into_js(ctx),
+            Self::Authored(value) => value.restore(ctx),
+        }
+    }
 }
 
 fn session_budget(inner: &Inner) -> &'static Budget {
@@ -301,12 +309,6 @@ fn is_path(value: &Value<'_>) -> bool {
         .is_some_and(|object| object.instance_of::<JsPath>())
 }
 
-fn is_gradient(value: &Value<'_>) -> bool {
-    value
-        .as_object()
-        .is_some_and(|object| object.instance_of::<JsGradient>())
-}
-
 fn cloned_path(value: &Value<'_>) -> Option<Path2D> {
     let class = value.as_object()?.into_class::<JsPath>().ok()?;
     let borrowed = class.try_borrow().ok()?;
@@ -366,7 +368,7 @@ fn binding_at_mut(
 
 fn read_snap(inner: &Inner, tree: &crate::tree::Tree, binding: &Binding) -> Snap {
     let mut snap = binding.snap;
-    if binding.geometry_epoch != Some(tree.canvas_geometry_epoch()) {
+    if binding.geometry_epoch != Some((tree.canvas_geometry_epoch(), tree.motion_active())) {
         let node = NodeId::from_raw(binding.node);
         snap = match tree.canvas_surface(node) {
             Some(surface) => Snap {
@@ -375,7 +377,7 @@ fn read_snap(inner: &Inner, tree: &crate::tree::Tree, binding: &Binding) -> Snap
                 rtl: surface.rtl,
                 hidden: surface.hidden,
                 present: true,
-                offscreen: binding.defer_when_offscreen && tree.canvas_is_offscreen(node),
+                offscreen: binding.defer_when_offscreen && tree.canvas_should_defer(node),
                 ..Snap::default()
             },
             None => Snap {
@@ -636,7 +638,7 @@ fn allocate_slot(
 fn plan_sync(host: &Host) -> Vec<Bump> {
     let mut session = host.inner().canvas.borrow_mut();
     let tree = host.inner().tree.borrow();
-    let epoch = tree.canvas_geometry_epoch();
+    let epoch = (tree.canvas_geometry_epoch(), tree.motion_active());
     let mut planned = Vec::new();
     for (index, binding) in session.bindings.iter_mut().enumerate() {
         if !binding.alive || binding.revision == 0 {
@@ -738,14 +740,11 @@ fn commit(host: &Host, index: u32, generation: u32) {
         drop(take_active(host));
         return;
     }
-    let Some(active) = take_active(host) else {
+    let Some(mut active) = take_active(host) else {
         return;
     };
     let node = active.node;
     let deadline = active.deadline;
-    let started = std::time::Instant::now();
-    let recording = active.recorder.finish();
-    note_record(host, elapsed_ms(started));
     let started = std::time::Instant::now();
     host.inner().canvas.borrow_mut().stats.preparations += 1;
     let prepare_trace = tracing::debug_span!(target: "impasto::canvas", "canvas_prepare").entered();
@@ -753,7 +752,8 @@ fn commit(host: &Host, index: u32, generation: u32) {
         .inner()
         .tree
         .borrow_mut()
-        .prepare_canvas(recording, &deadline);
+        .prepare_reusable_canvas(&mut active.recorder, &deadline);
+    host.inner().canvas.borrow_mut().recorder = Some(active.recorder);
     drop(prepare_trace);
     note_prepare(host, elapsed_ms(started));
     match prepared {
@@ -863,17 +863,20 @@ fn paint_binding(host: &Host, ctx: &Ctx<'_>, index: u32, generation: u32) {
         session.blocked = false;
         let epoch = session.epoch;
         let ratio = pixel_ratio(snap.ratio);
-        let recorder = Recorder::new(
-            CanvasSize {
-                width: f64::from(snap.width),
-                height: f64::from(snap.height),
-            },
-            PaintEnv {
-                pixel_ratio: ratio,
-                direction_rtl: snap.rtl,
-            },
-            session_budget(host.inner()),
-        );
+        let size = CanvasSize {
+            width: f64::from(snap.width),
+            height: f64::from(snap.height),
+        };
+        let env = PaintEnv {
+            pixel_ratio: ratio,
+            direction_rtl: snap.rtl,
+        };
+        let recorder = if let Some(mut recorder) = session.recorder.take() {
+            recorder.reset(size, env);
+            recorder
+        } else {
+            Recorder::new(size, env, session_budget(host.inner()))
+        };
         session.active = Some(ActiveDraw {
             index,
             generation,
@@ -896,8 +899,7 @@ fn paint_binding(host: &Host, ctx: &Ctx<'_>, index: u32, generation: u32) {
         let context = Class::instance(
             ctx.clone(),
             DrawContext {
-                index,
-                generation,
+                inner: Rc::downgrade(&host.inner),
                 epoch,
             },
         )?;
@@ -955,14 +957,6 @@ fn paint_binding(host: &Host, ctx: &Ctx<'_>, index: u32, generation: u32) {
                 stop,
             );
         }
-    }
-}
-
-impl CanvasSession {
-    pub(in crate::js::player) fn observes_visibility(&self) -> bool {
-        self.bindings
-            .iter()
-            .any(|binding| binding.alive && binding.defer_when_offscreen)
     }
 }
 
@@ -1250,8 +1244,11 @@ fn bind_canvas<'js>(
             ));
         }
     };
-    let defer_when_offscreen =
-        optional_bool(args.get(3), "bindCanvas").map_err(|error| raise(ctx, &error))?;
+    let defer_when_offscreen = match args.get(3) {
+        None => true,
+        Some(value) if value.is_undefined() || value.is_null() => true,
+        value => optional_bool(value, "bindCanvas").map_err(|error| raise(ctx, &error))?,
+    };
     let mut guard = allocate_slot(host.inner(), node, defer_when_offscreen)
         .map_err(|error| raise(ctx, &error))?;
     let index = guard.index;
@@ -1342,8 +1339,8 @@ fn node_of(value: Option<&Value<'_>>) -> Result<u64, CanvasError> {
 #[derive(Trace, JsLifetime)]
 #[rquickjs::class(rename = "CanvasRenderingContext2D")]
 struct DrawContext {
-    index: u32,
-    generation: u32,
+    #[qjs(skip_trace)]
+    inner: Weak<Inner>,
     epoch: u64,
 }
 
@@ -1353,17 +1350,14 @@ impl DrawContext {
         ctx: &Ctx<'_>,
         body: impl FnOnce(&mut ActiveDraw) -> Result<T, CanvasError>,
     ) -> rquickjs::Result<T> {
-        let host = host_from_ctx(ctx)?;
+        let inner = self
+            .inner
+            .upgrade()
+            .ok_or_else(|| raise(ctx, &closed_error()))?;
         let outcome = {
-            let mut session = host.inner().canvas.borrow_mut();
+            let mut session = inner.canvas.borrow_mut();
             match session.active.as_mut() {
-                Some(active)
-                    if active.index == self.index
-                        && active.generation == self.generation
-                        && active.epoch == self.epoch =>
-                {
-                    body(active)
-                }
+                Some(active) if active.epoch == self.epoch => body(active),
                 _ => Err(closed_error()),
             }
         };
@@ -1397,15 +1391,10 @@ impl DrawContext {
 
     fn paint_label(&self, ctx: &Ctx<'_>, stroke: bool) -> rquickjs::Result<PaintLabel> {
         self.view(ctx, |active| {
-            let (text, gradient) = if stroke {
-                (&active.labels.stroke, &active.labels.stroke_gradient)
+            if stroke {
+                active.labels.stroke.clone()
             } else {
-                (&active.labels.fill, &active.labels.fill_gradient)
-            };
-            if let Some(gradient) = gradient {
-                PaintLabel::Gradient(gradient.clone())
-            } else {
-                PaintLabel::Color(text.clone())
+                active.labels.fill.clone()
             }
         })
     }
@@ -1416,50 +1405,39 @@ impl DrawContext {
         value: Value<'js>,
         stroke: bool,
     ) -> rquickjs::Result<()> {
-        if let Some(text) = js_string(&value) {
-            return self.edit(ctx, |active| {
-                let before = active.recorder.author();
-                if stroke {
+        let old = if let Some(text) = js_string(&value) {
+            self.edit(ctx, |active| {
+                let label = if stroke {
+                    let before = active.recorder.stroke_color();
                     active.recorder.set_stroke_style(&text);
+                    (before != active.recorder.stroke_color()).then_some(&mut active.labels.stroke)
                 } else {
+                    let before = active.recorder.fill_color();
                     active.recorder.set_fill_style(&text);
-                }
-                let after = active.recorder.author();
-                let changed = if stroke {
-                    before.stroke_color != after.stroke_color
-                        || before.stroke_gradient != after.stroke_gradient
-                } else {
-                    before.fill_color != after.fill_color
-                        || before.fill_gradient != after.fill_gradient
+                    (before != active.recorder.fill_color()).then_some(&mut active.labels.fill)
                 };
-                if changed {
-                    if stroke {
-                        active.labels.stroke = text.clone();
-                        active.labels.stroke_gradient = None;
-                    } else {
-                        active.labels.fill = text.clone();
-                        active.labels.fill_gradient = None;
-                    }
-                }
-                Ok(())
-            });
-        }
-        if is_gradient(&value) {
-            let Some(gradient) = cloned_gradient(&value) else {
-                return Ok(());
-            };
-            let saved = Persistent::save(ctx, value);
-            return self.edit(ctx, move |active| {
-                if stroke {
+                Ok(label.map(|label| {
+                    std::mem::replace(label, PaintLabel::Authored(Persistent::save(ctx, value)))
+                }))
+            })?
+        } else if let Some(gradient) = cloned_gradient(&value) {
+            self.edit(ctx, |active| {
+                let label = if stroke {
                     active.recorder.set_stroke_gradient(&gradient);
-                    active.labels.stroke_gradient = Some(saved);
+                    &mut active.labels.stroke
                 } else {
                     active.recorder.set_fill_gradient(&gradient);
-                    active.labels.fill_gradient = Some(saved);
-                }
-                Ok(())
-            });
-        }
+                    &mut active.labels.fill
+                };
+                Ok(Some(std::mem::replace(
+                    label,
+                    PaintLabel::Authored(Persistent::save(ctx, value)),
+                )))
+            })?
+        } else {
+            None
+        };
+        drop(old);
         Ok(())
     }
 }
@@ -1477,10 +1455,7 @@ impl DrawContext {
 
     #[qjs(get, rename = "fillStyle")]
     fn get_fill_style<'js>(&self, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-        match self.paint_label(&ctx, false)? {
-            PaintLabel::Color(color) => color.into_js(&ctx),
-            PaintLabel::Gradient(gradient) => gradient.restore(&ctx),
-        }
+        self.paint_label(&ctx, false)?.restore(&ctx)
     }
 
     #[qjs(set, rename = "fillStyle")]
@@ -1490,10 +1465,7 @@ impl DrawContext {
 
     #[qjs(get, rename = "strokeStyle")]
     fn get_stroke_style<'js>(&self, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-        match self.paint_label(&ctx, true)? {
-            PaintLabel::Color(color) => color.into_js(&ctx),
-            PaintLabel::Gradient(gradient) => gradient.restore(&ctx),
-        }
+        self.paint_label(&ctx, true)?.restore(&ctx)
     }
 
     #[qjs(set, rename = "strokeStyle")]
@@ -1620,8 +1592,9 @@ impl DrawContext {
     }
 
     #[qjs(get, rename = "font")]
-    fn get_font(&self, ctx: Ctx<'_>) -> rquickjs::Result<String> {
-        self.view(&ctx, |active| active.labels.font.clone())
+    fn get_font<'js>(&self, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+        self.view(&ctx, |active| active.labels.font.clone())?
+            .restore(&ctx)
     }
 
     #[qjs(set, rename = "font")]
@@ -1629,14 +1602,18 @@ impl DrawContext {
         let Some(text) = js_string(&value) else {
             return Ok(());
         };
-        self.edit(&ctx, |active| {
+        let old = self.edit(&ctx, |active| {
             let before = active.recorder.font().clone();
             active.recorder.set_font(&text);
-            if active.recorder.font() != &before {
-                active.labels.font = text.clone();
-            }
-            Ok(())
-        })
+            Ok((active.recorder.font() != &before).then(|| {
+                std::mem::replace(
+                    &mut active.labels.font,
+                    PaintLabel::Authored(Persistent::save(&ctx, value)),
+                )
+            }))
+        })?;
+        drop(old);
+        Ok(())
     }
 
     #[qjs(get, rename = "textAlign")]

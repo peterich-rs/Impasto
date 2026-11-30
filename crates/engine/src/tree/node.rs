@@ -1,6 +1,7 @@
 //! Node identity, gesture names, and the private node payload.
 
 use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::geometry::NodeId;
@@ -48,6 +49,8 @@ pub enum Gesture {
     Zoom {
         id: NodeId,
         scale: f32,
+        x: f32,
+        y: f32,
     },
     /// A scroll's phase changed. Velocity is points per millisecond; positive increases offset.
     ScrollPhaseChanged {
@@ -531,7 +534,7 @@ pub(super) struct Node {
     pub(super) scroll: Option<Box<ScrollGeom>>,
     pub(super) transform: Option<Box<TransformGeom>>,
     /// Copied at creation. Revive and the setters read this, not the live Taffy style.
-    pub(super) style: Style,
+    pub(super) style: Rc<Style>,
     /// `None` after the subtree's Taffy nodes were released. The scene node stays.
     pub(super) taffy: Option<TaffyId>,
     pub(super) parent: Option<NodeId>,
@@ -577,8 +580,8 @@ macro_rules! payload_accessors {
 }
 
 impl Node {
-    pub(super) fn new(kind: Kind, style: Style, taffy: TaffyId, payload: Payload) -> Self {
-        let mut flags = NodeFlags::LAYOUT_DIRTY | NodeFlags::SEMANTICS_DIRTY;
+    pub(super) fn new(kind: Kind, style: Rc<Style>, taffy: TaffyId, payload: Payload) -> Self {
+        let mut flags = NodeFlags::LAYOUT_DIRTY;
         let scroll = if kind == Kind::Scroll {
             flags.insert(NodeFlags::RELAYOUT_BOUNDARY | NodeFlags::REPAINT_BOUNDARY);
             Some(Box::new(ScrollGeom::fresh(crate::motion::ScrollAxis::Both)))

@@ -1,5 +1,6 @@
 import { For, Show, createMemo, createSignal, createTrackedEffect } from "solid-js";
 import { Column, Row } from "@impasto/solid-ui";
+import { pickFiles } from "@impasto/file-system";
 import * as core from "@app/devtools-core";
 import { Bar, Divider, Empty, KeyValues, Label, Pane, Section, Tabs, Tool, bytes } from "../components/ui";
 import { TableRow, SliceTable } from "../components/SliceTable";
@@ -25,6 +26,18 @@ export function ResourcesPage() {
   const [assets, setAssets] = createSignal(false);
   const bundle = createMemo(() => ws.tick()?.bundleLoaded ?? false);
   const artifact = ws.artifact;
+  const [comparison, setComparison] = createSignal<{ a: string; b: string; rows: core.Row[] }>();
+  const [comparing, setComparing] = createSignal(false);
+  async function compare() {
+    setComparing(true);
+    try {
+      const [baseline, candidate] = await pickFiles({ multiple: true, accept: [".impasto-session", ".zip"] });
+      if (!baseline) return;
+      if (!candidate) { ws.setNotice("Select a baseline and candidate recording"); return; }
+      const rows = await core.compareRecordings(baseline.relativePath, candidate.relativePath);
+      setComparison({ a: baseline.name, b: candidate.name, rows });
+    } finally { setComparing(false); }
+  }
   createTrackedEffect(() => {
     const intent = ws.intent();
     if (intent.kind === "resources") setTab(intent.subTab ?? "trends");
@@ -67,6 +80,14 @@ export function ResourcesPage() {
             <Tool label="Export .impasto-session" disabled={!ws.tick()?.session} onClick={() => void ws.saveSession("gzip")} />
             <Tool label="Open recording" icon="open" onClick={() => void ws.openArtifact()} />
           </Row>
+        </Section>
+        <Divider />
+        <Section title="Compare offline sessions">
+          <Tool label="Choose two recordings" disabled={comparing()} onClick={() => void ws.run(compare)} />
+          <Show when={comparison()}>{result => <>
+            <Label mono lines={3}>{`A · ${result().a}   B · ${result().b}`}</Label>
+            <KeyValues fields={result().rows.map(row => ({ name: row.name, value: row.detail, depth: 0 }))} />
+          </>}</Show>
         </Section>
         <Divider />
         <Section title="Artifacts">
@@ -114,8 +135,8 @@ export function ResourcesPage() {
       </Show>
     }>
       <Pane><Section title="Resource trends">
-        <Tracks tracks={tracks} height={100}
-          project={(width, height) => { ws.frame(); ws.runtime(); return core.projectResourceTrends(width, height); }} />
+        <Tracks tracks={tracks} height={100} reset={ws.generation()} onRange={ws.framesInTime}
+          project={(width, height, window) => { ws.frame(); ws.runtime(); return core.projectResourceTrends(width, height, window?.[0] ?? 0, window?.[1] ?? 0); }} />
       </Section></Pane>
     </Show>
   </PageLayout>;

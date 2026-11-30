@@ -1,5 +1,12 @@
 use std::sync::Arc;
 
+mod golden;
+mod harness;
+#[cfg(feature = "bench-alloc")]
+pub(crate) use harness::gpu_allocations;
+mod mega;
+mod micro;
+
 use engine::scene::{
     CanvasBody, CanvasBrush, CanvasComposite, CanvasIsolation, CanvasList, CanvasOp, CanvasPaint,
     CanvasPath, Command, ContentMode, FillRule, Layer, LayerId, LayerKind, LayerTree, PathVerb,
@@ -670,4 +677,91 @@ fn reusable_canvas_path_keeps_even_odd_holes_through_transforms() {
         assert_eq!(pixels[(solid * 64 + solid) * 4 + 3], 255);
         assert_eq!(pixels[(hole * 64 + hole) * 4 + 3], 0);
     }
+}
+
+#[test]
+fn analytic_canvas_strokes_keep_dash_gaps_and_join_coverage_inside_a_rounded_clip() {
+    use engine::scene::{DashPattern, LineCap, LineJoin};
+
+    let Some(mut raster) = headless(FontLibrary::new()) else {
+        return;
+    };
+    let paint = CanvasPaint {
+        brush: CanvasBrush::Color([255, 32, 0, 255]),
+        alpha: 128,
+        composite: CanvasComposite::SourceOver,
+    };
+    let list = CanvasList {
+        body: Arc::new(CanvasBody {
+            ops: Box::new([
+                CanvasOp::StrokeSegments {
+                    points: Arc::from([[0.5, 3.5], [50.5, 3.5]]),
+                    polyline: false,
+                    closed: false,
+                    width: 4.0,
+                    cap: LineCap::Butt,
+                    join: LineJoin::Miter,
+                    miter_limit: 10.0,
+                    dash: Some(DashPattern {
+                        on: 6.0,
+                        off: 8.0,
+                        offset: 0.0,
+                    }),
+                    paint: paint.clone(),
+                },
+                CanvasOp::StrokeSegments {
+                    points: Arc::from([[15.5, 30.5], [32.5, 30.5], [32.5, 16.5]]),
+                    polyline: true,
+                    closed: false,
+                    width: 8.0,
+                    cap: LineCap::Round,
+                    join: LineJoin::Miter,
+                    miter_limit: 10.0,
+                    dash: None,
+                    paint,
+                },
+            ]),
+            images: Box::new([]),
+            isolation: CanvasIsolation::Shared,
+            bytes: 0,
+        }),
+    };
+    let size = PixelSize::new(64, 64);
+    raster
+        .submit_layers(
+            &tree(
+                1,
+                [
+                    Command::PushClip {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 64.0,
+                        h: 64.0,
+                        corner_radius: 12.0,
+                    },
+                    Command::Canvas {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 64.0,
+                        height: 64.0,
+                        list,
+                    },
+                    Command::Pop,
+                ],
+            ),
+            1.0,
+            |_| None,
+        )
+        .unwrap();
+    let pixels = raster.render_rgba(size).unwrap();
+    let alpha = |x: usize, y: usize| pixels[(y * 64 + x) * 4 + 3];
+    assert_eq!(alpha(1, 3), 0, "rounded corner clips the stroke");
+    assert!(alpha(17, 3) >= 126, "dash body reaches source alpha");
+    assert_eq!(alpha(24, 3), 0, "dash gap stays transparent");
+    assert!(
+        (126..=129).contains(&alpha(32, 30)),
+        "shared segment edge blends once, alpha was {}",
+        alpha(32, 30)
+    );
+    assert_eq!(alpha(38, 31), 0, "outside the miter");
 }

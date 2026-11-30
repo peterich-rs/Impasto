@@ -1,8 +1,9 @@
-import { For, createMemo, createSignal } from "solid-js";
+import { For, Show, createMemo, createSignal } from "solid-js";
 import { Column, Row, View } from "@impasto/solid-ui";
-import type { ProjectedCanvas } from "@app/devtools-core";
+import { trackReadings, type ProjectedCanvas } from "@app/devtools-core";
 import { InteractiveCanvas } from "./InteractiveCanvas";
-import { Divider, Label, Spacer } from "../components/ui";
+import { Bar, Divider, Label, Spacer, Tool } from "../components/ui";
+import { panWindow, zoomWindow, type TimeWindow } from "./viewport";
 import { useTokens } from "../theme/tokens";
 
 export type Track = { label: string; legend: readonly [string, number][]; unit: string };
@@ -20,21 +21,40 @@ export function Legend(props: { entries: readonly [string, number][] }) {
 export function Tracks(props: {
   tracks: readonly Track[];
   height?: number;
+  overview?: boolean;
+  reset?: string;
+  onRange?: (start: number, end: number) => void;
   onClick?: (time: number, track: number) => void;
 } & (
-  { project: (width: number, height: number) => ProjectedCanvas[]; projectTrack?: never } |
-  { project?: never; projectTrack: (track: number, width: number, height: number) => ProjectedCanvas | undefined }
+  { project: (width: number, height: number, window?: TimeWindow) => ProjectedCanvas[]; projectTrack?: never } |
+  { project?: never; projectTrack: (track: number, width: number, height: number, window?: TimeWindow) => ProjectedCanvas | undefined }
 )) {
   const [width, setWidth] = createSignal(0);
   const [cursor, setCursor] = createSignal<number>();
+  const [zoom, setZoom] = createSignal<{ reset?: string; window: TimeWindow }>();
+  const window = () => zoom()?.reset === props.reset ? zoom()?.window : undefined;
+  const setWindow = (range: TimeWindow) => setZoom({ reset: props.reset, window: range });
+  const [selection, select] = createSignal<[number, number]>();
+  let dragStart: number | undefined;
+  let dragged = false;
+  let dragWindow: TimeWindow = [0, 0];
   const height = () => props.height ?? 63;
-  const plots = createMemo(() => width() && props.project ? props.project(width(), height()) : []);
+  const plots = createMemo(() => width() && props.project ? props.project(width(), height(), window()) : []);
   return <Column style={{ width: "100%" }}>
+    <Show when={window()}>{range => <Bar><Label mono subtle>{`${(range()[0] / 1000).toFixed(2)} – ${(range()[1] / 1000).toFixed(2)} s`}</Label>
+      <Tool label="Fit" onClick={() => setZoom(undefined)} /></Bar>}</Show>
     <For each={props.tracks}>{(track, index) => {
       const plot = createMemo(() => {
         if (!props.projectTrack) return plots()[index()];
         const w = width();
-        return w > 0 ? props.projectTrack(index(), w, height()) : undefined;
+        return w > 0 ? props.projectTrack(index(), w, height(), window()) : undefined;
+      });
+      const bounds = (): TimeWindow => [plot()?.minX ?? 0, plot()?.maxX ?? 0];
+      const time = (fraction: number, [start, end] = bounds()) => start + fraction * (end - start);
+      const readings = createMemo(() => {
+        const hover = cursor();
+        const [start, end] = bounds();
+        return hover == null || end <= start ? [] : trackReadings(!!props.overview, index(), time(hover), start, end);
       });
       return <Column style={{ gap: 6, marginBottom: 7 }}>
         <Row style={{ alignItems: "center", gap: 9 }}>
@@ -43,14 +63,39 @@ export function Tracks(props: {
           <Spacer />
           <Label subtle mono size={11}>{plot() ? `${plot()!.maxY.toFixed(1)} ${track.unit}` : "—"}</Label>
         </Row>
+        <Row style={{ height: 17, minWidth: 0 }}>
+          <Show when={cursor() != null && readings().length}>
+            <Label mono subtle size={10}>{[
+              `${(time(cursor() ?? 0) / 1000).toFixed(3)} s`,
+              ...readings().map(value =>
+                `${track.legend.find(([, color]) => color === value.color)?.[0] ?? "Value"} ${value.value.toFixed(2)} ${track.unit} @ ${(value.atMs / 1000).toFixed(3)} s`),
+            ].join("  ·  ")}</Label>
+          </Show>
+        </Row>
         <InteractiveCanvas label={track.label} height={height()} project={plot}
           onSize={size => { if (index() === 0) setWidth(size.width); }}
-          cursor={cursor()}
+          cursor={cursor()} range={selection()}
+          interactive
+          onZoom={(scale, point) => { if (plot()) setWindow(zoomWindow(bounds(), scale, point.x / point.width, 50, 600_000)); }}
+          onWheel={(dx, dy, size) => { if (plot() && Math.abs(dx) > Math.abs(dy)) setWindow(panWindow(bounds(), dx / size.width)); }}
+          onReset={() => setZoom(undefined)}
+          onPress={point => { dragStart = point.x / point.width; dragWindow = bounds(); dragged = false; }}
+          onDrag={point => {
+            const end = Math.max(0, Math.min(1, point.x / point.width));
+            if (dragStart == null) return;
+            dragged = true;
+            select([Math.min(dragStart, end), Math.max(dragStart, end)]);
+          }}
+          onDragEnd={() => {
+            const range = selection();
+            select(undefined); dragStart = undefined;
+            if (range && range[1] - range[0] > 0.004) props.onRange?.(time(range[0], dragWindow), time(range[1], dragWindow));
+          }}
           onHover={point => setCursor(Math.max(0, Math.min(1, point.x / Math.max(1, point.width))))}
           onLeave={() => setCursor(undefined)}
           onClick={point => {
             const data = plot();
-            if (data && point.width > 0) props.onClick?.(data.minX + point.x / point.width * (data.maxX - data.minX), index());
+            if (!dragged && data && point.width > 0) props.onClick?.(data.minX + point.x / point.width * (data.maxX - data.minX), index());
           }}
         />
         <Divider />

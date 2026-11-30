@@ -19,7 +19,7 @@ const windows = ["10", "30", "60"].map(id => ({ id, label: `${id}s` }));
 export function OverviewPage() {
   const ws = useWorkspace();
   const c = useTokens();
-  const [window, setWindow] = createSignal("30");
+  const [window, setWindow] = ws.preference("overview.window", "30");
   const [selected, select] = createSignal("");
   const audits = createMemo(() => { ws.audit(); return core.getLiveAudits(); });
   const finding = () => audits().find(finding => finding.id === selected());
@@ -81,6 +81,7 @@ export function OverviewPage() {
       tab: "timing", status: issue.tab === "error" ? "error" : undefined });
     if (issue.page === "js") ws.nav.go({ kind: "js", subTab: "resources" });
   }
+  ws.bindCopy("overview", () => { const issue = finding(); return issue ? JSON.stringify({ ...issue, evidence: evidence() }, null, 2) : undefined; });
   const environment = createMemo(() => {
     const target = session();
     if (!target) return [];
@@ -134,12 +135,12 @@ export function OverviewPage() {
         <Divider />
       </Show>
       <Section title="Activity" detail={`Last ${window()} seconds`}>
-        <Tracks tracks={tracks} projectTrack={(index, w, h) => {
+        <Tracks tracks={tracks} overview reset={`${ws.generation()}|${window()}`} onRange={ws.framesInTime} projectTrack={(index, w, h, range) => {
           ws.generation();
           if (index < 2) ws.frame();
           else if (index === 2) ws.runtime();
           else ws.networkRecords();
-          return core.projectOverviewTrack(index, w, h, Number(window()), end()) ?? undefined;
+          return core.projectOverviewTrack(index, w, h, range?.[0] ?? end() - Number(window()) * 1000, range?.[1] ?? end()) ?? undefined;
         }} onClick={(time, index) => {
           if (index <= 1) {
             const frameId = core.frameNearTime(time);

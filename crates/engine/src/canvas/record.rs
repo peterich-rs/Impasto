@@ -2,9 +2,11 @@
 
 use std::mem::size_of;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::scene::CanvasComposite;
+pub use crate::scene::{LineCap, LineJoin};
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, RoundedRect, RoundedRectRadii, Shape};
 
 use super::paint::{Gradient, PaintSource, alpha_byte, parse_color};
@@ -63,20 +65,6 @@ impl Deadline {
             Ok(())
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LineCap {
-    Butt,
-    Round,
-    Square,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LineJoin {
-    Miter,
-    Round,
-    Bevel,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,6 +232,11 @@ pub(crate) enum RecOp {
         color: [u8; 4],
         alpha: f64,
     },
+    RectBatch {
+        bounds: Arc<[[f32; 4]]>,
+        color: [u8; 4],
+        alpha: u8,
+    },
     Stroke {
         path: BezPath,
         asset_space: bool,
@@ -360,6 +353,35 @@ impl<'a> Recorder<'a> {
     }
 
     pub fn finish(mut self) -> Recording<'a> {
+        self.take_recording()
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn prepare(
+        &mut self,
+        shaper: &mut dyn crate::text::Shaper,
+        deadline: &Deadline,
+    ) -> Result<crate::scene::CanvasList, CanvasError> {
+        let mut recording = self.take_recording();
+        let result = super::prepare::prepare_recording(&mut recording, shaper, deadline);
+        recording.ops.clear();
+        self.ops = std::mem::take(&mut recording.ops);
+        result
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn reset(&mut self, size: CanvasSize, env: PaintEnv) {
+        self.budget.refund(std::mem::take(&mut self.charged));
+        self.begin_path();
+        self.stack.clear();
+        self.ops.clear();
+        self.state = DrawState::new(env.direction_rtl);
+        self.segments = 0;
+        self.size = size;
+        self.env = env;
+    }
+
+    fn take_recording(&mut self) -> Recording<'a> {
         let leftover = self.stack.len();
         for _ in 0..leftover {
             self.ops.push(RecOp::Restore);
@@ -925,6 +947,37 @@ impl<'a> Recorder<'a> {
             .iter()
             .filter(|rect| rect[2] != 0.0 && rect[3] != 0.0)
             .count();
+        if count == 0 {
+            return Ok(());
+        }
+        let [_, b, c, _, _, _] = self.state.ctm.as_coeffs();
+        if b == 0.0
+            && c == 0.0
+            && self.state.composite == CanvasComposite::SourceOver
+            && let LivePaint::Color(color) = self.state.fill
+        {
+            let alpha = alpha_byte(self.state.alpha);
+            let transform = self.state.ctm;
+            self.charge(count * size_of::<[f32; 4]>())?;
+            let bounds: Arc<[[f32; 4]]> = paths
+                .iter()
+                .filter_map(|rect| {
+                    let (x, y, w, h) = normalize_rect(rect[0], rect[1], rect[2], rect[3])?;
+                    let (rect, _) = map_primitive(transform, Rect::new(x, y, x + w, y + h), 0.0)?;
+                    Some([
+                        super::narrow(rect.x0)?,
+                        super::narrow(rect.y0)?,
+                        super::narrow(rect.width())?,
+                        super::narrow(rect.height())?,
+                    ])
+                })
+                .collect();
+            return self.push_only(RecOp::RectBatch {
+                bounds,
+                color,
+                alpha,
+            });
+        }
         if self.ops.len().saturating_add(count) > MAX_OPS {
             return Err(CanvasError::limit(API));
         }

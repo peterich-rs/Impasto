@@ -13,11 +13,28 @@ clippy:
 check: style-check boundaries clippy test solid standard-check
     @echo "check ok"
 
-bench:
-    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p raster --lib --release -- bench_ --ignored --nocapture --test-threads=1
+raster-golden:
+    IMPASTO_TEST_GPU=1 cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p raster --lib -- golden:: --test-threads=1
+
+raster-golden-update:
+    IMPASTO_TEST_GPU=1 IMPASTO_GOLDEN_UPDATE=1 cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p raster --lib -- golden::matrix_ --test-threads=1
+
+bench-smoke:
+    IMPASTO_TEST_GPU=1 cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p raster --features bench-alloc --lib -- mega::smoke --test-threads=1
+
+bench-micro:
+    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p raster --lib --release --features bench-alloc -- tests::micro:: --ignored --nocapture --test-threads=1
+
+bench-mega:
+    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p raster --lib --release --features bench-alloc -- tests::mega:: --ignored --nocapture --test-threads=1
+
+bench: bench-micro
 
 bench-wave:
-    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p raster --lib --release -- tests::p0::wave::bench_ --ignored --nocapture --test-threads=1
+    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p raster --lib --release --features bench-alloc -- tests::micro::wave:: --ignored --nocapture --test-threads=1
+
+bench-compare *args:
+    python3 "{{root}}/tools/bench-compare.py" --budgets "{{root}}/tools/raster-bench-budgets.json" {{args}}
 
 test:
     cargo test --manifest-path "{{root}}/Cargo.toml" --workspace

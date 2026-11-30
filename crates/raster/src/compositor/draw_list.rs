@@ -1,6 +1,9 @@
 //! Painter-ordered commands and the per-pass tables they reference.
 
 use indexmap::IndexSet;
+use rustc_hash::FxBuildHasher;
+
+type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
 
 use super::{CompositeDraw, DrawPipeline, set_scissor};
 use crate::Status;
@@ -41,10 +44,11 @@ const _: () = assert!(size_of::<DrawCmd>() <= 24);
 
 #[derive(Default)]
 pub(super) struct DrawList {
-    pipelines: IndexSet<DrawPipeline>,
-    globals: IndexSet<DynamicGroup>,
-    materials: IndexSet<wgpu::BindGroup>,
-    scissors: IndexSet<[u32; 4]>,
+    pipelines: FxIndexSet<DrawPipeline>,
+    globals: FxIndexSet<DynamicGroup>,
+    materials: FxIndexSet<wgpu::BindGroup>,
+    scissors: FxIndexSet<[u32; 4]>,
+    last_bindings: Option<Bindings>,
     vertices: Vec<VertexSlice>,
     meshes: Vec<GpuMeshBuffer>,
     composites: Vec<CompositeDraw>,
@@ -53,7 +57,7 @@ pub(super) struct DrawList {
 }
 
 fn intern<T: Clone + Eq + std::hash::Hash>(
-    table: &mut IndexSet<T>,
+    table: &mut FxIndexSet<T>,
     value: &T,
 ) -> Result<u16, Status> {
     if let Some(index) = table.get_index_of(value) {
@@ -94,13 +98,24 @@ impl DrawList {
         mask: Option<&wgpu::BindGroup>,
         scissor: [u32; 4],
     ) -> Result<Bindings, Status> {
-        Ok(Bindings {
+        if let Some(last) = self.last_bindings
+            && self.pipelines.get_index(usize::from(last.pipeline)) == Some(pipeline)
+            && self.globals.get_index(usize::from(last.globals)) == Some(globals)
+            && self.materials.get_index(usize::from(last.material)) == Some(material)
+            && self.materials.get_index(usize::from(last.mask)) == mask
+            && self.scissors.get_index(usize::from(last.scissor)) == Some(&scissor)
+        {
+            return Ok(last);
+        }
+        let bindings = Bindings {
             pipeline: intern(&mut self.pipelines, pipeline)?,
             globals: intern(&mut self.globals, globals)?,
             material: intern(&mut self.materials, material)?,
             mask: mask.map_or(Ok(NO_BINDING), |mask| intern(&mut self.materials, mask))?,
             scissor: intern(&mut self.scissors, &scissor)?,
-        })
+        };
+        self.last_bindings = Some(bindings);
+        Ok(bindings)
     }
 
     #[expect(
@@ -187,6 +202,7 @@ impl DrawList {
     pub(super) fn clear(&mut self) {
         self.overflow.clear();
         self.commands.clear();
+        self.last_bindings = None;
         self.pipelines.clear();
         self.globals.clear();
         self.materials.clear();

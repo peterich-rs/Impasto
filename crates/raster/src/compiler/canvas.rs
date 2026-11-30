@@ -6,20 +6,60 @@ use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 
 use engine::scene::{
     CanvasBrush, CanvasComposite, CanvasImageOp, CanvasIsolation, CanvasList, CanvasOp,
-    CanvasTextOp,
+    CanvasTextOp, LineCap, LineJoin,
 };
 
 use super::{
-    ClipShape, Compiler, Draw, Effect, RunPaint, append_glyphs, compose, mesh_bounds, positive_box,
-    scale_color, solid_rect,
+    ClipMesh, ClipPathKey, ClipShape, Compiler, Draw, Effect, PictureBounds, RunPaint,
+    append_glyphs, compose, mesh_bounds, positive_box, scale_color, solid_rect,
 };
-use crate::batch::{self, Brush, ImageInstance, Mesh, pack_canvas_gradient};
+use crate::batch::{
+    self, Brush, ImageInstance, Mesh, MeshFringe, MeshVertex, StrokeInstance, pack_canvas_gradient,
+};
 use crate::color::linear_premultiplied;
 use crate::pipelines::BlendKey;
 use crate::status::Status;
 use crate::textures::Load;
 
-use super::path::{PreparedPath, prepare_path};
+use super::path::{PreparedPath, prepare_asset, prepare_path};
+
+enum CanvasGeometry {
+    Local(PreparedPath),
+    Asset(Arc<super::Tessellation>),
+}
+
+fn prepare_geometry(
+    op: &CanvasOp,
+    tolerance: f32,
+    transform: super::Affine,
+    scale: f32,
+) -> Result<Option<CanvasGeometry>, Status> {
+    match op {
+        CanvasOp::Vector {
+            asset,
+            transform: local,
+            paint,
+            ..
+        } if matches!(paint.brush, CanvasBrush::Color(_))
+            && paint.composite == CanvasComposite::SourceOver =>
+        {
+            prepare_asset(asset, compose(transform, *local), scale)
+                .map(CanvasGeometry::Asset)
+                .map(Some)
+        }
+        CanvasOp::Fill { path, paint } | CanvasOp::Vector { path, paint, .. } => {
+            let direct =
+                (paint.composite == CanvasComposite::SourceOver).then_some((transform, scale));
+            prepare_path(path, tolerance, direct)
+                .map(CanvasGeometry::Local)
+                .map(Some)
+        }
+        CanvasOp::Clip { path } if !path.verbs.is_empty() => prepare_path(path, tolerance, None)
+            .map(CanvasGeometry::Local)
+            .map(Some),
+        _ => Ok(None),
+    }
+}
 
 impl Compiler<'_> {
     pub(super) fn canvas(
@@ -42,37 +82,18 @@ impl Compiler<'_> {
         self.push_transform(x, y, 0.0, 1.0, 1.0);
         let floor = self.stack.len();
         let ops = list.ops();
+        let tolerance = self.tessellation_tolerance();
+        let transform = self.current().transform;
+        let scale = self.point_scale;
+        let geometry = |op| prepare_geometry(op, tolerance, transform, scale);
         if let Some(pool) = self.pool.filter(|_| crate::prepare::path_count(ops) >= 16) {
-            // Canvas paths already contain their local transforms. Save/restore
-            // and the remaining ops leave the enclosing scale unchanged.
-            let tolerance = self.tessellation_tolerance();
-            let prepared: Vec<_> = pool.install(|| {
-                ops.par_iter()
-                    .map(|op| match op {
-                        CanvasOp::Clip { path } if path.verbs.is_empty() => Ok(None),
-                        CanvasOp::Fill { path, .. } | CanvasOp::Vector { path, .. } => {
-                            prepare_path(path, tolerance, true).map(Some)
-                        }
-                        CanvasOp::Clip { path } => prepare_path(path, tolerance, false).map(Some),
-                        _ => Ok(None),
-                    })
-                    .collect()
-            });
+            let prepared: Vec<_> = pool.install(|| ops.par_iter().map(geometry).collect());
             for (op, buffers) in ops.iter().zip(prepared) {
                 self.canvas_op(op, floor, buffers?)?;
             }
         } else {
             for op in ops {
-                let buffers = match op {
-                    CanvasOp::Fill { path, .. } | CanvasOp::Vector { path, .. } => {
-                        Some(prepare_path(path, self.tessellation_tolerance(), true)?)
-                    }
-                    CanvasOp::Clip { path } if !path.verbs.is_empty() => {
-                        Some(prepare_path(path, self.tessellation_tolerance(), false)?)
-                    }
-                    _ => None,
-                };
-                self.canvas_op(op, floor, buffers)?;
+                self.canvas_op(op, floor, geometry(op)?)?;
             }
         }
         self.stack.truncate(entry);
@@ -87,18 +108,22 @@ impl Compiler<'_> {
         prepared: PreparedPath,
     ) -> Result<Mesh, Status> {
         let PreparedPath { buffers, fringe } = prepared;
-        let base = u32::try_from(self.vertices.len()).map_err(|_| Status::BadScene)?;
-        let start = u32::try_from(self.indices.len()).map_err(|_| Status::BadScene)?;
         let bounds = mesh_bounds(&buffers.vertices);
-        for index in buffers.indices {
-            self.indices
-                .push(base.checked_add(index).ok_or(Status::BadScene)?);
-        }
-        let end = u32::try_from(self.indices.len()).map_err(|_| Status::BadScene)?;
-        self.vertices.extend(buffers.vertices);
+        let paint_slot = self.mesh_paint_slot;
+        self.mesh_paint_slot = paint_slot.checked_add(1).ok_or(Status::BadScene)?;
+        let indices = self.append_mesh(buffers, paint_slot, false)?;
+        let fringe = fringe
+            .map(|(geometry, axes)| {
+                Ok(MeshFringe {
+                    indices: self.append_mesh(geometry, paint_slot, true)?,
+                    axes,
+                })
+            })
+            .transpose()?;
         Ok(Mesh {
             buffer: Arc::clone(&self.meshes),
-            indices: start..end,
+            indices,
+            paint_slot,
             fringe,
             bounds,
             brush,
@@ -106,11 +131,78 @@ impl Compiler<'_> {
         })
     }
 
+    /// Keep the cached tessellation in asset space and write its instances into
+    /// contiguous picture geometry in painter order.
+    fn vector_mesh(
+        &mut self,
+        asset: &super::Tessellation,
+        transform: super::Affine,
+        brush: Brush,
+        composite: CanvasComposite,
+    ) -> Result<Mesh, Status> {
+        let base = u32::try_from(self.vertices.len()).map_err(|_| Status::BadScene)?;
+        let start = u32::try_from(self.indices.len()).map_err(|_| Status::BadScene)?;
+        let paint_slot = self.mesh_paint_slot;
+        self.mesh_paint_slot = paint_slot.checked_add(1).ok_or(Status::BadScene)?;
+        for &index in &asset.indices {
+            self.indices
+                .push(base.checked_add(index).ok_or(Status::BadScene)?);
+        }
+        let end = u32::try_from(self.indices.len()).map_err(|_| Status::BadScene)?;
+        let bounds = mesh_bounds(&asset.vertices);
+        let bounds = match PictureBounds::rect(bounds).transform(transform) {
+            PictureBounds::Rect(bounds) => bounds,
+            _ => [0.0; 4],
+        };
+        self.vertices
+            .extend(asset.vertices.iter().map(|&[x, y, coverage]| {
+                let (x, y) = super::apply(transform, x, y);
+                MeshVertex {
+                    position: [x, y, coverage],
+                    paint_slot,
+                }
+            }));
+        Ok(Mesh {
+            buffer: Arc::clone(&self.meshes),
+            indices: start..end,
+            paint_slot,
+            fringe: None,
+            bounds,
+            brush,
+            composite,
+        })
+    }
+
+    fn append_mesh(
+        &mut self,
+        geometry: super::Tessellation,
+        paint_slot: u32,
+        fringe: bool,
+    ) -> Result<std::ops::Range<u32>, Status> {
+        let base = u32::try_from(self.vertices.len()).map_err(|_| Status::BadScene)?;
+        let indices = if fringe {
+            &mut self.fringe_indices
+        } else {
+            &mut self.indices
+        };
+        let start = u32::try_from(indices.len()).map_err(|_| Status::BadScene)?;
+        for index in geometry.indices {
+            indices.push(base.checked_add(index).ok_or(Status::BadScene)?);
+        }
+        let end = u32::try_from(indices.len()).map_err(|_| Status::BadScene)?;
+        self.vertices
+            .extend(geometry.vertices.into_iter().map(|position| MeshVertex {
+                position,
+                paint_slot,
+            }));
+        Ok(start..end)
+    }
+
     fn canvas_op(
         &mut self,
         op: &CanvasOp,
         floor: usize,
-        buffers: Option<PreparedPath>,
+        buffers: Option<CanvasGeometry>,
     ) -> Result<(), Status> {
         match op {
             CanvasOp::Save => {
@@ -129,17 +221,21 @@ impl Compiler<'_> {
                     clip.scissor = Some([0.0; 4]);
                     clip.hard_scissor = Some([0.0; 4]);
                 } else {
+                    let Some(CanvasGeometry::Local(geometry)) = buffers else {
+                        return Err(Status::BadScene);
+                    };
                     let mesh = self.mesh(
                         Brush::Solid([1.0; 4]),
                         CanvasComposite::SourceOver,
-                        buffers.ok_or(Status::BadScene)?,
+                        geometry,
                     )?;
-                    self.current_mut().clip.shapes.push(ClipShape {
+                    let key = ClipPathKey::new(path, self.tessellation_tolerance());
+                    Arc::make_mut(&mut self.current_mut().clip.shapes).push(ClipShape {
                         rect: mesh.bounds,
                         radius: 0.0,
                         corners: None,
                         transform,
-                        mesh: Some(Arc::new(mesh)),
+                        mesh: Some(Arc::new(ClipMesh { mesh, key })),
                     });
                 }
                 self.boundary();
@@ -153,10 +249,20 @@ impl Compiler<'_> {
                         pack_canvas_gradient(gradient, paint.alpha).ok_or(Status::BadScene)?,
                     ),
                 };
-                let mesh = self.mesh(brush, paint.composite, buffers.ok_or(Status::BadScene)?)?;
+                let mesh = match (op, buffers) {
+                    (CanvasOp::Vector { transform, .. }, Some(CanvasGeometry::Asset(asset))) => {
+                        self.vector_mesh(&asset, *transform, brush, paint.composite)?
+                    }
+                    (_, Some(CanvasGeometry::Local(geometry))) => {
+                        self.mesh(brush, paint.composite, geometry)?
+                    }
+                    _ => return Err(Status::BadScene),
+                };
                 let isolated = paint.composite == CanvasComposite::Multiply
                     && self.push_canvas_composite(paint.composite);
-                self.push_draw(Draw::Mesh(mesh));
+                if !mesh.indices.is_empty() {
+                    self.push_draw(Draw::Mesh(mesh));
+                }
                 if isolated {
                     self.pop();
                 }
@@ -176,6 +282,26 @@ impl Compiler<'_> {
                     self.push_rects([instance], None, BlendKey::SrcOver);
                 }
             }
+            CanvasOp::RectBatch {
+                bounds,
+                radius,
+                color,
+                alpha,
+            } => {
+                if let Some(color) = linear_premultiplied(*color, *alpha) {
+                    let instances = bounds.iter().copied().filter_map(|rect| {
+                        let [x, y, w, h] = rect;
+                        if !positive_box(x, y, w, h) {
+                            return None;
+                        }
+                        let mut instance = solid_rect(rect, color);
+                        instance.radius = radius.clamp(0.0, w.min(h) * 0.5);
+                        Some(instance)
+                    });
+                    self.push_rects(instances, None, BlendKey::SrcOver);
+                }
+            }
+            CanvasOp::StrokeSegments { .. } => self.canvas_strokes(op)?,
             CanvasOp::Text(text) => self.canvas_text(text),
             CanvasOp::Image(image) => self.canvas_image(image)?,
             CanvasOp::Clear { x, y, w, h, ctm } => {
@@ -189,6 +315,146 @@ impl Compiler<'_> {
                 );
                 self.pop();
             }
+        }
+        Ok(())
+    }
+
+    fn canvas_strokes(&mut self, op: &CanvasOp) -> Result<(), Status> {
+        let CanvasOp::StrokeSegments {
+            points,
+            polyline,
+            closed,
+            width,
+            cap,
+            join,
+            miter_limit,
+            dash,
+            paint,
+        } = op
+        else {
+            return Err(Status::BadScene);
+        };
+        if paint.composite != CanvasComposite::SourceOver {
+            return Err(Status::BadScene);
+        }
+        let (color, gradient) = match &paint.brush {
+            CanvasBrush::Color(rgba) => {
+                let Some(color) = linear_premultiplied(*rgba, paint.alpha) else {
+                    return Ok(());
+                };
+                (color, None)
+            }
+            gradient => {
+                let Some(gradient) = pack_canvas_gradient(gradient, paint.alpha) else {
+                    return Ok(());
+                };
+                ([1.0; 4], Some(gradient))
+            }
+        };
+        if points.len() < 2 || *width <= 0.0 {
+            return Ok(());
+        }
+        let color = color.map(|channel| half::f16::from_f32(channel).to_bits());
+        let cap = match cap {
+            LineCap::Butt => 0,
+            LineCap::Round => 1,
+            LineCap::Square => 2,
+        };
+        let join = match join {
+            LineJoin::Miter => 0,
+            LineJoin::Round => 1,
+            LineJoin::Bevel => 2,
+        };
+        let point_count = points.len();
+        let segments = if *polyline {
+            point_count - usize::from(!closed)
+        } else {
+            point_count / 2
+        };
+        let endpoints = |index: usize| {
+            if *polyline {
+                (points[index], points[(index + 1) % point_count])
+            } else {
+                (points[index * 2], points[index * 2 + 1])
+            }
+        };
+        let vector = |index| {
+            let (a, b) = endpoints(index);
+            let delta = [b[0] - a[0], b[1] - a[1]];
+            let length = delta[0].hypot(delta[1]);
+            if length > 0.0 && length.is_finite() {
+                ([delta[0] / length, delta[1] / length], length)
+            } else {
+                ([0.0; 2], 0.0)
+            }
+        };
+        let bisector = |before: [f32; 2], after: [f32; 2]| {
+            let [x, y] = [before[0] + after[0], before[1] + after[1]];
+            let length = x.hypot(y);
+            if length > 1e-5 {
+                [x / length, y / length]
+            } else {
+                [0.0; 2]
+            }
+        };
+        let mut instances = Vec::with_capacity(segments);
+        let mut bounds = PictureBounds::Empty;
+        let mut arc = 0.0;
+        let period = dash.map_or(0.0, |dash| dash.on + dash.off);
+        let half_width = 0.5 * width;
+        let miter_limit = miter_limit.max(1.0);
+        for index in 0..segments {
+            let (start, end) = endpoints(index);
+            let (direction, length) = vector(index);
+            if length <= 0.0 {
+                continue;
+            }
+            let previous = if *polyline && (index > 0 || *closed) {
+                bisector(vector((index + segments - 1) % segments).0, direction)
+            } else {
+                [0.0; 2]
+            };
+            let next = if *polyline && (index + 1 < segments || *closed) {
+                bisector(direction, vector((index + 1) % segments).0)
+            } else {
+                [0.0; 2]
+            };
+            let extent = half_width
+                * if join == 0 && *polyline {
+                    miter_limit
+                } else {
+                    1.5
+                };
+            bounds = bounds.union(PictureBounds::rect([
+                start[0].min(end[0]) - extent,
+                start[1].min(end[1]) - extent,
+                (end[0] - start[0]).abs() + extent * 2.0,
+                (end[1] - start[1]).abs() + extent * 2.0,
+            ]));
+            instances.push(StrokeInstance {
+                start,
+                end,
+                half_width,
+                arc_offset: if *polyline { arc } else { 0.0 }
+                    + dash.map_or(0.0, |dash| dash.offset),
+                dash_period: period,
+                dash_on: dash.map_or(0.0, |dash| dash.on),
+                previous,
+                next,
+                color,
+                flags: cap | join << 2,
+                miter_limit,
+            });
+            if period > 0.0 {
+                arc = (arc + length).rem_euclid(period);
+            }
+        }
+        if !instances.is_empty() {
+            self.push_draw(Draw::Strokes {
+                instances,
+                bounds,
+                gradient,
+            });
         }
         Ok(())
     }
@@ -209,14 +475,22 @@ impl Compiler<'_> {
                 0.0,
             ];
             let transform = compose(state.transform, compose(text.ctm, squeeze));
-            let transformed = state.transform != transform;
+            let translation = text.compress == 1.0
+                && text.ctm[..4] == super::IDENTITY[..4]
+                && paint.gradient.is_none();
+            let transformed = !translation && state.transform != transform;
             if transformed {
                 state.transform = transform;
                 self.stack.push(state);
             }
             let mut glyphs = Vec::new();
             for run in &shaped.runs {
-                append_glyphs(&mut glyphs, run, text.x, text.y, &paint);
+                let (x, y) = if translation {
+                    (text.x + text.ctm[4], text.y + text.ctm[5])
+                } else {
+                    (text.x, text.y)
+                };
+                append_glyphs(&mut glyphs, run, x, y, &paint);
             }
             if !glyphs.is_empty() {
                 self.push_draw(Draw::Glyphs(glyphs));

@@ -2,16 +2,16 @@
 
 #![allow(deprecated, reason = "CVDisplayLink supports systems before macOS 14")]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, available, define_class, sel};
-use objc2_app_kit::NSWindow;
+use objc2_app_kit::{NSScreen, NSWindow};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 
@@ -70,8 +70,11 @@ impl Vsync for DisplayLink {
     }
 }
 
+const IDLE_TICKS: u8 = 4;
+
 struct WindowState {
     id: u64,
+    maximum_rate: AtomicU32,
     post: Mutex<Option<FrameSink>>,
     pending: Mutex<Option<(FrameToken, FrameRateHint)>>,
 }
@@ -82,10 +85,15 @@ thread_local! {
     static WINDOW_LINKS: RefCell<HashMap<u64, Retained<CADisplayLink>>> = RefCell::default();
 }
 
+struct WindowTargetState {
+    clock: Arc<WindowState>,
+    idle_ticks: Cell<u8>,
+}
+
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Arc<WindowState>]
+    #[ivars = WindowTargetState]
     struct WindowTarget;
 
     // SAFETY: NSObject methods are inherited. The callback stays on AppKit's main run loop.
@@ -94,10 +102,18 @@ define_class!(
     impl WindowTarget {
         #[unsafe(method(tick:))]
         fn tick(&self, link: &CADisplayLink) {
-            link.setPaused(true);
-            let state = self.ivars();
+            let target = self.ivars();
+            let state = &target.clock;
             let request = state.pending.lock().unwrap_or_else(|error| error.into_inner()).take();
-            let Some((token, _)) = request else { return };
+            let Some((token, _)) = request else {
+                let remaining = target.idle_ticks.get().saturating_sub(1);
+                target.idle_ticks.set(remaining);
+                if remaining == 0 {
+                    link.setPaused(true);
+                }
+                return;
+            };
+            target.idle_ticks.set(IDLE_TICKS);
             let sink = state.post.lock().unwrap_or_else(|error| error.into_inner()).clone();
             if let Some(sink) = sink {
                 let vsync_ms = link.timestamp() * 1000.0;
@@ -113,13 +129,24 @@ impl WindowClock {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Self(Arc::new(WindowState {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            maximum_rate: AtomicU32::new(60),
             post: Mutex::new(None),
             pending: Mutex::new(None),
         }))
     }
 
     fn attach(&self, window: &NSWindow, mtm: MainThreadMarker) {
-        let target = WindowTarget::alloc(mtm).set_ivars(Arc::clone(&self.0));
+        let rate = window
+            .screen()
+            .or_else(|| NSScreen::mainScreen(mtm))
+            .and_then(|screen| u32::try_from(screen.maximumFramesPerSecond()).ok())
+            .filter(|&rate| rate > 0)
+            .unwrap_or(60);
+        self.0.maximum_rate.store(rate, Ordering::Relaxed);
+        let target = WindowTarget::alloc(mtm).set_ivars(WindowTargetState {
+            clock: Arc::clone(&self.0),
+            idle_ticks: Cell::new(0),
+        });
         // SAFETY: WindowTarget is a valid NSObject subclass and its tick selector accepts CADisplayLink.
         let target: Retained<WindowTarget> = unsafe { objc2::msg_send![super(target), init] };
         // SAFETY: the target is retained by the display link for this selector.
@@ -127,7 +154,10 @@ impl WindowClock {
         link.setPaused(true);
         // SAFETY: This code runs on the main thread and the AppKit link is scoped to its window.
         unsafe { link.addToRunLoop_forMode(&NSRunLoop::currentRunLoop(), NSRunLoopCommonModes) };
-        WINDOW_LINKS.with_borrow_mut(|links| links.insert(self.0.id, link));
+        if let Some(previous) = WINDOW_LINKS.with_borrow_mut(|links| links.insert(self.0.id, link))
+        {
+            previous.invalidate();
+        }
         self.0.update_link();
     }
 
@@ -148,21 +178,20 @@ impl WindowState {
                 return;
             };
             if let Some((_, hint)) = request {
-                let rate = match hint {
-                    FrameRateHint::Display => 120.0,
-                    FrameRateHint::Hz60 => 60.0,
-                    FrameRateHint::Hz30 => 30.0,
-                };
+                let [minimum, maximum, preferred] =
+                    hint.range(self.maximum_rate.load(Ordering::Relaxed) as f32);
                 let range = CAFrameRateRange {
-                    minimum: 30.0,
-                    maximum: rate,
-                    preferred: rate,
+                    minimum,
+                    maximum,
+                    preferred,
                 };
                 if link.preferredFrameRateRange() != range {
                     link.setPreferredFrameRateRange(range);
                 }
+                if link.isPaused() {
+                    link.setPaused(false);
+                }
             }
-            link.setPaused(request.is_none());
         });
     }
 }

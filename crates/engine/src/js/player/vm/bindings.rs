@@ -32,6 +32,7 @@ pub(super) const GESTURES: &[(&str, i32)] = &[
     ("onDoubleTap", 19),
     ("onZoom", 20),
     ("observeScrollOffset", 22),
+    ("onKeyUp", 23),
 ];
 const CORE_NAMES: &[&str] = &[
     "_insertNode",
@@ -42,6 +43,7 @@ const CORE_NAMES: &[&str] = &[
     "discard",
     "reparentChildren",
     "setText",
+    "_commitMutations",
     "setTextRuns",
     "setImage",
     "setStyleSurface",
@@ -412,6 +414,9 @@ fn native<'js>(
             let to = node_id(ctx, args, 1)?;
             apply(host, ctx, Mutation::Reparent { from, to })?;
         }
+        "_commitMutations" => {
+            renderer::commit_mutations(host, ctx, value(ctx, args, 0))?;
+        }
         "setText" => {
             let id = node_id(ctx, args, 0)?;
             let text = string(ctx, args, 1)?;
@@ -648,11 +653,6 @@ fn native<'js>(
         }
         "onFrame" | "onLayout" | "onScrollState" | "onScrollThreshold" | "onDriver"
         | "onBackGesture" | "onMemoryPressure" => {
-            if name == "onFrame" && args.first().is_none_or(|value| value.is_undefined()) {
-                host.refs.borrow_mut().hooks.remove("frame");
-                return Ok(Value::new_undefined(ctx.clone()));
-            }
-            let callback = saved_function(ctx, args, 0)?;
             let key = match name {
                 "onFrame" => "frame",
                 "onLayout" => "layout",
@@ -662,7 +662,36 @@ fn native<'js>(
                 "onBackGesture" => "backGesture",
                 _ => "scroll",
             };
-            host.refs.borrow_mut().hooks.insert(key, callback);
+            if matches!(key, "frame" | "layout") && args.first().is_none_or(Value::is_undefined) {
+                let mut refs = host.refs.borrow_mut();
+                refs.hooks.remove(key);
+                if key == "layout" {
+                    refs.layout_watch = None;
+                }
+                return Ok(undefined());
+            }
+            let callback = saved_function(ctx, args, 0)?;
+            let layout_watch = if key == "layout" {
+                Option::<Vec<f64>>::from_js(ctx, value(ctx, args, 1))?
+                    .map(|nodes| {
+                        let nodes = nodes
+                            .into_iter()
+                            .map(|raw| Ok((NodeId::from_raw(decode_handle(ctx, raw)?), None)))
+                            .collect::<rquickjs::Result<_>>()?;
+                        Ok::<_, rquickjs::Error>(LayoutWatch {
+                            viewport: None,
+                            nodes,
+                        })
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
+            let mut refs = host.refs.borrow_mut();
+            if key == "layout" {
+                refs.layout_watch = layout_watch;
+            }
+            refs.hooks.insert(key, callback);
         }
         "requestFrame" => {
             host.wants_frame.set(true);

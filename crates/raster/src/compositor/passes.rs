@@ -2,11 +2,11 @@
 
 use super::{
     Attachment, CompositeDraw, Coverage, DrawList, DrawPipeline, Frame, Image, PassBinding,
-    draw_count, extent,
+    draw_count, extent, intersect_pixels,
 };
 use crate::Status;
 use crate::arena::{DynamicGroup, FrameArena};
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, command_allocations};
 use crate::pipelines::PipelineCache;
 use crate::profiler::{Capture, GpuPassKind, GpuPassSource};
 
@@ -17,6 +17,45 @@ pub(super) struct DrawPass {
     pub(super) list: DrawList,
     pub(super) draws: u32,
     pub(super) shader: Option<engine::scene::ShaderProgramId>,
+    dirty: DirtyAreas,
+}
+
+#[derive(Default)]
+struct DirtyAreas(smallvec::SmallVec<[[u32; 4]; 8]>);
+
+impl DirtyAreas {
+    fn insert(&mut self, mut area: [u32; 4]) {
+        self.0.retain(|previous| {
+            let previous = *previous;
+            if intersect_pixels(previous, area).is_some() {
+                area = union_pixels(previous, area);
+                false
+            } else {
+                true
+            }
+        });
+        if self.0.len() == self.0.inline_size() {
+            area = self.0.drain(..).fold(area, union_pixels);
+        }
+        self.0.push(area);
+    }
+
+    fn intersects(&self, area: [u32; 4]) -> bool {
+        self.0
+            .iter()
+            .any(|&dirty| intersect_pixels(dirty, area).is_some())
+    }
+}
+
+fn union_pixels(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    let x = a[0].min(b[0]);
+    let y = a[1].min(b[1]);
+    [
+        x,
+        y,
+        (a[0] + a[2]).max(b[0] + b[2]) - x,
+        (a[1] + a[3]).max(b[1] + b[3]) - y,
+    ]
 }
 
 #[derive(Default)]
@@ -46,8 +85,10 @@ impl DeferredRootPass {
         pipelines: &PipelineCache,
     ) {
         let stamps = self.stamps.as_ref().map(PassStamps::render);
-        let mut pass = render(command, output, self.load, stamps);
-        self.list.encode(&mut pass, output, self.size, pipelines);
+        command_allocations(|| {
+            let mut pass = render(command, output, self.load, stamps);
+            self.list.encode(&mut pass, output, self.size, pipelines);
+        });
     }
 }
 
@@ -78,10 +119,12 @@ impl PassStamps {
 }
 
 pub(super) fn frame_encoder(gpu: &Gpu) -> wgpu::CommandEncoder {
-    gpu.device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("impasto frame"),
-        })
+    command_allocations(|| {
+        gpu.device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("impasto frame"),
+            })
+    })
 }
 
 pub(super) fn pass_timestamps<'a>(
@@ -142,8 +185,8 @@ impl Frame<'_> {
         });
         for chunk in vertices.chunks(limit) {
             let slice = self.compositor.arena.vertices(self.gpu, chunk)?;
-            let pass = self.pending_pass(target);
-            let added = pass.list.instanced(
+            let added = self.record_instance_slice(
+                target,
                 &pipeline,
                 &globals,
                 &material,
@@ -153,10 +196,106 @@ impl Frame<'_> {
                 vertex_count,
                 draw_count(chunk.len())?,
             )?;
-            pass.draws += u32::from(added);
-            self.compositor.render_stats.draws += u32::from(added);
+            self.compositor.render_stats.streamed_draws += u32::from(added);
         }
         Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one draw uses this render state and vertex slice"
+    )]
+    pub(super) fn record_instance_slice(
+        &mut self,
+        target: &Image,
+        pipeline: &DrawPipeline,
+        globals: &DynamicGroup,
+        material: &wgpu::BindGroup,
+        mask: Option<&wgpu::BindGroup>,
+        scissor: [u32; 4],
+        slice: crate::arena::VertexSlice,
+        vertex_count: u32,
+        instances: u32,
+    ) -> Result<bool, Status> {
+        let pass = self.pending_pass(target);
+        let added = pass.list.instanced(
+            pipeline,
+            globals,
+            material,
+            mask,
+            scissor,
+            slice,
+            vertex_count,
+            instances,
+        )?;
+        pass.draws += u32::from(added);
+        self.compositor.render_stats.draws += u32::from(added);
+        Ok(added)
+    }
+
+    pub(super) fn track_main_write(&mut self, target: &Image, area: [u32; 4]) {
+        if self.track_main_damage && target.view == self.main {
+            self.pending_pass(target).dirty.insert(area);
+        }
+    }
+
+    pub(super) fn track_main_bounds(
+        &mut self,
+        target: &Image,
+        clip: Option<[u32; 4]>,
+        bounds: crate::compiler::PictureBounds,
+    ) {
+        if self.track_main_damage
+            && target.view == self.main
+            && let Some(area) = self.area(bounds, target)
+            && let Some(area) = intersect_pixels(clip.unwrap_or_else(|| target.area()), area)
+        {
+            self.track_main_write(target, area);
+        }
+    }
+
+    pub(super) fn track_instance_rects(
+        &mut self,
+        target: &Image,
+        clip: Option<[u32; 4]>,
+        view: crate::pipelines::ViewUniform,
+        rects: impl IntoIterator<Item = ([f32; 4], f32)>,
+    ) {
+        if !self.track_main_damage || target.view != self.main {
+            return;
+        }
+        let [width, height] = target.size.map(|side| side as f32 * 0.5 / self.scene.scale);
+        let [[a, b, ..], [c, d, ..], _, [x, y, ..]] = view.transform;
+        let matrix = [
+            a * width,
+            -b * height,
+            c * width,
+            -d * height,
+            (x + 1.0) * width + target.origin[0] as f32 / self.scene.scale,
+            (1.0 - y) * height + target.origin[1] as f32 / self.scene.scale,
+        ];
+        for (rect, margin) in rects {
+            let bounds = crate::compiler::PictureBounds::rect(rect)
+                .expand(margin)
+                .transform(matrix)
+                .expand(1.0 / self.scene.scale);
+            self.track_main_bounds(target, clip, bounds);
+        }
+    }
+
+    pub(super) fn finish_for_snapshot(&mut self, target: &Image, area: [u32; 4]) {
+        if target.view != self.main
+            || !self.track_main_damage
+            || self.clear_color(&target.view).is_some()
+            || self
+                .main_pass
+                .as_ref()
+                .is_some_and(|pass| pass.dirty.intersects(area))
+        {
+            self.finish(&target.view);
+        } else {
+            self.flush_draws();
+        }
     }
 
     pub(super) fn read_mask(&mut self, target: &Image, clip: &Coverage) {
@@ -169,6 +308,10 @@ impl Frame<'_> {
 
     pub(super) fn pending_pass(&mut self, target: &Image) -> &mut DrawPass {
         if target.view != self.main
+            && !self
+                .mask_atlas
+                .as_ref()
+                .is_some_and(|atlas| atlas.image.view == target.view)
             && self
                 .pending
                 .as_ref()
@@ -178,6 +321,12 @@ impl Frame<'_> {
         }
         let slot = if target.view == self.main {
             &mut self.main_pass
+        } else if let Some(atlas) = self
+            .mask_atlas
+            .as_mut()
+            .filter(|atlas| atlas.image.view == target.view)
+        {
+            &mut atlas.pass
         } else {
             &mut self.pending
         };
@@ -188,6 +337,7 @@ impl Frame<'_> {
             list: self.compositor.draw_lists.pop().unwrap_or_default(),
             draws: 0,
             shader: None,
+            dirty: DirtyAreas::default(),
         })
     }
 
@@ -200,6 +350,8 @@ impl Frame<'_> {
     pub(super) fn flush_target(&mut self, view: &Attachment) {
         self.flush_draws();
         if *view == self.main {
+            self.flush_canvas_atlas();
+            self.flush_mask_atlas();
             if let Some(batch) = self.main_pass.take() {
                 self.encode_draws(batch);
             }
@@ -211,13 +363,13 @@ impl Frame<'_> {
         }
     }
 
-    fn encode_draws(&mut self, batch: DrawPass) {
+    pub(super) fn encode_draws(&mut self, batch: DrawPass) {
         let kind = self.pass_kind(&batch.target, batch.format);
         self.encode_pass(batch, kind);
     }
 
     fn encode_pass(&mut self, batch: DrawPass, kind: GpuPassKind) {
-        self.count_pass(&batch.target);
+        self.count_pass(&batch.target, kind);
         let load = self.load(&batch.target);
         let stamps = self
             .capture
@@ -272,6 +424,7 @@ impl Frame<'_> {
                 list,
                 draws: 1,
                 shader: None,
+                dirty: DirtyAreas::default(),
             },
             kind,
         );
@@ -313,24 +466,46 @@ impl Frame<'_> {
         }
     }
 
-    pub(super) fn count_pass(&mut self, target: &Attachment) {
-        self.compositor.render_stats.passes += 1;
-        self.compositor.render_stats.offscreen_passes += u32::from(target != &self.root);
+    pub(super) fn count_pass(&mut self, target: &Attachment, kind: GpuPassKind) {
+        let stats = &mut self.compositor.render_stats;
+        stats.passes += 1;
+        stats.offscreen_passes += u32::from(target != &self.root);
+        match kind {
+            GpuPassKind::Main => stats.main_passes += 1,
+            GpuPassKind::CanvasMsaa => stats.canvas_msaa_passes += 1,
+            GpuPassKind::ClipMask => stats.clip_mask_passes += 1,
+            GpuPassKind::BackdropBlur => stats.backdrop_passes += 1,
+            _ => {}
+        }
     }
 
     fn load(&mut self, target: &Attachment) -> wgpu::LoadOp<wgpu::Color> {
-        self.clears
-            .remove(target)
+        self.take_clear(target)
             .map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear)
     }
 
     pub(super) fn clear(&mut self, view: &Attachment) {
-        self.clears.insert(view.clone(), wgpu::Color::TRANSPARENT);
+        if let Some(color) = self.clear_color(view) {
+            *color = wgpu::Color::TRANSPARENT;
+        } else {
+            self.clears.push((view.clone(), wgpu::Color::TRANSPARENT));
+        }
+    }
+
+    pub(super) fn clear_color(&mut self, view: &Attachment) -> Option<&mut wgpu::Color> {
+        self.clears
+            .iter_mut()
+            .find_map(|(target, color)| (target == view).then_some(color))
+    }
+
+    pub(super) fn take_clear(&mut self, view: &Attachment) -> Option<wgpu::Color> {
+        let index = self.clears.iter().position(|(target, _)| target == view)?;
+        Some(self.clears.swap_remove(index).1)
     }
 
     pub(super) fn finish(&mut self, view: &Attachment) {
         self.flush_target(view);
-        if self.clears.contains_key(view) {
+        if self.clear_color(view).is_some() {
             let kind = self.pass_kind(view, wgpu::TextureFormat::Rgba8UnormSrgb);
             let size = if *view == self.root {
                 self.size
@@ -346,6 +521,7 @@ impl Frame<'_> {
                     list,
                     draws: 0,
                     shader: None,
+                    dirty: DirtyAreas::default(),
                 },
                 kind,
             );
@@ -373,7 +549,7 @@ impl Frame<'_> {
         usage: wgpu::TextureUsages,
     ) -> Image {
         let [_, _, w, h] = area;
-        let size = [w, h].map(|side| side.next_multiple_of(64).min(self.gpu.caps.max_texture_2d));
+        let size = [w, h].map(|side| bucket_side(side).min(self.gpu.caps.max_texture_2d));
         self.take_image(area, size, format, samples, usage)
     }
 
@@ -387,8 +563,6 @@ impl Frame<'_> {
     ) -> Image {
         let [x, y, w, h] = area;
         let compositor = &mut self.compositor;
-        // Reusing the most recently released attachment keeps material roles
-        // stable in a repeated scene and avoids rotating bind-group keys.
         let mut image = compositor
             .pool
             .take(size, format, samples, usage)
@@ -412,13 +586,14 @@ impl Frame<'_> {
         area: [u32; 4],
         format: wgpu::TextureFormat,
         samples: u32,
+        size: [u32; 2],
     ) -> Image {
         use wgpu::TextureUsages as U;
         let mut usage = U::RENDER_ATTACHMENT;
         if self.compositor.transient {
             usage |= U::TRANSIENT_ATTACHMENT;
         }
-        let image = self.take_area_with_usage(area, format, samples, usage);
+        let image = self.take_image(area, size, format, samples, usage);
         if self.compositor.transient {
             self.compositor.render_stats.transient_bytes += image.bytes();
         }
@@ -442,14 +617,23 @@ impl Frame<'_> {
     ) -> Result<(), Status> {
         let [x, y, w, h] = source.local(area);
         self.compositor.render_stats.copy_pixels += u64::from(w) * u64::from(h);
-        self.command.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                origin: wgpu::Origin3d { x, y, z: 0 },
-                ..source.view.texture().as_image_copy()
-            },
-            target.view.texture().as_image_copy(),
-            extent([w, h]),
-        );
+        command_allocations(|| {
+            self.command.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    ..source.view.texture().as_image_copy()
+                },
+                target.view.texture().as_image_copy(),
+                extent([w, h]),
+            )
+        });
         Ok(())
     }
+}
+
+fn bucket_side(side: u32) -> u32 {
+    [64, 96, 128, 192, 256, 384, 512]
+        .into_iter()
+        .find(|&bucket| side <= bucket)
+        .unwrap_or_else(|| side.next_multiple_of(256))
 }

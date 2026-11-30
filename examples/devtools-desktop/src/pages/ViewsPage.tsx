@@ -1,5 +1,6 @@
 import { For, Show, createMemo, createSignal, createTrackedEffect, onCleanup, untrack } from "solid-js";
-import { Column, Row, View } from "@impasto/solid-ui";
+import { Column, Pressable, Row, View } from "@impasto/solid-ui";
+import { scene, type NodeHandle } from "@impasto/solid-renderer";
 import * as core from "@app/devtools-core";
 import { Bar, Divider, Empty, KeyValues, Label, Pane, Search, Section, Spacer, Tabs, Tool } from "../components/ui";
 import { SourceLink } from "../components/SourceLink";
@@ -19,7 +20,8 @@ export function ViewsPage() {
   const [mode, setMode] = createSignal("tree");
   const [layerMode, setLayerMode] = createSignal("layers");
   const [query, setQuery] = createSignal("");
-  const [filter, setFilter] = createSignal("");
+  const [filter, setFilter] = ws.preference("views.repaintPath", "");
+  const [match, setMatch] = createSignal(0);
   const [expanded, setExpanded] = createSignal<string[]>([]);
   const [selected, select] = createSignal("");
   const [layer, selectLayer] = createSignal("");
@@ -28,6 +30,7 @@ export function ViewsPage() {
   const overlay = ws.overlay;
   const deepInspect = createMemo(() => ws.tick()?.profile === "deep_inspect");
   let hover: ReturnType<typeof setTimeout> | undefined;
+  let treePanel: NodeHandle | null = null;
 
   function find(node: string) {
     if (!node) return;
@@ -38,6 +41,7 @@ export function ViewsPage() {
   }
   function selectedNode(node: string, highlight = true) {
     select(node);
+    ws.setCopyScope("view");
     ws.showInspector(true);
     if (highlight && ws.live()) void ws.updateOverlay({ highlightNode: node });
   }
@@ -86,7 +90,48 @@ export function ViewsPage() {
       : selected() ? core.getViewNodeDetail(selected()) : [];
   });
   const dimension = (name: string) => Number(detail().find(field => field.name === name)?.value) || 0;
-  const boxScale = () => Math.min(1, 210 / Math.max(1, dimension("w")), 50 / Math.max(1, dimension("h")));
+  const model = createMemo<Record<string, number[]>>(() => {
+    ws.repaint();
+    if (!selected()) return {};
+    return JSON.parse(core.viewNodeJson(selected(), "box_model") ?? "null") ?? {};
+  });
+  const origins = createMemo<Record<string, Record<string, string>>>(() => {
+    ws.repaint();
+    if (!selected()) return {};
+    return JSON.parse(core.viewNodeJson(selected(), "style_origins") ?? "null") ?? {};
+  });
+  const box = (name: string) => {
+    const values = model()[name] as number[] | undefined;
+    if (!values) return "—";
+    return values.map(value => value.toFixed(1)).join(name === "content" ? " × " : " / ");
+  };
+  const tree = (offset: number, limit: number) => { ws.repaint(); return core.queryViewTree(expanded(), query(), filter(), offset, limit); };
+  const hits = createMemo(() => query() ? tree(0, 0).total : 0);
+  function jumpMatch(direction: number) {
+    const total = hits();
+    if (!total) return;
+    const next = (match() + direction + total) % total;
+    const row = tree(next, 1).rows[0];
+    if (row) { setMatch(next); selectedNode(row.id); setLocate(next); }
+  }
+  createTrackedEffect(() => { query(); setMatch(-1); });
+  function treeKey(key: string) {
+    if (key === "Left" || key === "Right") {
+      if (!selected()) return;
+      if (key === "Left" && !expanded().includes(selected())) {
+        const parent = core.viewAncestors(selected())[0];
+        if (parent) { selectedNode(parent); find(parent); }
+      } else setExpanded(ids => key === "Left" ? ids.filter(id => id !== selected()) : [...new Set([...ids, selected()])]);
+      return;
+    }
+    if (key !== "Up" && key !== "Down") return;
+    if (query()) { jumpMatch(key === "Up" ? -1 : 1); return; }
+    const position = core.locateView(selected(), expanded());
+    const next = position == null ? 0 : Math.max(0, position + (key === "Up" ? -1 : 1));
+    const row = tree(next, 1).rows[0];
+    if (row) { selectedNode(row.id); setLocate(next); }
+  }
+  ws.bindCopy("view", () => selected() ? core.viewNodeJson(selected(), null) ?? undefined : undefined);
   const repaintFrames = createMemo(() => { ws.repaint(); return selected() ? core.nodeFrames(selected()) : []; });
   return <PageLayout title="Views" inspectorTitle={mode() === "layers" ? "Layer inspector" : "View inspector"}
     actions={<>
@@ -99,15 +144,21 @@ export function ViewsPage() {
       <Show when={mode() === "layers" ? layer() : selected()} fallback={<Empty title="Select a view" hint="Inspect its layout, repaint history and original source." />}>
         <Show when={mode() === "tree" && selected()}>
           <Section title="Scene box">
-            <View style={{ height: 82, alignItems: "center", justifyContent: "center", backgroundColor: c().canvas }}>
-              <View style={{ width: Math.max(30, dimension("w") * boxScale()), height: Math.max(18, dimension("h") * boxScale()),
-                backgroundColor: c().selected, borderWidth: 1, borderColor: c().accent, alignItems: "center", justifyContent: "center" }}>
-                <Label mono size={10}>{Math.round(dimension("w"))} × {Math.round(dimension("h"))}</Label>
-              </View>
-            </View>
+            <BoxModel model={model()} copy={name => void ws.copy(box(name), name)} />
             <KeyValues fields={detail().filter(field => ["x", "y", "w", "h", "focusable", "kind"].includes(field.name))} />
           </Section>
           <Divider />
+          <Show when={Object.keys(origins()).length > 0}>
+            <Section title="Winning style declarations">
+              <For each={Object.keys(origins())}>{origin => {
+                const values = () => origins()[origin] as Record<string, string>;
+                return <Column style={{ gap: 3 }}>
+                  <Label weight={600}>{origin}</Label>
+                  <KeyValues fields={Object.entries(values()).map(([name, value]) => ({ name, value, depth: 0 }))} />
+                </Column>;
+              }}</For>
+            </Section><Divider />
+          </Show>
         </Show>
         <Show when={part("path")}>
           <Section title={part("component") || "Source"}>
@@ -152,15 +203,26 @@ export function ViewsPage() {
       </Show>
     }>
       <Bar>
+        <Show when={query()}><Label mono subtle>{`${hits()} matches`}</Label>
+          <Tool label="Previous match" onClick={() => jumpMatch(-1)} />
+          <Tool label="Next match" onClick={() => jumpMatch(1)} />
+        </Show>
         <Search value={query()} change={setQuery} placeholder="Search views or source" controller={ws.bindSearch} />
         <Tool label={filter() ? filter().replace(/_/g, " ") : "All repaint paths"} onClick={() => setFilter(paths[(paths.indexOf(filter()) + 1) % paths.length])} />
       </Bar>
       <Divider />
+      <View focusable ref={node => { treePanel = node; }} onKey={treeKey} style={{ flex: 1, minHeight: 0 }}>
       <SliceTable reset={`${query()}|${filter()}`} locate={locate()}
         empty={ws.live() ? "No views match the current snapshot" : "No view tree in this session"}
-        query={(offset, limit) => { ws.repaint(); return core.queryViewTree(expanded(), query(), filter(), offset, limit); }}
+        query={tree}
         render={row => <TableRow row={row()} selected={selected() === row().id}
-          onClick={() => selectedNode(row().id)}
+          onClick={() => { selectedNode(row().id); if (treePanel !== null) scene.focus(treePanel); }}
+          actions={() => [
+            { label: "Copy node ID", run: () => void ws.copy(row().id) },
+            ...[["source", "Component and source path"], ["box_model", "Layout JSON"], ["style_origins", "Styles JSON"]].map(([section, label]) => ({
+              label: `Copy ${label}`, run: () => void ws.copy(core.viewNodeJson(row().id, section) ?? ""),
+            })),
+          ]}
           onHover={() => {
             if (!ws.live() || overlay().pickMode) return;
             if (hover !== undefined) clearTimeout(hover);
@@ -173,6 +235,38 @@ export function ViewsPage() {
           <Show when={row().count}><Label mono subtle size={10}>{row().count}</Label></Show>
         </TableRow>}
       />
+      </View>
     </Show>
   </PageLayout>;
+}
+
+const boxLayers = ["margin", "border", "padding", "content"] as const;
+
+function BoxModel(props: { model: Record<string, number[]>; copy: (layer: string) => void }) {
+  const c = useTokens();
+  const [hover, setHover] = createSignal("");
+  function layer(index: number): JSX.Element {
+    const name = boxLayers[index];
+    const data = () => props.model[name] ?? [];
+    const side = (index: number) => data()[index]?.toFixed(1) ?? "—";
+    const color = () => c().buckets[index + 1];
+    const title = name.charAt(0).toUpperCase() + name.slice(1);
+    return <Column style={{ minWidth: 0, padding: 3, borderWidth: 1, borderColor: color(), borderRadius: 2,
+      backgroundColor: hover() === name ? c().selected : c().elevated }}>
+      <Pressable accessibilityLabel={`Copy ${name} geometry`} onClick={() => props.copy(name)}
+        onHover={() => setHover(name)} onLeave={() => setHover("")}
+        style={{ alignItems: "center", padding: 2, cursor: "pointer" }}>
+        <Label mono size={10}>{index === 3 ? `${title} ${side(0)} × ${side(1)}` : `${title} · ${side(0)}`}</Label>
+      </Pressable>
+      <Show when={index < 3}>
+        <Row style={{ alignItems: "center", justifyContent: "center", gap: 3 }}>
+          <Label mono size={9}>{side(3)}</Label>
+          <View style={{ flex: 1, minWidth: 0 }}>{layer(index + 1)}</View>
+          <Label mono size={9}>{side(1)}</Label>
+        </Row>
+        <Row style={{ justifyContent: "center", padding: 2 }}><Label mono size={9}>{side(2)}</Label></Row>
+      </Show>
+    </Column>;
+  }
+  return layer(0);
 }

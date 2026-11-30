@@ -21,23 +21,15 @@ impl WindowOptions {
             let size = value.downcast::<NSNumber>().ok()?.doubleValue();
             valid(size).then_some(size)
         };
-        let string = |key: &str| {
-            bundle
-                .objectForInfoDictionaryKey(&NSString::from_str(key))?
-                .downcast::<NSString>()
-                .ok()
-                .map(|value| value.to_string())
-        };
         Self {
             width: number("ImpastoWindowWidth").unwrap_or(360.0),
             height: number("ImpastoWindowHeight").unwrap_or(640.0),
             min_width: number("ImpastoWindowMinWidth"),
             min_height: number("ImpastoWindowMinHeight"),
-            title: string("ImpastoWindowTitle")
-                .or_else(|| string("CFBundleDisplayName"))
-                .or_else(|| string("CFBundleName"))
+            title: bundle_string(&bundle, "ImpastoWindowTitle")
+                .or_else(|| display_name(&bundle))
                 .unwrap_or_else(|| "Impasto".to_owned()),
-            autosave_name: string("ImpastoWindowAutosaveName"),
+            autosave_name: bundle_string(&bundle, "ImpastoWindowAutosaveName"),
             size_overridden: false,
         }
     }
@@ -76,6 +68,23 @@ impl WindowOptions {
         );
         Ok(())
     }
+}
+
+pub(crate) fn bundled_app_name() -> Option<String> {
+    display_name(&NSBundle::mainBundle())
+}
+
+fn display_name(bundle: &NSBundle) -> Option<String> {
+    bundle_string(bundle, "CFBundleDisplayName").or_else(|| bundle_string(bundle, "CFBundleName"))
+}
+
+fn bundle_string(bundle: &NSBundle, key: &str) -> Option<String> {
+    bundle
+        .objectForInfoDictionaryKey(&NSString::from_str(key))?
+        .downcast::<NSString>()
+        .ok()
+        .map(|value| value.to_string())
+        .filter(|value| !value.trim().is_empty())
 }
 
 fn valid(size: f64) -> bool {

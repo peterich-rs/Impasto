@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use crate::scene::{
     CanvasBrush, CanvasComposite, CanvasImageOp, CanvasImageRef, CanvasIsolation, CanvasList,
-    CanvasOp, CanvasPaint, CanvasPath, CanvasTextOp, ColorStop as ProtoStop, PathVerb,
+    CanvasOp, CanvasPaint, CanvasPath, CanvasTextOp, ColorStop as ProtoStop, DashPattern, LineJoin,
+    PathVerb,
 };
-use kurbo::{Affine, BezPath, PathEl, Point, Shape};
+use kurbo::{Affine, BezPath, CubicBez, ParamCurve, PathEl, Point, QuadBez, Shape};
 
 use super::paint::{GradientKind, PaintSource, text_unavailable};
 use super::path::{FillRule, closed_for_fill, stroke_outline, transform_path};
@@ -20,7 +21,15 @@ pub fn prepare(
     shaper: &mut dyn crate::text::Shaper,
     deadline: &Deadline,
 ) -> Result<CanvasList, CanvasError> {
-    let list = build(&recording, shaper, deadline)?;
+    prepare_recording(&mut recording, shaper, deadline)
+}
+
+pub(super) fn prepare_recording(
+    recording: &mut Recording<'_>,
+    shaper: &mut dyn crate::text::Shaper,
+    deadline: &Deadline,
+) -> Result<CanvasList, CanvasError> {
+    let list = build(recording, shaper, deadline)?;
     let budget = recording.budget;
     recording.release_charge();
     budget.track(&list)?;
@@ -100,6 +109,20 @@ fn build(
                     });
                 }
             }
+            RecOp::RectBatch {
+                bounds,
+                color,
+                alpha,
+            } => {
+                if !bounds.is_empty() {
+                    ops.push(CanvasOp::RectBatch {
+                        bounds: Arc::clone(bounds),
+                        radius: 0.0,
+                        color: *color,
+                        alpha: *alpha,
+                    });
+                }
+            }
             RecOp::Stroke {
                 path,
                 asset_space,
@@ -112,6 +135,28 @@ fn build(
                 if composite.reads_destination() {
                     isolated = true;
                 }
+                let Some(paint) = paint_of(paint, *alpha, *composite, *ctm) else {
+                    continue;
+                };
+                if !asset_space
+                    && let Some(fast) =
+                        stroke_segments(path, *ctm, style, &paint, tolerance, deadline)?
+                {
+                    if ops.len().saturating_add(fast.len()) > MAX_OPS {
+                        return Err(CanvasError::limit("prepare"));
+                    }
+                    segments = fast.iter().fold(segments, |total, op| {
+                        let CanvasOp::StrokeSegments { points, .. } = op else {
+                            return total;
+                        };
+                        total.saturating_add(points.len())
+                    });
+                    if segments > MAX_SEGMENTS {
+                        return Err(CanvasError::limit("prepare"));
+                    }
+                    ops.extend(fast);
+                    continue;
+                }
                 let outline = if *asset_space && super::path::invertible(*ctm).is_some() {
                     let bounds = path.bounding_box();
                     let asset_tolerance = bounds.width().max(bounds.height()) / 512.0;
@@ -120,9 +165,6 @@ fn build(
                     continue;
                 } else {
                     stroke_outline(path, *ctm, style, tolerance, deadline)?
-                };
-                let Some(paint) = paint_of(paint, *alpha, *composite, *ctm) else {
-                    continue;
                 };
                 ops.extend(filled_path(
                     &outline,
@@ -577,6 +619,312 @@ fn tolerance(pixel_ratio: f64) -> f64 {
     (CURVE_PIXELS / ratio).max(1.0e-4)
 }
 
+// Bounds recursion for paths whose coordinates exceed the useful screen range.
+const MAX_STROKE_FLATTEN_DEPTH: u8 = 160;
+
+fn stroke_segments(
+    path: &BezPath,
+    ctm: Affine,
+    style: &record::StrokeSnap,
+    paint: &CanvasPaint,
+    curve_tolerance: f64,
+    deadline: &Deadline,
+) -> Result<Option<Vec<CanvasOp>>, CanvasError> {
+    let Some((width, miter_limit, dash)) = analytic_stroke_style(ctm, style, paint) else {
+        return Ok(None);
+    };
+    let make_op = |points: Vec<[f32; 2]>, polyline, closed| CanvasOp::StrokeSegments {
+        points: points.into(),
+        polyline,
+        closed,
+        width,
+        cap: style.cap,
+        join: style.join,
+        miter_limit,
+        dash,
+        paint: paint.clone(),
+    };
+    let mut ops = Vec::new();
+    let mut points = Vec::new();
+    let mut lines = Vec::new();
+    let flush = |points: &mut Vec<_>, lines: &mut Vec<_>, ops: &mut Vec<_>, closed: bool| {
+        if points.len() == 2 && !closed {
+            lines.append(points);
+        } else if points.len() >= 2 {
+            if !lines.is_empty() {
+                ops.push(make_op(std::mem::take(lines), false, false));
+            }
+            ops.push(make_op(std::mem::take(points), true, closed));
+        } else {
+            points.clear();
+        }
+    };
+    let mut current = None;
+    let mut first = None;
+    let mut remaining = MAX_SEGMENTS;
+    for element in path.elements() {
+        if remaining.is_multiple_of(256) {
+            deadline.check()?;
+        }
+        let mut append = |p: Point| -> Result<(), CanvasError> {
+            if remaining == 0 {
+                return Err(CanvasError::limit("prepare"));
+            }
+            remaining -= 1;
+            if remaining.is_multiple_of(256) {
+                deadline.check()?;
+            }
+            let point = [
+                narrow(p.x).ok_or_else(|| CanvasError::limit("prepare"))?,
+                narrow(p.y).ok_or_else(|| CanvasError::limit("prepare"))?,
+            ];
+            if points.last() != Some(&point) {
+                points.push(point);
+            }
+            Ok(())
+        };
+        match *element {
+            PathEl::MoveTo(p) => {
+                flush(&mut points, &mut lines, &mut ops, false);
+                current = Some(p);
+                first = Some(p);
+                points.push([
+                    narrow(p.x).ok_or_else(|| CanvasError::limit("prepare"))?,
+                    narrow(p.y).ok_or_else(|| CanvasError::limit("prepare"))?,
+                ]);
+            }
+            PathEl::LineTo(p) => {
+                append(p)?;
+                current = Some(p);
+            }
+            PathEl::QuadTo(p1, p2) => {
+                if let Some(p0) = current {
+                    flatten_stroke(
+                        QuadBez::new(p0, p1, p2),
+                        curve_tolerance,
+                        |q| q.p1.distance(q.p0.midpoint(q.p2)),
+                        MAX_STROKE_FLATTEN_DEPTH,
+                        &mut append,
+                    )?;
+                }
+                current = Some(p2);
+            }
+            PathEl::CurveTo(p1, p2, p3) => {
+                if let Some(p0) = current {
+                    flatten_stroke(
+                        CubicBez::new(p0, p1, p2, p3),
+                        curve_tolerance,
+                        |c| {
+                            c.p1.distance(c.p0.lerp(c.p3, 1.0 / 3.0))
+                                .max(c.p2.distance(c.p0.lerp(c.p3, 2.0 / 3.0)))
+                        },
+                        MAX_STROKE_FLATTEN_DEPTH,
+                        &mut append,
+                    )?;
+                }
+                current = Some(p3);
+            }
+            PathEl::ClosePath => {
+                if points.len() > 1 && points.first() == points.last() {
+                    points.pop();
+                }
+                flush(&mut points, &mut lines, &mut ops, true);
+                current = first;
+            }
+        }
+    }
+    flush(&mut points, &mut lines, &mut ops, false);
+    if !lines.is_empty() {
+        ops.push(make_op(lines, false, false));
+    }
+    Ok(analytic_stroke_is_disjoint(&ops, paint).then_some(ops))
+}
+
+fn analytic_stroke_style(
+    ctm: Affine,
+    style: &record::StrokeSnap,
+    paint: &CanvasPaint,
+) -> Option<(f32, f32, Option<DashPattern>)> {
+    if paint.composite != CanvasComposite::SourceOver {
+        return None;
+    }
+    let [a, b, c, d, _, _] = ctm.as_coeffs();
+    let scale = a.hypot(b);
+    let tolerance = scale * 1e-9;
+    if scale <= 0.0
+        || (c.hypot(d) - scale).abs() > tolerance
+        || (a * c + b * d).abs() > tolerance * scale
+    {
+        return None;
+    }
+    let dash = match style.dash.as_ref() {
+        [] => None,
+        [on, off] if *on > 0.0 && *off > 0.0 && (*on + *off) * scale >= 1e-3 => Some(DashPattern {
+            on: narrow(on * scale)?,
+            off: narrow(off * scale)?,
+            offset: narrow(style.dash_offset.rem_euclid(on + off) * scale)?,
+        }),
+        _ => return None,
+    };
+    let width = narrow(style.width * scale)?;
+    let miter_limit = narrow(style.miter_limit)?;
+    Some((width, miter_limit, dash))
+}
+
+/// The Bézier difference from the chord is bounded by its control points.
+fn flatten_stroke<C: ParamCurve>(
+    curve: C,
+    tolerance: f64,
+    deviation: impl Fn(&C) -> f64 + Copy,
+    depth: u8,
+    append: &mut impl FnMut(Point) -> Result<(), CanvasError>,
+) -> Result<(), CanvasError> {
+    if deviation(&curve) <= tolerance {
+        return append(curve.end());
+    }
+    if depth == 0 {
+        return Err(CanvasError::limit("prepare"));
+    }
+    let (first, second) = curve.subdivide();
+    flatten_stroke(first, tolerance, deviation, depth - 1, append)?;
+    flatten_stroke(second, tolerance, deviation, depth - 1, append)
+}
+
+/// Translucent paths must composite once at intersections. The analytic join
+/// partitions adjacent segments, so only apply it when the other segments can
+/// be proven disjoint. A bounded sweep leaves tangled paths to the fill route.
+fn analytic_stroke_is_disjoint(ops: &[CanvasOp], paint: &CanvasPaint) -> bool {
+    let translucent = paint.alpha != u8::MAX
+        || match &paint.brush {
+            CanvasBrush::Color(color) => color[3] != u8::MAX,
+            CanvasBrush::Linear { stops, .. }
+            | CanvasBrush::Radial { stops, .. }
+            | CanvasBrush::Conic { stops, .. } => stops.iter().any(|stop| stop.color[3] != u8::MAX),
+        };
+    #[derive(Clone, Copy)]
+    struct Segment {
+        path: usize,
+        ordinal: usize,
+        count: usize,
+        closed: bool,
+        bounds: [f32; 4],
+    }
+    let mut bounds = Vec::new();
+    for (path, op) in ops.iter().enumerate() {
+        let CanvasOp::StrokeSegments {
+            points,
+            polyline,
+            closed,
+            width,
+            join,
+            miter_limit,
+            ..
+        } = op
+        else {
+            continue;
+        };
+        let count = if *polyline {
+            points.len() - usize::from(!closed)
+        } else {
+            points.len() / 2
+        };
+        let endpoints = |index: usize| {
+            if *polyline {
+                (points[index], points[(index + 1) % points.len()])
+            } else {
+                (points[index * 2], points[index * 2 + 1])
+            }
+        };
+        let tangent = |index| {
+            let (a, b) = endpoints(index);
+            let x = b[0] - a[0];
+            let y = b[1] - a[1];
+            let length = x.hypot(y);
+            [x / length, y / length]
+        };
+        for ordinal in 0..count {
+            let mut extent = 1.0_f32;
+            if *polyline {
+                let direction = tangent(ordinal);
+                for other in [
+                    (ordinal > 0 || *closed).then_some((ordinal + count - 1) % count),
+                    (ordinal + 1 < count || *closed).then_some((ordinal + 1) % count),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let other = tangent(other);
+                    let dot = direction[0] * other[0] + direction[1] * other[1];
+                    if !dot.is_finite() || dot < -0.99999 {
+                        return false;
+                    }
+                    if *join == LineJoin::Miter {
+                        let ratio = (2.0 / (1.0 + dot)).sqrt();
+                        if ratio <= *miter_limit {
+                            extent = extent.max(ratio);
+                        }
+                    }
+                }
+            }
+            if translucent {
+                let (a, b) = endpoints(ordinal);
+                let margin = 0.5 * width * extent + 1.0;
+                bounds.push(Segment {
+                    path,
+                    ordinal,
+                    count,
+                    closed: *closed,
+                    bounds: [
+                        a[0].min(b[0]) - margin,
+                        a[1].min(b[1]) - margin,
+                        a[0].max(b[0]) + margin,
+                        a[1].max(b[1]) + margin,
+                    ],
+                });
+            }
+        }
+    }
+    if bounds.is_empty() {
+        return true;
+    }
+    let span = |axis| {
+        let mut low = f32::INFINITY;
+        let mut high = f32::NEG_INFINITY;
+        for segment in &bounds {
+            low = low.min(segment.bounds[axis]);
+            high = high.max(segment.bounds[axis + 2]);
+        }
+        high - low
+    };
+    let primary = usize::from(span(1) > span(0));
+    let other = 1 - primary;
+    bounds.sort_unstable_by(|a, b| a.bounds[primary].total_cmp(&b.bounds[primary]));
+    let mut active = Vec::<Segment>::new();
+    for segment in bounds {
+        active.retain(|previous| previous.bounds[primary + 2] >= segment.bounds[primary]);
+        if active.len() >= 16 {
+            return false;
+        }
+        for previous in &active {
+            let difference = segment.ordinal.abs_diff(previous.ordinal);
+            let adjacent = previous.path == segment.path
+                && matches!(
+                    ops[segment.path],
+                    CanvasOp::StrokeSegments { polyline: true, .. }
+                )
+                && (difference == 1 || (segment.closed && difference + 1 == segment.count));
+            if !adjacent
+                && previous.bounds[other + 2] >= segment.bounds[other]
+                && segment.bounds[other + 2] >= previous.bounds[other]
+            {
+                return false;
+            }
+        }
+        active.push(segment);
+    }
+    true
+}
+
 fn list_bytes(ops: &[CanvasOp], images: &[CanvasImageRef]) -> usize {
     let mut bytes = size_of::<crate::scene::CanvasBody>();
     bytes = bytes.saturating_add(size_of_val(ops));
@@ -591,6 +939,12 @@ fn list_bytes(ops: &[CanvasOp], images: &[CanvasImageRef]) -> usize {
             CanvasOp::Vector { path, asset, .. } => {
                 bytes = bytes.saturating_add(size_of_val(path.verbs.as_ref()));
                 bytes = bytes.saturating_add(size_of_val(asset.verbs.as_ref()));
+            }
+            CanvasOp::RectBatch { bounds, .. } => {
+                bytes = bytes.saturating_add(size_of_val(bounds.as_ref()));
+            }
+            CanvasOp::StrokeSegments { points, .. } => {
+                bytes = bytes.saturating_add(size_of_val(points.as_ref()));
             }
             CanvasOp::Text(text) => {
                 bytes = bytes.saturating_add(text.utf8.len());

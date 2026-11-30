@@ -24,6 +24,7 @@ export type FocusEvent = {
   onFocus?: () => void;
   onBlur?: () => void;
   onKey?: (key: string) => void;
+  onKeyUp?: (key: string) => void;
   onText?: (text: string) => void;
   onTextReplaced?: (
     text: string,
@@ -42,7 +43,7 @@ export type DragEvent = {
 };
 export type HoverEvent = { onHover?: () => void; onLeave?: () => void };
 export type SecondaryEvent = { onSecondaryClick?: () => void };
-export type ZoomEvent = { onZoom?: (scale: number) => void };
+export type ZoomEvent = { onZoom?: (scale: number, x: number, y: number) => void };
 export type GestureEvent = {
   recognizers?: RecognizerSpec;
   onLongPress?: () => void;

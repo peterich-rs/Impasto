@@ -163,6 +163,8 @@ fn timing_json(out: &mut String, timing: &FrameTiming) {
     field_f64(out, "syncMs", timing.sync_ms, false);
     field_f64(out, "recordMs", timing.record_ms, false);
     field_f64(out, "semanticsMs", timing.semantics_ms, false);
+    field_f64(out, "platformViewsMs", timing.platform_views_ms, false);
+    field_f64(out, "accessibilityMs", timing.accessibility_ms, false);
     field_f64(out, "submitMs", timing.submit_ms, false);
     field_f64(out, "presentMs", timing.present_ms, false);
     field_u64(out, "layers", u64::from(timing.layer_count), false);

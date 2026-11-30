@@ -1,6 +1,6 @@
 //! One projection of a folded semantics tree. Platform adapters only map roles.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use engine::semantics::{
     SemanticsFlags, SemanticsId, SemanticsNode, SemanticsOp, SemanticsPatch, SemanticsRole,
@@ -33,6 +33,8 @@ pub struct ProjectedNode {
 pub(crate) struct Projection {
     update: SemanticsUpdate,
     nodes: Vec<ProjectedNode>,
+    update_index: HashMap<SemanticsId, usize>,
+    projected_index: HashMap<SemanticsId, usize>,
     platform_views: Option<bool>,
 }
 
@@ -44,6 +46,8 @@ impl Projection {
                 nodes: Vec::new(),
             },
             nodes: Vec::new(),
+            update_index: HashMap::new(),
+            projected_index: HashMap::new(),
             platform_views: None,
         }
     }
@@ -60,38 +64,65 @@ impl Projection {
                 let SemanticsOp::Upsert(node) = op else {
                     return false;
                 };
-                self.update.nodes.iter().any(|old| {
-                    old.id == node.id
-                        && old.parent == node.parent
-                        && old.role == node.role
-                        && old.live == node.live
-                        && old.scroll_content == node.scroll_content
-                        && old.rect.w == node.rect.w
-                        && old.rect.h == node.rect.h
-                        && old.flags.contains(SemanticsFlags::PLATFORM_VIEW)
-                            == node.flags.contains(SemanticsFlags::PLATFORM_VIEW)
-                })
+                self.update_index
+                    .get(&node.id)
+                    .and_then(|&index| self.update.nodes.get(index))
+                    .is_some_and(|old| {
+                        old.parent == node.parent
+                            && old.role == node.role
+                            && old.live == node.live
+                            && old.scroll_content == node.scroll_content
+                            && old.rect.w == node.rect.w
+                            && old.rect.h == node.rect.h
+                            && old.flags.contains(SemanticsFlags::PLATFORM_VIEW)
+                                == node.flags.contains(SemanticsFlags::PLATFORM_VIEW)
+                    })
             });
         self.update.root = patch.root;
         self.platform_views = Some(include_platform_views);
         let mut changed = false;
+        let mut removals = HashSet::new();
         for op in &patch.ops {
             match op {
                 SemanticsOp::Upsert(node) => {
-                    if let Some(old) = self.update.nodes.iter_mut().find(|old| old.id == node.id) {
+                    if removals.remove(&node.id) {
+                        self.update.nodes.retain(|existing| existing.id != node.id);
+                        self.update_index = self
+                            .update
+                            .nodes
+                            .iter()
+                            .enumerate()
+                            .map(|(index, existing)| (existing.id, index))
+                            .collect();
+                    }
+                    if let Some(&index) = self.update_index.get(&node.id)
+                        && let Some(old) = self.update.nodes.get_mut(index)
+                    {
                         old.clone_from(node);
                     } else {
+                        let index = self.update.nodes.len();
                         self.update.nodes.push(node.clone());
+                        self.update_index.insert(node.id, index);
                     }
-                    if local && let Some(old) = self.nodes.iter_mut().find(|old| old.id == node.id)
+                    if local
+                        && let Some(&index) = self.projected_index.get(&node.id)
+                        && let Some(old) = self.nodes.get_mut(index)
                     {
                         let next = project_node(node, old.parent, old.content);
                         changed |= *old != next;
                         *old = next;
                     }
                 }
-                SemanticsOp::Remove(id) => self.update.nodes.retain(|node| node.id != *id),
+                SemanticsOp::Remove(id) => {
+                    removals.insert(*id);
+                    self.update_index.remove(id);
+                }
             }
+        }
+        if !removals.is_empty() {
+            self.update
+                .nodes
+                .retain(|node| !removals.contains(&node.id));
         }
         if let Some(order) = &patch.order {
             let ranks: HashMap<_, _> = order.iter().copied().zip(0..).collect();
@@ -100,9 +131,24 @@ impl Projection {
                 .sort_by_key(|node| ranks.get(&node.id).copied().unwrap_or(usize::MAX));
         }
         if !local {
+            self.update_index.clear();
+            self.update_index.extend(
+                self.update
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, node)| (node.id, index)),
+            );
             let nodes = project_with_platform_views(&self.update, include_platform_views);
             changed = self.nodes != nodes;
             self.nodes = nodes;
+            self.projected_index.clear();
+            self.projected_index.extend(
+                self.nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, node)| (node.id, index)),
+            );
         }
         changed.then_some(&self.nodes)
     }
@@ -329,5 +375,45 @@ mod tests {
                 .scroll_forward,
             (0.0, 40.0)
         );
+    }
+
+    #[test]
+    fn indexed_apply_handles_local_updates_and_structural_removals_with_order() {
+        let root = SemanticsId(1);
+        let mut state = Projection::new(root);
+        let mut patch = SemanticsPatch {
+            root,
+            ops: vec![
+                SemanticsOp::Upsert(node(1, None, SemanticsRole::Generic, 200.0, 200.0)),
+                SemanticsOp::Upsert(node(2, Some(1), SemanticsRole::Button, 80.0, 28.0)),
+                SemanticsOp::Upsert(node(3, Some(1), SemanticsRole::Button, 80.0, 28.0)),
+            ],
+            order: None,
+        };
+        let initial = state.apply(&patch, false).expect("initial projection");
+        assert_eq!(initial.len(), 2);
+
+        let mut moved = node(2, Some(1), SemanticsRole::Button, 80.0, 28.0);
+        moved.rect.x = 120.0;
+        moved.label = "Breakdown".into();
+        patch.ops = vec![SemanticsOp::Upsert(moved)];
+        let updated = state.apply(&patch, false).expect("local update");
+        assert_eq!(updated[0].rect.x, 120.0);
+        assert_eq!(updated[0].label, "Breakdown");
+
+        let mut added = node(4, Some(1), SemanticsRole::Button, 80.0, 28.0);
+        added.label = "New".into();
+        patch.ops = vec![
+            SemanticsOp::Remove(SemanticsId(3)),
+            SemanticsOp::Upsert(added),
+        ];
+        patch.order = Some(vec![SemanticsId(1), SemanticsId(4), SemanticsId(2)]);
+        let reordered = state.apply(&patch, false).expect("structural update");
+        assert_eq!(
+            reordered.iter().map(|node| node.id).collect::<Vec<_>>(),
+            vec![SemanticsId(4), SemanticsId(2)]
+        );
+        assert_eq!(reordered[0].label, "New");
+        assert_eq!(reordered[1].label, "Breakdown");
     }
 }

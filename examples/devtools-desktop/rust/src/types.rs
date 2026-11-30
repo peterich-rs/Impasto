@@ -118,7 +118,7 @@ pub struct Row {
     pub count: f64,
 }
 
-#[derive(ImpastoType)]
+#[derive(Default, ImpastoType)]
 pub struct RowSlice {
     pub total: u32,
     pub rows: Vec<Row>,

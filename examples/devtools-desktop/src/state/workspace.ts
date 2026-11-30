@@ -1,6 +1,7 @@
 import { createContext, createMemo, createSignal, createTrackedEffect, onCleanup, untrack, useContext } from "solid-js";
 import { pickFiles, saveFile } from "@impasto/file-system";
 import { setString } from "@impasto/clipboard";
+import { scene } from "@impasto/solid-renderer";
 import type { FieldController } from "@impasto/solid-ui";
 import * as core from "@app/devtools-core";
 import { streamTicks } from "./core";
@@ -15,18 +16,37 @@ export function formatCadence(stats: core.FrameStats | undefined): string {
   return `${stats.presentRateHz.toFixed(1)}/s`;
 }
 
+type Preferences = {
+  inspectorWidth?: number; consoleHeight?: number; theme?: string; editor?: string;
+  filters?: Record<string, string>;
+};
+export type MenuAction = { label: string; run: () => void };
+
 export function createWorkspace() {
+  let preferences: Preferences = {};
+  try { preferences = JSON.parse(core.loadPreferences()) ?? {}; } catch {}
+  const dimension = (value: unknown, fallback: number, min: number, max: number) =>
+    typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
+  const [consoleHeight, setConsoleHeight] = createSignal(dimension(preferences.consoleHeight, 225, 110, 360));
+  const [filters, setFilters] = createSignal(preferences.filters && typeof preferences.filters === "object" ? preferences.filters : {});
+  const [menu, setMenu] = createSignal<{ point: { x: number; y: number }; actions: MenuAction[] }>();
+  function showMenu(actions: MenuAction[], point = scene.pointerPosition()) {
+    if (actions.length) setMenu({ point, actions });
+  }
+  function dismissMenu() { setMenu(undefined); }
+  const copyTargets = new Map<string, () => string | undefined>();
+  let activeCopyScope = "";
   const [notice, setNotice] = createSignal("");
   const [page, setPage] = createSignal<Page>("overview");
   const [intent, setIntent] = createSignal<NavigationIntent>({ kind: "overview" });
   const [consoleIntent, setConsoleIntent] = createSignal<Extract<NavigationIntent, { kind: "console" }>>();
   const [inspector, showInspector] = createSignal(true);
-  const [inspectorWidth, setInspectorWidth] = createSignal(339);
+  const [inspectorWidth, setInspectorWidth] = createSignal(dimension(preferences.inspectorWidth, 339, 235, 630));
   const [drawer, showDrawer] = createSignal(false);
   const [frameTab, setFrameTab] = createSignal("breakdown");
-  const appearance = core.preferredAppearance();
+  const appearance = preferences.theme ?? core.preferredAppearance();
   const [theme, setTheme] = createSignal<"system" | "dark" | "light">(appearance === "dark" || appearance === "light" ? appearance : "system");
-  const [editor, setEditor] = createSignal<"vscode" | "cursor" | "zed">("vscode");
+  const [editor, setEditor] = createSignal<"vscode" | "cursor" | "zed">(preferences.editor === "cursor" || preferences.editor === "zed" ? preferences.editor : "vscode");
   const [command, setCommand] = createSignal(false);
   const [overlay, setOverlay] = createSignal<core.Overlay>({ pickMode: false, repaintRainbow: false, layoutScan: false });
   const [sampling, setSampling] = createSignal(false);
@@ -44,6 +64,18 @@ export function createWorkspace() {
   const sessions = createMemo(() => { stream.targetsRev(); return untrack(tick)?.targets ?? []; });
   const session = createMemo(() => { stream.sessionRev(); return untrack(tick)?.session; });
   const capabilities = createMemo(() => { stream.sessionRev(); return untrack(tick)?.capabilities ?? []; });
+  let preferenceTimer: ReturnType<typeof setTimeout> | undefined;
+  let previousPreferences = "";
+  createTrackedEffect(() => {
+    const next = JSON.stringify({ inspectorWidth: inspectorWidth(), consoleHeight: consoleHeight(),
+      theme: theme(), editor: editor(), filters: filters() });
+    if (preferenceTimer !== undefined) clearTimeout(preferenceTimer);
+    if (previousPreferences === next) return;
+    previousPreferences = next;
+    preferenceTimer = setTimeout(() => { void run(() => core.savePreferences(next)); }, 180);
+  });
+  onCleanup(() => { if (preferenceTimer !== undefined) clearTimeout(preferenceTimer); });
+
   const current = createMemo(() => tick()?.targetId ?? undefined);
   const inspectingSelf = createMemo(() => live() && !!tick()?.inspectingSelf);
   const hitchLabel = createMemo(() => {
@@ -64,6 +96,7 @@ export function createWorkspace() {
   }
 
   const nav = navigation(next => {
+    dismissMenu();
     if (next.kind === "console") {
       setConsoleIntent(next);
       showDrawer(true);
@@ -73,6 +106,7 @@ export function createWorkspace() {
     if (next.kind === "view" && next.highlight && live()) void updateOverlay({ highlightNode: next.nodeId });
     if ((next.kind === "frame" && next.frameId) || (next.kind === "view" && next.nodeId) ||
         (next.kind === "network" && next.token)) showInspector(true);
+    activeCopyScope = next.kind;
     setIntent(next);
     setPage(next.kind);
   });
@@ -188,6 +222,23 @@ export function createWorkspace() {
     else await core.traceStart(recordDetail(), true, recordDetail() === "detailed");
   }
 
+  function bindCopy(scope: string, target: () => string | undefined) {
+    copyTargets.set(scope, target);
+    onCleanup(() => { if (copyTargets.get(scope) === target) copyTargets.delete(scope); });
+  }
+  function copy(text: string, name?: string) {
+    return run(() => { setString(text); setNotice(name ? `Copied ${name}` : "Copied to clipboard"); });
+  }
+  function copySelected() {
+    const selected = copyTargets.get(activeCopyScope)?.() ?? copyTargets.get(page())?.();
+    if (selected) void copy(selected);
+  }
+  function preference(key: string, fallback: string) {
+    const saved = filters()[key];
+    const [value, setValue] = createSignal(typeof saved === "string" ? saved : fallback);
+    return [value, (next: string) => { setValue(next); setFilters(old => ({ ...old, [key]: next })); }] as const;
+  }
+
   function openSource(path: string, line: number, column: number) {
     void run(() => core.openSourceInEditor(path, line, column, editor()));
   }
@@ -198,12 +249,19 @@ export function createWorkspace() {
     inspectorWidth, setInspectorWidth, frameTab, setFrameTab, theme, setTheme, editor, setEditor, command, setCommand,
     overlay, updateOverlay, sampling, setSampling, recordDetail, setRecordDetail, record,
     busy, attach, artifact, bindSearch, focusSearch: () => search()?.focus(), frameStep,
+    framesInTime: (start: number, end: number) => {
+      const first = core.frameNearTime(start);
+      const last = core.frameNearTime(end);
+      if (first && last) nav.go({ kind: "frame", frameId: last, range: [first, last] });
+    },
     stepFrame: (delta: number) => setFrameStep(value => value + delta), run, openSource,
     openArtifact: () => run(openArtifact),
     saveTrace: (id: string) => run(() => save(core.stagePftraceExport(id), "capture.pftrace", "pftrace")),
     saveSession: (format: "zip" | "gzip" = "zip") => run(() => save(core.stageSessionExport(format),
       format === "zip" ? "session.impasto-devtools.zip" : "capture.impasto-session", format === "zip" ? "zip" : "impasto-session")),
-    copy: (text: string) => run(() => { setString(text); setNotice("Copied to clipboard"); }),
+    saveFile: (stage: Promise<string>, name: string, extension: string) => run(() => save(stage, name, extension)),
+    copy, bindCopy, copySelected, setCopyScope: (scope: string) => { activeCopyScope = scope; },
+    preference, consoleHeight, setConsoleHeight, menu, showMenu, dismissMenu,
     togglePause: () => run(() => core.setPaused(!tick()?.paused)),
   };
 }

@@ -5,10 +5,9 @@ use engine::scene::{BoxShadow, ColorStop, CornerShape, Gradient, RectPaint};
 use super::*;
 use crate::{compositor::extent, surface::read_rgba};
 
-mod benchmark;
+use super::harness as benchmark;
 mod p1;
 mod p3;
-mod wave;
 
 fn capture(
     raster: &mut Rasterizer,
@@ -22,7 +21,7 @@ fn capture(
     raster.render_rgba(size).unwrap()
 }
 
-fn gradient() -> Gradient {
+pub(super) fn gradient() -> Gradient {
     Gradient::Linear {
         start: [0.0, 0.0],
         end: [1.0, 0.0],
@@ -33,7 +32,7 @@ fn gradient() -> Gradient {
     }
 }
 
-fn rounded(rect: [f32; 4], radius: f32) -> Command {
+pub(super) fn rounded(rect: [f32; 4], radius: f32) -> Command {
     let [x, y, w, h] = rect;
     Command::PushClip {
         x,
@@ -44,7 +43,7 @@ fn rounded(rect: [f32; 4], radius: f32) -> Command {
     }
 }
 
-fn shadowed(bounds: [f32; 4]) -> Command {
+pub(super) fn shadowed(bounds: [f32; 4]) -> Command {
     let mut command = rect(bounds, [255, 0, 0, 255]);
     if let Command::Rect { box_shadows, .. } = &mut command {
         *box_shadows = Arc::from([BoxShadow {
@@ -114,7 +113,11 @@ fn mixed_rectangles_keep_shadow_and_fill_order_in_one_pass() {
     assert!(warm.vertex_bytes <= cold.vertex_bytes);
 }
 
-fn output(gpu: &crate::Gpu, format: wgpu::TextureFormat, size: PixelSize) -> wgpu::Texture {
+pub(super) fn output(
+    gpu: &crate::Gpu,
+    format: wgpu::TextureFormat,
+    size: PixelSize,
+) -> wgpu::Texture {
     gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("test surface"),
         size: extent([size.width, size.height]),
@@ -127,8 +130,7 @@ fn output(gpu: &crate::Gpu, format: wgpu::TextureFormat, size: PixelSize) -> wgp
     })
 }
 
-#[test]
-fn srgb_format_fallback_encodes_gamma() {
+pub(super) fn srgb_format_fallback_encodes_gamma() {
     let Some(mut raster) = headless(FontLibrary::new()) else {
         return;
     };
@@ -149,8 +151,7 @@ fn srgb_format_fallback_encodes_gamma() {
     );
 }
 
-#[test]
-fn asymmetric_continuous_corners_agree_in_paint_and_clip() {
+pub(super) fn asymmetric_continuous_corners_agree_in_paint_and_clip() {
     let Some(mut raster) = headless(FontLibrary::new()) else {
         return;
     };
@@ -194,8 +195,7 @@ fn asymmetric_continuous_corners_agree_in_paint_and_clip() {
     assert_eq!(pixel(&shape, 28, 6, 20)[3], 255);
 }
 
-#[test]
-fn rounded_shadow_matches_two_dimensional_reference() {
+pub(super) fn rounded_shadow_matches_two_dimensional_reference() {
     let Some(mut raster) = headless(FontLibrary::new()) else {
         return;
     };
@@ -367,7 +367,7 @@ fn rounded_clips_stay_in_the_root_pass_until_the_fifth_clip() {
     }
 }
 
-fn path(rect: [f32; 4]) -> CanvasPath {
+pub(super) fn path(rect: [f32; 4]) -> CanvasPath {
     let [x, y, w, h] = rect;
     CanvasPath {
         fill: FillRule::EvenOdd,
@@ -381,7 +381,7 @@ fn path(rect: [f32; 4]) -> CanvasPath {
     }
 }
 
-fn fill_path(path: CanvasPath, color: [u8; 4], composite: CanvasComposite) -> CanvasOp {
+pub(super) fn fill_path(path: CanvasPath, color: [u8; 4], composite: CanvasComposite) -> CanvasOp {
     CanvasOp::Fill {
         path,
         paint: CanvasPaint {
@@ -392,7 +392,7 @@ fn fill_path(path: CanvasPath, color: [u8; 4], composite: CanvasComposite) -> Ca
     }
 }
 
-fn canvas(ops: Vec<CanvasOp>, width: f32, height: f32) -> Command {
+pub(super) fn canvas(ops: Vec<CanvasOp>, width: f32, height: f32) -> Command {
     Command::Canvas {
         x: 0.0,
         y: 0.0,
@@ -437,6 +437,61 @@ fn consecutive_meshes_resolve_once_and_reuse_picture_geometry() {
     assert_eq!(raster.stats.picture_reused, 1);
     assert_eq!(raster.stats.render.buffers_created, 0);
     assert_eq!(raster.stats.render.bind_groups_created, 0);
+}
+
+#[test]
+fn independent_concave_canvases_share_one_multisample_resolve() {
+    let Some(mut raster) = headless(FontLibrary::new()) else {
+        return;
+    };
+    let concave = CanvasPath {
+        fill: FillRule::NonZero,
+        verbs: Arc::from([
+            PathVerb::Move(0.0, 0.0),
+            PathVerb::Line(16.0, 0.0),
+            PathVerb::Line(16.0, 6.0),
+            PathVerb::Line(6.0, 6.0),
+            PathVerb::Line(6.0, 16.0),
+            PathVerb::Line(0.0, 16.0),
+            PathVerb::Close,
+        ]),
+    };
+    let draw = |x, color| {
+        let mut command = canvas(
+            vec![fill_path(
+                concave.clone(),
+                color,
+                CanvasComposite::SourceOver,
+            )],
+            16.0,
+            16.0,
+        );
+        if let Command::Canvas { x: offset, .. } = &mut command {
+            *offset = x;
+        }
+        command
+    };
+    let scene = tree(
+        1,
+        [
+            draw(1.0, [255, 0, 0, 255]),
+            draw(9.0, [0, 255, 0, 255]),
+            draw(28.0, [0, 0, 255, 255]),
+        ],
+    );
+    raster.submit_layers(&scene, 1.0, |_| None).unwrap();
+    let pixels = raster.render_rgba(PixelSize::new(48, 20)).unwrap();
+    assert_eq!(pixel(&pixels, 48, 3, 3), [255, 0, 0, 255]);
+    assert_eq!(pixel(&pixels, 48, 11, 3), [0, 255, 0, 255]);
+    assert_eq!(pixel(&pixels, 48, 30, 3), [0, 0, 255, 255]);
+    assert_eq!(pixel(&pixels, 48, 36, 12), [0; 4]);
+    assert_eq!(
+        raster.stats.render.offscreen_passes, 1,
+        "{:?}",
+        raster.stats.render
+    );
+    assert_eq!(raster.stats.render.passes, 2);
+    assert_eq!(raster.stats.render.canvas_msaa_passes, 1);
 }
 
 #[test]
@@ -628,6 +683,43 @@ fn local_backdrop_reuses_buckets_without_sampling_old_pixels() {
 }
 
 #[test]
+fn disjoint_backdrop_reads_keep_earlier_draws_in_painter_order() {
+    let Some(mut raster) = headless(FontLibrary::new()) else {
+        return;
+    };
+    let blur = |x| Command::PushBackdropBlur {
+        x,
+        y: 12.0,
+        w: 28.0,
+        h: 32.0,
+        sigma: 3.0,
+    };
+    let pixels = capture(
+        &mut raster,
+        1,
+        vec![
+            Command::Fill {
+                color: [14, 21, 34, 255],
+            },
+            rect([9.0, 0.0, 15.0, 64.0], [255; 4]),
+            blur(16.0),
+            Command::Pop,
+            rect([45.0, 16.0, 15.0, 24.0], [217, 53, 80, 255]),
+            blur(90.0),
+            Command::Pop,
+        ],
+        PixelSize::new(128, 64),
+    );
+    assert_eq!(raster.stats.render.main_passes, 2);
+    assert!(
+        pixel(&pixels, 128, 24, 22)[0] > 80,
+        "the first blur read earlier paint"
+    );
+    assert_eq!(pixel(&pixels, 128, 51, 22), [217, 53, 80, 255]);
+    assert_eq!(pixel(&pixels, 128, 100, 22), [14, 21, 34, 255]);
+}
+
+#[test]
 fn dense_mask_glyphs_share_a_draw_and_coalesce_uploads() {
     let fonts = FontLibrary::new();
     let mut shaper = ParleyShaper::new(fonts.clone());
@@ -661,7 +753,7 @@ fn dense_mask_glyphs_share_a_draw_and_coalesce_uploads() {
     assert!((1..2048 * 64).contains(&stats.render.atlas_upload_bytes));
 }
 
-fn bench_text(
+pub(super) fn bench_text(
     shaper: &mut ParleyShaper,
     text: Arc<str>,
     size: f32,
@@ -689,250 +781,6 @@ fn bench_text(
         color: [255; 4],
         span_paints: spans.iter().map(engine::scene::TextSpan::paint).collect(),
     }
-}
-
-#[test]
-#[ignore = "GPU microbenchmark"]
-fn bench_scroll_1000_cards() {
-    bench_card_scroll(1_000, 10.0);
-}
-
-#[test]
-#[ignore = "GPU microbenchmark"]
-fn bench_scroll_10000_cards() {
-    bench_card_scroll(10_000, 100.0);
-}
-
-fn bench_card_scroll(count: u16, scroll_per_frame: f32) {
-    let fonts = FontLibrary::new();
-    let mut shaper = ParleyShaper::new(fonts.clone());
-    assert!(shaper.register("Sans", ROBOTO));
-    let text = bench_text(&mut shaper, Arc::from("Card"), 14.0, 140.0, false);
-    let mut commands = Vec::new();
-    for index in 0..count {
-        commands.push(Command::PushTransform {
-            translate_x: f32::from(index % 4) * 160.0,
-            translate_y: f32::from(index / 4) * 60.0,
-            rotate_rad: 0.0,
-            scale_x: 1.0,
-            scale_y: 1.0,
-        });
-        let mut card = shadowed([0.0, 0.0, 140.0, 54.0]);
-        if let Command::Rect {
-            gradient: brush,
-            corner_radius,
-            stroke_width,
-            stroke_color,
-            ..
-        } = &mut card
-        {
-            *brush = Some(gradient());
-            *corner_radius = 7.0;
-            *stroke_width = 1.0;
-            *stroke_color = [190, 200, 220, 255];
-        }
-        commands.extend([
-            card,
-            rounded([0.0, 0.0, 140.0, 54.0], 7.0),
-            Command::Image {
-                x: 100.0,
-                y: 8.0,
-                w: 28.0,
-                h: 28.0,
-                source: Arc::from("avatar"),
-                mode: ContentMode::Fill,
-                required: true,
-            },
-            text.clone(),
-            Command::Pop,
-            Command::Pop,
-        ]);
-    }
-    let commands: Arc<[Command]> = commands.into();
-    let mut raster = benchmark::headless(fonts);
-    benchmark::run(
-        &mut raster,
-        &format!("scroll_{count}_cards"),
-        120,
-        PixelSize::new(640, 720),
-        |frame| {
-            let mut scene = tree(1, Arc::clone(&commands));
-            scene.root = LayerId(1);
-            scene.layers[0].parent = Some(scene.root);
-            scene.layers.push(Layer {
-                kind: LayerKind::Offset {
-                    x: 0.0,
-                    y: -(frame as f32) * scroll_per_frame,
-                },
-                parent: None,
-                first_child: Some(LayerId(0)),
-                next: None,
-            });
-            scene
-        },
-    );
-}
-
-#[test]
-#[ignore = "GPU microbenchmark"]
-fn bench_dense_text_wall() {
-    let fonts = FontLibrary::new();
-    let mut shaper = ParleyShaper::new(fonts.clone());
-    assert!(shaper.register("Sans", ROBOTO));
-    let mut text: String = (0x4e00..0x4e00 + 500).filter_map(char::from_u32).collect();
-    text.push_str(" abcdefghijklmnopqrstuvwxyz 🌈🧑🏽‍💻❤️🎨");
-    let text: Arc<str> = text.into();
-    let mut raster = benchmark::headless(fonts);
-    benchmark::run(
-        &mut raster,
-        "dense_text_wall",
-        30,
-        PixelSize::new(800, 680),
-        |frame| {
-            let command = bench_text(
-                &mut shaper,
-                Arc::clone(&text),
-                20.0 + (frame % 8) as f32,
-                784.0,
-                true,
-            );
-            tree(u64::from(frame), [command])
-        },
-    );
-}
-
-#[test]
-#[ignore = "3x GPU glyph atlas workload"]
-fn bench_cjk_atlas_scroll_3x() {
-    let fonts = FontLibrary::new();
-    let mut shaper = ParleyShaper::new(fonts.clone());
-    assert!(shaper.register("Sans", ROBOTO));
-    let text: String = (0x4e00..0x5600).filter_map(char::from_u32).collect();
-    let commands = Arc::from([bench_text(&mut shaper, text.into(), 14.0, 300.0, false)]);
-    let mut raster = headless(fonts).unwrap();
-    let gpu = raster.device.as_ref().unwrap().gpu.clone();
-    let pixels = PixelSize::new(900, 1800);
-    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let output = output(&gpu, format, pixels).create_view(&Default::default());
-    let mut uploads = 0;
-    let mut evictions = 0;
-    let mut reclaim = 0;
-    let mut live_entries = 0;
-    for step in 0..24u16 {
-        let mut scene = tree(1, Arc::clone(&commands));
-        scene.root = LayerId(1);
-        scene.layers[0].parent = Some(scene.root);
-        scene.layers.push(Layer {
-            kind: LayerKind::Offset {
-                x: 0.0,
-                y: -f32::from(step) * 24.5,
-            },
-            parent: None,
-            first_child: Some(LayerId(0)),
-            next: None,
-        });
-        raster.submit_layers(&scene, 3.0, |_| None).unwrap();
-        raster.encode_and_submit(&output, format, pixels).unwrap();
-        let atlas = raster.submit_stats().atlas;
-        uploads += atlas.uploads;
-        evictions += atlas.evictions;
-        reclaim += atlas.region_reclaims;
-        live_entries = atlas.entries;
-    }
-    println!(
-        "CJK 3x atlas uploads={uploads} entries={live_entries} evictions={evictions} region_reclaims={reclaim}"
-    );
-    assert_ne!(uploads, 0);
-}
-
-#[test]
-#[ignore = "GPU microbenchmark"]
-fn bench_backdrop_blur_overlays() {
-    let mut raster = benchmark::headless(FontLibrary::new());
-    benchmark::run(
-        &mut raster,
-        "backdrop_blur_overlays",
-        60,
-        PixelSize::new(800, 600),
-        |frame| {
-            let mut commands = vec![Command::Fill {
-                color: [44, 60, 90, 255],
-            }];
-            for index in 0..20u16 {
-                commands.push(rect(
-                    [f32::from(index) * 45.0 - frame as f32, 0.0, 20.0, 600.0],
-                    [180, 100, 50, 255],
-                ));
-            }
-            for index in 0..3u16 {
-                let [x, y, w, h] = [
-                    80.0 + f32::from(index) * 160.0,
-                    80.0 + f32::from(index) * 130.0,
-                    240.0,
-                    120.0,
-                ];
-                commands.extend([
-                    rounded([x, y, w, h], 16.0),
-                    Command::PushBackdropBlur {
-                        x,
-                        y,
-                        w,
-                        h,
-                        sigma: 9.0,
-                    },
-                    rect([x, y, w, h], [255, 255, 255, 50]),
-                    Command::Pop,
-                    Command::Pop,
-                ]);
-            }
-            tree(u64::from(frame), commands)
-        },
-    );
-}
-
-#[test]
-#[ignore = "GPU microbenchmark"]
-fn bench_canvas_500_paths() {
-    let mut raster = benchmark::headless(FontLibrary::new());
-    benchmark::run(
-        &mut raster,
-        "canvas_500_paths",
-        60,
-        PixelSize::new(720, 480),
-        |frame| {
-            let mut ops = vec![CanvasOp::Clip {
-                path: path([20.0, 20.0, 650.0, 400.0]),
-            }];
-            ops.extend((0..500u16).map(|index| {
-                let y = f32::from(index % 125) * 3.0 + 20.0;
-                let shift = (frame / 10) as f32;
-                let curve = CanvasPath {
-                    fill: FillRule::NonZero,
-                    verbs: Arc::from([
-                        PathVerb::Move(20.0, y),
-                        PathVerb::Cubic(160.0, y - shift, 440.0, y + 8.0, 660.0, y),
-                        PathVerb::Line(660.0, y + 2.0),
-                        PathVerb::Line(20.0, y + 2.0),
-                        PathVerb::Close,
-                    ]),
-                };
-                let mode = match index % 101 {
-                    99 => CanvasComposite::Screen,
-                    100 => CanvasComposite::Lighter,
-                    _ => CanvasComposite::SourceOver,
-                };
-                fill_path(curve, [70, 100, 220, 128], mode)
-            }));
-            ops.push(CanvasOp::Clear {
-                x: 5.0,
-                y: 5.0,
-                w: 30.0,
-                h: 30.0,
-                ctm: crate::compiler::IDENTITY,
-            });
-            tree(u64::from(frame / 10), [canvas(ops, 720.0, 480.0)])
-        },
-    );
 }
 
 #[test]
@@ -1557,8 +1405,7 @@ fn cold_static_and_rotated_text_use_masks_across_dprs() {
     }
 }
 
-#[test]
-fn display_p3_output_maps_linear_srgb_and_preserves_p3_gradient_stops() {
+pub(super) fn display_p3_output_maps_linear_srgb_and_preserves_p3_gradient_stops() {
     let Some(mut raster) = headless(FontLibrary::new()) else {
         return;
     };
@@ -1614,8 +1461,7 @@ fn display_p3_output_maps_linear_srgb_and_preserves_p3_gradient_stops() {
     assert!(wide[0] >= 254 && wide[1] <= 4 && wide[2] <= 4, "{wide:?}");
 }
 
-#[test]
-fn declarative_scroll_bindings_render_identical_pixels_on_ui_and_raster() {
+pub(super) fn declarative_scroll_bindings_render_identical_pixels_on_ui_and_raster() {
     use engine::motion::{AnimProp, Easing, Tween};
     use engine::scene::{
         Extrapolate, PiecewiseColorMap, PiecewiseMap, ScrollCurve, ScrollSource, ScrollTargetProp,
@@ -1636,6 +1482,7 @@ fn declarative_scroll_bindings_render_identical_pixels_on_ui_and_raster() {
     tree.set_size(root, 80.0, 80.0).unwrap();
     let scroll = tree.scroll().unwrap();
     tree.set_max_size(scroll, 80.0, 80.0).unwrap();
+    tree.set_radius(scroll, 8.0).unwrap();
     tree.add_child(root, scroll).unwrap();
     let list = tree.view().unwrap();
     tree.add_child(scroll, list).unwrap();

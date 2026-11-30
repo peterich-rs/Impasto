@@ -17,8 +17,6 @@ use super::values::{
 };
 use super::{Declaration, Property, Style, StyleError};
 
-const SYNTAX_VERSION: u32 = 1;
-
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "style-binary", derive(serde::Serialize, serde::Deserialize))]
 struct ClassRule {
@@ -149,12 +147,6 @@ const FOCUS: u32 = 1 << 7;
 const ACTIVE: u32 = 1 << 8;
 const DISABLED: u32 = 1 << 9;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct CacheKey {
-    version: u32,
-    text: Arc<str>,
-}
-
 struct CacheEntry {
     parsed: Arc<ParsedClass>,
     bytes: usize,
@@ -165,14 +157,14 @@ struct CacheEntry {
 /// and the stored rules, not the whole tree.
 #[derive(Debug)]
 pub struct ClassCache {
-    map: LruCache<CacheKey, CacheEntry>,
+    map: LruCache<Arc<str>, CacheEntry, rustc_hash::FxBuildHasher>,
     bytes: usize,
     max_bytes: usize,
 }
 
 impl Default for ClassCache {
     fn default() -> Self {
-        Self::new(256, 256 * 1024)
+        Self::new(4096, 4 * 1024 * 1024)
     }
 }
 
@@ -180,36 +172,28 @@ impl ClassCache {
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         let cap = NonZeroUsize::new(max_entries.max(1)).unwrap_or(NonZeroUsize::MIN);
         Self {
-            map: LruCache::new(cap),
+            map: LruCache::with_hasher(cap, rustc_hash::FxBuildHasher),
             bytes: 0,
             max_bytes: max_bytes.max(1),
         }
     }
 
     pub fn contains(&self, class_text: &str) -> bool {
-        let key = CacheKey {
-            version: SYNTAX_VERSION,
-            text: Arc::from(class_text),
-        };
-        self.map.contains(&key)
+        self.map.contains(class_text)
     }
 
     pub fn get(&mut self, class_text: &str) -> Result<Arc<ParsedClass>, StyleError> {
         if class_text.len() > CLASS_BYTE_LIMIT {
             return Err(StyleError::ClassTooLong { node: None });
         }
-        let key = CacheKey {
-            version: SYNTAX_VERSION,
-            text: Arc::from(class_text),
-        };
-        if let Some(found) = self.map.get(&key) {
+        if let Some(found) = self.map.get(class_text) {
             return Ok(Arc::clone(&found.parsed));
         }
         let parsed = Arc::new(parse_class(class_text)?);
         let bytes = class_text.len().saturating_add(parsed.bytes);
         self.bytes = self.bytes.saturating_add(bytes);
         if let Some((_, removed)) = self.map.push(
-            key,
+            Arc::from(class_text),
             CacheEntry {
                 parsed: Arc::clone(&parsed),
                 bytes,

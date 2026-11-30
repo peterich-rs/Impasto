@@ -93,7 +93,7 @@ impl Tree {
             return Ok(());
         }
         self.stage_repaint(id, super::RepaintReason::TEXT_CONTENT);
-        self.mark_semantics_chain(id);
+        self.mark_semantics_text(id);
         self.queue_text_measure(id);
         Ok(())
     }
@@ -166,7 +166,7 @@ impl Tree {
                 Ok(())
             }
             RunDirty::Measure => {
-                self.mark_semantics_chain(id);
+                self.mark_semantics_text(id);
                 self.touch_measure(id)
             }
         }
@@ -604,6 +604,16 @@ impl Tree {
     ) -> Result<crate::scene::CanvasList, crate::canvas::CanvasError> {
         self.open_measure();
         crate::canvas::prepare(recording, &mut *self.shaper, deadline)
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn prepare_reusable_canvas(
+        &mut self,
+        recorder: &mut crate::canvas::Recorder<'_>,
+        deadline: &crate::canvas::Deadline,
+    ) -> Result<crate::scene::CanvasList, crate::canvas::CanvasError> {
+        self.open_measure();
+        recorder.prepare(&mut *self.shaper, deadline)
     }
 
     /// Same shaper `layout` used for this tree.

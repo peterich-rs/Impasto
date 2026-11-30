@@ -92,13 +92,23 @@ impl Tree {
         self.canvas_geometry_epoch
     }
 
-    pub(super) fn canvas_geometry_changed(&mut self) {
+    pub(in crate::tree) fn canvas_geometry_changed(&mut self) {
         self.canvas_geometry_epoch = self.canvas_geometry_epoch.wrapping_add(1);
     }
 
     /// True when the content box cannot contribute pixels in the surface or
     /// a paint clip. Rounded clips use their enclosing rectangle.
     pub fn canvas_is_offscreen(&self, id: NodeId) -> bool {
+        self.canvas_outside(id, false)
+    }
+
+    /// Includes a small scroll buffer and the full range of active compositor tracks.
+    #[cfg(feature = "js")]
+    pub(crate) fn canvas_should_defer(&self, id: NodeId) -> bool {
+        self.canvas_outside(id, true)
+    }
+
+    fn canvas_outside(&self, id: NodeId, prepare_scroll: bool) -> bool {
         let Some(node) = self.get(id) else {
             return true;
         };
@@ -131,17 +141,42 @@ impl Tree {
 
         let (mut x, mut y) = self.origin;
         let mut clips = Vec::new();
+        let mut reach = [0.0_f32; 4];
         if self.window.0 > 0.0 && self.window.1 > 0.0 {
-            clips.push(PaintClip {
-                x: 0.0,
-                y: 0.0,
-                w: self.window.0,
-                h: self.window.1,
-            });
+            clips.push((
+                PaintClip {
+                    x: 0.0,
+                    y: 0.0,
+                    w: self.window.0,
+                    h: self.window.1,
+                },
+                reach,
+                prepare_scroll,
+            ));
         } else if let Some((w, h)) = self.viewport {
-            clips.push(PaintClip { x, y, w, h });
+            clips.push((PaintClip { x, y, w, h }, reach, prepare_scroll));
         }
-        for (_, ancestor) in path.into_iter().rev() {
+        for (ancestor_id, ancestor) in path.into_iter().rev() {
+            let mut moving_x = false;
+            let mut moving_y = false;
+            if prepare_scroll {
+                use crate::motion::AnimProp;
+                for motion in self
+                    .motions
+                    .iter()
+                    .filter(|motion| motion.node == ancestor_id)
+                {
+                    match motion.prop {
+                        AnimProp::ScrollX => moving_x = true,
+                        AnimProp::ScrollY => moving_y = true,
+                        AnimProp::TranslateX
+                        | AnimProp::TranslateY
+                        | AnimProp::Rotate
+                        | AnimProp::Scale => return false,
+                        _ => {}
+                    }
+                }
+            }
             let effect = paint_kind(ancestor);
             x += ancestor.x;
             y += ancestor.y;
@@ -154,28 +189,57 @@ impl Tree {
                 break;
             }
             if effect.clip || effect.scroll {
-                clips.push(PaintClip {
-                    x,
-                    y,
-                    w: ancestor.w,
-                    h: ancestor.h,
-                });
+                clips.push((
+                    PaintClip {
+                        x,
+                        y,
+                        w: ancestor.w,
+                        h: ancestor.h,
+                    },
+                    reach,
+                    prepare_scroll && effect.scroll,
+                ));
             }
             if effect.scroll {
                 let (dx, dy) = ancestor.scroll_paint();
+                if moving_x || moving_y {
+                    let limits = self.scroll_limits(ancestor_id);
+                    if moving_x {
+                        reach[0] += (dx - limits.0).min(0.0);
+                        reach[2] += dx.max(0.0);
+                    }
+                    if moving_y {
+                        let [low, high] = self
+                            .list_compositor_windows
+                            .get(&ancestor_id)
+                            .and_then(Option::as_ref)
+                            .map_or([0.0, limits.1], |window| window.bounds);
+                        reach[1] += (dy - high).min(0.0);
+                        reach[3] += (dy - low).max(0.0);
+                    }
+                }
                 x -= dx;
                 y -= dy;
             }
         }
         // Allow for a fractional clip edge sharing a device pixel.
         let edge = self.pixel_scale().recip().max(1.0);
-        clips.iter().any(|clip| {
+        clips.into_iter().any(|(clip, prefix, buffer)| {
+            let (margin_x, margin_y) = if buffer {
+                (clip.w * 0.125, clip.h * 0.125)
+            } else {
+                (0.0, 0.0)
+            };
+            let left = reach[0] - prefix[0] - edge - margin_x;
+            let top = reach[1] - prefix[1] - edge - margin_y;
+            let right = reach[2] - prefix[2] + edge + margin_x;
+            let bottom = reach[3] - prefix[3] + edge + margin_y;
             outside(
-                Some(*clip),
-                x + node.content_x - edge,
-                y + node.content_y - edge,
-                node.content_w + 2.0 * edge,
-                node.content_h + 2.0 * edge,
+                Some(clip),
+                x + node.content_x + left,
+                y + node.content_y + top,
+                node.content_w + right - left,
+                node.content_h + bottom - top,
             )
         })
     }
@@ -634,8 +698,12 @@ impl Tree {
             .is_some_and(|value| value.effects)
     }
 
-    fn picture_fresh(&self, id: NodeId) -> bool {
-        self.pictures.contains_key(&id) && !self.is_repaint_dirty(id)
+    fn picture_fresh(&self, id: NodeId, origin: (f32, f32)) -> bool {
+        !self.is_repaint_dirty(id)
+            && self
+                .pictures
+                .get(&id)
+                .is_some_and(|picture| picture.origin == origin)
     }
 
     fn capture(
@@ -734,6 +802,7 @@ impl Tree {
         if !dirty
             && let Some(matched) = self.runs.get(&scope.owner).and_then(|runs| runs.get(index))
             && matched.id == picture_id
+            && matched.origin == scope.base
             && matched.commands().as_ref() == captured.as_slice()
         {
             self.adopt_picture(Arc::clone(matched));
@@ -856,7 +925,7 @@ impl Tree {
         self.push_layer(id, crate::scene::LayerKind::Offset { x: abs.0, y: abs.1 });
         let picture_index = self.layers.pictures.len();
         let layer_index = self.layers.layers.len();
-        if !self.picture_fresh(id) {
+        if !self.picture_fresh(id, (0.0, 0.0)) {
             self.fill_owner(id, abs);
         } else if let Some(picture) = self.pictures.get(&id).cloned() {
             self.adopt_picture(picture);

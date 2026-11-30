@@ -31,6 +31,19 @@ pub(crate) fn scene_f32(value: f64) -> f32 {
     }
 }
 
+/// Converts AppKit's wheel delta to scene points, with positive scrolling down.
+pub(crate) fn wheel_delta(delta: f64, precise: bool) -> f32 {
+    const WHEEL_LINE_POINTS: f64 = 40.0;
+    let points = if precise { 1.0 } else { WHEEL_LINE_POINTS };
+    scene_f32(-delta * points)
+}
+
+/// Uses the device direction for zoom, so a wheel notch up always zooms in.
+pub(crate) fn wheel_zoom_delta(dy: f32, inverted_from_device: bool) -> f32 {
+    let device_up = if inverted_from_device { dy } else { -dy };
+    device_up * 0.004
+}
+
 pub fn pointer_event(
     sample: PointerSample,
     button: Button,
@@ -59,8 +72,23 @@ pub fn pointer_event(
 
 #[cfg(test)]
 mod tests {
-    use super::{PointerSample, pointer_event, scene_point};
+    use super::{PointerSample, pointer_event, scene_point, wheel_delta, wheel_zoom_delta};
     use engine::input::{Button, Modifiers, Phase};
+
+    #[test]
+    fn wheel_zoom_uses_the_device_direction_with_either_scroll_preference() {
+        let up = wheel_delta(1.0, false);
+        let inverted_up = wheel_delta(-1.0, false);
+        assert_eq!(up, -40.0);
+        assert_eq!(wheel_delta(1.0, true), -1.0);
+        assert_eq!(
+            wheel_zoom_delta(up, false),
+            wheel_zoom_delta(inverted_up, true)
+        );
+        assert!(wheel_zoom_delta(up, false).exp() > 1.0);
+        assert!(wheel_zoom_delta(-up, false).exp() < 1.0);
+        assert_eq!(wheel_zoom_delta(0.0, true), 0.0);
+    }
 
     #[test]
     fn top_left_of_the_view_is_the_scene_origin() {

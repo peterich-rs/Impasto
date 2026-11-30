@@ -2,11 +2,13 @@ import { For, Show, createMemo, createSignal, createTrackedEffect, onCleanup, ty
 import { Pressable, Row, ScrollArea, View, createScrollController, type UIChildren } from "@impasto/solid-ui";
 import { onLayout, scene, type NodeHandle } from "@impasto/solid-renderer";
 import type { Row as Entry } from "@app/devtools-core";
+import { type MenuAction, useWorkspace } from "../state/workspace";
 import { useTokens } from "../theme/tokens";
 import { Empty, Label, Tool } from "./ui";
 
 const ROW = 26;
 const OVERSCAN = 7;
+const OVERSCAN_PER_FRAME = 2;
 
 export function SliceTable<T extends { id: string }>(props: {
   query: (offset: number, limit: number) => { total: number; rows: readonly T[] };
@@ -20,8 +22,27 @@ export function SliceTable<T extends { id: string }>(props: {
   const [offset, setOffset] = createSignal(0);
   const [height, setHeight] = createSignal(260);
   const [following, setFollowing] = createSignal(true);
-  const range = createMemo(() => Math.max(0, Math.floor(offset() / ROW) - OVERSCAN));
-  const slice = createMemo(() => props.query(range(), Math.ceil(height() / ROW) + OVERSCAN * 2));
+  const firstVisible = createMemo(() => Math.max(0, Math.floor(offset() / ROW)));
+  const visibleRows = createMemo(() => Math.ceil(height() / ROW) + 1);
+  const range = createMemo(() => Math.max(0, firstVisible() - OVERSCAN));
+  const slice = createMemo(() => props.query(range(), visibleRows() + (firstVisible() - range()) + OVERSCAN));
+  const [mountedOverscan, setMountedOverscan] = createSignal(0);
+  const mountedStart = createMemo(() => Math.max(0, firstVisible() - range() - mountedOverscan()));
+  const mountedRows = createMemo(() => slice().rows.slice(
+    mountedStart(), firstVisible() - range() + visibleRows() + mountedOverscan(),
+  ));
+  createTrackedEffect(() => {
+    firstVisible();
+    visibleRows();
+    let count = 0;
+    setMountedOverscan(count);
+    let frame = requestAnimationFrame(function expand() {
+      count = Math.min(OVERSCAN, count + OVERSCAN_PER_FRAME);
+      setMountedOverscan(count);
+      if (count < OVERSCAN) frame = requestAnimationFrame(expand);
+    });
+    onCleanup(() => cancelAnimationFrame(frame));
+  });
   const total = createMemo(() => slice().total);
   const bottom = () => Math.max(0, total() * ROW - height());
   let viewport: NodeHandle | null = null;
@@ -63,8 +84,8 @@ export function SliceTable<T extends { id: string }>(props: {
         if (props.follow && following() && point.y < bottom() - ROW && Math.abs(point.y - programmatic) > 1) setFollowing(false);
       }}
       contentProps={{ style: { position: "relative", width: "100%" } }}>
-      <For each={slice().rows} keyed={row => row.id}>{(item, index) => <View style={{
-        position: "absolute", top: (range() + index()) * ROW, left: 0, right: 0, height: ROW,
+      <For each={mountedRows()} keyed={row => row.id}>{(item, index) => <View style={{
+        position: "absolute", top: (range() + mountedStart() + index()) * ROW, left: 0, right: 0, height: ROW,
       }}>{props.render(item)}</View>}</For>
     </ScrollArea>
     <Show when={total() === 0}>
@@ -87,11 +108,14 @@ export function TableRow(props: {
   onHover?: () => void;
   onLeave?: () => void;
   children?: UIChildren;
+  actions?: () => MenuAction[];
 }) {
   const c = useTokens();
+  const ws = useWorkspace();
   const [hover, setHover] = createSignal(false);
   return <Pressable
     accessibilityLabel={props.row.name} role={props.onClick ? 1 : undefined}
+    onSecondaryClick={props.actions ? () => ws.showMenu(props.actions?.() ?? []) : undefined}
     onClick={props.onClick} onHover={() => { setHover(true); props.onHover?.(); }}
     onLeave={() => { setHover(false); props.onLeave?.(); }}
     style={{ height: ROW, minWidth: 0, width: "100%", flexDirection: "row", alignItems: "center", gap: 8,

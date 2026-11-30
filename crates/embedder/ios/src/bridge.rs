@@ -130,8 +130,10 @@ impl Vsync for DisplayLink {
     fn request_frame_with_rate(&self, token: FrameToken, hint: FrameRateHint) {
         let message = match hint {
             FrameRateHint::Display => None,
+            FrameRateHint::Interactive => Some("interactive"),
             FrameRateHint::Hz60 => Some("60"),
             FrameRateHint::Hz30 => Some("30"),
+            FrameRateHint::Low => Some("24"),
         };
         self.events.send(Event::FrameRequested, token.0, message);
     }

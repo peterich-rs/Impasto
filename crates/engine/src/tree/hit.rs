@@ -676,7 +676,6 @@ impl Affine {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn apply(self, x: f32, y: f32) -> (f32, f32) {
         (
             self.a * x + self.b * y + self.c,

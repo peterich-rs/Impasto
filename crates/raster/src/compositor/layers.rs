@@ -375,40 +375,33 @@ impl Frame<'_> {
         transform: Affine,
         clip: &Clip,
         target: &Image,
-    ) -> Result<Vec<LayerId>, Status> {
-        const MAX_SIBLINGS: usize = 32;
-        let mut siblings = [LayerId(0); MAX_SIBLINGS];
-        let mut count = 0;
-        let mut current = first;
-        if self.scene.slice.is_some() || !clip.shapes.is_empty() {
-            return Ok(Vec::new());
-        }
-        while let Some(id) = current {
-            let Some(slot) = siblings.get_mut(count) else {
-                return Ok(Vec::new());
-            };
-            *slot = id;
-            count += 1;
-            current = self.scene.layer(id).and_then(|layer| layer.next);
-        }
-        let Some((&tail, preceding)) = siblings[..count].split_last() else {
-            return Ok(Vec::new());
+    ) -> Result<smallvec::SmallVec<[LayerId; 32]>, Status> {
+        let mut hidden = smallvec::SmallVec::new();
+        let Some(first_id) = first else {
+            return Ok(hidden);
         };
-        if preceding.is_empty() {
-            return Ok(Vec::new());
+        let Some(&tail) = self.scene.sibling_tails.get(first_id.0 as usize) else {
+            return Ok(hidden);
+        };
+        if first_id == tail || self.scene.slice.is_some() || !clip.shapes.is_empty() {
+            return Ok(hidden);
         }
         let scale = self.scene.scale;
         let target = target.area().map(|value| value as f32 / scale);
         let Some(cover) = self.opaque_layer_rect(tail, transform, target) else {
-            return Ok(Vec::new());
+            return Ok(hidden);
         };
         // A visible backdrop or shader can sample pixels beyond its own bounds.
         if scene_reads_root(&self.scene, first) {
-            return Ok(Vec::new());
+            return Ok(hidden);
         }
-        let mut hidden = Vec::new();
-        for &id in preceding {
+        let mut current = first;
+        for _ in 0..32 {
+            let Some(id) = current.filter(|id| *id != tail) else {
+                break;
+            };
             let layer = self.scene.layer(id).ok_or(Status::BadScene)?;
+            current = layer.next;
             if matches!(layer.kind, LayerKind::PlatformView { .. }) {
                 continue;
             }
@@ -454,7 +447,8 @@ impl Frame<'_> {
                 }
                 LayerKind::Picture { picture } => {
                     let picture = self.scene.pictures.get(&picture)?;
-                    if picture.reads_root
+                    if !picture.has_opaque_cover
+                        || picture.reads_root
                         || picture.has_shader_effect
                         || !picture.groups.is_empty()
                         || !picture
@@ -586,48 +580,49 @@ pub(super) fn opaque_tail(scene: &Scene<'_>, size: [u32; 2]) -> (LayerId, u32) {
         let LayerKind::Picture { picture } = layer.kind else {
             return false;
         };
-        let Some(picture) = scene.pictures.get(&picture) else {
-            return false;
-        };
-        if !picture.groups.is_empty() || picture.reads_root || picture.has_shader_effect {
-            return false;
-        }
-        let [width, height] = size.map(|value| value as f32 / scene.scale);
-        picture.scopes.iter().any(|scope| {
-            let state = &scope.state;
-            if state.clip.scissor.is_some()
-                || state.clip.hard_scissor.is_some()
-                || !state.clip.shapes.is_empty()
-                || state.transform != IDENTITY
-            {
-                return false;
-            }
-            scope.draws.iter().any(|draw| match draw {
-                Draw::Fill(color) => color[3] == 1.0,
-                Draw::Rects(run) if run.blend == BlendKey::SrcOver => {
-                    run.rects.iter().any(|rect| {
-                        let [x, y, w, h] = rect.rect;
-                        let x = x + picture.origin.0;
-                        let y = y + picture.origin.1;
-                        rect.kind == batch::RECT_FILL
-                            && rect.color[3] == 1.0
-                            && rect.gradient_b[3] == 1.0
-                            && rect.flags == 0
-                            && rect.radius == 0.0
-                            && rect.corners.is_none()
-                            && x <= 0.0
-                            && y <= 0.0
-                            && x + w >= width
-                            && y + h >= height
-                    })
-                }
-                _ => false,
-            })
-        }) && picture
-            .scopes
-            .iter()
-            .flat_map(|scope| &scope.draws)
-            .all(Draw::source_over)
+        scene.pictures.get(&picture).is_some_and(|picture| {
+            covers_viewport(picture, size.map(|value| value as f32 / scene.scale))
+        })
     });
     if covered { (tail, hidden) } else { (root, 0) }
+}
+
+pub(super) fn covers_viewport(picture: &compiler::CompiledPicture, viewport: [f32; 2]) -> bool {
+    if !picture.groups.is_empty() || picture.reads_root || picture.has_shader_effect {
+        return false;
+    }
+    let [width, height] = viewport;
+    picture.scopes.iter().any(|scope| {
+        let state = &scope.state;
+        if state.clip.scissor.is_some()
+            || state.clip.hard_scissor.is_some()
+            || !state.clip.shapes.is_empty()
+            || state.transform != IDENTITY
+        {
+            return false;
+        }
+        scope.draws.iter().any(|draw| match draw {
+            Draw::Fill(color) => color[3] == 1.0,
+            Draw::Rects(run) if run.blend == BlendKey::SrcOver => run.rects.iter().any(|rect| {
+                let [x, y, w, h] = rect.rect;
+                let x = x + picture.origin.0;
+                let y = y + picture.origin.1;
+                rect.kind == batch::RECT_FILL
+                    && rect.color[3] == 1.0
+                    && rect.gradient_b[3] == 1.0
+                    && rect.flags == 0
+                    && rect.radius == 0.0
+                    && rect.corners.is_none()
+                    && x <= 0.0
+                    && y <= 0.0
+                    && x + w >= width
+                    && y + h >= height
+            }),
+            _ => false,
+        })
+    }) && picture
+        .scopes
+        .iter()
+        .flat_map(|scope| &scope.draws)
+        .all(Draw::source_over)
 }

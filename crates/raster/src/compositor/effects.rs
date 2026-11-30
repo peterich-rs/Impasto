@@ -4,13 +4,13 @@ use super::{
     CompositeDraw, Coverage, Frame, Image, add_corner_clip, expand_pixels, intersect_pixels,
     pass_timestamps, single,
 };
-use crate::Status;
 use crate::arena::Extra;
 use crate::batch;
 use crate::compiler::{self, Affine, Clip, Effect, Group, PictureBounds};
 use crate::compute_blur::{BlurParams, ComputeBlur};
 use crate::pipelines::{self, BlendKey, ParamsUniform, PipelineKind, ViewUniform};
 use crate::profiler::GpuPassKind;
+use crate::{Status, gpu::command_allocations};
 
 #[derive(Clone, Copy)]
 pub(super) enum FullPass {
@@ -209,9 +209,10 @@ impl Frame<'_> {
         if self.deferred_root.is_some() && target.view == self.root {
             return Err(Status::BadScene);
         }
-        self.finish(&target.view);
+        self.finish_for_snapshot(target, area);
         let snapshot = self.take_area(area, target.format, 1);
         self.copy_attachment(target, &snapshot, area)?;
+        self.compositor.render_stats.backdrop_passes += 1;
         Ok(snapshot)
     }
 
@@ -221,7 +222,7 @@ impl Frame<'_> {
         radius: f32,
         backdrop: bool,
     ) -> Result<Image, Status> {
-        let mut levels = Vec::new();
+        let mut levels = smallvec::SmallVec::<[Image; 8]>::new();
         let mut size = source.logical;
         let mut remaining = radius;
         let origin = source.origin;
@@ -246,14 +247,14 @@ impl Frame<'_> {
         // The apron fits sigma <= 8 at this pyramid level. The render path
         // is retained for larger kernels and for capabilities without storage.
         let [width, height] = input.logical;
-        let hdr = format == wgpu::TextureFormat::Rgba16Float;
         let mut filtered = if (2.5..=8.0).contains(&remaining)
             && width.saturating_mul(height) >= 4096
-            && let Some(pipeline) = self.compositor.compute_blur[usize::from(hdr)]
-                .get_or_insert_with(|| ComputeBlur::new(self.gpu, input.format))
-                .clone()
+            && let Some(pipeline) = self
+                .compositor
+                .pipelines
+                .compute_blur(self.gpu, input.format)
         {
-            self.compute_blur(&pipeline, input, remaining)?
+            self.compute_blur(&pipeline, input, remaining, backdrop)?
         } else {
             let scratch = self.take_area(input.area(), format, 1);
             let image = self.take_area(input.area(), format, 1);
@@ -306,6 +307,7 @@ impl Frame<'_> {
         kernel: &ComputeBlur,
         source: &Image,
         sigma: f32,
+        backdrop: bool,
     ) -> Result<Image, Status> {
         let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING;
         let scratch = self.take_area_with_usage(source.area(), kernel.format, 1, usage);
@@ -343,7 +345,7 @@ impl Frame<'_> {
                 },
             );
             let stamps = pass_timestamps(&mut self.capture, GpuPassKind::ComputeBlur, 0);
-            {
+            command_allocations(|| {
                 let mut pass = self
                     .command
                     .begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -358,8 +360,13 @@ impl Frame<'_> {
                 pass.set_bind_group(0, &*group, &[offset]);
                 let [tw, th] = if axis == 0 { [16, 8] } else { [8, 16] };
                 pass.dispatch_workgroups(w.div_ceil(tw), h.div_ceil(th), 1);
-            }
-            self.count_pass(&target.view);
+            });
+            let kind = if backdrop {
+                GpuPassKind::BackdropBlur
+            } else {
+                GpuPassKind::ComputeBlur
+            };
+            self.count_pass(&target.view, kind);
             self.compositor.render_stats.compute_passes += 1;
             self.compositor.render_stats.blur_pixels += u64::from(w) * u64::from(h);
         }
@@ -520,6 +527,7 @@ impl Frame<'_> {
             if let Some(mask) = &coverage.mask {
                 self.main_inputs.read(mask.view.clone());
             }
+            self.track_main_write(target, area);
             let pass = self.pending_pass(target);
             pass.draws += 1;
             pass.list.composite(call)?;

@@ -31,6 +31,7 @@ pub enum FrameTrigger {
     Wake,
     Vsync,
     Compositor,
+    Prefetch,
 }
 
 impl FrameTrigger {
@@ -40,6 +41,7 @@ impl FrameTrigger {
             Self::Wake => "wake",
             Self::Vsync => "vsync",
             Self::Compositor => "compositor",
+            Self::Prefetch => "prefetch",
         }
     }
 }

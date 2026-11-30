@@ -43,6 +43,7 @@ pub(super) const NAMES: &[&str] = &[
     "graphemeCount",
     "graphemeUnit",
     "selectionRects",
+    "copyText",
     "focus",
     "blur",
     "focusStep",
@@ -287,6 +288,9 @@ pub(super) fn call<'js>(
                 result.set(index, rect_object(ctx, rect)?)?;
             }
             return Ok(result.into_value());
+        }
+        "copyText" => {
+            *inner.clipboard.borrow_mut() = Some(text_arg(ctx, args, 0)?);
         }
         "focus" => check(bridge::focus_node(host, node()?))?,
         "blur" => check(bridge::blur_node(host))?,

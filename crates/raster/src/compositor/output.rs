@@ -11,7 +11,6 @@ use crate::Status;
 use crate::compiler::{Clip, IDENTITY};
 use crate::gpu::Gpu;
 use crate::profiler::Capture;
-use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OutputFormat {
@@ -77,6 +76,7 @@ impl PreparedOutput {
 struct OutputPlan {
     conversion: Option<FullPass>,
     main_format: wgpu::TextureFormat,
+    reads_root: bool,
 }
 
 impl OutputPlan {
@@ -96,7 +96,7 @@ impl OutputPlan {
         let linear = space == wgpu::SurfaceColorSpace::ExtendedSrgbLinear;
         let direct_candidate =
             !straight_alpha && (linear && format == working || !p3 && format.is_srgb());
-        let reads_root = direct_candidate && scene_reads_root(scene, Some(visible_root));
+        let reads_root = scene_reads_root(scene, Some(visible_root));
         let direct = direct_candidate && !reads_root;
         let conversion = (!direct).then_some(if p3 {
             FullPass::DisplayP3
@@ -108,6 +108,7 @@ impl OutputPlan {
         Self {
             conversion,
             main_format: working,
+            reads_root,
         }
     }
 }
@@ -184,10 +185,14 @@ impl Compositor {
             command,
             pending: None,
             main_pass: None,
+            track_main_damage: plan.reads_root,
             main_inputs: PassInputs::default(),
             late_acquire,
             deferred_root: None,
-            clears: HashMap::new(),
+            canvas_atlas: None,
+            mask_atlas: None,
+            frame_masks: Vec::new(),
+            clears: Default::default(),
             root: output.view.clone(),
             main: output.view.clone(),
             capture,
@@ -220,6 +225,9 @@ impl Frame<'_> {
 
     fn finish_root(&mut self, main: Image, output: &Image, plan: OutputPlan) -> Result<(), Status> {
         self.finish(&main.view);
+        while let Some(mask) = self.frame_masks.pop() {
+            self.release(mask);
+        }
         let Some(conversion) = plan.conversion else {
             return Ok(());
         };

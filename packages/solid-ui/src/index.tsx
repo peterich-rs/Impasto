@@ -129,3 +129,5 @@ export {
   type ImageColorFilterProps, type InsetShadowProps, type MaterialColor, type RippleProps,
   type ShimmerProps, type VibrancyProps,
 } from "./Materials.tsx";
+
+export { SelectableText, type SelectableTextProps } from "./SelectableText.tsx";

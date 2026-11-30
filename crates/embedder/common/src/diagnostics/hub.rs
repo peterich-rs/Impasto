@@ -91,6 +91,7 @@ pub struct NetEntry {
     pub ws_bytes_sent: u64,
     pub ws_bytes_received: u64,
     pub at_ms: f64,
+    pub wall_time_ms: Option<f64>,
     pub kind: NetKind,
     pub token: u64,
     pub method: String,
@@ -157,9 +158,27 @@ pub struct PhaseSample {
     pub raf_ms: f64,
     pub callback_ms: f64,
     pub flush_ms: f64,
+    pub flush_before_callbacks_ms: f64,
+    pub io_ms: f64,
+    pub microtask_ms: f64,
+    pub job_checkpoints_ms: [f64; 4],
+    pub cleanup_ms: f64,
+    pub input_sync_layout_ms: f64,
+    pub script_sync_layout_ms: f64,
+    pub layout_cb_sync_ms: f64,
+    pub style_flush_ms: f64,
+    pub driver_ms: f64,
+    pub mutation_ms: f64,
+    pub sync_layout_ms: f64,
+    pub sync_layout_work_ms: f64,
+    pub sync_layout_count: u32,
     pub layout_cb_ms: f64,
     pub sync_ms: f64,
     pub semantics_ms: f64,
+    pub platform_views_ms: f64,
+    pub accessibility_ms: f64,
+    pub semantics_mode: engine::semantics::SemanticsMode,
+    pub semantics_nodes: u32,
     pub laywork_ms: f64,
     pub layout_passes: u32,
     pub nodes_created: u32,
@@ -469,7 +488,14 @@ pub struct TelemetryHub {
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     inspector_clients: AtomicU64,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    inspector: Mutex<Option<(std::time::Instant, Arc<str>)>>,
+    inspector: Mutex<Option<InspectorSnapshot>>,
+}
+
+#[cfg(any(debug_assertions, feature = "devtools-server"))]
+struct InspectorSnapshot {
+    updated: std::time::Instant,
+    revision: (u64, u64, u64),
+    json: Arc<str>,
 }
 
 #[cfg(any(debug_assertions, feature = "devtools-server"))]
@@ -546,23 +572,35 @@ impl TelemetryHub {
     }
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    pub(crate) fn inspector_refresh_delay(&self, revision: (u64, u64, u64)) -> Option<Duration> {
+        if self.inspector_clients.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        match lock(&self.inspector).as_ref() {
+            Some(stored) if stored.revision == revision => None,
+            Some(stored) => {
+                Some(Duration::from_millis(200).saturating_sub(stored.updated.elapsed()))
+            }
+            None => Some(Duration::ZERO),
+        }
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(crate) fn refresh_inspector(
         &self,
-        settled: bool,
+        revision: (u64, u64, u64),
         snapshot: impl FnOnce() -> Option<String>,
     ) {
-        if self.inspector_clients.load(Ordering::Relaxed) == 0
-            || (!settled
-                && lock(&self.inspector)
-                    .as_ref()
-                    .is_some_and(|(updated, _)| updated.elapsed() < Duration::from_millis(200)))
+        if self.inspector_refresh_delay(revision) == Some(Duration::ZERO)
+            && let Some(snapshot) = snapshot()
         {
-            return;
-        }
-        if let Some(snapshot) = snapshot() {
             let mut stored = lock(&self.inspector);
             if self.inspector_clients.load(Ordering::Relaxed) != 0 {
-                *stored = Some((std::time::Instant::now(), snapshot.into()));
+                *stored = Some(InspectorSnapshot {
+                    updated: std::time::Instant::now(),
+                    revision,
+                    json: snapshot.into(),
+                });
             }
         }
     }
@@ -571,7 +609,7 @@ impl TelemetryHub {
     pub(crate) fn inspector(&self) -> Option<Arc<str>> {
         lock(&self.inspector)
             .as_ref()
-            .map(|(_, snapshot)| Arc::clone(snapshot))
+            .map(|stored| Arc::clone(&stored.json))
     }
 
     pub fn note_metrics(&self, metrics: engine::session::Metrics) {
@@ -1413,14 +1451,23 @@ mod tests {
     }
 
     #[test]
-    fn settled_inspector_frames_replace_a_recent_snapshot() {
+    fn inspector_throttles_changes_and_skips_equal_revisions() {
         let hub = DiagnosticsHub::new();
         let client = hub.inspect_remote();
-        hub.refresh_inspector(false, || Some("initial".to_owned()));
-        hub.refresh_inspector(true, || Some("settled".to_owned()));
+        let initial = (1, 1, 1);
+        let newer = (1, 1, 2);
+        hub.refresh_inspector(initial, || Some("initial".to_owned()));
+        assert!(
+            hub.inspector_refresh_delay(newer)
+                .is_some_and(|delay| !delay.is_zero())
+        );
+        hub.refresh_inspector(newer, || panic!("refresh is throttled"));
+        assert_eq!(hub.inspector_refresh_delay(initial), None);
+        lock(&hub.inspector).as_mut().unwrap().updated -= Duration::from_millis(200);
+        hub.refresh_inspector(newer, || Some("settled".to_owned()));
         assert_eq!(hub.inspector().as_deref(), Some("settled"));
         drop(client);
-        hub.refresh_inspector(true, || panic!("disconnected inspection should not run"));
+        hub.refresh_inspector(newer, || panic!("disconnected inspection should not run"));
         assert!(hub.inspector().is_none());
     }
 

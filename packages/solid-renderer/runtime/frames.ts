@@ -42,15 +42,34 @@ export function runFrames(targetMs: number, intervalMs: number): void {
   }
 }
 
-const layouts = new Map<number, () => void>();
+const layouts = new Map<number, { fn: () => void; nodes?: readonly number[] }>();
+let layoutBridge: ((callback?: typeof runLayouts, nodes?: readonly number[]) => void) | undefined;
 
-/** Runs after layout, once on a frame that actually laid out. */
-export function onLayout(fn: () => void): () => void {
+export function bindLayouts(bridge: NonNullable<typeof layoutBridge>): void {
+  layoutBridge = bridge;
+  syncLayoutBridge();
+}
+
+function syncLayoutBridge(): void {
+  if (!layouts.size) {
+    layoutBridge?.();
+    return;
+  }
+  const listeners = [...layouts.values()];
+  const nodes = listeners.some((listener) => listener.nodes === undefined)
+    ? undefined
+    : [...new Set(listeners.flatMap((listener) => listener.nodes ?? []))];
+  layoutBridge?.(runLayouts, nodes);
+}
+
+/** Runs when layout changes the viewport or a watched node's box. By default all boxes are watched. */
+export function onLayout(fn: () => void, nodes?: readonly number[]): () => void {
   const id = nextTick;
   nextTick += 1;
-  layouts.set(id, fn);
+  layouts.set(id, { fn, nodes });
+  syncLayoutBridge();
   return () => {
-    layouts.delete(id);
+    if (layouts.delete(id)) syncLayoutBridge();
   };
 }
 
@@ -60,11 +79,12 @@ export function layoutListenerCount(): number {
 
 /** A listener that throws is removed and the error propagates. */
 export function runLayouts(): void {
-  for (const [id, fn] of layouts) {
+  for (const [id, { fn }] of layouts) {
     try {
       fn();
     } catch (error) {
       layouts.delete(id);
+      syncLayoutBridge();
       throw error;
     }
   }

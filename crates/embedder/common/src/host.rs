@@ -20,7 +20,7 @@ use crate::queue::Inbox;
 use crate::scheduler::{FrameScheduler, Gpu};
 
 use crate::surface::SurfaceHost;
-use crate::task_runner::{RunnerSlot, WorkerTaskRunner};
+use crate::task_runner::{RunnerSlot, ThreadRole, WorkerTaskRunner};
 use crate::timing::FrameTiming;
 use crate::{
     Boot, Launch, Services, SwitchableTaskRunner, TaskHandle, TaskRunner, TaskRunners,
@@ -566,15 +566,15 @@ fn launch_boot(
 }
 
 fn task_runners(boot: &Boot) -> Result<(TaskRunners, Option<PlatformHandoff>), BootError> {
-    let thread = |name| {
-        ThreadTaskRunner::start(name)
+    let thread = |name, role| {
+        ThreadTaskRunner::start_with_role(name, role)
             .map(|runner| runner as Arc<dyn TaskRunner>)
             .map_err(|error| BootError::Platform(error.to_string()))
     };
     let io = Arc::new(WorkerTaskRunner::new(
         crate::rt::handle().map_err(BootError::Platform)?,
     ));
-    let background = thread("ui-boot")?;
+    let background = thread("ui-boot", ThreadRole::UiBoot)?;
     let platform = boot
         .platform_runner
         .clone()
@@ -593,7 +593,7 @@ fn task_runners(boot: &Boot) -> Result<(TaskRunners, Option<PlatformHandoff>), B
         TaskRunners {
             platform,
             ui,
-            raster: thread("raster")?,
+            raster: thread("raster", ThreadRole::Render)?,
             io,
         },
         handoff,
@@ -840,6 +840,7 @@ fn run_boot(
         (Some(config), Some(hub)) => {
             match crate::diagnostics::remote::Server::start(
                 config,
+                boot.services.app_display_name(),
                 hub,
                 Poster {
                     inbox: Arc::clone(inbox),
@@ -990,6 +991,8 @@ pub(crate) struct UiHost {
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     sampler_owner: Option<u64>,
     last_runtime_sample: Option<Instant>,
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    inspector_refresh_pending: bool,
     shaper: Rc<RefCell<raster::ParleyShaper>>,
     graphics: RasterPort,
     active_surface: Option<SurfaceId>,
@@ -1009,6 +1012,7 @@ pub(crate) struct UiHost {
     scheduler: FrameScheduler,
     vsync: Arc<dyn crate::Vsync>,
     last_vsync: Option<FrameTime>,
+    frame_cadence: compositor_animation::FrameCadence,
     compositor_mode: Arc<compositor_animation::CompositorMode>,
     compositor_enabled: bool,
     compositor_epoch: u64,
@@ -1105,10 +1109,51 @@ struct FramePipeline {
     in_flight: usize,
     waiting: bool,
     pending: Option<Box<FrameSubmission>>,
+    throughput: bool,
+    heavy_frames: u8,
+    light_frames: u8,
 }
 
 impl FramePipeline {
-    const DEPTH: usize = 2;
+    const MAX_DEPTH: usize = 2;
+
+    fn depth(&self, interacting: bool) -> usize {
+        if self.throughput && !interacting {
+            Self::MAX_DEPTH
+        } else {
+            1
+        }
+    }
+
+    fn observe(&mut self, budget_ms: f64, work_ms: f64, animating: bool, interacting: bool) {
+        if !animating || interacting || budget_ms <= 0.0 {
+            self.throughput = false;
+            self.heavy_frames = 0;
+            self.light_frames = 0;
+            return;
+        }
+        if self.throughput {
+            self.light_frames = if work_ms < budget_ms * 0.70 {
+                self.light_frames + 1
+            } else {
+                0
+            };
+            if self.light_frames == 10 {
+                self.throughput = false;
+                self.light_frames = 0;
+            }
+        } else {
+            self.heavy_frames = if work_ms > budget_ms * 0.80 {
+                self.heavy_frames + 1
+            } else {
+                0
+            };
+            if self.heavy_frames == 3 {
+                self.throughput = true;
+                self.heavy_frames = 0;
+            }
+        }
+    }
 
     fn has_room(&mut self, depth: usize) -> bool {
         let room = self.in_flight < depth;
@@ -1399,6 +1444,8 @@ fn open_ui(
         #[cfg(any(debug_assertions, feature = "devtools-server"))]
         sampler_owner: None,
         last_runtime_sample: None,
+        #[cfg(any(debug_assertions, feature = "devtools-server"))]
+        inspector_refresh_pending: false,
         graphics,
         shaper,
         active_surface: None,
@@ -1417,6 +1464,7 @@ fn open_ui(
         scheduler: FrameScheduler::new(),
         vsync: boot.vsync,
         last_vsync: None,
+        frame_cadence: compositor_animation::FrameCadence::default(),
         compositor_mode,
         compositor_enabled: split && std::env::var("IMPASTO_COMPOSITOR").as_deref() != Ok("0"),
         compositor_epoch: 0,
@@ -1443,7 +1491,7 @@ fn open_ui(
         _remote: links.remote,
         gpu_poll: false,
         semantics: None,
-        semantics_enabled: true,
+        semantics_enabled: false,
         autofill_enabled: false,
         platform_views: Arc::default(),
         published_views: None,
@@ -1830,7 +1878,8 @@ fn end_frame(runtime: &mut UiHost, again: bool, stop: bool) -> bool {
     refresh_wake(runtime);
     let armed = runtime.scheduler.armed();
     if let Some(token) = runtime.scheduler.finish(again) {
-        runtime.vsync.request_frame(token);
+        let rate = ui_frame_rate(runtime);
+        runtime.vsync.request_frame_with_rate(token, rate);
     } else if let Some(token) = armed.filter(|_| !runtime.scheduler.token_armed()) {
         runtime.vsync.cancel_if_token(token);
     }
@@ -1932,8 +1981,25 @@ fn arm(runtime: &mut UiHost) {
     if runtime.compositor_generation.is_none()
         && let Some(token) = runtime.scheduler.request()
     {
-        runtime.vsync.request_frame(token);
+        let rate = ui_frame_rate(runtime);
+        runtime.vsync.request_frame_with_rate(token, rate);
     }
+}
+
+fn ui_frame_rate(runtime: &mut UiHost) -> crate::FrameRateHint {
+    let hint = if runtime.queue_placement == "ui-boot"
+        || runtime.interaction.is_some()
+        || runtime.input.has_pointer_activity()
+        || runtime.animated_effects
+    {
+        crate::FrameRateHint::Interactive
+    } else if let Some(scene) = &runtime.latest {
+        let target = runtime.last_vsync.map_or(0.0, |time| time.target_ms);
+        compositor_animation::frame_rate(&scene.tracks, target)
+    } else {
+        crate::FrameRateHint::Display
+    };
+    runtime.frame_cadence.update(hint)
 }
 
 fn frame_listeners() -> Vec<Box<dyn crate::timing::FrameListener>> {
