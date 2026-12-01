@@ -11,6 +11,7 @@ mod layers;
 mod output;
 mod passes;
 mod picture;
+mod root_reads;
 mod runtime_effect;
 
 use crate::profiler::Capture;
@@ -168,7 +169,7 @@ struct Image {
     size: [u32; 2],
     logical: [u32; 2],
     origin: [u32; 2],
-    sample_offset: [f32; 2],
+    pixel_scale: [f32; 2],
     format: wgpu::TextureFormat,
     samples: u32,
     usage: wgpu::TextureUsages,
@@ -237,7 +238,7 @@ impl Image {
             size,
             logical: size,
             origin: [0; 2],
-            sample_offset: [0.0; 2],
+            pixel_scale: [1.0; 2],
             format,
             samples,
             usage,
@@ -252,7 +253,7 @@ impl Image {
             size,
             logical: size,
             origin: [0; 2],
-            sample_offset: [0.0; 2],
+            pixel_scale: [1.0; 2],
             format,
             samples: 1,
             usage: view.texture().usage(),
@@ -396,9 +397,10 @@ impl Compositor {
 
     pub fn begin_frame(
         &mut self,
+        gpu: &Gpu,
         wake: Option<&Arc<dyn Fn() + Send + Sync>>,
         deadline: Option<std::time::Instant>,
-    ) {
+    ) -> Result<(), Status> {
         let wake = wake.filter(|_| crate::prepare::pool().is_some());
         self.glyph_wake = wake.cloned();
         let prefetched = self.glyph_prefetch_deadline.take();
@@ -418,15 +420,16 @@ impl Compositor {
         if self.trim_pending {
             self.trim_resources();
         }
+        self.arena.reset(gpu)?;
         self.frame_active = true;
         self.atlas.begin_frame();
-        self.arena.reset();
         if self.masks_pending_submission || self.masks_full {
             self.clear_masks();
         }
         self.offscreen_live_bytes = 0;
         self.render_stats = RenderStats::default();
         self.pipelines.reset_frame_compiles();
+        Ok(())
     }
 
     pub fn flush(
@@ -484,10 +487,10 @@ impl Compositor {
         self.pipelines.wait_for_warmers();
     }
 
-    pub fn submitted(&mut self, gpu: &Gpu) {
+    pub fn submitted(&mut self, gpu: &Gpu, index: wgpu::SubmissionIndex) {
         self.has_submitted = true;
         self.masks_pending_submission = false;
-        self.arena.submitted(gpu);
+        self.arena.submitted(gpu, index);
         // Drive StagingBelt recall callbacks even without strict frame validation.
         let _ = gpu.device.poll(wgpu::PollType::Poll);
         if !self.warm_formats.is_empty() {
@@ -662,6 +665,10 @@ impl PictureReplay<'_> {
 }
 
 struct Frame<'a> {
+    output: &'a Image,
+    root_reads: root_reads::RootReads,
+    reader: root_reads::Reader,
+    tail_source: Option<Attachment>,
     gpu: &'a Gpu,
     scene: Scene<'a>,
     compositor: &'a mut Compositor,
@@ -1406,17 +1413,21 @@ const fn translation(x: f32, y: f32) -> Affine {
     clippy::cast_possible_truncation,
     reason = "the pixel halo saturates before clipping to the target"
 )]
-fn expand_pixels(area: [u32; 4], radius: f32, limit: [u32; 4]) -> [u32; 4] {
+fn expand_aligned(area: [u32; 4], radius: f32, divisor: u32, limit: [u32; 4]) -> [u32; 4] {
     let halo = (3.0 * radius).ceil() as u32;
-    let x = area[0].saturating_sub(halo).max(limit[0]);
-    let y = area[1].saturating_sub(halo).max(limit[1]);
-    let right = (area[0] + area[2])
-        .saturating_add(halo)
-        .min(limit[0] + limit[2]);
-    let bottom = (area[1] + area[3])
-        .saturating_add(halo)
-        .min(limit[1] + limit[3]);
-    [x, y, right - x, bottom - y]
+    let axis = |start: u32, length: u32, origin: u32, extent: u32| {
+        let local = start - origin;
+        let lo = local.saturating_sub(halo) / divisor * divisor;
+        let end = local
+            .saturating_add(length)
+            .saturating_add(halo)
+            .min(extent);
+        let hi = end.div_ceil(divisor).saturating_mul(divisor).min(extent);
+        (origin + lo, hi - lo)
+    };
+    let (x, w) = axis(area[0], area[2], limit[0], limit[2]);
+    let (y, h) = axis(area[1], area[3], limit[1], limit[3]);
+    [x, y, w, h]
 }
 
 fn intersect_pixels(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {

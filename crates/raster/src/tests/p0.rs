@@ -301,7 +301,7 @@ fn frame_slabs_survive_growing_between_slices() {
     let gpu = &device.gpu;
     let compositor = &mut device.compositor;
     let targets = [output(gpu, format, size), output(gpu, format, size)];
-    compositor.begin_frame(None, None);
+    compositor.begin_frame(gpu, None, None).unwrap();
     gpu.validation(|| {
         let mut commands = Vec::new();
         for (target, id) in targets.iter().zip([LayerId(0), LayerId(1)]) {
@@ -323,8 +323,8 @@ fn frame_slabs_survive_growing_between_slices() {
             );
         }
         let (_, prelude) = compositor.flush(gpu)?;
-        gpu.submit(prelude.into_iter().chain(commands));
-        compositor.submitted(gpu);
+        let index = gpu.submit(prelude.into_iter().chain(commands));
+        compositor.submitted(gpu, index);
         Ok(())
     })
     .unwrap();
@@ -1734,4 +1734,163 @@ fn exhausted_glyph_budget_keeps_the_previous_output_until_resources_are_ready() 
     raster.set_resource_prepare_deadline(None);
     raster.encode_and_submit(&view, format, size).unwrap();
     assert_ne!(read_rgba(&gpu, &texture, size).unwrap(), previous);
+}
+
+#[test]
+fn backdrop_impulse_tracks_gaussian_across_pyramid_levels() {
+    let Some(mut raster) = headless(FontLibrary::new()) else {
+        return;
+    };
+    // A one-column impulse gives the 1-D marginal of the separable kernel.
+    // Opaque black avoids alpha quantization. Compare in linear light.
+    let size = PixelSize::new(257, 19);
+    for (generation, sigma) in (1..).zip([4.0f32, 8.0, 8.1, 16.0, 32.0]) {
+        let pixels = capture(
+            &mut raster,
+            generation,
+            vec![
+                Command::Fill {
+                    color: [0, 0, 0, 255],
+                },
+                rect([128.0, 0.0, 1.0, 19.0], [255; 4]),
+                Command::PushBackdropBlur {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 257.0,
+                    h: 19.0,
+                    sigma,
+                },
+                Command::Pop,
+            ],
+            size,
+        );
+        let mut squared_error = 0.0;
+        let mut mass = 0.0;
+        for x in 0..257u16 {
+            let srgb = f32::from(pixel(&pixels, 257, usize::from(x), 9)[0]) / 255.0;
+            let actual = if srgb <= 0.04045 {
+                srgb / 12.92
+            } else {
+                ((srgb + 0.055) / 1.055).powf(2.4)
+            };
+            let distance = (f32::from(x) - 128.0) / sigma;
+            let gaussian =
+                (-0.5 * distance * distance).exp() / (std::f32::consts::TAU.sqrt() * sigma);
+            squared_error += (actual - gaussian).powi(2);
+            mass += actual;
+        }
+        assert!((mass - 1.0).abs() < 0.08, "sigma {sigma}, mass {mass}");
+        assert!(
+            (squared_error / 257.0).sqrt() < 1.0 / 255.0,
+            "sigma {sigma}, squared error {squared_error}"
+        );
+    }
+}
+
+#[test]
+fn shared_backdrops_match_independent_snapshots_and_keep_foreground() {
+    let Some(mut raster) = headless(FontLibrary::new()) else {
+        return;
+    };
+    let size = PixelSize::new(151, 71);
+    let scene = |cards: &[u16]| {
+        let mut commands = vec![Command::Fill {
+            color: [16, 25, 39, 255],
+        }];
+        for x in (0..151u16).step_by(12) {
+            commands.push(rect([f32::from(x), 0.0, 4.0, 71.0], [255; 4]));
+        }
+        for &x in cards {
+            commands.push(Command::PushBackdropBlur {
+                x: f32::from(x),
+                y: 8.0,
+                w: 24.0,
+                h: 52.0,
+                sigma: 9.0,
+            });
+            commands.push(rect([f32::from(x) + 4.0, 10.0, 8.0, 8.0], [255, 0, 0, 255]));
+            commands.push(Command::Pop);
+        }
+        commands
+    };
+    let left = capture(&mut raster, 1, scene(&[31]), size);
+    let right = capture(&mut raster, 2, scene(&[86]), size);
+    let both = capture(&mut raster, 3, scene(&[31, 86]), size);
+    assert_eq!(
+        raster.stats.render.backdrop_passes, 4,
+        "one snapshot and three blur passes"
+    );
+    for y in 0..71 {
+        for x in 0..151 {
+            let reference = if x < 75 { &left } else { &right };
+            assert_eq!(
+                pixel(&both, 151, x, y),
+                pixel(reference, 151, x, y),
+                "pixel {x},{y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn direct_arena_recovers_after_flush_without_submission() {
+    let Some(raster) = headless(FontLibrary::new()) else {
+        return;
+    };
+    let gpu = &raster.device.as_ref().unwrap().gpu;
+    if !gpu.caps.direct_upload {
+        return;
+    }
+    let mut arena = crate::arena::FrameArena::new(gpu);
+    for frame in 0..4 {
+        arena.reset(gpu).unwrap();
+        arena.vertices(gpu, &[frame; 4]).unwrap();
+        let mut prelude = None;
+        arena.flush(gpu, &mut prelude).unwrap();
+        assert!(prelude.is_none());
+        if frame > 0 {
+            arena.submitted(gpu, gpu.submit([]));
+            gpu.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+        }
+    }
+    assert_eq!(arena.buffers_created, 0);
+}
+
+#[test]
+fn scrolling_backdrop_preserves_the_grid_at_odd_viewport_edges() {
+    let Some(mut raster) = headless(FontLibrary::new()) else {
+        return;
+    };
+    let size = PixelSize::new(253, 137);
+    let scene = |x| {
+        let mut commands = vec![Command::Fill {
+            color: [12, 32, 82, 255],
+        }];
+        for i in 0..24u16 {
+            commands.push(rect(
+                [f32::from(i) * 11.0, f32::from(i % 5) * 8.0, 5.0, 110.0],
+                [255; 4],
+            ));
+        }
+        commands.extend([
+            Command::PushBackdropBlur {
+                x,
+                y: 24.0,
+                w: 200.0,
+                h: 120.0,
+                sigma: 18.0,
+            },
+            Command::Pop,
+        ]);
+        commands
+    };
+    let a = capture(&mut raster, 1, scene(61.0), size);
+    let b = capture(&mut raster, 2, scene(62.0), size);
+    for y in 25..137 {
+        for x in 65..253 {
+            assert_eq!(pixel(&a, 253, x, y), pixel(&b, 253, x, y), "pixel {x},{y}");
+        }
+    }
 }

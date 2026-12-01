@@ -21,10 +21,10 @@ pub(super) struct DrawPass {
 }
 
 #[derive(Default)]
-struct DirtyAreas(smallvec::SmallVec<[[u32; 4]; 8]>);
+pub(super) struct DirtyAreas(smallvec::SmallVec<[[u32; 4]; 8]>);
 
 impl DirtyAreas {
-    fn insert(&mut self, mut area: [u32; 4]) {
+    pub(super) fn insert(&mut self, mut area: [u32; 4]) {
         self.0.retain(|previous| {
             let previous = *previous;
             if intersect_pixels(previous, area).is_some() {
@@ -40,14 +40,14 @@ impl DirtyAreas {
         self.0.push(area);
     }
 
-    fn intersects(&self, area: [u32; 4]) -> bool {
+    pub(super) fn intersects(&self, area: [u32; 4]) -> bool {
         self.0
             .iter()
             .any(|&dirty| intersect_pixels(dirty, area).is_some())
     }
 }
 
-fn union_pixels(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+pub(super) fn union_pixels(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
     let x = a[0].min(b[0]);
     let y = a[1].min(b[1]);
     [
@@ -576,6 +576,7 @@ impl Frame<'_> {
             .render_stats
             .offscreen_peak_bytes
             .max(compositor.offscreen_live_bytes);
+        image.pixel_scale = [1.0; 2];
         image.logical = [w, h];
         image.origin = [x, y];
         image

@@ -123,7 +123,7 @@ fn fs_stroke(in: StrokeOut) -> @location(0) vec4<f32> {
     let coverage = select(0.0, clamp(0.5 - distance / aa, 0.0, 1.0), owned);
     var color = in.color;
     if view.info.w > 0.0 {
-        color = paint_gradient(load_paint(u32(view.info.w) - 1u), in.canvas, color);
+        color = paint_gradient(false, load_paint(u32(view.info.w) - 1u), in.canvas, color);
     }
     return color * coverage * clip_coverage(in.position.xy);
 }

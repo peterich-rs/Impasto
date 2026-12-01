@@ -52,6 +52,14 @@ pub struct WgpuSurface {
     first_present_since: Option<std::time::Instant>,
 }
 
+/// Persistent offscreen RGBA8 sRGB target for headless frame benchmarks.
+pub struct HeadlessTarget {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    pixels: PixelSize,
+    generation: u64,
+}
+
 #[cfg(target_os = "ios")]
 impl WgpuSurface {
     pub(crate) fn output_format(&self) -> crate::compositor::OutputFormat {
@@ -208,8 +216,8 @@ impl Rasterizer {
         {
             // Atlas entries already reference these uploads. Commit the copies even
             // when there is no drawable, and release the staging pages after submission.
-            gpu.submit(discarded.uploads.prelude);
-            state.compositor.submitted(gpu);
+            let index = gpu.submit(discarded.uploads.prelude);
+            state.compositor.submitted(gpu, index);
             state.compositor.discard_frame();
         }
         let texture = match acquired {
@@ -273,23 +281,84 @@ impl Rasterizer {
             return Err(Status::DeviceLost);
         }
         check_size(&gpu, pixels)?;
-        let size = extent([pixels.width, pixels.height]);
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-        let target = gpu.validation(|| {
-            Ok(gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("impasto RGBA capture"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            }))
-        })?;
+        let target = create_offscreen_texture(&gpu, "impasto RGBA capture", pixels, format)?;
         self.encode_and_submit(&target.create_view(&Default::default()), format, pixels)?;
         read_rgba(&gpu, &target, pixels)
     }
+
+    /// Encodes and submits the installed scene into a persistent offscreen RGBA8 sRGB target.
+    pub fn render_offscreen(
+        &mut self,
+        slot: &mut Option<HeadlessTarget>,
+        pixels: PixelSize,
+        late_acquire: bool,
+    ) -> Result<(), Status> {
+        let (gpu, generation) = self
+            .device
+            .as_ref()
+            .map(|state| (state.gpu.clone(), state.generation))
+            .ok_or(Status::NotReady)?;
+        if gpu.is_lost() {
+            return Err(Status::DeviceLost);
+        }
+        check_size(&gpu, pixels)?;
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let recreate = slot
+            .as_ref()
+            .is_none_or(|target| target.pixels != pixels || target.generation != generation);
+        if recreate {
+            let texture =
+                create_offscreen_texture(&gpu, "impasto offscreen target", pixels, format)?;
+            let view = texture.create_view(&Default::default());
+            *slot = Some(HeadlessTarget {
+                texture,
+                view,
+                pixels,
+                generation,
+            });
+        }
+        let view = slot
+            .as_ref()
+            .map(|target| target.view.clone())
+            .ok_or(Status::NotReady)?;
+        if late_acquire {
+            let prepared = self.prepare_surface_frame(format.into(), pixels)?;
+            self.submit_surface_frame(&view, prepared)
+        } else {
+            self.encode_and_submit(&view, format, pixels)
+        }
+    }
+
+    /// Reads tightly packed straight-alpha sRGB RGBA pixels from a persistent offscreen target.
+    pub fn read_offscreen_rgba(&self, target: &HeadlessTarget) -> Result<Vec<u8>, Status> {
+        let state = self.device.as_ref().ok_or(Status::NotReady)?;
+        if state.gpu.is_lost() || state.generation != target.generation {
+            return Err(Status::DeviceLost);
+        }
+        read_rgba(&state.gpu, &target.texture, target.pixels)
+    }
+}
+
+fn create_offscreen_texture(
+    gpu: &Gpu,
+    label: &'static str,
+    pixels: PixelSize,
+    format: wgpu::TextureFormat,
+) -> Result<wgpu::Texture, Status> {
+    let size = extent([pixels.width, pixels.height]);
+    gpu.validation(|| {
+        Ok(gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        }))
+    })
 }
 
 pub(crate) fn read_rgba(

@@ -51,11 +51,12 @@ impl Rasterizer {
             return Err(Status::NotReady);
         }
         device.compositor.begin_frame(
+            &device.gpu,
             self.resources_ready
                 .as_ref()
                 .filter(|_| self.parallel_prepare),
             self.resource_prepare_deadline,
-        );
+        )?;
         Ok(MetalSliceBatch {
             generation: device.generation,
             frame: self.frame_number,
@@ -172,7 +173,7 @@ impl Rasterizer {
             let (atlas, prelude) = device.compositor.flush(gpu)?;
             let flush = stage.elapsed();
             let stage = Instant::now();
-            gpu.submit(
+            let index = gpu.submit(
                 batch
                     .producers
                     .into_iter()
@@ -180,7 +181,7 @@ impl Rasterizer {
                     .chain(batch.commands)
                     .chain([tail.finish()]),
             );
-            device.compositor.submitted(gpu);
+            device.compositor.submitted(gpu, index);
             let done = Instant::now();
             Ok((atlas, flush, (done, done.duration_since(stage))))
         })?;

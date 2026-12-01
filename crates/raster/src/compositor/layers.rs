@@ -132,7 +132,14 @@ impl Frame<'_> {
             if hidden.contains(&id) || self.scene.slice.is_some_and(|slice| !slice.contains(&id)) {
                 continue;
             }
+            if !self.track_main_damage && self.tail_source.is_none() {
+                self.replay_layer(id, layer, target, transform, clip)?;
+                continue;
+            }
+            let target = self.current_target(target);
+            self.reader = (id, None);
             self.replay_layer(id, layer, target, transform, clip)?;
+            self.finish_reader((id, None), target)?;
         }
         Ok(())
     }

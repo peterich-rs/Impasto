@@ -33,7 +33,7 @@ enum Vertices {
     None,
 }
 
-fn stages(kind: PipelineKind) -> (Shader, Bindings, Vertices, [&'static str; 2]) {
+fn stages(kind: PipelineKind, half: bool) -> (Shader, Bindings, Vertices, [&'static str; 2]) {
     use PipelineKind as K;
 
     match kind {
@@ -41,19 +41,45 @@ fn stages(kind: PipelineKind) -> (Shader, Bindings, Vertices, [&'static str; 2])
             Shader::Ui,
             Bindings::Paint,
             Vertices::Rect,
-            ["vs_main", "fs_main"],
+            [
+                "vs_main",
+                match (kind, half) {
+                    (K::RectDitherUnclipped, true) => "fs_main_unclipped_dither_half",
+                    (K::RectDitherUnclipped, false) => "fs_main_unclipped_dither",
+                    (K::RectDither, true) => "fs_main_dither_half",
+                    (K::RectDither, false) => "fs_main_dither",
+                    (K::RectUnclipped, true) => "fs_main_unclipped_half",
+                    (K::RectUnclipped, false) => "fs_main_unclipped",
+                    (_, true) => "fs_main_half",
+                    (_, false) => "fs_main",
+                },
+            ],
         ),
         K::RectSolid | K::RectSolidUnclipped => (
             Shader::Ui,
             Bindings::Solid,
             Vertices::Rect,
-            ["vs_solid", "fs_solid"],
+            [
+                "vs_solid",
+                if kind == K::RectSolidUnclipped {
+                    "fs_solid_unclipped"
+                } else {
+                    "fs_solid"
+                },
+            ],
         ),
         K::RectShadow | K::RectCircularShadow => (
             Shader::Ui,
             Bindings::Paint,
             Vertices::Rect,
-            ["vs_shadow", "fs_shadow"],
+            [
+                "vs_shadow",
+                if kind == K::RectCircularShadow {
+                    "fs_shadow_circular"
+                } else {
+                    "fs_shadow"
+                },
+            ],
         ),
         K::Stroke => (
             Shader::Ui,
@@ -65,7 +91,7 @@ fn stages(kind: PipelineKind) -> (Shader, Bindings, Vertices, [&'static str; 2])
             Shader::Ui,
             Bindings::Paint,
             Vertices::Mesh,
-            ["vs_mesh", "fs_mesh"],
+            ["vs_mesh", if half { "fs_mesh_half" } else { "fs_mesh" }],
         ),
         K::TextMask => (
             Shader::Text,
@@ -77,25 +103,41 @@ fn stages(kind: PipelineKind) -> (Shader, Bindings, Vertices, [&'static str; 2])
             Shader::Text,
             Bindings::Text,
             Vertices::Glyph,
-            ["vs_main", "fs_main"],
+            [
+                "vs_main",
+                match (kind == K::TextUnclipped, half) {
+                    (true, true) => "fs_main_unclipped_half",
+                    (false, true) => "fs_main_half",
+                    (true, false) => "fs_main_unclipped",
+                    (false, false) => "fs_main",
+                },
+            ],
         ),
         K::Image | K::ImageUnclipped | K::ExternalImage => (
             Shader::Image,
             Bindings::Image,
             Vertices::Image,
-            ["vs_main", "fs_main"],
+            [
+                "vs_main",
+                if kind == K::ImageUnclipped {
+                    "fs_main_unclipped"
+                } else {
+                    "fs_main"
+                },
+            ],
         ),
         K::BlurDown => (
             Shader::Effects,
             Bindings::Effects,
             Vertices::None,
-            ["vs_full", "fs_blur_down"],
-        ),
-        K::BlurUp => (
-            Shader::Effects,
-            Bindings::Effects,
-            Vertices::None,
-            ["vs_full", "fs_blur_up"],
+            [
+                "vs_full",
+                if half {
+                    "fs_blur_down_half"
+                } else {
+                    "fs_blur_down"
+                },
+            ],
         ),
         K::Gaussian => (
             Shader::Effects,
@@ -237,7 +279,14 @@ pub(super) fn build(
         composite[2],
         Some(&layouts.effect_values),
     ];
-    let (shader, bindings, vertices, [vertex, fragment]) = stages(kind);
+    let (shader, bindings, vertices, [vertex, fragment]) = stages(
+        kind,
+        gpu.device.features().contains(wgpu::Features::SHADER_F16)
+            && matches!(
+                target.format,
+                wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb
+            ),
+    );
     let module = match shader {
         Shader::Ui => ui,
         Shader::Text => text,
@@ -272,7 +321,6 @@ pub(super) fn build(
         Vertices::None => &[],
     };
     let blend = color_blend(kind, blend);
-    let constants = fragment_constants(gpu, target, kind);
     let label = format!("impasto {kind:?} {blend:?}");
     let layout = gpu
         .device
@@ -301,10 +349,7 @@ pub(super) fn build(
             fragment: Some(wgpu::FragmentState {
                 module,
                 entry_point: Some(fragment),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &constants,
-                    ..Default::default()
-                },
+                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target.format,
                     blend: Some(blend),
@@ -353,45 +398,4 @@ fn color_blend(kind: PipelineKind, blend: BlendKey) -> wgpu::BlendState {
         },
         _ => wgpu::BlendState::REPLACE,
     }
-}
-
-fn fragment_constants(gpu: &Gpu, target: Target, kind: PipelineKind) -> Vec<(&'static str, f64)> {
-    use PipelineKind as K;
-    let mut constants = Vec::new();
-    if kind == K::RectCircularShadow {
-        constants.push(("circular_shadow", 1.0));
-    }
-    if matches!(kind, K::RectDither | K::RectDitherUnclipped) {
-        constants.push(("output_dither", 1.0));
-    }
-    if matches!(
-        kind,
-        K::RectUnclipped | K::RectDitherUnclipped | K::RectSolidUnclipped | K::ImageUnclipped
-    ) {
-        constants.push(("unclipped", 1.0));
-    }
-    if gpu.device.features().contains(wgpu::Features::SHADER_F16)
-        && matches!(
-            target.format,
-            wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb
-        )
-        && matches!(
-            kind,
-            K::Rect
-                | K::RectUnclipped
-                | K::RectDither
-                | K::RectDitherUnclipped
-                | K::Mesh
-                | K::Text
-                | K::TextUnclipped
-                | K::BlurDown
-                | K::BlurUp
-        )
-    {
-        constants.push(("reduced_color_precision", 1.0));
-    }
-    if kind == K::TextUnclipped {
-        constants.push(("unclipped", 1.0));
-    }
-    constants
 }

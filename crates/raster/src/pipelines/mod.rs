@@ -4,11 +4,15 @@
 //! draws quads from instance vertex buffers and shares the frame uniform slabs.
 
 mod descriptor;
+mod shader_load;
+mod warm;
+use shader_load::{Builtin, Native};
+use warm::Job;
 
 use descriptor::build;
 
 use std::collections::HashSet;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::Instant;
 
 use indexmap::IndexMap;
@@ -93,7 +97,6 @@ pub enum PipelineKind {
     Image,
     ImageUnclipped,
     BlurDown,
-    BlurUp,
     Gaussian,
     Copy,
     CopySrgb,
@@ -156,8 +159,6 @@ pub const EXTRA_BYTES: usize = 128 * size_of::<crate::batch::PaintExtra>();
 
 include!(concat!(env!("OUT_DIR"), "/pipeline_sources.rs"));
 
-pub(crate) const INLINE_IMAGE: &str = INLINE_IMAGE_SOURCES[0];
-
 type PipelineKey = (Target, PipelineKind, BlendKey);
 
 enum WarmedPipeline {
@@ -171,9 +172,8 @@ pub struct PipelineId(usize);
 pub struct PipelineCache {
     targets: IndexMap<PipelineKey, wgpu::RenderPipeline>,
     prewarmed: HashSet<wgpu::TextureFormat>,
-    warmers: Vec<Receiver<WarmedPipeline>>,
+    warm: Arc<warm::Queue>,
     blur: [Option<Option<crate::compute_blur::ComputeBlur>>; 2],
-    blur_warming: [bool; 2],
     shaders: Shaders,
     pub layouts: Layouts,
     frame_compiles: u32,
@@ -195,13 +195,7 @@ impl PipelineCache {
         let f16 = usize::from(gpu.device.features().contains(wgpu::Features::SHADER_F16));
         let storage = usize::from(gpu.caps.paint_storage) << 1;
         let immediates = usize::from(gpu.effect_immediates()) << 1;
-        let module = |label, source: &'static str| {
-            gpu.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(source.into()),
-                })
-        };
+        let module = |label, source: &Builtin| source.load(gpu, label);
         let view = U(size_of::<ViewUniform>() as u64);
         let nv12 = gpu
             .device
@@ -259,19 +253,19 @@ impl PipelineCache {
                 }),
         };
         let shaders = Shaders {
-            ui: module("impasto ui", UI_SOURCES[f16 | storage]),
-            text: module("impasto text", TEXT_SOURCES[f16 | storage]),
-            image: module("impasto image", IMAGE_SOURCES[f16]),
-            blur: module("impasto blur", BLUR_SOURCES[f16 | immediates]),
-            external_image: nv12.then(|| module("impasto NV12 image", EXTERNAL_IMAGE_SOURCES[f16])),
+            ui: module("impasto ui", &UI_SOURCES[f16 | storage]),
+            text: module("impasto text", &TEXT_SOURCES[f16 | storage]),
+            image: module("impasto image", &IMAGE_SOURCES[f16]),
+            blur: module("impasto blur", &BLUR_SOURCES[f16 | immediates]),
+            external_image: nv12
+                .then(|| module("impasto NV12 image", &EXTERNAL_IMAGE_SOURCES[f16])),
         };
         tracing::debug!(target: "impasto::startup", shader_us = started.elapsed().as_secs_f64() * 1_000_000.0, "raster shader modules ready");
         Self {
             targets: IndexMap::new(),
             prewarmed: HashSet::new(),
-            warmers: Vec::new(),
+            warm: Arc::default(),
             blur: [None, None],
-            blur_warming: [false; 2],
             shaders,
             layouts,
             frame_compiles: 0,
@@ -290,7 +284,7 @@ impl PipelineCache {
         if let Some(index) = self.targets.get_index_of(&key) {
             return Ok(PipelineId(index));
         }
-        self.install_warmed();
+        self.install(Some(Job::Render(key)));
         if let Some(index) = self.targets.get_index_of(&key) {
             return Ok(PipelineId(index));
         }
@@ -312,20 +306,20 @@ impl PipelineCache {
     }
 
     pub fn install_warmed(&mut self) {
-        self.warmers.retain(|receiver| {
-            loop {
-                match receiver.try_recv() {
-                    Ok(WarmedPipeline::Render(key, pipeline)) => {
-                        self.targets.entry(key).or_insert(pipeline);
-                    }
-                    Ok(WarmedPipeline::Blur(index, pipeline)) => {
-                        self.blur[index].get_or_insert(pipeline);
-                    }
-                    Err(mpsc::TryRecvError::Empty) => return true,
-                    Err(mpsc::TryRecvError::Disconnected) => return false,
+        self.install(None);
+    }
+
+    fn install(&mut self, job: Option<Job>) {
+        for pipeline in self.warm.take(job) {
+            match pipeline {
+                WarmedPipeline::Render(key, pipeline) => {
+                    self.targets.insert(key, pipeline);
+                }
+                WarmedPipeline::Blur(index, pipeline) => {
+                    self.blur[index] = Some(pipeline);
                 }
             }
-        });
+        }
     }
 
     pub(crate) fn compute_blur(
@@ -333,8 +327,10 @@ impl PipelineCache {
         gpu: &Gpu,
         format: wgpu::TextureFormat,
     ) -> Option<crate::compute_blur::ComputeBlur> {
-        self.install_warmed();
         let index = usize::from(format == wgpu::TextureFormat::Rgba16Float);
+        if self.blur[index].is_none() {
+            self.install(Some(Job::Blur(format)));
+        }
         if self.blur[index].is_none() {
             let pipeline = crate::compute_blur::ComputeBlur::new(gpu, format);
             self.frame_compiles += u32::from(pipeline.is_some());
@@ -345,18 +341,8 @@ impl PipelineCache {
 
     #[cfg(test)]
     pub(crate) fn wait_for_warmers(&mut self) {
-        for receiver in self.warmers.drain(..) {
-            for pipeline in receiver {
-                match pipeline {
-                    WarmedPipeline::Render(key, pipeline) => {
-                        self.targets.entry(key).or_insert(pipeline);
-                    }
-                    WarmedPipeline::Blur(index, pipeline) => {
-                        self.blur[index].get_or_insert(pipeline);
-                    }
-                }
-            }
-        }
+        self.warm.wait();
+        self.install_warmed();
     }
 
     pub fn prewarm_effects(&mut self, gpu: &Gpu, formats: &[wgpu::TextureFormat]) {
@@ -416,7 +402,6 @@ impl PipelineCache {
                 K::Multiply,
                 K::Gaussian,
                 K::BlurDown,
-                K::BlurUp,
                 K::RectShadow,
                 K::RectCircularShadow,
             ];
@@ -447,55 +432,38 @@ impl PipelineCache {
             }
         }
         keys.retain(|key| !self.targets.contains_key(key));
-        let blur_formats = [
-            Some(F::Rgba8UnormSrgb),
-            formats.contains(&F::Rgba16Float).then_some(F::Rgba16Float),
-        ]
-        .map(|format| {
-            format.filter(|format| {
-                let index = usize::from(*format == F::Rgba16Float);
-                self.blur[index].is_none() && !self.blur_warming[index]
-            })
-        });
-        let (send, receive) = mpsc::channel();
-        let gpu = gpu.clone();
-        let shaders = self.shaders.clone();
-        let layouts = self.layouts.clone();
-        match std::thread::Builder::new()
-            .name("impasto-pipelines".into())
-            .spawn(move || {
-                for (index, format) in blur_formats.into_iter().enumerate() {
-                    if let Some(format) = format {
-                        let pipeline = crate::compute_blur::ComputeBlur::new(&gpu, format);
-                        if send.send(WarmedPipeline::Blur(index, pipeline)).is_err() {
-                            return;
-                        }
-                    }
-                }
-                for key in keys {
-                    if gpu.is_lost() {
-                        break;
-                    }
-                    if let Ok(pipeline) = shaders.compile(&gpu, &layouts, key)
-                        && send.send(WarmedPipeline::Render(key, pipeline)).is_err()
-                    {
-                        break;
-                    }
-                }
-            }) {
-            Ok(_) => {
-                for (index, format) in blur_formats.into_iter().enumerate() {
-                    self.blur_warming[index] |= format.is_some();
-                }
-                self.warmers.push(receive);
+        let tier = |&(target, kind, blend): &PipelineKey| {
+            if target.format == F::R8Unorm || kind == K::Mesh || blend != BlendKey::SrcOver {
+                3
+            } else if matches!(
+                kind,
+                K::Over
+                    | K::Backdrop
+                    | K::BackdropMaterial
+                    | K::ColorFilter
+                    | K::Multiply
+                    | K::Gaussian
+                    | K::BlurDown
+            ) {
+                2
+            } else {
+                1
             }
-            Err(error) => {
-                for format in formats {
-                    self.prewarmed.remove(&format);
-                }
-                tracing::debug!(target: "impasto::startup", %error, "effect prewarm unavailable");
+        };
+        keys.sort_by_key(tier);
+        let split = keys.partition_point(|key| tier(key) == 1);
+        let mut jobs = Vec::with_capacity(keys.len() + 2);
+        jobs.extend(keys[..split].iter().copied().map(Job::Render));
+        for format in [F::Rgba8UnormSrgb, F::Rgba16Float] {
+            if formats.contains(&format)
+                && self.blur[usize::from(format == F::Rgba16Float)].is_none()
+            {
+                jobs.push(Job::Blur(format));
             }
         }
+        jobs.extend(keys[split..].iter().copied().map(Job::Render));
+        self.warm
+            .start(jobs, gpu, &self.shaders, &self.layouts, formats[0]);
     }
 
     pub fn prewarm(
@@ -525,6 +493,12 @@ impl PipelineCache {
         tracing::debug!(target: "impasto::startup", ?format, variants = self.targets.len() - count,
             prewarm_us = started.elapsed().as_secs_f64() * 1_000_000.0, "pipeline prewarm complete");
         Ok(())
+    }
+}
+
+impl Drop for PipelineCache {
+    fn drop(&mut self) {
+        self.warm.shutdown();
     }
 }
 
@@ -765,5 +739,117 @@ impl MaterialCache {
             create()
         });
         (group.clone(), created)
+    }
+}
+
+pub(crate) fn upload_layout(gpu: &Gpu, sampler: bool) -> wgpu::BindGroupLayout {
+    layout(
+        gpu,
+        "impasto upload input",
+        if sampler { &[T, S] } else { &[T] },
+    )
+}
+pub(crate) fn inline_layout(gpu: &Gpu, size: u64) -> wgpu::BindGroupLayout {
+    layout(
+        gpu,
+        "impasto inline image factors",
+        &[Slot::FixedUniform(size)],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "fresh-device shader module startup benchmark"]
+    fn shader_module_startup() {
+        let backend = crate::RasterBackend::candidates()[0];
+        let mut native = Vec::new();
+        let mut wgsl = Vec::new();
+        for round in 0..7 {
+            for passthrough in [round % 2 == 0, round % 2 != 0] {
+                let mut gpu = Gpu::request(
+                    Gpu::instance(backend),
+                    backend,
+                    Default::default(),
+                    None,
+                    None,
+                )
+                .unwrap();
+                assert!(gpu.caps.passthrough_shaders);
+                gpu.caps.passthrough_shaders = passthrough;
+                let started = Instant::now();
+                let cache = PipelineCache::new(&gpu);
+                let elapsed = started.elapsed().as_micros();
+                drop(cache);
+                if passthrough {
+                    native.push(elapsed);
+                } else {
+                    wgsl.push(elapsed);
+                }
+            }
+        }
+        native.sort_unstable();
+        wgsl.sort_unstable();
+        eprintln!(
+            "{backend:?} shader_modules P50 over seven new devices: WGSL {} us, native {} us",
+            wgsl[3], native[3]
+        );
+    }
+
+    #[test]
+    fn native_entries_build_for_every_supported_pipeline_kind() {
+        use PipelineKind as K;
+        let Some(raster) = crate::tests::headless(crate::FontLibrary::new()) else {
+            return;
+        };
+        let gpu = &raster.device.as_ref().unwrap().gpu;
+        if !gpu.caps.passthrough_shaders {
+            return;
+        }
+        let mut cache = PipelineCache::new(gpu);
+        for format in [
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Rgba16Float,
+        ] {
+            for kind in [
+                K::Rect,
+                K::RectUnclipped,
+                K::RectDither,
+                K::RectDitherUnclipped,
+                K::RectSolid,
+                K::RectSolidUnclipped,
+                K::RectShadow,
+                K::RectCircularShadow,
+                K::ExternalImage,
+                K::Mesh,
+                K::Stroke,
+                K::Text,
+                K::TextUnclipped,
+                K::TextMask,
+                K::Image,
+                K::ImageUnclipped,
+                K::BlurDown,
+                K::Gaussian,
+                K::Copy,
+                K::CopySrgb,
+                K::P3Linear,
+                K::P3Encoded,
+                K::Over,
+                K::Multiply,
+                K::Backdrop,
+                K::BackdropMaterial,
+                K::ColorFilter,
+                K::MaskIntersect,
+            ] {
+                if kind == K::ExternalImage && cache.layouts.external_image.is_none() {
+                    continue;
+                }
+                cache
+                    .get(gpu, Target { format, samples: 1 }, kind, BlendKey::SrcOver)
+                    .unwrap();
+            }
+        }
     }
 }

@@ -77,6 +77,7 @@ struct OutputPlan {
     conversion: Option<FullPass>,
     main_format: wgpu::TextureFormat,
     reads_root: bool,
+    direct_candidate: bool,
 }
 
 impl OutputPlan {
@@ -107,6 +108,7 @@ impl OutputPlan {
         });
         Self {
             conversion,
+            direct_candidate,
             main_format: working,
             reads_root,
         }
@@ -178,7 +180,19 @@ impl Compositor {
             // is unavailable. Deferred passes never attach or read that view.
             output.usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
         }
+        let mut root_reads = if plan.reads_root {
+            super::root_reads::RootReads::analyze(&scene, visible_root, size)
+        } else {
+            Default::default()
+        };
+        if !plan.direct_candidate || !root_reads.has_tail {
+            root_reads.last = None;
+        }
         let mut frame = Frame {
+            output: &output,
+            tail_source: None,
+            root_reads,
+            reader: (visible_root, None),
             gpu,
             scene,
             compositor: self,
@@ -224,9 +238,19 @@ impl Frame<'_> {
     }
 
     fn finish_root(&mut self, main: Image, output: &Image, plan: OutputPlan) -> Result<(), Status> {
-        self.finish(&main.view);
+        for index in 0..self.root_reads.groups.len() {
+            if let Some((snapshot, blurred)) = self.root_reads.groups[index].images.take() {
+                self.release(snapshot);
+                self.release(blurred);
+            }
+        }
+        self.finish(&self.main.clone());
         while let Some(mask) = self.frame_masks.pop() {
             self.release(mask);
+        }
+        if self.tail_source.is_some() {
+            self.release(main);
+            return Ok(());
         }
         let Some(conversion) = plan.conversion else {
             return Ok(());
@@ -250,5 +274,43 @@ impl Frame<'_> {
             self.layers(Some(visible_root), main, IDENTITY, &Clip::default())?;
         }
         Ok(())
+    }
+}
+
+impl<'frame> Frame<'frame> {
+    #[inline]
+    pub(super) fn current_target<'a>(&self, target: &'a Image) -> &'a Image
+    where
+        'frame: 'a,
+    {
+        if self.tail_source.as_ref() == Some(&target.view) {
+            self.output
+        } else {
+            target
+        }
+    }
+
+    pub(super) fn finish_reader(
+        &mut self,
+        reader: super::root_reads::Reader,
+        target: &Image,
+    ) -> Result<(), Status> {
+        if self.root_reads.last != Some(reader) || target.view != self.main {
+            return Ok(());
+        }
+        self.root_reads.last = None;
+        self.finish(&target.view);
+        self.tail_source = Some(target.view.clone());
+        self.main = self.root.clone();
+        self.track_main_damage = false;
+        self.clear(&self.root.clone());
+        self.full(
+            target,
+            None,
+            &Coverage::default(),
+            self.output,
+            self.output.area(),
+            FullPass::Copy,
+        )
     }
 }

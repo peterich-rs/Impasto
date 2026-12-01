@@ -45,30 +45,9 @@ impl ComputeBlur {
             return None;
         }
         gpu.validation(|| {
-            let base = include_str!("pipelines/compute_blur.wgsl");
-            let base = if format.is_srgb() {
-                std::borrow::Cow::Owned(base.replace("rgba16float, write", "rgba8unorm, write"))
-            } else {
-                std::borrow::Cow::Borrowed(base)
-            };
-            let source = if f16_tile {
-                std::borrow::Cow::Owned(format!(
-                    "enable f16;
-{}",
-                    base.replace(
-                        "alias TilePixel = vec4<f32>;",
-                        "alias TilePixel = vec4<f16>;"
-                    )
-                ))
-            } else {
-                base
-            };
-            let module = gpu
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("impasto compute blur"),
-                    source: wgpu::ShaderSource::Wgsl(source),
-                });
+            let module = crate::pipelines::COMPUTE_BLUR_SOURCES
+                [usize::from(f16_tile) | (usize::from(format.is_srgb()) << 1)]
+                .load(gpu, "impasto compute blur");
             let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -115,20 +94,19 @@ impl ComputeBlur {
                         bind_group_layouts: &[Some(&layout)],
                         immediate_size: 0,
                     });
-            let pipelines = [0.0, 1.0].map(|vertical| {
+            let pipelines = (if format.is_srgb() {
+                ["blur_h_srgb", "blur_v_srgb"]
+            } else {
+                ["blur_h", "blur_v"]
+            })
+            .map(|name| {
                 gpu.device
                     .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                         label: Some("impasto separable blur"),
                         layout: Some(&pipeline_layout),
                         module: &module,
-                        entry_point: Some("blur"),
-                        compilation_options: wgpu::PipelineCompilationOptions {
-                            constants: &[
-                                ("vertical", vertical),
-                                ("output_srgb", f64::from(format.is_srgb())),
-                            ],
-                            ..Default::default()
-                        },
+                        entry_point: Some(name),
+                        compilation_options: Default::default(),
                         cache: gpu.pipeline_cache(),
                     })
             });

@@ -27,6 +27,8 @@ pub(crate) struct GpuCaps {
     pub has_vertex_storage: bool,
     pub has_fragment_storage: bool,
     pub has_compute: bool,
+    pub passthrough_shaders: bool,
+    pub direct_upload: bool,
     pub paint_storage: bool,
     pub has_timestamp_query: bool,
 }
@@ -56,6 +58,8 @@ impl GpuCaps {
             has_vertex_storage: downlevel_flags.contains(D::VERTEX_STORAGE),
             has_fragment_storage: downlevel_flags.contains(D::FRAGMENT_STORAGE),
             has_compute: downlevel_flags.contains(D::COMPUTE_SHADERS),
+            passthrough_shaders: features.contains(F::PASSTHROUGH_SHADERS),
+            direct_upload: features.contains(F::MAPPABLE_PRIMARY_BUFFERS),
             paint_storage: downlevel_flags.contains(D::VERTEX_STORAGE | D::FRAGMENT_STORAGE)
                 && limits.max_storage_buffers_per_shader_stage > 0
                 && limits.max_storage_buffer_binding_size >= crate::pipelines::EXTRA_BYTES as u64,
@@ -90,6 +94,8 @@ pub(crate) struct Gpu {
     pub queue: wgpu::Queue,
     pub backend: RasterBackend,
     pub caps: GpuCaps,
+    #[cfg(target_os = "android")]
+    render_pass_warmed: Arc<AtomicBool>,
     lost: Arc<AtomicBool>,
     oom: Arc<AtomicBool>,
     uncaptured_error: Arc<AtomicBool>,
@@ -194,6 +200,19 @@ impl Gpu {
         if cache_dir.is_some() && backend == RasterBackend::Vulkan {
             requested |= support & wgpu::Features::PIPELINE_CACHE;
         }
+        let passthrough = wgpu::Features::PASSTHROUGH_SHADERS;
+        if matches!(backend, RasterBackend::Metal | RasterBackend::Vulkan) {
+            requested |= support & passthrough;
+        }
+        let mappable = wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
+        if backend != RasterBackend::Gles
+            && matches!(
+                info.device_type,
+                wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu
+            )
+        {
+            requested |= support & mappable;
+        }
         let external_video = wgpu::Features::TEXTURE_FORMAT_NV12;
         if cfg!(target_os = "android")
             && backend == RasterBackend::Vulkan
@@ -213,7 +232,11 @@ impl Gpu {
                 break result;
             }
             tracing::warn!(target: "impasto::gpu", ?backend, ?requested, "retrying with fewer device features");
-            if requested.contains(external_video) {
+            if requested.contains(passthrough) {
+                requested.remove(passthrough);
+            } else if requested.contains(mappable) {
+                requested.remove(mappable);
+            } else if requested.contains(external_video) {
                 requested.remove(external_video);
             } else if requested.intersects(modern) {
                 requested.remove(modern);
@@ -261,6 +284,8 @@ impl Gpu {
         let external_queue = crate::android_vulkan::ExternalQueue::new(&device, &adapter);
         Ok(Self {
             #[cfg(target_os = "android")]
+            render_pass_warmed: Arc::default(),
+            #[cfg(target_os = "android")]
             external_queue,
             pipeline_cache,
             instance,
@@ -282,6 +307,43 @@ impl Gpu {
                 ValidationMode::AsyncOnly => false,
             },
         })
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn warm_render_pass(&self, surface: wgpu::TextureFormat) {
+        if self.backend != RasterBackend::Vulkan
+            || self.render_pass_warmed.swap(true, Ordering::Relaxed)
+        {
+            return;
+        }
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let srgb = wgpu::TextureFormat::Rgba8UnormSrgb;
+        for format in std::iter::once(srgb).chain((surface != srgb).then_some(surface)) {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("impasto render pass prewarm"),
+                size: crate::compositor::extent([1, 1]),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            }));
+        }
+        self.submit([encoder.finish()]);
     }
 
     pub fn submit(

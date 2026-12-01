@@ -57,7 +57,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
 ] }
 
 [build-dependencies]
-naga = { version = "=30.0.2", features = ["wgsl-in"] }
+naga = { version = "=30.0.2", features = ["wgsl-in", "msl-out", "spv-out"] }
 
 [dev-dependencies]
 png = "0.18"

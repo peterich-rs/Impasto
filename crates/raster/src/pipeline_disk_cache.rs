@@ -35,23 +35,9 @@ impl PipelineDiskCache {
         info.driver.hash(&mut fingerprint);
         info.driver_info.hash(&mut fingerprint);
         env!("CARGO_PKG_VERSION").hash(&mut fingerprint);
-        [
-            include_str!("pipelines/ui.wgsl"),
-            include_str!("pipelines/text.wgsl"),
-            include_str!("pipelines/image.wgsl"),
-            include_str!("pipelines/external_image.wgsl"),
-            include_str!("pipelines/blur.wgsl"),
-            include_str!("pipelines/compute_blur.wgsl"),
-            include_str!("pipelines/upload.wgsl"),
-            include_str!("pipelines/upload_render.wgsl"),
-            include_str!("pipelines/view.wgsl"),
-            include_str!("pipelines/clip.wgsl"),
-            include_str!("pipelines/color_precision.wgsl"),
-            include_str!("pipelines/gradient.wgsl"),
-            include_str!("pipelines/mod.rs"),
-            include_str!("../build.rs"),
-        ]
-        .hash(&mut fingerprint);
+        include_str!("pipelines/descriptor.rs").hash(&mut fingerprint);
+        include_str!("pipelines/mod.rs").hash(&mut fingerprint);
+        crate::pipelines::SHADER_ABI_HASH.hash(&mut fingerprint);
         let directory = root.join("impasto-wgpu");
         fs::create_dir_all(&directory).ok()?;
         let path = directory.join(format!("{adapter_key}-{:016x}", fingerprint.finish()));
