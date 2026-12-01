@@ -25,3 +25,17 @@ test("video playback publishes transitions, seeks, loops, and closes the stream"
   while (!(await reader.read()).done) { /* consume queued events */ }
   reader.releaseLock();
 });
+
+test("video reports source failure, recovers with a new source and refuses work after close", async () => {
+  const { player, playback } = mockVideoPlayer();
+  const failures: string[] = [];
+  try { await player.setSource({ uri: "invalid:resource" }); } catch (error) { failures.push(String(error)); }
+  assert.equal(playback.current.state, "error");
+  await player.setSource({ uri: "https://example.com/media" });
+  assert.equal(playback.current.state, "ready");
+  player.close();
+  try { await player.play(); } catch (error) { failures.push(String(error)); }
+  assert.equal(failures.length, 2);
+  assert.equal(failures[0]?.includes("invalid-source"), true);
+  assert.equal(failures[1]?.includes("closed"), true);
+});

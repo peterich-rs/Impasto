@@ -50,12 +50,12 @@ function MediaAcceptance() {
   }
 
   return (
-    <View style={{ flex: 1, padding: 16, gap: 8 }}>
-      <Text style={{ fontSize: 22 }}>Media playback</Text>
+    <View style={{ flex: 1, padding: 16, gap: 8, backgroundColor: "#f5f6f4" }}>
+      <Text style={{ fontSize: 22, color: "#192521" }}>Media playback</Text>
       <View style={{ flex: 1, backgroundColor: "#142533" }}>
         <Show when={video()}>{(player) => <VideoView player={player()} style={{ width: "100%", height: "100%", objectFit: "contain" }} />}</Show>
       </View>
-      <Text>{status()}</Text>
+      <Text style={{ color: "#293831" }}>{status()}</Text>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
         {clips.map(name => <Button label={name} disabled={busy()} onClick={() => void run(() => clip(name))} />)}
         <Button label="Pause video" disabled={!video() || busy()} onClick={() => void run(async () => { await video()?.pause(); })} />

@@ -188,6 +188,12 @@ define_class!(
             true
         }
 
+        #[unsafe(method(isAccessibilityEnabled))]
+        fn accessibility_enabled(&self) -> bool {
+            !engine::semantics::SemanticsFlags(self.ivars().flags.get())
+                .contains(engine::semantics::SemanticsFlags::DISABLED)
+        }
+
         #[unsafe(method_id(accessibilityLabel))]
         fn accessibility_label(&self) -> Retained<NSString> {
             NSString::from_str(&self.ivars().label.borrow())

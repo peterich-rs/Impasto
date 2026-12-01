@@ -17,7 +17,10 @@ export function mockPlayback(metadata: MediaMetadata = { durationMs: 60_000 }) {
   const player: MediaPlayer = {
     async setSource(source: MediaSource) {
       active(); publish("loading");
-      if (!source.uri) { publish("error"); throw new Error("[media:invalid-source] Empty source"); }
+      if (!/^(asset:.+|file:\/\/.+|https:\/\/.+)$/.test(source.uri)) {
+        publish("error");
+        throw new Error("[media:invalid-source] Expected an asset, file, or HTTPS URL");
+      }
       positionMs = 0; publish("ready"); if (desired) reconcile();
       return metadata;
     },
