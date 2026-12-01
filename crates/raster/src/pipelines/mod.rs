@@ -342,6 +342,9 @@ impl PipelineCache {
     pub fn prewarm_effects(&mut self, gpu: &Gpu, formats: &[wgpu::TextureFormat]) {
         use PipelineKind as K;
         use wgpu::TextureFormat as F;
+        if gpu.caps.software {
+            return;
+        }
         let formats: Vec<_> = formats
             .iter()
             .copied()

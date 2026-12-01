@@ -74,6 +74,9 @@ impl Queue {
         layouts: &Layouts,
         format: wgpu::TextureFormat,
     ) {
+        if gpu.caps.software {
+            return;
+        }
         let workers = match gpu.backend {
             RasterBackend::Vulkan => {
                 std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 4))
@@ -131,7 +134,14 @@ impl Queue {
     }
 
     pub(super) fn shutdown(&self) {
-        self.lock().shutdown = true;
+        let mut state = self.lock();
+        state.shutdown = true;
+        state.pending.clear();
         self.changed.notify_all();
+        drop(
+            self.changed
+                .wait_while(state, |s| s.workers > 0)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
     }
 }

@@ -31,6 +31,7 @@ pub(crate) struct GpuCaps {
     pub direct_upload: bool,
     pub paint_storage: bool,
     pub has_timestamp_query: bool,
+    pub software: bool,
 }
 
 impl GpuCaps {
@@ -64,6 +65,7 @@ impl GpuCaps {
                 && limits.max_storage_buffers_per_shader_stage > 0
                 && limits.max_storage_buffer_binding_size >= crate::pipelines::EXTRA_BYTES as u64,
             has_timestamp_query: features.contains(F::TIMESTAMP_QUERY),
+            software: adapter.get_info().device_type == wgpu::DeviceType::Cpu,
         };
         if caps.has_compute
             && caps.has_vertex_storage
