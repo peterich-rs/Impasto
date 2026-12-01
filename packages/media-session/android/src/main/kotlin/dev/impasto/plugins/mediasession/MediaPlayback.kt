@@ -170,7 +170,7 @@ class MediaPlayback(
                                 .build()
                         } else Uri.parse(source)
                     if (uri.scheme !in setOf("asset", "file", "https")) {
-                        request.fail("invalid-source", "Expected a file or HTTPS URI")
+                        request.fail("invalid-source", "Expected an asset, file, or HTTPS URI")
                         return
                     }
                     pending?.fail("cancelled", "Source replaced")

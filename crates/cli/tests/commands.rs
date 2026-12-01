@@ -468,17 +468,29 @@ void check().catch(error => console.error(error));
         let customized = fs::read_to_string(&activity).expect("Android entry")
             + "\n// Application customization\n";
         fs::write(&activity, &customized).expect("custom activity");
-        let package = sandbox.0.join("package.json");
-        let mut manifest: serde_json::Value = serde_json::from_slice(
-            &fs::read(&package).unwrap_or_else(|_| b"{\"dependencies\":{}}".to_vec()),
-        )
-        .expect("JSON");
-        manifest["dependencies"]["@impasto/camera"] = "0.1.0".into();
+        let mobile = sandbox.0.join("mobile-fixture");
+        fs::create_dir_all(mobile.join("rust/src")).expect("mobile plugin");
         fs::write(
-            package,
-            serde_json::to_vec(&manifest).expect("package JSON"),
+            mobile.join("plugin.toml"),
+            "[plugin]\nplatforms = [\"android\"]\n[rust]\npath = \"rust\"\n",
         )
-        .expect("dependencies");
+        .expect("plugin manifest");
+        fs::write(
+            mobile.join("package.json"),
+            r#"{"name":"@fixture/mobile","version":"0.1.0","exports":{".":"./index.ts"}}"#,
+        )
+        .expect("package manifest");
+        fs::write(mobile.join("index.ts"), "export {};").expect("JS entry");
+        fs::write(
+            mobile.join("rust/Cargo.toml"),
+            "[package]\nname = \"fixture-mobile\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .expect("Rust manifest");
+        fs::write(mobile.join("rust/src/lib.rs"), "").expect("Rust entry");
+        let manifest = sandbox.0.join("app.toml");
+        let mut app = fs::read_to_string(&manifest).expect("app manifest");
+        app.push_str("\n[dependencies]\n\"@fixture/mobile\" = { path = \"./mobile-fixture\" }\n");
+        fs::write(manifest, app).expect("declare mobile fixture");
 
         success(sandbox.cli(&["sync", "--platform", "macos"]));
         let generated = sandbox.0.join(".impasto/plugins-manifest.macos.json");
@@ -492,7 +504,7 @@ void check().catch(error => console.error(error));
         let contents: serde_json::Value = serde_json::from_slice(&first).expect("plugin manifest");
         assert_eq!(
             contents["disabledEntries"],
-            serde_json::json!(["@impasto/camera"])
+            serde_json::json!(["@fixture/mobile"])
         );
         assert_eq!(contents["modules"][0]["specifier"], "@app/managed/native");
         let entry = fs::read_to_string(sandbox.0.join(".impasto/cargo/entry-macos/Cargo.toml"))

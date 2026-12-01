@@ -373,8 +373,9 @@ private final class Playback {
       let size = item.presentationSize
       pending?.resolveJSON(
         Metadata(
-          durationMs: millis(item.duration), width: UInt32(exactly: size.width),
-          height: UInt32(exactly: size.height)))
+          durationMs: millis(item.duration),
+          width: size.width > 0 ? UInt32(exactly: size.width) : nil,
+          height: size.height > 0 ? UInt32(exactly: size.height) : nil))
       pending = nil
       emit()
       output?.update(playing: false)

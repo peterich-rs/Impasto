@@ -27,7 +27,7 @@ public enum VideoPlugin {
 }
 
 @MainActor
-private final class VideoFrames: NSObject, MediaOutput {
+private final class VideoFrames: NSObject, MediaOutput, AVPlayerItemOutputPullDelegate {
   private let texture: ImpastoExternalTexture
   private let release: () -> Void
   private weak var item: AVPlayerItem?
@@ -57,7 +57,9 @@ private final class VideoFrames: NSObject, MediaOutput {
       kCVPixelBufferMetalCompatibilityKey as String: true,
     ])
     self.output = output
+    output.setDelegate(self, queue: .main)
     item.add(output)
+    output.requestNotificationOfMediaDataChange(withAdvanceInterval: 0.03)
     trackTask = Task { [weak self, weak item] in
       guard let item, let track = try? await item.asset.loadTracks(withMediaType: .video).first
       else { return }
@@ -120,6 +122,7 @@ private final class VideoFrames: NSObject, MediaOutput {
       #endif
     } else if !playing {
       stop()
+      output?.requestNotificationOfMediaDataChange(withAdvanceInterval: 0.03)
     }
   }
 
@@ -139,6 +142,13 @@ private final class VideoFrames: NSObject, MediaOutput {
     #endif
     link = nil
   }
+  nonisolated func outputMediaDataWillChange(_ sender: AVPlayerItemOutput) {
+    Task { @MainActor [weak self] in
+      guard let self, self.output === sender else { return }
+      self.draw(CACurrentMediaTime())
+    }
+  }
+
   func close() {
     stop()
     trackTask?.cancel()

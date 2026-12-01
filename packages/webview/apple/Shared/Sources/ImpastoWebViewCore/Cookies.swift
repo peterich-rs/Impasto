@@ -5,7 +5,7 @@ import WebKit
 @MainActor
 package struct WebCookies {
   let store: WKWebsiteDataStore
-  package init(_ store: WKWebsiteDataStore = .default()) { self.store = store }
+  package init(_ store: WKWebsiteDataStore? = nil) { self.store = store ?? .default() }
 
   package func perform(_ action: String, _ args: Object) async throws -> Any {
     if action == "clearData" {
