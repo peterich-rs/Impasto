@@ -6731,6 +6731,8 @@ dependencies = [
  "engine",
  "png",
  "raster",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
 ]

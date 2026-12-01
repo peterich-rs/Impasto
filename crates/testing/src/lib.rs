@@ -20,6 +20,8 @@ use engine::{
     text::MonoShaper,
 };
 
+#[cfg(all(test, feature = "linker"))]
+mod app_bench;
 #[cfg(feature = "headless-gpu")]
 mod snapshots;
 

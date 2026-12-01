@@ -36,6 +36,18 @@ bench-wave:
 bench-compare *args:
     python3 "{{root}}/tools/bench-compare.py" --budgets "{{root}}/tools/raster-bench-budgets.json" {{args}}
 
+studio-dist:
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- pack "{{root}}/examples/workflow-studio/src/main.tsx" "{{root}}/examples/workflow-studio/dist/main.js"
+
+studio-host: studio-dist
+    cargo run --manifest-path "{{root}}/Cargo.toml" -p embedder-macos -- --title "Kinetix Studio" --width 1440 --height 900 --js "{{root}}/examples/workflow-studio/dist/main.js" "{{root}}/examples/workflow-studio/assets"
+
+bench-app-smoke:
+    IMPASTO_TEST_GPU=1 cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p testing --features headless-gpu -- app_bench::gpu_tests::app_bench_smoke --test-threads=1
+
+bench-app:
+    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p testing --release --features headless-gpu -- app_bench::gpu_tests::e2e_ --ignored --nocapture --test-threads=1
+
 test:
     cargo test --manifest-path "{{root}}/Cargo.toml" --workspace
 

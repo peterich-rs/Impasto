@@ -69,6 +69,7 @@ jobs:
           fi
           export VK_DRIVER_FILES="${icds[0]}"
           cargo test --locked -p raster --features bench-alloc -- --test-threads=1
+          cargo test --locked -p testing --features headless-gpu -- app_bench::gpu_tests::app_bench_smoke --test-threads=1
           IMPASTO_EARLY_Z=1 cargo test --locked -p raster --lib depth_ -- --test-threads=1
           IMPASTO_PAINT_UNIFORM=1 IMPASTO_RENDER_GRAPH=0 IMPASTO_TEXT_MSDF=0 IMPASTO_CANVAS_MSDF=0 IMPASTO_CANVAS_DIRECT=0 \
             cargo test --locked -p raster -- --test-threads=1
