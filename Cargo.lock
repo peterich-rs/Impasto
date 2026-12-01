@@ -1443,6 +1443,7 @@ dependencies = [
  "objc2-metal",
  "objc2-quartz-core",
  "raster",
+ "serde_json",
  "tracing",
 ]
 
@@ -2742,6 +2743,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "impasto-audio"
+version = "0.1.0"
+dependencies = [
+ "impasto",
+ "impasto-media-session",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "impasto-biometrics"
 version = "0.1.0"
 dependencies = [
@@ -2757,6 +2768,7 @@ dependencies = [
  "impasto",
  "impasto-app-state",
  "impasto-async-storage",
+ "impasto-audio",
  "impasto-biometrics",
  "impasto-clipboard",
  "impasto-connectivity",
@@ -2774,19 +2786,21 @@ dependencies = [
  "impasto-share",
  "impasto-sqlite",
  "impasto-system-info",
+ "impasto-video",
  "impasto-websocket",
+ "impasto-webview",
 ]
 
 [[package]]
 name = "impasto-camera"
 version = "0.1.0"
 dependencies = [
- "futures-channel",
- "futures-util",
  "impasto",
  "jni 0.22.4",
- "jpeg-encoder",
  "quircs",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -2982,6 +2996,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "impasto-media-session"
+version = "0.1.0"
+dependencies = [
+ "impasto",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "impasto-notifications"
 version = "0.1.0"
 dependencies = [
@@ -3041,6 +3064,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "impasto-video"
+version = "0.1.0"
+dependencies = [
+ "impasto",
+ "impasto-media-session",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "impasto-websocket"
 version = "0.1.0"
 dependencies = [
@@ -3055,6 +3088,15 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tungstenite",
+]
+
+[[package]]
+name = "impasto-webview"
+version = "0.1.0"
+dependencies = [
+ "impasto",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3294,12 +3336,6 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
 ]
-
-[[package]]
-name = "jpeg-encoder"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
 
 [[package]]
 name = "js-sys"
@@ -5352,6 +5388,7 @@ dependencies = [
  "etagere",
  "fontique",
  "half",
+ "impasto",
  "indexmap",
  "lru",
  "lyon_geom",

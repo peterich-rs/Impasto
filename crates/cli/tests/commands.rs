@@ -161,6 +161,56 @@ mod tests {
         assert!(sandbox.0.join("src/main.tsx").is_file());
         assert!(sandbox.0.join("app.toml").is_file());
     }
+    /// Exercises the release linker and inspects the APK that Gradle actually packaged.
+    #[test]
+    #[ignore = "requires Android SDK/NDK, Gradle, and installed Android Rust targets"]
+    fn audio_only_apk_prunes_video_and_webview() {
+        let mut sandbox = Sandbox::new();
+        success(sandbox.cli(&["create", "audio-only"]));
+        sandbox.0.push("audio-only");
+        let app = sandbox.0.join("app.toml");
+        let mut manifest = fs::read_to_string(&app).expect("app manifest");
+        manifest.push_str(
+            r#"
+[dependencies]
+"@impasto/audio" = "builtin"
+"@impasto/video" = "builtin"
+"@impasto/webview" = "builtin"
+"#,
+        );
+        fs::write(app, manifest).expect("declare available plugins");
+        fs::write(
+            sandbox.0.join("src/main.tsx"),
+            r#"import { createAudioPlayer } from "@impasto/audio";
+void createAudioPlayer().then(player => player.close());"#,
+        )
+        .expect("audio-only entry");
+        let build = sandbox.cli(&["build", "apk"]);
+        let stdout = String::from_utf8_lossy(&build.stdout);
+        let apk = PathBuf::from(stdout.lines().last().unwrap_or_default());
+        success(build);
+        let inspect = Command::new("python3")
+            .arg("-c")
+            .arg(
+                r#"
+import json, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as apk:
+    manifest = json.loads(apk.read("assets/plugins-manifest.json"))
+    modules = {item["specifier"] for item in manifest["modules"]}
+    assert "@impasto/audio/native" in modules, modules
+    assert not modules.intersection({"@impasto/video/native", "@impasto/webview/native"}), modules
+    assert set(manifest["androidPermissions"]) == {"android.permission.INTERNET"}, manifest
+    dex = b"".join(apk.read(name) for name in apk.namelist() if name.endswith(".dex"))
+    assert b"dev/impasto/plugins/audio/" in dex
+    assert b"dev/impasto/plugins/video/" not in dex and b"dev/impasto/plugins/webview/" not in dex
+"#,
+            )
+            .arg(apk)
+            .output()
+            .expect("inspect release APK");
+        success(inspect);
+    }
+
     #[test]
     fn native_ui_test_runs_real_pointer_hit_testing_and_layout() {
         let mut sandbox = Sandbox::new();
@@ -418,17 +468,29 @@ void check().catch(error => console.error(error));
         let customized = fs::read_to_string(&activity).expect("Android entry")
             + "\n// Application customization\n";
         fs::write(&activity, &customized).expect("custom activity");
-        let package = sandbox.0.join("package.json");
-        let mut manifest: serde_json::Value = serde_json::from_slice(
-            &fs::read(&package).unwrap_or_else(|_| b"{\"dependencies\":{}}".to_vec()),
-        )
-        .expect("JSON");
-        manifest["dependencies"]["@impasto/camera"] = "0.1.0".into();
+        let mobile = sandbox.0.join("mobile-fixture");
+        fs::create_dir_all(mobile.join("rust/src")).expect("mobile plugin");
         fs::write(
-            package,
-            serde_json::to_vec(&manifest).expect("package JSON"),
+            mobile.join("plugin.toml"),
+            "[plugin]\nplatforms = [\"android\"]\n[rust]\npath = \"rust\"\n",
         )
-        .expect("dependencies");
+        .expect("plugin manifest");
+        fs::write(
+            mobile.join("package.json"),
+            r#"{"name":"@fixture/mobile","version":"0.1.0","exports":{".":"./index.ts"}}"#,
+        )
+        .expect("package manifest");
+        fs::write(mobile.join("index.ts"), "export {};").expect("JS entry");
+        fs::write(
+            mobile.join("rust/Cargo.toml"),
+            "[package]\nname = \"fixture-mobile\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .expect("Rust manifest");
+        fs::write(mobile.join("rust/src/lib.rs"), "").expect("Rust entry");
+        let manifest = sandbox.0.join("app.toml");
+        let mut app = fs::read_to_string(&manifest).expect("app manifest");
+        app.push_str("\n[dependencies]\n\"@fixture/mobile\" = { path = \"./mobile-fixture\" }\n");
+        fs::write(manifest, app).expect("declare mobile fixture");
 
         success(sandbox.cli(&["sync", "--platform", "macos"]));
         let generated = sandbox.0.join(".impasto/plugins-manifest.macos.json");
@@ -442,7 +504,7 @@ void check().catch(error => console.error(error));
         let contents: serde_json::Value = serde_json::from_slice(&first).expect("plugin manifest");
         assert_eq!(
             contents["disabledEntries"],
-            serde_json::json!(["@impasto/camera"])
+            serde_json::json!(["@fixture/mobile"])
         );
         assert_eq!(contents["modules"][0]["specifier"], "@app/managed/native");
         let entry = fs::read_to_string(sandbox.0.join(".impasto/cargo/entry-macos/Cargo.toml"))

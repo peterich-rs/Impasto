@@ -43,6 +43,7 @@ impl ImageLibrary {
     pub fn get(&self, source: &str) -> Option<ImagePixels<'_>> {
         let (width, height, rgba) = self.0.get(source)?;
         Some(ImagePixels {
+            geometry: Default::default(),
             width: *width,
             height: *height,
             rgba,

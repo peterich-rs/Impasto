@@ -174,6 +174,7 @@ fn decode(
     drop(context);
     embedder::unpremultiply_rgba(&mut pixels);
     Ok(ImageHandle {
+        geometry: Default::default(),
         source: Arc::from(source),
         generation: 0,
         size,

@@ -126,3 +126,17 @@ Reference examples:
 - [`examples/native-order`](../../examples/native-order): app-local Rust calling `impasto-http`, resource objects, and streams.
 - [`examples/native-camera`](../../examples/native-camera): Swift and Kotlin camera bridges, QR scanning, JPEG capture, and `ExternalTexture`.
 - `@impasto/permissions/testing`: permission mocking inside `impasto test`.
+
+### Image providers and external frames
+
+A plugin can register a window-scoped image provider with `context.images().register_scheme(scheme, provider)`. Keep the returned subscription for as long as the scheme should be active. A replacement registration takes precedence and dropping an older subscription leaves the replacement active. A registered `https` provider receives requests before the built-in HTTPS fetcher.
+
+Implement `impasto::image::ImageProvider` to return encoded image bytes, straight-alpha RGBA pixels, or a live external texture key such as `external:native_1`. The request includes the layout target in physical pixels, display density and a cancellation token. For a live texture, supply an ownership guard when the cache entry should keep the producer alive. Several URIs can refer to the same producer. Reloading one URI releases its guard and preserves the other bindings.
+
+External frame geometry describes the correction still needed after capture or decode. Pixel aspect ratio is the width of a source pixel divided by its height. The renderer applies the aspect ratio before rotating clockwise and then mirroring in display coordinates. Use identity geometry for square-pixel frames that the producer has already oriented. Updating geometry on a paused texture reuses its GPU storage.
+
+On Apple, register the texture with `makeExternalTexture(named:)` and pass ready Core Video buffers to `update(_:orientation:pixelAspectRatio:)`. BGRA and bi-planar 8-bit YUV frames can be sampled directly on the host's Metal device. Keep producer storage immutable until the host releases its retain. The producer mailbox retains one pending buffer and allows three prepared frames in flight. Call `setGeometry(orientation:pixelAspectRatio:)` to correct a paused frame, and unregister the producer when closing its session.
+
+On Android, query `ImpastoView.supportsHardwareTextures` when choosing the preview size. Hardware import requires API 33+, a compatible Vulkan device, an uncropped buffer, and a signaled fence. The maximum producer dimensions are 4096 by 4096. Software readback is limited to 2,073,600 pixels, including when an individual hardware frame fails to import. An oversized rejected frame leaves the previous valid frame on screen.
+
+The DevTools frame record reports `external_direct_import`, `external_gpu_convert`, `external_cpu_readback`, and `external_rejected`. Counts cover producer imports and readbacks on the raster host. Rendering the same producer under additional image-provider aliases does not add imports.

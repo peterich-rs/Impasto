@@ -110,12 +110,16 @@ impl HardwareFrame {
                     Ok(None) => {}
                 }
             }
+            if u64::from(self.size.width) * u64::from(self.size.height) > 2_073_600 {
+                tracing::warn!(target:"impasto::gpu", "hardware import failed above CPU readback limit");
+                return Ok(None);
+            }
             let Some(factory) = raster.texture_factory() else { return Ok(None) };
             let rgba = env.call_method(self.object.as_obj(), jni::jni_str!("rgba"),
                 jni::jni_sig!("()[B"), &[])?.l()?;
             let rgba = env.cast_local::<JByteArray>(rgba)?;
             let rgba = env.convert_byte_array(&rgba)?;
-            Ok(factory.upload_rgba(self.size.width, self.size.height, &rgba))
+            Ok(factory.upload_rgba(self.size.width, self.size.height, &rgba).map(|mut image| {image.upload.external_cpu_readback = 1; image}))
         }).ok().flatten()
     }
 }

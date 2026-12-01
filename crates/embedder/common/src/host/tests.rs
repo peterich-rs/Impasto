@@ -112,6 +112,7 @@ impl Vsync for RecVsync {
 }
 
 struct SessionLog {
+    reloads: Vec<String>,
     io: Vec<IoEvent>,
     frames: Vec<FrameTime>,
     input_frame: Option<FrameTime>,
@@ -143,6 +144,7 @@ impl engine::session::Session for MockSession {
         log.frames.push(time);
         let mut output = FrameOutput::unchanged();
         output.clipboard = log.clipboard.take();
+        output.reloads = std::mem::take(&mut log.reloads);
         output
     }
 
@@ -175,6 +177,7 @@ impl TestHarness {
         ));
         let vsync = RecVsync::new();
         let log = Rc::new(RefCell::new(SessionLog {
+            reloads: Vec::new(),
             io: Vec::new(),
             frames: Vec::new(),
             input_frame: None,
@@ -184,6 +187,7 @@ impl TestHarness {
             clipboard: None,
         }));
         let shaper = Rc::new(RefCell::new(raster::ParleyShaper::new(library)));
+        let aliases = Arc::default();
         let runtime = UiHost {
             #[cfg(any(debug_assertions, feature = "devtools-server"))]
             overlay_owner: None,
@@ -202,7 +206,9 @@ impl TestHarness {
                 frame_retry_at: None,
                 resource_retry_delay_ms: None,
                 clock: Arc::new(crate::ManualTaskRunner::default()),
-                external_textures: Default::default(),
+
+                aliases: Arc::clone(&aliases),
+                alias_guards: Default::default(),
                 external_gpu: Default::default(),
                 surfaces: SurfaceHost::new(),
                 open_surface: Box::new(|_, _| Ok(Box::new(NullSurface))),
@@ -230,6 +236,7 @@ impl TestHarness {
                 inbox: Arc::new(Inbox::new()),
             }),
             latest: None,
+            aliases,
             image_requirements: Arc::default(),
             input: crate::input::Input::new(),
             scheduler: FrameScheduler::new(),
@@ -536,6 +543,7 @@ fn memory_warning_drops_installed_list_and_trims_images() {
         .local()
         .images
         .apply(ImageReady::Decoded(ImageHandle {
+            geometry: Default::default(),
             source: Arc::from("asset:logo"),
             generation: request.generation,
             size: [1, 1],
@@ -1231,3 +1239,58 @@ fn presentation_target_uses_the_display_lead_or_a_valid_interval() {
     );
     assert_eq!(super::target_present_ns(base, FrameTime::at(100.)), None);
 }
+
+#[test]
+fn external_aliases_keep_shared_producer_updates_live_until_unregister() {
+    let mut harness = TestHarness::new();
+    let target: Arc<str> = Arc::from("external:native_test");
+    let owner = Arc::new(());
+    for uri in ["cache:a", "cache:b"] {
+        let request = harness
+            .runtime
+            .graphics
+            .local()
+            .images
+            .request(uri, 1)
+            .unwrap();
+        harness.command(Command::ImageReady(ImageReady::Aliased {
+            source: request.source,
+            generation: request.generation,
+            target: Arc::clone(&target),
+            keep_alive: Some(Arc::clone(&owner) as _),
+        }));
+    }
+    assert_eq!(Arc::strong_count(&owner), 3);
+    harness.runtime.image_requirements = Arc::from([(Arc::from("cache:b"), false)]);
+    harness.command(Command::ReloadImage("cache:a".into()));
+    assert_eq!(Arc::strong_count(&owner), 2);
+    for _ in 0..2 {
+        harness.runtime.raster_dirty = false;
+        harness.command(Command::ExternalGpuTexture {
+            source: target.to_string(),
+            frame: Some(Box::new(|_| None)),
+        });
+        assert!(harness.runtime.raster_dirty);
+    }
+    harness.runtime.raster_dirty = false;
+    harness.command(Command::ExternalTextureGeometry {
+        source: target.to_string(),
+        geometry: Default::default(),
+    });
+    assert!(harness.runtime.raster_dirty);
+    harness.command(Command::ExternalGpuTexture {
+        source: target.to_string(),
+        frame: None,
+    });
+    assert_eq!(Arc::strong_count(&owner), 2);
+    harness.command(Command::ImageSchemeChanged("cache".into()));
+    assert_eq!(Arc::strong_count(&owner), 1);
+    harness.runtime.raster_dirty = false;
+    harness.command(Command::ExternalGpuTexture {
+        source: target.to_string(),
+        frame: None,
+    });
+    assert!(!harness.runtime.raster_dirty);
+}
+
+mod external_images;

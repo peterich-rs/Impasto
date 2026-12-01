@@ -15,7 +15,10 @@ use super::IMAGE_BODY_LIMIT;
 const MAX_REDIRECTS: usize = 20;
 const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(crate) fn fetch(source: &str, hub: Option<&Arc<TelemetryHub>>) -> Result<Vec<u8>, String> {
+pub(crate) async fn fetch(
+    source: &str,
+    hub: Option<&Arc<TelemetryHub>>,
+) -> Result<Vec<u8>, String> {
     static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
     let client = CLIENT
         .get_or_init(|| {
@@ -40,11 +43,10 @@ pub(crate) fn fetch(source: &str, hub: Option<&Arc<TelemetryHub>>) -> Result<Vec
             },
         )
     });
-    let result = crate::rt::handle()?.block_on(async {
-        tokio::time::timeout(LOAD_TIMEOUT, read(client, url, trace.as_mut()))
-            .await
-            .map_err(|_| "HTTPS image load timed out".to_owned())?
-    });
+    let result = tokio::time::timeout(LOAD_TIMEOUT, read(client, url, trace.as_mut()))
+        .await
+        .map_err(|_| "HTTPS image load timed out".to_owned())
+        .and_then(|result| result);
     if let Some(trace) = trace {
         trace.finish(result.as_ref().err().map(String::as_str), false);
     }

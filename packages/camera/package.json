@@ -6,6 +6,7 @@
     ".": "./src/index.tsx"
   },
   "dependencies": {
-    "@impasto/solid-ui": "workspace:*"
+    "@impasto/solid-ui": "workspace:*",
+    "@impasto/solid-renderer": "workspace:*"
   }
 }

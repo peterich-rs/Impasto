@@ -135,7 +135,7 @@ fn open(graphics: &mut RasterHost, target: SurfaceTarget, attempts: u32) -> Open
             raster.set_resource_viewport(Some(pixels));
             for frame in graphics.external_gpu.values_mut() {
                 if frame.image.is_none() {
-                    frame.image = (frame.import)(&raster);
+                    frame.import(&mut raster);
                 }
             }
             *super::lock(&graphics.upload) = raster.texture_factory();

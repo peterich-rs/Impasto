@@ -13,6 +13,7 @@ mod app;
     reason = "image bytes are read when the host resolves an asset"
 )]
 mod assets;
+mod compositor;
 mod menu;
 mod native;
 mod pixels;

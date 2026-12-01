@@ -1,0 +1,141 @@
+import Foundation
+import ImpastoHost
+import ImpastoWebViewCore
+import WebKit
+
+private let namespace = "@impasto/webview"
+
+@MainActor
+public final class ImpastoWebViewPlugin: ImpastoPlugin {
+  public let identifier = namespace
+  private weak var host: ImpastoHost?
+  private var sessions: [UInt64: WebViewSession] = [:]
+  private var next: UInt64 = 0
+  public static func register(with host: ImpastoHost) { host.registerPlugin(Self()) }
+  public func installed(in host: ImpastoHost) { self.host = host }
+
+  public func handle(_ request: ImpastoNativeRequest) -> Bool {
+    guard let host else { return false }
+    guard
+      let input = (try? JSONSerialization.jsonObject(with: Data(request.payload.utf8))) as? Object
+    else { return false }
+    if request.operation.hasPrefix("@impasto/events/") {
+      guard let topic = input["topic"] as? String, topic.hasPrefix("\(namespace)/events-"),
+        let id = UInt64(topic.dropFirst("\(namespace)/events-".count))
+      else { return false }
+      sessions[id]?.listen(request.operation == "@impasto/events/start")
+      request.resolve()
+      return true
+    }
+    guard request.operation.hasPrefix(namespace + "/") else { return false }
+    let action = String(request.operation.dropFirst(namespace.count + 1))
+    do {
+      switch action {
+      case "create":
+        next += 1
+        let id = next
+        let session = try WebViewSession(id, options: input) { [weak host] event in
+          if let payload = try? json(event) {
+            _ = host?.emitPluginEvent(topic: "\(namespace)/events-\(id)", payload: payload)
+          }
+        }
+        guard host.registerPlatformView(session.kind, factory: { _ in session.view }) else {
+          session.close()
+          throw InputError.invalid("Could not register WebView")
+        }
+        sessions[next] = session
+        if let text = input["initialUrl"] as? String, let url = URL(string: text) {
+          session.load(url, headers: [])
+        }
+        if !request.resolve(try json(["id": id, "bridgeAvailable": session.bridgeAvailable])) {
+          sessions.removeValue(forKey: id)
+          host.unregisterPlatformView(session.kind)
+          session.close()
+        }
+      case "getCookies", "setCookie", "clearData":
+        Task { @MainActor in
+          do { request.resolve(try json(await WebCookies().perform(action, input))) } catch {
+            request.fail(error.localizedDescription)
+          }
+        }
+      default:
+        guard let id = input["id"] as? UInt64, let session = sessions[id] else {
+          request.fail(code: "closed", message: "WebView closed")
+          return true
+        }
+        let args = input["args"] as? Object ?? [:]
+        switch action {
+        case "dispose":
+          sessions.removeValue(forKey: id)
+          host.unregisterPlatformView(session.kind)
+          session.close()
+        case "lifecycle":
+          session.view.setAllMediaPlaybackSuspended(
+            args["paused"] as? Bool == true, completionHandler: nil)
+        case "loadUrl":
+          guard let value = args["url"] as? String, let url = URL(string: value) else {
+            throw InputError.invalid("Invalid URL")
+          }
+          session.load(url, headers: args["headers"] as? [Object] ?? [])
+        case "loadHtml":
+          session.loadHTML(
+            args["html"] as? String ?? "",
+            baseURL: (args["baseUrl"] as? String).flatMap(URL.init(string:)))
+        case "goBack":
+          session.decide(nil, false)
+          session.view.goBack()
+        case "goForward":
+          session.decide(nil, false)
+          session.view.goForward()
+        case "reload":
+          session.decide(nil, false)
+          session.view.reload()
+        case "stopLoading":
+          session.decide(nil, false)
+          session.view.stopLoading()
+        case "setNavigationDecisions":
+          session.setNavigationDecisions(args["enabled"] as? Bool == true)
+        case "decideNavigation":
+          if let id = args["decisionId"] as? UInt64 {
+            session.decide(id, args["allow"] as? Bool == true)
+          }
+        case "evaluateJs":
+          session.view.evaluateJavaScript(args["script"] as? String ?? "") { value, error in
+            if let error {
+              request.fail(error.localizedDescription)
+            } else {
+              request.resolveJSON((try? json(value ?? NSNull())) ?? "null")
+            }
+          }
+          return true
+        case "postMessage":
+          guard let target = args["targetOrigin"] as? String,
+            let payload = args["payload"] as? String,
+            session.bridgeAvailable, session.origins.contains(target)
+          else { throw InputError.invalid("Target origin is not allowed") }
+          session.view.callAsyncJavaScript(
+            "window.postMessage(payload,target)",
+            arguments: ["payload": payload, "target": target], in: nil, in: .page
+          ) { result in
+            switch result {
+            case .success: request.resolve()
+            case .failure(let error): request.fail(error.localizedDescription)
+            }
+          }
+          return true
+        default: throw InputError.invalid("Unknown WebView operation")
+        }
+        request.resolve()
+      }
+    } catch { request.fail(error.localizedDescription) }
+    return true
+  }
+
+  public func detached() {
+    sessions.values.forEach {
+      host?.unregisterPlatformView($0.kind)
+      $0.close()
+    }
+    sessions.removeAll()
+  }
+}

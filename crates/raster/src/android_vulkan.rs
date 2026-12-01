@@ -293,6 +293,12 @@ fn color_subresource() -> vk::ImageSubresourceRange {
 }
 
 impl Rasterizer {
+    pub fn supports_hardware_buffers(&self) -> bool {
+        self.device
+            .as_ref()
+            .is_some_and(|d| d.gpu.external_queue.is_some())
+    }
+
     /// Imports a ready Android hardware buffer on a Vulkan device.
     ///
     /// # Safety
@@ -452,8 +458,11 @@ unsafe fn import(
         if external.imported.fetch_or(4, Ordering::Relaxed) & 4 == 0 {
             tracing::info!(target: "impasto::gpu", external_format = format_properties.external_format, "Vulkan HardwareBuffer external YUV conversion active");
         }
-        return GpuImage::from_android(gpu, texture, size, generation, (0.0, 0.0), false, [0.0; 2])
-            .ok();
+        let mut converted =
+            GpuImage::from_android(gpu, texture, size, generation, (0.0, 0.0), false, [0.0; 2])
+                .ok()?;
+        converted.upload.external_gpu_convert = 1;
+        return Some(converted);
     };
     allocation.transfer(&external.gate, true)
         .inspect_err(|error| tracing::debug!(target: "impasto::gpu", ?error, "Vulkan HardwareBuffer acquire failed"))
@@ -518,7 +527,7 @@ unsafe fn import(
             * 0.5
             / size.height as f32,
     ];
-    let image = GpuImage::from_android(
+    let mut image = GpuImage::from_android(
         gpu,
         texture,
         size,
@@ -528,6 +537,7 @@ unsafe fn import(
         chroma_offset,
     )
     .ok()?;
+    image.upload.external_direct_import = 1;
     let nv12 = format == wgpu::TextureFormat::NV12;
     let bit = if nv12 { 2 } else { 1 };
     if external.imported.fetch_or(bit, Ordering::Relaxed) & bit == 0 {

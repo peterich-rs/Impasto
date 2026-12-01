@@ -25,10 +25,11 @@ mod frame;
 use frame::render_layers;
 
 pub(super) struct RasterHost {
+    pub(super) aliases: Arc<Mutex<images::AliasIndex>>,
+    pub(super) alias_guards: HashMap<Arc<str>, Option<Arc<dyn std::any::Any + Send + Sync>>>,
     pub(super) raster: Rc<RefCell<raster::Rasterizer>>,
     pub(super) telemetry: Option<Arc<TelemetryHub>>,
     pub(super) gpu_poll_pending: bool,
-    pub(super) external_textures: HashMap<String, images::ExternalFrame>,
     pub(super) external_gpu: HashMap<String, images::ExternalGpuFrame>,
     pub(super) surfaces: SurfaceHost,
     pub(super) open_surface: crate::OpenSurface,
@@ -45,6 +46,16 @@ pub(super) struct RasterHost {
     pub(super) resource_retry_delay_ms: Option<i64>,
     pub(super) clock: Arc<dyn TaskRunner>,
     pub(super) busy: Arc<crate::watchdog::Busy>,
+}
+
+impl RasterHost {
+    pub(super) fn reload_image(&mut self, source: &str) {
+        lock(&self.aliases).remove(source);
+        self.alias_guards.remove(source);
+        self.images.reload(source);
+        self.raster.borrow_mut().forget_texture(source);
+        self.installed = None;
+    }
 }
 
 impl Drop for RasterHost {
@@ -288,7 +299,7 @@ fn recover_device(graphics: &mut RasterHost) -> Result<(), BootError> {
         .recover_device(&mut raster)
         .map_err(BootError::Engine)?;
     for frame in graphics.external_gpu.values_mut() {
-        frame.image = (frame.import)(&raster);
+        frame.import(&mut raster);
     }
     *lock(&graphics.upload) = raster.texture_factory();
     graphics.installed = None;
@@ -320,9 +331,13 @@ pub(super) fn install_scene(
     );
     {
         let mut raster = graphics.raster.borrow_mut();
+        let aliases = lock(&graphics.aliases);
         for (source, frame) in &graphics.external_gpu {
             if let Some(image) = &frame.image {
                 raster.install_uploaded(source, image);
+                for alias in aliases.sources(source) {
+                    raster.install_texture_alias(alias, image);
+                }
             }
         }
     }
@@ -331,20 +346,11 @@ pub(super) fn install_scene(
         .images
         .snapshot_requirements(&submission.requirements, images::scale_bucket(scale));
     let resolve = |source: &str| {
-        if source.starts_with(engine::scene::image::EXTERNAL_TEXTURE_PREFIX) {
-            return graphics
-                .external_textures
-                .get(source)
-                .map(|frame| raster::ImagePixels {
-                    width: frame.size[0],
-                    height: frame.size[1],
-                    rgba: &frame.pixels,
-                });
-        }
         pixels
             .iter()
             .find(|(name, ..)| name == source)
-            .map(|(_, width, height, rgba)| raster::ImagePixels {
+            .map(|(_, width, height, rgba, geometry)| raster::ImagePixels {
+                geometry: *geometry,
                 width: *width,
                 height: *height,
                 rgba,
@@ -393,6 +399,14 @@ pub(super) fn images_ready(
     graphics.images.begin_frame();
     if let Some(census) = census {
         graphics.images.sync_counts(census.counts.as_ref());
+        graphics.alias_guards.retain(|uri, _| {
+            if census.counts.get(uri).copied().unwrap_or(0) > 0 {
+                return true;
+            }
+            lock(&graphics.aliases).remove(uri);
+            graphics.raster.borrow_mut().forget_texture(uri);
+            false
+        });
     }
     let bucket = images::scale_bucket(scale);
     graphics.images.pin_sources(
@@ -405,6 +419,14 @@ pub(super) fn images_ready(
         let source = source.as_ref();
         let required = *required;
         if source.starts_with(engine::scene::image::EXTERNAL_TEXTURE_PREFIX) {
+            continue;
+        }
+        if let Some(target) = lock(&graphics.aliases).target(source) {
+            waiting |= required
+                && !graphics
+                    .external_gpu
+                    .get(target)
+                    .is_some_and(|f| f.image.is_some());
             continue;
         }
         let ready = graphics.images.is_ready(source, bucket);
@@ -421,7 +443,7 @@ pub(super) fn images_ready(
             }
             continue;
         }
-        if let Some(request) = graphics.images.request(source, bucket)
+        if let Some(request) = graphics.images.request_at_scale(source, bucket, scale)
             && !(graphics.load_image)(request)
         {
             tracing::error!(target: "impasto::render::image", "image decoder stopped");

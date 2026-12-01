@@ -1,5 +1,6 @@
 import CImpastoMacOS
 import AppKit
+import QuartzCore
 
 /// Installs AppKit plugins before starting the Rust application host.
 @MainActor
@@ -9,7 +10,30 @@ public final class ImpastoHost {
     private var identifiers: Set<String> = []
     private var running = false
 
+    private let platformViews = ImpastoPlatformViews()
+
+    @discardableResult
+    public func registerPlatformView(_ kind: String, factory: @escaping (UInt64) -> NSView) -> Bool {
+        guard platformViews.register(kind, factory: factory) else { return false }
+        if running { impasto_macos_invalidate() }
+        return true
+    }
+
+    public func unregisterPlatformView(_ kind: String) {
+        platformViews.unregister(kind)
+        if running { impasto_macos_invalidate() }
+    }
+
+    private weak var drawableLayer: CAMetalLayer?
+    private let externalTextures = ExternalTextureRegistry()
+
     public init() {}
+
+    public func makeExternalTexture(named name: String) -> ImpastoExternalTexture? {
+        externalTextures.register(name, device: drawableLayer?.device)
+    }
+
+    public func unregisterExternalTexture(named name: String) { externalTextures.unregister(name) }
 
     public var window: NSWindow? {
         guard Self.current === self else { return nil }
@@ -35,6 +59,7 @@ public final class ImpastoHost {
         precondition(Self.current == nil)
         Self.current = self
         running = true
+        externalTextures.setActive(true)
         defer {
             detach()
             Self.current = nil
@@ -62,6 +87,42 @@ public final class ImpastoHost {
                 MainActor.assumeIsolated {
                     Unmanaged<ImpastoHost>.fromOpaque(context).takeUnretainedValue().detach()
                 }
+            }, window_ready: { context, view in
+                guard let context, let view else { return }
+                MainActor.assumeIsolated {
+                    let host = Unmanaged<ImpastoHost>.fromOpaque(context).takeUnretainedValue()
+                    let contentView = Unmanaged<NSView>.fromOpaque(view).takeUnretainedValue()
+                    host.drawableLayer = contentView.layer as? CAMetalLayer
+                    host.platformViews.attach(to: contentView)
+                }
+            }, compositor_layers: { context, count in
+                guard let context else { return false }
+                return MainActor.assumeIsolated {
+                    let host = Unmanaged<ImpastoHost>.fromOpaque(context).takeUnretainedValue()
+                    guard let layers = host.platformViews.layers(count: count) else { return false }
+                    let pointers: [UnsafeMutableRawPointer?] = layers.map { Unmanaged.passUnretained($0).toOpaque() }
+                    return pointers.withUnsafeBufferPointer { impasto_macos_compositor_layers($0.baseAddress, $0.count) }
+                }
+            }, composed_frame: { context, text in
+                guard let context, let text else { return false }
+                return MainActor.assumeIsolated {
+                    let host = Unmanaged<ImpastoHost>.fromOpaque(context).takeUnretainedValue()
+                    guard let frame = try? JSONDecoder().decode(ImpastoComposedFrame.self, from: Data(String(cString: text).utf8)) else { return false }
+                    let ok = host.platformViews.commit(frame)
+                    impasto_macos_compositor_ack(frame.serial, ok)
+                    return true
+                }
+            }, drawable_resized: { context in
+                guard let context else { return }
+                MainActor.assumeIsolated {
+                    Unmanaged<ImpastoHost>.fromOpaque(context).takeUnretainedValue().platformViews.resize()
+                }
+            }, accessibility_view: { context, id in
+                guard let context else { return nil }
+                let address = MainActor.assumeIsolated {
+                    Unmanaged<ImpastoHost>.fromOpaque(context).takeUnretainedValue().platformViews.accessibilityView(for: id).map { UInt(bitPattern: Unmanaged.passUnretained($0).toOpaque()) } ?? 0
+                }
+                return UnsafeMutableRawPointer(bitPattern: address)
             })
         return Int32(impasto_macos_run_host(&callbacks))
     }
@@ -85,6 +146,8 @@ public final class ImpastoHost {
     private func detach() {
         guard running else { return }
         running = false
+        externalTextures.close()
+        platformViews.detach()
         for plugin in plugins.reversed() { plugin.detached() }
     }
 }

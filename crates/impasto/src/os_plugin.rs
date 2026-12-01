@@ -106,6 +106,21 @@ impl NativePlugin {
             .map_err(NativePluginError::platform)
     }
 
+    /// Enqueues a lifecycle or release notification before returning to the caller.
+    /// Native handlers reply normally; the notifier only observes dispatch errors.
+    pub fn notify(&self, action: &str, payload: &impl Serialize) -> Result<(), NativePluginError> {
+        let channel = self.requests.as_ref().ok_or_else(|| {
+            NativePluginError::host_unavailable(
+                "the platform plugin requires a native application host",
+            )
+        })?;
+        let operation = format!("{}/{action}", self.namespace);
+        let payload = serde_json::to_string(payload).map_err(NativePluginError::platform)?;
+        channel
+            .notify(&operation, &payload, Box::new(|_| {}))
+            .map_err(NativePluginError::decode)
+    }
+
     /// Subscribes to a bounded topic that carries the latest available state.
     pub async fn subscribe_latest(
         &self,

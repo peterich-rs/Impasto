@@ -1,0 +1,15 @@
+version = 2
+roots = [
+    "@impasto/camera",
+    "@impasto/permissions",
+    "@impasto/solid-renderer",
+    "@impasto/solid-ui",
+]
+
+[graph]
+"@impasto/camera" = []
+"@impasto/permissions" = []
+"@impasto/solid-renderer" = []
+"@impasto/solid-ui" = []
+
+[packages]

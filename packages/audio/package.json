@@ -1,0 +1,14 @@
+{
+  "name": "@impasto/audio",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./native": "./src/native.stub.ts",
+    "./testing": "./src/testing.ts"
+  },
+  "dependencies": {
+    "@impasto/media-session": "workspace:*"
+  }
+}

@@ -10,7 +10,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_quartz_core::CAMetalDrawable;
 use raster::Status;
 
-use super::{Event, Events, ImpastoIOSHost, input, with_host};
+use super::{Event, Events, ImpastoIOSHost, with_host};
 use crate::surface::LayerLease;
 
 const MAX_OVERLAYS: usize = 12;
@@ -150,7 +150,7 @@ impl Compositor {
         };
         let message = serde_json::json!({
             "serial": frame.serial, "resets": resets, "drawables": frame.drawables,
-            "views": input::platform_views_value(views),
+            "views": embedder::platform_views_value(views),
         })
         .to_string();
         let serial = frame.serial;

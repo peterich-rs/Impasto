@@ -1,4 +1,6 @@
-#if SWIFT_PACKAGE
+#if os(macOS)
+import CImpastoMacOS
+#elseif SWIFT_PACKAGE
 import CImpastoIOS
 #endif
 import AVFoundation
@@ -16,6 +18,9 @@ public final class ImpastoExternalTexture: @unchecked Sendable {
     private struct State {
         var latest: PixelBuffer?
         var generation: UInt64 = 0
+        var geometryVersion: UInt64 = 0
+        var overrideOrientation: CGImagePropertyOrientation = .up
+        var overrideAspect: Float = 1
         var inFlight = 0
         var scheduled = false
         var suspended = true
@@ -28,8 +33,12 @@ public final class ImpastoExternalTexture: @unchecked Sendable {
     private final class PixelBuffer: @unchecked Sendable {
         let value: CVPixelBuffer
         let orientation: CGImagePropertyOrientation
+        let aspect: Float
+        let geometryVersion: UInt64
 
-        init(_ value: CVPixelBuffer, orientation: CGImagePropertyOrientation) {
+        init(_ value: CVPixelBuffer, orientation: CGImagePropertyOrientation, aspect: Float, geometryVersion: UInt64) {
+            self.geometryVersion = geometryVersion
+            self.aspect = aspect
             self.value = value
             self.orientation = orientation
         }
@@ -39,20 +48,38 @@ public final class ImpastoExternalTexture: @unchecked Sendable {
     private var state = State()
     private let queue = DispatchQueue(label: "dev.impasto.media-conversion", qos: .userInitiated)
     private let converter: MediaFrameConverter
+    private let reject: @MainActor () -> Void
+    private let changeGeometry: @MainActor (CGImagePropertyOrientation, Float) -> Void
     private let publish: @MainActor (MediaFrame, @escaping @Sendable () -> Void) -> Void
 
     fileprivate init(
-        device: any MTLDevice,
+        device: any MTLDevice, reject: @escaping @MainActor () -> Void,
+        changeGeometry: @escaping @MainActor (CGImagePropertyOrientation, Float) -> Void,
         publish: @escaping @MainActor (MediaFrame, @escaping @Sendable () -> Void) -> Void
     ) {
         converter = MediaFrameConverter(device: device)
+        self.reject = reject
+        self.changeGeometry = changeGeometry
         self.publish = publish
     }
 
-    public func update(_ pixelBuffer: CVPixelBuffer, orientation: CGImagePropertyOrientation = .up) {
+    @MainActor public func setGeometry(orientation: CGImagePropertyOrientation, pixelAspectRatio: Float = 1) {
+        guard pixelAspectRatio.isFinite, pixelAspectRatio > 0 else { return }
+        let active = lock.withLock {
+            guard !state.closed else { return false }
+            state.geometryVersion &+= 1
+            state.overrideOrientation = orientation
+            state.overrideAspect = pixelAspectRatio
+            return true
+        }
+        if active { changeGeometry(orientation, pixelAspectRatio) }
+    }
+
+    public func update(_ pixelBuffer: CVPixelBuffer, orientation: CGImagePropertyOrientation = .up, pixelAspectRatio: Float = 1) {
+        guard pixelAspectRatio.isFinite, pixelAspectRatio > 0 else { return }
         mutate { state in
             guard state.canPublish else { return }
-            state.latest = PixelBuffer(pixelBuffer, orientation: orientation)
+            state.latest = PixelBuffer(pixelBuffer, orientation: orientation, aspect: pixelAspectRatio, geometryVersion: state.geometryVersion)
         }
     }
 
@@ -69,13 +96,13 @@ public final class ImpastoExternalTexture: @unchecked Sendable {
     @discardableResult
     public func update(
         from output: AVPlayerItemVideoOutput, at hostTime: CFTimeInterval,
-        orientation: CGImagePropertyOrientation = .up
+        orientation: CGImagePropertyOrientation = .up, pixelAspectRatio: Float = 1
     ) -> Bool {
         let itemTime = output.itemTime(forHostTime: hostTime)
         guard output.hasNewPixelBuffer(forItemTime: itemTime),
               let buffer = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil)
         else { return false }
-        update(buffer, orientation: orientation)
+        update(buffer, orientation: orientation, pixelAspectRatio: pixelAspectRatio)
         return true
     }
 
@@ -122,19 +149,28 @@ public final class ImpastoExternalTexture: @unchecked Sendable {
             return (latest, state.generation)
         }
         guard let (buffer, generation) = next else { return }
-        let frame = autoreleasepool { converter.frame(from: buffer.value, orientation: buffer.orientation) }
+        let frame = autoreleasepool { converter.frame(from: buffer.value) }
         mutate { $0.scheduled = false }
         guard let frame else {
+            DispatchQueue.main.async { [weak self] in self?.reject() }
             frameReleased()
             return
         }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            let current = lock.withLock { self.state.canPublish && self.state.generation == generation }
-            guard current else {
+            let geometry: (CGImagePropertyOrientation, Float)? = lock.withLock {
+                guard self.state.canPublish, self.state.generation == generation else { return nil }
+                if self.state.geometryVersion != buffer.geometryVersion {
+                    return (self.state.overrideOrientation, self.state.overrideAspect)
+                }
+                return (buffer.orientation, buffer.aspect)
+            }
+            guard let geometry else {
                 frameReleased()
                 return
             }
+            frame.transform = transformBits(geometry.0)
+            frame.aspect = geometry.1
             publish(frame, { [weak self] in self?.frameReleased() })
         }
     }
@@ -174,32 +210,51 @@ final class ExternalTextureRegistry {
         let texture: ImpastoExternalTexture
     }
 
-    private let host: @MainActor () -> OpaquePointer?
+    private let publish: (String, ImpastoNativeMetalFrame) -> Bool
+    private let remove: (String) -> Void
+    private let geometry: (String, UInt32, Float) -> Void
+    private let reject: () -> Void
     private var slots: [String: Slot] = [:]
     private var active = false
 
-    init(host: @escaping @MainActor () -> OpaquePointer?) {
-        self.host = host
+    #if os(macOS)
+    init() {
+        publish = { name, frame in name.withCString { impasto_macos_texture_publish($0, frame) } }
+        remove = { name in name.withCString { impasto_macos_texture_unregister($0) } }
+        geometry = { name, bits, aspect in name.withCString { impasto_macos_texture_geometry($0, bits, aspect) } }
+        reject = { impasto_macos_texture_rejected() }
     }
+    #else
+    init(host: @escaping @MainActor () -> OpaquePointer?) {
+        publish = { name, frame in name.withCString { impasto_ios_texture_publish(host(), $0, frame) } }
+        remove = { name in name.withCString { impasto_ios_texture_unregister(host(), $0) } }
+        geometry = { name, bits, aspect in name.withCString { impasto_ios_texture_geometry(host(), $0, bits, aspect) } }
+        reject = { impasto_ios_texture_rejected(host()) }
+    }
+    #endif
 
-    func register(_ name: String) -> ImpastoExternalTexture? {
+    func register(_ name: String, device: (any MTLDevice)?) -> ImpastoExternalTexture? {
         guard !name.isEmpty, name.utf8.count <= 128, !name.utf8.contains(0), slots[name] == nil,
-              let device = MTLCreateSystemDefaultDevice()
+              let device = device ?? MTLCreateSystemDefaultDevice()
         else { return nil }
         let identifier = UUID()
-        let texture = ImpastoExternalTexture(device: device) { [weak self] frame, release in
-            guard let self, slots[name]?.identifier == identifier, let handle = host(), active else {
+        let texture = ImpastoExternalTexture(device: device, reject: { [weak self] in self?.reject() },
+            changeGeometry: { [weak self] orientation, aspect in
+                guard let self, slots[name]?.identifier == identifier else { return }
+                geometry(name, transformBits(orientation), aspect)
+            }) { [weak self] frame, release in
+            guard let self, slots[name]?.identifier == identifier, active else {
                 release()
                 return
             }
             let context = Unmanaged.passRetained(MediaFrameLease(frame: frame, release: release)).toOpaque()
             let native = Unmanaged.passUnretained(frame.nativeTexture).toOpaque()
-            _ = name.withCString {
-                impasto_ios_texture_frame(
-                    handle, $0, native, UInt32(frame.texture.width), UInt32(frame.texture.height),
-                    context, releaseMediaFrame
-                )
-            }
+            let chroma = frame.chromaTexture.map { Unmanaged.passUnretained($0 as AnyObject).toOpaque() }
+            _ = publish(name, ImpastoNativeMetalFrame(luma: native, chroma: chroma,
+                width: UInt32(frame.texture.width), height: UInt32(frame.texture.height),
+                transform: frame.transform, aspect: frame.aspect, matrix: frame.matrix,
+                full_range: frame.fullRange, converted: frame.converted,
+                context: context, release: releaseMediaFrame))
         }
         slots[name] = Slot(identifier: identifier, texture: texture)
         texture.setSuspended(!active)
@@ -209,9 +264,7 @@ final class ExternalTextureRegistry {
     func unregister(_ name: String) {
         guard let slot = slots.removeValue(forKey: name) else { return }
         slot.texture.close()
-        if let handle = host() {
-            name.withCString { impasto_ios_texture_unregister(handle, $0) }
-        }
+        remove(name)
     }
 
     func setActive(_ active: Bool) {
@@ -226,13 +279,37 @@ final class ExternalTextureRegistry {
     }
 }
 
+private func transformBits(_ orientation: CGImagePropertyOrientation) -> UInt32 {
+    switch orientation {
+    case .up: return 0
+    case .upMirrored: return 4
+    case .down: return 2
+    case .downMirrored: return 6
+    case .leftMirrored: return 5
+    case .right: return 1
+    case .rightMirrored: return 7
+    case .left: return 3
+    @unknown default: return 0
+    }
+}
+
 private final class MediaFrame: @unchecked Sendable {
     let texture: any MTLTexture
     let nativeTexture: AnyObject
     // Both Core Video objects must survive until the GPU finishes sampling.
     private let backing: (CVPixelBuffer, CVMetalTexture)
+    // Core Video retains the plane mapping independently of MTLTexture.
+    private let chromaBacking: CVMetalTexture?
+    let chromaTexture: (any MTLTexture)?
+    var transform: UInt32 = 0
+    var aspect: Float = 1
+    var matrix: UInt32 = 1
+    var fullRange = false
+    var converted = false
 
-    init(_ texture: any MTLTexture, backing: (CVPixelBuffer, CVMetalTexture)) {
+    init(_ texture: any MTLTexture, backing: (CVPixelBuffer, CVMetalTexture), chroma: CVMetalTexture? = nil) {
+        chromaBacking = chroma
+        chromaTexture = chroma.flatMap { CVMetalTextureGetTexture($0) }
         self.texture = texture
         nativeTexture = texture as AnyObject
         self.backing = backing
@@ -273,26 +350,38 @@ private final class MediaFrameConverter {
 
     init(device: any MTLDevice) { self.device = device }
 
-    func frame(from buffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> MediaFrame? {
+    func frame(from buffer: CVPixelBuffer) -> MediaFrame? {
         let width = CVPixelBufferGetWidth(buffer)
         let height = CVPixelBufferGetHeight(buffer)
-        guard width > 0, height > 0, width <= 8192, height <= 8192,
-              width <= (16 * 1024 * 1024) / height
-        else { return nil }
-
-        switch CVPixelBufferGetPixelFormatType(buffer) {
+        guard width > 0, height > 0, width <= 16384, height <= 16384, let cache else { return nil }
+        let format = CVPixelBufferGetPixelFormatType(buffer)
+        switch format {
         case kCVPixelFormatType_32BGRA:
-            let colorSpace = CVImageBufferGetColorSpace(buffer)?.takeUnretainedValue()
-            if orientation == .up, (colorSpace == nil || colorSpace?.name == CGColorSpace.sRGB),
-               let cache,
-               let frame = importBGRA(buffer, width: width, height: height, cache: cache) {
-                return frame
-            }
-            return convert(buffer, orientation: orientation)
+            return importBGRA(buffer, width: width, height: height, cache: cache)
         case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
-            return convert(buffer, orientation: orientation)
+            guard CVPixelBufferGetPlaneCount(buffer) == 2 else { return nil }
+            func plane(_ index: Int, _ format: MTLPixelFormat) -> CVMetalTexture? {
+                var result: CVMetalTexture?
+                let attributes = [kCVMetalTextureUsage: NSNumber(value: MTLTextureUsage.shaderRead.rawValue)] as CFDictionary
+                guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, buffer, attributes, format,
+                    CVPixelBufferGetWidthOfPlane(buffer, index), CVPixelBufferGetHeightOfPlane(buffer, index),
+                    index, &result) == kCVReturnSuccess else { return nil }
+                return result
+            }
+            guard let luma = plane(0, .r8Unorm), let texture = CVMetalTextureGetTexture(luma),
+                  let chroma = plane(1, .rg8Unorm), CVMetalTextureGetTexture(chroma) != nil else { return nil }
+            let frame = MediaFrame(texture, backing: (buffer, luma), chroma: chroma)
+            frame.fullRange = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            let matrix = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nil)
+            if let matrix {
+                if CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4) { frame.matrix = 0 }
+                else if CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_2020) { frame.matrix = 2 }
+            }
+            return frame
         default:
-            return nil
+            let result = convert(buffer)
+            result?.converted = true
+            return result
         }
     }
 
@@ -301,6 +390,7 @@ private final class MediaFrameConverter {
         attributes: CFDictionary? = nil
     ) -> MediaFrame? {
         var imported: CVMetalTexture?
+        let attributes = attributes ?? [kCVMetalTextureUsage: NSNumber(value: MTLTextureUsage.shaderRead.rawValue)] as CFDictionary
         guard CVMetalTextureCacheCreateTextureFromImage(
             nil, cache, buffer, attributes, .bgra8Unorm, width, height, 0, &imported
         ) == kCVReturnSuccess, let imported, let texture = CVMetalTextureGetTexture(imported)
@@ -329,10 +419,10 @@ private final class MediaFrameConverter {
         return buffer
     }
 
-    private func convert(_ buffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> MediaFrame? {
+    private func convert(_ buffer: CVPixelBuffer) -> MediaFrame? {
         // Core Image uses the source primaries, range and YCbCr matrix attached
         // to the CVPixelBuffer, and transforms the converted image into sRGB.
-        let source = CIImage(cvPixelBuffer: buffer).oriented(orientation)
+        let source = CIImage(cvPixelBuffer: buffer)
         let extent = source.extent
         let width = Int(extent.width)
         let height = Int(extent.height)

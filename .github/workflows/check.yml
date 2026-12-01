@@ -94,9 +94,10 @@ jobs:
   macos:
     name: macOS host
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
+      - uses: extractions/setup-just@v2
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -105,35 +106,39 @@ jobs:
         run: cargo clippy --locked -p embedder-macos --all-targets -- -D warnings
       - name: test macOS host
         run: cargo test --locked -p embedder-macos
+      - name: AppKit composition fixture
+        run: tools/macos-composition-test.sh
+      - name: Build media acceptance apps
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: just media-build-check macos
 
   ios:
     name: iOS simulator build
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
-      - name: Build CLI
-        run: cargo build --locked -p cli
-      - name: Build iOS simulator examples
+      - uses: extractions/setup-just@v2
+      - name: Build gallery and camera debug simulator examples
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
-          ./target/debug/impasto --project examples/gallery-solid build ios --ios-simulator --debug
-          ./target/debug/impasto --project examples/native-camera build ios --ios-simulator --debug
-      - name: Link native-camera in Release
-        if: github.event_name != 'pull_request'
+          just ios-build-check
+          cargo run --locked -p cli -- --project examples/native-camera build ios --ios-simulator --debug
+      - name: Analyze and link media acceptance apps in Release
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
-        run: ./target/debug/impasto --project examples/native-camera build ios --ios-simulator
+        run: just media-build-check ios
 
   android:
     name: Android APK build and lint
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       ANDROID_NDK_VERSION: 28.2.13676358
     steps:
@@ -159,6 +164,13 @@ jobs:
         run: |
           just android-build-check
           crates/embedder/android/apk/gradlew -p packages/camera/android :assembleDebug
+      - name: Install Fontconfig for the host CLI
+        run: sudo apt-get install -y libfontconfig-dev
+      - name: Link media acceptance apps and verify audio-only release pruning
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          ORG_GRADLE_PROJECT_impastoAbis: arm64-v8a
+        run: just media-build-check android
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

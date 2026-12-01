@@ -246,6 +246,7 @@ mod gpu_tests {
             let name = source.strip_prefix("asset:").unwrap_or(source);
             let (width, height, rgba) = self.0.get(name)?;
             Some(ImagePixels {
+                geometry: Default::default(),
                 width: *width,
                 height: *height,
                 rgba,

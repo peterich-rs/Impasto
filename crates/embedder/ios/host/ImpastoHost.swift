@@ -125,7 +125,7 @@ public final class ImpastoHost {
     /// Registers a producer to match the name of an ExternalTexture node.
     public func makeExternalTexture(named name: String) -> ImpastoExternalTexture? {
         guard state != .closed, state != .closing else { return nil }
-        return externalTextures.register(name)
+        return externalTextures.register(name, device: surface?.layer.device)
     }
 
     public func unregisterExternalTexture(named name: String) {

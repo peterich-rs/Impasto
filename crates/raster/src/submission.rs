@@ -81,34 +81,39 @@ impl Rasterizer {
             &mut context,
         )?;
         let mut views = Vec::new();
-        #[cfg(target_os = "ios")]
-        let mut slices = vec![HashSet::new()];
         for &id in &order {
-            let layer = &tree.layers[id.0 as usize];
-            match layer.kind {
-                LayerKind::PlatformView { node } => {
-                    views.push(node);
-                    #[cfg(target_os = "ios")]
-                    slices.push(HashSet::new());
-                }
+            match tree.layers[id.0 as usize].kind {
+                LayerKind::PlatformView { node } => views.push(node),
                 LayerKind::Picture { picture } if !pictures.contains_key(&picture) => {
                     return Err(Status::BadScene);
                 }
-                #[cfg(target_os = "ios")]
-                LayerKind::Picture { .. } | LayerKind::Fill { .. } | LayerKind::Paint(_) => {
-                    if let Some(slice) = slices.last_mut() {
+                _ => {}
+            }
+        }
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        let slices = if views.is_empty() {
+            Vec::new()
+        } else {
+            let mut slices = Vec::with_capacity(views.len() + 1);
+            let mut current = HashSet::new();
+            for &id in &order {
+                match tree.layers[id.0 as usize].kind {
+                    LayerKind::PlatformView { .. } => slices.push(std::mem::take(&mut current)),
+                    LayerKind::Picture { .. } | LayerKind::Fill { .. } | LayerKind::Paint(_) => {
                         let mut ancestor = Some(id);
                         while let Some(parent) = ancestor {
-                            if !slice.insert(parent) {
+                            if !current.insert(parent) {
                                 break;
                             }
                             ancestor = tree.layers[parent.0 as usize].parent;
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
+            slices.push(current);
+            slices
+        };
         if device.gpu.is_lost() {
             return Err(Status::DeviceLost);
         }
@@ -152,7 +157,7 @@ impl Rasterizer {
             has_glyphs,
             revision: previous_revision.wrapping_add(1),
             previous_revision,
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
             slices,
         };
         let gpu = &device.gpu;
@@ -216,7 +221,7 @@ impl Rasterizer {
         stats.textures = u32::try_from(device.textures.len()).unwrap_or(u32::MAX);
         self.frame = Some(frame);
         self.reuse_pictures = true;
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
         {
             self.frame_number = self.frame_number.wrapping_add(1);
         }
@@ -307,10 +312,8 @@ impl Rasterizer {
                     .textures
                     .get(source)
                     .map_or(crate::textures::Load::Failed, |image| {
-                        crate::textures::Load::Ready {
-                            width: image.width as f32,
-                            height: image.height as f32,
-                        }
+                        let (width, height) = image.display_size();
+                        crate::textures::Load::Ready { width, height }
                     })
             })?
             .install(&device.gpu, device.generation, true)?;
@@ -377,7 +380,7 @@ impl Rasterizer {
         self.stats = stats;
         self.prepared_buffers = stats.render.buffers_created;
         self.prepared_mesh_bytes = stats.render.mesh_upload_bytes;
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
         {
             self.frame_number = self.frame_number.wrapping_add(1);
         }
@@ -420,7 +423,7 @@ fn prepare_pictures(
                 context
                     .textures
                     .get(source)
-                    .map(|image| (image.width(), image.height()))
+                    .map(|image| image.display_size())
             },
         )
     } else {

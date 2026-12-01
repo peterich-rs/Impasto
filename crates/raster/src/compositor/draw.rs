@@ -538,7 +538,8 @@ impl Frame<'_> {
         let result = (|| {
             let mut images = images.into_iter().peekable();
             let vertex = |image_instance: &ImageInstance| {
-                let mut vertex = image_instance.vertex(image.premultiplied_srgb());
+                let mut vertex =
+                    image_instance.vertex(image.premultiplied_srgb(), image.transform_bits());
                 if opacity != 1.0 {
                     vertex.color = vertex.color.map(|channel| channel * opacity);
                 }

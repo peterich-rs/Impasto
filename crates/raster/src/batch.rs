@@ -173,7 +173,7 @@ pub struct ImageVertex {
 }
 
 impl ImageInstance {
-    pub fn vertex(&self, premultiplied_srgb: bool) -> ImageVertex {
+    pub fn vertex(&self, premultiplied_srgb: bool, transform_bits: u32) -> ImageVertex {
         let flags = self.flags
             | if premultiplied_srgb {
                 IMAGE_PREMULTIPLIED_SRGB
@@ -184,7 +184,7 @@ impl ImageInstance {
             rect: self.rect,
             uv: self.uv,
             color: self.color,
-            meta: [flags, 0, 0, 0],
+            meta: [flags, 0, transform_bits, 0],
         }
     }
 }

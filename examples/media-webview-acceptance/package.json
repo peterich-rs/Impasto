@@ -1,0 +1,12 @@
+{
+  "name": "media-webview-acceptance",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@impasto/audio": "workspace:*",
+    "@impasto/video": "workspace:*",
+    "@impasto/webview": "workspace:*",
+    "@impasto/solid-renderer": "workspace:*",
+    "@impasto/solid-ui": "workspace:*"
+  }
+}

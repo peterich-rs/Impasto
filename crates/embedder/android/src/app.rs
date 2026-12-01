@@ -48,6 +48,7 @@ struct Bridge {
     restoration: embedder::Restoration,
     window_session: embedder::WindowSession,
     back_enabled: AtomicBool,
+    hardware_buffers: Arc<AtomicBool>,
 }
 
 impl Bridge {
@@ -811,6 +812,7 @@ fn attach(env: &mut Env, request: Attach) -> Result<jlong, String> {
             restoration,
             window_session: request.window_session,
             back_enabled: AtomicBool::new(false),
+            hardware_buffers: Arc::default(),
         }
     });
     let bridge_for_clock = Arc::clone(&bridge);
@@ -954,7 +956,9 @@ fn android_boot(
             }
             Ok(raster)
         }),
-        open_surface: Renderer::surfaces(move |id| bridge_for_surface.first_frame(id)),
+        open_surface: Renderer::surfaces(Arc::clone(&bridge.hardware_buffers), move |id| {
+            bridge_for_surface.first_frame(id)
+        }),
         dump_list: false,
         inspect: std::env::var_os("IMPASTO_INSPECT").map(std::path::PathBuf::from),
         devtools: devtools.then(|| Arc::new(embedder::DiagnosticsHub::new())),
@@ -1300,6 +1304,7 @@ impl embedder::ImageDecoder for AssetDecoder {
 
 fn image_handle(source: &str, width: u32, height: u32, pixels: Vec<u8>) -> embedder::ImageHandle {
     embedder::ImageHandle {
+        geometry: Default::default(),
         source: Arc::from(source),
         generation: 0,
         size: [width, height],

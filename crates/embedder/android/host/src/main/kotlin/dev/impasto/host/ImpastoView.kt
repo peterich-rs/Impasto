@@ -97,20 +97,42 @@ class ImpastoView internal constructor(
         sessionReady = false
     }
 
+    fun registerPlatformView(kind: String, factory: PlatformViewFactory): Boolean {
+        check(Looper.myLooper() == Looper.getMainLooper() && handle != 0L)
+        return platformViews.register(kind, factory)
+    }
+
+    fun unregisterPlatformView(kind: String) {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        platformViews.unregister(kind)
+    }
+
+    val supportsHardwareTextures: Boolean
+        get() = Build.VERSION.SDK_INT >= 33 && NativeBridge.nativeSupportsHardwareTextures(handle)
+
     /** Call on the main thread. Stop the producer before closing its surface. */
     fun openExternalTexture(
         name: String,
         width: Int,
         height: Int,
         format: ExternalTexture.Format = ExternalTexture.Format.RGBA,
+        rotationDeg: Int = 0,
+        flipX: Boolean = false,
+        flipY: Boolean = false,
+        pixelAspectRatio: Float = 1f,
     ): ExternalTexture {
         check(Looper.myLooper() == Looper.getMainLooper() && handle != 0L)
         require(name.matches(Regex("[A-Za-z0-9_-]{1,64}")))
-        require(width in 1..4096 && height in 1..4096 && width.toLong() * height <= 2_073_600L)
+        require(rotationDeg % 90 == 0 && pixelAspectRatio.isFinite() && pixelAspectRatio > 0)
+        val hardware = supportsHardwareTextures
+        require(width in 1..4096 && height in 1..4096 && (hardware || width.toLong() * height <= 2_073_600L))
         check(name !in textures && textures.size < 4)
-        return ExternalTexture(handle, name, width, height, format) {
+        return ExternalTexture(handle, name, width, height, format, hardware) {
             textures.remove(name)
-        }.also { textures[name] = it }
+        }.also {
+            textures[name] = it
+            it.setTransform(rotationDeg, flipX, flipY, pixelAspectRatio)
+        }
     }
 
     override fun onAttachedToWindow() {

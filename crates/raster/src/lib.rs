@@ -62,17 +62,18 @@ impl PixelSize {
 
 /// RGBA pixels borrowed until [`crate::Rasterizer::submit_layers`] returns.
 pub struct ImagePixels<'a> {
+    pub geometry: impasto::FrameGeometry,
     pub width: u32,
     pub height: u32,
     pub rgba: &'a [u8],
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "macos"))]
 mod metal;
 mod surface;
 
 pub use atlas::AtlasStats;
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "macos"))]
 pub use metal::MetalSliceBatch;
 pub use surface::{HeadlessTarget, RawSurfaceHandle, WgpuSurface};
 pub use textures::{GpuImage, TextureFactory};
@@ -142,7 +143,7 @@ pub struct Rasterizer {
     prepared_mesh_bytes: u64,
     gpu_frame: Option<u64>,
     gpu_sample: GpuSample,
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
     frame_number: u64,
 }
 
@@ -203,7 +204,7 @@ struct Frame {
     has_glyphs: bool,
     revision: u64,
     previous_revision: u64,
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
     slices: Vec<HashSet<LayerId>>,
 }
 
@@ -229,7 +230,7 @@ impl Rasterizer {
             prepared_mesh_bytes: 0,
             gpu_frame: None,
             gpu_sample: GpuSample::default(),
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
             frame_number: 0,
         })
     }
@@ -444,6 +445,37 @@ impl Rasterizer {
     pub fn texture_factory(&self) -> Option<TextureFactory> {
         let device = self.device.as_ref()?;
         (!device.gpu.is_lost()).then(|| TextureFactory::new(&device.gpu, device.generation))
+    }
+
+    pub fn update_texture_geometry(
+        &mut self,
+        source: &str,
+        geometry: impasto::FrameGeometry,
+    ) -> bool {
+        self.device
+            .as_mut()
+            .is_some_and(|d| d.textures.update_geometry(source, geometry))
+    }
+
+    /// Installs another scene key for an already accounted producer texture.
+    pub fn install_texture_alias(&mut self, source: &str, image: &GpuImage) {
+        if let Some(device) = self.device.as_mut() {
+            let mut shared = image.clone();
+            shared.upload = ImageUploadStats::default();
+            device.textures.install(source, shared);
+        }
+    }
+
+    pub fn note_external_upload(&mut self, stats: ImageUploadStats) {
+        if let Some(device) = self.device.as_mut() {
+            device.textures.note_external_upload(stats);
+        }
+    }
+
+    pub fn note_external_rejection(&mut self) {
+        if let Some(device) = self.device.as_mut() {
+            device.textures.note_external_rejection();
+        }
     }
 
     pub fn install_uploaded(&mut self, source: &str, image: &GpuImage) {

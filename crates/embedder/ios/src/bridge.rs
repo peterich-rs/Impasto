@@ -218,7 +218,7 @@ impl Services for HostServices {
         if self.compositor.configured(surface.0) {
             return;
         }
-        let message = input::platform_views_value(views).to_string();
+        let message = embedder::platform_views_value(views).to_string();
         self.events
             .send(Event::PlatformViews, surface.0, Some(&message));
     }
@@ -892,6 +892,70 @@ fn external_source(name: &str) -> Option<String> {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn impasto_ios_texture_publish(
+    host: *mut ImpastoIOSHost,
+    name: *const c_char,
+    frame: embedder::NativeMetalFrame,
+) -> bool {
+    // SAFETY: Swift transfers a retained, immutable Core Video frame on every call.
+    let frame = unsafe { frame.into_import() };
+    with_host(host, |host| {
+        // SAFETY: Swift borrows the name for this call.
+        let Some(source) = (unsafe { string(name) })
+            .as_deref()
+            .and_then(external_source)
+        else {
+            return false;
+        };
+        let Some(import) = frame else {
+            host.link.post(Command::ExternalTextureRejected);
+            return false;
+        };
+        if host.gate.active.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        host.link.post(Command::ExternalGpuTexture {
+            source,
+            frame: Some(import),
+        });
+        true
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn impasto_ios_texture_geometry(
+    host: *mut ImpastoIOSHost,
+    name: *const c_char,
+    bits: u32,
+    aspect: f32,
+) {
+    with_host(host, |host| {
+        // SAFETY: Swift borrows the name for this call.
+        if let (Some(source), Some(transform)) = (
+            (unsafe { string(name) })
+                .as_deref()
+                .and_then(external_source),
+            impasto::SurfaceTransform::from_bits(bits),
+        ) {
+            host.link.post(Command::ExternalTextureGeometry {
+                source,
+                geometry: impasto::FrameGeometry {
+                    transform,
+                    pixel_aspect_ratio: aspect,
+                },
+            });
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn impasto_ios_texture_rejected(host: *mut ImpastoIOSHost) {
+    with_host(host, |host| {
+        host.link.post(Command::ExternalTextureRejected)
+    });
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn impasto_ios_texture_frame(
     host: *mut ImpastoIOSHost,
     name: *const c_char,
@@ -914,7 +978,9 @@ pub unsafe extern "C" fn impasto_ios_texture_frame(
             return false;
         };
         if metal_texture.is_null()
-            || !embedder::pixel_count_ok([width, height])
+            || width == 0
+            || height == 0
+            || width.max(height) > 16384
             || host.gate.active.load(Ordering::Acquire) == 0
         {
             return false;

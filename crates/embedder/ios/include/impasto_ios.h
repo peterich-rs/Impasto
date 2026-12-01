@@ -54,6 +54,20 @@ ImpastoIOSWindowGroup *impasto_ios_window_group_new(void);
 void impasto_ios_window_group_free(ImpastoIOSWindowGroup *group);
 /// Returns required UTF-8 byte count. Pass NULL to query the size.
 size_t impasto_ios_restoration_copy(ImpastoIOSHost *host, uint8_t *buffer, size_t capacity);
+typedef struct ImpastoNativeMetalFrame {
+    void *luma;
+    void *chroma;
+    uint32_t width, height, transform;
+    float aspect;
+    uint32_t matrix;
+    bool full_range, converted;
+    void *context;
+    void (*release)(void *);
+} ImpastoNativeMetalFrame;
+bool impasto_ios_texture_publish(ImpastoIOSHost *host, const char *name, ImpastoNativeMetalFrame frame);
+void impasto_ios_texture_geometry(ImpastoIOSHost *host, const char *name, uint32_t transform, float aspect);
+void impasto_ios_texture_rejected(ImpastoIOSHost *host);
+
 bool impasto_ios_service_pending(ImpastoIOSHost *host, uint64_t request);
 bool impasto_ios_service_result(ImpastoIOSHost *host, uint64_t request, uint32_t status,
                                 const char *payload);
