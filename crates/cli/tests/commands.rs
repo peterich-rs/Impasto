@@ -161,6 +161,56 @@ mod tests {
         assert!(sandbox.0.join("src/main.tsx").is_file());
         assert!(sandbox.0.join("app.toml").is_file());
     }
+    /// Exercises the release linker and inspects the APK that Gradle actually packaged.
+    #[test]
+    #[ignore = "requires Android SDK/NDK, Gradle, and installed Android Rust targets"]
+    fn audio_only_apk_prunes_video_and_webview() {
+        let mut sandbox = Sandbox::new();
+        success(sandbox.cli(&["create", "audio-only"]));
+        sandbox.0.push("audio-only");
+        let app = sandbox.0.join("app.toml");
+        let mut manifest = fs::read_to_string(&app).expect("app manifest");
+        manifest.push_str(
+            r#"
+[dependencies]
+"@impasto/audio" = "builtin"
+"@impasto/video" = "builtin"
+"@impasto/webview" = "builtin"
+"#,
+        );
+        fs::write(app, manifest).expect("declare available plugins");
+        fs::write(
+            sandbox.0.join("src/main.tsx"),
+            r#"import { createAudioPlayer } from "@impasto/audio";
+void createAudioPlayer().then(player => player.close());"#,
+        )
+        .expect("audio-only entry");
+        let build = sandbox.cli(&["build", "apk"]);
+        let stdout = String::from_utf8_lossy(&build.stdout);
+        let apk = PathBuf::from(stdout.lines().last().unwrap_or_default());
+        success(build);
+        let inspect = Command::new("python3")
+            .arg("-c")
+            .arg(
+                r#"
+import json, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as apk:
+    manifest = json.loads(apk.read("assets/plugins-manifest.json"))
+    modules = {item["specifier"] for item in manifest["modules"]}
+    assert "@impasto/audio/native" in modules, modules
+    assert not modules.intersection({"@impasto/video/native", "@impasto/webview/native"}), modules
+    assert set(manifest["androidPermissions"]) == {"android.permission.INTERNET"}, manifest
+    dex = b"".join(apk.read(name) for name in apk.namelist() if name.endswith(".dex"))
+    assert b"dev/impasto/plugins/audio/" in dex
+    assert b"dev/impasto/plugins/video/" not in dex and b"dev/impasto/plugins/webview/" not in dex
+"#,
+            )
+            .arg(apk)
+            .output()
+            .expect("inspect release APK");
+        success(inspect);
+    }
+
     #[test]
     fn native_ui_test_runs_real_pointer_hit_testing_and_layout() {
         let mut sandbox = Sandbox::new();

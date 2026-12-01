@@ -137,3 +137,23 @@ android-device-test:
 # Release APK. Gradle runs cargo build --release. Signed with the debug keystore.
 android-release:
     "{{root}}/crates/embedder/android/apk/gradlew" -p "{{root}}/crates/embedder/android/apk" -PimpastoLocalSigning=true :app:assembleRelease
+
+# Compile the plugins used by the acceptance apps on their native hosts.
+media-build-check platform:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{platform}}" in
+      macos) build=(build macos) ;;
+      ios) build=(build ios --ios-simulator) ;;
+      android) build=(build apk) ;;
+      *) echo "Expected macos, ios, or android" >&2; exit 2 ;;
+    esac
+    for app in media-webview-acceptance native-camera; do
+      cli=(cargo run --locked -p cli -- --project "{{root}}/examples/$app")
+      "${cli[@]}" sync --platform "{{platform}}"
+      "${cli[@]}" analyze --platform "{{platform}}" --deny-warnings
+      "${cli[@]}" "${build[@]}"
+    done
+    if [[ "{{platform}}" == android ]]; then
+      cargo test --locked -p cli --test commands audio_only_apk_prunes_video_and_webview -- --ignored
+    fi

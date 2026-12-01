@@ -23,3 +23,5 @@ compile_commands.json
 .swiftpm/
 .kotlin/
 local.properties
+# Standalone plugin sync writes machine-local Cargo registry paths.
+/packages/*/.cargo/config.toml

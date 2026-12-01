@@ -1,0 +1,13 @@
+name = "media-webview-acceptance"
+version = "0.1.0"
+targets = ["macos", "android", "ios"]
+
+[ios]
+bundle_id = "dev.impasto.media-acceptance"
+
+[dependencies]
+"@impasto/audio" = "builtin"
+"@impasto/video" = "builtin"
+"@impasto/webview" = "builtin"
+"@impasto/solid-renderer" = "builtin"
+"@impasto/solid-ui" = "builtin"
