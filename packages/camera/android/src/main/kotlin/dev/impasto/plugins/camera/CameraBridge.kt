@@ -413,8 +413,26 @@ object CameraBridge {
             return Rect(x, y, x + w, y + h)
         }
 
+        private fun previewMeteringArea(): Rect {
+            val chars = requireNotNull(characteristics)
+            // CONTROL_ZOOM_RATIO defines the active array in post-zoom coordinates.
+            val base = if (Build.VERSION.SDK_INT >= 30 && chars[CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE] != null)
+                requireNotNull(chars[CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE])
+            else crop()
+            val aspect = previewSize.width.toDouble() / previewSize.height
+            val width = minOf(base.width(), (base.height() * aspect).toInt()).coerceAtLeast(1)
+            val height = minOf(base.height(), (base.width() / aspect).toInt()).coerceAtLeast(1)
+            val x = base.left + (base.width() - width) / 2
+            val y = base.top + (base.height() - height) / 2
+            return Rect(x, y, x + width, y + height)
+        }
+
         private fun controls(request: CaptureRequest.Builder) {
             val chars = characteristics ?: return
+            if (Build.VERSION.SDK_INT >= 31 &&
+                chars[CameraCharacteristics.SCALER_AVAILABLE_ROTATE_AND_CROP_MODES]?.contains(CaptureRequest.SCALER_ROTATE_AND_CROP_NONE) == true) {
+                request.set(CaptureRequest.SCALER_ROTATE_AND_CROP, CaptureRequest.SCALER_ROTATE_AND_CROP_NONE)
+            }
             if (
                 Build.VERSION.SDK_INT >= 30 &&
                     chars[CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE] != null
@@ -485,7 +503,13 @@ object CameraBridge {
                             270 -> 1 - v to u
                             else -> u to v
                         }
-                    val rect = crop()
+                    val chars = requireNotNull(characteristics)
+                    if ((chars[CameraCharacteristics.CONTROL_MAX_REGIONS_AF] ?: 0) == 0 &&
+                        (chars[CameraCharacteristics.CONTROL_MAX_REGIONS_AE] ?: 0) == 0) {
+                        request.fail("unsupported", "Camera does not support focus or metering regions")
+                        return
+                    }
+                    val rect = previewMeteringArea()
                     val a =
                         (rect.left + point.first * rect.width())
                             .toInt()
