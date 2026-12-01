@@ -2788,6 +2788,7 @@ dependencies = [
  "impasto-system-info",
  "impasto-video",
  "impasto-websocket",
+ "impasto-webview",
 ]
 
 [[package]]
@@ -3087,6 +3088,15 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tungstenite",
+]
+
+[[package]]
+name = "impasto-webview"
+version = "0.1.0"
+dependencies = [
+ "impasto",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -27,6 +27,7 @@ members = [
     "packages/audio/rust",
     "packages/media-session/rust",
     "packages/video/rust",
+    "packages/webview/rust",
     "packages/devtools/rust",
     "packages/file-system/rust",
     "packages/haptics/rust",

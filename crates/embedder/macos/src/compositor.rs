@@ -272,3 +272,43 @@ pub(super) unsafe fn acquire(
     }
     Ok(drawable)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "C" fn no_layers(_: *mut c_void, _: usize) -> bool {
+        false
+    }
+    extern "C" fn no_commit(_: *mut c_void, _: *const c_char) -> bool {
+        false
+    }
+
+    #[test]
+    fn only_a_matching_successful_reset_ack_retires_layers() {
+        let host = Compositor::new(0, no_layers, no_commit);
+        let reset = |serial| {
+            Arc::new(Frame {
+                serial,
+                resets: true,
+                addresses: vec![],
+            })
+        };
+        {
+            let mut state = host.state();
+            state.configured = true;
+            state.pending = Some(reset(8));
+        }
+        host.ack(7, true);
+        assert_eq!(
+            host.state().pending.as_ref().map(|frame| frame.serial),
+            Some(8)
+        );
+        host.ack(8, false);
+        assert!(host.state().configured);
+        host.state().pending = Some(reset(9));
+        host.ack(9, true);
+        assert!(host.state().pending.is_none());
+        assert!(!host.state().configured);
+    }
+}
