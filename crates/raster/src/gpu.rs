@@ -203,16 +203,13 @@ impl Gpu {
             requested |= support & wgpu::Features::PIPELINE_CACHE;
         }
         let passthrough = wgpu::Features::PASSTHROUGH_SHADERS;
-        if matches!(backend, RasterBackend::Metal | RasterBackend::Vulkan) {
+        if info.device_type != wgpu::DeviceType::Cpu
+            && matches!(backend, RasterBackend::Metal | RasterBackend::Vulkan)
+        {
             requested |= support & passthrough;
         }
         let mappable = wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
-        if backend != RasterBackend::Gles
-            && matches!(
-                info.device_type,
-                wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu
-            )
-        {
+        if backend != RasterBackend::Gles && info.device_type == wgpu::DeviceType::IntegratedGpu {
             requested |= support & mappable;
         }
         let external_video = wgpu::Features::TEXTURE_FORMAT_NV12;

@@ -82,18 +82,18 @@ impl Builtin {
                 }
             }
         }
-        {
-            // SAFETY: the same built-in kernels and draw/dispatch bounds apply to
-            // WGSL. Runtime effects use an independent validated shader module.
-            unsafe {
-                gpu.device.create_shader_module_trusted(
-                    wgpu::ShaderModuleDescriptor {
-                        label: Some(label),
-                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(self.wgsl)),
-                    },
-                    wgpu::ShaderRuntimeChecks::unchecked(),
-                )
-            }
+        let desc = wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(self.wgsl)),
+        };
+        if gpu.caps.software {
+            return gpu.device.create_shader_module(desc);
+        }
+        // SAFETY: the same built-in kernels and draw/dispatch bounds apply to
+        // WGSL. Runtime effects use an independent validated shader module.
+        unsafe {
+            gpu.device
+                .create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked())
         }
     }
 }

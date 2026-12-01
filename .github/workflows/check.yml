@@ -67,6 +67,8 @@ jobs:
         run: cargo test --locked --workspace --exclude embedder-macos --exclude raster
       - name: QuickJS framework and Gallery tests
         run: just solid solid-app
+      - name: DevTools desktop app
+        run: just devtools-desktop
       - name: Headless GPU tests (software Vulkan)
         if: ${{ !cancelled() && (steps.logic-tests.outcome == 'success' || steps.logic-tests.outcome == 'failure') }}
         env:
@@ -90,7 +92,7 @@ jobs:
           if-no-files-found: ignore
 
   macos:
-    name: macOS host & devtools
+    name: macOS host
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
@@ -99,13 +101,10 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - uses: extractions/setup-just@v2
       - name: clippy macOS host
         run: cargo clippy --locked -p embedder-macos --all-targets -- -D warnings
       - name: test macOS host
         run: cargo test --locked -p embedder-macos
-      - name: DevTools desktop app
-        run: just devtools-desktop
 
   ios:
     name: iOS simulator build
