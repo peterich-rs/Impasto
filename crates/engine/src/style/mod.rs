@@ -27,11 +27,12 @@ pub use classes::{ClassCache, ParsedClass, parse_class};
 #[cfg(feature = "style-binary")]
 pub use classes::{StaticClass, decode_static_class, encode_static_class};
 pub use environment::{
-    BREAKPOINTS, CLASS_BYTE_LIMIT, DepMask, Environment, FontSizes, Interaction, Radii, TypeRole,
+    BREAKPOINTS, CLASS_BYTE_LIMIT, DepMask, Environment, FontSizes, Interaction, NodeState, Radii,
+    TypeRole,
 };
 pub use property::{
-    CursorStyle, FieldMeta, Impact, Key, Property, display_flex, expand_flex, expand_gap,
-    expand_inset, expand_margin, expand_padding, field_metas,
+    ContainerType, CursorStyle, FieldMeta, Impact, Key, PointerEvents, Property, display_flex,
+    expand_flex, expand_gap, expand_inset, expand_margin, expand_padding, field_metas,
 };
 pub use resolve::{Resolved, WinningDeclaration, merge_layers};
 
@@ -279,15 +280,69 @@ impl Declaration {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Style {
     fragments: std::sync::Arc<Vec<Vec<Declaration>>>,
+    conditional: Option<std::sync::Arc<Vec<StateRule>>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "style-binary", derive(serde::Serialize, serde::Deserialize))]
+struct StateRule {
+    #[cfg_attr(feature = "style-binary", serde(skip))]
+    group: Option<std::sync::Arc<str>>,
+    mask: u32,
+    declarations: Vec<Declaration>,
 }
 
 impl Style {
+    pub(crate) fn has_conditions(&self) -> bool {
+        self.conditional.is_some()
+    }
+
+    pub(crate) fn select_conditions(
+        &mut self,
+        env: &Environment,
+        state: Interaction,
+        group: impl Fn(&str) -> NodeState,
+    ) -> Result<DepMask, StyleError> {
+        let mut deps = DepMask::empty();
+        if let Some(rules) = self.conditional.take() {
+            for rule in rules.iter() {
+                deps |= classes::deps_for(rule.mask);
+                if classes::variant_matches(
+                    rule.mask,
+                    env,
+                    Interaction {
+                        group: rule.group.as_deref().map_or(state.group, &group),
+                        ..state
+                    },
+                ) {
+                    self.push_fragment(rule.declarations.clone())?;
+                }
+            }
+        }
+        Ok(deps)
+    }
+
+    fn push_rule(&mut self, rule: StateRule) -> Result<(), StyleError> {
+        for declaration in &rule.declarations {
+            declaration.validate()?;
+        }
+        let rules = std::sync::Arc::make_mut(self.conditional.get_or_insert_with(Default::default));
+        let rank = classes::rank_key(rule.mask);
+        let index = rules.partition_point(|r| classes::rank_key(r.mask) <= rank);
+        rules.insert(index, rule);
+        Ok(())
+    }
+
+    pub(crate) fn clear_base(&mut self) {
+        self.fragments = Default::default();
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.fragments.iter().all(|fragment| fragment.is_empty())
+        !self.has_conditions() && self.fragments.iter().all(|fragment| fragment.is_empty())
     }
 
     pub fn fragment(declarations: Vec<Declaration>) -> Result<Self, StyleError> {
@@ -469,7 +524,20 @@ pub fn emit_typescript() -> String {
         }
         out.push_str("}\n\n");
     }
-    out.push_str("export interface ViewStyle extends BoxStyle, PaintStyle, TextStyle {}\n");
+    out.push_str("export interface ViewStyle extends BoxStyle, PaintStyle, TextStyle {\n");
+    for condition in classes::CONDITIONS {
+        out.push_str(&format!(
+            "  {}?: BoxStyle & PaintStyle & TextStyle;\n",
+            condition.field
+        ));
+        if condition.dep == DepMask::GROUP_STATE {
+            out.push_str(&format!(
+                "  [key: `{}/${{string}}`]: (BoxStyle & PaintStyle & TextStyle) | undefined;\n",
+                condition.field
+            ));
+        }
+    }
+    out.push_str("}\n");
     out.push_str(
         "\nexport type StyleInput = ViewStyle | readonly (ViewStyle | false | null | undefined)[] | null | undefined;\n",
     );
@@ -486,6 +554,13 @@ pub fn emit_utilities() -> String {
          `class=\"flex\"` 只写 display，不改方向。横排用 `flex-row`。\n\n\
          ## 属性\n\n",
     );
+    for condition in classes::CONDITIONS {
+        out.push_str(&format!(
+            "- `{}` / `{}:`\n",
+            condition.field, condition.prefix
+        ));
+    }
+    out.push('\n');
     for field in field_metas() {
         out.push_str("- `");
         out.push_str(field.name);

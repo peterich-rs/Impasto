@@ -206,16 +206,19 @@ pub(crate) fn prepare(
 }
 
 fn create_pipeline(gpu: &Gpu) -> wgpu::RenderPipeline {
-    let shader = gpu
+    let shader = pipelines::INLINE_IMAGE_SOURCES[0].load(gpu, "impasto inline image shader");
+    let layout = pipelines::inline_layout(gpu, size_of::<[[f32; 4]; 1 + MAX_FACTORS]>() as u64);
+    let layout = gpu
         .device
-        .create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("impasto inline image shader"),
-            source: wgpu::ShaderSource::Wgsl(pipelines::INLINE_IMAGE.into()),
+        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
     gpu.device
         .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("impasto inline image"),
-            layout: None,
+            layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),

@@ -660,7 +660,12 @@ impl<'a> Compiler<'a, '_> {
             return None;
         }
         let mut expression = expression.into_expression();
-        let dynamic = is_dynamic(&expression);
+        let dynamic = is_dynamic(&expression)
+            || matches!(
+                &expression, Expression::Identifier(id) if id.reference_id.get()
+                    .and_then(|reference| self.scoping.get_reference(reference).symbol_id())
+                    .is_some_and(|symbol| self.scoping.symbol_is_mutated(symbol))
+            );
         self.visit_expression(&mut expression);
         Some((expression, dynamic))
     }
@@ -1600,6 +1605,25 @@ fn is_box_prop(name: &str) -> bool {
             | "onDragBegin"
             | "onDragBy"
             | "onDragEnd"
+            | "focusGroup"
+            | "pointerEvents"
+            | "state"
+            | "group"
+            | "onPointerDown"
+            | "onPointerDownCapture"
+            | "onPointerMove"
+            | "onPointerMoveCapture"
+            | "onPointerUp"
+            | "onPointerUpCapture"
+            | "onPointerCancel"
+            | "onPointerCancelCapture"
+            | "onPointerEnter"
+            | "onPointerLeave"
+            | "onClickCapture"
+            | "onSecondaryClickCapture"
+            | "onKeyDown"
+            | "onKeyDownCapture"
+            | "onKeyUpCapture"
             | "onHover"
             | "onLeave"
             | "onSecondaryClick"

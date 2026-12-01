@@ -177,7 +177,7 @@ Wave 1 专攻压测中出现稳态资源持续创建和同步编译的 5 个场�
 2. 在 `PipelineCache::prewarm_effects()` 补齐：
    - `target` 下的 `TextUnclipped`、`ImageUnclipped`、`RectSolidUnclipped`；
    - `Target { format: wgpu::TextureFormat::R8Unorm, samples: 1 }` 下的 `Rect`、`RectSolid`、`Mesh`、`MaskIntersect`（`BlendKey::SrcOver`）；
-   - `Target { format: wgpu::TextureFormat::Rgba8Unorm, samples: 1 }`（工作格式，如果主格式是 sRGB）下的常用离屏组合（`Rect`、`RectSolid`、`Text`、`TextMask`、`Image`、`Over`、`Multiply`、`Gaussian`、`BlurDown`、`BlurUp`、`ColorFilter`、`Mesh`）；
+   - `Target { format: wgpu::TextureFormat::Rgba8Unorm, samples: 1 }`（工作格式，如果主格式是 sRGB）下的常用离屏组合（`Rect`、`RectSolid`、`Text`、`TextMask`、`Image`、`Over`、`Multiply`、`Gaussian`、`BlurDown`、`ColorFilter`、`Mesh`）；
    - 在 `Compositor::new()` 或 `submitted()` 后台预热期间同步预初始化 `compute_blur[0]`（SDR）。
 3. 注：为了保证第 1 帧后稳态测试零同步编译，可在 `harness` 的预热帧等待后台 warmer 收敛（或正常 3 帧后 `install_warmed()` 自动完成安装），`compositor_tracks_64_concurrent` 稳态 `synchronous_pipeline_compiles` 降至 **`0`**。
 

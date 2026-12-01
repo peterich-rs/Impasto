@@ -670,7 +670,13 @@ final class MetalView: UIView {
     }
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        let forwarded = presses.filter { routedPresses.remove(ObjectIdentifier($0)) == nil }
+        let forwarded = presses.filter { press in
+            guard routedPresses.remove(ObjectIdentifier(press)) != nil else { return true }
+            if let owner, let key = press.key, let routed = ImpastoHardwareKey(key, editing: false) {
+                _ = owner.host.key(owner, name: routed.name, modifiers: routed.modifiers, released: true)
+            }
+            return false
+        }
         if !forwarded.isEmpty { super.pressesEnded(forwarded, with: event) }
     }
 

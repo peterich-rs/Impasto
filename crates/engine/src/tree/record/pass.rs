@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::scene::{Command, RectPaint as SceneRectPaint};
 
-use super::super::node::{Node, Role};
+use super::super::node::{Node, PaintFlags};
 use super::{PreparedGradient, RectPaint, positive_sigma, prepared_gradient, rect_paint};
 
 pub(super) fn emit_rect(
@@ -202,8 +202,8 @@ impl RecordFrame {
     pub(super) fn capture(node: &Node, x: f32, y: f32) -> Self {
         let geom = node.transform().placed(x, y, node.w, node.h);
         let alpha = node.alpha();
-        let transformed = node.role.contains(Role::TRANSFORM);
-        let clip = node.role.contains(Role::CLIP);
+        let transformed = node.paint_flags.contains(PaintFlags::TRANSFORM);
+        let clip = node.paint_flags.contains(PaintFlags::CLIP);
         let blend = node.blend();
         Self {
             x,

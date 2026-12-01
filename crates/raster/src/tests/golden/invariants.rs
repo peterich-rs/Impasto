@@ -6,8 +6,9 @@ use engine::scene::{
 
 use super::super::{
     harness::{
-        BenchConfig, PresentModeKind,
+        PresentModeKind,
         assets::{ImageLibrary, map_path, sans, vector_asset},
+        output_format,
         scene_builder::{
             CLOCK_SHADER, SceneBuilder, canvas, effect, group, image, paint, patch, shader,
             transform,
@@ -47,12 +48,12 @@ fn mix(shaper: &mut crate::ParleyShaper) -> Vec<Command> {
 
 fn render(raster: &mut Rasterizer, mode: PresentModeKind) -> Vec<u8> {
     let gpu = raster.device.as_ref().unwrap().gpu.clone();
-    let config = BenchConfig::micro("invariant", 1, SIZE);
-    let target = p0::output(&gpu, config.format, SIZE);
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let target = p0::output(&gpu, format, SIZE);
     mode.encode(
         raster,
         &target.create_view(&Default::default()),
-        config.output_format(),
+        output_format(format, SIZE, wgpu::SurfaceColorSpace::Srgb),
         SIZE,
     )
     .unwrap();

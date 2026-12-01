@@ -203,6 +203,8 @@ fn dispatch_gesture_list(host: &Host, gestures: Vec<crate::tree::Gesture>) -> Re
     for gesture in gestures {
         note_gesture(&inner.marks, &gesture);
         match gesture {
+            // Wheel listeners already ran before the native scroll default action.
+            crate::tree::Gesture::Wheel(..) => continue,
             crate::tree::Gesture::TextReplaced(id) => {
                 let snapshot = inner.tree.borrow().editor_snapshot(id);
                 if let Some((_, value)) = snapshot {

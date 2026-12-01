@@ -1,5 +1,5 @@
-import { For, Show, createSignal } from "solid-js";
-import { Column, Field, Pressable, Row, ScrollArea, SelectableText, Text, View, type UIChildren } from "@impasto/solid-ui";
+import { For, Show } from "solid-js";
+import { Tabs as StyledTabs, Button, Column, Field, Row, ScrollArea, SelectableText, Text, View, type UIChildren } from "@impasto/solid-ui";
 import type { FieldController } from "@impasto/solid-ui";
 import type { DetailField } from "@app/devtools-core";
 import { useWorkspace } from "../state/workspace";
@@ -26,29 +26,23 @@ export function Readable(props: { children: string; lines?: number; mono?: boole
     ...(props.mono ? mono : {}), maxLines: props.lines, textOverflow: "ellipsis" }}>{props.children}</SelectableText>;
 }
 
-export function Tool(props: { label: string; icon?: Glyph; active?: boolean; disabled?: boolean; iconOnly?: boolean; tone?: string; onClick: () => void }) {
+export function Tool(props: { ref?: (node: number | null) => void; label: string; icon?: Glyph; active?: boolean; disabled?: boolean; iconOnly?: boolean; tone?: string; onClick: () => void }) {
   const c = useTokens();
-  const [hover, setHover] = createSignal(false);
-  return <Pressable
-    disabled={props.disabled}
-    accessibilityLabel={props.label}
-    role={1}
-    style={{
-      minWidth: 28, height: 28, flexShrink: 0, paddingLeft: props.iconOnly ? 6 : 8, paddingRight: props.iconOnly ? 6 : 8,
-      alignItems: "center", justifyContent: "center", flexDirection: "row", gap: 6, borderRadius: 4,
-      backgroundColor: props.active ? c().selected : hover() ? c().hover : "#00000000",
-      opacity: props.disabled ? 0.45 : 1, cursor: props.disabled ? "default" : "pointer",
-    }}
-    onHover={() => setHover(true)} onLeave={() => setHover(false)} onClick={props.onClick}>
-    <Show when={props.icon}>{icon => <Icon name={icon()} color={props.tone ?? (props.active ? c().accent : undefined)} />}</Show>
-    <Show when={!props.iconOnly}><Label tone={props.tone ?? (props.active ? c().accent : undefined)}>{props.label}</Label></Show>
-  </Pressable>;
+  return <Button ref={props.ref} label={props.label} iconOnly={props.iconOnly} active={props.active}
+    disabled={props.disabled} onClick={props.onClick} variant="ghost" size="xs"
+    style={{ minWidth: 28, height: 28, minHeight: 28, borderRadius: 4, flexShrink: 0,
+      paddingTop: 0, paddingBottom: 0, paddingLeft: 6, paddingRight: 6,
+      _hover: { backgroundColor: c().hover }, _selected: { backgroundColor: c().selected } }}
+    labelProps={{ style: { fontSize: 12, color: props.tone ?? (props.active ? c().accent : c().primary) } }}
+    icon={props.icon && <Icon name={props.icon} color={props.tone ?? (props.active ? c().accent : undefined)} />} />;
 }
 
 export function Tabs<T extends string>(props: { items: readonly { id: T; label: string }[]; selected: T; select: (id: T) => void }) {
-  return <Row style={{ gap: 4, flexWrap: "wrap" }}>
-    <For each={props.items}>{item => <Tool label={item.label} active={props.selected === item.id} onClick={() => props.select(item.id)} />}</For>
-  </Row>;
+  const c = useTokens();
+  return <StyledTabs tabs={props.items} selected={props.selected} variant="segmented"
+    tabProps={{style:{minHeight:28, paddingLeft:6, paddingRight:6, fontSize:12,
+      color:c().primary, _selected:{backgroundColor:c().selected}, _hover:{backgroundColor:c().hover}}}}
+    onSelect={value => {const item = props.items.find(item => item.id === value); if (item) props.select(item.id);}}/>;
 }
 
 export function Search(props: { value: string; change: (value: string) => void; placeholder: string; width?: number; controller?: (field: FieldController) => void; submit?: (value: string) => void; onKeyDown?: (key: string) => boolean }) {
@@ -100,13 +94,11 @@ export function KeyValues(props: { fields: readonly DetailField[]; empty?: strin
   const ws = useWorkspace();
   return <Show when={props.fields.length > 0} fallback={<Label subtle>{props.empty ?? "No retained details"}</Label>}>
     <For each={props.fields} keyed={field => `${field.depth}:${field.name}`}>{field => {
-      const [hover, setHover] = createSignal(false);
-      return <Row style={{ gap: 8, paddingTop: 3, paddingBottom: 3, minHeight: 34, alignItems: "flex-start", borderRadius: 2 }}
-        onHover={() => setHover(true)} onLeave={() => setHover(false)}>
+      return <Row group="field" style={{ gap: 8, paddingTop: 3, paddingBottom: 3, minHeight: 34, alignItems: "flex-start", borderRadius: 2 }}>
       <Text style={{ color: c().secondary, fontSize: 11, paddingLeft: Math.min(field().depth, 3) * 5, width: "43%", flexShrink: 0, maxLines: 2 }}>{field().name}</Text>
       <View style={{ flex: 1, minWidth: 0 }}><Readable mono size={11}>{field().value}</Readable></View>
       <View style={{ width: 42, flexShrink: 0 }}>
-        <Show when={hover()}><Tool label="Copy" onClick={() => void ws.copy(field().value, field().name)} /></Show>
+        <View style={{display:"none","_groupHover/field":{display:"flex"}}}><Tool label="Copy" onClick={() => void ws.copy(field().value, field().name)} /></View>
       </View>
     </Row>; }}</For>
   </Show>;

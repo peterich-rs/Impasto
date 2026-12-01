@@ -52,6 +52,7 @@ impl Frame<'_> {
     ) -> Result<(), Status> {
         let scope_end = first_scope + scopes.len();
         while let Some((scope, rest)) = scopes.split_first() {
+            let target = self.current_target(target);
             let scope_index = scope_end - scopes.len();
             let state = &scope.state;
             if let Some(id) = state.groups.get(depth) {
@@ -119,6 +120,7 @@ impl Frame<'_> {
         if self.fold_opacity(group, group_scopes, depth + 1, target, origin, parent_clip)? {
             return Ok(());
         }
+        self.reader = (replay.layer, Some(id));
         let render = |frame: &mut Self, target: &Image| {
             frame.group(target, transform, &clip, group, |frame, target| {
                 frame.scopes(

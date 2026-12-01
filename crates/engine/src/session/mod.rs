@@ -317,6 +317,11 @@ pub trait Session {
     fn settings(&mut self, _settings: &PlatformSettings) {}
     /// The window became or resigned key. This is not text focus.
     fn window_focus(&mut self, _focused: bool) {}
+
+    /// The pointing device left the native content area.
+    fn pointer_exit(&mut self, event: crate::input::PointerEvent) {
+        self.pointer(event);
+    }
     fn window_state_changed(&mut self, _key: String) {}
     /// Keyboard or IME input for the focused node. No focus means the session
     /// drops the event.

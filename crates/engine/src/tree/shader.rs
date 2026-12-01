@@ -9,7 +9,7 @@ use crate::scene::{
     ShaderProgram, ShaderProgramId, shader,
 };
 
-use super::node::NodeFlags;
+use super::node::PaintFlags;
 use super::{NodeId, Tree};
 
 const MAX_PROGRAMS: usize = 64;
@@ -84,8 +84,8 @@ impl Tree {
         }
         let was_owner = self.is_picture_owner(id);
         self.node_mut(id)?
-            .flags
-            .set(NodeFlags::PICTURE_FROM_SHADER, effect.is_some());
+            .paint_flags
+            .set(PaintFlags::PICTURE_FROM_SHADER, effect.is_some());
         self.motions.retain(|motion| {
             !(motion.node == id && matches!(motion.prop, AnimProp::ShaderUniform(_)))
         });

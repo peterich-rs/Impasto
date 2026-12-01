@@ -1,7 +1,4 @@
 // Analytic rectangles and tessellated paths in linear premultiplied color.
-override circular_shadow: bool = false;
-override output_dither: bool = false;
-override unclipped: bool = false;
 @group(1) @binding(0) var clip_mask_tex: texture_2d<f32>;
 @group(1) @binding(1) var clip_mask_sampler: sampler;
 
@@ -78,8 +75,7 @@ fn vs_solid(@builtin(vertex_index) vertex: u32, data: RectVertex) -> SolidOut {
         p - (data.rect.xy + half), vec3(half, data.shape.x), data.color * data.opacity, view.target_info.z);
 }
 
-@fragment
-fn fs_solid(in: SolidOut) -> @location(0) vec4<f32> {
+fn fs_solid_impl(in: SolidOut, unclipped: bool) -> vec4<f32> {
     let aa = geometry_aa(in.local, in.aa);
     let d = sd_rounded_box(in.local, in.half_radius.xy, in.half_radius.z);
     let color = in.color * clamp(0.5 - d / aa, 0.0, 1.0);
@@ -251,7 +247,7 @@ fn vs_shadow(@builtin(vertex_index) vertex: u32, data: RectVertex) -> ShadowOut 
         vec3(sigma, curve, f32(shaped)), data.color * data.opacity);
 }
 
-fn shadow_alpha(in: ShadowOut) -> f32 {
+fn shadow_alpha(circular_shadow: bool, in: ShadowOut) -> f32 {
     let half = in.half;
     if any(half <= vec2(0.0)) { return 0.0; }
     let q = in.local;
@@ -297,13 +293,11 @@ fn shadow_alpha(in: ShadowOut) -> f32 {
     return clamp(box_alpha - loss, 0.0, 1.0);
 }
 
-@fragment
-fn fs_shadow(in: ShadowOut) -> @location(0) vec4<f32> {
-    return in.color * shadow_alpha(in) * clip_coverage(in.position.xy);
+fn fs_shadow_impl(in: ShadowOut, circular_shadow: bool) -> vec4<f32> {
+    return in.color * shadow_alpha(circular_shadow, in) * clip_coverage(in.position.xy);
 }
 
-@fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+fn fs_main_impl(in: VertexOut, unclipped: bool, output_dither: bool, reduced_color_precision: bool) -> vec4<f32> {
     let data = in;
     let aa = geometry_aa(in.local_coverage.xy, in.aa);
     let p = in.local_coverage.xy;
@@ -325,7 +319,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             let coverage = clamp(0.5 - d / aa, 0.0, 1.0);
             var brush = data.color;
             if ((u32(data.shape.w) & 1u) != 0u) {
-                brush = paint_gradient(extra, p, data.color);
+                brush = paint_gradient(reduced_color_precision, extra, p, data.color);
             }
             color = brush * coverage;
         }
@@ -334,7 +328,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             let sd = abs(d) - w * 0.5;
             let sc = clamp(0.5 - sd / aa, 0.0, 1.0);
             let src = extra.stroke * sc;
-            color = stroke_over(src, color);
+            color = stroke_over(reduced_color_precision, src, color);
         }
     }
 
@@ -353,12 +347,81 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     return color;
 }
 
-@fragment
-fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
+fn fs_mesh_impl(in: MeshOut, reduced_color_precision: bool) -> vec4<f32> {
     let brush = load_paint(in.paint_index);
     var color = brush.corners;
     if brush.gradient.w != 0.0 {
-        color = paint_gradient(brush, in.local_coverage.xy, color);
+        color = paint_gradient(reduced_color_precision, brush, in.local_coverage.xy, color);
     }
     return color * in.local_coverage.z * clip_coverage(in.position.xy);
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    return fs_main_impl(in, false, false, false);
+}
+
+@fragment
+fn fs_main_half(in: VertexOut) -> @location(0) vec4<f32> {
+    return fs_main_impl(in, false, false, true);
+}
+
+@fragment
+fn fs_main_dither(in: VertexOut) -> @location(0) vec4<f32> {
+    return fs_main_impl(in, false, true, false);
+}
+
+@fragment
+fn fs_main_dither_half(in: VertexOut) -> @location(0) vec4<f32> {
+    return fs_main_impl(in, false, true, true);
+}
+
+@fragment
+fn fs_main_unclipped(in: VertexOut) -> @location(0) vec4<f32> {
+    return fs_main_impl(in, true, false, false);
+}
+
+@fragment
+fn fs_main_unclipped_half(in: VertexOut) -> @location(0) vec4<f32> {
+    return fs_main_impl(in, true, false, true);
+}
+
+@fragment
+fn fs_main_unclipped_dither(in: VertexOut) -> @location(0) vec4<f32> {
+    return fs_main_impl(in, true, true, false);
+}
+
+@fragment
+fn fs_main_unclipped_dither_half(in: VertexOut) -> @location(0) vec4<f32> {
+    return fs_main_impl(in, true, true, true);
+}
+
+@fragment
+fn fs_solid(in: SolidOut) -> @location(0) vec4<f32> {
+    return fs_solid_impl(in, false);
+}
+
+@fragment
+fn fs_solid_unclipped(in: SolidOut) -> @location(0) vec4<f32> {
+    return fs_solid_impl(in, true);
+}
+
+@fragment
+fn fs_shadow(in: ShadowOut) -> @location(0) vec4<f32> {
+    return fs_shadow_impl(in, false);
+}
+
+@fragment
+fn fs_shadow_circular(in: ShadowOut) -> @location(0) vec4<f32> {
+    return fs_shadow_impl(in, true);
+}
+
+@fragment
+fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
+    return fs_mesh_impl(in, false);
+}
+
+@fragment
+fn fs_mesh_half(in: MeshOut) -> @location(0) vec4<f32> {
+    return fs_mesh_impl(in, true);
 }

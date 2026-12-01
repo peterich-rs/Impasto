@@ -112,18 +112,16 @@ export function TableRow(props: {
 }) {
   const c = useTokens();
   const ws = useWorkspace();
-  const [hover, setHover] = createSignal(false);
-  return <Pressable
+  return <Pressable state={{ selected: props.selected, expanded: props.expanded }}
     accessibilityLabel={props.row.name} role={props.onClick ? 1 : undefined}
     onSecondaryClick={props.actions ? () => ws.showMenu(props.actions?.() ?? []) : undefined}
-    onClick={props.onClick} onHover={() => { setHover(true); props.onHover?.(); }}
-    onLeave={() => { setHover(false); props.onLeave?.(); }}
+    onClick={props.onClick} onHover={props.onHover} onLeave={props.onLeave}
     style={{ height: ROW, minWidth: 0, width: "100%", flexDirection: "row", alignItems: "center", gap: 8,
       paddingLeft: 10 + Math.min(props.row.depth, 16) * 12, paddingRight: 12,
-      opacity: 1, backgroundColor: props.selected ? c().selected : hover() ? c().hover : "#00000000",
+      opacity: 1, backgroundColor: "transparent", _selected: { backgroundColor: c().selected }, _hover: { backgroundColor: c().hover },
       cursor: props.onClick ? "pointer" : "default" }}>
     <Show when={props.row.expandable && props.onExpand}>
-      <Pressable onClick={() => props.onExpand?.()} role={1} accessibilityLabel={props.expanded ? "Collapse" : "Expand"}
+      <Pressable onClick={event => { event.stopPropagation(); props.onExpand?.(); }} role={1} accessibilityLabel={props.expanded ? "Collapse" : "Expand"}
         style={{ width: 16, height: 22, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
         <Label mono tone={c().accent}>{props.expanded ? "▾" : "▸"}</Label>
       </Pressable>

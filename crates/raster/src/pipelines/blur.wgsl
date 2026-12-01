@@ -1,8 +1,9 @@
-// Local blits, Dual-Kawase filtering and destination-reading composites.
+// Local blits, downsampling, Gaussian filtering and destination-reading composites.
 struct Params {
     // Source origin in window pixels, followed by opacity or filter radius.
     values: vec4<f32>,
     uv_bounds: vec4<f32>,
+    // xy is the backdrop origin in window pixels, zw converts source pixels to UV.
     backdrop_origin: vec4<f32>,
     backdrop_bounds: vec4<f32>,
 };
@@ -42,7 +43,7 @@ fn read_source(uv: vec2<f32>) -> vec4<f32> {
 }
 
 fn source_uv(position: vec2<f32>) -> vec2<f32> {
-    return (position + view.target_info.xy - params.values.xy) / vec2<f32>(textureDimensions(source));
+    return (position + view.target_info.xy - params.values.xy) * params.backdrop_origin.zw;
 }
 
 @fragment
@@ -58,38 +59,15 @@ fn fs_color_filter(in: VertexOut) -> @location(0) vec4<f32> {
     return vec4(max(filtered.rgb, vec3(0.0)) * alpha, alpha);
 }
 
-fn filter_uv(in: VertexOut) -> vec2<f32> {
-    return in.unit * (params.uv_bounds.zw + params.uv_bounds.xy);
-}
-
-@fragment
-fn fs_blur_down(in: VertexOut) -> @location(0) vec4<f32> {
-    let uv = filter_uv(in);
-    let o = params.values.z * params.uv_bounds.xy;
+fn fs_blur_down_impl(in: VertexOut, reduced_color_precision: bool) -> vec4<f32> {
+    let uv = in.position.xy * 2.0 * params.backdrop_origin.zw;
+    let o = params.values.z * params.backdrop_origin.zw;
     let center = read_source(uv);
     if reduced_color_precision {
         return vec4<f32>(ReducedScalar(0.5) * ReducedColor(center)
             + ReducedScalar(0.125) * diagonal_samples_half(uv, o));
     }
     return 0.5 * center + 0.125 * diagonal_samples(uv, o);
-}
-
-@fragment
-fn fs_blur_up(in: VertexOut) -> @location(0) vec4<f32> {
-    let uv = filter_uv(in);
-    let o = params.values.z * params.uv_bounds.xy;
-    let x = vec2(2.0 * o.x, 0.0);
-    let y = vec2(0.0, 2.0 * o.y);
-    let a = read_source(uv + x);
-    let b = read_source(uv - x);
-    let c = read_source(uv + y);
-    let d = read_source(uv - y);
-    if reduced_color_precision {
-        let cardinal = ReducedColor(a) + ReducedColor(b) + ReducedColor(c) + ReducedColor(d);
-        return vec4<f32>((cardinal + ReducedScalar(2.0) * diagonal_samples_half(uv, o))
-            / ReducedScalar(12.0));
-    }
-    return (a + b + c + d + 2.0 * diagonal_samples(uv, o)) / 12.0;
 }
 
 fn diagonal_samples(uv: vec2<f32>, o: vec2<f32>) -> vec4<f32> {
@@ -111,7 +89,7 @@ fn fs_gaussian(in: VertexOut) -> @location(0) vec4<f32> {
     let uv = source_uv(in.position.xy);
     let sigma = max(params.values.z, 0.01);
     let axis = select(vec2(1.0, 0.0), vec2(0.0, 1.0), params.values.w != 0.0);
-    let texel = axis / vec2<f32>(textureDimensions(source));
+    let texel = axis * params.backdrop_origin.zw;
     let step = max(1.0, sigma / 8.0);
     let spacing = step / sigma;
     let radius = min(24.0, 3.0 / spacing);
@@ -224,4 +202,14 @@ fn fs_backdrop_material(in: VertexOut) -> @location(0) vec4<f32> {
         tint.rgb, clamp(tint.a, 0.0, 1.0)) + highlight;
     let filtered = vec4(dither_linear(treated, in.position.xy) * pixel.a, pixel.a);
     return mix(dst, filtered, coverage(in.position.xy));
+}
+
+@fragment
+fn fs_blur_down(in: VertexOut) -> @location(0) vec4<f32> {
+    return fs_blur_down_impl(in, false);
+}
+
+@fragment
+fn fs_blur_down_half(in: VertexOut) -> @location(0) vec4<f32> {
+    return fs_blur_down_impl(in, true);
 }

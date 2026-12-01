@@ -55,6 +55,30 @@ pub fn from_value(value: &Value) -> Result<super::Style, StyleError> {
                     if matches!(value, Value::Undefined) {
                         continue;
                     }
+                    let (field, group) = name
+                        .split_once('/')
+                        .map_or((name.as_str(), None), |(key, g)| (key, Some(g)));
+                    if let Some(condition) =
+                        super::classes::CONDITIONS.iter().find(|c| c.field == field)
+                    {
+                        if group.is_some_and(|name| {
+                            condition.dep != super::DepMask::GROUP_STATE
+                                || !super::classes::valid_group_name(name)
+                        }) {
+                            return Err(invalid(name, "invalid group selector"));
+                        }
+                        let mut block = super::Style::new();
+                        fragment(value, &mut block)?;
+                        if block.has_conditions() {
+                            return Err(invalid(name, "nested state blocks are unsupported"));
+                        }
+                        style.push_rule(super::StateRule {
+                            group: group.map(std::sync::Arc::from),
+                            mask: condition.mask,
+                            declarations: block.fragments().iter().flatten().cloned().collect(),
+                        })?;
+                        continue;
+                    }
                     let declarations = declarations(name, value)?;
                     if is_shorthand(name) {
                         short.extend(declarations);
@@ -556,6 +580,9 @@ fn string_value(name: &str, payload: &str) -> Result<Vec<Declaration>, StyleErro
             _ => return Err(invalid(name, "invalid grid flow")),
         }));
     }
+    if payload == "transparent" && is_color_name(name) {
+        return color_value(name, PaintColor::rgba([0; 4]));
+    }
     if payload.starts_with('#') {
         return color_value(name, PaintColor::rgba(parse_hex(payload)?));
     }
@@ -640,6 +667,14 @@ fn keyword(name: &str, word: &str) -> Result<Option<Property>, StyleError> {
         ("blend", "src-over") => Property::Blend(crate::scene::BlendMode::SrcOver),
         ("blend", "multiply") => Property::Blend(crate::scene::BlendMode::Multiply),
         ("blend", "screen") => Property::Blend(crate::scene::BlendMode::Screen),
+        ("containerType", "normal") => Property::ContainerType(super::ContainerType::Normal),
+        ("containerType", "inline-size") => {
+            Property::ContainerType(super::ContainerType::InlineSize)
+        }
+        ("containerType", "size") => Property::ContainerType(super::ContainerType::Size),
+        ("pointerEvents", value) => {
+            return Ok(super::PointerEvents::parse(value).map(Property::PointerEvents));
+        }
         ("cursor", value) => {
             let Some(cursor) = super::CursorStyle::parse(value) else {
                 return Ok(None);

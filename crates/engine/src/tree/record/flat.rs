@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::super::node::NodeFlags;
+use super::super::node::{LayoutFlags, PaintFlags};
 use super::pass::{self, RecordFrame, emit_image, emit_rect, emit_text};
 use super::{FlatList, NodeId, PaintClip, RecordAt, Tree, intersect, outside, paint_kind};
 use crate::scene::{Command, ScrollTargetProp};
@@ -18,8 +18,8 @@ impl Tree {
         let Some(node) = self.get(id) else {
             return 0;
         };
-        if node.flags.contains(NodeFlags::CULL_PAINT)
-            || node.flags.contains(NodeFlags::HIDDEN)
+        if node.paint_flags.contains(PaintFlags::CULL_PAINT)
+            || node.layout_flags.contains(LayoutFlags::HIDDEN)
             || node.alpha() == Some(0)
                 && !self
                     .motion_layers
@@ -54,7 +54,7 @@ impl Tree {
         }
         if node.content_w > 0.0
             && node.content_h > 0.0
-            && let Some(list) = node.canvas.clone()
+            && let Some(list) = node.canvas().cloned()
         {
             commands.push(Command::Canvas {
                 x: x + node.content_x,

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::scene::{TextAlign, TextStyle};
 
 use super::layout::{finite_number, finite_positive, live_node};
-use super::node::{Kind, NodeFlags, TextPayload};
+use super::node::{Kind, LayoutFlags, TextPayload};
 use super::{NodeId, Rect, Tree};
 use crate::{Error, text::TextSize};
 
@@ -566,14 +566,14 @@ impl Tree {
             (
                 node.content_w,
                 node.content_h,
-                node.flags.contains(NodeFlags::HIDDEN),
+                node.layout_flags.contains(LayoutFlags::HIDDEN),
                 node.parent,
             )
         };
         let rtl = self.layout_direction_rtl(id)?;
         while let Some(parent) = cursor {
             let parent_node = self.get(parent)?;
-            hidden |= parent_node.flags.contains(NodeFlags::HIDDEN);
+            hidden |= parent_node.layout_flags.contains(LayoutFlags::HIDDEN);
             cursor = parent_node.parent;
         }
         Some(crate::canvas::CanvasSurface {
@@ -676,8 +676,8 @@ impl Tree {
         let ids = std::mem::take(&mut self.pending_text);
         for id in ids {
             let flagged = self.node_mut(id).ok().is_some_and(|node| {
-                let flagged = node.flags.contains(NodeFlags::TEXT_DIRTY);
-                node.flags.remove(NodeFlags::TEXT_DIRTY);
+                let flagged = node.layout_flags.contains(LayoutFlags::TEXT_DIRTY);
+                node.layout_flags.remove(LayoutFlags::TEXT_DIRTY);
                 flagged && node.text().is_some()
             });
             if !flagged {
@@ -737,10 +737,10 @@ impl Tree {
         let Ok(node) = self.node_mut(id) else {
             return;
         };
-        if node.text().is_none() || node.flags.contains(NodeFlags::TEXT_DIRTY) {
+        if node.text().is_none() || node.layout_flags.contains(LayoutFlags::TEXT_DIRTY) {
             return;
         }
-        node.flags.insert(NodeFlags::TEXT_DIRTY);
+        node.layout_flags.insert(LayoutFlags::TEXT_DIRTY);
         self.pending_text.push(id);
     }
 

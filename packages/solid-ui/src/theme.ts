@@ -13,9 +13,9 @@ export type PlatformSnapshot = {
   boldText: boolean;
   highContrast: boolean;
 };
-export type Density = "compact" | "regular" | "comfortable";
-export type ButtonSize = "regular" | "compact";
-export type ButtonVariant = "primary" | "quiet";
+export type Density = "desktop" | "compact" | "regular" | "comfortable";
+export type ButtonSize = "regular" | "compact" | "xs" | "sm" | "md" | "lg";
+export type ButtonVariant = "primary" | "quiet" | "secondary" | "danger" | "ghost";
 export type { Palette };
 
 /** Six corner sizes. `full` is the pill radius. Spacing scales with density. */
@@ -77,6 +77,7 @@ export type ThemePort = {
   offSettings(id: number): void;
 };
 const COEFF: Record<Density, number> = {
+  desktop: 0.875,
   compact: 0.9,
   regular: 1,
   comfortable: 1.1,
@@ -175,6 +176,9 @@ export function resolveTheme(
 
 /** Compact size on compact density is 32. Comfortable density is 48. Otherwise 44. */
 export function minTarget(size: ButtonSize, nextDensity: Density): number {
+  if (nextDensity === "desktop") {
+    return size === "lg" ? 40 : size === "md" ? 32 : 28;
+  }
   if (nextDensity === "comfortable") {
     return 48;
   }

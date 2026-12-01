@@ -1078,10 +1078,13 @@ fn a_still_finger_long_press_fires_from_tick() -> Result<(), crate::Error> {
     tree.layout()?;
     tree.pointer(event(Phase::Down, 8.0, 8.0, 0.0));
     assert!(tree.tick(400.0).is_empty());
-    assert_eq!(tree.tick(500.0), vec![Gesture::LongPress(region)]);
+    assert_eq!(
+        tree.tick(500.0),
+        vec![Gesture::Release(region), Gesture::LongPress(region)]
+    );
     assert_eq!(
         tree.pointer(event(Phase::Up, 8.0, 8.0, 520.0)),
-        vec![Gesture::Release(region)]
+        Vec::<Gesture>::new()
     );
     Ok(())
 }

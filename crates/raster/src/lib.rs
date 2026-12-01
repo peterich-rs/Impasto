@@ -74,7 +74,7 @@ mod surface;
 pub use atlas::AtlasStats;
 #[cfg(target_os = "ios")]
 pub use metal::MetalSliceBatch;
-pub use surface::{RawSurfaceHandle, WgpuSurface};
+pub use surface::{HeadlessTarget, RawSurfaceHandle, WgpuSurface};
 pub use textures::{GpuImage, TextureFactory};
 
 use std::collections::{HashMap, HashSet};
@@ -544,7 +544,7 @@ impl Rasterizer {
         let deadline = self.resource_prepare_deadline;
         self.submit_frame(work, None, |compositor, gpu, scene, capture| {
             surface::check_size(gpu, pixels)?;
-            compositor.begin_frame(wake.as_ref(), deadline);
+            compositor.begin_frame(gpu, wake.as_ref(), deadline)?;
             compositor.encode(
                 gpu,
                 scene,
@@ -568,11 +568,12 @@ impl Rasterizer {
         let frame = self.frame.as_ref().ok_or(Status::NotReady)?;
         surface::check_size(&device.gpu, pixels)?;
         device.compositor.begin_frame(
+            &device.gpu,
             self.resources_ready
                 .as_ref()
                 .filter(|_| self.parallel_prepare),
             self.resource_prepare_deadline,
-        );
+        )?;
         let encode_started = Instant::now();
         let _span = tracing::debug_span!(target: "impasto::render", "encode").entered();
         let output = device
@@ -650,9 +651,9 @@ impl Rasterizer {
                     if gpu.backend != RasterBackend::Metal
                         && let Some(capture) = &capture
                     {
-                        gpu::command_allocations(|| capture.resolve(&mut tail));
+                        capture.resolve(&mut tail);
                     }
-                    gpu::command_allocations(|| tail.finish())
+                    tail.finish()
                 };
                 let encode = encode_elapsed + stage.elapsed();
                 let FrameUploads {
@@ -667,10 +668,8 @@ impl Rasterizer {
                 {
                     let _span =
                         tracing::debug_span!(target: "impasto::render", "queue_submit").entered();
-                    gpu::command_allocations(|| {
-                        gpu.submit(producers.into_iter().chain(prelude).chain([command]));
-                    });
-                    compositor.submitted(gpu);
+                    let index = gpu.submit(producers.into_iter().chain(prelude).chain([command]));
+                    compositor.submitted(gpu, index);
                 }
                 let done = Instant::now();
                 Ok((atlas, encode, flush, done, done.duration_since(stage)))

@@ -22,6 +22,22 @@ pub(super) const GESTURES: &[(&str, i32)] = &[
     ("onText", 9),
     ("onComposing", 10),
     ("onHover", 11),
+    ("onPointerEnter", 11),
+    ("onPointerLeave", 12),
+    ("onPointerDown", 24),
+    ("onPointerMove", 25),
+    ("onPointerUp", 26),
+    ("onPointerCancel", 27),
+    ("onKeyDown", 28),
+    ("onClickCapture", 32),
+    ("onSecondaryClickCapture", 46),
+    ("onWheelCapture", 45),
+    ("onPointerDownCapture", 56),
+    ("onPointerMoveCapture", 57),
+    ("onPointerUpCapture", 58),
+    ("onPointerCancelCapture", 59),
+    ("onKeyDownCapture", 60),
+    ("onKeyUpCapture", 55),
     ("onLeave", 12),
     ("onWheel", 13),
     ("onSecondaryClick", 14),
@@ -48,6 +64,8 @@ const CORE_NAMES: &[&str] = &[
     "setImage",
     "setStyleSurface",
     "setFocusable",
+    "setPointerCapture",
+    "releasePointerCapture",
     "setRepaintBoundary",
     "setTransitionSnapshot",
     "setColorFilter",
@@ -76,6 +94,7 @@ const CORE_NAMES: &[&str] = &[
     "requestFrame",
     "onFrame",
     "onLayout",
+    "onRectChanges",
     "onMemoryPressure",
     "onBack",
     "offBack",
@@ -85,6 +104,9 @@ const CORE_NAMES: &[&str] = &[
     "onMotionEnd",
     "offMotionEnd",
     "onShortcut",
+    "bindKeymap",
+    "unbindKeymap",
+    "activate",
     "setListenerErrorPolicy",
     "log",
     "debugLayoutIssues",
@@ -370,7 +392,17 @@ fn native<'js>(
                     },
                 )?;
             }
-            host.refs.borrow_mut().callbacks.remove(&(id, *kind));
+            if *kind != 22 && host.inner().tree.borrow().has_node(NodeId::from_raw(id)) {
+                apply(
+                    host,
+                    ctx,
+                    Mutation::EventListener(NodeId::from_raw(id), *kind as u32, false),
+                )?;
+            }
+            let mut refs = host.refs.borrow_mut();
+            if refs.callbacks.remove(&(id, *kind)).is_some() {
+                refs.routed_counts[(*kind % 32) as usize] -= 1;
+            }
             return Ok(undefined());
         }
         let callback = saved_function(ctx, args, 1)?;
@@ -384,15 +416,30 @@ fn native<'js>(
                 },
             )?;
         } else if name != "observeScrollOffset" {
-            apply(host, ctx, Mutation::PointerTarget(NodeId::from_raw(id)))?;
+            apply(
+                host,
+                ctx,
+                Mutation::EventListener(NodeId::from_raw(id), *kind as u32, true),
+            )?;
         }
-        host.refs
-            .borrow_mut()
-            .callbacks
-            .insert((id, *kind), callback);
+        let mut refs = host.refs.borrow_mut();
+        if refs.callbacks.insert((id, *kind), callback).is_none() {
+            refs.routed_counts[(*kind % 32) as usize] += 1;
+        }
         return Ok(undefined());
     }
     match name {
+        "setPointerCapture" | "releasePointerCapture" => {
+            let id = node_id(ctx, args, 0)?;
+            let pointer = crate::input::PointerId(handle(ctx, args, 1)?);
+            let mut tree = host.inner().tree.borrow_mut();
+            if name == "setPointerCapture" {
+                tree.set_pointer_capture(id, pointer)
+                    .map_err(|_| type_error(ctx, "invalid capture target"))?;
+            } else {
+                tree.release_pointer_capture(id, pointer);
+            }
+        }
         "_insertNode" => return renderer::call(host, ctx, "insertNode", args),
         "_reconcileRange" => return renderer::reconcile_range(host, ctx, args),
         "_createTextNode" => return renderer::call(host, ctx, "createTextNode", args),
@@ -652,17 +699,20 @@ fn native<'js>(
             apply(host, ctx, Mutation::SourceRemove(source))?;
         }
         "onFrame" | "onLayout" | "onScrollState" | "onScrollThreshold" | "onDriver"
-        | "onBackGesture" | "onMemoryPressure" => {
+        | "onBackGesture" | "onMemoryPressure" | "onRectChanges" => {
             let key = match name {
                 "onFrame" => "frame",
                 "onLayout" => "layout",
+                "onRectChanges" => "rectChanges",
                 "onMemoryPressure" => "memoryPressure",
                 "onDriver" => "driver",
                 "onScrollThreshold" => "scrollThreshold",
                 "onBackGesture" => "backGesture",
                 _ => "scroll",
             };
-            if matches!(key, "frame" | "layout") && args.first().is_none_or(Value::is_undefined) {
+            if matches!(key, "frame" | "layout" | "rectChanges")
+                && args.first().is_none_or(Value::is_undefined)
+            {
                 let mut refs = host.refs.borrow_mut();
                 refs.hooks.remove(key);
                 if key == "layout" {
@@ -770,6 +820,39 @@ fn native<'js>(
                 .borrow_mut()
                 .motions
                 .retain(|(i, _, _, _)| *i != id);
+        }
+        "activate" => {
+            let id = node_id(ctx, args, 0)?;
+            host.route_event(id, 0, None, None, [0.0; 2])
+                .map_err(|e| type_error(ctx, &e))?;
+        }
+        "bindKeymap" => {
+            let node = node_id(ctx, args, 0)?;
+            let mut bindings = HashMap::new();
+            for item in Array::from_js(ctx, value(ctx, args, 1))?.iter::<Object>() {
+                let item = item?;
+                let key: String = item.get("key")?;
+                bindings.insert(key.to_ascii_lowercase(), item.get::<_, String>("action")?);
+            }
+            let callback = saved_function(ctx, args, 2)?;
+            if !host.inner().tree.borrow().has_node(node) {
+                return Err(type_error(ctx, "unknown keymap node"));
+            }
+            let id = host
+                .runtime
+                .allocate_timer_id()
+                .ok_or_else(|| type_error(ctx, "keymap IDs exhausted"))?;
+            host.refs.borrow_mut().keymaps.push(Keymap {
+                id,
+                node,
+                bindings,
+                callback,
+            });
+            return (id as f64).into_js(ctx);
+        }
+        "unbindKeymap" => {
+            let id = handle(ctx, args, 0)?;
+            host.refs.borrow_mut().keymaps.retain(|map| map.id != id);
         }
         "onShortcut" => {
             let spec = string(ctx, args, 0)?.to_ascii_lowercase();

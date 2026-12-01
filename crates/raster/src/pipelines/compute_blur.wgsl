@@ -1,7 +1,5 @@
 // WGSL uses the same apron layout for both axes. In the vertical pass the
 // invocation coordinates are transposed to keep 16 threads along the kernel.
-override vertical: bool = false;
-override output_srgb: bool = false;
 const MAX_RADIUS: u32 = 24u;
 struct BlurParams {
     size: vec2<u32>,
@@ -15,12 +13,7 @@ alias TilePixel = vec4<f32>;
 var<workgroup> tile: array<TilePixel, 512>;
 var<workgroup> weights: array<f32, 25>;
 
-@compute @workgroup_size(16, 8)
-fn blur(
-    @builtin(local_invocation_index) index: u32,
-    @builtin(local_invocation_id) local: vec3<u32>,
-    @builtin(workgroup_id) group: vec3<u32>,
-) {
+fn blur(index: u32, local: vec3<u32>, group: vec3<u32>, vertical: bool, output_srgb: bool) {
     let radius = min(params.radius, MAX_RADIUS);
     if index <= radius {
         let distance = f32(index) / params.sigma;
@@ -56,4 +49,40 @@ fn blur(
         result = vec4(encoded, result.a);
     }
     textureStore(target_tex, pixel, result);
+}
+
+@compute @workgroup_size(16, 8)
+fn blur_h(
+    @builtin(local_invocation_index) index: u32,
+    @builtin(local_invocation_id) local: vec3<u32>,
+    @builtin(workgroup_id) group: vec3<u32>,
+) {
+    blur(index, local, group, false, false);
+}
+
+@compute @workgroup_size(16, 8)
+fn blur_h_srgb(
+    @builtin(local_invocation_index) index: u32,
+    @builtin(local_invocation_id) local: vec3<u32>,
+    @builtin(workgroup_id) group: vec3<u32>,
+) {
+    blur(index, local, group, false, true);
+}
+
+@compute @workgroup_size(16, 8)
+fn blur_v(
+    @builtin(local_invocation_index) index: u32,
+    @builtin(local_invocation_id) local: vec3<u32>,
+    @builtin(workgroup_id) group: vec3<u32>,
+) {
+    blur(index, local, group, true, false);
+}
+
+@compute @workgroup_size(16, 8)
+fn blur_v_srgb(
+    @builtin(local_invocation_index) index: u32,
+    @builtin(local_invocation_id) local: vec3<u32>,
+    @builtin(workgroup_id) group: vec3<u32>,
+) {
+    blur(index, local, group, true, true);
 }

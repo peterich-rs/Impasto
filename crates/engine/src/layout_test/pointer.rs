@@ -777,11 +777,11 @@ fn hover_enters_and_leaves_and_a_wheel_writes_the_offset() -> Result<(), crate::
     tree.layout()?;
     assert_eq!(
         tree.pointer(event(Phase::Move, 10.0, 10.0)),
-        vec![Gesture::Hover(child)]
+        vec![Gesture::Hover(scroll)]
     );
     assert_eq!(
         tree.pointer(event(Phase::Move, 80.0, 80.0)),
-        vec![Gesture::Leave(child)]
+        vec![Gesture::Leave(scroll)]
     );
     assert_eq!(
         tree.pointer(PointerEvent::wheel(10.0, 10.0, 0.0, 0.0, 12.0)),
@@ -1035,7 +1035,7 @@ fn a_horizontal_claim_keeps_a_sideways_drag_off_the_scroll() -> Result<(), crate
         sideways.contains(&Gesture::DragBegin(region)),
         "horizontal claim wins: {sideways:?}"
     );
-    assert!(!sideways.contains(&Gesture::Release(region)));
+    assert_eq!(sideways.first(), Some(&Gesture::Release(region)));
     Ok(())
 }
 
@@ -1139,11 +1139,11 @@ fn a_long_press_wins_and_the_lift_is_not_a_click() -> Result<(), crate::Error> {
     );
     assert_eq!(
         tree.pointer(timed(Phase::Move, 8.0, 8.0, 500.0)),
-        vec![Gesture::LongPress(region)]
+        vec![Gesture::Release(region), Gesture::LongPress(region)]
     );
     assert_eq!(
         tree.pointer(timed(Phase::Up, 8.0, 8.0, 600.0)),
-        vec![Gesture::Release(region)]
+        Vec::<Gesture>::new()
     );
     Ok(())
 }
@@ -1170,14 +1170,17 @@ fn a_fired_long_press_cannot_take_a_scroll_lock() -> Result<(), crate::Error> {
     tree.layout()?;
 
     tree.pointer(touch(Phase::Down, 20.0, 60.0, 0.0));
-    assert_eq!(tree.tick(500.0), vec![Gesture::LongPress(region)]);
+    assert_eq!(
+        tree.tick(500.0),
+        vec![Gesture::Release(region), Gesture::LongPress(region)]
+    );
     assert!(
         tree.pointer(touch(Phase::Move, 20.0, 20.0, 510.0))
             .is_empty()
     );
     assert_eq!(
         tree.pointer(touch(Phase::Up, 20.0, 20.0, 520.0)),
-        vec![Gesture::Release(region)]
+        Vec::<Gesture>::new()
     );
 
     tree.pointer(PointerEvent {
@@ -1273,7 +1276,10 @@ fn unrelated_tree_mutation_keeps_stationary_hover() -> Result<(), crate::Error> 
     tree.layout()?;
 
     let hovered = tree.pointer(event(Phase::Move, 20.0, 15.0));
-    assert_eq!(hovered, vec![Gesture::Hover(left_button)]);
+    assert_eq!(
+        hovered,
+        vec![Gesture::Hover(root), Gesture::Hover(left_button)]
+    );
 
     // Simulate an unrelated log row inserted into another pane while the mouse stays still.
     let new_row = tree.sized(100.0, 20.0)?;
@@ -1289,6 +1295,9 @@ fn unrelated_tree_mutation_keeps_stationary_hover() -> Result<(), crate::Error> 
     tree.insert(root, spacer, Some(left_button))?;
     tree.layout()?;
     let moved = tree.refresh_hover();
-    assert_eq!(moved, vec![Gesture::Leave(left_button)]);
+    assert_eq!(
+        moved,
+        vec![Gesture::Leave(left_button), Gesture::Leave(root)]
+    );
     Ok(())
 }

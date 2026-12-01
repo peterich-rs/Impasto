@@ -50,6 +50,6 @@ assert.match(source("Button.tsx"), /labelProps/);
 assert.match(source("ScrollArea.tsx"), /contentProps/);
 assert.match(source("VirtualList.tsx"), /list-content/);
 assert.match(source("Pressable.tsx"), /bindPressable/);
-assert.match(source("Button.tsx"), /bindPressable/);
+assert.match(source("Button.tsx"), /PressableRoot/);
 
 console.log("props.test.ts ok");

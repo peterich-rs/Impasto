@@ -1,7 +1,7 @@
 declare module "impasto:test" {
   type Node = number;
   type Rect = { x: number; y: number; w: number; h: number };
-  type Role = "generic" | "text" | "button" | "image" | "scroll" | "switch" | "textbox" | "searchbox" | "textarea";
+  type Role = "generic" | "text" | "button" | "image" | "scroll" | "switch" | "textbox" | "searchbox" | "textarea" | "tablist" | "tab" | "tabpanel" | "checkbox" | "radio" | "radiogroup" | "slider" | "listbox" | "option" | "tree" | "treeitem" | "table" | "combobox" | "menu" | "menuitem" | "separator";
   type Counters = {
     createdNodes: number;
     ffiBatches: number;

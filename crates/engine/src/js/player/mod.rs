@@ -76,6 +76,9 @@ struct Inner {
     pub(super) static_templates: RefCell<Vec<Box<[mutation::TemplateNode]>>>,
     pub(super) drivers: RefCell<crate::tree::list::DriverSet>,
     pub(super) driver_frame: Cell<bool>,
+    last_pointer: Cell<Option<crate::input::PointerEvent>>,
+    active_pointers:
+        RefCell<std::collections::HashMap<crate::input::PointerId, crate::input::PointerEvent>>,
     pub(super) last_pen: Cell<Option<crate::input::PointerEvent>>,
     trace: Cell<bool>,
     counters: Cell<bool>,
@@ -121,6 +124,8 @@ impl Inner {
             static_templates: RefCell::new(Vec::new()),
             drivers: RefCell::new(crate::tree::list::DriverSet::new()),
             driver_frame: Cell::new(false),
+            last_pointer: Cell::new(None),
+            active_pointers: RefCell::default(),
             last_pen: Cell::new(None),
             trace: Cell::new(std::env::var("IMPASTO_TRACE").as_deref() == Ok("1")),
             counters: Cell::new(false),
@@ -577,7 +582,59 @@ impl Session for JsSession {
         if event.pen.is_some() {
             inner.last_pen.set(Some(event));
         }
-        let gestures = inner.tree.borrow_mut().pointer_with_history(event, history);
+        use crate::input::Phase;
+        if event.phase == Phase::Move {
+            for sample in history
+                .iter()
+                .filter(|sample| sample.time_ms <= event.time_ms)
+            {
+                let intermediate = crate::input::PointerEvent {
+                    x: sample.x,
+                    y: sample.y,
+                    time_ms: sample.time_ms,
+                    ..event
+                };
+                if let Err(message) = self.vm.host.raw_pointer(intermediate) {
+                    self.note_script_error(message);
+                }
+            }
+        }
+        let prevented = match self.vm.host.raw_pointer(event) {
+            Ok(value) => value,
+            Err(message) => {
+                self.note_script_error(message);
+                false
+            }
+        };
+        let inner = &self.inner;
+        inner.last_pointer.set(Some(event));
+        {
+            let mut active = inner.active_pointers.borrow_mut();
+            match event.phase {
+                Phase::Down => {
+                    active.insert(event.pointer, event);
+                }
+                Phase::Move => {
+                    if let Some(sample) = active.get_mut(&event.pointer) {
+                        *sample = event;
+                    }
+                }
+                Phase::Up | Phase::Cancel => {
+                    active.remove(&event.pointer);
+                }
+                _ => {}
+            }
+        }
+        let gestures = if prevented && event.phase == Phase::Up {
+            inner.tree.borrow_mut().pointer(crate::input::PointerEvent {
+                phase: Phase::Cancel,
+                ..event
+            })
+        } else if prevented && matches!(event.phase, Phase::Down | Phase::Move | Phase::Wheel) {
+            Vec::new()
+        } else {
+            inner.tree.borrow_mut().pointer_with_history(event, history)
+        };
         bump(&inner.marks.pointers);
         if let Err(message) = dispatch_pointer(&self.vm.host, gestures) {
             self.note_script_error(message);
@@ -662,6 +719,40 @@ impl Session for JsSession {
             | InputEvent::Replace { .. }
             | InputEvent::ReplaceIme { .. }
             | InputEvent::DismissIme(_) => bump(&inner.marks.edits),
+        }
+        if let InputEvent::Key(press) | InputEvent::KeyUp(press) = &event {
+            let focused = inner.tree.borrow().focused();
+            if let Some(id) = focused {
+                let kind = if matches!(event, InputEvent::Key(_)) {
+                    28
+                } else {
+                    23
+                };
+                match self
+                    .vm
+                    .host
+                    .route_event(id, kind, None, Some(&key_name(*press)), [0.0; 2])
+                {
+                    Ok(true) => return,
+                    Err(message) => {
+                        self.note_script_error(message);
+                        return;
+                    }
+                    _ => {}
+                }
+                if kind == 23 {
+                    return;
+                }
+            }
+        }
+        if let InputEvent::Key(press) = &event {
+            let gestures = inner.tree.borrow_mut().focus_group_key(press.key);
+            if let Some(gestures) = gestures {
+                if let Err(message) = dispatch_gestures(&self.vm.host, gestures) {
+                    self.note_script_error(message);
+                }
+                return;
+            }
         }
         let shortcut = match &event {
             InputEvent::Key(press) => Some(shortcut_spec(press)),
@@ -1266,7 +1357,36 @@ impl Session for JsSession {
                     _ => {}
                 }
             }
-            if changed_geometry() {
+            {
+                let mut tree = inner.tree.borrow_mut();
+                if let Err(error) = tree.solve_post_layout_constraints() {
+                    let message = error.to_string();
+                    drop(tree);
+                    return self.hold_layout(message);
+                }
+            }
+            let changes = inner.tree.borrow_mut().take_rect_changes();
+            if !changes.is_empty() {
+                if let Err(message) = host
+                    .rect_changes(&changes)
+                    .and_then(|()| self.run_reactive())
+                {
+                    return self.hold_frame(message);
+                }
+                let mut tree = inner.tree.borrow_mut();
+                if let Err(error) = tree.flush_styles().and_then(|()| {
+                    if tree.needs_layout() {
+                        tree.layout()
+                    } else {
+                        tree.solve_post_layout_constraints()
+                    }
+                }) {
+                    let message = error.to_string();
+                    drop(tree);
+                    return self.hold_layout(message);
+                }
+            }
+            if changed_geometry() || inner.tree.borrow().hover_needs_refresh() {
                 let driver_started = std::time::Instant::now();
                 let sync_before = inner.marks.sync_layout_ms.get();
                 let hover_gestures = inner.tree.borrow_mut().refresh_hover();
@@ -1702,6 +1822,49 @@ impl Session for JsSession {
             crate::session::Lifecycle::Hidden | crate::session::Lifecycle::Paused
         );
         inner.paused.set(paused);
+        if paused {
+            self.window_focus(false);
+        }
+    }
+
+    fn pointer_exit(&mut self, event: crate::input::PointerEvent) {
+        let locked = self.inner.tree.borrow().pointer_locked(event.pointer);
+        if !locked
+            && self
+                .inner
+                .active_pointers
+                .borrow()
+                .contains_key(&event.pointer)
+        {
+            self.pointer(crate::input::PointerEvent {
+                phase: crate::input::Phase::Cancel,
+                ..event
+            });
+        }
+        let leave = self.inner.tree.borrow_mut().clear_hover();
+        if let Err(message) = dispatch_pointer(&self.vm.host, leave) {
+            self.note_script_error(message);
+        }
+    }
+
+    fn window_focus(&mut self, focused: bool) {
+        if !focused {
+            let active = std::mem::take(&mut *self.inner.active_pointers.borrow_mut());
+            for (_, sample) in active {
+                let event = crate::input::PointerEvent {
+                    phase: crate::input::Phase::Cancel,
+                    buttons: crate::input::Buttons::empty(),
+                    ..sample
+                };
+                if let Err(message) = self.vm.host.raw_pointer(event) {
+                    self.note_script_error(message);
+                }
+            }
+            let gestures = self.inner.tree.borrow_mut().cancel_all_pointers();
+            if let Err(message) = dispatch_pointer(&self.vm.host, gestures) {
+                self.note_script_error(message);
+            }
+        }
     }
 
     fn io_event(&mut self, event: crate::session::IoEvent) {

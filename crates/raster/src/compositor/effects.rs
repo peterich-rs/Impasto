@@ -1,16 +1,16 @@
 //! Offscreen effects, blur, and fullscreen composition.
 
 use super::{
-    CompositeDraw, Coverage, Frame, Image, add_corner_clip, expand_pixels, intersect_pixels,
+    CompositeDraw, Coverage, Frame, Image, add_corner_clip, expand_aligned, intersect_pixels,
     pass_timestamps, single,
 };
+use crate::Status;
 use crate::arena::Extra;
 use crate::batch;
 use crate::compiler::{self, Affine, Clip, Effect, Group, PictureBounds};
 use crate::compute_blur::{BlurParams, ComputeBlur};
 use crate::pipelines::{self, BlendKey, ParamsUniform, PipelineKind, ViewUniform};
 use crate::profiler::GpuPassKind;
-use crate::{Status, gpu::command_allocations};
 
 #[derive(Clone, Copy)]
 pub(super) enum FullPass {
@@ -35,16 +35,22 @@ pub(super) enum FullPass {
         radius: f32,
         backdrop: bool,
     },
-    BlurUp {
-        radius: f32,
-        backdrop: bool,
-    },
     Gaussian {
         sigma: f32,
         vertical: bool,
         backdrop: bool,
     },
     MaskIntersect,
+}
+
+pub(super) fn blur_plan(mut sigma: f32, mut size: [u32; 2]) -> (u32, f32) {
+    let mut levels = 0;
+    while sigma > 8.0 && levels < 8 && size != [1, 1] {
+        size = size.map(|dim| dim.div_ceil(2));
+        sigma = (sigma * sigma - 0.75).max(0.0).sqrt() * 0.5;
+        levels += 1;
+    }
+    (levels, sigma)
 }
 
 impl Frame<'_> {
@@ -56,7 +62,12 @@ impl Frame<'_> {
         material: Option<FullPass>,
     ) -> Result<(), Status> {
         let dst = coverage.scissor.unwrap_or_else(|| target.area());
-        let src = expand_pixels(dst, radius, target.area());
+        let src = expand_aligned(
+            dst,
+            radius,
+            1 << blur_plan(radius, target.logical).0,
+            target.area(),
+        );
         let kind = material.unwrap_or_else(|| {
             if coverage.mask.is_none() && coverage.count == 0 {
                 FullPass::Copy
@@ -64,16 +75,42 @@ impl Frame<'_> {
                 FullPass::Backdrop
             }
         });
-        if radius <= 0.0 {
-            let snapshot = self.snapshot(target, src)?;
-            self.full(&snapshot, Some(&snapshot), coverage, target, dst, kind)?;
-            self.release(snapshot);
-            return Ok(());
+        let shared = (target.view == self.main)
+            .then(|| self.root_reads.members.get(&self.reader).copied())
+            .flatten();
+        let cached = shared.and_then(|index| self.root_reads.groups[index].images.take());
+        let (snapshot, blurred) = if let Some((snapshot, blurred)) = cached {
+            (snapshot, Some(blurred))
+        } else {
+            let area = shared.map_or(src, |index| self.root_reads.groups[index].area);
+            let snapshot = self.snapshot(target, area)?;
+            let blurred = (radius > 0.0)
+                .then(|| self.blur(&snapshot, radius, true))
+                .transpose()?;
+            (snapshot, blurred)
+        };
+        // Both sampled inputs now own their pixels. Record the last composite
+        // directly into the drawable pass alongside its foreground.
+        self.finish_reader(self.reader, target)?;
+        self.full(
+            blurred.as_ref().unwrap_or(&snapshot),
+            Some(&snapshot),
+            coverage,
+            self.current_target(target),
+            dst,
+            kind,
+        )?;
+        if let Some(image) = blurred {
+            if let Some(index) = shared {
+                let slot = &mut self.root_reads.groups[index];
+                slot.remaining -= 1;
+                if slot.remaining > 0 {
+                    slot.images = Some((snapshot, image));
+                    return Ok(());
+                }
+            }
+            self.release(image);
         }
-        let snapshot = self.snapshot(target, src)?;
-        let blurred = self.blur(&snapshot, radius, true)?;
-        self.full(&blurred, Some(&snapshot), coverage, target, dst, kind)?;
-        self.release(blurred);
         self.release(snapshot);
         Ok(())
     }
@@ -119,7 +156,8 @@ impl Frame<'_> {
                     )?;
                 }
             }
-            return children(self, target);
+            self.finish_reader(self.reader, target)?;
+            return children(self, self.current_target(target));
         }
         if group.effect == Effect::BackdropBlur {
             if valid_blur {
@@ -128,7 +166,8 @@ impl Frame<'_> {
                     self.paint_backdrop(target, &coverage, radius, None)?;
                 }
             }
-            return children(self, target);
+            self.finish_reader(self.reader, target)?;
+            return children(self, self.current_target(target));
         }
 
         let mut content = group.content;
@@ -141,6 +180,16 @@ impl Frame<'_> {
         }
         let Some(area) = self.area(content.expand(1.0 / self.scene.scale), target) else {
             return Ok(());
+        };
+        let area = if filter {
+            expand_aligned(
+                area,
+                0.0,
+                1 << blur_plan(radius, target.logical).0,
+                target.area(),
+            )
+        } else {
+            area
         };
         let source = self.take_area(area, self.working, 1);
         self.clear(&source.view);
@@ -222,15 +271,15 @@ impl Frame<'_> {
         radius: f32,
         backdrop: bool,
     ) -> Result<Image, Status> {
-        let mut levels = smallvec::SmallVec::<[Image; 8]>::new();
+        let (levels, remaining) = blur_plan(radius, source.logical);
+        let mut previous = None;
         let mut size = source.logical;
-        let mut remaining = radius;
         let origin = source.origin;
         let format = source.format;
-        while remaining > 8.0 && levels.len() < 8 && size[0].max(size[1]) > 1 {
+        for _ in 0..levels {
             size = size.map(|dim| dim.div_ceil(2));
             let down = self.take_area([origin[0], origin[1], size[0], size[1]], format, 1);
-            let from = levels.last().unwrap_or(source);
+            let from = previous.as_ref().unwrap_or(source);
             self.blur_pass(
                 from,
                 &down,
@@ -239,11 +288,11 @@ impl Frame<'_> {
                     backdrop,
                 },
             )?;
-            levels.push(down);
-            // Down/up sampling adds a small amount of variance.
-            remaining = (remaining * remaining - 1.5).sqrt() * 0.5;
+            if let Some(image) = previous.replace(down) {
+                self.release(image);
+            }
         }
-        let input = levels.last().unwrap_or(source);
+        let input = previous.as_ref().unwrap_or(source);
         // The apron fits sigma <= 8 at this pyramid level. The render path
         // is retained for larger kernels and for capabilities without storage.
         let [width, height] = input.logical;
@@ -279,21 +328,10 @@ impl Frame<'_> {
             self.release(scratch);
             image
         };
-        while let Some(level) = levels.pop() {
-            let [w, h] = levels.last().map_or(source.logical, |image| image.logical);
-            let next = self.take_area([origin[0], origin[1], w, h], format, 1);
-            self.blur_pass(
-                &filtered,
-                &next,
-                FullPass::BlurUp {
-                    radius: 0.75,
-                    backdrop,
-                },
-            )?;
-            self.release(level);
-            self.release(filtered);
-            filtered = next;
+        if let Some(image) = previous {
+            self.release(image);
         }
+        filtered.pixel_scale = [(1u32 << levels) as f32; 2];
         Ok(filtered)
     }
 
@@ -345,7 +383,7 @@ impl Frame<'_> {
                 },
             );
             let stamps = pass_timestamps(&mut self.capture, GpuPassKind::ComputeBlur, 0);
-            command_allocations(|| {
+            {
                 let mut pass = self
                     .command
                     .begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -360,7 +398,7 @@ impl Frame<'_> {
                 pass.set_bind_group(0, &*group, &[offset]);
                 let [tw, th] = if axis == 0 { [16, 8] } else { [8, 16] };
                 pass.dispatch_workgroups(w.div_ceil(tw), h.div_ceil(th), 1);
-            });
+            }
             let kind = if backdrop {
                 GpuPassKind::BackdropBlur
             } else {
@@ -400,14 +438,14 @@ impl Frame<'_> {
         })?;
         let value = match kind {
             FullPass::Over { opacity, .. } | FullPass::Multiply { opacity } => opacity,
-            FullPass::BlurDown { radius, .. } | FullPass::BlurUp { radius, .. } => radius,
+            FullPass::BlurDown { radius, .. } => radius,
             FullPass::Gaussian { sigma, .. } => sigma,
             _ => 0.0,
         };
         let params = ParamsUniform {
             values: [
-                source.origin[0] as f32 + source.sample_offset[0],
-                source.origin[1] as f32 + source.sample_offset[1],
+                source.origin[0] as f32,
+                source.origin[1] as f32,
                 value,
                 f32::from(
                     matches!(kind, FullPass::Gaussian { vertical: true, .. })
@@ -415,9 +453,12 @@ impl Frame<'_> {
                 ),
             ],
             uv_bounds: source.uv_bounds(),
-            backdrop_origin: backdrop.map_or([0.0; 4], |image| {
-                [image.origin[0] as f32, image.origin[1] as f32, 0.0, 0.0]
-            }),
+            backdrop_origin: [
+                backdrop.map_or(0.0, |image| image.origin[0] as f32),
+                backdrop.map_or(0.0, |image| image.origin[1] as f32),
+                (source.pixel_scale[0] * source.size[0] as f32).recip(),
+                (source.pixel_scale[1] * source.size[1] as f32).recip(),
+            ],
             backdrop_bounds: backdrop.map_or([0.0; 4], Image::uv_bounds),
         };
         let immediates = self.gpu.effect_immediates();
@@ -477,7 +518,6 @@ impl Frame<'_> {
             FullPass::EncodeSrgb => PipelineKind::CopySrgb,
             FullPass::Copy => PipelineKind::Copy,
             FullPass::BlurDown { .. } => PipelineKind::BlurDown,
-            FullPass::BlurUp { .. } => PipelineKind::BlurUp,
             FullPass::Gaussian { .. } => PipelineKind::Gaussian,
             FullPass::Over { .. } => PipelineKind::Over,
             FullPass::Multiply { .. } => PipelineKind::Multiply,
@@ -492,9 +532,7 @@ impl Frame<'_> {
                 .get(self.gpu, single(target.format), pipeline_kind, blend)?;
         let [x, y, w, h] = target.local(area);
         let kind = match kind {
-            FullPass::BlurDown { backdrop, .. }
-            | FullPass::BlurUp { backdrop, .. }
-            | FullPass::Gaussian { backdrop, .. } => {
+            FullPass::BlurDown { backdrop, .. } | FullPass::Gaussian { backdrop, .. } => {
                 self.compositor.render_stats.blur_pixels += u64::from(w) * u64::from(h);
                 if backdrop {
                     GpuPassKind::BackdropBlur

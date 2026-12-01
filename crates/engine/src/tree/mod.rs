@@ -1,11 +1,17 @@
 //! Render tree. Layout goes through Taffy. Positions, hits, and gestures stay on this type.
 
 mod compositor_motion;
+mod constraints;
+pub use constraints::{
+    AnchorAlign, AnchorBoundary, AnchorConstraint, AnchorTarget, BoundsLink, BoundsLinkMode,
+    Constraint, NodeRectChange, Side,
+};
 mod debug;
 #[cfg(debug_assertions)]
 mod dev_error;
 mod geometry;
 mod gesture;
+pub use gesture::FocusOrientation;
 mod hit;
 mod layout;
 mod layout_store;
@@ -24,6 +30,7 @@ mod style;
 mod text;
 
 pub use crate::geometry::{NodeId, Rect};
+pub use crate::style::{NodeState, PointerEvents};
 #[cfg(feature = "js")]
 pub(crate) use debug::SourceLocation;
 pub use debug::{DebugAxis, LayoutIssue};
@@ -128,6 +135,7 @@ pub struct Tree {
     layer_record_visits: u32,
     /// Bumps when a picture is rebuilt or a layer property changes.
     layer_epoch: u64,
+    constraints: constraints::Constraints,
     canvas_geometry_epoch: u64,
     layout_geometry_epoch: u64,
     layers: crate::scene::LayerTree,
@@ -143,7 +151,7 @@ pub struct Tree {
     semantics_dirty: Vec<NodeId>,
     semantics_dirty_subtrees: Vec<NodeId>,
     semantics_order: Vec<crate::semantics::SemanticsId>,
-    platform_views: HashMap<NodeId, platform_view::PlatformViewSpec>,
+    platform_views: HashSet<NodeId>,
     /// Image sources still on the tree. Maintained on insert and removal.
     image_counts: HashMap<Arc<str>, u32>,
     image_generation: u64,
@@ -203,6 +211,9 @@ pub struct Tree {
     refresh_pending: Vec<NodeId>,
     /// Developer diagnostics. Off by default; see `tree/debug.rs`.
     debug: debug::DebugState,
+    containers: HashMap<NodeId, Option<f32>>,
+    focus_groups: HashMap<NodeId, gesture::FocusGroup>,
+    groups: HashMap<NodeId, Arc<str>>,
     cursors: HashMap<NodeId, crate::style::CursorStyle>,
     cursor_pointer: Option<(f32, f32)>,
     cursor_hit: crate::input::HitPath,
@@ -322,7 +333,7 @@ mod slot_tests {
 mod canvas_tests {
     use std::sync::Arc;
 
-    use super::node::NodeFlags;
+    use super::node::{LayoutFlags, PaintFlags};
     use super::{NodeId, Tree};
     use crate::{Error, text::MonoShaper};
 
@@ -359,21 +370,41 @@ mod canvas_tests {
         tree.layout()?;
         let passes = tree.layout_passes();
         tree.node_mut(parent)?
-            .flags
-            .remove(NodeFlags::REPAINT_DIRTY);
-        tree.node_mut(row)?.flags.remove(NodeFlags::REPAINT_DIRTY);
+            .paint_flags
+            .remove(PaintFlags::REPAINT_DIRTY);
+        tree.node_mut(row)?
+            .paint_flags
+            .remove(PaintFlags::REPAINT_DIRTY);
 
         tree.set_canvas(row, Some(crate::scene::CanvasList::empty()))?;
         assert!(
             tree.node(row)?
-                .flags
-                .contains(NodeFlags::PICTURE_FROM_CANVAS)
+                .paint_flags
+                .contains(PaintFlags::PICTURE_FROM_CANVAS)
         );
-        assert!(!tree.node(row)?.flags.contains(NodeFlags::PICTURE_OWNER));
+        assert!(
+            !tree
+                .node(row)?
+                .paint_flags
+                .contains(PaintFlags::PICTURE_OWNER)
+        );
         assert!(tree.is_picture_owner(row));
-        assert!(tree.node(row)?.flags.contains(NodeFlags::REPAINT_DIRTY));
-        assert!(tree.node(parent)?.flags.contains(NodeFlags::REPAINT_DIRTY));
-        assert!(!tree.node(row)?.flags.contains(NodeFlags::LAYOUT_DIRTY));
+        assert!(
+            tree.node(row)?
+                .paint_flags
+                .contains(PaintFlags::REPAINT_DIRTY)
+        );
+        assert!(
+            tree.node(parent)?
+                .paint_flags
+                .contains(PaintFlags::REPAINT_DIRTY)
+        );
+        assert!(
+            !tree
+                .node(row)?
+                .layout_flags
+                .contains(LayoutFlags::LAYOUT_DIRTY)
+        );
         assert!(!tree.needs_layout());
         assert_eq!(tree.layout_passes(), passes);
         tree.record()?;
@@ -389,38 +420,56 @@ mod canvas_tests {
         // again: this node was already a picture owner.
         tree.set_picture_owner(row, true)?;
         tree.node_mut(parent)?
-            .flags
-            .remove(NodeFlags::REPAINT_DIRTY);
+            .paint_flags
+            .remove(PaintFlags::REPAINT_DIRTY);
         tree.set_canvas(row, Some(crate::scene::CanvasList::empty()))?;
-        assert!(tree.node(row)?.flags.contains(NodeFlags::PICTURE_OWNER));
         assert!(
             tree.node(row)?
-                .flags
-                .contains(NodeFlags::PICTURE_FROM_CANVAS)
+                .paint_flags
+                .contains(PaintFlags::PICTURE_OWNER)
         );
-        assert!(!tree.node(parent)?.flags.contains(NodeFlags::REPAINT_DIRTY));
+        assert!(
+            tree.node(row)?
+                .paint_flags
+                .contains(PaintFlags::PICTURE_FROM_CANVAS)
+        );
+        assert!(
+            !tree
+                .node(parent)?
+                .paint_flags
+                .contains(PaintFlags::REPAINT_DIRTY)
+        );
         assert!(!tree.needs_layout());
 
         tree.set_picture_owner(row, false)?;
-        assert!(!tree.node(row)?.flags.contains(NodeFlags::PICTURE_OWNER));
+        assert!(
+            !tree
+                .node(row)?
+                .paint_flags
+                .contains(PaintFlags::PICTURE_OWNER)
+        );
         assert!(
             tree.node(row)?
-                .flags
-                .contains(NodeFlags::PICTURE_FROM_CANVAS)
+                .paint_flags
+                .contains(PaintFlags::PICTURE_FROM_CANVAS)
         );
-        assert!(tree.node(row)?.canvas.is_some());
+        assert!(tree.node(row)?.canvas().is_some());
         assert!(tree.is_picture_owner(row));
 
         tree.set_picture_owner(row, true)?;
         tree.set_canvas(row, None)?;
-        assert!(tree.node(row)?.flags.contains(NodeFlags::PICTURE_OWNER));
+        assert!(
+            tree.node(row)?
+                .paint_flags
+                .contains(PaintFlags::PICTURE_OWNER)
+        );
         assert!(
             !tree
                 .node(row)?
-                .flags
-                .contains(NodeFlags::PICTURE_FROM_CANVAS)
+                .paint_flags
+                .contains(PaintFlags::PICTURE_FROM_CANVAS)
         );
-        assert!(tree.node(row)?.canvas.is_none());
+        assert!(tree.node(row)?.canvas().is_none());
         assert!(tree.is_picture_owner(row));
         tree.record()?;
         assert!(tree.pictures.contains_key(&row));
@@ -430,7 +479,7 @@ mod canvas_tests {
         tree.set_canvas(row, Some(crate::scene::CanvasList::empty()))?;
         tree.set_picture_owner(row, false)?;
         assert!(tree.is_picture_owner(row));
-        assert!(tree.node(row)?.canvas.is_some());
+        assert!(tree.node(row)?.canvas().is_some());
         Ok(())
     }
 
@@ -624,7 +673,9 @@ mod canvas_tests {
         assert!(tree.canvas_local(node, scene_x, scene_y).is_none());
 
         tree.set_transform(node, 12.0, 18.0, 0.0, 1.0)?;
-        tree.node_mut(node)?.flags.insert(NodeFlags::HIDDEN);
+        tree.node_mut(node)?
+            .layout_flags
+            .insert(LayoutFlags::HIDDEN);
         assert!(tree.canvas_local(node, scene_x, scene_y).is_none());
         assert!(
             tree.canvas_local(
@@ -720,7 +771,9 @@ mod canvas_tests {
         std::rc::Rc::make_mut(&mut tree.node_mut(parent)?.style).direction =
             taffy::style::Direction::Rtl;
 
-        tree.node_mut(parent)?.flags.insert(NodeFlags::HIDDEN);
+        tree.node_mut(parent)?
+            .layout_flags
+            .insert(LayoutFlags::HIDDEN);
         let Some(hidden) = tree.canvas_surface(child) else {
             panic!("missing hidden surface");
         };

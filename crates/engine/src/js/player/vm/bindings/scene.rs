@@ -34,6 +34,7 @@ pub(super) const NAMES: &[&str] = &[
     "wordRange",
     "focused",
     "isFocusable",
+    "isFocusVisible",
     "pointerPosition",
     "textScale",
     "reduceMotion",
@@ -55,6 +56,11 @@ pub(super) const NAMES: &[&str] = &[
     "animate",
     "scrollIntoView",
     "placePanel",
+    "setAnchor",
+    "setBoundsLink",
+    "observeRect",
+    "unobserveRect",
+    "setPageAnchor",
     "textEdit",
     "textCommand",
     "setImeEnabled",
@@ -238,6 +244,14 @@ pub(super) fn call<'js>(
                 .map_err(|_| error())?;
             return pair(ctx, ("start", start), ("end", end));
         }
+        "isFocusVisible" => {
+            return tree
+                .borrow()
+                .node_state(node()?)
+                .map_err(|_| error())?
+                .contains(crate::tree::NodeState::FOCUS_VISIBLE)
+                .into_js(ctx);
+        }
         "focused" => return node_value(ctx, tree.borrow().focused()),
         "pointerPosition" => {
             let (x, y) = tree.borrow().pointer_position();
@@ -370,6 +384,142 @@ pub(super) fn call<'js>(
             tree.borrow_mut()
                 .scroll_into_view(node, edge)
                 .map_err(|_| Exception::throw_message(ctx, "scrollIntoView"))?;
+        }
+        "setPageAnchor" => {
+            let id = node()?;
+            let page = Option::<u32>::from_js(ctx, value(ctx, args, 1))?;
+            tree.borrow_mut()
+                .set_page_anchor(id, page)
+                .map_err(|_| error())?;
+        }
+        "observeRect" | "unobserveRect" => {
+            let id = node()?;
+            if name == "observeRect" {
+                tree.borrow_mut().observe_rect(id).map_err(|_| error())?;
+            } else {
+                tree.borrow_mut().unobserve_rect(id);
+            }
+        }
+        "setAnchor" | "setBoundsLink" => {
+            use crate::tree::{
+                AnchorAlign, AnchorBoundary, AnchorConstraint, BoundsLink, BoundsLinkMode,
+                Constraint, Side,
+            };
+            let panel = node()?;
+            let spec = value(ctx, args, 1);
+            let constraint = if spec.is_null() || spec.is_undefined() {
+                None
+            } else {
+                let obj = spec.as_object().ok_or_else(error)?;
+                let handle = |key: &str| -> rquickjs::Result<NodeId> {
+                    decode_handle(ctx, obj.get(key)?).map(NodeId::from_raw)
+                };
+                let length = |key: &str, fallback: f32| -> rquickjs::Result<f32> {
+                    let n = obj.get::<_, Option<f32>>(key)?.unwrap_or(fallback);
+                    if n.is_finite() { Ok(n) } else { Err(error()) }
+                };
+                if name == "setAnchor" {
+                    let placement = obj
+                        .get::<_, Option<String>>("placement")?
+                        .unwrap_or_else(|| "bottom-start".into());
+                    let (side, align) = placement.split_once('-').unwrap_or((&placement, "center"));
+                    let side = match side {
+                        "top" => Side::Top,
+                        "bottom" => Side::Bottom,
+                        "left" => Side::Left,
+                        "right" => Side::Right,
+                        _ => return Err(error()),
+                    };
+                    let align = match align {
+                        "start" => AnchorAlign::Start,
+                        "center" => AnchorAlign::Center,
+                        "end" => AnchorAlign::End,
+                        _ => return Err(error()),
+                    };
+                    let boundary = obj.get::<_, Value>("boundary")?;
+                    let boundary = if let Some(id) = boundary.as_number() {
+                        AnchorBoundary::Node(NodeId::from_raw(decode_handle(ctx, id)?))
+                    } else if Option::<String>::from_js(ctx, boundary)?.as_deref()
+                        == Some("viewport")
+                    {
+                        AnchorBoundary::Viewport
+                    } else {
+                        AnchorBoundary::SafeArea
+                    };
+                    let target = obj.get::<_, Value>("anchor")?;
+                    let anchor = if let Some(point) = target.as_object() {
+                        let x: f32 = point.get("x")?;
+                        let y: f32 = point.get("y")?;
+                        if !x.is_finite() || !y.is_finite() {
+                            return Err(error());
+                        }
+                        crate::tree::AnchorTarget::Point { x, y }
+                    } else {
+                        crate::tree::AnchorTarget::Node(handle("anchor")?)
+                    };
+                    Some(Constraint::Anchor(AnchorConstraint {
+                        anchor,
+                        side,
+                        align,
+                        boundary,
+                        offset: [length("offsetX", 0.0)?, length("offsetY", 0.0)?],
+                        flip: obj.get::<_, Option<bool>>("flip")?.unwrap_or(true),
+                        shift: obj.get::<_, Option<bool>>("shift")?.unwrap_or(true),
+                        match_width: obj.get::<_, Option<bool>>("matchWidth")?.unwrap_or(false),
+                    }))
+                } else {
+                    let mode = match obj.get::<_, Option<String>>("mode")?.as_deref() {
+                        Some("underline") => BoundsLinkMode::Underline {
+                            height: length("height", 2.0)?.max(0.0),
+                            inset_x: length("inset", 0.0)?,
+                        },
+                        Some("fill") => BoundsLinkMode::Fill {
+                            inset: length("inset", 0.0)?,
+                        },
+                        Some("match-rect") | None => BoundsLinkMode::MatchRect,
+                        _ => return Err(error()),
+                    };
+                    let animate = obj
+                        .get::<_, Option<Object>>("animate")?
+                        .map(|spring| -> rquickjs::Result<_> {
+                            let k: f32 = spring.get("stiffness")?;
+                            let d: f32 = spring.get("damping")?;
+                            if !k.is_finite() || !d.is_finite() || k <= 0. || d <= 0. {
+                                return Err(error());
+                            }
+                            Ok((k, d))
+                        })
+                        .transpose()?;
+                    Some(Constraint::Bounds(BoundsLink {
+                        animate,
+                        target: handle("target")?,
+                        space: handle("space")?,
+                        mode,
+                    }))
+                }
+            };
+            let pager = if name == "setBoundsLink" {
+                spec.as_object()
+                    .map(|obj| obj.get::<_, Option<Object>>("pager"))
+                    .transpose()?
+                    .flatten()
+                    .map(|binding| -> rquickjs::Result<_> {
+                        let scroll = decode_handle(ctx, binding.get("node")?)?;
+                        let targets: Vec<f64> = binding.get("targets")?;
+                        let nodes = targets
+                            .into_iter()
+                            .map(|id| decode_handle(ctx, id).map(NodeId::from_raw))
+                            .collect::<rquickjs::Result<Vec<_>>>()?;
+                        Ok((NodeId::from_raw(scroll), nodes))
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
+            let mut tree = tree.borrow_mut();
+            tree.set_bounds_pager(panel, pager).map_err(|_| error())?;
+            tree.set_constraint(panel, constraint)
+                .map_err(|_| error())?;
         }
         "placePanel" => {
             let panel = node()?;

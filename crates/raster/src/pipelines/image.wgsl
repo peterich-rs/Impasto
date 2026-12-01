@@ -1,5 +1,4 @@
 // Textured quads, including external images and resolved paths.
-override unclipped: bool = false;
 @group(1) @binding(0) var image_tex: texture_2d<f32>;
 @group(1) @binding(1) var image_sampler: sampler;
 @group(2) @binding(0) var clip_mask_tex: texture_2d<f32>;
@@ -38,8 +37,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, data: ImageVertex) -> VertexOut {
     return out;
 }
 
-@fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+fn fs_main_impl(in: VertexOut, unclipped: bool) -> vec4<f32> {
     let data = in;
     let flags = data.info.x & 255u;
     let dx = dpdx(in.uv);
@@ -61,4 +59,14 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let color = vec4<f32>(rgb, texel.a) * data.color;
     if unclipped { return color; }
     return color * clip_coverage(in.position.xy);
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    return fs_main_impl(in, false);
+}
+
+@fragment
+fn fs_main_unclipped(in: VertexOut) -> @location(0) vec4<f32> {
+    return fs_main_impl(in, true);
 }

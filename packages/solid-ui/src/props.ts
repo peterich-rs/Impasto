@@ -48,6 +48,7 @@ export interface ViewProps extends ElementProps, ViewEvents {
   role?: Role;
   accessibilityLabel?: string;
   accessibilityHint?: string;
+  accessibilityValue?: string;
 }
 
 export type RowProps = ViewProps;
@@ -55,8 +56,16 @@ export type ColumnProps = ViewProps;
 export type GridProps = ViewProps;
 export type StackProps = ViewProps;
 
-export interface PressableProps extends ViewProps {
+export interface PressableState {
+  readonly hovered: boolean;
+  readonly pressed: boolean;
+  readonly focused: boolean;
+  readonly focusVisible: boolean;
+  readonly disabled: boolean;
+}
+export interface PressableProps extends Omit<ViewProps, "children"> {
   disabled?: boolean;
+  children?: UIChildren | ((state: PressableState) => UIChildren);
 }
 
 export type ButtonProps = Omit<
@@ -64,7 +73,9 @@ export type ButtonProps = Omit<
   "children" | "role" | "focusable" | "onClick"
 > & {
   label: string;
-  onClick: () => void;
+  onClick: NonNullable<ViewEvents["onClick"]>;
+  active?: boolean;
+  iconOnly?: boolean;
   disabled?: boolean;
   loading?: boolean;
   variant?: ButtonVariant;
@@ -139,6 +150,7 @@ export interface TabItem {
 }
 
 export interface TabsProps extends ViewProps {
+  variant?: "underline" | "pill" | "segmented";
   /** Horizontal ScrollArea whose pages follow the same order as tabs. */
   pager?: ScrollController;
   tabs: readonly TabItem[];
@@ -242,8 +254,10 @@ export type SheetProps = DialogProps & {
 };
 
 export interface MenuProps extends ElementProps {
+  placement?: import("@impasto/solid-renderer").AnchorPlacement;
+  matchWidth?: boolean;
   open: boolean;
-  anchor: number;
+  anchor: import("@impasto/solid-renderer").AnchorSpec["anchor"];
   onClose: () => void;
   children?: UIChildren;
   contentProps?: StyleProps;

@@ -2,7 +2,7 @@
 
 > **适用范围与前置前提**
 > - **适用范围**：[crates/raster](../crates/raster/src/lib.rs)、[crates/engine/src/scene](../crates/engine/src/scene/mod.rs)、[crates/raster/Cargo.toml](../crates/raster/Cargo.toml)、[tools/bench-compare.py](../tools/bench-compare.py)、[justfile](../justfile) 与 [.github/workflows/check.yml](../.github/workflows/check.yml)。
-> - **覆盖层级**：本文聚焦五层验证金字塔中的 **L0（视觉矩阵与黄金图）**、**L1（单子系统微观极限压测）**、**L2（重型混合单帧 Mega-Frame 压测）** 与支撑它们的共享帧驱动/堆分配探针/门禁体系；**L3（ImpastoMark 自适应容量爬坡）** 与 **L4（`.iscene` 真实应用录制回放）** 作为后续独立文档与工程阶段推进。
+> - **覆盖层级**：本文聚焦五层验证金字塔中的 **L0（视觉矩阵与黄金图）**、**L1（单子系统微观极限压测）**、**L2（重型混合单帧 Mega-Frame 压测）** 与支撑它们的共享帧驱动/堆分配探针/门禁体系；全链路复杂 2D App 综合压测与交互原型见 [examples/workflow-studio](../examples/workflow-studio/src/main.tsx) 与 [crates/testing/src/app_bench.rs](../crates/testing/src/app_bench.rs)（`just bench-app-smoke` / `just bench-app` / `just studio-host`）。
 > - **前置基线文档**：[AGENTS.md](../AGENTS.md) · [wgpu 渲染管线](wgpu-rendering-pipeline.md) · [下一阶段渲染、布局、无障碍与低延迟全链路优化方案](rendering-layout-and-latency-optimization-plan.md)。
 
 ---
@@ -611,7 +611,7 @@ Track A 不依赖任何磁盘 PNG 文件，在任意 GPU（Metal / Vulkan / lava
 - **单帧场景构成（按倍率 $k$ 缩放）**：
   1. **深度特效嵌套树**：4 层嵌套 `PushOpacity` + `PushColorFilter` + `PushBlend(Multiply | Screen)`；
   2. **裁剪与遮罩压力**：6 层嵌套圆角 `PushClip`（强制触发第 5 层 `ClipMask` 相交合成）+ 2 个 45° 旋转 `PushCornerClip`；
-  3. **多规格模糊并发**：交错布置 $8 \times k$ 个尺寸从 `48×48` 到 `420×320`、`sigma` 覆盖 `2.0 / 6.0 / 16.0 / 28.0` 的 `PushBlur` 与 `PushBackdropBlur` / `PushBackdropMaterial`（同时压到 `ComputeBlur` 与 `BlurDown/Gaussian/BlurUp` 金字塔路径）；
+  3. **多规格模糊并发**：交错布置 $8 \times k$ 个尺寸从 `48×48` 到 `420×320`、`sigma` 覆盖 `2.0 / 6.0 / 16.0 / 28.0` 的 `PushBlur` 与 `PushBackdropBlur` / `PushBackdropMaterial`（同时压到 `ComputeBlur` 与 `BlurDown/Gaussian` 金字塔路径）；
   4. **ShaderEffect 混排**：$4 \times k$ 个 `ShaderEffect`（其中一半读取 `BACKDROP_TEXTURE`，一半 `animated = true`）。
 - **动态交互剧本（Frames 4..59）**：
   - 每帧推进动画时间并轻微调整外层模糊组位置与透明度，同时保持内部静态图形不变，逼迫 `AttachmentPool` 每帧重复借用、回收并复用瞬态纹理。

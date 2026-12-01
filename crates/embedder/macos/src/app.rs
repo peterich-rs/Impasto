@@ -554,16 +554,14 @@ impl ContentView {
     }
 
     fn post_outside(&self, event: &NSEvent) {
-        // AppKit keeps sending real window-relative positions during a drag.
-        if NSEvent::pressedMouseButtons() != 0 {
-            return;
-        }
-        self.ivars().poster.post(Command::Pointer(PointerEvent {
+        let local = self.convertPoint_fromView(event.locationInWindow(), None);
+        let (x, y) = crate::pointer::scene_point(local.x, local.y, self.bounds().size.height);
+        self.ivars().poster.post(Command::PointerExit(PointerEvent {
             pointer: engine::input::PointerId(0),
             kind: engine::input::PointerKind::Mouse,
             phase: Phase::Move,
-            x: -1.0,
-            y: -1.0,
+            x,
+            y,
             time_ms: event.timestamp() * 1000.0,
             button: Button::None,
             buttons: engine::input::Buttons::empty(),

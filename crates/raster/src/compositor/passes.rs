@@ -6,7 +6,7 @@ use super::{
 };
 use crate::Status;
 use crate::arena::{DynamicGroup, FrameArena};
-use crate::gpu::{Gpu, command_allocations};
+use crate::gpu::Gpu;
 use crate::pipelines::PipelineCache;
 use crate::profiler::{Capture, GpuPassKind, GpuPassSource};
 
@@ -21,10 +21,10 @@ pub(super) struct DrawPass {
 }
 
 #[derive(Default)]
-struct DirtyAreas(smallvec::SmallVec<[[u32; 4]; 8]>);
+pub(super) struct DirtyAreas(smallvec::SmallVec<[[u32; 4]; 8]>);
 
 impl DirtyAreas {
-    fn insert(&mut self, mut area: [u32; 4]) {
+    pub(super) fn insert(&mut self, mut area: [u32; 4]) {
         self.0.retain(|previous| {
             let previous = *previous;
             if intersect_pixels(previous, area).is_some() {
@@ -40,14 +40,14 @@ impl DirtyAreas {
         self.0.push(area);
     }
 
-    fn intersects(&self, area: [u32; 4]) -> bool {
+    pub(super) fn intersects(&self, area: [u32; 4]) -> bool {
         self.0
             .iter()
             .any(|&dirty| intersect_pixels(dirty, area).is_some())
     }
 }
 
-fn union_pixels(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+pub(super) fn union_pixels(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
     let x = a[0].min(b[0]);
     let y = a[1].min(b[1]);
     [
@@ -85,10 +85,8 @@ impl DeferredRootPass {
         pipelines: &PipelineCache,
     ) {
         let stamps = self.stamps.as_ref().map(PassStamps::render);
-        command_allocations(|| {
-            let mut pass = render(command, output, self.load, stamps);
-            self.list.encode(&mut pass, output, self.size, pipelines);
-        });
+        let mut pass = render(command, output, self.load, stamps);
+        self.list.encode(&mut pass, output, self.size, pipelines);
     }
 }
 
@@ -119,12 +117,10 @@ impl PassStamps {
 }
 
 pub(super) fn frame_encoder(gpu: &Gpu) -> wgpu::CommandEncoder {
-    command_allocations(|| {
-        gpu.device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("impasto frame"),
-            })
-    })
+    gpu.device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("impasto frame"),
+        })
 }
 
 pub(super) fn pass_timestamps<'a>(
@@ -576,6 +572,7 @@ impl Frame<'_> {
             .render_stats
             .offscreen_peak_bytes
             .max(compositor.offscreen_live_bytes);
+        image.pixel_scale = [1.0; 2];
         image.logical = [w, h];
         image.origin = [x, y];
         image
@@ -617,16 +614,14 @@ impl Frame<'_> {
     ) -> Result<(), Status> {
         let [x, y, w, h] = source.local(area);
         self.compositor.render_stats.copy_pixels += u64::from(w) * u64::from(h);
-        command_allocations(|| {
-            self.command.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    origin: wgpu::Origin3d { x, y, z: 0 },
-                    ..source.view.texture().as_image_copy()
-                },
-                target.view.texture().as_image_copy(),
-                extent([w, h]),
-            )
-        });
+        self.command.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                ..source.view.texture().as_image_copy()
+            },
+            target.view.texture().as_image_copy(),
+            extent([w, h]),
+        );
         Ok(())
     }
 }

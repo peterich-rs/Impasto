@@ -22,6 +22,21 @@ export type PlatformSnapshot = {
   highContrast: boolean;
 };
 
+export type AnchorPlacement = "top" | "bottom" | "left" | "right" | `${"top" | "bottom" | "left" | "right"}-${"start" | "end"}`;
+export interface AnchorSpec {
+  anchor: NodeHandle | {x: number; y: number};
+  placement?: AnchorPlacement;
+  offsetX?: number;
+  offsetY?: number;
+  flip?: boolean;
+  shift?: boolean;
+  matchWidth?: boolean;
+  boundary?: "safe-area" | "viewport" | NodeHandle;
+}
+export interface NodeRect {
+  x: number; y: number; w: number; h: number;
+  sceneX: number; sceneY: number; contentW: number; contentH: number;
+}
 export type ScrollChannel = "scrollX" | "scrollY" | "overscrollX" | "overscrollY";
 
 type WindowInsets = { top: number; right: number; bottom: number; left: number };
@@ -178,6 +193,7 @@ export interface SceneModule {
   blur(): void;
   /** `0` means nothing is focused. */
   focused(): number;
+  isFocusVisible(node: NodeHandle): boolean;
   isFocusable(node: NodeHandle): boolean;
   setImeEnabled(enabled: boolean): void;
   setImeText(text: string): void;
@@ -245,7 +261,18 @@ export interface SceneModule {
     color: number[],
   ): { w: number; h: number };
   requestFrame(): void;
-  onClick(node: NodeHandle, fn: () => void): void;
+  setAnchor(node: NodeHandle, spec: AnchorSpec | null): void;
+  setBoundsLink(node: NodeHandle, spec: { target: NodeHandle; space: NodeHandle; pager?: {node:NodeHandle; targets:readonly NodeHandle[]}; mode?: "underline" | "fill" | "match-rect"; inset?: number; height?: number; animate?: {stiffness: number; damping: number} } | null): void;
+  activate(node: NodeHandle): void;
+  bindKeymap(node: NodeHandle, bindings: readonly {key: string; action: string}[], callback: (action: string) => boolean | void): number;
+  unbindKeymap(id: number): void;
+  setPageAnchor(node: NodeHandle, page: number | null): void;
+  observeRect(node: NodeHandle): void;
+  unobserveRect(node: NodeHandle): void;
+  onRectChanges(callback?: (changes: readonly (NodeRect & { node: NodeHandle })[]) => void): void;
+  setPointerCapture(node: NodeHandle, pointerId: number): void;
+  releasePointerCapture(node: NodeHandle, pointerId: number): void;
+  onClick(node: NodeHandle, fn: (event: import("./jsx.ts").PointerEventData) => void): void;
   onPress(node: NodeHandle, fn: () => void): void;
   onRelease(node: NodeHandle, fn: () => void): void;
   onDragBegin(node: NodeHandle, fn: () => void): void;

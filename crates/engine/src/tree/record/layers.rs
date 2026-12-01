@@ -116,9 +116,11 @@ impl Tree {
             .get(&id)
             .is_some_and(|layers| layers.transition_opacity);
         if node
-            .flags
-            .contains(crate::tree::node::NodeFlags::CULL_PAINT)
-            || node.flags.contains(crate::tree::node::NodeFlags::HIDDEN)
+            .paint_flags
+            .contains(crate::tree::node::PaintFlags::CULL_PAINT)
+            || node
+                .layout_flags
+                .contains(crate::tree::node::LayoutFlags::HIDDEN)
             || node.alpha() == Some(0) && !transition_opacity
         {
             return;

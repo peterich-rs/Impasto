@@ -1,6 +1,9 @@
+#[path = "build_native.rs"]
+mod native;
 use std::env;
 use std::fmt::Write;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::PathBuf;
 
@@ -15,6 +18,9 @@ const BLUR: &str = include_str!("src/pipelines/blur.wgsl");
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=src/pipelines");
     let output = env::var_os("OUT_DIR").ok_or_else(|| io::Error::other("missing OUT_DIR"))?;
+    let output = PathBuf::from(output);
+    let target = native::Target::detect();
+    let mut hash = std::hash::DefaultHasher::new();
     let mut declarations = String::new();
     for (name, variants) in [
         ("UI", 4),
@@ -23,8 +29,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("EXTERNAL_IMAGE", 2),
         ("BLUR", 4),
         ("INLINE_IMAGE", 1),
+        ("COMPUTE_BLUR", 4),
+        ("UPLOAD", 1),
     ] {
-        writeln!(declarations, "const {name}_SOURCES: [&str; {variants}] = [")?;
+        writeln!(
+            declarations,
+            "pub(crate) const {name}_SOURCES: [Builtin; {variants}] = ["
+        )?;
         for variant in 0..variants {
             let source = assemble(name, variant);
             let module = naga::front::wgsl::parse_str(&source).map_err(|error| {
@@ -33,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     error.emit_to_string(&source)
                 ))
             })?;
-            naga::valid::Validator::new(
+            let info = naga::valid::Validator::new(
                 naga::valid::ValidationFlags::all(),
                 naga::valid::Capabilities::all(),
             )
@@ -44,18 +55,65 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     error.emit_to_string(&source)
                 ))
             })?;
-            writeln!(declarations, "{source:?},")?;
+            let (artifact, bytes) = target.emit(
+                &output.join(format!("{name}_{variant}")),
+                name,
+                variant,
+                &module,
+                &info,
+            )?;
+            bytes.hash(&mut hash);
+            source.hash(&mut hash);
+            writeln!(
+                declarations,
+                "Builtin {{ wgsl: {source:?}, native: {artifact}, entries: &["
+            )?;
+            for ep in &module.entry_points {
+                let [x, y, z] = ep.workgroup_size;
+                writeln!(
+                    declarations,
+                    "wgpu::PassthroughShaderEntryPoint {{ name: std::borrow::Cow::Borrowed({:?}), workgroup_size: ({x},{y},{z}) }},",
+                    ep.name
+                )?;
+            }
+            writeln!(declarations, "] }},")?;
         }
         writeln!(declarations, "];")?;
     }
-    fs::write(
-        PathBuf::from(output).join("pipeline_sources.rs"),
+    writeln!(
         declarations,
+        "pub(crate) const SHADER_ABI_HASH: u64 = {};",
+        hash.finish()
     )?;
+    fs::write(output.join("pipeline_sources.rs"), declarations)?;
     Ok(())
 }
 
 fn assemble(name: &str, variant: usize) -> String {
+    if name == "UPLOAD" {
+        return concat!(
+            include_str!("src/pipelines/upload.wgsl"),
+            "\n",
+            include_str!("src/pipelines/upload_render.wgsl")
+        )
+        .to_owned();
+    }
+    if name == "COMPUTE_BLUR" {
+        let mut source = include_str!("src/pipelines/compute_blur.wgsl").to_owned();
+        if variant & 2 != 0 {
+            source = source.replace("rgba16float, write", "rgba8unorm, write");
+        }
+        if variant & 1 != 0 {
+            source = format!(
+                "enable f16;\n{}",
+                source.replace(
+                    "alias TilePixel = vec4<f32>;",
+                    "alias TilePixel = vec4<f16>;"
+                )
+            );
+        }
+        return source;
+    }
     if name == "INLINE_IMAGE" {
         return include_str!("src/pipelines/inline_image.wgsl").to_owned();
     }
@@ -74,7 +132,7 @@ fn assemble(name: &str, variant: usize) -> String {
         "IMAGE" => IMAGE.to_owned(),
         "EXTERNAL_IMAGE" => {
             let vertex = IMAGE
-                .split_once("@fragment")
+                .split_once("fn fs_main_impl")
                 .map_or(IMAGE, |(vertex, _)| vertex);
             format!(
                 "{vertex}{}",

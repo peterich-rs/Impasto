@@ -69,21 +69,21 @@ workspace lint 见 [`Cargo.toml`](Cargo.toml) 与 [`clippy.toml`](clippy.toml)�
 | `.impasto/types/`、`.impasto/plugins-manifest.<platform>.json` | `rust/` 和插件的 `#[impasto::module]` 描述 | `impasto sync --platform <platform>`、`impasto analyze --platform <platform>`、`cargo test -p cli` |
 | JS 标准库声明与运行时一致面 | `crates/javascript/src/standard/` | `just standard-check` |
 
-`examples/gallery-solid/dist/quotes.js` 不提交 git，但部分 Rust 测试会读取该产物；`just test` 会自动执行 `just gallery-dist`，单独跑 `cargo test` 前需先确保已构建。
+`examples/gallery-solid/dist/quotes.js` 不提交 git，但部分 Rust 测试会读取该产物；`just solid-app`、`just gallery-tests` 与 `just host` 会自动执行 `just gallery-dist`，单独跑对应 `cargo test` 前需先确保已构建。
 
 ## 验证入口
 
 完整构建与测试配方见 [`justfile`](justfile)，CI 门禁见 [`.github/workflows/check.yml`](.github/workflows/check.yml)。修改后按影响范围运行对应检查：
 
-- **常规门禁**：`just check`、`cargo fmt --all -- --check`
-- **注意 `just check` 未覆盖的 CI 项**：macOS 下的 `embedder-macos` 检查（`just clippy` 与 Linux CI 保持一致，默认排除 `embedder-macos`）
-- **光栅后端**：在可用 Metal 或 Vulkan/GLES 设备上运行 `cargo test -p raster`
-- **macOS 宿主**：`cargo clippy -p embedder-macos --all-targets -- -D warnings`、`cargo test -p embedder-macos`；界面或渲染改动用 `just host`（可设 `IMPASTO_DUMP=/tmp/frame.png` 导出首帧）验证画面
+- **常规门禁**：`just check`（包含 `fmt-check`、`style-check`、`boundaries`、`clippy`、`test`、`solid`、`standard-check`）
+- **注意 `just check` 未覆盖的 CI 项**：macOS 下的 `embedder-macos` 与 `devtools-desktop` 检查（`just clippy` 与 Linux CI 保持一致，默认排除 `embedder-macos`）
+- **光栅后端**：在可用 Metal 或 Vulkan/GLES 设备上运行 `cargo test --locked -p raster` 或 `just raster-golden`
+- **macOS 宿主与 DevTools**：`cargo clippy --locked -p embedder-macos --all-targets -- -D warnings`、`cargo test --locked -p embedder-macos`、`just devtools-desktop`；界面或渲染改动用 `just host`（可设 `IMPASTO_DUMP=/tmp/frame.png` 导出首帧）验证画面
 - **iOS 宿主**：`just ios-build-check` 构建模拟器包。本地启动模拟器后，用 `just ios-sim-test --debug --udid <UDID>` 验证首帧。构建与嵌入细则见 [iOS README](crates/embedder/ios/README.md)
 - **Android 宿主**：`just android-build-check` 构建、lint 并校验 APK。本地连接真机或模拟器时，用 `just android-device-test` 运行仪器测试
 - **JS / Solid 包**：`just solid`、`just solid-app`
 
-CI 的运行测试限于逻辑用例与 `raster` 的 headless 渲染，移动端任务只构建和校验产物。真机和模拟器的运行结果及性能样本仅用于本地平台验收和调优。
+CI 的运行测试限于逻辑用例、QuickJS 用例与 `raster` / `workflow_studio` 的 headless 渲染，移动端任务只构建和校验产物。真机和模拟器的运行结果仅用于本地平台验收和调优。
 
 ## 工作约定
 

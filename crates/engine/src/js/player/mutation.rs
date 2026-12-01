@@ -216,7 +216,7 @@ pub(super) enum Mutation {
         classes: Vec<Arc<crate::style::ParsedClass>>,
         bytes: usize,
     },
-    PointerTarget(NodeId),
+    EventListener(NodeId, u32, bool),
     ZoomTarget {
         id: NodeId,
         enabled: bool,
@@ -321,7 +321,7 @@ pub(super) fn apply(tree: &mut Tree, mutation: Mutation) -> Result<Applied, crat
         Mutation::StaticClassList { id, classes, bytes } => {
             tree.set_compiled_class_list(id, classes, bytes)?
         }
-        Mutation::PointerTarget(id) => tree.set_pointer_target(id)?,
+        Mutation::EventListener(id, kind, enabled) => tree.set_event_listener(id, kind, enabled)?,
         Mutation::ZoomTarget { id, enabled } => tree.set_zoom_target(id, enabled)?,
         Mutation::ClearStyle { id, keys } => tree.clear_style(id, keys.as_deref())?,
         Mutation::SourceClass { source, text } => tree.replace_style_source_class(source, &text)?,

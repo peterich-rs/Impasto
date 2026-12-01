@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::{Node, NodeId, Role, Tree, rect_paint};
+use super::{Node, NodeId, PaintFlags, Tree, rect_paint};
 
 impl Tree {
     /// The last retained scene changes, relative to the preceding layer snapshot.
@@ -39,8 +39,15 @@ impl Tree {
                 .get(layer.0 as usize)
                 .map(|layer| &layer.kind)
         {
-            let slot = rect_slot(node, previous.bounds);
-            if node.role.contains(Role::CLIP)
+            let Ok(rect) = self.rect(id) else {
+                return false;
+            };
+            let bounds = [rect.x, rect.y, rect.w, rect.h];
+            if previous.bounds != bounds {
+                return false;
+            }
+            let slot = rect_slot(node, bounds);
+            if node.paint_flags.contains(PaintFlags::CLIP)
                 && (previous.radius != slot.radius || previous.corners != slot.corners)
             {
                 let Some((clip, shape)) = self.clip_slot(id) else {

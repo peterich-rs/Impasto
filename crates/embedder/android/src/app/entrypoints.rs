@@ -1034,6 +1034,29 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeKey(
     let shift = meta & 1 != 0;
     let ctrl = meta & 2 != 0;
     let ime = host.ui(|ui| ui.ime_client);
+    let modifiers = engine::input::Modifiers::from_bits(meta as u8);
+    let character = char::from_u32(unicode as u32).filter(|ch| !ch.is_control());
+    if !down {
+        let key = character.map(Key::Char).or_else(|| {
+            let KeyOutcome::Edit { edit, shift } =
+                textinput::map_key(true, key_code as u32, ime, shift, ctrl)?
+            else {
+                return None;
+            };
+            let EditEvent::Key(press) = edit_event(edit, shift)? else {
+                return None;
+            };
+            Some(press.key)
+        });
+        if action == 1
+            && let Some(key) = key
+        {
+            host.link.post(Command::Input(EditEvent::KeyUp(
+                engine::session::KeyPress::with_modifiers(key, modifiers),
+            )));
+        }
+        return;
+    }
     if down {
         let code = key_code as u32;
         if code == textinput::KEY_COPY {
@@ -1055,7 +1078,13 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeKey(
             }));
             return;
         }
-        if !ime && let Some(text) = char::from_u32(unicode as u32).filter(|ch| !ch.is_control()) {
+        if !ime && let Some(text) = character {
+            host.link.post(Command::Input(EditEvent::Key(
+                engine::session::KeyPress::with_modifiers(Key::Char(text), modifiers),
+            )));
+            if ctrl || modifiers.contains(engine::input::Modifiers::META) || text == ' ' {
+                return;
+            }
             let edits = host.ui(|ui| ui.client.commit(&text.to_string()));
             host.post_edits(edits);
             return;

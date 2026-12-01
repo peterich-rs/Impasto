@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::scene::{CornerShape, PathVerb};
 use kurbo::BezPath;
 
-use super::node::{NodeFlags, Role};
+use super::node::PaintFlags;
 use super::{NodeId, Rect, Tree};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -68,17 +68,19 @@ impl Tree {
     ) -> Result<(), crate::Error> {
         self.node(node)?;
         let changed = if kind.is_empty() {
-            self.platform_views.remove(&node).is_some()
+            self.node_mut(node)?.set_external(None);
+            self.platform_views.remove(&node)
         } else if kind.len() <= 128 {
             let path = svg.map(parse_path).transpose()?;
             let spec = PlatformViewSpec {
                 kind: Arc::from(kind),
                 path,
             };
-            if self.platform_views.get(&node) == Some(&spec) {
+            if self.node(node)?.external() == Some(&spec) {
                 return Ok(());
             }
-            self.platform_views.insert(node, spec);
+            self.node_mut(node)?.set_external(Some(spec));
+            self.platform_views.insert(node);
             true
         } else {
             return Err(crate::Error::BadNumber);
@@ -103,11 +105,7 @@ impl Tree {
 
     fn collect_platform_views(&self, id: NodeId, placements: &mut Vec<PlatformViewPlacement>) {
         let Some(node) = self.get(id) else { return };
-        if node
-            .flags
-            .intersects(NodeFlags::CULL_PAINT | NodeFlags::HIDDEN | NodeFlags::SEMANTICS_HIDDEN)
-            || node.alpha() == Some(0)
-        {
+        if node.hidden_from_semantics() || node.alpha() == Some(0) {
             return;
         }
         if let Some(placement) = self.platform_view_placement(id) {
@@ -136,7 +134,7 @@ impl Tree {
     }
 
     fn platform_view_placement(&self, id: NodeId) -> Option<PlatformViewPlacement> {
-        let spec = self.platform_views.get(&id)?;
+        let spec = self.get(id)?.external()?;
         let rect = self.scene_rect(id).ok()?;
         let clip = self.visible_scene_rect(id).ok()?;
         if clip.w <= 0.0 || clip.h <= 0.0 {
@@ -164,9 +162,7 @@ impl Tree {
             let node = self.get(current)?;
             // Filters blending UIKit's contents with the raster backdrop need
             // a producer texture. A view still supports transforms and masks.
-            if node
-                .flags
-                .intersects(NodeFlags::CULL_PAINT | NodeFlags::HIDDEN | NodeFlags::SEMANTICS_HIDDEN)
+            if node.hidden_from_semantics()
                 || node.alpha() == Some(0)
                 || node.blur() > 0.0
                 || node.backdrop() > 0.0
@@ -175,7 +171,7 @@ impl Tree {
                 return None;
             }
             geometry.opacity *= f32::from(node.alpha().unwrap_or(255)) / 255.0;
-            if node.is_scroll() || node.role.contains(Role::CLIP) {
+            if node.is_scroll() || node.paint_flags.contains(PaintFlags::CLIP) {
                 geometry.clips.push(PlatformViewClip {
                     width: node.w,
                     height: node.h,
@@ -295,8 +291,8 @@ mod tests {
                 .is_err()
         );
         assert_eq!(
-            tree.platform_views
-                .get(&view)
+            tree.node(view)?
+                .external()
                 .and_then(|spec| spec.path.as_deref()),
             Some(
                 [
@@ -310,8 +306,8 @@ mod tests {
         );
         tree.set_platform_view(view, "preview")?;
         assert!(
-            tree.platform_views
-                .get(&view)
+            tree.node(view)?
+                .external()
                 .is_some_and(|spec| spec.path.is_none())
         );
         Ok(())

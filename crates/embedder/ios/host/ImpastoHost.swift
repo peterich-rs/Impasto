@@ -635,10 +635,13 @@ public final class ImpastoHost {
         return true
     }
 
-    func key(_ candidate: ImpastoViewController, name: String, modifiers: UInt32) -> Bool {
+    func key(_ candidate: ImpastoViewController, name: String, modifiers: UInt32, released: Bool = false) -> Bool {
         guard controller === candidate, candidate.hasWindowFocus,
               let handle = connection.handle, let surface else { return false }
-        name.withCString { impasto_ios_key(handle, surface.id, $0, modifiers) }
+        name.withCString {
+            if released { impasto_ios_key_up(handle, surface.id, $0, modifiers) }
+            else { impasto_ios_key(handle, surface.id, $0, modifiers) }
+        }
         return true
     }
 

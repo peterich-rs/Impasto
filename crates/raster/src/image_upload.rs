@@ -2,8 +2,6 @@
 
 use crate::gpu::Gpu;
 
-const SOURCE: &str = include_str!("pipelines/upload.wgsl");
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImageUploadStats {
     pub source_bytes: u64,
@@ -68,19 +66,21 @@ pub(crate) fn upload_rgba(gpu: &Gpu, texture: &wgpu::Texture, size: [u32; 2], pi
 
 impl ImageUpload {
     pub fn new(gpu: &Gpu) -> Self {
-        let source = format!("{SOURCE}\n{}", include_str!("pipelines/upload_render.wgsl"));
-        let module = gpu
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("impasto image upload"),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
+        let module = crate::pipelines::UPLOAD_SOURCES[0].load(gpu, "impasto image upload");
         let pipeline = |entry| {
+            let layout = crate::pipelines::upload_layout(gpu, entry == "fs_downsample");
+            let pipeline_layout =
+                gpu.device
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: None,
+                        bind_group_layouts: &[Some(&layout)],
+                        immediate_size: 0,
+                    });
             let pipeline = gpu
                 .device
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(entry),
-                    layout: None,
+                    layout: Some(&pipeline_layout),
                     vertex: wgpu::VertexState {
                         module: &module,
                         entry_point: Some("vs_upload"),
@@ -99,7 +99,6 @@ impl ImageUpload {
                     multiview_mask: None,
                     cache: gpu.pipeline_cache(),
                 });
-            let layout = pipeline.get_bind_group_layout(0);
             UploadPipeline { pipeline, layout }
         };
         Self {

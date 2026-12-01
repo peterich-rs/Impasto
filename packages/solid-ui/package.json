@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.tsx",
+    "./primitives": "./src/primitives/index.ts",
     "./testing": "./testing/index.ts"
   },
   "dependencies": {

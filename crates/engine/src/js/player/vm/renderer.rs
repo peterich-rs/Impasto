@@ -693,6 +693,97 @@ fn set_prop<'js>(host: &Host, ctx: &Ctx<'js>, args: &[Value<'js>]) -> rquickjs::
     let id = node_id(ctx, args, 0)?;
     let value = args[2].clone();
     match name.as_str() {
+        "focusGroup" => {
+            use crate::tree::FocusOrientation;
+            let spec = if value.is_undefined() || value.is_null() {
+                None
+            } else {
+                let obj = value
+                    .as_object()
+                    .ok_or_else(|| type_error(ctx, "expected focus group"))?;
+                let orientation = match obj.get::<_, String>("orientation")?.as_str() {
+                    "horizontal" => FocusOrientation::Horizontal,
+                    "vertical" => FocusOrientation::Vertical,
+                    "both" => FocusOrientation::Both,
+                    _ => return Err(type_error(ctx, "invalid focus group orientation")),
+                };
+                Some((
+                    orientation,
+                    obj.get::<_, Option<bool>>("loop")?.unwrap_or(false),
+                ))
+            };
+            host.inner()
+                .tree
+                .borrow_mut()
+                .set_focus_group(id, spec)
+                .map_err(|_| type_error(ctx, "unknown focus group node"))?;
+        }
+        "group" => {
+            let group = if value.is_null() || value.is_undefined() || value.as_bool() == Some(false)
+            {
+                None
+            } else if value.as_bool() == Some(true) {
+                Some(Arc::from(""))
+            } else {
+                Some(Arc::from(String::from_js(ctx, value.clone())?))
+            };
+            host.inner()
+                .tree
+                .borrow_mut()
+                .set_group(id, group)
+                .map_err(|_| type_error(ctx, "invalid group node"))?;
+        }
+        "state" => {
+            use crate::tree::NodeState;
+            let mut state = NodeState::empty();
+            if !value.is_null() && !value.is_undefined() {
+                let object = value
+                    .as_object()
+                    .ok_or_else(|| type_error(ctx, "expected node state object"))?;
+                for (key, bit) in [
+                    ("disabled", NodeState::DISABLED),
+                    ("selected", NodeState::SELECTED),
+                    ("checked", NodeState::CHECKED),
+                    ("expanded", NodeState::EXPANDED),
+                    ("invalid", NodeState::INVALID),
+                ] {
+                    state.set(bit, object.get::<_, Option<bool>>(key)?.unwrap_or(false));
+                }
+            }
+            host.inner()
+                .tree
+                .borrow_mut()
+                .set_component_state(id, state)
+                .map_err(|_| type_error(ctx, "invalid state node"))?;
+        }
+        "pointerEvents" => {
+            if let Some(word) = Option::<String>::from_js(ctx, value.clone())? {
+                let policy = crate::style::PointerEvents::parse(&word)
+                    .ok_or_else(|| type_error(ctx, "invalid pointerEvents"))?;
+                apply(
+                    host,
+                    ctx,
+                    Mutation::StyleSnapshot {
+                        id,
+                        origin: StyleOrigin::Imperative,
+                        replace: false,
+                        style: Style::fragment(vec![Declaration::set(Property::PointerEvents(
+                            policy,
+                        ))])
+                        .map_err(|_| type_error(ctx, "invalid pointerEvents"))?,
+                    },
+                )?;
+            } else {
+                apply(
+                    host,
+                    ctx,
+                    Mutation::ClearStyle {
+                        id,
+                        keys: Some(vec![crate::style::Key::PointerEvents]),
+                    },
+                )?;
+            }
+        }
         "style" => style_snapshot(host, ctx, id, StyleOrigin::Inline, true, value.clone())?,
         "class" | "classList" => class_snapshot(host, ctx, id, name == "classList", value.clone())?,
         _ => {

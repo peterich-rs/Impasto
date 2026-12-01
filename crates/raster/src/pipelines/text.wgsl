@@ -1,5 +1,4 @@
 // Glyphs and decoration bars.
-override unclipped: bool = false;
 @group(1) @binding(0) var mask_atlas: texture_2d_array<f32>;
 @group(1) @binding(1) var color_atlas: texture_2d_array<f32>;
 @group(1) @binding(2) var atlas_sampler: sampler;
@@ -97,17 +96,16 @@ fn glyph_coverage(uv: vec2<f32>, layer: i32, flags: u32) -> f32 {
     return coverage;
 }
 
-fn glyph_gradient(in: VertexOut) -> vec4<f32> {
+fn glyph_gradient(reduced_color_precision: bool, in: VertexOut) -> vec4<f32> {
     let parameters = in.gradient_parameters;
     if parameters.x == 4u {
-        return inline_gradient(in.local, in.gradient_geometry, in.gradient_start, in.gradient_end);
+        return inline_gradient(reduced_color_precision, in.local, in.gradient_geometry, in.gradient_start, in.gradient_end);
     }
-    return gradient_color(in.local, parameters.x, parameters.y, parameters.z,
+    return gradient_color(reduced_color_precision, in.local, parameters.x, parameters.y, parameters.z,
         in.gradient_geometry, in.gradient_end.xy);
 }
 
-@fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+fn fs_main_impl(in: VertexOut, unclipped: bool, reduced_color_precision: bool) -> vec4<f32> {
     let data = in;
     var color = vec4<f32>(0.0);
     let flags = data.flags_and_layer & 255u;
@@ -115,7 +113,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if ((flags & 4u) != 0u) {
         // Decoration bar: a solid or gradient rectangle.
         if ((flags & 2u) != 0u) {
-            color = glyph_gradient(in);
+            color = glyph_gradient(reduced_color_precision, in);
         } else {
             color = data.color;
         }
@@ -128,7 +126,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let coverage = glyph_coverage(in.uv, layer, flags);
         var brush = data.color;
         if ((flags & 2u) != 0u) {
-            brush = glyph_gradient(in);
+            brush = glyph_gradient(reduced_color_precision, in);
         }
         color = brush * coverage;
     }
@@ -136,4 +134,24 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         color *= clip_coverage(in.position.xy);
     }
     return color;
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    return fs_main_impl(in, false, false);
+}
+
+@fragment
+fn fs_main_half(in: VertexOut) -> @location(0) vec4<f32> {
+    return fs_main_impl(in, false, true);
+}
+
+@fragment
+fn fs_main_unclipped(in: VertexOut) -> @location(0) vec4<f32> {
+    return fs_main_impl(in, true, false);
+}
+
+@fragment
+fn fs_main_unclipped_half(in: VertexOut) -> @location(0) vec4<f32> {
+    return fs_main_impl(in, true, true);
 }

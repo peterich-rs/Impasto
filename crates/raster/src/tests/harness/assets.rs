@@ -99,15 +99,6 @@ pub(in crate::tests) fn sans() -> (FontLibrary, ParleyShaper) {
     (fonts, shaper)
 }
 
-pub(in crate::tests) fn cjk(count: usize) -> String {
-    (0x4e00..).filter_map(char::from_u32).take(count).collect()
-}
-
-pub(in crate::tests) fn mixed(index: u16) -> Arc<str> {
-    let han = char::from_u32(0x4e00 + u32::from(index % 4096)).unwrap();
-    format!("{index:04}  {han} → واجهة  👩‍💻").into()
-}
-
 pub(in crate::tests) fn vector_asset(index: u16) -> CanvasPath {
     let mut rng = SeededRng(u64::from(index));
     let notch = f32::from(u8::try_from(rng.next() % 10).unwrap()) * 0.35;

@@ -82,6 +82,10 @@ impasto test --watch -k "payment"   # 监听相关文件并按用例名过滤
 
 `impasto analyze` 首次运行会安装并校验固定版本的原生 TypeScript 7。可使用 `--tsc` 或 `IMPASTO_TSC` 指定已有的原生检查器。`--all-targets` 检查应用声明的各平台，`--deny-warnings` 将项目编译警告视为错误。CLI 发布包附带检查器、框架源码和 DevTools Wasm 编译器。调试时默认生成 Inspector 源码位置，在独立客户端用 `impasto devtools --source-root <项目路径> --editor cursor` 指定编辑器和本地源码。将 `bundle-size.json` 导入独立客户端的 Bundle size 面板可查看模块体积图。
 
+交互控件可使用 `@impasto/solid-ui` 的默认皮肤，或从 `@impasto/solid-ui/primitives` 导入无皮肤的 `Pressable`、复合 `Tabs`、`Menu` 和 `SplitPane`。在 `style` 中声明 `_hover`、`_focusVisible`、`_selected` 等状态块。子节点可用 `_groupSelected` 读取最近的组，用 `"_groupSelected/tool"` 读取最近的 `group="tool"`。这些条件由引擎求值。完整状态和属性见[样式表](docs/style-utilities.gen.md)。
+
+`@impasto/solid-renderer` 的 `Portal` 保留调用处的 Solid Context，`Anchored` 在布局后按锚点、边界和弹层尺寸定位，`useNodeRect(() => handle)` 订阅节点几何。装饰层可指定 `pointerEvents="none"`，带交互子项的透明容器可指定 `"box-none"`。父子控件同时监听点击时，子控件可调用 `event.stopPropagation()`。拖拽控件可在按下时调用 `scene.setPointerCapture(event.currentTarget, event.pointerId)`，抬手或取消时引擎会释放捕获。
+
 `impasto test` 发现 `src/` 与 `tests/` 中的 `*.test.ts` 和 `*.test.tsx`。从 `impasto:test` 导入 `test`、`screen` 与 `fire`，用 `await screen.mount(...)` 挂载组件，再等待查询或输入驱动。用 `clock.install()` 接管会话时间，再用 `await clock.advance(ms)` 驱动定时器和帧。测试宿主提供隔离的临时目录，支持链接应用自己的 Rust 插件。`just solid` 和 `just solid-app` 分别运行框架包和 Gallery 的无头测试。
 
 `impasto sync` 为 `locales/*.json` 和自定义主题 Token 生成类型声明。词条可嵌套，插值使用 `{name}`。用 `t("app.welcome", { name })` 读取词条，在 `[i18n]` 中用 `default_locale` 设置回退语言。Release 按引用保留静态词条。键带有可静态识别的命名空间时，动态查询仅保留对应命名空间。主题可在 `[theme.tokens]` 或 `src/theme.ts` 中声明 `colors` 和 `lengths` 键列表。TS 文件须导出 `const themeTokens` 字面量。通过 `extendThemeTokens` 提供当前值，再用 `style={{ gap: { token: "space.trade" } }}` 绑定原生样式。
@@ -139,7 +143,6 @@ cargo test -p raster
 - [wgpu 渲染管线](docs/wgpu-rendering-pipeline.md) — 渲染与排版设计、平台合成和验收路径
 - [iOS 构建与 UIKit 嵌入](crates/embedder/ios/README.md) — `[ios]` 配置、签名归档、XCFramework 与 Swift 插件
 - [移动端验收应用](examples/android-acceptance/README.md) — Android / iOS 深链、恢复、权限与原生 Fragment 验收流程
-- [Flutter 性能对照参考](tools/android-flutter-reference/README.md) — Android 行情参考应用的构建与回放
 - [AGENTS.md](AGENTS.md) — 目标架构分工与仓库约定
 
 ## 许可证

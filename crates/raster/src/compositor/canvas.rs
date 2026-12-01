@@ -8,7 +8,7 @@ use crate::Status;
 use crate::arena::{Address, Extra, FrameArena};
 use crate::batch::{self, ImageInstance, Mesh, PaintExtra};
 use crate::compiler::{self, Affine, Draw, IDENTITY, PictureBounds};
-use crate::gpu::{Gpu, command_allocations};
+use crate::gpu::Gpu;
 use crate::pipelines::{BlendKey, PipelineKind, Target};
 use crate::profiler::GpuPassKind;
 use std::sync::Arc;
@@ -493,32 +493,30 @@ impl Frame<'_> {
         {
             self.count_pass(&resolved.view, kind);
             let stamps = pass_timestamps(&mut self.capture, kind, draws);
-            command_allocations(|| {
-                let mut pass = self.command.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("impasto Canvas mesh resolve"),
-                    timestamp_writes: stamps,
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: multisample.map_or(&resolved.view, |image| &image.view),
-                        depth_slice: None,
-                        resolve_target: multisample.map(|_| &resolved.view),
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: if multisample.is_some() {
-                                wgpu::StoreOp::Discard
-                            } else {
-                                wgpu::StoreOp::Store
-                            },
+            let mut pass = self.command.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("impasto Canvas mesh resolve"),
+                timestamp_writes: stamps,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: multisample.map_or(&resolved.view, |image| &image.view),
+                    depth_slice: None,
+                    resolve_target: multisample.map(|_| &resolved.view),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: if multisample.is_some() {
+                            wgpu::StoreOp::Discard
+                        } else {
+                            wgpu::StoreOp::Store
                         },
-                    })],
-                    ..Default::default()
-                });
-                commands.encode(
-                    &mut pass,
-                    &resolved.view,
-                    resolved.size,
-                    &self.compositor.pipelines,
-                );
+                    },
+                })],
+                ..Default::default()
             });
+            commands.encode(
+                &mut pass,
+                &resolved.view,
+                resolved.size,
+                &self.compositor.pipelines,
+            );
         }
         commands.clear();
         self.compositor.draw_lists.push(commands);

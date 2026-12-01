@@ -36,6 +36,22 @@ pub enum SemanticsRole {
     TextField,
     SearchField,
     TextArea,
+    TabList,
+    Tab,
+    TabPanel,
+    CheckBox,
+    Radio,
+    RadioGroup,
+    Slider,
+    ListBox,
+    Option,
+    Tree,
+    TreeItem,
+    Table,
+    ComboBox,
+    Menu,
+    MenuItem,
+    Separator,
 }
 
 /// How a live region announces changes.
@@ -72,6 +88,9 @@ impl SemanticsFlags {
     pub const FOCUSED: u32 = 32;
     pub const PASSWORD: u32 = 64;
     pub const PLATFORM_VIEW: u32 = 128;
+    pub const SELECTED: u32 = 256;
+    pub const EXPANDED: u32 = 512;
+    pub const INVALID: u32 = 1024;
 
     pub const fn contains(self, bit: u32) -> bool {
         self.0 & bit == bit

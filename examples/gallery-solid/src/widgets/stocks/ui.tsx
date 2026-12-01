@@ -1,6 +1,7 @@
 import { createMemo, For, Show } from "solid-js";
 import type { NodeRef, UIChildren, ViewStyle } from "@impasto/solid-renderer";
-import { Column, Pressable, Role, Row, Text, View, useTheme } from "@impasto/solid-ui";
+import { Button, Column, Row, Text, View, useTheme } from "@impasto/solid-ui";
+import { Tabs } from "@impasto/solid-ui/primitives";
 import { loc } from "../../copy.ts";
 import { marketRunning, toggleMarket } from "../../state/quotes-provider.tsx";
 import { colors, tone } from "./theme.ts";
@@ -29,12 +30,11 @@ export function Section(props: { children?: UIChildren; title?: string; note?: s
 }
 
 export function Action(props: { label?: string; icon?: UIChildren; title?: string; primary?: boolean; onClick: () => void; style?: ViewStyle }) {
-  return <Pressable role={Role.Button} accessibilityLabel={props.title ?? props.label} onClick={props.onClick}
-    style={[{ minHeight: 36, minWidth: 36, paddingLeft: 12, paddingRight: 12, paddingTop: 0, paddingBottom: 0, justifyContent: "center", alignItems: "center",
-      flexDirection: "row", gap: 6, borderRadius: 8, backgroundColor: props.primary ? colors.lime : colors.raised }, props.style]}>
-    {props.icon}
-    <Show when={props.label !== undefined}><Label weight={500} color={props.primary ? colors.bg : colors.ink}>{props.label}</Label></Show>
-  </Pressable>;
+  return <Button label={props.label ?? ""} accessibilityLabel={props.title ?? props.label} icon={props.icon}
+    iconOnly={props.label === undefined} onClick={props.onClick} variant={props.primary ? "primary" : "secondary"}
+    style={[{ minHeight:36,minWidth:36,paddingLeft:12,paddingRight:12,paddingTop:0,paddingBottom:0,
+      gap:6,borderRadius:8,backgroundColor:props.primary ? colors.lime : colors.raised },props.style]}
+    labelProps={{style:{fontSize:13,fontWeight:500,color:props.primary ? colors.bg : colors.ink}}}/>;
 }
 
 export function ClockButton() {
@@ -46,17 +46,20 @@ export function ClockButton() {
 export function Segments<T extends string | number>(props: {
   options: readonly T[]; selected: T; label: (item: T) => string; count?: (item: T) => number | undefined; onSelect: (item: T) => void;
 }) {
-  return <Row style={{ gap: 1, padding: 2, borderRadius: 9, borderWidth: 1, borderColor: colors.line, alignSelf: "start", maxWidth: "100%" }}>
+  return <Tabs.Root value={String(props.selected)} onValueChange={value => {
+    const item = props.options.find(option => String(option) === value);
+    if (item !== undefined) props.onSelect(item);
+  }}><Tabs.List style={{ gap: 1, padding: 2, borderRadius: 9, borderWidth: 1, borderColor: colors.line, alignSelf: "start", maxWidth: "100%" }}>
     <For each={props.options}>{(item) => {
       const count = () => props.count?.(item);
-      return <Pressable role={Role.Button} onClick={() => props.onSelect(item)}
+      return <Tabs.Trigger value={String(item)}
         style={{ flexDirection: "row", gap: 4, alignItems: "center", justifyContent: "center", minHeight: 25, paddingLeft: 8, paddingRight: 8,
           borderRadius: 6, backgroundColor: props.selected === item ? colors.raised : "#00000000" }}>
         <Label size={12} color={props.selected === item ? colors.ink : colors.dim}>{props.label(item)}</Label>
         <Show when={count() !== undefined}><Label size={10} color={colors.faint}>{count()}</Label></Show>
-      </Pressable>;
+      </Tabs.Trigger>;
     }}</For>
-  </Row>;
+  </Tabs.List></Tabs.Root>;
 }
 
 export function useLegendNumberStyle(): () => ViewStyle {

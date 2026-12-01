@@ -1,7 +1,7 @@
 @group(0) @binding(1) var<uniform> stops: array<vec4<f32>, 512>;
 
 // Stops are stored in pairs: even = premultiplied color, odd = (offset, 0, 0, 0).
-fn sample_gradient(t: f32, first: u32, count: u32) -> vec4<f32> {
+fn sample_gradient(reduced_color_precision: bool, t: f32, first: u32, count: u32) -> vec4<f32> {
     if (count == 0u) {
         return vec4<f32>(0.0);
     }
@@ -20,7 +20,7 @@ fn sample_gradient(t: f32, first: u32, count: u32) -> vec4<f32> {
     let c1 = stops[first + j * 2u];
     let o1 = stops[first + j * 2u + 1u].x;
     let f = clamp((clamped - o0) / max(o1 - o0, 1e-6), 0.0, 1.0);
-    return mix_color(c0, c1, f);
+    return mix_color(reduced_color_precision, c0, c1, f);
 }
 
 // Solve |p - lerp(c0, c1, t)| = lerp(r0, r1, t), using the largest
@@ -52,11 +52,12 @@ fn linear_gradient_position(p: vec2<f32>, geometry: vec4<f32>) -> f32 {
     return dot(p - geometry.xy, d) / max(dot(d, d), 1e-6);
 }
 
-fn inline_gradient(p: vec2<f32>, geometry: vec4<f32>, start: vec4<f32>, end: vec4<f32>) -> vec4<f32> {
-    return mix_color(start, end, clamp(linear_gradient_position(p, geometry), 0.0, 1.0));
+fn inline_gradient(reduced_color_precision: bool, p: vec2<f32>, geometry: vec4<f32>, start: vec4<f32>, end: vec4<f32>) -> vec4<f32> {
+    return mix_color(reduced_color_precision, start, end, clamp(linear_gradient_position(p, geometry), 0.0, 1.0));
 }
 
 fn gradient_color(
+    reduced_color_precision: bool,
     p: vec2<f32>, kind: u32, first: u32, count: u32, geometry: vec4<f32>, radii: vec2<f32>,
 ) -> vec4<f32> {
     var t = 0.0;
@@ -66,7 +67,7 @@ fn gradient_color(
         t = length(p - center) / max(radius, 1e-6);
     } else if (kind == 3u) {
         let conical = conical_position(p, geometry, radii);
-        return sample_gradient(conical.x, first, count) * conical.y;
+        return sample_gradient(reduced_color_precision, conical.x, first, count) * conical.y;
     } else if (kind == 2u) {
         let center = geometry.xy;
         let start = geometry.z;
@@ -77,7 +78,7 @@ fn gradient_color(
     } else {
         t = linear_gradient_position(p, geometry);
     }
-    return sample_gradient(t, first, count);
+    return sample_gradient(reduced_color_precision, t, first, count);
 }
 
 
@@ -96,10 +97,10 @@ fn load_paint(index: u32) -> PaintExtra {
     return paint[index];
 }
 
-fn paint_gradient(data: PaintExtra, p: vec2<f32>, color: vec4<f32>) -> vec4<f32> {
+fn paint_gradient(reduced_color_precision: bool, data: PaintExtra, p: vec2<f32>, color: vec4<f32>) -> vec4<f32> {
     let indices = vec3<u32>(data.gradient.xyz);
     if indices.x == 4u {
-        return inline_gradient(p, data.geometry, color, data.shadow);
+        return inline_gradient(reduced_color_precision, p, data.geometry, color, data.shadow);
     }
-    return gradient_color(p, indices.x, indices.y, indices.z, data.geometry, data.shadow.xy);
+    return gradient_color(reduced_color_precision, p, indices.x, indices.y, indices.z, data.geometry, data.shadow.xy);
 }

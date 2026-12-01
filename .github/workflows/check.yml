@@ -1,13 +1,18 @@
-# 与 just check 对齐，并检查 rustfmt。
-# embedder-macos crate 只在 macOS 上编译。
-# 移动端任务仅构建和校验产物。运行测试使用逻辑用例与 Raster 离屏渲染。
+# 与 just check 对齐，并按平台拆分为并行门禁。
+# embedder-macos 只在 macOS 上编译；移动端任务仅构建和校验产物。
 
 name: check
 
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
   workflow_dispatch:
 
 permissions:
@@ -18,45 +23,53 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  rust:
-    name: cargo test (linux)
+  lint:
+    name: lint (linux)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Install Fontconfig and a headless Vulkan driver
+      - uses: extractions/setup-just@v2
+      - name: Install Fontconfig
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig-dev
+      - name: rustfmt
+        run: just fmt-check
+      - name: dependency and architecture boundaries
+        run: just boundaries
+      - name: generated style contracts
+        run: just style-check
+      - name: clippy
+        run: just clippy
+
+  test-linux:
+    name: test (linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: extractions/setup-just@v2
+      - name: Install Fontconfig and headless Vulkan driver
         run: |
           sudo apt-get update
           sudo apt-get install -y libfontconfig-dev mesa-vulkan-drivers
-      - name: rustfmt
-        run: cargo fmt --all -- --check
-      - name: generated style contracts
-        run: cargo run --locked -p engine --bin style-types -- --check --root .
-      - name: check (deny warnings)
-        run: cargo check --workspace --exclude embedder-macos
-        env:
-          RUSTFLAGS: "-D warnings"
-      - name: clippy
-        run: cargo clippy --workspace --exclude embedder-macos --all-targets -- -D warnings
-      - name: Perfetto Trace Processor import
-        run: |
-          processor="$RUNNER_TEMP/trace_processor"
-          curl --fail --silent --show-error --location https://raw.githubusercontent.com/google/perfetto/1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d/tools/trace_processor --output "$processor"
-          chmod +x "$processor"
-          IMPASTO_TRACE_PROCESSOR="$processor" tools/check-trace-export.sh
-      - name: JavaScript feature boundaries
-        run: python3 tools/check-javascript-boundaries.py
-      - uses: extractions/setup-just@v2
-      - name: standard library contract
+      - name: Standard library contract
         run: just standard-check
       - name: Rust logic tests
         id: logic-tests
-        run: cargo test --workspace --exclude embedder-macos --exclude raster
-      - name: Raster headless tests (software Vulkan)
+        run: cargo test --locked --workspace --exclude embedder-macos --exclude raster
+      - name: QuickJS framework and Gallery tests
+        run: just solid solid-app
+      - name: DevTools desktop app
+        run: just devtools-desktop
+      - name: Headless GPU tests (software Vulkan)
         if: ${{ !cancelled() && (steps.logic-tests.outcome == 'success' || steps.logic-tests.outcome == 'failure') }}
         env:
           IMPASTO_TEST_GPU: "1"
@@ -68,11 +81,8 @@ jobs:
             exit 1
           fi
           export VK_DRIVER_FILES="${icds[0]}"
-          cargo test --locked -p raster --features bench-alloc -- --test-threads=1
-          IMPASTO_EARLY_Z=1 cargo test --locked -p raster --lib depth_ -- --test-threads=1
-          IMPASTO_PAINT_UNIFORM=1 IMPASTO_RENDER_GRAPH=0 IMPASTO_TEXT_MSDF=0 IMPASTO_CANVAS_MSDF=0 IMPASTO_CANVAS_DIRECT=0 \
-            cargo test --locked -p raster -- --test-threads=1
-
+          cargo test --locked -p raster -- --test-threads=1
+          cargo test --locked -p testing --features headless-gpu -- workflow_studio::gpu_tests:: --test-threads=1
       - name: Upload raster golden differences
         if: failure()
         uses: actions/upload-artifact@v4
@@ -81,8 +91,8 @@ jobs:
           path: target/raster-golden-failures/
           if-no-files-found: ignore
 
-  rust-macos:
-    name: cargo test (macos)
+  macos:
+    name: macOS host
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
@@ -91,10 +101,10 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: clippy macos host
-        run: cargo clippy -p embedder-macos --all-targets -- -D warnings
-      - name: test macos host
-        run: cargo test -p embedder-macos
+      - name: clippy macOS host
+        run: cargo clippy --locked -p embedder-macos --all-targets -- -D warnings
+      - name: test macOS host
+        run: cargo test --locked -p embedder-macos
 
   ios:
     name: iOS simulator build
@@ -106,15 +116,19 @@ jobs:
         with:
           targets: aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
-      - uses: extractions/setup-just@v2
-      - name: Build and package the iOS simulator app
-        run: just ios-build-check
-      - name: Build camera Swift package independently
-        working-directory: packages/camera/ios
-        run: xcodebuild -scheme ImpastoCamera -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO -quiet build
-      - name: Link the camera application in Release
-        working-directory: examples/native-camera
-        run: cargo run --locked --manifest-path ../../Cargo.toml -p cli -- build ios --ios-simulator
+      - name: Build CLI
+        run: cargo build --locked -p cli
+      - name: Build iOS simulator examples
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          ./target/debug/impasto --project examples/gallery-solid build ios --ios-simulator --debug
+          ./target/debug/impasto --project examples/native-camera build ios --ios-simulator --debug
+      - name: Link native-camera in Release
+        if: github.event_name != 'pull_request'
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: ./target/debug/impasto --project examples/native-camera build ios --ios-simulator
 
   android:
     name: Android APK build and lint
@@ -132,38 +146,22 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: enable pnpm
-        run: corepack enable && corepack prepare pnpm@9.15.9 --activate
+      - uses: gradle/actions/setup-gradle@v4
       - uses: extractions/setup-just@v2
-      - name: Set up Android SDK tools
-        uses: android-actions/setup-android@v4
+      - uses: android-actions/setup-android@v4
       - name: Prepare Android SDK and NDK
         run: |
-          sdkmanager 'platforms;android-35' "ndk;$ANDROID_NDK_VERSION"
+          if [[ ! -d "$ANDROID_HOME/platforms/android-35" || ! -d "$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" ]]; then
+            sdkmanager 'platforms;android-35' "ndk;$ANDROID_NDK_VERSION"
+          fi
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
       - name: Build and lint Android APK
         run: |
           just android-build-check
           crates/embedder/android/apk/gradlew -p packages/camera/android :assembleDebug
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: failure()
         with:
-          name: android-check-results
-          path: |
-            crates/embedder/android/apk/app/build/outputs/apk/debug/app-debug.apk
-            crates/embedder/android/apk/app/build/reports/lint-results-debug.*
-
-  solid:
-    name: solid
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: extractions/setup-just@v2
-      - name: QuickJS framework and Gallery tests
-        run: just solid solid-app
+          name: android-lint-reports
+          path: crates/embedder/android/apk/app/build/reports/lint-results-debug.*
+          if-no-files-found: ignore
