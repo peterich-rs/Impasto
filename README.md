@@ -143,7 +143,6 @@ cargo test -p raster
 - [wgpu 渲染管线](docs/wgpu-rendering-pipeline.md) — 渲染与排版设计、平台合成和验收路径
 - [iOS 构建与 UIKit 嵌入](crates/embedder/ios/README.md) — `[ios]` 配置、签名归档、XCFramework 与 Swift 插件
 - [移动端验收应用](examples/android-acceptance/README.md) — Android / iOS 深链、恢复、权限与原生 Fragment 验收流程
-- [Flutter 性能对照参考](tools/android-flutter-reference/README.md) — Android 行情参考应用的构建与回放
 - [AGENTS.md](AGENTS.md) — 目标架构分工与仓库约定
 
 ## 许可证

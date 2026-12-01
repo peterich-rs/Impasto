@@ -6,71 +6,21 @@ logo := root / "crates/embedder/macos/assets"
 default:
     @just --list
 
-# Same gate as the Linux clippy job in `.github/workflows/check.yml`.
+# ---- Checks ----
+
+fmt-check:
+    cargo fmt --all -- --check
+
+# Same gate as the Linux lint job in `.github/workflows/check.yml`.
 clippy:
-    cargo clippy --manifest-path "{{root}}/Cargo.toml" --workspace --exclude embedder-macos --all-targets -- -D warnings
-
-check: style-check boundaries clippy test solid standard-check
-    @echo "check ok"
-
-raster-golden:
-    IMPASTO_TEST_GPU=1 cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p raster --lib -- golden:: --test-threads=1
-
-raster-golden-update:
-    IMPASTO_TEST_GPU=1 IMPASTO_GOLDEN_UPDATE=1 cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p raster --lib -- golden::matrix_ --test-threads=1
-
-bench-smoke:
-    IMPASTO_TEST_GPU=1 cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p raster --features bench-alloc --lib -- mega::smoke --test-threads=1
-
-bench-micro:
-    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p raster --lib --release --features bench-alloc -- tests::micro:: --ignored --nocapture --test-threads=1
-
-bench-mega:
-    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p raster --lib --release --features bench-alloc -- tests::mega:: --ignored --nocapture --test-threads=1
-
-bench: bench-micro
-
-bench-wave:
-    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p raster --lib --release --features bench-alloc -- tests::micro::wave:: --ignored --nocapture --test-threads=1
-
-bench-compare *args:
-    python3 "{{root}}/tools/bench-compare.py" --budgets "{{root}}/tools/raster-bench-budgets.json" {{args}}
-
-studio-dist:
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- pack "{{root}}/examples/workflow-studio/src/main.tsx" "{{root}}/examples/workflow-studio/dist/main.js"
-
-studio-host: studio-dist
-    cargo run --manifest-path "{{root}}/Cargo.toml" -p embedder-macos -- --title "Kinetix Studio" --width 1440 --height 900 --js "{{root}}/examples/workflow-studio/dist/main.js" "{{root}}/examples/workflow-studio/assets"
-
-bench-app-smoke:
-    IMPASTO_TEST_GPU=1 cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p testing --features headless-gpu -- app_bench::gpu_tests::app_bench_smoke --test-threads=1
-
-bench-app:
-    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p testing --release --features headless-gpu -- app_bench::gpu_tests::e2e_ --ignored --nocapture --test-threads=1
-
-test:
-    cargo test --manifest-path "{{root}}/Cargo.toml" --workspace
-
-# CRAP and duplicate-form reports for the native product crates, then a
-# warning-free cargo check. crapper and dryer must be on PATH. CRAP reads
-# whatever `just coverage` last wrote; it does not rerun tests.
-quality:
-    crapper --use-existing-coverage engine raster embedder
-    dryer --threshold 0.8 crates/engine/src crates/raster/src crates/embedder
-    RUSTFLAGS="-D warnings" cargo check --manifest-path "{{root}}/Cargo.toml" --workspace
-
-coverage:
-    cargo llvm-cov --manifest-path "{{root}}/Cargo.toml" --lcov --output-path "{{root}}/target/coverage/rust/lcov.info" --workspace
+    cargo clippy --locked --manifest-path "{{root}}/Cargo.toml" --workspace --exclude embedder-macos --all-targets -- -D warnings
 
 gen:
-    cargo run -p engine --bin style-types -- --root "{{root}}"
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p engine --bin style-types -- --root "{{root}}"
 
 # Fail when generated style types or the utility list drift.
 style-check:
-    cargo run -p engine --bin style-types -- --check --root "{{root}}"
-
-solid:
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- test --framework
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p engine --bin style-types -- --check --root "{{root}}"
 
 boundaries:
     python3 "{{root}}/tools/check-javascript-boundaries.py"
@@ -79,12 +29,34 @@ standard-check:
     cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p javascript --test standard_contract
     cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- analyze --standard
 
+check: fmt-check style-check boundaries clippy test solid standard-check
+    @echo "check ok"
+
+# ---- Tests ----
+
+test:
+    cargo test --locked --manifest-path "{{root}}/Cargo.toml" --workspace
+
+solid:
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- test --framework
+
 solid-app: gallery-dist
     cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/gallery-solid" test
 
 gallery-tests: gallery-dist
     cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p engine --features gallery-tests js::tests::gallery_tests
     cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p cli --bin impasto gallery_patch -- --ignored
+
+raster-golden:
+    IMPASTO_TEST_GPU=1 cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p raster --lib -- golden:: --test-threads=1
+
+raster-golden-update:
+    IMPASTO_TEST_GPU=1 IMPASTO_GOLDEN_UPDATE=1 cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p raster --lib -- golden::matrix_ --test-threads=1
+
+coverage:
+    cargo llvm-cov --manifest-path "{{root}}/Cargo.toml" --lcov --output-path "{{root}}/target/coverage/rust/lcov.info" --workspace
+
+# ---- Examples & Desktop ----
 
 # Build the standalone Gallery ESM for the example workflow.
 gallery-dist:
@@ -93,7 +65,27 @@ gallery-dist:
 host: gallery-dist
     cargo run --manifest-path "{{root}}/Cargo.toml" -p embedder-macos -- --title "Impasto Gallery" --js "{{root}}/examples/gallery-solid/dist/quotes.js" "{{logo}}"
 
-host-js: host
+studio-dist:
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- pack "{{root}}/examples/workflow-studio/src/main.tsx" "{{root}}/examples/workflow-studio/dist/main.js"
+
+studio-host: studio-dist
+    cargo run --manifest-path "{{root}}/Cargo.toml" -p embedder-macos -- --title "Kinetix Studio" --width 1440 --height 900 --js "{{root}}/examples/workflow-studio/dist/main.js" "{{root}}/examples/workflow-studio/assets"
+
+# Check the standalone macOS DevTools client and its generated native bindings.
+devtools-desktop:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    app="{{root}}/examples/devtools-desktop"
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "$app" sync --platform macos
+    CARGO_TARGET_DIR="{{root}}/target/devtools-core" cargo clippy --manifest-path "$app/rust/Cargo.toml" --config "$app/.impasto/cargo/.cargo/config.toml" --config "$app/.impasto/cargo/Cargo.toml" --all-targets -- -D warnings
+    CARGO_TARGET_DIR="{{root}}/target/devtools-core" cargo test --manifest-path "$app/rust/Cargo.toml" --config "$app/.impasto/cargo/.cargo/config.toml" --config "$app/.impasto/cargo/Cargo.toml"
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "$app" analyze --platform macos --deny-warnings
+
+# Relocatable CLI, framework sources and pinned native TypeScript.
+cli-dist:
+    cargo run --locked --release --manifest-path "{{root}}/Cargo.toml" -p cli -- sdk-dist "{{root}}/target/cli-dist"
+
+# ---- Mobile ----
 
 ios-build-check:
     cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/gallery-solid" build ios --ios-simulator --debug
@@ -145,21 +137,3 @@ android-device-test:
 # Release APK. Gradle runs cargo build --release. Signed with the debug keystore.
 android-release:
     "{{root}}/crates/embedder/android/apk/gradlew" -p "{{root}}/crates/embedder/android/apk" -PimpastoLocalSigning=true :app:assembleRelease
-
-# Relocatable CLI, framework sources and pinned native TypeScript.
-cli-dist:
-    cargo run --locked --release --manifest-path "{{root}}/Cargo.toml" -p cli -- sdk-dist "{{root}}/target/cli-dist"
-
-# Identical gallery click and wheel scenarios before/after the native toolchain.
-toolchain-baseline *args: gallery-dist
-    python3 "{{root}}/tools/toolchain-baseline.py" {{args}}
-
-# Check the standalone macOS DevTools client and its generated native bindings.
-devtools-desktop:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    app="{{root}}/examples/devtools-desktop"
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "$app" sync --platform macos
-    CARGO_TARGET_DIR="{{root}}/target/devtools-core" cargo clippy --manifest-path "$app/rust/Cargo.toml" --config "$app/.impasto/cargo/.cargo/config.toml" --config "$app/.impasto/cargo/Cargo.toml" --all-targets -- -D warnings
-    CARGO_TARGET_DIR="{{root}}/target/devtools-core" cargo test --manifest-path "$app/rust/Cargo.toml" --config "$app/.impasto/cargo/.cargo/config.toml" --config "$app/.impasto/cargo/Cargo.toml"
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "$app" analyze --platform macos --deny-warnings
