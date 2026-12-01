@@ -79,10 +79,13 @@ object WebViewPlugin {
                     try {
                         session.install()
                         sessions[next] = session
-                        request.resolveJson(
+                        val result =
                             JSONObject()
                                 .fields("id" to next, "bridgeAvailable" to session.bridgeAvailable)
-                        )
+                        if (!request.resolveJson(result)) {
+                            sessions.remove(next)
+                            session.close()
+                        }
                     } catch (e: RuntimeException) {
                         session.close()
                         request.fail(e.message ?: "WebView setup failed")
@@ -159,8 +162,10 @@ object WebViewPlugin {
             if (options.optBoolean("incognito")) "impasto-private-${UUID.randomUUID()}" else null
         val view = WebView(host.activity)
         val kind = "impasto.webview.$id"
+        private var registered = false
         val bridgeAvailable =
-            origins.isNotEmpty() &&
+            options.optBoolean("javascriptEnabled", true) &&
+                origins.isNotEmpty() &&
                 WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
         val handler = Handler(Looper.getMainLooper())
         val decisions = NavigationDecisions()
@@ -290,7 +295,8 @@ object WebViewPlugin {
                             )
                     }
                 }
-            check(host.view.registerPlatformView(kind, PlatformViewFactory { view }))
+            registered = host.view.registerPlatformView(kind, PlatformViewFactory { view })
+            check(registered)
             options.text("initialUrl")?.let { if (accept(it)) view.loadUrl(it) }
         }
 
@@ -317,7 +323,7 @@ object WebViewPlugin {
         @SuppressLint("RequiresFeature")
         fun close() {
             invalidateDecision()
-            host.view.unregisterPlatformView(kind)
+            if (registered) host.view.unregisterPlatformView(kind)
             if (bridgeAvailable) WebViewCompat.removeWebMessageListener(view, "impastoBridge")
             view.stopLoading()
             view.destroy()

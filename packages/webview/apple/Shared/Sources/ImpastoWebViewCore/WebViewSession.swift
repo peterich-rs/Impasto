@@ -19,7 +19,7 @@ package func json(_ value: Any) throws -> String {
 
 private func origin(_ url: URL?) -> String? {
   guard let url, let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme),
-    let host = url.host?.lowercased(), url.user == nil, url.password == nil
+    let host = url.host?.lowercased(), !host.contains("*"), url.user == nil, url.password == nil
   else { return nil }
   let defaultPort = scheme == "https" ? 443 : 80
   let port = url.port.flatMap { $0 == defaultPort ? nil : ":\($0)" } ?? ""
@@ -55,6 +55,9 @@ package final class WebViewSession: NSObject, WKNavigationDelegate, WKScriptMess
   let id: UInt64
   package let view: WKWebView
   package let origins: Set<String>
+  package var bridgeAvailable: Bool {
+    !origins.isEmpty && view.configuration.defaultWebpagePreferences.allowsContentJavaScript
+  }
   package var kind: String { "impasto.webview.\(id)" }
   private var deliver: ((Object) -> Void)?
   private let rules: [Rule]
@@ -93,7 +96,7 @@ package final class WebViewSession: NSObject, WKNavigationDelegate, WKScriptMess
     super.init()
     view.customUserAgent = options["userAgent"] as? String
     view.navigationDelegate = self
-    if !origins.isEmpty {
+    if bridgeAvailable {
       let allowed = try json(Array(origins))
       let script =
         "if (\(allowed).includes(location.origin)) {window.impastoBridge={postMessage(data){window.webkit.messageHandlers.impastoMessage.postMessage(String(data))}};}"

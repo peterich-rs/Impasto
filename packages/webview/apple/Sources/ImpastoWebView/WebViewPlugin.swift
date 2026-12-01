@@ -47,7 +47,11 @@ public final class ImpastoWebViewPlugin: ImpastoPlugin {
         if let text = input["initialUrl"] as? String, let url = URL(string: text) {
           session.load(url, headers: [])
         }
-        request.resolve(try json(["id": next, "bridgeAvailable": !session.origins.isEmpty]))
+        if !request.resolve(try json(["id": id, "bridgeAvailable": session.bridgeAvailable])) {
+          sessions.removeValue(forKey: id)
+          host.unregisterPlatformView(session.kind)
+          session.close()
+        }
       case "getCookies", "setCookie", "clearData":
         Task { @MainActor in
           do { request.resolve(try json(await WebCookies().perform(action, input))) } catch {
@@ -107,7 +111,7 @@ public final class ImpastoWebViewPlugin: ImpastoPlugin {
         case "postMessage":
           guard let target = args["targetOrigin"] as? String,
             let payload = args["payload"] as? String,
-            session.origins.contains(target)
+            session.bridgeAvailable, session.origins.contains(target)
           else { throw InputError.invalid("Target origin is not allowed") }
           session.view.callAsyncJavaScript(
             "window.postMessage(payload,target)",

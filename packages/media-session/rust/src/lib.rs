@@ -156,3 +156,99 @@ impl Drop for Session {
 }
 
 pub fn register(_: &mut PluginRegistrar) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use impasto::os::NativeChannel;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::task::{Context, Poll, Waker};
+
+    fn ready<T>(future: impl Future<Output = T>) -> T {
+        let mut future = pin!(future);
+        let Poll::Ready(result) = future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("the in-process native reply should have completed");
+        };
+        result
+    }
+
+    #[test]
+    fn two_player_resources_receive_ordered_lifecycle_and_independent_release() {
+        let ctx = PluginContext::default();
+        let channel = Arc::new(OnceLock::<NativeChannel>::new());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let endpoint = NativeChannel::new({
+            let calls = Arc::clone(&calls);
+            let channel = Arc::downgrade(&channel);
+            move |request, operation, payload| {
+                let json: Value = serde_json::from_str(payload).unwrap();
+                calls.lock().unwrap().push((operation.to_owned(), json));
+                channel
+                    .upgrade()
+                    .unwrap()
+                    .get()
+                    .unwrap()
+                    .complete(request, Ok(None))
+            }
+        });
+        assert!(channel.set(endpoint.clone()).is_ok());
+        ctx.insert_extension(endpoint);
+        let audio = ready(Session::create(
+            &ctx,
+            "@impasto/audio",
+            PlayerOptions::default(),
+            None,
+        ))
+        .unwrap();
+        let video = ready(Session::create(
+            &ctx,
+            "@impasto/video",
+            PlayerOptions {
+                focus_policy: Some(AudioFocusPolicy::None),
+            },
+            Some("video"),
+        ))
+        .unwrap();
+        assert_ne!(audio.id, video.id);
+        ctx.dispatch_lifecycle(Lifecycle::Paused);
+        ready(audio.command::<()>("pause", Value::Null)).unwrap();
+        drop(video);
+        ctx.dispatch_lifecycle(Lifecycle::Resumed);
+        drop(audio);
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls[1].1["options"]["focusPolicy"], "none");
+        let audio: Vec<_> = calls
+            .iter()
+            .filter(|(name, _)| name.starts_with("@impasto/audio/"))
+            .map(|(name, data)| (name.as_str(), data["value"].as_bool()))
+            .collect();
+        assert_eq!(
+            audio,
+            [
+                ("@impasto/audio/create", None),
+                ("@impasto/audio/suspend", Some(true)),
+                ("@impasto/audio/pause", None),
+                ("@impasto/audio/suspend", Some(false)),
+                ("@impasto/audio/close", None)
+            ]
+        );
+        let video: Vec<_> = calls
+            .iter()
+            .filter(|(name, _)| name.starts_with("@impasto/video/"))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(
+            video,
+            [
+                "@impasto/video/create",
+                "@impasto/video/suspend",
+                "@impasto/video/close"
+            ]
+        );
+    }
+}
