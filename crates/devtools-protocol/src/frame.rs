@@ -130,6 +130,14 @@ pub struct FrameRecord {
     pub atlas_misses: u32,
     pub atlas_evictions: u32,
     pub atlas_bytes: u64,
+    #[serde(default)]
+    pub external_direct_import: u64,
+    #[serde(default)]
+    pub external_gpu_convert: u64,
+    #[serde(default)]
+    pub external_cpu_readback: u64,
+    #[serde(default)]
+    pub external_rejected: u64,
     pub image_resident_bytes: u64,
     pub offscreen_peak_bytes: u64,
     pub offscreen_passes: u32,

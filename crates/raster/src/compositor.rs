@@ -636,6 +636,13 @@ impl<'a> ImageSource<'a> {
         }
     }
 
+    fn transform_bits(self) -> u32 {
+        match self {
+            Self::External(image) => image.geometry.transform.to_bits(),
+            Self::Pooled(_) => 0,
+        }
+    }
+
     fn premultiplied_srgb(self) -> bool {
         matches!(self, Self::External(image) if image.premultiplied_srgb)
     }

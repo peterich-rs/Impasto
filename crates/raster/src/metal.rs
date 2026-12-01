@@ -1,4 +1,4 @@
-//! Metal interop for UIKit transactions and producer-owned textures.
+//! Metal interop for Apple window transactions and producer-owned textures.
 
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
@@ -220,7 +220,7 @@ impl Rasterizer {
     /// writing it before import and keep its backing storage stable until release.
     #[expect(
         unsafe_code,
-        reason = "the iOS producer hands over a live Metal texture"
+        reason = "the Apple producer hands over a live Metal texture"
     )]
     pub unsafe fn import_metal_texture(
         &self,
@@ -237,26 +237,105 @@ impl Rasterizer {
         }
         // SAFETY: the caller retains the texture through this call. Acquire our own retain.
         let texture = unsafe { Retained::retain(texture.cast::<Texture>().cast_mut()) }?;
-        if !matches_texture(&gpu.device, &texture, pixels)
-            || texture.pixelFormat() != MTLPixelFormat::BGRA8Unorm
-            || !texture.usage().contains(MTLTextureUsage::ShaderRead)
-            || texture.isFramebufferOnly()
-        {
-            return None;
-        }
-        let texture = wrap(
+        let texture = imported_plane(
             &gpu.device,
             texture,
-            &texture_descriptor(
-                pixels,
-                wgpu::TextureFormat::Bgra8Unorm,
-                wgpu::TextureUsages::TEXTURE_BINDING,
-            ),
-            wgpu::TextureUses::RESOURCE,
-            Some(Box::new(release)),
-        );
-        Some(GpuImage::from_metal(texture, pixels, device.generation))
+            pixels,
+            MTLPixelFormat::BGRA8Unorm,
+            wgpu::TextureFormat::Bgra8Unorm,
+            Box::new(release),
+        )?;
+        Some(GpuImage::from_metal(
+            texture,
+            pixels,
+            device.generation,
+            None,
+        ))
     }
+
+    /// Imports immutable Core Video luma and chroma planes and retains both leases
+    /// independently through their final GPU use.
+    pub fn import_metal_planes(
+        &self,
+        luma: &impasto::MetalTexture,
+        chroma: &impasto::MetalNv12Chroma,
+        size: [u32; 2],
+    ) -> Option<GpuImage> {
+        let device = self.device.as_ref()?;
+        let gpu = &device.gpu;
+        let pixels = PixelSize::new(size[0], size[1]);
+        check_size(gpu, pixels).ok()?;
+        if gpu.is_lost() {
+            return None;
+        }
+        let plane = |lease: &impasto::MetalTexture, size, native, format| {
+            let lease = lease.clone();
+            // SAFETY: MetalTexture owns a retain on the native texture and its backing.
+            #[expect(unsafe_code, reason = "retaining the producer-owned Metal texture")]
+            let texture = unsafe { Retained::retain(lease.as_ptr().cast::<Texture>().cast_mut()) }?;
+            imported_plane(
+                &gpu.device,
+                texture,
+                size,
+                native,
+                format,
+                Box::new(move || drop(lease)),
+            )
+        };
+        let y = plane(
+            luma,
+            pixels,
+            MTLPixelFormat::R8Unorm,
+            wgpu::TextureFormat::R8Unorm,
+        )?;
+        let uv = plane(
+            &chroma.texture,
+            PixelSize::new(size[0].div_ceil(2), size[1].div_ceil(2)),
+            MTLPixelFormat::RG8Unorm,
+            wgpu::TextureFormat::Rg8Unorm,
+        )?;
+        let weights = match chroma.matrix {
+            impasto::YuvMatrix::Bt601 => (0.299, 0.114),
+            impasto::YuvMatrix::Bt709 => (0.2126, 0.0722),
+            impasto::YuvMatrix::Bt2020 => (0.2627, 0.0593),
+        };
+        let conversion =
+            crate::textures::Nv12Planes::conversion(gpu, weights, !chroma.full_range, [0.0; 2])
+                .ok()?;
+        Some(GpuImage::from_metal(
+            y,
+            pixels,
+            device.generation,
+            Some(crate::textures::Nv12Planes {
+                chroma: uv.create_view(&Default::default()),
+                conversion,
+            }),
+        ))
+    }
+}
+
+fn imported_plane(
+    device: &wgpu::Device,
+    texture: Retained<Texture>,
+    pixels: PixelSize,
+    native: MTLPixelFormat,
+    format: wgpu::TextureFormat,
+    release: wgpu::hal::DropCallback,
+) -> Option<wgpu::Texture> {
+    if !matches_texture(device, &texture, pixels)
+        || texture.pixelFormat() != native
+        || !texture.usage().contains(MTLTextureUsage::ShaderRead)
+        || texture.isFramebufferOnly()
+    {
+        return None;
+    }
+    Some(wrap(
+        device,
+        texture,
+        &texture_descriptor(pixels, format, wgpu::TextureUsages::TEXTURE_BINDING),
+        wgpu::TextureUses::RESOURCE,
+        Some(release),
+    ))
 }
 
 #[expect(

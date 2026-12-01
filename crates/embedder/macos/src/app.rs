@@ -375,7 +375,7 @@ define_class!(
         }
 
         #[unsafe(method_id(accessibilityChildren))]
-        fn accessibility_children(&self) -> Retained<NSArray<crate::a11y::A11yNode>> {
+        fn accessibility_children(&self) -> Retained<NSArray<AnyObject>> {
             self.ivars().accessibility.queried();
             self.ivars().a11y.root_children()
         }
@@ -453,6 +453,7 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
+            if let Some(window) = self.window() { window.makeFirstResponder(Some(self)); }
             self.enqueue(Phase::Down, event, Button::Primary);
         }
 
@@ -748,6 +749,7 @@ struct HostState {
     /// `--url` at process start. `set_launch_url` does not overwrite this copy.
     initial_url: Option<String>,
     native: RefCell<Option<crate::native::Host>>,
+    compositor: Option<Arc<crate::compositor::Compositor>>,
     accessibility: AccessibilitySubscription,
     detached: Cell<bool>,
     launched: Cell<bool>,
@@ -907,6 +909,9 @@ define_class!(
 
 impl Host {
     fn detach(&self) {
+        if let Some(compositor) = &self.ivars().compositor {
+            compositor.close();
+        }
         let state = self.ivars();
         if !state.detached.replace(true) {
             let native = state.native.borrow_mut().take();
@@ -978,6 +983,9 @@ impl Host {
         layer.setContentsScale(scale);
         layer.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), size));
         layer.setDrawableSize(CGSize::new(size.width * scale, size.height * scale));
+        if let Some(native) = self.ivars().native.borrow().as_ref() {
+            native.drawable_resized();
+        }
         size
     }
 
@@ -1152,6 +1160,7 @@ fn command_key(selector: &str) -> Option<engine::session::KeyPress> {
 }
 
 struct MacServices {
+    platform_views: bool,
     app_display_name: Option<String>,
     font: Vec<u8>,
     ime_view: Arc<AtomicPtr<c_void>>,
@@ -1170,6 +1179,10 @@ fn load_source_map(script: &str) -> Option<Arc<String>> {
 }
 
 impl Services for MacServices {
+    fn semantics_include_platform_views(&self) -> bool {
+        self.platform_views
+    }
+
     fn app_display_name(&self) -> Option<&str> {
         self.app_display_name.as_deref()
     }
@@ -1384,10 +1397,13 @@ pub fn run(
         std::fs::create_dir_all(&dir).ok()?;
         Some(dir)
     }
+    let compositor = native.compositor();
+    let render_compositor = compositor.clone();
     let boot = Boot {
         font_family: FONT_FAMILY.to_string(),
         launch: embedder_launch,
         services: Box::new(MacServices {
+            platform_views: compositor.is_some(),
             app_display_name: crate::window::bundled_app_name(),
             font: font.to_vec(),
             ime_view: Arc::clone(&ime_view),
@@ -1425,6 +1441,7 @@ pub fn run(
                 raster,
                 target,
                 dump_for_surface.clone(),
+                render_compositor.clone(),
                 Arc::clone(&exit_for_surface),
             )?))
         }),
@@ -1513,6 +1530,11 @@ pub fn run(
     let backing: &CALayer = layer.as_ref();
     view.setLayer(Some(backing));
     window.setContentView(Some(&*view));
+    if let Some(compositor) = &compositor {
+        compositor.attach(link.poster());
+    }
+    crate::native::attach_window(link.poster());
+    native.window_ready(Retained::as_ptr(&view).cast_mut().cast());
 
     let host = Host::new(
         mtm,
@@ -1524,6 +1546,7 @@ pub fn run(
             link,
             initial_url,
             native: RefCell::new(Some(native)),
+            compositor,
             accessibility: view.ivars().accessibility.clone(),
             detached: Cell::new(false),
             launched: Cell::new(false),
@@ -1658,6 +1681,7 @@ impl embedder::ImageDecoder for PngDecoder {
 
 fn image_handle(source: &str, rgba: crate::pixels::Rgba) -> embedder::ImageHandle {
     embedder::ImageHandle {
+        geometry: Default::default(),
         source: Arc::from(source),
         generation: 0,
         size: [rgba.width, rgba.height],

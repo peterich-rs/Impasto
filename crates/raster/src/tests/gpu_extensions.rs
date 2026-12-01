@@ -81,6 +81,7 @@ fn shader_effect_composites_inputs_and_degrades_on_error() {
     raster
         .submit_layers(&scene, 1.0, |source| {
             (source == "blue").then_some(crate::ImagePixels {
+                geometry: Default::default(),
                 width: 1,
                 height: 1,
                 rgba: &[0, 0, 255, 255],

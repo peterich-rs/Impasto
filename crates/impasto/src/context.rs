@@ -126,7 +126,7 @@ type Signal<T> = Mutex<Listeners<T>>;
 
 /// Keeps a window event handler registered until dropped.
 #[must_use]
-pub struct Subscription(Option<Box<dyn FnOnce() + Send + Sync>>);
+pub struct Subscription(pub(crate) Option<Box<dyn FnOnce() + Send + Sync>>);
 
 impl Drop for Subscription {
     fn drop(&mut self) {
@@ -208,6 +208,7 @@ pub struct PluginContext {
     extensions: Arc<Mutex<Extensions>>,
     diagnostics: Option<Arc<dyn DiagnosticsSink>>,
     textures: ExternalTextureRegistry,
+    images: crate::image::ImageRegistry,
     #[cfg(target_os = "android")]
     pub(crate) android: Option<crate::os::android::AndroidContext>,
 }
@@ -333,6 +334,16 @@ impl PluginContext {
         subscribe(&self.window_changes, Arc::new(move |key| handler(&key)))
     }
 
+    #[doc(hidden)]
+    pub fn with_images(mut self, images: crate::image::ImageRegistry) -> Self {
+        self.images = images;
+        self
+    }
+
+    pub fn images(&self) -> &crate::image::ImageRegistry {
+        &self.images
+    }
+
     pub fn with_textures(mut self, textures: ExternalTextureRegistry) -> Self {
         self.textures = textures;
         self
@@ -413,6 +424,7 @@ impl PluginContext {
             for handler in lifecycle.into_values() {
                 handler(event);
             }
+            self.images.close();
             self.textures.close();
             self.runtime.close();
             let values = {

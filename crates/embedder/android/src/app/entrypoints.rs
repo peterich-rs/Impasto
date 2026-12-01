@@ -290,6 +290,62 @@ fn valid_texture_name(name: &str) -> bool {
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
+pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSupportsHardwareTextures<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JObject<'local>,
+    handle: jlong,
+) -> jboolean {
+    host(handle).is_some_and(|host| {
+        host.bridge
+            .hardware_buffers
+            .load(std::sync::atomic::Ordering::Acquire)
+    })
+}
+
+fn texture_geometry(bits: jint, aspect: f32) -> Option<impasto::FrameGeometry> {
+    let geometry = impasto::FrameGeometry {
+        transform: impasto::SurfaceTransform::from_bits(u32::try_from(bits).ok()?)?,
+        pixel_aspect_ratio: aspect,
+    };
+    geometry.is_valid().then_some(geometry)
+}
+
+#[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
+pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeTextureGeometry<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JObject<'local>,
+    handle: jlong,
+    name: JString<'local>,
+    bits: jint,
+    aspect: f32,
+) {
+    with_env(&mut env, |env| {
+        if let (Some(host), Some(name), Some(geometry)) = (
+            host(handle),
+            java_string(env, &name)?.filter(|s| valid_texture_name(s)),
+            texture_geometry(bits, aspect),
+        ) {
+            host.link.post(Command::ExternalTextureGeometry {
+                source: format!("external:{name}"),
+                geometry,
+            });
+        }
+        Ok(())
+    });
+}
+
+#[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
+pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeTextureRejected<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JObject<'local>,
+    handle: jlong,
+) {
+    if let Some(host) = host(handle) {
+        host.link.post(Command::ExternalTextureRejected);
+    }
+}
+
+#[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeHardwareTexture<'local>(
     mut env: EnvUnowned<'local>,
     _class: JObject<'local>,
@@ -298,6 +354,8 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeHardwareTexture<
     width: jint,
     height: jint,
     image: JObject<'local>,
+    bits: jint,
+    aspect: f32,
 ) -> jboolean {
     with_env(&mut env, |env| {
         let Some(host) = host(handle) else {
@@ -309,7 +367,10 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeHardwareTexture<
         let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
             return Ok(false);
         };
-        if image.is_null() || !(1..=2_073_600).contains(&(u64::from(width) * u64::from(height))) {
+        let Some(geometry) = texture_geometry(bits, aspect) else {
+            return Ok(false);
+        };
+        if image.is_null() || !(1..=4096).contains(&width) || !(1..=4096).contains(&height) {
             return Ok(false);
         }
         let frame = Arc::new(super::hardware_frame::HardwareFrame::new(
@@ -319,7 +380,11 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeHardwareTexture<
         ));
         host.link.post(Command::ExternalGpuTexture {
             source: format!("external:{name}"),
-            frame: Some(Box::new(move |raster| frame.image(raster))),
+            frame: Some(Box::new(move |raster| {
+                let mut img = frame.image(raster)?;
+                img.geometry = geometry;
+                Some(img)
+            })),
         });
         Ok(true)
     })
@@ -334,6 +399,8 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeExternalTexture<
     width: jint,
     height: jint,
     bytes: jni::objects::JByteArray<'local>,
+    bits: jint,
+    aspect: f32,
 ) {
     with_env(&mut env, |env| {
         let Some(host) = host(handle) else {
@@ -355,7 +422,12 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeExternalTexture<
             if !(1..=2_073_600).contains(&count) || bytes.len(env)? as u64 != count * 4 {
                 return Ok(());
             }
+            let Some(geometry) = texture_geometry(bits, aspect) else {
+                return Ok(());
+            };
             Some(embedder::ExternalFrame {
+                geometry,
+                cpu_readback: true,
                 size: [width, height],
                 pixels: env.convert_byte_array(&bytes)?,
             })

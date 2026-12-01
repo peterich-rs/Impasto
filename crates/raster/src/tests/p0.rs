@@ -1265,6 +1265,7 @@ fn scrolling_picture_reuses_rect_image_and_glyph_geometry() {
     let size = PixelSize::new(72, 42);
     let resolve = |_: &str| {
         Some(ImagePixels {
+            geometry: Default::default(),
             width: 1,
             height: 1,
             rgba: &[255, 0, 0, 255],
@@ -1319,6 +1320,7 @@ fn image_runs_preserve_source_order_and_filtering() {
         .submit_layers(&scene, 1.0, |source| {
             let (_, rgba) = images.iter().find(|(name, _)| *name == source)?;
             Some(ImagePixels {
+                geometry: Default::default(),
                 width: 1,
                 height: 1,
                 rgba: rgba.as_slice(),

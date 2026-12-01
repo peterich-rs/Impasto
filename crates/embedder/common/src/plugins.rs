@@ -48,6 +48,7 @@ pub struct PluginServices {
 }
 
 pub(crate) struct WindowBindings {
+    pub(crate) images: impasto::image::ImageRegistry,
     pub(crate) initial_url: Option<String>,
     pub(crate) session: crate::WindowSession,
     pub(crate) restoration: Option<crate::Restoration>,
@@ -172,6 +173,7 @@ pub(crate) fn attach(
         queue.post_plugin_event(event)
     });
     context = context
+        .with_images(bindings.images)
         .with_initial_url(bindings.initial_url)
         .with_window_state(bindings.session, bindings.restoration);
     if let Some(hub) = bindings.diagnostics {
@@ -190,34 +192,7 @@ pub(crate) fn attach(
     if let Some(events) = &services.native_events {
         context.insert_extension(events.clone());
     }
-    let queue = Arc::downgrade(inbox);
-    context = context.with_textures(impasto::ExternalTextureRegistry::new(move |name, frame| {
-        let Some(queue) = queue.upgrade() else {
-            return false;
-        };
-        let source = format!("external:{name}");
-        match frame {
-            #[cfg(target_os = "ios")]
-            Some(impasto::TextureFrame::Metal { texture, fallback }) => {
-                queue.post(Command::ExternalGpuTexture {
-                    source,
-                    frame: Some(metal(texture, fallback)),
-                });
-            }
-            Some(impasto::TextureFrame::Rgba(frame)) => {
-                let frame = Some(crate::ExternalFrame {
-                    size: [frame.width, frame.height],
-                    pixels: frame.pixels,
-                });
-                queue.post(Command::ExternalTexture { source, frame });
-            }
-            None => queue.post(Command::ExternalTexture {
-                source,
-                frame: None,
-            }),
-        }
-        true
-    }));
+    context = context.with_textures(external_textures(inbox));
     #[cfg(target_os = "android")]
     if let Some(android) = services.android {
         context = context.with_android(android);
@@ -237,32 +212,76 @@ pub(crate) fn attach(
     Ok((registry, Some(session)))
 }
 
+pub(crate) fn external_textures(inbox: &Arc<Inbox>) -> impasto::ExternalTextureRegistry {
+    let queue = Arc::downgrade(inbox);
+    impasto::ExternalTextureRegistry::new(move |name, frame| {
+        let Some(queue) = queue.upgrade() else {
+            return false;
+        };
+        let source = format!("external:{name}");
+        match frame {
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            impasto::ExternalTextureOp::Publish(impasto::TextureFrame::Metal {
+                texture,
+                chroma,
+                size,
+                geometry,
+            }) => {
+                queue.post(Command::ExternalGpuTexture {
+                    source,
+                    frame: Some(metal_frame(texture, chroma, size, geometry, false)),
+                });
+            }
+            impasto::ExternalTextureOp::Publish(impasto::TextureFrame::Rgba(frame)) => {
+                let frame = Some(crate::ExternalFrame {
+                    cpu_readback: false,
+                    size: [frame.width, frame.height],
+                    pixels: frame.pixels,
+                    geometry: frame.geometry,
+                });
+                queue.post(Command::ExternalTexture { source, frame });
+            }
+            impasto::ExternalTextureOp::UpdateGeometry(geometry) => {
+                queue.post(Command::ExternalTextureGeometry { source, geometry })
+            }
+            impasto::ExternalTextureOp::Clear => queue.post(Command::ExternalTexture {
+                source,
+                frame: None,
+            }),
+        }
+        true
+    })
+}
+
 fn plugin_error(error: impl std::fmt::Display) -> BootError {
     BootError::Platform(error.to_string())
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "macos"))]
 #[expect(
     unsafe_code,
-    reason = "the platform frame owns a finished and immutable Metal texture"
+    reason = "the SDK retains immutable Metal textures until the HAL release"
 )]
-fn metal(
+pub fn metal_frame(
     texture: impasto::MetalTexture,
-    fallback: impasto::ExternalFrame,
+    chroma: Option<impasto::MetalNv12Chroma>,
+    size: [u32; 2],
+    geometry: impasto::FrameGeometry,
+    converted: bool,
 ) -> crate::ImportExternalFrame {
     Box::new(move |raster| {
-        let lease = texture.clone();
-        let size = [fallback.width, fallback.height];
-        // SAFETY: the SDK constructor requires a ready texture whose backing
-        // storage remains immutable. The HAL callback holds its lease.
-        unsafe { raster.import_metal_texture(texture.as_ptr(), size, move || drop(lease)) }.or_else(
-            || {
-                raster.texture_factory()?.upload_rgba(
-                    fallback.width,
-                    fallback.height,
-                    &fallback.pixels,
-                )
-            },
-        )
+        let mut image = if let Some(chroma) = &chroma {
+            raster.import_metal_planes(&texture, chroma, size)
+        } else {
+            let lease = texture.clone();
+            // SAFETY: the SDK constructor requires an immutable, retained Metal texture.
+            unsafe { raster.import_metal_texture(texture.as_ptr(), size, move || drop(lease)) }
+        }?;
+        image.geometry = geometry;
+        if converted {
+            image.upload.external_direct_import = 0;
+            image.upload.external_gpu_convert = 1;
+        }
+        Some(image)
     })
 }

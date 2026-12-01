@@ -1,6 +1,10 @@
 //! Shared platform host. The platform thread posts commands. The render thread owns
 //! the raster, the session, and the surface.
 
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+mod apple_frame;
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+pub use apple_frame::NativeMetalFrame;
 mod command;
 #[cfg(debug_assertions)]
 pub mod dev_channel;
@@ -12,7 +16,9 @@ mod images;
 mod ime;
 mod input;
 mod log_sub;
+mod platform_views;
 mod plugins;
+pub use platform_views::platform_views_value;
 mod present;
 mod ptr;
 mod queue;
@@ -52,6 +58,8 @@ pub use impasto::os::android::AndroidContext;
 pub use impasto::{AppPaths, Register as PluginRegister};
 pub use log_sub::install as install_log;
 pub use log_sub::{log_filter_text, set_log_targets};
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+pub use plugins::metal_frame;
 pub use plugins::{PluginServices, install_bundled_plugins, install_plugins};
 pub use present::{AfterPresent, after_present};
 pub use ptr::NativePtr;

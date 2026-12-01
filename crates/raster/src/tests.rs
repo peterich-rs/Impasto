@@ -231,6 +231,7 @@ fn nine_slice_retains_corners_and_rejects_overlapping_source_edges() {
     let pixels = [red, green, blue].concat();
     let resolve = |_: &str| {
         Some(ImagePixels {
+            geometry: Default::default(),
             width: 3,
             height: 1,
             rgba: &pixels,
@@ -372,6 +373,7 @@ fn frames_reuse_glyphs_and_reject_uploads_from_another_device() {
     replacement
         .submit_layers(&scene, 1.0, |_| {
             Some(ImagePixels {
+                geometry: Default::default(),
                 width: 1,
                 height: 1,
                 rgba: &[0, 255, 0, 255],
@@ -415,6 +417,7 @@ fn odd_image_mips_average_linear_premultiplied_texels() {
     raster
         .submit_layers(&scene, 1.0, |_| {
             Some(ImagePixels {
+                geometry: Default::default(),
                 width: SIDE,
                 height: SIDE,
                 rgba: image.as_flattened(),
@@ -452,6 +455,7 @@ fn three_texel_mip_keeps_the_two_edge_texels() {
     raster
         .submit_layers(&scene, 1.0, |_| {
             Some(ImagePixels {
+                geometry: Default::default(),
                 width: 192,
                 height: 1,
                 rgba: pixels.as_flattened(),
@@ -524,6 +528,7 @@ fn staged_texture_replacements_are_published_only_after_valid_submission() {
     raster
         .submit_layers(&scene, 1.0, |_| {
             Some(ImagePixels {
+                geometry: Default::default(),
                 width: 1,
                 height: 1,
                 rgba: &[255, 0, 0, 255],
@@ -760,4 +765,181 @@ fn analytic_canvas_strokes_keep_dash_gaps_and_join_coverage_inside_a_rounded_cli
         alpha(32, 30)
     );
     assert_eq!(alpha(38, 31), 0, "outside the miter");
+}
+
+/// Each source quadrant has a unique color, so clockwise rotation and a
+/// mirror performed in display coordinates can be checked independently.
+#[test]
+fn paused_external_texture_geometry_reuses_pixels_across_all_content_modes() {
+    use impasto::{FrameGeometry, Rotation, SurfaceTransform};
+
+    let Some(mut raster) = headless(FontLibrary::new()) else {
+        return;
+    };
+    let colors = [
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255; 4],
+    ];
+    let texels: Vec<u8> = (0..32 * 16)
+        .flat_map(|index| colors[usize::from(index % 32 >= 16) + 2 * usize::from(index / 32 >= 8)])
+        .collect();
+    let name = "external:paused";
+    let mut image = raster
+        .texture_factory()
+        .unwrap()
+        .upload_rgba(32, 16, &texels)
+        .unwrap();
+    let mut source_bytes = 0;
+    for (generation, mode) in [ContentMode::Fill, ContentMode::Fit, ContentMode::Crop]
+        .into_iter()
+        .enumerate()
+    {
+        let scene = tree(
+            generation as u64 + 1,
+            [Command::Image {
+                x: 0.0,
+                y: 0.0,
+                w: 48.0,
+                h: 48.0,
+                source: Arc::from(name),
+                mode,
+                required: true,
+            }],
+        );
+        for turns in 0..4 {
+            for flip_x in [false, true] {
+                for flip_y in [false, true] {
+                    let geometry = FrameGeometry {
+                        transform: SurfaceTransform {
+                            rotation: Rotation::from_quarter_turns(turns),
+                            flip_x,
+                            flip_y,
+                        },
+                        pixel_aspect_ratio: 1.5,
+                    };
+                    if source_bytes == 0 {
+                        image.geometry = geometry;
+                        raster.install_uploaded(name, &image);
+                    } else {
+                        raster.update_texture_geometry(name, geometry);
+                    }
+                    raster.submit_layers(&scene, 1.0, |_| None).unwrap();
+                    source_bytes += raster.submit_stats().image_upload.source_bytes;
+                    let output = raster.render_rgba(PixelSize::new(48, 48)).unwrap();
+                    let (mut w, mut h) = if turns % 2 == 0 {
+                        (48.0_f32, 16.0_f32)
+                    } else {
+                        (16., 48.)
+                    };
+                    if mode == ContentMode::Fill {
+                        (w, h) = (48., 48.);
+                    } else if mode == ContentMode::Crop {
+                        let scale = 48. / w.min(h);
+                        w *= scale;
+                        h *= scale;
+                    }
+                    // Source TL, TR, BL, BR in clockwise order after each turn.
+                    let ordered =
+                        [[0, 1, 2, 3], [2, 0, 3, 1], [3, 2, 1, 0], [1, 3, 0, 2]][turns as usize];
+                    for y in [4, 19, 29, 43] {
+                        for x in [4, 19, 29, 43] {
+                            let px = x as f32 + 0.5 - 24.;
+                            let py = y as f32 + 0.5 - 24.;
+                            let expected = if px.abs() > w / 2. || py.abs() > h / 2. {
+                                [0; 4]
+                            } else {
+                                colors[ordered[usize::from((px > 0.) != flip_x)
+                                    + 2 * usize::from((py > 0.) != flip_y)]]
+                            };
+                            assert_eq!(
+                                pixel(&output, 48, x, y),
+                                expected,
+                                "{mode:?}, {geometry:?} at ({x},{y})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(source_bytes, texels.len() as u64);
+}
+
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "the producer lends real, initialized Metal test textures to the import API"
+)]
+fn metal_nv12_import_samples_both_retained_planes() {
+    use impasto::{MetalNv12Chroma, MetalTexture, YuvMatrix};
+    use wgpu::util::DeviceExt as _;
+
+    let Some(mut raster) = headless(FontLibrary::new()) else {
+        return;
+    };
+    let gpu = &raster.device.as_ref().unwrap().gpu;
+    let plane = |format, width, height, bytes: &[u8]| {
+        let texture = gpu.device.create_texture_with_data(
+            &gpu.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("producer-owned video plane"),
+                size: crate::compositor::extent([width, height]),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::default(),
+            bytes,
+        );
+        gpu.queue.submit([]);
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let pointer = {
+            // SAFETY: this test runs on the initialized Metal backend and reads the handle only.
+            let raw = unsafe { texture.as_hal::<wgpu::hal::api::Metal>() }.unwrap();
+            std::ptr::NonNull::from(raw.raw_handle()).cast()
+        };
+        // SAFETY: the transfer completed and the closure owns the immutable backing.
+        unsafe { MetalTexture::from_raw(pointer, move || drop(texture)) }
+    };
+    let luma = plane(wgpu::TextureFormat::R8Unorm, 4, 2, &[81; 8]);
+    let chroma = MetalNv12Chroma {
+        texture: plane(wgpu::TextureFormat::Rg8Unorm, 2, 1, &[90, 240, 90, 240]),
+        full_range: false,
+        matrix: YuvMatrix::Bt601,
+    };
+    let image = raster
+        .import_metal_planes(&luma, &chroma, [4, 2])
+        .expect("two Metal planes");
+    drop((luma, chroma));
+    raster.install_uploaded("external:nv12", &image);
+    for alias in ["cache:a", "cache:b"] {
+        raster.install_texture_alias(alias, &image);
+    }
+    drop(image);
+    let scene = tree(
+        1,
+        [(0., "cache:a"), (4., "cache:b")].map(|(x, source)| Command::Image {
+            x,
+            y: 0.,
+            w: 4.,
+            h: 2.,
+            source: Arc::from(source),
+            mode: ContentMode::Fill,
+            required: true,
+        }),
+    );
+    raster.submit_layers(&scene, 1., |_| None).unwrap();
+    assert_eq!(raster.submit_stats().image_upload.external_direct_import, 1);
+    let frame = raster.render_rgba(PixelSize::new(8, 2)).unwrap();
+    assert_eq!(pixel(&frame, 8, 6, 1), pixel(&frame, 8, 2, 1));
+    let [r, g, b, a] = pixel(&frame, 8, 2, 1);
+    assert!(r >= 252 && g <= 2 && b <= 2 && a == 255, "{frame:?}");
 }

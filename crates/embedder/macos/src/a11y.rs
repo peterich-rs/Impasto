@@ -288,9 +288,8 @@ define_class!(
         }
 
         #[unsafe(method_id(accessibilityChildren))]
-        fn accessibility_children(&self) -> Option<Retained<NSArray<A11yNode>>> {
-            let children = self.ivars().children.borrow();
-            Some(NSArray::from_retained_slice(children.as_slice()))
+        fn accessibility_children(&self) -> Option<Retained<NSArray<AnyObject>>> {
+            Some(accessible_children(&self.ivars().children.borrow()))
         }
 
         #[unsafe(method(accessibilityPerformPress))]
@@ -353,6 +352,23 @@ impl A11yNode {
         self.ivars().parent.set(parent);
         *self.ivars().children.borrow_mut() = children;
     }
+}
+
+fn accessible_children(nodes: &[Retained<A11yNode>]) -> Retained<NSArray<AnyObject>> {
+    let children: Vec<_> = nodes
+        .iter()
+        .filter_map(|node| {
+            if engine::semantics::SemanticsFlags(node.ivars().flags.get())
+                .contains(engine::semantics::SemanticsFlags::PLATFORM_VIEW)
+            {
+                crate::native::accessibility_view(node.ivars().id.0)
+            } else {
+                let object: &AnyObject = node.as_ref();
+                Some(object.retain())
+            }
+        })
+        .collect();
+    NSArray::from_retained_slice(&children)
 }
 
 /// Main-thread cache of AppKit elements, keyed by [`engine::semantics::SemanticsId`].
@@ -426,9 +442,8 @@ impl A11yHost {
         *self.roots.borrow_mut() = roots;
     }
 
-    pub(crate) fn root_children(&self) -> Retained<NSArray<A11yNode>> {
-        let roots = self.roots.borrow();
-        NSArray::from_retained_slice(roots.as_slice())
+    pub(crate) fn root_children(&self) -> Retained<NSArray<AnyObject>> {
+        accessible_children(&self.roots.borrow())
     }
 }
 

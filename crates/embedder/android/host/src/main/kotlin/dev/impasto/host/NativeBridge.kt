@@ -38,8 +38,11 @@ internal object NativeBridge {
     external fun nativeStartDevelopment(handle: Long, packageName: String): Int
     external fun nativeStopDevelopment(handle: Long)
     external fun nativeDevelopmentFile(handle: Long, revision: Long)
-    external fun nativeHardwareTexture(handle: Long, name: String, width: Int, height: Int, lease: Any): Boolean
-    external fun nativeExternalTexture(handle: Long, name: String, width: Int, height: Int, pixels: ByteArray?)
+    external fun nativeHardwareTexture(handle: Long, name: String, width: Int, height: Int, lease: Any, bits: Int, aspect: Float): Boolean
+    external fun nativeExternalTexture(handle: Long, name: String, width: Int, height: Int, pixels: ByteArray?, bits: Int, aspect: Float)
+    external fun nativeTextureGeometry(handle: Long, name: String, bits: Int, aspect: Float)
+    external fun nativeSupportsHardwareTextures(handle: Long): Boolean
+    external fun nativeTextureRejected(handle: Long)
 
     external fun nativeSessionReady(handle: Long)
 

@@ -16,7 +16,7 @@ fun interface PlatformViewFactory {
     fun dispose(view: View) {}
 }
 
-internal class PlatformViewLayer(context: Context, private val factories: Map<String, PlatformViewFactory>) :
+internal class PlatformViewLayer(context: Context, initial: Map<String, PlatformViewFactory>) :
     FrameLayout(context) {
     private class Mounted(
         val kind: String,
@@ -24,6 +24,18 @@ internal class PlatformViewLayer(context: Context, private val factories: Map<St
         val view: View,
         val clip: FrameLayout,
     )
+
+    private val factories = initial.toMutableMap()
+    fun register(kind: String, factory: PlatformViewFactory): Boolean {
+        if (kind.isEmpty() || kind in factories) return false
+        factories[kind] = factory
+        return true
+    }
+    fun unregister(kind: String) {
+        factories.remove(kind)
+        mounted.filterValues { it.kind == kind }.keys.toList().forEach(::remove)
+        failed.entries.removeAll { it.value == kind }
+    }
 
     private val mounted = mutableMapOf<Long, Mounted>()
     private val failed = mutableMapOf<Long, String>()

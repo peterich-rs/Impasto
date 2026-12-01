@@ -22,6 +22,7 @@ class ExternalTexture internal constructor(
     width: Int,
     height: Int,
     format: Format,
+    hardware: Boolean,
     private val removed: () -> Unit,
 ) : AutoCloseable {
     enum class Format(internal val pixelFormat: Int) {
@@ -30,11 +31,26 @@ class ExternalTexture internal constructor(
     }
 
     private val lock = Any()
+    private var transformBits = 0
+    private var aspect = 1f
+
+    fun setTransform(rotationDeg: Int, flipX: Boolean, flipY: Boolean, pixelAspectRatio: Float = 1f) {
+        require(rotationDeg % 90 == 0 && pixelAspectRatio.isFinite() && pixelAspectRatio > 0)
+        val turns = Math.floorMod(rotationDeg / 90 + (if (flipY) 2 else 0), 4)
+        val bits = turns or (if (flipX != flipY) 4 else 0)
+        synchronized(lock) {
+            if (closed || (bits == transformBits && aspect == pixelAspectRatio)) return
+            transformBits = bits
+            aspect = pixelAspectRatio
+            NativeBridge.nativeTextureGeometry(owner, name, bits, aspect)
+        }
+    }
+
     private var closed = false
     private var reported = false
     private var hardwareFrames = 0
     private var readerClosed = false
-    private val reader = if (Build.VERSION.SDK_INT >= 33) {
+    private val reader = if (hardware && Build.VERSION.SDK_INT >= 33) {
         runCatching { hardwareReader(width, height, format) }.getOrElse { error ->
             Log.d("Impasto", "HardwareBuffer ImageReader unavailable", error)
             ImageReader.newInstance(width, height, format.pixelFormat, 2)
@@ -58,10 +74,18 @@ class ExternalTexture internal constructor(
                     if (leased) return
                 }
                 val area = image.cropRect
+                if (area.width().toLong() * area.height() > 2_073_600L) {
+                    NativeBridge.nativeTextureRejected(owner)
+                    if (!reported) {
+                        reported = true
+                        Log.w("Impasto", "External texture exceeds CPU readback budget")
+                    }
+                    return
+                }
                 val pixels = readPixels(image)
                 synchronized(lock) {
                     if (!closed) {
-                        NativeBridge.nativeExternalTexture(owner, name, area.width(), area.height(), pixels)
+                        NativeBridge.nativeExternalTexture(owner, name, area.width(), area.height(), pixels, transformBits, aspect)
                     }
                 }
             } finally {
@@ -80,7 +104,7 @@ class ExternalTexture internal constructor(
         synchronized(lock) {
             if (closed) return
             closed = true
-            NativeBridge.nativeExternalTexture(owner, name, 0, 0, null)
+            NativeBridge.nativeExternalTexture(owner, name, 0, 0, null, 0, 1f)
         }
         reader.setOnImageAvailableListener(null, null)
         frames.post { closeReaderIfIdle() }
@@ -118,7 +142,7 @@ class ExternalTexture internal constructor(
             if (closed) return false
             val buffer = image.hardwareBuffer ?: return false
             val lease = HardwareFrame(image, buffer)
-            if (NativeBridge.nativeHardwareTexture(owner, name, image.width, image.height, lease)) {
+            if (NativeBridge.nativeHardwareTexture(owner, name, image.width, image.height, lease, transformBits, aspect)) {
                 hardwareFrames++
                 return true
             }

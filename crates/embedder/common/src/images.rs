@@ -1,6 +1,8 @@
 //! Image bytes decoded on `io` and installed on the render thread.
 
+mod aliases;
 pub(crate) mod remote;
+pub(crate) use aliases::AliasIndex;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -9,6 +11,8 @@ use std::time::{Duration, Instant};
 
 /// Producer frame in straight-alpha sRGB RGBA8. The render thread owns the latest frame.
 pub struct ExternalFrame {
+    pub cpu_readback: bool,
+    pub geometry: impasto::FrameGeometry,
     pub size: [u32; 2],
     pub pixels: Vec<u8>,
 }
@@ -17,24 +21,46 @@ pub struct ExternalFrame {
 pub type ImportExternalFrame = Box<dyn Fn(&raster::Rasterizer) -> Option<raster::GpuImage> + Send>;
 
 pub(crate) struct ExternalGpuFrame {
+    pub geometry_override: Option<impasto::FrameGeometry>,
     pub import: ImportExternalFrame,
     pub image: Option<raster::GpuImage>,
+}
+
+impl ExternalGpuFrame {
+    pub fn import(&mut self, raster: &mut raster::Rasterizer) {
+        self.image = (self.import)(raster);
+        if let Some(image) = &mut self.image {
+            if let Some(geometry) = self.geometry_override {
+                image.geometry = geometry;
+            }
+            raster.note_external_upload(std::mem::take(&mut image.upload));
+        } else if raster.texture_factory().is_some() {
+            raster.note_external_rejection();
+        }
+    }
 }
 
 /// Decoded image. `gpu` is set when `io` already uploaded the texture.
 #[derive(Debug)]
 pub struct ImageHandle {
+    pub geometry: impasto::FrameGeometry,
     pub source: Arc<str>,
     pub generation: u64,
     pub size: [u32; 2],
     pub pixels: Arc<[u8]>,
     /// Present blits this. Empty pixels are fine once it is set.
-    pub gpu: Option<raster::GpuImage>,
+    pub gpu: Option<Box<raster::GpuImage>>,
 }
 
 #[derive(Debug)]
 pub enum ImageReady {
     Decoded(ImageHandle),
+    Aliased {
+        source: Arc<str>,
+        generation: u64,
+        target: Arc<str>,
+        keep_alive: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    },
     Missing {
         source: Arc<str>,
         generation: u64,
@@ -50,7 +76,9 @@ impl ImageReady {
     pub(crate) fn source(&self) -> &str {
         match self {
             Self::Decoded(handle) => &handle.source,
-            Self::Missing { source, .. } | Self::Failed { source, .. } => source,
+            Self::Aliased { source, .. }
+            | Self::Missing { source, .. }
+            | Self::Failed { source, .. } => source,
         }
     }
 }
@@ -66,6 +94,9 @@ pub enum ImageError {
 pub struct DecodeTarget([u32; 2]);
 
 impl DecodeTarget {
+    pub(crate) fn pixels(self) -> [u32; 2] {
+        self.0
+    }
     #[expect(
         clippy::cast_possible_truncation,
         reason = "positive bounds are checked and limited before rounding"
@@ -228,6 +259,8 @@ pub fn read_packaged_file(
 
 #[derive(Clone, Debug)]
 pub struct ImageRequest {
+    pub dpr: f32,
+    pub cancel: impasto::CancelToken,
     pub source: Arc<str>,
     pub generation: u64,
     pub scale_bucket: u8,
@@ -290,10 +323,24 @@ pub fn source_log(source: &str) -> String {
     }
 }
 
+struct PendingImage {
+    generation: u64,
+    target: Option<DecodeTarget>,
+    cancel: impasto::CancelToken,
+}
+
+impl Drop for PendingImage {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+type ImageSnapshot = (String, u32, u32, Arc<[u8]>, impasto::FrameGeometry);
+
 /// Render-thread cache. Pending sources are not inserted until [`ImageReady`].
 pub struct ImageCache {
     entries: HashMap<CacheKey, Entry>,
-    pending: HashMap<CacheKey, (u64, Option<DecodeTarget>)>,
+    pending: HashMap<CacheKey, PendingImage>,
     targets: HashMap<Arc<str>, DecodeTarget>,
     failed_upgrades: HashMap<CacheKey, Instant>,
     frame: u64,
@@ -333,10 +380,19 @@ impl ImageCache {
             .collect();
     }
 
+    pub(crate) fn retire(&mut self, source: &str, generation: u64) -> bool {
+        let key = self
+            .pending
+            .iter()
+            .find(|(key, p)| key.source.as_ref() == source && p.generation == generation)
+            .map(|(key, _)| key.clone());
+        key.is_some_and(|key| self.pending.remove(&key).is_some())
+    }
+
     pub(crate) fn accepts(&self, source: &str, generation: u64) -> bool {
         self.pending
             .iter()
-            .any(|(key, (id, _))| key.source.as_ref() == source && *id == generation)
+            .any(|(key, pending)| key.source.as_ref() == source && pending.generation == generation)
     }
 
     pub fn pin_sources<'a>(&mut self, sources: impl IntoIterator<Item = &'a str>, bucket: u8) {
@@ -356,7 +412,7 @@ impl ImageCache {
         &mut self,
         requirements: &[(Arc<str>, bool)],
         bucket: u8,
-    ) -> Vec<(String, u32, u32, Arc<[u8]>)> {
+    ) -> Vec<ImageSnapshot> {
         self.pin_sources(
             requirements.iter().map(|(source, _)| source.as_ref()),
             bucket,
@@ -371,7 +427,7 @@ impl ImageCache {
         &mut self,
         sources: impl IntoIterator<Item = &'a str>,
         bucket: u8,
-    ) -> Vec<(String, u32, u32, Arc<[u8]>)> {
+    ) -> Vec<ImageSnapshot> {
         let mut out = Vec::new();
         for source in sources {
             let key = CacheKey {
@@ -388,6 +444,7 @@ impl ImageCache {
                     handle.size[0],
                     handle.size[1],
                     Arc::clone(&handle.pixels),
+                    handle.geometry,
                 ));
             }
         }
@@ -458,7 +515,17 @@ impl ImageCache {
 
     /// Marks `source` pending and returns the request to send to the IO thread.
     /// A second call while the first is in flight returns `None`.
+    #[cfg(test)]
     pub fn request(&mut self, source: &str, bucket: u8) -> Option<ImageRequest> {
+        self.request_at_scale(source, bucket, f32::from(bucket))
+    }
+
+    pub(crate) fn request_at_scale(
+        &mut self,
+        source: &str,
+        bucket: u8,
+        dpr: f32,
+    ) -> Option<ImageRequest> {
         let key = CacheKey {
             source: Arc::from(source),
             bucket,
@@ -486,8 +553,18 @@ impl ImageCache {
         }
         static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
         let generation = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
-        self.pending.insert(key.clone(), (generation, target));
+        let cancel = impasto::CancelToken::new();
+        self.pending.insert(
+            key.clone(),
+            PendingImage {
+                generation,
+                target,
+                cancel: cancel.clone(),
+            },
+        );
         Some(ImageRequest {
+            dpr,
+            cancel,
             source: key.source,
             generation,
             scale_bucket: bucket,
@@ -500,13 +577,17 @@ impl ImageCache {
     pub fn apply(&mut self, ready: ImageReady) -> Option<String> {
         let (source, generation) = match &ready {
             ImageReady::Decoded(handle) => (Arc::clone(&handle.source), handle.generation),
-            ImageReady::Missing { source, generation }
+            ImageReady::Aliased {
+                source, generation, ..
+            }
+            | ImageReady::Missing { source, generation }
             | ImageReady::Failed {
                 source, generation, ..
             } => (Arc::clone(source), *generation),
         };
-        let (key, target) = self.pending.iter().find_map(|(key, (id, target))| {
-            (key.source == source && *id == generation).then(|| (key.clone(), *target))
+        let (key, target) = self.pending.iter().find_map(|(key, pending)| {
+            (key.source == source && pending.generation == generation)
+                .then(|| (key.clone(), pending.target))
         })?;
         self.pending.remove(&key);
         let upgrading = matches!(self.entries.get(&key), Some(Entry::Ready { .. }));
@@ -517,6 +598,7 @@ impl ImageCache {
             return None;
         }
         match ready {
+            ImageReady::Aliased { .. } => None,
             ImageReady::Decoded(handle) => {
                 if !pixel_count_ok(handle.size) {
                     self.entries
@@ -642,6 +724,24 @@ impl ImageCache {
         }
     }
 
+    pub(crate) fn reload_scheme(&mut self, scheme: &str) -> HashSet<Arc<str>> {
+        let keys: HashSet<_> = self
+            .entries
+            .keys()
+            .chain(self.pending.keys())
+            .filter(|key| {
+                key.source
+                    .split_once(':')
+                    .is_some_and(|(s, _)| s.eq_ignore_ascii_case(scheme))
+            })
+            .map(|key| Arc::clone(&key.source))
+            .collect();
+        for key in &keys {
+            self.reload(key);
+        }
+        keys
+    }
+
     pub fn trim(&mut self) {
         self.entries.clear();
         self.pending.clear();
@@ -703,7 +803,9 @@ pub fn attach_upload(handle: &mut ImageHandle, factory: Option<&raster::TextureF
     let Some(gpu) = factory.upload_rgba(handle.size[0], handle.size[1], &handle.pixels) else {
         return;
     };
-    handle.gpu = Some(gpu);
+    let mut gpu = gpu;
+    gpu.geometry = handle.geometry;
+    handle.gpu = Some(Box::new(gpu));
     handle.pixels = Arc::from([]);
 }
 
@@ -730,6 +832,7 @@ mod tests {
 
     fn handle(source: &str, generation: u64, bytes: usize) -> ImageHandle {
         ImageHandle {
+            geometry: Default::default(),
             source: Arc::from(source),
             generation,
             size: [1, 1],
@@ -756,7 +859,11 @@ mod tests {
                 source: Arc::from("asset:logo"),
                 bucket: 1,
             },
-            (request.generation.wrapping_add(1), request.target),
+            PendingImage {
+                generation: request.generation.wrapping_add(1),
+                target: request.target,
+                cancel: Default::default(),
+            },
         );
         assert!(
             cache

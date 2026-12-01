@@ -132,12 +132,18 @@ pub enum Command {
         source: String,
         frame: Option<crate::images::ExternalFrame>,
     },
+    ExternalTextureRejected,
+    ExternalTextureGeometry {
+        source: String,
+        geometry: impasto::FrameGeometry,
+    },
     ExternalGpuTexture {
         source: String,
         frame: Option<crate::images::ImportExternalFrame>,
     },
     /// Drop one cache key and ask the render thread for another frame.
     ReloadImage(String),
+    ImageSchemeChanged(String),
     JsIo(engine::session::Delivery),
     /// I/O from hosts that submit work without a runtime route.
     Io(IoEvent),
@@ -191,8 +197,10 @@ pub(crate) fn command_tag(command: &Command) -> &'static str {
         | Command::SurfaceDestroyed { .. } => "surface",
         Command::ImageReady(_)
         | Command::ExternalTexture { .. }
+        | Command::ExternalTextureRejected
+        | Command::ExternalTextureGeometry { .. }
         | Command::ExternalGpuTexture { .. } => "image",
-        Command::ReloadImage(_) => "reload",
+        Command::ReloadImage(_) | Command::ImageSchemeChanged(_) => "reload",
         Command::JsIo(_) => "js io",
         Command::Io(IoEvent::Plugin { .. }) => "plugin",
         Command::Io(IoEvent::NativeStream { .. }) => "native stream",

@@ -30,7 +30,15 @@ fn vs_main(@builtin(vertex_index) vertex: u32, data: ImageVertex) -> VertexOut {
     var out: VertexOut;
     let state = data.info.y;
     out.position = view.transform * vec4<f32>(scene, 0.0, 1.0);
-    out.uv = mix(data.uv.xy, data.uv.zw, unit);
+    var uv = mix(data.uv.xy, data.uv.zw, unit);
+    if (data.info.z & 4u) != 0u { uv.x = 1.0 - uv.x; }
+    switch (data.info.z & 3u) {
+        case 1u: { uv = vec2(uv.y, 1.0 - uv.x); }
+        case 2u: { uv = vec2(1.0) - uv; }
+        case 3u: { uv = vec2(1.0 - uv.y, uv.x); }
+        default: {}
+    }
+    out.uv = uv;
     out.color = data.color;
     out.info = data.info;
     out.state = state;

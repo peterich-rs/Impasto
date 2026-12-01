@@ -197,10 +197,11 @@ impl PipelineCache {
         let immediates = usize::from(gpu.effect_immediates()) << 1;
         let module = |label, source: &Builtin| source.load(gpu, label);
         let view = U(size_of::<ViewUniform>() as u64);
-        let nv12 = gpu
-            .device
-            .features()
-            .contains(wgpu::Features::TEXTURE_FORMAT_NV12);
+        let nv12 = cfg!(any(target_os = "ios", target_os = "macos"))
+            || gpu
+                .device
+                .features()
+                .contains(wgpu::Features::TEXTURE_FORMAT_NV12);
         let layouts = Layouts {
             external_image: nv12.then(|| {
                 layout(

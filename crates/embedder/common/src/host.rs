@@ -30,6 +30,7 @@ use crate::{
 mod cache_cmds;
 mod compositor_animation;
 mod frame_cmds;
+mod image_loader;
 mod raster_host;
 use raster_host::{FrameSubmission, RasterCompletion, RasterHost, RasterPort, raster_frame};
 mod session_cmds;
@@ -859,29 +860,19 @@ fn run_boot(
     if let Some(hub) = telemetry.as_ref() {
         install_panic_hook(Arc::clone(hub));
     }
-    let load_image: ImageLoader = Arc::new({
-        let decoder = Arc::clone(&boot.decoder);
-        let inbox = Arc::clone(inbox);
-        let upload = Arc::clone(&upload);
-        let io = Arc::clone(&runners.io);
-        let telemetry = telemetry.clone();
-        move |request| {
-            let decoder = Arc::clone(&decoder);
-            let inbox = Arc::clone(&inbox);
-            let upload = Arc::clone(&upload);
-            let telemetry = telemetry.clone();
-            let request_id = request.generation;
-            tracing::event!(name: "image_requested", target: "impasto::io", tracing::Level::DEBUG,
-                trace_event = true, request_id);
-            io.post(Box::new(move || {
-                let _job = tracing::debug_span!(target: "impasto::io", "image_job", request_id, queue = "io").entered();
-                let result = decode_one(decoder.as_ref(), &request, &upload, telemetry.as_ref());
-                tracing::event!(name: "image_ready", target: "impasto::io", tracing::Level::DEBUG,
-                    trace_event = true, request_id);
-                inbox.post(Command::ImageReady(result));
-            }))
+    let changed = Arc::downgrade(inbox);
+    let registry = impasto::image::ImageRegistry::new(move |scheme| {
+        if let Some(inbox) = changed.upgrade() {
+            inbox.post(Command::ImageSchemeChanged(scheme.to_owned()));
         }
     });
+    let load_image = image_loader::new(
+        registry.clone(),
+        Arc::clone(&boot.decoder),
+        Arc::downgrade(inbox),
+        Arc::clone(&upload),
+        telemetry.clone(),
+    )?;
     let startup_capture = trace_path.zip(telemetry.clone()).and_then(|(path, hub)| {
         let id = hub.start_trace(path.into(), true)?;
         Some((id, hub))
@@ -893,6 +884,7 @@ fn run_boot(
         startup,
         runners,
         RenderLinks {
+            registry,
             load_image,
             upload,
             telemetry,
@@ -917,69 +909,6 @@ fn run_boot(
 }
 
 type ImageLoader = Arc<dyn Fn(ImageRequest) -> bool + Send + Sync>;
-
-fn decode_one(
-    decoder: &dyn ImageDecoder,
-    request: &ImageRequest,
-    upload: &Mutex<Option<raster::TextureFactory>>,
-    telemetry: Option<&Arc<TelemetryHub>>,
-) -> ImageReady {
-    let result = if request.source.starts_with("https://") {
-        let body = {
-            let _span =
-                tracing::debug_span!(target: "impasto::io", "image_fetch", request_id = request.generation)
-                    .entered();
-            images::remote::fetch(&request.source, telemetry)
-        };
-        let _span =
-            tracing::debug_span!(target: "impasto::io", "image_decode", request_id = request.generation)
-                .entered();
-        match body {
-            Ok(bytes) => decoder.decode_bytes_sized(&request.source, &bytes, request.target),
-            Err(error) => Err(ImageError::Failed(error)),
-        }
-    } else if request.source.starts_with("http://") {
-        Err(ImageError::Failed("image URL must be https".into()))
-    } else {
-        let _span =
-            tracing::debug_span!(target: "impasto::io", "image_decode", request_id = request.generation)
-                .entered();
-        decoder.decode_sized(&request.source, request.scale_bucket, request.target)
-    };
-    match result {
-        Ok(mut handle) => {
-            if !images::pixel_count_ok(handle.size) {
-                return ImageReady::Failed {
-                    source: Arc::clone(&request.source),
-                    generation: request.generation,
-                    message: "pixel limit".into(),
-                };
-            }
-            handle.source = Arc::clone(&request.source);
-            handle.generation = request.generation;
-            {
-                let _span = tracing::debug_span!(
-                    target: "impasto::io",
-                    "image_upload",
-                    request_id = request.generation
-                )
-                .entered();
-                let factory = lock(upload).clone();
-                images::attach_upload(&mut handle, factory.as_ref());
-            }
-            ImageReady::Decoded(handle)
-        }
-        Err(ImageError::Missing) => ImageReady::Missing {
-            source: Arc::clone(&request.source),
-            generation: request.generation,
-        },
-        Err(ImageError::Failed(message)) => ImageReady::Failed {
-            source: Arc::clone(&request.source),
-            generation: request.generation,
-            message,
-        },
-    }
-}
 
 struct Installed {
     scale: f32,
@@ -1008,6 +937,7 @@ pub(crate) struct UiHost {
     _window: Arc<Poster>,
     latest: Option<Arc<engine::scene::LayerTree>>,
     image_requirements: Arc<[(Arc<str>, bool)]>,
+    aliases: Arc<Mutex<images::AliasIndex>>,
     input: Input,
     scheduler: FrameScheduler,
     vsync: Arc<dyn crate::Vsync>,
@@ -1190,6 +1120,7 @@ impl FramePipeline {
 }
 
 struct RenderLinks {
+    registry: impasto::image::ImageRegistry,
     load_image: ImageLoader,
     telemetry: Option<Arc<TelemetryHub>>,
     enable_gpu_timing: bool,
@@ -1263,6 +1194,8 @@ fn open_ui(
     let raster_telemetry = links.telemetry.clone();
     let resource_inbox = Arc::downgrade(inbox);
     let surface_gate = inbox.surface_gate();
+    let aliases = Arc::new(Mutex::new(images::AliasIndex::default()));
+    let raster_aliases = Arc::clone(&aliases);
     let create = move || {
         let mut raster = open(library).map_err(BootError::Engine)?;
         raster.set_resource_wake(move || {
@@ -1294,7 +1227,9 @@ fn open_ui(
             gpu_poll_pending: false,
             surfaces: SurfaceHost::with_gate(surface_gate),
             open_surface,
-            external_textures: Default::default(),
+
+            aliases: raster_aliases,
+            alias_guards: Default::default(),
             external_gpu: Default::default(),
             installed: None,
             needs_present: false,
@@ -1338,6 +1273,7 @@ fn open_ui(
     });
     window_session.connect(&window);
     let bindings = crate::plugins::WindowBindings {
+        images: links.registry,
         initial_url: engine::session::shared_read(&boot.launch_url),
         session: window_session,
         restoration: services.borrow().restoration(),
@@ -1459,6 +1395,7 @@ fn open_ui(
         plugins,
         _window: window,
         latest: None,
+        aliases,
         image_requirements: Arc::default(),
         input: Input::new(),
         scheduler: FrameScheduler::new(),
@@ -1788,7 +1725,10 @@ fn dispatch_command(
         | Command::MemoryWarning
         | Command::ImageReady(_)
         | Command::ExternalTexture { .. }
+        | Command::ExternalTextureRejected
+        | Command::ExternalTextureGeometry { .. }
         | Command::ExternalGpuTexture { .. }
+        | Command::ImageSchemeChanged(_)
         | Command::ReloadImage(_)) => cache_cmds::handle(runtime, command),
         command @ (Command::Wake | Command::Frame { .. }) => {
             frame_cmds::handle(runtime, command, acks)

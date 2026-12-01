@@ -142,6 +142,7 @@ impl Body {
         let size = image.dimensions();
         let preview = image.thumbnail(640, 640).into_rgba8();
         let frame = impasto::ExternalFrame {
+            geometry: Default::default(),
             width: preview.width(),
             height: preview.height(),
             pixels: preview.into_raw(),

@@ -1443,6 +1443,7 @@ dependencies = [
  "objc2-metal",
  "objc2-quartz-core",
  "raster",
+ "serde_json",
  "tracing",
 ]
 
@@ -5352,6 +5353,7 @@ dependencies = [
  "etagere",
  "fontique",
  "half",
+ "impasto",
  "indexmap",
  "lru",
  "lyon_geom",

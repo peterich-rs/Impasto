@@ -60,7 +60,7 @@ pub struct HeadlessTarget {
     generation: u64,
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "macos"))]
 impl WgpuSurface {
     pub(crate) fn output_format(&self) -> crate::compositor::OutputFormat {
         crate::compositor::OutputFormat::surface(&self.config)
@@ -161,7 +161,7 @@ impl Rasterizer {
         Ok(())
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
     pub fn prepare_metal_surface(
         &self,
         surface: &mut WgpuSurface,

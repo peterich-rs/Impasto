@@ -4,6 +4,10 @@ use crate::gpu::Gpu;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImageUploadStats {
+    pub external_direct_import: u64,
+    pub external_gpu_convert: u64,
+    pub external_cpu_readback: u64,
+    pub external_rejected: u64,
     pub source_bytes: u64,
     pub temporary_bytes: u64,
     pub resident_bytes: u64,
@@ -12,6 +16,10 @@ pub struct ImageUploadStats {
 
 impl ImageUploadStats {
     pub(crate) fn add(&mut self, other: Self) {
+        self.external_direct_import += other.external_direct_import;
+        self.external_gpu_convert += other.external_gpu_convert;
+        self.external_cpu_readback += other.external_cpu_readback;
+        self.external_rejected += other.external_rejected;
         self.source_bytes += other.source_bytes;
         self.temporary_bytes = self.temporary_bytes.max(other.temporary_bytes);
         self.resident_bytes += other.resident_bytes;

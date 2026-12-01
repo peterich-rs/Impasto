@@ -323,9 +323,7 @@ pub(super) fn render_layers(
 fn apply_reloads(graphics: &mut RasterHost, reloads: Vec<String>) -> bool {
     let reloaded = !reloads.is_empty();
     for source in reloads {
-        graphics.images.reload(&source);
-        graphics.raster.borrow_mut().forget_texture(&source);
-        graphics.installed = None;
+        graphics.reload_image(&source);
     }
     reloaded
 }

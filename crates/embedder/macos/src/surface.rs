@@ -12,6 +12,8 @@ use crate::pixels::write_rgba_png;
 
 pub struct MetalSurface {
     surface: WgpuSurface,
+    layer: embedder::NativePtr,
+    compositor: Option<Arc<crate::compositor::Compositor>>,
     dump: Option<PathBuf>,
     exit_code: Arc<AtomicI32>,
 }
@@ -21,6 +23,7 @@ impl MetalSurface {
         raster: &mut Rasterizer,
         target: SurfaceTarget,
         dump: Option<PathBuf>,
+        compositor: Option<Arc<crate::compositor::Compositor>>,
         exit_code: Arc<AtomicI32>,
     ) -> Result<Self, Status> {
         let layer = NonNull::new(target.layer.0).ok_or(Status::SurfaceLost)?;
@@ -30,6 +33,8 @@ impl MetalSurface {
         }?;
         Ok(Self {
             surface,
+            layer: target.layer,
+            compositor,
             dump,
             exit_code,
         })
@@ -38,7 +43,61 @@ impl MetalSurface {
 
 impl Surface for MetalSurface {
     fn recover_device(&mut self, raster: &mut Rasterizer, pixels: PixelSize) -> Result<(), Status> {
+        if let Some(compositor) = &self.compositor {
+            compositor.recover();
+        }
         raster.recover_surface(&mut self.surface, pixels)
+    }
+
+    fn present_with_views(
+        &mut self,
+        raster: &mut Rasterizer,
+        pixels: PixelSize,
+        views: &[engine::tree::PlatformViewPlacement],
+    ) -> Result<Presented, Status> {
+        let Some(compositor) = self.compositor.as_ref() else {
+            return self.present(raster, pixels);
+        };
+        if self.dump.is_some() {
+            return self.present(raster, pixels);
+        }
+        objc2::rc::autoreleasepool(|_| {
+            raster.prepare_metal_surface(&mut self.surface, pixels)?;
+            let ordered = raster.platform_views();
+            let interleaved = ordered
+                .iter()
+                .copied()
+                .eq(views.iter().map(|p| p.node.to_raw()));
+            let views = if interleaved { views } else { &[] };
+            let Some(layers) = compositor.targets(views.len())? else {
+                raster.present(&mut self.surface, pixels)?;
+                return Ok(Presented::Continue);
+            };
+            let now = std::time::Instant::now();
+            let drawables = std::iter::once(self.layer.0.cast())
+                .chain(layers.iter().map(|l| l.ptr()))
+                .map(|layer| {
+                    // SAFETY: the root surface or layers vector retains each CAMetalLayer.
+                    unsafe { crate::compositor::acquire(layer, pixels) }
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            raster.note_metal_acquire(now.elapsed());
+            let mut batch = raster.begin_metal_slices(&self.surface)?;
+            for (i, drawable) in drawables.iter().enumerate() {
+                // SAFETY: drawables remain owned through encoding and native presentation.
+                unsafe {
+                    raster.encode_metal_slice(
+                        &mut batch,
+                        (!views.is_empty()).then_some(i),
+                        objc2::rc::Retained::as_ptr(drawable).cast_mut().cast(),
+                        pixels,
+                    )
+                }?;
+            }
+            raster.wait_for_metal_schedule(batch)?;
+            compositor.publish(drawables, views)?;
+            Ok(Presented::Continue)
+        })
     }
 
     fn present(&mut self, raster: &mut Rasterizer, pixels: PixelSize) -> Result<Presented, Status> {

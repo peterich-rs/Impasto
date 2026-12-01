@@ -19,11 +19,11 @@ const MIB: u64 = 1024 * 1024;
 #[derive(Clone)]
 pub struct GpuImage {
     view: Arc<wgpu::TextureView>,
-    #[cfg(target_os = "android")]
-    nv12: Option<Nv12Planes>,
+    nv12: Option<Arc<Nv12Planes>>,
     pub(crate) material: Arc<crate::pipelines::MaterialCache>,
     pub width: u32,
     pub height: u32,
+    pub geometry: impasto::FrameGeometry,
     /// Device generation the texture belongs to.
     pub device: u64,
     /// Bumped when the producer publishes a new frame for the same source.
@@ -37,6 +37,40 @@ pub struct GpuImage {
 pub(crate) struct Nv12Planes {
     pub chroma: wgpu::TextureView,
     pub conversion: wgpu::Buffer,
+}
+
+#[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+impl Nv12Planes {
+    pub(crate) fn conversion(
+        gpu: &Gpu,
+        luma_weights: (f32, f32),
+        narrow: bool,
+        chroma_offset: [f32; 2],
+    ) -> Result<wgpu::Buffer, crate::Status> {
+        let (kr, kb) = luma_weights;
+        let kg = 1.0 - kr - kb;
+        let (luma, black, chroma, neutral) = if narrow {
+            (255.0 / 219.0, -16.0 / 219.0, 255.0 / 224.0, -128.0 / 224.0)
+        } else {
+            (1.0, 0.0, 1.0, -128.0 / 255.0)
+        };
+        let u = [0.0, -2.0 * kb * (1.0 - kb) / kg, 2.0 * (1.0 - kb)];
+        let v = [2.0 * (1.0 - kr), -2.0 * kr * (1.0 - kr) / kg, 0.0];
+        let offset: [f32; 3] = std::array::from_fn(|i| black + neutral * (u[i] + v[i]));
+        let constants = [
+            [luma, luma, luma, 0.0],
+            [u[0] * chroma, u[1] * chroma, u[2] * chroma, 0.0],
+            [v[0] * chroma, v[1] * chroma, v[2] * chroma, 0.0],
+            [offset[0], offset[1], offset[2], 0.0],
+            [chroma_offset[0], chroma_offset[1], 0.0, 0.0],
+        ];
+        crate::pipelines::buffer_from(
+            gpu,
+            "impasto NV12 conversion",
+            bytemuck::bytes_of(&constants),
+            wgpu::BufferUsages::UNIFORM,
+        )
+    }
 }
 
 impl std::fmt::Debug for GpuImage {
@@ -54,9 +88,9 @@ impl GpuImage {
     pub(crate) fn from_rendered(texture: wgpu::Texture, device: u64) -> Self {
         Self {
             view: Arc::new(texture.create_view(&Default::default())),
-            #[cfg(target_os = "android")]
             nv12: None,
             material: Arc::default(),
+            geometry: Default::default(),
             width: texture.width(),
             height: texture.height(),
             device,
@@ -148,9 +182,9 @@ impl GpuImage {
         Some((
             Self {
                 view: Arc::new(view),
-                #[cfg(target_os = "android")]
                 nv12: None,
                 material: Arc::default(),
+                geometry: Default::default(),
                 width,
                 height,
                 device,
@@ -162,22 +196,28 @@ impl GpuImage {
         ))
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
     pub(crate) fn from_metal(
         texture: wgpu::Texture,
         pixels: crate::PixelSize,
         device: u64,
+        nv12: Option<Nv12Planes>,
     ) -> Self {
         let view = texture.create_view(&Default::default());
         Self {
             view: Arc::new(view),
             material: Arc::default(),
+            geometry: Default::default(),
             width: pixels.width,
             height: pixels.height,
             device,
             revision: NEXT_UPLOAD.fetch_add(1, Ordering::Relaxed),
-            premultiplied_srgb: true,
-            upload: ImageUploadStats::default(),
+            premultiplied_srgb: nv12.is_none(),
+            nv12: nv12.map(Arc::new),
+            upload: ImageUploadStats {
+                external_direct_import: 1,
+                ..Default::default()
+            },
         }
     }
 
@@ -198,29 +238,7 @@ impl GpuImage {
                     ..Default::default()
                 })
             };
-            let (kr, kb) = luma_weights;
-            let kg = 1.0 - kr - kb;
-            let (luma, black, chroma, neutral) = if narrow {
-                (255.0 / 219.0, -16.0 / 219.0, 255.0 / 224.0, -128.0 / 224.0)
-            } else {
-                (1.0, 0.0, 1.0, -128.0 / 255.0)
-            };
-            let u = [0.0, -2.0 * kb * (1.0 - kb) / kg, 2.0 * (1.0 - kb)];
-            let v = [2.0 * (1.0 - kr), -2.0 * kr * (1.0 - kr) / kg, 0.0];
-            let offset: [f32; 3] = std::array::from_fn(|i| black + neutral * (u[i] + v[i]));
-            let constants = [
-                [luma, luma, luma, 0.0],
-                [u[0] * chroma, u[1] * chroma, u[2] * chroma, 0.0],
-                [v[0] * chroma, v[1] * chroma, v[2] * chroma, 0.0],
-                [offset[0], offset[1], offset[2], 0.0],
-                [chroma_offset[0], chroma_offset[1], 0.0, 0.0],
-            ];
-            let conversion = crate::pipelines::buffer_from(
-                gpu,
-                "impasto NV12 conversion",
-                bytemuck::bytes_of(&constants),
-                wgpu::BufferUsages::UNIFORM,
-            )?;
+            let conversion = Nv12Planes::conversion(gpu, luma_weights, narrow, chroma_offset)?;
             (
                 plane(wgpu::TextureAspect::Plane0),
                 Some(Nv12Planes {
@@ -234,8 +252,9 @@ impl GpuImage {
         Ok(Self {
             view: Arc::new(view),
             premultiplied_srgb: nv12.is_none() && !texture.format().is_srgb(),
-            nv12,
+            nv12: nv12.map(Arc::new),
             material: Arc::default(),
+            geometry: Default::default(),
             width: size.width,
             height: size.height,
             device,
@@ -245,10 +264,7 @@ impl GpuImage {
     }
 
     pub(crate) fn nv12(&self) -> Option<&Nv12Planes> {
-        #[cfg(target_os = "android")]
-        return self.nv12.as_ref();
-        #[cfg(not(target_os = "android"))]
-        None
+        self.nv12.as_deref()
     }
 
     pub fn view(&self) -> &wgpu::TextureView {
@@ -261,6 +277,20 @@ impl GpuImage {
 
     pub fn height(&self) -> f32 {
         self.height as f32
+    }
+
+    pub fn display_size(&self) -> (f32, f32) {
+        self.geometry.display_size(self.width, self.height)
+    }
+
+    pub fn set_geometry(&mut self, geometry: impasto::FrameGeometry) -> bool {
+        if !geometry.is_valid() || self.geometry == geometry {
+            return false;
+        }
+        self.geometry = geometry;
+        self.revision = NEXT_UPLOAD.fetch_add(1, Ordering::Relaxed);
+        self.upload = ImageUploadStats::default();
+        true
     }
 }
 
@@ -405,6 +435,25 @@ impl TextureStore {
         }
     }
 
+    pub fn update_geometry(&mut self, source: &str, geometry: impasto::FrameGeometry) -> bool {
+        let Some(mut image) = self.candidate(source).cloned() else {
+            return false;
+        };
+        if !image.set_geometry(geometry) {
+            return false;
+        }
+        self.install(source, image);
+        true
+    }
+
+    pub fn note_external_upload(&mut self, stats: ImageUploadStats) {
+        self.uploads.add(stats);
+    }
+
+    pub fn note_external_rejection(&mut self) {
+        self.uploads.external_rejected += 1;
+    }
+
     pub fn forget(&mut self, source: &str) {
         if self
             .active
@@ -498,7 +547,7 @@ impl TextureTransaction<'_> {
     }
 
     pub fn same_geometry(&self, source: &str) -> bool {
-        let size = |image: &GpuImage| (image.width, image.height);
+        let size = |image: &GpuImage| (image.display_size(), image.geometry.transform.to_bits());
         self.get(source).map(size) == self.store.get(source).map(size)
     }
 
@@ -528,9 +577,9 @@ impl TextureTransaction<'_> {
         source: &Arc<str>,
         resolve: &mut dyn FnMut(&str) -> Option<crate::ImagePixels<'pixels>>,
     ) -> Load {
-        let ready = |image: &GpuImage| Load::Ready {
-            width: image.width(),
-            height: image.height(),
+        let ready = |image: &GpuImage| {
+            let (width, height) = image.display_size();
+            Load::Ready { width, height }
         };
         if let Some(image) = self.get(source) {
             let result = ready(image);
@@ -564,7 +613,9 @@ impl TextureTransaction<'_> {
             ) else {
                 return Load::Failed;
             };
-            upload
+            let (mut texture, command) = upload;
+            texture.geometry = image.geometry;
+            (texture, command)
         };
         self.conversions.extend(conversion);
         let result = ready(&image);

@@ -4,6 +4,7 @@ extern crate self as impasto;
 
 mod context;
 mod diagnostics;
+pub mod image;
 pub mod network;
 pub mod os;
 mod os_channel;
@@ -24,11 +25,12 @@ pub use diagnostics::DiagnosticsSource;
 pub use impasto_macros::{ImpastoEvents, ImpastoType, export, method, module, object};
 pub use javascript::host::CancelToken;
 pub use runtime::{BlockingTask, FutureTask, Runtime, RuntimeBackend, Task, TaskError};
-#[cfg(target_os = "ios")]
-pub use texture::MetalTexture;
-#[doc(hidden)]
-pub use texture::TextureFrame;
 pub use texture::{ExternalFrame, ExternalTexture, ExternalTextureRegistry, TextureError};
+#[doc(hidden)]
+pub use texture::{ExternalTextureOp, TextureFrame};
+pub use texture::{FrameGeometry, Rotation, SurfaceTransform, YuvMatrix};
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+pub use texture::{MetalNv12Chroma, MetalTexture};
 pub use tracing;
 pub use value::{
     Bytes, FromPluginValue, ImpastoType, IntoPluginValue, TsTypes, TypedSendError, TypedSink,
