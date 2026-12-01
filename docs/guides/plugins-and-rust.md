@@ -1,0 +1,128 @@
+# Plugins and Native Rust Modules
+
+Impasto applications start from `src/main.tsx` (or `src/main.<platform>.tsx` when a platform-specific entry exists). Applications can expose private native modules under `@app/*` from a local `rust/` crate, and share reusable capabilities through packages declared in `app.toml` under `[dependencies]`.
+
+## Application vs. Plugin Structure
+
+Run `impasto create demo --with-rust` (or `impasto init-rust` inside an existing app) to add an application Rust crate. Run `impasto create my-plugin --plugin --platforms ios,android` to scaffold a standalone plugin with Rust bindings and runnable headless tests.
+
+Reference layout (see [`packages/camera`](../../packages/camera) for a complete Android + iOS implementation):
+
+```text
+packages/camera/
+├── plugin.toml
+├── package.json
+├── tsconfig.json
+├── src/index.tsx
+├── rust/
+│   ├── Cargo.toml
+│   └── src/
+├── android/
+│   ├── settings.gradle.kts
+│   ├── build.gradle.kts
+│   ├── consumer-rules.pro
+│   └── src/main/
+├── ios/
+│   ├── Package.swift
+│   └── Sources/ImpastoCamera/
+└── macos/                  # Swift Package when macOS is supported
+```
+
+### `plugin.toml`
+
+```toml
+[plugin]
+platforms = ["ios", "android"]
+min_impasto_version = "0.1.0"
+
+[rust]
+path = "rust"
+
+[android]
+path = "android"
+package = "dev.impasto.plugins.camera"
+plugin_class = "CameraPlugin"
+
+[android.permissions]
+"android.permission.CAMERA" = ["@impasto/camera/native#openCamera"]
+
+[ios]
+path = "ios"
+package = "ImpastoCamera"
+module = "ImpastoCamera"
+plugin_class = "CameraPlugin"
+usage_description_keys = ["NSCameraUsageDescription"]
+```
+
+- `package.json`'s `exports` points to the public TypeScript entrypoint, which imports the native ESM specifier (e.g., `@impasto/camera/native`) exposed by Rust.
+- Package names map deterministically to Cargo crates, Rust identifiers, and Gradle modules:
+
+| Impasto Package | Cargo Crate | Rust Import | Gradle Module |
+|---|---|---|---|
+| `@impasto/permissions` | `impasto-permissions` | `impasto_permissions` | `:impasto_permissions` |
+| `@acme/ble-peripheral` | `acme-ble-peripheral` | `acme_ble_peripheral` | `:acme_ble_peripheral` |
+| `my-plugin` | `my-plugin` | `my_plugin` | `:my_plugin` |
+
+### Platform Integration & Permission Pruning
+
+- **Android**: plugins use standard Gradle Library modules (referencing host types via `compileOnly(project(":impasto-host"))`). Permissions declared under `[android.permissions]` map each permission to `<native_specifier>#<export>` entries (or `[]` for plugin-init permissions). Release builds merge only permissions reachable from live imports; namespace/object imports or Rust-to-Rust calls preserve associated permissions conservatively.
+- **Apple (iOS / macOS)**: plugins use Swift Packages depending on `ImpastoHost` as needed. `impasto sync` generates a local `ImpastoGeneratedPlugins` umbrella package under `.impasto/darwin/<platform>/`. Applications declare usage descriptions and entitlements in `app.toml` (and matching `Runner` Xcode targets).
+- **Scoped capabilities**: `[plugins."@impasto/permissions"]` supports `enabled = ["camera", "photos"]` to lock enabled capabilities across debug and release builds (filtering linked SwiftPM products and generated Android manifests). Set `android_bluetooth_never_for_location = true` to emit `neverForLocation` on Bluetooth scan permissions.
+
+## Exporting Rust Modules to JavaScript
+
+Plugins and application Rust crates depend on the `impasto` SDK crate rather than `engine`, `raster`, `embedder*`, or QuickJS directly:
+
+```rust
+#[impasto::module(name = "Orders", specifier = "@app/orders")]
+struct Orders;
+
+#[impasto::export]
+impl Orders {
+    pub fn count() -> u32 {
+        42
+    }
+}
+
+pub fn register(registrar: &mut impasto::PluginRegistrar) {
+    registrar.add(Orders::plugin());
+}
+```
+
+- Use `object = true` to export a singleton object alongside named functions.
+- Use `#[derive(ImpastoType)]` for data structs/enums, `#[derive(ImpastoEvents)]` for typed events, and `#[impasto::object]` for managed resource handles.
+- `#[impasto::export]` supports sync, async, main-thread, blocking, and backpressured stream methods.
+- Metadata extraction runs on the host machine, while `init` runs when a window starts. Gate platform-specific symbols with `cfg(target_os)` or `cfg(impasto_metadata)`.
+
+### Host Primitives (`PluginContext`)
+
+| Primitive | Purpose |
+|---|---|
+| Scheduling & cancellation | `Runtime` provides async, blocking, and main-thread executors; track work with `Task` and `CancelToken` |
+| Sandboxed directories | `AppPaths` provides documents, app data, cache, and temp directories |
+| State & lifecycle | Read lifecycle state, window focus, cold-start URLs, restoration state, and shared window state (`Subscription` auto-unsubscribes on drop) |
+| Platform host handle | Android plugins access `Activity` / `View` and activity/permission/intent callbacks via `ImpastoHost` and `impasto::os::android`; Apple plugins access the active controller or window via `ImpastoHost` |
+| Native channels | `NativeChannel` for one-shot requests and `NativeEventChannel` (`subscribe_latest`) for native platform event streams |
+| Native composition | External texture registry for camera/video frames and Platform View protocol for embedding native views |
+| Window extensions & telemetry | Share per-window Rust services via `insert_extension` / `extension`; emit diagnostics via `DiagnosticsSink` |
+
+Continuous events use package-prefixed topics (e.g., `@impasto/connectivity/status`), with `@impasto/events/start` and `@impasto/events/stop` lifecycle hooks on the platform side.
+
+## Cross-Package Rust Dependencies
+
+Add built-in or third-party Rust-backed plugins with `impasto add @impasto/http --rust`, or declare them directly in `rust/Cargo.toml`:
+
+```toml
+[dependencies]
+impasto = { version = "0.1.0", registry = "impasto" }
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+impasto-permissions = { version = "0.1.0", registry = "impasto" }
+```
+
+Running `impasto sync` generates a local Cargo index under `.impasto/cargo/index/` and `[patch.impasto]` overrides pointing to resolved SDK and plugin sources. Dependencies are validated across the closure, topologically ordered for window initialization (so dependent plugins see extensions registered by upstream plugins), and wired into `.impasto/cargo/Cargo.toml` for IDE support.
+
+Reference examples:
+- [`examples/native-order`](../../examples/native-order): app-local Rust calling `impasto-http`, resource objects, and streams.
+- [`examples/native-camera`](../../examples/native-camera): Swift and Kotlin camera bridges, QR scanning, JPEG capture, and `ExternalTexture`.
+- `@impasto/permissions/testing`: permission mocking inside `impasto test`.

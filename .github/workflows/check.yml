@@ -1,5 +1,5 @@
-# 与 just check 对齐，并按平台拆分为并行门禁。
-# embedder-macos 只在 macOS 上编译；移动端任务仅构建和校验产物。
+# Mirrors `just check` and splits platform checks into parallel jobs.
+# `embedder-macos` compiles only on macOS; mobile jobs build and validate artifacts.
 
 name: check
 

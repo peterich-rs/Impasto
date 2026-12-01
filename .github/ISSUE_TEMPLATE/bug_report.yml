@@ -1,0 +1,48 @@
+name: Bug Report
+description: Report a bug in Impasto
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please fill out the details below so we can reproduce it.
+  - type: checkboxes
+    id: platform
+    attributes:
+      label: Target Platform
+      options:
+        - label: macOS
+        - label: iOS
+        - label: Android
+        - label: Linux (headless / CLI)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Commit / Version
+      description: Output of `git rev-parse --short HEAD` or `impasto --version`, plus `impasto doctor` if relevant.
+      placeholder: e.g. main@33fb9ba
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal steps or TSX/Rust snippet to reproduce the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: What you expected to happen, and what actually happened.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Crash Output
+      description: Relevant terminal output, stack traces (symbolicated if release), or environment details.
+      render: shell

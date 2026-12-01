@@ -117,7 +117,7 @@ android-device-test:
         local installed
         trap - EXIT
         if ! installed="$(adb -s "$serial" shell pm list packages)"; then
-            echo "无法连接 ${serial}，未能清理 Android 测试包" >&2
+            echo "Failed to connect to ${serial}; could not clean up Android test packages" >&2
             exit 1
         fi
         for package in dev.impasto.host.verification.test dev.impasto.host.verification; do
