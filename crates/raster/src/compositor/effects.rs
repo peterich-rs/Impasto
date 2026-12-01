@@ -4,13 +4,13 @@ use super::{
     CompositeDraw, Coverage, Frame, Image, add_corner_clip, expand_aligned, intersect_pixels,
     pass_timestamps, single,
 };
+use crate::Status;
 use crate::arena::Extra;
 use crate::batch;
 use crate::compiler::{self, Affine, Clip, Effect, Group, PictureBounds};
 use crate::compute_blur::{BlurParams, ComputeBlur};
 use crate::pipelines::{self, BlendKey, ParamsUniform, PipelineKind, ViewUniform};
 use crate::profiler::GpuPassKind;
-use crate::{Status, gpu::command_allocations};
 
 #[derive(Clone, Copy)]
 pub(super) enum FullPass {
@@ -383,7 +383,7 @@ impl Frame<'_> {
                 },
             );
             let stamps = pass_timestamps(&mut self.capture, GpuPassKind::ComputeBlur, 0);
-            command_allocations(|| {
+            {
                 let mut pass = self
                     .command
                     .begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -398,7 +398,7 @@ impl Frame<'_> {
                 pass.set_bind_group(0, &*group, &[offset]);
                 let [tw, th] = if axis == 0 { [16, 8] } else { [8, 16] };
                 pass.dispatch_workgroups(w.div_ceil(tw), h.div_ceil(th), 1);
-            });
+            }
             let kind = if backdrop {
                 GpuPassKind::BackdropBlur
             } else {

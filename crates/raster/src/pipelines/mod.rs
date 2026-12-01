@@ -339,12 +339,6 @@ impl PipelineCache {
         self.blur[index].clone().flatten()
     }
 
-    #[cfg(test)]
-    pub(crate) fn wait_for_warmers(&mut self) {
-        self.warm.wait();
-        self.install_warmed();
-    }
-
     pub fn prewarm_effects(&mut self, gpu: &Gpu, formats: &[wgpu::TextureFormat]) {
         use PipelineKind as K;
         use wgpu::TextureFormat as F;

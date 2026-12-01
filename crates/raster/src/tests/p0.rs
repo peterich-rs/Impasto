@@ -5,8 +5,7 @@ use engine::scene::{BoxShadow, ColorStop, CornerShape, Gradient, RectPaint};
 use super::*;
 use crate::{compositor::extent, surface::read_rgba};
 
-use super::harness as benchmark;
-mod p1;
+use super::harness;
 mod p3;
 
 fn capture(
@@ -958,7 +957,7 @@ fn timestamp_readback_keeps_frame_and_device_identity() {
         assert_eq!(sample.status, crate::GpuTimingStatus::Pending);
         let mut updates = raster.drain_gpu_timings();
         if raster.gpu_timings_pending() {
-            benchmark::wait_for_gpu(&raster.device.as_ref().unwrap().gpu);
+            harness::wait_for_gpu(&raster.device.as_ref().unwrap().gpu);
             updates.extend(raster.drain_gpu_timings());
         }
         let [update] = updates.try_into().unwrap();

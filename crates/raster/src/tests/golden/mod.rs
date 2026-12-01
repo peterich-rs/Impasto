@@ -4,9 +4,10 @@ use engine::scene::{ColorStop, Command, ShaderProgram};
 
 use super::{
     harness::{
-        BenchConfig, PresentModeKind,
+        PresentModeKind,
         assets::{ImageLibrary, sans},
         golden::Sheet,
+        output_format,
     },
     headless,
     p0::output,
@@ -63,9 +64,6 @@ fn render_sheet(sheet: &Sheet, mut tile: impl FnMut(usize, &mut ParleyShaper) ->
     }
     sheet.check(|index| {
         let tile = tile(index, &mut shaper);
-        let mut config = BenchConfig::micro(sheet.name, 1, size);
-        config.format = tile.format;
-        config.color_space = tile.color;
         let bounds = [0.0, 0.0, 160.0 / sheet.dpr, 120.0 / sheet.dpr];
         let commands = [Command::clip(bounds, 0.0, None), rect(bounds, PAPER)]
             .into_iter()
@@ -76,7 +74,7 @@ fn render_sheet(sheet: &Sheet, mut tile: impl FnMut(usize, &mut ParleyShaper) ->
         scene.shader_programs = tile.shaders;
         let render = |raster: &mut crate::Rasterizer| {
             let gpu = raster.device.as_ref().unwrap().gpu.clone();
-            let target = output(&gpu, config.format, size);
+            let target = output(&gpu, tile.format, size);
             raster
                 .submit_layers(&scene, sheet.dpr, |name| images.get(name))
                 .unwrap();
@@ -84,7 +82,7 @@ fn render_sheet(sheet: &Sheet, mut tile: impl FnMut(usize, &mut ParleyShaper) ->
                 .encode(
                     raster,
                     &target.create_view(&Default::default()),
-                    config.output_format(),
+                    output_format(tile.format, size, tile.color),
                     size,
                 )
                 .unwrap();

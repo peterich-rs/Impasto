@@ -20,10 +20,10 @@ use engine::{
     text::MonoShaper,
 };
 
-#[cfg(all(test, feature = "linker"))]
-mod app_bench;
 #[cfg(feature = "headless-gpu")]
 mod snapshots;
+#[cfg(all(test, feature = "linker"))]
+mod workflow_studio;
 
 /// Where a test may compare rendered output with checked-in PNGs.
 #[derive(Debug, Clone)]

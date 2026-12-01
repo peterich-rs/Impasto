@@ -6,7 +6,7 @@ use super::{
 };
 use crate::Status;
 use crate::arena::{DynamicGroup, FrameArena};
-use crate::gpu::{Gpu, command_allocations};
+use crate::gpu::Gpu;
 use crate::pipelines::PipelineCache;
 use crate::profiler::{Capture, GpuPassKind, GpuPassSource};
 
@@ -85,10 +85,8 @@ impl DeferredRootPass {
         pipelines: &PipelineCache,
     ) {
         let stamps = self.stamps.as_ref().map(PassStamps::render);
-        command_allocations(|| {
-            let mut pass = render(command, output, self.load, stamps);
-            self.list.encode(&mut pass, output, self.size, pipelines);
-        });
+        let mut pass = render(command, output, self.load, stamps);
+        self.list.encode(&mut pass, output, self.size, pipelines);
     }
 }
 
@@ -119,12 +117,10 @@ impl PassStamps {
 }
 
 pub(super) fn frame_encoder(gpu: &Gpu) -> wgpu::CommandEncoder {
-    command_allocations(|| {
-        gpu.device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("impasto frame"),
-            })
-    })
+    gpu.device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("impasto frame"),
+        })
 }
 
 pub(super) fn pass_timestamps<'a>(
@@ -618,16 +614,14 @@ impl Frame<'_> {
     ) -> Result<(), Status> {
         let [x, y, w, h] = source.local(area);
         self.compositor.render_stats.copy_pixels += u64::from(w) * u64::from(h);
-        command_allocations(|| {
-            self.command.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    origin: wgpu::Origin3d { x, y, z: 0 },
-                    ..source.view.texture().as_image_copy()
-                },
-                target.view.texture().as_image_copy(),
-                extent([w, h]),
-            )
-        });
+        self.command.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                ..source.view.texture().as_image_copy()
+            },
+            target.view.texture().as_image_copy(),
+            extent([w, h]),
+        );
         Ok(())
     }
 }

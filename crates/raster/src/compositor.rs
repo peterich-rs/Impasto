@@ -482,11 +482,6 @@ impl Compositor {
         Ok((atlas_stats, prelude.map(wgpu::CommandEncoder::finish)))
     }
 
-    #[cfg(test)]
-    pub(crate) fn wait_for_pipeline_warmers(&mut self) {
-        self.pipelines.wait_for_warmers();
-    }
-
     pub fn submitted(&mut self, gpu: &Gpu, index: wgpu::SubmissionIndex) {
         self.has_submitted = true;
         self.masks_pending_submission = false;

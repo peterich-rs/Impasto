@@ -479,11 +479,3 @@ impl Gpu {
         result
     }
 }
-
-/// Attribute allocations in explicit command recording and submission calls.
-pub(crate) fn command_allocations<T>(operation: impl FnOnce() -> T) -> T {
-    #[cfg(all(test, feature = "bench-alloc"))]
-    return crate::tests::gpu_allocations(operation);
-    #[cfg(not(all(test, feature = "bench-alloc")))]
-    operation()
-}

@@ -2,10 +2,6 @@ use std::sync::Arc;
 
 mod golden;
 mod harness;
-#[cfg(feature = "bench-alloc")]
-pub(crate) use harness::gpu_allocations;
-mod mega;
-mod micro;
 
 use engine::scene::{
     CanvasBody, CanvasBrush, CanvasComposite, CanvasIsolation, CanvasList, CanvasOp, CanvasPaint,

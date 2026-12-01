@@ -6,8 +6,7 @@ use engine::scene::{
 };
 
 use super::{
-    ROBOTO, bench_text, benchmark, canvas, fill_path, headless, output, pixel, read_rgba, rect,
-    tree,
+    ROBOTO, bench_text, canvas, fill_path, headless, output, pixel, read_rgba, rect, tree,
 };
 use crate::compositor::OutputFormat;
 use crate::{DamageRect, FontLibrary, ParleyShaper, PixelSize};
@@ -148,20 +147,6 @@ fn worker_known_image_reuses_geometry_but_new_pixels_mark_damage() {
     assert_eq!(
         pixel(&raster.render_rgba(size).unwrap(), 352, 10, 10),
         [220, 50, 40, 255]
-    );
-}
-
-#[test]
-#[ignore = "GPU microbenchmark"]
-fn bench_p3_cold_canvas_route() {
-    let mut raster = benchmark::headless(FontLibrary::new());
-    let list = canvas_paths(224);
-    benchmark::run(
-        &mut raster,
-        "p3_cold_canvas_route",
-        60,
-        PixelSize::new(352, 252),
-        |frame| route(u64::from(frame), &list),
     );
 }
 

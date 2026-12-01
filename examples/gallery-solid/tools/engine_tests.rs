@@ -1,55 +1,6 @@
 use super::*;
 use crate::js::JsSession;
 
-include!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../tools/toolchain-benchmark.rs"
-));
-
-#[test]
-#[ignore = "run explicitly to collect runtime and frame samples"]
-fn toolchain_baseline_counts() {
-    let started = std::time::Instant::now();
-    let mut runtime = javascript::runtime::RuntimeBuilder::new()
-        .build()
-        .expect("empty runtime");
-    println!(
-        "SAMPLE runtime-start {:.3}",
-        started.elapsed().as_secs_f64() * 1_000_000.0
-    );
-    runtime
-        .eval_script(
-            r#"
-                globalThis.finished = 0;
-                for (let i = 0; i < 16; ++i) {
-                    setTimeout(() => {
-                        Promise.resolve().then(() => { finished += 1; });
-                    }, 0);
-                }
-            "#,
-            "bench-timers.js",
-        )
-        .expect("schedule timer and promise fixtures");
-    let started = std::time::Instant::now();
-    let report = runtime
-        .drive(100)
-        .expect("drive timer and promise fixtures");
-    println!(
-        "SAMPLE timer-jobs {:.3}",
-        started.elapsed().as_secs_f64() * 1_000_000.0
-    );
-    assert_eq!(report.timers_ran, 16);
-    runtime
-        .eval_script(
-            "if (finished !== 16) throw new Error('incomplete job fixture')",
-            "check.js",
-        )
-        .expect("verify promise checkpoint");
-    drop(runtime);
-
-    sample_gallery_frames();
-}
-
 /// The gallery bundle is a build artifact and not committed. Tests that
 /// need it fail with instructions when it has not been built.
 fn gallery_source() -> String {

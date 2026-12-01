@@ -130,15 +130,6 @@ impl Queue {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn wait(&self) {
-        drop(
-            self.changed
-                .wait_while(self.lock(), |s| s.workers > 0)
-                .unwrap_or_else(PoisonError::into_inner),
-        );
-    }
-
     pub(super) fn shutdown(&self) {
         self.lock().shutdown = true;
         self.changed.notify_all();
