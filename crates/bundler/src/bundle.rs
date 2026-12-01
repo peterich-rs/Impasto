@@ -243,6 +243,28 @@ struct ConfigUse {
     theme: bool,
 }
 
+fn resolve_tsconfig(root: &Path) -> TsConfig {
+    let tsconfig = root.join("tsconfig.json");
+    if !tsconfig.is_file() {
+        return TsConfig::Auto(false);
+    }
+    if let Ok(text) = fs::read_to_string(&tsconfig)
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(extends) = parsed.get("extends").and_then(serde_json::Value::as_str)
+        && matches!(
+            extends,
+            "./.impasto/tsconfig.generated.json"
+                | ".impasto/tsconfig.generated.json"
+                | "./.impasto/tsconfig.plugin.json"
+                | ".impasto/tsconfig.plugin.json"
+        )
+        && !root.join(extends).is_file()
+    {
+        return TsConfig::Auto(false);
+    }
+    TsConfig::Manual(tsconfig)
+}
+
 impl Linker {
     fn new(options: &BundleOptions, incremental: bool, cache: Option<ModuleCache>) -> Result<Self> {
         let entry = options
@@ -259,7 +281,7 @@ impl Linker {
                 manifest.schema_version
             );
         }
-        let tsconfig = root.join("tsconfig.json");
+        let tsconfig = resolve_tsconfig(&root);
         let locales = crate::i18n::Locales::load(&root)?;
         let linked_config = Arc::new(Mutex::new(LinkedConfig {
             locales_source: locales.source()?,
@@ -274,11 +296,7 @@ impl Linker {
                 import: entry.to_string_lossy().into_owned(),
                 ..Default::default()
             }]),
-            tsconfig: Some(if tsconfig.is_file() {
-                TsConfig::Manual(tsconfig)
-            } else {
-                TsConfig::Auto(false)
-            }),
+            tsconfig: Some(tsconfig),
             cwd: Some(root.clone()),
             platform: Some(Platform::Browser),
             format: Some(if options.hot {

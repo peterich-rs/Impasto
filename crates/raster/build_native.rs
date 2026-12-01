@@ -53,7 +53,7 @@ impl Target {
         };
         println!("cargo:rerun-if-env-changed={variable}");
         let compiler = xcrun(sdk)
-            .args(["--find", "metal"])
+            .args(["metal", "--version"])
             .output()
             .is_ok_and(|o| o.status.success());
         Self::Metal {
