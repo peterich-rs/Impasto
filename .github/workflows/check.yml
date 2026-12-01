@@ -123,21 +123,17 @@ jobs:
         with:
           targets: aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
-      - name: Build CLI
-        run: cargo build --locked -p cli
-      - name: Build iOS simulator examples
+      - uses: extractions/setup-just@v2
+      - name: Build gallery and camera debug simulator examples
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
-          ./target/debug/impasto --project examples/gallery-solid build ios --ios-simulator --debug
-          ./target/debug/impasto --project examples/native-camera build ios --ios-simulator --debug
-          ./target/debug/impasto --project examples/media-webview-acceptance analyze --platform ios --deny-warnings
-          ./target/debug/impasto --project examples/media-webview-acceptance build ios --ios-simulator --debug
-      - name: Link native-camera in Release
-        if: github.event_name != 'pull_request'
+          just ios-build-check
+          cargo run --locked -p cli -- --project examples/native-camera build ios --ios-simulator --debug
+      - name: Analyze and link media acceptance apps in Release
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
-        run: ./target/debug/impasto --project examples/native-camera build ios --ios-simulator
+        run: just media-build-check ios
 
   android:
     name: Android APK build and lint
