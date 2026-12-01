@@ -2743,6 +2743,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "impasto-audio"
+version = "0.1.0"
+dependencies = [
+ "impasto",
+ "impasto-media-session",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "impasto-biometrics"
 version = "0.1.0"
 dependencies = [
@@ -2758,6 +2768,7 @@ dependencies = [
  "impasto",
  "impasto-app-state",
  "impasto-async-storage",
+ "impasto-audio",
  "impasto-biometrics",
  "impasto-clipboard",
  "impasto-connectivity",
@@ -2775,6 +2786,7 @@ dependencies = [
  "impasto-share",
  "impasto-sqlite",
  "impasto-system-info",
+ "impasto-video",
  "impasto-websocket",
 ]
 
@@ -2983,6 +2995,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "impasto-media-session"
+version = "0.1.0"
+dependencies = [
+ "impasto",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "impasto-notifications"
 version = "0.1.0"
 dependencies = [
@@ -3039,6 +3060,16 @@ dependencies = [
  "impasto",
  "serde",
  "tokio",
+]
+
+[[package]]
+name = "impasto-video"
+version = "0.1.0"
+dependencies = [
+ "impasto",
+ "impasto-media-session",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

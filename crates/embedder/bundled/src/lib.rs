@@ -3,6 +3,8 @@
 /// Registers the complete development-host catalog.
 pub fn register(registrar: &mut impasto::PluginRegistrar) {
     impasto_app_state::register(registrar);
+    impasto_audio::register(registrar);
+    impasto_video::register(registrar);
     impasto_async_storage::register(registrar);
     impasto_clipboard::register(registrar);
     impasto_connectivity::register(registrar);

@@ -1,0 +1,27 @@
+[plugin]
+platforms = ["macos", "ios", "android"]
+min_impasto_version = "0.1.0"
+
+[rust]
+path = "rust"
+
+[dependencies]
+"@impasto/media-session" = "builtin"
+
+[ios]
+path = "apple/ios"
+package = "ImpastoVideo"
+plugin_class = "VideoPlugin"
+
+[macos]
+path = "apple/macos"
+package = "ImpastoVideo"
+plugin_class = "VideoPlugin"
+
+[android]
+path = "android"
+package = "dev.impasto.plugins.video"
+plugin_class = "VideoPlugin"
+
+[android.permissions]
+"android.permission.INTERNET" = ["@impasto/video/native#createPlayer"]

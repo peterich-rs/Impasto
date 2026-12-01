@@ -1,0 +1,21 @@
+[plugin]
+platforms = ["macos", "ios", "android"]
+min_impasto_version = "0.1.0"
+
+[rust]
+path = "rust"
+
+[ios]
+path = "apple/ios/ImpastoMediaSession"
+package = "ImpastoMediaSession"
+plugin_class = "MediaSessionPlugin"
+
+[macos]
+path = "apple/macos/ImpastoMediaSession"
+package = "ImpastoMediaSession"
+plugin_class = "MediaSessionPlugin"
+
+[android]
+path = "android"
+package = "dev.impasto.plugins.mediasession"
+plugin_class = "MediaSessionPlugin"

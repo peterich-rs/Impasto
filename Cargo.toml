@@ -24,6 +24,9 @@ members = [
     "packages/connectivity/rust",
     "packages/crypto/rust",
     "packages/camera/rust",
+    "packages/audio/rust",
+    "packages/media-session/rust",
+    "packages/video/rust",
     "packages/devtools/rust",
     "packages/file-system/rust",
     "packages/haptics/rust",
@@ -62,6 +65,7 @@ embedder = { path = "crates/embedder/common" }
 rquickjs = { package = "quickjs-jit", version = "=0.14.2", default-features = false, features = ["std", "loader", "macro", "bindgen"] }
 
 [patch.impasto]
+impasto-media-session = { path = "packages/media-session/rust" }
 impasto-permissions = { path = "packages/permissions/rust" }
 impasto-crypto = { path = "packages/crypto/rust" }
 impasto-file-system = { path = "packages/file-system/rust" }

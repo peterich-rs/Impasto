@@ -1,0 +1,27 @@
+[plugin]
+platforms = ["macos", "ios", "android"]
+min_impasto_version = "0.1.0"
+
+[rust]
+path = "rust"
+
+[dependencies]
+"@impasto/media-session" = "builtin"
+
+[ios]
+path = "apple/ios"
+package = "ImpastoAudio"
+plugin_class = "AudioPlugin"
+
+[macos]
+path = "apple/macos"
+package = "ImpastoAudio"
+plugin_class = "AudioPlugin"
+
+[android]
+path = "android"
+package = "dev.impasto.plugins.audio"
+plugin_class = "AudioPlugin"
+
+[android.permissions]
+"android.permission.INTERNET" = ["@impasto/audio/native#createPlayer"]
