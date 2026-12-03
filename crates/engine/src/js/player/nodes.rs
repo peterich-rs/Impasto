@@ -59,29 +59,18 @@ pub(super) fn text_edit(
     Some(value)
 }
 
-pub(super) fn set_ime_config(inner: &Inner, keyboard: i32, action: i32) {
-    let mut ime = inner.ime.borrow_mut();
-    ime.state.keyboard = match keyboard {
-        1 => crate::session::KeyboardType::Multiline,
-        2 => crate::session::KeyboardType::Number,
-        3 => crate::session::KeyboardType::Phone,
-        4 => crate::session::KeyboardType::Email,
-        5 => crate::session::KeyboardType::Url,
-        6 => crate::session::KeyboardType::Name,
-        7 => crate::session::KeyboardType::Password,
-        _ => crate::session::KeyboardType::Text,
-    };
-    ime.state.action = match action {
-        1 => crate::session::TextInputAction::Done,
-        2 => crate::session::TextInputAction::Next,
-        3 => crate::session::TextInputAction::Search,
-        4 => crate::session::TextInputAction::Go,
-        5 => crate::session::TextInputAction::Send,
-        6 => crate::session::TextInputAction::Previous,
-        7 => crate::session::TextInputAction::Newline,
-        _ => crate::session::TextInputAction::None,
-    };
-    ime.dirty = true;
+pub(super) fn keyboard_type(code: i32) -> crate::session::KeyboardType {
+    use crate::session::KeyboardType;
+    match code {
+        2 => KeyboardType::Number,
+        3 => KeyboardType::Phone,
+        4 => KeyboardType::Email,
+        5 => KeyboardType::Url,
+        6 => KeyboardType::Name,
+        7 => KeyboardType::Password,
+        8 => KeyboardType::Decimal,
+        _ => KeyboardType::Text,
+    }
 }
 
 pub(super) fn snap_grid(interval: f32, align: i32) -> Option<crate::motion::SnapGrid> {
@@ -126,10 +115,14 @@ pub(super) fn gesture_parts(gesture: crate::tree::Gesture) -> (NodeId, i32, f64,
         crate::tree::Gesture::Scroll(id, x, y) => (id, 15, f64::from(x), f64::from(y)),
         crate::tree::Gesture::TextReplaced(id) => (id, 16, 0.0, 0.0),
         crate::tree::Gesture::ActivateLink { id, link } => (id, 17, f64::from(link), 0.0),
-        crate::tree::Gesture::LongPress(id) => (id, 18, 0.0, 0.0),
+        crate::tree::Gesture::LongPress(id, _) => (id, 18, 0.0, 0.0),
         crate::tree::Gesture::DoubleTap(id) => (id, 19, 0.0, 0.0),
         crate::tree::Gesture::Zoom { id, scale, .. } => (id, 20, f64::from(scale), 0.0),
         crate::tree::Gesture::ScrollPhaseChanged { id, .. } => (id, 21, 0.0, 0.0),
+        crate::tree::Gesture::Swipe { id, vx, vy, .. } => (id, 29, f64::from(vx), f64::from(vy)),
+        crate::tree::Gesture::Rotate {
+            id, angle, delta, ..
+        } => (id, 30, f64::from(angle), f64::from(delta)),
     }
 }
 
@@ -203,6 +196,16 @@ fn dispatch_gesture_list(host: &Host, gestures: Vec<crate::tree::Gesture>) -> Re
     for gesture in gestures {
         note_gesture(&inner.marks, &gesture);
         match gesture {
+            crate::tree::Gesture::Focus(id) => {
+                dispatch_kind(host, id, 6, 0.0, 0.0)?;
+                host.focus_changed()?;
+            }
+            crate::tree::Gesture::Blur(id) => {
+                dispatch_kind(host, id, 7, 0.0, 0.0)?;
+                if inner.tree.borrow().focused().is_none() {
+                    host.focus_changed()?;
+                }
+            }
             // Wheel listeners already ran before the native scroll default action.
             crate::tree::Gesture::Wheel(..) => continue,
             crate::tree::Gesture::TextReplaced(id) => {
@@ -229,6 +232,13 @@ fn dispatch_gesture_list(host: &Host, gestures: Vec<crate::tree::Gesture>) -> Re
             }
             crate::tree::Gesture::ActivateLink { id, link } => {
                 dispatch_kind(host, id, 17, f64::from(link), 0.0)?;
+                continue;
+            }
+            crate::tree::Gesture::LongPress(id, sample) => {
+                let previous = inner.tree.borrow_mut().set_dispatch_pointer(Some(sample));
+                let result = dispatch_kind(host, id, 18, 0.0, 0.0);
+                inner.tree.borrow_mut().set_dispatch_pointer(previous);
+                result?;
                 continue;
             }
             crate::tree::Gesture::DragBegin(id) => {
@@ -259,6 +269,28 @@ fn dispatch_gesture_list(host: &Host, gestures: Vec<crate::tree::Gesture>) -> Re
             }
             crate::tree::Gesture::Zoom { id, scale, x, y } => {
                 host.dispatch_zoom(id.to_raw(), scale, x, y)?;
+            }
+            crate::tree::Gesture::Swipe {
+                id,
+                direction,
+                vx,
+                vy,
+                pointer,
+            } => {
+                host.dispatch_swipe(id.to_raw(), direction, vx, vy, pointer)?;
+                continue;
+            }
+            crate::tree::Gesture::Rotate {
+                id,
+                angle,
+                delta,
+                x,
+                y,
+                phase,
+                pointer,
+            } => {
+                host.dispatch_rotate(id.to_raw(), angle, delta, x, y, phase, pointer)?;
+                continue;
             }
             other => {
                 let (id, kind, a, b) = gesture_parts(other);

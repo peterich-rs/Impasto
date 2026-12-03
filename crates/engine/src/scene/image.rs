@@ -33,6 +33,14 @@ pub enum ContentMode {
         right: f32,
         bottom: f32,
     },
+    None,
+    ScaleDown,
+}
+
+impl ContentMode {
+    pub fn needs_natural_size(self) -> bool {
+        matches!(self, Self::None | Self::ScaleDown)
+    }
 }
 
 /// Preserve first-use order. A required use takes precedence over optional uses.

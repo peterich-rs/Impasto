@@ -338,7 +338,7 @@ impl Tree {
             })
             .collect();
         for (target, prop, value) in offsets {
-            self.apply_motion(target, prop, value);
+            self.apply_motion(target, prop, value, None);
         }
     }
 }

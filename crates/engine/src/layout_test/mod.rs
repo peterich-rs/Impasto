@@ -226,6 +226,7 @@ pub(super) fn scene_marks_in_commands(
                 stack.pop();
             }
             crate::scene::Command::Fill { .. }
+            | crate::scene::Command::BorderRect { .. }
             | crate::scene::Command::Canvas { .. }
             | crate::scene::Command::ShaderEffect { .. } => {}
         }

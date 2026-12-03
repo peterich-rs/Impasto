@@ -87,6 +87,18 @@ Within a single `class` source, later longhand properties override earlier ones 
 - `borderColor` (`paint`): `Color`
 - `borderWidth` (`paint`): `Length`
 - `border` (`paint`): `Length`
+- `borderTopWidth` (`paint`): `Length`
+- `borderRightWidth` (`paint`): `Length`
+- `borderBottomWidth` (`paint`): `Length`
+- `borderLeftWidth` (`paint`): `Length`
+- `borderInlineStartWidth` (`paint`): `Length`
+- `borderInlineEndWidth` (`paint`): `Length`
+- `borderTopColor` (`paint`): `Color`
+- `borderRightColor` (`paint`): `Color`
+- `borderBottomColor` (`paint`): `Color`
+- `borderLeftColor` (`paint`): `Color`
+- `borderInlineStartColor` (`paint`): `Color`
+- `borderInlineEndColor` (`paint`): `Color`
 - `outlineWidth` (`paint`): `Length`
 - `outlineColor` (`paint`): `Color`
 - `borderRadius` (`paint`): `Length`
@@ -107,6 +119,7 @@ Within a single `class` source, later longhand properties override earlier ones 
 - `blur` (`paint`): `number`
 - `backdrop` (`paint`): `number`
 - `blend` (`paint`): `"src-over" | "multiply" | "screen"`
+- `transition` (`paint`): `TransitionStyle`
 - `color` (`text`): `Inherited<Color>`
 - `fontSize` (`text`): `Inherited<AbsoluteLength>`
 - `fontWeight` (`text`): `Inherited<number>`
@@ -123,7 +136,9 @@ Within a single `class` source, later longhand properties override earlier ones 
 - `containerType` (`box`): `"normal" | "inline-size" | "size"`
 - `pointerEvents` (`paint`): `"auto" | "none" | "box-none" | "box-only" | "opaque"`
 - `cursor` (`paint`): `"auto" | "default" | "pointer" | "text" | "col-resize" | "row-resize" | "grab" | "grabbing" | "move" | "not-allowed" | "crosshair"`
-- `objectFit` (`paint`): `"fill" | "contain" | "cover"`
+- `tintColor` (`paint`): `Color`
+- `objectFit` (`paint`): `"fill" | "contain" | "cover" | "none" | "scale-down"`
+- `nineSlice` (`paint`): `readonly [left: number, top: number, right: number, bottom: number]`
 
 ## Utility Families
 

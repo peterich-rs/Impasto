@@ -5,7 +5,27 @@ use crate::style::{DirectionMode, FontSizes, Property, Radii, TypeRole};
 use crate::{Error, tree::Tree};
 
 pub(super) fn apply(tree: &mut Tree, value: &Value) -> Result<(), Error> {
-    let mut env = tree.style_environment().clone();
+    let env = parse_env(tree.style_environment(), value)?;
+    tree.set_style_environment(env)
+}
+
+pub(super) fn apply_node(
+    tree: &mut Tree,
+    id: crate::tree::NodeId,
+    value: &Value,
+) -> Result<(), Error> {
+    if matches!(value, Value::Null | Value::Undefined) {
+        return tree.set_node_style_environment(id, None);
+    }
+    let env = parse_env(tree.style_environment(), value)?;
+    tree.set_node_style_environment(id, Some(env))
+}
+
+fn parse_env(
+    base: &crate::style::Environment,
+    value: &Value,
+) -> Result<crate::style::Environment, Error> {
+    let mut env = base.clone();
     env.direction = match field(value, "direction")? {
         Value::String(value) if value == "ltr" => DirectionMode::Ltr,
         Value::String(value) if value == "rtl" => DirectionMode::Rtl,
@@ -86,7 +106,7 @@ pub(super) fn apply(tree: &mut Tree, value: &Value) -> Result<(), Error> {
             },
         );
     }
-    tree.set_style_environment(env)
+    Ok(env)
 }
 
 fn field<'a>(value: &'a Value, name: &str) -> Result<&'a Value, Error> {

@@ -16,8 +16,7 @@ pub(super) fn emit_rect(
 ) {
     let RectPaint {
         mut fill,
-        stroke_width,
-        stroke_color,
+        borders,
         mut gradient,
         shadow,
         box_shadows,
@@ -26,10 +25,12 @@ pub(super) fn emit_rect(
         fill = None;
         gradient = None;
     }
+    let uniform_border = borders.uniform();
+    let has_border = !borders.is_empty();
     if node.w <= 0.0
         || node.h <= 0.0
         || (fill.is_none()
-            && stroke_width <= 0.0
+            && !has_border
             && gradient.is_none()
             && shadow.is_none()
             && box_shadows.is_empty())
@@ -45,17 +46,46 @@ pub(super) fn emit_rect(
         }
         None | Some(PreparedGradient::Drop) => None,
     };
-    commands.push(
-        SceneRectPaint {
-            color,
-            stroke_width,
-            stroke_color,
-            gradient,
-            shadow,
-            box_shadows,
-        }
-        .command([x, y, node.w, node.h], node.corner_radius(), node.corners()),
-    );
+    let bounds = [x, y, node.w, node.h];
+    let radius = node.corner_radius();
+    let corners = node.corners();
+    if let Some((stroke_width, stroke_color)) = uniform_border {
+        commands.push(
+            SceneRectPaint {
+                color,
+                stroke_width,
+                stroke_color,
+                gradient,
+                shadow,
+                box_shadows,
+            }
+            .command(bounds, radius, corners),
+        );
+        return;
+    }
+    let has_body =
+        fill.is_some() || gradient.is_some() || shadow.is_some() || !box_shadows.is_empty();
+    if has_body {
+        commands.push(
+            SceneRectPaint {
+                color,
+                stroke_width: 0.0,
+                stroke_color: [0; 4],
+                gradient,
+                shadow,
+                box_shadows,
+            }
+            .command(bounds, radius, corners),
+        );
+    }
+    if has_border {
+        commands.push(Command::BorderRect {
+            bounds,
+            radius,
+            corners,
+            borders,
+        });
+    }
 }
 
 pub(super) fn emit_outline(commands: &mut Vec<Command>, node: &Node, x: f32, y: f32) {
@@ -66,7 +96,7 @@ pub(super) fn emit_outline(commands: &mut Vec<Command>, node: &Node, x: f32, y: 
     if width <= 0.0 || node.w <= 0.0 || node.h <= 0.0 {
         return;
     }
-    let delta = width * 0.5;
+    let delta = width;
     let corners = node.corners().map(|mut shape| {
         shape.radii = shape.radii.map(|radius| radius + delta);
         shape
@@ -81,7 +111,12 @@ pub(super) fn emit_outline(commands: &mut Vec<Command>, node: &Node, x: f32, y: 
             box_shadows: Arc::from([]),
         }
         .command(
-            [x - delta, y - delta, node.w + width, node.h + width],
+            [
+                x - delta,
+                y - delta,
+                node.w + 2.0 * delta,
+                node.h + 2.0 * delta,
+            ],
             node.corner_radius() + delta,
             corners,
         ),
@@ -174,6 +209,9 @@ pub(super) fn emit_image(commands: &mut Vec<Command>, node: &Node, x: f32, y: f3
         },
         source: Arc::clone(&image.source),
         mode: image.mode,
+        natural_size: (image.width > 0.0 && image.height > 0.0)
+            .then_some([image.width, image.height]),
+        tint: node.paint.as_deref().and_then(|paint| paint.tint),
         required: image.required,
     });
 }

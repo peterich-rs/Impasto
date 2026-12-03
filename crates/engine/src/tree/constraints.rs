@@ -480,22 +480,31 @@ impl Tree {
         })
     }
 
-    pub(super) fn tracks_geometry_below(&self, root: NodeId) -> bool {
-        self.constraints.pagers.values().any(|(pager, targets)| {
-            self.contains(root, *pager) || targets.iter().any(|id| self.contains(root, *id))
-        }) || self
-            .constraints
-            .observed
-            .keys()
-            .any(|id| self.contains(root, *id))
-            || self.constraints.entries.iter().any(|(id, spec)| {
-                self.contains(root, *id)
+    pub(super) fn geometry_observer_below(&self, root: NodeId) -> Option<NodeId> {
+        self.constraints
+            .pagers
+            .values()
+            .filter(|(pager, targets)| {
+                self.contains(root, *pager) || targets.iter().any(|id| self.contains(root, *id))
+            })
+            .map(|(pager, _)| *pager)
+            .chain(
+                self.constraints
+                    .observed
+                    .keys()
+                    .copied()
+                    .filter(|id| self.contains(root, *id)),
+            )
+            .chain(self.constraints.entries.iter().filter_map(|(id, spec)| {
+                (self.contains(root, *id)
                     || spec
                         .dependencies()
                         .into_iter()
                         .flatten()
-                        .any(|dep| self.contains(root, dep))
-            })
+                        .any(|dep| self.contains(root, dep)))
+                .then_some(*id)
+            }))
+            .min_by_key(|id| id.to_raw())
     }
 
     pub fn observe_rect(&mut self, id: NodeId) -> Result<(), Error> {

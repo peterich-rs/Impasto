@@ -118,9 +118,10 @@ impl Tree {
         if node
             .paint_flags
             .contains(crate::tree::node::PaintFlags::CULL_PAINT)
-            || node
-                .layout_flags
-                .contains(crate::tree::node::LayoutFlags::HIDDEN)
+            || node.layout_flags.intersects(
+                crate::tree::node::LayoutFlags::HIDDEN
+                    | crate::tree::node::LayoutFlags::INLINE_HIDDEN,
+            )
             || node.alpha() == Some(0) && !transition_opacity
         {
             return;
@@ -146,7 +147,7 @@ impl Tree {
             return;
         }
         self.capture(id, parent_abs, out, clip);
-        self.emit_platform_view(id);
+        self.emit_platform_view(id, abs);
         self.emit_children(id, out, abs, ancestor_scroll, clip);
     }
 
@@ -188,7 +189,7 @@ impl Tree {
         let corners = node.corners();
         let abs = (parent_abs.0 + node.x, parent_abs.1 + node.y);
         self.capture(id, parent_abs, out, clip);
-        self.emit_platform_view(id);
+        self.emit_platform_view(id, abs);
         let paint = (abs.0 - ancestor_scroll.0, abs.1 - ancestor_scroll.1);
         let local = self.local_xy(abs);
         self.push_run_bracket(
@@ -312,6 +313,9 @@ impl Tree {
             let slot = rect_slot(node, [abs.0, abs.1, w, h]);
             let layer = self.note_layer(id, crate::scene::LayerKind::Paint(slot));
             self.retained_layers.paint.insert(id, layer);
+            if let Some(links) = self.motion_layers.get_mut(&id) {
+                links.paint = Some(layer);
+            }
             if slot.bounds[2] > 0.0
                 && slot.bounds[3] > 0.0
                 && (slot.color[3] > 0 || slot.stroke_width > 0.0)
@@ -336,7 +340,9 @@ impl Tree {
                 self.layers.shader_uniforms.insert(layer, uniforms);
             }
         }
-        self.emit_platform_view(id);
+        if !effect.clip {
+            self.emit_platform_view(id, abs);
+        }
         if effect.clip || effect.scroll {
             flat_pushed += 1;
             out.push(if effect.scroll {
@@ -363,6 +369,9 @@ impl Tree {
         }
         pushed +=
             self.push_content_layers(id, effect, [abs.0, abs.1, w, h], radius, corners, scroll);
+        if effect.clip {
+            self.emit_platform_view(id, abs);
+        }
         let hosts_rows = self
             .subtree_layers
             .get(&id)

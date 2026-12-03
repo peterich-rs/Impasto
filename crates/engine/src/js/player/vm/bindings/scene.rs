@@ -1,7 +1,10 @@
 //! Named scene reads and operations. Argument coercion runs before borrowing the tree.
 
 use super::{boolean, decode_handle, num, read_bytes, value};
-use crate::input::{DOUBLE_TAP_SLOP, DoubleTapConfig, DragAxis, RecognizerSet};
+use crate::input::{
+    DOUBLE_TAP_SLOP, DoubleTapConfig, DragAxis, GestureRecognizerKind, GestureRelation,
+    PointerMask, RecognizerRef, RecognizerSet, SwipeConfig, SwipeDirection,
+};
 use crate::js::player::{bridge, mutation, nodes};
 use crate::motion::{Band, Decay, Easing, OverscrollMode, ScrollAccept, ScrollPhysics};
 use crate::scene::{
@@ -24,18 +27,32 @@ pub(super) const NAMES: &[&str] = &[
     "firstChild",
     "nextSibling",
     "isText",
+    "hasNode",
     "rect",
     "scrollOffset",
     "overscroll",
     "metrics",
     "measureText",
     "caretAt",
+    "caretSceneRect",
+    "textOrigin",
+    "platformName",
+    "scrollLimits",
     "caretAtUnit",
     "wordRange",
     "focused",
     "isFocusable",
     "isFocusVisible",
     "pointerPosition",
+    "pointerKind",
+    "pointerId",
+    "sceneRect",
+    "visibleSceneRect",
+    "scrollAncestor",
+    "copyTextRange",
+    "textLength",
+    "textGraphemeStep",
+    "setTextInlineBoxes",
     "textScale",
     "reduceMotion",
     "layerTreeStats",
@@ -47,6 +64,7 @@ pub(super) const NAMES: &[&str] = &[
     "copyText",
     "focus",
     "blur",
+    "setBlurOnOutsideTap",
     "focusStep",
     "pushFocusScope",
     "popFocusScope",
@@ -54,6 +72,9 @@ pub(super) const NAMES: &[&str] = &[
     "fling",
     "stopScroll",
     "animate",
+    "animateTiming",
+    "animateColor",
+    "cancelAnimation",
     "scrollIntoView",
     "placePanel",
     "setAnchor",
@@ -69,8 +90,13 @@ pub(super) const NAMES: &[&str] = &[
     "setImeState",
     "setSemantics",
     "setPlatformView",
+    "compositionCapabilities",
     "setRecognizers",
+    "setGestureRelations",
+    "setHitSlop",
     "setScrollPhysics",
+    "setScrollChainMode",
+    "setLayoutSpec",
     "registerFont",
     "registerFontAsset",
     "registerShaderProgram",
@@ -160,11 +186,81 @@ pub(super) fn call<'js>(
             };
             return result.map_err(|_| error())?.into_js(ctx);
         }
+        "hasNode" => return tree.borrow().has_node(node()?).into_js(ctx),
         "rect" => {
             let node = node()?;
             check(mutation::flush_for_read(host))?;
             let rect = tree.borrow().rect(node).map_err(|_| error())?;
             return Ok(rect_object(ctx, rect)?.into_value());
+        }
+        "sceneRect" | "visibleSceneRect" => {
+            let node = node()?;
+            check(mutation::flush_for_read(host))?;
+            let tree = tree.borrow();
+            let rect = if name == "sceneRect" {
+                tree.scene_rect(node)
+            } else {
+                tree.visible_scene_rect(node)
+            };
+            return Ok(rect_object(ctx, rect.map_err(|_| error())?)?.into_value());
+        }
+        "scrollAncestor" => return node_value(ctx, tree.borrow().scroll_ancestor(node()?)),
+        "textLength" => {
+            let node = node()?;
+            check(mutation::flush_for_read(host))?;
+            return tree
+                .borrow()
+                .text_len(node)
+                .map_err(|_| error())?
+                .into_js(ctx);
+        }
+        "textGraphemeStep" => {
+            let node = node()?;
+            let start = unit(ctx, args, 1)?;
+            let forward = bool::from_js(ctx, value(ctx, args, 2))?;
+            check(mutation::flush_for_read(host))?;
+            return tree
+                .borrow()
+                .text_grapheme_step(node, start, forward)
+                .map_err(|_| error())?
+                .into_js(ctx);
+        }
+        "copyTextRange" => {
+            let node = node()?;
+            let start = unit(ctx, args, 1)?;
+            let end = unit(ctx, args, 2)?;
+            check(mutation::flush_for_read(host))?;
+            return tree
+                .borrow()
+                .text_plain_copy(node, start, end)
+                .map_err(|_| error())?
+                .into_js(ctx);
+        }
+        "setTextInlineBoxes" => {
+            let node = node()?;
+            let list = Array::from_js(ctx, value(ctx, args, 1))?;
+            let mut anchors = Vec::with_capacity(list.len());
+            for item in list.iter::<Object<'js>>() {
+                let item = item?;
+                let child = decode_handle(ctx, item.get::<_, f64>("node")?)?;
+                let align = match item.get::<_, Option<String>>("align")?.as_deref() {
+                    None | Some("baseline") => crate::text::InlineAlign::Baseline,
+                    Some("middle") => crate::text::InlineAlign::Middle,
+                    Some("top") => crate::text::InlineAlign::Top,
+                    Some("bottom") => crate::text::InlineAlign::Bottom,
+                    Some("text-top") => crate::text::InlineAlign::TextTop,
+                    Some("text-bottom") => crate::text::InlineAlign::TextBottom,
+                    _ => return Err(type_error(ctx, "unknown inline box alignment")),
+                };
+                anchors.push(crate::tree::InlineAnchor {
+                    node: NodeId::from_raw(child),
+                    utf16_index: item.get("utf16Index")?,
+                    align,
+                    alt_text: item.get::<_, Option<String>>("alt")?.unwrap_or_default(),
+                });
+            }
+            mutation::mutate(host, mutation::Mutation::InlineBoxes { id: node, anchors })
+                .map_err(|_| error())?;
         }
         "scrollOffset" | "overscroll" => {
             let node = node()?;
@@ -184,11 +280,10 @@ pub(super) fn call<'js>(
             let metrics = Object::new(ctx.clone())?;
             metrics.set("width", width)?;
             metrics.set("height", height)?;
-            let insets = Object::new(ctx.clone())?;
-            for side in ["top", "right", "bottom", "left"] {
-                insets.set(side, 0)?;
-            }
-            metrics.set("viewInsets", insets)?;
+            metrics.set(
+                "viewInsets",
+                super::window_insets(ctx, inner.window_metrics.get().view_insets)?,
+            )?;
             return Ok(metrics.into_value());
         }
         "measureText" => {
@@ -204,6 +299,22 @@ pub(super) fn call<'js>(
                 &TextStyle::default(),
             );
             return pair(ctx, ("w", size.width), ("h", size.height));
+        }
+        "platformName" => return std::env::consts::OS.into_js(ctx),
+        "scrollLimits" => {
+            let (x, y) = tree.borrow().scroll_limits(node()?);
+            return pair(ctx, ("x", x), ("y", y));
+        }
+        "textOrigin" => {
+            let (x, y) = tree.borrow().text_origin(node()?).map_err(|_| error())?;
+            return pair(ctx, ("x", x), ("y", y));
+        }
+        "caretSceneRect" => {
+            let rect = tree
+                .borrow_mut()
+                .caret_scene_rect(node()?, unit(ctx, args, 1)?, boolean(ctx, args, 2)?)
+                .map_err(|_| error())?;
+            return Ok(rect_object(ctx, rect)?.into_value());
         }
         "caretAt" | "caretAtUnit" => {
             let point = name == "caretAt";
@@ -256,6 +367,21 @@ pub(super) fn call<'js>(
         "pointerPosition" => {
             let (x, y) = tree.borrow().pointer_position();
             return pair(ctx, ("x", x), ("y", y));
+        }
+        "pointerKind" => {
+            return tree
+                .borrow()
+                .pointer_sample()
+                .map_or("mouse", |sample| sample.kind.name())
+                .into_js(ctx);
+        }
+        "pointerId" => {
+            return tree
+                .borrow()
+                .pointer_sample()
+                .map_or(0, |sample| sample.pointer.0)
+                .to_string()
+                .into_js(ctx);
         }
         "textScale" => return inner.text_scale.get().into_js(ctx),
         "reduceMotion" => return inner.reduce_motion.get().into_js(ctx),
@@ -372,7 +498,79 @@ pub(super) fn call<'js>(
             ];
             let retarget = boolean(ctx, args, 6)?;
             let prop = text_arg(ctx, args, 1)?;
-            check(bridge::animate(host, node, &prop, values, retarget))?;
+            let Some(track) = bridge::animate(host, node, &prop, values, retarget) else {
+                return Err(error());
+            };
+            host.wants_frame.set(true);
+            return (track as f64).into_js(ctx);
+        }
+        "animateTiming" => {
+            let node = node()?;
+            let prop = bridge::anim_prop(&text_arg(ctx, args, 1)?)
+                .ok_or_else(|| type_error(ctx, "invalid timing property"))?;
+            let (mut from, mut to) = (numeric(2)?, numeric(3)?);
+            if prop == crate::motion::AnimProp::Opacity {
+                from *= 255.0;
+                to *= 255.0;
+            }
+            let duration_ms = num(ctx, args, 4)?;
+            let easing = parse_easing(ctx, value(ctx, args, 5))?;
+            let delay = Option::<f64>::from_js(ctx, value(ctx, args, 6))?.unwrap_or_default();
+            let callback = if value(ctx, args, 7).is_undefined() {
+                None
+            } else {
+                Some(super::saved_function(ctx, args, 7)?)
+            };
+            let track = tree
+                .borrow_mut()
+                .animate_timing(
+                    node,
+                    prop,
+                    crate::motion::Tween {
+                        from,
+                        to,
+                        duration_ms,
+                        easing,
+                    },
+                    delay,
+                )
+                .map_err(|_| error())?;
+            if let Some(callback) = callback {
+                host.refs.borrow_mut().timing_end.push((track, callback));
+            }
+            host.wants_frame.set(true);
+            return (track.0 as f64).into_js(ctx);
+        }
+        "animateColor" => {
+            let node = node()?;
+            let prop = bridge::anim_prop(&text_arg(ctx, args, 1)?)
+                .filter(|prop| prop.is_color())
+                .ok_or_else(|| type_error(ctx, "invalid color animation property"))?;
+            let from = parse_color_arg(ctx, value(ctx, args, 2), node, &tree.borrow())?;
+            let to = parse_color_arg(ctx, value(ctx, args, 3), node, &tree.borrow())?;
+            let duration_ms = num(ctx, args, 4)?;
+            let easing = parse_easing(ctx, value(ctx, args, 5))?;
+            let delay = Option::<f64>::from_js(ctx, value(ctx, args, 6))?.unwrap_or_default();
+            let callback = if value(ctx, args, 7).is_undefined() {
+                None
+            } else {
+                Some(super::saved_function(ctx, args, 7)?)
+            };
+            let track = tree
+                .borrow_mut()
+                .animate_color(node, prop, from, to, duration_ms, easing, delay)
+                .map_err(|_| error())?;
+            if let Some(callback) = callback {
+                host.refs.borrow_mut().timing_end.push((track, callback));
+            }
+            host.wants_frame.set(true);
+            return (track.0 as f64).into_js(ctx);
+        }
+        "cancelAnimation" => {
+            let id = decode_handle(ctx, num(ctx, args, 0)?)?;
+            tree.borrow_mut()
+                .cancel_motion(crate::scene::CompositorTrackId(id));
+            host.wants_frame.set(true);
         }
         "scrollIntoView" => {
             let node = node()?;
@@ -559,7 +757,61 @@ pub(super) fn call<'js>(
             ime.dirty = true;
         }
         "setImeText" => bridge::set_ime_text(inner, &text_arg(ctx, args, 0)?),
-        "setImeConfig" => nodes::set_ime_config(inner, int(ctx, args, 0)?, int(ctx, args, 1)?),
+        "setHitSlop" => {
+            let node = node()?;
+            let value = value(ctx, args, 1);
+            let edges = if let Some(object) = value.as_object() {
+                let edge = |name| -> rquickjs::Result<f32> {
+                    Ok(object.get::<_, Option<f32>>(name)?.unwrap_or_default())
+                };
+                [edge("top")?, edge("right")?, edge("bottom")?, edge("left")?]
+            } else {
+                [Option::<f32>::from_js(ctx, value)?.unwrap_or_default(); 4]
+            };
+            tree.borrow_mut()
+                .set_hit_slop(node, edges)
+                .map_err(|_| error())?;
+        }
+        "setBlurOnOutsideTap" => {
+            let enabled = boolean(ctx, args, 0)?;
+            tree.borrow_mut().set_blur_on_outside_tap(enabled);
+        }
+        "setImeConfig" => {
+            use crate::session::{AutoCapitalize, ImeOptions, TextInputAction};
+
+            let keyboard = nodes::keyboard_type(int(ctx, args, 0)?);
+            let action = TextInputAction::from_code(int(ctx, args, 1)?);
+            let mut options = ImeOptions::for_keyboard(keyboard);
+            if let Some(data) = value(ctx, args, 2).as_object() {
+                options.multiline = data
+                    .get::<_, Option<bool>>("multiline")?
+                    .unwrap_or(options.multiline);
+                options.secure = data
+                    .get::<_, Option<bool>>("secure")?
+                    .unwrap_or(options.secure);
+                options.autocorrect = data
+                    .get::<_, Option<bool>>("autocorrect")?
+                    .unwrap_or(options.autocorrect && !options.secure);
+                options.spellcheck = data
+                    .get::<_, Option<bool>>("spellcheck")?
+                    .unwrap_or(options.spellcheck && !options.secure);
+                let capitalization = data.get::<_, Option<String>>("autocapitalize")?;
+                options.autocapitalize = match capitalization.as_deref() {
+                    Some("none") => AutoCapitalize::None,
+                    Some("sentences") => AutoCapitalize::Sentences,
+                    Some("words") => AutoCapitalize::Words,
+                    Some("characters") => AutoCapitalize::Characters,
+                    None if options.secure => AutoCapitalize::None,
+                    None => options.autocapitalize,
+                    Some(_) => return Err(type_error(ctx, "invalid autocapitalize value")),
+                };
+            }
+            let mut ime = inner.ime.borrow_mut();
+            ime.state.keyboard = keyboard;
+            ime.state.action = action;
+            ime.state.options = options;
+            ime.dirty = true;
+        }
         "setImeState" => {
             if let Some(text) = optional_text(ctx, args, 0)? {
                 let selection = (unit(ctx, args, 1)?, unit(ctx, args, 2)?);
@@ -596,6 +848,20 @@ pub(super) fn call<'js>(
                 .set_platform_view_with_path(node, &kind, path.as_deref())
                 .map_err(|_| error())?;
         }
+        "compositionCapabilities" => {
+            let kind = optional_text(ctx, args, 0)?.unwrap_or_default();
+            let caps = inner
+                .config
+                .platform_view_capabilities
+                .as_ref()
+                .map_or_else(Default::default, |query| query(&kind));
+            let obj = Object::new(ctx.clone())?;
+            obj.set("rectOverlay", caps.rect_overlay)?;
+            obj.set("sceneComposited", caps.scene_composited)?;
+            obj.set("accessible", caps.accessible)?;
+            obj.set("interactive", caps.interactive)?;
+            return Ok(obj.into_value());
+        }
         "setRecognizers" => {
             if !boolean(ctx, args, 1)? {
                 return Err(Exception::throw_message(ctx, "setRecognizers(node, spec)"));
@@ -605,6 +871,15 @@ pub(super) fn call<'js>(
             tree.borrow_mut()
                 .set_recognizers(node, set)
                 .map_err(|_| Exception::throw_message(ctx, "setRecognizers"))?;
+        }
+        "setGestureRelations" => {
+            require_args(ctx, args, 2, "setGestureRelations(scopeNode, relations)")?;
+            let scope = node()?;
+            let raw = value(ctx, args, 1);
+            let relations = parse_gesture_relations(ctx, &raw)?;
+            tree.borrow_mut()
+                .set_gesture_relations(scope, relations)
+                .map_err(|_| Exception::throw_message(ctx, "invalid gesture relations"))?;
         }
         "setScrollPhysics" => {
             require_args(
@@ -617,6 +892,99 @@ pub(super) fn call<'js>(
             let physics = scroll_physics(ctx, args)?;
             tree.borrow_mut()
                 .set_scroll_physics(node, physics)
+                .map_err(|_| error())?;
+        }
+        "setScrollChainMode" => {
+            require_args(
+                ctx,
+                args,
+                2,
+                "setScrollChainMode(node, mode, min?, max?, axis?)",
+            )?;
+            let node = node()?;
+            let mode_name = text_arg(ctx, args, 1)?;
+            let mode = match mode_name.as_str() {
+                "default" => crate::tree::ScrollChainMode::Default,
+                "none" => crate::tree::ScrollChainMode::None,
+                "preScroll" => {
+                    let min = if args.len() > 2 {
+                        num(ctx, args, 2)? as f32
+                    } else {
+                        0.0
+                    };
+                    let max = if args.len() > 3 {
+                        num(ctx, args, 3)? as f32
+                    } else {
+                        0.0
+                    };
+                    let axis = match optional_text(ctx, args, 4)?.as_deref() {
+                        Some("x") | Some("horizontal") => crate::motion::ScrollAxis::Horizontal,
+                        Some("both") => crate::motion::ScrollAxis::Both,
+                        _ => crate::motion::ScrollAxis::Vertical,
+                    };
+                    crate::tree::ScrollChainMode::PreScroll { min, max, axis }
+                }
+                _ => return Err(type_error(ctx, "unknown scroll chain mode")),
+            };
+            tree.borrow_mut()
+                .set_scroll_chain_mode(node, mode)
+                .map_err(|_| error())?;
+        }
+        "setLayoutSpec" => {
+            require_args(ctx, args, 2, "setLayoutSpec(node, spec)")?;
+            let node = node()?;
+            let raw = value(ctx, args, 1);
+            let spec = if raw.is_null() || raw.is_undefined() {
+                None
+            } else {
+                let obj = raw
+                    .into_object()
+                    .ok_or_else(|| Exception::throw_type(ctx, "layout spec must be an object"))?;
+                let kind: String = obj
+                    .get("kind")
+                    .map_err(|_| Exception::throw_type(ctx, "layout spec requires kind"))?;
+                match kind.as_str() {
+                    "masonry" => {
+                        let columns: f64 = obj.get("columns").map_err(|_| {
+                            Exception::throw_type(ctx, "masonry layout requires columns")
+                        })?;
+                        let cap = crate::tree::MAX_MASONRY_COLUMNS;
+                        if !(1.0..=f64::from(cap)).contains(&columns) || columns.fract() != 0.0 {
+                            return Err(Exception::throw_range(
+                                ctx,
+                                &format!("masonry columns must be an integer in 1..={cap}"),
+                            ));
+                        }
+                        let column_gap = match obj.get::<_, Option<f32>>("columnGap") {
+                            Ok(Some(v)) => v,
+                            Ok(None) => 0.0,
+                            Err(_) => {
+                                return Err(Exception::throw_type(
+                                    ctx,
+                                    "columnGap must be a number",
+                                ));
+                            }
+                        };
+                        let row_gap = match obj.get::<_, Option<f32>>("rowGap") {
+                            Ok(Some(v)) => v,
+                            Ok(None) => 0.0,
+                            Err(_) => {
+                                return Err(Exception::throw_type(ctx, "rowGap must be a number"));
+                            }
+                        };
+                        Some(crate::tree::LayoutSpec::Masonry {
+                            columns: columns as u32,
+                            column_gap,
+                            row_gap,
+                        })
+                    }
+                    _ => {
+                        return Err(Exception::throw_type(ctx, "unsupported layout spec kind"));
+                    }
+                }
+            };
+            tree.borrow_mut()
+                .set_layout_spec(node, spec)
                 .map_err(|_| error())?;
         }
         "registerFont" => {
@@ -990,6 +1358,109 @@ fn semantics_hint<'js>(ctx: &Ctx<'js>, args: &[Value<'js>]) -> rquickjs::Result<
     })
 }
 
+pub(super) fn pointer_mask(ctx: &Ctx<'_>, name: Option<&str>) -> rquickjs::Result<PointerMask> {
+    match name {
+        None | Some("all") => Ok(PointerMask::ALL),
+        Some("non-touch") => Ok(PointerMask::NON_TOUCH),
+        Some("touch") => Ok(PointerMask::TOUCH),
+        _ => Err(type_error(ctx, "unknown pointer mask")),
+    }
+}
+
+fn parse_recognizer_kind<'js>(
+    ctx: &Ctx<'js>,
+    kind: &str,
+) -> rquickjs::Result<GestureRecognizerKind> {
+    match kind {
+        "tap" => Ok(GestureRecognizerKind::Tap),
+        "doubleTap" => Ok(GestureRecognizerKind::DoubleTap),
+        "longPress" => Ok(GestureRecognizerKind::LongPress),
+        "drag" => Ok(GestureRecognizerKind::Drag),
+        "scroll" => Ok(GestureRecognizerKind::Scroll),
+        "swipe" => Ok(GestureRecognizerKind::Swipe),
+        "rotate" => Ok(GestureRecognizerKind::Rotate),
+        _ => Err(type_error(ctx, "unknown gesture recognizer kind")),
+    }
+}
+
+fn parse_recognizer_ref<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+) -> rquickjs::Result<RecognizerRef> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| type_error(ctx, "recognizer ref must be an object"))?;
+    let raw: f64 = obj
+        .get("node")
+        .map_err(|_| type_error(ctx, "recognizer ref requires node"))?;
+    let node = NodeId::from_raw(decode_handle(ctx, raw)?);
+    let kind_str: String = obj
+        .get("kind")
+        .map_err(|_| type_error(ctx, "recognizer ref requires kind"))?;
+    Ok(RecognizerRef {
+        node,
+        kind: parse_recognizer_kind(ctx, &kind_str)?,
+    })
+}
+
+fn parse_gesture_relations<'js>(
+    ctx: &Ctx<'js>,
+    raw: &Value<'js>,
+) -> rquickjs::Result<Vec<GestureRelation>> {
+    if raw.is_null() || raw.is_undefined() {
+        return Ok(Vec::new());
+    }
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| type_error(ctx, "gesture relations must be an array"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr.iter::<Value<'_>>() {
+        let item = entry?;
+        let obj = item
+            .as_object()
+            .ok_or_else(|| type_error(ctx, "gesture relation entry must be an object"))?;
+        let rel_type: String = obj
+            .get("type")
+            .map_err(|_| type_error(ctx, "gesture relation requires type"))?;
+        let rel = match rel_type.as_str() {
+            "simultaneous" => GestureRelation::Simultaneous(
+                parse_recognizer_ref(ctx, &obj.get::<_, Value<'_>>("a")?)?,
+                parse_recognizer_ref(ctx, &obj.get::<_, Value<'_>>("b")?)?,
+            ),
+            "exclusive" => GestureRelation::Exclusive(
+                parse_recognizer_ref(ctx, &obj.get::<_, Value<'_>>("a")?)?,
+                parse_recognizer_ref(ctx, &obj.get::<_, Value<'_>>("b")?)?,
+            ),
+            "requireFailure" => {
+                let dep = obj
+                    .get::<_, Value<'_>>("dependent")
+                    .or_else(|_| obj.get::<_, Value<'_>>("a"))?;
+                let tgt = obj
+                    .get::<_, Value<'_>>("target")
+                    .or_else(|_| obj.get::<_, Value<'_>>("b"))?;
+                GestureRelation::RequireFailure {
+                    dependent: parse_recognizer_ref(ctx, &dep)?,
+                    target: parse_recognizer_ref(ctx, &tgt)?,
+                }
+            }
+            _ => return Err(type_error(ctx, "unknown gesture relation type")),
+        };
+        out.push(rel);
+    }
+    Ok(out)
+}
+
+fn swipe_direction_word(word: &str) -> Option<SwipeDirection> {
+    match word {
+        "left" => Some(SwipeDirection::LEFT),
+        "right" => Some(SwipeDirection::RIGHT),
+        "up" => Some(SwipeDirection::UP),
+        "down" => Some(SwipeDirection::DOWN),
+        "all" => Some(SwipeDirection::ALL),
+        _ => None,
+    }
+}
+
 fn recognizers<'js>(ctx: &Ctx<'js>, spec: &Value<'js>) -> rquickjs::Result<RecognizerSet> {
     let drag = match string_property(ctx, spec, "drag")?.as_deref() {
         Some("free") => Some(DragAxis::Free),
@@ -1004,11 +1475,57 @@ fn recognizers<'js>(ctx: &Ctx<'js>, spec: &Value<'js>) -> rquickjs::Result<Recog
         slop: DOUBLE_TAP_SLOP,
         window_ms,
     });
+    let swipe_prop = property(ctx, spec, "swipe")?;
+    let swipe = if swipe_prop.is_null() || swipe_prop.is_undefined() {
+        None
+    } else if let Some(flag) = swipe_prop.as_bool() {
+        flag.then(SwipeConfig::default)
+    } else if let Some(obj) = swipe_prop.as_object() {
+        let mut cfg = SwipeConfig::default();
+        if let Ok(min_dist) = obj.get::<_, f32>("minDistance")
+            && min_dist.is_finite()
+            && min_dist >= 0.0
+        {
+            cfg.min_distance = min_dist;
+        }
+        if let Ok(min_vel) = obj.get::<_, f32>("minVelocity")
+            && min_vel.is_finite()
+            && min_vel >= 0.0
+        {
+            cfg.min_velocity = min_vel;
+        }
+        if let Ok(dirs) = obj.get::<_, Value<'_>>("directions") {
+            if let Some(word) = dirs.as_string().and_then(|s| s.to_string().ok()) {
+                cfg.directions = swipe_direction_word(&word).unwrap_or(SwipeDirection::ALL);
+            } else if let Some(arr) = dirs.as_array() {
+                let mut mask = SwipeDirection::empty();
+                for entry in arr.iter::<String>() {
+                    if let Some(flag) = swipe_direction_word(&entry?) {
+                        mask |= flag;
+                    }
+                }
+                if !mask.is_empty() {
+                    cfg.directions = mask;
+                }
+            }
+        }
+        Some(cfg)
+    } else {
+        None
+    };
+    let rotate = Coerced::<bool>::from_js(ctx, property(ctx, spec, "rotate")?)?.0;
     Ok(RecognizerSet {
         tap,
         long_press,
+        long_press_pointers: pointer_mask(
+            ctx,
+            string_property(ctx, spec, "longPressPointers")?.as_deref(),
+        )?,
         drag,
+        drag_pointers: pointer_mask(ctx, string_property(ctx, spec, "dragPointers")?.as_deref())?,
         double_tap,
+        swipe,
+        rotate,
     })
 }
 
@@ -1065,4 +1582,63 @@ fn scroll_physics<'js>(ctx: &Ctx<'js>, args: &[Value<'js>]) -> rquickjs::Result<
         snap_y,
         accept,
     })
+}
+
+fn parse_easing<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<Easing> {
+    if value.is_undefined() {
+        return Ok(Easing::EaseInOut);
+    }
+    if value.is_array() {
+        let data = Array::from_js(ctx, value)?;
+        if data.len() != 4 {
+            return Err(type_error(
+                ctx,
+                "Bezier easing requires four control coordinates",
+            ));
+        }
+        return Ok(Easing::CubicBezier([
+            data.get(0)?,
+            data.get(1)?,
+            data.get(2)?,
+            data.get(3)?,
+        ]));
+    }
+    match String::from_js(ctx, value)?.as_str() {
+        "linear" => Ok(Easing::Linear),
+        "ease-in" => Ok(Easing::EaseIn),
+        "ease-out" => Ok(Easing::EaseOut),
+        "ease-in-out" => Ok(Easing::EaseInOut),
+        _ => Err(type_error(ctx, "invalid easing")),
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "packed RGBA range and integrality are verified before cast"
+)]
+fn parse_color_arg<'js>(
+    ctx: &Ctx<'js>,
+    value: Value<'js>,
+    node: NodeId,
+    tree: &crate::tree::Tree,
+) -> rquickjs::Result<[u8; 4]> {
+    if value.is_number() {
+        let packed = f64::from_js(ctx, value)?;
+        if !(0.0..=f64::from(u32::MAX)).contains(&packed) || packed.fract() != 0.0 {
+            return Err(type_error(ctx, "expected a packed RGBA integer"));
+        }
+        return Ok((packed as u32).to_be_bytes());
+    }
+    let decoded = super::decode_style(ctx, value, 0, &mut 0)?;
+    let decls = crate::style::codec::declarations("color", &decoded)
+        .map_err(|err| type_error(ctx, &err.to_string()))?;
+    let Some(crate::style::Declaration::Set(crate::style::Property::Color(paint_color))) =
+        decls.first()
+    else {
+        return Err(type_error(ctx, "expected a color value"));
+    };
+    let env = tree.effective_style_env(node);
+    env.resolve_color(paint_color)
+        .map_err(|err| type_error(ctx, &err.to_string()))
 }

@@ -28,7 +28,9 @@ impl Tree {
             root: None,
             pending_discard: Vec::new(),
             arena: super::gesture::PointerTable::default(),
+            hit_slop: HashMap::new(),
             focused: None,
+            blur_on_outside_tap: false,
             scopes: Vec::new(),
             motions: Vec::new(),
             next_motion_id: 0,
@@ -43,6 +45,7 @@ impl Tree {
             motion_ends: Vec::new(),
             clock_ms: 0.0,
             applying_motion: false,
+            zero_alpha_images: HashSet::new(),
             pictures: HashMap::new(),
             runs: HashMap::new(),
             run: super::record::RunState::default(),
@@ -123,6 +126,8 @@ impl Tree {
             style_applying: false,
             defer_style_writes: false,
             style_env: Rc::default(),
+            style_envs: HashMap::new(),
+            next_style_env_id: 1,
             resolved_classes: Default::default(),
             class_cache: crate::style::ClassCache::default(),
             style_gestures: Vec::new(),
@@ -477,6 +482,11 @@ impl Tree {
         if self.node(child)?.taffy.is_none() {
             self.revive(child)?;
         }
+        let old_env_id = if self.style_envs.is_empty() {
+            0
+        } else {
+            self.effective_style_env_entry(child).0
+        };
         if self.node(child)?.parent.is_some() {
             self.unlink(child)?;
         } else if self.root == Some(child) {
@@ -490,9 +500,24 @@ impl Tree {
         };
         let parent_taffy = self.node(parent)?.taffy.ok_or(Error::UnknownNode)?;
         let child_taffy = self.node(child)?.taffy.ok_or(Error::UnknownNode)?;
-        self.taffy
-            .insert_child_at_index(parent_taffy, index, child_taffy)?;
+        let inline = self.node(parent)?.kind == Kind::Text;
+        if !inline {
+            self.taffy
+                .insert_child_at_index(parent_taffy, index, child_taffy)?;
+        }
         self.attach_links(parent, child, before)?;
+        if inline {
+            self.node_mut(child)?
+                .layout_flags
+                .insert(LayoutFlags::INLINE_HIDDEN);
+            self.refresh_inline_layout(parent)?;
+        }
+        if !self.style_envs.is_empty()
+            && !self.style_envs.contains_key(&child.index)
+            && self.effective_style_env_entry(child).0 != old_env_id
+        {
+            self.enqueue_style_env_subtree(child);
+        }
         self.refresh_ancestor_style_deps(child);
         self.stage_repaint(parent, super::RepaintReason::TREE_STRUCTURE);
         self.stage_repaint(child, super::RepaintReason::TREE_STRUCTURE);
@@ -569,7 +594,9 @@ impl Tree {
         let mut removed_set = HashSet::new();
         for &child in previous {
             if !retained.contains(&child)
-                && self.node(child)?.parent == Some(parent)
+                && self
+                    .get(child)
+                    .is_some_and(|node| node.parent == Some(parent))
                 && removed_set.insert(child)
             {
                 removed.push(child);
@@ -623,6 +650,10 @@ impl Tree {
         }
         let previous_root = self.root;
         self.revive(parent)?;
+        let attached_envs: Vec<_> = attached
+            .iter()
+            .map(|&child| self.effective_style_env_entry(child).0)
+            .collect();
         for &child in &attached {
             self.revive(child)?;
             self.pin_stack_child(parent, child)?;
@@ -639,15 +670,21 @@ impl Tree {
             .copied()
             .map(layout_id)
             .collect::<Result<Vec<_>, _>>()?;
-        self.taffy
-            .reconcile_children(parent_layout, children_layout, &removed_layout)?;
+        let inline = self.node(parent)?.kind == Kind::Text;
+        if !inline {
+            self.taffy
+                .reconcile_children(parent_layout, children_layout, &removed_layout)?;
+        }
 
         let mut gestures = Vec::new();
         for child in removed {
-            self.drop_scopes_under(child);
-            gestures.extend(self.blur_contained(child));
-            self.drop_routes_in(child);
+            let old_env_id = self.effective_style_env_entry(child).0;
+            gestures.extend(self.discontinue_interaction(child));
             self.detach_links(child)?;
+            self.node_mut(child)?
+                .layout_flags
+                .remove(LayoutFlags::INLINE_HIDDEN);
+            self.refresh_detached_style(child, old_env_id);
             self.pending_discard.push(child);
         }
         let node = self.node_mut(parent)?;
@@ -661,7 +698,21 @@ impl Tree {
             node.next = desired.get(index + 1).copied();
             prev = Some(child);
         }
-        for child in attached {
+        if inline {
+            for &child in &desired {
+                self.node_mut(child)?
+                    .layout_flags
+                    .insert(LayoutFlags::INLINE_HIDDEN);
+            }
+            self.refresh_inline_layout(parent)?;
+        }
+        for (child, old_env_id) in attached.into_iter().zip(attached_envs) {
+            if !self.style_envs.is_empty()
+                && !self.style_envs.contains_key(&child.index)
+                && self.effective_style_env_entry(child).0 != old_env_id
+            {
+                self.enqueue_style_env_subtree(child);
+            }
             self.refresh_ancestor_style_deps(child);
             if self.root == Some(child) {
                 self.root = None;
@@ -723,14 +774,28 @@ impl Tree {
 
     fn unlink_kept(&mut self, parent: NodeId, child: NodeId) -> Result<Vec<Gesture>, Error> {
         self.stage_repaint(parent, super::RepaintReason::TREE_STRUCTURE);
-        self.drop_scopes_under(child);
-        let mut gestures = self.blur_contained(child);
-        self.drop_routes_in(child);
+        let old_env_id = self.effective_style_env_entry(child).0;
+        let mut gestures = self.discontinue_interaction(child);
         self.unlink(child)?;
+        self.refresh_detached_style(child, old_env_id);
         self.mark_layout_from(parent);
         self.mark_structure();
         gestures.extend(self.drain_pending());
         Ok(gestures)
+    }
+
+    fn discontinue_interaction(&mut self, child: NodeId) -> Vec<Gesture> {
+        self.drop_scopes_under(child);
+        let gestures = self.blur_contained(child);
+        self.drop_routes_in(child);
+        gestures
+    }
+
+    fn refresh_detached_style(&mut self, child: NodeId, old_env_id: u64) {
+        if old_env_id != 0 && !self.style_envs.contains_key(&child.index) {
+            self.enqueue_style_env_subtree(child);
+        }
+        self.refresh_ancestor_style_deps(child);
     }
 
     fn drop_scopes_under(&mut self, root: NodeId) {
@@ -767,6 +832,7 @@ impl Tree {
             self.constraints.forget(*id);
             self.platform_views.remove(id);
             self.autofill_nodes.remove(id);
+            self.hit_slop.remove(id);
             self.motions.retain(|motion| motion.node != *id);
         }
         if was_root {
@@ -928,6 +994,7 @@ impl Tree {
             self.remove_shader_effect(id);
             self.forget_paint_slot(id);
             self.forget_scroll_rules(id);
+            self.zero_alpha_images.remove(&id);
             self.pictures.remove(&id);
             self.runs.remove(&id);
             self.subtree_layers.remove(&id);
@@ -1069,10 +1136,17 @@ impl Tree {
         };
         let parent_taffy = self.node(parent)?.taffy;
         let child_taffy = self.node(child)?.taffy;
-        if let (Some(parent_taffy), Some(child_taffy)) = (parent_taffy, child_taffy) {
+        let inline = self.node(parent)?.kind == Kind::Text;
+        if !inline && let (Some(parent_taffy), Some(child_taffy)) = (parent_taffy, child_taffy) {
             self.taffy.remove_child(parent_taffy, child_taffy)?;
         }
         self.detach_links(child)?;
+        if inline {
+            self.node_mut(child)?
+                .layout_flags
+                .remove(LayoutFlags::INLINE_HIDDEN);
+            self.refresh_inline_layout(parent)?;
+        }
         self.invalidate_subtree_layers(parent);
         Ok(())
     }
@@ -1183,12 +1257,17 @@ impl Tree {
         for child in &children {
             self.revive(*child)?;
         }
-        let style = Rc::clone(&self.node(id)?.style);
-        let kind = self.node(id)?.kind;
+        let node = self.node(id)?;
+        let style = Rc::clone(&node.style);
+        let kind = node.kind;
+        let spec = node.layout_spec;
         let taffy_id = self
             .taffy
             .new_node(style, id, matches!(kind, Kind::Text | Kind::Image));
-        if !children.is_empty() {
+        if spec.is_some() {
+            self.taffy.set_layout_spec(taffy_id, spec)?;
+        }
+        if kind != Kind::Text && !children.is_empty() {
             let mut child_ids = Vec::with_capacity(children.len());
             for child in &children {
                 child_ids.push(self.node(*child)?.taffy.ok_or(Error::UnknownNode)?);
@@ -1196,6 +1275,9 @@ impl Tree {
             self.taffy.set_children(taffy_id, &child_ids)?;
         }
         self.node_mut(id)?.taffy = Some(taffy_id);
+        if kind == Kind::Text {
+            self.refresh_inline_layout(id)?;
+        }
         Ok(())
     }
 
@@ -1255,7 +1337,7 @@ enum InsertPlan {
 }
 
 fn can_parent(kind: Kind) -> bool {
-    !matches!(kind, Kind::Text | Kind::Image)
+    kind != Kind::Image
 }
 
 fn pins_children(kind: Kind) -> bool {

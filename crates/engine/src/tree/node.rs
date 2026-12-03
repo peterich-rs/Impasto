@@ -42,7 +42,7 @@ pub enum Gesture {
         link: u32,
     },
     /// The long-press recognizer won. A later lift is `Release` and not `Click`.
-    LongPress(NodeId),
+    LongPress(NodeId, crate::input::PointerEvent),
     /// Second tap inside the double-tap window. The id is the pressed node.
     DoubleTap(NodeId),
     /// Magnification routed to the deepest transform. Core does not change the matrix.
@@ -60,6 +60,24 @@ pub enum Gesture {
         vy: f32,
         ox: f32,
         oy: f32,
+    },
+    /// Directional swipe recognized on release with displacement and velocity above threshold.
+    Swipe {
+        id: NodeId,
+        direction: crate::input::SwipeDirection,
+        vx: f32,
+        vy: f32,
+        pointer: crate::input::PointerEvent,
+    },
+    /// Two-finger touch rotation around centroid `(x, y)`.
+    Rotate {
+        id: NodeId,
+        angle: f32,
+        delta: f32,
+        x: f32,
+        y: f32,
+        phase: crate::input::Phase,
+        pointer: crate::input::PointerEvent,
     },
 }
 
@@ -240,6 +258,7 @@ bitflags::bitflags! {
         const HIDDEN = 1 << 3;
         const TEXT_DIRTY = 1 << 4;
         const GRID = 1 << 5;
+        const INLINE_HIDDEN = 1 << 6;
     }
 }
 
@@ -284,6 +303,7 @@ pub(super) struct TextPayload {
     pub(super) style: Arc<TextStyle>,
     /// Empty means one run with `color` and `style`. Non-empty runs concatenate to `utf8`.
     pub(super) spans: Arc<[crate::scene::TextSpan]>,
+    pub(super) inline_anchors: Arc<[super::InlineAnchor]>,
     /// UTF-16 ranges. A click whose caret falls in one emits `ActivateLink`.
     pub(super) links: Arc<[crate::tree::TextLink]>,
     /// Present while the node is being edited. The tree does not keep a second map.
@@ -313,6 +333,7 @@ impl TextPayload {
             max_width: Cell::new(0.0),
             style: Arc::new(TextStyle::default()),
             spans: Arc::from([]),
+            inline_anchors: Arc::from([]),
             links: Arc::from([]),
             editor: None,
             metrics: None,
@@ -339,11 +360,11 @@ pub(super) struct ImagePayload {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct PaintProps {
     pub(super) fill: Option<[u8; 4]>,
+    pub(super) tint: Option<[u8; 4]>,
     pub(super) corner_radius: f32,
     pub(super) corner_radii: Option<[f32; 4]>,
     pub(super) corner_curve: f32,
-    pub(super) stroke_width: f32,
-    pub(super) stroke_color: [u8; 4],
+    pub(super) borders: crate::scene::EdgeBorders,
     pub(super) outline_width: f32,
     pub(super) outline_color: [u8; 4],
     pub(super) gradient: Option<crate::scene::Gradient>,
@@ -360,10 +381,11 @@ pub(super) struct PaintProps {
 impl PaintProps {
     fn is_plain(&self) -> bool {
         self.fill.is_none()
+            && self.tint.is_none()
             && self.corner_radius == 0.0
             && self.corner_radii.is_none()
             && self.corner_curve == 2.0
-            && self.stroke_width <= 0.0
+            && self.borders.is_empty()
             && self.outline_width <= 0.0
             && self.gradient.is_none()
             && self.shadow.is_none()
@@ -379,11 +401,11 @@ impl Default for PaintProps {
     fn default() -> Self {
         Self {
             fill: None,
+            tint: None,
             corner_radius: 0.0,
             corner_radii: None,
             corner_curve: 2.0,
-            stroke_width: 0.0,
-            stroke_color: [0, 0, 0, 0],
+            borders: crate::scene::EdgeBorders::NONE,
             outline_width: 0.0,
             outline_color: [0, 0, 0, 0],
             gradient: None,
@@ -399,6 +421,18 @@ impl Default for PaintProps {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ScrollChainMode {
+    #[default]
+    Default,
+    None,
+    PreScroll {
+        min: f32,
+        max: f32,
+        axis: crate::motion::ScrollAxis,
+    },
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ScrollGeom {
     pub(super) page_anchor: Option<u32>,
@@ -408,6 +442,8 @@ pub(super) struct ScrollGeom {
     pub(super) overscroll_y: f32,
     pub(super) physics: crate::motion::ScrollPhysics,
     pub(super) chain: bool,
+    pub(super) chain_mode: ScrollChainMode,
+    pub(super) pre_scroll_child: Option<NodeId>,
     pub(super) phase: crate::motion::ScrollPhase,
     pub(super) axis: crate::motion::ScrollAxis,
     /// Floor added to the content height when computing limits.
@@ -441,6 +477,8 @@ impl ScrollGeom {
             overscroll_y: 0.0,
             physics: crate::motion::ScrollPhysics::default(),
             chain: true,
+            chain_mode: ScrollChainMode::Default,
+            pre_scroll_child: None,
             phase: crate::motion::ScrollPhase::Idle,
             axis,
             content_min: 0.0,
@@ -453,6 +491,13 @@ impl ScrollGeom {
 }
 
 impl TransformGeom {
+    pub(super) fn centered() -> Self {
+        Self {
+            pivot: Some((0.0, 0.0, 0.5, 0.5)),
+            ..Self::identity()
+        }
+    }
+
     pub(super) fn identity() -> Self {
         Self {
             translate_x: 0.0,
@@ -516,6 +561,7 @@ pub(super) struct Node {
     pub(super) transform: Option<Box<TransformGeom>>,
     /// Copied at creation. Revive and the setters read this, not the live Taffy style.
     pub(super) style: Rc<Style>,
+    pub(super) layout_spec: Option<super::LayoutSpec>,
     /// `None` after the subtree's Taffy nodes were released. The scene node stays.
     pub(super) taffy: Option<TaffyId>,
     pub(super) parent: Option<NodeId>,
@@ -676,6 +722,7 @@ impl Node {
             paint: None,
             transform: None,
             style,
+            layout_spec: None,
             taffy: Some(taffy),
             parent: None,
             first_child: None,
@@ -747,18 +794,27 @@ impl Node {
     }
 
     pub(super) fn hidden_from_semantics(&self) -> bool {
-        self.layout_flags.contains(LayoutFlags::HIDDEN)
+        self.layout_flags
+            .intersects(LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN)
             || self.paint_flags.contains(PaintFlags::CULL_PAINT)
             || self.behavior.as_ref().is_some_and(|b| b.semantics_hidden)
     }
 
     pub(super) fn is_pointer(&self) -> bool {
-        const POINTER_KINDS: u64 = 0x3f | (0xf << 11) | (0x7 << 18) | (0xf << 24);
+        const POINTER_KINDS: u64 = 0x3f | (0xf << 11) | (0x7 << 18) | (0xf << 24) | (0x3 << 29);
         self.behavior.as_ref().is_some_and(|b| b.pointer || b.zoom)
             || self
                 .behavior
                 .as_ref()
                 .is_some_and(|b| b.event_mask & (POINTER_KINDS | POINTER_KINDS << 32) != 0)
+    }
+
+    pub(super) fn has_listener(&self, bit: u32) -> bool {
+        bit < 64
+            && self
+                .behavior
+                .as_ref()
+                .is_some_and(|b| b.event_mask & (1u64 << bit) != 0)
     }
 
     pub(super) fn is_author_grid(&self) -> bool {
@@ -915,18 +971,15 @@ impl Node {
         self.paint.as_ref().and_then(|paint| paint.alpha)
     }
 
-    pub(super) fn stroke_width(&self) -> f32 {
+    pub(super) fn borders(&self) -> crate::scene::EdgeBorders {
         self.paint
             .as_ref()
-            .map(|paint| paint.stroke_width)
-            .unwrap_or(0.0)
+            .map(|paint| paint.borders)
+            .unwrap_or(crate::scene::EdgeBorders::NONE)
     }
 
-    pub(super) fn stroke_color(&self) -> [u8; 4] {
-        self.paint
-            .as_ref()
-            .map(|paint| paint.stroke_color)
-            .unwrap_or([0, 0, 0, 0])
+    pub(super) fn has_border(&self) -> bool {
+        !self.borders().is_empty()
     }
 
     pub(super) fn gradient(&self) -> Option<&crate::scene::Gradient> {

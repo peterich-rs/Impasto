@@ -693,6 +693,32 @@ fn set_prop<'js>(host: &Host, ctx: &Ctx<'js>, args: &[Value<'js>]) -> rquickjs::
     let id = node_id(ctx, args, 0)?;
     let value = args[2].clone();
     match name.as_str() {
+        "layoutInset" => {
+            let obj = value
+                .as_object()
+                .ok_or_else(|| type_error(ctx, "expected layout inset"))?;
+            let read = |key| -> rquickjs::Result<f32> {
+                let points: f32 = obj.get(key)?;
+                if points.is_finite() && points >= 0.0 {
+                    Ok(points)
+                } else {
+                    Err(type_error(ctx, "expected nonnegative layout inset"))
+                }
+            };
+            let edges = [read("top")?, read("right")?, read("bottom")?, read("left")?];
+            use crate::tree::InsetMode;
+            let mode = match obj.get::<_, String>("mode")?.as_str() {
+                "padding" => InsetMode::Padding,
+                "margin" => InsetMode::Margin,
+                "translate" => InsetMode::Translate,
+                _ => return Err(type_error(ctx, "invalid layout inset mode")),
+            };
+            host.inner()
+                .tree
+                .borrow_mut()
+                .set_layout_inset(id, edges, mode)
+                .map_err(|_| type_error(ctx, "unknown layout inset node"))?;
+        }
         "focusGroup" => {
             use crate::tree::FocusOrientation;
             let spec = if value.is_undefined() || value.is_null() {
@@ -810,6 +836,8 @@ fn set_prop<'js>(host: &Host, ctx: &Ctx<'js>, args: &[Value<'js>]) -> rquickjs::
                 "runs" => "setTextRuns",
                 "focusable" => "setFocusable",
                 "recognizers" => "setRecognizers",
+                "hitSlop" => "setHitSlop",
+                "dragClaim" => "setDragClaim",
                 name if name.starts_with("on") => name,
                 _ => return Err(type_error(ctx, "unknown JSX property")),
             };

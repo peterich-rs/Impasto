@@ -1,6 +1,9 @@
 //! Typed snapshots copied from the script boundary. Lengths remain unresolved.
 
-use super::property::{expand_flex, expand_gap, expand_inset, expand_margin, expand_padding};
+use super::property::{
+    expand_border_color, expand_border_width, expand_flex, expand_gap, expand_inset, expand_margin,
+    expand_padding,
+};
 use super::values::{
     AbsoluteLength, BasisValue, ContentAlign, DirectionMode, DisplayMode, FlexDir, FlexShorthand,
     FlexWrapMode, InsetValue, ItemAlign, Length, LimitValue, LineHeightValue, MarginValue,
@@ -113,6 +116,29 @@ pub fn declarations(name: &str, value: &Value) -> Result<Vec<Declaration>, Style
                 bl.number(name)?,
             ]))
         }
+        Value::Array(values) if name == "nineSlice" => {
+            let [left, top, right, bottom] = values.as_slice() else {
+                return Err(invalid(name, "expected four source pixel insets"));
+            };
+            let [left, top, right, bottom] = [
+                left.number(name)?,
+                top.number(name)?,
+                right.number(name)?,
+                bottom.number(name)?,
+            ];
+            if [left, top, right, bottom]
+                .into_iter()
+                .any(|value| value < 0.0)
+            {
+                return Err(invalid(name, "source pixel insets must be non-negative"));
+            }
+            set(Property::ObjectFit(crate::scene::ContentMode::NineSlice {
+                left,
+                top,
+                right,
+                bottom,
+            }))
+        }
         Value::Number(value) if name == "borderCurve" => {
             set(Property::BorderCurve(finite_f32(name, *value)?))
         }
@@ -181,6 +207,20 @@ pub fn declarations(name: &str, value: &Value) -> Result<Vec<Declaration>, Style
             elevation: required(value, "elevation")?.number(name)?,
         })),
         Value::Object(_) if name == "gradient" => set(Property::Gradient(gradient(value)?)),
+        Value::Object(_) if name == "transition" => {
+            set(Property::Transition(super::values::TransitionSpec {
+                rules: vec![transition_rule(value, name)?],
+            }))
+        }
+        Value::Array(items) if name == "transition" => {
+            let mut rules = Vec::with_capacity(items.len());
+            for item in items {
+                rules.push(transition_rule(item, name)?);
+            }
+            set(Property::Transition(super::values::TransitionSpec {
+                rules,
+            }))
+        }
         Value::Object(fields)
             if fields.len() == 1 && matches!(value.field("inherit"), Some(Value::Bool(true))) =>
         {
@@ -286,7 +326,18 @@ const SCALAR_STYLES: &[(&str, &[Key])] = &[
     ("zIndex", &[Key::ZIndex]),
     ("backgroundColor", &[Key::BackgroundColor]),
     ("color", &[Key::Color]),
-    ("borderColor", &[Key::BorderColor]),
+    (
+        "borderColor",
+        &[
+            Key::BorderTopColor,
+            Key::BorderRightColor,
+            Key::BorderBottomColor,
+            Key::BorderLeftColor,
+            Key::BorderInlineStartColor,
+            Key::BorderInlineEndColor,
+            Key::BorderColor,
+        ],
+    ),
 ];
 
 impl ScalarStyleOp {
@@ -463,7 +514,10 @@ fn whole_u32(name: &str, value: f32) -> Result<u32, StyleError> {
 }
 
 fn is_shorthand(name: &str) -> bool {
-    matches!(name, "padding" | "margin" | "gap" | "flex" | "inset")
+    matches!(
+        name,
+        "padding" | "margin" | "gap" | "flex" | "inset" | "border" | "borderWidth" | "borderColor"
+    )
 }
 
 fn resets(name: &str) -> Result<Vec<Declaration>, StyleError> {
@@ -484,6 +538,24 @@ fn resets(name: &str) -> Result<Vec<Declaration>, StyleError> {
         "flex" => &[Key::FlexGrow, Key::FlexShrink, Key::FlexBasis],
         "inset" => &[Key::Top, Key::Right, Key::Bottom, Key::Left],
         "scale" => &[Key::ScaleX, Key::ScaleY],
+        "border" | "borderWidth" => &[
+            Key::BorderTopWidth,
+            Key::BorderRightWidth,
+            Key::BorderBottomWidth,
+            Key::BorderLeftWidth,
+            Key::BorderInlineStartWidth,
+            Key::BorderInlineEndWidth,
+            Key::BorderWidth,
+        ],
+        "borderColor" => &[
+            Key::BorderTopColor,
+            Key::BorderRightColor,
+            Key::BorderBottomColor,
+            Key::BorderLeftColor,
+            Key::BorderInlineStartColor,
+            Key::BorderInlineEndColor,
+            Key::BorderColor,
+        ],
         _ => return Ok(vec![Declaration::reset(key_of(name)?)]),
     };
     Ok(keys.iter().copied().map(Declaration::reset).collect())
@@ -492,6 +564,9 @@ fn resets(name: &str) -> Result<Vec<Declaration>, StyleError> {
 fn key_of(name: &str) -> Result<Key, StyleError> {
     if name == "border" {
         return Ok(Key::BorderWidth);
+    }
+    if name == "nineSlice" {
+        return Ok(Key::ObjectFit);
     }
     Key::parse(name).ok_or_else(|| unknown(name))
 }
@@ -627,9 +702,18 @@ fn token_value(name: &str, payload: &str) -> Result<Vec<Declaration>, StyleError
 }
 
 fn color_value(name: &str, color: PaintColor) -> Result<Vec<Declaration>, StyleError> {
+    if name == "borderColor" {
+        return Ok(expand_border_color(color));
+    }
     set(match name {
         "backgroundColor" => Property::BackgroundColor(color),
-        "borderColor" => Property::BorderColor(color),
+        "borderTopColor" => Property::BorderTopColor(color),
+        "borderRightColor" => Property::BorderRightColor(color),
+        "borderBottomColor" => Property::BorderBottomColor(color),
+        "borderLeftColor" => Property::BorderLeftColor(color),
+        "borderInlineStartColor" => Property::BorderInlineStartColor(color),
+        "borderInlineEndColor" => Property::BorderInlineEndColor(color),
+        "tintColor" => Property::TintColor(color),
         "outlineColor" => Property::OutlineColor(color),
         "color" => Property::Color(color),
         _ => return Err(unknown(name)),
@@ -684,6 +768,8 @@ fn keyword(name: &str, word: &str) -> Result<Option<Property>, StyleError> {
         ("objectFit", "fill") => Property::ObjectFit(crate::scene::ContentMode::Fill),
         ("objectFit", "contain") => Property::ObjectFit(crate::scene::ContentMode::Fit),
         ("objectFit", "cover") => Property::ObjectFit(crate::scene::ContentMode::Crop),
+        ("objectFit", "none") => Property::ObjectFit(crate::scene::ContentMode::None),
+        ("objectFit", "scale-down") => Property::ObjectFit(crate::scene::ContentMode::ScaleDown),
         ("flexBasis", "content") => Property::FlexBasis(BasisValue::Content),
         ("minWidth" | "minHeight", "auto") | ("maxWidth" | "maxHeight", "none") => {
             return Ok(Some(limit_word(name)?));
@@ -815,7 +901,7 @@ fn length_declarations(name: &str, length: Length) -> Result<Vec<Declaration>, S
         "margin" => expand_margin(MarginValue::Length(length)),
         "gap" => expand_gap(length),
         "inset" => expand_inset(InsetValue::Length(length)),
-        "border" => set(Property::BorderWidth(length)),
+        "border" | "borderWidth" => expand_border_width(length),
         _ => set(length_property(name, length)?),
     }
 }
@@ -856,6 +942,12 @@ fn length_property(name: &str, length: Length) -> Result<Property, StyleError> {
         "insetInlineStart" => Property::InsetInlineStart(InsetValue::Length(length)),
         "insetInlineEnd" => Property::InsetInlineEnd(InsetValue::Length(length)),
         "borderWidth" => Property::BorderWidth(length),
+        "borderTopWidth" => Property::BorderTopWidth(length),
+        "borderRightWidth" => Property::BorderRightWidth(length),
+        "borderBottomWidth" => Property::BorderBottomWidth(length),
+        "borderLeftWidth" => Property::BorderLeftWidth(length),
+        "borderInlineStartWidth" => Property::BorderInlineStartWidth(length),
+        "borderInlineEndWidth" => Property::BorderInlineEndWidth(length),
         "borderRadius" => Property::BorderRadius(length),
         "outlineWidth" => Property::OutlineWidth(length),
         "translateX" => Property::TranslateX(length),
@@ -869,7 +961,17 @@ fn length_property(name: &str, length: Length) -> Result<Property, StyleError> {
 fn is_color_name(name: &str) -> bool {
     matches!(
         name,
-        "color" | "backgroundColor" | "borderColor" | "outlineColor"
+        "color"
+            | "backgroundColor"
+            | "borderColor"
+            | "borderTopColor"
+            | "borderRightColor"
+            | "borderBottomColor"
+            | "borderLeftColor"
+            | "borderInlineStartColor"
+            | "borderInlineEndColor"
+            | "outlineColor"
+            | "tintColor"
     )
 }
 
@@ -944,6 +1046,58 @@ fn pair(value: &Value) -> Result<[f32; 2], StyleError> {
     }
     Ok([items[0].number("effect")?, items[1].number("effect")?])
 }
+fn transition_rule(value: &Value, name: &str) -> Result<super::values::TransitionRule, StyleError> {
+    use super::values::{TransitionEasing, TransitionProperty, TransitionRule};
+    let Value::Array(raw_props) = required(value, "properties")? else {
+        return Err(invalid(name, "expected properties array"));
+    };
+    let mut properties = Vec::with_capacity(raw_props.len());
+    for entry in raw_props {
+        let Value::String(prop_name) = entry else {
+            return Err(invalid(name, "transition property must be a string"));
+        };
+        let prop = TransitionProperty::parse(prop_name)
+            .ok_or_else(|| invalid(name, "unsupported transition property"))?;
+        properties.push(prop);
+    }
+    if properties.is_empty() {
+        return Err(invalid(name, "transition properties must not be empty"));
+    }
+    let duration_ms = required(value, "durationMs")?.number(name)?;
+    let delay_ms = match value.field("delayMs") {
+        Some(delay) => delay.number(name)?,
+        None => 0.0,
+    };
+    let easing = match value.field("easing") {
+        None | Some(Value::Undefined | Value::Null) => TransitionEasing::EaseInOut,
+        Some(Value::String(word)) => match word.as_str() {
+            "linear" => TransitionEasing::Linear,
+            "ease-in" => TransitionEasing::EaseIn,
+            "ease-out" => TransitionEasing::EaseOut,
+            "ease-in-out" => TransitionEasing::EaseInOut,
+            _ => return Err(invalid(name, "invalid transition easing")),
+        },
+        Some(Value::Array(items)) => {
+            if items.len() != 4 {
+                return Err(invalid(name, "Bezier easing requires four numbers"));
+            }
+            TransitionEasing::CubicBezier([
+                items[0].number(name)?,
+                items[1].number(name)?,
+                items[2].number(name)?,
+                items[3].number(name)?,
+            ])
+        }
+        _ => return Err(invalid(name, "invalid transition easing")),
+    };
+    Ok(TransitionRule {
+        properties,
+        duration_ms,
+        easing,
+        delay_ms,
+    })
+}
+
 fn gradient(value: &Value) -> Result<crate::scene::Gradient, StyleError> {
     let Value::Array(items) = required(value, "stops")? else {
         return Err(invalid("gradient", "expected color stops"));

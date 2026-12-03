@@ -1139,7 +1139,10 @@ fn a_long_press_wins_and_the_lift_is_not_a_click() -> Result<(), crate::Error> {
     );
     assert_eq!(
         tree.pointer(timed(Phase::Move, 8.0, 8.0, 500.0)),
-        vec![Gesture::Release(region), Gesture::LongPress(region)]
+        vec![
+            Gesture::Release(region),
+            Gesture::LongPress(region, timed(Phase::Down, 8.0, 8.0, 0.0))
+        ]
     );
     assert_eq!(
         tree.pointer(timed(Phase::Up, 8.0, 8.0, 600.0)),
@@ -1172,7 +1175,10 @@ fn a_fired_long_press_cannot_take_a_scroll_lock() -> Result<(), crate::Error> {
     tree.pointer(touch(Phase::Down, 20.0, 60.0, 0.0));
     assert_eq!(
         tree.tick(500.0),
-        vec![Gesture::Release(region), Gesture::LongPress(region)]
+        vec![
+            Gesture::Release(region),
+            Gesture::LongPress(region, touch(Phase::Down, 20.0, 60.0, 0.0))
+        ]
     );
     assert!(
         tree.pointer(touch(Phase::Move, 20.0, 20.0, 510.0))

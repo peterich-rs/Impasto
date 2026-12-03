@@ -325,3 +325,288 @@ fn held_pictures(
         })
         .collect()
 }
+
+#[test]
+fn gesture_relations_validate_cycles_and_compose_simultaneous_exclusive_require_failure()
+-> Result<(), crate::Error> {
+    use crate::input::{
+        DragAxis, GestureRecognizerKind, GestureRelation, PointerId, PointerKind, RecognizerRef,
+    };
+
+    let mut tree = Tree::new(MonoShaper::default());
+    tree.set_viewport(0.0, 0.0, 120.0, 100.0)?;
+    let root = tree.column(0.0)?;
+    tree.set_fill(root)?;
+    let scroll = tree.scroll()?;
+    tree.set_size(scroll, 120.0, 100.0)?;
+    let child = tree.pointer_region()?;
+    let inner = tree.sized(120.0, 300.0)?;
+    tree.set_recognizers(
+        child,
+        RecognizerSet {
+            drag: Some(DragAxis::Vertical),
+            long_press: true,
+            ..RecognizerSet::default()
+        },
+    )?;
+    tree.add_child(child, inner)?;
+    tree.add_child(scroll, child)?;
+    tree.add_child(root, scroll)?;
+    tree.layout()?;
+
+    let child_drag = RecognizerRef {
+        node: child,
+        kind: GestureRecognizerKind::Drag,
+    };
+    let scroll_rec = RecognizerRef {
+        node: scroll,
+        kind: GestureRecognizerKind::Scroll,
+    };
+    let child_tap = RecognizerRef {
+        node: child,
+        kind: GestureRecognizerKind::Tap,
+    };
+    let child_lp = RecognizerRef {
+        node: child,
+        kind: GestureRecognizerKind::LongPress,
+    };
+
+    // Cycle in RequireFailure must be rejected.
+    assert!(
+        tree.set_gesture_relations(
+            root,
+            vec![
+                GestureRelation::RequireFailure {
+                    dependent: child_tap,
+                    target: child_lp,
+                },
+                GestureRelation::RequireFailure {
+                    dependent: child_lp,
+                    target: child_tap,
+                },
+            ],
+        )
+        .is_err()
+    );
+
+    // Self-relation must be rejected.
+    assert!(
+        tree.set_gesture_relations(
+            root,
+            vec![GestureRelation::Simultaneous(child_drag, child_drag)]
+        )
+        .is_err()
+    );
+
+    // Simultaneous child Drag + parent Scroll delivers drag events to child while scroll moves.
+    tree.set_gesture_relations(
+        root,
+        vec![GestureRelation::Simultaneous(child_drag, scroll_rec)],
+    )?;
+    let mut down = PointerEvent::new(Phase::Down, 20.0, 80.0, 0.0);
+    down.kind = PointerKind::Touch;
+    down.pointer = PointerId(1);
+    tree.pointer(down);
+
+    let mut move_ev = PointerEvent::new(Phase::Move, 20.0, 40.0, 16.0);
+    move_ev.kind = PointerKind::Touch;
+    move_ev.pointer = PointerId(1);
+    move_ev.button = crate::input::Button::None;
+    let moved = tree.pointer(move_ev);
+    assert!(moved.contains(&Gesture::DragBegin(scroll)), "got {moved:?}");
+    assert!(moved.contains(&Gesture::DragBegin(child)), "got {moved:?}");
+    assert!(tree.scroll_offset(scroll)?.1 > 0.0);
+
+    let mut cancel = PointerEvent::new(Phase::Cancel, 20.0, 40.0, 32.0);
+    cancel.kind = PointerKind::Touch;
+    cancel.pointer = PointerId(1);
+    cancel.buttons = crate::input::Buttons::empty();
+    let cancelled = tree.pointer(cancel);
+    assert!(cancelled.contains(&Gesture::DragEnd(scroll, 0.0, 0.0)));
+    assert!(cancelled.contains(&Gesture::DragEnd(child, 0.0, 0.0)));
+
+    // RequireFailure: child Tap waits for parent DoubleTap before committing.
+    let parent_dt = tree.pointer_region()?;
+    tree.set_recognizers(
+        parent_dt,
+        RecognizerSet {
+            double_tap: Some(DoubleTapConfig {
+                slop: 8.0,
+                window_ms: 250.0,
+            }),
+            ..RecognizerSet::default()
+        },
+    )?;
+    let leaf = tree.pointer_region()?;
+    tree.set_size(leaf, 80.0, 40.0)?;
+    tree.set_recognizers(
+        leaf,
+        RecognizerSet {
+            tap: true,
+            ..RecognizerSet::default()
+        },
+    )?;
+    tree.add_child(parent_dt, leaf)?;
+    tree.add_child(root, parent_dt)?;
+    tree.layout()?;
+    tree.set_gesture_relations(
+        parent_dt,
+        vec![GestureRelation::RequireFailure {
+            dependent: RecognizerRef {
+                node: leaf,
+                kind: GestureRecognizerKind::Tap,
+            },
+            target: RecognizerRef {
+                node: parent_dt,
+                kind: GestureRecognizerKind::DoubleTap,
+            },
+        }],
+    )?;
+    let rect = tree.rect(leaf)?;
+    let cx = rect.x + 10.0;
+    let cy = rect.y + 10.0;
+    tree.pointer(PointerEvent::new(Phase::Down, cx, cy, 100.0));
+    let up1 = tree.pointer(PointerEvent {
+        buttons: crate::input::Buttons::empty(),
+        ..PointerEvent::new(Phase::Up, cx, cy, 110.0)
+    });
+    assert!(!up1.contains(&Gesture::Click(leaf)));
+    // Second tap within window triggers DoubleTap on parent without Click on child.
+    tree.pointer(PointerEvent::new(Phase::Down, cx, cy, 150.0));
+    let up2 = tree.pointer(PointerEvent {
+        buttons: crate::input::Buttons::empty(),
+        ..PointerEvent::new(Phase::Up, cx, cy, 160.0)
+    });
+    assert!(up2.contains(&Gesture::DoubleTap(parent_dt)), "got {up2:?}");
+    assert!(!up2.contains(&Gesture::Click(leaf)));
+    Ok(())
+}
+
+#[test]
+fn swipe_and_two_finger_rotate_with_mid_lift_work() -> Result<(), crate::Error> {
+    use crate::input::{PointerId, PointerKind, SwipeConfig, SwipeDirection};
+
+    let mut tree = Tree::new(MonoShaper::default());
+    tree.set_viewport(0.0, 0.0, 200.0, 200.0)?;
+    let target = tree.pointer_region()?;
+    tree.set_size(target, 200.0, 200.0)?;
+    tree.set_recognizers(
+        target,
+        RecognizerSet {
+            tap: true,
+            swipe: Some(SwipeConfig {
+                directions: SwipeDirection::RIGHT | SwipeDirection::LEFT,
+                min_distance: 40.0,
+                min_velocity: 0.2,
+            }),
+            rotate: true,
+            ..RecognizerSet::default()
+        },
+    )?;
+    tree.layout()?;
+
+    // Fast right swipe fires Swipe and suppresses Click.
+    let mut down = PointerEvent::new(Phase::Down, 20.0, 100.0, 0.0);
+    down.kind = PointerKind::Touch;
+    down.pointer = PointerId(1);
+    tree.pointer(down);
+    let mut mov = PointerEvent::new(Phase::Move, 70.0, 100.0, 20.0);
+    mov.kind = PointerKind::Touch;
+    mov.pointer = PointerId(1);
+    mov.button = crate::input::Button::None;
+    tree.pointer(mov);
+    let mut up = PointerEvent::new(Phase::Up, 110.0, 100.0, 40.0);
+    up.kind = PointerKind::Touch;
+    up.pointer = PointerId(1);
+    up.buttons = crate::input::Buttons::empty();
+    let swipe_out = tree.pointer(up);
+    assert!(
+        swipe_out.iter().any(|g| matches!(
+            g,
+            Gesture::Swipe {
+                id,
+                direction: SwipeDirection::RIGHT,
+                ..
+            } if *id == target
+        )),
+        "expected right swipe: {swipe_out:?}"
+    );
+    assert!(!swipe_out.contains(&Gesture::Click(target)));
+
+    // Two-finger rotation tracks incremental angle & ends cleanly on finger lift.
+    let mut t1 = PointerEvent::new(Phase::Down, 120.0, 100.0, 100.0);
+    t1.kind = PointerKind::Touch;
+    t1.pointer = PointerId(10);
+    tree.pointer(t1);
+    let mut t2 = PointerEvent::new(Phase::Down, 80.0, 100.0, 100.0);
+    t2.kind = PointerKind::Touch;
+    t2.pointer = PointerId(11);
+    let rot_begin = tree.pointer(t2);
+    assert!(rot_begin.iter().any(|g| matches!(
+        g,
+        Gesture::Rotate {
+            id,
+            phase: Phase::Down,
+            ..
+        } if *id == target
+    )));
+
+    // Rotate 90 degrees CCW around (100, 100): (100, 80) and (100, 120).
+    let mut m1 = PointerEvent::new(Phase::Move, 100.0, 80.0, 120.0);
+    m1.kind = PointerKind::Touch;
+    m1.pointer = PointerId(10);
+    m1.button = crate::input::Button::None;
+    tree.pointer(m1);
+    let mut m2 = PointerEvent::new(Phase::Move, 100.0, 120.0, 120.0);
+    m2.kind = PointerKind::Touch;
+    m2.pointer = PointerId(11);
+    m2.button = crate::input::Button::None;
+    let rot_move = tree.pointer(m2);
+    let angle = rot_move
+        .iter()
+        .find_map(|g| match *g {
+            Gesture::Rotate {
+                id,
+                angle,
+                phase: Phase::Move,
+                ..
+            } if id == target => Some(angle),
+            _ => None,
+        })
+        .expect("rotate move");
+    assert!(
+        (angle.abs() - std::f32::consts::FRAC_PI_2).abs() < 0.05,
+        "angle={angle}"
+    );
+
+    // Lift one finger: session ends cleanly; next finger down starts fresh at angle 0.
+    let mut u2 = PointerEvent::new(Phase::Up, 100.0, 120.0, 140.0);
+    u2.kind = PointerKind::Touch;
+    u2.pointer = PointerId(11);
+    u2.buttons = crate::input::Buttons::empty();
+    let rot_end = tree.pointer(u2);
+    assert!(rot_end.iter().any(|g| matches!(
+        g,
+        Gesture::Rotate {
+            id,
+            phase: Phase::Up,
+            ..
+        } if *id == target
+    )));
+
+    let mut t3 = PointerEvent::new(Phase::Down, 100.0, 120.0, 160.0);
+    t3.kind = PointerKind::Touch;
+    t3.pointer = PointerId(12);
+    let restart = tree.pointer(t3);
+    assert!(restart.iter().any(|g| matches!(
+        g,
+        Gesture::Rotate {
+            id,
+            angle,
+            delta,
+            phase: Phase::Down,
+            ..
+        } if *id == target && *angle == 0.0 && *delta == 0.0
+    )));
+    Ok(())
+}

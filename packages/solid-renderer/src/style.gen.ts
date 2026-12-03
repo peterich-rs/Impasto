@@ -19,6 +19,9 @@ export type EffectColor = string | readonly [number, number, number, number];
 export type ShadowStyle = { color: EffectColor; elevation: number };
 export type BoxShadowStyle = { offset: readonly [number, number]; blurSigma: number; spread?: number; color: EffectColor };
 export type GradientStyle = { stops: readonly { offset: number; color: EffectColor }[] } & ({ kind: "linear"; from: readonly [number, number]; to: readonly [number, number] } | { kind: "radial"; center?: readonly [number, number]; radius: number } | { kind: "sweep"; center?: readonly [number, number]; startAngle: number; endAngle: number });
+export type TransitionEasing = "linear" | "ease-in" | "ease-out" | "ease-in-out" | readonly [number, number, number, number];
+export type TransitionRule = { properties: readonly string[]; durationMs: number; easing?: TransitionEasing; delayMs?: number };
+export type TransitionStyle = TransitionRule | readonly TransitionRule[];
 export type Inherited<T> = T | { inherit: true };
 export type GridLine = "auto" | { line: number } | { span: number };
 export type TrackBound = "auto" | "min-content" | "max-content" | { points: number } | { fr: number } | { percent: number };
@@ -93,6 +96,18 @@ export interface PaintStyle {
   borderColor?: Color | null;
   borderWidth?: Length | null;
   border?: Length | null;
+  borderTopWidth?: Length | null;
+  borderRightWidth?: Length | null;
+  borderBottomWidth?: Length | null;
+  borderLeftWidth?: Length | null;
+  borderInlineStartWidth?: Length | null;
+  borderInlineEndWidth?: Length | null;
+  borderTopColor?: Color | null;
+  borderRightColor?: Color | null;
+  borderBottomColor?: Color | null;
+  borderLeftColor?: Color | null;
+  borderInlineStartColor?: Color | null;
+  borderInlineEndColor?: Color | null;
   outlineWidth?: Length | null;
   outlineColor?: Color | null;
   borderRadius?: Length | null;
@@ -113,9 +128,12 @@ export interface PaintStyle {
   blur?: number | null;
   backdrop?: number | null;
   blend?: "src-over" | "multiply" | "screen" | null;
+  transition?: TransitionStyle | null;
   pointerEvents?: "auto" | "none" | "box-none" | "box-only" | "opaque" | null;
   cursor?: "auto" | "default" | "pointer" | "text" | "col-resize" | "row-resize" | "grab" | "grabbing" | "move" | "not-allowed" | "crosshair" | null;
-  objectFit?: "fill" | "contain" | "cover" | null;
+  tintColor?: Color | null;
+  objectFit?: "fill" | "contain" | "cover" | "none" | "scale-down" | null;
+  nineSlice?: readonly [left: number, top: number, right: number, bottom: number] | null;
 }
 
 export interface TextStyle {

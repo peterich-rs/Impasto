@@ -93,7 +93,10 @@ fn null_reset_hides_the_lower_layer() {
     let resolved = merge_layers(&[&class, &inline]);
     assert!(matches!(
         resolved.values.get(&Key::PaddingTop),
-        Some(super::WinningDeclaration::Initial)
+        Some(super::WinningDeclaration {
+            declaration: Declaration::Reset(_),
+            ..
+        })
     ));
 }
 
@@ -179,4 +182,81 @@ fn class_cache_promotes_a_hit_before_eviction() {
     assert!(cache.contains("flex"));
     assert!(cache.contains("hidden"));
     assert!(!cache.contains("grid"));
+}
+
+#[test]
+fn border_longhand_beats_shorthand_regardless_of_key_order() {
+    use super::values::PaintColor;
+    let style = from_value(&Value::Object(vec![
+        ("borderTopWidth".into(), Value::Number(6.0)),
+        ("borderTopColor".into(), Value::String("#FF0000".into())),
+        ("borderWidth".into(), Value::Number(2.0)),
+        ("borderColor".into(), Value::String("#00FF00".into())),
+    ]))
+    .expect("borders");
+    let map = flatten(&style);
+    assert_eq!(
+        map.get(&Key::BorderTopWidth),
+        Some(&set(Property::BorderTopWidth(Length::points(6.0))))
+    );
+    assert_eq!(
+        map.get(&Key::BorderRightWidth),
+        Some(&set(Property::BorderRightWidth(Length::points(2.0))))
+    );
+    assert_eq!(
+        map.get(&Key::BorderTopColor),
+        Some(&set(Property::BorderTopColor(PaintColor::Rgba([
+            255, 0, 0, 255
+        ]))))
+    );
+    assert_eq!(
+        map.get(&Key::BorderBottomColor),
+        Some(&set(Property::BorderBottomColor(PaintColor::Rgba([
+            0, 255, 0, 255
+        ]))))
+    );
+}
+
+#[test]
+fn per_side_border_classes_expand_and_override() {
+    use super::values::PaintColor;
+    let parsed = parse_class("border-t border-r-2 border-b-[#112233] border-x-4 border-s-3")
+        .expect("border classes");
+    let style = parsed
+        .select(&Environment::light(), Interaction::default())
+        .expect("select");
+    let map = flatten(&style);
+    assert_eq!(
+        map.get(&Key::BorderTopWidth),
+        Some(&set(Property::BorderTopWidth(Length::points(1.0))))
+    );
+    assert_eq!(
+        map.get(&Key::BorderRightWidth),
+        Some(&set(Property::BorderRightWidth(Length::steps(4.0))))
+    );
+    assert_eq!(
+        map.get(&Key::BorderLeftWidth),
+        Some(&set(Property::BorderLeftWidth(Length::steps(4.0))))
+    );
+    assert_eq!(
+        map.get(&Key::BorderInlineStartWidth),
+        Some(&set(Property::BorderInlineStartWidth(Length::steps(3.0))))
+    );
+    assert_eq!(
+        map.get(&Key::BorderBottomColor),
+        Some(&set(Property::BorderBottomColor(PaintColor::Rgba([
+            0x11, 0x22, 0x33, 0xff
+        ]))))
+    );
+}
+
+#[test]
+fn tint_color_slot_and_layout_merge_do_not_overflow() {
+    let style = from_value(&Value::Object(vec![(
+        "tintColor".into(),
+        Value::String("#336699".into()),
+    )]))
+    .expect("tint");
+    let resolved = merge_layers(&[&style]);
+    assert!(resolved.property(Key::TintColor).is_some());
 }

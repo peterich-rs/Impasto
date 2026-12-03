@@ -1080,7 +1080,10 @@ fn a_still_finger_long_press_fires_from_tick() -> Result<(), crate::Error> {
     assert!(tree.tick(400.0).is_empty());
     assert_eq!(
         tree.tick(500.0),
-        vec![Gesture::Release(region), Gesture::LongPress(region)]
+        vec![
+            Gesture::Release(region),
+            Gesture::LongPress(region, event(Phase::Down, 8.0, 8.0, 0.0))
+        ]
     );
     assert_eq!(
         tree.pointer(event(Phase::Up, 8.0, 8.0, 520.0)),
@@ -1439,6 +1442,73 @@ fn regrabbing_during_overscroll_preserves_stretch_without_snap() -> Result<(), c
     assert!(
         after_grab <= pulled + 0.5,
         "re-grabbing should not snap overscroll back ({pulled} -> {after_grab})"
+    );
+    Ok(())
+}
+
+#[test]
+fn nested_pre_scroll_conserves_deltas_collapses_before_inner_and_hands_off_fling()
+-> Result<(), crate::Error> {
+    let mut tree = Tree::new(mono());
+    tree.set_viewport(0.0, 0.0, 120.0, 200.0)?;
+    let root = tree.column(0.0)?;
+    tree.set_fill(root)?;
+    let outer = tree.scroll()?;
+    tree.set_size(outer, 120.0, 200.0)?;
+    let outer_content = tree.column(0.0)?;
+    let header = tree.sized(120.0, 80.0)?;
+    let inner = tree.scroll()?;
+    tree.set_size(inner, 120.0, 200.0)?;
+    let body = tree.sized(120.0, 600.0)?;
+    tree.add_child(inner, body)?;
+    tree.add_child(outer_content, header)?;
+    tree.add_child(outer_content, inner)?;
+    tree.add_child(outer, outer_content)?;
+    tree.add_child(root, outer)?;
+    tree.set_scroll_chain_mode(
+        outer,
+        crate::tree::ScrollChainMode::PreScroll {
+            min: 0.0,
+            max: 80.0,
+            axis: ScrollAxis::Vertical,
+        },
+    )?;
+    tree.layout()?;
+
+    // Pull forward 120pt: outer PreScroll consumes 80pt first, inner gets 40pt; total == 120pt.
+    let s1 = tree.apply_chained_delta(inner, 0.0, 120.0)?;
+    assert_eq!(tree.scroll_offset(outer)?.1, 80.0);
+    assert_eq!(s1.offset_y, 40.0);
+    assert_eq!(tree.overscroll(outer)?.1, 0.0);
+    assert_eq!(s1.overscroll_y, 0.0);
+
+    // Pull backward 100pt: inner scrolls back 40 -> 0 first, then outer expands 80 -> 20, total == 100pt, no overscroll.
+    let s2 = tree.apply_chained_delta(inner, 0.0, -100.0)?;
+    assert_eq!(s2.offset_y, 0.0);
+    assert_eq!(tree.scroll_offset(outer)?.1, 20.0);
+    assert_eq!(tree.overscroll(outer)?.1, 0.0);
+    assert_eq!(s2.overscroll_y, 0.0);
+
+    // Further backward pull of 50pt expands outer to 0 and stretches ONLY outer (final receiver).
+    let s3 = tree.apply_chained_delta(inner, 0.0, -50.0)?;
+    assert_eq!(tree.scroll_offset(outer)?.1, 0.0);
+    assert_eq!(s3.overscroll_y, 0.0);
+    assert!(tree.overscroll(outer)?.1 < 0.0);
+
+    // Fling forward from 0 on inner: PreScroll outer finishes 0 -> 80 then hands off remaining velocity to inner.
+    tree.resolve_scroll(outer, 0.0, 0.0)?;
+    tree.resolve_scroll(inner, 0.0, 0.0)?;
+    tree.arm_fling(inner, 0.0, -1.5)?;
+    let mut now = 0.0;
+    for _ in 0..40 {
+        now += 16.0;
+        tree.tick_motions(now);
+    }
+    assert!(
+        tree.scroll_offset(outer)?.1 >= 79.0 && tree.scroll_offset(inner)?.1 > 10.0,
+        "expected outer=80 + inner>10 after handoff, got outer={}, inner={}",
+        tree.scroll_offset(outer)?.1,
+        tree.scroll_offset(inner)?.1
     );
     Ok(())
 }

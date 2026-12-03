@@ -9,7 +9,10 @@ use std::sync::Arc;
 use lru::LruCache;
 
 use super::environment::{CLASS_BYTE_LIMIT, DepMask, Environment, Interaction};
-use super::property::{display_flex, expand_flex, expand_gap, expand_inset, expand_padding};
+use super::property::{
+    display_flex, expand_border_color, expand_border_width, expand_flex, expand_gap, expand_inset,
+    expand_padding,
+};
 use super::values::{
     AbsoluteLength, BasisValue, ContentAlign, DisplayMode, FlexDir, FlexShorthand, FlexWrapMode,
     GridPlacement, GridTrack, InsetValue, ItemAlign, Length, LimitValue, MarginValue, OverflowMode,
@@ -749,7 +752,33 @@ fn exact(token: &str) -> Option<Vec<Declaration>> {
         "rounded-full" => vec![Declaration::set(Property::BorderRadius(Length::token(
             "radius.full",
         )))],
-        "border" => vec![Declaration::set(Property::BorderWidth(Length::points(1.0)))],
+        "border" => expand_border_width(Length::points(1.0)).unwrap_or_default(),
+        "border-t" => vec![Declaration::set(Property::BorderTopWidth(Length::points(
+            1.0,
+        )))],
+        "border-r" => vec![Declaration::set(Property::BorderRightWidth(
+            Length::points(1.0),
+        ))],
+        "border-b" => vec![Declaration::set(Property::BorderBottomWidth(
+            Length::points(1.0),
+        ))],
+        "border-l" => vec![Declaration::set(Property::BorderLeftWidth(Length::points(
+            1.0,
+        )))],
+        "border-s" => vec![Declaration::set(Property::BorderInlineStartWidth(
+            Length::points(1.0),
+        ))],
+        "border-e" => vec![Declaration::set(Property::BorderInlineEndWidth(
+            Length::points(1.0),
+        ))],
+        "border-x" => vec![
+            Declaration::set(Property::BorderLeftWidth(Length::points(1.0))),
+            Declaration::set(Property::BorderRightWidth(Length::points(1.0))),
+        ],
+        "border-y" => vec![
+            Declaration::set(Property::BorderTopWidth(Length::points(1.0))),
+            Declaration::set(Property::BorderBottomWidth(Length::points(1.0))),
+        ],
         "items-start" => align_items(ItemAlign::FlexStart),
         "items-center" => align_items(ItemAlign::Center),
         "items-end" => align_items(ItemAlign::End),
@@ -816,6 +845,14 @@ fn split_prefix(token: &str) -> Option<(&str, &str)> {
         "basis",
         "rounded",
         "opacity",
+        "border-t",
+        "border-r",
+        "border-b",
+        "border-l",
+        "border-x",
+        "border-y",
+        "border-s",
+        "border-e",
         "border",
         "outline",
         "rotate",
@@ -922,6 +959,26 @@ fn by_prefix(prefix: &str, arg: &str) -> Result<Vec<Declaration>, ()> {
             color_arg(arg)?,
         ))]),
         "border" => border_arg(arg),
+        "border-t" => border_edge_arg(arg, Property::BorderTopWidth, Property::BorderTopColor),
+        "border-r" => border_edge_arg(arg, Property::BorderRightWidth, Property::BorderRightColor),
+        "border-b" => border_edge_arg(
+            arg,
+            Property::BorderBottomWidth,
+            Property::BorderBottomColor,
+        ),
+        "border-l" => border_edge_arg(arg, Property::BorderLeftWidth, Property::BorderLeftColor),
+        "border-s" => border_edge_arg(
+            arg,
+            Property::BorderInlineStartWidth,
+            Property::BorderInlineStartColor,
+        ),
+        "border-e" => border_edge_arg(
+            arg,
+            Property::BorderInlineEndWidth,
+            Property::BorderInlineEndColor,
+        ),
+        "border-x" => border_axis_arg(arg, true),
+        "border-y" => border_axis_arg(arg, false),
         "outline" => outline_arg(arg),
         "rounded" => Ok(vec![Declaration::set(Property::BorderRadius(radius_arg(
             arg,
@@ -1062,11 +1119,48 @@ fn font_size_name(arg: &str) -> Option<AbsoluteLength> {
 
 fn border_arg(arg: &str) -> Result<Vec<Declaration>, ()> {
     if let Ok(width) = spacing(arg) {
-        return Ok(vec![Declaration::set(Property::BorderWidth(width))]);
+        return expand_border_width(width).map_err(|_| ());
     }
-    Ok(vec![Declaration::set(Property::BorderColor(color_arg(
-        arg,
-    )?))])
+    Ok(expand_border_color(color_arg(arg)?))
+}
+
+fn border_edge_arg(
+    arg: &str,
+    width_prop: fn(Length) -> Property,
+    color_prop: fn(PaintColor) -> Property,
+) -> Result<Vec<Declaration>, ()> {
+    if let Ok(width) = spacing(arg) {
+        return Ok(vec![Declaration::set(width_prop(width))]);
+    }
+    Ok(vec![Declaration::set(color_prop(color_arg(arg)?))])
+}
+
+fn border_axis_arg(arg: &str, horizontal: bool) -> Result<Vec<Declaration>, ()> {
+    if let Ok(width) = spacing(arg) {
+        return Ok(if horizontal {
+            vec![
+                Declaration::set(Property::BorderLeftWidth(width.clone())),
+                Declaration::set(Property::BorderRightWidth(width)),
+            ]
+        } else {
+            vec![
+                Declaration::set(Property::BorderTopWidth(width.clone())),
+                Declaration::set(Property::BorderBottomWidth(width)),
+            ]
+        });
+    }
+    let color = color_arg(arg)?;
+    Ok(if horizontal {
+        vec![
+            Declaration::set(Property::BorderLeftColor(color.clone())),
+            Declaration::set(Property::BorderRightColor(color)),
+        ]
+    } else {
+        vec![
+            Declaration::set(Property::BorderTopColor(color.clone())),
+            Declaration::set(Property::BorderBottomColor(color)),
+        ]
+    })
 }
 
 fn outline_arg(arg: &str) -> Result<Vec<Declaration>, ()> {

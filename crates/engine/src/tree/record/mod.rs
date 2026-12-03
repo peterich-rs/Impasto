@@ -173,7 +173,9 @@ impl Tree {
                         AnimProp::TranslateX
                         | AnimProp::TranslateY
                         | AnimProp::Rotate
-                        | AnimProp::Scale => return false,
+                        | AnimProp::Scale
+                        | AnimProp::ScaleX
+                        | AnimProp::ScaleY => return false,
                         _ => {}
                     }
                 }
@@ -257,6 +259,67 @@ impl Tree {
         self.record_scene(FlatList(None))
     }
 
+    fn hidden_image_demand(&self, id: NodeId) -> Option<crate::scene::HiddenImageDemand> {
+        use super::node::{LayoutFlags, PaintFlags};
+
+        let root = self.root?;
+        let node = self.get(id)?;
+        let image = node.image()?;
+        if crate::scene::image::is_inline_source(&image.source) {
+            return None;
+        }
+        let bounds = self.scene_rect(id).ok()?;
+        let mut current = id;
+        loop {
+            let ancestor = self.get(current)?;
+            if ancestor
+                .layout_flags
+                .intersects(LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN)
+                || ancestor.paint_flags.contains(PaintFlags::CULL_PAINT)
+            {
+                return None;
+            }
+            if current == root
+                || ancestor.is_scroll()
+                || ancestor.paint_flags.contains(PaintFlags::CLIP)
+            {
+                let clip = self.scene_rect(current).ok()?;
+                if bounds.x + bounds.w <= clip.x
+                    || bounds.y + bounds.h <= clip.y
+                    || bounds.x >= clip.x + clip.w
+                    || bounds.y >= clip.y + clip.h
+                {
+                    return None;
+                }
+            }
+            if current == root {
+                break;
+            }
+            current = ancestor.parent?;
+        }
+        let width = if node.content_w > 0.0 {
+            node.content_w
+        } else {
+            node.w
+        };
+        let height = if node.content_h > 0.0 {
+            node.content_h
+        } else {
+            node.h
+        };
+        let extent = (!image.mode.needs_natural_size() && width > 0.0 && height > 0.0).then(|| {
+            [
+                width * (bounds.w / node.w).max(1.0),
+                height * (bounds.h / node.h).max(1.0),
+            ]
+        });
+        Some(crate::scene::HiddenImageDemand {
+            source: Arc::clone(&image.source),
+            required: image.required,
+            extent,
+        })
+    }
+
     fn record_scene(&mut self, mut out: FlatList<'_>) -> Result<(), Error> {
         self.flush_styles()?;
         if self.needs_layout() {
@@ -269,6 +332,13 @@ impl Tree {
         self.solve_post_layout_constraints()?;
         self.sync_metrics();
         self.finish_measure();
+        // Retained pictures can be reused across scroll and opacity updates.
+        // Evaluate the tracked leaves against this frame's viewport independently.
+        self.layers.hidden_image_demands = self
+            .zero_alpha_images
+            .iter()
+            .filter_map(|&id| self.hidden_image_demand(id))
+            .collect();
         let had_overlay = self
             .layers
             .pictures
@@ -476,8 +546,14 @@ impl Tree {
         {
             let node = self.node_mut(id)?;
             node.write_paint(|paint| {
-                paint.stroke_width = width;
-                paint.stroke_color = color;
+                paint.borders = crate::scene::EdgeBorders {
+                    widths: [if width.is_finite() && width > 0.0 {
+                        width
+                    } else {
+                        0.0
+                    }; 4],
+                    colors: [color; 4],
+                };
             });
         }
         if !self.update_rect_slot(id) {
@@ -667,6 +743,7 @@ impl Tree {
                     .is_some_and(|node| node.renders_layers(stored.requires_clip_layer()));
                 any |= stored.effects
                     || renders
+                    || self.platform_views.contains(&current)
                     || self.scroll_bindings.contains_key(&current)
                     || self.uses_paint_slot(current);
                 owners |= stored.picture_owners || self.is_picture_owner(current);
@@ -1015,12 +1092,17 @@ impl Tree {
         );
     }
 
-    fn emit_platform_view(&mut self, id: NodeId) {
-        if self.records_platform_view(id) {
+    fn emit_platform_view(&mut self, id: NodeId, abs: (f32, f32)) {
+        if self.records_platform_view(id)
+            && let Some((w, h)) = self.get(id).map(|node| (node.w, node.h))
+        {
             self.close_run();
             self.note_layer(
                 id,
-                crate::scene::LayerKind::PlatformView { node: id.to_raw() },
+                crate::scene::LayerKind::PlatformView {
+                    node: id.to_raw(),
+                    bounds: [abs.0, abs.1, w, h],
+                },
             );
         }
     }
@@ -1113,26 +1195,19 @@ pub(super) fn positive_sigma(sigma: f32) -> Option<f32> {
 
 pub(super) struct RectPaint {
     fill: Option<[u8; 4]>,
-    stroke_width: f32,
-    stroke_color: [u8; 4],
+    borders: crate::scene::EdgeBorders,
     gradient: Option<crate::scene::Gradient>,
     shadow: Option<crate::scene::Shadow>,
     box_shadows: Arc<[crate::scene::BoxShadow]>,
 }
 
 pub(super) fn rect_paint(node: &Node) -> RectPaint {
-    let stroke_width = if node.stroke_width().is_finite() && node.stroke_width() > 0.0 {
-        node.stroke_width()
-    } else {
-        0.0
-    };
     let shadow = node
         .shadow()
         .filter(|shadow| shadow.elevation.is_finite() && shadow.elevation > 0.0);
     RectPaint {
         fill: node.fill(),
-        stroke_width,
-        stroke_color: node.stroke_color(),
+        borders: node.borders(),
         gradient: node.gradient().cloned(),
         shadow,
         box_shadows: node.box_shadows(),

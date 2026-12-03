@@ -260,6 +260,26 @@ pub fn apply_layout(
                 left: edge,
             };
         }
+        Property::BorderTopWidth(value) => style.border.top = gap_len(value, env)?,
+        Property::BorderRightWidth(value) => style.border.right = gap_len(value, env)?,
+        Property::BorderBottomWidth(value) => style.border.bottom = gap_len(value, env)?,
+        Property::BorderLeftWidth(value) => style.border.left = gap_len(value, env)?,
+        Property::BorderInlineStartWidth(value) => {
+            let edge = gap_len(value, env)?;
+            if rtl {
+                style.border.right = edge;
+            } else {
+                style.border.left = edge;
+            }
+        }
+        Property::BorderInlineEndWidth(value) => {
+            let edge = gap_len(value, env)?;
+            if rtl {
+                style.border.left = edge;
+            } else {
+                style.border.right = edge;
+            }
+        }
         Property::Overflow(value) | Property::OverflowX(value) | Property::OverflowY(value) => {
             let mode = overflow_mode(*value);
             match property {

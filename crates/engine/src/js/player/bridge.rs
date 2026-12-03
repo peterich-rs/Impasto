@@ -43,12 +43,10 @@ pub(super) fn animate(
     name: &str,
     values: [f64; 4],
     retarget: bool,
-) -> bool {
-    let Some(prop) = anim_prop(name) else {
-        return false;
-    };
+) -> Option<u64> {
+    let prop = anim_prop(name)?;
     if !values.into_iter().all(f64::is_finite) {
-        return false;
+        return None;
     }
     let [from, to, stiffness, damping] = values.map(|value| value as f32);
     if matches!(
@@ -58,16 +56,19 @@ pub(super) fn animate(
             | crate::motion::AnimProp::TranslateY
             | crate::motion::AnimProp::Rotate
             | crate::motion::AnimProp::Scale
+            | crate::motion::AnimProp::ScaleX
+            | crate::motion::AnimProp::ScaleY
+            | crate::motion::AnimProp::BorderRadius
     ) {
         let gestures = {
             let mut tree = host.inner().tree.borrow_mut();
             if tree.flush_styles().is_err() {
-                return false;
+                return None;
             }
             tree.take_style_gestures()
         };
         if dispatch_gestures(host, gestures).is_err() {
-            return false;
+            return None;
         }
     }
     let mut tree = host.inner().tree.borrow_mut();
@@ -76,7 +77,7 @@ pub(super) fn animate(
     } else {
         from
     };
-    tree.animate(
+    let track = tree.animate(
         node,
         prop,
         Box::new(Spring {
@@ -87,7 +88,7 @@ pub(super) fn animate(
             damping,
         }),
     );
-    true
+    Some(track.0)
 }
 
 pub(super) fn anim_prop(name: &str) -> Option<crate::motion::AnimProp> {
@@ -99,6 +100,12 @@ pub(super) fn anim_prop(name: &str) -> Option<crate::motion::AnimProp> {
         "translateY" => crate::motion::AnimProp::TranslateY,
         "rotate" => crate::motion::AnimProp::Rotate,
         "scale" => crate::motion::AnimProp::Scale,
+        "scaleX" => crate::motion::AnimProp::ScaleX,
+        "scaleY" => crate::motion::AnimProp::ScaleY,
+        "borderRadius" => crate::motion::AnimProp::BorderRadius,
+        "backgroundColor" => crate::motion::AnimProp::BackgroundColor,
+        "borderColor" => crate::motion::AnimProp::BorderColor,
+        "color" => crate::motion::AnimProp::Color,
         "overscrollX" => crate::motion::AnimProp::OverscrollX,
         "overscrollY" => crate::motion::AnimProp::OverscrollY,
         _ => return None,
@@ -220,6 +227,7 @@ pub(super) fn set_ime_state(
         autofill: ime.state.autofill,
         action: ime.state.action,
         keyboard: ime.state.keyboard,
+        options: ime.state.options,
     };
     true
 }

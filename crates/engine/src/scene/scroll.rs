@@ -366,6 +366,21 @@ impl ScrollBinding {
     }
 }
 
+/// Decodes sRGB byte channels into premultiplied linear RGBA.
+pub(crate) fn srgb_bytes_to_linear([r, g, b, a]: [u8; 4]) -> [f32; 4] {
+    let alpha = f32::from(a) / 255.0;
+    let decode = |byte: u8| {
+        let s = f32::from(byte) / 255.0;
+        let linear = if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        };
+        linear * alpha
+    };
+    [decode(r), decode(g), decode(b), alpha]
+}
+
 /// Quantizes a linear premultiplied color for the legacy flat display list.
 #[expect(
     clippy::cast_possible_truncation,

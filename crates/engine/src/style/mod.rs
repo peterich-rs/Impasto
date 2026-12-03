@@ -187,10 +187,24 @@ pub(crate) fn dependencies(property: &Property) -> DepMask {
         P::BackgroundColor(PaintColor::Token(_))
         | P::Color(PaintColor::Token(_))
         | P::BorderColor(PaintColor::Token(_))
+        | P::BorderTopColor(PaintColor::Token(_))
+        | P::BorderRightColor(PaintColor::Token(_))
+        | P::BorderBottomColor(PaintColor::Token(_))
+        | P::BorderLeftColor(PaintColor::Token(_))
+        | P::BorderInlineStartColor(PaintColor::Token(_))
+        | P::BorderInlineEndColor(PaintColor::Token(_))
+        | P::TintColor(PaintColor::Token(_))
         | P::OutlineColor(PaintColor::Token(_)) => DepMask::THEME,
         P::BackgroundColor(PaintColor::TokenAlpha(..))
         | P::Color(PaintColor::TokenAlpha(..))
         | P::BorderColor(PaintColor::TokenAlpha(..))
+        | P::BorderTopColor(PaintColor::TokenAlpha(..))
+        | P::BorderRightColor(PaintColor::TokenAlpha(..))
+        | P::BorderBottomColor(PaintColor::TokenAlpha(..))
+        | P::BorderLeftColor(PaintColor::TokenAlpha(..))
+        | P::BorderInlineStartColor(PaintColor::TokenAlpha(..))
+        | P::BorderInlineEndColor(PaintColor::TokenAlpha(..))
+        | P::TintColor(PaintColor::TokenAlpha(..))
         | P::OutlineColor(PaintColor::TokenAlpha(..)) => DepMask::THEME,
         P::FontSize(value) => length(&value.as_length()),
         P::Width(value) | P::Height(value) => size(value),
@@ -220,6 +234,12 @@ pub(crate) fn dependencies(property: &Property) -> DepMask {
         | P::RowGap(value)
         | P::ColumnGap(value)
         | P::BorderWidth(value)
+        | P::BorderTopWidth(value)
+        | P::BorderRightWidth(value)
+        | P::BorderBottomWidth(value)
+        | P::BorderLeftWidth(value)
+        | P::BorderInlineStartWidth(value)
+        | P::BorderInlineEndWidth(value)
         | P::BorderRadius(value)
         | P::OutlineWidth(value)
         | P::TranslateX(value)
@@ -233,7 +253,7 @@ pub use values::{
     AbsoluteLength, BasisValue, BoxSizingMode, ContentAlign, DirectionMode, DisplayMode, FlexDir,
     FlexShorthand, FlexWrapMode, GridFlow, GridPlacement, GridTrack, InsetValue, ItemAlign, Length,
     LimitValue, LineHeightValue, MarginValue, OverflowMode, PaintColor, PositionMode, SizeValue,
-    TrackBound, TrackList,
+    TrackBound, TrackList, TransitionEasing, TransitionProperty, TransitionRule, TransitionSpec,
 };
 
 /// One stored declaration.
@@ -501,6 +521,9 @@ pub fn emit_typescript() -> String {
          export type ShadowStyle = { color: EffectColor; elevation: number };\n\
          export type BoxShadowStyle = { offset: readonly [number, number]; blurSigma: number; spread?: number; color: EffectColor };\n\
          export type GradientStyle = { stops: readonly { offset: number; color: EffectColor }[] } & ({ kind: \"linear\"; from: readonly [number, number]; to: readonly [number, number] } | { kind: \"radial\"; center?: readonly [number, number]; radius: number } | { kind: \"sweep\"; center?: readonly [number, number]; startAngle: number; endAngle: number });\n\
+         export type TransitionEasing = \"linear\" | \"ease-in\" | \"ease-out\" | \"ease-in-out\" | readonly [number, number, number, number];\n\
+         export type TransitionRule = { properties: readonly string[]; durationMs: number; easing?: TransitionEasing; delayMs?: number };\n\
+         export type TransitionStyle = TransitionRule | readonly TransitionRule[];\n\
          export type Inherited<T> = T | { inherit: true };\n\
          export type GridLine = \"auto\" | { line: number } | { span: number };\n\
          export type TrackBound = \"auto\" | \"min-content\" | \"max-content\" | { points: number } | { fr: number } | { percent: number };\n\

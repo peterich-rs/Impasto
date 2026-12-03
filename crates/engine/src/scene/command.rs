@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use super::{
-    BackdropMaterial, BlendMode, BoxShadow, ColorMatrix, ContentMode, CornerShape, Gradient,
-    ShaderProgramId, Shadow, ShapedParagraph, SpanPaint,
+    BackdropMaterial, BlendMode, BoxShadow, ColorMatrix, ContentMode, CornerShape, EdgeBorders,
+    Gradient, ShaderProgramId, Shadow, ShapedParagraph, SpanPaint,
 };
 
 /// One paint operation. Coordinates are absolute scene points.
@@ -32,6 +32,12 @@ pub enum Command {
         corners: CornerShape,
         paint: RectPaint,
     },
+    BorderRect {
+        bounds: [f32; 4],
+        radius: f32,
+        corners: Option<CornerShape>,
+        borders: EdgeBorders,
+    },
     Text {
         x: f32,
         y: f32,
@@ -48,6 +54,10 @@ pub enum Command {
         h: f32,
         source: Arc<str>,
         mode: ContentMode,
+        /// Natural logical size if the asset or the caller provided it.
+        natural_size: Option<[f32; 2]>,
+        /// Replace the source RGB while preserving its alpha as a coverage mask.
+        tint: Option<[u8; 4]>,
         /// Missing required images fail the frame. Optional images are skipped.
         required: bool,
     },

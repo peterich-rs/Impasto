@@ -133,6 +133,38 @@ impl DriverSet {
         true
     }
 
+    pub fn list_configure_layout(
+        &mut self,
+        id: DriverId,
+        layout: super::driver::ListLayout,
+    ) -> Result<bool, super::driver::ListConfigError> {
+        let Some(driver) = get_mut(&mut self.lists, id) else {
+            return Ok(false);
+        };
+        driver.configure_layout(layout)?;
+        self.dirty = true;
+        Ok(true)
+    }
+
+    pub fn list_scroll_to_index(
+        &mut self,
+        id: DriverId,
+        tree: &mut Tree,
+        index: usize,
+        align: super::driver::ListAlign,
+        animated: bool,
+    ) -> bool {
+        let Some(driver) = get_mut(&mut self.lists, id) else {
+            return false;
+        };
+        let Some(viewport) = driver.viewport() else {
+            return false;
+        };
+        let accepted = driver.scroll_to_index(tree, viewport, index, align, animated);
+        self.dirty |= accepted;
+        accepted
+    }
+
     pub fn scroll_create(&mut self) -> DriverId {
         alloc(
             &mut self.scrolls,

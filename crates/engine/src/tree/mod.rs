@@ -27,6 +27,7 @@ mod semantics;
 mod shader;
 mod store;
 mod style;
+pub use style::InsetMode;
 mod text;
 
 pub use crate::geometry::{NodeId, Rect};
@@ -39,9 +40,11 @@ pub use dev_error::{DevErrorCategory, DevErrorOverlay};
 #[cfg(test)]
 pub(crate) use hit::Affine;
 pub use layout::{LayoutCause, LayoutTrace, RootLayoutTrigger, TextProbeTrace};
+pub use layout_store::{LayoutSpec, MAX_MASONRY_COLUMNS};
 pub use node::{
     Alignment, AxisSize, BoxEdge, Discarded, DragClaim, Edges, FocusDirection, Gesture, GridLine,
-    Inset, Justify, PanelAlign, RowCrossAlign, ScrollEdge, SubtreeSpace, TrackSize,
+    Inset, Justify, PanelAlign, RowCrossAlign, ScrollChainMode, ScrollEdge, SubtreeSpace,
+    TrackSize,
 };
 pub use platform_view::PlatformViewPlacement;
 pub use repaint::{
@@ -49,9 +52,15 @@ pub use repaint::{
     RemoteOverlayConfig, RepaintReason,
 };
 pub use scroll::ScrollSample;
-pub use text::TextLink;
+pub use text::{InlineAnchor, TextLink};
 
 use crate::motion::{AnimProp, Simulation};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MotionOrigin {
+    Imperative,
+    Transition,
+}
 
 struct ActiveMotion {
     id: crate::scene::CompositorTrackId,
@@ -61,6 +70,8 @@ struct ActiveMotion {
     simulation: Box<dyn Simulation>,
     /// This spring is the snap that follows coast. Its end must not snap again.
     snap: bool,
+    origin: MotionOrigin,
+    color_endpoints: Option<([f32; 4], [f32; 4])>,
 }
 
 use std::cell::Cell;
@@ -93,7 +104,9 @@ pub struct Tree {
     pending_discard: Vec<NodeId>,
     /// Press, drag, and hover routes. Structure edits do not clear this.
     arena: gesture::PointerTable,
+    hit_slop: HashMap<NodeId, [f32; 4]>,
     focused: Option<NodeId>,
+    blur_on_outside_tap: bool,
     /// Innermost focus scope. Empty means the whole tree.
     scopes: Vec<NodeId>,
     /// Scroll friction and property springs, sampled by [`Tree::tick_motions`].
@@ -109,12 +122,13 @@ pub struct Tree {
     motion_layers: HashMap<NodeId, compositor_motion::MotionLayers>,
     list_compositor_windows: HashMap<NodeId, Option<compositor_motion::ListCompositorWindow>>,
     /// Motions that finished since the last [`Tree::take_motion_ends`].
-    motion_ends: Vec<(NodeId, AnimProp)>,
+    motion_ends: Vec<(crate::scene::CompositorTrackId, NodeId, AnimProp)>,
     /// Last timestamp passed to [`Tree::tick_motions`]. New motions start here.
     clock_ms: f64,
     /// Set while a sample writes a property, so that write does not rebase itself.
     applying_motion: bool,
     /// Child picture of a scroll. Keyed by the scroll node.
+    zero_alpha_images: HashSet<NodeId>,
     pictures: HashMap<NodeId, Arc<crate::scene::Picture>>,
     /// Runs keyed by the owner that closed them, in paint order.
     runs: HashMap<NodeId, Vec<Arc<crate::scene::Picture>>>,
@@ -225,6 +239,8 @@ pub struct Tree {
     style_applying: bool,
     defer_style_writes: bool,
     style_env: std::rc::Rc<crate::style::Environment>,
+    style_envs: HashMap<u32, (u64, std::rc::Rc<crate::style::Environment>)>,
+    next_style_env_id: u64,
     resolved_classes: style::ResolvedClassCache,
     class_cache: crate::style::ClassCache,
     style_gestures: Vec<Gesture>,

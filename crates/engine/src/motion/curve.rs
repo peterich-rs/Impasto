@@ -3,10 +3,53 @@
 use super::{Friction, Simulation, Spring};
 
 /// Easing for a fixed-duration motion.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Easing {
     Linear,
+    EaseIn,
+    EaseOut,
     EaseInOut,
+    CubicBezier([f32; 4]),
+}
+
+impl Easing {
+    fn sample(self, t: f32) -> f32 {
+        let [x1, y1, x2, y2] = match self {
+            Self::Linear => return t,
+            Self::EaseInOut => return t * t * (3.0 - 2.0 * t),
+            Self::EaseIn => [0.42, 0.0, 1.0, 1.0],
+            Self::EaseOut => [0.0, 0.0, 0.58, 1.0],
+            Self::CubicBezier(points) => points,
+        };
+        if t <= 0.0 || t >= 1.0 {
+            return t;
+        }
+        let point = |a: f32, b: f32, u: f32| {
+            let v = 1.0 - u;
+            3.0 * v * v * u * a + 3.0 * v * u * u * b + u * u * u
+        };
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..20 {
+            let mid = (lo + hi) * 0.5;
+            if point(x1, x2, mid) < t {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        point(y1, y2, (lo + hi) * 0.5)
+    }
+
+    pub fn is_valid(self) -> bool {
+        if let Self::CubicBezier([x1, y1, x2, y2]) = self {
+            (0.0..=1.0).contains(&x1)
+                && (0.0..=1.0).contains(&x2)
+                && y1.is_finite()
+                && y2.is_finite()
+        } else {
+            true
+        }
+    }
 }
 
 /// A motion with an exact end time and an explicit easing function.
@@ -31,10 +74,7 @@ impl Tween {
 impl Simulation for Tween {
     fn x(&self, t_ms: f64) -> f32 {
         let t = self.progress(t_ms);
-        let eased = match self.easing {
-            Easing::Linear => t,
-            Easing::EaseInOut => t * t * (3.0 - 2.0 * t),
-        };
+        let eased = self.easing.sample(t);
         if t == 1.0 {
             self.to
         } else {
@@ -50,6 +90,11 @@ impl Simulation for Tween {
         let rate = match self.easing {
             Easing::Linear => 1.0,
             Easing::EaseInOut => 6.0 * t * (1.0 - t),
+            easing => {
+                let left = (t - 0.001).max(0.0);
+                let right = (t + 0.001).min(1.0);
+                (easing.sample(right) - easing.sample(left)) / (right - left)
+            }
         };
         (self.to - self.from) * rate / crate::cast::f32_from_f64(self.duration_ms)
     }

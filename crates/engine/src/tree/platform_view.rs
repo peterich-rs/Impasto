@@ -5,7 +5,8 @@ use std::sync::Arc;
 use crate::scene::{CornerShape, PathVerb};
 use kurbo::BezPath;
 
-use super::node::PaintFlags;
+use super::hit::SubtreeHitPolicy;
+use super::node::{LayoutFlags, PaintFlags};
 use super::{NodeId, Rect, Tree};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -14,8 +15,11 @@ pub struct PlatformViewPlacement {
     pub kind: Arc<str>,
     pub rect: Rect,
     pub clip: Rect,
+    pub paint_order: u32,
     pub geometry: PlatformViewGeometry,
     pub occluders: Vec<Rect>,
+    pub input_occluders: Vec<Rect>,
+    pub interactive: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -45,12 +49,25 @@ pub(super) struct PlatformViewSpec {
 
 impl PlatformViewPlacement {
     pub fn supports_rectangular_overlay(&self) -> bool {
-        let axis_aligned = |transform: &[f32; 6]| transform[..4] == [1.0, 0.0, 0.0, 1.0];
+        self.supports_rounded_overlay()
+            && self.geometry.transform[..4] == [1.0, 0.0, 0.0, 1.0]
+            && self
+                .geometry
+                .clips
+                .iter()
+                .all(|clip| clip.radius == 0.0 && clip.transform[..4] == [1.0, 0.0, 0.0, 1.0])
+    }
+
+    pub fn supports_rounded_overlay(&self) -> bool {
+        let axis_aligned =
+            |[a, b, c, d, _, _]: &[f32; 6]| *a > 0.0 && *d > 0.0 && *b == 0.0 && *c == 0.0;
         self.geometry.opacity == 1.0
             && axis_aligned(&self.geometry.transform)
-            && self.geometry.clips.iter().all(|clip| {
-                clip.path.is_none() && clip.radius == 0.0 && axis_aligned(&clip.transform)
-            })
+            && self
+                .geometry
+                .clips
+                .iter()
+                .all(|clip| clip.path.is_none() && axis_aligned(&clip.transform))
     }
 }
 
@@ -86,7 +103,7 @@ impl Tree {
             return Err(crate::Error::BadNumber);
         };
         if changed {
-            self.mark_paint();
+            self.repaint_ancestors(node);
             self.mark_semantics_chain(node);
         }
         Ok(())
@@ -98,39 +115,114 @@ impl Tree {
         }
         let mut placements = Vec::with_capacity(self.platform_views.len());
         if let Some(root) = self.root {
-            self.collect_platform_views(root, &mut placements);
+            self.collect_platform_views(root, false, true, &mut placements);
         }
         placements
     }
 
-    fn collect_platform_views(&self, id: NodeId, placements: &mut Vec<PlatformViewPlacement>) {
-        let Some(node) = self.get(id) else { return };
-        if node.hidden_from_semantics() || node.alpha() == Some(0) {
+    fn collect_platform_views(
+        &self,
+        id: NodeId,
+        ancestor_transparent: bool,
+        ancestor_interactive: bool,
+        placements: &mut Vec<PlatformViewPlacement>,
+    ) {
+        let Some(node) = self.get(id) else {
+            return;
+        };
+        if node
+            .layout_flags
+            .intersects(LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN)
+            || node.paint_flags.contains(PaintFlags::CULL_PAINT)
+        {
             return;
         }
-        if let Some(placement) = self.platform_view_placement(id) {
-            placements.push(placement);
-        } else if node.is_pointer()
+        let hidden = ancestor_transparent || node.alpha() == Some(0);
+        let (blocks, children_interactive) = if ancestor_interactive {
+            match self.node_hit_policy(id) {
+                SubtreeHitPolicy::SkipSubtree => (false, false),
+                SubtreeHitPolicy::SelfOnly => (true, false),
+                SubtreeHitPolicy::SelfAndChildren(blocks) => (blocks, true),
+            }
+        } else {
+            (false, false)
+        };
+        let placement = (!hidden)
+            .then(|| self.platform_view_placement(id))
+            .flatten();
+        if (blocks || placement.is_some())
             && !placements.is_empty()
-            && let Ok(box_) = self.visible_scene_rect(id)
+            && let Ok(bounds) = self.visible_scene_rect(id)
         {
+            let visual = (!hidden).then_some(bounds);
+            let input = blocks.then(|| self.platform_hit_bounds(id).unwrap_or(bounds));
             for view in &mut *placements {
-                if let Some(overlap) = intersection(view.clip, box_) {
+                if let Some(overlap) = visual.and_then(|bounds| intersection(view.clip, bounds)) {
                     view.occluders.push(overlap);
+                }
+                if let Some(overlap) = input.and_then(|bounds| intersection(view.clip, bounds)) {
+                    view.input_occluders.push(overlap);
                 }
             }
         }
+        if let Some(mut placement) = placement {
+            placement.interactive = blocks;
+            placement.paint_order = u32::try_from(placements.len()).unwrap_or(u32::MAX);
+            placements.push(placement);
+        }
         if let Some(ordered) = self.ordered_children(id, false) {
             for child in ordered {
-                self.collect_platform_views(child, placements);
+                self.collect_platform_views(child, hidden, children_interactive, placements);
             }
         } else {
             let mut child = node.first_child;
             while let Some(id) = child {
-                self.collect_platform_views(id, placements);
+                self.collect_platform_views(id, hidden, children_interactive, placements);
                 child = self.get(id).and_then(|node| node.next);
             }
         }
+    }
+
+    fn platform_hit_bounds(&self, id: NodeId) -> Option<Rect> {
+        let [top, right, bottom, left] = *self.hit_slop.get(&id)?;
+        let node = self.get(id)?;
+        if node.is_scroll() || node.paint_flags.contains(PaintFlags::CLIP) {
+            return None;
+        }
+        let (x, y) = self.layout_point(id).ok()?;
+        let mut bounds = [
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for point in [
+            (x - left, y - top),
+            (x + node.w + right, y - top),
+            (x - left, y + node.h + bottom),
+            (x + node.w + right, y + node.h + bottom),
+        ] {
+            let (px, py) = self.layout_to_scene(id, point.0, point.1)?;
+            bounds[0] = bounds[0].min(px);
+            bounds[1] = bounds[1].min(py);
+            bounds[2] = bounds[2].max(px);
+            bounds[3] = bounds[3].max(py);
+        }
+        let mut rect = Rect {
+            x: bounds[0],
+            y: bounds[1],
+            w: bounds[2] - bounds[0],
+            h: bounds[3] - bounds[1],
+        };
+        let mut parent = node.parent;
+        while let Some(id) = parent {
+            let node = self.get(id)?;
+            if node.is_scroll() || node.paint_flags.contains(PaintFlags::CLIP) {
+                rect = intersection(rect, self.scene_rect(id).ok()?)?;
+            }
+            parent = node.parent;
+        }
+        Some(rect)
     }
 
     fn platform_view_placement(&self, id: NodeId) -> Option<PlatformViewPlacement> {
@@ -162,7 +254,10 @@ impl Tree {
             let node = self.get(current)?;
             // Filters blending UIKit's contents with the raster backdrop need
             // a producer texture. A view still supports transforms and masks.
-            if node.hidden_from_semantics()
+            if node
+                .layout_flags
+                .intersects(LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN)
+                || node.paint_flags.contains(PaintFlags::CULL_PAINT)
                 || node.alpha() == Some(0)
                 || node.blur() > 0.0
                 || node.backdrop() > 0.0
@@ -172,14 +267,23 @@ impl Tree {
             }
             geometry.opacity *= f32::from(node.alpha().unwrap_or(255)) / 255.0;
             if node.is_scroll() || node.paint_flags.contains(PaintFlags::CLIP) {
+                let (radius, path) = node
+                    .corners()
+                    .map_or((node.corner_radius(), None), |shape| {
+                        if shape.curve == 2.0
+                            && shape.radii.iter().all(|&radius| radius == shape.radii[0])
+                        {
+                            (shape.radii[0], None)
+                        } else {
+                            (0.0, corner_path(shape, node.w, node.h))
+                        }
+                    });
                 geometry.clips.push(PlatformViewClip {
                     width: node.w,
                     height: node.h,
-                    radius: node.corner_radius(),
+                    radius,
                     transform: self.platform_transform(current)?,
-                    path: node
-                        .corners()
-                        .and_then(|corners| corner_path(corners, node.w, node.h)),
+                    path,
                 });
             }
             next = node.parent;
@@ -189,8 +293,11 @@ impl Tree {
             kind: Arc::clone(&spec.kind),
             rect,
             clip,
+            paint_order: 0,
             geometry,
             occluders: Vec::new(),
+            input_occluders: Vec::new(),
+            interactive: true,
         })
     }
 
@@ -310,6 +417,44 @@ mod tests {
                 .external()
                 .is_some_and(|spec| spec.path.is_none())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn transparent_pointer_scrim_occludes_input_without_visual_occluder() -> Result<(), crate::Error>
+    {
+        let mut tree = Tree::new(crate::text::MonoShaper::new());
+        tree.set_viewport(0.0, 0.0, 200.0, 200.0)?;
+        let root = tree.column(0.0)?;
+        tree.set_size(root, 200.0, 200.0)?;
+        let web = tree.view()?;
+        tree.set_size(web, 200.0, 200.0)?;
+        tree.set_platform_view(web, "webview")?;
+        tree.add_child(root, web)?;
+
+        let non_pointer = tree.view()?;
+        tree.set_size(non_pointer, 100.0, 100.0)?;
+        tree.set_position(non_pointer, true)?;
+        let transparent = crate::style::Style::fragment(vec![crate::style::Declaration::set(
+            crate::style::Property::Opacity(0.0),
+        )])?;
+        tree.set_inline_style(non_pointer, transparent.clone())?;
+        tree.add_child(root, non_pointer)?;
+
+        let scrim = tree.pointer_region()?;
+        tree.set_size(scrim, 200.0, 200.0)?;
+        tree.set_position(scrim, true)?;
+        tree.set_inline_style(scrim, transparent)?;
+        tree.add_child(root, scrim)?;
+
+        tree.layout()?;
+
+        let placements = tree.platform_views();
+        assert_eq!(placements.len(), 1);
+        assert_eq!(placements[0].paint_order, 0);
+        assert!(placements[0].occluders.is_empty());
+        assert_eq!(placements[0].input_occluders.len(), 1);
+        assert_eq!(placements[0].input_occluders[0].w, 200.0);
         Ok(())
     }
 }

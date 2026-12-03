@@ -19,7 +19,9 @@ impl Tree {
             return 0;
         };
         if node.paint_flags.contains(PaintFlags::CULL_PAINT)
-            || node.layout_flags.contains(LayoutFlags::HIDDEN)
+            || node
+                .layout_flags
+                .intersects(LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN)
             || node.alpha() == Some(0)
                 && !self
                     .motion_layers
@@ -213,6 +215,21 @@ pub(super) fn translate_command(command: &Command, dx: f32, dy: f32) -> Command 
                 paint,
             }
         }
+        Command::BorderRect {
+            mut bounds,
+            radius,
+            corners,
+            borders,
+        } => {
+            bounds[0] += dx;
+            bounds[1] += dy;
+            Command::BorderRect {
+                bounds,
+                radius,
+                corners,
+                borders,
+            }
+        }
         Command::PushCornerClip {
             mut bounds,
             corners,
@@ -241,6 +258,8 @@ pub(super) fn translate_command(command: &Command, dx: f32, dy: f32) -> Command 
             h,
             source,
             mode,
+            natural_size,
+            tint,
             required,
         } => Command::Image {
             x: x + dx,
@@ -249,6 +268,8 @@ pub(super) fn translate_command(command: &Command, dx: f32, dy: f32) -> Command 
             h,
             source,
             mode,
+            natural_size,
+            tint,
             required,
         },
         Command::PushClip {
@@ -338,6 +359,7 @@ fn is_leaf_paint(command: &Command) -> bool {
         command,
         Command::Rect { .. }
             | Command::ShapedRect { .. }
+            | Command::BorderRect { .. }
             | Command::Text { .. }
             | Command::Image { .. }
             | Command::Canvas { .. }
@@ -348,6 +370,10 @@ fn is_leaf_paint(command: &Command) -> bool {
 fn command_outside(command: &Command, clip: Option<PaintClip>) -> bool {
     match command {
         Command::ShapedRect {
+            bounds: [x, y, w, h],
+            ..
+        }
+        | Command::BorderRect {
             bounds: [x, y, w, h],
             ..
         }

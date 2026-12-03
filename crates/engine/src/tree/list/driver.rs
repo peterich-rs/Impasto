@@ -21,6 +21,69 @@ struct PlacedViewport {
     h: f32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ListAxis {
+    #[default]
+    Vertical,
+    Horizontal,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ListAlign {
+    #[default]
+    Start,
+    Center,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ListLayout {
+    pub axis: ListAxis,
+    pub columns: std::num::NonZeroU16,
+    pub main_gap: f32,
+    pub cross_gap: f32,
+    pub rtl: bool,
+    pub header_extent: f32,
+    pub footer_extent: f32,
+}
+
+impl Default for ListLayout {
+    fn default() -> Self {
+        Self {
+            axis: ListAxis::Vertical,
+            columns: std::num::NonZeroU16::MIN,
+            main_gap: 0.0,
+            cross_gap: 0.0,
+            rtl: false,
+            header_extent: 0.0,
+            footer_extent: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListConfigError {
+    InvalidGap,
+    InvalidExtent,
+}
+
+impl ListAxis {
+    pub(super) fn for_viewport(tree: &Tree, viewport: NodeId) -> Self {
+        if tree.axis_of(viewport) == crate::motion::ScrollAxis::Horizontal {
+            Self::Horizontal
+        } else {
+            Self::Vertical
+        }
+    }
+
+    pub(super) fn dimensions(self, x: f32, y: f32) -> (f32, f32) {
+        match self {
+            Self::Vertical => (y, x),
+            Self::Horizontal => (x, y),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListItem {
     pub key: String,
@@ -90,7 +153,16 @@ struct Mounted {
     node: NodeId,
 }
 
+struct PendingScrollToIndex {
+    key: String,
+    align: ListAlign,
+    animated: bool,
+    passes_left: u8,
+}
+
 pub struct ListDriver {
+    axis: ListAxis,
+    layout: ListLayout,
     overscan: usize,
     estimate: f32,
     scale: f32,
@@ -101,6 +173,7 @@ pub struct ListDriver {
     staging_indices: HashMap<String, usize>,
     indices: HashMap<String, usize>,
     pending_anchor: Option<(f32, f32)>,
+    pending_scroll_to: Option<PendingScrollToIndex>,
     prefix: PrefixHeights,
     cache: HashMap<String, f32>,
     mounted: HashMap<String, Mounted>,
@@ -129,7 +202,170 @@ impl ListDriver {
         self.nodes.viewport
     }
 
+    pub fn configure_layout(&mut self, layout: ListLayout) -> Result<(), ListConfigError> {
+        if !layout.main_gap.is_finite()
+            || layout.main_gap < 0.0
+            || !layout.cross_gap.is_finite()
+            || layout.cross_gap < 0.0
+        {
+            return Err(ListConfigError::InvalidGap);
+        }
+        if !layout.header_extent.is_finite()
+            || layout.header_extent < 0.0
+            || !layout.footer_extent.is_finite()
+            || layout.footer_extent < 0.0
+        {
+            return Err(ListConfigError::InvalidExtent);
+        }
+        if self.layout == layout {
+            return Ok(());
+        }
+        let axis_changed = self.axis != layout.axis;
+        self.layout = layout;
+        self.axis = layout.axis;
+        if axis_changed {
+            self.cache.clear();
+            self.rebuild_prefix();
+            self.placed = false;
+        }
+        self.force = true;
+        Ok(())
+    }
+
+    fn cols(&self) -> usize {
+        usize::from(self.layout.columns.get())
+    }
+
+    fn item_main_size(&self, index: usize) -> f32 {
+        let cols = self.cols();
+        if cols <= 1 {
+            return self.prefix.height_at(index);
+        }
+        let row = index / cols;
+        let start = row * cols;
+        let end = (start + cols).min(self.prefix.len());
+        (start..end)
+            .map(|i| self.prefix.height_at(i))
+            .fold(0.0f32, f32::max)
+    }
+
+    fn item_main_start(&self, index: usize) -> f32 {
+        let cols = self.cols();
+        if cols <= 1 {
+            return self.prefix.item_start(index) + index as f32 * self.layout.main_gap;
+        }
+        let target_row = index / cols;
+        let mut y = 0.0f32;
+        for row in 0..target_row {
+            let start = row * cols;
+            let end = (start + cols).min(self.prefix.len());
+            let h = (start..end)
+                .map(|i| self.prefix.height_at(i))
+                .fold(0.0f32, f32::max);
+            y += h + self.layout.main_gap;
+        }
+        y
+    }
+
+    fn items_total_extent(&self) -> f32 {
+        let len = self.prefix.len();
+        if len == 0 {
+            return 0.0;
+        }
+        let cols = self.cols();
+        if cols <= 1 {
+            return self.prefix.total() + self.layout.main_gap * (len.saturating_sub(1) as f32);
+        }
+        let rows = len.div_ceil(cols);
+        let mut total = self.layout.main_gap * (rows.saturating_sub(1) as f32);
+        for row in 0..rows {
+            let start = row * cols;
+            let end = (start + cols).min(len);
+            total += (start..end)
+                .map(|i| self.prefix.height_at(i))
+                .fold(0.0f32, f32::max);
+        }
+        total
+    }
+
+    fn total_extent(&self) -> f32 {
+        self.layout.header_extent + self.items_total_extent() + self.layout.footer_extent
+    }
+
+    fn logical_items_offset(&self, offset: f32, view: f32) -> f32 {
+        let max_scroll = (self.total_extent() - view).max(0.0);
+        let logical = if self.axis == ListAxis::Horizontal && self.layout.rtl {
+            (max_scroll - offset).clamp(0.0, max_scroll)
+        } else {
+            offset.max(0.0)
+        };
+        (logical - self.layout.header_extent).max(0.0)
+    }
+
+    pub fn offset_for_index(&self, index: usize, align: ListAlign, viewport: f32) -> Option<f32> {
+        if index >= self.prefix.len() || !viewport.is_finite() || viewport <= 0.0 {
+            return None;
+        }
+        let start = self.layout.header_extent + self.item_main_start(index);
+        let size = self.item_main_size(index);
+        let factor = match align {
+            ListAlign::Start => 0.0,
+            ListAlign::Center => 0.5,
+            ListAlign::End => 1.0,
+        };
+        let max_scroll = (self.total_extent() - viewport).max(0.0);
+        let logical = (start - (viewport - size) * factor).clamp(0.0, max_scroll);
+        if self.axis == ListAxis::Horizontal && self.layout.rtl {
+            Some((max_scroll - logical).clamp(0.0, max_scroll))
+        } else {
+            Some(logical)
+        }
+    }
+
+    pub fn scroll_to_index(
+        &mut self,
+        tree: &mut Tree,
+        viewport: NodeId,
+        index: usize,
+        align: ListAlign,
+        animated: bool,
+    ) -> bool {
+        let Some(key) = self.items.get(index).map(|item| item.key.clone()) else {
+            return false;
+        };
+        let (Ok(view), Ok((x, y))) = (tree.rect(viewport), tree.scroll_offset(viewport)) else {
+            return false;
+        };
+        let axis = ListAxis::for_viewport(tree, viewport);
+        self.axis = axis;
+        self.layout.axis = axis;
+        let Some(main) = self.offset_for_index(index, align, axis.dimensions(view.w, view.h).0)
+        else {
+            return false;
+        };
+        let (tx, ty) = axis.dimensions(main, axis.dimensions(x, y).1);
+        let accepted = if animated {
+            tree.scroll_to(viewport, tx, ty, None, None)
+        } else {
+            tree.set_scroll_offset(viewport, tx, ty)
+        };
+        if accepted.is_ok() {
+            self.pending_scroll_to = Some(PendingScrollToIndex {
+                key,
+                align,
+                animated,
+                passes_left: 4,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
     pub(super) fn compositor_window(&self, tree: &Tree) -> Option<ListCompositorWindow> {
+        if self.axis == ListAxis::Horizontal {
+            return None;
+        }
         let viewport = self.nodes.viewport?;
         let view = tree.rect(viewport).ok()?;
         let (_, offset) = tree.scroll_offset(viewport).ok()?;
@@ -219,6 +455,8 @@ impl ListDriver {
 
     pub fn new(overscan: i32, estimate: f32) -> Self {
         Self {
+            axis: ListAxis::Vertical,
+            layout: ListLayout::default(),
             overscan: overscan.max(0) as usize,
             estimate,
             scale: 1.0,
@@ -229,6 +467,7 @@ impl ListDriver {
             staging_indices: HashMap::new(),
             indices: HashMap::new(),
             pending_anchor: None,
+            pending_scroll_to: None,
             prefix: PrefixHeights::default(),
             cache: HashMap::new(),
             mounted: HashMap::new(),
@@ -380,14 +619,34 @@ impl ListDriver {
         let Ok(view) = tree.rect(viewport) else {
             return (Vec::new(), None, false, false);
         };
-        let Ok((offset_x, mut offset_y)) = tree.scroll_offset(viewport) else {
+        let Ok((x, y)) = tree.scroll_offset(viewport) else {
             return (Vec::new(), None, false, false);
         };
-        if view.h <= 0.0 {
+        let axis = ListAxis::for_viewport(tree, viewport);
+        if self.axis != axis {
+            self.axis = axis;
+            self.layout.axis = axis;
+            self.cache.clear();
+            self.rebuild_prefix();
+            self.pending_anchor = None;
+            self.placed = false;
+            self.force = true;
+        }
+        let (mut offset_y, offset_x) = axis.dimensions(x, y);
+        let (main, cross) = axis.dimensions(view.w, view.h);
+        if main <= 0.0 {
             return (Vec::new(), None, false, false);
         }
         let anchor_enabled = self.placed
             && tree.scroll_phase(viewport).ok() == Some(crate::motion::ScrollPhase::Idle);
+        let scrolling_up = self.placed && offset_y < self.previous_offset - HEIGHT_EPS;
+        let items_offset_before = self.logical_items_offset(offset_y, main);
+        let up_idx = if scrolling_up && !anchor_enabled && self.prefix.len() > 0 {
+            Some(self.prefix.find_index(items_offset_before))
+        } else {
+            None
+        };
+        let up_before = up_idx.map(|idx| self.prefix.item_start(idx));
         let updated = self
             .pending_anchor
             .take()
@@ -397,78 +656,96 @@ impl ListDriver {
             .flatten();
         self.apply_scale(tree.text_scale());
         let pending_measure = self.measure(tree);
+        if let (Some(idx), Some(before_start)) = (up_idx, up_before) {
+            let after_start = self.prefix.item_start(idx);
+            let shift = after_start - before_start;
+            if shift.abs() > HEIGHT_EPS {
+                let target = (offset_y + shift).clamp(0.0, (self.total_extent() - main).max(0.0));
+                if (target - offset_y).abs() > HEIGHT_EPS {
+                    if axis == ListAxis::Vertical {
+                        let _ = tree.set_content_min(viewport, self.total_extent());
+                    }
+                    let (nx, ny) = axis.dimensions(target, offset_x);
+                    if tree.set_scroll_offset(viewport, nx, ny).is_ok() {
+                        offset_y = target;
+                        self.previous_offset = target;
+                    }
+                }
+            }
+        }
         if let Some((index, inside)) = anchor {
             let target = self
                 .anchored_offset(index, inside)
-                .clamp(0.0, (self.prefix.total() - view.h).max(0.0));
+                .clamp(0.0, (self.total_extent() - main).max(0.0));
             if (target - offset_y).abs() > HEIGHT_EPS {
-                let _ = tree.set_content_min(viewport, self.prefix.total());
-                if tree.set_scroll_offset(viewport, offset_x, target).is_ok() {
+                if axis == ListAxis::Vertical {
+                    let _ = tree.set_content_min(viewport, self.total_extent());
+                }
+                let (x, y) = axis.dimensions(target, offset_x);
+                if tree.set_scroll_offset(viewport, x, y).is_ok() {
                     offset_y = target;
                     self.previous_offset = target;
                 }
             }
         }
-        let size_changed = (view.w - self.placed_w).abs() > HEIGHT_EPS
-            || (view.h - self.placed_h).abs() > HEIGHT_EPS;
-        if view.h > 0.0 {
-            self.placed_w = view.w;
-            self.placed_h = view.h;
-            self.placed = true;
+        if let Some(mut pending) = self.pending_scroll_to.take()
+            && let Some(&index) = self.indices.get(&pending.key)
+            && let Some(target) = self.offset_for_index(index, pending.align, main)
+            && (target - offset_y).abs() > HEIGHT_EPS
+            && pending.passes_left > 0
+        {
+            if axis == ListAxis::Vertical {
+                let _ = tree.set_content_min(viewport, self.total_extent());
+            }
+            let (nx, ny) = axis.dimensions(target, offset_x);
+            let settled = if pending.animated {
+                tree.scroll_to(viewport, nx, ny, None, None).is_ok()
+            } else {
+                tree.set_scroll_offset(viewport, nx, ny).is_ok()
+            };
+            if settled {
+                if !pending.animated {
+                    offset_y = target;
+                    self.previous_offset = target;
+                }
+                pending.passes_left -= 1;
+                self.pending_scroll_to = Some(pending);
+                self.force = true;
+            }
         }
-        let predicted = tree.list_scroll_prediction(viewport);
-        let fling_y = tree.fling_target(viewport).map(|pair| pair.1).or(predicted);
+        let size_changed =
+            (cross - self.placed_w).abs() > HEIGHT_EPS || (main - self.placed_h).abs() > HEIGHT_EPS;
+        self.placed_w = cross;
+        self.placed_h = main;
+        self.placed = true;
+        let predicted = tree.list_scroll_prediction(viewport, axis == ListAxis::Horizontal);
+        let fling_y = tree
+            .fling_target(viewport)
+            .map(|(x, y)| axis.dimensions(x, y).0)
+            .or(predicted);
         let refresh_width = size_changed || self.force || self.content_w < 0.0;
         let placed = PlacedViewport {
             offset_x,
             offset_y,
-            w: view.w,
-            h: view.h,
+            w: cross,
+            h: main,
         };
         let must_place = self.force
             || pending_measure
             || size_changed
-            || !window_covers(&self.prefix, self.range, offset_y, view.h)
+            || !window_covers(&self.prefix, self.range, offset_y, main)
             || predicted.is_some_and(|future| {
                 (future < offset_y && self.range.start > 0
                     || future > offset_y && self.range.end < self.items.len())
-                    && !window_covers(&self.prefix, self.range, future, view.h)
+                    && !window_covers(&self.prefix, self.range, future, main)
             });
-        if std::env::var("IMPASTO_TEST_LOG").is_ok() {
-            let mut chain = String::new();
-            let mut cursor = Some(viewport);
-            for _ in 0..8 {
-                let Some(id) = cursor else { break };
-                let rect = tree.rect(id).ok();
-                chain.push_str(&format!(
-                    " #{:x} {:?}",
-                    id.to_raw(),
-                    rect.map(|r| (r.w, r.h))
-                ));
-                cursor = tree.parent(id).ok().flatten();
-            }
-            if let Some(top) = tree.parent(viewport).ok().flatten() {
-                let mut child = tree.first_child(top).ok().flatten();
-                chain.push_str(" | children");
-                while let Some(id) = child {
-                    let rect = tree.rect(id).ok();
-                    chain.push_str(&format!(
-                        " #{:x}{:?}",
-                        id.to_raw(),
-                        rect.map(|r| (r.w, r.h))
-                    ));
-                    child = tree.next_sibling(id).ok().flatten();
-                }
-            }
-            eprintln!("[probe] list chain{chain} items={}", self.prefix.len());
-        }
         if must_place {
             self.place(tree, placed, fling_y, refresh_width);
         } else {
             let delta = offset_y - self.previous_offset;
             self.previous_offset = offset_y;
             self.write_chrome(tree, placed, false);
-            if view.h > 0.0 && delta.abs() > view.h * 0.5 {
+            if delta.abs() > main * 0.5 {
                 tracing::info!(
                     target: "impasto::list",
                     offset = offset_y,
@@ -480,7 +757,7 @@ impl ListDriver {
                 );
             }
         }
-        self.note_gap(offset_y, view.h);
+        self.note_gap(offset_y, main);
         let ops = self.take_ops();
         if !ops.is_empty() {
             let (detach, adopt, set, order) = count_ops(&ops);
@@ -552,7 +829,8 @@ impl ListDriver {
                 dead.push(key);
                 continue;
             };
-            if box_rect.h == 0.0 {
+            let extent = self.axis.dimensions(box_rect.w, box_rect.h).0;
+            if extent == 0.0 {
                 pending = true;
                 zeros += 1;
                 continue;
@@ -561,10 +839,10 @@ impl ListDriver {
                 continue;
             };
             let prev = self.prefix.height_at(index);
-            self.cache.insert(key, box_rect.h);
-            let delta = (box_rect.h - prev).abs();
+            self.cache.insert(key, extent);
+            let delta = (extent - prev).abs();
             if delta > HEIGHT_EPS && index < self.prefix.len() {
-                self.prefix.add(index, box_rect.h - prev);
+                self.prefix.add(index, extent - prev);
                 changed = true;
                 changed_rows += 1;
                 shift += delta;
@@ -625,7 +903,9 @@ impl ListDriver {
             (Some(flung), Some(lead)) => Some(flung.min(lead)),
             (None, _) => lead,
         };
-        let next = window_range_for_offset(&self.prefix, offset_y, view_h, self.overscan, far);
+        let item_off = self.logical_items_offset(offset_y, view_h);
+        let item_far = far.map(|v| self.logical_items_offset(v, view_h));
+        let next = window_range_for_offset(&self.prefix, item_off, view_h, self.overscan, item_far);
         let previous = self.range;
         self.range = stabilize_window(&self.prefix, self.range, next, self.overscan);
         let top_changed = (self.range.top - previous.top).abs() > HEIGHT_EPS
@@ -689,7 +969,7 @@ impl ListDriver {
             w: view_w,
             h: view_h,
         } = view;
-        let content = self.prefix.total();
+        let content = self.total_extent();
         let overflow = content > view_h + HEIGHT_EPS && view_h > 0.0 && content > 0.0;
         if overflow {
             self.chrome.thumb_on = true;
@@ -705,7 +985,7 @@ impl ListDriver {
             if let Some(content_id) = self.nodes.content
                 && let Ok(body) = tree.rect(content_id)
             {
-                self.content_w = body.w;
+                self.content_w = self.axis.dimensions(body.w, body.h).1;
             }
         }
         if self.content_w > view_w + HEIGHT_EPS && view_w > 0.0 {
@@ -716,6 +996,11 @@ impl ListDriver {
             self.chrome.h_on = false;
             self.chrome.h_len = MIN_THUMB;
             self.chrome.h_off = 0.0;
+        }
+        if self.axis == ListAxis::Horizontal {
+            std::mem::swap(&mut self.chrome.thumb_on, &mut self.chrome.h_on);
+            std::mem::swap(&mut self.chrome.thumb_len, &mut self.chrome.h_len);
+            std::mem::swap(&mut self.chrome.thumb_off, &mut self.chrome.h_off);
         }
         self.write_sticky(offset_y);
         self.cull_pinned_row(tree);
@@ -773,13 +1058,16 @@ impl ListDriver {
 
     fn write_nodes(&self, tree: &mut Tree) {
         if let Some(id) = self.nodes.top {
-            let _ = tree.set_size(id, 1.0, self.range.top.max(0.0));
+            let (w, h) = self.axis.dimensions(self.range.top.max(0.0), 1.0);
+            let _ = tree.set_size(id, w, h);
         }
         if let Some(id) = self.nodes.bottom {
-            let _ = tree.set_size(id, 1.0, self.range.bottom.max(0.0));
+            let (w, h) = self.axis.dimensions(self.range.bottom.max(0.0), 1.0);
+            let _ = tree.set_size(id, w, h);
         }
         if let Some(id) = self.nodes.content {
-            let _ = tree.set_min_size(id, 0.0, self.prefix.total().max(0.0));
+            let (w, h) = self.axis.dimensions(self.total_extent().max(0.0), 0.0);
+            let _ = tree.set_min_size(id, w, h);
         }
         if self.chrome.thumb_on {
             if let Some(id) = self.nodes.v_thumb {
@@ -801,9 +1089,13 @@ impl ListDriver {
             if self.content_view_w > 0.0
                 && let Ok(index) = usize::try_from(self.chrome.pin_index)
             {
-                let _ = tree.set_size(id, self.content_view_w, self.prefix.height_at(index));
+                let (w, h) = self
+                    .axis
+                    .dimensions(self.prefix.height_at(index), self.content_view_w);
+                let _ = tree.set_size(id, w, h);
             }
-            let _ = tree.set_transform(id, 0.0, self.chrome.pin_y, 0.0, 1.0);
+            let (x, y) = self.axis.dimensions(self.chrome.pin_y, 0.0);
+            let _ = tree.set_transform(id, x, y, 0.0, 1.0);
         }
     }
 
