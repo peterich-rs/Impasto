@@ -38,10 +38,10 @@ export function Tabs(props: TabsProps): NodeHandle {
       {...props}
       value={props.selected}
       onValueChange={select}
-      style={[{ gap: theme().space.s }, ...[props.style].flat()]}
+      componentStyle={{ gap: theme().space.s }}
     >
       <Primitive.List
-        style={{
+        componentStyle={{
           flexWrap: "wrap",
           gap: props.variant === "segmented" ? 0 : theme().space.s,
         }}
@@ -53,15 +53,15 @@ export function Tabs(props: TabsProps): NodeHandle {
               accessibilityLabel={tab.label}
               class={props.tabProps?.class}
               classList={props.tabProps?.classList}
-              style={[
-                {
+              style={props.tabProps?.style}
+              componentStyle={{
                   justifyContent: "center",
                   alignItems: "center",
                   paddingLeft: theme().space.m,
                   paddingRight: theme().space.m,
                   minHeight: theme().density === "desktop" ? 28 : 44,
                   cursor: "pointer",
-                  borderRadius: underline() ? 0 : theme().radius.s,
+                  borderRadius: underline() ? 0 : theme().shape.s,
                   color: theme().color.text,
                   _hover: { backgroundColor: theme().color.surfaceContainer },
                   _selected: {
@@ -73,9 +73,7 @@ export function Tabs(props: TabsProps): NodeHandle {
                     outlineWidth: 2,
                     outlineColor: theme().color.focusRing,
                   },
-                },
-                ...[props.tabProps?.style].flat(),
-              ]}
+              }}
             >
               <Text>{tab.label}</Text>
             </Primitive.Trigger>
@@ -84,7 +82,7 @@ export function Tabs(props: TabsProps): NodeHandle {
         <Show when={underline()}>
           <Primitive.Indicator
             pager={pages()}
-            style={{ backgroundColor: theme().color.accent }}
+            componentStyle={{ backgroundColor: theme().color.accent }}
           />
         </Show>
       </Primitive.List>

@@ -9,8 +9,8 @@ const button = source("Button.tsx");
 const row = source("Row.tsx");
 const field = source("field/shell.tsx");
 
-assert.match(button, /fontSize: theme\(\)\.typography\.label\.size/);
-assert.match(button, /labelProps\?\.style/);
+assert.match(button, /fontSize: typography\.label\.size/);
+assert.match(button, /\.\.\.props\.labelProps/);
 assert.doesNotMatch(button, /writingDirection/);
 assert.match(row, /flexDirection: "row"/);
 assert.doesNotMatch(row, /layoutDirection/);

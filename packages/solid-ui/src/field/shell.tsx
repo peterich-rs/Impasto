@@ -20,7 +20,7 @@ import { useTheme } from "../use-theme.ts";
 import { CaretLayer } from "./caret.tsx";
 import { createFieldController } from "./controller.ts";
 import type { FieldProps } from "../props.ts";
-import { enterInsertsNewline, imeConfig } from "./keyboard.ts";
+import { enterInsertsNewline, imeConfig, SUBMIT_ACTIONS, type ActionName } from "./keyboard.ts";
 const LINE = 22;
 function utf16Len(value: string): number {
   let count = 0;
@@ -93,6 +93,10 @@ export function FieldShell(props: FieldProps): NodeHandle {
     onChange: (value) => props.onChange?.(value),
     validate: (value) => props.validate?.(value),
     maxLength: () => props.maxLength,
+    isFocused: () => node !== 0 && scene.focused() === node,
+    blur: () => {
+      if (node !== 0 && scene.focused() === node) scene.blur();
+    },
     focus: () => {
       if (node !== 0) {
         scene.focus(node);
@@ -110,7 +114,7 @@ export function FieldShell(props: FieldProps): NodeHandle {
       scene.setTextLimit(id, props.maxLength ?? -1);
     }
   });
-  const password = () => props.keyboard === "password";
+  const password = () => props.secure ?? props.keyboard === "password";
   const multiline = () => !password() && !!props.multiline;
   const blocked = () => !!props.disabled;
   const frozen = () => blocked() || !!props.readOnly;
@@ -173,7 +177,7 @@ export function FieldShell(props: FieldProps): NodeHandle {
     scene.setSemantics(
       node,
       role(),
-      props.label,
+      props.accessibilityLabel ?? props.label,
       masked ? undefined : controller.text(),
       undefined,
       masked ? undefined : controller.selection().start,
@@ -181,10 +185,9 @@ export function FieldShell(props: FieldProps): NodeHandle {
       blocked() ? 1 : 0,
       editable,
       props.readOnly ? 1 : 0,
-      shownError() || undefined,
+      props.accessibilityHint ?? (shownError() || undefined),
       {
         password: masked,
-        order: multiline() ? props.rows : undefined,
         autofill: props.autofill && editable
           ? { hint: props.autofill, value: controller.text() }
           : undefined,
@@ -192,7 +195,7 @@ export function FieldShell(props: FieldProps): NodeHandle {
     );
   }
   function publish(show: boolean): void {
-    if (!show || blocked()) {
+    if (!show || frozen()) {
       scene.setImeState(null);
       return;
     }
@@ -204,7 +207,13 @@ export function FieldShell(props: FieldProps): NodeHandle {
     const composingStart = from >= 0 && to > from ? from : -1;
     const composingEnd = from >= 0 && to > from ? to : -1;
     const config = imeConfig(props.keyboard, props.action, multiline());
-    scene.setImeConfig(config.keyboard, config.action);
+    scene.setImeConfig(config.keyboard, config.action, {
+      multiline: multiline(),
+      secure: password(),
+      autocorrect: props.autocorrect,
+      autocapitalize: props.autocapitalize,
+      spellcheck: props.spellcheck,
+    });
     scene.setImeState(
       full,
       anchor,
@@ -217,6 +226,10 @@ export function FieldShell(props: FieldProps): NodeHandle {
       caretH() || LINE,
     );
   }
+
+  createTrackedEffect(() => {
+    if (focused()) publish(!frozen());
+  });
 
   /** Scroll the caret's text node into the nearest scroll ancestor. */
   function follow(): void {
@@ -289,7 +302,7 @@ export function FieldShell(props: FieldProps): NodeHandle {
   createTrackedEffect(() => {
     const value = props.value;
     if (value !== undefined) {
-      controller.load(value);
+      untrack(() => controller.load(value));
       paint();
     }
   });
@@ -319,10 +332,32 @@ export function FieldShell(props: FieldProps): NodeHandle {
     }
     return theme().color.outline;
   };
+  function performAction(action: ActionName): boolean {
+    if (blocked() || controller.composeStart() >= 0 || props.onImeAction?.(action)) return true;
+    if (multiline() && (action === "newline" || (action === "none" && props.action !== "none"))) {
+      if (!frozen()) {
+        controller.handleKey("Enter", true, password(), false, () => {});
+        publish(focused());
+        paint();
+      }
+      return true;
+    }
+    if (!SUBMIT_ACTIONS.has(action)) return true;
+    props.onSubmit?.(controller.text());
+    if (props.autoFocusNext !== false && focused() &&
+        (action === "next" || action === "previous")) scene.focusStep(action);
+    return true;
+  }
   function editKey(key: string): boolean {
-    const handled = controller.handleKey(key, multiline(), password(),
-      !enterInsertsNewline(multiline(), props.action), () => props.onSubmit?.(controller.text()));
-    if (handled) { publish(true); paint(); }
+    if (key === "Enter" || (key === "Shift+Enter" && !multiline())) {
+      return performAction(enterInsertsNewline(multiline(), props.action) ? "newline" : (props.action ?? "done"));
+    }
+    if (key === "Shift+Enter" && (frozen() || controller.composeStart() >= 0)) return true;
+    const handled = controller.handleKey(key, multiline(), password(), true, () => {});
+    if (handled) {
+      publish(focused());
+      paint();
+    }
     return handled;
   }
 
@@ -395,6 +430,7 @@ export function FieldShell(props: FieldProps): NodeHandle {
               drag: "none",
             });
           }
+          scene.onImeAction(handle, performAction);
           scene.setFocusable(handle, !blocked());
           writeSemantics();
         }}
@@ -404,13 +440,16 @@ export function FieldShell(props: FieldProps): NodeHandle {
           }
           setFocused(true);
           setBlink(true);
-          publish(true);
+          publish(focused());
           follow();
           requestFrame();
+          props.onFocus?.();
         }}
         onBlur={() => {
+          controller.clearComposition();
           setFocused(false);
           publish(false);
+          props.onBlur?.();
         }}
         onPress={() => {
           if (blocked()) {
@@ -438,7 +477,7 @@ export function FieldShell(props: FieldProps): NodeHandle {
           } else if (controller.text().length > 0) {
             controller.caretAt(utf16Len(controller.text()));
           }
-          publish(true);
+          publish(focused());
         }}
         onDragBy={() => {
           if (blocked()) {
@@ -453,7 +492,7 @@ export function FieldShell(props: FieldProps): NodeHandle {
           controller.extendCaret(
             utf16OfCluster(controller.text(), caretHit.unit),
           );
-          publish(true);
+          publish(focused());
         }}
         onKeyDown={event => {
           if (blocked() || props.onKeyDown?.(event.key) || editKey(event.key)) {
@@ -472,7 +511,7 @@ export function FieldShell(props: FieldProps): NodeHandle {
             return;
           }
           controller.onText(value);
-          publish(true);
+          publish(focused());
           paint();
         }}
         onTextReplaced={(value, anchor, caret, composeFrom, composeTo) => {
@@ -498,58 +537,44 @@ export function FieldShell(props: FieldProps): NodeHandle {
             return;
           }
           controller.onComposing(value);
-          publish(true);
+          publish(focused());
           paint();
         }}
       >
-        <HostStack
-          style={{
-            width: "100%",
-            opacity: (blocked() ? 102 : 255) / 255,
-          }}
-        >
-          <HostScroll axis={multiline() ? "vertical" : "horizontal"}>
-            <HostView
-              style={{
-                paddingRight: 2,
+        <HostScroll axis={multiline() ? "vertical" : "horizontal"} style={{ width: "100%" }}>
+          <HostStack style={{ paddingRight: 2, opacity: blocked() ? 0.4 : 1 }}>
+            <StyledText
+              class={props.textProps?.class}
+              classList={props.textProps?.classList}
+              style={props.textProps?.style}
+              defaults={{
+                fontSize: theme().typography.body.size,
+                color: hint()
+                  ? theme().color.textMuted
+                  : theme().color.text,
+                fontWeight: theme().typography.body.weight,
+                softWrap: multiline(),
+                textOverflow: multiline() ? "clip" : "visible",
+                maxLines: multiline() ? props.maxLines : undefined,
               }}
             >
-              <HostStack>
-                <StyledText
-                  class={props.textProps?.class}
-                  classList={props.textProps?.classList}
-                  style={props.textProps?.style}
-                  defaults={{
-                    fontSize: theme().typography.body.size,
-                    color: hint()
-                      ? theme().color.textMuted
-                      : theme().color.text,
-                    fontWeight: theme().typography.body.weight,
-                    softWrap: multiline(),
-                    textOverflow: multiline() ? "clip" : "visible",
-                    maxLines: multiline() ? props.maxLines : undefined,
-                  }}
-                >
-                  {shown()}
-                </StyledText>
-                <CaretLayer
-                  rects={rects}
-                  caretX={caretX}
-                  caretY={caretY}
-                  caretH={caretH}
-                  showCaret={() =>
-                    focused() &&
-                    blink() &&
-                    controller.selection().start ===
-                      controller.selection().end
-                  }
-                  accent={() => theme().color.accent}
-                  transparent={() => theme().color.transparent}
-                />
-              </HostStack>
-            </HostView>
-          </HostScroll>
-        </HostStack>
+              {shown()}
+            </StyledText>
+            <CaretLayer
+              rects={rects}
+              caretX={caretX}
+              caretY={caretY}
+              caretH={caretH}
+              showCaret={() =>
+                focused() &&
+                blink() &&
+                controller.selection().start ===
+                  controller.selection().end
+              }
+              accent={() => theme().color.accent}
+            />
+          </HostStack>
+        </HostScroll>
       </HostView>
       {shownError() ? (
         <StyledText

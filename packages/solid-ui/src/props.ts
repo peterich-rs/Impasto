@@ -1,14 +1,17 @@
 import type { PullState } from "./RefreshControl.tsx";
-import type { AutofillHint } from "@impasto/solid-renderer";
+import type { AutoCapitalize, AutofillHint } from "@impasto/solid-renderer";
 import type {
   CanvasError,
   CanvasRenderingContext2D,
   CanvasSize,
   ImageProps,
+  NodeHandle,
   NodeRef,
   StyleProps,
   TextProps,
   UIChildren,
+  StyleInput,
+  ViewStyle,
   VectorAsset,
   VectorIconDrawOptions,
   ViewEvents,
@@ -49,6 +52,7 @@ export interface ViewProps extends ElementProps, ViewEvents {
   accessibilityLabel?: string;
   accessibilityHint?: string;
   accessibilityValue?: string;
+  semanticsHidden?: boolean;
 }
 
 export type RowProps = ViewProps;
@@ -63,16 +67,30 @@ export interface PressableState {
   readonly focusVisible: boolean;
   readonly disabled: boolean;
 }
-export interface PressableProps extends Omit<ViewProps, "children"> {
+export interface PressableProps extends Omit<ViewProps, "children" | "style"> {
   disabled?: boolean;
+  style?: StyleInput | ((state: PressableState) => StyleInput);
   children?: UIChildren | ((state: PressableState) => UIChildren);
+  /** The mount-time factory for a single host, including the provided ref. */
+  asChild?: import("./primitives/slot.ts").SlotHost;
 }
+
+export type ButtonHighlight = "default" | "opacity" | "scale" | "none" | {
+  hover?: ViewStyle;
+  active?: ViewStyle;
+  selected?: ViewStyle;
+};
 
 export type ButtonProps = Omit<
   ViewProps,
-  "children" | "role" | "focusable" | "onClick"
+  "children" | "role" | "focusable" | "onClick" | "style"
 > & {
-  label: string;
+  label?: string;
+  children?: PressableProps["children"];
+  style?: PressableProps["style"];
+  highlight?: ButtonHighlight;
+  trailingIcon?: UIChildren;
+  loadingIndicator?: UIChildren;
   onClick: NonNullable<ViewEvents["onClick"]>;
   active?: boolean;
   iconOnly?: boolean;
@@ -93,6 +111,9 @@ export interface IconProps extends ViewProps {
 }
 
 export interface SwitchProps extends ElementProps {
+  accessibilityLabel?: string;
+  accessibilityHint?: string;
+  accessibilityValue?: string;
   checked?: boolean;
   onChange?: (checked: boolean) => void;
   disabled?: boolean;
@@ -104,6 +125,8 @@ export interface SwitchProps extends ElementProps {
 }
 
 export interface FieldProps extends ElementProps {
+  accessibilityLabel?: string;
+  accessibilityHint?: string;
   autofill?: AutofillHint;
   value?: string;
   placeholder?: string;
@@ -114,6 +137,14 @@ export interface FieldProps extends ElementProps {
   multiline?: boolean;
   keyboard?: KeyboardName;
   action?: ActionName;
+  secure?: boolean;
+  autocorrect?: boolean;
+  spellcheck?: boolean;
+  autocapitalize?: AutoCapitalize;
+  autoFocusNext?: boolean;
+  onFocus?: () => void;
+  onBlur?: () => void;
+  onImeAction?: (action: ActionName) => boolean;
   maxLines?: number;
   maxLength?: number;
   disabled?: boolean;
@@ -182,7 +213,9 @@ export interface ScrollAreaProps extends ViewProps {
 export interface VirtualListProps<T> extends ElementProps {
   items: readonly T[];
   itemKey: (item: T) => string | number;
-  estimatedHeight: number;
+  /** Mount-time scroll axis. */
+  axis?: "vertical" | "horizontal";
+  estimatedItemSize?: number;
   overscan?: number;
   children?: (item: T, index: number) => UIChildren;
   recycle?: {
@@ -191,6 +224,9 @@ export interface VirtualListProps<T> extends ElementProps {
     poolSize?: number;
   };
   empty?: () => UIChildren;
+  header?: () => UIChildren;
+  footer?: () => UIChildren;
+  rtl?: boolean;
   error?: string;
   onRetry?: () => void;
   skeleton?: () => UIChildren;
@@ -208,7 +244,7 @@ export interface VirtualListProps<T> extends ElementProps {
     indicator?: (state: PullState) => UIChildren;
   };
   /** Controller bound for the lifetime of the mounted list. */
-  controller?: ScrollController;
+  controller?: import("./VirtualList.tsx").VirtualListController;
   physics?: ScrollPhysics;
   viewportProps?: StyleProps;
   contentProps?: StyleProps;
@@ -277,12 +313,15 @@ export interface ToastProps extends ElementProps {
   text: string;
   durationMs?: number;
   onClose: () => void;
+  onClosed?: () => void;
   textProps?: StyleProps;
 }
 
 export interface KeyboardAvoidingProps extends ViewProps {
-  behavior?: "padding" | "scroll";
-  target?: number;
+  behavior?: "padding" | "translate" | "scroll";
+  target?: NodeHandle;
+  enabled?: boolean;
+  extraOffset?: number;
 }
 
 export interface ErrorPageProps extends ViewProps {

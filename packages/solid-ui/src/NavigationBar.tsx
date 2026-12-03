@@ -1,10 +1,18 @@
 import { View as HostView } from "@impasto/solid-renderer/host";
 import { Show, createTrackedEffect, onCleanup } from "solid-js";
 import { Text, type NodeHandle } from "@impasto/solid-renderer";
-import { bindScrollStyle, interpolate } from "./scroll-style.ts";
+import { colorBytes } from "./colors.ts";
+import { bindScrollStyle, interpolate, interpolateColor } from "./scroll-style.ts";
 import { bindBox, eventsOf } from "./element.tsx";
 import type { NavigationBarProps } from "./props.ts";
 import { useTheme } from "./use-theme.ts";
+
+function surfaceWithAlpha(hex: string, alpha: number): string {
+  const [r, g, b, baseAlpha] = colorBytes(hex);
+  const a = Math.max(0, Math.min(255, Math.round((baseAlpha / 255) * alpha * 255)));
+  const pair = (value: number) => value.toString(16).padStart(2, "0");
+  return `#${pair(r)}${pair(g)}${pair(b)}${pair(a)}`;
+}
 
 /** In-flow title row. Not an overlay. */
 export function NavigationBar(props: NavigationBarProps): NodeHandle {
@@ -19,10 +27,9 @@ export function NavigationBar(props: NavigationBarProps): NodeHandle {
           justifyContent: "space-between",
           gap: theme().space.s,
           width: "100%",
-          flex: 1,
           flexShrink: 1,
           minWidth: 0,
-          minHeight: 0,
+          minHeight: 44,
         }))
       }
     >
@@ -32,26 +39,22 @@ export function NavigationBar(props: NavigationBarProps): NodeHandle {
             if (node === null) return;
             createTrackedEffect(() => {
               const scroll = props.scroll;
-              if (scroll) onCleanup(bindScrollStyle(node, scroll, {
-                backdropBlur: interpolate([0, 88], [0, 14]),
-              }));
+              const surface = theme().color.surface;
+              if (scroll) {
+                onCleanup(
+                  bindScrollStyle(node, scroll, {
+                    backdropBlur: interpolate([0, 88], [0, 14]),
+                    backgroundColor: interpolateColor(
+                      [0, 88],
+                      [surfaceWithAlpha(surface, 0), surfaceWithAlpha(surface, 0.86)],
+                    ),
+                  }),
+                );
+              }
             });
           }}
           style={{ position: "absolute", top: 0, left: 0, width: "100%", height: "100%" }}
-        >
-          <HostView
-            ref={(node) => {
-              if (node === null) return;
-              createTrackedEffect(() => {
-                const scroll = props.scroll;
-                if (scroll) onCleanup(bindScrollStyle(node, scroll, {
-                  opacity: interpolate([0, 88], [0, 0.86]),
-                }));
-              });
-            }}
-            style={{ width: "100%", height: "100%", backgroundColor: theme().color.surface }}
-          />
-        </HostView>
+        />
       </Show>
       {props.leading}
       <Text

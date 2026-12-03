@@ -1,7 +1,9 @@
-import { createContext, createSignal, onCleanup, useContext } from "solid-js";
+import { createContext, createSignal, onCleanup, untrack, useContext } from "solid-js";
 import { Anchored, Portal, type NodeHandle } from "@impasto/solid-renderer";
+import { bindSlotEvents } from "../element.tsx";
 import { View } from "../View.tsx";
 import type { ViewProps } from "../props.ts";
+import type { SlotHost } from "./slot.ts";
 
 interface TooltipState {
   open(): boolean;
@@ -42,8 +44,45 @@ function Root(props: ViewProps & { openDelay?: number; closeDelay?: number }) {
   };
   return <Context value={state}>{props.children}</Context>;
 }
-function Trigger(props: ViewProps) {
+function hoverEvents(props: ViewProps, s: TooltipState): Required<Pick<ViewProps, "onPointerEnter" | "onPointerLeave">> {
+  return {
+    onPointerEnter(event) {
+      props.onPointerEnter?.(event);
+      if (!event.defaultPrevented) s.schedule(true);
+    },
+    onPointerLeave(event) {
+      props.onPointerLeave?.(event);
+      if (!event.defaultPrevented) s.schedule(false);
+    },
+  };
+}
+function Trigger(props: ViewProps & { asChild?: SlotHost }) {
   const s = tooltip();
+  const events = {
+    ...hoverEvents(props, s),
+    onFocus() {
+      props.onFocus?.();
+      s.schedule(true);
+    },
+    onBlur() {
+      props.onBlur?.();
+      s.schedule(false);
+    },
+  };
+  const asChild = untrack(() => props.asChild);
+  if (asChild) {
+    return asChild({
+      handlers: events,
+      ref: (id) => {
+        s.setAnchor(id);
+        props.ref?.(id);
+        if (id !== null) bindSlotEvents(id, events, true);
+      },
+      get children() {
+        return props.children;
+      },
+    });
+  }
   return (
     <View
       {...props}
@@ -51,40 +90,43 @@ function Trigger(props: ViewProps) {
         s.setAnchor(id);
         props.ref?.(id);
       }}
-      onPointerEnter={(event) => {
-        s.schedule(true);
-        props.onPointerEnter?.(event);
-      }}
-      onPointerLeave={(event) => {
-        s.schedule(false);
-        props.onPointerLeave?.(event);
-      }}
-      onFocus={() => {
-        s.schedule(true);
-        props.onFocus?.();
-      }}
-      onBlur={() => {
-        s.schedule(false);
-        props.onBlur?.();
-      }}
+      onPointerEnter={events.onPointerEnter}
+      onPointerLeave={events.onPointerLeave}
+      onFocus={events.onFocus}
+      onBlur={events.onBlur}
     >
       {props.children}
     </View>
   );
 }
-function Content(props: ViewProps) {
+function Content(props: ViewProps & { asChild?: SlotHost }) {
   const s = tooltip();
+  const events = hoverEvents(props, s);
+  const asChild = untrack(() => props.asChild);
   return (
     <Portal when={s.open() && !!s.anchor()}>
       <Anchored anchor={s.anchor() ?? 0} flip shift>
-        <View
-          {...props}
-          pointerEvents="opaque"
-          onPointerEnter={() => s.schedule(true)}
-          onPointerLeave={() => s.schedule(false)}
-        >
-          {props.children}
-        </View>
+        {asChild ? (
+          asChild({
+            handlers: events,
+            ref: (id) => {
+              props.ref?.(id);
+              if (id !== null) bindSlotEvents(id, events, true);
+            },
+            get children() {
+              return props.children;
+            },
+          })
+        ) : (
+          <View
+            {...props}
+            pointerEvents="opaque"
+            onPointerEnter={events.onPointerEnter}
+            onPointerLeave={events.onPointerLeave}
+          >
+            {props.children}
+          </View>
+        )}
       </Anchored>
     </Portal>
   );

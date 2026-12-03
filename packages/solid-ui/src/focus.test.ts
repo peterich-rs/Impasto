@@ -1,6 +1,7 @@
 import { assert, screen, test } from "impasto:test";
 import { scene } from "@impasto/solid-renderer";
 import { autoFocus, bindFocusRing, popFocusModel, tabInScope, type FocusModel } from "./focus.ts";
+import { Field, TextArea } from "./index.tsx";
 import { installThemePort } from "./theme.ts";
 
 const sole: FocusModel = { focused: 2, scopes: [[2]] };
@@ -33,4 +34,20 @@ test("auto focus waits for the inserted node and installs a focus ring", async (
   });
   await screen.advanceFrames(3);
   assert.equal(scene.focused(), node);
+});
+
+test("TextArea rows preserve traversal order after a single-line field", async () => {
+  await screen.mount(() => {
+    const root = scene.createElement("view");
+    scene.insertNode(root, Field({ accessibilityLabel: "First field" }), 0);
+    scene.insertNode(root, TextArea({ rows: 4, accessibilityLabel: "Second field" }), 0);
+    return root;
+  });
+  const first = await screen.byLabel("First field");
+  const second = await screen.byLabel("Second field");
+  scene.blur();
+  scene.focusStep("next");
+  assert.equal(scene.focused(), first);
+  scene.focusStep("next");
+  assert.equal(scene.focused(), second);
 });

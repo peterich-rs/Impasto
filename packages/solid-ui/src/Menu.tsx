@@ -10,13 +10,7 @@ function panel(props: MenuProps, Component: typeof HeadlessPopover) {
   return (
     <Component
       {...props}
-      style={[
-        {
-          backgroundColor: theme().color.surface,
-          borderRadius: theme().radius.s,
-        },
-        ...[props.style].flat(),
-      ]}
+      componentStyle={{ backgroundColor: theme().color.surface, borderRadius: theme().shape.s }}
     >
       {props.children}
     </Component>

@@ -66,8 +66,11 @@ export type FieldController = {
   setMask(mask: InputMask | null): void;
   setTransform(fn: ((value: string) => string) | null): void;
   focus(): void;
+  blur(): void;
+  isFocused(): boolean;
   /** IME composition. The raw string is stored; masks do not run. */
   onComposing(value: string | null): void;
+  clearComposition(): void;
   /** IME commit. A mask or transform is written with opcode 38, never Load. */
   onText(value: string): void;
   onTextReplaced(value: string): void;
@@ -114,6 +117,8 @@ export function createFieldController(options: {
   validate?: (value: string) => string | null | undefined;
   maxLength?: () => number | undefined;
   focus?: () => void;
+  blur?: () => void;
+  isFocused?: () => boolean;
   onVertical?: (direction: "up" | "down") => void;
   allowChange?: () => boolean;
 }): FieldController {
@@ -154,7 +159,12 @@ export function createFieldController(options: {
       setValidError("");
     }
   }
-  function apply(op: number, extra: string, kind: EditKind): void {
+  function clearComposition(): void {
+    setComposing(null);
+    setComposeStart(-1);
+    setComposeEnd(-1);
+  }
+  function apply(op: number, extra: string, kind: EditKind, preserveComposition = false): void {
     if (
       (kind === "change" || kind === "compose") &&
       options.allowChange &&
@@ -162,6 +172,7 @@ export function createFieldController(options: {
     ) {
       return;
     }
+    if (kind !== "compose" && !preserveComposition) clearComposition();
     const before = text();
     const next = options.textEdit(op, extra);
     setText(next.text);
@@ -204,7 +215,6 @@ export function createFieldController(options: {
       if (usesFormat()) {
         const base = rawBase();
         commitFormatted(base + value);
-        setComposing(null);
         return;
       }
       apply(EDIT_INSERT, value, "change");
@@ -216,7 +226,6 @@ export function createFieldController(options: {
       apply(EDIT_REDO, "", "change");
     },
     clear() {
-      setComposing(null);
       if (usesFormat()) {
         apply(EDIT_COMMIT, formatted(""), "change");
         return;
@@ -247,11 +256,17 @@ export function createFieldController(options: {
     focus() {
       options.focus?.();
     },
+    blur() {
+      options.blur?.();
+    },
+    isFocused() {
+      return options.isFocused?.() ?? false;
+    },
+    clearComposition,
     onComposing(value: string | null) {
+      if (options.allowChange && !options.allowChange()) return;
       if (value === null || value.length === 0) {
-        setComposing(null);
-        setComposeStart(-1);
-        setComposeEnd(-1);
+        clearComposition();
         apply(EDIT_COMPOSING, "", "change");
         return;
       }
@@ -264,7 +279,6 @@ export function createFieldController(options: {
     },
     onText(value: string) {
       const raw = rawBase() + value;
-      setComposing(null);
       if (usesFormat()) {
         commitFormatted(raw);
         return;
@@ -272,7 +286,8 @@ export function createFieldController(options: {
       apply(EDIT_INSERT, value, "change");
     },
     onTextReplaced(value: string) {
-      setComposing(null);
+      if (options.allowChange && !options.allowChange()) return;
+      clearComposition();
       if (usesFormat()) {
         commitFormatted(value);
         return;
@@ -291,6 +306,7 @@ export function createFieldController(options: {
       options.onChange?.(value);
     },
     load(value: string) {
+      clearComposition();
       if (value === text()) {
         return;
       }
@@ -320,28 +336,26 @@ export function createFieldController(options: {
         composeFrom >= 0 && composeTo > composeFrom && composeTo <= limit
           ? next.slice(composeFrom, composeTo)
           : "";
-      if (marked.length > 0) {
-        setComposing(marked);
-        setComposeStart(composeFrom);
-        setComposeEnd(composeTo);
-      } else {
-        setComposing(null);
-        setComposeStart(-1);
-        setComposeEnd(-1);
-      }
       if (next !== before) {
-        apply(EDIT_LOAD, next, "load");
-        options.onChange?.(next);
+        apply(EDIT_LOAD, next, "load", true);
       }
       const len = utf16Len(text());
       const from = Math.max(0, Math.min(anchor, len));
       const to = Math.max(from, Math.min(Math.max(anchor, caret), len));
       if (start() !== from || end() !== to) {
-        apply(EDIT_CARET, String(from), "motion");
+        apply(EDIT_CARET, String(from), "motion", true);
         if (to !== from) {
-          apply(EDIT_EXTEND_CARET, String(to), "motion");
+          apply(EDIT_EXTEND_CARET, String(to), "motion", true);
         }
       }
+      if (marked.length > 0) {
+        setComposing(marked);
+        setComposeStart(composeFrom);
+        setComposeEnd(composeTo);
+      } else {
+        clearComposition();
+      }
+      if (next !== before) options.onChange?.(next);
     },
     extendCaret(unit: number) {
       apply(EDIT_EXTEND_CARET, String(unit), "motion");
@@ -444,10 +458,11 @@ export function createFieldController(options: {
         return true;
       }
       if (name === "Enter") {
-        if (submitEnter) {
-          onSubmit();
-        } else {
+        if (multiline && (shift || !submitEnter)) {
           apply(EDIT_NEWLINE, "", "change");
+        } else if (submitEnter) {
+          clearComposition();
+          onSubmit();
         }
         return true;
       }

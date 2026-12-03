@@ -160,7 +160,7 @@ export function ScrollArea(props: ScrollAreaProps): NodeHandle {
         if (node === null) return;
         viewport = node;
         ctrl.bind(node);
-        applyPhysics(node);
+        createTrackedEffect(() => applyPhysics(node));
         bindStyle(node, {
           defaults: {
             width: "100%",

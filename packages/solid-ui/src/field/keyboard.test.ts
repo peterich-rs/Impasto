@@ -6,7 +6,7 @@ assert.deepEqual(imeConfig(undefined, undefined, false), {
   action: 1,
 });
 assert.deepEqual(imeConfig(undefined, undefined, true), {
-  keyboard: 1,
+  keyboard: 0,
   action: 7,
 });
 assert.deepEqual(imeConfig("phone", "search", false), {

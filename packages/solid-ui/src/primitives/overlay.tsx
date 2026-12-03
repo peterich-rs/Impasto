@@ -1,53 +1,65 @@
+import type { StyleInput } from "@impasto/solid-renderer";
 import {
   createContext,
   useContext,
   createRenderEffect,
   createSignal,
   onCleanup,
+  untrack,
 } from "solid-js";
 import {
   Anchored,
   Portal,
   PortalParentContext,
+  bindStyle,
   scene,
   restoreFocus,
   takeInitialFocus,
   type NodeHandle,
 } from "@impasto/solid-renderer";
-import { View } from "../View.tsx";
+import { StyledView, View, type StyledViewProps } from "../View.tsx";
 import { Pressable } from "../Pressable.tsx";
 import type { MenuProps, PressableProps, ViewProps } from "../props.ts";
 import { registerOverlay } from "../overlay/registry.ts";
 import { Role } from "../semantics.ts";
+import { composeSlotRefs, type SlotHost } from "./slot.ts";
 
-export function FocusTrap(props: ViewProps & { initialFocus?: NodeHandle }) {
-  const previous = scene.focused();
+export function FocusTrap(
+  props: ViewProps & {
+    initialFocus?: NodeHandle;
+    active?: boolean;
+    asChild?: SlotHost;
+  },
+) {
   const [shell, setShell] = createSignal<NodeHandle | null>(null);
-  createRenderEffect(shell, (node) => {
-    if (!node) return;
-    scene.pushFocusScope(node);
-    takeInitialFocus(node, props.initialFocus);
-    return () => {
-      if (scene.popFocusScope(node)) restoreFocus(previous);
-    };
-  });
+  createRenderEffect(
+    () => ({ node: shell(), active: props.active ?? true }),
+    ({ node, active }) => {
+      if (!node || !active) return;
+      const previous = scene.focused();
+      scene.pushFocusScope(node);
+      takeInitialFocus(node, props.initialFocus);
+      return () => {
+        if (scene.popFocusScope(node)) restoreFocus(previous);
+      };
+    },
+  );
+  const ref = composeSlotRefs(setShell, (node) => props.ref?.(node));
   return (
     <PortalParentContext value={shell}>
-      <View
-        {...props}
-        ref={(node) => {
-          setShell(node);
-          props.ref?.(node);
-        }}
-      >
-        {props.children}
-      </View>
+      {props.asChild ? (
+        props.asChild({ ref, children: props.children })
+      ) : (
+        <View {...props} ref={ref}>
+          {props.children}
+        </View>
+      )}
     </PortalParentContext>
   );
 }
 
 export function DismissableLayer(
-  props: ViewProps & { onDismiss: () => void; modal?: boolean },
+  props: StyledViewProps & { onDismiss: () => void; modal?: boolean; asChild?: SlotHost },
 ) {
   const [node, setNode] = createSignal<NodeHandle | null>(null);
   createRenderEffect(
@@ -63,33 +75,67 @@ export function DismissableLayer(
     );
     return () => scene.unbindKeymap(keymap);
   });
-  return (
+  const scrim = (
     <View
+      pointerEvents="box-only"
+      style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0 }}
+      onClick={(e) => {
+        e.stopPropagation();
+        props.onDismiss();
+      }}
+    />
+  );
+  const asChild = untrack(() => props.asChild);
+  if (asChild) {
+    return asChild({
+      ref: (id) => {
+        setNode(id);
+        props.ref?.(id);
+        if (id !== null) {
+          bindStyle(id, {
+            defaults: [
+              { position: "absolute", left: 0, right: 0, top: 0, bottom: 0, pointerEvents: "box-none" },
+              ...[props.componentStyle].flat(),
+            ],
+            get style() {
+              return props.style;
+            },
+            get class() {
+              return props.class;
+            },
+            get classList() {
+              return props.classList;
+            },
+          });
+        }
+      },
+      get children() {
+        return [scrim, props.children];
+      },
+    });
+  }
+  return (
+    <StyledView
       {...props}
       ref={(id) => {
         setNode(id);
         props.ref?.(id);
       }}
       pointerEvents="box-none"
-      style={[
+      componentStyle={[
         { position: "absolute", left: 0, right: 0, top: 0, bottom: 0 },
-        ...[props.style].flat(),
+        ...[props.componentStyle].flat(),
       ]}
     >
-      <View
-        pointerEvents="box-only"
-        style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0 }}
-        onClick={(e) => {
-          e.stopPropagation();
-          props.onDismiss();
-        }}
-      />
+      {scrim}
       {props.children}
-    </View>
+    </StyledView>
   );
 }
 
-export function Popover(props: MenuProps & { focusOnOpen?: boolean }) {
+export function Popover(
+  props: MenuProps & { focusOnOpen?: boolean; componentStyle?: StyleInput; asChild?: SlotHost },
+) {
   function focusPanel(node: NodeHandle | null) {
     props.ref?.(node);
     if (!node) return;
@@ -120,6 +166,46 @@ export function Popover(props: MenuProps & { focusOnOpen?: boolean }) {
       if (props.focusOnOpen !== false) restoreFocus(previous);
     });
   }
+  const asChild = untrack(() => props.asChild);
+  if (asChild) {
+    return (
+      <Portal when={props.open && !!props.anchor}>
+        <DismissableLayer onDismiss={props.onClose}>
+          {asChild({
+            ref: (node) => {
+              focusPanel(node);
+              if (node === null) return;
+              bindStyle(node, {
+                defaults: [{ position: "absolute", pointerEvents: "opaque" }, ...[props.componentStyle].flat()],
+                get style() {
+                  return props.style;
+                },
+                get class() {
+                  return props.class;
+                },
+                get classList() {
+                  return props.classList;
+                },
+              });
+              createRenderEffect(
+                () => ({
+                  anchor: props.anchor,
+                  placement: props.placement,
+                  matchWidth: props.matchWidth,
+                  flip: true,
+                  shift: true,
+                }),
+                (spec) => scene.setAnchor(node, spec.anchor ? spec : null),
+              );
+            },
+            get children() {
+              return props.children;
+            },
+          })}
+        </DismissableLayer>
+      </Portal>
+    );
+  }
   return (
     <Portal when={props.open && !!props.anchor}>
       <DismissableLayer onDismiss={props.onClose}>
@@ -130,7 +216,8 @@ export function Popover(props: MenuProps & { focusOnOpen?: boolean }) {
           flip
           shift
           ref={focusPanel}
-          style={[{ pointerEvents: "opaque" }, ...[props.style].flat()]}
+          defaults={[{ pointerEvents: "opaque" }, ...[props.componentStyle].flat()]}
+          style={props.style}
           class={props.class}
           classList={props.classList}
         >
@@ -147,7 +234,7 @@ interface MenuState {
 }
 const MenuContext = createContext<MenuState>();
 
-function MenuRoot(props: MenuProps) {
+function MenuRoot(props: MenuProps & { componentStyle?: StyleInput }) {
   const items = new Map<NodeHandle, () => string>();
   let prefix = "";
   let last = -Infinity;

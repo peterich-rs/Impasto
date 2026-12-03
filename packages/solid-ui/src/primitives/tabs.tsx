@@ -6,11 +6,13 @@ import {
   useContext,
   Show,
 } from "solid-js";
-import { scene, type NodeHandle } from "@impasto/solid-renderer";
-import { Pressable } from "../Pressable.tsx";
-import { View } from "../View.tsx";
+import { scene, SubtreeVisibleContext, bindStyle, type NodeHandle } from "@impasto/solid-renderer";
+import { PressableRoot } from "../Pressable.tsx";
+import { bindBox } from "../element.tsx";
+import { View, StyledView, type StyledViewProps } from "../View.tsx";
 import { Role } from "../semantics.ts";
 import type { PressableProps, ViewProps } from "../props.ts";
+import type { SlotHost } from "./slot.ts";
 
 interface TabsState {
   value(): string;
@@ -30,10 +32,11 @@ function tabs(): TabsState {
 }
 
 function Root(
-  props: ViewProps & {
+  props: StyledViewProps & {
     value?: string;
     defaultValue?: string;
     onValueChange?: (value: string) => void;
+    asChild?: SlotHost;
   },
 ) {
   const [local, setLocal] = createSignal(
@@ -62,26 +65,84 @@ function Root(
       });
     },
   };
+  const asChild = untrack(() => props.asChild);
   return (
     <Context value={state}>
-      <View {...props}>{props.children}</View>
+      {asChild ? (
+        asChild({
+          ref: (node) => {
+            if (node === null) {
+              props.ref?.(null);
+              return;
+            }
+            bindBox(node, props, () => props.componentStyle);
+          },
+          get children() {
+            return props.children;
+          },
+        })
+      ) : (
+        <StyledView {...props}>{props.children}</StyledView>
+      )}
     </Context>
   );
 }
 
-function List(props: ViewProps & { orientation?: "horizontal" | "vertical" }) {
+function viewPropsOf(props: ViewProps, overrides: ViewProps): ViewProps {
+  return {
+    get ref() { return overrides.ref ?? props.ref; },
+    get role() { return overrides.role ?? props.role; },
+    get focusGroup() { return overrides.focusGroup ?? props.focusGroup; },
+    get focusable() { return overrides.focusable ?? props.focusable; },
+    get class() { return props.class; },
+    get classList() { return props.classList; },
+    get style() { return overrides.style !== undefined ? overrides.style : props.style; },
+    get accessibilityLabel() { return props.accessibilityLabel; },
+    get accessibilityHint() { return props.accessibilityHint; },
+    get accessibilityValue() { return props.accessibilityValue; },
+  };
+}
+
+function List(
+  props: StyledViewProps & { orientation?: "horizontal" | "vertical"; asChild?: SlotHost },
+) {
   const state = tabs();
+  const asChild = untrack(() => props.asChild);
+  if (asChild) {
+    return asChild({
+      ref: (node) => {
+        state.setList(node);
+        if (node === null) {
+          props.ref?.(null);
+          return;
+        }
+        bindBox(
+          node,
+          viewPropsOf(props, {
+            role: Role.TabList,
+            get focusGroup() {
+              return props.focusGroup ?? { orientation: props.orientation ?? "horizontal", loop: true };
+            },
+          }),
+          () => [
+            { flexDirection: props.orientation === "vertical" ? "column" : "row" },
+            ...[props.componentStyle].flat(),
+          ],
+        );
+      },
+      get children() {
+        return props.children;
+      },
+    });
+  }
   return (
-    <View
+    <StyledView
       {...props}
       role={Role.TabList}
-      focusGroup={{
-        orientation: props.orientation ?? "horizontal",
-        loop: true,
-      }}
-      style={[
+      focusGroup={props.focusGroup ?? { orientation: props.orientation ?? "horizontal", loop: true }}
+      componentStyle={[
         { flexDirection: props.orientation === "vertical" ? "column" : "row" },
-        ...[props.style].flat(),
+        ...[props.componentStyle].flat(),
       ]}
       ref={(node) => {
         state.setList(node);
@@ -89,14 +150,14 @@ function List(props: ViewProps & { orientation?: "horizontal" | "vertical" }) {
       }}
     >
       {props.children}
-    </View>
+    </StyledView>
   );
 }
 
-function Trigger(props: PressableProps & { value: string }) {
+function Trigger(props: PressableProps & { value: string; componentStyle?: StyledViewProps["componentStyle"] }) {
   const state = tabs();
   return (
-    <Pressable
+    <PressableRoot
       {...props}
       role={Role.Tab}
       state={{ ...props.state, selected: state.value() === props.value }}
@@ -105,17 +166,17 @@ function Trigger(props: PressableProps & { value: string }) {
         props.ref?.(node);
       }}
       onClick={(event) => {
-        state.select(props.value);
         props.onClick?.(event);
+        if (!event.defaultPrevented) state.select(props.value);
       }}
     >
       {props.children}
-    </Pressable>
+    </PressableRoot>
   );
 }
 
 function Indicator(
-  props: ViewProps & {
+  props: StyledViewProps & {
     pager?: { node: NodeHandle; keys: readonly string[] };
     mode?: "underline" | "fill" | "match-rect";
     height?: number;
@@ -158,12 +219,12 @@ function Indicator(
     },
   );
   return (
-    <View
+    <StyledView
       {...props}
       pointerEvents="none"
-      style={[
+      componentStyle={[
         { position: "absolute", width: 0, height: 0 },
-        ...[props.style].flat(),
+        ...[props.componentStyle].flat(),
       ]}
       ref={(id) => {
         setNode(id);
@@ -173,13 +234,68 @@ function Indicator(
   );
 }
 
-function Content(props: ViewProps & { value: string }) {
+function Content(props: ViewProps & { value: string; keepAlive?: boolean; asChild?: SlotHost }) {
   const state = tabs();
+  const parentVisible = useContext(SubtreeVisibleContext);
+  const active = () => state.value() === props.value;
+  const asChild = untrack(() => props.asChild);
+  const keepAlive = untrack(() => props.keepAlive);
+  if (keepAlive) {
+    return (
+      <SubtreeVisibleContext value={() => parentVisible() && active()}>
+        {asChild ? (
+          asChild({
+            ref: (node) => {
+              if (node === null) {
+                props.ref?.(null);
+                return;
+              }
+              bindBox(
+                node,
+                viewPropsOf(props, {
+                  role: Role.TabPanel,
+                  get style() {
+                    return [...[props.style].flat(), active() ? undefined : { display: "none" as const }];
+                  },
+                }),
+              );
+            },
+            get children() {
+              return props.children;
+            },
+          })
+        ) : (
+          <StyledView
+            {...props}
+            role={Role.TabPanel}
+            style={[...[props.style].flat(), active() ? undefined : { display: "none" }]}
+          >
+            {props.children}
+          </StyledView>
+        )}
+      </SubtreeVisibleContext>
+    );
+  }
   return (
-    <Show when={state.value() === props.value}>
-      <View {...props} role={Role.TabPanel}>
-        {props.children}
-      </View>
+    <Show when={active()}>
+      {asChild ? (
+        asChild({
+          ref: (node) => {
+            if (node === null) {
+              props.ref?.(null);
+              return;
+            }
+            bindBox(node, viewPropsOf(props, { role: Role.TabPanel }));
+          },
+          get children() {
+            return props.children;
+          },
+        })
+      ) : (
+        <View {...props} role={Role.TabPanel}>
+          {props.children}
+        </View>
+      )}
     </Show>
   );
 }

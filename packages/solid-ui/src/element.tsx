@@ -1,21 +1,24 @@
-import { createRenderEffect } from "solid-js";
+import { createRenderEffect, onCleanup } from "solid-js";
 import {
   bindNodeRef,
   bindStyle,
   scene,
   type NodeHandle,
+  type PointerEventData,
   type StyleInput,
   type ViewEvents,
 } from "@impasto/solid-renderer";
 import type { ViewProps } from "./props.ts";
+import { composeEventHandler, slotEvents, type SlotEventHandlers } from "./primitives/slot.ts";
 import { Role } from "./semantics.ts";
 
 export function eventsOf(props: ViewEvents): ViewEvents {
   return {
     pointerEvents: props.pointerEvents,
+    hitSlop: props.hitSlop,
+    dragClaim: props.dragClaim,
     state: props.state,
     group: props.group,
-    focusGroup: props.focusGroup,
     onPointerDown: props.onPointerDown,
     onPointerDownCapture: props.onPointerDownCapture,
     onPointerMove: props.onPointerMove,
@@ -24,33 +27,24 @@ export function eventsOf(props: ViewEvents): ViewEvents {
     onPointerUpCapture: props.onPointerUpCapture,
     onPointerCancel: props.onPointerCancel,
     onPointerCancelCapture: props.onPointerCancelCapture,
-    onPointerEnter: props.onPointerEnter,
-    onPointerLeave: props.onPointerLeave,
     onClickCapture: props.onClickCapture,
     onSecondaryClickCapture: props.onSecondaryClickCapture,
     onKeyDown: props.onKeyDown,
     onKeyDownCapture: props.onKeyDownCapture,
     onKeyUpCapture: props.onKeyUpCapture,
-    onClick: props.onClick,
-    onPress: props.onPress,
-    onRelease: props.onRelease,
-    onFocus: props.onFocus,
-    onBlur: props.onBlur,
-    onKey: props.onKey,
     onKeyUp: props.onKeyUp,
-    onText: props.onText,
     onTextReplaced: props.onTextReplaced,
     onLink: props.onLink,
     onComposing: props.onComposing,
     onDragBegin: props.onDragBegin,
     onDragBy: props.onDragBy,
     onDragEnd: props.onDragEnd,
-    onHover: props.onHover,
-    onLeave: props.onLeave,
     onSecondaryClick: props.onSecondaryClick,
     onZoom: props.onZoom,
     onLongPress: props.onLongPress,
     onDoubleTap: props.onDoubleTap,
+    onSwipe: props.onSwipe,
+    onRotate: props.onRotate,
     onWheel: props.onWheel,
     onWheelCapture: props.onWheelCapture,
     recognizers: props.recognizers,
@@ -62,40 +56,99 @@ type PressEvents = Required<Pick<ViewEvents,
   "onPress" | "onRelease" | "onClick" | "onFocus" | "onBlur" | "onKey" | "onText"
 >>;
 
+type SlotEvent = (typeof slotEvents)[number];
+type SlotHandler = (...args: unknown[]) => boolean | void;
+type Subscription = { callback: SlotHandler; primitive: boolean };
+type SlotBinding = { subscriptions: Set<Subscription>; dispatch?: SlotHandler };
+const subscriptions = new Map<NodeHandle, Map<SlotEvent, SlotBinding>>();
+
+function updateDispatch(binding: SlotBinding): void {
+  const seen = new Set<SlotHandler>();
+  let dispatch: SlotHandler | undefined;
+  for (const primitive of [false, true]) {
+    for (const handler of binding.subscriptions) {
+      if (handler.primitive === primitive && !seen.has(handler.callback)) {
+        dispatch = composeEventHandler(handler.callback, dispatch);
+        seen.add(handler.callback);
+      }
+    }
+  }
+  binding.dispatch = dispatch;
+}
+
+/** Bind the host or a primitive's events without replacing the other subscriptions. */
+export function bindSlotEvents(node: NodeHandle, props: SlotEventHandlers, primitive = false): void {
+  const owned = new Map<SlotEvent, Subscription>();
+  function remove(name: SlotEvent): void {
+    const entry = owned.get(name);
+    const registry = subscriptions.get(node);
+    const binding = registry?.get(name);
+    if (!entry || !registry || !binding) return;
+    owned.delete(name);
+    binding.subscriptions.delete(entry);
+    if (binding.subscriptions.size > 0) {
+      updateDispatch(binding);
+      return;
+    }
+    registry.delete(name);
+    if (!registry.size) subscriptions.delete(node);
+    if (scene.hasNode(node)) scene.setProp(node, name, undefined);
+  }
+  createRenderEffect(() => slotEvents.map(name => props[name]), (callbacks, previous) => {
+    for (const [index, name] of slotEvents.entries()) {
+      const callback = callbacks[index] as SlotHandler | undefined;
+      if (callback === previous?.[index]) continue;
+      remove(name);
+      if (!callback) continue;
+      let registry = subscriptions.get(node);
+      if (!registry) {
+        registry = new Map();
+        subscriptions.set(node, registry);
+      }
+      let binding = registry.get(name);
+      if (!binding) {
+        const entry: SlotBinding = { subscriptions: new Set() };
+        registry.set(name, entry);
+        scene.setProp(node, name, (...args: unknown[]) => entry.dispatch?.(...args));
+        binding = entry;
+      }
+      const entry = { callback, primitive };
+      owned.set(name, entry);
+      binding.subscriptions.add(entry);
+      updateDispatch(binding);
+    }
+  });
+  onCleanup(() => {
+    for (const name of owned.keys()) remove(name);
+  });
+}
+
 const forwardedPressEvents = [
-  "focusGroup", "pointerEvents", "state", "group", "onPointerDown", "onPointerDownCapture", "onPointerMove", "onPointerMoveCapture", "onPointerUp", "onPointerUpCapture", "onPointerCancel", "onPointerCancelCapture", "onPointerEnter", "onPointerLeave", "onClickCapture", "onSecondaryClickCapture", "onKeyDown", "onKeyDownCapture", "onKeyUpCapture",
+  "pointerEvents", "hitSlop", "dragClaim", "state", "group", "onPointerDown", "onPointerDownCapture", "onPointerMove", "onPointerMoveCapture", "onPointerUp", "onPointerUpCapture", "onPointerCancel", "onPointerCancelCapture", "onClickCapture", "onSecondaryClickCapture", "onKeyDown", "onKeyDownCapture", "onKeyUpCapture",
   "onTextReplaced", "onLink", "onComposing", "onDragBegin", "onDragBy", "onDragEnd",
-  "onHover", "onLeave", "onSecondaryClick", "onZoom", "onLongPress", "onDoubleTap", "onWheel", "onWheelCapture", "onKeyUp", "recognizers",
+  "onSecondaryClick", "onZoom", "onLongPress", "onDoubleTap", "onSwipe", "onRotate", "onWheel", "onWheelCapture", "onKeyUp", "recognizers",
 ] as const satisfies readonly (keyof ViewEvents)[];
 
 export function bindViewEvents(node: NodeHandle, props: ViewEvents, press: PressEvents, observeState?: () => boolean, setHovered?: (value: boolean) => void): void {
-  const states = ["onPress", "onRelease", "onFocus", "onBlur"] as const;
-  createRenderEffect(() => states.map(key => !!observeState?.() || !!props[key]), (enabled, before) => {
-    for (const [i, key] of states.entries()) {
-      if (enabled[i] !== (before?.[i] ?? false)) scene.setProp(node, key, enabled[i] ? press[key] : undefined);
-    }
-  });
-  scene.onClick(node, press.onClick);
-  scene.onKey(node, press.onKey);
-  scene.onText(node, press.onText);
-  const enter = () => { setHovered?.(true); props.onHover?.(); };
-  const leave = () => { setHovered?.(false); props.onLeave?.(); };
-  let previous: unknown[] = [];
+  const enter = (event: PointerEventData) => { setHovered?.(true); props.onHover?.(event); };
+  const leave = (event: PointerEventData) => { setHovered?.(false); props.onLeave?.(event); };
+  bindSlotEvents(node, {
+    onClick: press.onClick, onKey: press.onKey, onText: press.onText,
+    get onPress() { return observeState?.() || props.onPress ? press.onPress : undefined; },
+    get onRelease() { return observeState?.() || props.onRelease ? press.onRelease : undefined; },
+    get onFocus() { return observeState?.() || props.onFocus ? press.onFocus : undefined; },
+    get onBlur() { return observeState?.() || props.onBlur ? press.onBlur : undefined; },
+    get onHover() { return observeState?.() ? enter : props.onHover; },
+    get onLeave() { return observeState?.() ? leave : props.onLeave; },
+    get onPointerEnter() { return props.onPointerEnter; },
+    get onPointerLeave() { return props.onPointerLeave; },
+  }, true);
   createRenderEffect(
-    () => forwardedPressEvents.map(name => {
-      if (observeState?.()) {
-        if (name === "onHover") return enter;
-        if (name === "onLeave") return leave;
-      }
-      return props[name];
-    }),
-    (next) => {
+    () => forwardedPressEvents.map(name => props[name]),
+    (next, previous) => {
       for (let index = 0; index < next.length; index++) {
-        if (next[index] !== previous[index]) {
-          scene.setProp(node, forwardedPressEvents[index], next[index]);
-        }
+        if (next[index] !== previous?.[index]) scene.setProp(node, forwardedPressEvents[index], next[index]);
       }
-      previous = next;
     },
   );
 }
@@ -121,7 +174,14 @@ export function bindBox(
       return props.style;
     },
   });
+  bindSlotEvents(node, props);
   bindNodeRef(node, () => props.ref);
+  createRenderEffect(() => props.focusGroup, (group, previous) => {
+    if (group !== undefined || previous !== undefined) scene.setProp(node, "focusGroup", group ?? null);
+  });
+  createRenderEffect(() => props.semanticsHidden, (hidden, previous) => {
+    if (hidden !== undefined || previous !== undefined) scene.setSemanticsHidden?.(node, !!hidden);
+  });
   let installed = false;
   createRenderEffect(
     () => ({

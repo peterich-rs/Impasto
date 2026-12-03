@@ -40,13 +40,13 @@ export const EDIT_EXTEND_DOCUMENT_END = 37;
 export const EDIT_COMMIT = 38;
 export const KEYBOARD: Record<string, number> = {
   text: 0,
-  multiline: 1,
   number: 2,
   phone: 3,
   email: 4,
   url: 5,
   name: 6,
   password: 7,
+  decimal: 8,
 };
 export const ACTION: Record<string, number> = {
   none: 0,
@@ -58,10 +58,11 @@ export const ACTION: Record<string, number> = {
   previous: 6,
   newline: 7,
 };
-export const SUBMIT_ACTIONS = new Set(["done", "search", "go", "send", "next"]);
+export const SUBMIT_ACTIONS = new Set(["done", "search", "go", "send", "next", "previous"]);
 export type KeyboardName =
   | "text"
   | "number"
+  | "decimal"
   | "phone"
   | "email"
   | "url"
@@ -86,12 +87,7 @@ export function imeConfig(
   keyboard: number;
   action: number;
 } {
-  const keyboardCode =
-    keyboard && keyboard !== "text"
-      ? (KEYBOARD[keyboard] ?? 0)
-      : multiline
-        ? 1
-        : 0;
+  const keyboardCode = keyboard ? (KEYBOARD[keyboard] ?? 0) : 0;
   let actionCode: number;
   if (action) {
     actionCode = ACTION[action] ?? 0;
@@ -104,16 +100,10 @@ export function imeConfig(
   };
 }
 
-/** Enter inserts a newline only for a multiline field whose action is not a submit action. */
+/** Plain Enter inserts a newline for the default multiline action or an explicit newline. */
 export function enterInsertsNewline(
   multiline: boolean,
   action: ActionName | undefined,
 ): boolean {
-  if (!multiline) {
-    return false;
-  }
-  if (action !== undefined && SUBMIT_ACTIONS.has(action)) {
-    return false;
-  }
-  return true;
+  return multiline && (action === undefined || action === "newline");
 }

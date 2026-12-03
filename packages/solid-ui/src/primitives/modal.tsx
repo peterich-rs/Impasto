@@ -1,16 +1,25 @@
-import { createRenderEffect, createSignal, useContext } from "solid-js";
+import { createRenderEffect, createSignal, untrack, useContext } from "solid-js";
 import {
   Portal,
   SubtreeVisibleContext,
+  bindStyle,
   scene,
   spring,
   type NodeHandle,
+  type StyleInput,
 } from "@impasto/solid-renderer";
-import { View } from "../View.tsx";
+import { StyledView } from "../View.tsx";
 import { DismissableLayer, FocusTrap } from "./overlay.tsx";
+import type { SlotHost } from "./slot.ts";
 import type { DialogProps } from "../props.ts";
+import { Role } from "../semantics.ts";
 
-type ModalProps = DialogProps & { placement?: "center" | "bottom" };
+type DialogRootProps = DialogProps & {
+  componentStyle?: StyleInput;
+  scrimComponentStyle?: StyleInput;
+  asChild?: SlotHost;
+};
+type ModalProps = DialogRootProps & { placement?: "center" | "bottom" };
 
 /** Retain the mounted subtree until the native exit spring settles. */
 export function Modal(props: ModalProps) {
@@ -68,9 +77,16 @@ export function Modal(props: ModalProps) {
       props.onClosed?.();
     }
   });
+  function attachPanel(id: NodeHandle | null) {
+    setPanel(id);
+    props.ref?.(id);
+    if (id) scene.setTransitionSnapshot?.(id, true);
+  }
+  const asChild = untrack(() => props.asChild);
   return (
     <Portal when={mounted()}>
       <FocusTrap
+        active={props.open && visible()}
         initialFocus={props.initialFocus}
         style={{ width: "100%", height: "100%" }}
       >
@@ -79,36 +95,62 @@ export function Modal(props: ModalProps) {
           onDismiss={props.onClose}
           class={props.scrimProps?.class}
           classList={props.scrimProps?.classList}
-          style={[
+          componentStyle={[
             {
               justifyContent: props.placement === "bottom" ? "end" : "center",
               alignItems: props.placement === "bottom" ? "stretch" : "center",
             },
-            ...[props.scrimProps?.style].flat(),
+            ...[props.scrimComponentStyle].flat(),
           ]}
+          style={props.scrimProps?.style}
         >
-          <View
-            pointerEvents="opaque"
-            accessibilityLabel={props.title}
-            class={props.class}
-            classList={props.classList}
-            style={props.style}
-            ref={(id) => {
-              setPanel(id);
-              props.ref?.(id);
-              if (id) scene.setTransitionSnapshot?.(id, true);
-            }}
-          >
-            {props.children}
-          </View>
+          {asChild ? (
+            asChild({
+              ref: (id) => {
+                attachPanel(id);
+                if (id !== null) {
+                  bindStyle(id, {
+                    defaults: [{ pointerEvents: "opaque" }, ...[props.componentStyle].flat()],
+                    get style() {
+                      return props.style;
+                    },
+                    get class() {
+                      return props.class;
+                    },
+                    get classList() {
+                      return props.classList;
+                    },
+                  });
+                  if (props.title !== undefined) {
+                    scene.setSemantics(id, Role.Generic, props.title);
+                  }
+                }
+              },
+              get children() {
+                return props.children;
+              },
+            })
+          ) : (
+            <StyledView
+              componentStyle={props.componentStyle}
+              pointerEvents="opaque"
+              accessibilityLabel={props.title}
+              class={props.class}
+              classList={props.classList}
+              style={props.style}
+              ref={attachPanel}
+            >
+              {props.children}
+            </StyledView>
+          )}
         </DismissableLayer>
       </FocusTrap>
     </Portal>
   );
 }
-export function Dialog(props: DialogProps) {
+export function Dialog(props: DialogRootProps) {
   return <Modal {...props} placement="center" />;
 }
-export function Sheet(props: DialogProps) {
+export function Sheet(props: DialogRootProps) {
   return <Modal {...props} placement="bottom" />;
 }

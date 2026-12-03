@@ -14,7 +14,7 @@ export type PlatformSnapshot = {
   highContrast: boolean;
 };
 export type Density = "desktop" | "compact" | "regular" | "comfortable";
-export type ButtonSize = "regular" | "compact" | "xs" | "sm" | "md" | "lg";
+export type ButtonSize = "xs" | "sm" | "md" | "lg";
 export type ButtonVariant = "primary" | "quiet" | "secondary" | "danger" | "ghost";
 export type { Palette };
 
@@ -45,22 +45,10 @@ export type Typography = {
 export type Theme = {
   locale: string;
   density: Density;
-  fontSize: {
-    body: number;
-    title: number;
-  };
-  weight: {
-    body: number;
-    emphasis: number;
-  };
   space: {
     s: number;
     m: number;
     l: number;
-  };
-  radius: {
-    s: number;
-    m: number;
   };
   shape: Shape;
   typography: Typography;
@@ -127,27 +115,10 @@ export function resolveTheme(
   return {
     locale: settings.locale,
     density: nextDensity,
-    fontSize: {
-      body: 16 * coeff,
-      title: 20 * coeff,
-    },
-    weight: settings.boldText
-      ? {
-          body: 600,
-          emphasis: 700,
-        }
-      : {
-          body: 400,
-          emphasis: 600,
-        },
     space: {
       s: 4 * coeff,
       m: 8 * coeff,
       l: 16 * coeff,
-    },
-    radius: {
-      s: 4 * coeff,
-      m: 6 * coeff,
     },
     shape: {
       none: 0,
@@ -174,7 +145,7 @@ export function resolveTheme(
   };
 }
 
-/** Compact size on compact density is 32. Comfortable density is 48. Otherwise 44. */
+/** Small sizes on compact density are 32. Comfortable density is 48. Otherwise 44. */
 export function minTarget(size: ButtonSize, nextDensity: Density): number {
   if (nextDensity === "desktop") {
     return size === "lg" ? 40 : size === "md" ? 32 : 28;
@@ -182,7 +153,7 @@ export function minTarget(size: ButtonSize, nextDensity: Density): number {
   if (nextDensity === "comfortable") {
     return 48;
   }
-  if (size === "compact" && nextDensity === "compact") {
+  if ((size === "xs" || size === "sm") && nextDensity === "compact") {
     return 32;
   }
   return 44;

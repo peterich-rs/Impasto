@@ -1,7 +1,7 @@
-import { createRenderEffect, createSignal } from "solid-js";
+import { createRenderEffect, createSignal, Show } from "solid-js";
 import { Text, scene, spring, type NodeHandle } from "@impasto/solid-renderer";
 import { Switch as Toggle } from "./primitives/forms.tsx";
-import { View } from "./View.tsx";
+import { StyledView, View } from "./View.tsx";
 import { messagesFor } from "./i18n.ts";
 import type { SwitchProps } from "./props.ts";
 import { useTheme } from "./use-theme.ts";
@@ -37,8 +37,8 @@ export function Switch(props: SwitchProps): NodeHandle {
     <Toggle
       {...props}
       checked={checked()}
-      accessibilityLabel={props.label || phrase()}
-      accessibilityValue={phrase()}
+      accessibilityLabel={props.accessibilityLabel ?? props.label}
+      accessibilityValue={props.accessibilityValue ?? phrase()}
       onChange={(value) => {
         if (props.checked === undefined) setLocal(value);
         props.onChange?.(value);
@@ -57,10 +57,9 @@ export function Switch(props: SwitchProps): NodeHandle {
         },
       }}
     >
-      <View
+      <StyledView
         {...props.trackProps}
-        style={[
-          {
+        componentStyle={{
             width: 32,
             height: 18,
             padding: 2,
@@ -68,9 +67,7 @@ export function Switch(props: SwitchProps): NodeHandle {
             backgroundColor: checked()
               ? theme().color.accent
               : theme().color.surfaceContainer,
-          },
-          ...[props.trackProps?.style].flat(),
-        ]}
+        }}
       >
         <View
           ref={setThumb}
@@ -81,8 +78,10 @@ export function Switch(props: SwitchProps): NodeHandle {
             backgroundColor: theme().color.onPrimary,
           }}
         />
-      </View>
-      <Text {...props.labelProps}>{phrase()}</Text>
+      </StyledView>
+      <Show when={props.label || (checked() ? props.onLabel : props.offLabel)}>
+        {(label) => <Text {...props.labelProps}>{label()}</Text>}
+      </Show>
     </Toggle>
   );
 }
