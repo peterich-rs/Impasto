@@ -1,3 +1,6 @@
+// The host instrumentation app verifies the permissions plugin's internal registry.
+@file:Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
+
 package dev.impasto.host
 
 import android.content.Intent
@@ -37,21 +40,23 @@ class PermissionRecreationTest {
                 launch.unregister()
             }
             scenario.recreate()
+            lateinit var permission: Permissions
             scenario.onActivity { activity ->
                 val replacement = Registry()
                 replacement.onRestoreInstanceState(state)
-                val pending = Permissions.Pending(key, requestId, arrayOf("camera"))
-                Permissions(activity, replacement, pending) { id, statuses, error ->
+                val request = Permissions.PendingRequest(requestId, listOf("camera"))
+                val active = Permissions.Active(request, next = 1, pipeline = Permissions.Pipeline.Runtime)
+                val pending = Permissions.Pending(key, active, emptyList(), null)
+                permission = Permissions(activity, replacement, pending, null, { it == requestId }) { id, statuses, error ->
                     completed.add(id)
                     assertEquals(1, statuses?.size)
                     assertEquals(null, error)
-                }.use { permission ->
-                    replacement.dispatchResult(
-                        original.launched,
-                        mapOf(android.Manifest.permission.CAMERA to false),
-                    )
-                    assertFalse(permission.hasPendingRequest)
                 }
+                replacement.dispatchResult(original.launched, mapOf(android.Manifest.permission.CAMERA to false))
+            }
+            InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+            scenario.onActivity {
+                permission.use { assertFalse(it.hasPendingRequest) }
             }
         }
         assertEquals(listOf(requestId), completed)

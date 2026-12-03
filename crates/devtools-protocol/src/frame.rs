@@ -142,6 +142,10 @@ pub struct FrameRecord {
     pub offscreen_peak_bytes: u64,
     pub offscreen_passes: u32,
     pub direct_present: bool,
+    #[serde(default)]
+    pub partial_redraw: bool,
+    #[serde(default)]
+    pub damage_area_pct: f32,
 }
 
 fn semantics_off() -> String {
@@ -153,6 +157,12 @@ fn semantics_off() -> String {
 pub struct CompositorBlock {
     pub reason: String,
     pub node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// GPU timing availability and completed pass samples.

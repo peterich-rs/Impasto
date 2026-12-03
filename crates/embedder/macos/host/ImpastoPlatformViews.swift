@@ -18,6 +18,8 @@ struct ImpastoPlatformViewPlacement: Decodable, Equatable {
   let clip: ImpastoPlatformRect
   let geometry: ImpastoPlatformGeometry?
   let occluders: [ImpastoPlatformRect]?
+  let inputOccluders: [ImpastoPlatformRect]?
+  let interactive: Bool?
 }
 
 struct ImpastoPlatformGeometry: Decodable, Equatable {
@@ -241,6 +243,7 @@ private final class ClipContainer: TransparentContainer {
   private let content = TransparentContainer()
   private var paths: [CGPath] = []
   private var occluders: [CGRect] = []
+  private var interactive = true
 
   init(kind: String, native: NSView) {
     self.kind = kind
@@ -266,7 +269,8 @@ private final class ClipContainer: TransparentContainer {
     paths = geometry.clips.compactMap { $0.clipPath(in: clip) }
     isHidden = paths.count != geometry.clips.count
     frame = clip
-    occluders = placement.occluders?.map(\.rect) ?? []
+    occluders = (placement.inputOccluders ?? placement.occluders)?.map(\.rect) ?? []
+    interactive = placement.interactive ?? true
     content.frame = CGRect(x: 0, y: 0, width: geometry.width, height: geometry.height)
     content.layer?.anchorPoint = .zero
     content.layer?.position = .zero
@@ -285,7 +289,7 @@ private final class ClipContainer: TransparentContainer {
   }
 
   override func hitTest(_ point: NSPoint) -> NSView? {
-    guard !isHidden, !occluders.contains(where: { $0.contains(point) }),
+    guard interactive, !isHidden, !occluders.contains(where: { $0.contains(point) }),
       frame.contains(point)
     else { return nil }
     let local = convert(point, from: superview)

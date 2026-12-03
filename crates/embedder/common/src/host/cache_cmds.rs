@@ -9,6 +9,25 @@ pub(super) fn handle(runtime: &mut UiHost, command: Command) -> Result<bool, Boo
         Command::Invalidate => invalidate(runtime),
         Command::MemoryWarning => memory_warning(runtime),
         Command::ImageReady(ready) => image_ready(runtime, ready),
+        Command::AnimationFrame {
+            bucket,
+            handle,
+            playback,
+        } => animation_frame(runtime, bucket, handle, playback),
+        Command::PrefetchReady {
+            source,
+            bucket,
+            ready,
+        } => prefetch_ready(runtime, source, bucket, ready),
+        Command::DiskCacheCleared(id, scope) => {
+            if runtime
+                .pending_cache_clears
+                .get(&id)
+                .is_some_and(|pending| pending.scope == scope)
+            {
+                super::ui_frame::complete_cache_clear(runtime, id, false, true);
+            }
+        }
         Command::ExternalTexture { source, frame } => external_texture(runtime, source, frame),
         Command::ExternalTextureRejected => {
             runtime
@@ -21,8 +40,16 @@ pub(super) fn handle(runtime: &mut UiHost, command: Command) -> Result<bool, Boo
         Command::ExternalGpuTexture { source, frame } => {
             external_gpu_texture(runtime, source, frame)
         }
-        Command::ReloadImage(source) => reload(runtime, source),
+        Command::ReloadImage(source) => {
+            if let Some(service) = runtime.image_service.as_ref() {
+                service.forget_animation(&source);
+            }
+            reload(runtime, source);
+        }
         Command::ImageSchemeChanged(scheme) => {
+            if let Some(service) = runtime.image_service.as_ref() {
+                service.stop_animation_scheme(&scheme);
+            }
             runtime.raster_dirty = true;
             runtime.graphics.post(move |graphics| {
                 let sources = graphics.images.reload_scheme(&scheme);
@@ -61,6 +88,9 @@ fn invalidate(runtime: &mut UiHost) {
 }
 
 fn memory_warning(runtime: &mut UiHost) {
+    if let Some(service) = runtime.image_service.as_ref() {
+        service.stop_all_animations();
+    }
     runtime.shaper.borrow_mut().trim();
     if let Some(session) = runtime.session.as_mut() {
         super::session_call(|| session.memory_pressure());
@@ -78,6 +108,8 @@ fn memory_warning(runtime: &mut UiHost) {
 }
 
 fn image_ready(runtime: &mut UiHost, ready: ImageReady) {
+    runtime.image_status_dirty = true;
+    arm(runtime);
     if let ImageReady::Aliased {
         source,
         target,
@@ -100,6 +132,7 @@ fn image_ready(runtime: &mut UiHost, ready: ImageReady) {
             |runtime, accepted| {
                 if accepted {
                     runtime.raster_dirty = true;
+                    runtime.image_status_dirty = true;
                     arm(runtime);
                 }
             },
@@ -134,6 +167,68 @@ fn image_ready(runtime: &mut UiHost, ready: ImageReady) {
         }
     });
     arm(runtime);
+}
+
+fn prefetch_ready(runtime: &mut UiHost, source: Arc<str>, bucket: u8, ready: ImageReady) {
+    runtime.image_status_dirty = true;
+    arm(runtime);
+    let status = match &ready {
+        ImageReady::Decoded(_) | ImageReady::Aliased { .. } => Ok(()),
+        ImageReady::Missing { .. } => Err((
+            engine::session::ImageErrorCode::Missing,
+            "image not found".into(),
+        )),
+        ImageReady::Failed { code, message, .. } => Err((*code, message.clone())),
+    };
+    if let ImageReady::Decoded(handle) = ready {
+        if handle.animated
+            && !runtime.input.is_paused()
+            && let Some(service) = runtime.image_service.as_ref()
+        {
+            service.sync_active_animations(&runtime.image_requirements, runtime.point_scale);
+        }
+        runtime.graphics.post(move |graphics| {
+            graphics.images.apply_prefetched(bucket, handle);
+        });
+    }
+    if let Some(session) = runtime.session.as_mut() {
+        super::session_call(|| session.image_prefetch_done(source, status));
+        arm(runtime);
+    }
+}
+
+fn animation_frame(
+    runtime: &mut UiHost,
+    bucket: u8,
+    handle: crate::images::ImageHandle,
+    playback: Arc<impasto::CancelToken>,
+) {
+    if playback.is_cancelled() {
+        return;
+    }
+    let source = Arc::clone(&handle.source);
+    if !uses_texture(runtime, &source) {
+        if let Some(service) = runtime.image_service.as_ref() {
+            service.stop_animation(&source);
+        }
+        return;
+    }
+    runtime.raster_dirty = true;
+    runtime.graphics.post(move |graphics| {
+        if playback.is_cancelled() {
+            return;
+        }
+        let forget = handle.gpu.is_none();
+        if graphics.images.replace_animated_frame(bucket, handle) {
+            if forget {
+                graphics.raster.borrow_mut().forget_texture(&source);
+            }
+            graphics.installed = None;
+        }
+    });
+    if !runtime.input.is_paused() {
+        arm(runtime);
+    }
 }
 
 fn reload(runtime: &mut UiHost, source: String) {
@@ -221,6 +316,16 @@ fn external_gpu_texture(
 }
 
 fn uses_texture(runtime: &UiHost, source: &str) -> bool {
+    if let Some(node) = source
+        .strip_prefix("external:platform-view-")
+        .and_then(|id| id.parse::<u64>().ok())
+        && runtime
+            .platform_views
+            .iter()
+            .any(|view| view.node.to_raw() == node)
+    {
+        return true;
+    }
     let aliases = super::lock(&runtime.aliases);
     runtime
         .image_requirements

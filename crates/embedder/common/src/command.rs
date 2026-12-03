@@ -1,10 +1,11 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use engine::input::PointerEvent;
 use engine::session::{FrameTime, InputEvent, IoEvent, Metrics, PlatformSettings};
 
 use crate::Lifecycle;
-use crate::images::ImageReady;
+use crate::images::{ImageHandle, ImageReady};
 use crate::ptr::NativePtr;
 
 /// Identifies one native window for the lifetime of its `Surface`.
@@ -128,6 +129,17 @@ pub enum Command {
         id: SurfaceId,
     },
     ImageReady(ImageReady),
+    AnimationFrame {
+        bucket: u8,
+        handle: ImageHandle,
+        playback: Arc<impasto::CancelToken>,
+    },
+    PrefetchReady {
+        source: Arc<str>,
+        bucket: u8,
+        ready: ImageReady,
+    },
+    DiskCacheCleared(u64, engine::session::ImageCacheScope),
     ExternalTexture {
         source: String,
         frame: Option<crate::images::ExternalFrame>,
@@ -161,7 +173,7 @@ pub enum Command {
     /// Raster reached a motion or scheduling boundary and returned frame ownership to UI.
     CommitCompositorState {
         generation: u64,
-        snapshot: Option<std::sync::Arc<engine::scene::CompositorSnapshot>>,
+        snapshot: Option<Arc<engine::scene::CompositorSnapshot>>,
         time: Option<FrameTime>,
     },
     Frame {
@@ -196,6 +208,9 @@ pub(crate) fn command_tag(command: &Command) -> &'static str {
         | Command::SurfaceChanged { .. }
         | Command::SurfaceDestroyed { .. } => "surface",
         Command::ImageReady(_)
+        | Command::AnimationFrame { .. }
+        | Command::PrefetchReady { .. }
+        | Command::DiskCacheCleared(..)
         | Command::ExternalTexture { .. }
         | Command::ExternalTextureRejected
         | Command::ExternalTextureGeometry { .. }

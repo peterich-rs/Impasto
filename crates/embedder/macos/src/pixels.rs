@@ -13,17 +13,47 @@ use objc2_core_graphics::{
     CGDataProvider, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
 };
 use objc2_image_io::{
-    CGImageDestination, CGImageSource, kCGImagePropertyPixelHeight, kCGImagePropertyPixelWidth,
-    kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceThumbnailMaxPixelSize,
+    CGImageDestination, CGImageSource, kCGImagePropertyOrientation, kCGImagePropertyPixelHeight,
+    kCGImagePropertyPixelWidth, kCGImageSourceCreateThumbnailFromImageAlways,
+    kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceThumbnailMaxPixelSize,
 };
 
 pub struct Rgba {
     pub width: u32,
     pub height: u32,
+    pub original_width: u32,
+    pub original_height: u32,
     pub pixels: Vec<u8>,
 }
 
-pub fn load_rgba_png(path: &Path, target: Option<embedder::DecodeTarget>) -> anyhow::Result<Rgba> {
+#[derive(Debug)]
+pub enum PixelDecodeError {
+    TooLarge { width: u32, height: u32 },
+    Failed(String),
+}
+
+impl From<anyhow::Error> for PixelDecodeError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Failed(error.to_string())
+    }
+}
+
+impl From<PixelDecodeError> for embedder::ImageError {
+    fn from(error: PixelDecodeError) -> Self {
+        match error {
+            PixelDecodeError::TooLarge { width, height } => Self::coded(
+                engine::session::ImageErrorCode::TooLarge,
+                format!("image exceeds pixel budget: {width}×{height}"),
+            ),
+            PixelDecodeError::Failed(message) => Self::Failed(message),
+        }
+    }
+}
+
+pub fn load_rgba_png(
+    path: &Path,
+    target: Option<embedder::DecodeTarget>,
+) -> Result<Rgba, PixelDecodeError> {
     let url = file_url(path)?;
     // SAFETY: `url` is a file URL. A null options dictionary is the documented default.
     let source = unsafe { CGImageSource::with_url(&url, None) }
@@ -35,7 +65,7 @@ pub fn load_rgba_png(path: &Path, target: Option<embedder::DecodeTarget>) -> any
 pub fn load_rgba_bytes(
     bytes: &[u8],
     target: Option<embedder::DecodeTarget>,
-) -> anyhow::Result<Rgba> {
+) -> Result<Rgba, PixelDecodeError> {
     let data = CFData::from_bytes(bytes);
     let source = {
         // SAFETY: `data` retains `bytes`. A null options dictionary is the default.
@@ -49,8 +79,8 @@ fn rgba_from_source(
     source: &CGImageSource,
     label: &str,
     target: Option<embedder::DecodeTarget>,
-) -> anyhow::Result<Rgba> {
-    let image = if let Some(target) = target {
+) -> Result<Rgba, PixelDecodeError> {
+    let image = {
         // SAFETY: the first image's metadata uses CFString keys and numeric dimensions.
         let properties =
             unsafe { source.properties_at_index(0, None) }.context("missing image dimensions")?;
@@ -64,34 +94,57 @@ fn rgba_from_source(
                 .context("invalid image dimension")
         };
         // SAFETY: all keys below are ImageIO process-lifetime constants.
-        let size = unsafe {
+        let mut original = unsafe {
             [
                 dimension(kCGImagePropertyPixelWidth)?,
                 dimension(kCGImagePropertyPixelHeight)?,
             ]
         };
-        let [width, height] = target.fit(size);
+        // SAFETY: ImageIO initializes the orientation key for the process lifetime.
+        if dimension(unsafe { kCGImagePropertyOrientation })
+            .is_ok_and(|orientation| orientation >= 5)
+        {
+            original.swap(0, 1);
+        }
+        if original.contains(&0) {
+            return Err(PixelDecodeError::Failed(format!(
+                "invalid dimensions for {label}"
+            )));
+        }
+        let [width, height] = target.map_or(original, |target| target.fit(original));
+        if !embedder::pixel_count_ok([width, height]) {
+            return Err(PixelDecodeError::TooLarge { width, height });
+        }
         let max_side = CFNumber::new_i64(i64::from(width.max(height)));
         let flag = CFBoolean::new(true);
         // SAFETY: ImageIO initializes both thumbnail option keys for the process lifetime.
         let keys = unsafe {
             [
                 kCGImageSourceCreateThumbnailFromImageAlways,
+                kCGImageSourceCreateThumbnailWithTransform,
                 kCGImageSourceThumbnailMaxPixelSize,
             ]
         };
-        let options = CFDictionary::<CFString, CFType>::from_slices(&keys, &[flag, &max_side]);
+        let options =
+            CFDictionary::<CFString, CFType>::from_slices(&keys, &[flag, flag, &max_side]);
         // SAFETY: the Boolean and Number options have the documented types.
-        unsafe { source.thumbnail_at_index(0, Some(options.as_opaque())) }
-    } else {
-        // SAFETY: index 0 is the first image. A null options dictionary keeps the source pixels.
-        unsafe { source.image_at_index(0, None) }
-    }
-    .with_context(|| format!("failed to read {label}"))?;
+        let image = unsafe { source.thumbnail_at_index(0, Some(options.as_opaque())) }
+            .with_context(|| format!("failed to read {label}"))?;
+        (image, original)
+    };
+    let (image, [original_width, original_height]) = image;
     let width = CGImage::width(Some(&image));
     let height = CGImage::height(Some(&image));
     if width == 0 || height == 0 {
-        anyhow::bail!("failed to read {label}");
+        return Err(PixelDecodeError::Failed(format!("failed to read {label}")));
+    }
+    let decoded_width = u32::try_from(width).context("image width does not fit u32")?;
+    let decoded_height = u32::try_from(height).context("image height does not fit u32")?;
+    if !embedder::pixel_count_ok([decoded_width, decoded_height]) {
+        return Err(PixelDecodeError::TooLarge {
+            width: decoded_width,
+            height: decoded_height,
+        });
     }
     let row = width.checked_mul(4).context("logo is too wide")?;
     let len = row.checked_mul(height).context("logo is too large")?;
@@ -119,8 +172,10 @@ fn rgba_from_source(
     drop(context);
     embedder::unpremultiply_rgba(&mut pixels);
     Ok(Rgba {
-        width: u32::try_from(width).context("logo width does not fit u32")?,
-        height: u32::try_from(height).context("logo height does not fit u32")?,
+        width: decoded_width,
+        height: decoded_height,
+        original_width,
+        original_height,
         pixels,
     })
 }
@@ -199,7 +254,7 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/logo.png");
         let image = match load_rgba_png(&path, None) {
             Ok(image) => image,
-            Err(error) => panic!("{error:#}"),
+            Err(error) => panic!("{error:?}"),
         };
         assert_eq!(image.width, 56);
         assert_eq!(image.height, 56);

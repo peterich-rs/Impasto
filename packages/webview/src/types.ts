@@ -27,6 +27,8 @@ export interface WebViewOptions {
   javaScriptEnabled?: boolean;
   userAgent?: string;
   incognito?: boolean;
+  /** Opt into Android scene compositing on hosts with hardware texture support. */
+  androidComposition?: "overlay" | "scene";
   onShouldStartLoad?: (
     request: NavigationRequest,
   ) => boolean | Promise<boolean>;

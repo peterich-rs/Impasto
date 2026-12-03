@@ -28,9 +28,13 @@ pollster = "0.4"
 serde_json = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
+log = "0.4"
 tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry"] }
 base64 = "0.22"
+blake3 = "1"
+gif = "0.14"
+image-webp = "0.2"
 prost = { version = "0.14", default-features = false, features = ["std", "derive"] }
 
 [target.'cfg(any(target_vendor = "apple", target_os = "android"))'.dependencies]

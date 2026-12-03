@@ -91,6 +91,9 @@ pub(super) fn on_frame(
         again,
         leave,
         reloads,
+        prefetches,
+        prefetch_cancels,
+        cache_clears,
         census,
         layers_changed,
         scene_delta,
@@ -111,6 +114,21 @@ pub(super) fn on_frame(
     else {
         return Ok(end_frame(runtime, false, false));
     };
+    if !prefetches.is_empty() || !prefetch_cancels.is_empty() {
+        let scale = runtime.point_scale;
+        let bucket = crate::images::scale_bucket(scale);
+        if let Some(service) = runtime.image_service.as_ref() {
+            for source in prefetches {
+                service.enqueue_prefetch(source, bucket, scale);
+            }
+            for source in prefetch_cancels {
+                service.cancel_prefetch(&source);
+            }
+        }
+    }
+    for scope in cache_clears {
+        handle_cache_clear(runtime, scope);
+    }
     let mut submission = FrameSubmission {
         capture_frame,
         sample_gpu: runtime
@@ -139,6 +157,13 @@ pub(super) fn on_frame(
         tree: runtime.latest.clone(),
         scene_delta,
         requirements: Arc::clone(&runtime.image_requirements),
+        image_observations: {
+            let mut observations = Vec::new();
+            if let Some(session) = runtime.session.as_ref() {
+                session_call(|| observations = session.image_observations());
+            }
+            observations
+        },
         platform_views: Arc::clone(&runtime.platform_views),
         placements_changed,
         layers_changed,
@@ -268,7 +293,33 @@ fn submit_frame(
     submission: FrameSubmission,
     raster_admitted: bool,
 ) -> Result<bool, BootError> {
+    let observations: std::collections::HashSet<_> = submission
+        .image_observations
+        .iter()
+        .map(|observation| (observation.node, observation.generation))
+        .collect();
+    let new_observation = !observations.is_subset(&runtime.image_observations);
+    runtime.image_observations = observations;
     if !raster_needed(runtime, &submission) {
+        if !submission.image_observations.is_empty()
+            && (std::mem::take(&mut runtime.image_status_dirty) || new_observation)
+        {
+            let observations = submission.image_observations;
+            let scale = submission.scale;
+            runtime.update_raster(
+                move |graphics| super::raster_host::image_statuses(graphics, observations, scale),
+                |runtime, results| {
+                    if let Some(session) = runtime.session.as_mut()
+                        && !results.is_empty()
+                    {
+                        for (observation, status) in results {
+                            session_call(|| session.image_status(observation, status));
+                        }
+                        arm(runtime);
+                    }
+                },
+            );
+        }
         skipped_frame("unchanged_ui");
         return Ok(end_frame(runtime, false, false));
     }
@@ -280,6 +331,7 @@ fn submit_frame(
         return Ok(end_frame(runtime, false, false));
     }
     runtime.raster_dirty = false;
+    runtime.image_status_dirty = false;
     let submission = if runtime.frames.pending.is_some() {
         runtime.frames.keep_latest(submission);
         if let Some(pending) = runtime.frames.pending.take() {
@@ -383,13 +435,16 @@ fn finish_raster_frame(
 ) -> Result<bool, BootError> {
     let waiting = split && runtime.frames.complete();
     let completion = completion?;
-    let activated = split && compositor_animation::activate(runtime, &completion);
+    let activated = split
+        && completion.image_results.is_empty()
+        && compositor_animation::activate(runtime, &completion);
     let RasterCompletion {
         submission,
         output,
         surface,
         retry_at,
         raster_work,
+        image_results,
     } = completion;
     if split && submission.revision == runtime.revision {
         runtime.frames.observe(
@@ -441,6 +496,12 @@ fn finish_raster_frame(
         return Ok(false);
     }
     runtime.active_surface = surface.filter(|&id| runtime.inbox.admits_surface(id));
+    let delivered_images = !image_results.is_empty() && runtime.session.is_some();
+    if let Some(session) = runtime.session.as_mut() {
+        for (observation, status) in image_results {
+            session_call(|| session.image_status(observation, status));
+        }
+    }
     runtime.present_retry_at = retry_at;
     if output.again || output.gpu_pending || retry_at.is_some() {
         runtime.raster_dirty = true;
@@ -485,8 +546,8 @@ fn finish_raster_frame(
     {
         post_raster_frame(slot, &runtime.inbox, &mut runtime.frames, *pending)?;
     }
-    let again =
-        (waiting || output.again || runtime.frames.pending.is_some()) && !runtime.input.is_paused();
+    let again = (waiting || output.again || delivered_images || runtime.frames.pending.is_some())
+        && !runtime.input.is_paused();
     if split {
         refresh_wake(runtime);
         if again {
@@ -583,6 +644,9 @@ struct SessionFrame {
     again: bool,
     leave: bool,
     reloads: Vec<String>,
+    prefetches: Vec<String>,
+    prefetch_cancels: Vec<String>,
+    cache_clears: Vec<engine::session::ImageCacheScope>,
     census: Option<Arc<engine::semantics::ImageCensus>>,
     layers_changed: bool,
     scene_delta: Option<SceneDelta>,
@@ -605,6 +669,9 @@ fn run_session(
     let mut leave = false;
     let mut again;
     let mut reloads = Vec::new();
+    let mut prefetches = Vec::new();
+    let mut prefetch_cancels = Vec::new();
+    let mut cache_clears = Vec::new();
     let mut census = None;
     let mut layers_changed = false;
     let mut scene_delta = None;
@@ -740,10 +807,20 @@ fn run_session(
                         .as_ref()
                         .is_some_and(|old| old.epoch == delta.base_epoch)
                 });
-                if scene_delta.as_ref().is_none_or(|delta| {
-                    !matches!(delta.changes, engine::scene::SceneChanges::LayerValues)
-                }) {
-                    runtime.image_requirements = tree.image_requirements().into();
+                let demand_changed = runtime
+                    .latest
+                    .as_ref()
+                    .is_some_and(|old| old.hidden_image_demands != tree.hidden_image_demands);
+                if demand_changed
+                    || scene_delta.as_ref().is_none_or(|delta| {
+                        !matches!(delta.changes, engine::scene::SceneChanges::LayerValues)
+                    })
+                {
+                    let next_reqs: Arc<[(Arc<str>, bool)]> = tree.image_requirements().into();
+                    if let Some(service) = runtime.image_service.as_ref() {
+                        service.sync_active_animations(&next_reqs, runtime.point_scale);
+                    }
+                    runtime.image_requirements = next_reqs;
                     runtime.animated_effects = tree.has_animated_effects();
                     runtime.gpu_views = tree.has_gpu_views();
                 }
@@ -789,6 +866,9 @@ fn run_session(
                     }
                 }
             }
+            prefetches = session.take_image_prefetches();
+            prefetch_cancels = session.take_image_prefetch_cancels();
+            cache_clears = session.take_image_cache_clears();
             if plan.arm_extra {
                 arm(runtime);
             }
@@ -818,6 +898,9 @@ fn run_session(
         again,
         leave,
         reloads,
+        prefetches,
+        prefetch_cancels,
+        cache_clears,
         census,
         layers_changed,
         scene_delta,
@@ -847,9 +930,9 @@ fn input_kind(event: &engine::session::InputEvent) -> &'static str {
         | engine::session::InputEvent::KeyUp(_)
         | engine::session::InputEvent::Back => "key",
         engine::session::InputEvent::Text(_) | engine::session::InputEvent::Paste { .. } => "text",
-        engine::session::InputEvent::Composing(_) | engine::session::InputEvent::DismissIme(_) => {
-            "ime"
-        }
+        engine::session::InputEvent::Composing(_)
+        | engine::session::InputEvent::DismissIme(_)
+        | engine::session::InputEvent::ImeAction { .. } => "ime",
         engine::session::InputEvent::Copy
         | engine::session::InputEvent::Cut
         | engine::session::InputEvent::SelectAll
@@ -891,4 +974,66 @@ fn apply_session_updates(runtime: &mut UiHost, output: &mut FrameOutput) -> bool
         return true;
     }
     false
+}
+
+fn handle_cache_clear(runtime: &mut UiHost, scope: engine::session::ImageCacheScope) {
+    use engine::session::ImageCacheScope;
+    let clear_mem = matches!(scope, ImageCacheScope::Memory | ImageCacheScope::All);
+    let clear_disk = matches!(scope, ImageCacheScope::Disk | ImageCacheScope::All);
+    runtime.next_cache_clear_id = runtime.next_cache_clear_id.wrapping_add(1);
+    let id = runtime.next_cache_clear_id;
+    runtime.pending_cache_clears.insert(
+        id,
+        super::PendingCacheClear {
+            scope,
+            memory_done: !clear_mem,
+            disk_done: !clear_disk,
+        },
+    );
+    if clear_mem {
+        if let Some(service) = runtime.image_service.as_ref() {
+            service.clear_inactive_animations(&runtime.image_requirements);
+        }
+        runtime.update_raster(
+            |graphics| {
+                let sources = graphics.images.clear_inactive_memory_sources();
+                let mut raster = graphics.raster.borrow_mut();
+                for source in sources {
+                    raster.forget_texture(&source);
+                }
+            },
+            move |runtime, ()| complete_cache_clear(runtime, id, true, false),
+        );
+    }
+    if clear_disk {
+        if let Some(service) = runtime.image_service.as_ref() {
+            service.clear_disk_cache(id, scope);
+        } else {
+            complete_cache_clear(runtime, id, false, true);
+        }
+    }
+}
+
+pub(super) fn complete_cache_clear(runtime: &mut UiHost, id: u64, memory: bool, disk: bool) {
+    let Some(pending) = runtime.pending_cache_clears.get_mut(&id) else {
+        return;
+    };
+    pending.memory_done |= memory;
+    pending.disk_done |= disk;
+    let scope = pending.scope;
+    // The session resolves same-scope callbacks in submission order.
+    while let Some((&id, pending)) = runtime
+        .pending_cache_clears
+        .iter()
+        .find(|(_, pending)| pending.scope == scope)
+    {
+        if !pending.memory_done || !pending.disk_done {
+            break;
+        }
+        runtime.pending_cache_clears.remove(&id);
+        if let Some(session) = runtime.session.as_mut() {
+            session_call(|| session.image_cache_cleared(scope));
+            arm(runtime);
+        }
+    }
 }

@@ -73,6 +73,7 @@ fn asset_manager(env: &mut Env, assets: &JObject<'_>) -> Result<Arc<AssetManager
     let Some(ptr) = NonNull::new(raw) else {
         return Err("asset manager was null".to_string());
     };
+    // SAFETY: `ptr` is non-null from `AAssetManager_fromJava` and backed by the Activity/Application `AssetManager`.
     Ok(Arc::new(unsafe { AssetManager::from_ptr(ptr) }))
 }
 
@@ -80,6 +81,8 @@ fn asset_manager(env: &mut Env, assets: &JObject<'_>) -> Result<Arc<AssetManager
 pub(super) fn early_log(message: &str) {
     let mut bytes = message.replace('\0', " ").into_bytes();
     bytes.push(0);
+    // SAFETY: Both tag (`c"impasto"`) and `bytes` (sanitized of interior NULs and NUL-terminated)
+    // are valid C strings for the duration of the call.
     unsafe {
         __android_log_write(6, c"impasto".as_ptr(), bytes.as_ptr().cast());
     }
@@ -1186,6 +1189,8 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSync<'local>(
     mut env: EnvUnowned<'local>,
     _class: JObject<'local>,
     handle: jlong,
+    client: jlong,
+    sequence: jlong,
     text: JString<'local>,
     sel_start: jint,
     sel_end: jint,
@@ -1204,12 +1209,23 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSync<'local>(
         } else {
             None
         };
-        host.ui(|ui| {
+        let client = u64::from_ne_bytes(client.to_ne_bytes());
+        let sequence = u64::from_ne_bytes(sequence.to_ne_bytes());
+        let accepted = host.ui(|ui| {
+            if client == 0 || ui.editing_client != client || sequence <= ui.edit_sequence {
+                return false;
+            }
+            ui.edit_sequence = sequence;
             ui.client.apply_state(&text, start..end, compose);
             ui.pending_user = Some(text.clone());
-            ui.ime_client = true;
+            true
         });
-        host.link.post(Command::Input(EditEvent::Replace {
+        if !accepted {
+            return Ok(());
+        }
+        host.link.post(Command::Input(EditEvent::ReplaceIme {
+            client,
+            sequence,
             text,
             start,
             end,
@@ -1233,6 +1249,35 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeAction(
     host.link.post(Command::Input(EditEvent::Key(
         engine::session::KeyPress::new(Key::Enter),
     )));
+}
+
+#[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
+pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeImeAction(
+    _env: EnvUnowned<'_>,
+    _class: JObject<'_>,
+    handle: jlong,
+    client: jlong,
+    action: jint,
+) {
+    use engine::session::TextInputAction;
+
+    let Some(host) = host(handle) else {
+        return;
+    };
+    let action = match action {
+        2 => TextInputAction::Go,
+        3 => TextInputAction::Search,
+        4 => TextInputAction::Send,
+        5 => TextInputAction::Next,
+        6 => TextInputAction::Done,
+        7 => TextInputAction::Previous,
+        _ => TextInputAction::None,
+    };
+    host.clear_pending();
+    host.link.post(Command::Input(EditEvent::ImeAction {
+        client: u64::from_ne_bytes(client.to_ne_bytes()),
+        action,
+    }));
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -1267,6 +1312,7 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeAccept<'local>(
     _class: JObject<'local>,
     handle: jlong,
     op: jint,
+    client: jlong,
     text: JString<'local>,
     sel_start: jint,
     sel_end: jint,
@@ -1278,14 +1324,18 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeAccept<'local>(
             return Ok(false);
         };
         let text = java_string(env, &text)?.unwrap_or_default();
+        let client = u64::from_ne_bytes(client.to_ne_bytes());
         let accept = host.ui(|ui| {
             if op == IME_HIDE {
                 ui.client.apply_state("", 0..0, None);
                 ui.pending_user = None;
                 ui.ime_client = false;
+                ui.editing_client = 0;
+                ui.edit_sequence = 0;
                 return true;
             }
             if op == IME_UPDATE
+                && client == ui.editing_client
                 && ui
                     .pending_user
                     .as_deref()
@@ -1295,6 +1345,10 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeAccept<'local>(
             }
             ui.pending_user = None;
             ui.ime_client = true;
+            if ui.editing_client != client {
+                ui.editing_client = client;
+                ui.edit_sequence = 0;
+            }
             let compose = if comp_start < 0 || comp_end < comp_start {
                 None
             } else {

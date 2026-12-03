@@ -48,6 +48,18 @@ impl ImageDecoder for Decoder {
         scale_bucket: u8,
         target: Option<embedder::DecodeTarget>,
     ) -> Result<ImageHandle, ImageError> {
+        match self.load_asset_bytes(source, scale_bucket) {
+            Some(Ok(bytes)) => self.decode_bytes_sized(source, &bytes, target),
+            Some(Err(err)) => Err(err),
+            None => Err(ImageError::Missing),
+        }
+    }
+
+    fn load_asset_bytes(
+        &self,
+        source: &str,
+        scale_bucket: u8,
+    ) -> Option<Result<Arc<[u8]>, ImageError>> {
         for relative in embedder::asset_image_candidates(source, scale_bucket) {
             #[cfg(debug_assertions)]
             let path = match embedder::dev_channel::asset_override(&relative) {
@@ -58,17 +70,17 @@ impl ImageDecoder for Decoder {
             #[cfg(not(debug_assertions))]
             let path = self.root.join(relative);
             match fs::read(&path) {
-                Ok(bytes) => return self.decode_bytes_sized(source, &bytes, target),
+                Ok(bytes) => return Some(Ok(Arc::from(bytes))),
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => {
-                    return Err(ImageError::Failed(format!(
+                    return Some(Err(ImageError::Failed(format!(
                         "读取 {} 失败。{error}",
                         path.display()
-                    )));
+                    ))));
                 }
             }
         }
-        Err(ImageError::Missing)
+        None
     }
 
     fn decode_bytes(&self, source: &str, bytes: &[u8]) -> Result<ImageHandle, ImageError> {
@@ -120,7 +132,7 @@ fn decode(
     }
     let requested = target.map_or(source_size, |target| target.fit(source_size));
     if !pixel_count_ok(requested) {
-        return Err(failed("图像超过像素预算"));
+        return Err(too_large(requested));
     }
     let max_side = CFNumber::new_i64(i64::from(requested[0].max(requested[1])));
     let flag = CFBoolean::new(true);
@@ -142,8 +154,11 @@ fn decode(
         u32::try_from(width).map_err(|_| failed("图像宽度超出范围"))?,
         u32::try_from(height).map_err(|_| failed("图像高度超出范围"))?,
     ];
-    if size.contains(&0) || !pixel_count_ok(size) {
-        return Err(failed("图像超过像素预算"));
+    if size.contains(&0) {
+        return Err(failed("图像没有尺寸"));
+    }
+    if !pixel_count_ok(size) {
+        return Err(too_large(size));
     }
 
     let row = width * 4;
@@ -178,6 +193,8 @@ fn decode(
         source: Arc::from(source),
         generation: 0,
         size,
+        original_size: source_size,
+        animated: false,
         pixels: Arc::from(pixels),
         gpu: None,
     })
@@ -196,4 +213,11 @@ fn size_property(
 
 fn failed(message: &str) -> ImageError {
     ImageError::Failed(message.into())
+}
+
+fn too_large([width, height]: [u32; 2]) -> ImageError {
+    ImageError::coded(
+        engine::session::ImageErrorCode::TooLarge,
+        format!("图像超过像素预算。{width}×{height}"),
+    )
 }

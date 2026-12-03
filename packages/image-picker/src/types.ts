@@ -53,6 +53,8 @@ export interface PickedMedia {
   readonly kind: "image" | "video";
   /** 相对于 `outputScope` 的安全路径，如 "image-picker/2b9f...jpg"，可直接传给 @impasto/file-system 或 @impasto/http */
   readonly relativePath: string;
+  /** Scoped URI usable as an Image source for image media. */
+  readonly uri: string;
   readonly scope: "cache" | "temp";
   readonly fileName: string;
   readonly mimeType: string;

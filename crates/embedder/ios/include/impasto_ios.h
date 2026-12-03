@@ -108,14 +108,16 @@ void impasto_ios_settings(ImpastoIOSHost *host, const char *locale,
                           float text_scale, bool dark, bool reduce_motion,
                           bool bold_text, bool high_contrast);
 void impasto_ios_display(ImpastoIOSHost *host, int32_t display_id, float hz);
-void impasto_ios_keyboard_inset(ImpastoIOSHost *host, uint64_t surface, float bottom);
-void impasto_ios_keyboard_occlusion(ImpastoIOSHost *host, uint64_t surface,
-                                    float x, float y, float w, float h);
+void impasto_ios_keyboard_geometry(ImpastoIOSHost *host, uint64_t surface, float bottom,
+                                   float x, float y, float w, float h,
+                                   uint32_t duration_ms, int32_t curve);
 void impasto_ios_ime_replace(ImpastoIOSHost *host, uint64_t surface, uint64_t client,
                              uint64_t sequence, const uint8_t *text, size_t length,
                              uint32_t start, uint32_t end, int32_t compose_start,
                              int32_t compose_end);
 void impasto_ios_ime_dismiss(ImpastoIOSHost *host, uint64_t surface, uint64_t client);
+void impasto_ios_ime_action(ImpastoIOSHost *host, uint64_t surface, uint64_t client,
+                            int32_t action);
 void impasto_ios_key(ImpastoIOSHost *host, uint64_t surface, const char *key,
                      uint32_t modifiers);
 /* Bits 0..3 are keyboard modifiers. Bit 31 marks a hardware release on the key ABI. */

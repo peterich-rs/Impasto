@@ -8,6 +8,8 @@ import UIKit
 /// Embeds one Impasto session in a window, navigation stack, or parent controller.
 @MainActor
 public final class ImpastoViewController: UIViewController {
+    private var keyboardDurationMs: UInt32 = 0
+    private var keyboardCurve: Int32 = -1
     let host: ImpastoHost
     let drawableView = MetalView()
     lazy var textInput = ImpastoTextInput(self)
@@ -222,7 +224,7 @@ public final class ImpastoViewController: UIViewController {
             self, selector: #selector(screenModeChanged(_:)), name: UIScreen.modeDidChangeNotification, object: nil
         )
         for name in [UIResponder.keyboardWillChangeFrameNotification, UIResponder.keyboardDidChangeFrameNotification] {
-            notifications.addObserver(self, selector: #selector(keyboardChanged), name: name, object: nil)
+            notifications.addObserver(self, selector: #selector(keyboardChanged(_:)), name: name, object: nil)
         }
         for name in [
             UIAccessibility.reduceMotionStatusDidChangeNotification,
@@ -311,19 +313,52 @@ public final class ImpastoViewController: UIViewController {
         updateKeyboardGeometry()
     }
 
-    @objc private func keyboardChanged() {
+    @objc private func keyboardChanged(_ notification: Notification) {
+        guard drawableView.window?.isKeyWindow == true else { return }
+        var overrideFrame: CGRect?
+        if notification.name == UIResponder.keyboardWillChangeFrameNotification {
+            if let seconds = notification.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double,
+               seconds.isFinite, seconds > 0 {
+                keyboardDurationMs = UInt32(min((seconds * 1000).rounded(), Double(UInt32.max)))
+                keyboardCurve = (notification.userInfo?[UIResponder.keyboardAnimationCurveUserInfoKey] as? NSNumber)?.int32Value ?? -1
+            } else {
+                keyboardDurationMs = 0
+                keyboardCurve = -1
+            }
+            if let rawEndFrame = (notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue {
+                let inView = if let window = drawableView.window {
+                    drawableView.convert(window.convert(rawEndFrame, from: nil), from: window)
+                } else {
+                    drawableView.convert(rawEndFrame, from: nil)
+                }
+                overrideFrame = inView.intersection(drawableView.bounds)
+            }
+        } else {
+            keyboardDurationMs = 0
+            keyboardCurve = -1
+        }
         drawableView.setNeedsLayout()
-        updateKeyboardGeometry()
+        updateKeyboardGeometry(overrideFrame: overrideFrame)
     }
 
-    func updateKeyboardGeometry() {
+    func updateKeyboardGeometry(overrideFrame: CGRect? = nil) {
         guard drawableView.window != nil else { return }
-        let frame = drawableView.keyboardLayoutGuide.layoutFrame.intersection(drawableView.bounds)
+        let guideFrame = drawableView.keyboardLayoutGuide.layoutFrame.intersection(drawableView.bounds)
+        let frame = if let overrideFrame {
+            // Use the notification end-frame immediately before Auto Layout runs,
+            // while still allowing an already-undocked guide frame when narrower.
+            guideFrame.isEmpty || guideFrame.width >= drawableView.bounds.width - 1 ? overrideFrame : guideFrame
+        } else {
+            guideFrame
+        }
         let showing = !frame.isEmpty && frame.height > drawableView.safeAreaInsets.bottom + 1
         let docked = showing &&
             frame.maxY >= drawableView.bounds.maxY - 1 &&
             frame.width >= drawableView.bounds.width - 1
-        host.updateKeyboard(self, bottom: docked ? frame.height : 0, occlusion: showing ? frame : .zero)
+        host.updateKeyboard(
+            self, bottom: docked ? frame.height : 0, occlusion: showing ? frame : .zero,
+            durationMs: keyboardDurationMs, curve: keyboardCurve
+        )
     }
 
     func clearPlatformInput() {

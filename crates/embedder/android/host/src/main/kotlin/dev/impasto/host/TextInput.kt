@@ -24,6 +24,8 @@ internal class TextInput(private val view: ImpastoView) {
     private val editable = SpannableStringBuilder().apply { Selection.setSelection(this, 0) }
     private var inputType = EditorInfo.TYPE_CLASS_TEXT
     private var imeAction = EditorInfo.IME_ACTION_DONE
+    private var editingClient = 0L
+    private var editSequence = 0L
     private var connection: Connection? = null
     private var lastSent: EditingState? = null
     private var caret = Caret(0f, 0f, 0f, 0f)
@@ -38,21 +40,23 @@ internal class TextInput(private val view: ImpastoView) {
         info.initialSelStart = Selection.getSelectionStart(editable)
         info.initialSelEnd = Selection.getSelectionEnd(editable)
         EditorInfoCompat.setInitialSurroundingText(info, editable)
-        return Connection().also { connection = it }
+        return Connection(editingClient).also { connection = it }
     }
 
     fun apply(
-        op: Int, value: String, selStart: Int, selEnd: Int, compStart: Int, compEnd: Int,
+        op: Int, client: Long, value: String, selStart: Int, selEnd: Int, compStart: Int, compEnd: Int,
         caretX: Float, caretY: Float, caretW: Float, caretH: Float, inputType: Int, imeAction: Int,
     ) {
-        if (!NativeBridge.nativeAccept(view.handle, op, value, selStart, selEnd, compStart, compEnd)) return
+        if (!NativeBridge.nativeAccept(view.handle, op, client, value, selStart, selEnd, compStart, compEnd)) return
         if (op == HIDE) {
             release()
             return
         }
         val opening = op == SHOW || !active
-        val restart = opening || this.inputType != inputType || this.imeAction != imeAction
+        val restart = opening || editingClient != client || this.inputType != inputType || this.imeAction != imeAction
         active = true
+        if (editingClient != client) editSequence = 0L
+        editingClient = client
         this.inputType = inputType
         this.imeAction = imeAction
         caret = Caret(caretX, caretY, caretW, caretH)
@@ -87,6 +91,8 @@ internal class TextInput(private val view: ImpastoView) {
     fun release(keepKeyboard: Boolean = false) {
         val hadClient = active
         active = false
+        editingClient = 0L
+        editSequence = 0L
         connection = null
         lastSent = null
         deadKey = 0
@@ -139,11 +145,14 @@ internal class TextInput(private val view: ImpastoView) {
     )
 
     private fun sendEditingState() {
-        if (!active || view.handle == 0L) return
+        if (!active || view.handle == 0L || editingClient == 0L) return
         val state = snapshot()
         if (state == lastSent) return
         lastSent = state
-        NativeBridge.nativeSync(view.handle, state.text, state.start, state.end, state.composeStart, state.composeEnd)
+        NativeBridge.nativeSync(
+            view.handle, editingClient, ++editSequence, state.text,
+            state.start, state.end, state.composeStart, state.composeEnd,
+        )
         reportEditingState(state)
         connection?.updateCursor()
     }
@@ -167,13 +176,13 @@ internal class TextInput(private val view: ImpastoView) {
         }
     }
 
-    private inner class Connection : BaseInputConnection(view, true) {
+    private inner class Connection(private val client: Long) : BaseInputConnection(view, true) {
         private var batchDepth = 0
         private var monitorCursor = false
         var extractedRequest: ExtractedTextRequest? = null
             private set
 
-        private fun current() = active && connection === this && view.handle != 0L
+        private fun current() = active && editingClient == client && connection === this && view.handle != 0L
 
         override fun getEditable(): Editable? = if (current()) this@TextInput.editable else null
 
@@ -227,7 +236,8 @@ internal class TextInput(private val view: ImpastoView) {
 
         override fun performEditorAction(editorAction: Int): Boolean {
             if (!current()) return false
-            NativeBridge.nativeAction(view.handle)
+            sendEditingState()
+            NativeBridge.nativeImeAction(view.handle, client, editorAction)
             return true
         }
 

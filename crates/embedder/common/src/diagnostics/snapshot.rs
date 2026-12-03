@@ -271,6 +271,22 @@ fn frames_channel(hub: &DiagnosticsHub, args: &[PluginValue]) -> Result<PluginVa
                         .and_then(engine::scene::CompositorBlockReason::node)
                         .map_or(PluginValue::Null, |id| PluginValue::Str(id.to_string())),
                 ),
+                (
+                    "compositorBlockSecondaryNode",
+                    frame
+                        .schedule
+                        .compositor_block
+                        .and_then(engine::scene::CompositorBlockReason::secondary_node)
+                        .map_or(PluginValue::Null, |id| PluginValue::Str(id.to_string())),
+                ),
+                (
+                    "partialRedraw",
+                    PluginValue::Bool(frame.raster.render.partial_redraw),
+                ),
+                (
+                    "damageAreaPct",
+                    fnum(frame.raster.render.damage_area_pct.into()),
+                ),
                 ("e2eMs", fnum(frame.schedule.e2e_ms())),
                 (
                     "topology",

@@ -13,6 +13,7 @@ use impasto::{
 use serde::{Deserialize, Serialize};
 
 mod files;
+mod image;
 pub use files::FileWriter;
 
 /// Directories that can be used by a relative file path.
@@ -241,6 +242,7 @@ struct FileSystemPlugin {
     paths: AppPaths,
     platform: NativePlugin,
     runtime: Runtime,
+    _image_providers: [impasto::Subscription; 2],
 }
 
 impl FileSystemPlugin {
@@ -249,6 +251,7 @@ impl FileSystemPlugin {
             paths: ctx.paths().clone(),
             platform: NativePlugin::new(ctx, "@impasto/file-system"),
             runtime: ctx.runtime().clone(),
+            _image_providers: image::register(ctx),
         })
     }
 

@@ -3,6 +3,7 @@ package dev.impasto.host
 import android.app.Activity
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.ViewTreeObserver
@@ -27,7 +28,9 @@ internal class ViewportObserver(private val activity: Activity, private val view
     private var folds = emptyList<FoldingFeature>()
     private var lastDisplay: Display? = null
     private var tracking = false
-    private val globalLayout = ViewTreeObserver.OnGlobalLayoutListener { publishDisplay() }
+    private val globalLayout = ViewTreeObserver.OnGlobalLayoutListener {
+        if (Build.VERSION.SDK_INT < 30) refresh() else publishDisplay()
+    }
     private val listener = Consumer<WindowLayoutInfo> { layout ->
         if (tracking) {
             folds = layout.displayFeatures.filterIsInstance<FoldingFeature>()
@@ -170,22 +173,42 @@ internal class ViewportObserver(private val activity: Activity, private val view
         val features: List<Feature>,
     )
 
+    private fun effectiveImeBottom(insets: WindowInsetsCompat): Int {
+        val raw = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+        if (Build.VERSION.SDK_INT >= 30 || raw <= 0) return raw
+        val decorHeight = activity.window.decorView.height
+        if (decorHeight <= 0) return raw
+        val location = IntArray(2)
+        view.getLocationInWindow(location)
+        val viewBottomInWindow = location[1] + view.height
+        return adjustLegacyImeBottom(raw, decorHeight, viewBottomInWindow)
+    }
+
     private fun publish(insets: WindowInsetsCompat) {
         if (view.handle == 0L || view.width <= 0 || view.height <= 0) return
+        val rawIme = insets.getInsets(WindowInsetsCompat.Type.ime())
+        val ime = Insets.of(rawIme.left, rawIme.top, rawIme.right, effectiveImeBottom(insets))
         val viewport = Viewport(
             view.width, view.height, view.resources.displayMetrics.density,
             insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()),
-            insets.getInsets(WindowInsetsCompat.Type.ime()),
+            ime,
             insets.getInsets(WindowInsetsCompat.Type.systemGestures()),
         )
         if (viewport == lastSent) return
         lastSent = viewport
-        val (width, height, density, safe, ime, gestures) = viewport
+        val (width, height, density, safe, adjustedIme, gestures) = viewport
         NativeBridge.nativeMetrics(
             view.handle, width, height, density, safe.left, safe.top, safe.right, safe.bottom,
-            ime.left, ime.top, ime.right, ime.bottom,
+            adjustedIme.left, adjustedIme.top, adjustedIme.right, adjustedIme.bottom,
             gestures.left, gestures.top, gestures.right, gestures.bottom,
         )
+    }
+
+    internal companion object {
+        internal fun adjustLegacyImeBottom(rawImeBottom: Int, decorHeight: Int, viewBottomInWindow: Int): Int {
+            val shrunkByWindow = (decorHeight - viewBottomInWindow).coerceAtLeast(0)
+            return (rawImeBottom - shrunkByWindow).coerceAtLeast(0)
+        }
     }
 
     private data class Viewport(

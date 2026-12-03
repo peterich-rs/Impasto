@@ -33,6 +33,8 @@ fn two_images() -> LayerTree {
             h: 32.,
             source: Arc::from(uri),
             mode: ContentMode::Fit,
+            natural_size: None,
+            tint: None,
             required: false,
         })
         .collect();

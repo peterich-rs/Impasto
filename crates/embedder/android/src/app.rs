@@ -11,6 +11,7 @@ use embedder::{
     Boot, BootError, Command, FrameRateHint, Launch, NativePtr, Services, SessionError, SurfaceId,
     SurfaceTarget, Vsync,
 };
+use engine::scene::PathVerb;
 use engine::session::{InputEvent as EditEvent, Key, Metrics};
 use jni::Env;
 use jni::objects::{Global, JObject, JString};
@@ -158,7 +159,7 @@ impl Bridge {
                 )?
                 .l()?;
             if !value.is_null() {
-                let string = unsafe { JString::from_raw(env, value.as_raw()) };
+                let string = env.cast_local::<JString>(value)?;
                 copied = string.try_to_string(env)?;
             }
             Ok(())
@@ -172,11 +173,7 @@ impl Bridge {
         placements: &[engine::tree::PlatformViewPlacement],
     ) {
         self.call(|env, view| {
-            use jni::objects::{JFloatArray, JLongArray, JObjectArray, JValue};
-            let placements: Vec<_> = placements
-                .iter()
-                .filter(|slot| slot.supports_rectangular_overlay())
-                .collect();
+            use jni::objects::{JFloatArray, JIntArray, JLongArray, JObjectArray, JValue};
             let count = placements.len();
             let ids = JLongArray::new(env, count)?;
             let id_values: Vec<jlong> = placements
@@ -186,25 +183,80 @@ impl Bridge {
             ids.set_region(env, 0, &id_values)?;
             let empty = env.new_string("")?;
             let kinds = JObjectArray::<JString>::new(env, count, &empty)?;
-            let geometry = JFloatArray::new(env, count * 8)?;
-            let mut rects = Vec::with_capacity(count * 8);
+            let geometry = JFloatArray::new(env, count * 18)?;
+            let mut rects = Vec::with_capacity(count * 18);
+            let mut occ_rects = Vec::new();
+            let mut occ_counts = Vec::with_capacity(count);
+            let mut clip_data = Vec::new();
+            let mut clip_counts = Vec::with_capacity(count);
             for (index, slot) in placements.iter().enumerate() {
                 let kind = env.new_string(slot.kind.as_ref())?;
                 kinds.set_element(env, index, &kind)?;
                 for rect in [slot.rect, slot.clip] {
                     rects.extend([rect.x, rect.y, rect.w, rect.h]);
                 }
+                rects.extend([slot.geometry.width, slot.geometry.height]);
+                rects.extend(slot.geometry.transform);
+                rects.push(if slot.supports_rounded_overlay() {
+                    1.0
+                } else {
+                    0.0
+                });
+                rects.push(if slot.interactive { 1.0 } else { 0.0 });
+                clip_counts.push(i32::try_from(slot.geometry.clips.len()).unwrap_or(i32::MAX));
+                for clip in &slot.geometry.clips {
+                    clip_data.extend([clip.width, clip.height, clip.radius]);
+                    clip_data.extend(clip.transform);
+                    let path = clip.path.as_deref().unwrap_or_default();
+                    clip_data.push(path.len() as f32);
+                    for verb in path {
+                        clip_data.extend(match *verb {
+                            PathVerb::Move(x, y) => [0.0, x, y, 0.0, 0.0, 0.0, 0.0],
+                            PathVerb::Line(x, y) => [1.0, x, y, 0.0, 0.0, 0.0, 0.0],
+                            PathVerb::Quad(ax, ay, bx, by) => [2.0, ax, ay, bx, by, 0.0, 0.0],
+                            PathVerb::Cubic(ax, ay, bx, by, cx, cy) => {
+                                [3.0, ax, ay, bx, by, cx, cy]
+                            }
+                            PathVerb::Close => [4.0; 7],
+                        });
+                    }
+                }
+                let occ_len = i32::try_from(slot.input_occluders.len()).unwrap_or(i32::MAX);
+                occ_counts.push(occ_len);
+                for rect in &slot.input_occluders {
+                    occ_rects.extend([rect.x, rect.y, rect.w, rect.h]);
+                }
             }
             geometry.set_region(env, 0, &rects)?;
+            let occluders = JFloatArray::new(env, occ_rects.len())?;
+            if !occ_rects.is_empty() {
+                occluders.set_region(env, 0, &occ_rects)?;
+            }
+            let occluder_counts = JIntArray::new(env, occ_counts.len())?;
+            if !occ_counts.is_empty() {
+                occluder_counts.set_region(env, 0, &occ_counts)?;
+            }
+            let clips = JFloatArray::new(env, clip_data.len())?;
+            if !clip_data.is_empty() {
+                clips.set_region(env, 0, &clip_data)?;
+            }
+            let clip_counts_array = JIntArray::new(env, clip_counts.len())?;
+            if !clip_counts.is_empty() {
+                clip_counts_array.set_region(env, 0, &clip_counts)?;
+            }
             env.call_method(
                 view,
                 jni::jni_str!("placePlatformViews"),
-                jni::jni_sig!("(J[J[Ljava/lang/String;[F)V"),
+                jni::jni_sig!("(J[J[Ljava/lang/String;[F[F[I[F[I)V"),
                 &[
                     JValue::Long(surface.0 as jlong),
                     JValue::Object(ids.as_ref()),
                     JValue::Object(kinds.as_ref()),
                     JValue::Object(geometry.as_ref()),
+                    JValue::Object(occluders.as_ref()),
+                    JValue::Object(occluder_counts.as_ref()),
+                    JValue::Object(clips.as_ref()),
+                    JValue::Object(clip_counts_array.as_ref()),
                 ],
             )?;
             Ok(())
@@ -318,9 +370,10 @@ impl Bridge {
             env.call_method(
                 view,
                 jni::jni_str!("applyIme"),
-                jni::jni_sig!("(ILjava/lang/String;IIIIFFFFII)V"),
+                jni::jni_sig!("(IJLjava/lang/String;IIIIFFFFII)V"),
                 &[
                     jni::objects::JValue::Int(call.op),
+                    jni::objects::JValue::Long(jlong::from_ne_bytes(call.client.to_ne_bytes())),
                     jni::objects::JValue::Object(&text),
                     jni::objects::JValue::Int(call.sel_start),
                     jni::objects::JValue::Int(call.sel_end),
@@ -341,6 +394,7 @@ impl Bridge {
 
 struct ImeCall {
     op: i32,
+    client: u64,
     text: String,
     sel_start: i32,
     sel_end: i32,
@@ -362,6 +416,7 @@ impl ImeCall {
         };
         Self {
             op,
+            client: state.client,
             text: state.text.clone(),
             sel_start: state.selection.start as i32,
             sel_end: state.selection.end as i32,
@@ -371,7 +426,7 @@ impl ImeCall {
             caret_y: state.caret.y,
             caret_w: state.caret.w,
             caret_h: state.caret.h,
-            input_type: input_type(state.keyboard),
+            input_type: configured_input_type(state.keyboard, state.options),
             ime_action: ime_action(state.action),
         }
     }
@@ -379,6 +434,7 @@ impl ImeCall {
     fn hide() -> Self {
         Self {
             op: IME_HIDE,
+            client: 0,
             text: String::new(),
             sel_start: 0,
             sel_end: 0,
@@ -487,6 +543,33 @@ impl Services for Shared {
         self.0.place_platform_views(surface, placements);
     }
 
+    fn platform_view_capabilities_fn(&self) -> Option<engine::session::PlatformViewCapabilitiesFn> {
+        let bridge = Arc::downgrade(&self.0);
+        Some(Arc::new(move |kind| {
+            let mut composited = false;
+            if let Some(bridge) = bridge.upgrade() {
+                bridge.call(|env, view| {
+                    let kind = env.new_string(kind)?;
+                    composited = env
+                        .call_method(
+                            view,
+                            jni::jni_str!("canSceneComposite"),
+                            jni::jni_sig!("(Ljava/lang/String;)Z"),
+                            &[jni::objects::JValue::Object(kind.as_ref())],
+                        )?
+                        .z()?;
+                    Ok(())
+                });
+            }
+            engine::session::PlatformViewCapabilities {
+                rect_overlay: true,
+                scene_composited: composited,
+                accessible: true,
+                interactive: true,
+            }
+        }))
+    }
+
     fn request_exit(&self) {
         self.0.finish();
     }
@@ -545,6 +628,8 @@ struct Ui {
     client: Client,
     pending_user: Option<String>,
     ime_client: bool,
+    editing_client: u64,
+    edit_sequence: u64,
     ime_bottom: i32,
 }
 
@@ -557,6 +642,8 @@ impl Ui {
             client: Client::new(),
             pending_user: None,
             ime_client: false,
+            editing_client: 0,
+            edit_sequence: 0,
             ime_bottom: 0,
         }
     }
@@ -648,31 +735,64 @@ fn edit_event(edit: Edit, shift: bool) -> Option<EditEvent> {
 }
 
 fn input_type(keyboard: engine::session::KeyboardType) -> i32 {
+    configured_input_type(
+        keyboard,
+        engine::session::ImeOptions::for_keyboard(keyboard),
+    )
+}
+
+fn configured_input_type(
+    keyboard: engine::session::KeyboardType,
+    options: engine::session::ImeOptions,
+) -> i32 {
+    use engine::session::{AutoCapitalize, KeyboardType};
     const CLASS_TEXT: i32 = 1;
     const CLASS_NUMBER: i32 = 2;
     const CLASS_PHONE: i32 = 3;
+    const FLAG_DECIMAL: i32 = 0x2000;
     const VARIATION_URI: i32 = 0x10;
     const VARIATION_EMAIL: i32 = 0x20;
     const VARIATION_PERSON_NAME: i32 = 0x60;
     const VARIATION_PASSWORD: i32 = 0x80;
+    const FLAG_CAP_CHARACTERS: i32 = 0x1000;
     const FLAG_CAP_WORDS: i32 = 0x2000;
+    const FLAG_CAP_SENTENCES: i32 = 0x4000;
     const FLAG_AUTO_CORRECT: i32 = 0x8000;
     const FLAG_MULTI_LINE: i32 = 0x20000;
     const FLAG_NO_SUGGESTIONS: i32 = 0x80000;
-    match keyboard {
-        engine::session::KeyboardType::Text => CLASS_TEXT | FLAG_AUTO_CORRECT,
-        engine::session::KeyboardType::Multiline => {
-            CLASS_TEXT | FLAG_MULTI_LINE | FLAG_AUTO_CORRECT
+
+    let variation = if options.secure {
+        VARIATION_PASSWORD
+    } else {
+        match keyboard {
+            KeyboardType::Number => return CLASS_NUMBER,
+            KeyboardType::Decimal => return CLASS_NUMBER | FLAG_DECIMAL,
+            KeyboardType::Phone => return CLASS_PHONE,
+            KeyboardType::Email => VARIATION_EMAIL,
+            KeyboardType::Url => VARIATION_URI,
+            KeyboardType::Name => VARIATION_PERSON_NAME,
+            _ => 0,
         }
-        engine::session::KeyboardType::Number => CLASS_NUMBER,
-        engine::session::KeyboardType::Phone => CLASS_PHONE,
-        engine::session::KeyboardType::Email => CLASS_TEXT | VARIATION_EMAIL,
-        engine::session::KeyboardType::Url => CLASS_TEXT | VARIATION_URI,
-        engine::session::KeyboardType::Name => CLASS_TEXT | VARIATION_PERSON_NAME | FLAG_CAP_WORDS,
-        engine::session::KeyboardType::Password => {
-            CLASS_TEXT | VARIATION_PASSWORD | FLAG_NO_SUGGESTIONS
-        }
+    };
+    let mut flags = CLASS_TEXT | variation;
+    if options.multiline {
+        flags |= FLAG_MULTI_LINE;
     }
+    if options.secure {
+        return flags | FLAG_NO_SUGGESTIONS;
+    }
+    if options.autocorrect && options.spellcheck {
+        flags |= FLAG_AUTO_CORRECT;
+    } else if !options.spellcheck {
+        flags |= FLAG_NO_SUGGESTIONS;
+    }
+    flags
+        | match options.autocapitalize {
+            AutoCapitalize::None => 0,
+            AutoCapitalize::Words => FLAG_CAP_WORDS,
+            AutoCapitalize::Sentences => FLAG_CAP_SENTENCES,
+            AutoCapitalize::Characters => FLAG_CAP_CHARACTERS,
+        }
 }
 
 fn ime_action(action: engine::session::TextInputAction) -> i32 {
@@ -730,7 +850,7 @@ fn cache_log_dir(env: &mut Env, view: &JObject<'_>) -> Option<std::path::PathBuf
         .ok()?
         .l()
         .ok()?;
-    let string = unsafe { JString::from_raw(env, path.as_raw()) };
+    let string = env.cast_local::<JString>(path).ok()?;
     let text = string.try_to_string(env).ok()?;
     Some(std::path::PathBuf::from(text.as_str()).join("logs"))
 }
@@ -1260,13 +1380,27 @@ impl embedder::ImageDecoder for AssetDecoder {
         scale_bucket: u8,
         target: Option<embedder::DecodeTarget>,
     ) -> Result<embedder::ImageHandle, embedder::ImageError> {
+        match self.load_asset_bytes(source, scale_bucket) {
+            Some(Ok(bytes)) => self.decode_bytes_sized(source, &bytes, target),
+            Some(Err(err)) => Err(err),
+            None => Err(embedder::ImageError::Missing),
+        }
+    }
+
+    fn load_asset_bytes(
+        &self,
+        source: &str,
+        scale_bucket: u8,
+    ) -> Option<Result<Arc<[u8]>, embedder::ImageError>> {
         for relative in embedder::asset_image_candidates(source, scale_bucket) {
             #[cfg(debug_assertions)]
             match embedder::dev_channel::asset_override(&relative) {
                 embedder::dev_channel::AssetOverride::File(path) => {
-                    let bytes = std::fs::read(path)
-                        .map_err(|error| embedder::ImageError::Failed(error.to_string()))?;
-                    return self.decode_bytes_sized(source, &bytes, target);
+                    return Some(
+                        std::fs::read(path)
+                            .map(Arc::from)
+                            .map_err(|error| embedder::ImageError::Failed(error.to_string())),
+                    );
                 }
                 embedder::dev_channel::AssetOverride::Removed => continue,
                 embedder::dev_channel::AssetOverride::Packaged => {}
@@ -1275,10 +1409,10 @@ impl embedder::ImageDecoder for AssetDecoder {
                 continue;
             };
             if let Ok(bytes) = load_asset(&self.assets, &path) {
-                return self.decode_bytes_sized(source, &bytes, target);
+                return Some(Ok(Arc::from(bytes)));
             }
         }
-        Err(embedder::ImageError::Missing)
+        None
     }
 
     fn decode_bytes(
@@ -1295,28 +1429,28 @@ impl embedder::ImageDecoder for AssetDecoder {
         bytes: &[u8],
         target: Option<embedder::DecodeTarget>,
     ) -> Result<embedder::ImageHandle, embedder::ImageError> {
-        match decode::decode_rgba(bytes, target) {
-            Ok(rgba) => Ok(image_handle(source, rgba.width, rgba.height, rgba.pixels)),
-            Err(message) => Err(embedder::ImageError::Failed(message)),
-        }
+        let rgba = decode::decode_rgba(bytes, target)?;
+        Ok(image_handle(source, rgba))
     }
 }
 
-fn image_handle(source: &str, width: u32, height: u32, pixels: Vec<u8>) -> embedder::ImageHandle {
+fn image_handle(source: &str, rgba: decode::Rgba) -> embedder::ImageHandle {
     embedder::ImageHandle {
         geometry: Default::default(),
         source: Arc::from(source),
         generation: 0,
-        size: [width, height],
-        pixels: Arc::from(pixels),
+        size: [rgba.width, rgba.height],
+        original_size: rgba.original_size,
+        animated: false,
+        pixels: Arc::from(rgba.pixels),
         gpu: None,
     }
 }
 
 #[cfg(test)]
 mod ime_map {
-    use super::{ime_action, input_type};
-    use engine::session::{KeyboardType, TextInputAction};
+    use super::{configured_input_type, ime_action, input_type};
+    use engine::session::{ImeOptions, KeyboardType, TextInputAction};
 
     #[test]
     fn action_ordinals_match_android_ime_action() {
@@ -1345,7 +1479,13 @@ mod ime_map {
             input_type(KeyboardType::Text)
         );
         assert_ne!(
-            input_type(KeyboardType::Multiline),
+            configured_input_type(
+                KeyboardType::Text,
+                ImeOptions {
+                    multiline: true,
+                    ..ImeOptions::for_keyboard(KeyboardType::Text)
+                }
+            ),
             input_type(KeyboardType::Text)
         );
     }

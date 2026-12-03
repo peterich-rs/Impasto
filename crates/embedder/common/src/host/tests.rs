@@ -238,6 +238,10 @@ impl TestHarness {
             latest: None,
             aliases,
             image_requirements: Arc::default(),
+            image_observations: Default::default(),
+            image_status_dirty: false,
+            next_cache_clear_id: 0,
+            pending_cache_clears: Default::default(),
             input: crate::input::Input::new(),
             scheduler: FrameScheduler::new(),
             vsync: Arc::clone(&vsync) as Arc<dyn Vsync>,
@@ -257,6 +261,7 @@ impl TestHarness {
             telemetry: None,
             #[cfg(any(debug_assertions, feature = "devtools-server"))]
             _remote: None,
+            image_service: None,
             gpu_poll: false,
             semantics: None,
             semantics_enabled: true,
@@ -547,6 +552,8 @@ fn memory_warning_drops_installed_list_and_trims_images() {
             source: Arc::from("asset:logo"),
             generation: request.generation,
             size: [1, 1],
+            original_size: [1, 1],
+            animated: false,
             pixels: Arc::from([0u8, 0, 0, 0]),
             gpu: None,
         }));
