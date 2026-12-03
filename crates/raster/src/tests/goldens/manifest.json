@@ -128,7 +128,7 @@
     "sheet_inline_objects": {
       "dpr": 1.0,
       "height": 120,
-      "sha256": "d7fa7109b5fcd5ce2b176f5cef0976be30b6c63bf467738b0f8032a40cee00a5",
+      "sha256": "40720a6cafff13f66d40cfbcdfed33a2a0b394abcad05b8a7f809ea9fbe568e7",
       "thresholds": {
         "edge_outlier_ratio": 0.001,
         "edge_tol": 6,

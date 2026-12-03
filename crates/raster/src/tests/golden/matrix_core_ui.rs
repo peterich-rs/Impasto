@@ -327,6 +327,10 @@ fn positioned_text(
     command
 }
 
+/// Noto Sans Arabic subset for أسعار. Roboto has no Arabic, and host
+/// fallbacks are not stable across the machines that capture this sheet.
+const ARABIC_FIXTURE: &[u8] = include_bytes!("../fixtures/arabic-fixture.ttf");
+
 #[test]
 fn matrix_inline_objects() {
     use std::sync::Arc;
@@ -342,6 +346,10 @@ fn matrix_inline_objects() {
             tiles: &["baseline_and_wrap", "bidi_middle", "ellipsis"],
         },
         |index, shaper| {
+            assert!(
+                shaper.register("SansCJK", ARABIC_FIXTURE),
+                "arabic fixture is not a font"
+            );
             let text = if index == 1 {
                 "أسعار \u{fffc} Quote \u{fffc} 123.45"
             } else {
@@ -372,6 +380,29 @@ fn matrix_inline_objects() {
                 })
                 .collect();
             let metrics = shaper.metrics(&key);
+            let library = shaper.library();
+            let shaped = metrics.shaped.as_ref().expect("glyphs");
+            let bundled = |face: &engine::scene::FontFaceId| {
+                library
+                    .with_face(face, |bytes, _| {
+                        bytes == ARABIC_FIXTURE || bytes == super::super::ROBOTO
+                    })
+                    .unwrap_or(false)
+            };
+            assert!(
+                shaped.runs.iter().all(|run| bundled(&run.face)),
+                "a run used a host fallback font"
+            );
+            if index == 1 {
+                assert!(
+                    shaped.runs.iter().any(|run| {
+                        library
+                            .with_face(&run.face, |bytes, _| bytes == ARABIC_FIXTURE)
+                            .unwrap_or(false)
+                    }),
+                    "arabic text did not use the bundled face"
+                );
+            }
             let visible: Vec<_> = metrics
                 .inline_placements
                 .iter()
