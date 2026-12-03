@@ -37,6 +37,7 @@ struct CompositionTest {
     {
       let rect = ImpastoPlatformRect(x: x, y: y, w: 100, h: 70)
       let matrix: [CGFloat] = [1, 0, 0, 1, x, y]
+      let occluder = ImpastoPlatformRect(x: x + 30, y: y + 10, w: 25, h: 30)
       return ImpastoPlatformViewPlacement(
         id: id, kind: kind, rect: rect, clip: rect,
         geometry: ImpastoPlatformGeometry(
@@ -44,7 +45,9 @@ struct CompositionTest {
           clips: [
             ImpastoPlatformClip(width: 100, height: 70, radius: 9, transform: matrix, path: nil)
           ]),
-        occluders: covered ? [ImpastoPlatformRect(x: x + 30, y: y + 10, w: 25, h: 30)] : [])
+        occluders: covered ? [occluder] : [],
+        inputOccluders: covered ? [occluder] : [],
+        interactive: true)
     }
 
     for step in 0..<3 {
