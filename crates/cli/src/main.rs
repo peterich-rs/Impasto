@@ -3,6 +3,7 @@
 mod analyze;
 mod android_watch;
 mod app;
+mod branding;
 mod build;
 mod clean;
 mod create;
@@ -41,6 +42,9 @@ struct Cli {
     /// Project directory containing app.toml.
     #[arg(long, global = true)]
     project: Option<PathBuf>,
+    /// Select a named configuration from [flavors] in app.toml.
+    #[arg(long, global = true, value_name = "NAME")]
+    flavor: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -58,6 +62,8 @@ enum Command {
         /// Platform projects to generate for a plugin.
         #[arg(long, value_delimiter = ',', requires = "plugin")]
         platforms: Vec<String>,
+        #[arg(long, value_enum, conflicts_with = "plugin")]
+        template: Option<create::TemplateKind>,
     },
     /// Add an application-local Rust crate.
     InitRust,
@@ -87,6 +93,8 @@ enum Command {
         /// Open Impasto DevTools attached to the launched debug app.
         #[arg(long, conflicts_with = "release")]
         devtools: bool,
+        #[arg(long = "define", value_name = "KEY=JS_EXPR")]
+        defines: Vec<String>,
     },
     /// List macOS, Android, and iOS development targets.
     Devices,
@@ -120,6 +128,8 @@ enum Command {
         release: bool,
         #[arg(long)]
         verbose: bool,
+        #[arg(long = "define", value_name = "KEY=JS_EXPR")]
+        defines: Vec<String>,
     },
     /// Link a standalone TSX or JavaScript entry to an ES module.
     Pack {
@@ -147,6 +157,9 @@ enum Command {
         /// Check the TypeScript fixture against the runtime's standard declarations.
         #[arg(long, conflicts_with_all = ["platform", "all_targets", "deny_warnings"])]
         standard: bool,
+        /// Type-check the framework public exports and consumer contracts.
+        #[arg(long, conflicts_with_all = ["platform", "all_targets", "deny_warnings", "standard"])]
+        framework: bool,
         /// Check each target declared by the project.
         #[arg(long, conflicts_with = "platform")]
         all_targets: bool,
@@ -159,6 +172,12 @@ enum Command {
         package: String,
         #[arg(long)]
         rust: bool,
+        #[arg(long, conflicts_with_all = ["git", "rust"])]
+        path: Option<PathBuf>,
+        #[arg(long, requires = "tag", conflicts_with = "rust")]
+        git: Option<String>,
+        #[arg(long, requires = "git")]
+        tag: Option<String>,
     },
     /// Remove an explicitly declared package and refresh generated glue.
     Remove { package: String },
@@ -230,6 +249,24 @@ enum PackagesCommand {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.flavor.is_some()
+        && !matches!(
+            cli.command,
+            Command::Run { .. }
+                | Command::Build { .. }
+                | Command::Pack { .. }
+                | Command::Sync { .. }
+                | Command::Analyze {
+                    standard: false,
+                    framework: false,
+                    ..
+                }
+        )
+    {
+        return finish(Err(anyhow::anyhow!(
+            "--flavor 适用于 run、build、pack、sync 和 analyze"
+        )));
+    }
     if let Some(project) = cli.project
         && let Err(error) = std::env::set_current_dir(&project)
     {
@@ -244,10 +281,15 @@ fn main() -> ExitCode {
             with_rust,
             plugin,
             platforms,
+            template,
         } => finish(if plugin {
             create::plugin(&name, &platforms)
         } else {
-            create::create(&name, with_rust)
+            create::create(
+                &name,
+                with_rust,
+                template.unwrap_or(create::TemplateKind::Tabs),
+            )
         }),
         Command::InitRust => finish(create::init_rust()),
         Command::Run {
@@ -258,15 +300,20 @@ fn main() -> ExitCode {
             trace,
             no_watch,
             devtools,
+            defines,
             watch: _,
-        } => finish(run::run(run::RunOptions {
-            device,
-            release,
-            verbose,
-            trace,
-            no_watch,
-            devtools,
-        })),
+        } => finish(run::run(
+            run::RunOptions {
+                device,
+                release,
+                verbose,
+                trace,
+                no_watch,
+                devtools,
+                defines,
+            },
+            cli.flavor.as_deref(),
+        )),
         Command::Devices => {
             devices::run();
             ExitCode::SUCCESS
@@ -286,57 +333,84 @@ fn main() -> ExitCode {
             debug,
             release: _,
             verbose,
-        } => finish(build::build(
-            &target,
-            platform.as_deref(),
-            build::BuildOptions {
-                hot: None,
-                debug,
-                verbose,
-                trace: false,
-            },
-            ios_simulator,
-            export_options.as_deref(),
-            installed_manifest.as_deref(),
-            size::Request {
-                summary: analyze_size,
-                path: size_json.as_deref(),
-            },
-        )),
+            defines,
+        } => finish(build::pack_defines(&defines).and_then(|defines| {
+            let app = app::App::current_flavor(cli.flavor.as_deref())?;
+            build::build(
+                &app,
+                build::BuildOptions {
+                    hot: None,
+                    debug,
+                    verbose,
+                    trace: false,
+                    defines,
+                },
+                build::BuildTarget {
+                    name: &target,
+                    platform: platform.as_deref(),
+                    ios_simulator,
+                    export_options: export_options.as_deref(),
+                    installed_manifest: installed_manifest.as_deref(),
+                    size_request: size::Request {
+                        summary: analyze_size,
+                        path: size_json.as_deref(),
+                    },
+                },
+            )
+        })),
         Command::Pack {
             entry,
             output,
             release,
             defines,
-        } => finish(build::pack(
-            &entry,
-            &output,
-            &build::BuildOptions {
-                hot: None,
-                debug: !release,
-                verbose: false,
-                trace: false,
-            },
-            &defines,
-        )),
-        Command::Sync { platform } => finish(sync::run(platform.as_deref())),
+        } => finish(build::pack_defines(&defines).and_then(|defines| {
+            build::pack(
+                &entry,
+                &output,
+                &build::BuildOptions {
+                    hot: None,
+                    debug: !release,
+                    verbose: false,
+                    trace: false,
+                    defines,
+                },
+                cli.flavor.as_deref(),
+            )
+        })),
+        Command::Sync { platform } => finish(sync::run(platform.as_deref(), cli.flavor.as_deref())),
         Command::Analyze {
             platform,
             tsc,
             standard,
+            framework,
             all_targets,
             deny_warnings,
         } => finish(if standard {
             analyze::standard(tsc.as_deref())
+        } else if framework {
+            analyze::framework(tsc.as_deref())
         } else {
             analyze::analyze(
                 platform.as_deref(),
                 tsc.as_deref(),
                 all_targets,
                 deny_warnings,
+                cli.flavor.as_deref(),
             )
         }),
-        Command::Add { package, rust } => finish(packages::add(&package, rust)),
+        Command::Add {
+            package,
+            rust,
+            path,
+            git,
+            tag,
+        } => finish(if let Some(path) = path.as_deref() {
+            packages::add_source(&package, packages::Source::Path(path))
+        } else if let Some((url, tag)) = git.as_deref().zip(tag.as_deref()) {
+            packages::add_source(&package, packages::Source::Git { url, tag })
+        } else {
+            packages::add(&package, rust)
+        }),
         Command::Remove { package } => finish(packages::remove(&package)),
         Command::Update { package, tag } => {
             finish(packages::update(package.as_deref(), tag.as_deref()))

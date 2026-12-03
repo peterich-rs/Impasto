@@ -53,37 +53,6 @@ impl SymbolTable {
                 .collect(),
         )
     }
-
-    /// Encodes the map and names for the lightweight browser client.
-    pub fn browser_index(&self) -> Result<Vec<u8>> {
-        let index = self
-            .0
-            .iter()
-            .map(|(name, (map, names))| {
-                let mappings = map
-                    .get_tokens()
-                    .map(|token| {
-                        [
-                            token.get_dst_line(),
-                            token.get_dst_col(),
-                            token.get_source_id().unwrap_or(u32::MAX),
-                            token.get_src_line(),
-                            token.get_src_col(),
-                        ]
-                    })
-                    .collect::<Vec<_>>();
-                (
-                    name,
-                    (
-                        map.get_sources().collect::<Vec<_>>(),
-                        mappings,
-                        &names.functions,
-                    ),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        Ok(serde_json::to_vec(&index)?)
-    }
 }
 
 /// A borrowed lookup index for an open symbol table.

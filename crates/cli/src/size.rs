@@ -18,6 +18,7 @@ impl Request<'_> {
 pub(crate) struct Output<'a> {
     pub request: Request<'a>,
     pub app: &'a Path,
+    pub assets: &'a Path,
 }
 
 #[derive(Serialize)]
@@ -115,7 +116,11 @@ pub(crate) fn write(
     sizes: &BTreeMap<String, usize>,
 ) -> Result<()> {
     let framework = crate::toolchain::framework()?;
-    let Output { request, app } = output;
+    let Output {
+        request,
+        app,
+        assets: assets_dir,
+    } = output;
     let mut chunks = BTreeMap::from([(
         "app.js",
         chunk(
@@ -196,7 +201,7 @@ pub(crate) fn write(
         module.amortized_pool_bytes = amortized.get(module.path).copied().unwrap_or(0);
     }
     let mut assets = crate::watch::Snapshot::new();
-    crate::watch::scan(&app.join("assets"), &mut assets)?;
+    crate::watch::scan(assets_dir, &mut assets)?;
     let assets = assets
         .iter()
         .filter_map(|(path, (_, size))| Some((path.strip_prefix(app).ok()?, size)))

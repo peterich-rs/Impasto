@@ -3,42 +3,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clap::Args;
 use devtools_protocol::{DeviceKind, DeviceSessionEntry, LocalSessionEntry};
 
 #[derive(Args)]
 pub(crate) struct Options {
-    /// Generate the legacy standalone HTML client.
-    #[arg(long)]
-    html: bool,
     /// Local process ID, android:<serial>, or ios:<UDID>.
     #[arg(long)]
     attach: Option<String>,
-    /// Port configured on the target app.
-    #[arg(long, default_value_t = 8765, value_parser = clap::value_parser!(u16).range(1..))]
-    port: u16,
     /// android, an Android serial, or ios:<USB UDID>. Omit for desktop and iOS Simulator.
     #[arg(short = 'd', long)]
     device: Option<String>,
-    /// Local forwarded port. Android otherwise requests an available port.
-    #[arg(long, requires = "device", value_parser = clap::value_parser!(u16).range(1..))]
-    local_port: Option<u16>,
-    /// Path for the standalone HTML client.
-    #[arg(long)]
-    client: Option<PathBuf>,
-    /// Directory containing bundler.js and bundler_bg.wasm from wasm-bindgen --target web.
-    #[arg(long)]
-    compiler: Option<PathBuf>,
-    /// Release symbol sidecar used to resolve captured JavaScript frames.
-    #[arg(long)]
-    symbols: Option<PathBuf>,
-    /// Local app root for Inspector source links.
-    #[arg(long)]
-    source_root: Option<PathBuf>,
-    /// Editor to open when an Inspector source link is followed.
-    #[arg(long, default_value = "vscode", value_parser = ["vscode", "cursor", "zed"])]
-    editor: String,
 }
 
 pub(crate) fn config() -> Result<Option<(u16, String)>> {
@@ -223,9 +198,7 @@ fn read_registration<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
 
 pub(crate) fn launch_native(attach: Option<&str>) -> Result<()> {
     if !cfg!(target_os = "macos") {
-        bail!(
-            "The Impasto DevTools desktop app requires macOS. Use --html for the browser client."
-        );
+        bail!("The Impasto DevTools desktop app requires macOS.");
     }
     if attach.is_none() {
         // Prune stale records before the client presents its target list.
@@ -251,6 +224,7 @@ pub(crate) fn launch_native(attach: Option<&str>) -> Result<()> {
                     hot: None,
                     verbose: false,
                     trace: false,
+                    defines: Default::default(),
                 },
             )?
             .path
@@ -311,180 +285,18 @@ pub(crate) fn android_serial() -> Result<String> {
     Ok(serial)
 }
 
-enum Tunnel {
-    Ios(std::process::Child),
-    Android { serial: Option<String>, port: u16 },
-}
-
-fn adb(serial: Option<&str>) -> Command {
-    let mut adb = Command::new("adb");
-    if let Some(serial) = serial {
-        adb.args(["-s", serial]);
-    }
-    adb
-}
-
-impl Drop for Tunnel {
-    fn drop(&mut self) {
-        match self {
-            Self::Ios(child) => {
-                let _ = child.kill();
-                let _ = child.wait();
+pub(crate) fn run(options: Options) -> Result<()> {
+    let device = if options.attach.is_none() {
+        match options.device.as_deref() {
+            Some("android") => Some(format!("android:{}", android_serial()?)),
+            Some(device) if device.starts_with("ios:") || device.starts_with("android:") => {
+                Some(device.to_owned())
             }
-            Self::Android { serial, port } => {
-                let _ = adb(serial.as_deref())
-                    .args(["forward", "--remove", &format!("tcp:{port}")])
-                    .status();
-            }
+            Some(device) => Some(format!("android:{device}")),
+            None => None,
         }
-    }
-}
-
-fn forward(options: &Options) -> Result<(u16, Option<Tunnel>)> {
-    let Some(device) = options.device.as_deref() else {
-        return Ok((options.port, None));
-    };
-    if let Some(udid) = device.strip_prefix("ios:") {
-        if udid.is_empty() {
-            bail!("Expected ios:<USB UDID>");
-        }
-        let port = options.local_port.unwrap_or(options.port);
-        let child = Command::new("iproxy")
-            .args(["-s", "127.0.0.1", "-u", udid])
-            .arg(format!("{port}:{}", options.port))
-            .spawn()
-            .context("Start iproxy from libusbmuxd")?;
-        return Ok((port, Some(Tunnel::Ios(child))));
-    }
-    let serial = (device != "android").then(|| device.to_owned());
-    let port = options.local_port.unwrap_or(0);
-    let output = adb(serial.as_deref())
-        .args([
-            "forward",
-            "--no-rebind",
-            &format!("tcp:{port}"),
-            &format!("tcp:{}", options.port),
-        ])
-        .output()
-        .context("Start adb forward")?;
-    if !output.status.success() {
-        bail!(
-            "adb forward failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    let port = if port == 0 {
-        std::str::from_utf8(&output.stdout)?.trim().parse()?
     } else {
-        port
+        None
     };
-    Ok((port, Some(Tunnel::Android { serial, port })))
-}
-
-pub(crate) fn run(mut options: Options) -> Result<()> {
-    if !options.html {
-        let device = if options.attach.is_none() {
-            match options.device.as_deref() {
-                Some("android") => Some(format!("android:{}", android_serial()?)),
-                Some(device) if device.starts_with("ios:") || device.starts_with("android:") => {
-                    Some(device.to_owned())
-                }
-                Some(device) => Some(format!("android:{device}")),
-                None => None,
-            }
-        } else {
-            None
-        };
-        return launch_native(options.attach.as_deref().or(device.as_deref()));
-    }
-    if let Some(attach) = &options.attach {
-        if let Some((kind, serial)) = attach.split_once(':') {
-            let path = discovery_root()
-                .join("devices")
-                .join(device_filename(kind, serial)?);
-            let session: DeviceSessionEntry = read_registration(&path)?;
-            options.port = session.remote_port;
-            options.source_root = Some(session.project_root);
-            options.device = Some(match session.device_kind {
-                DeviceKind::Android => session.serial,
-                DeviceKind::Ios => format!("ios:{}", session.serial),
-            });
-            eprintln!("DevTools token is stored in {}", path.display());
-        } else {
-            let pid = attach
-                .parse::<u32>()
-                .context("expected a local session PID")?;
-            let session = local_sessions()?
-                .into_iter()
-                .find(|session| session.pid == pid)
-                .context("DevTools session is unavailable")?;
-            options.port = session.port;
-            options.source_root = session.project_root;
-            eprintln!(
-                "DevTools token is stored in {}",
-                discovery_root()
-                    .join("sessions")
-                    .join(format!("{pid}.json"))
-                    .display()
-            );
-        }
-    }
-
-    let project = options
-        .source_root
-        .clone()
-        .unwrap_or(std::env::current_dir()?);
-    let locations = STANDARD.encode(serde_json::to_vec(&serde_json::json!({
-        "project": project.canonicalize()?,
-        "framework": crate::toolchain::framework()?,
-        "editor": options.editor,
-    }))?);
-    let compiler = options
-        .compiler
-        .clone()
-        .or_else(|| {
-            crate::toolchain::distribution()
-                .map(|root| root.join("compiler"))
-                .filter(|path| path.join("bundler_bg.wasm").is_file())
-        })
-        .as_ref()
-        .map(|directory| -> Result<_> {
-            Ok((
-                STANDARD.encode(std::fs::read(directory.join("bundler.js"))?),
-                STANDARD.encode(std::fs::read(directory.join("bundler_bg.wasm"))?),
-            ))
-        })
-        .transpose()?
-        .unwrap_or_default();
-    let symbols = options
-        .symbols
-        .as_deref()
-        .map(crate::symbols::browser_index)
-        .transpose()?
-        .map(|index| STANDARD.encode(index))
-        .unwrap_or_default();
-    let (port, tunnel) = forward(&options)?;
-    let path = options.client.unwrap_or_else(|| {
-        std::env::temp_dir().join(format!("impasto-devtools-{}.html", std::process::id()))
-    });
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .with_context(|| format!("Create {}", path.display()))?
-        .write_all(
-            include_str!("devtools.html")
-                .replace("%%PORT%%", &port.to_string())
-                .replace("%%COMPILER_JS%%", &compiler.0)
-                .replace("%%COMPILER_WASM%%", &compiler.1)
-                .replace("%%SYMBOLS%%", &symbols)
-                .replace("%%SOURCE_ROOTS%%", &locations)
-                .as_bytes(),
-        )?;
-    println!("Open {} in a browser", path.canonicalize()?.display());
-    if tunnel.is_some() {
-        println!("Forwarding 127.0.0.1:{port}. Press Enter to close the tunnel.");
-        io::stdin().read_line(&mut String::new())?;
-    }
-    Ok(())
+    launch_native(options.attach.as_deref().or(device.as_deref()))
 }

@@ -49,19 +49,20 @@ pub(crate) struct IosConfig {
 }
 
 impl IosConfig {
+    pub(crate) fn device_families(&self) -> impl Iterator<Item = &'static str> + '_ {
+        let families: &[u8] = if self.device_families.is_empty() {
+            &[1, 2]
+        } else {
+            &self.device_families
+        };
+        families
+            .iter()
+            .map(|family| if *family == 1 { "iphone" } else { "ipad" })
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         crate::app::validate_entitlements("ios", &self.entitlements)?;
-        if let Some(id) = &self.bundle_id
-            && (!id.contains('.')
-                || !id.split('.').all(|part| {
-                    !part.is_empty()
-                        && part
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                }))
-        {
-            bail!("ios.bundle_id 需要以点分隔，只能包含 ASCII 字母、数字和连字符");
-        }
+        validate_bundle_id(self.bundle_id.as_deref()).context("验证 ios.bundle_id")?;
         if self.build_number == Some(0) {
             bail!("ios.build_number 必须大于零");
         }
@@ -142,6 +143,21 @@ impl IosConfig {
     }
 }
 
+pub(crate) fn validate_bundle_id(id: Option<&str>) -> Result<()> {
+    if let Some(id) = id
+        && (!id.contains('.')
+            || !id.split('.').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            }))
+    {
+        bail!("bundle_id 需要以点分隔，只能包含 ASCII 字母、数字和连字符");
+    }
+    Ok(())
+}
+
 fn associated_domain(domain: &str) -> bool {
     let Some((service, host)) = domain.split_once(':') else {
         return false;
@@ -208,15 +224,17 @@ fn build_artifact(
     platform: IosPlatform,
 ) -> Result<PlatformArtifact> {
     let prepared = prepare_application(app, options, platform)?;
-    let mut command = prepared.xcodebuild();
-    command.arg("build");
-    toolchain::run(command, "构建 iOS 应用")?;
     let application = prepared.path.join(format!(
         "xcode/Build/Products/{}-{}/Impasto.app",
         prepared.configuration,
         platform.sdk()
     ));
+    crate::branding::clean_product(&application)?;
+    let mut command = prepared.xcodebuild();
+    command.arg("build");
+    toolchain::run(command, "构建 iOS 应用")?;
     verify_application(&application, !options.debug)?;
+    crate::branding::verify_bundle_id(app, &application.join("Info.plist"), &bundle_id(app))?;
     if platform == IosPlatform::Device {
         verify_signature(&application)?;
     }
@@ -285,17 +303,13 @@ fn prepare_application(
     let (target, architecture) = platform.target()?;
     let profile = if options.debug { "debug" } else { "release" };
     let configuration = if options.debug { "Debug" } else { "Release" };
-    let base = app.root.join("build/ios");
+    let base = app.build_dir().join("ios");
     let path = base.join(platform.sdk()).join(profile);
     let lock = lock_directory(&path)?;
     let mut native = plugins::prepare(app, "ios", options.verbose)?;
-    verify_runner_privacy(
-        &app.root.join("ios/Runner/Info.plist"),
-        &native.inputs().usage_description_keys,
-    )?;
     let minimum = "15.0";
     let bundle = bundle_for_host(app, options, "ios", &path.join("bundle"), &mut native)?;
-    let rust_target_dir = toolchain::target_dir(&base.join("target"))?;
+    let rust_target_dir = toolchain::target_dir(&app.root.join("build/ios/target"))?;
     let archive_lock = lock_directory(&rust_target_dir.join(".impasto-ios"))?;
     let flags = build_rust(
         &native.workspace,
@@ -317,7 +331,7 @@ fn prepare_application(
     drop(archive_lock);
     let resources = path.join("resources");
     crate::build::stage_assets(app, &framework, &resources, &bundle, "ios", options.trace)?;
-    let glue = app.root.join(".impasto/darwin/ios");
+    let glue = app.generated_dir().join("darwin/ios");
     let sdk = platform.sdk();
     let settings = crate::build::darwin_settings(&library, &resources, &flags)?;
     let signing = app.ios.provisioning_profile.as_ref().map_or_else(
@@ -362,11 +376,18 @@ fn prepare_application(
         .iter()
         .flat_map(|project| project.background_modes.iter().cloned())
         .collect::<std::collections::BTreeSet<_>>();
-    let info_plist = if background_modes.is_empty() {
-        None
-    } else {
-        let source = app.root.join("ios/Runner/Info.plist");
-        let destination = path.join("PluginInfo.plist");
+    let source = app.root.join("ios/Runner/Info.plist");
+    let mut updates = plist::Dictionary::new();
+    updates.extend(
+        app.ios
+            .usage_descriptions
+            .iter()
+            .map(|(key, text)| (key.clone(), plist::Value::String(text.clone()))),
+    );
+    if let Some(urls) = configured_url_types(&source, &app.ios.url_schemes)? {
+        updates.insert("CFBundleURLTypes".to_owned(), plist::Value::Array(urls));
+    }
+    if !background_modes.is_empty() {
         let document = plist_json(&source)?;
         let configured = document.get("UIBackgroundModes");
         let mut modes = configured
@@ -384,27 +405,33 @@ fn prepare_application(
                 modes.push(Value::String(mode));
             }
         }
-        fs::copy(&source, &destination)?;
-        let mut update = Command::new("plutil");
-        update
-            .args([
-                if configured.is_some() {
-                    "-replace"
-                } else {
-                    "-insert"
-                },
-                "UIBackgroundModes",
-                "-json",
-            ])
-            .arg(serde_json::to_string(&modes)?)
-            .arg(&destination);
-        toolchain::run(update, "合并 iOS 插件后台模式")?;
-        Some(destination)
-    };
+        updates.insert(
+            "UIBackgroundModes".to_owned(),
+            plist::Value::Array(
+                modes
+                    .into_iter()
+                    .map(|mode| {
+                        mode.as_str()
+                            .map(|mode| plist::Value::String(mode.to_owned()))
+                            .context("UIBackgroundModes 必须是字符串数组")
+                    })
+                    .collect::<Result<_>>()?,
+            ),
+        );
+    }
+    let brand = crate::branding::ios(app, sdk, &resources)?;
+    crate::branding::record_product_files(&resources)?;
+    let info_plist =
+        crate::branding::write_info(&source, &path.join("Info.plist"), app, brand, updates)?;
+    verify_runner_privacy(
+        info_plist.as_deref().unwrap_or(&source),
+        &native.inputs().usage_description_keys,
+    )?;
     let plugin_manifest = manifest_snapshot(Some(&native))?;
+    let project = crate::sync::darwin_build_project(app, "ios", &path)?;
     Ok(PreparedApplication {
         path,
-        project: app.root.join("ios"),
+        project,
         framework,
         configuration,
         platform,
@@ -643,9 +670,9 @@ pub(crate) fn write_privacy_manifest(
     Ok(())
 }
 
-fn write_entitlements(project: &Path, config: &IosConfig) -> Result<&'static str> {
+fn write_entitlements(project: &Path, config: &IosConfig) -> Result<String> {
     if config.associated_domains.is_empty() && config.entitlements.is_empty() {
-        return Ok("");
+        return Ok(String::new());
     }
     let domains = config
         .associated_domains
@@ -662,7 +689,10 @@ fn write_entitlements(project: &Path, config: &IosConfig) -> Result<&'static str
         entries.push_str(&format!("<key>{key}</key><{enabled}/>"));
     }
     fs::write(project.join("Impasto.entitlements"), plist_xml(&entries))?;
-    Ok("CODE_SIGN_ENTITLEMENTS = $(SRCROOT)/../.impasto/darwin/ios/Impasto.entitlements\n")
+    Ok(format!(
+        "CODE_SIGN_ENTITLEMENTS = \"{}\"\n",
+        project.join("Impasto.entitlements").display()
+    ))
 }
 
 pub(crate) fn plist_xml(entries: &str) -> String {
@@ -671,30 +701,55 @@ pub(crate) fn plist_xml(entries: &str) -> String {
     )
 }
 
+fn configured_url_types(source: &Path, schemes: &[String]) -> Result<Option<Vec<plist::Value>>> {
+    use plist::Value as P;
+    if schemes.is_empty() {
+        return Ok(None);
+    }
+    let document: plist::Dictionary = plist::from_file(source)?;
+    let mut types = match document.get("CFBundleURLTypes") {
+        Some(P::Array(existing)) => existing.clone(),
+        Some(_) => bail!("CFBundleURLTypes 必须是字典数组"),
+        None => Vec::new(),
+    };
+    let mut existing = std::collections::BTreeSet::new();
+    for entry in &types {
+        let entry = entry
+            .as_dictionary()
+            .context("CFBundleURLTypes 必须是字典数组")?;
+        if let Some(schemes) = entry.get("CFBundleURLSchemes") {
+            let schemes = schemes
+                .as_array()
+                .context("CFBundleURLSchemes 必须是字符串数组")?;
+            for scheme in schemes {
+                existing.insert(
+                    scheme
+                        .as_string()
+                        .context("CFBundleURLSchemes 必须是字符串数组")?
+                        .to_ascii_lowercase(),
+                );
+            }
+        }
+    }
+    let missing = schemes
+        .iter()
+        .filter(|scheme| existing.insert(scheme.to_ascii_lowercase()))
+        .map(|scheme| P::String(scheme.clone()))
+        .collect::<Vec<_>>();
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    let mut entry = plist::Dictionary::new();
+    entry.insert("CFBundleURLSchemes".to_owned(), P::Array(missing));
+    types.push(P::Dictionary(entry));
+    Ok(Some(types))
+}
+
 pub(crate) fn app_plist(app: &App, host: &Path) -> Result<String> {
     let mut plist = fs::read_to_string(host.join("template/Info.plist"))?;
-    let url_types = if app.ios.url_schemes.is_empty() {
-        String::new()
-    } else {
-        let schemes = app
-            .ios
-            .url_schemes
-            .iter()
-            .map(|scheme| format!("<string>{scheme}</string>"))
-            .collect::<String>();
-        format!(
-            "<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLSchemes</key><array>{schemes}</array></dict></array>"
-        )
-    };
     plist = plist.replace("@DISPLAY_NAME@", &escape_xml(&app.name));
-    plist = plist.replace("<!-- @URL_TYPES@ -->", &url_types);
-    let usage = app
-        .ios
-        .usage_descriptions
-        .iter()
-        .map(|(key, text)| format!("<key>{key}</key><string>{}</string>", escape_xml(text)))
-        .collect::<String>();
-    plist = plist.replace("<!-- @USAGE_DESCRIPTIONS@ -->", &usage);
+    plist = plist.replace("<!-- @URL_TYPES@ -->", "");
+    plist = plist.replace("<!-- @USAGE_DESCRIPTIONS@ -->", "");
     if app.ios.share_window_state {
         plist = plist.replace(
             "<!-- @SHARED_WINDOW_STATE@ -->",

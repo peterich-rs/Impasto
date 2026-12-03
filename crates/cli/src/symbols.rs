@@ -105,7 +105,3 @@ pub(crate) fn symbolicate(
     }
     Ok(())
 }
-
-pub(crate) fn browser_index(path: &Path) -> Result<Vec<u8>> {
-    devtools_symbols::SymbolTable::load(path)?.browser_index()
-}

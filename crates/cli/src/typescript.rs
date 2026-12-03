@@ -59,6 +59,10 @@ const TSC: &str = if cfg!(windows) {
     "package/lib/tsc"
 };
 
+pub(crate) fn ensure(tsc: Option<&Path>) -> anyhow::Result<PathBuf> {
+    tsc.map_or_else(executable, |path| Ok(path.to_path_buf()))
+}
+
 pub(crate) fn executable() -> anyhow::Result<PathBuf> {
     if let Some(path) = env::var_os("IMPASTO_TSC") {
         return Ok(path.into());

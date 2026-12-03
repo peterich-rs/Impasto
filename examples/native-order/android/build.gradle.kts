@@ -4,5 +4,5 @@ plugins {
     id("org.jetbrains.kotlin.android") version "2.1.21" apply false
 }
 
-val output = rootProject.file("../build/android/gradle")
+val output = rootProject.file(providers.gradleProperty("impastoGradleBuildDir").getOrElse("../build/android/gradle"))
 subprojects { layout.buildDirectory.set(output.resolve(name)) }

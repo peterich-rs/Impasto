@@ -1,15 +1,113 @@
 //! Update app source and native Cargo dependencies.
 
-pub fn get() -> anyhow::Result<()> {
-    crate::sync::run(None)
+use std::fs;
+use std::io::{ErrorKind, Write as _};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result};
+
+struct FileSnapshot {
+    path: PathBuf,
+    previous: Option<Vec<u8>>,
 }
 
-pub(crate) fn remove(package: &str) -> anyhow::Result<()> {
-    use anyhow::Context as _;
-    use std::fs;
+struct Transaction {
+    files: Vec<FileSnapshot>,
+    created_dirs: Vec<PathBuf>,
+    committed: bool,
+    _lock: fs::File,
+}
+
+impl Transaction {
+    fn new(root: &Path) -> Result<Self> {
+        let managed = root.join(".impasto");
+        fs::create_dir_all(&managed)?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(managed.join("package-edit.lock"))?;
+        lock.lock()?;
+        let mut transaction = Self {
+            files: Vec::new(),
+            created_dirs: Vec::new(),
+            committed: false,
+            _lock: lock,
+        };
+        transaction.track_file(&root.join("impasto.lock"))?;
+        Ok(transaction)
+    }
+
+    fn track_file(&mut self, path: &Path) -> Result<()> {
+        let previous = match fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        self.files.push(FileSnapshot {
+            path: path.to_owned(),
+            previous,
+        });
+        Ok(())
+    }
+
+    fn track_created_dir(&mut self, path: &Path) {
+        self.created_dirs.push(path.to_owned());
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for snapshot in self.files.iter().rev() {
+            if let Err(error) = restore(snapshot) {
+                eprintln!("恢复 {} 失败。{error:#}", snapshot.path.display());
+            }
+        }
+        for path in self.created_dirs.iter().rev() {
+            if let Err(error) = fs::remove_dir_all(path)
+                && error.kind() != ErrorKind::NotFound
+            {
+                eprintln!("清理 {} 失败。{error}", path.display());
+            }
+        }
+    }
+}
+
+fn restore(snapshot: &FileSnapshot) -> Result<()> {
+    let path = &snapshot.path;
+    if let Some(bytes) = &snapshot.previous {
+        if fs::read(path).is_ok_and(|current| &current == bytes) {
+            return Ok(());
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("缺少快照目录")?)?;
+        temp.write_all(bytes)?;
+        temp.persist(path)?;
+    } else if let Err(error) = fs::remove_file(path)
+        && error.kind() != ErrorKind::NotFound
+    {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+pub fn get() -> Result<()> {
+    crate::sync::run(None, None)
+}
+
+pub(crate) fn remove(package: &str) -> Result<()> {
     use toml_edit::{DocumentMut, Item};
 
+    let mut tx = Transaction::new(&std::env::current_dir()?)?;
     let (app, manifest) = project()?;
+    tx.track_file(&manifest)?;
     let mut document = fs::read_to_string(&manifest)?.parse::<DocumentMut>()?;
     let dependencies = document
         .get_mut("dependencies")
@@ -40,20 +138,23 @@ pub(crate) fn remove(package: &str) -> anyhow::Result<()> {
         }
     }
     if let Some((path, document)) = cargo {
+        tx.track_file(&path)?;
         crate::plugins::write(&path, &document.to_string())?;
     }
     crate::plugins::write(&manifest, &document.to_string())?;
     let (app, _) = project()?;
-    crate::sync::sync(&app, None)
+    crate::sync::sync(&app, None)?;
+    tx.commit();
+    Ok(())
 }
 
-pub(crate) fn update(package: Option<&str>, tag: Option<&str>) -> anyhow::Result<()> {
-    use anyhow::Context as _;
-    use std::fs;
+pub(crate) fn update(package: Option<&str>, tag: Option<&str>) -> Result<()> {
     use toml_edit::{DocumentMut, Item, value};
 
+    let mut tx = Transaction::new(&std::env::current_dir()?)?;
     let (mut app, manifest) = project()?;
-    let previous = if let Some(tag) = tag {
+    tx.track_file(&manifest)?;
+    if let Some(tag) = tag {
         let package = package.context("--tag 需要一个直接 Git 依赖")?;
         let previous = fs::read_to_string(&manifest)?;
         let mut document = previous.parse::<DocumentMut>()?;
@@ -65,25 +166,16 @@ pub(crate) fn update(package: Option<&str>, tag: Option<&str>) -> anyhow::Result
             .with_context(|| format!("{package} 不是直接 Git 依赖"))?;
         source.insert("tag", value(tag));
         crate::plugins::write(&manifest, &document.to_string())?;
-        Some(previous)
-    } else {
-        None
-    };
-    let discovered = match crate::plugins::discover(&app.root, Some(package)) {
-        Ok(discovered) => discovered,
-        Err(error) => {
-            if let Some(previous) = previous {
-                crate::plugins::write(&manifest, &previous)?;
-            }
-            return Err(error);
-        }
-    };
+    }
+    let discovered = crate::plugins::discover(&app.root, Some(package))?;
     app.plugins = discovered.plugins;
     app.sources = discovered.sources;
-    crate::sync::sync(&app, None)
+    crate::sync::sync(&app, None)?;
+    tx.commit();
+    Ok(())
 }
 
-fn project() -> anyhow::Result<(crate::app::App, std::path::PathBuf)> {
+fn project() -> Result<(crate::app::App, PathBuf)> {
     let root = std::env::current_dir()?;
     if !root.join("app.toml").is_file() && root.join("plugin.toml").is_file() {
         let manifest = root.join("plugin.toml");
@@ -95,16 +187,58 @@ fn project() -> anyhow::Result<(crate::app::App, std::path::PathBuf)> {
     }
 }
 
+pub enum Source<'a> {
+    Path(&'a Path),
+    Git { url: &'a str, tag: &'a str },
+}
+
+/// Selects an external source using the same dependency resolver as `get`.
+pub fn add_source(package: &str, source: Source<'_>) -> Result<()> {
+    use anyhow::bail;
+    use toml_edit::{DocumentMut, InlineTable, Item, Value};
+
+    if !crate::plugins::valid_package_name(package) {
+        bail!("无效的 Impasto 包名 {package:?}");
+    }
+    let mut tx = Transaction::new(&std::env::current_dir()?)?;
+    let (app, manifest) = project()?;
+    tx.track_file(&manifest)?;
+    let mut document = fs::read_to_string(&manifest)?.parse::<DocumentMut>()?;
+    let mut spec = InlineTable::new();
+    match source {
+        Source::Path(path) => {
+            let resolved = app.root.join(path);
+            if !resolved.is_dir() {
+                bail!("依赖目录不存在 {}", resolved.display());
+            }
+            spec.insert(
+                "path",
+                Value::from(path.to_str().context("依赖路径必须是 UTF-8")?),
+            );
+        }
+        Source::Git { url, tag } => {
+            spec.insert("git", Value::from(url));
+            spec.insert("tag", Value::from(tag));
+        }
+    }
+    document["dependencies"][package] = Item::Value(Value::InlineTable(spec));
+    crate::plugins::write(&manifest, &document.to_string())?;
+    let (app, _) = project()?;
+    crate::sync::sync(&app, None)?;
+    tx.commit();
+    Ok(())
+}
+
 /// Adds a bundled Impasto dependency and optionally exposes its Rust crate.
-pub fn add(package: &str, rust: bool) -> anyhow::Result<()> {
-    use anyhow::{Context, bail};
-    use std::fs;
+pub fn add(package: &str, rust: bool) -> Result<()> {
+    use anyhow::bail;
     use toml_edit::{DocumentMut, InlineTable, Item, Value};
 
     if !crate::plugins::valid_package_name(package) {
         bail!("无效的 Impasto 包名 {package:?}");
     }
     let cwd = std::env::current_dir()?;
+    let mut tx = Transaction::new(&cwd)?;
     let plugin = cwd.join("plugin.toml").is_file() && !cwd.join("app.toml").is_file();
     let app = if plugin {
         crate::app::App::for_plugin(cwd)?
@@ -120,6 +254,7 @@ pub fn add(package: &str, rust: bool) -> anyhow::Result<()> {
         .root
         .join(if plugin { "plugin.toml" } else { "app.toml" });
     let mut document = fs::read_to_string(&manifest)?.parse::<DocumentMut>()?;
+    tx.track_file(&manifest)?;
     document["dependencies"][package] = toml_edit::value("builtin");
     crate::plugins::write(&manifest, &document.to_string())?;
     if rust {
@@ -132,6 +267,10 @@ pub fn add(package: &str, rust: bool) -> anyhow::Result<()> {
         let (_, name) = crate::plugins::cargo_package(&root)?;
         let version = crate::local_registry::package_version(&root)?;
         if app.native.is_none() {
+            let root = app.root.join("rust");
+            if !root.exists() {
+                tx.track_created_dir(&root);
+            }
             crate::create::rust_crate(&app)?;
         }
         let local_rust = app.native.as_ref().map_or_else(
@@ -139,6 +278,7 @@ pub fn add(package: &str, rust: bool) -> anyhow::Result<()> {
             |native| app.root.join(&native.path),
         );
         let manifest = local_rust.join("Cargo.toml");
+        tx.track_file(&manifest)?;
         let mut document = fs::read_to_string(&manifest)?.parse::<DocumentMut>()?;
         let mut spec = InlineTable::new();
         spec.insert("version", Value::from(version));
@@ -151,5 +291,7 @@ pub fn add(package: &str, rust: bool) -> anyhow::Result<()> {
     } else {
         crate::app::App::load(&app.root)?
     };
-    crate::sync::sync(&app, None)
+    crate::sync::sync(&app, None)?;
+    tx.commit();
+    Ok(())
 }

@@ -71,6 +71,9 @@ impl Scope {
             CONFIG,
         );
         scope.trees.insert(app.assets().to_owned());
+        if let Some(brand) = app.branding.source() {
+            scope.files.insert(app.root.join(brand));
+        }
         scope.trees.extend(crate::plugins::watched_paths(app));
         scope.extend(app.sources.values().chain(extra));
         scope
@@ -407,6 +410,13 @@ pub(crate) enum Tier {
 }
 
 pub(crate) fn classify(app: &App, path: &Path) -> Tier {
+    if app
+        .branding
+        .source()
+        .is_some_and(|source| app.root.join(source) == path)
+    {
+        return Tier::ShellOrManifest;
+    }
     if let Ok(relative) = path.strip_prefix(app.assets()) {
         return if matches!(
             relative.extension().and_then(|ext| ext.to_str()),

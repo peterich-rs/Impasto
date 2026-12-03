@@ -629,7 +629,7 @@ pub(crate) fn run(
         let started = Instant::now();
         let result = if tier.is_some_and(|tier| tier >= Tier::NativeRust) {
             let launch = (|| {
-                let updated = App::current()?;
+                let updated = App::current_flavor(app.flavor.as_deref())?;
                 let next = crate::toolchain::with_build_diagnostics(|| {
                     target.launch(&updated, options, &events, false)
                 })?;

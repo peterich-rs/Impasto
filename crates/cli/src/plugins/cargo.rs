@@ -36,6 +36,7 @@ struct CargoNode {
 
 pub(super) fn local_dependencies(
     workspace: &Path,
+    validation: &Path,
     framework: &Path,
     input: &Resolved,
     target: &str,
@@ -52,25 +53,10 @@ pub(super) fn local_dependencies(
     };
     let mut roots = BTreeSet::new();
     for triple in targets {
-        let output = Command::new("cargo")
-            .current_dir(workspace)
-            .args([
-                "metadata",
-                "--format-version",
-                "1",
-                "--filter-platform",
-                triple,
-            ])
-            .output()
-            .context("解析插件 Cargo 依赖图")?;
-        if !output.status.success() {
-            bail!(
-                "读取 {triple} 插件依赖失败 {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        let graph: CargoGraph = serde_json::from_slice(&output.stdout)?;
-        validate_cargo_graph(&graph, framework, input, triple)?;
+        let plugin_graph = cargo_graph(validation, triple)?;
+        validate_cargo_graph(&plugin_graph, framework, input, triple)?;
+        // Resolve the generated build's full lockfile and watch roots as well.
+        let graph = cargo_graph(workspace, triple)?;
         roots.extend(
             graph
                 .packages
@@ -83,17 +69,95 @@ pub(super) fn local_dependencies(
     Ok(roots.into_iter().collect())
 }
 
+fn cargo_graph(workspace: &Path, triple: &str) -> Result<CargoGraph> {
+    let output = Command::new("cargo")
+        .current_dir(workspace)
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--filter-platform",
+            triple,
+        ])
+        .output()
+        .context("解析插件 Cargo 依赖图")?;
+    if !output.status.success() {
+        bail!(
+            "读取 {triple} 插件依赖失败 {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+const ALLOWED_FRAMEWORK_CRATES: &[&str] = &["impasto", "impasto-macros", "javascript"];
+const DEVTOOLS_CLIENT_CRATES: &[&str] = &["devtools-protocol", "devtools-symbols"];
+const FORBIDDEN_INTERNAL_PREFIXES: &[&str] = &[
+    "rquickjs",
+    "quickjs-jit",
+    "wgpu",
+    "naga",
+    "parley",
+    "fontique",
+    "swash",
+    "lyon",
+    "etagere",
+    "embedder-",
+];
+const FORBIDDEN_INTERNAL_CRATES: &[&str] = &[
+    "engine",
+    "raster",
+    "embedder",
+    "bundler",
+    "testing",
+    "cli",
+    "shader",
+    "dev-protocol",
+    "devtools-protocol",
+    "devtools-symbols",
+];
+
+fn check_forbidden_dependency(
+    owner: &str,
+    dependency: &CargoPackage,
+    framework_crates: &Path,
+    allow_devtools_crates: bool,
+) -> Result<()> {
+    let name = dependency.name.as_str();
+    let manifest = dependency.manifest_path.canonicalize()?;
+    if allow_devtools_crates
+        && manifest.starts_with(framework_crates)
+        && DEVTOOLS_CLIENT_CRATES.contains(&name)
+    {
+        return Ok(());
+    }
+    if (manifest.starts_with(framework_crates) && !ALLOWED_FRAMEWORK_CRATES.contains(&name))
+        || FORBIDDEN_INTERNAL_CRATES.contains(&name)
+        || FORBIDDEN_INTERNAL_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    {
+        bail!("{owner} 不能依赖私有 crate {name} ({})", manifest.display());
+    }
+    Ok(())
+}
+
 fn validate_cargo_graph(
     graph: &CargoGraph,
     framework: &Path,
     input: &Resolved,
     triple: &str,
 ) -> Result<()> {
-    for (name, folder) in [
-        ("impasto", "crates/impasto"),
-        ("javascript", "crates/javascript"),
-    ] {
-        let expected = framework.join(folder).join("Cargo.toml").canonicalize()?;
+    let framework_crates = framework.join("crates").canonicalize()?;
+    let devtools_client = framework
+        .join("examples/devtools-desktop/rust/Cargo.toml")
+        .canonicalize()
+        .ok();
+    for &name in ALLOWED_FRAMEWORK_CRATES {
+        let expected = framework_crates
+            .join(name)
+            .join("Cargo.toml")
+            .canonicalize()?;
         for package in graph.packages.iter().filter(|package| package.name == name) {
             if package.source.is_some() || package.manifest_path.canonicalize()? != expected {
                 bail!(
@@ -117,6 +181,7 @@ fn validate_cargo_graph(
         .collect::<BTreeMap<_, _>>();
     for (root, owner) in &input.crates {
         let manifest = root.join("Cargo.toml").canonicalize()?;
+        let allow_devtools_crates = devtools_client.as_deref() == Some(manifest.as_path());
         let package = graph
             .packages
             .iter()
@@ -133,6 +198,7 @@ fn validate_cargo_graph(
                 continue;
             }
             let dependency = packages[id];
+            check_forbidden_dependency(owner, dependency, &framework_crates, allow_devtools_crates)?;
             if let Some(root) = input.installed.get(&dependency.name) {
                 if dependency.source.is_some()
                     || dependency.manifest_path.canonicalize()?

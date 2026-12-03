@@ -26,6 +26,11 @@ pub(crate) fn archive(app: &App, options: &BuildOptions) -> Result<PathBuf> {
     command.arg("-archivePath").arg(&archive).arg("archive");
     toolchain::run(command, "归档 iOS 应用")?;
     let application = archive.join("Products/Applications/Impasto.app");
+    crate::branding::verify_bundle_id(
+        app,
+        &application.join("Info.plist"),
+        &super::bundle_id(app),
+    )?;
     verify_application(&application, true)?;
     verify_signature(&application)?;
 
@@ -234,7 +239,7 @@ pub(crate) fn xcframework(app: &App, options: &BuildOptions) -> Result<PathBuf> 
     require_platform(app)?;
     let framework = toolchain::framework()?;
     let rust_target_dir = toolchain::target_dir(&app.root.join("build/ios/target"))?;
-    let output = app.root.join("build/ios/sdk");
+    let output = app.build_dir().join("ios/sdk");
     let _lock = lock_directory(&output)?;
     let staging = unique_directory(&output)?;
     let mut native = plugins::prepare(app, "ios", options.verbose)?;

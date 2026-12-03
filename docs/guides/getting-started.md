@@ -29,6 +29,8 @@ cd my-app
 
 Pass `--with-rust` to scaffold an application-local Rust crate under `rust/`, or add one later with `impasto init-rust`.
 
+Choose `--template blank` for one screen with the renderer, or `--template tabs` for the standard application package, navigation, and form example. In the tabs template, pass an `AppServices` adapter to connect incoming URLs, app activity, or route restoration. `createAppRouter` reads the restoration adapter while it creates the router. `AppRoot` subscribes on mount and releases those subscriptions on teardown.
+
 ### Project Layout
 
 | Path | Purpose |
@@ -91,6 +93,8 @@ impasto analyze --all-targets --deny-warnings
 
 `impasto analyze` uses a pinned native TypeScript 7 compiler (downloaded and SHA-512 verified on first use, or specified via `--tsc` / `IMPASTO_TSC`).
 
+New blank and tabs projects enable `strict_dependencies = true`. Declare each directly imported Impasto package in `[dependencies]`, including imports in tests. To migrate an existing app, declare its current imports and enable the same setting.
+
 ## Building Artifacts
 
 `impasto build` defaults to release mode (QuickJS `app.bin` bytecode + `app.sym` symbol sidecar); pass `--debug` for debug ESM output:
@@ -106,6 +110,43 @@ impasto build ipa --export-options ExportOptions.plist
 impasto build ios-xcframework       # Static ImpastoHost.xcframework + SwiftPM wrapper
 impasto clean                       # Remove .impasto/ and build/
 ```
+
+### Build flavors and native branding
+
+Put build-time expressions and native branding in `app.toml`. Select a flavor with `--flavor` in `run`, `build`, `pack`, `sync`, or `analyze`.
+
+```toml
+[defines]
+APP_ENV = '"production"'
+
+[branding]
+icon = "brand/icon.png"
+icon_background = "#f3f1ec"
+launch_background = "#f3f1ec"
+launch_background_dark = "#171a20"
+
+[flavors.dev]
+application_id = "com.example.myapp.dev"
+bundle_id = "com.example.myapp.dev"
+display_name = "My App Dev"
+
+[flavors.dev.defines]
+APP_ENV = '"development"'
+```
+
+```sh
+impasto run --flavor dev -d android
+impasto build bundle --flavor dev --platform android --define 'APP_ENV="qa"'
+impasto build ios --flavor dev --ios-simulator
+```
+
+Set a base identifier in `[android]`, `[ios]`, or `[macos]`. A flavor can override the Android application ID and the Apple bundle identifier. Define expressions resolve from the base table through the flavor table to command-line overrides. Expressions appear in compiled code. A TypeScript project can declare the corresponding contract in `src/env.d.ts`, for example `declare const APP_ENV: string`. Use a separate ID for each flavor you plan to install side by side, and configure signing for each release ID. Flavor artifacts go under `build/flavors/<name>/`. An OTA bundle must match the installed shell's platform and flavor identity.
+
+The icon is a square 1024–4096 px PNG relative to `app.toml`. All branding colors require exact `#RRGGBB` 6-digit hex format; `icon_background` defaults to `#ffffff` and applies to both the Android adaptive icon background (`impasto_brand_icon_background`) and iOS icon transparency compositing. When only `launch_background_dark` is configured, the light `launch_background` defaults to `#ffffff`.
+
+Android generates density-specific and adaptive icons, and—when `launch_background` or `launch_background_dark` is configured—emits `values/impasto_brand_launch.xml` plus Android 12+ (API 31+) `values-v31/impasto_brand_launch.xml` (`android:windowSplashScreenBackground`, and `android:windowSplashScreenAnimatedIcon` when `icon` is also configured). iOS composites transparency over `icon_background`, compiles the icon and launch colors into an asset catalog (`Assets.car`), and writes `UILaunchScreen` referencing `ImpastoBrandLaunchColor` (replacing the default template's `LaunchScreen` storyboard; configuring a custom `.xcassets`, `ios.launch_storyboard`, custom `UILaunchStoryboardName`, or `UILaunchScreens` causes branding generation to fail so the native shell owns branding directly). macOS packages an ICNS icon only and ignores launch colors. Override individual branding fields under `[flavors.<name>.branding]`.
+
+For an existing Android shell, set `manifestPlaceholders["impastoLaunchTheme"]` in the app module from `config.getProperty("launchTheme", "@android:style/Theme.DeviceDefault.NoActionBar")` and reference `${impastoLaunchTheme}` in the main activity's `android:theme` to consume generated launch colors. The generated Android library contributes app permissions, deep links and icon references through Manifest Merger. Keep any manually managed declarations in the editable shell and remove duplicates of keys previously copied from `app.toml`. If the iOS project owns a custom asset catalog or launch storyboard, set that platform's branding in its native shell.
 
 To symbolicate a release QuickJS stack trace or annotate a Perfetto trace:
 

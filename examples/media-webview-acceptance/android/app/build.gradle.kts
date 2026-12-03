@@ -28,7 +28,7 @@ kotlin {
     jvmToolchain(17)
 }
 
-val glue = rootProject.file("../.impasto/android")
+val glue = rootProject.file(providers.gradleProperty("impastoGeneratedDir").getOrElse("../.impasto/android"))
 val config = Properties()
 glue.resolve("plugins.properties").takeIf { it.isFile }?.reader()?.use { config.load(it) }
 
@@ -186,7 +186,9 @@ androidComponents {
             manifestPath.set(if (generatedApp) glue.resolve("../cargo/Cargo.toml").path else repoRoot.resolve("Cargo.toml").path)
             packageName.set(if (generatedApp) "impasto-app-android" else "embedder-android")
             val defaultCargoOutput = if (generatedApp) rootProject.file("../build/target") else repoRoot.resolve("target")
-            cargoOutput.set(providers.environmentVariable("CARGO_TARGET_DIR").orNull?.let(::file) ?: defaultCargoOutput)
+            cargoOutput.set(providers.gradleProperty("impastoCargoTargetDir").orNull?.let(::file)
+                ?: providers.environmentVariable("CARGO_TARGET_DIR").orNull?.let(::file)
+                ?: defaultCargoOutput)
             // Cargo fingerprints sources. Gradle must not, because a repo-wide file tree overlaps APK outputs.
             outputs.upToDateWhen { false }
         }

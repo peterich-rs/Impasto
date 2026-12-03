@@ -9,7 +9,7 @@
             android:name="dev.impasto.runner.MainActivity"
             android:exported="false"
             android:launchMode="singleTop"
-            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:theme="${impastoLaunchTheme}"
             android:hardwareAccelerated="true"
             android:enableOnBackInvokedCallback="true"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
