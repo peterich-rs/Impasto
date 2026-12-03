@@ -41,16 +41,8 @@
       "width": 800
     },
     "sheet_core_ui": {
-      "dpr": 1.0,
+      "width": 800,
       "height": 600,
-      "sha256": "4dfbec259fc9f897fb9713e1440e5557dc6e39a9fa00ce7818c2ba1dc993a894",
-      "thresholds": {
-        "edge_outlier_ratio": 0.001,
-        "edge_tol": 6,
-        "flat_max_diff": 2,
-        "hard_max_diff": 16,
-        "psnr_db": 42.0
-      },
       "tile_grid": [
         5,
         5
@@ -82,7 +74,15 @@
         "nearest_and_linear",
         "inline_hashes"
       ],
-      "width": 800
+      "dpr": 1.0,
+      "sha256": "b2432a7fa8aca6b02b0f491c54a6cbb716f564f6914c4386ed7dce03139bbbd5",
+      "thresholds": {
+        "edge_outlier_ratio": 0.001,
+        "edge_tol": 6,
+        "flat_max_diff": 2,
+        "hard_max_diff": 16,
+        "psnr_db": 42.0
+      }
     },
     "sheet_effects_color": {
       "dpr": 2.0,
@@ -124,6 +124,28 @@
         "dpr_geometry"
       ],
       "width": 640
+    },
+    "sheet_inline_objects": {
+      "dpr": 1.0,
+      "height": 120,
+      "sha256": "d7fa7109b5fcd5ce2b176f5cef0976be30b6c63bf467738b0f8032a40cee00a5",
+      "thresholds": {
+        "edge_outlier_ratio": 0.001,
+        "edge_tol": 6,
+        "flat_max_diff": 2,
+        "hard_max_diff": 16,
+        "psnr_db": 42.0
+      },
+      "tile_grid": [
+        3,
+        1
+      ],
+      "tile_names": [
+        "baseline_and_wrap",
+        "bidi_middle",
+        "ellipsis"
+      ],
+      "width": 480
     }
   }
 }

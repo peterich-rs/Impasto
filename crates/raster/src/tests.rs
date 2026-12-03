@@ -10,7 +10,9 @@ use engine::scene::{
 };
 use engine::text::{Shaper, metrics_key};
 
-use super::{FontLibrary, ImagePixels, ParleyShaper, PixelSize, RasterOptions, Rasterizer, Status};
+use super::{
+    FontLibrary, ImagePixels, ParleyShaper, PixelSize, RasterOptions, Rasterizer, Status, batch,
+};
 
 pub(crate) const ROBOTO: &[u8] = include_bytes!("../../embedder/android/assets/fonts/Sans.ttf");
 
@@ -28,6 +30,7 @@ pub(crate) fn headless(fonts: FontLibrary) -> Option<Rasterizer> {
 fn tree(generation: u64, commands: impl Into<Arc<[Command]>>) -> LayerTree {
     let picture = PictureId(1);
     LayerTree {
+        hidden_image_demands: Vec::new(),
         layers: vec![Layer {
             kind: LayerKind::Picture { picture },
             parent: None,
@@ -221,6 +224,8 @@ fn nine_slice_retains_corners_and_rejects_overlapping_source_edges() {
                     right,
                     bottom: 0.0,
                 },
+                natural_size: None,
+                tint: None,
                 required: true,
             }],
         )
@@ -231,6 +236,7 @@ fn nine_slice_retains_corners_and_rejects_overlapping_source_edges() {
     let pixels = [red, green, blue].concat();
     let resolve = |_: &str| {
         Some(ImagePixels {
+            original_size: None,
             geometry: Default::default(),
             width: 3,
             height: 1,
@@ -255,9 +261,9 @@ fn nine_slice_retains_corners_and_rejects_overlapping_source_edges() {
 
     raster
         .submit_layers(&make_scene(3, 1.0, 1.0), 1.0, resolve)
-        .expect("small destination falls back to Fill");
-    let rgba = raster.render_rgba(size).expect("Fill capture");
-    assert_eq!(pixel(&rgba, 7, 0, 1), green);
+        .expect("small destination clamps its horizontal insets");
+    let rgba = raster.render_rgba(size).expect("clamped slice capture");
+    assert_ne!(pixel(&rgba, 7, 0, 1), green);
 }
 
 #[test]
@@ -367,12 +373,15 @@ fn frames_reuse_glyphs_and_reject_uploads_from_another_device() {
             h: 3.0,
             source: Arc::from(image),
             mode: ContentMode::Fill,
+            natural_size: None,
+            tint: None,
             required: true,
         }],
     );
     replacement
         .submit_layers(&scene, 1.0, |_| {
             Some(ImagePixels {
+                original_size: None,
                 geometry: Default::default(),
                 width: 1,
                 height: 1,
@@ -387,6 +396,87 @@ fn frames_reuse_glyphs_and_reject_uploads_from_another_device() {
 }
 
 mod p0;
+
+#[test]
+fn tinted_image_replaces_rgb_and_keeps_source_alpha() {
+    let Some(mut raster) = headless(FontLibrary::new()) else {
+        return;
+    };
+    let scene = tree(
+        2,
+        [Command::Image {
+            x: 0.0,
+            y: 0.0,
+            w: 2.0,
+            h: 2.0,
+            source: Arc::from("tint-example"),
+            mode: ContentMode::Fill,
+            natural_size: None,
+            tint: Some([0, 0, 255, 128]),
+            required: true,
+        }],
+    );
+    raster
+        .submit_layers(&scene, 1.0, |_| {
+            Some(ImagePixels {
+                original_size: None,
+                geometry: Default::default(),
+                width: 1,
+                height: 1,
+                rgba: &[255, 0, 0, 128],
+            })
+        })
+        .unwrap();
+    let rgba = raster.render_rgba(PixelSize::new(2, 2)).unwrap();
+    let [r, g, b, a] = pixel(&rgba, 2, 0, 0);
+    assert_eq!([r, g], [0, 0]);
+    assert!(b > 0);
+    assert!((63..=65).contains(&a));
+}
+
+#[test]
+fn image_fit_and_slice_use_the_logical_intrinsic_size() {
+    let intrinsic = Some([20.0, 10.0]);
+    let ship = [40.0, 20.0];
+    let inside = batch::image_slices(
+        ContentMode::ScaleDown,
+        [0.0, 0.0, 50.0, 40.0],
+        ship,
+        ship,
+        intrinsic,
+    )
+    .unwrap();
+    assert_eq!(
+        inside,
+        vec![([15.0, 15.0, 20.0, 10.0], [0.0, 0.0, 1.0, 1.0])]
+    );
+    let clipped = batch::image_slices(
+        ContentMode::None,
+        [0.0, 0.0, 10.0, 15.0],
+        ship,
+        ship,
+        intrinsic,
+    )
+    .unwrap();
+    assert_eq!(
+        clipped,
+        vec![([0.0, 2.5, 10.0, 10.0], [0.25, 0.0, 0.75, 1.0])]
+    );
+    let mode = ContentMode::NineSlice {
+        left: 8.0,
+        top: 4.0,
+        right: 8.0,
+        bottom: 4.0,
+    };
+    let slices =
+        batch::image_slices(mode, [0.0, 0.0, 30.0, 30.0], [4.0, 2.0], ship, intrinsic).unwrap();
+    assert_eq!(slices.len(), 9);
+    assert_eq!(slices[0], ([0.0, 0.0, 4.0, 2.0], [0.0, 0.0, 0.2, 0.2]));
+    let narrow =
+        batch::image_slices(mode, [0.0, 0.0, 6.0, 30.0], [4.0, 2.0], ship, intrinsic).unwrap();
+    assert_eq!(narrow.len(), 6);
+    assert_eq!(narrow[0], ([0.0, 0.0, 3.0, 2.0], [0.0, 0.0, 0.2, 0.2]));
+}
 
 #[test]
 fn odd_image_mips_average_linear_premultiplied_texels() {
@@ -411,12 +501,15 @@ fn odd_image_mips_average_linear_premultiplied_texels() {
             h: 1.0,
             source: Arc::from("checker"),
             mode: ContentMode::Fill,
+            natural_size: None,
+            tint: None,
             required: true,
         }],
     );
     raster
         .submit_layers(&scene, 1.0, |_| {
             Some(ImagePixels {
+                original_size: None,
                 geometry: Default::default(),
                 width: SIDE,
                 height: SIDE,
@@ -449,12 +542,15 @@ fn three_texel_mip_keeps_the_two_edge_texels() {
             h: 1.0,
             source: Arc::from("left-third"),
             mode: ContentMode::Fill,
+            natural_size: None,
+            tint: None,
             required: true,
         }],
     );
     raster
         .submit_layers(&scene, 1.0, |_| {
             Some(ImagePixels {
+                original_size: None,
                 geometry: Default::default(),
                 width: 192,
                 height: 1,
@@ -521,6 +617,8 @@ fn staged_texture_replacements_are_published_only_after_valid_submission() {
             h: 4.0,
             source: Arc::from("preview"),
             mode: ContentMode::Fill,
+            natural_size: None,
+            tint: None,
             required: true,
         }],
     );
@@ -528,6 +626,7 @@ fn staged_texture_replacements_are_published_only_after_valid_submission() {
     raster
         .submit_layers(&scene, 1.0, |_| {
             Some(ImagePixels {
+                original_size: None,
                 geometry: Default::default(),
                 width: 1,
                 height: 1,
@@ -805,6 +904,8 @@ fn paused_external_texture_geometry_reuses_pixels_across_all_content_modes() {
                 h: 48.0,
                 source: Arc::from(name),
                 mode,
+                natural_size: None,
+                tint: None,
                 required: true,
             }],
         );
@@ -933,6 +1034,8 @@ fn metal_nv12_import_samples_both_retained_planes() {
             h: 2.,
             source: Arc::from(source),
             mode: ContentMode::Fill,
+            natural_size: None,
+            tint: None,
             required: true,
         }),
     );
@@ -942,4 +1045,508 @@ fn metal_nv12_import_samples_both_retained_planes() {
     assert_eq!(pixel(&frame, 8, 6, 1), pixel(&frame, 8, 2, 1));
     let [r, g, b, a] = pixel(&frame, 8, 2, 1);
     assert!(r >= 252 && g <= 2 && b <= 2 && a == 255, "{frame:?}");
+}
+
+fn partial_redraw_scene(version: u64, cursor: bool, x: f32, wide: bool) -> LayerTree {
+    let mut scene = tree(
+        version,
+        if cursor {
+            vec![rect(
+                [
+                    x,
+                    3.0,
+                    if wide { 60.0 } else { 1.0 },
+                    if wide { 32.0 } else { 9.0 },
+                ],
+                [255, 80, 10, 128],
+            )]
+        } else {
+            Vec::new()
+        },
+    );
+    for i in 1..=12 {
+        let id = LayerId(i);
+        let background = PictureId(u64::from(i) + 1);
+        scene.layers[(i - 1) as usize].next = Some(id);
+        scene.layers.push(Layer {
+            kind: LayerKind::Picture {
+                picture: background,
+            },
+            parent: None,
+            first_child: None,
+            next: None,
+        });
+        scene.pictures.push(Arc::new(Picture::new(
+            background,
+            1,
+            (0.0, 0.0),
+            Arc::from([
+                Command::PushClip {
+                    x: 5.0 * i as f32,
+                    y: 21.0,
+                    w: 4.0,
+                    h: 6.0,
+                    corner_radius: 1.0,
+                },
+                rect([5.0 * i as f32, 21.0, 4.0, 6.0], [60, 220, 90, 150]),
+                Command::Pop,
+            ]),
+        )));
+    }
+    scene
+}
+
+#[test]
+fn partial_redraw_matches_fresh_target_across_revisions_and_scales() {
+    let Some(mut raster) = headless(FontLibrary::new()) else {
+        return;
+    };
+    let mut a = None;
+    let mut b = None;
+    let size = PixelSize::new(128, 64);
+    let verify = |raster: &mut Rasterizer, slot: &mut Option<_>, size, late, partial| {
+        raster.render_offscreen(slot, size, late).unwrap();
+        let stats = raster.submit_stats().render;
+        assert_eq!(stats.partial_redraw, partial);
+        let preserved = raster.read_offscreen_rgba(slot.as_ref().unwrap()).unwrap();
+        let fresh = raster.render_rgba(size).unwrap();
+        assert_eq!(preserved, fresh);
+        if partial {
+            assert!(stats.draws < raster.submit_stats().render.draws);
+            assert!(stats.damage_area_pct < 10.0);
+        }
+    };
+    raster
+        .submit_layers(&partial_redraw_scene(1, true, 3.0, false), 2.0, |_| None)
+        .unwrap();
+    verify(&mut raster, &mut a, size, false, false);
+    verify(&mut raster, &mut b, size, true, false);
+    raster
+        .submit_layers(&partial_redraw_scene(2, false, 3.0, false), 2.0, |_| None)
+        .unwrap();
+    verify(&mut raster, &mut a, size, true, true);
+    raster
+        .submit_layers(&partial_redraw_scene(3, true, 5.0, false), 2.0, |_| None)
+        .unwrap();
+    verify(&mut raster, &mut a, size, false, true);
+    verify(&mut raster, &mut b, size, false, false);
+    raster
+        .submit_layers(&partial_redraw_scene(4, true, 0.0, true), 2.0, |_| None)
+        .unwrap();
+    verify(&mut raster, &mut a, size, true, false);
+    raster
+        .submit_layers(&partial_redraw_scene(5, true, 0.0, false), 2.0, |_| None)
+        .unwrap();
+    verify(&mut raster, &mut a, PixelSize::new(130, 64), false, false);
+}
+
+#[test]
+fn retained_rounded_overlay_repaints_and_visible_backdrop_uses_full_replay() {
+    let Some(mut raster) = headless(FontLibrary::new()) else {
+        return;
+    };
+    let mut target = None;
+    let size = PixelSize::new(180, 120);
+    for (revision, backdrop, alpha, partial) in [
+        (1, false, 200, false),
+        (2, false, 100, true),
+        (3, true, 100, false),
+        (4, true, 200, false),
+    ] {
+        let mut card = rect([8.25, 8.5, 15.0, 15.0], [220, 90, 24, alpha]);
+        if let Command::Rect { corner_radius, .. } = &mut card {
+            *corner_radius = 4.0;
+        }
+        let mut commands = vec![card];
+        if backdrop {
+            commands.extend([
+                Command::PushBackdropBlur {
+                    x: 18.0,
+                    y: 10.0,
+                    w: 10.0,
+                    h: 8.0,
+                    sigma: 1.5,
+                },
+                Command::Pop,
+            ]);
+        }
+        let mut scene = tree(revision, commands);
+        let background = PictureId(2);
+        scene.layers.push(Layer {
+            kind: LayerKind::Picture {
+                picture: background,
+            },
+            parent: None,
+            first_child: None,
+            next: Some(scene.root),
+        });
+        scene.root = LayerId(1);
+        scene.pictures.push(Arc::new(Picture::new(
+            background,
+            1,
+            (0.0, 0.0),
+            Arc::from([rect([0.0, 0.0, 60.0, 40.0], [45, 70, 60, 120])]),
+        )));
+        raster.submit_layers(&scene, 3.0, |_| None).unwrap();
+        raster.render_offscreen(&mut target, size, false).unwrap();
+        assert_eq!(raster.submit_stats().render.partial_redraw, partial);
+        let retained = raster
+            .read_offscreen_rgba(target.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(retained, raster.render_rgba(size).unwrap());
+    }
+}
+
+/// Emits one JSON sample per mode from the same renderer and adapter.
+#[test]
+#[ignore = "explicit paired GPU benchmark"]
+fn bench_partial_redraw() {
+    let Some(mut raster) = headless(FontLibrary::new()) else {
+        return;
+    };
+    const WARMUP: u64 = 12;
+    const SAMPLES: u64 = 120;
+    let size = PixelSize::new(128, 64);
+    for case in ["cursor", "small_update"] {
+        let mut retained = None;
+        let mut full = [None, None];
+        let mut encoded = [Vec::new(), Vec::new()];
+        let mut draws = [0_u64; 2];
+        for index in 0..(WARMUP + SAMPLES) {
+            let show = case != "cursor" || index % 2 == 0;
+            let x = if case == "cursor" {
+                4.0
+            } else {
+                4.0 + (index % 3) as f32
+            };
+            raster
+                .submit_layers(
+                    &partial_redraw_scene(index + 1, show, x, false),
+                    2.0,
+                    |_| None,
+                )
+                .unwrap();
+            // Two alternating full targets always have a revision gap.
+            let parity = usize::from(index % 2 == 1);
+            let other = &mut full[parity];
+            let variants = [&mut retained, other];
+            for pass in 0..2 {
+                let mode = (pass + parity) % 2;
+                raster
+                    .render_offscreen(variants[mode], size, false)
+                    .unwrap();
+                let stats = raster.submit_stats();
+                if index >= WARMUP {
+                    assert_eq!(stats.render.partial_redraw, mode == 0);
+                    encoded[mode].push(stats.encode.as_nanos());
+                    draws[mode] += u64::from(stats.render.draws);
+                }
+            }
+        }
+        for (mode, samples) in encoded.iter_mut().enumerate() {
+            samples.sort_unstable();
+            println!(
+                "IMPASTO_BENCH_JSON {}",
+                serde_json::json!({
+                    "scene": case,
+                    "mode": if mode == 0 { "partial" } else { "full" },
+                    "samples": SAMPLES,
+                    "encode_p50_ns": samples[samples.len() / 2],
+                    "encode_p95_ns": samples[samples.len() * 95 / 100],
+                    "draws_per_frame": draws[mode] as f64 / SAMPLES as f64,
+                    "dpr": 2,
+                    "width": size.width,
+                    "height": size.height,
+                })
+            );
+        }
+    }
+}
+
+#[test]
+fn retained_damage_detects_fill_picture_reordering() {
+    let Some(mut raster) = headless(FontLibrary::new()) else {
+        return;
+    };
+    let scene = |epoch| {
+        let mut scene = tree(epoch, [rect([3.0, 3.0, 16.0, 16.0], [0, 200, 120, 210])]);
+        scene.layers.push(Layer {
+            kind: LayerKind::Fill {
+                bounds: [5.0, 5.0, 16.0, 16.0],
+                radius: 0.0,
+                corners: None,
+                color: [0.75, 0.0, 0.0, 0.75],
+            },
+            parent: None,
+            first_child: None,
+            next: None,
+        });
+        let (root, tail) = if epoch == 1 { (0, 1) } else { (1, 0) };
+        scene.root = LayerId(root);
+        scene.layers[root as usize].next = Some(LayerId(tail));
+        scene
+    };
+    let size = PixelSize::new(32, 32);
+    let mut target = None;
+    raster.submit_layers(&scene(1), 1.0, |_| None).unwrap();
+    raster.render_offscreen(&mut target, size, false).unwrap();
+    let first = raster
+        .read_offscreen_rgba(target.as_ref().unwrap())
+        .unwrap();
+    let status = raster.submit_layers(&scene(2), 1.0, |_| None).unwrap();
+    assert_eq!(status.stats.damage, crate::DamageRect::Full);
+    raster.render_offscreen(&mut target, size, false).unwrap();
+    assert!(!raster.submit_stats().render.partial_redraw);
+    let second = raster
+        .read_offscreen_rgba(target.as_ref().unwrap())
+        .unwrap();
+    assert_ne!(first, second);
+    assert_eq!(second, raster.render_rgba(size).unwrap());
+}
+
+#[test]
+fn parley_inline_subtree_reflows_paints_and_wins_hit_testing() -> Result<(), engine::Error> {
+    use engine::input::HitPath;
+    use engine::text::InlineAlign;
+    use engine::tree::{InlineAnchor, Tree};
+
+    let (fonts, shaper) = harness::assets::sans();
+    let Some(mut raster) = headless(fonts) else {
+        return Ok(());
+    };
+    let mut tree = Tree::new(shaper);
+    let root = tree.column(0.0)?;
+    tree.set_size(root, 164.0, 100.0)?;
+    let paragraph = tree.text("😀 Quote \u{fffc} updates", 16.0, [255, 255, 255, 255])?;
+    tree.set_axis_size(
+        paragraph,
+        engine::tree::AxisSize::Points(164.0),
+        engine::tree::AxisSize::Auto,
+    )?;
+    let badge = tree.decorated([255, 0, 0, 255], 2.0)?;
+    tree.set_size(badge, 16.0, 16.0)?;
+    tree.set_pointer_target(badge)?;
+    tree.set_semantics(
+        badge,
+        engine::semantics::SemanticsHint {
+            role: Some(engine::semantics::SemanticsRole::Button),
+            label: Some("Quote badge".into()),
+            ..Default::default()
+        },
+    )?;
+    tree.add_child(root, paragraph)?;
+    tree.add_child(paragraph, badge)?;
+    tree.set_text_inline_boxes(
+        paragraph,
+        vec![InlineAnchor {
+            node: badge,
+            utf16_index: 9,
+            align: InlineAlign::Baseline,
+            alt_text: "[live]".to_owned(),
+        }],
+    )?;
+    tree.layout()?;
+    let before = tree.rect(paragraph)?;
+    assert_eq!(
+        tree.text_plain_copy(paragraph, 0, 32)?,
+        "😀 Quote [live] updates"
+    );
+    let location = tree.scene_rect(badge)?;
+    let (x, y) = (location.x + 8.0, location.y + 8.0);
+    let mut hit = HitPath::default();
+    tree.hit_path(x, y, &mut hit);
+    assert_eq!(hit.leaf(), Some(badge));
+    tree.record_layers()?;
+    raster
+        .submit_layers(&tree.layer_tree(), 1.0, |_| None)
+        .unwrap();
+    let pixels = raster.render_rgba(PixelSize::new(164, 100)).unwrap();
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "samples the pixel containing the laid-out center"
+    )]
+    let center = pixel(&pixels, 164, x as usize, y as usize);
+    assert_eq!(center, [255, 0, 0, 255]);
+
+    tree.set_size(badge, 116.0, 18.0)?;
+    tree.layout()?;
+    let after = tree.rect(paragraph)?;
+    let resized = tree.rect(badge)?;
+    assert!(
+        after.h > before.h,
+        "{before:?} to {after:?}, badge {resized:?}"
+    );
+    assert_eq!(resized.w, 116.0);
+    let location = tree.scene_rect(badge)?;
+    let (x, y) = (location.x + 8.0, location.y + 8.0);
+    tree.hit_path(x, y, &mut hit);
+    assert_eq!(hit.leaf(), Some(badge));
+    let semantics = tree.semantics().unwrap();
+    let button = semantics
+        .nodes
+        .iter()
+        .find(|node| node.id.0 == badge.to_raw())
+        .unwrap();
+    assert_eq!(button.rect, location);
+    assert_eq!(button.parent.map(|id| id.0), Some(paragraph.to_raw()));
+    tree.record_layers()?;
+    raster
+        .submit_layers(&tree.layer_tree(), 1.0, |_| None)
+        .unwrap();
+    let pixels = raster.render_rgba(PixelSize::new(164, 100)).unwrap();
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "samples the pixel containing the laid-out center"
+    )]
+    let center = pixel(&pixels, 164, x as usize, y as usize);
+    assert_eq!(center, [255, 0, 0, 255]);
+    Ok(())
+}
+
+#[test]
+fn parley_bidi_selection_has_two_visual_segments_on_one_line() -> Result<(), engine::Error> {
+    let (_, shaper) = harness::assets::sans();
+    let mut tree = engine::tree::Tree::new(shaper);
+    let root = tree.column(0.0)?;
+    tree.set_size(root, 200.0, 80.0)?;
+    let text = tree.text("abc אבג xyz", 20.0, [255; 4])?;
+    tree.add_child(root, text)?;
+    tree.layout()?;
+    let rects = tree.selection_rects(text, 2, 5)?;
+    assert_eq!(rects.len(), 2, "{rects:?}");
+    assert_eq!(rects[0].y, rects[1].y);
+    assert!(rects[0].x + rects[0].w < rects[1].x);
+    let start = tree.caret_scene_rect(text, 2, false)?;
+    let end = tree.caret_scene_rect(text, 5, true)?;
+    assert_eq!(start.x, rects[0].x);
+    assert_eq!(end.x, rects[1].x);
+    assert_eq!(tree.text_plain_copy(text, 2, 5)?, "c א");
+    Ok(())
+}
+
+#[test]
+fn per_side_borders_render_inset_sides_miter_colors_and_seamless_translucent_corners() {
+    let Some(mut raster) = headless(FontLibrary::new()) else {
+        return;
+    };
+    let single = Command::BorderRect {
+        bounds: [4.0, 4.0, 24.0, 24.0],
+        radius: 0.0,
+        corners: None,
+        borders: engine::scene::EdgeBorders {
+            widths: [4.0, 0.0, 0.0, 0.0],
+            colors: [[255, 0, 0, 255], [0; 4], [0; 4], [0; 4]],
+        },
+    };
+    raster
+        .submit_layers(&tree(1, vec![single]), 1.0, |_| None)
+        .unwrap();
+    let pixels = raster.render_rgba(PixelSize::new(32, 32)).unwrap();
+    assert_eq!(pixel(&pixels, 32, 16, 6), [255, 0, 0, 255]);
+    assert_eq!(pixel(&pixels, 32, 16, 16), [0, 0, 0, 0]);
+    assert_eq!(pixel(&pixels, 32, 16, 26), [0, 0, 0, 0]);
+
+    let miter = Command::BorderRect {
+        bounds: [4.0, 4.0, 24.0, 24.0],
+        radius: 6.0,
+        corners: None,
+        borders: engine::scene::EdgeBorders {
+            widths: [4.0, 6.0, 2.0, 4.0],
+            colors: [
+                [255, 0, 0, 255],
+                [0, 255, 0, 255],
+                [0, 0, 255, 255],
+                [255, 255, 0, 255],
+            ],
+        },
+    };
+    raster
+        .submit_layers(&tree(2, vec![miter]), 1.0, |_| None)
+        .unwrap();
+    let pixels = raster.render_rgba(PixelSize::new(32, 32)).unwrap();
+    assert_eq!(pixel(&pixels, 32, 16, 5), [255, 0, 0, 255]);
+    assert_eq!(pixel(&pixels, 32, 25, 16), [0, 255, 0, 255]);
+    assert_eq!(pixel(&pixels, 32, 16, 27), [0, 0, 255, 255]);
+    assert_eq!(pixel(&pixels, 32, 5, 16), [255, 255, 0, 255]);
+    assert_eq!(pixel(&pixels, 32, 16, 16), [0, 0, 0, 0]);
+
+    let translucent = Command::BorderRect {
+        bounds: [4.0, 4.0, 24.0, 24.0],
+        radius: 0.0,
+        corners: None,
+        borders: engine::scene::EdgeBorders {
+            widths: [4.0, 4.0, 0.0, 0.0],
+            colors: [[255, 255, 255, 128], [255, 255, 255, 128], [0; 4], [0; 4]],
+        },
+    };
+    raster
+        .submit_layers(&tree(3, vec![translucent]), 1.0, |_| None)
+        .unwrap();
+    let pixels = raster.render_rgba(PixelSize::new(32, 32)).unwrap();
+    let top = pixel(&pixels, 32, 16, 6);
+    let corner = pixel(&pixels, 32, 26, 6);
+    assert!(
+        (corner[3] as i16 - top[3] as i16).abs() <= 2,
+        "corner alpha {corner:?} should match straight edge alpha {top:?} with no double-draw seam"
+    );
+}
+
+#[test]
+fn platform_view_external_texture_composites_in_single_main_pass() {
+    let Some(mut raster) = headless(FontLibrary::new()) else {
+        return;
+    };
+    let image = raster
+        .texture_factory()
+        .unwrap()
+        .upload_rgba(2, 2, &[0, 0, 255, 255].repeat(4))
+        .unwrap();
+    raster.install_uploaded("external:platform-view-7", &image);
+
+    let overlay_pic = PictureId(99);
+    let scene = LayerTree {
+        layers: vec![
+            Layer {
+                kind: LayerKind::Offset { x: 0.0, y: 0.0 },
+                parent: None,
+                first_child: Some(LayerId(1)),
+                next: None,
+            },
+            Layer {
+                kind: LayerKind::PlatformView {
+                    node: 7,
+                    bounds: [0.0, 0.0, 16.0, 16.0],
+                },
+                parent: Some(LayerId(0)),
+                first_child: None,
+                next: Some(LayerId(2)),
+            },
+            Layer {
+                kind: LayerKind::Picture {
+                    picture: overlay_pic,
+                },
+                parent: Some(LayerId(0)),
+                first_child: None,
+                next: None,
+            },
+        ],
+        pictures: vec![Arc::new(Picture::new(
+            overlay_pic,
+            1,
+            (0.0, 0.0),
+            Arc::from([rect([0.0, 0.0, 16.0, 16.0], [255, 0, 0, 128])]),
+        ))],
+        root: LayerId(0),
+        epoch: 1,
+        ..LayerTree::empty()
+    };
+
+    raster.submit_layers(&scene, 1.0, |_| None).unwrap();
+    let pixels = raster.render_rgba(PixelSize::new(16, 16)).unwrap();
+    let blended = pixel(&pixels, 16, 8, 8);
+    // Blue platform texture under half-alpha red rect produces purple (~128 red, ~128 blue)
+    assert!(
+        blended[0] > 90 && blended[2] > 90 && blended[3] == 255,
+        "{blended:?}"
+    );
 }

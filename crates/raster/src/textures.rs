@@ -23,6 +23,7 @@ pub struct GpuImage {
     pub(crate) material: Arc<crate::pipelines::MaterialCache>,
     pub width: u32,
     pub height: u32,
+    original_size: Option<[u32; 2]>,
     pub geometry: impasto::FrameGeometry,
     /// Device generation the texture belongs to.
     pub device: u64,
@@ -93,6 +94,7 @@ impl GpuImage {
             geometry: Default::default(),
             width: texture.width(),
             height: texture.height(),
+            original_size: None,
             device,
             revision: NEXT_UPLOAD.fetch_add(1, Ordering::Relaxed),
             premultiplied_srgb: false,
@@ -187,6 +189,7 @@ impl GpuImage {
                 geometry: Default::default(),
                 width,
                 height,
+                original_size: None,
                 device,
                 revision: NEXT_UPLOAD.fetch_add(1, Ordering::Relaxed),
                 premultiplied_srgb: false,
@@ -210,6 +213,7 @@ impl GpuImage {
             geometry: Default::default(),
             width: pixels.width,
             height: pixels.height,
+            original_size: None,
             device,
             revision: NEXT_UPLOAD.fetch_add(1, Ordering::Relaxed),
             premultiplied_srgb: nv12.is_none(),
@@ -257,6 +261,7 @@ impl GpuImage {
             geometry: Default::default(),
             width: size.width,
             height: size.height,
+            original_size: None,
             device,
             revision: NEXT_UPLOAD.fetch_add(1, Ordering::Relaxed),
             upload: ImageUploadStats::default(),
@@ -281,6 +286,22 @@ impl GpuImage {
 
     pub fn display_size(&self) -> (f32, f32) {
         self.geometry.display_size(self.width, self.height)
+    }
+
+    pub fn set_original_size(&mut self, size: [u32; 2]) {
+        self.original_size = Some(size);
+    }
+
+    pub(crate) fn load(&self) -> Load {
+        let (width, height) = self.display_size();
+        let [source_width, source_height] = self.original_size.unwrap_or([self.width, self.height]);
+        let (source_width, source_height) = self.geometry.display_size(source_width, source_height);
+        Load::Ready {
+            width,
+            height,
+            source_width,
+            source_height,
+        }
     }
 
     pub fn set_geometry(&mut self, geometry: impasto::FrameGeometry) -> bool {
@@ -320,8 +341,14 @@ impl TextureFactory {
 }
 
 /// Result of a cache lookup for the compiler.
+#[derive(Clone, Copy, PartialEq)]
 pub enum Load {
-    Ready { width: f32, height: f32 },
+    Ready {
+        width: f32,
+        height: f32,
+        source_width: f32,
+        source_height: f32,
+    },
     Missing,
     Empty,
     Failed,
@@ -547,7 +574,7 @@ impl TextureTransaction<'_> {
     }
 
     pub fn same_geometry(&self, source: &str) -> bool {
-        let size = |image: &GpuImage| (image.display_size(), image.geometry.transform.to_bits());
+        let size = |image: &GpuImage| (image.load(), image.geometry.transform.to_bits());
         self.get(source).map(size) == self.store.get(source).map(size)
     }
 
@@ -577,12 +604,8 @@ impl TextureTransaction<'_> {
         source: &Arc<str>,
         resolve: &mut dyn FnMut(&str) -> Option<crate::ImagePixels<'pixels>>,
     ) -> Load {
-        let ready = |image: &GpuImage| {
-            let (width, height) = image.display_size();
-            Load::Ready { width, height }
-        };
         if let Some(image) = self.get(source) {
-            let result = ready(image);
+            let result = image.load();
             self.touch(source);
             return result;
         }
@@ -615,10 +638,11 @@ impl TextureTransaction<'_> {
             };
             let (mut texture, command) = upload;
             texture.geometry = image.geometry;
+            texture.original_size = image.original_size;
             (texture, command)
         };
         self.conversions.extend(conversion);
-        let result = ready(&image);
+        let result = image.load();
         self.added
             .insert(Arc::clone(source), Cached::new(image, self.store.attempt));
         result

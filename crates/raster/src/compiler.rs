@@ -16,13 +16,14 @@ pub use picture::{CompileContext, PreparedPicture, compile, prepare};
 use std::sync::{Arc, OnceLock};
 
 use engine::scene::{
-    BlendMode, BoxShadow, CanvasComposite, Command, ContentMode, Gradient, Shadow, ShapedParagraph,
-    ShapedRun, SpanPaint,
+    BlendMode, BoxShadow, CanvasComposite, Command, ContentMode, EdgeBorders, Gradient, Shadow,
+    ShapedParagraph, ShapedRun, SpanPaint,
 };
 
 use crate::batch::{
-    self, ImageInstance, Mesh, MeshBuffer, PackedGradient, RECT_FILL, RECT_FILL_STROKE,
-    RECT_GRADIENT, RECT_SHADOW, RECT_STROKE, RectInstance, image_slices, pack_gradient,
+    self, ImageInstance, Mesh, MeshBuffer, PackedGradient, RECT_BORDER_SIDES, RECT_FILL,
+    RECT_FILL_STROKE, RECT_GRADIENT, RECT_SHADOW, RECT_STROKE, RectInstance, image_slices,
+    pack_gradient,
 };
 use crate::color::linear_premultiplied;
 use crate::pipelines::BlendKey;
@@ -320,7 +321,7 @@ impl Draw {
         let rect = B::rect;
         match self {
             Self::Rects(run) => run.rects.iter().fold(B::Empty, |bounds, draw| {
-                bounds.union(rect(draw.rect).expand(draw.stroke_width * 0.5 + 1.0))
+                bounds.union(rect(draw.rect).expand(1.0))
             }),
             Self::Fill(_) => B::Unbounded,
             Self::Glyphs(glyphs) => glyphs
@@ -554,7 +555,7 @@ impl Compiler<'_> {
             for rect in rects {
                 scope.bounds = scope
                     .bounds
-                    .union(PictureBounds::rect(rect.rect).expand(rect.stroke_width * 0.5 + 1.0));
+                    .union(PictureBounds::rect(rect.rect).expand(1.0));
                 run.rects.push(rect);
             }
         } else {
@@ -609,6 +610,7 @@ impl Compiler<'_> {
                 command,
                 Command::Rect { .. }
                     | Command::ShapedRect { .. }
+                    | Command::BorderRect { .. }
                     | Command::Image { .. }
                     | Command::Text { .. }
             )
@@ -681,6 +683,19 @@ impl Compiler<'_> {
                     Some(*corners),
                 )?;
             }
+            Command::BorderRect {
+                bounds: [x, y, w, h],
+                radius,
+                corners,
+                borders,
+            } => {
+                self.border_rect(
+                    [*x + offset_x, *y + offset_y, *w, *h],
+                    *radius,
+                    *corners,
+                    *borders,
+                );
+            }
             Command::Text {
                 x,
                 y,
@@ -695,6 +710,8 @@ impl Compiler<'_> {
                 h,
                 source,
                 mode,
+                natural_size,
+                tint,
                 required,
             } => self.image(
                 *x + offset_x,
@@ -703,6 +720,8 @@ impl Compiler<'_> {
                 *h,
                 source,
                 *mode,
+                *natural_size,
+                *tint,
                 *required,
             )?,
             Command::ShaderEffect {
@@ -930,6 +949,61 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    fn border_rect(
+        &mut self,
+        [x, y, w, h]: [f32; 4],
+        corner_radius: f32,
+        corners: Option<engine::scene::CornerShape>,
+        borders: EdgeBorders,
+    ) {
+        if !positive_box(x, y, w, h) || borders.is_empty() {
+            return;
+        }
+        let widths = borders.widths.map(|side| {
+            if side.is_finite() && side > 0.0 {
+                side
+            } else {
+                0.0
+            }
+        });
+        let side = |index: usize| {
+            if widths[index] > 0.0 {
+                linear_premultiplied(borders.colors[index], 255).unwrap_or([0.0; 4])
+            } else {
+                [0.0; 4]
+            }
+        };
+        let top = side(0);
+        let right = side(1);
+        let bottom = side(2);
+        let left = side(3);
+        let corners = corners.map(|shape| shape.fitted(w, h));
+        let instance = RectInstance {
+            rect: [x, y, w, h],
+            radius: clamped_radius(corner_radius, w, h),
+            corners,
+            stroke_width: 0.0,
+            kind: RECT_BORDER_SIDES,
+            flags: 0,
+            color: [0.0; 4],
+            stroke_color: [
+                pack_border_pair(bottom[0], bottom[1]),
+                pack_border_pair(bottom[2], bottom[3]),
+                pack_border_pair(left[0], left[1]),
+                pack_border_pair(left[2], left[3]),
+            ],
+            gradient_a: widths,
+            gradient_b: [0.0, 0.0, 0.0, 1.0],
+            shadow: [
+                pack_border_pair(top[0], top[1]),
+                pack_border_pair(top[2], top[3]),
+                pack_border_pair(right[0], right[1]),
+                pack_border_pair(right[2], right[3]),
+            ],
+        };
+        self.push_rects([instance], None, BlendKey::SrcOver);
+    }
+
     fn text(
         &mut self,
         x: f32,
@@ -1001,8 +1075,16 @@ impl Compiler<'_> {
         h: f32,
         source: &Arc<str>,
         mode: ContentMode,
+        natural_size: Option<[f32; 2]>,
+        tint: Option<[u8; 4]>,
         required: bool,
     ) -> Result<(), Status> {
+        let (color, tint_flag) = tint.map_or(([1.0; 4], 0), |tint| {
+            (
+                linear_premultiplied(tint, 255).unwrap_or([0.0; 4]),
+                batch::IMAGE_TINT,
+            )
+        });
         if source.starts_with(engine::scene::image::GPU_VIEW_TEXTURE_PREFIX) {
             if w > 0.0 && h > 0.0 && [x, y, w, h].iter().all(|value| value.is_finite()) {
                 self.push_draw(Draw::Images {
@@ -1010,8 +1092,8 @@ impl Compiler<'_> {
                     instances: vec![ImageInstance {
                         rect: [x, y, w, h],
                         uv: [0.0, 0.0, 1.0, 1.0],
-                        color: [1.0; 4],
-                        flags: batch::IMAGE_BASE_LEVEL,
+                        color,
+                        flags: batch::IMAGE_BASE_LEVEL | tint_flag,
                     }],
                     blend: BlendKey::SrcOver,
                 });
@@ -1019,20 +1101,32 @@ impl Compiler<'_> {
             return Ok(());
         }
         match (self.load)(source) {
-            Load::Ready { width, height, .. } => {
-                let slices =
-                    image_slices(mode, x, y, w, h, width, height).ok_or(Status::BadScene)?;
+            Load::Ready {
+                width,
+                height,
+                source_width,
+                source_height,
+            } => {
+                let slices = image_slices(
+                    mode,
+                    [x, y, w, h],
+                    [width, height],
+                    [source_width, source_height],
+                    natural_size,
+                )
+                .ok_or(Status::BadScene)?;
                 let instances: Vec<ImageInstance> = slices
                     .into_iter()
                     .map(|(rect, uv)| ImageInstance {
                         rect,
                         uv,
-                        color: [1.0; 4],
-                        flags: if matches!(mode, ContentMode::NineSlice { .. }) {
-                            batch::IMAGE_BASE_LEVEL
-                        } else {
-                            0
-                        },
+                        color,
+                        flags: tint_flag
+                            | if matches!(mode, ContentMode::NineSlice { .. }) {
+                                batch::IMAGE_BASE_LEVEL
+                            } else {
+                                0
+                            },
                     })
                     .collect();
                 self.remember_image(source, required);
@@ -1447,6 +1541,12 @@ fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 
 fn positive_box(x: f32, y: f32, w: f32, h: f32) -> bool {
     x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0
+}
+
+fn pack_border_pair(a: f32, b: f32) -> f32 {
+    let qa = (a.clamp(0.0, 1.0) * 4095.0).round();
+    let qb = (b.clamp(0.0, 1.0) * 4095.0).round();
+    qa * 4096.0 + qb
 }
 
 /// Whether a layer node needs an offscreen target.

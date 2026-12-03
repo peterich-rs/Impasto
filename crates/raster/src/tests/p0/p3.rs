@@ -126,6 +126,8 @@ fn worker_known_image_reuses_geometry_but_new_pixels_mark_damage() {
         h: 24.0,
         source: Arc::from("swatch"),
         mode: ContentMode::Fill,
+        natural_size: None,
+        tint: None,
         required: true,
     };
     let scene = route(1, &command);
@@ -251,9 +253,9 @@ fn late_surface_retry_preserves_pooled_effects_and_draw_order() {
         let reference = read_rgba(&gpu, &texture, size).unwrap();
         let counts = raster.stats.render;
         assert_eq!(counts.direct_present, config.format.is_srgb() && !backdrop);
-        let missed = raster.prepare_surface_frame(format, size).unwrap();
+        let missed = raster.prepare_surface_frame(format, size, None).unwrap();
         drop(missed);
-        let prepared = raster.prepare_surface_frame(format, size).unwrap();
+        let prepared = raster.prepare_surface_frame(format, size, None).unwrap();
         raster.submit_surface_frame(&view, prepared).unwrap();
         assert_eq!(read_rgba(&gpu, &texture, size).unwrap(), reference);
         assert_eq!(raster.stats.render.direct_present, counts.direct_present);
@@ -333,6 +335,8 @@ fn inline_blurhash_reuses_its_gpu_decoded_texture() {
             h: 32.0,
             source: Arc::from("blurhash:LEHV6nWB2yk8pyo0adR*.7kCMdnj"),
             mode: ContentMode::Fill,
+            natural_size: None,
+            tint: None,
             required: true,
         }],
     );
@@ -365,6 +369,8 @@ fn inline_thumbhash_reconstructs_alpha_and_aspect_ratio() {
             h: 25.0,
             source: Arc::from("thumbhash:XWmGEooooIeSiIigkgjad3B3hoiHeHg="),
             mode: ContentMode::Fit,
+            natural_size: None,
+            tint: None,
             required: true,
         }],
     );

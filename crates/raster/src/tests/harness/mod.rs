@@ -25,7 +25,7 @@ impl PresentModeKind {
         match self {
             Self::DirectEncode => raster.encode_and_submit(view, format, size),
             Self::LateAcquireSurface => {
-                let prepared = raster.prepare_surface_frame(format, size)?;
+                let prepared = raster.prepare_surface_frame(format, size, None)?;
                 raster.submit_surface_frame(view, prepared)
             }
         }

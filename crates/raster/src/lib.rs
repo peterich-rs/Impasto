@@ -30,7 +30,7 @@ mod text_index;
 mod textures;
 
 pub use compositor::RenderStats;
-pub use damage::DamageRect;
+pub use damage::{DamageRect, PARTIAL_REDRAW_MAX_FRACTION};
 pub use fonts::{FontLibrary, ShapeStats};
 pub use gpu_view::{GpuContext, GpuViewError, GpuViewFormat, GpuViewId, GpuViewProducer};
 pub use image_upload::ImageUploadStats;
@@ -62,6 +62,8 @@ impl PixelSize {
 
 /// RGBA pixels borrowed until [`crate::Rasterizer::submit_layers`] returns.
 pub struct ImagePixels<'a> {
+    /// Oriented source dimensions before downsampling, when available.
+    pub original_size: Option<[u32; 2]>,
     pub geometry: impasto::FrameGeometry,
     pub width: u32,
     pub height: u32,
@@ -94,7 +96,7 @@ use textures::TextureStore;
 static NEXT_DEVICE: AtomicU64 = AtomicU64::new(1);
 
 /// Counts from scene submission and the most recent encoding.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SubmitStats {
     pub delta_applied: bool,
     pub picture_rebuilt: u32,
@@ -562,6 +564,16 @@ impl Rasterizer {
         format: impl Into<compositor::OutputFormat>,
         pixels: PixelSize,
     ) -> Result<(), Status> {
+        self.encode_retained(target, format, pixels, None)
+    }
+
+    fn encode_retained(
+        &mut self,
+        target: &wgpu::TextureView,
+        format: impl Into<compositor::OutputFormat>,
+        pixels: PixelSize,
+        damage: Option<[u32; 4]>,
+    ) -> Result<(), Status> {
         let mut capture = self.begin_gpu_capture();
         let producers = self.render_gpu_views(capture.as_mut())?;
         let work = FrameWork {
@@ -583,6 +595,7 @@ impl Rasterizer {
                 target,
                 format,
                 [pixels.width, pixels.height],
+                damage,
                 capture.map(|capture| (capture, None)),
             )
         })
@@ -592,6 +605,7 @@ impl Rasterizer {
         &mut self,
         format: compositor::OutputFormat,
         pixels: PixelSize,
+        damage: Option<[u32; 4]>,
     ) -> Result<PreparedSurfaceFrame, Status> {
         let mut capture = self.begin_gpu_capture();
         let producers = self.render_gpu_views(capture.as_mut())?;
@@ -616,6 +630,7 @@ impl Rasterizer {
                     frame.scene(&self.fonts, &device.textures, None),
                     format,
                     [pixels.width, pixels.height],
+                    damage,
                     capture.as_mut(),
                 )
             })

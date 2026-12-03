@@ -50,7 +50,10 @@ impl Builtin {
                 }
                 _ => false,
             };
-        if native {
+        if native
+            && (gpu.backend != crate::RasterBackend::Vulkan
+                || crate::gpu::vulkan_passthrough_compatible(&gpu.adapter))
+        {
             // SAFETY: build.rs validates the fixed WGSL and emits these entry points
             // together with their target ABI. All call sites use explicit matching
             // layouts. The arena bounds paint and stop indices, atlas draws bound
@@ -58,28 +61,7 @@ impl Builtin {
             // The Vulkan guard only reads cached adapter properties. The live
             // wgpu adapter owns the handle for the entire query.
             unsafe {
-                #[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
-                let compatible = desc.spirv.is_none()
-                    || gpu
-                        .adapter
-                        .as_hal::<wgpu::hal::api::Vulkan>()
-                        .is_some_and(|adapter| {
-                            const VULKAN_1_1: u32 = (1 << 22) | (1 << 12);
-                            adapter
-                                .physical_device_capabilities()
-                                .properties()
-                                .api_version
-                                >= VULKAN_1_1
-                        });
-                #[cfg(not(any(
-                    target_os = "android",
-                    target_os = "linux",
-                    target_os = "windows"
-                )))]
-                let compatible = true;
-                if compatible {
-                    return gpu.device.create_shader_module_passthrough(desc);
-                }
+                return gpu.device.create_shader_module_passthrough(desc);
             }
         }
         let desc = wgpu::ShaderModuleDescriptor {

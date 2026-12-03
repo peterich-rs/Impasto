@@ -130,6 +130,7 @@ impl Rasterizer {
                     &texture.create_view(&Default::default()),
                     batch.output,
                     [pixels.width, pixels.height],
+                    None,
                     batch.capture.as_mut().map(|capture| (capture, slice)),
                 )
                 .map(wgpu::CommandEncoder::finish)

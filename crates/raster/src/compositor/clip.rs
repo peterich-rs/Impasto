@@ -18,7 +18,7 @@ pub(super) struct MaskAtlas {
 impl Frame<'_> {
     pub(super) fn coverage(&mut self, target: &Image, clip: &Clip) -> Result<Coverage, Status> {
         let mut coverage = Coverage::default();
-        let mut area = target.area();
+        let mut area = self.target_area(target);
         if let Some(bounds) = clip.scissor {
             let Some(clipped) = scissor(bounds, self.scene.scale, self.size)
                 .and_then(|bounds| intersect_pixels(area, bounds))
@@ -224,8 +224,17 @@ impl Frame<'_> {
         }
     }
 
+    fn target_area(&self, target: &Image) -> [u32; 4] {
+        if target.view == self.root
+            && let Some(damage) = self.root_damage
+        {
+            return damage;
+        }
+        target.area()
+    }
+
     pub(super) fn area(&self, bounds: PictureBounds, target: &Image) -> Option<[u32; 4]> {
-        let target_area = target.area();
+        let target_area = self.target_area(target);
         match bounds {
             PictureBounds::Empty => None,
             PictureBounds::Unbounded => Some(target_area),

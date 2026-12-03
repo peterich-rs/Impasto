@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use engine::scene::{TextAlign, TextOverflow, TextStyle};
 use engine::text::{
-    Affinity, CanvasMetrics, CanvasTextLayout, Caret, MetricsKey, ParagraphMetrics, Shaper,
-    SpanMetrics, TextSize,
+    Affinity, CanvasMetrics, CanvasTextLayout, Caret, InlineAlign, InlineBoxKey, MetricsKey,
+    ParagraphMetrics, Shaper, SpanMetrics, TextSize,
 };
 use parley::style::{FontFamily, FontFamilyName, FontStyle, FontWeight};
 use parley::{
@@ -59,6 +59,7 @@ struct ShapeId {
     style: Arc<TextStyle>,
     spans: Arc<[SpanMetrics]>,
     font_size: u32,
+    inline_boxes: Arc<[InlineBoxKey]>,
 }
 
 /// Shaped but unbroken text, plus its intrinsic widths.
@@ -170,7 +171,8 @@ impl ParleyShaper {
         }
         self.note_text_size(id.text.len());
         let font_size = f32::from_bits(id.font_size);
-        let (layout, widths) = self.shape(&id.text, &id.style, &id.spans, font_size);
+        let (layout, widths) =
+            self.shape(&id.text, &id.style, &id.spans, &id.inline_boxes, font_size);
         let shaped = Arc::new(ShapedText { layout, widths });
         if id.text.len() <= MAX_CACHEABLE_TEXT {
             let evicted = self.shapes.insert(
@@ -200,6 +202,7 @@ impl ParleyShaper {
         text: &str,
         style: &TextStyle,
         spans: &[SpanMetrics],
+        inline_boxes: &[InlineBoxKey],
         font_size: f32,
     ) -> (Layout<SpanBrush>, parley::ContentWidths) {
         let family = style.family.as_deref().unwrap_or("Sans");
@@ -257,6 +260,44 @@ impl ParleyShaper {
             );
             builder.push(StyleProperty::Brush(u32::try_from(index).ok()), range);
         }
+        let mut last_index = None;
+        for item in inline_boxes {
+            if last_index.is_some_and(|last| last >= item.byte_index)
+                || !text
+                    .get(item.byte_index..)
+                    .is_some_and(|tail| tail.starts_with('\u{fffc}'))
+            {
+                continue;
+            }
+            let width = f32::from_bits(item.width_bits);
+            let height = f32::from_bits(item.height_bits);
+            let baseline = item.baseline_bits.map(f32::from_bits);
+            if !width.is_finite()
+                || !height.is_finite()
+                || width < 0.0
+                || height < 0.0
+                || baseline.is_some_and(|value| !value.is_finite())
+            {
+                continue;
+            }
+            last_index = Some(item.byte_index);
+            builder.push_inline_box(parley::InlineBox {
+                id: item.id,
+                index: item.byte_index,
+                kind: parley::InlineBoxKind::InFlow,
+                width,
+                height,
+                baseline,
+                vertical_align: match item.align {
+                    InlineAlign::Baseline => parley::VerticalAlign::BASELINE,
+                    InlineAlign::Middle => parley::VerticalAlign::MIDDLE,
+                    InlineAlign::Top => parley::VerticalAlign::TOP,
+                    InlineAlign::Bottom => parley::VerticalAlign::BOTTOM,
+                    InlineAlign::TextTop => parley::VerticalAlign::TEXT_TOP,
+                    InlineAlign::TextBottom => parley::VerticalAlign::TEXT_BOTTOM,
+                },
+            });
+        }
         let layout = builder.build(text);
         let mut widths = layout.calculate_content_widths();
         if text
@@ -310,7 +351,16 @@ impl ParleyShaper {
             &mut self.fonts,
         );
         if visible != key.text {
-            (layout, _) = self.shape(&visible, &key.style, &spans, font_size);
+            let kept = key
+                .inline_boxes
+                .partition_point(|item| item.byte_index < source_end);
+            (layout, _) = self.shape(
+                &visible,
+                &key.style,
+                &spans,
+                &key.inline_boxes[..kept],
+                font_size,
+            );
             self.stats.built = self.stats.built.saturating_add(1);
             layout.set_alignment(
                 physical_alignment(key.style.align),
@@ -327,12 +377,13 @@ impl ParleyShaper {
         let shaped = freeze_paragraph(&layout, &self.library, &spans);
         let size = size_of(&layout, &lines, max_width, &key.style);
         let baseline = lines.first().map_or(0.0, |line| line.baseline);
-        let metrics = Arc::new(match shaped {
+        let mut metrics = match shaped {
             Some(shaped) => ParagraphMetrics::shaped(size, Arc::from(lines), baseline, shaped),
             None => ParagraphMetrics::with_baseline(size, Arc::from(lines), baseline),
-        });
+        };
+        metrics.inline_placements = freeze::inline_placements(&layout, &key.inline_boxes);
         let frozen = Arc::new(Frozen {
-            metrics,
+            metrics: Arc::new(metrics),
             layout,
             map,
             source_end,
@@ -368,6 +419,7 @@ fn shape_id(library: &FontLibrary, key: &MetricsKey) -> ShapeId {
         style: Arc::clone(&key.style),
         spans: Arc::clone(&key.spans),
         font_size: key.font_size,
+        inline_boxes: Arc::clone(&key.inline_boxes),
     }
 }
 
@@ -439,14 +491,24 @@ fn visible_prefix(
         let mut advance = last.metrics().advance;
         // Parley supplies clusters in visual order; cut at a source boundary
         // so RTL tails, ligatures and emoji sequences stay intact.
-        let mut clusters: Vec<_> = last.runs().flat_map(|run| run.visual_clusters()).collect();
-        clusters.sort_unstable_by_key(|cluster| std::cmp::Reverse(cluster.text_range().start));
-        for cluster in clusters {
+        let mut clusters: Vec<_> = last
+            .runs()
+            .flat_map(|run| run.visual_clusters())
+            .map(|cluster| (cluster.text_range().start, cluster.advance()))
+            .collect();
+        clusters.extend(
+            key.inline_boxes
+                .iter()
+                .filter(|item| (line_start..end).contains(&item.byte_index))
+                .map(|item| (item.byte_index, f32::from_bits(item.width_bits))),
+        );
+        clusters.sort_unstable_by_key(|&(byte, _)| std::cmp::Reverse(byte));
+        for (byte, width) in clusters {
             if advance <= available {
                 break;
             }
-            advance -= cluster.advance();
-            end = cluster.text_range().start.max(line_start);
+            advance -= width;
+            end = byte.max(line_start);
         }
     }
     narrow(text, spans, end, mark)
@@ -687,6 +749,44 @@ impl Shaper for ParleyShaper {
         .unwrap_or((0, 0))
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Parley returns bounds in f64 around a scene-point f32 layout"
+    )]
+    fn selection_rects(
+        &mut self,
+        key: &MetricsKey,
+        start: u32,
+        end: u32,
+    ) -> Vec<engine::tree::Rect> {
+        self.with_layout(key, |layout, map, source_end| {
+            let anchor = parley::Cursor::from_byte_index(
+                layout,
+                map.byte_at(start.min(source_end)),
+                parley::Affinity::Downstream,
+            );
+            let focus = parley::Cursor::from_byte_index(
+                layout,
+                map.byte_at(end.min(source_end)),
+                parley::Affinity::Upstream,
+            );
+            if anchor.index() == focus.index() {
+                return Vec::new();
+            }
+            parley::Selection::new(anchor, focus)
+                .geometry(layout)
+                .into_iter()
+                .map(|(rect, _)| engine::tree::Rect {
+                    x: rect.x0 as f32,
+                    y: rect.y0 as f32,
+                    w: rect.width() as f32,
+                    h: rect.height() as f32,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
     fn canvas_metrics(
         &mut self,
         text: &str,
@@ -724,7 +824,7 @@ impl Shaper for ParleyShaper {
         // Canvas text is one unbreakable line. An empty string still reports
         // the font box, measured on a space, and no glyphs.
         let probe = if text.is_empty() { " " } else { text };
-        let (mut layout, _) = self.shape(probe, style, &[], font_size);
+        let (mut layout, _) = self.shape(probe, style, &[], &[], font_size);
         layout.break_all_lines(None);
         let line = layout.get(0)?;
         let metrics = line.metrics();

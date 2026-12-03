@@ -5,10 +5,10 @@ use std::sync::Arc;
 use engine::scene::{Layer, LayerId, LayerKind, PictureId};
 
 use super::{
-    Frame, Image, PictureReplay, Scene, Status, add_corner_clip, add_rect_clip, intersect,
-    merge_clip, translation,
+    Frame, Image, ImageSource, PictureReplay, Scene, Status, add_corner_clip, add_rect_clip,
+    intersect, merge_clip, translation,
 };
-use crate::batch::{self, RectInstance};
+use crate::batch::{self, ImageInstance, RectInstance};
 use crate::compiler::{self, Affine, Clip, Draw, Effect, Group, IDENTITY, PictureBounds};
 use crate::pipelines::BlendKey;
 
@@ -33,10 +33,21 @@ impl Frame<'_> {
     fn layer_bound(&self, layer: &Layer, transform: Affine) -> Result<PictureBounds, Status> {
         let children = layer.first_child;
         Ok(match layer.kind {
-            LayerKind::PlatformView { .. } => PictureBounds::Empty,
+            LayerKind::PlatformView { node, bounds } => {
+                if self
+                    .scene
+                    .textures
+                    .get(&format!("external:platform-view-{node}"))
+                    .is_some()
+                {
+                    PictureBounds::rect(bounds).transform(transform)
+                } else {
+                    PictureBounds::Empty
+                }
+            }
             LayerKind::Fill { bounds, .. } => PictureBounds::rect(bounds).transform(transform),
             LayerKind::Paint(slot) => PictureBounds::rect(slot.bounds)
-                .expand(slot.stroke_width * 0.5 + self.scene.scale.recip())
+                .expand(self.scene.scale.recip())
                 .transform(transform),
             LayerKind::Picture { picture } => {
                 let picture = self.scene.pictures.get(&picture).ok_or(Status::BadScene)?;
@@ -154,7 +165,31 @@ impl Frame<'_> {
     ) -> Result<(), Status> {
         let children = layer.first_child;
         match layer.kind {
-            LayerKind::PlatformView { .. } => Ok(()),
+            LayerKind::PlatformView { node, bounds } => {
+                let key = format!("external:platform-view-{node}");
+                if let Some(image) = self.scene.textures.get(&key)
+                    && bounds[2] > 0.0
+                    && bounds[3] > 0.0
+                {
+                    let coverage = self.coverage(target, clip)?;
+                    let instance = ImageInstance {
+                        rect: bounds,
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: [1.0; 4],
+                        flags: 0,
+                    };
+                    self.images(
+                        target,
+                        transform,
+                        &coverage,
+                        std::iter::once(&instance),
+                        ImageSource::External(image),
+                        BlendKey::SrcOver,
+                        1.0,
+                    )?;
+                }
+                Ok(())
+            }
             LayerKind::Paint(slot) => {
                 self.layer_rect(target, transform, clip, compiler::paint_slot_rect(slot))
             }
@@ -569,7 +604,7 @@ pub(super) fn scene_reads_root(scene: &Scene<'_>, mut current: Option<LayerId>) 
     false
 }
 
-pub(super) fn opaque_tail(scene: &Scene<'_>, size: [u32; 2]) -> (LayerId, u32) {
+pub(super) fn opaque_tail(scene: &Scene<'_>, visible_rect: [u32; 4]) -> (LayerId, u32) {
     let root = scene.tree.root;
     if scene.slice.is_some() {
         return (root, 0);
@@ -588,17 +623,24 @@ pub(super) fn opaque_tail(scene: &Scene<'_>, size: [u32; 2]) -> (LayerId, u32) {
             return false;
         };
         scene.pictures.get(&picture).is_some_and(|picture| {
-            covers_viewport(picture, size.map(|value| value as f32 / scene.scale))
+            covers_rect(
+                picture,
+                visible_rect.map(|value| value as f32 / scene.scale),
+            )
         })
     });
     if covered { (tail, hidden) } else { (root, 0) }
 }
 
 pub(super) fn covers_viewport(picture: &compiler::CompiledPicture, viewport: [f32; 2]) -> bool {
+    covers_rect(picture, [0.0, 0.0, viewport[0], viewport[1]])
+}
+
+fn covers_rect(picture: &compiler::CompiledPicture, visible: [f32; 4]) -> bool {
     if !picture.groups.is_empty() || picture.reads_root || picture.has_shader_effect {
         return false;
     }
-    let [width, height] = viewport;
+    let [left, top, width, height] = visible;
     picture.scopes.iter().any(|scope| {
         let state = &scope.state;
         if state.clip.scissor.is_some()
@@ -620,10 +662,10 @@ pub(super) fn covers_viewport(picture: &compiler::CompiledPicture, viewport: [f3
                     && rect.flags == 0
                     && rect.radius == 0.0
                     && rect.corners.is_none()
-                    && x <= 0.0
-                    && y <= 0.0
-                    && x + w >= width
-                    && y + h >= height
+                    && x <= left
+                    && y <= top
+                    && x + w >= left + width
+                    && y + h >= top + height
             }),
             _ => false,
         })

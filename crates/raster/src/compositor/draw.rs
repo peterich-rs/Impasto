@@ -422,6 +422,28 @@ impl Frame<'_> {
         result
     }
 
+    pub(super) fn clear_rect(&mut self, target: &Image, scissor: [u32; 4]) -> Result<(), Status> {
+        let blend = BlendKey::DstOut;
+        let clip = Coverage {
+            scissor: Some(scissor),
+            ..Coverage::default()
+        };
+        let view = self.rect_view(target, IDENTITY, &clip, blend);
+        let scale = self.scene.scale;
+        let rect = compiler::solid_rect(
+            [
+                -1.0,
+                -1.0,
+                self.size[0] as f32 / scale + 2.0,
+                self.size[1] as f32 / scale + 2.0,
+            ],
+            [0.0, 0.0, 0.0, 1.0],
+        );
+        let stops = self.stops(&[])?;
+        let (page, index) = self.paint(stops, None)?;
+        self.rect_batch(target, &clip, view, page, &[rect.vertex(index)], blend)
+    }
+
     fn rect_batch(
         &mut self,
         target: &Image,

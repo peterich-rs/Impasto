@@ -64,7 +64,8 @@ fn fs_main_impl(in: VertexOut, unclipped: bool) -> vec4<f32> {
         let linear = select(straight / 12.92, pow((straight + 0.055) / 1.055, vec3<f32>(2.4)), straight > vec3<f32>(0.04045));
         rgb = linear * texel.a;
     }
-    let color = vec4<f32>(rgb, texel.a) * data.color;
+    let rgb_with_tint = select(rgb, vec3<f32>(texel.a), (flags & 32u) != 0u);
+    let color = vec4<f32>(rgb_with_tint, texel.a) * data.color;
     if unclipped { return color; }
     return color * clip_coverage(in.position.xy);
 }

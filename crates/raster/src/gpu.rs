@@ -109,15 +109,95 @@ pub(crate) struct Gpu {
     pub external_queue: Option<crate::android_vulkan::ExternalQueue>,
 }
 
+#[cfg(any(
+    test,
+    target_os = "android",
+    target_os = "linux",
+    target_os = "windows"
+))]
+const VULKAN_1_1: u32 = (1 << 22) | (1 << 12);
+#[cfg(any(
+    test,
+    target_os = "android",
+    target_os = "linux",
+    target_os = "windows"
+))]
+const VULKAN_1_2: u32 = (1 << 22) | (2 << 12);
+
+fn instance_flags(
+    default_flags: wgpu::InstanceFlags,
+    android: bool,
+    backend: RasterBackend,
+    explicit_debug: bool,
+) -> wgpu::InstanceFlags {
+    let mut flags = default_flags;
+    if android {
+        match backend {
+            RasterBackend::Vulkan => {
+                // Some Android emulator Vulkan drivers crash while naming
+                // descriptors through VK_EXT_debug_utils. Keep wgpu validation.
+                flags.remove(wgpu::InstanceFlags::DEBUG);
+            }
+            RasterBackend::Gles if !explicit_debug => {
+                // Android 7-10 Adreno/Mali EGL drivers can reject EGL_CONTEXT_OPENGL_DEBUG
+                // or fail instance creation when EGL_KHR_debug lacks eglDebugMessageControlKHR.
+                flags.remove(wgpu::InstanceFlags::DEBUG | wgpu::InstanceFlags::VALIDATION);
+            }
+            RasterBackend::Gles | RasterBackend::Metal | RasterBackend::Dx12 => {}
+        }
+    }
+    flags
+}
+
+#[cfg(any(
+    test,
+    target_os = "android",
+    target_os = "linux",
+    target_os = "windows"
+))]
+fn passthrough_version_ok(android: bool, instance_api: u32, device_api: u32) -> bool {
+    if android {
+        instance_api >= VULKAN_1_2 && device_api >= VULKAN_1_2
+    } else {
+        device_api >= VULKAN_1_1
+    }
+}
+
+pub(crate) fn vulkan_passthrough_compatible(adapter: &wgpu::Adapter) -> bool {
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
+    {
+        #[expect(
+            unsafe_code,
+            reason = "reading cached Vulkan API version from the live HAL adapter"
+        )]
+        // SAFETY: only reads cached instance and physical-device API version properties
+        // from the live Vulkan adapter owned for the duration of this query.
+        return unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }.is_some_and(|hal| {
+            let instance_api = hal.shared_instance().instance_api_version();
+            let device_api = hal.physical_device_capabilities().properties().api_version;
+            passthrough_version_ok(cfg!(target_os = "android"), instance_api, device_api)
+        });
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = adapter;
+        true
+    }
+}
+
 impl Gpu {
     pub fn instance(backend: RasterBackend) -> wgpu::Instance {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = backend.backends();
-        if cfg!(target_os = "android") && backend == RasterBackend::Vulkan {
-            // Some Android emulator Vulkan drivers crash while naming
-            // descriptors through VK_EXT_debug_utils. Keep wgpu validation.
-            descriptor.flags.remove(wgpu::InstanceFlags::DEBUG);
-        }
+        let explicit_debug = std::env::var("IMPASTO_GPU_VALIDATE").as_deref() == Ok("1")
+            || std::env::var("WGPU_DEBUG").as_deref() == Ok("1")
+            || std::env::var("WGPU_VALIDATION").as_deref() == Ok("1");
+        descriptor.flags = instance_flags(
+            descriptor.flags,
+            cfg!(target_os = "android"),
+            backend,
+            explicit_debug,
+        );
         wgpu::Instance::new(descriptor)
     }
 
@@ -127,6 +207,17 @@ impl Gpu {
         options: RasterOptions,
         surface: Option<&wgpu::Surface<'_>>,
         cache_dir: Option<&std::path::Path>,
+    ) -> Result<Self, Status> {
+        Self::request_with_mode(instance, backend, options, surface, cache_dir, false)
+    }
+
+    pub fn request_with_mode(
+        instance: wgpu::Instance,
+        backend: RasterBackend,
+        options: RasterOptions,
+        surface: Option<&wgpu::Surface<'_>>,
+        cache_dir: Option<&std::path::Path>,
+        safe_mode: bool,
     ) -> Result<Self, Status> {
         let request = wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
@@ -185,6 +276,7 @@ impl Gpu {
             };
             #[cfg(target_os = "android")]
             if backend == RasterBackend::Vulkan
+                && !safe_mode
                 && let Some(opened) = crate::android_vulkan::open(adapter, &descriptor)
             {
                 return opened;
@@ -198,26 +290,33 @@ impl Gpu {
             wgpu::Features::empty()
         };
         let modern = wgpu::Features::IMMEDIATES | wgpu::Features::SHADER_F16;
-        let mut requested = timing | (support & modern);
-        if cache_dir.is_some() && backend == RasterBackend::Vulkan {
-            requested |= support & wgpu::Features::PIPELINE_CACHE;
-        }
         let passthrough = wgpu::Features::PASSTHROUGH_SHADERS;
-        if info.device_type != wgpu::DeviceType::Cpu
-            && matches!(backend, RasterBackend::Metal | RasterBackend::Vulkan)
-        {
-            requested |= support & passthrough;
-        }
         let mappable = wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
-        if backend != RasterBackend::Gles && info.device_type == wgpu::DeviceType::IntegratedGpu {
-            requested |= support & mappable;
-        }
         let external_video = wgpu::Features::TEXTURE_FORMAT_NV12;
-        if cfg!(target_os = "android")
-            && backend == RasterBackend::Vulkan
-            && support.contains(external_video)
-        {
-            requested |= external_video;
+        let mut requested = timing;
+        if !safe_mode {
+            requested |= support & modern;
+            if cache_dir.is_some() && backend == RasterBackend::Vulkan {
+                requested |= support & wgpu::Features::PIPELINE_CACHE;
+            }
+            let vulkan_passthrough_ok =
+                backend != RasterBackend::Vulkan || vulkan_passthrough_compatible(&adapter);
+            if info.device_type != wgpu::DeviceType::Cpu
+                && matches!(backend, RasterBackend::Metal | RasterBackend::Vulkan)
+                && vulkan_passthrough_ok
+            {
+                requested |= support & passthrough;
+            }
+            if backend != RasterBackend::Gles && info.device_type == wgpu::DeviceType::IntegratedGpu
+            {
+                requested |= support & mappable;
+            }
+            if cfg!(target_os = "android")
+                && backend == RasterBackend::Vulkan
+                && support.contains(external_video)
+            {
+                requested |= external_video;
+            }
         }
         let mut adapter = adapter;
         let device_started = Instant::now();
@@ -276,9 +375,13 @@ impl Gpu {
             tier = ?caps.tier, caps.min_uniform_align, caps.max_texture_2d,
             caps.max_array_layers, caps.msaa4_srgb, adapter_us, device_us,
             supported = ?caps.adapter_features, enabled = ?device.features(), "graphics device ready");
-        let pipeline_cache = cache_dir.and_then(|dir| {
-            crate::pipeline_disk_cache::PipelineDiskCache::open(&device, &adapter, dir)
-        });
+        let pipeline_cache = if safe_mode {
+            None
+        } else {
+            cache_dir.and_then(|dir| {
+                crate::pipeline_disk_cache::PipelineDiskCache::open(&device, &adapter, dir)
+            })
+        };
         #[cfg(target_os = "android")]
         let external_queue = crate::android_vulkan::ExternalQueue::new(&device, &adapter);
         Ok(Self {
@@ -476,5 +579,43 @@ impl Gpu {
             return Err(Status::PresentFailed);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn android_gles_strips_debug_and_validation_unless_explicit() {
+        let base = wgpu::InstanceFlags::DEBUG
+            | wgpu::InstanceFlags::VALIDATION
+            | wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
+
+        let default_gles = instance_flags(base, true, RasterBackend::Gles, false);
+        assert!(!default_gles.contains(wgpu::InstanceFlags::DEBUG));
+        assert!(!default_gles.contains(wgpu::InstanceFlags::VALIDATION));
+        assert!(default_gles.contains(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
+
+        let explicit_gles = instance_flags(base, true, RasterBackend::Gles, true);
+        assert_eq!(explicit_gles, base);
+
+        let vulkan = instance_flags(base, true, RasterBackend::Vulkan, false);
+        assert!(!vulkan.contains(wgpu::InstanceFlags::DEBUG));
+        assert!(vulkan.contains(wgpu::InstanceFlags::VALIDATION));
+
+        let desktop = instance_flags(base, false, RasterBackend::Gles, false);
+        assert_eq!(desktop, base);
+    }
+
+    #[test]
+    fn android_vulkan_passthrough_requires_vulkan_1_2() {
+        assert!(!passthrough_version_ok(true, VULKAN_1_1, VULKAN_1_1));
+        assert!(!passthrough_version_ok(true, VULKAN_1_2, VULKAN_1_1));
+        assert!(!passthrough_version_ok(true, VULKAN_1_1, VULKAN_1_2));
+        assert!(passthrough_version_ok(true, VULKAN_1_2, VULKAN_1_2));
+
+        assert!(passthrough_version_ok(false, VULKAN_1_1, VULKAN_1_1));
+        assert!(!passthrough_version_ok(false, VULKAN_1_1, 1 << 22));
     }
 }

@@ -12,6 +12,48 @@ use super::SpanBrush;
 use crate::fonts::FontLibrary;
 use crate::text_index::Utf8ToUtf16;
 
+pub(super) fn inline_placements(
+    layout: &Layout<SpanBrush>,
+    boxes: &[engine::text::InlineBoxKey],
+) -> Arc<[engine::text::InlinePlacement]> {
+    use engine::text::InlinePlacement;
+    use parley::PositionedLayoutItem;
+    if boxes.is_empty() {
+        return Arc::from([]);
+    }
+    let placed: HashMap<_, _> = layout
+        .lines()
+        .flat_map(|line| line.items())
+        .filter_map(|item| match item {
+            PositionedLayoutItem::InlineBox(item) => Some((item.id, item)),
+            PositionedLayoutItem::GlyphRun(_) => None,
+        })
+        .collect();
+    boxes
+        .iter()
+        .map(|item| {
+            placed.get(&item.id).map_or(
+                InlinePlacement {
+                    id: item.id,
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.0,
+                    h: 0.0,
+                    hidden: true,
+                },
+                |item| InlinePlacement {
+                    id: item.id,
+                    x: item.x,
+                    y: item.y,
+                    w: item.width,
+                    h: item.height,
+                    hidden: false,
+                },
+            )
+        })
+        .collect()
+}
+
 /// Converts Parley's lines into Impasto line boxes.
 pub(super) fn read_lines(
     layout: &Layout<SpanBrush>,

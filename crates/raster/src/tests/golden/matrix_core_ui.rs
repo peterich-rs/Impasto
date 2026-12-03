@@ -326,3 +326,70 @@ fn positioned_text(
     }
     command
 }
+
+#[test]
+fn matrix_inline_objects() {
+    use std::sync::Arc;
+
+    use engine::scene::TextStyle;
+    use engine::text::{InlineAlign, InlineBoxKey, Shaper, metrics_key};
+
+    render_sheet(
+        &Sheet {
+            name: "sheet_inline_objects",
+            columns: 3,
+            dpr: 1.0,
+            tiles: &["baseline_and_wrap", "bidi_middle", "ellipsis"],
+        },
+        |index, shaper| {
+            let text = if index == 1 {
+                "أسعار \u{fffc} Quote \u{fffc} 123.45"
+            } else {
+                "Quote \u{fffc} updates\nMarket \u{fffc} report"
+            };
+            let style = TextStyle {
+                direction_rtl: index == 1,
+                soft_wrap: true,
+                max_lines: (index == 2).then_some(1),
+                overflow: engine::scene::TextOverflow::Ellipsis,
+                ..TextStyle::default()
+            };
+            let mut key = metrics_key(Arc::from(text), Arc::new(style), &[], 17.0, 141.0);
+            key.inline_boxes = text
+                .match_indices('\u{fffc}')
+                .zip([1, 2])
+                .map(|((byte_index, _), id)| InlineBoxKey {
+                    id,
+                    byte_index,
+                    width_bits: 25.0_f32.to_bits(),
+                    height_bits: 19.0_f32.to_bits(),
+                    baseline_bits: Some(14.0_f32.to_bits()),
+                    align: if index == 1 {
+                        InlineAlign::Middle
+                    } else {
+                        InlineAlign::Baseline
+                    },
+                })
+                .collect();
+            let metrics = shaper.metrics(&key);
+            let visible: Vec<_> = metrics
+                .inline_placements
+                .iter()
+                .filter(|item| !item.hidden)
+                .collect();
+            assert_eq!(visible.len(), if index == 2 { 1 } else { 2 });
+            let mut commands = vec![Command::Text {
+                x: 8.0,
+                y: 27.0,
+                shaped: metrics.shaped.clone(),
+                color: [250, 250, 255, 255],
+                span_paints: Arc::default(),
+            }];
+            commands.extend(visible.into_iter().map(|item| {
+                let color = if item.id == 1 { TEAL } else { GOLD };
+                rect([8.0 + item.x, 27.0 + item.y, item.w, item.h], color)
+            }));
+            commands.into()
+        },
+    );
+}
