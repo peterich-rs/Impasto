@@ -1,4 +1,4 @@
-import { createRoot, createSignal, runWithOwner, untrack } from "solid-js";
+import { createRoot, createSignal, getOwner, runWithOwner, untrack } from "solid-js";
 
 import type { SceneModule, NodeHandle } from "../src/scene.ts";
 import type { UIChildren } from "../src/jsx.ts";
@@ -26,19 +26,20 @@ export function bindSlot(deps: SlotDeps) {
     initial: T,
     at: number,
     render: (item: () => T, index: () => number) => UIChildren,
+    parentOwner: ReturnType<typeof getOwner> = null,
   ): Slot<T> {
     let root!: Node;
     let setItem!: (value: T) => void;
     let setIndex!: (value: number) => void;
-    // Detach from the caller. A tracked effect disposes its child owners on
-    // every update, which would drop the subscription that rewrites this shell.
-    const dispose = runWithOwner(null, () =>
+    // Default to `null` so slots called from a tracked effect survive updates;
+    // lists pass their own component owner so detached rows keep enclosing Contexts.
+    const dispose = runWithOwner(parentOwner, () =>
       createRoot((done) => {
         const [state, writeItem] = createSignal({ value: initial });
         const item = () => state().value;
         const [index, writeIndex] = createSignal(at);
         setItem = (value) => {
-          writeItem({ value });
+          writeItem(previous => Object.is(previous.value, value) ? previous : { value });
         };
         setIndex = writeIndex;
         root = deps.createElement("view", { style: { gap: 0 } });

@@ -1,3 +1,11 @@
+import type { AnimationStatus, ColorAnimProp, EasingName, ScalarAnimProp } from "../runtime/motion.ts";
+import type {
+  ImageAsset,
+  ImageCacheScope,
+  ImageErrorCode,
+  ImageErrorEvent,
+  ImageLoadEvent,
+} from "../runtime/image.ts";
 import type {
   CanvasBinding,
   CanvasError,
@@ -6,10 +14,22 @@ import type {
   Path2DConstructor,
 } from "./canvas/types.ts";
 import type { StyleInput } from "./style.ts";
+import type { PointerEventData } from "./jsx.ts";
 
 export type AutofillHint = "username" | "password" | "newUsername" | "newPassword" | "emailAddress";
 
 /** Stable scene-node handle. 0 means none, at the QuickJS boundary only. */
+export type PointerKind = "mouse" | "touch" | "pen" | "trackpad";
+export type PointerMask = "all" | "non-touch" | "touch";
+export type InlineAlign = "baseline" | "middle" | "top" | "bottom" | "text-top" | "text-bottom";
+export interface InlineAnchor {
+  node: NodeHandle;
+  utf16Index: number;
+  align?: InlineAlign;
+  alt?: string;
+}
+export interface SceneRect { x: number; y: number; w: number; h: number }
+
 export type NodeHandle = number;
 
 /** Platform settings projected into the script. Field names match the session. */
@@ -39,7 +59,20 @@ export interface NodeRect {
 }
 export type ScrollChannel = "scrollX" | "scrollY" | "overscrollX" | "overscrollY";
 
-type WindowInsets = { top: number; right: number; bottom: number; left: number };
+export type WindowInsets = Readonly<{ top: number; right: number; bottom: number; left: number }>;
+export type TextInputAction = "none" | "done" | "next" | "search" | "go" | "send" | "previous" | "newline";
+export type AutoCapitalize = "none" | "sentences" | "words" | "characters";
+export type ImeOptions = {
+  multiline?: boolean;
+  secure?: boolean;
+  autocorrect?: boolean;
+  spellcheck?: boolean;
+  autocapitalize?: AutoCapitalize;
+};
+export type KeyboardAnimation = Readonly<{
+  durationMs: number;
+  curve: "linear" | "ease-in-out" | "ease-in" | "ease-out" | "ios-keyboard" | "unknown";
+}>;
 
 export type WindowMetrics = {
   /** Display information, when supplied by the host. */
@@ -53,6 +86,7 @@ export type WindowMetrics = {
   pixelHeight: number;
   devicePixelRatio: number;
   padding: WindowInsets;
+  keyboardAnimation?: KeyboardAnimation;
   viewInsets: WindowInsets;
   /** Local obstruction such as an undocked iPad keyboard. */
   keyboardOcclusion?: { x: number; y: number; width: number; height: number };
@@ -95,6 +129,13 @@ export type TextSpanData = {
   gradient?: SpanGradient;
 };
 
+export type PlatformViewCapabilities = {
+  rectOverlay: boolean;
+  sceneComposited: boolean;
+  accessible: boolean;
+  interactive: boolean;
+};
+
 /**
  * The named `scene` module exposed by the Rust QuickJS bindings.
  * Handles are JS numbers. A live id is never 0.
@@ -126,8 +167,24 @@ export interface SceneModule {
   firstChild(node: NodeHandle): NodeHandle;
   nextSibling(node: NodeHandle): NodeHandle;
   isText(node: NodeHandle): boolean;
+  hasNode(node: NodeHandle): boolean;
+  observeImage(node: NodeHandle, source?: string, receive?: (event: ImageLoadEvent | ImageErrorEvent) => void): void;
+  prefetchImage(source: string, token: number, done: (ok: boolean, code?: ImageErrorCode, message?: string) => void): void;
+  cancelImagePrefetch(source: string, token: number): void;
+  clearImageCache(scope: ImageCacheScope, done: () => void): void;
   setText(node: NodeHandle, utf8: string): void;
   setTextRuns(node: NodeHandle, runs: TextSpanData[]): void;
+  setTextInlineBoxes(node: NodeHandle, anchors: readonly InlineAnchor[]): void;
+  copyTextRange(node: NodeHandle, start: number, end: number): string;
+  textLength(node: NodeHandle): number;
+  textGraphemeStep(node: NodeHandle, unit: number, forward: boolean): number;
+  textOrigin(node: NodeHandle): { x: number; y: number };
+  caretSceneRect(node: NodeHandle, unit: number, upstream: boolean): SceneRect;
+  platformName(): string;
+  scrollLimits(node: NodeHandle): { x: number; y: number };
+  sceneRect(node: NodeHandle): SceneRect;
+  visibleSceneRect(node: NodeHandle): SceneRect;
+  scrollAncestor(node: NodeHandle): NodeHandle;
   placePanel(panel: NodeHandle, anchor: NodeHandle, align: number): void;
   reparentChildren(from: NodeHandle, to: NodeHandle): void;
   textCommand(
@@ -208,10 +265,20 @@ export interface SceneModule {
     w?: number,
     h?: number,
   ): void;
-  setImeConfig(keyboard: number, action: number): void;
+  setImeConfig(keyboard: number, action: number, options?: ImeOptions): void;
+  setBlurOnOutsideTap(enabled: boolean): void;
+  onImeAction(node: NodeHandle, fn?: (action: TextInputAction) => boolean): void;
   /** Replace the session theme snapshot while preserving window dimensions. */
   setStyleEnvironment(environment: StyleEnvironment): void;
+  /** Override or clear the native style environment scoped to `node`'s subtree. */
+  setNodeStyleEnvironment(node: NodeHandle, environment: StyleEnvironment | null): void;
+  /** Attach or clear a declarative container layout algorithm such as masonry. */
+  setLayoutSpec(
+    node: NodeHandle,
+    spec: { kind: "masonry"; columns: number; columnGap?: number; rowGap?: number } | null,
+  ): void;
   setPlatformView(node: NodeHandle, kind: string | null, clipPath?: string): void;
+  compositionCapabilities?(kind: string): PlatformViewCapabilities;
   setSemantics(
     node: NodeHandle,
     role: number,
@@ -275,9 +342,9 @@ export interface SceneModule {
   onClick(node: NodeHandle, fn: (event: import("./jsx.ts").PointerEventData) => void): void;
   onPress(node: NodeHandle, fn: () => void): void;
   onRelease(node: NodeHandle, fn: () => void): void;
-  onDragBegin(node: NodeHandle, fn: () => void): void;
-  onDragBy(node: NodeHandle, fn: (dx: number, dy: number) => void): void;
-  onDragEnd(node: NodeHandle, fn: (vx: number, vy: number) => void): void;
+  onDragBegin(node: NodeHandle, fn: (event: PointerEventData) => void): void;
+  onDragBy(node: NodeHandle, fn: (dx: number, dy: number, event: PointerEventData) => void): void;
+  onDragEnd(node: NodeHandle, fn: (vx: number, vy: number, event: PointerEventData) => void): void;
   onFocus(node: NodeHandle, fn: () => void): void;
   onBlur(node: NodeHandle, fn: () => void): void;
   onKey(node: NodeHandle, fn: (key: string) => void): void;
@@ -286,8 +353,8 @@ export interface SceneModule {
   onTextReplaced(node: NodeHandle, fn: (text: string) => void): void;
   onLink(node: NodeHandle, fn: (link: number) => void): void;
   onComposing(node: NodeHandle, fn: (text: string | null) => void): void;
-  onHover(node: NodeHandle, fn: () => void): void;
-  onLeave(node: NodeHandle, fn: () => void): void;
+  onHover(node: NodeHandle, fn: (event: PointerEventData) => void): void;
+  onLeave(node: NodeHandle, fn: (event: PointerEventData) => void): void;
   onWheel(node: NodeHandle, fn: (dx: number, dy: number) => void): void;
   onScroll(node: NodeHandle, fn?: (x: number, y: number) => void): void;
   observeScrollOffset(node: NodeHandle, fn?: (x: number, y: number) => void): void;
@@ -314,8 +381,10 @@ export interface SceneModule {
     ) => void,
   ): void;
   onSecondaryClick(node: NodeHandle, fn: () => void): void;
-  onLongPress(node: NodeHandle, fn: () => void): void;
-  onDoubleTap(node: NodeHandle, fn: () => void): void;
+  onLongPress(node: NodeHandle, fn: (event: PointerEventData) => void): void;
+  onDoubleTap(node: NodeHandle, fn: (event: PointerEventData) => void): void;
+  onSwipe?(node: NodeHandle, fn: (event: import("./jsx.ts").SwipeEventData) => void): void;
+  onRotate?(node: NodeHandle, fn: (event: import("./jsx.ts").RotateEventData) => void): void;
   textEdit(
     node: NodeHandle,
     op: number,
@@ -324,7 +393,15 @@ export interface SceneModule {
   onFrame(fn?: (targetMs: number, intervalMs: number) => void): void;
   /** One callback, installed by `boot`, run after layout. */
   onLayout(fn?: () => void, nodes?: readonly NodeHandle[]): void;
-  setDragClaim(node: NodeHandle, claim: "none" | "horizontal" | "free"): void;
+  setHitSlop(node: NodeHandle, inset?: number | Partial<WindowInsets>): void;
+  setDragClaim(node: NodeHandle, claim: "none" | "horizontal" | "free", pointers?: PointerMask): void;
+  setScrollChainMode?(
+    node: NodeHandle,
+    mode: "default" | "none" | "preScroll",
+    min?: number,
+    max?: number,
+    axis?: "x" | "y" | "both" | "horizontal" | "vertical",
+  ): void;
   caretAt(
     node: NodeHandle,
     x: number,
@@ -347,6 +424,8 @@ export interface SceneModule {
   /** Remove this node's scope and report whether it was active. Omit the node to pop the top scope. */
   popFocusScope(node?: NodeHandle): boolean;
   pointerPosition(): { x: number; y: number };
+  pointerKind(): PointerKind;
+  pointerId(): string;
   penSample(): {
     id: string;
     phase: "down" | "move" | "up" | "cancel";
@@ -377,6 +456,16 @@ export interface SceneModule {
    * Core calls opacity `Opacity`; the script string is `opacity`.
    * With `retarget`, a running motion supplies the starting value.
    */
+  animateTiming(
+    node: NodeHandle, prop: ScalarAnimProp, from: number, to: number, durationMs: number,
+    easing?: EasingName, delayMs?: number, completed?: (status: AnimationStatus) => void,
+  ): number;
+  animateColor(
+    node: NodeHandle, prop: ColorAnimProp, from: string | readonly [number, number, number, number] | number,
+    to: string | readonly [number, number, number, number] | number, durationMs: number,
+    easing?: EasingName, delayMs?: number, completed?: (status: AnimationStatus) => void,
+  ): number;
+  cancelAnimation(id: number): void;
   animate(
     id: NodeHandle,
     prop: string,
@@ -385,7 +474,7 @@ export interface SceneModule {
     stiffness: number,
     damping: number,
     retarget?: boolean,
-  ): void;
+  ): number;
   flingTarget(id: NodeHandle): { x: number; y: number } | null;
   setListenerErrorPolicy(policy: "report" | "freeze"): void;
   layerTreeStats(): { epoch: number; layers: number; pictures: number };
@@ -394,12 +483,11 @@ export interface SceneModule {
    */
   setRecognizers(
     node: NodeHandle,
-    spec: {
-      tap?: boolean;
-      longPress?: boolean;
-      drag?: "none" | "free" | "horizontal" | "vertical";
-      doubleTapMs?: number;
-    },
+    spec: import("./guard.ts").RecognizerSpec,
+  ): void;
+  setGestureRelations?(
+    scopeNode: NodeHandle,
+    relations: readonly GestureRelationSpec[],
   ): void;
   log(level: string, message: string): void;
   /** Overflow report JSON. Present when the scene linked the debug bindings. */
@@ -421,6 +509,8 @@ export interface SceneModule {
   windowMetrics(): WindowMetrics;
   onWindowMetrics(fn: (metrics: WindowMetrics) => void): number;
   offWindowMetrics(id: number): void;
+  onFocusChange(fn: () => void): number;
+  offFocusChange(id: number): void;
   /** Native list state machine. The skin applies render ops. */
   listDriver(overscan: number, estimate: number): ListDriver;
   /** Native scroll clamp, drag, and refresh threshold. */
@@ -472,8 +562,18 @@ export interface ListDriver {
     hSize: number,
   ): void;
   configure(estimate: number, overscan: number, blocked: boolean): void;
+  configureLayout?(layout: {
+    axis?: "vertical" | "horizontal";
+    columns?: number;
+    mainGap?: number;
+    crossGap?: number;
+    rtl?: boolean;
+    headerExtent?: number;
+    footerExtent?: number;
+  }): void;
   setItems(rows: { key: string; type: string; sticky: boolean }[]): void;
   noteRow(key: string, node: number): void;
+  scrollToIndex(index: number, align: "start" | "center" | "end", animated: boolean): boolean;
   release(): void;
   id(): { index: number; generation: number };
 }
@@ -501,6 +601,17 @@ export interface ScrollDriver {
   release(): void;
   id(): { index: number; generation: number };
 }
+
+export type RecognizerRefKind = "tap" | "doubleTap" | "longPress" | "drag" | "scroll" | "swipe" | "rotate";
+export type RecognizerRefSpec = { readonly node: NodeHandle; readonly kind: RecognizerRefKind };
+export type GestureRelationSpec =
+  | { readonly type: "simultaneous"; readonly a: RecognizerRefSpec; readonly b: RecognizerRefSpec }
+  | { readonly type: "exclusive"; readonly a: RecognizerRefSpec; readonly b: RecognizerRefSpec }
+  | {
+      readonly type: "requireFailure";
+      readonly dependent: RecognizerRefSpec;
+      readonly target: RecognizerRefSpec;
+    };
 
 /** Native theme tokens shared by object styles and utility classes. */
 export interface StyleEnvironment {

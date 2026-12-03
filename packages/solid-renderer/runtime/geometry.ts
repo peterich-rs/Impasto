@@ -3,7 +3,6 @@ import {
   useContext,
   createRenderEffect,
   createSignal,
-  onCleanup,
   type Accessor,
 } from "solid-js";
 import {
@@ -15,10 +14,23 @@ import {
   spread,
 } from "@impasto/solid-renderer";
 import { scene } from "./scene.ts";
-import type { AnchorSpec, NodeHandle, NodeRect } from "../src/scene.ts";
+import type { AnchorSpec, NodeHandle, NodeRect, StyleEnvironment, WindowInsets } from "../src/scene.ts";
+import type { StyleInput } from "../src/style.ts";
 import type { HostProps, UIChildren } from "../src/jsx.ts";
 
 export const PortalParentContext = createContext<Accessor<NodeHandle | null>>();
+/** Native style environment inherited by portals opened under a scoped ThemeProvider. */
+export const PortalEnvironmentContext = createContext<Accessor<StyleEnvironment | null> | null>(null);
+/** Tests native ancestry, including for nodes mounted through a portal. */
+export function isDescendant(ancestor: NodeHandle, node: NodeHandle): boolean {
+  for (let current = node; current !== 0; current = scene.parent(current)) {
+    if (current === ancestor) return true;
+  }
+  return false;
+}
+
+/** Physical window insets already applied by the current layout parent. */
+export const ConsumedInsetsContext = createContext<Accessor<WindowInsets> | null>(null);
 
 /** Mount into a native parent under the caller's reactive owner. */
 export function Portal(props: {
@@ -27,29 +39,44 @@ export function Portal(props: {
   children?: UIChildren;
 }): null {
   const inherited = useContext(PortalParentContext);
-  const layer = scene.createElement("stack", {
-    style: {
-      position: "absolute",
-      left: 0,
-      top: 0,
-      pointerEvents: "box-none",
-      width: "100%",
-      height: "100%",
-    },
+  const envAccessor = useContext(PortalEnvironmentContext);
+  createRenderEffect(() => props.when !== false, (mounted) => {
+    if (!mounted) return;
+    const layer = scene.createElement("stack", {
+      style: {
+        position: "absolute",
+        left: 0,
+        top: 0,
+        pointerEvents: "box-none",
+        width: "100%",
+        height: "100%",
+      },
+    });
+    if (envAccessor) {
+      createRenderEffect(
+        () => envAccessor(),
+        (env) => {
+          scene.setNodeStyleEnvironment(layer, env);
+        },
+      );
+    }
+    createRenderEffect(
+      () => props.target ?? inherited?.() ?? overlayParent(),
+      (parent) => scene.insertNode(parent, layer, 0),
+    );
+    insert(layer, () => ConsumedInsetsContext({
+      value: null,
+      get children() { return props.children; },
+    }));
+    return () => removeNode(layer);
   });
-  createRenderEffect(
-    () => props.target ?? inherited?.() ?? overlayParent(),
-    (parent) => scene.insertNode(parent, layer, 0),
-  );
-  insert(layer, () => (props.when === false ? null : props.children));
-  onCleanup(() => removeNode(layer));
   return null;
 }
 
-export function Anchored(props: AnchorSpec & HostProps): NodeHandle {
+export function Anchored(props: AnchorSpec & HostProps & { defaults?: StyleInput }): NodeHandle {
   const panel = scene.createElement("view");
   bindStyle(panel, {
-    defaults: { position: "absolute" },
+    get defaults() { return [{ position: "absolute" as const }, ...[props.defaults].flat()]; },
     get style() {
       return props.style;
     },
@@ -72,6 +99,7 @@ export function Anchored(props: AnchorSpec & HostProps): NodeHandle {
     "children",
     "ref",
     "style",
+    "defaults",
     "class",
     "classList",
   ]);

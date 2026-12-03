@@ -24,12 +24,14 @@ export interface PointerEventData {
   readonly sceneY: number;
   readonly localX: number;
   readonly localY: number;
+  readonly cancelled?: boolean;
   readonly shiftKey: boolean;
   readonly ctrlKey: boolean;
   readonly altKey: boolean;
   readonly metaKey: boolean;
   stopPropagation(): void;
   preventDefault(): void;
+  readonly defaultPrevented: boolean;
 }
 type PointerHandler = (event: PointerEventData) => void;
 type PointerHandlers = Partial<Record<
@@ -38,9 +40,11 @@ type PointerHandlers = Partial<Record<
   | "onPointerEnter" | "onPointerLeave" | "onClickCapture" | "onSecondaryClickCapture",
   PointerHandler
 >>;
-export type KeyEventData = Pick<PointerEventData, "target" | "currentTarget" | "stopPropagation" | "preventDefault"> & { readonly key: string };
+export type KeyEventData = Pick<PointerEventData, "target" | "currentTarget" | "stopPropagation" | "preventDefault" | "defaultPrevented"> & { readonly key: string };
 export type BehaviorProps = {
   focusGroup?: {orientation: "horizontal" | "vertical" | "both"; loop?: boolean};
+  hitSlop?: number | Partial<import("./scene.ts").WindowInsets>;
+  dragClaim?: "none" | "horizontal" | "free";
   pointerEvents?: import("./style.gen.ts").PaintStyle["pointerEvents"];
   group?: boolean | string;
   state?: { disabled?: boolean; selected?: boolean; checked?: boolean; expanded?: boolean; invalid?: boolean };
@@ -73,17 +77,37 @@ export type FocusEvent = {
   onComposing?: (text: string | null) => void;
 };
 export type DragEvent = {
-  onDragBegin?: () => void;
-  onDragBy?: (dx: number, dy: number) => void;
-  onDragEnd?: (vx: number, vy: number) => void;
+  onDragBegin?: (event: PointerEventData) => void;
+  onDragBy?: (dx: number, dy: number, event: PointerEventData) => void;
+  onDragEnd?: (vx: number, vy: number, event: PointerEventData) => void;
 };
-export type HoverEvent = { onHover?: () => void; onLeave?: () => void };
+export type HoverEvent = { onHover?: PointerHandler; onLeave?: PointerHandler };
 export type SecondaryEvent = { onSecondaryClick?: PointerHandler };
 export type ZoomEvent = { onZoom?: (scale: number, x: number, y: number) => void };
+export type SwipeEventData = Pick<
+  PointerEventData,
+  "target" | "currentTarget" | "pointerId" | "pointerType" | "sceneX" | "sceneY" | "localX" | "localY" | "cancelled"
+> & {
+  readonly direction: "left" | "right" | "up" | "down";
+  readonly vx: number;
+  readonly vy: number;
+};
+
+export type RotateEventData = Pick<
+  PointerEventData,
+  "target" | "currentTarget" | "pointerId" | "pointerType" | "sceneX" | "sceneY" | "localX" | "localY" | "cancelled"
+> & {
+  readonly angle: number;
+  readonly delta: number;
+  readonly phase: "begin" | "change" | "end" | "cancel";
+};
+
 export type GestureEvent = {
   recognizers?: RecognizerSpec;
-  onLongPress?: () => void;
-  onDoubleTap?: () => void;
+  onLongPress?: PointerHandler;
+  onDoubleTap?: PointerHandler;
+  onSwipe?: (event: SwipeEventData) => void;
+  onRotate?: (event: RotateEventData) => void;
 };
 export type WheelEvent = {
   onWheel?: (dx: number, dy: number, event: PointerEventData) => void;
