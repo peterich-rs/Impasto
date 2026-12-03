@@ -22,17 +22,21 @@ import {
 import {
   PageActiveContext,
   PageKeepContext,
+  type RouteChainSegment,
   type RouteEntry,
   type LazyRouteLoader,
   type RouteComponent,
   type RoutePhase,
   type Router,
 } from "./stack.ts";
+import { RouterContext, RouteContext, RouteDepthContext, useRoute } from "./context.ts";
 import { stackMotion, travelDistance } from "./transition.ts";
 export type TransitionProps = {
   phase: RoutePhase;
   /** Capture when starting the motion, then call it when that motion ends. */
   onDone: () => void;
+  /** Invoked when a pending transition is interrupted or unmounted before `onDone`. */
+  onCancel?: () => void;
   children?: NodeHandle;
 };
 export type RouterViewProps = {
@@ -120,27 +124,62 @@ function loggedError(error: unknown): string {
   }
   return stack.includes(error.message) ? stack : `${error.message}\n${stack}`;
 }
+function SegmentContent(props: {
+  segment: Accessor<RouteChainSegment | undefined>;
+  depth: number;
+}): NodeHandle | null {
+  const route = useRoute();
+  return (
+    <Show when={props.segment()?.def} keyed>
+      {(_def) => {
+        const current = untrack(props.segment)!;
+        const params = createMemo(() => route().params);
+        const phase = () => route().phase;
+        return (
+          <RouteDepthContext value={props.depth}>
+            {current.component
+              ? <current.component params={params()} phase={phase()} />
+              : current.lazy
+                ? <LazyPageContent load={current.lazy} fallback={current.fallback} params={params()} phase={phase()} />
+                : <Outlet />}
+          </RouteDepthContext>
+        );
+      }}
+    </Show>
+  ) as unknown as NodeHandle | null;
+}
+
+export function Outlet(): NodeHandle | null {
+  const route = useRoute();
+  const depth = useContext(RouteDepthContext) + 1;
+  return <SegmentContent segment={() => route().chain[depth]} depth={depth} />;
+}
+
 export function StackTransition(
   props: TransitionProps & {
     background?: string;
     opaque?: boolean;
+    presentation?: RouteEntry["presentation"];
   },
 ): NodeHandle {
   let mover = 0;
-  let fade = 0;
   let played: RoutePhase | undefined;
   let completion: (() => void) | undefined;
   let pending = false;
   const cancellations: Array<() => void> = [];
   const cancelMotion = () => {
     for (const cancel of cancellations.splice(0)) cancel();
+    if (pending) {
+      pending = false;
+      props.onCancel?.();
+    }
   };
   onCleanup(cancelMotion);
   const [mounted, setMounted] = createSignal(0);
   createTrackedEffect(() => {
     const phase = props.phase;
     const complete = props.onDone;
-    if (mounted() === 0 || mover === 0 || fade === 0) {
+    if (mounted() === 0) {
       return;
     }
     if (phase === played && complete === completion) return;
@@ -149,17 +188,20 @@ export function StackTransition(
     played = phase;
     completion = complete;
     cancelMotion();
+    const modal = props.presentation !== undefined && props.presentation !== "card";
     const steps = (phase === "live"
       ? [{ prop: "translateX", from: 0, to: 0 }, { prop: "opacity", from: 255, to: 255 }]
-      : stackMotion(phase, pageDistance(mover)))
+      : stackMotion(phase, modal ? Math.max(1, scene.rect(mover).h || scene.metrics().height) : pageDistance(mover)))
       .filter((step) => !props.opaque || step.prop !== "opacity");
     let left = steps.length;
     pending = phase !== "live";
     for (const step of steps) {
       const isOpacity = step.prop === "opacity";
-      const id = isOpacity ? fade : mover;
+      const prop = isOpacity || !modal ? step.prop : "translateY";
+      const id = mover;
       const write = (value: number) => {
-        scene.patchStyle(id, isOpacity ? { opacity: Math.round(value) / 255 } : { translateX: value });
+        scene.patchStyle(id, isOpacity ? { opacity: Math.round(value) / 255 }
+          : modal ? { translateY: value } : { translateX: value });
       };
       if (phase === "live" && !reveal) {
         write(step.to);
@@ -169,6 +211,7 @@ export function StackTransition(
       cancellations.push(spring({
         id,
         ...step,
+        prop,
         write,
         retarget,
         onDone: phase === "live" ? undefined : () => {
@@ -181,30 +224,12 @@ export function StackTransition(
       }));
     }
   });
-  const body = (
-    <HostView
-      style={{
-        width: "100%",
-        height: "100%",
-        flex: 1,
-        flexShrink: 1,
-        minWidth: 0,
-        minHeight: 0,
-      }}
-    >
-      {props.children}
-    </HostView>
-  );
   return (
-    <HostStack
+    <HostView
       ref={(node) => {
         if (node === null) return;
-        scene.setComponentStyle(node, {
-          gridTemplateColumns: "minmax(0, 1fr)",
-          gridTemplateRows: "minmax(0, 1fr)",
-        });
+        mover = node;
         scene.setTransitionSnapshot?.(node, true);
-        fade = node;
         setMounted(node);
       }}
       style={{
@@ -214,47 +239,11 @@ export function StackTransition(
         flexShrink: 1,
         minWidth: 0,
         minHeight: 0,
-        opacity: 1,
+        backgroundColor: props.background,
       }}
     >
-      <HostStack
-        ref={(node) => {
-          if (node === null) return;
-        scene.setComponentStyle(node, {
-          gridTemplateColumns: "minmax(0, 1fr)",
-          gridTemplateRows: "minmax(0, 1fr)",
-        });
-        scene.setTransitionSnapshot?.(node, true);
-        mover = node;
-        }}
-        style={{
-          width: "100%",
-          height: "100%",
-          flex: 1,
-          flexShrink: 1,
-          minWidth: 0,
-          minHeight: 0,
-        }}
-      >
-        {props.background === undefined ? (
-          body
-        ) : (
-          <HostView
-            style={{
-              width: "100%",
-              height: "100%",
-              flex: 1,
-              flexShrink: 1,
-              minWidth: 0,
-              minHeight: 0,
-              backgroundColor: props.background,
-            }}
-          >
-            {body}
-          </HostView>
-        )}
-      </HostStack>
-    </HostStack>
+      {props.children}
+    </HostView>
   );
 }
 function RouteHost(props: {
@@ -275,7 +264,11 @@ function RouteHost(props: {
     if (!preview || scene.settings?.().reduceMotion) return false;
     const stack = props.router.stack();
     const index = stack.findIndex((entry) => entry.key === preview.key);
-    return index > 0 && stack[index - 1]?.key === props.entry().key;
+    return (
+      index > 0
+      && (stack[index]?.presentation ?? "card") === "card"
+      && stack[index - 1]?.key === props.entry().key
+    );
   };
   const active = (): boolean => {
     const list = props.router.stack();
@@ -290,20 +283,21 @@ function RouteHost(props: {
   onCleanup(() => {
     if (scope !== undefined && scene.popFocusScope?.(scope)) restoreFocus(previous);
   });
-  const { component: Page, lazy, fallback, keepAlive } = untrack(() => props.entry());
-  const params = createMemo(() => props.entry().params);
+  const { keepAlive, presentation, transition: routeTransition } = untrack(() => props.entry());
   const transitionEnd = createMemo((previous?: { entry: RouteEntry; done: () => void }) => {
     const entry = props.entry();
     return previous?.entry === entry ? previous : { entry, done: () => props.router.complete(entry) };
   });
   const transition =
-    untrack(() => props.transition) ??
+    routeTransition ?? untrack(() => props.transition) ??
     ((step: TransitionProps) => (
       <StackTransition
         phase={step.phase}
         onDone={step.onDone}
-        background={props.background}
-        opaque={props.opaque}
+        onCancel={step.onCancel}
+        background={presentation === "transparentModal" ? undefined : props.background}
+        opaque={presentation === "transparentModal" ? false : props.opaque}
+        presentation={presentation}
       >
         {step.children}
       </StackTransition>
@@ -313,6 +307,7 @@ function RouteHost(props: {
     <PageActiveContext value={active}>
       <PageKeepContext value={() => keepAlive}>
         <HostStack
+          pointerEvents={active() ? "auto" : "none"}
           ref={(node) => {
             if (node === null) return;
             scene.setComponentStyle(node, {
@@ -321,23 +316,24 @@ function RouteHost(props: {
             });
             createTrackedEffect(() => {
               if (!branchVisible()) {
+                scene.patchStyle(node, { display: "none" });
+              } else {
+                scene.clearStyle(node, ["display"]);
+              }
+              if (!branchVisible() || !active()) {
                 if (scope !== undefined) {
                   if (scene.focused?.()) lastFocused = scene.focused();
                   if (scene.popFocusScope?.(scope)) restoreFocus(previous);
                   scope = undefined;
                 }
-                scene.patchStyle(node, { display: "none" });
-              } else {
-                scene.clearStyle(node, ["display"]);
-                if (scope === undefined) {
-                  previous = scene.focused?.() ?? 0;
-                  try {
-                    scene.pushFocusScope(node);
-                    scope = node;
-                    if (lastFocused) restoreFocus(lastFocused);
-                  } catch {
-                    // Mock hosts can omit the scope stack.
-                  }
+              } else if (scope === undefined) {
+                previous = scene.focused?.() ?? 0;
+                try {
+                  scene.pushFocusScope(node);
+                  scope = node;
+                  if (lastFocused || previous) restoreFocus(lastFocused || previous);
+                } catch {
+                  // Mock hosts can omit the scope stack.
                 }
               }
               scene.setSemanticsHidden?.(node, !active());
@@ -346,12 +342,20 @@ function RouteHost(props: {
             createTrackedEffect(() => {
               const preview = props.router.backPreview();
               if (preview?.key === props.entry().key && !scene.settings?.().reduceMotion) {
-                const width = scene.metrics?.().width ?? 0;
-                scene.patchStyle(node, { translateX: width * preview.progress * (preview.fromRight ? -0.25 : 0.25) });
+                if (presentation === "card") {
+                  const width = scene.metrics?.().width || scene.rect(node).w;
+                  scene.patchStyle(node, { translateX: width * preview.progress * (preview.fromRight ? -0.25 : 0.25) });
+                } else {
+                  const height = scene.metrics?.().height || scene.rect(node).h;
+                  scene.patchStyle(node, { translateY: height * preview.progress * 0.25 });
+                }
                 previewing = true;
               } else if (previewing) {
-                scene.clearStyle(node, ["translateX"]);
+                scene.clearStyle(node, ["translateX", "translateY"]);
                 previewing = false;
+                if (active() && scope !== undefined && lastFocused) {
+                  restoreFocus(lastFocused);
+                }
               }
             });
           }}
@@ -364,6 +368,9 @@ function RouteHost(props: {
             minHeight: 0,
           }}
         >
+          {presentation === "modal" && (
+            <HostView style={{ width: "100%", height: "100%", backgroundColor: "#00000055" }} onClick={() => {}} />
+          )}
           {/* The entering page can receive taps while the exposed lower page is blocked. */}
           <Show when={props.entry().phase === "enter"}>
             <HostView style={{ width: "100%", height: "100%" }} onClick={() => {}} />
@@ -376,6 +383,9 @@ function RouteHost(props: {
             get onDone() {
               return transitionEnd().done;
             },
+            get onCancel() {
+              return () => {};
+            },
             get children() {
               return (
                 <Errored
@@ -386,11 +396,9 @@ function RouteHost(props: {
                     return fallback(error, () => reset());
                   }}
                 >
-                  {Page
-                    ? <Page params={params()} phase={props.entry().phase} />
-                    : lazy
-                      ? <LazyPageContent load={lazy} fallback={fallback} params={params()} phase={props.entry().phase} />
-                      : 0}
+                  <RouteContext value={props.entry}>
+                    <SegmentContent segment={() => props.entry().chain[0]} depth={0} />
+                  </RouteContext>
                 </Errored>
               );
             },
@@ -416,6 +424,7 @@ function RouteHost(props: {
 }
 export function RouterView(props: RouterViewProps): NodeHandle {
   return (
+    <RouterContext value={props.router}>
     <HostStack
       ref={(node) => {
         if (node === null) return;
@@ -447,5 +456,6 @@ export function RouterView(props: RouterViewProps): NodeHandle {
         )}
       </For>
     </HostStack>
+    </RouterContext>
   );
 }
