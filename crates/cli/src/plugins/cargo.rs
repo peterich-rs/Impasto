@@ -198,7 +198,12 @@ fn validate_cargo_graph(
                 continue;
             }
             let dependency = packages[id];
-            check_forbidden_dependency(owner, dependency, &framework_crates, allow_devtools_crates)?;
+            check_forbidden_dependency(
+                owner,
+                dependency,
+                &framework_crates,
+                allow_devtools_crates,
+            )?;
             if let Some(root) = input.installed.get(&dependency.name) {
                 if dependency.source.is_some()
                     || dependency.manifest_path.canonicalize()?
