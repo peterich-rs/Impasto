@@ -1,5 +1,19 @@
 declare module "impasto:test" {
   type Node = number;
+  export type TestInsets = {
+    safeLeft?: number;
+    safeTop?: number;
+    safeRight?: number;
+    safeBottom?: number;
+    keyboardLeft?: number;
+    keyboardTop?: number;
+    keyboardRight?: number;
+    keyboardBottom?: number;
+  };
+  export type TestImageStatus =
+    | { status: "loaded"; width: number; height: number }
+    | { status: "missing" }
+    | { status: "failed"; code: import("@impasto/solid-renderer").ImageErrorCode; message?: string };
   type Rect = { x: number; y: number; w: number; h: number };
   type Role = "generic" | "text" | "button" | "image" | "scroll" | "switch" | "textbox" | "searchbox" | "textarea" | "tablist" | "tab" | "tabpanel" | "checkbox" | "radio" | "radiogroup" | "slider" | "listbox" | "option" | "tree" | "treeitem" | "table" | "combobox" | "menu" | "menuitem" | "separator";
   type Counters = {
@@ -51,7 +65,8 @@ declare module "impasto:test" {
     byText(text: string): Promise<Node>;
     nodes(role?: Role | "", label?: string | null): Promise<{ id: Node; label: string }[]>;
     rect(node: Node): Rect;
-    viewport(width: number, height: number, scale?: number): Promise<void>;
+    viewport(width: number, height: number, scale?: number, insets?: TestInsets): Promise<void>;
+    imageObservations(): Promise<readonly { node: Node; generation: number; source: string }[]>;
     snapshot(name: string): Promise<void>;
     advanceFrames: typeof advanceFrames;
   };
@@ -60,7 +75,16 @@ declare module "impasto:test" {
     focus(node: Node): Promise<void>;
     wheel(node: Node, dx: number, dy: number): Promise<void>;
     drag(node: Node, dx: number, dy: number): Promise<void>;
+    swipe(node: Node, dx: number, dy: number, durationMs?: number): Promise<void>;
+    rotate(node: Node, angleRad: number, steps?: number): Promise<void>;
+    selection(command: "copy" | "selectAll"): Promise<void>;
+    readClipboard(): Promise<string | null>;
+    pointer(phase: "down" | "move" | "up" | "cancel", sample: {
+      kind?: "mouse" | "touch" | "pen" | "trackpad"; id?: number; x: number; y: number;
+    }): Promise<void>;
     back(phase?: "start" | "progress" | "cancel" | "commit", value?: number): Promise<boolean>;
+    imeAction(action: "none" | "done" | "next" | "search" | "go" | "send" | "previous" | "newline", client?: number): Promise<void>;
+    imageStatus(target: Node | string, status: TestImageStatus): Promise<number>;
     replaceText(node: Node, text: string): Promise<void>;
     imeCompose(node: Node, text: string, start: number, end: number): Promise<void>;
   };

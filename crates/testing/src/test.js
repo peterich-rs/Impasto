@@ -138,10 +138,16 @@ export const screen = {
   byText(text) { return command("query", "text", text); },
   nodes(role = "", label = null) { return command("nodes", role, label); },
   rect: scene.rect,
-  async viewport(width, height, scale = 1) {
-    await command("viewport", width, height, scale);
+  async viewport(width, height, scale = 1, insets = {}) {
+    const {
+      safeLeft = 0, safeTop = 0, safeRight = 0, safeBottom = 0,
+      keyboardLeft = 0, keyboardTop = 0, keyboardRight = 0, keyboardBottom = 0,
+    } = insets;
+    await command("viewport", width, height, scale, safeLeft, safeTop, safeRight, safeBottom,
+      keyboardLeft, keyboardTop, keyboardRight, keyboardBottom);
     await advanceFrames();
   },
+  imageObservations() { return command("image_observations"); },
   snapshot(name) { return command("snapshot", name); },
   advanceFrames,
 };
@@ -151,7 +157,20 @@ export const fire = {
   focus(node) { scene.focus(node); return advanceFrames(); },
   wheel(node, dx, dy) { return command("wheel", node, dx, dy); },
   drag(node, dx, dy) { return command("drag", node, dx, dy); },
+  swipe(node, dx, dy, durationMs = 40) { return command("swipe", node, dx, dy, durationMs); },
+  rotate(node, angleRad, steps = 4) { return command("rotate", node, angleRad, steps); },
+  selection(commandName) { return command("selectionCommand", commandName); },
+  readClipboard() { return command("readClipboard"); },
+  pointer(phase, {kind = "mouse", id = 1, x, y}) { return command("pointer", phase, kind, id, x, y); },
   back(phase = "commit", value = 0) { return command("back", phase, value); },
+  imeAction(action, client) {
+    return client === undefined ? command("ime_action", action) : command("ime_action", action, client);
+  },
+  imageStatus(target, result) {
+    if (result.status === "loaded") return command("image_status", target, "loaded", result.width, result.height);
+    if (result.status === "failed") return command("image_status", target, "failed", result.code, result.message ?? null);
+    return command("image_status", target, "missing");
+  },
   replaceText(node, text) { return this.imeCompose(node, text, -1, -1); },
   imeCompose(node, text, start, end) {
     scene.focus(node);
