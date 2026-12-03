@@ -36,7 +36,12 @@ class ImpastoView internal constructor(
     private val pointer = PointerInput(this)
     private val text = TextInput(this)
     private val textures = mutableMapOf<String, ExternalTexture>()
-    private val platformViews = PlatformViewLayer(activity, platformViewFactories)
+    private val platformViews = PlatformViewLayer(
+        activity,
+        platformViewFactories,
+        openTexture = { name, width, height -> openExternalTexture(name, width, height) },
+        supportsHardwareTextures = { supportsHardwareTextures },
+    )
     private val semanticsHost = object : View(activity) {
         override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider? = access.nodeProvider
     }
@@ -107,6 +112,8 @@ class ImpastoView internal constructor(
         platformViews.unregister(kind)
     }
 
+    fun canSceneComposite(kind: String): Boolean = platformViews.canSceneComposite(kind)
+
     val supportsHardwareTextures: Boolean
         get() = Build.VERSION.SDK_INT >= 33 && NativeBridge.nativeSupportsHardwareTextures(handle)
 
@@ -157,6 +164,7 @@ class ImpastoView internal constructor(
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus) platformViews.cancelCompositedTouch()
         windowFocusChanged?.invoke(hasWindowFocus)
         if (Build.VERSION.SDK_INT >= 26) autofillBridge?.windowFocusChanged(hasWindowFocus)
         if (hasWindowFocus) updateSemanticsSubscription()
@@ -203,6 +211,9 @@ class ImpastoView internal constructor(
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (handle == 0L) return false
+        if (platformViews.dispatchSceneCompositedTouch(event)) {
+            return true
+        }
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             requestFocus()
         }
@@ -224,8 +235,10 @@ class ImpastoView internal constructor(
 
     override fun requestChildFocus(child: View, focused: View) {
         super.requestChildFocus(child, focused)
-        if (child === platformViews && text.active && handle != 0L) {
-            text.release(keepKeyboard = true)
+        if (child === platformViews && handle != 0L) {
+            if (text.active) {
+                text.release(keepKeyboard = true)
+            }
             NativeBridge.nativeDismissIme(handle)
         }
     }
@@ -299,9 +312,18 @@ class ImpastoView internal constructor(
         context.getSystemService(ClipboardManager::class.java)?.primaryClip
             ?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString().orEmpty()
 
-    fun placePlatformViews(surfaceId: Long, ids: LongArray, kinds: Array<String>, geometry: FloatArray) = onMain {
+    fun placePlatformViews(
+        surfaceId: Long,
+        ids: LongArray,
+        kinds: Array<String>,
+        geometry: FloatArray,
+        occluders: FloatArray,
+        occluderCounts: IntArray,
+        clips: FloatArray,
+        clipCounts: IntArray,
+    ) = onMain {
         if (isAttachedToWindow && NativeBridge.nativeIsCurrentSurface(handle, surfaceId)) {
-            platformViews.update(ids, kinds, geometry, density)
+            platformViews.update(ids, kinds, geometry, occluders, occluderCounts, clips, clipCounts, density)
         }
     }
 
@@ -334,10 +356,10 @@ class ImpastoView internal constructor(
     }
 
     fun applyIme(
-        op: Int, value: String, selStart: Int, selEnd: Int, compStart: Int, compEnd: Int,
+        op: Int, client: Long, value: String, selStart: Int, selEnd: Int, compStart: Int, compEnd: Int,
         caretX: Float, caretY: Float, caretW: Float, caretH: Float, inputType: Int, imeAction: Int,
     ) = onMain {
-        text.apply(op, value, selStart, selEnd, compStart, compEnd, caretX, caretY, caretW, caretH, inputType, imeAction)
+        text.apply(op, client, value, selStart, selEnd, compStart, compEnd, caretX, caretY, caretW, caretH, inputType, imeAction)
     }
 
     private fun onMain(action: () -> Unit) {

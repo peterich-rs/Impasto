@@ -1,4 +1,13 @@
-export { matchPath, routePath } from "./path.ts";
+export {
+  matchPath,
+  joinPaths,
+  matchRouteTree,
+  routePath,
+  parseRouteUrl,
+  type ParsedUrl,
+  type RouteTreeMatch,
+  type RouteTreeSegment,
+} from "./path.ts";
 export {
   createRouter,
   usePageFrame,
@@ -6,6 +15,11 @@ export {
   type TabOptions,
   type RouterTabs,
   type RouteDef,
+  type RouteChainSegment,
+  type RouteLocation,
+  type NavigationIntent,
+  type NavigationResult,
+  type RouteGuard,
   type LazyRouteLoader,
   type RouteEntry,
   type RouteParams,
@@ -15,6 +29,10 @@ export {
 export {
   RouterView,
   StackTransition,
+  Outlet,
   type RouterViewProps,
   type TransitionProps,
 } from "./view.tsx";
+
+export { useRouter, useRoute, useParams, useSearchParams } from "./context.ts";
+export { Link, type LinkProps } from "./Link.tsx";

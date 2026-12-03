@@ -15,6 +15,7 @@ pub struct BuildOptions {
     pub hot: Option<std::cell::RefCell<bundler::WatchLinker>>,
     pub verbose: bool,
     pub trace: bool,
+    pub defines: std::collections::BTreeMap<String, String>,
 }
 
 pub(crate) struct PlatformArtifact {
@@ -22,18 +23,27 @@ pub(crate) struct PlatformArtifact {
     pub plugin_manifest: Option<Vec<u8>>,
 }
 
+pub(crate) struct BuildTarget<'a> {
+    pub name: &'a str,
+    pub platform: Option<&'a str>,
+    pub ios_simulator: bool,
+    pub export_options: Option<&'a Path>,
+    pub installed_manifest: Option<&'a Path>,
+    pub size_request: crate::size::Request<'a>,
+}
+
 fn profile(options: &BuildOptions) -> &'static str {
     if options.debug { "debug" } else { "release" }
 }
-pub fn build(
-    target: &str,
-    platform: Option<&str>,
-    options: BuildOptions,
-    ios_simulator: bool,
-    export_options: Option<&Path>,
-    installed_manifest: Option<&Path>,
-    size_request: crate::size::Request<'_>,
-) -> Result<()> {
+pub fn build(app: &App, options: BuildOptions, target: BuildTarget<'_>) -> Result<()> {
+    let BuildTarget {
+        name: target,
+        platform,
+        ios_simulator,
+        export_options,
+        installed_manifest,
+        size_request,
+    } = target;
     if size_request.enabled() && target != "bundle" {
         bail!("--analyze-size 仅适用于 build bundle");
     }
@@ -52,15 +62,14 @@ pub fn build(
     if options.debug && matches!(target, "ios-archive" | "ipa" | "ios-xcframework") {
         bail!("{target} 仅提供 release 产物");
     }
-    let app = App::current()?;
     match target {
         "bundle" => {
-            let platform = plugins::standalone(&app, platform)?;
+            let platform = plugins::standalone(app, platform)?;
             let descriptor_target = platform.or_else(|| app.targets.first().map(String::as_str));
             let native = descriptor_target
-                .map(|target| plugins::prepare(&app, target, options.verbose))
+                .map(|target| plugins::prepare(app, target, options.verbose))
                 .transpose()?;
-            let mut directory = app.root.join("build");
+            let mut directory = app.build_dir();
             if let Some(platform) = platform {
                 directory = directory
                     .join(platform)
@@ -69,7 +78,7 @@ pub fn build(
             }
             let manifest = native.as_ref().map(NativeBuild::linker_manifest);
             let linked = link_source(
-                &app.root,
+                app,
                 &app.entry_for(descriptor_target),
                 &options,
                 manifest.clone(),
@@ -99,6 +108,7 @@ pub fn build(
                 size_request.enabled().then_some(crate::size::Output {
                     request: size_request,
                     app: &app.root,
+                    assets: app.assets(),
                 }),
             )?;
             if let Some(contract) = contract {
@@ -106,16 +116,16 @@ pub fn build(
             }
         }
         "apk" => {
-            android(&app, &options, AndroidArtifact::Apk, false)?;
+            android(app, &options, AndroidArtifact::Apk, false)?;
         }
         "aab" | "appbundle" => {
-            android(&app, &options, AndroidArtifact::Bundle, false)?;
+            android(app, &options, AndroidArtifact::Bundle, false)?;
         }
         "aar" => {
-            android(&app, &options, AndroidArtifact::Library, false)?;
+            android(app, &options, AndroidArtifact::Library, false)?;
         }
         "macos" => {
-            macos(&app, &options)?;
+            macos(app, &options)?;
         }
         "ios" => {
             let platform = if ios_simulator {
@@ -123,20 +133,20 @@ pub fn build(
             } else {
                 crate::ios::IosPlatform::Device
             };
-            let application = crate::ios::build(&app, &options, platform)?;
+            let application = crate::ios::build(app, &options, platform)?;
             println!("{}", application.display());
         }
         "ios-archive" => {
-            let archive = crate::ios::archive(&app, &options)?;
+            let archive = crate::ios::archive(app, &options)?;
             println!("{}", archive.display());
         }
         "ipa" => {
             let export = export_options.context("build ipa 需要 --export-options <plist>")?;
-            let ipa = crate::ios::export_ipa(&app, &options, export)?;
+            let ipa = crate::ios::export_ipa(app, &options, export)?;
             println!("{}", ipa.display());
         }
         "ios-xcframework" => {
-            let sdk = crate::ios::xcframework(&app, &options)?;
+            let sdk = crate::ios::xcframework(app, &options)?;
             println!("{}", sdk.display());
         }
         _ => bail!(
@@ -154,7 +164,7 @@ pub(crate) fn bundle_update(
     let installed = installed.context("缺少已安装壳的原生契约，请重新构建并安装应用")?;
     let native = plugins::watch_manifest(app, target, options.verbose)?;
     let linked = link_source(
-        &app.root,
+        app,
         &app.entry_for(Some(target)),
         options,
         Some(native.linker_manifest()),
@@ -187,7 +197,7 @@ pub(crate) fn bundle_for_host(
     native: &mut NativeBuild,
 ) -> Result<PathBuf> {
     let linked = link_source(
-        &app.root,
+        app,
         &app.entry_for(Some(target)),
         options,
         Some(native.linker_manifest()),
@@ -297,28 +307,28 @@ fn remove_file_if_exists(path: &Path) -> Result<()> {
     }
 }
 
-pub(crate) fn link_source(
-    root: &Path,
+fn link_source(
+    app: &App,
     entry: &Path,
     options: &BuildOptions,
     plugins: Option<bundler::PluginManifest>,
 ) -> Result<bundler::Bundle> {
     link_source_mode(
-        root,
+        &app.root,
+        Some(app),
         entry,
         options,
         plugins,
-        Default::default(),
         !options.debug,
     )
 }
 
 fn link_source_mode(
     root: &Path,
+    app: Option<&App>,
     entry: &Path,
     options: &BuildOptions,
     plugins: Option<bundler::PluginManifest>,
-    defines: std::collections::BTreeMap<String, String>,
     split: bool,
 ) -> Result<bundler::Bundle> {
     let framework = toolchain::framework()?;
@@ -327,13 +337,20 @@ fn link_source_mode(
     }
     let link = bundler::BundleOptions {
         root: root.to_path_buf(),
+        assets_dir: app.map(|app| app.assets().to_path_buf()),
         entry: entry.to_path_buf(),
         framework,
         release: !options.debug,
         split,
         hot: options.hot.is_some(),
         plugins,
-        defines,
+        defines: app.map_or_else(
+            || options.defines.clone(),
+            |app| app.defines(&options.defines),
+        ),
+        declared_packages: app
+            .filter(|app| app.enforce_dependencies)
+            .map(|app| app.dependencies.clone()),
         ..Default::default()
     };
     let linked = match &options.hot {
@@ -346,21 +363,15 @@ fn link_source_mode(
     Ok(linked)
 }
 
-fn pack_defines(overrides: &[String]) -> Result<std::collections::BTreeMap<String, String>> {
+pub(crate) fn pack_defines(
+    overrides: &[String],
+) -> Result<std::collections::BTreeMap<String, String>> {
     let mut defines = std::collections::BTreeMap::new();
     for define in overrides {
         let (key, expression) = define
             .split_once('=')
             .context("--define 需要 KEY=JS_EXPR")?;
-        let mut chars = key.bytes();
-        if !chars
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'$' | b'_'))
-            || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'$' | b'_'))
-            || expression.trim().is_empty()
-        {
-            bail!("无效的 --define {}", key);
-        }
+        crate::app::validate_define(key, expression)?;
         if defines
             .insert(key.to_owned(), expression.to_owned())
             .is_some()
@@ -375,12 +386,17 @@ pub(crate) fn pack(
     entry: &Path,
     output: &Path,
     options: &BuildOptions,
-    overrides: &[String],
+    flavor: Option<&str>,
 ) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let entry = cwd.join(entry);
-    let defines = pack_defines(overrides)?;
-    let linked = link_source_mode(&cwd, &entry, options, None, defines, false)?;
+    let app = cwd
+        .join("app.toml")
+        .is_file()
+        .then(|| App::load_flavor(&cwd, flavor))
+        .transpose()?;
+    anyhow::ensure!(flavor.is_none() || app.is_some(), "--flavor 需要 app.toml");
+    let linked = link_source_mode(&cwd, app.as_ref(), &entry, options, None, false)?;
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -418,14 +434,16 @@ fn android(
         app,
         options,
         "android",
-        &app.root.join("build/android/bundle").join(profile(options)),
+        &app.build_dir()
+            .join("android/bundle")
+            .join(profile(options)),
         &mut native,
     )?;
     let project = app.root.join("android");
-    let resources = app
-        .root
-        .join(".impasto/android/assets")
-        .join(profile(options));
+    let generated = app.generated_dir().join("android");
+    let gradle_output = app.build_dir().join("android/gradle");
+    let _lock = crate::ios::lock_directory(&gradle_output)?;
+    let resources = generated.join("assets").join(profile(options));
     stage_assets(
         app,
         &framework,
@@ -453,7 +471,21 @@ fn android(
         AndroidArtifact::Bundle => ":app:bundle",
         AndroidArtifact::Library => ":impasto-host:assemble",
     };
-    command.arg("-p").arg(&project).arg(format!("{task}{mode}"));
+    command
+        .arg("-p")
+        .arg(&project)
+        .arg(format!("{task}{mode}"))
+        .arg(gradle_property("impastoGeneratedDir", &generated))
+        .arg(gradle_property("impastoGradleBuildDir", &gradle_output));
+    if app.flavor.is_some() {
+        command
+            .arg(gradle_property(
+                "impastoCargoTargetDir",
+                &app.build_dir().join("target"),
+            ))
+            .arg("--project-cache-dir")
+            .arg(app.build_dir().join("android/gradle-cache"));
+    }
     if local_install {
         command.arg("-PimpastoLocalSigning=true");
     }
@@ -463,7 +495,7 @@ fn android(
         .iter()
         .map(|plugin| plugin.gradle_module.as_str())
         .chain(
-            (!native.inputs().android_permissions.is_empty())
+            crate::sync::android_has_generated_manifest(app, native.inputs())
                 .then_some(crate::sync::ANDROID_PERMISSIONS_MODULE),
         )
         .collect::<Vec<_>>();
@@ -475,15 +507,24 @@ fn android(
     }
     toolchain::run(command, "构建 Android 应用")?;
     let profile = mode.to_lowercase();
-    let output = app.root.join("build/android/gradle");
+    let output = gradle_output;
+    let artifacts = app.build_dir().join("android");
     let artifact = match artifact {
-        AndroidArtifact::Apk => gradle_apk(&output.join("app/outputs/apk").join(&profile))?,
-        AndroidArtifact::Bundle => {
-            output.join(format!("app/outputs/bundle/{profile}/app-{profile}.aab"))
-        }
-        AndroidArtifact::Library => {
-            package_aar(&app.root, &output, &resources, mode, &companion_modules)?
-        }
+        AndroidArtifact::Apk => publish_android(
+            &gradle_apk(&output.join("app/outputs/apk").join(&profile))?,
+            &artifacts.join("apk").join(&profile),
+        )?,
+        AndroidArtifact::Bundle => publish_android(
+            &output.join(format!("app/outputs/bundle/{profile}/app-{profile}.aab")),
+            &artifacts.join("appbundle").join(&profile),
+        )?,
+        AndroidArtifact::Library => package_aar(
+            &artifacts.join("aar"),
+            &output,
+            &resources,
+            mode,
+            &companion_modules,
+        )?,
     };
     if !artifact.is_file() {
         bail!("Gradle 没有生成 {}", artifact.display());
@@ -495,8 +536,23 @@ fn android(
     })
 }
 
+fn gradle_property(name: &str, path: &Path) -> std::ffi::OsString {
+    let mut arg = std::ffi::OsString::from(format!("-P{name}="));
+    arg.push(path);
+    arg
+}
+
+fn publish_android(source: &Path, directory: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(directory)?;
+    let output = directory.join(source.file_name().context("Gradle 产物缺少文件名")?);
+    let mut stage = tempfile::NamedTempFile::new_in(directory)?;
+    std::io::copy(&mut fs::File::open(source)?, stage.as_file_mut())?;
+    stage.persist(&output)?;
+    Ok(output)
+}
+
 fn package_aar(
-    app: &Path,
+    directory: &Path,
     gradle: &Path,
     assets: &Path,
     mode: &str,
@@ -521,8 +577,7 @@ fn package_aar(
     zip.current_dir(stage.path())
         .args(["-q", "-r", "app.aar", "assets", "jni"]);
     toolchain::run(zip, "打包 Android 宿主 AAR")?;
-    let directory = app.join("build/android/aar");
-    fs::create_dir_all(&directory)?;
+    fs::create_dir_all(directory)?;
     let mut companions = std::collections::BTreeSet::new();
     for module in modules {
         let filename = format!("{module}-{profile}.aar");
@@ -535,7 +590,7 @@ fn package_aar(
     for filename in &companions {
         fs::rename(stage.path().join(filename), directory.join(filename))?;
     }
-    for entry in fs::read_dir(&directory)? {
+    for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
@@ -588,16 +643,12 @@ pub fn macos(app: &App, options: &BuildOptions) -> Result<PlatformArtifact> {
     let framework = toolchain::framework()?;
     crate::create::scaffold(app)?;
     let mut native = plugins::prepare(app, "macos", options.verbose)?;
-    crate::ios::verify_runner_privacy(
-        &app.root.join("macos/Runner/Info.plist"),
-        &native.inputs().usage_description_keys,
-    )?;
     crate::ios::verify_runner_entitlements(
         &app.root.join("macos/Runner/Runner.entitlements"),
         &native.inputs().required_entitlements,
     )?;
     let profile = profile(options);
-    let project = app.root.join("build/macos").join(profile);
+    let project = app.build_dir().join("macos").join(profile);
     let bundle = bundle_for_host(app, options, "macos", &project.join("bundle"), &mut native)?;
     let rust_target_dir = toolchain::target_dir(&framework.join("target"))?;
     let archive_lock = crate::ios::lock_directory(&rust_target_dir.join(".impasto-macos"))?;
@@ -623,16 +674,24 @@ pub fn macos(app: &App, options: &BuildOptions) -> Result<PlatformArtifact> {
     drop(archive_lock);
     let resources = project.join("resources");
     stage_assets(app, &framework, &resources, &bundle, "macos", options.trace)?;
+    let brand = crate::branding::macos(app, &resources)?;
+    crate::branding::record_product_files(&resources)?;
     let configuration = if options.debug { "Debug" } else { "Release" };
+    let application = project
+        .join("xcode/Build/Products")
+        .join(configuration)
+        .join(format!("{}.app", app.name));
+    crate::branding::clean_product(&application.join("Contents/Resources"))?;
     let settings = darwin_settings(&library, &resources, &flags)?;
     let config = app
-        .root
-        .join(".impasto/darwin/macos")
+        .generated_dir()
+        .join("darwin/macos")
         .join(format!("{configuration}.xcconfig"));
     plugins::write(&config, &settings)?;
+    let shell = crate::sync::darwin_build_project(app, "macos", &project)?;
     let mut command = Command::new("xcodebuild");
     command
-        .current_dir(app.root.join("macos"))
+        .current_dir(shell)
         .env("IMPASTO_ROOT", framework)
         .args(["-project", "Runner.xcodeproj", "-scheme", "Runner"])
         .arg("-destination")
@@ -640,10 +699,28 @@ pub fn macos(app: &App, options: &BuildOptions) -> Result<PlatformArtifact> {
         .arg(format!("ARCHS={architecture}"))
         .args(["-configuration", configuration, "-derivedDataPath"])
         .arg(project.join("xcode"));
-    if let Some(window) = &app.macos.window {
-        let source = app.root.join("macos/Runner/Info.plist");
-        let generated = project.join("Info.plist");
-        configure_window_plist(window, &source, &generated)?;
+    let source_info = app.root.join("macos/Runner/Info.plist");
+    let descriptions = app
+        .macos
+        .usage_descriptions
+        .iter()
+        .map(|(key, description)| (key.clone(), plist::Value::String(description.clone())));
+    let info = crate::branding::write_info(
+        &source_info,
+        &project.join("Info.plist"),
+        app,
+        brand,
+        app.macos
+            .window
+            .iter()
+            .flat_map(window_plist_entries)
+            .chain(descriptions),
+    )?;
+    crate::ios::verify_runner_privacy(
+        info.as_deref().unwrap_or(&source_info),
+        &native.inputs().usage_description_keys,
+    )?;
+    if let Some(generated) = info {
         let mut override_plist = std::ffi::OsString::from("INFOPLIST_FILE=");
         override_plist.push(generated);
         command.arg(override_plist);
@@ -653,13 +730,14 @@ pub fn macos(app: &App, options: &BuildOptions) -> Result<PlatformArtifact> {
     }
     command.arg("build");
     toolchain::run(command, "构建 macOS 应用")?;
-    let application = project
-        .join("xcode/Build/Products")
-        .join(configuration)
-        .join(format!("{}.app", app.name));
     if !application.join("Contents/MacOS/impasto").is_file() {
         bail!("没有生成完整的 macOS 应用 {}", application.display());
     }
+    crate::branding::verify_bundle_id(
+        app,
+        &application.join("Contents/Info.plist"),
+        &app.macos_id(),
+    )?;
     println!("{}", application.display());
     Ok(PlatformArtifact {
         path: application,
@@ -667,50 +745,26 @@ pub fn macos(app: &App, options: &BuildOptions) -> Result<PlatformArtifact> {
     })
 }
 
-fn configure_window_plist(
+fn window_plist_entries(
     window: &crate::app::MacWindowConfig,
-    source: &Path,
-    output: &Path,
-) -> Result<()> {
-    let directory = output.parent().context("missing Info.plist directory")?;
-    let temp = tempfile::NamedTempFile::new_in(directory)?;
-    fs::copy(source, temp.path())?;
-    for (key, value, kind) in [
+) -> impl Iterator<Item = (String, plist::Value)> {
+    use plist::Value;
+    [
+        ("ImpastoWindowWidth", window.width.map(Value::Real)),
+        ("ImpastoWindowHeight", window.height.map(Value::Real)),
+        ("ImpastoWindowMinWidth", window.min_width.map(Value::Real)),
+        ("ImpastoWindowMinHeight", window.min_height.map(Value::Real)),
         (
-            "ImpastoWindowWidth",
-            window.width.map(|value| value.to_string()),
-            "-float",
+            "ImpastoWindowTitle",
+            window.title.clone().map(Value::String),
         ),
-        (
-            "ImpastoWindowHeight",
-            window.height.map(|value| value.to_string()),
-            "-float",
-        ),
-        (
-            "ImpastoWindowMinWidth",
-            window.min_width.map(|value| value.to_string()),
-            "-float",
-        ),
-        (
-            "ImpastoWindowMinHeight",
-            window.min_height.map(|value| value.to_string()),
-            "-float",
-        ),
-        ("ImpastoWindowTitle", window.title.clone(), "-string"),
         (
             "ImpastoWindowAutosaveName",
-            window.autosave_name.clone(),
-            "-string",
+            window.autosave_name.clone().map(Value::String),
         ),
-    ] {
-        if let Some(value) = value {
-            let mut plist = Command::new("/usr/bin/plutil");
-            plist.args(["-replace", key, kind, &value]).arg(temp.path());
-            toolchain::run(plist, "写入 macOS 窗口配置")?;
-        }
-    }
-    temp.persist(output)?;
-    Ok(())
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value)))
 }
 
 pub(crate) fn darwin_settings(library: &Path, resources: &Path, flags: &str) -> Result<String> {
@@ -767,7 +821,19 @@ pub(crate) fn stage_assets(
         "assets"
     };
     fs::create_dir(stage.join(asset_directory))?;
-    copy_tree(app.assets(), &stage.join(asset_directory), &[])?;
+    if app.assets().exists() || app.explicit_assets {
+        let assets = app
+            .assets()
+            .canonicalize()
+            .with_context(|| format!("读取应用 assets 目录 {}", app.assets().display()))?;
+        anyhow::ensure!(
+            !stage.canonicalize()?.starts_with(&assets),
+            "应用 assets 目录不能包含构建资源目录。{}",
+            assets.display()
+        );
+        copy_tree(&assets, &stage.join(asset_directory), &[])
+            .with_context(|| format!("复制应用 assets 目录 {}", assets.display()))?;
+    }
     for notice in ["LICENSE", "NOTICE"] {
         fs::copy(framework.join(notice), stage.join(notice))?;
     }

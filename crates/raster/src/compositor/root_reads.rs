@@ -255,7 +255,7 @@ impl Planner<'_> {
                 ),
                 LayerKind::Paint(slot) => self.write(
                     PictureBounds::rect(slot.bounds)
-                        .expand(slot.stroke_width * 0.5 + self.scene.scale.recip())
+                        .expand(self.scene.scale.recip())
                         .transform(transform),
                 ),
                 LayerKind::PlatformView { .. } => {}

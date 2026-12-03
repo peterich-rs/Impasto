@@ -134,13 +134,14 @@ fn run_project(
         let mut scope = crate::watch::Scope::new(
             root,
             if app.is_some() {
-                &["src", "tests", "assets", "locales"]
+                &["src", "tests", "locales"]
             } else {
                 &["src", "tests", "assets", "locales", "packages"]
             },
             &["tsconfig.json", "app.toml"],
         );
         scope.extend(inputs.values().flatten().chain(single.iter()));
+        scope.extend(app.map(|app| app.assets().to_path_buf()).iter());
         scope
     };
     let mut watch = if options.watch {
@@ -154,6 +155,7 @@ fn run_project(
             &TestBatch {
                 root,
                 framework,
+                app,
                 native,
                 runner: runner.as_deref(),
                 options,
@@ -219,6 +221,7 @@ struct TestBatch<'a> {
     root: &'a Path,
     framework: &'a Path,
     native: Option<&'a plugins::NativeBuild>,
+    app: Option<&'a App>,
     runner: Option<&'a Path>,
     options: &'a Options,
     snapshots: Option<&'a testing::SnapshotOptions>,
@@ -231,6 +234,7 @@ fn run_sources(batch: &TestBatch<'_>, entries: &[PathBuf], inputs: &mut Inputs) 
     let TestBatch {
         root,
         framework,
+        app,
         native,
         runner,
         options,
@@ -263,6 +267,13 @@ fn run_sources(batch: &TestBatch<'_>, entries: &[PathBuf], inputs: &mut Inputs) 
                             };
                             let mut link_options = bundler::BundleOptions {
                                 root: root.to_path_buf(),
+                                assets_dir: app.map(|app| app.assets().to_path_buf()),
+                                defines: app.map_or_else(Default::default, |app| {
+                                    app.defines(&Default::default())
+                                }),
+                                declared_packages: app
+                                    .filter(|app| app.enforce_dependencies)
+                                    .map(|app| app.dependencies.clone()),
                                 entry: entry.clone(),
                                 framework: framework.to_path_buf(),
                                 plugins: native.map(plugins::NativeBuild::linker_manifest),
@@ -319,6 +330,10 @@ fn run_sources(batch: &TestBatch<'_>, entries: &[PathBuf], inputs: &mut Inputs) 
                                     });
                                 }
                                 command.env_remove("IMPASTO_TEST_FILTER");
+                                command.env_remove("IMPASTO_TEST_ASSETS");
+                                if let Some(app) = app {
+                                    command.env("IMPASTO_TEST_ASSETS", app.assets());
+                                }
                                 if let Some(filter) = &options.filter {
                                     command.env("IMPASTO_TEST_FILTER", filter);
                                 }
@@ -336,7 +351,7 @@ fn run_sources(batch: &TestBatch<'_>, entries: &[PathBuf], inputs: &mut Inputs) 
                                 &entry.to_string_lossy(),
                                 modules,
                                 snapshots,
-                                Some(root.join("assets")),
+                                app.map(|app| app.assets().to_path_buf()),
                                 options.filter.clone(),
                             )?;
                             Ok(testing::format_report(&entry, &report, trace))

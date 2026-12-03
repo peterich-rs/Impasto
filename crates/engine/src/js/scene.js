@@ -41,7 +41,7 @@
       state.texts = texts;
       return out;
     }, function (nodes) {
-      if (state.current.length || nodes.length) {
+      if ((state.current.length || nodes.length) && core._isNode(parent)) {
         core._reconcileRange(parent, state.current, nodes, marker || 0);
       }
       state.current = nodes;

@@ -16,6 +16,78 @@ const LINKING_EVENTS: &[EventType] = &[EventType {
 }];
 
 #[test]
+fn records_platform_views_below_later_translucent_siblings() {
+    let source = r##"
+        import * as scene from "scene";
+        const root = scene.createElement("view");
+        scene.patchStyle(root, { paddingLeft: 12, paddingTop: 56, backgroundColor: "#ffffff" });
+        const web = scene.createElement("view");
+        scene.patchStyle(web, { width: 160, height: 120 });
+        scene.setPlatformView(web, "web");
+        scene.append(root, web);
+        const overlay = scene.createElement("view");
+        scene.patchStyle(overlay, {
+            position: "absolute", left: 0, top: 0, width: 64, height: 120,
+            backgroundColor: "#ff000080",
+        });
+        scene.onClick(overlay, () => {});
+        scene.append(root, overlay);
+    "##;
+    let mut session = open(
+        source,
+        "platform-overlay.js",
+        crate::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("open");
+    session.metrics(&Metrics::from_insets(
+        320.0,
+        180.0,
+        1.0,
+        session::Insets {
+            top: 56.0,
+            left: 12.0,
+            ..Default::default()
+        },
+        session::Insets::default(),
+    ));
+    let frame = session.frame(session::FrameTime::at(0.0));
+    assert!(session.take_faults().is_empty());
+    let tree = frame.layers.expect("recorded layers");
+    let mut current = Some(tree.root);
+    let mut web = false;
+    let mut scrim = false;
+    while let Some(id) = current {
+        use crate::scene::LayerKind;
+        let layer = &tree.layers[id.0 as usize];
+        match layer.kind {
+            LayerKind::PlatformView { bounds, .. } => {
+                assert_eq!(bounds, [12.0, 56.0, 160.0, 120.0], "{tree:#?}");
+                web = true;
+            }
+            LayerKind::Picture { picture } => {
+                let picture = tree.picture(picture).expect("picture");
+                if picture.commands().iter().any(|command| {
+                    matches!(
+                        command,
+                        Command::Rect {
+                            color: [255, 0, 0, 128],
+                            ..
+                        }
+                    )
+                }) {
+                    assert!(web, "{tree:#?}");
+                    scrim = true;
+                }
+            }
+            _ => (),
+        }
+        current = layer.next;
+    }
+    assert!(scrim, "{tree:#?}");
+}
+
+#[test]
 fn native_style_contracts_and_single_view_button() {
     {
         let source = super::fixture_bundle("style.tsx");
@@ -1190,6 +1262,7 @@ fn test_host_with_launch_url(url: Option<String>) -> (ModuleConfig, PluginComple
     };
     let config = ModuleConfig {
         asset_reader: None,
+        platform_view_capabilities: None,
         registry: Arc::new(ModuleRegistry::new(vec![
             Module {
                 name: "Clipboard",
@@ -1636,12 +1709,15 @@ import * as core from "scene";
 }
 
 #[test]
-fn insets_shift_the_recorded_text() {
+fn root_layout_is_edge_to_edge_while_window_metrics_reports_padding() {
     {
         let source = r#"
 import * as core from "scene";
 
                 const label = core.createElement('text', { value: "Hi", style: { fontSize: 16, color: [0, 0, 0, 255] } });
+                core.onWindowMetrics(m => {
+                    core.setText(label, `${m.padding.left},${m.padding.top}`);
+                });
             "#;
         let mut session = match super::JsSession::open(
             source,
@@ -1652,14 +1728,23 @@ import * as core from "scene";
             Ok(session) => session,
             Err(error) => panic!("{error}"),
         };
-        let mut window = metrics();
-        window.inset_left = 8.0;
-        window.inset_top = 14.0;
+        let mut window = Metrics::from_insets(
+            200.0,
+            120.0,
+            1.0,
+            session::Insets {
+                left: 8.0,
+                top: 14.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+            session::Insets::default(),
+        );
         window.width = 200.0;
         window.height = 120.0;
         session.metrics(&window);
         let frame = session.frame(session::FrameTime::at(0.0));
-        assert_eq!(text_spot(&frame, "Hi"), (9.0, 15.0));
+        assert_eq!(text_spot(&frame, "8,14"), (1.0, 1.0));
     }
 }
 
@@ -2057,6 +2142,37 @@ import * as core from "scene";
         );
         let second = session.frame(session::FrameTime::at(16.0));
         assert!(texts(&second).iter().any(|text| text == "Done"));
+    }
+}
+
+#[test]
+fn image_prefetch_done_and_clear_cache_enforce_callback_budget() {
+    let mut session = super::JsSession::open(
+        r#"
+import * as core from "scene";
+const root = core.createElement("view");
+const slow = () => {
+    const end = Date.now() + 500;
+    while (Date.now() < end) {}
+};
+core.prefetchImage("asset:budget", 1, slow);
+core.clearImageCache("all", slow);
+"#,
+        "image-budget.js",
+        crate::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("open image callback fixture");
+    session.image_prefetch_done(std::sync::Arc::from("asset:budget"), Ok(()));
+    session.image_cache_cleared(session::ImageCacheScope::All);
+    let faults = session.take_faults();
+    for name in ["prefetchImage", "clearImageCache"] {
+        assert!(
+            faults
+                .iter()
+                .any(|fault| fault.message.contains("interrupted") && fault.message.contains(name)),
+            "{name} callback did not report an interrupt"
+        );
     }
 }
 
@@ -3731,6 +3847,52 @@ import * as core from "scene";
 }
 
 #[test]
+fn image_observations_deliver_once_to_the_current_generation() {
+    let source = r#"
+import * as core from "scene";
+const root = core.createElement("view");
+const image = core.createElement("image", { source: "asset:picture" });
+const label = core.createElement("text", { value: "pending" });
+core.append(root, image);
+core.append(root, label);
+core.observeImage(image, "asset:picture", event => core.setText(label, `${event.source}:${event.width}`));
+"#;
+    let mut session = open(
+        source,
+        "image-observer.js",
+        crate::text::MonoShaper::default(),
+        no_log(),
+    )
+    .unwrap();
+    session.metrics(&metrics());
+    session.frame(session::FrameTime::at(0.0));
+    let current = session.image_observations().pop().unwrap();
+    let stale = session::ImageObservation {
+        generation: current.generation.wrapping_sub(1),
+        ..current.clone()
+    };
+    session.image_status(stale, session::ImageLoadStatus::Missing);
+    assert_eq!(session.image_observations().len(), 1);
+    session.image_status(
+        current.clone(),
+        session::ImageLoadStatus::Loaded {
+            width: 19,
+            height: 12,
+        },
+    );
+    session.image_status(
+        current,
+        session::ImageLoadStatus::Failed {
+            code: session::ImageErrorCode::Network,
+            message: "HTTP 503".into(),
+        },
+    );
+    assert!(session.image_observations().is_empty());
+    let frame = session.frame(session::FrameTime::at(16.0));
+    assert!(texts(&frame).iter().any(|text| text == "asset:picture:19"));
+}
+
+#[test]
 fn rect_flushes_pending_styles() {
     let source = r#"
 import * as core from "scene";
@@ -4760,4 +4922,38 @@ fn frame_replay_reports_composition_and_clears_focus_after_return() {
     assert!(matches!(home.ime, Some(ImeUpdate::Hide)));
     assert!(label_spot(&mut session, "Open detail").is_some());
     assert!(session.take_faults().is_empty());
+}
+
+#[test]
+fn registered_canvas_visibility_blocks_compositor_until_released() {
+    let script = r#"
+import * as scene from "scene";
+const root = scene.createElement("view");
+const scroll = scene.createElement("scroll", { style: { width: 120, height: 60, flexShrink: 0 } });
+const canvas = scene.createElement("view", { style: { width: 120, height: 260, flexShrink: 0 } });
+scene.append(root, scroll);
+scene.append(scroll, canvas);
+const binding = scene.bindCanvas(canvas, ctx => ctx.fillRect(0, 0, 10, 10), null, true);
+setTimeout(() => scene.scrollTo(scroll, 0, 120, 30, 10), 12);
+setTimeout(() => binding.release(), 75);
+"#;
+    let mut session = open_canvas(script, "canvas-compositor-observer.js");
+    session.metrics(&metrics());
+    session.frame(session::FrameTime::at(0.0));
+    session.advance_script_deadline(16);
+    let active = session.frame(session::FrameTime::at(28.0));
+    assert!(session.take_script_error().is_none());
+    let layers = active.layers.unwrap();
+    assert!(!layers.tracks.is_empty());
+    assert!(matches!(
+        session.compositor_eligibility(&layers.tracks),
+        Err(crate::scene::CompositorBlockReason::CanvasVisibilityObserver { .. })
+    ));
+    session.advance_script_deadline(80);
+    let next = session.frame(session::FrameTime::at(95.0));
+    let tracks = next
+        .layers
+        .as_ref()
+        .map_or(layers.tracks.as_ref(), |scene| &scene.tracks);
+    assert_eq!(session.compositor_eligibility(tracks), Ok(()));
 }

@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use embedder::{
     Boot, BootError, Command, Launch as EmbedderLaunch, Link, NativePtr, Poster, Services,
-    SessionError, SurfaceTarget, metrics,
+    SessionError, SurfaceTarget,
 };
-use engine::session::{InputEvent, Key};
+use engine::session::{InputEvent, Insets, Key, Metrics};
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
@@ -857,6 +857,16 @@ define_class!(
             self.post_metrics();
         }
 
+        #[unsafe(method(windowDidEnterFullScreen:))]
+        fn window_did_enter_full_screen(&self, _notification: &NSNotification) {
+            self.post_metrics();
+        }
+
+        #[unsafe(method(windowDidExitFullScreen:))]
+        fn window_did_exit_full_screen(&self, _notification: &NSNotification) {
+            self.post_metrics();
+        }
+
         #[unsafe(method(windowDidChangeScreen:))]
         fn window_did_change_screen(&self, _notification: &NSNotification) {
             self.refresh_display();
@@ -945,11 +955,7 @@ impl Host {
         let scale = point_scale(window, self.mtm());
         let layer = Retained::as_ptr(&self.ivars().layer) as *mut c_void;
         let size = self.update_drawable(scale);
-        let metrics = metrics(
-            scene_f32(size.width),
-            scene_f32(size.height),
-            scene_f32(scale),
-        );
+        let metrics = window_metrics(window, size, scale);
         let surface_id = embedder::SurfaceId::fresh();
         self.ivars().surface.set(Some(surface_id));
         self.ivars()
@@ -1022,9 +1028,13 @@ impl Host {
     }
 
     fn post_metrics(&self) {
-        let scale = point_scale(&self.ivars().window, self.mtm());
+        let window = &self.ivars().window;
+        let scale = point_scale(window, self.mtm());
         let size = self.update_drawable(scale);
-        let command = resize_command(self.ivars().surface.get(), size.width, size.height, scale);
+        let command = resize_command(
+            self.ivars().surface.get(),
+            window_metrics(window, size, scale),
+        );
         self.ivars().link.post(command);
     }
 
@@ -1035,13 +1045,26 @@ impl Host {
     }
 }
 
-fn resize_command(
-    surface: Option<embedder::SurfaceId>,
-    width: f64,
-    height: f64,
-    scale: f64,
-) -> Command {
-    let metrics = metrics(scene_f32(width), scene_f32(height), scene_f32(scale));
+fn window_metrics(window: &NSWindow, size: CGSize, scale: f64) -> Metrics {
+    let padding = window.contentView().map_or_else(Insets::default, |view| {
+        let insets = view.safeAreaInsets();
+        Insets {
+            top: scene_f32(insets.top),
+            right: scene_f32(insets.right),
+            bottom: scene_f32(insets.bottom),
+            left: scene_f32(insets.left),
+        }
+    });
+    Metrics::from_insets(
+        scene_f32(size.width),
+        scene_f32(size.height),
+        scene_f32(scale),
+        padding,
+        Insets::default(),
+    )
+}
+
+fn resize_command(surface: Option<embedder::SurfaceId>, metrics: Metrics) -> Command {
     if let Some(id) = surface {
         Command::SurfaceChanged {
             id,
@@ -1654,8 +1677,7 @@ impl embedder::ImageDecoder for PngDecoder {
         else {
             return Err(embedder::ImageError::Missing);
         };
-        let rgba = crate::pixels::load_rgba_png(&path, target)
-            .map_err(|error| embedder::ImageError::Failed(error.to_string()))?;
+        let rgba = crate::pixels::load_rgba_png(&path, target)?;
         Ok(image_handle(source, rgba))
     }
 
@@ -1673,9 +1695,21 @@ impl embedder::ImageDecoder for PngDecoder {
         bytes: &[u8],
         target: Option<embedder::DecodeTarget>,
     ) -> Result<embedder::ImageHandle, embedder::ImageError> {
-        let rgba = crate::pixels::load_rgba_bytes(bytes, target)
-            .map_err(|error| embedder::ImageError::Failed(error.to_string()))?;
+        let rgba = crate::pixels::load_rgba_bytes(bytes, target)?;
         Ok(image_handle(source, rgba))
+    }
+
+    fn load_asset_bytes(
+        &self,
+        source: &str,
+        scale_bucket: u8,
+    ) -> Option<Result<Arc<[u8]>, embedder::ImageError>> {
+        let path = crate::assets::resolve_asset_path(&self.directory, source, scale_bucket)?;
+        Some(
+            std::fs::read(&path)
+                .map(Arc::from)
+                .map_err(|error| embedder::ImageError::Failed(error.to_string())),
+        )
     }
 }
 
@@ -1685,6 +1719,8 @@ fn image_handle(source: &str, rgba: crate::pixels::Rgba) -> embedder::ImageHandl
         source: Arc::from(source),
         generation: 0,
         size: [rgba.width, rgba.height],
+        original_size: [rgba.original_width, rgba.original_height],
+        animated: false,
         pixels: Arc::from(rgba.pixels),
         gpu: None,
     }
@@ -1773,12 +1809,12 @@ mod scroll_tests {
 
 #[cfg(test)]
 mod url_tests {
-    use super::{Command, nonempty_url, resize_command, skip_launch_duplicate};
+    use super::{Command, Metrics, nonempty_url, resize_command, skip_launch_duplicate};
 
     #[test]
     fn resize_with_surface_posts_surface_changed_with_scaled_pixels() {
         let id = embedder::SurfaceId::fresh();
-        let command = resize_command(Some(id), 800.0, 600.0, 2.0);
+        let command = resize_command(Some(id), Metrics::new(800.0, 600.0, 2.0));
         assert!(matches!(
             command,
             Command::SurfaceChanged {
@@ -1788,7 +1824,7 @@ mod url_tests {
             } if changed_id == id && pixels.width == 1600 && pixels.height == 1200
         ));
         assert!(matches!(
-            resize_command(None, 800.0, 600.0, 2.0),
+            resize_command(None, Metrics::new(800.0, 600.0, 2.0)),
             Command::Metrics(_)
         ));
     }

@@ -1,6 +1,6 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
 import type { NodeHandle } from "@impasto/solid-renderer";
-import { Column, Row, View, Pressable, Role, Dialog, ScrollArea } from "@impasto/solid-ui";
+import { Column, Row, View, Pressable, Role, Dialog, ScrollArea, useToast } from "@impasto/solid-ui";
 import type { QuoteEngine } from "../engine/engine.ts";
 import { usePageActive, type Router } from "@impasto/solid-router";
 import { loc } from "../copy.ts";
@@ -8,7 +8,6 @@ import { fmtPrice, fmtQty } from "../format.ts";
 import type { Position, Order } from "../engine/types.ts";
 import { accountRef } from "../state/account-ref.ts";
 import { marketPulse, useQuotes } from "../state/quotes-provider.tsx";
-import { showToast } from "../state/toast.ts";
 import { Action, change, code, colors, filling, Label, PriceTag, Rule, Section, Segments, sign, tone } from "../widgets/stocks/ui.tsx";
 
 type Book = "positions" | "open" | "fills";
@@ -33,6 +32,7 @@ export function AccountPage(props: { router: Router }): NodeHandle {
   const { engine } = useQuotes();
   const account = accountRef();
   const active = usePageActive();
+  const toast = useToast();
   const [book, setBook] = createSignal<Book>("positions");
   const [closing, setClosing] = createSignal<string | null>(null);
 
@@ -99,15 +99,15 @@ export function AccountPage(props: { router: Router }): NodeHandle {
         return `${bookLabel(item)}${count !== undefined ? ` ${count}` : ""}`;
       }} onSelect={setBook} />
     </Section>
-    <Show when={book() === "positions"} fallback={<Orders book={book() === "fills" ? "fills" : "open"} orders={account.orders()} engine={engine} onCancel={(id) => { account.cancel(id); showToast(loc("已撤单", "Cancelled")); }} onOpen={(symbol) => props.router.push(`/stock/${symbol}`)} />}>
+    <Show when={book() === "positions"} fallback={<Orders book={book() === "fills" ? "fills" : "open"} orders={account.orders()} engine={engine} onCancel={(id) => { account.cancel(id); toast.show({ text: loc("已撤单", "Cancelled") }); }} onOpen={(symbol) => void props.router.push(`/stock/${symbol}`)} />}>
       <Show when={rows().length === 0} fallback={
         <For each={rows()} keyed={(row) => row.position.symbol}>
-          {(row) => <PositionRow row={row()} name={(symbol) => engine.ins(symbol).name} onClick={() => props.router.push(`/stock/${row().position.symbol}`)} />}
+          {(row) => <PositionRow row={row()} name={(symbol) => engine.ins(symbol).name} onClick={() => void props.router.push(`/stock/${row().position.symbol}`)} />}
         </For>
       }>
         <Column style={{ padding: 24, gap: 12, alignItems: "center" }}>
           <Label color={colors.dim}>{loc("暂无持仓，去自选页买入", "No positions yet. Buy from the watchlist")}</Label>
-          <Action label={loc("去自选", "Watchlist")} onClick={() => props.router.reset("/watchlist")} primary />
+          <Action label={loc("去自选", "Watchlist")} onClick={() => void props.router.reset("/watchlist")} primary />
         </Column>
       </Show>
     </Show>
@@ -124,7 +124,7 @@ export function AccountPage(props: { router: Router }): NodeHandle {
             setClosing(null);
             if (!symbol) return;
             const result = account.flatten(symbol);
-            showToast(result.ok ? loc("已平仓", "Closed") : result.reason);
+            toast.show({ text: result.ok ? loc("已平仓", "Closed") : result.reason });
           }} style={{ flex: 1 }} />
         </Row>
       </Column>

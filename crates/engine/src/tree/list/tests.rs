@@ -442,3 +442,96 @@ fn list_keeps_the_visible_key_and_offset_across_reorder_and_removal() -> Result<
     assert!(close(tree.scroll_offset(scroll)?.1, 80.0));
     Ok(())
 }
+
+#[test]
+fn list_driver_supports_header_footer_rtl_anchor_and_bounded_scroll_to_index()
+-> Result<(), crate::Error> {
+    use super::driver::{ListAlign, ListAxis, ListConfigError, ListDriver, ListLayout};
+    let mut driver = ListDriver::new(1, 20.0);
+    assert_eq!(
+        driver.configure_layout(ListLayout {
+            main_gap: -1.0,
+            ..ListLayout::default()
+        }),
+        Err(ListConfigError::InvalidGap)
+    );
+    assert_eq!(
+        driver.configure_layout(ListLayout {
+            footer_extent: f32::NAN,
+            ..ListLayout::default()
+        }),
+        Err(ListConfigError::InvalidExtent)
+    );
+
+    driver
+        .configure_layout(ListLayout {
+            axis: ListAxis::Horizontal,
+            columns: std::num::NonZeroU16::new(2).expect("non-zero"),
+            main_gap: 10.0,
+            cross_gap: 4.0,
+            rtl: true,
+            header_extent: 30.0,
+            footer_extent: 15.0,
+        })
+        .expect("valid layout");
+
+    driver.begin_items();
+    for i in 0..6 {
+        driver.push_item(ListItem {
+            key: format!("k{i}"),
+            ty: "cell".to_owned(),
+            sticky: false,
+        });
+    }
+    driver.end_items();
+
+    // 6 items across 2 columns = 3 rows * 20 + 2 gaps * 10 + 30 header + 15 footer = 125 total.
+    // Viewport 50 => max scroll = 75. Item 0 logical start = 30 => RTL physical = 75 - 30 = 45.
+    let offset0 = driver.offset_for_index(0, ListAlign::Start, 50.0);
+    assert_eq!(offset0, Some(45.0));
+
+    // Bounded scrollToIndex convergence refines when row measurements expand target offset.
+    let mut tree = Tree::new(MonoShaper::default());
+    let scroll = tree.scroll()?;
+    let content = tree.column(0.0)?;
+    let rows = tree.column(0.0)?;
+    tree.set_viewport(0.0, 0.0, 100.0, 60.0)?;
+    tree.set_size(scroll, 100.0, 60.0)?;
+    tree.add_child(scroll, content)?;
+    tree.add_child(content, rows)?;
+    tree.layout()?;
+
+    let mut conv = ListDriver::new(1, 20.0);
+    conv.bind(ListNodes {
+        viewport: Some(scroll),
+        content: Some(content),
+        rows: Some(rows),
+        ..ListNodes::default()
+    });
+    conv.begin_items();
+    let mut row_nodes = Vec::new();
+    for i in 0..10 {
+        conv.push_item(ListItem {
+            key: format!("r{i}"),
+            ty: "row".to_owned(),
+            sticky: false,
+        });
+        let r = tree.sized(100.0, if i == 5 { 50.0 } else { 20.0 })?;
+        tree.add_child(rows, r)?;
+        row_nodes.push(r);
+    }
+    conv.end_items();
+    tree.layout()?;
+    for (i, &r) in row_nodes.iter().enumerate() {
+        conv.note_row(&format!("r{i}"), Some(r));
+    }
+    let _ = conv.tick(&mut tree);
+    assert!(conv.scroll_to_index(&mut tree, scroll, 8, ListAlign::Start, false));
+    // Measure row 5 at 50 instead of estimate 20 => multiple bounded passes settle cleanly.
+    for _ in 0..6 {
+        let _ = conv.tick(&mut tree);
+    }
+    // Item 8 starts after 7*20 + 50 = 190 (total = 9*20 + 50 = 230; max scroll = 230 - 60 = 170).
+    assert!(close(tree.scroll_offset(scroll)?.1, 170.0));
+    Ok(())
+}

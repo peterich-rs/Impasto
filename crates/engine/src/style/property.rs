@@ -191,6 +191,20 @@ pub enum Key {
     Cursor = 111,
     PointerEvents = 112,
     ContainerType = 113,
+    TintColor = 114,
+    BorderTopWidth = 115,
+    BorderRightWidth = 116,
+    BorderBottomWidth = 117,
+    BorderLeftWidth = 118,
+    BorderTopColor = 119,
+    BorderRightColor = 120,
+    BorderBottomColor = 121,
+    BorderLeftColor = 122,
+    BorderInlineStartWidth = 123,
+    BorderInlineEndWidth = 124,
+    BorderInlineStartColor = 125,
+    BorderInlineEndColor = 126,
+    Transition = 127,
 }
 
 impl Key {
@@ -269,6 +283,7 @@ impl Key {
             Self::SoftWrap => "softWrap",
             Self::TextOverflow => "textOverflow",
             Self::ObjectFit => "objectFit",
+            Self::TintColor => "tintColor",
             Self::BoxSizing => "boxSizing",
             Self::OverflowX => "overflowX",
             Self::OverflowY => "overflowY",
@@ -290,8 +305,23 @@ impl Key {
             Self::Cursor => "cursor",
             Self::PointerEvents => "pointerEvents",
             Self::ContainerType => "containerType",
+            Self::BorderTopWidth => "borderTopWidth",
+            Self::BorderRightWidth => "borderRightWidth",
+            Self::BorderBottomWidth => "borderBottomWidth",
+            Self::BorderLeftWidth => "borderLeftWidth",
+            Self::BorderTopColor => "borderTopColor",
+            Self::BorderRightColor => "borderRightColor",
+            Self::BorderBottomColor => "borderBottomColor",
+            Self::BorderLeftColor => "borderLeftColor",
+            Self::BorderInlineStartWidth => "borderInlineStartWidth",
+            Self::BorderInlineEndWidth => "borderInlineEndWidth",
+            Self::BorderInlineStartColor => "borderInlineStartColor",
+            Self::BorderInlineEndColor => "borderInlineEndColor",
+            Self::Transition => "transition",
         }
     }
+
+    pub const SLOT_COUNT: usize = Self::Transition as usize + 1;
 
     pub fn parse(name: &str) -> Option<Self> {
         KEYS.iter().copied().find(|key| key.name() == name)
@@ -305,7 +335,15 @@ impl Key {
         match self {
             Self::Color
             | Self::BackgroundColor
+            | Self::TintColor
             | Self::BorderColor
+            | Self::BorderTopColor
+            | Self::BorderRightColor
+            | Self::BorderBottomColor
+            | Self::BorderLeftColor
+            | Self::BorderInlineStartColor
+            | Self::BorderInlineEndColor
+            | Self::Transition
             | Self::OutlineColor
             | Self::Shadow
             | Self::BoxShadow
@@ -460,6 +498,20 @@ pub(super) const KEYS: &[Key] = &[
     Key::Cursor,
     Key::PointerEvents,
     Key::ContainerType,
+    Key::TintColor,
+    Key::BorderTopWidth,
+    Key::BorderRightWidth,
+    Key::BorderBottomWidth,
+    Key::BorderLeftWidth,
+    Key::BorderTopColor,
+    Key::BorderRightColor,
+    Key::BorderBottomColor,
+    Key::BorderLeftColor,
+    Key::BorderInlineStartWidth,
+    Key::BorderInlineEndWidth,
+    Key::BorderInlineStartColor,
+    Key::BorderInlineEndColor,
+    Key::Transition,
 ];
 
 /// One longhand value. Shorthands expand before a declaration is stored.
@@ -563,6 +615,20 @@ pub enum Property {
     Cursor(CursorStyle),
     PointerEvents(PointerEvents),
     ContainerType(ContainerType),
+    TintColor(PaintColor),
+    BorderTopWidth(Length),
+    BorderRightWidth(Length),
+    BorderBottomWidth(Length),
+    BorderLeftWidth(Length),
+    BorderTopColor(PaintColor),
+    BorderRightColor(PaintColor),
+    BorderBottomColor(PaintColor),
+    BorderLeftColor(PaintColor),
+    BorderInlineStartWidth(Length),
+    BorderInlineEndWidth(Length),
+    BorderInlineStartColor(PaintColor),
+    BorderInlineEndColor(PaintColor),
+    Transition(super::values::TransitionSpec),
 }
 
 impl Property {
@@ -641,6 +707,7 @@ impl Property {
             Self::SoftWrap(_) => Key::SoftWrap,
             Self::TextOverflow(_) => Key::TextOverflow,
             Self::ObjectFit(_) => Key::ObjectFit,
+            Self::TintColor(_) => Key::TintColor,
             Self::BoxSizing(_) => Key::BoxSizing,
             Self::OverflowX(_) => Key::OverflowX,
             Self::OverflowY(_) => Key::OverflowY,
@@ -662,6 +729,19 @@ impl Property {
             Self::Cursor(_) => Key::Cursor,
             Self::PointerEvents(_) => Key::PointerEvents,
             Self::ContainerType(_) => Key::ContainerType,
+            Self::BorderTopWidth(_) => Key::BorderTopWidth,
+            Self::BorderRightWidth(_) => Key::BorderRightWidth,
+            Self::BorderBottomWidth(_) => Key::BorderBottomWidth,
+            Self::BorderLeftWidth(_) => Key::BorderLeftWidth,
+            Self::BorderTopColor(_) => Key::BorderTopColor,
+            Self::BorderRightColor(_) => Key::BorderRightColor,
+            Self::BorderBottomColor(_) => Key::BorderBottomColor,
+            Self::BorderLeftColor(_) => Key::BorderLeftColor,
+            Self::BorderInlineStartWidth(_) => Key::BorderInlineStartWidth,
+            Self::BorderInlineEndWidth(_) => Key::BorderInlineEndWidth,
+            Self::BorderInlineStartColor(_) => Key::BorderInlineStartColor,
+            Self::BorderInlineEndColor(_) => Key::BorderInlineEndColor,
+            Self::Transition(_) => Key::Transition,
         }
     }
 
@@ -683,6 +763,12 @@ impl Property {
             | Self::RowGap(value)
             | Self::ColumnGap(value)
             | Self::BorderWidth(value)
+            | Self::BorderTopWidth(value)
+            | Self::BorderRightWidth(value)
+            | Self::BorderBottomWidth(value)
+            | Self::BorderLeftWidth(value)
+            | Self::BorderInlineStartWidth(value)
+            | Self::BorderInlineEndWidth(value)
             | Self::OutlineWidth(value)
             | Self::BorderRadius(value) => length_non_negative(value, self.key()),
             Self::BorderRadii(values) => values
@@ -724,6 +810,25 @@ impl Property {
             | Self::GridAutoColumns(tracks)
             | Self::GridAutoRows(tracks) => tracks_ok(tracks, self.key()),
             Self::Shadow(shadow) => non_negative(shadow.elevation, self.key()),
+            Self::Transition(spec) => {
+                if spec.rules.len() > 16
+                    || spec.rules.iter().any(|rule| {
+                        rule.properties.is_empty()
+                            || !rule.duration_ms.is_finite()
+                            || rule.duration_ms < 0.0
+                            || !rule.delay_ms.is_finite()
+                            || rule.delay_ms < 0.0
+                            || !crate::motion::Easing::from(rule.easing).is_valid()
+                    })
+                {
+                    return Err(StyleError::Invalid {
+                        node: None,
+                        property: self.key().name(),
+                        reason: "invalid transition specification",
+                    });
+                }
+                Ok(())
+            }
             Self::BoxShadow(shadows) => {
                 for shadow in shadows {
                     for value in shadow.offset.into_iter().chain([shadow.spread]) {
@@ -1017,6 +1122,25 @@ pub fn expand_inset(value: InsetValue) -> Result<Vec<Declaration>, StyleError> {
         Property::Bottom(value.clone()),
         Property::Left(value),
     ))
+}
+
+pub fn expand_border_width(value: Length) -> Result<Vec<Declaration>, StyleError> {
+    length_non_negative(&value, Key::BorderTopWidth)?;
+    Ok(edges(
+        Property::BorderTopWidth(value.clone()),
+        Property::BorderRightWidth(value.clone()),
+        Property::BorderBottomWidth(value.clone()),
+        Property::BorderLeftWidth(value),
+    ))
+}
+
+pub fn expand_border_color(color: PaintColor) -> Vec<Declaration> {
+    edges(
+        Property::BorderTopColor(color.clone()),
+        Property::BorderRightColor(color.clone()),
+        Property::BorderBottomColor(color.clone()),
+        Property::BorderLeftColor(color),
+    )
 }
 
 fn edges(top: Property, right: Property, bottom: Property, left: Property) -> Vec<Declaration> {
@@ -1367,6 +1491,66 @@ const FIELDS: &[FieldMeta] = &[
         group: "paint",
     },
     FieldMeta {
+        name: "borderTopWidth",
+        ts_type: "Length",
+        group: "paint",
+    },
+    FieldMeta {
+        name: "borderRightWidth",
+        ts_type: "Length",
+        group: "paint",
+    },
+    FieldMeta {
+        name: "borderBottomWidth",
+        ts_type: "Length",
+        group: "paint",
+    },
+    FieldMeta {
+        name: "borderLeftWidth",
+        ts_type: "Length",
+        group: "paint",
+    },
+    FieldMeta {
+        name: "borderInlineStartWidth",
+        ts_type: "Length",
+        group: "paint",
+    },
+    FieldMeta {
+        name: "borderInlineEndWidth",
+        ts_type: "Length",
+        group: "paint",
+    },
+    FieldMeta {
+        name: "borderTopColor",
+        ts_type: "Color",
+        group: "paint",
+    },
+    FieldMeta {
+        name: "borderRightColor",
+        ts_type: "Color",
+        group: "paint",
+    },
+    FieldMeta {
+        name: "borderBottomColor",
+        ts_type: "Color",
+        group: "paint",
+    },
+    FieldMeta {
+        name: "borderLeftColor",
+        ts_type: "Color",
+        group: "paint",
+    },
+    FieldMeta {
+        name: "borderInlineStartColor",
+        ts_type: "Color",
+        group: "paint",
+    },
+    FieldMeta {
+        name: "borderInlineEndColor",
+        ts_type: "Color",
+        group: "paint",
+    },
+    FieldMeta {
         name: "outlineWidth",
         ts_type: "Length",
         group: "paint",
@@ -1467,6 +1651,11 @@ const FIELDS: &[FieldMeta] = &[
         group: "paint",
     },
     FieldMeta {
+        name: "transition",
+        ts_type: "TransitionStyle",
+        group: "paint",
+    },
+    FieldMeta {
         name: "color",
         ts_type: "Inherited<Color>",
         group: "text",
@@ -1547,8 +1736,18 @@ const FIELDS: &[FieldMeta] = &[
         group: "paint",
     },
     FieldMeta {
+        name: "tintColor",
+        ts_type: "Color",
+        group: "paint",
+    },
+    FieldMeta {
         name: "objectFit",
-        ts_type: "\"fill\" | \"contain\" | \"cover\"",
+        ts_type: "\"fill\" | \"contain\" | \"cover\" | \"none\" | \"scale-down\"",
+        group: "paint",
+    },
+    FieldMeta {
+        name: "nineSlice",
+        ts_type: "readonly [left: number, top: number, right: number, bottom: number]",
         group: "paint",
     },
 ];

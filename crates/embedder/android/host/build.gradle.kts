@@ -23,4 +23,5 @@ dependencies {
     api("androidx.fragment:fragment:1.8.9")
     implementation("androidx.core:core:1.15.0")
     implementation("androidx.window:window-java:1.2.0")
+    testImplementation("junit:junit:4.13.2")
 }

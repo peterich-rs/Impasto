@@ -414,3 +414,98 @@ impl PaintColor {
         Self::Rgba(color)
     }
 }
+
+/// Property targeted by a declarative style transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "style-binary", derive(serde::Serialize, serde::Deserialize))]
+pub enum TransitionProperty {
+    All,
+    Opacity,
+    TranslateX,
+    TranslateY,
+    Rotate,
+    Scale,
+    ScaleX,
+    ScaleY,
+    BorderRadius,
+    BackgroundColor,
+    BorderColor,
+    Color,
+}
+
+impl TransitionProperty {
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "all" => Self::All,
+            "opacity" => Self::Opacity,
+            "translateX" => Self::TranslateX,
+            "translateY" => Self::TranslateY,
+            "rotate" => Self::Rotate,
+            "scale" => Self::Scale,
+            "scaleX" => Self::ScaleX,
+            "scaleY" => Self::ScaleY,
+            "borderRadius" => Self::BorderRadius,
+            "backgroundColor" => Self::BackgroundColor,
+            "borderColor" => Self::BorderColor,
+            "color" => Self::Color,
+            _ => return None,
+        })
+    }
+}
+
+/// Timing curve for a declarative style transition rule.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[cfg_attr(feature = "style-binary", derive(serde::Serialize, serde::Deserialize))]
+pub enum TransitionEasing {
+    Linear,
+    EaseIn,
+    EaseOut,
+    #[default]
+    EaseInOut,
+    CubicBezier([f32; 4]),
+}
+
+impl From<TransitionEasing> for crate::motion::Easing {
+    fn from(value: TransitionEasing) -> Self {
+        match value {
+            TransitionEasing::Linear => Self::Linear,
+            TransitionEasing::EaseIn => Self::EaseIn,
+            TransitionEasing::EaseOut => Self::EaseOut,
+            TransitionEasing::EaseInOut => Self::EaseInOut,
+            TransitionEasing::CubicBezier(points) => Self::CubicBezier(points),
+        }
+    }
+}
+
+/// One transition rule attached to a style layer.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "style-binary", derive(serde::Serialize, serde::Deserialize))]
+pub struct TransitionRule {
+    pub properties: Vec<TransitionProperty>,
+    pub duration_ms: f32,
+    pub easing: TransitionEasing,
+    pub delay_ms: f32,
+}
+
+/// Normalized declarative `transition` style value.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[cfg_attr(feature = "style-binary", derive(serde::Serialize, serde::Deserialize))]
+pub struct TransitionSpec {
+    pub rules: Vec<TransitionRule>,
+}
+
+impl TransitionSpec {
+    pub fn rule_for(&self, prop: TransitionProperty) -> Option<&TransitionRule> {
+        self.rules.iter().rev().find(|rule| {
+            rule.properties.iter().any(|entry| {
+                *entry == TransitionProperty::All
+                    || *entry == prop
+                    || (*entry == TransitionProperty::Scale
+                        && matches!(
+                            prop,
+                            TransitionProperty::ScaleX | TransitionProperty::ScaleY
+                        ))
+            })
+        })
+    }
+}

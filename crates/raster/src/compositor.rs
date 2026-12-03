@@ -107,7 +107,7 @@ struct MaskShapeKey {
 }
 
 /// CPU-side encoding counters from the last rendered frame.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RenderStats {
     pub draws: u32,
     pub passes: u32,
@@ -137,6 +137,9 @@ pub struct RenderStats {
     pub compute_passes: u32,
     pub offscreen_passes: u32,
     pub direct_present: bool,
+    pub partial_redraw: bool,
+    /// Percentage of the target written by the frame.
+    pub damage_area_pct: f32,
     pub transient_bytes: u64,
     pub synchronous_pipeline_compiles: u32,
     pub occluded_siblings: u32,
@@ -680,6 +683,7 @@ struct Frame<'a> {
     // A target read or an incompatible attachment ends the current segment.
     main_pass: Option<DrawPass>,
     track_main_damage: bool,
+    root_damage: Option<[u32; 4]>,
     main_inputs: PassInputs,
     late_acquire: bool,
     deferred_root: Option<DeferredRootPass>,

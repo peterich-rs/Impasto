@@ -142,6 +142,7 @@ export function StockChart(props: { snapshot: StockSnapshot; height: number }) {
   };
 
   const plot = <Canvas style={{ width: "100%", height: props.height }}
+    deferWhenOffscreen={false}
     ref={(next) => { canvasNode = next; }}
     controller={(value) => { controller = value; }}
     draw={draw} />;

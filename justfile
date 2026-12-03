@@ -29,7 +29,10 @@ standard-check:
     cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p javascript --test standard_contract
     cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- analyze --standard
 
-check: fmt-check style-check boundaries clippy test solid standard-check
+typecheck:
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- analyze --framework
+
+check: fmt-check style-check boundaries clippy test solid standard-check typecheck
     @echo "check ok"
 
 # ---- Tests ----
@@ -71,7 +74,7 @@ studio-dist:
 studio-host: studio-dist
     cargo run --manifest-path "{{root}}/Cargo.toml" -p embedder-macos -- --title "Kinetix Studio" --width 1440 --height 900 --js "{{root}}/examples/workflow-studio/dist/main.js" "{{root}}/examples/workflow-studio/assets"
 
-# Check the standalone macOS DevTools client and its generated native bindings.
+# Check the standalone macOS DevTools client, navigation, and generated native bindings.
 devtools-desktop:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -80,6 +83,7 @@ devtools-desktop:
     CARGO_TARGET_DIR="{{root}}/target/devtools-core" cargo clippy --manifest-path "$app/rust/Cargo.toml" --config "$app/.impasto/cargo/.cargo/config.toml" --config "$app/.impasto/cargo/Cargo.toml" --all-targets -- -D warnings
     CARGO_TARGET_DIR="{{root}}/target/devtools-core" cargo test --manifest-path "$app/rust/Cargo.toml" --config "$app/.impasto/cargo/.cargo/config.toml" --config "$app/.impasto/cargo/Cargo.toml"
     cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "$app" analyze --platform macos --deny-warnings
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "$app" test
 
 # Relocatable CLI, framework sources and pinned native TypeScript.
 cli-dist:

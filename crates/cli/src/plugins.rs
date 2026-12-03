@@ -192,6 +192,8 @@ pub(crate) struct Manifest {
     #[serde(default)]
     script_abi: u32,
     platform: String,
+    #[serde(default)]
+    build_identity: Option<BuildIdentity>,
     modules: Vec<Descriptor>,
     types: Vec<PathBuf>,
     entries: BTreeMap<String, PathBuf>,
@@ -220,8 +222,9 @@ impl Manifest {
         if installed.schema_version != self.schema_version
             || installed.platform != self.platform
             || installed.script_abi != SCRIPT_ABI
+            || installed.build_identity != self.build_identity
         {
-            bail!("已安装壳的原生契约版本或平台不匹配，请重新构建并安装应用");
+            bail!("已安装壳的原生契约版本、平台或构建风味不匹配，请重新构建并安装应用");
         }
         let roots = self
             .modules
@@ -290,9 +293,33 @@ struct InstalledContract {
     #[serde(default)]
     script_abi: u32,
     platform: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    build_identity: Option<BuildIdentity>,
     modules: Vec<InstalledModule>,
     #[serde(default)]
     android_permissions: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BuildIdentity {
+    flavor: String,
+    application_id: String,
+}
+
+impl BuildIdentity {
+    fn for_app(app: &App, platform: &str) -> Option<Self> {
+        let flavor = app.flavor.clone()?;
+        let application_id = match platform {
+            "android" => app.android_id(),
+            "ios" => crate::ios::bundle_id(app),
+            _ => app.macos_id(),
+        };
+        Some(Self {
+            flavor,
+            application_id,
+        })
+    }
 }
 
 // Increment when generated JavaScript requires a new scene or runtime binding.
@@ -333,6 +360,7 @@ impl NativeBuild {
             schema_version: self.data.schema_version,
             script_abi: SCRIPT_ABI,
             platform: self.data.platform.clone(),
+            build_identity: self.data.build_identity.clone(),
             android_permissions: self.data.platform_inputs.android_permissions.clone(),
             modules: self
                 .data
@@ -609,8 +637,7 @@ pub fn is_wrapper_source(path: &Path) -> bool {
 
 pub fn cached_manifest(app: &App, target: &str) -> Option<PathBuf> {
     let path = app
-        .root
-        .join(".impasto")
+        .generated_dir()
         .join(format!("plugins-manifest.{target}.json"));
     path.is_file().then_some(path)
 }
@@ -623,6 +650,7 @@ pub(crate) fn watch_manifest(app: &App, target: &str, verbose: bool) -> Result<M
         && manifest.platform == target
         && manifest.schema_version == 1
         && manifest.script_abi == SCRIPT_ABI
+        && manifest.build_identity == BuildIdentity::for_app(app, target)
     {
         return Ok(manifest);
     }
@@ -857,6 +885,7 @@ permissions = ["android.permission.ACCESS_COARSE_LOCATION"]
             schema_version: 1,
             script_abi: SCRIPT_ABI,
             platform: "android".to_owned(),
+            build_identity: None,
             modules: vec![module],
             types: Vec::new(),
             entries: BTreeMap::new(),
@@ -895,6 +924,7 @@ permissions = ["android.permission.ACCESS_COARSE_LOCATION"]
             schema_version: 1,
             script_abi: SCRIPT_ABI,
             platform: "android".to_owned(),
+            build_identity: None,
             modules: vec![InstalledModule {
                 specifier: specifier.to_owned(),
                 export_abi: manifest.modules[0].export_abi.clone(),

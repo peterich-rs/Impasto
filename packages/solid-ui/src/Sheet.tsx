@@ -1,7 +1,7 @@
 import { Show } from "solid-js";
 import { StyledText } from "./styled-text.ts";
 import { Sheet as SheetPrimitive } from "./primitives/modal.tsx";
-import { View } from "./View.tsx";
+import { StyledView, View } from "./View.tsx";
 import type { SheetProps } from "./props.ts";
 import { useTheme } from "./use-theme.ts";
 import { createScrollController } from "./ScrollController.ts";
@@ -14,20 +14,8 @@ export function Sheet(props: SheetProps) {
   return (
     <SheetPrimitive
       {...props}
-      style={[
-        {
-          backgroundColor: theme().color.surface,
-          borderRadius: theme().radius.m,
-        },
-        ...[props.style].flat(),
-      ]}
-      scrimProps={{
-        ...props.scrimProps,
-        style: [
-          { backgroundColor: theme().color.scrim },
-          ...[props.scrimProps?.style].flat(),
-        ],
-      }}
+      componentStyle={{ backgroundColor: theme().color.surface, borderRadius: theme().shape.m }}
+      scrimComponentStyle={{ backgroundColor: theme().color.scrim }}
     >
       <Show when={props.dragToDismiss}>
         <ScrollArea
@@ -59,23 +47,17 @@ export function Sheet(props: SheetProps) {
         <StyledText
           {...props.titleProps}
           defaults={{
-            fontSize: theme().fontSize.title,
-            fontWeight: theme().weight.emphasis,
+            fontSize: theme().typography.title.size,
+            fontWeight: theme().typography.title.weight,
             color: theme().color.text,
           }}
         >
           {props.title}
         </StyledText>
       </Show>
-      <View
-        {...props.contentProps}
-        style={[
-          { gap: theme().space.s },
-          ...[props.contentProps?.style].flat(),
-        ]}
-      >
+      <StyledView {...props.contentProps} componentStyle={{ gap: theme().space.s }}>
         {props.children}
-      </View>
+      </StyledView>
     </SheetPrimitive>
   );
 }

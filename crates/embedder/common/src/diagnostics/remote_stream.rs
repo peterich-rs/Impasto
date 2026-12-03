@@ -93,7 +93,10 @@ impl Subscription {
                 Channel::Frames => (
                     "frames",
                     changes(&hub.frames, since, |frame| {
-                        json!(remote_frame::record(frame))
+                        json!(remote_frame::record(
+                            frame,
+                            hub.frame_repaints(frame.number).as_deref()
+                        ))
                     }),
                 ),
                 Channel::Network => (

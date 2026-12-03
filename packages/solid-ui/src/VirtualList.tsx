@@ -1,5 +1,5 @@
 import { View as HostView, Stack as HostStack } from "@impasto/solid-renderer/host";
-import { Show, createMemo, createSignal, createTrackedEffect, onCleanup, untrack } from "solid-js";
+import { For, Show, createMemo, createSignal, createTrackedEffect, getOwner, onCleanup, untrack } from "solid-js";
 import {
   Text,
   bindListRenderer,
@@ -7,8 +7,10 @@ import {
   bindStyle,
   createSlot,
   directionFor,
+  onLayout,
   scene,
   type NodeHandle,
+  type UIChildren,
 } from "@impasto/solid-renderer";
 import { Button } from "./Button.tsx";
 import { RefreshControl } from "./RefreshControl.tsx";
@@ -28,6 +30,22 @@ const restoredOffsets = new Map<
     y: number;
   }
 >();
+type IndexOptions = { align?: "start" | "center" | "end"; animated?: boolean };
+type ScrollToIndex = (index: number, options?: IndexOptions) => boolean;
+export type VirtualListController = {
+  readonly scroll: ScrollController;
+  scrollToIndex: ScrollToIndex;
+};
+
+const listBindings = new WeakMap<VirtualListController, ScrollToIndex>();
+
+export function createVirtualListController(): VirtualListController {
+  const controller: VirtualListController = {
+    scroll: createScrollController(),
+    scrollToIndex: (index, options) => listBindings.get(controller)?.(index, options) ?? false,
+  };
+  return controller;
+}
 type Pin = {
   index: number;
   key: string;
@@ -38,7 +56,17 @@ type Pin = {
  * live on `ListDriver`. This component is the template and the render callback.
  */
 export function VirtualList<T>(props: VirtualListProps<T>): NodeHandle {
+  return List(props);
+}
+
+function List<T>(props: VirtualListProps<T> & {
+  rowForItem?: (index: number) => number;
+  renderRow?: (item: () => T, index: () => number) => UIChildren;
+}): NodeHandle {
+  const horizontal = untrack(() => props.axis === "horizontal");
+  const estimate = () => props.estimatedItemSize ?? 44;
   const items = createMemo(() => {
+    if (props.renderRow) return props.items;
     const seen = new Set<string>();
     return props.items.filter(item => {
       const key = String(props.itemKey(item));
@@ -48,10 +76,23 @@ export function VirtualList<T>(props: VirtualListProps<T>): NodeHandle {
     });
   });
   const theme = useTheme();
-  const scroll = untrack(() => props.controller) ?? createScrollController();
-  const native = untrack(() => scene.listDriver?.(props.overscan ?? 4, props.estimatedHeight));
+  const controller = untrack(() => props.controller);
+  const scroll = controller?.scroll ?? createScrollController();
+  const native = untrack(() => scene.listDriver?.(props.overscan ?? 4, estimate()));
   if (native === undefined) {
     throw new Error("listDriver is not linked");
+  }
+  if (controller) {
+    const jump: ScrollToIndex = (index, options) => {
+      if (!Number.isSafeInteger(index) || index < 0) return false;
+      const row = props.rowForItem?.(index) ?? index;
+      return row >= 0 && row < items().length
+        && native.scrollToIndex(row, options?.align ?? "start", options?.animated ?? false);
+    };
+    listBindings.set(controller, jump);
+    onCleanup(() => {
+      if (listBindings.get(controller) === jump) listBindings.delete(controller);
+    });
   }
   const restoreKey = untrack(() => props.restoreKey);
   const initial = restoreKey ? restoredOffsets.get(restoreKey) : undefined;
@@ -61,6 +102,11 @@ export function VirtualList<T>(props: VirtualListProps<T>): NodeHandle {
   const [hThumbOn, setHThumbOn] = createSignal(false);
   const [hThumbW, setHThumbW] = createSignal(24);
   const [pin, setPin] = createSignal<Pin | null>(null);
+  const [headerExtent, setHeaderExtent] = createSignal(0);
+  const [footerExtent, setFooterExtent] = createSignal(0);
+  const isRtl = () => props.rtl ?? directionFor(theme().locale) === "rtl";
+  let headerNode = 0;
+  let footerNode = 0;
   let viewport = 0;
   let contentId = 0;
   let top = 0;
@@ -90,11 +136,22 @@ export function VirtualList<T>(props: VirtualListProps<T>): NodeHandle {
   createTrackedEffect(() => {
     const rows = items();
     native.configure(
-      props.estimatedHeight,
+      estimate(),
       props.overscan ?? 4,
       (props.error ?? "").length > 0,
     );
-    if (props.refresh) {
+    native.configureLayout?.({
+      axis: horizontal ? "horizontal" : "vertical",
+      columns: 1,
+      mainGap: 0,
+      crossGap: 0,
+      rtl: isRtl(),
+      headerExtent: props.header ? headerExtent() : 0,
+      footerExtent: props.footer ? footerExtent() : 0,
+    });
+    if (horizontal) {
+      scroll.setPull(0, 64);
+    } else if (props.refresh) {
       scroll.setPull(0, props.refresh.threshold ?? 64);
     } else if (props.onRefresh) {
       scroll.setPull(2, 64);
@@ -107,6 +164,7 @@ export function VirtualList<T>(props: VirtualListProps<T>): NodeHandle {
       })),
     );
   });
+  const listOwner = getOwner();
   onCleanup(
     bindListRenderer(native, {
       parent: () => rows,
@@ -116,19 +174,10 @@ export function VirtualList<T>(props: VirtualListProps<T>): NodeHandle {
         if (props.recycle) {
           return props.recycle.render(item, index);
         }
-        return (
-          props.children?.(item(), index()) ??
-          (
-            <HostView
-              style={{
-                width: 0,
-                height: 0,
-              }}
-            />
-          )
-        );
+        if (props.renderRow) return props.renderRow(item, index);
+        return () => props.children?.(item(), index());
       },
-      createSlot,
+      createSlot: (initial, at, render) => createSlot(initial, at, render, listOwner),
       onChrome(chrome) {
         setExtent(chrome.extent);
         setThumbOn(chrome.thumbOn);
@@ -150,10 +199,20 @@ export function VirtualList<T>(props: VirtualListProps<T>): NodeHandle {
     }),
   );
   createTrackedEffect(() => {
-    if (!props.refresh) {
+    if (!horizontal && !props.refresh) {
       onCleanup(refreshListener(scroll, () => props.onRefresh?.()));
     }
   });
+  onCleanup(onLayout(() => {
+    if (headerNode !== 0) {
+      const rect = scene.rect(headerNode);
+      setHeaderExtent(horizontal ? rect.w : rect.h);
+    }
+    if (footerNode !== 0) {
+      const rect = scene.rect(footerNode);
+      setFooterExtent(horizontal ? rect.w : rect.h);
+    }
+  }));
   onCleanup(() => {
     if (restoreKey) {
       restoredOffsets.set(restoreKey, scroll.offset());
@@ -162,8 +221,9 @@ export function VirtualList<T>(props: VirtualListProps<T>): NodeHandle {
   });
   const nearEnd = useScrollThreshold(scroll, {
     from: "end",
+    axis: horizontal ? "x" : "y",
     get value() {
-      return props.endReachedDistance ?? (props.overscan ?? 4) * props.estimatedHeight;
+      return props.endReachedDistance ?? (props.overscan ?? 4) * estimate();
     },
     get enabled() {
       return props.onEndReached !== undefined && items().length > 0 && !props.error;
@@ -198,7 +258,7 @@ export function VirtualList<T>(props: VirtualListProps<T>): NodeHandle {
         >
           <Text
             style={{
-              fontSize: theme().fontSize.body,
+              fontSize: theme().typography.body.size,
               color: theme().color.danger,
               writingDirection: directionFor(theme().locale),
             }}
@@ -257,13 +317,14 @@ export function VirtualList<T>(props: VirtualListProps<T>): NodeHandle {
           }}
         >
           <ScrollArea
-            axis="vertical"
-            contentMin={extent()}
+            axis={horizontal ? "horizontal" : "vertical"}
+            contentMin={horizontal ? 0 : extent()}
             initialOffset={initial}
             controller={scroll}
-            physics={props.refresh || props.onRefresh
+            physics={!horizontal && (props.refresh || props.onRefresh)
               ? { ...(props.physics ?? bouncing), accept: props.physics?.accept ?? "always" }
               : props.physics}
+            contentProps={horizontal ? { style: { flexDirection: "row", layoutDirection: isRtl() ? "rtl" : "ltr" } } : undefined}
             class={props.viewportProps?.class}
             classList={props.viewportProps?.classList}
             style={props.viewportProps?.style}
@@ -278,7 +339,7 @@ export function VirtualList<T>(props: VirtualListProps<T>): NodeHandle {
               syncNodes();
             }}
           >
-            {props.refresh ? (
+            {!horizontal && props.refresh ? (
               <RefreshControl
                 controller={scroll}
                 threshold={props.refresh.threshold}
@@ -291,6 +352,22 @@ export function VirtualList<T>(props: VirtualListProps<T>): NodeHandle {
                 {props.refresh.indicator}
               </RefreshControl>
             ) : null}
+            <Show when={props.header !== undefined}>
+              <HostView
+                ref={(node) => {
+                  headerNode = node ?? 0;
+                  if (headerNode !== 0) {
+                    const rect = scene.rect(headerNode);
+                    setHeaderExtent(horizontal ? rect.w : rect.h);
+                  } else {
+                    setHeaderExtent(0);
+                  }
+                }}
+                style={{ flexShrink: 0 }}
+              >
+                {props.header?.()}
+              </HostView>
+            </Show>
             <HostView
               ref={(node) => {
                 if (node === null) return;
@@ -298,8 +375,9 @@ export function VirtualList<T>(props: VirtualListProps<T>): NodeHandle {
                 syncNodes();
               }}
               style={{
-                width: 1,
-                height: 0,
+                width: horizontal ? 0 : 1,
+                height: horizontal ? 1 : 0,
+                flexShrink: 0,
               }}
             />
             <HostView
@@ -308,6 +386,7 @@ export function VirtualList<T>(props: VirtualListProps<T>): NodeHandle {
                 rows = node;
                 scene.setStyleSurface(node, "list-content");
                 bindStyle(node, {
+                  get defaults() { return horizontal ? { flexDirection: "row" as const, flexShrink: 0 } : undefined; },
                   get class() {
                     return props.contentProps?.class;
                   },
@@ -328,10 +407,27 @@ export function VirtualList<T>(props: VirtualListProps<T>): NodeHandle {
                 syncNodes();
               }}
               style={{
-                width: 1,
-                height: 0,
+                width: horizontal ? 0 : 1,
+                height: horizontal ? 1 : 0,
+                flexShrink: 0,
               }}
             />
+            <Show when={props.footer !== undefined}>
+              <HostView
+                ref={(node) => {
+                  footerNode = node ?? 0;
+                  if (footerNode !== 0) {
+                    const rect = scene.rect(footerNode);
+                    setFooterExtent(horizontal ? rect.w : rect.h);
+                  } else {
+                    setFooterExtent(0);
+                  }
+                }}
+                style={{ flexShrink: 0 }}
+              >
+                {props.footer?.()}
+              </HostView>
+            </Show>
           </ScrollArea>
           <Show when={pinned()} keyed>
             {(box) => (
@@ -340,7 +436,8 @@ export function VirtualList<T>(props: VirtualListProps<T>): NodeHandle {
                   position: "absolute",
                   top: 0,
                   left: 0,
-                  width: "100%",
+                  width: horizontal ? undefined : "100%",
+                  height: horizontal ? "100%" : undefined,
                   alignItems: "stretch",
                 }}
                 ref={(node) => {
@@ -360,99 +457,83 @@ export function VirtualList<T>(props: VirtualListProps<T>): NodeHandle {
           </Show>
           <Show when={thumbOn()}>
             <HostView
-              style={{
-                width: "100%",
-                height: "100%",
-                flex: 1,
-                flexShrink: 1,
-                minWidth: 0,
-                minHeight: 0,
-                flexDirection: "row",
-                justifyContent: "end",
+              ref={(node) => {
+                vThumb = vSize = node ?? 0;
+                syncNodes();
               }}
-            >
-              <HostView
-                style={{
-                  paddingRight: theme().space.s,
-                }}
-              >
-                <HostStack
-                  ref={(node) => {
-                    if (node === null) return;
-                    vThumb = node;
-                    syncNodes();
-                  }}
-                >
-                  <HostView
-                    style={{
-                      backgroundColor: theme().color.textMuted,
-                      borderRadius: theme().radius.s,
-                    }}
-                  >
-                    <HostView
-                      ref={(node) => {
-                        if (node === null) return;
-                        vSize = node;
-                        syncNodes();
-                      }}
-                      style={{
-                        width: 3,
-                        height: thumbH(),
-                      }}
-                    />
-                  </HostView>
-                </HostStack>
-              </HostView>
-            </HostView>
+              style={{
+                position: "absolute", top: 0, right: theme().space.s, pointerEvents: "none",
+                width: 3, height: thumbH(),
+                backgroundColor: theme().color.textMuted, borderRadius: theme().shape.s,
+              }}
+            />
           </Show>
           <Show when={hThumbOn()}>
             <HostView
-              style={{
-                width: "100%",
-                height: "100%",
-                flex: 1,
-                flexShrink: 1,
-                minWidth: 0,
-                minHeight: 0,
-                justifyContent: "end",
+              ref={(node) => {
+                hThumb = hSize = node ?? 0;
+                syncNodes();
               }}
-            >
-              <HostView
-                style={{
-                  paddingBottom: theme().space.s,
-                }}
-              >
-                <HostStack
-                  ref={(node) => {
-                    if (node === null) return;
-                    hThumb = node;
-                    syncNodes();
-                  }}
-                >
-                  <HostView
-                    style={{
-                      backgroundColor: theme().color.textMuted,
-                      borderRadius: theme().radius.s,
-                    }}
-                  >
-                    <HostView
-                      ref={(node) => {
-                        if (node === null) return;
-                        hSize = node;
-                        syncNodes();
-                      }}
-                      style={{
-                        width: hThumbW(),
-                        height: 3,
-                      }}
-                    />
-                  </HostView>
-                </HostStack>
-              </HostView>
-            </HostView>
+              style={{
+                position: "absolute", left: 0, bottom: theme().space.s, pointerEvents: "none",
+                width: hThumbW(), height: 3,
+                backgroundColor: theme().color.textMuted, borderRadius: theme().shape.s,
+              }}
+            />
           </Show>
         </HostStack>
       </Show>
     </Show>
+  );
+}
+
+export type VirtualGridProps<T> = Omit<VirtualListProps<T>, "axis" | "recycle" | "sticky" | "onPin"> & {
+  columns: number;
+  rowGap?: number;
+  columnGap?: number;
+};
+
+/** A vertical collection that virtualizes rows of cells. A row is as tall as its tallest cell. */
+export function VirtualGrid<T>(props: VirtualGridProps<T>): NodeHandle {
+  const columns = () => Number.isFinite(props.columns) ? Math.max(1, Math.min(64, Math.floor(props.columns))) : 1;
+  const unique = createMemo(() => {
+    const keys = new Set<string>();
+    return props.items.filter(item => {
+      const key = String(props.itemKey(item));
+      if (keys.has(key)) return false;
+      keys.add(key);
+      return true;
+    });
+  });
+  const groups = createMemo(() => {
+    const items = unique();
+    const count = columns();
+    return Array.from({ length: Math.ceil(items.length / count) }, (_, row) => {
+      const start = row * count;
+      return { start, items: items.slice(start, start + count) };
+    });
+  });
+  return (
+    <List<{ start: number; items: T[] }>
+      {...props}
+      children={undefined}
+      items={groups()}
+      itemKey={group => props.itemKey(group.items[0]!)}
+      rowForItem={item => item < unique().length ? Math.floor(item / columns()) : -1}
+      renderRow={(group, row) => (
+        <HostView style={{
+          display: "grid", gridTemplateColumns: `repeat(${columns()}, minmax(0, 1fr))`,
+          columnGap: props.columnGap,
+          paddingBottom: row() + 1 < groups().length ? props.rowGap : undefined,
+        }}>
+          <For each={group().items} keyed={props.itemKey}>
+            {(item, index) => {
+              const itemIndex = createMemo(() => group().start + index());
+              return <HostView style={{ minWidth: 0 }}>{props.children?.(item(), itemIndex())}</HostView>;
+            }}
+          </For>
+        </HostView>
+      )}
+    />
   );
 }

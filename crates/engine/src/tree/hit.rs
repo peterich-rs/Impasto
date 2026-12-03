@@ -1,11 +1,6 @@
 //! Hit testing.
 //!
-//! Scroll offsets and transforms are undone so the test runs in layout space.
-//! A scroll offset is subtracted from painted coordinates. A transform is the
-//! canvas matrix: translate, then clockwise rotation, then uniform scale, each
-//! around the current origin. Ancestor scrolls are removed first, then the
-//! transforms apply from the inside out. The inverse walks transforms from the
-//! outside in and adds the scroll offsets back.
+//! Scroll and transform steps follow the same order as the painted layer tree.
 
 use super::node::TransformGeom;
 use super::{NodeId, Tree};
@@ -13,46 +8,130 @@ use crate::motion::{OverscrollMode, ScrollAccept, ScrollAxis};
 
 const SCALE_EPSILON: f32 = 1.0e-4;
 
-/// Ancestor scroll sum, and transforms from the inside out.
-struct AncestorPaint {
-    scroll_x: f32,
-    scroll_y: f32,
-    transforms: Vec<TransformGeom>,
+enum PaintStep {
+    Transform(TransformGeom),
+    Scroll(f32, f32),
 }
 
-/// Point carried down the tree. Scroll sums and the ancestor transform matrix
-/// update as the walk enters those nodes, so a node does not revisit its parents.
+/// Steps are collected from the target towards the root.
+struct AncestorPaint {
+    steps: Vec<PaintStep>,
+}
+
+impl AncestorPaint {
+    fn scene_to_layout(&self, mut x: f32, mut y: f32) -> Option<(f32, f32)> {
+        for step in self.steps.iter().rev() {
+            match step {
+                PaintStep::Scroll(sx, sy) => {
+                    x += sx;
+                    y += sy;
+                }
+                PaintStep::Transform(geom) => {
+                    (x, y) = inverse_transform(
+                        x,
+                        y,
+                        geom.translate_x,
+                        geom.translate_y,
+                        geom.rotate_rad,
+                        geom.scale_x,
+                        geom.scale_y,
+                    )?;
+                }
+            }
+        }
+        Some((x, y))
+    }
+
+    fn layout_to_scene(&self, mut x: f32, mut y: f32) -> (f32, f32) {
+        for step in &self.steps {
+            match step {
+                PaintStep::Scroll(sx, sy) => {
+                    x -= sx;
+                    y -= sy;
+                }
+                PaintStep::Transform(geom) => {
+                    (x, y) = forward_transform(
+                        x,
+                        y,
+                        geom.translate_x,
+                        geom.translate_y,
+                        geom.rotate_rad,
+                        geom.scale_x,
+                        geom.scale_y,
+                    );
+                }
+            }
+        }
+        (x, y)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct HitQuery {
-    /// Scene point after ancestor transform inverses, applied outside-in.
     x: f32,
     y: f32,
-    scroll_x: f32,
-    scroll_y: f32,
-    /// Maps a scroll-removed layout point through ancestor transforms to the scene.
-    to_scene: Affine,
-}
-
-impl HitQuery {
-    fn at_scene(x: f32, y: f32) -> Self {
-        Self {
-            x,
-            y,
-            scroll_x: 0.0,
-            scroll_y: 0.0,
-            to_scene: Affine::identity(),
-        }
-    }
-
-    fn layout_point(&self) -> (f32, f32) {
-        (self.x + self.scroll_x, self.y + self.scroll_y)
-    }
 }
 
 impl Tree {
+    pub(super) fn node_hit_policy(&self, id: NodeId) -> SubtreeHitPolicy {
+        use super::PointerEvents;
+        let Some(node) = self.get(id) else {
+            return SubtreeHitPolicy::SkipSubtree;
+        };
+        let policy = node.pointer_events;
+        if policy == PointerEvents::None
+            || node
+                .paint_flags
+                .contains(super::node::PaintFlags::CULL_PAINT)
+            || node.layout_flags.intersects(
+                super::node::LayoutFlags::HIDDEN | super::node::LayoutFlags::INLINE_HIDDEN,
+            )
+            || self.effective_transform(id).is_some_and(|geom| {
+                geom.scale_x.abs() < SCALE_EPSILON || geom.scale_y.abs() < SCALE_EPSILON
+            })
+        {
+            return SubtreeHitPolicy::SkipSubtree;
+        }
+        if policy == PointerEvents::BoxOnly {
+            return SubtreeHitPolicy::SelfOnly;
+        }
+        SubtreeHitPolicy::SelfAndChildren(
+            policy != PointerEvents::BoxNone
+                && (policy == PointerEvents::Opaque
+                    || node.accepts_press()
+                    || node.is_scroll()
+                    || node.external().is_some()
+                    || self.cursors.contains_key(&id)
+                    || self.has_pointer_style(
+                        id,
+                        crate::style::DepMask::HOVER | crate::style::DepMask::ACTIVE,
+                    )),
+        )
+    }
+
+    /// Extends the local hit box by top, right, bottom and left scene points.
+    pub fn set_hit_slop(&mut self, id: NodeId, edges: [f32; 4]) -> Result<(), crate::Error> {
+        self.node(id)?;
+        if edges.iter().any(|edge| !edge.is_finite() || *edge < 0.0) {
+            return Err(crate::Error::BadNumber);
+        }
+        if edges == [0.0; 4] {
+            self.hit_slop.remove(&id);
+        } else {
+            self.hit_slop.insert(id, edges);
+        }
+        self.arena.hit_dirty = true;
+        Ok(())
+    }
+
     /// True when the scene point lies in `id`'s own box, including a transform's
     /// scene bounds. Does not walk the rest of the tree.
     pub(super) fn point_hits_node(&self, id: NodeId, scene_x: f32, scene_y: f32) -> bool {
+        if self.hit_slop.contains_key(&id) {
+            let mut path = crate::input::HitPath::default();
+            self.hit_path(scene_x, scene_y, &mut path);
+            return path.contains(id);
+        }
         let Some((transformed, shaped, w, h, radius, corners, scale_x, scale_y)) =
             self.get(id).map(|node| {
                 let geom = self
@@ -98,7 +177,16 @@ impl Tree {
         out.clear();
         let (origin_x, origin_y) = self.origin;
         if let Some(root) = self.root {
-            let _ = self.hit(root, HitQuery::at_scene(x, y), origin_x, origin_y, out);
+            let query = HitQuery { x, y };
+            let direct = self.hit(root, query, origin_x, origin_y, false, out);
+            if !self.hit_slop.is_empty() {
+                let mut expanded = crate::input::HitPath::default();
+                if let Some(leaf) = self.hit(root, query, origin_x, origin_y, true, &mut expanded)
+                    && direct.is_none_or(|id| id != leaf && expanded.contains(id))
+                {
+                    *out = expanded;
+                }
+            }
         }
     }
 
@@ -135,16 +223,12 @@ impl Tree {
         query: HitQuery,
         parent_x: f32,
         parent_y: f32,
+        allow_slop: bool,
         path: &mut crate::input::HitPath,
     ) -> Option<NodeId> {
         let node = self.get(id)?;
-        let policy = node.pointer_events;
-        if policy == super::PointerEvents::None
-            || node
-                .paint_flags
-                .contains(super::node::PaintFlags::CULL_PAINT)
-            || node.layout_flags.contains(super::node::LayoutFlags::HIDDEN)
-        {
+        let policy = self.node_hit_policy(id);
+        if matches!(policy, SubtreeHitPolicy::SkipSubtree) {
             return None;
         }
         let abs_x = parent_x + node.x;
@@ -169,15 +253,8 @@ impl Tree {
             )?;
             child_query.x = x;
             child_query.y = y;
-            child_query.to_scene = query.to_scene.around(Affine::paint(
-                geom.translate_x,
-                geom.translate_y,
-                geom.rotate_rad,
-                geom.scale_x,
-                geom.scale_y,
-            ));
         }
-        let (x, y) = child_query.layout_point();
+        let (x, y) = (child_query.x, child_query.y);
         let inside = node.w > 0.0
             && node.h > 0.0
             && x >= abs_x
@@ -193,6 +270,18 @@ impl Tree {
         {
             return None;
         }
+        let expanded = allow_slop
+            && node.w > 0.0
+            && node.h > 0.0
+            && self
+                .hit_slop
+                .get(&id)
+                .is_some_and(|[top, right, bottom, left]| {
+                    x >= abs_x - left
+                        && y >= abs_y - top
+                        && x < abs_x + node.w + right
+                        && y < abs_y + node.h + bottom
+                });
         path.push(crate::input::HitEntry {
             id,
             x: x - abs_x,
@@ -200,11 +289,11 @@ impl Tree {
         });
         if node.is_scroll() {
             let scroll = node.scroll_paint();
-            child_query.scroll_x += scroll.0;
-            child_query.scroll_y += scroll.1;
+            child_query.x += scroll.0;
+            child_query.y += scroll.1;
         }
-        if policy == super::PointerEvents::BoxOnly {
-            if inside {
+        if matches!(policy, SubtreeHitPolicy::SelfOnly) {
+            if inside || expanded {
                 return Some(id);
             }
             path.pop();
@@ -213,7 +302,7 @@ impl Tree {
         let fallback = node.last_child;
         if let Some(list) = self.ordered_children(id, true) {
             for current in list {
-                if let Some(hit) = self.hit(current, child_query, abs_x, abs_y, path) {
+                if let Some(hit) = self.hit(current, child_query, abs_x, abs_y, allow_slop, path) {
                     return Some(hit);
                 }
             }
@@ -221,26 +310,17 @@ impl Tree {
             let mut child = fallback;
             while let Some(current) = child {
                 let prev = self.get(current)?.prev;
-                if let Some(hit) = self.hit(current, child_query, abs_x, abs_y, path) {
+                if let Some(hit) = self.hit(current, child_query, abs_x, abs_y, allow_slop, path) {
                     return Some(hit);
                 }
                 child = prev;
             }
         }
-        if !inside {
+        if !inside && !expanded {
             path.pop();
             return None;
         }
-        if policy != super::PointerEvents::BoxNone
-            && (policy == super::PointerEvents::Opaque
-                || node.accepts_press()
-                || node.is_scroll()
-                || self.cursors.contains_key(&id)
-                || self.has_pointer_style(
-                    id,
-                    crate::style::DepMask::HOVER | crate::style::DepMask::ACTIVE,
-                ))
-        {
+        if matches!(policy, SubtreeHitPolicy::SelfAndChildren(true)) {
             Some(id)
         } else {
             path.pop();
@@ -248,105 +328,30 @@ impl Tree {
         }
     }
 
-    /// Layout-space point for a scene point, undoing ancestor scrolls and transforms.
+    /// Layout-space point for a scene point, undoing the ancestor paint steps.
     pub(super) fn scene_to_layout(&self, id: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
-        let AncestorPaint {
-            scroll_x,
-            scroll_y,
-            mut transforms,
-        } = self.ancestor_paint(id)?;
-        let mut x = x;
-        let mut y = y;
-        while let Some(geom) = transforms.pop() {
-            if geom.scale_x.abs() < SCALE_EPSILON || geom.scale_y.abs() < SCALE_EPSILON {
-                return None;
-            }
-            (x, y) = inverse_transform(
-                x,
-                y,
-                geom.translate_x,
-                geom.translate_y,
-                geom.rotate_rad,
-                geom.scale_x,
-                geom.scale_y,
-            )?;
-        }
-        Some((x + scroll_x, y + scroll_y))
+        self.ancestor_paint(id, false)?.scene_to_layout(x, y)
     }
 
     /// Scene point for a layout point on `id`, including `id`'s own transform.
     pub(super) fn layout_to_scene(&self, id: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
-        let node = self.get(id)?;
-        let AncestorPaint {
-            scroll_x,
-            scroll_y,
-            mut transforms,
-        } = self.ancestor_paint(id)?;
-        if let Some(geom) = self
-            .effective_transform(id)
-            .filter(|geom| !geom.is_identity())
-        {
-            let (px, py) = self.layout_point(id).unwrap_or((0.0, 0.0));
-            transforms.insert(0, geom.placed(px, py, node.w, node.h));
-        }
-        let mut x = x - scroll_x;
-        let mut y = y - scroll_y;
-        for geom in transforms {
-            (x, y) = forward_transform(
-                x,
-                y,
-                geom.translate_x,
-                geom.translate_y,
-                geom.rotate_rad,
-                geom.scale_x,
-                geom.scale_y,
-            );
-        }
-        Some((x, y))
+        Some(self.ancestor_paint(id, true)?.layout_to_scene(x, y))
     }
 
-    /// Canvas content-box point for a scene point.
-    ///
-    /// Undoes this node's transform, then ancestor transforms outside-in, then
-    /// ancestor scroll. Does not undo the canvas CTM. `None` when `id` is
-    /// missing, hidden, or a transform on that path is singular.
+    /// Maps a scene point into the canvas content box without applying the canvas CTM.
     pub fn canvas_local(&self, id: NodeId, scene_x: f32, scene_y: f32) -> Option<(f32, f32)> {
         let node = self.get(id)?;
-        if node.layout_flags.contains(super::node::LayoutFlags::HIDDEN) {
+        if node
+            .layout_flags
+            .intersects(super::node::LayoutFlags::HIDDEN | super::node::LayoutFlags::INLINE_HIDDEN)
+        {
             return None;
         }
-        let content_x = node.content_x;
-        let content_y = node.content_y;
-        let AncestorPaint {
-            scroll_x,
-            scroll_y,
-            mut transforms,
-        } = self.ancestor_paint(id)?;
-        if let Some(geom) = self
-            .effective_transform(id)
-            .filter(|geom| !geom.is_identity())
-        {
-            let (px, py) = self.layout_point(id).ok()?;
-            transforms.insert(0, geom.placed(px, py, node.w, node.h));
-        }
-        let mut x = scene_x;
-        let mut y = scene_y;
-        while let Some(geom) = transforms.pop() {
-            (x, y) = inverse_transform(
-                x,
-                y,
-                geom.translate_x,
-                geom.translate_y,
-                geom.rotate_rad,
-                geom.scale_x,
-                geom.scale_y,
-            )?;
-        }
+        let (x, y) = self
+            .ancestor_paint(id, true)?
+            .scene_to_layout(scene_x, scene_y)?;
         let (origin_x, origin_y) = self.layout_point(id).ok()?;
-        Some((
-            x + scroll_x - origin_x - content_x,
-            y + scroll_y - origin_y - content_y,
-        ))
+        Some((x - origin_x - node.content_x, y - origin_y - node.content_y))
     }
 
     pub fn pointer_local(&self, id: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
@@ -355,32 +360,28 @@ impl Tree {
         Some((cx + node.content_x, cy + node.content_y))
     }
 
-    fn ancestor_paint(&self, id: NodeId) -> Option<AncestorPaint> {
-        let mut scroll_x = 0.0;
-        let mut scroll_y = 0.0;
-        let mut transforms = Vec::new();
-        let mut parent = self.get(id)?.parent;
-        while let Some(pid) = parent {
-            let node = self.get(pid)?;
-            if node.is_scroll() {
-                let scroll = node.scroll_paint();
-                scroll_x += scroll.0;
-                scroll_y += scroll.1;
+    fn ancestor_paint(&self, id: NodeId, include_self: bool) -> Option<AncestorPaint> {
+        let mut steps = Vec::new();
+        let mut current = Some(id);
+        while let Some(node_id) = current {
+            let node = self.get(node_id)?;
+            if node_id != id && node.is_scroll() {
+                let (x, y) = node.scroll_paint();
+                if x != 0.0 || y != 0.0 {
+                    steps.push(PaintStep::Scroll(x, y));
+                }
             }
-            if let Some(geom) = self
-                .effective_transform(pid)
-                .filter(|geom| !geom.is_identity())
+            if (node_id != id || include_self)
+                && let Some(geom) = self
+                    .effective_transform(node_id)
+                    .filter(|geom| !geom.is_identity())
             {
-                let (px, py) = self.layout_point(pid).unwrap_or((0.0, 0.0));
-                transforms.push(geom.placed(px, py, node.w, node.h));
+                let (x, y) = self.layout_point(node_id).ok()?;
+                steps.push(PaintStep::Transform(geom.placed(x, y, node.w, node.h)));
             }
-            parent = node.parent;
+            current = node.parent;
         }
-        Some(AncestorPaint {
-            scroll_x,
-            scroll_y,
-            transforms,
-        })
+        Some(AncestorPaint { steps })
     }
 
     /// Visual scene box. Layout box plus ancestor scroll and transform.
@@ -396,10 +397,11 @@ impl Tree {
         let mut min_y = f32::MAX;
         let mut max_x = f32::MIN;
         let mut max_y = f32::MIN;
+        let Some(paint) = self.ancestor_paint(id, true) else {
+            return self.rect(id);
+        };
         for (x, y) in corners {
-            let Some((sx, sy)) = self.layout_to_scene(id, x, y) else {
-                return self.rect(id);
-            };
+            let (sx, sy) = paint.layout_to_scene(x, y);
             min_x = min_x.min(sx);
             min_y = min_y.min(sy);
             max_x = max_x.max(sx);
@@ -414,7 +416,7 @@ impl Tree {
     }
 
     /// The visible part of a projected scene box after ancestor viewport clips.
-    pub(super) fn visible_scene_rect(&self, id: NodeId) -> Result<super::Rect, crate::Error> {
+    pub fn visible_scene_rect(&self, id: NodeId) -> Result<super::Rect, crate::Error> {
         let mut rect = self.scene_rect(id)?;
         let mut current = self.node(id)?.parent;
         while let Some(ancestor) = current {
@@ -441,6 +443,11 @@ impl Tree {
             && scene_y >= box_.y
             && scene_x < box_.x + box_.w
             && scene_y < box_.y + box_.h
+    }
+
+    /// Nearest scroll ancestor, including the supplied node.
+    pub fn scroll_ancestor(&self, id: NodeId) -> Option<NodeId> {
+        self.drag_of(id)
     }
 
     pub(super) fn drag_of(&self, mut id: NodeId) -> Option<NodeId> {
@@ -641,6 +648,7 @@ pub(crate) struct Affine {
 }
 
 impl Affine {
+    #[cfg(test)]
     pub(crate) fn identity() -> Self {
         Self {
             a: 1.0,
@@ -693,6 +701,12 @@ impl Affine {
             f: self.d * inner.c + self.e * inner.f + self.f,
         }
     }
+}
+
+pub(super) enum SubtreeHitPolicy {
+    SkipSubtree,
+    SelfAndChildren(bool),
+    SelfOnly,
 }
 
 fn radius_shapes_hit(node: &super::node::Node) -> bool {

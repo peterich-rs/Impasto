@@ -1,6 +1,6 @@
 //! Working target selection, color conversion, and late surface acquisition.
 
-use engine::scene::LayerId;
+use engine::scene::{LayerId, LayerKind};
 
 use super::layers::{opaque_tail, scene_reads_root};
 use super::{
@@ -116,6 +116,10 @@ impl OutputPlan {
 }
 
 impl Compositor {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "render target, damage and capture state"
+    )]
     pub fn encode(
         &mut self,
         gpu: &Gpu,
@@ -123,6 +127,7 @@ impl Compositor {
         output: &wgpu::TextureView,
         output_format: impl Into<OutputFormat>,
         size: [u32; 2],
+        partial_damage: Option<[u32; 4]>,
         capture: Option<(&mut Capture, Option<usize>)>,
     ) -> Result<wgpu::CommandEncoder, Status> {
         let prepared = self.prepare_output(
@@ -131,6 +136,7 @@ impl Compositor {
             Some(output),
             output_format.into(),
             size,
+            partial_damage,
             capture,
         )?;
         Ok(prepared.tail)
@@ -142,6 +148,7 @@ impl Compositor {
         scene: Scene<'_>,
         output_format: OutputFormat,
         size: [u32; 2],
+        partial_damage: Option<[u32; 4]>,
         capture: Option<&mut Capture>,
     ) -> Result<PreparedOutput, Status> {
         self.prepare_output(
@@ -150,10 +157,15 @@ impl Compositor {
             None,
             output_format,
             size,
+            partial_damage,
             capture.map(|capture| (capture, None)),
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "render target, damage and capture state"
+    )]
     fn prepare_output(
         &mut self,
         gpu: &Gpu,
@@ -161,16 +173,45 @@ impl Compositor {
         output: Option<&wgpu::TextureView>,
         output_format: OutputFormat,
         size: [u32; 2],
+        partial_damage: Option<[u32; 4]>,
         capture: Option<(&mut Capture, Option<usize>)>,
     ) -> Result<PreparedOutput, Status> {
         self.last_viewport = Some(size);
         self.pipelines.install_warmed();
         let working = output_format.working();
         let command = frame_encoder(gpu);
-        let (visible_root, occluded) = opaque_tail(&scene, size);
-        self.render_stats.occluded_siblings += occluded;
+        let full = [0, 0, size[0], size[1]];
+        let (mut visible_root, mut occluded) = opaque_tail(&scene, full);
         let plan = OutputPlan::select(&scene, output_format, visible_root, working);
         let direct = plan.conversion.is_none();
+        let root_damage = partial_damage.filter(|_| {
+            direct
+                && scene.slice.is_none()
+                && scene.tree.layers.iter().all(|layer| {
+                    !matches!(
+                        layer.kind,
+                        LayerKind::Blur { .. }
+                            | LayerKind::BackdropBlur { .. }
+                            | LayerKind::BackdropMaterial { .. }
+                            | LayerKind::PlatformView { .. }
+                            | LayerKind::Blend { .. }
+                            | LayerKind::ColorFilter { .. }
+                            | LayerKind::Opacity { .. }
+                    )
+                })
+                && scene
+                    .pictures
+                    .values()
+                    .all(|picture| picture.groups.is_empty() && !picture.has_shader_effect)
+        });
+        if let Some(rect) = root_damage {
+            (visible_root, occluded) = opaque_tail(&scene, rect);
+        }
+        self.render_stats.occluded_siblings += occluded;
+        self.render_stats.partial_redraw = root_damage.is_some();
+        let area = root_damage.unwrap_or(full);
+        self.render_stats.damage_area_pct =
+            100.0 * (area[2] as f32 / size[0] as f32) * (area[3] as f32 / size[1] as f32);
         let first = self.render_stats.passes == 0;
         self.render_stats.direct_present = direct && (first || self.render_stats.direct_present);
         let late_acquire = output.is_none();
@@ -200,6 +241,7 @@ impl Compositor {
             pending: None,
             main_pass: None,
             track_main_damage: plan.reads_root,
+            root_damage,
             main_inputs: PassInputs::default(),
             late_acquire,
             deferred_root: None,
@@ -269,7 +311,11 @@ impl Frame<'_> {
     }
 
     fn replay_root(&mut self, main: &Image, visible_root: LayerId) -> Result<(), Status> {
-        self.clear(&main.view);
+        if let Some(rect) = self.root_damage {
+            self.clear_rect(main, rect)?;
+        } else {
+            self.clear(&main.view);
+        }
         if !self.scene.tree.layers.is_empty() {
             self.layers(Some(visible_root), main, IDENTITY, &Clip::default())?;
         }

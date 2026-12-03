@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use engine::session::{Metrics, PlatformSettings};
 
 use super::{UiHost, arm, flush_gpu, refresh_wake, session_call};
@@ -170,10 +172,28 @@ fn lifecycle(runtime: &mut UiHost, state: engine::session::Lifecycle) {
     }
     let arm_frame = match (state, runtime.input.is_paused()) {
         (engine::session::Lifecycle::Hidden | engine::session::Lifecycle::Paused, _) => {
+            if let Some(service) = runtime.image_service.as_ref() {
+                service.pause_animations();
+            }
             flush_gpu(runtime, "trim");
             runtime.input.pause()
         }
         (engine::session::Lifecycle::Resumed, _) | (engine::session::Lifecycle::Inactive, true) => {
+            let resumed_animations = runtime
+                .image_service
+                .as_ref()
+                .map(|service| service.take_paused_animations())
+                .unwrap_or_default();
+            if !resumed_animations.is_empty() {
+                let reqs = Arc::clone(&runtime.image_requirements);
+                runtime.graphics.post(move |graphics| {
+                    for source in resumed_animations {
+                        if reqs.iter().any(|(req, _)| req == &source) {
+                            graphics.reload_image(&source);
+                        }
+                    }
+                });
+            }
             runtime.revision = runtime.revision.wrapping_add(1);
             runtime.raster_dirty = true;
             runtime.update_raster(

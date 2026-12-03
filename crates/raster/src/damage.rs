@@ -18,7 +18,27 @@ pub enum DamageRect {
     Full,
 }
 
+/// Maximum repaired fraction of a retained target. Tune with paired measurements.
+pub const PARTIAL_REDRAW_MAX_FRACTION: f64 = 0.55;
+
 impl DamageRect {
+    /// Clips to the target and returns a physical-pixel scissor.
+    pub fn to_u32_clamped(self, pixels: PixelSize) -> Option<[u32; 4]> {
+        match self {
+            Self::Empty => None,
+            Self::Full => pixels
+                .is_usable()
+                .then_some([0, 0, pixels.width, pixels.height]),
+            Self::Rect([x0, y0, x1, y1]) => {
+                let x0 = u32::try_from(x0).unwrap_or(0).min(pixels.width);
+                let y0 = u32::try_from(y0).unwrap_or(0).min(pixels.height);
+                let x1 = u32::try_from(x1).unwrap_or(0).min(pixels.width);
+                let y1 = u32::try_from(y1).unwrap_or(0).min(pixels.height);
+                (x0 < x1 && y0 < y1).then(|| [x0, y0, x1 - x0, y1 - y0])
+            }
+        }
+    }
+
     /// Computes the fraction of the target touched by the damage.
     pub fn fraction(self, pixels: PixelSize) -> f64 {
         match self {
@@ -282,9 +302,15 @@ fn resolve(
     if bounds != PictureBounds::Empty && (before.unknown_readback || after.unknown_readback) {
         return DamageRect::Full;
     }
-    for effect in &after.readbacks {
-        if overlaps(bounds, effect.source) {
-            bounds = bounds.union(effect.output);
+    loop {
+        let previous = bounds;
+        for effect in &after.readbacks {
+            if overlaps(bounds, effect.source) {
+                bounds = bounds.union(effect.output);
+            }
+        }
+        if previous == bounds {
+            break;
         }
     }
     DamageRect::from_bounds(bounds, scale)
@@ -293,7 +319,7 @@ fn resolve(
 fn slot_bounds(slot: engine::scene::PaintSlot, state: PaintState, scale: f32) -> PictureBounds {
     state.clipped(
         PictureBounds::rect(slot.bounds)
-            .expand(slot.stroke_width * 0.5 + 2.0 / scale)
+            .expand(1.0 / scale)
             .transform(state.transform)
             .expand(state.blur),
     )
@@ -403,6 +429,17 @@ pub(crate) fn between(
             return DamageRect::Full;
         }
     }
+    // Fill and paint slots share drawing order with pictures. If either scene
+    // uses them, changed topology may reorder overlapping, otherwise identical draws.
+    if (!before.fills.is_empty() || !after.fills.is_empty())
+        && (old.tree.root != new.tree.root
+            || old.tree.layers.len() != new.tree.layers.len()
+            || old.tree.layers.iter().zip(&new.tree.layers).any(|(a, b)| {
+                (a.parent, a.first_child, a.next) != (b.parent, b.first_child, b.next)
+            }))
+    {
+        return DamageRect::Full;
+    }
     let mut last_match = None;
     let mut bounds = PictureBounds::Empty;
     for (id, fill, _) in before.fills.iter().chain(&after.fills) {
@@ -479,4 +516,33 @@ pub(crate) fn sample(
         &after,
         frame.scale,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DamageRect, PictureBounds, Readback, SceneDamage, resolve};
+
+    #[test]
+    fn backward_readback_dependencies_expand_to_a_fixed_point() {
+        let rect = |x, w| PictureBounds::Rect([x, 0.0, w, 10.0]);
+        let scene = SceneDamage {
+            readbacks: vec![
+                Readback {
+                    source: rect(30.0, 8.0),
+                    output: rect(57.0, 10.0),
+                    material: None,
+                },
+                Readback {
+                    source: rect(0.0, 8.0),
+                    output: rect(31.0, 8.0),
+                    material: None,
+                },
+            ],
+            ..SceneDamage::default()
+        };
+        assert_eq!(
+            resolve(rect(0.0, 3.0), &scene, &scene, 1.0),
+            DamageRect::Rect([-1, -1, 68, 11])
+        );
+    }
 }

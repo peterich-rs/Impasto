@@ -1,7 +1,7 @@
 //! Synchronizes generated platform imports and TypeScript contracts for an app.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
@@ -17,12 +17,21 @@ use crate::{
 
 pub(crate) const ANDROID_PERMISSIONS_MODULE: &str = "impasto-generated-permissions";
 
-pub fn run(platform: Option<&str>) -> Result<()> {
+pub(crate) fn android_has_generated_manifest(app: &App, inputs: &Platform) -> bool {
+    !inputs.android_permissions.is_empty()
+        || !app.android.permissions.is_empty()
+        || !app.android.deep_links.is_empty()
+        || crate::branding::android_icon(app).is_some()
+        || crate::branding::android_theme(app).starts_with("@style/")
+}
+
+pub fn run(platform: Option<&str>, flavor: Option<&str>) -> Result<()> {
     let root = std::env::current_dir()?;
     if !root.join("app.toml").is_file() && root.join("plugin.toml").is_file() {
+        anyhow::ensure!(flavor.is_none(), "--flavor 只适用于应用");
         return sync(&App::for_plugin(root)?, platform);
     }
-    let app = App::current()?;
+    let app = App::current_flavor(flavor)?;
     crate::create::scaffold(&app)?;
     sync(&app, platform)
 }
@@ -40,13 +49,13 @@ pub(crate) fn sync(app: &App, target: Option<&str>) -> Result<()> {
 }
 
 pub(crate) fn typescript(
-    app: &Path,
+    app: &App,
     framework: &Path,
     entries: &BTreeMap<String, PathBuf>,
     types: &[PathBuf],
 ) -> Result<()> {
     let packages = framework.join("packages");
-    let mut paths = Map::new();
+    let mut package_manifests = BTreeMap::<String, (PathBuf, Value)>::new();
     for directory in fs::read_dir(&packages)? {
         let root = directory?.path();
         let manifest = root.join("package.json");
@@ -54,8 +63,39 @@ pub(crate) fn typescript(
             continue;
         }
         let value: Value = serde_json::from_slice(&fs::read(manifest)?)?;
-        if let (Some(name), Some(exports)) = (value["name"].as_str(), value["exports"].as_object())
+        if let Some(name) = value["name"].as_str() {
+            package_manifests.insert(name.to_owned(), (root, value));
+        }
+    }
+    let allowed = if app.enforce_dependencies {
+        let mut closure = BTreeSet::new();
+        let mut stack: Vec<String> = app.dependencies.iter().cloned().collect();
+        while let Some(name) = stack.pop() {
+            if !closure.insert(name.clone()) {
+                continue;
+            }
+            if let Some((_, value)) = package_manifests.get(&name)
+                && let Some(deps) = value["dependencies"].as_object()
+            {
+                for dep in deps.keys() {
+                    if dep.starts_with("@impasto/") && !closure.contains(dep) {
+                        stack.push(dep.clone());
+                    }
+                }
+            }
+        }
+        Some(closure)
+    } else {
+        None
+    };
+    let mut paths = Map::new();
+    for (name, (root, value)) in &package_manifests {
+        if let Some(allowed) = &allowed
+            && !allowed.contains(name)
         {
+            continue;
+        }
+        if let Some(exports) = value["exports"].as_object() {
             for (key, entry) in exports {
                 if let Some(entry) = entry.as_str() {
                     let suffix = if key == "." {
@@ -81,8 +121,9 @@ pub(crate) fn typescript(
             .iter()
             .map(|(name, path)| (name.clone(), json!([path]))),
     );
-    let [token_types, i18n_types, shader_types] = development_types(app)?;
-    let shader_root = app.join(".impasto/types/shaders");
+    let [token_types, i18n_types, shader_types, define_types] = development_types(app)?;
+    let generated = app.generated_dir();
+    let shader_root = generated.join("types/shaders");
     let files = types
         .iter()
         .cloned()
@@ -94,6 +135,7 @@ pub(crate) fn typescript(
             shader_types,
             token_types,
             i18n_types,
+            define_types,
         ])
         .collect::<Vec<_>>();
     let config = json!({
@@ -102,22 +144,25 @@ pub(crate) fn typescript(
             "jsx": "preserve", "jsxImportSource": "solid-js", "noEmit": true,
             "allowImportingTsExtensions": true, "strict": true, "skipLibCheck": true,
             "types": [], "paths": paths,
-            "allowArbitraryExtensions": true, "rootDirs": [app, &shader_root],
+            "allowArbitraryExtensions": true, "rootDirs": [&app.root, &shader_root],
         },
         "files": files,
-        "include": ["../src/**/*"],
+        "include": [app.root.join("src/**/*"), app.root.join("tests/**/*")],
     });
-    let file = if app.join("plugin.toml").is_file() {
-        ".impasto/tsconfig.plugin.json"
+    let file = if app.root.join("plugin.toml").is_file() && !app.root.join("app.toml").is_file() {
+        "tsconfig.plugin.json"
     } else {
-        ".impasto/tsconfig.generated.json"
+        "tsconfig.generated.json"
     };
-    write(&app.join(file), &serde_json::to_string_pretty(&config)?)
+    write(
+        &generated.join(file),
+        &serde_json::to_string_pretty(&config)?,
+    )
 }
 
 pub(crate) fn refresh_development_types(app: &App, paths: &[PathBuf]) -> Result<()> {
     let root = &app.root;
-    let types = root.join(".impasto/types");
+    let types = app.generated_dir().join("types");
     let theme = paths.iter().any(|path| path == &root.join("src/theme.ts"));
     let locales = paths
         .iter()
@@ -144,14 +189,46 @@ pub(crate) fn refresh_development_types(app: &App, paths: &[PathBuf]) -> Result<
     Ok(())
 }
 
-fn development_types(app: &Path) -> Result<[PathBuf; 3]> {
-    let types = app.join(".impasto/types");
+fn development_types(app: &App) -> Result<[PathBuf; 4]> {
+    let types = app.generated_dir().join("types");
     fs::create_dir_all(&types)?;
     let token_types = types.join("tokens.d.ts");
     let i18n_types = types.join("i18n.d.ts");
-    write(&token_types, &theme_types(app)?)?;
-    write(&i18n_types, &bundler::i18n::declarations(app)?)?;
-    Ok([token_types, i18n_types, write_shader_types(app, &types)?])
+    write(&token_types, &theme_types(&app.root)?)?;
+    write(&i18n_types, &bundler::i18n::declarations(&app.root)?)?;
+    Ok([
+        token_types,
+        i18n_types,
+        write_shader_types(&app.root, &types)?,
+        write_defines_dts(app, &types)?,
+    ])
+}
+
+fn write_defines_dts(app: &App, dir: &Path) -> Result<PathBuf> {
+    let path = dir.join("defines.d.ts");
+    let mut output = String::from("// Generated by Impasto.\n");
+    for (name, expression) in app.defines(&BTreeMap::new()) {
+        let ty = bundler::define_type(&expression);
+        let segments: Vec<_> = name.split('.').collect();
+        if let Some((leaf, parents)) = segments.split_last() {
+            for (index, parent) in parents.iter().enumerate() {
+                if index == 0 {
+                    output.push_str("declare ");
+                }
+                write!(output, "namespace {parent} {{ ")?;
+            }
+            if parents.is_empty() {
+                output.push_str("declare ");
+            }
+            write!(output, "const {leaf}: {ty};")?;
+            for _ in parents {
+                output.push_str(" }");
+            }
+            output.push('\n');
+        }
+    }
+    write(&path, &output)?;
+    Ok(path)
 }
 
 fn write_shader_types(app: &Path, types: &Path) -> Result<PathBuf> {
@@ -177,8 +254,7 @@ import type { Theme } from "@impasto/solid-ui";
 type Keys<T> = Extract<keyof T, string>;
 type ThemeColors = Record<Keys<Theme["color"]> | "foreground" | "white" | "black" | "transparent", true>;
 type ThemeLengths = Record<
-  `space.${Keys<Theme["space"]>}` | `radius.${Keys<Theme["radius"]>}`
-  | `shape.${Keys<Theme["shape"]>}` | `fontSize.${Keys<Theme["fontSize"]>}`
+  `space.${Keys<Theme["space"]>}` | `shape.${Keys<Theme["shape"]>}`
   | `typography.${Keys<Theme["typography"]>}.size`
   | `radius.${"none" | "sm" | "md" | "lg" | "xl" | "2xl" | "full"}`
   | `text.${"xs" | "sm" | "base" | "lg" | "xl" | "2xl" | "3xl" | "4xl"}`, true>;
@@ -233,8 +309,21 @@ pub(crate) fn platform(app: &App, target: &str, framework: &Path, inputs: &Platf
 }
 
 fn android(app: &App, framework: &Path, inputs: &Platform) -> Result<()> {
-    let directory = app.root.join(".impasto/android");
+    let directory = app.generated_dir().join("android");
     fs::create_dir_all(directory.join("kotlin"))?;
+    crate::branding::android(app, &directory)?;
+    let theme = crate::branding::android_theme(app);
+    if theme.starts_with("@style/") {
+        let gradle = app.root.join("android/app/build.gradle.kts");
+        let manifest = app.root.join("android/app/src/main/AndroidManifest.xml");
+        if gradle.is_file() && manifest.is_file() {
+            anyhow::ensure!(
+                fs::read_to_string(&gradle)?.contains("impastoLaunchTheme")
+                    && fs::read_to_string(&manifest)?.contains("${impastoLaunchTheme}"),
+                "Android 壳需要在 app/build.gradle.kts 声明 impastoLaunchTheme placeholder，并在主 Activity 的 android:theme 引用"
+            );
+        }
+    }
     let mut settings = String::new();
     let mut calls = String::new();
     let mut modules = Vec::new();
@@ -264,7 +353,7 @@ fn android(app: &App, framework: &Path, inputs: &Platform) -> Result<()> {
         }
         modules.push(name);
     }
-    if !inputs.android_permissions.is_empty() {
+    if android_has_generated_manifest(app, inputs) {
         let name = format!(":{ANDROID_PERMISSIONS_MODULE}");
         let project = directory.join("permissions");
         let manifest = project.join("src/main");
@@ -276,10 +365,11 @@ android {
     namespace = "dev.impasto.generated.permissions"
     compileSdk = 35
     defaultConfig { minSdk = 24 }
+    sourceSets.getByName("main").res.srcDir("../branding")
 }
 "#,
         )?;
-        let xml = android_permission_manifest(inputs)?;
+        let xml = android_app_manifest(app, inputs)?;
         write(&manifest.join("AndroidManifest.xml"), &xml)?;
         let path = serde_json::to_string(&project)?;
         writeln!(
@@ -306,13 +396,17 @@ android {
         ),
         ("plugin.modules", modules.join(",")),
         ("applicationId", app.android_id()),
-        ("appName", app.name.clone()),
+        (
+            "appName",
+            app.display_name.clone().unwrap_or_else(|| app.name.clone()),
+        ),
         ("versionName", app.version.clone()),
         (
             "versionCode",
             app.android.version_code.unwrap_or(1).to_string(),
         ),
         ("abis", app.android.abis.join(",")),
+        ("launchTheme", theme.to_owned()),
     ]
     .into_iter()
     .fold(String::new(), |mut source, (key, value)| {
@@ -395,8 +489,56 @@ fn android_permission_manifest(inputs: &Platform) -> Result<String> {
     Ok(xml)
 }
 
+fn android_app_manifest(app: &App, inputs: &Platform) -> Result<String> {
+    let mut xml = android_permission_manifest(inputs)?;
+    let suffix = "</manifest>\n";
+    xml.truncate(xml.len() - suffix.len());
+    for permission in &app.android.permissions {
+        if !inputs.android_permissions.contains(permission) {
+            writeln!(xml, "    <uses-permission android:name=\"{permission}\" />")?;
+        }
+    }
+    let icon = crate::branding::android_icon(app);
+    if icon.is_some() || !app.android.deep_links.is_empty() {
+        xml.push_str("    <application");
+        if let Some(icon) = icon {
+            write!(xml, " android:icon=\"{icon}\" android:roundIcon=\"{icon}\"")?;
+        }
+        xml.push_str(">\n");
+        if !app.android.deep_links.is_empty() {
+            xml.push_str(
+                r#"        <activity-alias android:name="dev.impasto.runner.DeepLinkActivity"
+            android:targetActivity="dev.impasto.runner.MainActivity" android:exported="true">
+"#,
+            );
+            for link in &app.android.deep_links {
+                let path = link
+                    .path_prefix
+                    .as_deref()
+                    .map_or_else(String::new, |path| {
+                        format!(" android:pathPrefix=\"{}\"", crate::build::escape_xml(path))
+                    });
+                writeln!(
+                    xml,
+                    r#"            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="{}" android:host="{}"{path} />
+            </intent-filter>"#,
+                    link.scheme, link.host
+                )?;
+            }
+            xml.push_str("        </activity-alias>\n");
+        }
+        xml.push_str("    </application>\n");
+    }
+    xml.push_str(suffix);
+    Ok(xml)
+}
+
 fn darwin(app: &App, target: &str, framework: &Path, inputs: &Platform) -> Result<()> {
-    let dir = app.root.join(".impasto/darwin").join(target);
+    let dir = app.generated_dir().join("darwin").join(target);
     let package = dir.join("ImpastoGeneratedPlugins");
     let sources = package.join("Sources/ImpastoGeneratedPlugins");
     fs::create_dir_all(&sources)?;
@@ -434,8 +576,8 @@ fn darwin(app: &App, target: &str, framework: &Path, inputs: &Platform) -> Resul
             writeln!(startup, "        {}.{class}.{prepare}()", plugin.module)?;
         }
         if let Some(features) = &plugin.features {
-            let mut feature_products = std::collections::BTreeSet::new();
-            let mut feature_modules = std::collections::BTreeSet::new();
+            let mut feature_products = BTreeSet::new();
+            let mut feature_modules = BTreeSet::new();
             let mut registrars = Vec::new();
             for feature in &plugin.swift_features {
                 if feature_products.insert(&feature.product) {
@@ -533,11 +675,7 @@ let package = Package(
             "",
         )
     } else {
-        (
-            format!("dev.impasto.{}", app.name.replace('_', "-")),
-            1,
-            "CODE_SIGN_IDENTITY = -\n",
-        )
+        (app.macos_id(), 1, "CODE_SIGN_IDENTITY = -\n")
     };
     write(
         &dir.join("Generated.xcconfig"),
@@ -546,6 +684,60 @@ let package = Package(
             app.version,
         ),
     )
+}
+
+/// Mirror the editable shell for a flavored build so Xcode can resolve its
+/// local Swift package and configs without changing the checked-in project.
+pub(crate) fn darwin_build_project(app: &App, platform: &str, build: &Path) -> Result<PathBuf> {
+    let original = app.root.join(platform);
+    if app.flavor.is_none() {
+        return Ok(original);
+    }
+    let shell = build.join("shell");
+    fs::create_dir_all(&shell)?;
+    let glue = app.generated_dir().join("darwin").join(platform);
+    let relative_to_root: PathBuf = shell
+        .strip_prefix(&app.root)?
+        .components()
+        .map(|_| "..")
+        .collect();
+    let source_package = format!("../.impasto/darwin/{platform}/ImpastoGeneratedPlugins");
+    let package = relative_to_root
+        .join(glue.strip_prefix(&app.root)?)
+        .join("ImpastoGeneratedPlugins");
+    let package = serde_json::to_string(&package)?;
+    for entry in fs::read_dir(&original)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == "Runner.xcodeproj" {
+            let project = shell.join(&name);
+            crate::build::copy_tree(&entry.path(), &project, &["xcuserdata"])?;
+            let file = project.join("project.pbxproj");
+            let text = fs::read_to_string(&file)?
+                .replace(&format!("\"{source_package}\""), &package)
+                .replace(&source_package, &package);
+            write(&file, &text)?;
+        } else if name == "Config" {
+            let configs = shell.join(&name);
+            crate::build::copy_tree(&entry.path(), &configs, &[])?;
+            for entry in fs::read_dir(configs)? {
+                let path = entry?.path();
+                if path
+                    .extension()
+                    .is_some_and(|extension| extension == "xcconfig")
+                {
+                    let text = fs::read_to_string(&path)?.replace(
+                        &format!("../../.impasto/darwin/{platform}/"),
+                        &format!("{}/", glue.display()),
+                    );
+                    write(&path, &text)?;
+                }
+            }
+        } else if !shell.join(&name).exists() {
+            symlink(&entry.path(), &shell.join(&name))?;
+        }
+    }
+    Ok(shell)
 }
 
 fn swift_string(value: &str) -> String {

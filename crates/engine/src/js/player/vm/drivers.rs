@@ -247,6 +247,78 @@ impl ListDriver {
             done(&ctx, ok, "listDriver.noteRow")
         })
     }
+
+    #[qjs(rename = "configureLayout")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "JavaScript numeric arguments use f64"
+    )]
+    pub fn configure_layout<'js>(&self, ctx: Ctx<'js>, spec: Object<'js>) -> rquickjs::Result<()> {
+        self.check(&ctx)?;
+        let axis = match spec.get::<_, Option<String>>("axis")?.as_deref() {
+            Some("horizontal") => crate::tree::list::ListAxis::Horizontal,
+            _ => crate::tree::list::ListAxis::Vertical,
+        };
+        let cols_raw = spec.get::<_, Option<i32>>("columns")?.unwrap_or(1);
+        let cols_u16 = u16::try_from(cols_raw.max(1)).unwrap_or(u16::MAX);
+        let columns = std::num::NonZeroU16::new(cols_u16).unwrap_or(std::num::NonZeroU16::MIN);
+        let main_gap = spec.get::<_, Option<f64>>("mainGap")?.unwrap_or(0.0) as f32;
+        let cross_gap = spec.get::<_, Option<f64>>("crossGap")?.unwrap_or(0.0) as f32;
+        let rtl = spec.get::<_, Option<bool>>("rtl")?.unwrap_or(false);
+        let header_extent = spec.get::<_, Option<f64>>("headerExtent")?.unwrap_or(0.0) as f32;
+        let footer_extent = spec.get::<_, Option<f64>>("footerExtent")?.unwrap_or(0.0) as f32;
+        let layout = crate::tree::list::ListLayout {
+            axis,
+            columns,
+            main_gap,
+            cross_gap,
+            rtl,
+            header_extent,
+            footer_extent,
+        };
+        let host = host_from_ctx(&ctx)?;
+        host.with_current(&ctx, || {
+            let ok = host
+                .inner()
+                .drivers
+                .borrow_mut()
+                .list_configure_layout(self.id, layout)
+                .map_err(|_| type_error(&ctx, "invalid list layout"))?;
+            done(&ctx, ok, "listDriver.configureLayout")
+        })
+    }
+
+    #[qjs(rename = "scrollToIndex")]
+    pub fn scroll_to_index<'js>(
+        &self,
+        ctx: Ctx<'js>,
+        index: u32,
+        align: String,
+        animated: bool,
+    ) -> rquickjs::Result<bool> {
+        self.check(&ctx)?;
+        let alignment = match align.as_str() {
+            "start" => crate::tree::list::ListAlign::Start,
+            "center" => crate::tree::list::ListAlign::Center,
+            "end" => crate::tree::list::ListAlign::End,
+            _ => return Err(type_error(&ctx, "invalid list alignment")),
+        };
+        let host = host_from_ctx(&ctx)?;
+        host.with_current(&ctx, || {
+            let inner = host.inner();
+            let accepted = inner.drivers.borrow_mut().list_scroll_to_index(
+                self.id,
+                &mut inner.tree.borrow_mut(),
+                index as usize,
+                alignment,
+                animated,
+            );
+            if accepted {
+                host.wants_frame.set(true);
+            }
+            Ok(accepted)
+        })
+    }
 }
 
 #[rquickjs::methods]

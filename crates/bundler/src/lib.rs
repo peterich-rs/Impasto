@@ -36,7 +36,7 @@ mod svg;
 #[cfg(feature = "bundle")]
 pub use bundle::{
     Bundle, BundleOptions, ChunkOutput, ModuleCache, NativeUse, PluginManifest, WatchLinker,
-    bundle, bundle_with_cache,
+    bundle, bundle_with_cache, validate_package_imports,
 };
 #[cfg(feature = "bundle")]
 pub use hot::{DeltaOutcome, ReloadReason, delta};
@@ -268,4 +268,30 @@ pub fn compile_tsx(filename: &str, source: &str) -> Result<String, String> {
         "map": compiled.map.to_json_string(),
     })
     .to_string())
+}
+
+/// TypeScript's primitive type for a JavaScript build-time literal.
+pub fn define_type(source: &str) -> &'static str {
+    use oxc::{ast::ast::Expression, syntax::operator::UnaryOperator};
+    let allocator = Allocator::default();
+    let Ok(expression) = Parser::new(&allocator, source, SourceType::mjs()).parse_expression()
+    else {
+        return "unknown";
+    };
+    match expression.get_inner_expression() {
+        Expression::StringLiteral(_) => "string",
+        Expression::TemplateLiteral(template) if template.expressions.is_empty() => "string",
+        Expression::BooleanLiteral(_) => "boolean",
+        Expression::NullLiteral(_) => "null",
+        Expression::NumericLiteral(number) if number.value.is_finite() => "number",
+        Expression::UnaryExpression(unary)
+            if matches!(
+                unary.operator,
+                UnaryOperator::UnaryPlus | UnaryOperator::UnaryNegation
+            ) && matches!(&unary.argument, Expression::NumericLiteral(number) if number.value.is_finite()) =>
+        {
+            "number"
+        }
+        _ => "unknown",
+    }
 }

@@ -77,7 +77,10 @@ export function render(component: () => Node, parent: Node): () => void {
 export { merge as mergeProps } from "@impasto/reactive";
 export { bindStyle } from "./style.ts";
 export type { StyleInput, StyleProps, ViewStyle } from "../src/style.ts";
-export type { AutofillHint, DisplayFeature, WindowMetrics } from "../src/scene.ts";
+export type {
+  AutoCapitalize, AutofillHint, DisplayFeature, ImeOptions, KeyboardAnimation, TextInputAction,
+  StyleEnvironment, WindowInsets, WindowMetrics,
+} from "../src/scene.ts";
 export function applyRef(value: unknown, element: Node): void {
   for (const ref of [value].flat(Infinity))
     if (typeof ref === "function") ref(element);
@@ -183,8 +186,19 @@ export function bindStaticClassList(
   });
 }
 
-export { Text, textContent, type TextGradient, type TextProps, type TextRun } from "./text.ts";
-export { Image, bindImageSource, type ImageAsset, type ImageProps } from "./image.ts";
+export { Text, InlineBox, bindTextChildren, textContent, type InlineBoxProps, type TextGradient, type TextProps, type TextRun } from "./text.ts";
+export {
+  Image,
+  bindImageSource,
+  clearImageCache,
+  prefetchImage,
+  type ImageAsset,
+  type ImageCacheScope,
+  type ImageErrorCode,
+  type ImageErrorEvent,
+  type ImageLoadEvent,
+  type ImageProps,
+} from "./image.ts";
 
 type BoxSemantics = [role?: number, label?: string, hint?: string];
 
@@ -251,6 +265,11 @@ export { directionFor } from "../src/direction.ts";
 export { onBack, type BackGesture } from "./back.ts";
 export { firstFocusable, restoreFocus, takeInitialFocus } from "./focus.ts";
 export { SPRING, flushMotion, spring } from "./motion.ts";
+export {
+  timing, timingColor, sequence, parallel, stagger,
+  type AnimationHandle, type AnimationStatus, type ColorAnimProp, type ColorAnimValue,
+  type EasingName, type ScalarAnimProp,
+} from "./motion.ts";
 export type { Node as NodeHandle } from "../src/tree.ts";
 
 export {
@@ -472,5 +491,8 @@ export function Dynamic(props: {
   return createComponent(component, rest as never);
 }
 
-export { Portal, PortalParentContext, Anchored, useNodeRect } from "./geometry.ts";
+export {
+  Portal, PortalEnvironmentContext, PortalParentContext, ConsumedInsetsContext, Anchored, isDescendant,
+  useNodeRect,
+} from "./geometry.ts";
 export type { AnchorPlacement, AnchorSpec, NodeRect } from "../src/scene.ts";

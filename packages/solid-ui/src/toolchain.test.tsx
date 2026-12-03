@@ -11,7 +11,7 @@ test("native theme length tokens update static nodes in place", async () => {
     const theme = useTheme();
     return <View accessibilityLabel="Token card" style={{
       width: theme().space.l,
-      height: theme().fontSize.body,
+      height: theme().typography.body.size,
       backgroundColor: theme().color.surface,
       borderRadius: theme().shape.m,
     }} />;
@@ -177,7 +177,7 @@ const budgets = [
     <VirtualList
       items={Array.from({ length: 70 }, (_, i) => i)}
       itemKey={(item) => item}
-      estimatedHeight={24}
+      estimatedItemSize={24}
       style={{ width: 160, height: 120 }}
     >
       {(item) => <Row style={{ height: 24 }}><Text>Row {item}</Text></Row>}

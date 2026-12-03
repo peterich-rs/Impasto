@@ -1,3 +1,4 @@
+import type { getOwner } from "solid-js";
 import type { ListDriver } from "../src/scene.ts";
 import type { UIChildren } from "../src/jsx.ts";
 import { listenList, type ListChrome, type ListOp } from "./driver.ts";
@@ -121,6 +122,7 @@ export function bindListRenderer<T>(
       initial: T,
       at: number,
       render: (item: () => T, index: () => number) => UIChildren,
+      parentOwner?: ReturnType<typeof getOwner>,
     ): Slot<T>;
     onChrome(chrome: ListChrome): void;
     onEnd?(): void;

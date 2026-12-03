@@ -1,5 +1,5 @@
 import { For, Show } from "solid-js";
-import { Tabs as StyledTabs, Button, Column, Field, Row, ScrollArea, SelectableText, Text, View, type UIChildren } from "@impasto/solid-ui";
+import { Divider as UiDivider, Tabs as StyledTabs, Button, Column, Field, Row, ScrollArea, SelectableText, Text, View, type UIChildren } from "@impasto/solid-ui";
 import type { FieldController } from "@impasto/solid-ui";
 import type { DetailField } from "@app/devtools-core";
 import { useWorkspace } from "../state/workspace";
@@ -8,7 +8,7 @@ import { Icon, type Glyph } from "./Icons";
 
 export function Divider(props: { vertical?: boolean }) {
   const c = useTokens();
-  return <View style={{ width: props.vertical ? 1 : "100%", height: props.vertical ? "100%" : 1, flexShrink: 0, backgroundColor: c().border }} />;
+  return <UiDivider orientation={props.vertical ? "vertical" : "horizontal"} style={{ backgroundColor: c().border }} />;
 }
 
 export function Label(props: { children?: UIChildren; subtle?: boolean; size?: number; mono?: boolean; tone?: string; lines?: number; weight?: number }) {

@@ -10,8 +10,9 @@ use std::{collections::HashMap, sync::Arc};
 pub enum CompositorBlockReason {
     ScrollCallback { node: u64 },
     GlobalFrameHook,
-    CanvasVisibilityObserver,
-    PlatformViewPresent,
+    CanvasVisibilityObserver { node: u64 },
+    GeometryObserver { node: u64 },
+    PlatformViewPresent { node: u64, motion_node: u64 },
     PendingUiWork,
     ListWindowNotSettled { node: u64 },
     UnsupportedTrack { node: u64 },
@@ -24,8 +25,9 @@ impl CompositorBlockReason {
         match self {
             Self::ScrollCallback { .. } => "scroll_callback",
             Self::GlobalFrameHook => "global_frame_hook",
-            Self::CanvasVisibilityObserver => "canvas_visibility_observer",
-            Self::PlatformViewPresent => "platform_view_present",
+            Self::CanvasVisibilityObserver { .. } => "canvas_visibility_observer",
+            Self::GeometryObserver { .. } => "geometry_observer",
+            Self::PlatformViewPresent { .. } => "platform_view_present",
             Self::PendingUiWork => "pending_ui_work",
             Self::ListWindowNotSettled { .. } => "list_window_not_settled",
             Self::UnsupportedTrack { .. } => "unsupported_track",
@@ -37,8 +39,18 @@ impl CompositorBlockReason {
     pub fn node(self) -> Option<u64> {
         match self {
             Self::ScrollCallback { node }
+            | Self::CanvasVisibilityObserver { node }
+            | Self::GeometryObserver { node }
+            | Self::PlatformViewPresent { node, .. }
             | Self::ListWindowNotSettled { node }
             | Self::UnsupportedTrack { node } => Some(node),
+            _ => None,
+        }
+    }
+    /// Motion whose sampled values would change the native view's placement or coverage.
+    pub fn secondary_node(self) -> Option<u64> {
+        match self {
+            Self::PlatformViewPresent { motion_node, .. } => Some(motion_node),
             _ => None,
         }
     }
@@ -64,6 +76,10 @@ pub enum CompositorProp {
     OverscrollY,
     /// Packed f32 slot in the effect belonging to the target picture.
     ShaderUniform(u8),
+    ScaleX,
+    ScaleY,
+    BackgroundColor,
+    BorderColor,
 }
 
 impl CompositorProp {
@@ -124,6 +140,8 @@ pub struct CompositorTrack {
     pub list_prefetch_edges: [Option<f32>; 2],
     /// Visual properties that follow this scroll track.
     pub scroll_bindings: Arc<[ScrollBinding]>,
+    /// Linear premultiplied RGBA endpoints when interpolating a color track (`0..=1`).
+    pub color_endpoints: Option<([f32; 4], [f32; 4])>,
 }
 
 impl CompositorTrack {
@@ -152,6 +170,7 @@ impl CompositorTrack {
             threshold_window: None,
             list_prefetch_edges: [None; 2],
             scroll_bindings: Arc::default(),
+            color_endpoints: None,
         }
     }
 
@@ -382,6 +401,8 @@ fn apply_layer(
                     CompositorProp::TranslateY => transform.translate[1] = sample.value,
                     CompositorProp::Rotate => transform.rotate_rad = sample.value,
                     CompositorProp::Scale => transform.scale = [sample.value; 2],
+                    CompositorProp::ScaleX => transform.scale[0] = sample.value,
+                    CompositorProp::ScaleY => transform.scale[1] = sample.value,
                     _ => return false,
                 }
             }
@@ -410,6 +431,26 @@ fn apply_layer(
             }) =>
         {
             // Raster applies scalar samples to the draw uniforms for this picture.
+        }
+        LayerKind::Paint(slot) => {
+            for (track, sample) in tracks.iter().zip(samples) {
+                let Some((from, to)) = track.color_endpoints else {
+                    return false;
+                };
+                let t = sample.value.clamp(0.0, 1.0);
+                let interpolated = [
+                    from[0] + (to[0] - from[0]) * t,
+                    from[1] + (to[1] - from[1]) * t,
+                    from[2] + (to[2] - from[2]) * t,
+                    from[3] + (to[3] - from[3]) * t,
+                ];
+                let rgba = super::linear_color_bytes(interpolated);
+                match track.prop {
+                    CompositorProp::BackgroundColor => slot.color = rgba,
+                    CompositorProp::BorderColor => slot.stroke_color = rgba,
+                    _ => return false,
+                }
+            }
         }
         _ => return false,
     }

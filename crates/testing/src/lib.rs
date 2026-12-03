@@ -13,9 +13,10 @@ use engine::{
     js::JsSession,
     semantics::{SemanticsRole, SemanticsUpdate},
     session::{
-        AssetReader, BackGesture, Delivery, FrameTime, FrameTrace, HostFuture, InputEvent, IoEvent,
-        Method, MethodExec, Metrics, Module, ModuleConfig, ModuleExports, ModuleRegistry,
-        PluginResult, PluginValue, ScriptExecution, Session, Settle, Work,
+        AssetReader, BackGesture, Delivery, FrameTime, FrameTrace, HostFuture, ImageErrorCode,
+        ImageLoadStatus, ImeUpdate, InputEvent, Insets, IoEvent, Method, MethodExec, Metrics,
+        Module, ModuleConfig, ModuleExports, ModuleRegistry, PluginResult, PluginValue,
+        ScriptExecution, Session, Settle, TextInputAction, Work,
     },
     text::MonoShaper,
 };
@@ -206,6 +207,7 @@ pub fn run_filtered(
     let transport_started = Instant::now();
     let config = ModuleConfig {
         asset_reader,
+        platform_view_capabilities: None,
         registry: ModuleRegistry::new(modules).into(),
         script_execution: ScriptExecution::HeadlessTest,
         // Test frames can jump ahead to JavaScript timers while native work runs on real threads.
@@ -252,6 +254,8 @@ pub fn run_filtered(
         presented: 0.,
         virtual_clock: false,
         again: false,
+        clipboard: None,
+        ime_client: None,
         frames: FrameTrace::default(),
         #[cfg(feature = "headless-gpu")]
         snapshots,
@@ -400,6 +404,8 @@ struct Driver {
     presented: f64,
     virtual_clock: bool,
     again: bool,
+    clipboard: Option<String>,
+    ime_client: Option<u64>,
     frames: FrameTrace,
     #[cfg(feature = "headless-gpu")]
     snapshots: Option<snapshots::Snapshots>,
@@ -416,6 +422,61 @@ fn number(args: &[PluginValue], index: usize) -> Result<f64, String> {
     match args.get(index) {
         Some(PluginValue::F64(value)) if value.is_finite() => Ok(*value),
         _ => Err(format!("argument {} must be a finite number", index + 1)),
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "accepts only integral nonnegative JavaScript safe integers"
+)]
+fn unsigned(args: &[PluginValue], index: usize) -> Result<u64, String> {
+    let value = number(args, index)?;
+    if !(0.0..9_007_199_254_740_992.0).contains(&value) || value.fract() != 0.0 {
+        return Err(format!(
+            "argument {} must be a nonnegative safe integer",
+            index + 1
+        ));
+    }
+    Ok(value as u64)
+}
+
+fn image_load_status(args: &[PluginValue]) -> Result<ImageLoadStatus, String> {
+    match text(args, 2)? {
+        "loaded" => {
+            let dimension = |index| {
+                u32::try_from(unsigned(args, index)?)
+                    .map_err(|_| "image dimension must fit u32".to_owned())
+            };
+            Ok(ImageLoadStatus::Loaded {
+                width: dimension(3)?,
+                height: dimension(4)?,
+            })
+        }
+        "missing" => Ok(ImageLoadStatus::Missing),
+        "failed" => {
+            use ImageErrorCode as Code;
+            let code = match text(args, 3)? {
+                "missing" => Code::Missing,
+                "network" => Code::Network,
+                "decode" => Code::Decode,
+                "too-large" => Code::TooLarge,
+                "unsupported" => Code::Unsupported,
+                "unauthorized" => Code::Unauthorized,
+                "cancelled" => Code::Cancelled,
+                "provider" => Code::Provider,
+                code => return Err(format!("unknown image error code {code}")),
+            };
+            let message = match args.get(4) {
+                None | Some(PluginValue::Null) => code.as_str(),
+                _ => text(args, 4)?,
+            };
+            Ok(ImageLoadStatus::Failed {
+                code,
+                message: message.to_owned(),
+            })
+        }
+        status => Err(format!("unknown image status {status}")),
     }
 }
 
@@ -437,6 +498,23 @@ impl Driver {
             time
         };
         let frame = self.session.frame(time);
+        match frame.ime {
+            Some(ImeUpdate::Show(state) | ImeUpdate::Update(state)) => {
+                self.ime_client = Some(state.client);
+            }
+            Some(ImeUpdate::Hide) => self.ime_client = None,
+            None => {}
+        }
+        for source in self.session.take_image_prefetches() {
+            self.session.image_prefetch_done(Arc::from(source), Ok(()));
+        }
+        let _ = self.session.take_image_prefetch_cancels();
+        for scope in self.session.take_image_cache_clears() {
+            self.session.image_cache_cleared(scope);
+        }
+        if let Some(text) = frame.clipboard {
+            self.clipboard = Some(text);
+        }
         self.presented = time.target_ms;
         self.again = frame.again;
         #[cfg(feature = "headless-gpu")]
@@ -528,8 +606,110 @@ impl Driver {
                 {
                     return Err("invalid test viewport".to_owned());
                 }
-                self.session
-                    .metrics(&Metrics::new(width as f32, height as f32, scale as f32));
+                let inset = |index, extent| -> Result<f32, String> {
+                    if args.get(index).is_none() {
+                        return Ok(0.0);
+                    }
+                    let value = number(args, index)?;
+                    if !(0.0..=extent).contains(&value) {
+                        return Err("invalid test inset".to_owned());
+                    }
+                    Ok(value as f32)
+                };
+                let sides = |index| -> Result<Insets, String> {
+                    Ok(Insets {
+                        left: inset(index, width)?,
+                        top: inset(index + 1, height)?,
+                        right: inset(index + 2, width)?,
+                        bottom: inset(index + 3, height)?,
+                    })
+                };
+                let (safe, keyboard) = match args.len() {
+                    4..=6 => (
+                        Insets {
+                            bottom: inset(4, height)?,
+                            ..Insets::default()
+                        },
+                        Insets {
+                            bottom: inset(5, height)?,
+                            ..Insets::default()
+                        },
+                    ),
+                    12 => (sides(4)?, sides(8)?),
+                    _ => {
+                        return Err(
+                            "viewport expects two bottom insets or all eight sides".to_owned()
+                        );
+                    }
+                };
+                self.session.metrics(&Metrics::from_insets(
+                    width as f32,
+                    height as f32,
+                    scale as f32,
+                    safe,
+                    keyboard,
+                ));
+            }
+            "ime_action" => {
+                let action = text(args, 1)?;
+                let action = (0..=7)
+                    .map(TextInputAction::from_code)
+                    .find(|value| value.name() == action)
+                    .ok_or_else(|| format!("unknown IME action {action}"))?;
+                let client = match args.get(2) {
+                    None | Some(PluginValue::Null) => {
+                        self.ime_client.ok_or("no active IME client")?
+                    }
+                    _ => unsigned(args, 2)?,
+                };
+                self.session.input(InputEvent::ImeAction { client, action });
+            }
+            "image_observations" => {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "host IDs and generations use JS number handles"
+                )]
+                let observations = self
+                    .session
+                    .image_observations()
+                    .into_iter()
+                    .map(|observation| {
+                        PluginValue::Map(vec![
+                            (
+                                "node".to_owned(),
+                                PluginValue::F64(observation.node.to_raw() as f64),
+                            ),
+                            (
+                                "generation".to_owned(),
+                                PluginValue::F64(observation.generation as f64),
+                            ),
+                            (
+                                "source".to_owned(),
+                                PluginValue::Str(observation.source.to_string()),
+                            ),
+                        ])
+                    })
+                    .collect();
+                return Ok(PluginValue::List(observations));
+            }
+            "image_status" => {
+                let status = image_load_status(args)?;
+                let target = text(args, 1).ok();
+                let node = if target.is_none() {
+                    Some(unsigned(args, 1)?)
+                } else {
+                    None
+                };
+                let mut delivered = 0.0;
+                for observation in self.session.image_observations() {
+                    if target == Some(observation.source.as_ref())
+                        || node == Some(observation.node.to_raw())
+                    {
+                        self.session.image_status(observation, status.clone());
+                        delivered += 1.0;
+                    }
+                }
+                return Ok(PluginValue::F64(delivered));
             }
             kind @ ("query" | "nodes") => {
                 let role = text(args, 1)?;
@@ -612,6 +792,150 @@ impl Driver {
                     self.now = up.time_ms;
                     self.session.pointer(up);
                 }
+            }
+            "selectionCommand" => {
+                let command = match text(args, 1)? {
+                    "copy" => InputEvent::Copy,
+                    "selectAll" => InputEvent::SelectAll,
+                    _ => return Err("invalid selection command".to_owned()),
+                };
+                self.session.input(command);
+            }
+            "readClipboard" => {
+                return Ok(self
+                    .session
+                    .take_clipboard()
+                    .or_else(|| self.clipboard.take())
+                    .map_or(PluginValue::Null, PluginValue::Str));
+            }
+            "pointer" => {
+                let phase = match text(args, 1)? {
+                    "down" => Phase::Down,
+                    "move" => Phase::Move,
+                    "up" => Phase::Up,
+                    "cancel" => Phase::Cancel,
+                    _ => return Err("invalid pointer phase".to_owned()),
+                };
+                let kind = match text(args, 2)? {
+                    "mouse" => PointerKind::Mouse,
+                    "touch" => PointerKind::Touch,
+                    "pen" => PointerKind::Pen,
+                    "trackpad" => PointerKind::Trackpad,
+                    _ => return Err("invalid pointer kind".to_owned()),
+                };
+                let pointer = number(args, 3)?;
+                if !(0.0..=f64::from(u32::MAX)).contains(&pointer) || pointer.fract() != 0.0 {
+                    return Err("pointer id must be a non-negative integer".to_owned());
+                }
+                let mut event = PointerEvent::new(
+                    phase,
+                    number(args, 4)? as f32,
+                    number(args, 5)? as f32,
+                    self.now,
+                );
+                event.kind = kind;
+                event.pointer = engine::input::PointerId(u64::from(pointer as u32));
+                if phase == Phase::Move {
+                    event.button = Button::None;
+                }
+                if matches!(phase, Phase::Cancel | Phase::Up) {
+                    event.buttons = Buttons::empty();
+                }
+                self.session.pointer(event);
+            }
+            "swipe" => {
+                let id = number(args, 1)?;
+                let semantics = self.snapshot()?;
+                let rect = semantics
+                    .nodes
+                    .iter()
+                    .find(|node| node.id.0 as f64 == id)
+                    .ok_or_else(|| format!("no visible node {id}"))?
+                    .rect;
+                let (x, y) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+                let (dx, dy) = (number(args, 2)? as f32, number(args, 3)? as f32);
+                let duration_ms = match args.get(4) {
+                    Some(PluginValue::F64(v)) if v.is_finite() && *v > 0.0 => *v,
+                    _ => 40.0,
+                };
+                let mut down = PointerEvent::new(Phase::Down, x, y, self.now);
+                down.kind = PointerKind::Touch;
+                self.session.pointer(down);
+                let mid_time = self.now + duration_ms * 0.5;
+                let mut mid = PointerEvent::new(Phase::Move, x + dx * 0.5, y + dy * 0.5, mid_time);
+                mid.kind = PointerKind::Touch;
+                mid.button = Button::None;
+                self.session.pointer(mid);
+                let end_time = self.now + duration_ms;
+                let mut up = PointerEvent::new(Phase::Up, x + dx, y + dy, end_time);
+                up.kind = PointerKind::Touch;
+                up.buttons = Buttons::empty();
+                self.now = end_time;
+                self.session.pointer(up);
+            }
+            "rotate" => {
+                let id = number(args, 1)?;
+                let semantics = self.snapshot()?;
+                let rect = semantics
+                    .nodes
+                    .iter()
+                    .find(|node| node.id.0 as f64 == id)
+                    .ok_or_else(|| format!("no visible node {id}"))?
+                    .rect;
+                let (cx, cy) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+                let angle_rad = number(args, 2)? as f32;
+                let steps = match args.get(3) {
+                    Some(PluginValue::F64(v)) if v.is_finite() && *v >= 1.0 => *v as u32,
+                    _ => 4,
+                };
+                let radius = (rect.w.min(rect.h) * 0.25).max(16.0);
+                let p1_id = engine::input::PointerId(1);
+                let p2_id = engine::input::PointerId(2);
+                let pt = |theta: f32, sign: f32| {
+                    (
+                        cx + theta.cos() * radius * sign,
+                        cy + theta.sin() * radius * sign,
+                    )
+                };
+                let (x1, y1) = pt(0.0, 1.0);
+                let (x2, y2) = pt(0.0, -1.0);
+                let mut d1 = PointerEvent::new(Phase::Down, x1, y1, self.now);
+                d1.kind = PointerKind::Touch;
+                d1.pointer = p1_id;
+                let mut d2 = PointerEvent::new(Phase::Down, x2, y2, self.now);
+                d2.kind = PointerKind::Touch;
+                d2.pointer = p2_id;
+                self.session.pointer(d1);
+                self.session.pointer(d2);
+                for step in 1..=steps {
+                    self.now += 16.0;
+                    let t = angle_rad * (step as f32 / steps as f32);
+                    let (mx1, my1) = pt(t, 1.0);
+                    let (mx2, my2) = pt(t, -1.0);
+                    let mut m1 = PointerEvent::new(Phase::Move, mx1, my1, self.now);
+                    m1.kind = PointerKind::Touch;
+                    m1.pointer = p1_id;
+                    m1.button = Button::None;
+                    let mut m2 = PointerEvent::new(Phase::Move, mx2, my2, self.now);
+                    m2.kind = PointerKind::Touch;
+                    m2.pointer = p2_id;
+                    m2.button = Button::None;
+                    self.session.pointer(m1);
+                    self.session.pointer(m2);
+                }
+                self.now += 8.0;
+                let (ex1, ey1) = pt(angle_rad, 1.0);
+                let (ex2, ey2) = pt(angle_rad, -1.0);
+                let mut u1 = PointerEvent::new(Phase::Up, ex1, ey1, self.now);
+                u1.kind = PointerKind::Touch;
+                u1.pointer = p1_id;
+                u1.buttons = Buttons::empty();
+                let mut u2 = PointerEvent::new(Phase::Up, ex2, ey2, self.now);
+                u2.kind = PointerKind::Touch;
+                u2.pointer = p2_id;
+                u2.buttons = Buttons::empty();
+                self.session.pointer(u1);
+                self.session.pointer(u2);
             }
             "replace" => {
                 let value = text(args, 1)?.to_owned();

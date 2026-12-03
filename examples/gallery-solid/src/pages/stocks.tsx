@@ -1,6 +1,6 @@
 import { For, Show, createMemo, createSignal, onCleanup } from "solid-js";
 import { onLayout, scene } from "@impasto/solid-renderer";
-import { Canvas, Column, Pressable, Role, Row, View, VirtualList, createScrollController } from "@impasto/solid-ui";
+import { Canvas, Column, Pressable, Role, Row, View, VirtualList, createVirtualListController } from "@impasto/solid-ui";
 import { usePageActive, type Router } from "@impasto/solid-router";
 import { fmtPrice, fmtSigned } from "../format.ts";
 import { loc } from "../copy.ts";
@@ -116,7 +116,7 @@ function BoardHeader(props: { time: number; summary: ReturnType<typeof marketSum
 }
 
 function Spark(props: { prices: readonly number[]; color: string }) {
-  return <Canvas style={{ width: 96, maxWidth: "26%", minWidth: 0, flexShrink: 4, height: 36 }} draw={(ctx, { width, height }) => {
+  return <Canvas style={{ width: 96, maxWidth: "26%", minWidth: 0, flexShrink: 4, height: 36 }} deferWhenOffscreen={false} draw={(ctx, { width, height }) => {
     const prices = props.prices;
     if (prices.length < 2 || width < 18) return;
     const color = props.color;
@@ -229,7 +229,7 @@ function QuoteBoard(props: BoardProps & { engine: QuoteEngine; instruments: () =
   onCleanup(onLayout(() => setWidth(scene.metrics().width)));
   const [filter, setFilter] = createSignal<Filter>("all");
   const [selected, setSelected] = createSignal<string | null>(null);
-  const controller = createScrollController();
+  const controller = createVirtualListController();
   const wide = () => width() >= 800;
   const split = () => width() >= 1240;
   const revision = useMarketPulse(usePageActive());
@@ -251,10 +251,10 @@ function QuoteBoard(props: BoardProps & { engine: QuoteEngine; instruments: () =
   return <Row style={[filling, { backgroundColor: colors.bg }]}>
     <Column style={[filling, wide() ? { flex: 0, width: "28%", minWidth: 280, maxWidth: 380 } : { width: "100%" }]}>
       <BoardHeader time={time()} summary={summary()} count={instruments().length} router={props.router} selected={filter()}
-        onSearch={() => props.router.push("/search")}
-        onSelect={(value) => { if (filter() !== value) { setFilter(value); controller.scrollTo(0, 0); } }} />
+        onSearch={() => void props.router.push("/search")}
+        onSelect={(value) => { if (filter() !== value) { setFilter(value); controller.scroll.scrollTo(0, 0); } }} />
       <Rule />
-      <VirtualList items={items()} itemKey={(instrument) => instrument.symbol} controller={controller} estimatedHeight={72} overscan={8}
+      <VirtualList items={items()} itemKey={(instrument) => instrument.symbol} controller={controller} estimatedItemSize={72} overscan={8}
         restoreKey={props.scrollKey}
         style={filling} empty={() => <Column style={{ gap: 12, padding: 24, alignItems: "center" }}>
           <Label color={colors.dim} style={{ textAlign: "center" }}>{props.empty}</Label>
@@ -271,7 +271,7 @@ function QuoteBoard(props: BoardProps & { engine: QuoteEngine; instruments: () =
               onClick={() => {
                 const symbol = instrument().symbol;
                 setSelected(symbol);
-                if (!wide()) props.router.push(`/stock/${symbol}`);
+                if (!wide()) void props.router.push(`/stock/${symbol}`);
               }} />;
           },
         }} />

@@ -11,6 +11,18 @@ pub enum PointerKind {
     Trackpad,
 }
 
+impl PointerKind {
+    /// Name used by the scene API.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Mouse => "mouse",
+            Self::Touch => "touch",
+            Self::Pen => "pen",
+            Self::Trackpad => "trackpad",
+        }
+    }
+}
+
 /// Buttons held down after this sample. Bits are independent of [`Button`],
 /// which is the button that changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

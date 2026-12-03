@@ -1,0 +1,14 @@
+{
+  "name": "@impasto/app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.tsx"
+  },
+  "dependencies": {
+    "@impasto/solid-renderer": "workspace:*",
+    "@impasto/solid-router": "workspace:*",
+    "@impasto/solid-ui": "workspace:*"
+  }
+}

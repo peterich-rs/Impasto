@@ -46,6 +46,208 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+
+    #[test]
+    fn concurrent_flavor_sync_uses_separate_native_inputs() {
+        let sandbox = Sandbox::new();
+        fs::create_dir(sandbox.0.join("src")).expect("src");
+        fs::write(sandbox.0.join("src/main.tsx"), "export {};").expect("entry");
+        fs::write(
+            sandbox.0.join("app.toml"),
+            r###"
+name = "flavor-sync-fixture"
+version = "1.0.0"
+targets = ["android", "macos"]
+[flavors.dev]
+application_id = "com.example.flavor.dev"
+bundle_id = "com.example.flavor.dev"
+display_name = "Development"
+[flavors.dev.branding]
+launch_background = "#12AB34"
+[flavors.dev.defines]
+"process.env.FLAVOR" = "'dev'"
+[flavors.prod]
+application_id = "com.example.flavor.prod"
+bundle_id = "com.example.flavor.prod"
+display_name = "Production"
+[flavors.prod.branding]
+launch_background = "#ABCDEF"
+[flavors.prod.defines]
+"process.env.FLAVOR" = "42"
+"###,
+        )
+        .expect("manifest");
+        let results = std::thread::scope(|scope| {
+            let dev = scope.spawn(|| sandbox.cli(&["sync", "--flavor", "dev"]));
+            let prod = scope.spawn(|| sandbox.cli(&["sync", "--flavor", "prod"]));
+            [dev.join().expect("dev"), prod.join().expect("prod")]
+        });
+        for output in results {
+            success(output);
+        }
+        for (flavor, name, color, ty) in [
+            ("dev", "Development", "#12ab34", "string"),
+            ("prod", "Production", "#abcdef", "number"),
+        ] {
+            let generated = sandbox.0.join(".impasto/flavors").join(flavor);
+            let props = fs::read_to_string(generated.join("android/plugins.properties"))
+                .expect("Gradle props");
+            assert!(props.contains(&format!("applicationId=com.example.flavor.{flavor}")));
+            assert!(props.contains(&format!("appName={name}")));
+            let colors = fs::read_to_string(
+                generated.join("android/branding/values/impasto_brand_launch_color.xml"),
+            )
+            .expect("branding");
+            assert!(colors.contains(color));
+            let config = fs::read_to_string(generated.join("darwin/macos/Generated.xcconfig"))
+                .expect("Xcode config");
+            assert!(config.contains(&format!(
+                "PRODUCT_BUNDLE_IDENTIFIER = com.example.flavor.{flavor}"
+            )));
+            let defines =
+                fs::read_to_string(generated.join("types/defines.d.ts")).expect("define types");
+            assert!(defines.contains(&format!("FLAVOR: {ty}")));
+            for target in ["android", "macos"] {
+                assert!(
+                    generated
+                        .join(format!("plugins-manifest.{target}.json"))
+                        .is_file()
+                );
+            }
+        }
+        assert!(
+            !sandbox
+                .0
+                .join(".impasto/android/plugins.properties")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn flavor_defines_and_contract_are_isolated() {
+        let sandbox = Sandbox::new();
+        fs::create_dir(sandbox.0.join("src")).expect("src");
+        fs::create_dir(sandbox.0.join("assets")).expect("assets");
+        fs::write(
+            sandbox.0.join("src/main.tsx"),
+            "console.log(BASE_VALUE, FLAVOR_VALUE, COMMAND_VALUE);",
+        )
+        .expect("entry");
+        fs::write(
+            sandbox.0.join("app.toml"),
+            r#"
+name = "flavor-fixture"
+version = "1.0.0"
+targets = ["macos"]
+[defines]
+BASE_VALUE = "'base'"
+FLAVOR_VALUE = "'plain'"
+COMMAND_VALUE = "'manifest'"
+[flavors.dev]
+bundle_id = "com.example.flavor.dev"
+display_name = "Development"
+[flavors.dev.defines]
+FLAVOR_VALUE = "'developer'"
+COMMAND_VALUE = "'flavor'"
+[flavors.prod.defines]
+FLAVOR_VALUE = "'production'"
+"#,
+        )
+        .expect("manifest");
+        let [dev, prod] = std::thread::scope(|scope| {
+            let dev = scope.spawn(|| {
+                sandbox.cli(&[
+                    "build",
+                    "bundle",
+                    "--debug",
+                    "--flavor",
+                    "dev",
+                    "--define",
+                    "COMMAND_VALUE='cli'",
+                ])
+            });
+            let prod =
+                scope.spawn(|| sandbox.cli(&["build", "bundle", "--debug", "--flavor", "prod"]));
+            [dev.join().expect("dev"), prod.join().expect("prod")]
+        });
+        success(dev);
+        success(prod);
+        let load = |flavor: &str| {
+            fs::read_to_string(sandbox.0.join(format!("build/flavors/{flavor}/app.js")))
+                .expect("bundle")
+        };
+        let dev = load("dev");
+        let prod = load("prod");
+        for marker in ["base", "developer", "cli"] {
+            assert!(dev.contains(marker), "{dev}");
+        }
+        assert!(
+            prod.contains("production") && prod.contains("manifest"),
+            "{prod}"
+        );
+        success(sandbox.cli(&[
+            "pack",
+            "src/main.tsx",
+            "packed.js",
+            "--flavor",
+            "dev",
+            "--define",
+            "COMMAND_VALUE='cli'",
+        ]));
+        let packed = fs::read_to_string(sandbox.0.join("packed.js")).expect("packed");
+        assert!(
+            packed.contains("developer") && packed.contains("cli"),
+            "{packed}"
+        );
+        let wrong_flavor = sandbox.cli(&[
+            "build",
+            "bundle",
+            "--flavor",
+            "prod",
+            "--installed-manifest",
+            "build/flavors/dev/plugins-manifest.json",
+        ]);
+        assert!(!wrong_flavor.status.success());
+        assert!(String::from_utf8_lossy(&wrong_flavor.stderr).contains("构建风味"));
+        assert!(
+            !sandbox
+                .cli(&["build", "bundle", "--flavor", "unknown"])
+                .status
+                .success()
+        );
+        assert!(
+            !sandbox
+                .cli(&[
+                    "build",
+                    "bundle",
+                    "--define",
+                    "BASE_VALUE=1",
+                    "--define",
+                    "BASE_VALUE=2",
+                ])
+                .status
+                .success()
+        );
+    }
+
+    #[test]
+    fn strict_template_rejects_undeclared_builtin_imports() {
+        let sandbox = Sandbox::new();
+        fs::create_dir(sandbox.0.join("src")).expect("src");
+        fs::write(
+            sandbox.0.join("app.toml"),
+            "name = 'strict-fixture'\nversion = '1.0.0'\ntargets = ['macos']\n",
+        )
+        .expect("manifest");
+        fs::write(
+            sandbox.0.join("src/main.tsx"),
+            "import { Text } from '@impasto/solid-ui'; console.log(Text);",
+        )
+        .expect("entry");
+        let result = sandbox.cli(&["pack", "src/main.tsx", "out.js"]);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("[dependencies]"));
+    }
     struct ReadyExec;
 
     impl impasto::abi::MethodExec for ReadyExec {
@@ -100,7 +302,7 @@ mod tests {
     #[test]
     fn external_app_builds_checks_and_runs_without_a_window() {
         let mut sandbox = Sandbox::new();
-        success(sandbox.cli(&["create", "sample"]));
+        success(sandbox.cli(&["create", "sample", "--template", "blank"]));
         sandbox.0.push("sample");
         let mut names = fs::read_dir(&sandbox.0)
             .expect("app")
@@ -121,9 +323,11 @@ mod tests {
                 "android",
                 "app.toml",
                 "assets",
+                "impasto.lock",
                 "ios",
                 "macos",
                 "src",
+                "tests",
                 "tsconfig.json"
             ]
         );
@@ -172,7 +376,6 @@ mod tests {
         let mut manifest = fs::read_to_string(&app).expect("app manifest");
         manifest.push_str(
             r#"
-[dependencies]
 "@impasto/audio" = "builtin"
 "@impasto/video" = "builtin"
 "@impasto/webview" = "builtin"
@@ -328,30 +531,27 @@ void check().catch(error => console.error(error));
 "#,
         )
         .expect("capabilities app");
-        let package = sandbox.0.join("package.json");
-        let mut manifest: serde_json::Value = serde_json::from_slice(
-            &fs::read(&package).unwrap_or_else(|_| b"{\"dependencies\":{}}".to_vec()),
-        )
-        .expect("JSON");
+        let manifest = sandbox.0.join("app.toml");
+        let mut document = fs::read_to_string(&manifest)
+            .expect("app manifest")
+            .parse::<toml_edit::DocumentMut>()
+            .expect("app TOML");
         for name in [
             "app-state",
             "async-storage",
             "clipboard",
             "connectivity",
             "devtools",
+            "file-system",
             "haptics",
             "linking",
             "permissions",
             "share",
             "system-info",
         ] {
-            manifest["dependencies"][format!("@impasto/{name}")] = "0.1.0".into();
+            document["dependencies"][format!("@impasto/{name}")] = toml_edit::value("builtin");
         }
-        fs::write(
-            package,
-            serde_json::to_vec(&manifest).expect("package JSON"),
-        )
-        .expect("dependencies");
+        fs::write(manifest, document.to_string()).expect("dependencies");
         success(sandbox.cli(&["analyze", "--platform", "macos"]));
         let paths = impasto::AppPaths::isolated(&sandbox.0).expect("sandbox directories");
         let documents = paths.document_dir().expect("documents");
@@ -489,7 +689,7 @@ void check().catch(error => console.error(error));
         fs::write(mobile.join("rust/src/lib.rs"), "").expect("Rust entry");
         let manifest = sandbox.0.join("app.toml");
         let mut app = fs::read_to_string(&manifest).expect("app manifest");
-        app.push_str("\n[dependencies]\n\"@fixture/mobile\" = { path = \"./mobile-fixture\" }\n");
+        app.push_str("\n\"@fixture/mobile\" = { path = \"./mobile-fixture\" }\n");
         fs::write(manifest, app).expect("declare mobile fixture");
 
         success(sandbox.cli(&["sync", "--platform", "macos"]));
@@ -506,7 +706,13 @@ void check().catch(error => console.error(error));
             contents["disabledEntries"],
             serde_json::json!(["@fixture/mobile"])
         );
-        assert_eq!(contents["modules"][0]["specifier"], "@app/managed/native");
+        assert!(
+            contents["modules"]
+                .as_array()
+                .expect("native modules")
+                .iter()
+                .any(|module| module["specifier"] == "@app/managed/native")
+        );
         let entry = fs::read_to_string(sandbox.0.join(".impasto/cargo/entry-macos/Cargo.toml"))
             .expect("generated macOS crate");
         assert!(entry.contains("default-features = false"));
@@ -626,7 +832,6 @@ pub fn register(registrar: &mut impasto::PluginRegistrar) {
         app.push_str(
             r#"
 
-[dependencies]
 "@fixture/a-consumer" = { path = "./plugins/consumer" }
 "@fixture/z-base" = { path = "./plugins/base" }
 "#,

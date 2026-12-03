@@ -12,6 +12,12 @@ struct Manifest {
     targets: Vec<String>,
     assets: Option<PathBuf>,
     #[serde(default)]
+    defines: BTreeMap<String, String>,
+    #[serde(default)]
+    branding: crate::branding::Branding,
+    #[serde(default)]
+    flavors: BTreeMap<String, Flavor>,
+    #[serde(default)]
     android: AndroidConfig,
     #[serde(default)]
     ios: IosConfig,
@@ -29,6 +35,51 @@ struct Manifest {
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+struct Flavor {
+    application_id: Option<String>,
+    bundle_id: Option<String>,
+    display_name: Option<String>,
+    defines: BTreeMap<String, String>,
+    branding: crate::branding::Branding,
+}
+
+impl Flavor {
+    fn validate(&self) -> Result<()> {
+        AndroidConfig::validate_id(self.application_id.as_deref())?;
+        crate::ios::validate_bundle_id(self.bundle_id.as_deref())?;
+        if self.display_name.as_ref().is_some_and(|name| {
+            name.trim() != name || name.is_empty() || name.chars().any(char::is_control)
+        }) {
+            bail!("display_name 需要非空名称且不能包含控制字符或首尾空白");
+        }
+        validate_defines(&self.defines)?;
+        self.branding.validate()
+    }
+}
+
+fn validate_defines(defines: &BTreeMap<String, String>) -> Result<()> {
+    for (key, expression) in defines {
+        validate_define(key, expression)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_define(key: &str, expression: &str) -> Result<()> {
+    if !key.split('.').all(|segment| {
+        let mut chars = segment.bytes();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'$' | b'_'))
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'$' | b'_'))
+    }) || expression.trim().is_empty()
+    {
+        bail!("无效的构建常量 {key:?}，需要 KEY=JS_EXPR");
+    }
+    Ok(())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub(crate) struct PluginOptions {
     pub enabled: Option<BTreeSet<String>>,
     pub android_bluetooth_never_for_location: bool,
@@ -38,6 +89,7 @@ pub(crate) struct PluginOptions {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MacConfig {
+    pub bundle_id: Option<String>,
     pub window: Option<MacWindowConfig>,
     pub usage_descriptions: BTreeMap<String, String>,
     pub entitlements: BTreeMap<String, bool>,
@@ -96,6 +148,8 @@ impl MacWindowConfig {
 
 impl MacConfig {
     fn validate(&self) -> Result<()> {
+        crate::ios::validate_bundle_id(self.bundle_id.as_deref())
+            .context("验证 macos.bundle_id")?;
         if let Some(window) = &self.window {
             window.validate()?;
         }
@@ -155,8 +209,8 @@ pub struct AndroidLink {
 }
 
 impl AndroidConfig {
-    fn validate(&self) -> Result<()> {
-        if let Some(id) = &self.application_id
+    fn validate_id(id: Option<&str>) -> Result<()> {
+        if let Some(id) = id
             && (!id.contains('.')
                 || !id.split('.').all(|part| {
                     part.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -165,6 +219,11 @@ impl AndroidConfig {
         {
             bail!("android.application_id 必须是以点分隔的 Android 包名");
         }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
+        Self::validate_id(self.application_id.as_deref())?;
         if self
             .version_code
             .is_some_and(|code| !(1..=2_100_000_000).contains(&code))
@@ -215,6 +274,13 @@ pub struct App {
     pub targets: Vec<String>,
     pub entry: PathBuf,
     assets: PathBuf,
+    pub(crate) explicit_assets: bool,
+    pub(crate) flavor: Option<String>,
+    pub(crate) display_name: Option<String>,
+    pub(crate) branding: crate::branding::Branding,
+    defines: BTreeMap<String, String>,
+    pub(crate) enforce_dependencies: bool,
+    pub(crate) dependencies: BTreeSet<String>,
     pub android: AndroidConfig,
     pub ios: IosConfig,
     pub macos: MacConfig,
@@ -232,9 +298,13 @@ impl App {
     }
 
     pub fn current() -> Result<Self> {
+        Self::current_flavor(None)
+    }
+
+    pub(crate) fn current_flavor(flavor: Option<&str>) -> Result<Self> {
         let cwd = std::env::current_dir()?;
         if cwd.join("app.toml").is_file() {
-            return Self::load(&cwd);
+            return Self::load_flavor(&cwd, flavor);
         }
         bail!("当前目录没有 app.toml。请进入应用目录或指定 --project <目录>");
     }
@@ -247,8 +317,15 @@ impl App {
         let entry = root.join(package["exports"]["."].as_str().context("插件缺少主导出")?);
         Ok(Self {
             assets: root.join("assets"),
+            explicit_assets: false,
             root,
             name: String::new(),
+            flavor: None,
+            display_name: None,
+            branding: Default::default(),
+            defines: BTreeMap::new(),
+            enforce_dependencies: false,
+            dependencies: BTreeSet::new(),
             version: impasto::VERSION.to_owned(),
             targets,
             entry,
@@ -263,9 +340,13 @@ impl App {
     }
 
     pub fn load(root: &Path) -> Result<Self> {
+        Self::load_flavor(root, None)
+    }
+
+    pub(crate) fn load_flavor(root: &Path, flavor: Option<&str>) -> Result<Self> {
         let root = root.canonicalize()?;
         let path = root.join("app.toml");
-        let manifest: Manifest = toml::from_str(
+        let mut manifest: Manifest = toml::from_str(
             &std::fs::read_to_string(&path).with_context(|| format!("读取 {}", path.display()))?,
         )
         .context("解析 app.toml")?;
@@ -273,6 +354,34 @@ impl App {
         manifest.android.validate()?;
         manifest.ios.validate()?;
         manifest.macos.validate()?;
+        validate_defines(&manifest.defines)?;
+        manifest.branding.validate()?;
+        for (name, config) in &manifest.flavors {
+            if name == "default" {
+                bail!("flavors.default 为基础配置保留");
+            }
+            validate_name(name).with_context(|| format!("无效的 flavor {name:?}"))?;
+            config
+                .validate()
+                .with_context(|| format!("验证 flavors.{name}"))?;
+        }
+        let mut display_name = None;
+        if let Some(name) = flavor {
+            let selected = manifest
+                .flavors
+                .remove(name)
+                .with_context(|| format!("app.toml 未定义 flavor {name:?}"))?;
+            if let Some(id) = selected.application_id {
+                manifest.android.application_id = Some(id);
+            }
+            if let Some(id) = selected.bundle_id {
+                manifest.ios.bundle_id = Some(id);
+                manifest.macos.bundle_id = manifest.ios.bundle_id.clone();
+            }
+            display_name = selected.display_name;
+            manifest.defines.extend(selected.defines);
+            manifest.branding.overlay(selected.branding);
+        }
         if manifest.version.split('.').count() != 3
             || !manifest
                 .version
@@ -304,9 +413,20 @@ impl App {
             .is_file()
             .then(|| crate::plugins::Local::new("rust".into()));
         Ok(Self {
-            assets: root.join(manifest.assets.unwrap_or_else(|| PathBuf::from("assets"))),
+            assets: validate_relative_dir(
+                &root,
+                manifest.assets.as_deref().unwrap_or(Path::new("assets")),
+                "assets",
+            )?,
+            explicit_assets: manifest.assets.is_some(),
             root,
             name: manifest.name,
+            flavor: flavor.map(str::to_owned),
+            display_name,
+            branding: manifest.branding,
+            defines: manifest.defines,
+            enforce_dependencies: true,
+            dependencies: manifest.dependencies.into_keys().collect(),
             version: manifest.version,
             targets: manifest.targets,
             entry,
@@ -332,6 +452,12 @@ impl App {
             .clone()
             .unwrap_or_else(|| format!("dev.impasto.{}", self.name.replace('-', "_")))
     }
+    pub(crate) fn macos_id(&self) -> String {
+        self.macos
+            .bundle_id
+            .clone()
+            .unwrap_or_else(|| format!("dev.impasto.{}", self.name.replace('_', "-")))
+    }
     pub fn modules(&self, target: &str) -> Result<String> {
         let mut modules = Vec::new();
         for (name, dependency) in &self.plugins {
@@ -349,7 +475,58 @@ impl App {
     pub fn assets(&self) -> &Path {
         &self.assets
     }
+
+    /// Generated inputs for one configuration.
+    pub(crate) fn generated_dir(&self) -> PathBuf {
+        let root = self.shared_generated_dir();
+        self.flavor
+            .as_ref()
+            .map_or_else(|| root.clone(), |name| root.join("flavors").join(name))
+    }
+
+    /// The default flavor and shared IDE entry points.
+    pub(crate) fn shared_generated_dir(&self) -> PathBuf {
+        self.root.join(".impasto")
+    }
+
+    pub(crate) fn build_dir(&self) -> PathBuf {
+        let build = self.root.join("build");
+        self.flavor
+            .as_ref()
+            .map_or_else(|| build.clone(), |name| build.join("flavors").join(name))
+    }
+
+    pub(crate) fn defines(&self, overrides: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let mut defines = self.defines.clone();
+        defines.extend(
+            overrides
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
+        defines
+    }
 }
+fn validate_relative_dir(root: &Path, path: &Path, field: &str) -> Result<PathBuf> {
+    use std::path::Component;
+    if path.as_os_str().is_empty()
+        || path.components().any(|part| {
+            matches!(
+                part,
+                Component::RootDir | Component::Prefix(_) | Component::ParentDir
+            )
+        })
+    {
+        bail!("{field} 需要应用内的相对目录。{}", path.display());
+    }
+    let joined = root.join(path);
+    if let Some(ancestor) = joined.ancestors().find_map(|part| part.canonicalize().ok())
+        && !ancestor.starts_with(root)
+    {
+        bail!("{field} 不能指向应用目录外。{}", path.display());
+    }
+    Ok(joined)
+}
+
 pub fn validate_name(name: &str) -> Result<()> {
     if name.is_empty()
         || !name.as_bytes()[0].is_ascii_lowercase()

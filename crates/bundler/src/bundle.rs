@@ -35,6 +35,8 @@ use serde::Deserialize;
 pub struct BundleOptions {
     /// Application directory used for import resolution and map paths.
     pub root: PathBuf,
+    /// Asset directory, absolute or relative to the application root.
+    pub assets_dir: Option<PathBuf>,
     /// Entry module to load.
     pub entry: PathBuf,
     /// Framework directory containing the source packages.
@@ -53,6 +55,8 @@ pub struct BundleOptions {
     pub virtual_modules: BTreeMap<String, String>,
     /// Additional compile-time JavaScript expressions by identifier.
     pub defines: BTreeMap<String, String>,
+    /// Framework and plugin packages application sources may import directly.
+    pub declared_packages: Option<BTreeSet<String>>,
 }
 
 /// The JavaScript-facing portion of a platform's native plugin manifest.
@@ -159,6 +163,44 @@ pub fn bundle_with_cache(options: BundleOptions, cache: Option<&ModuleCache>) ->
                 .link(None)
                 .await
         })
+}
+
+/// Checks direct package imports in a source file, including type-only imports.
+///
+/// # Errors
+///
+/// Reports unreadable files and imports absent from the application manifest.
+pub fn validate_package_imports(path: &Path, declared: &BTreeSet<String>) -> Result<()> {
+    let Ok(source_type) = SourceType::from_path(path) else {
+        return Ok(());
+    };
+    let source = fs::read_to_string(path)?;
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &source, source_type).parse();
+    let mut missing = parsed
+        .module_record
+        .requested_modules
+        .keys()
+        .map(|specifier| specifier.as_str())
+        .filter(|specifier| undeclared_package(specifier, declared))
+        .collect::<Vec<_>>();
+    missing.sort_unstable();
+    if !missing.is_empty() {
+        bail!(
+            "{}: 请先在 app.toml 的 [dependencies] 声明 {}",
+            path.display(),
+            missing.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn undeclared_package(specifier: &str, declared: &BTreeSet<String>) -> bool {
+    (specifier.starts_with("@impasto/") || specifier.starts_with("@plugins/"))
+        && specifier != crate::i18n::MODULE
+        && !declared
+            .iter()
+            .any(|package| package_match(specifier, package))
 }
 
 /// Incremental graph for a single debug watch session.
@@ -290,7 +332,12 @@ impl Linker {
         }));
         let config_consumers = Arc::new(Mutex::new(BTreeMap::new()));
         let scanned = Arc::new(Mutex::new(BTreeSet::new()));
-        let assets = root.join("assets");
+        let assets = root.join(
+            options
+                .assets_dir
+                .as_deref()
+                .unwrap_or_else(|| Path::new("assets")),
+        );
         let mut config = BundlerOptions {
             input: Some(vec![InputItem {
                 import: entry.to_string_lossy().into_owned(),
@@ -353,6 +400,7 @@ impl Linker {
                 root: root.clone(),
                 framework: options.framework.canonicalize()?,
                 manifest: options.plugins.clone(),
+                declared_packages: options.declared_packages.clone(),
                 externals: options.externals.clone(),
                 virtual_modules: options.virtual_modules.clone(),
                 scanned: Arc::clone(&scanned),
@@ -730,6 +778,7 @@ struct ImpastoPlugin {
     root: PathBuf,
     framework: PathBuf,
     manifest: Option<PluginManifest>,
+    declared_packages: Option<BTreeSet<String>>,
     externals: BTreeSet<String>,
     virtual_modules: BTreeMap<String, String>,
     scanned: Arc<Mutex<BTreeSet<PathBuf>>>,
@@ -781,6 +830,19 @@ impl Plugin for ImpastoPlugin {
         }
         if matches!(specifier, "scene" | "reactive") || self.externals.contains(specifier) {
             return self.external(specifier);
+        }
+        if let Some(declared) = &self.declared_packages
+            && args.importer.is_some_and(|importer| {
+                let source = Path::new(importer);
+                source.starts_with(self.root.join("src"))
+                    || source.starts_with(self.root.join("tests"))
+            })
+            && undeclared_package(specifier, declared)
+        {
+            bail!(
+                "{}请先在 app.toml 的 [dependencies] 声明 {specifier:?}",
+                location(args)
+            );
         }
         if let Some(manifest) = &self.manifest {
             if let Some(entry) = manifest.entries.get(specifier) {

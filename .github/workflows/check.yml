@@ -62,6 +62,8 @@ jobs:
           sudo apt-get install -y libfontconfig-dev mesa-vulkan-drivers
       - name: Standard library contract
         run: just standard-check
+      - name: Framework TypeScript contracts
+        run: just typecheck
       - name: Rust logic tests
         id: logic-tests
         run: cargo test --locked --workspace --exclude embedder-macos --exclude raster

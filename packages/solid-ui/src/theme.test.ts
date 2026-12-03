@@ -30,21 +30,21 @@ assert.equal(contrast.color.accent, "#FFFFFF");
 assert.equal(contrast.color.surface, "#000000");
 
 const bold = resolveTheme({ ...light, boldText: true }, "regular");
-assert.equal(bold.weight.body, 600);
-assert.equal(bold.weight.emphasis, 700);
+assert.equal(bold.typography.body.weight, 600);
+assert.equal(bold.typography.title.weight, 700);
 
 const scaled = resolveTheme({ ...light, textScale: 2 }, "regular");
-assert.equal(scaled.fontSize.body, 16);
+assert.equal(scaled.typography.body.size, 16);
 
 const comfortable = resolveTheme(light, "comfortable");
-assert.equal(comfortable.fontSize.title, 22);
+assert.equal(comfortable.typography.title.size, 22);
 assert.equal(comfortable.space.m, 8 * 1.1);
 assert.equal(resolveTheme(light, "compact").space.m, 8 * 0.9);
 assert.equal(resolveTheme(light, "regular").space.s, 4);
 
-assert.equal(minTarget("compact", "compact"), 32);
-assert.equal(minTarget("compact", "comfortable"), 48);
-assert.equal(minTarget("regular", "regular"), 44);
+assert.equal(minTarget("sm", "compact"), 32);
+assert.equal(minTarget("sm", "comfortable"), 48);
+assert.equal(minTarget("md", "regular"), 44);
 assert.equal(
   scaled.typography.body.size,
   resolveTheme(light, "regular").typography.body.size,
@@ -89,6 +89,6 @@ assert.equal(merged().color.text, "#14201A");
 assert.equal(merged().space.m, 8);
 const replaced = createTheme({ color: { ...merged().color, text: "#abcdef" } });
 assert.equal(replaced().color.text, "#abcdef");
-assert.equal(replaced().fontSize.body, 16);
+assert.equal(replaced().typography.body.size, 16);
 resetThemeForTests();
 console.log("theme.test.ts ok");

@@ -45,5 +45,6 @@ enabled = ["camera", "photos", "locationWhenInUse", "scheduleExactAlarm"]
 "@impasto/permissions" = "builtin"
 "@impasto/share" = "builtin"
 "@impasto/solid-renderer" = "builtin"
+"@impasto/solid-router" = "builtin"
 "@impasto/solid-ui" = "builtin"
 "@impasto/system-info" = "builtin"

@@ -155,6 +155,10 @@ pub trait Services: Send {
     }
     /// Placement from the most recently submitted frame for a specific surface.
     fn platform_views(&self, _surface: SurfaceId, _views: &[engine::tree::PlatformViewPlacement]) {}
+    /// Optional capability query for dynamic native composition views.
+    fn platform_view_capabilities_fn(&self) -> Option<engine::session::PlatformViewCapabilitiesFn> {
+        None
+    }
     /// The current surface is ready to receive window-specific output.
     fn surface_attached(&self, _surface: SurfaceId) {}
     /// Apply one keyboard update. Called on the render thread.

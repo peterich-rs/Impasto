@@ -21,8 +21,9 @@ pub use javascript::host::{IoEvent, PluginResult, PluginValue, module_not_linked
 pub use modules::{
     AssetReader, CancelToken, EventType, HostFuture, ImmediateExec, Invoke, Method, MethodExec,
     MethodTypes, Module, ModuleConfig, ModuleExports, ModuleRegistry, NativeExtension,
-    NativeResource, PromiseFn, ScriptExecution, Settle, Shared, StreamSendError, StreamSink,
-    SyncFn, Work, shared, shared_read, shared_write,
+    NativeResource, PlatformViewCapabilities, PlatformViewCapabilitiesFn, PromiseFn,
+    ScriptExecution, Settle, Shared, StreamSendError, StreamSink, SyncFn, Work, shared,
+    shared_read, shared_write,
 };
 
 /// Work required after running jobs and timers while Raster owns vsync.
@@ -162,6 +163,61 @@ pub struct FrameOutput {
     pub layout_report: Option<String>,
     /// Optional per-view recording work for the current UI frame.
     pub repaints: Option<crate::tree::FrameRepaintBatch>,
+}
+
+/// A node subscription to the result of the image source it currently displays.
+#[derive(Clone, Debug)]
+pub struct ImageObservation {
+    pub node: crate::NodeId,
+    pub generation: u64,
+    pub source: Arc<str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageErrorCode {
+    Missing,
+    Network,
+    Decode,
+    TooLarge,
+    Unsupported,
+    Unauthorized,
+    Cancelled,
+    Provider,
+}
+
+impl ImageErrorCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Network => "network",
+            Self::Decode => "decode",
+            Self::TooLarge => "too-large",
+            Self::Unsupported => "unsupported",
+            Self::Unauthorized => "unauthorized",
+            Self::Cancelled => "cancelled",
+            Self::Provider => "provider",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageCacheScope {
+    Memory,
+    Disk,
+    All,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageLoadStatus {
+    Loaded {
+        width: u32,
+        height: u32,
+    },
+    Missing,
+    Failed {
+        code: ImageErrorCode,
+        message: String,
+    },
 }
 
 impl FrameOutput {
@@ -392,6 +448,26 @@ pub trait Session {
     fn take_reloads(&mut self) -> Vec<String> {
         Vec::new()
     }
+    fn take_image_prefetches(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    fn take_image_prefetch_cancels(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    fn take_image_cache_clears(&mut self) -> Vec<ImageCacheScope> {
+        Vec::new()
+    }
+    fn image_observations(&self) -> Vec<ImageObservation> {
+        Vec::new()
+    }
+    fn image_status(&mut self, _observation: ImageObservation, _status: ImageLoadStatus) {}
+    fn image_prefetch_done(
+        &mut self,
+        _source: Arc<str>,
+        _status: Result<(), (ImageErrorCode, String)>,
+    ) {
+    }
+    fn image_cache_cleared(&mut self, _scope: ImageCacheScope) {}
     /// Resolves one host IO completion. Called on the render thread.
     fn io_event(&mut self, _event: IoEvent) {}
 

@@ -8,6 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::{CancelToken, ExternalTexture, FrameGeometry, Subscription};
 
+/// Maximum compressed size of a plugin-provided image.
+pub const MAX_ENCODED_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
 pub struct ImageRequest {
     pub uri: Arc<str>,
     pub target_pixels: Option<[u32; 2]>,

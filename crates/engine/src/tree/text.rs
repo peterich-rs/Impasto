@@ -41,6 +41,29 @@ pub struct TextLink {
     pub id: u32,
 }
 
+/// Associates a logical child with a U+FFFC object in a paragraph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineAnchor {
+    pub node: NodeId,
+    pub utf16_index: u32,
+    pub align: crate::text::InlineAlign,
+    pub alt_text: String,
+}
+
+fn utf16_byte(text: &str, unit: u32) -> Option<usize> {
+    let mut offset = 0;
+    for (index, ch) in text.char_indices() {
+        if offset == unit {
+            return Some(index);
+        }
+        offset += if ch.len_utf16() == 1 { 1 } else { 2 };
+        if offset > unit {
+            return None;
+        }
+    }
+    (offset == unit).then_some(text.len())
+}
+
 impl Tree {
     pub fn is_text(&self, id: NodeId) -> Result<bool, Error> {
         Ok(self.node(id)?.kind == Kind::Text)
@@ -96,6 +119,136 @@ impl Tree {
         self.mark_semantics_text(id);
         self.queue_text_measure(id);
         Ok(())
+    }
+
+    /// Sets the inline objects associated with existing logical children.
+    pub fn set_text_inline_boxes(
+        &mut self,
+        id: NodeId,
+        mut anchors: Vec<InlineAnchor>,
+    ) -> Result<(), Error> {
+        let text = self.node(id)?.text().ok_or(Error::NotText)?;
+        if text.editor.is_some() && !anchors.is_empty() {
+            return Err(Error::WrongKind);
+        }
+        anchors.sort_by_key(|anchor| anchor.utf16_index);
+        let mut nodes = std::collections::HashSet::new();
+        let mut previous = None;
+        for anchor in &anchors {
+            if self.node(anchor.node)?.parent != Some(id) {
+                return Err(Error::NotAChild);
+            }
+            if previous == Some(anchor.utf16_index)
+                || !nodes.insert(anchor.node)
+                || !utf16_byte(&text.utf8, anchor.utf16_index)
+                    .and_then(|index| text.utf8.get(index..))
+                    .is_some_and(|tail| tail.starts_with('\u{fffc}'))
+            {
+                return Err(Error::BadNumber);
+            }
+            previous = Some(anchor.utf16_index);
+        }
+        if text.inline_anchors.as_ref() == anchors {
+            return Ok(());
+        }
+        self.node_mut(id)?
+            .text_mut()
+            .ok_or(Error::NotText)?
+            .inline_anchors = anchors.into();
+        self.refresh_inline_layout(id)?;
+        self.mark_semantics_text(id);
+        self.touch_measure(id)
+    }
+
+    pub(super) fn refresh_inline_layout(&mut self, id: NodeId) -> Result<(), Error> {
+        let node = self.node(id)?;
+        let Some(paragraph) = node.taffy else {
+            return Ok(());
+        };
+        let text = node.text().ok_or(Error::NotText)?;
+        let children = text
+            .inline_anchors
+            .iter()
+            .filter_map(|anchor| {
+                let child = self.get(anchor.node)?;
+                let byte_index = utf16_byte(&text.utf8, anchor.utf16_index)?;
+                if child.parent != Some(id) || !text.utf8.get(byte_index..)?.starts_with('\u{fffc}')
+                {
+                    return None;
+                }
+                Some((
+                    child.taffy?,
+                    crate::text::InlineBoxKey {
+                        id: anchor.node.to_raw(),
+                        byte_index,
+                        align: anchor.align,
+                        width_bits: 0,
+                        height_bits: 0,
+                        baseline_bits: None,
+                    },
+                ))
+            })
+            .collect();
+        self.taffy.set_inline(paragraph, children);
+        Ok(())
+    }
+
+    /// Copies a UTF-16 range, replacing inline objects with their alternative text.
+    pub fn text_plain_copy(&self, id: NodeId, start: u32, end: u32) -> Result<String, Error> {
+        let text = self.node(id)?.text().ok_or(Error::NotText)?;
+        let length = crate::text::utf16_len(&text.utf8);
+        let start = start.min(length);
+        let end = end.min(length);
+        let (start, end) = (start.min(end), start.max(end));
+        if start == end {
+            return Ok(String::new());
+        }
+        let start_byte = utf16_byte(&text.utf8, start)
+            .or_else(|| utf16_byte(&text.utf8, start.saturating_sub(1)))
+            .ok_or(Error::BadNumber)?;
+        let end_byte = utf16_byte(&text.utf8, end)
+            .or_else(|| utf16_byte(&text.utf8, end.saturating_add(1)))
+            .ok_or(Error::BadNumber)?;
+        let mut copy = String::new();
+        let mut cursor = start_byte;
+        for anchor in text.inline_anchors.iter().filter(|anchor| {
+            (start..end).contains(&anchor.utf16_index)
+                && self
+                    .get(anchor.node)
+                    .is_some_and(|node| node.parent == Some(id))
+        }) {
+            if let Some(index) = utf16_byte(&text.utf8, anchor.utf16_index)
+                && text
+                    .utf8
+                    .get(index..end_byte)
+                    .is_some_and(|tail| tail.starts_with('\u{fffc}'))
+            {
+                copy.push_str(&text.utf8[cursor..index]);
+                copy.push_str(&anchor.alt_text);
+                cursor = index + '\u{fffc}'.len_utf8();
+            }
+        }
+        copy.push_str(&text.utf8[cursor..end_byte]);
+        Ok(copy)
+    }
+
+    /// Returns the paragraph length in UTF-16 code units, including inline objects.
+    pub fn text_len(&self, id: NodeId) -> Result<u32, Error> {
+        Ok(crate::text::utf16_len(
+            &self.node(id)?.text().ok_or(Error::NotText)?.utf8,
+        ))
+    }
+
+    /// Steps to a grapheme boundary in the paragraph's UTF-16 text.
+    pub fn text_grapheme_step(&self, id: NodeId, unit: u32, forward: bool) -> Result<u32, Error> {
+        let text = &self.node(id)?.text().ok_or(Error::NotText)?.utf8;
+        let index = crate::text::grapheme_index(text, unit);
+        let next = if forward {
+            index.saturating_add(1)
+        } else {
+            index.saturating_sub(1)
+        };
+        Ok(crate::text::grapheme_unit(text, next))
     }
 
     pub fn set_font_size(&mut self, id: NodeId, font_size: f32) -> Result<(), Error> {
@@ -167,6 +320,13 @@ impl Tree {
             }
             RunDirty::Measure => {
                 self.mark_semantics_text(id);
+                if self
+                    .node(id)?
+                    .text()
+                    .is_some_and(|text| !text.inline_anchors.is_empty())
+                {
+                    self.refresh_inline_layout(id)?;
+                }
                 self.touch_measure(id)
             }
         }
@@ -423,31 +583,7 @@ impl Tree {
             return Ok(Vec::new());
         }
         let key = self.text_key(id)?;
-        let metrics = self.shaper.metrics(&key);
-        let lines = &metrics.lines;
-        let mut rects = Vec::new();
-        for line in lines.iter() {
-            let from = start.max(line.start);
-            let to = end.min(line.end);
-            if from >= to {
-                continue;
-            }
-            let left = self
-                .shaper
-                .caret_at_unit(&key, from, crate::text::Affinity::Downstream);
-            let right = self
-                .shaper
-                .caret_at_unit(&key, to, crate::text::Affinity::Upstream);
-            let x = left.x.min(right.x);
-            let w = (left.x - right.x).abs().max(1.0);
-            rects.push(Rect {
-                x,
-                y: line.y,
-                w,
-                h: line.h,
-            });
-        }
-        Ok(rects)
+        Ok(self.shaper.selection_rects(&key, start, end))
     }
 
     pub(super) fn editor_lines(&mut self, id: NodeId) -> Vec<crate::text::TextLine> {
@@ -539,11 +675,59 @@ impl Tree {
     /// relative to the paragraph origin.
     pub fn caret_at(&mut self, id: NodeId, x: f32, y: f32) -> Result<crate::text::Caret, Error> {
         let (local_x, local_y) = self.scene_to_layout(id, x, y).ok_or(Error::BadNumber)?;
-        let (abs_x, abs_y) = self.layout_point(id)?;
+        let (abs_x, abs_y) = self.text_origin(id)?;
         let key = self.text_key(id)?;
         Ok(self
             .shaper
             .caret_at_point(&key, local_x - abs_x, local_y - abs_y))
+    }
+
+    /// Absolute layout point of the paragraph's content origin.
+    pub fn text_origin(&self, id: NodeId) -> Result<(f32, f32), Error> {
+        let (x, y) = self.layout_point(id)?;
+        let node = self.node(id)?;
+        Ok((x + node.content_x, y + node.content_y))
+    }
+
+    /// A caret rectangle projected through the paragraph's scroll and transform chain.
+    pub fn caret_scene_rect(
+        &mut self,
+        id: NodeId,
+        unit: u32,
+        upstream: bool,
+    ) -> Result<Rect, Error> {
+        let affinity = if upstream {
+            crate::text::Affinity::Upstream
+        } else {
+            crate::text::Affinity::Downstream
+        };
+        let caret = self.caret_for(id, unit, affinity)?;
+        let (x, y) = self.text_origin(id)?;
+        let (x, y) = (x + caret.x, y + caret.y);
+        let (mut left, mut top, mut right, mut bottom) = (
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        );
+        for (x, y) in [
+            (x, y),
+            (x + caret.w, y),
+            (x, y + caret.h),
+            (x + caret.w, y + caret.h),
+        ] {
+            let (sx, sy) = self.layout_to_scene(id, x, y).ok_or(Error::BadNumber)?;
+            left = left.min(sx);
+            top = top.min(sy);
+            right = right.max(sx);
+            bottom = bottom.max(sy);
+        }
+        Ok(Rect {
+            x: left,
+            y: top,
+            w: right - left,
+            h: bottom - top,
+        })
     }
 
     /// Caret rectangle for a UTF-16 index in a text node.
@@ -566,14 +750,17 @@ impl Tree {
             (
                 node.content_w,
                 node.content_h,
-                node.layout_flags.contains(LayoutFlags::HIDDEN),
+                node.layout_flags
+                    .intersects(LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN),
                 node.parent,
             )
         };
         let rtl = self.layout_direction_rtl(id)?;
         while let Some(parent) = cursor {
             let parent_node = self.get(parent)?;
-            hidden |= parent_node.layout_flags.contains(LayoutFlags::HIDDEN);
+            hidden |= parent_node
+                .layout_flags
+                .intersects(LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN);
             cursor = parent_node.parent;
         }
         Some(crate::canvas::CanvasSurface {
@@ -638,13 +825,19 @@ impl Tree {
     pub(super) fn text_key(&self, id: NodeId) -> Result<crate::text::MetricsKey, Error> {
         let node = live_node(&self.slots, id)?;
         let text = node.text().ok_or(Error::NotText)?;
-        Ok(crate::text::metrics_key(
+        let mut key = crate::text::metrics_key(
             Arc::clone(&text.utf8),
             Arc::clone(&text.style),
             text.spans.as_ref(),
             text.font_size * self.text_scale,
             text.max_width.get(),
-        ))
+        );
+        if !text.inline_anchors.is_empty()
+            && let Some(taffy) = node.taffy
+        {
+            key.inline_boxes = self.taffy.inline_metrics(taffy);
+        }
+        Ok(key)
     }
 
     /// Registers a face for later measurement and drawing. The window's font

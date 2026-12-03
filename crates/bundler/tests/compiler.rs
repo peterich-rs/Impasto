@@ -153,7 +153,11 @@ fn pools_read_only_style_bindings_and_keeps_mutated_objects_live() -> Result<(),
     assert!(compiled.code.contains("void palette"), "{}", compiled.code);
     assert!(compiled.code.contains("void spacing"), "{}", compiled.code);
     assert!(!compiled.code.contains("void mutable"), "{}", compiled.code);
-    assert!(compiled.code.contains("bindTextValue"), "{}", compiled.code);
+    assert!(
+        compiled.code.contains("bindTextChildren"),
+        "{}",
+        compiled.code
+    );
     assert!(!compiled.code.contains(".memo") && !compiled.code.contains("createComponent"));
     Ok(())
 }

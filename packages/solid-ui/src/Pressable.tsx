@@ -1,5 +1,5 @@
 import { View as HostView } from "@impasto/solid-renderer/host";
-import { createSignal } from "solid-js";
+import { createSignal, untrack } from "solid-js";
 import {
   scene,
   type NodeHandle,
@@ -24,7 +24,8 @@ export function PressableRoot(
   const blocked = () => !!props.disabled;
   const [hovered, setHovered] = createSignal(false);
   const [visible, setVisible] = createSignal(false);
-  const [observes, observe] = createSignal(false);
+  const [observesChildren, setObservesChildren] = createSignal(false);
+  const observes = () => typeof props.style === "function" || observesChildren();
   const state: PressableState = {
     get hovered() {
       return hovered();
@@ -44,7 +45,7 @@ export function PressableRoot(
   };
   const content = () => {
     const children = props.children;
-    observe(typeof children === "function" && children.length > 0);
+    setObservesChildren(typeof children === "function" && children.length > 0);
     return typeof children === "function" ? children(state) : children;
   };
   const press = bindPressable({
@@ -59,21 +60,26 @@ export function PressableRoot(
     onActivate: (event) => props.onClick?.(event),
     events: props,
   });
-  return (
-    <HostView
-      ref={(handle) => {
-        if (handle === null) return;
+  function mount(handle: NodeHandle | null): void {
+        if (handle === null) {
+          props.ref?.(null);
+          return;
+        }
         node = handle;
         bindViewEvents(handle, props, press, observes, setHovered);
         const box: ViewProps = {
           get ref() {
             return props.ref;
           },
+          get focusGroup() {
+            return props.focusGroup;
+          },
           get role() {
             return props.role ?? Role.Button;
           },
           get style() {
-            return props.style;
+            const style = props.style;
+            return typeof style === "function" ? style(state) : style;
           },
           get class() {
             return props.class;
@@ -92,9 +98,8 @@ export function PressableRoot(
           },
         };
         bindBox(handle, box, () => props.componentStyle, blocked);
-      }}
-    >
-      {content()}
-    </HostView>
-  );
+  }
+  const asChild = untrack(() => props.asChild);
+  if (asChild) return asChild({ ref: mount, handlers: press, get children() { return content(); } });
+  return <HostView ref={mount}>{content()}</HostView>;
 }

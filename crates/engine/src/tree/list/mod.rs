@@ -11,7 +11,7 @@ mod set;
 mod window;
 
 pub use diff::ListOp;
-pub use driver::{Chrome, ListItem, ListNodes};
+pub use driver::{Chrome, ListAlign, ListAxis, ListConfigError, ListItem, ListLayout, ListNodes};
 pub use set::{DriverEvent, DriverId, DriverSet, ScrollConfig};
 pub(crate) use window::pull_delta;
 

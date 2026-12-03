@@ -960,6 +960,20 @@ fn paint_binding(host: &Host, ctx: &Ctx<'_>, index: u32, generation: u32) {
     }
 }
 
+pub(in crate::js::player) fn compositor_observer(
+    inner: &Inner,
+    tree: &crate::tree::Tree,
+) -> Option<NodeId> {
+    inner
+        .canvas
+        .borrow()
+        .bindings
+        .iter()
+        .filter(|binding| binding.alive && binding.defer_when_offscreen)
+        .map(|binding| NodeId::from_raw(binding.node))
+        .find(|&node| tree.observes_compositor_motion(node))
+}
+
 /// Run invalidated screen canvases. A paused or closed session does not paint.
 pub(in crate::js::player) fn paint(host: &Host) -> CanvasStats {
     if host.paused.get() || host.inner().paused.get() || host.inner().canvas.borrow().closed {

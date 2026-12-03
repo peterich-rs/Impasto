@@ -16,9 +16,9 @@ test("live quotes publish again after an interrupted market tick", async () => {
   const interruption = new Error("interrupted market tick");
   let interrupted = false;
   let attempts = 0;
-  const observe = <Args extends unknown[]>(run: (...args: Args) => void, args: Args) => () => {
+  const observe = (run: () => void) => () => {
     try {
-      run(...args);
+      run();
     } catch (error) {
       if (error !== interruption) throw error;
       interrupted = true;
@@ -26,8 +26,8 @@ test("live quotes publish again after an interrupted market tick", async () => {
   };
   // The headless driver rejects uncaught timer errors. Observe the injected
   // fault outside the provider so the scheduler can run the following turn.
-  globalThis.setTimeout = (run, delay, ...args) => timeout(observe(run, args), delay);
-  globalThis.setInterval = (run, delay, ...args) => interval(observe(run, args), delay);
+  globalThis.setTimeout = (run, delay, ...args) => timeout(typeof run === "function" ? observe(() => run(...args)) : run, delay);
+  globalThis.setInterval = (run, delay, ...args) => interval(typeof run === "function" ? observe(() => run(...args)) : run, delay);
   engine.step = (dt) => {
     if (++attempts === 1) throw interruption;
     return step.call(engine, dt);

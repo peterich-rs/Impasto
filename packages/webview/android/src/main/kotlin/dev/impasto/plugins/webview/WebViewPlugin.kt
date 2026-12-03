@@ -295,7 +295,10 @@ object WebViewPlugin {
                             )
                     }
                 }
-            registered = host.view.registerPlatformView(kind, PlatformViewFactory { view })
+            registered = host.view.registerPlatformView(kind, object : PlatformViewFactory {
+                override fun create(context: android.content.Context) = view
+                override fun prefersSceneCompositing() = options.text("androidComposition") == "scene"
+            })
             check(registered)
             options.text("initialUrl")?.let { if (accept(it)) view.loadUrl(it) }
         }

@@ -11,13 +11,13 @@ use sha2::{Digest as _, Sha256};
 
 use super::cargo::local_dependencies;
 use super::resolution::{resolve, validate_specifier};
-use super::{Descriptor, Manifest, NativeBuild, SCRIPT_ABI, path_literal, write};
+use super::{BuildIdentity, Descriptor, Manifest, NativeBuild, SCRIPT_ABI, path_literal, write};
 use crate::{app::App, toolchain};
 
 pub fn prepare(app: &App, target: &str, verbose: bool) -> Result<NativeBuild> {
     let mut resolved = resolve(app, target)?;
     let framework = toolchain::framework()?;
-    let glue = app.root.join(".impasto");
+    let glue = app.generated_dir();
     let workspace = glue.join("cargo");
     let registry = workspace.join(format!("registry-{target}"));
     let entry = workspace.join(format!("entry-{target}"));
@@ -38,7 +38,7 @@ pub fn prepare(app: &App, target: &str, verbose: bool) -> Result<NativeBuild> {
     let registry_name = format!("impasto-registry-{target}");
     use std::hash::{Hash as _, Hasher as _};
     let mut hash = std::hash::DefaultHasher::new();
-    (app.root.as_path(), target).hash(&mut hash);
+    (app.root.as_path(), app.flavor.as_deref(), target).hash(&mut hash);
     let descriptor_bin = format!("impasto-descriptors-{:016x}", hash.finish());
     let package = format!("impasto-app-{target}");
     let framework_manifest: toml::Value =
@@ -67,7 +67,7 @@ pub fn prepare(app: &App, target: &str, verbose: bool) -> Result<NativeBuild> {
     for (path, _) in &resolved.crates {
         crate::local_registry::check_registry_dependencies(path, &sources)?;
     }
-    let patches = crate::local_registry::configure(&app.root, &workspace, &sources, &framework)?;
+    let patches = crate::local_registry::configure(app, &workspace, &sources, &framework)?;
     let signature = {
         let mut hasher = std::hash::DefaultHasher::new();
         sources.hash(&mut hasher);
@@ -160,7 +160,15 @@ pub fn prepare(app: &App, target: &str, verbose: bool) -> Result<NativeBuild> {
         &workspace.join("Cargo.toml"),
         &format!("[workspace]\nresolver = \"3\"\nmembers = {members:?}\n{profiles}\n{patches}"),
     )?;
-    let watch_roots = local_dependencies(&workspace, &framework, &resolved, target)?;
+    let watch_roots = validate_plugin_dependencies(
+        &workspace,
+        &registry,
+        &registry_name,
+        &framework,
+        &resolved,
+        target,
+        &patches,
+    )?;
     let mut modules = export_descriptors(
         &workspace,
         &framework,
@@ -196,6 +204,7 @@ pub fn prepare(app: &App, target: &str, verbose: bool) -> Result<NativeBuild> {
         schema_version: 1,
         script_abi: SCRIPT_ABI,
         platform: target.into(),
+        build_identity: BuildIdentity::for_app(app, target),
         modules,
         types,
         entries: resolved.entries,
@@ -206,7 +215,7 @@ pub fn prepare(app: &App, target: &str, verbose: bool) -> Result<NativeBuild> {
     };
     write_runtime_exports(&registry, &data.modules)?;
     write(&manifest, &serde_json::to_string(&data)?)?;
-    crate::sync::typescript(&app.root, &framework, &data.entries, &data.types)?;
+    crate::sync::typescript(app, &framework, &data.entries, &data.types)?;
     Ok(NativeBuild {
         workspace,
         package,
@@ -215,6 +224,33 @@ pub fn prepare(app: &App, target: &str, verbose: bool) -> Result<NativeBuild> {
         native_exports: String::new(),
         _lock: lock,
     })
+}
+
+// Cargo unifies features across workspace members in metadata. Resolve the
+// registry as a dependency so app-entry's runtime features do not leak into
+// the plugin graph, including through the SDK's pure-std JavaScript contract.
+fn validate_plugin_dependencies(
+    workspace: &Path,
+    registry: &Path,
+    registry_name: &str,
+    framework: &Path,
+    resolved: &super::Resolved,
+    target: &str,
+    patches: &str,
+) -> Result<Vec<PathBuf>> {
+    let validation = tempfile::tempdir_in(workspace)?;
+    let root = validation.path();
+    fs::create_dir(root.join("src"))?;
+    fs::write(root.join("src/lib.rs"), "")?;
+    fs::copy(workspace.join("Cargo.lock"), root.join("Cargo.lock"))?;
+    let registry = path_literal(registry)?;
+    write(
+        &root.join("Cargo.toml"),
+        &format!(
+            "[workspace]\nresolver = \"3\"\n[package]\nname = \"impasto-plugin-validation\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n[dependencies]\nplugins = {{ package = {registry_name:?}, path = {registry} }}\n{patches}"
+        ),
+    )?;
+    local_dependencies(workspace, root, framework, resolved, target)
 }
 
 fn export_descriptors(

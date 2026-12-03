@@ -602,16 +602,16 @@ pub(super) fn write_style_origins(
                 out.push(',');
             }
             let _ = write!(out, "\"{}\":\"", key.name());
-            let text = match value {
-                crate::style::WinningDeclaration::Value(value) => {
+            let text = match &value.declaration {
+                crate::style::Declaration::Set(value) => {
                     let debug = format!("{value:?}");
                     debug
                         .split_once('(')
                         .and_then(|(_, value)| value.strip_suffix(')'))
                         .map_or(debug.clone(), str::to_owned)
                 }
-                crate::style::WinningDeclaration::Initial => "Initial".to_owned(),
-                crate::style::WinningDeclaration::Inherit => "Inherit".to_owned(),
+                crate::style::Declaration::Reset(_) => "Initial".to_owned(),
+                crate::style::Declaration::Inherit(_) => "Inherit".to_owned(),
             };
             push_escaped(out, &text);
             out.push('"');

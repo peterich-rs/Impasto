@@ -1,7 +1,7 @@
 //! Dispatches platform commands and coordinates the UI and raster owners.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -866,12 +866,13 @@ fn run_boot(
             inbox.post(Command::ImageSchemeChanged(scheme.to_owned()));
         }
     });
-    let load_image = image_loader::new(
+    let (load_image, image_service) = image_loader::new(
         registry.clone(),
         Arc::clone(&boot.decoder),
         Arc::downgrade(inbox),
         Arc::clone(&upload),
         telemetry.clone(),
+        boot.plugin_services.paths.cache_dir().ok(),
     )?;
     let startup_capture = trace_path.zip(telemetry.clone()).and_then(|(path, hub)| {
         let id = hub.start_trace(path.into(), true)?;
@@ -886,6 +887,7 @@ fn run_boot(
         RenderLinks {
             registry,
             load_image,
+            image_service,
             upload,
             telemetry,
             enable_gpu_timing,
@@ -914,6 +916,12 @@ struct Installed {
     scale: f32,
 }
 
+struct PendingCacheClear {
+    scope: engine::session::ImageCacheScope,
+    memory_done: bool,
+    disk_done: bool,
+}
+
 pub(crate) struct UiHost {
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     overlay_owner: Option<u64>,
@@ -937,6 +945,10 @@ pub(crate) struct UiHost {
     _window: Arc<Poster>,
     latest: Option<Arc<engine::scene::LayerTree>>,
     image_requirements: Arc<[(Arc<str>, bool)]>,
+    image_observations: HashSet<(engine::NodeId, u64)>,
+    image_status_dirty: bool,
+    next_cache_clear_id: u64,
+    pending_cache_clears: BTreeMap<u64, PendingCacheClear>,
     aliases: Arc<Mutex<images::AliasIndex>>,
     input: Input,
     scheduler: FrameScheduler,
@@ -957,6 +969,7 @@ pub(crate) struct UiHost {
     telemetry: Option<Arc<TelemetryHub>>,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     _remote: Option<crate::diagnostics::remote::Server>,
+    image_service: Option<Arc<image_loader::ImageService>>,
     gpu_poll: bool,
     semantics: Option<crate::semantics::Projection>,
     semantics_enabled: bool,
@@ -1122,6 +1135,7 @@ impl FramePipeline {
 struct RenderLinks {
     registry: impasto::image::ImageRegistry,
     load_image: ImageLoader,
+    image_service: Arc<image_loader::ImageService>,
     telemetry: Option<Arc<TelemetryHub>>,
     enable_gpu_timing: bool,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
@@ -1317,6 +1331,7 @@ fn open_ui(
             let decoder = Arc::clone(&boot.decoder);
             move |relative, limit| decoder.read_packaged_asset(relative, limit)
         })),
+        platform_view_capabilities: services.borrow().platform_view_capabilities_fn(),
         script_execution: if runners.ui.queue_id() == runners.platform.queue_id()
             && boot.platform_runner.is_some()
         {
@@ -1397,6 +1412,10 @@ fn open_ui(
         latest: None,
         aliases,
         image_requirements: Arc::default(),
+        image_observations: HashSet::new(),
+        image_status_dirty: false,
+        next_cache_clear_id: 0,
+        pending_cache_clears: BTreeMap::new(),
         input: Input::new(),
         scheduler: FrameScheduler::new(),
         vsync: boot.vsync,
@@ -1426,6 +1445,7 @@ fn open_ui(
         telemetry: links.telemetry,
         #[cfg(any(debug_assertions, feature = "devtools-server"))]
         _remote: links.remote,
+        image_service: Some(links.image_service),
         gpu_poll: false,
         semantics: None,
         semantics_enabled: false,
@@ -1724,6 +1744,9 @@ fn dispatch_command(
         command @ (Command::Invalidate
         | Command::MemoryWarning
         | Command::ImageReady(_)
+        | Command::AnimationFrame { .. }
+        | Command::PrefetchReady { .. }
+        | Command::DiskCacheCleared(..)
         | Command::ExternalTexture { .. }
         | Command::ExternalTextureRejected
         | Command::ExternalTextureGeometry { .. }

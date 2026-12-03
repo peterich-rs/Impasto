@@ -317,6 +317,7 @@ fn frame_slabs_survive_growing_between_slices() {
                         format,
                         [12, 12],
                         None,
+                        None,
                     )?
                     .finish(),
             );
@@ -1249,6 +1250,8 @@ fn scrolling_picture_reuses_rect_image_and_glyph_geometry() {
                 h: 8.0,
                 source: Arc::from("icon"),
                 mode: ContentMode::Fill,
+                natural_size: None,
+                tint: None,
                 required: true,
             },
             bench_text(&mut shaper, Arc::from("Scroll"), 14.0, 48.0, false),
@@ -1265,6 +1268,7 @@ fn scrolling_picture_reuses_rect_image_and_glyph_geometry() {
     let size = PixelSize::new(72, 42);
     let resolve = |_: &str| {
         Some(ImagePixels {
+            original_size: None,
             geometry: Default::default(),
             width: 1,
             height: 1,
@@ -1312,6 +1316,8 @@ fn image_runs_preserve_source_order_and_filtering() {
                 h: 8.0,
                 source: Arc::from(*source),
                 mode: ContentMode::Fill,
+                natural_size: None,
+                tint: None,
                 required: true,
             })
             .collect::<Vec<_>>(),
@@ -1320,6 +1326,7 @@ fn image_runs_preserve_source_order_and_filtering() {
         .submit_layers(&scene, 1.0, |source| {
             let (_, rgba) = images.iter().find(|(name, _)| *name == source)?;
             Some(ImagePixels {
+                original_size: None,
                 geometry: Default::default(),
                 width: 1,
                 height: 1,

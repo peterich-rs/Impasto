@@ -124,6 +124,8 @@ pub(in crate::tests) fn image(
         h,
         source: source.into(),
         mode,
+        natural_size: None,
+        tint: None,
         required: true,
     }
 }

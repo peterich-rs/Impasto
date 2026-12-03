@@ -73,7 +73,7 @@ function QuoteHeader(props: { engine: QuoteEngine; data: StockSnapshot; time: st
     </Row>
     <Row style={{ alignItems: "center", gap: 10, height: 13 }}>
       <Label size={11} color={colors.dim}>{`L ${fmtPrice(quote().low)}`}</Label>
-      <Canvas style={{ height: 13, flex: 1, minWidth: 12 }} draw={(ctx, { width }) => {
+      <Canvas style={{ height: 13, flex: 1, minWidth: 12 }} deferWhenOffscreen={false} draw={(ctx, { width }) => {
         const q = quote();
         const share = (value: number) => q.high === q.low ? 0.5 : Math.max(0, Math.min(1, (value - q.low) / (q.high - q.low)));
         const x = (value: number) => 4 + Math.max(0, width - 8) * share(value);
@@ -225,7 +225,7 @@ export function StockPage(props: { router: Router; symbol: string; transitioning
   const { engine } = useQuotes();
   return <Column style={[filling, { backgroundColor: colors.bg }]}>
     <Row style={{ minHeight: 52, paddingLeft: 4, paddingRight: 8, alignItems: "center", gap: 4 }}>
-      <BackButton onClick={() => props.router.pop()} />
+      <BackButton onClick={() => void props.router.pop()} />
       <Label size={18} weight={600} style={{ flex: 1 }}>{code(props.symbol)}</Label>
       <Favorite symbol={props.symbol} />
       <ClockButton />

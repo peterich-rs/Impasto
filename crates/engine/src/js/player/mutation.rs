@@ -121,6 +121,10 @@ pub(super) fn mount_template(
 
 pub(super) enum Mutation {
     StyleEnvironment(Value),
+    NodeStyleEnvironment {
+        id: NodeId,
+        environment: Value,
+    },
     Create(Create),
     Insert {
         parent: NodeId,
@@ -156,6 +160,10 @@ pub(super) enum Mutation {
         id: NodeId,
         surface: crate::style::StyleSurface,
     },
+    InlineBoxes {
+        id: NodeId,
+        anchors: Vec<crate::tree::InlineAnchor>,
+    },
     TextRuns {
         id: NodeId,
         spans: Vec<TextSpan>,
@@ -183,6 +191,7 @@ pub(super) enum Mutation {
     DragClaim {
         id: NodeId,
         claim: DragClaim,
+        pointers: crate::input::PointerMask,
     },
     TextLimit {
         id: NodeId,
@@ -310,6 +319,9 @@ pub(super) fn apply(tree: &mut Tree, mutation: Mutation) -> Result<Applied, crat
     };
     match mutation {
         Mutation::StyleEnvironment(value) => super::environment::apply(tree, &value)?,
+        Mutation::NodeStyleEnvironment { id, environment } => {
+            super::environment::apply_node(tree, id, &environment)?
+        }
         Mutation::ClassSnapshot { id, text, list } => {
             if list {
                 tree.set_class_list(id, &text)?
@@ -385,6 +397,7 @@ pub(super) fn apply(tree: &mut Tree, mutation: Mutation) -> Result<Applied, crat
             }
         }
         Mutation::SetStyleSurface { id, surface } => tree.set_style_surface(id, surface)?,
+        Mutation::InlineBoxes { id, anchors } => tree.set_text_inline_boxes(id, anchors)?,
         Mutation::TextRuns { id, spans } => tree.set_text_spans(id, spans)?,
         Mutation::RepaintBoundary { id, enabled } => tree.set_repaint_boundary(id, enabled)?,
         Mutation::TransitionSnapshot { id, enabled } => {
@@ -395,7 +408,11 @@ pub(super) fn apply(tree: &mut Tree, mutation: Mutation) -> Result<Applied, crat
         Mutation::Focusable { id, enabled } => {
             applied.gestures = tree.set_focusable(id, enabled)?
         }
-        Mutation::DragClaim { id, claim } => tree.set_drag_claim(id, claim)?,
+        Mutation::DragClaim {
+            id,
+            claim,
+            pointers,
+        } => tree.set_drag_claim_for(id, claim, pointers)?,
         Mutation::TextLimit { id, limit } => tree.set_text_limit(id, limit)?,
         Mutation::ScrollOffset { id, x, y } => tree.set_scroll_offset(id, x, y)?,
         Mutation::ScrollAxis { id, axis } => tree.set_scroll_axis(id, axis)?,

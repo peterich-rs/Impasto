@@ -1,6 +1,6 @@
 import { untrack, createContext, createSignal, useContext } from "solid-js";
 import { scene, useNodeRect, type NodeHandle } from "@impasto/solid-renderer";
-import { View } from "../View.tsx";
+import { StyledView } from "../View.tsx";
 import type { ViewProps } from "../props.ts";
 import { Role } from "../semantics.ts";
 
@@ -46,22 +46,19 @@ function Root(
   };
   return (
     <Context value={state}>
-      <View
+      <StyledView
         {...props}
-        style={[
-          {
+        componentStyle={{
             flexDirection:
               state.orientation() === "horizontal" ? "row" : "column",
-          },
-          ...[props.style].flat(),
-        ]}
+          }}
         ref={(id) => {
           setNode(id);
           props.ref?.(id);
         }}
       >
         {props.children}
-      </View>
+      </StyledView>
     </Context>
   );
 }
@@ -70,20 +67,17 @@ function Pane(props: ViewProps & { side: "first" | "second" }) {
   const state = useContext(Context);
   if (!state) throw new Error("SplitPane.Pane requires SplitPane.Root");
   return (
-    <View
+    <StyledView
       {...props}
-      style={[
-        {
+      componentStyle={{
           minWidth: 0,
           minHeight: 0,
           flexBasis: 0,
           flexGrow: props.side === "first" ? state.ratio() : 1 - state.ratio(),
-        },
-        ...[props.style].flat(),
-      ]}
+        }}
     >
       {props.children}
-    </View>
+    </StyledView>
   );
 }
 
@@ -104,16 +98,13 @@ function Handle(
   let pointer: number | undefined;
   let last = 0;
   return (
-    <View
+    <StyledView
       {...props}
       role={Role.Separator}
       focusable
       group
       pointerEvents="box-only"
-      style={[
-        { flexShrink: 0, cursor: horizontal() ? "col-resize" : "row-resize" },
-        ...[props.style].flat(),
-      ]}
+      componentStyle={{ flexShrink: 0, cursor: horizontal() ? "col-resize" : "row-resize" }}
       onPointerDown={(event) => {
         if (pointer !== undefined || event.button !== 0) return;
         pointer = event.pointerId;
@@ -142,7 +133,7 @@ function Handle(
       }}
     >
       {props.children}
-    </View>
+    </StyledView>
   );
 }
 

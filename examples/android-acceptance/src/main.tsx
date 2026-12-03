@@ -57,8 +57,8 @@ export default function Main() {
   function openRecord(record: string) {
     const path = `/records/${record}`;
     if (router.stack().at(-1)?.path === path) return;
-    if (router.depth() > 1) router.replace(path);
-    else router.push(path);
+    if (router.depth() > 1) void router.replace(path);
+    else void router.push(path);
   }
 
   function Home() {
@@ -164,7 +164,7 @@ export default function Main() {
           }}
         >
           <Column style={page}>
-            <Button label="返回记录列表" style={{ ...button, alignSelf: "flex-start" }} onClick={() => router.pop()} />
+            <Button label="返回记录列表" style={{ ...button, alignSelf: "flex-start" }} onClick={() => void router.pop()} />
             <Text style={{ fontSize: 30, fontWeight: 600, color: ink }}>{`现场记录 ${record}`}</Text>
             <Field label="检查备注" placeholder="输入检查结果" value={note()} onChange={(next) => {
               setNote(next);

@@ -4,11 +4,11 @@ mod canvas;
 mod command;
 mod compositor_track;
 mod scroll;
-pub(crate) use scroll::linear_color_bytes;
 pub use scroll::{
     Extrapolate, PiecewiseColorMap, PiecewiseMap, ScrollBinding, ScrollCurve, ScrollSource,
     ScrollTargetProp, ScrollThreshold, ScrollValue,
 };
+pub(crate) use scroll::{linear_color_bytes, srgb_bytes_to_linear};
 mod corners;
 pub mod image;
 mod layer;
@@ -33,11 +33,12 @@ pub(crate) use compositor_track::{compositor_alpha, list_scroll_prediction};
 pub use corners::CornerShape;
 pub use image::ContentMode;
 pub use layer::{
-    Layer, LayerId, LayerKind, LayerTree, PaintSlot, Picture, PictureId, PictureUpdate,
-    SELF_PICTURE, SceneChanges, SceneDelta,
+    HiddenImageDemand, Layer, LayerId, LayerKind, LayerTree, PaintSlot, Picture, PictureId,
+    PictureUpdate, SELF_PICTURE, SceneChanges, SceneDelta,
 };
 pub use paint::{
-    BackdropMaterial, BlendMode, BoxShadow, ColorMatrix, ColorSpace, ColorStop, Gradient, Shadow,
+    BackdropMaterial, BlendMode, BoxShadow, ColorMatrix, ColorSpace, ColorStop, EdgeBorders,
+    Gradient, Shadow,
 };
 pub use shader::{
     BACKDROP_TEXTURE, MAX_SHADER_SOURCE_BYTES, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES,

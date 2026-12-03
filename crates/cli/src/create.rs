@@ -6,10 +6,15 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use std::{fmt::Write as _, fs, path::Path};
 
-const MAIN: &str = "import { boot } from \"@impasto/solid-renderer\";\nimport { View } from \"@impasto/solid-ui\";\n\nexport default function Main() {\n  return <View />;\n}\n\nboot(Main);\n";
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum TemplateKind {
+    Blank,
+    Tabs,
+}
+
 const TSCONFIG: &str = "{\n  \"extends\": \"./.impasto/tsconfig.generated.json\"\n}\n";
 
-pub fn create(name: &str, with_rust: bool) -> Result<()> {
+pub fn create(name: &str, with_rust: bool, template: TemplateKind) -> Result<()> {
     validate_name(name)?;
     let root = Path::new(name);
     if root.exists() {
@@ -17,14 +22,42 @@ pub fn create(name: &str, with_rust: bool) -> Result<()> {
     }
     fs::create_dir(root)?;
     fs::create_dir(root.join("src"))?;
+    fs::create_dir(root.join("tests"))?;
     fs::create_dir(root.join("assets"))?;
+    let (component, packages) = match template {
+        TemplateKind::Blank => (
+            include_str!("../templates/app/blank.tsx"),
+            &["@impasto/solid-renderer"][..],
+        ),
+        TemplateKind::Tabs => (
+            include_str!("../templates/app/tabs.tsx"),
+            &[
+                "@impasto/app",
+                "@impasto/solid-renderer",
+                "@impasto/solid-router",
+                "@impasto/solid-ui",
+            ][..],
+        ),
+    };
+    let mut dependencies = String::from("\n[dependencies]\n");
+    for package in packages {
+        writeln!(dependencies, "{package:?} = \"builtin\"")?;
+    }
     fs::write(
         root.join("app.toml"),
         format!(
-            "name = \"{name}\"\nversion = \"0.1.0\"\ntargets = [\"macos\", \"android\", \"ios\"]\n"
+            "name = \"{name}\"\nversion = \"0.1.0\"\ntargets = [\"macos\", \"android\", \"ios\"]\n{dependencies}"
         ),
     )?;
-    fs::write(root.join("src/main.tsx"), MAIN)?;
+    fs::write(
+        root.join("src/main.tsx"),
+        include_str!("../templates/app/main.tsx"),
+    )?;
+    fs::write(root.join("src/App.tsx"), component)?;
+    fs::write(
+        root.join("tests/app.test.tsx"),
+        include_str!("../templates/app/app.test.tsx"),
+    )?;
     let app = App::load(root)?;
     if with_rust {
         rust_crate(&app)?;
@@ -66,6 +99,7 @@ pub(crate) fn rust_crate(app: &App) -> Result<()> {
 }
 
 pub(crate) fn scaffold(app: &App) -> Result<()> {
+    let _lock = ios::lock_directory(&app.shared_generated_dir().join("scaffold"))?;
     let framework = toolchain::framework()?;
     write_new(
         &app.root.join(".gitignore"),
@@ -106,7 +140,7 @@ fn android(app: &App, framework: &Path) -> Result<()> {
     fs::write(
         build,
         format!(
-            "{script}\nval output = rootProject.file(\"../build/android/gradle\")\nsubprojects {{ layout.buildDirectory.set(output.resolve(name)) }}\n"
+            "{script}\nval output = rootProject.file(providers.gradleProperty(\"impastoGradleBuildDir\").getOrElse(\"../build/android/gradle\"))\nsubprojects {{ layout.buildDirectory.set(output.resolve(name)) }}\n"
         ),
     )?;
     copy_tree(&template.join("gradle"), &root.join("gradle"), &[])?;
@@ -118,48 +152,10 @@ fn android(app: &App, framework: &Path) -> Result<()> {
         &root.join("app/src/main/kotlin/dev/impasto/runner/MainActivity.kt"),
         include_str!("../templates/android/MainActivity.kt"),
     )?;
-    let mut permissions = String::new();
-    for permission in &app.android.permissions {
-        writeln!(
-            permissions,
-            "    <uses-permission android:name=\"{permission}\" />"
-        )?;
-    }
-    let mut filters = String::new();
-    for link in &app.android.deep_links {
-        let path = link
-            .path_prefix
-            .as_deref()
-            .map_or_else(String::new, |value| {
-                format!(
-                    " android:pathPrefix=\"{}\"",
-                    crate::build::escape_xml(value)
-                )
-            });
-        writeln!(
-            filters,
-            r#"            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="{}" android:host="{}"{path} />
-            </intent-filter>"#,
-            link.scheme, link.host
-        )?;
-    }
-    let manifest = fs::read_to_string(template.join("app/src/main/AndroidManifest.xml"))?
-        .replace(
-            "    <uses-permission android:name=\"android.permission.INTERNET\" />\n",
-            &permissions,
-        )
-        .replace(
-            "dev.impasto.host.ImpastoActivity",
-            "dev.impasto.runner.MainActivity",
-        )
-        .replace(
-            "        </activity>",
-            &format!("{filters}        </activity>"),
-        );
+    let manifest = fs::read_to_string(template.join("app/src/main/AndroidManifest.xml"))?.replace(
+        "    <uses-permission android:name=\"android.permission.INTERNET\" />\n",
+        "",
+    );
     write_new(&root.join("app/src/main/res/.gitkeep"), "")?;
     write_new(&root.join("app/src/main/AndroidManifest.xml"), &manifest)
 }
@@ -210,8 +206,7 @@ fn darwin(app: &App, platform: &str, framework: &Path) -> Result<()> {
         extra_groups.push_str(", A00000000000000000000021");
         extra_references.push_str(r#"
         A00000000000000000000021 = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Runner/Runner.entitlements; sourceTree = "<group>"; };"#);
-        let mut entries = String::from(
-            r#"
+        let entries = r#"
 <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
 <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
@@ -220,16 +215,8 @@ fn darwin(app: &App, platform: &str, framework: &Path) -> Result<()> {
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 <key>NSHighResolutionCapable</key><true/>
-"#,
-        );
-        for (key, value) in &app.macos.usage_descriptions {
-            writeln!(
-                entries,
-                "<key>{key}</key><string>{}</string>",
-                crate::build::escape_xml(value)
-            )?;
-        }
-        write_new(&runner.join("Info.plist"), &ios::plist_xml(&entries))?;
+"#;
+        write_new(&runner.join("Info.plist"), &ios::plist_xml(entries))?;
         let entitlements = app
             .macos
             .entitlements

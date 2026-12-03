@@ -1,6 +1,6 @@
 # DevTools and Profiling
 
-Impasto ships both a standalone macOS DevTools workbench (`examples/devtools-desktop`) and a cross-platform browser client, backed by a bounded telemetry ring, Perfetto trace export, and headless raster microbenchmarks.
+Impasto ships a standalone macOS DevTools workbench (`examples/devtools-desktop`), backed by a bounded telemetry ring, Perfetto trace export, and headless raster microbenchmarks.
 
 ## Launching DevTools
 
@@ -16,19 +16,7 @@ Or launch the client separately and attach to a running macOS, Android, or iOS d
 # Launch the macOS desktop workbench (auto-discovers local and USB sessions)
 impasto devtools
 impasto devtools --attach <PID|android:<serial>|ios:<UDID>>
-
-# Launch the legacy standalone HTML client in any browser (supported on Linux/macOS)
-impasto devtools --html --port 8765
-impasto devtools --html -d android --port 8765
-impasto devtools --html -d ios:<UDID> --port 8765
 ```
-
-Useful `impasto devtools` flags:
-
-- `--source-root <path> --editor vscode|cursor|zed`: resolve Inspector links to local source files
-- `--symbols build/app.sym`: symbolicate captured release JavaScript frames
-- `--compiler <wasm-dir>`: load the offline Wasm TSX compiler (`bundler.js` + `bundler_bg.wasm`)
-- `--local-port <port>`: pin the forwarded USB tunnel port (`adb forward` or `libusbmuxd` `iproxy`)
 
 You can also pass `IMPASTO_DEVTOOLS_PORT` and a 32–128 char hex `IMPASTO_DEVTOOLS_TOKEN` manually when launching a debug build (release builds omit the DevTools listener unless built with the `embedder/devtools-server` feature).
 
@@ -86,7 +74,11 @@ Impasto separates performance measurement into three tiers:
 | Tier | What It Measures | How to Run |
 |---|---|---|
 | **L1 Structural** | Deterministic draw calls, render passes, buffer/bind-group creations, upload bytes, layout & shaping counts | Automated assertions in `cargo test -p raster` and `just solid` |
-| **L2 Paired A/B** | Encoding, submission, and GPU pass p50/p95 deltas between two checkouts on the same machine | `python3 tools/bench-compare.py /path/to/base /path/to/head --rounds 5 --out /tmp/ab.json` |
+| **L2 Paired A/B** | Headless CPU encode p50/p95 and draw counts for matched full and partial redraw | `python3 tools/bench-compare.py --rounds 5 --out /tmp/ab.json` |
 | **L3 Device Traces** | Cold start, 120 Hz scroll cadence, input-to-present latency, and mobile thermals | `tools/android-frame-trace.sh` (Perfetto) on Android; Xcode Instruments on macOS/iOS |
 
-Run standalone release raster microbenchmarks with `just bench` (or `IMPASTO_BENCH_GPU=0 just bench` for CPU-only comparison). Each benchmark emits structured `IMPASTO_BENCH_JSON` lines with warmup/first-frame/p50/p95 metrics. Report hardware, OS version, refresh rate, DPR, and build mode alongside any performance measurements.
+The paired benchmark warms each path before timing 120 frames per round and alternates the encode order. Run it on a host with a working raster GPU. You can pass one or two checkout paths that contain the harness. The results measure CPU encoding and draw calls on a persistent headless target. Use device traces to measure GPU tile loads and window presentation.
+
+Window surfaces use full redraw. A persistent headless target can reuse the previous scene revision if the dirty rectangle covers at most 55% of the target and the scene supports direct output. A new or stale target, a format conversion, and effects with unverified sampling bounds require a full redraw. The frame record reports `partial_redraw` and `damage_area_pct` as the actual encoding decision and written percentage.
+
+Frames with a compositor block include the reason and any associated view IDs. The Frames inspector can highlight the blocking view or the related motion. A global frame callback links to the frame's JS & reactive tab.

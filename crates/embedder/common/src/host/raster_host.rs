@@ -148,6 +148,7 @@ pub(super) struct FrameSubmission {
     pub(super) tree: Option<Arc<engine::scene::LayerTree>>,
     pub(super) scene_delta: Option<engine::scene::SceneDelta>,
     pub(super) requirements: Arc<[(Arc<str>, bool)]>,
+    pub(super) image_observations: Vec<engine::session::ImageObservation>,
     pub(super) platform_views: Arc<[engine::tree::PlatformViewPlacement]>,
     pub(super) placements_changed: bool,
     pub(super) layers_changed: bool,
@@ -188,6 +189,10 @@ pub(super) struct RasterCompletion {
     pub(super) surface: Option<SurfaceId>,
     pub(super) retry_at: Option<i64>,
     pub(super) raster_work: Duration,
+    pub(super) image_results: Vec<(
+        engine::session::ImageObservation,
+        engine::session::ImageLoadStatus,
+    )>,
 }
 
 pub(super) fn raster_frame(
@@ -223,6 +228,11 @@ pub(super) fn raster_frame(
     if submission.telemetry.is_some() {
         output.gpu_pending = graphics.raster.borrow().gpu_timings_pending();
     }
+    let image_results = image_statuses(
+        graphics,
+        std::mem::take(&mut submission.image_observations),
+        submission.scale,
+    );
     drop(entered);
     drop(capture_frame);
     Ok(RasterCompletion {
@@ -231,7 +241,41 @@ pub(super) fn raster_frame(
         surface: graphics.surfaces.id(),
         retry_at: graphics.frame_retry_at,
         raster_work: raster_started.elapsed(),
+        image_results,
     })
+}
+
+pub(super) fn image_statuses(
+    graphics: &RasterHost,
+    observations: Vec<engine::session::ImageObservation>,
+    scale: f32,
+) -> Vec<(
+    engine::session::ImageObservation,
+    engine::session::ImageLoadStatus,
+)> {
+    use engine::session::ImageLoadStatus;
+    let bucket = images::scale_bucket(scale);
+    let aliases = lock(&graphics.aliases);
+    observations
+        .into_iter()
+        .filter_map(|observation| {
+            let target = aliases
+                .target(&observation.source)
+                .unwrap_or(&observation.source);
+            let external = graphics
+                .external_gpu
+                .get(target)
+                .and_then(|frame| frame.image.as_ref());
+            let status = external
+                .map(|image| {
+                    let [width, height] =
+                        images::display_pixel_size(image.geometry, [image.width, image.height]);
+                    ImageLoadStatus::Loaded { width, height }
+                })
+                .or_else(|| graphics.images.status(&observation.source, bucket));
+            status.map(|status| (observation, status))
+        })
+        .collect()
 }
 
 pub(super) fn drain_gpu(graphics: &mut RasterHost, hub: &TelemetryHub) -> bool {
@@ -346,15 +390,15 @@ pub(super) fn install_scene(
         .images
         .snapshot_requirements(&submission.requirements, images::scale_bucket(scale));
     let resolve = |source: &str| {
-        pixels
-            .iter()
-            .find(|(name, ..)| name == source)
-            .map(|(_, width, height, rgba, geometry)| raster::ImagePixels {
+        pixels.iter().find(|(name, ..)| name == source).map(
+            |(_, width, height, rgba, geometry, original_size)| raster::ImagePixels {
+                original_size: Some(*original_size),
                 geometry: *geometry,
                 width: *width,
                 height: *height,
                 rgba,
-            })
+            },
+        )
     };
     let submitted = graphics.raster.borrow_mut().submit_scene(
         Arc::clone(tree),

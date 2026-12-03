@@ -9,11 +9,27 @@ pub struct Insets {
     pub bottom: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyboardCurve {
+    Linear,
+    EaseInOut,
+    EaseIn,
+    EaseOut,
+    PlatformKeyboard,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyboardAnimation {
+    pub duration_ms: u32,
+    pub curve: KeyboardCurve,
+}
+
 /// Window metrics in scene points.
 ///
 /// `padding` is the always-on safe area. `view_insets` is the keyboard and other
-/// transient overlap. `inset_*` is the per-edge maximum of those two, which is
-/// the inset that platform hosts subtract from the viewport.
+/// transient overlap. `inset_*` is the per-edge maximum of those two. Root layout
+/// always uses the full `(0, 0, width, height)` edge-to-edge viewport.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Metrics {
     pub width: f32,
@@ -29,6 +45,7 @@ pub struct Metrics {
     pub system_gesture_insets: Insets,
     /// Local occlusion, for example an undocked keyboard.
     pub keyboard_occlusion: Option<Rect>,
+    pub keyboard_animation: Option<KeyboardAnimation>,
 }
 
 impl Metrics {
@@ -63,6 +80,7 @@ impl Metrics {
             view_insets,
             system_gesture_insets: Insets::default(),
             keyboard_occlusion: None,
+            keyboard_animation: None,
         }
     }
 }

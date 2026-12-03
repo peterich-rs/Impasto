@@ -58,6 +58,7 @@ pub struct HeadlessTarget {
     view: wgpu::TextureView,
     pixels: PixelSize,
     generation: u64,
+    revision: Option<u64>,
 }
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -106,39 +107,57 @@ impl Rasterizer {
         }
         let mut last = Status::SurfaceLost;
         for backend in self.backends() {
-            let instance = Gpu::instance(backend);
-            // SAFETY: the caller retains the native handle throughout all attempts.
-            let Ok(raw) = (unsafe { create_raw(&instance, handle) }) else {
-                continue;
+            let safe_modes: &[bool] = if backend == crate::RasterBackend::Vulkan {
+                &[false, true]
+            } else {
+                &[false]
             };
-            let gpu = match Gpu::request(
-                instance,
-                backend,
-                self.options,
-                Some(&raw),
-                self.pipeline_cache_dir.as_deref(),
-            ) {
-                Ok(gpu) => gpu,
-                Err(error) => {
-                    last = error;
-                    continue;
+            for &safe_mode in safe_modes {
+                let instance = Gpu::instance(backend);
+                // SAFETY: the caller retains the native handle throughout all attempts.
+                let Ok(raw) = (unsafe { create_raw(&instance, handle) }) else {
+                    break;
+                };
+                let gpu = match Gpu::request_with_mode(
+                    instance,
+                    backend,
+                    self.options,
+                    Some(&raw),
+                    self.pipeline_cache_dir.as_deref(),
+                    safe_mode,
+                ) {
+                    Ok(gpu) => gpu,
+                    Err(error) => {
+                        last = error;
+                        break;
+                    }
+                };
+                match (|| {
+                    let generation =
+                        crate::NEXT_DEVICE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let surface = configure(&gpu, generation, handle, raw, pixels)?;
+                    let mut device =
+                        Self::new_device(gpu, generation, Some(surface.config.format))?;
+                    device
+                        .compositor
+                        .prewarm_surface(&device.gpu, surface.config.format);
+                    Ok((surface, device))
+                })() {
+                    Ok((surface, device)) => {
+                        self.device = Some(device);
+                        return Ok(surface);
+                    }
+                    Err(error) => {
+                        last = error;
+                        if backend == crate::RasterBackend::Vulkan && !safe_mode {
+                            tracing::warn!(
+                                target: "impasto::gpu",
+                                ?error,
+                                "Vulkan surface/pipeline init failed; retrying in safe mode"
+                            );
+                        }
+                    }
                 }
-            };
-            match (|| {
-                let generation =
-                    crate::NEXT_DEVICE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let surface = configure(&gpu, generation, handle, raw, pixels)?;
-                let mut device = Self::new_device(gpu, generation, Some(surface.config.format))?;
-                device
-                    .compositor
-                    .prewarm_surface(&device.gpu, surface.config.format);
-                Ok((surface, device))
-            })() {
-                Ok((surface, device)) => {
-                    self.device = Some(device);
-                    return Ok(surface);
-                }
-                Err(error) => last = error,
             }
         }
         Err(last)
@@ -197,7 +216,7 @@ impl Rasterizer {
         let format = crate::compositor::OutputFormat::surface(&surface.config);
         let mut prepared = self
             .late_acquire
-            .then(|| self.prepare_surface_frame(format, pixels))
+            .then(|| self.prepare_surface_frame(format, pixels, None))
             .transpose()?;
         let state = self.device.as_mut().ok_or(Status::NotReady)?;
         let gpu = &state.gpu;
@@ -316,18 +335,30 @@ impl Rasterizer {
                 view,
                 pixels,
                 generation,
+                revision: None,
             });
         }
-        let view = slot
-            .as_ref()
-            .map(|target| target.view.clone())
-            .ok_or(Status::NotReady)?;
-        if late_acquire {
-            let prepared = self.prepare_surface_frame(format.into(), pixels)?;
-            self.submit_surface_frame(&view, prepared)
+        let target = slot.as_mut().ok_or(Status::NotReady)?;
+        let frame = self.frame.as_ref().ok_or(Status::NotReady)?;
+        let revision = frame.revision;
+        let damage = if target.revision == Some(frame.previous_revision)
+            && frame.damage.fraction(pixels) <= crate::PARTIAL_REDRAW_MAX_FRACTION
+            && frame.gpu_view_requests.is_empty()
+        {
+            frame.damage.to_u32_clamped(pixels)
         } else {
-            self.encode_and_submit(&view, format, pixels)
+            None
+        };
+        // An error can leave the attachment in an unknown state.
+        target.revision = None;
+        if late_acquire {
+            let prepared = self.prepare_surface_frame(format.into(), pixels, damage)?;
+            self.submit_surface_frame(&target.view, prepared)?;
+        } else {
+            self.encode_retained(&target.view, format, pixels, damage)?;
         }
+        target.revision = Some(revision);
+        Ok(())
     }
 
     /// Reads tightly packed straight-alpha sRGB RGBA pixels from a persistent offscreen target.
@@ -453,7 +484,7 @@ unsafe fn create_raw(
 ) -> Result<wgpu::Surface<'static>, Status> {
     // SAFETY: callers keep the native window and display alive through the resulting surface.
     unsafe { instance.create_surface_unsafe(handle.into_wgpu()) }.map_err(|error| {
-        tracing::debug!(target: "impasto::gpu", %error, "could not create surface");
+        tracing::warn!(target: "impasto::gpu", %error, "could not create surface");
         Status::SurfaceLost
     })
 }

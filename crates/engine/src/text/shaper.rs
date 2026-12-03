@@ -67,6 +67,40 @@ pub struct TextLine {
 /// line is shaped the same way when it is drawn.
 pub const SINGLE_LINE_MAX: f32 = 1_000_000.0;
 
+/// Vertical alignment of an object within a paragraph line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InlineAlign {
+    #[default]
+    Baseline,
+    Middle,
+    Top,
+    Bottom,
+    TextTop,
+    TextBottom,
+}
+
+/// A measured inline object, keyed by its byte offset and layout dimensions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InlineBoxKey {
+    pub id: u64,
+    pub byte_index: usize,
+    pub width_bits: u32,
+    pub height_bits: u32,
+    pub baseline_bits: Option<u32>,
+    pub align: InlineAlign,
+}
+
+/// Final object placement relative to the paragraph's content origin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InlinePlacement {
+    pub id: u64,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub hidden: bool,
+}
+
 /// Color-free identity of one paragraph. `font_size` and `max_width` are the
 /// IEEE bits of the scene-point values, so two widths that compare equal as
 /// `f32` share a key.
@@ -77,6 +111,7 @@ pub struct MetricsKey {
     pub spans: Arc<[SpanMetrics]>,
     pub font_size: u32,
     pub max_width: u32,
+    pub inline_boxes: Arc<[InlineBoxKey]>,
 }
 
 /// One run, without its color. Underline and strike change the shaped run, so
@@ -112,6 +147,7 @@ pub struct ParagraphMetrics {
     /// Distance from the paragraph origin to the first line's baseline.
     /// Zero when the paragraph has no lines.
     first_baseline: f32,
+    pub inline_placements: Arc<[InlinePlacement]>,
 }
 
 impl ParagraphMetrics {
@@ -126,6 +162,7 @@ impl ParagraphMetrics {
             lines,
             shaped: None,
             first_baseline,
+            inline_placements: Arc::from([]),
         }
     }
 
@@ -140,6 +177,7 @@ impl ParagraphMetrics {
             lines,
             shaped: Some(shaped),
             first_baseline,
+            inline_placements: Arc::from([]),
         }
     }
 }
@@ -215,6 +253,7 @@ pub fn metrics_key(
         spans: Arc::from(span_metrics),
         font_size: font_size.to_bits(),
         max_width: max_width.to_bits(),
+        inline_boxes: Arc::from([]),
     }
 }
 
@@ -277,6 +316,7 @@ pub trait Shaper {
             spans: Arc::from([]),
             font_size: font_size.to_bits(),
             max_width: f32::MAX.to_bits(),
+            inline_boxes: Arc::from([]),
         };
         self.metrics(&key).size.width
     }
@@ -289,6 +329,35 @@ pub trait Shaper {
     fn caret_at_unit(&mut self, key: &MetricsKey, unit: u32, affinity: Affinity) -> Caret;
     fn caret_at_point(&mut self, key: &MetricsKey, x: f32, y: f32) -> Caret;
     fn word_range(&mut self, key: &MetricsKey, unit: u32) -> (u32, u32);
+    /// Visual rectangles for a UTF-16 selection. Each line may have several.
+    fn selection_rects(
+        &mut self,
+        key: &MetricsKey,
+        start: u32,
+        end: u32,
+    ) -> Vec<crate::geometry::Rect> {
+        let metrics = self.metrics(key);
+        metrics
+            .lines
+            .iter()
+            .filter_map(|line| {
+                let from = start.max(line.start);
+                let to = end.min(line.end);
+                if from >= to {
+                    return None;
+                }
+                let left = self.caret_at_unit(key, from, Affinity::Downstream);
+                let right = self.caret_at_unit(key, to, Affinity::Upstream);
+                Some(crate::geometry::Rect {
+                    x: left.x.min(right.x),
+                    y: line.y,
+                    w: (left.x - right.x).abs().max(1.0),
+                    h: line.h,
+                })
+            })
+            .collect()
+    }
+
     /// Single-line canvas metrics. The default reports that this shaper has
     /// no font box, so canvas text fails instead of inventing a zero box.
     fn canvas_metrics(
@@ -361,6 +430,14 @@ impl Shaper for Box<dyn Shaper> {
     fn word_range(&mut self, key: &MetricsKey, unit: u32) -> (u32, u32) {
         (**self).word_range(key, unit)
     }
+    fn selection_rects(
+        &mut self,
+        key: &MetricsKey,
+        start: u32,
+        end: u32,
+    ) -> Vec<crate::geometry::Rect> {
+        (**self).selection_rects(key, start, end)
+    }
     fn canvas_metrics(
         &mut self,
         text: &str,
@@ -424,6 +501,14 @@ impl<S: Shaper> Shaper for std::rc::Rc<std::cell::RefCell<S>> {
     }
     fn word_range(&mut self, key: &MetricsKey, unit: u32) -> (u32, u32) {
         self.borrow_mut().word_range(key, unit)
+    }
+    fn selection_rects(
+        &mut self,
+        key: &MetricsKey,
+        start: u32,
+        end: u32,
+    ) -> Vec<crate::geometry::Rect> {
+        self.borrow_mut().selection_rects(key, start, end)
     }
     fn canvas_metrics(
         &mut self,
@@ -517,19 +602,32 @@ impl Shaper for MonoShaper {
                 decorations: Box::new([]),
             })
         });
-        match shaped {
-            Some(shaped) => Arc::new(ParagraphMetrics::shaped(
-                laid.size,
-                Arc::from(laid.lines),
-                baseline,
-                shaped,
-            )),
-            None => Arc::new(ParagraphMetrics::with_baseline(
-                laid.size,
-                Arc::from(laid.lines),
-                baseline,
-            )),
+        let mut metrics = match shaped {
+            Some(shaped) => {
+                ParagraphMetrics::shaped(laid.size, Arc::from(laid.lines), baseline, shaped)
+            }
+            None => ParagraphMetrics::with_baseline(laid.size, Arc::from(laid.lines), baseline),
+        };
+        metrics.inline_placements = laid.inline_placements.into();
+        Arc::new(metrics)
+    }
+
+    fn intrinsic_width(&mut self, key: &MetricsKey) -> f32 {
+        if key.inline_boxes.is_empty() {
+            return self.min_content_width(&key.text, f32::from_bits(key.font_size));
         }
+        let layout = layout_key(key);
+        let mut widest = 0.0_f32;
+        let mut word = 0.0_f32;
+        for cluster in layout.clusters {
+            if cluster.space || cluster.newline {
+                widest = widest.max(word);
+                word = 0.0;
+            } else {
+                word += cluster.advance;
+            }
+        }
+        widest.max(word)
     }
 
     /// Monospace: the widest word is its cluster count times half the font
@@ -583,6 +681,7 @@ fn layout_key(key: &MetricsKey) -> MonoLayout {
         f32::from_bits(key.font_size),
         f32::from_bits(key.max_width),
         &key.style,
+        &key.inline_boxes,
     )
 }
 
@@ -597,6 +696,7 @@ struct Cluster {
 
 struct MonoLayout {
     lines: Vec<TextLine>,
+    inline_placements: Vec<InlinePlacement>,
     clusters: Vec<Cluster>,
     size: TextSize,
 }
@@ -627,11 +727,13 @@ fn layout_mono(
     font_size: f32,
     max_width: f32,
     style: &crate::scene::TextStyle,
+    inline_boxes: &[InlineBoxKey],
 ) -> MonoLayout {
     let line_height = line_height(font_size, style);
     if font_size <= 0.0 || max_width <= 0.0 || text.is_empty() {
         return MonoLayout {
             lines: Vec::new(),
+            inline_placements: Vec::new(),
             clusters: Vec::new(),
             size: TextSize {
                 width: 0.0,
@@ -639,12 +741,70 @@ fn layout_mono(
             },
         };
     }
-    let clusters = clusters_of(text, font_size);
+    let mut clusters = clusters_of(text, font_size);
+    let inline: Vec<_> = inline_boxes
+        .iter()
+        .filter_map(|item| {
+            let prefix = text.get(..item.byte_index)?;
+            let unit = crate::text::utf16_len(prefix);
+            let index = clusters
+                .binary_search_by_key(&unit, |cluster| cluster.start)
+                .ok()?;
+            clusters[index].advance = f32::from_bits(item.width_bits);
+            Some((unit, item))
+        })
+        .collect();
     let mut lines = wrap_lines(&clusters, max_width, line_height, style);
     apply_ellipsis(&mut lines, &clusters, font_size, max_width, style);
     align_lines(&mut lines, max_width, style);
+    let mut height = 0.0;
+    let mut inline_placements = Vec::with_capacity(inline.len());
     for line in &mut lines {
-        line.baseline = font_size * 0.8;
+        let mut ascent = font_size * 0.8;
+        let mut descent = (line_height - ascent).max(0.0);
+        let on_line = || {
+            inline
+                .iter()
+                .filter(|(unit, _)| (line.start..line.end).contains(unit))
+        };
+        for (_, item) in on_line() {
+            let h = f32::from_bits(item.height_bits);
+            let baseline = item.baseline_bits.map_or(h, f32::from_bits);
+            ascent = ascent.max(baseline);
+            descent = descent.max(h - baseline);
+        }
+        for &(unit, item) in on_line() {
+            let w = f32::from_bits(item.width_bits);
+            let h = f32::from_bits(item.height_bits);
+            let advance: f32 = line_clusters(&clusters, line)
+                .take_while(|cluster| cluster.start < unit)
+                .map(|cluster| cluster.advance)
+                .sum();
+            let y = match item.align {
+                InlineAlign::Top => 0.0,
+                InlineAlign::Bottom => ascent + descent - h,
+                InlineAlign::Middle => (ascent + descent - h) * 0.5,
+                InlineAlign::TextTop => ascent - font_size * 0.8,
+                InlineAlign::TextBottom => ascent + font_size * 0.2 - h,
+                InlineAlign::Baseline => ascent - item.baseline_bits.map_or(h, f32::from_bits),
+            };
+            inline_placements.push(InlinePlacement {
+                id: item.id,
+                x: line.x + advance,
+                y: height + y,
+                w,
+                h,
+                hidden: false,
+            });
+        }
+        line.y = height;
+        line.h = if inline_boxes.is_empty() {
+            line_height
+        } else {
+            ascent + descent
+        };
+        line.baseline = ascent;
+        height += line.h;
     }
     let widest = lines.iter().map(|line| line.w).fold(0.0, f32::max);
     let width = match style.overflow {
@@ -652,9 +812,9 @@ fn layout_mono(
         _ if clusters.len() == 1 && widest > max_width => widest,
         _ => widest.min(max_width),
     };
-    let height = line_height * lines.len() as f32;
     MonoLayout {
         lines,
+        inline_placements,
         clusters,
         size: TextSize { width, height },
     }

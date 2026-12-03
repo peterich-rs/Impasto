@@ -68,7 +68,10 @@ impl RectInstance {
         let has_gradient = self.flags & RECT_GRADIENT != 0;
         (self.corners.is_some()
             || has_gradient
-            || matches!(self.kind, RECT_STROKE | RECT_FILL_STROKE | RECT_SHADOW))
+            || matches!(
+                self.kind,
+                RECT_STROKE | RECT_FILL_STROKE | RECT_SHADOW | RECT_BORDER_SIDES
+            ))
         .then(|| {
             let mut gradient = self.gradient_b;
             gradient[1] = first;
@@ -131,6 +134,7 @@ pub fn rect_pipeline_runs(vertices: &[RectVertex]) -> impl Iterator<Item = &[Rec
 }
 
 pub const RECT_SHADOW: u32 = 3;
+pub const RECT_BORDER_SIDES: u32 = 6;
 pub const RECT_GRADIENT: u32 = 1;
 pub const RECT_SHAPED: u32 = 2;
 
@@ -192,6 +196,7 @@ impl ImageInstance {
 pub const IMAGE_NEAREST: u32 = 1;
 pub const IMAGE_PREMULTIPLIED_SRGB: u32 = 2;
 pub const IMAGE_BASE_LEVEL: u32 = 4;
+pub const IMAGE_TINT: u32 = 32;
 // This CPU proof is independent of the mip flags in bits 3 and 4.
 
 impl ImageVertex {}
@@ -475,30 +480,36 @@ type ImageSlice = ([f32; 4], [f32; 4]);
 /// rectangles in normalized UV. Nine-slice yields up to nine pairs.
 pub fn image_slices(
     mode: ContentMode,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    tex_w: f32,
-    tex_h: f32,
+    [x, y, w, h]: [f32; 4],
+    [tex_w, tex_h]: [f32; 2],
+    [source_w, source_h]: [f32; 2],
+    natural_size: Option<[f32; 2]>,
 ) -> Option<Vec<ImageSlice>> {
     let fill = ([x, y, w, h], [0.0, 0.0, 1.0, 1.0]);
     match mode {
         ContentMode::Fill => Some(vec![fill]),
-        ContentMode::Fit | ContentMode::Crop => {
+        ContentMode::Fit | ContentMode::Crop | ContentMode::None | ContentMode::ScaleDown => {
             if !(tex_w > 0.0 && tex_h > 0.0 && w > 0.0 && h > 0.0) {
                 return Some(Vec::new());
             }
-            let scale_w = w / tex_w;
-            let scale_h = h / tex_h;
-            let scale = if mode == ContentMode::Fit {
-                scale_w.min(scale_h)
+            let natural =
+                natural_size.filter(|size| size.iter().all(|v| v.is_finite() && *v > 0.0));
+            let [source_w, source_h] = if mode.needs_natural_size() {
+                natural.unwrap_or([tex_w, tex_h])
             } else {
-                scale_w.max(scale_h)
+                [tex_w, tex_h]
             };
-            let (dw, dh) = (tex_w * scale, tex_h * scale);
+            let scale_w = w / source_w;
+            let scale_h = h / source_h;
+            let scale = match mode {
+                ContentMode::Fit => scale_w.min(scale_h),
+                ContentMode::Crop => scale_w.max(scale_h),
+                ContentMode::None => 1.0,
+                _ => scale_w.min(scale_h).min(1.0),
+            };
+            let (dw, dh) = (source_w * scale, source_h * scale);
             let (dx, dy) = ((w - dw) * 0.5, (h - dh) * 0.5);
-            if mode == ContentMode::Fit {
+            if dw <= w && dh <= h {
                 return Some(vec![([x + dx, y + dy, dw, dh], [0.0, 0.0, 1.0, 1.0])]);
             }
             // Clip the destination to the box and map the visible part back
@@ -507,7 +518,10 @@ pub fn image_slices(
             let top = (-dy / dh).max(0.0);
             let right = ((w - dx) / dw).min(1.0);
             let bottom = ((h - dy) / dh).min(1.0);
-            Some(vec![([x, y, w, h], [left, top, right, bottom])])
+            Some(vec![(
+                [x + dx.max(0.0), y + dy.max(0.0), w.min(dw), h.min(dh)],
+                [left, top, right, bottom],
+            )])
         }
         ContentMode::NineSlice {
             left,
@@ -515,23 +529,45 @@ pub fn image_slices(
             right,
             bottom,
         } => {
-            if ![left, top, right, bottom, w, h, tex_w, tex_h]
+            if ![left, top, right, bottom, source_w, source_h]
                 .into_iter()
                 .all(|value| value.is_finite() && value >= 0.0)
+                || !w.is_finite()
+                || !h.is_finite()
+                || source_w <= 0.0
+                || source_h <= 0.0
+                || left + right > source_w
+                || top + bottom > source_h
             {
                 return None;
             }
-            // Preserve Fill for destinations too small to hold the fixed edges.
-            if left + right >= w || top + bottom >= h {
-                return Some(vec![fill]);
+            if w <= 0.0 || h <= 0.0 {
+                return Some(Vec::new());
             }
-            if tex_w <= 0.0 || tex_h <= 0.0 || left + right > tex_w || top + bottom > tex_h {
-                return None;
+            let sl = left / source_w;
+            let st = top / source_h;
+            let sr = (source_w - right) / source_w;
+            let sb = (source_h - bottom) / source_h;
+            let [natural_w, natural_h] = natural_size
+                .filter(|size| size.iter().all(|v| v.is_finite() && *v > 0.0))
+                .unwrap_or([source_w, source_h]);
+            let (scale_x, scale_y) = (natural_w / source_w, natural_h / source_h);
+            let (mut left, mut top, mut right, mut bottom) = (
+                left * scale_x,
+                top * scale_y,
+                right * scale_x,
+                bottom * scale_y,
+            );
+            if left + right > w {
+                let scale = w / (left + right);
+                left *= scale;
+                right = w - left;
             }
-            let sl = left / tex_w;
-            let st = top / tex_h;
-            let sr = (tex_w - right) / tex_w;
-            let sb = (tex_h - bottom) / tex_h;
+            if top + bottom > h {
+                let scale = h / (top + bottom);
+                top *= scale;
+                bottom = h - top;
+            }
             let xs = [
                 (x, left, 0.0, sl),
                 (x + left, w - left - right, sl, sr),

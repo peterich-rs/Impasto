@@ -21,14 +21,15 @@ pub struct RunOptions {
     pub trace: bool,
     pub no_watch: bool,
     pub devtools: bool,
+    pub defines: Vec<String>,
 }
 
-pub fn run(options: RunOptions) -> Result<()> {
+pub fn run(options: RunOptions, flavor: Option<&str>) -> Result<()> {
     anyhow::ensure!(
         !options.devtools || std::env::var("IMPASTO_DEVTOOLS").as_deref() != Ok("0"),
         "--devtools requires the DevTools agent to be enabled"
     );
-    let app = App::current()?;
+    let app = App::current_flavor(flavor)?;
     let device = options
         .device
         .as_deref()
@@ -43,6 +44,7 @@ pub fn run(options: RunOptions) -> Result<()> {
         hot: watch.then(Default::default),
         verbose: options.verbose,
         trace: options.trace,
+        defines: build::pack_defines(&options.defines)?,
     };
     if device == "ios" || device.starts_with("ios:") {
         return crate::ios::run(
@@ -243,7 +245,7 @@ impl Android {
                 &package,
                 config,
                 &app.root,
-                &app.root.join("build/android/bundle/debug"),
+                &app.build_dir().join("android/bundle/debug"),
             )?;
             if attach {
                 crate::devtools::launch_native(Some(&id))?;
@@ -308,7 +310,7 @@ impl Target for Android {
         };
         Ok(Running {
             manifest: artifact.plugin_manifest,
-            source: fs::read_to_string(app.root.join("build/android/bundle/debug/app.js")).ok(),
+            source: fs::read_to_string(app.build_dir().join("android/bundle/debug/app.js")).ok(),
             channel,
             child: None,
         })

@@ -19,7 +19,7 @@ dependencyResolutionManagement {
 rootProject.name = "Runner"
 include(":app", ":impasto-host")
 
-val generated = file("../.impasto/android")
+val generated = file(providers.gradleProperty("impastoGeneratedDir").getOrElse("../.impasto/android"))
 val properties = Properties()
 generated.resolve("plugins.properties").reader().use { properties.load(it) }
 val framework = file(properties.getProperty("framework"))

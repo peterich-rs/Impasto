@@ -4,9 +4,8 @@ import {
   Button,
   Icon,
   OverlayRoot,
+  ThemeProvider,
   View,
-  installThemePort,
-  type PlatformSnapshot,
 } from "@impasto/solid-ui";
 import { createStudioGraph, type StudioMode, type StudioTier } from "./model.ts";
 import { WiresCanvas, type StageCamera } from "./wires-canvas.tsx";
@@ -40,23 +39,6 @@ function initialMode(): StudioMode {
   }
   return "interactive";
 }
-
-const settingsHost = scene as unknown as {
-  settings(): PlatformSnapshot;
-  onSettings(fn: (snap: PlatformSnapshot) => void): number;
-  offSettings(id: number): void;
-};
-
-const darkSnapshot = (snap: PlatformSnapshot): PlatformSnapshot => ({
-  ...snap,
-  brightness: "dark",
-});
-
-installThemePort({
-  settings: () => darkSnapshot(settingsHost.settings()),
-  onSettings: (fn) => settingsHost.onSettings((snap) => fn(darkSnapshot(snap))),
-  offSettings: (id) => settingsHost.offSettings(id),
-});
 
 function clampZoom(value: number): number {
   return Math.max(0.5, Math.min(1.85, value));
@@ -195,7 +177,7 @@ function WorkflowStudioApp() {
           <For each={["1x", "2x", "4x"] as const}>
             {(item) => (
               <Button
-                size="compact"
+                size="sm"
                 variant="secondary" active={tier() === item}
                 label={item}
                 accessibilityLabel={`Tier ${item}`}
@@ -230,7 +212,7 @@ function WorkflowStudioApp() {
           >
             {([id, label]) => (
               <Button
-                size="compact"
+                size="sm"
                 variant="secondary" active={mode() === id}
                 label={label}
                 accessibilityLabel={`Mode ${label}`}
@@ -368,7 +350,9 @@ function WorkflowStudioApp() {
 }
 
 boot(() => (
-  <OverlayRoot>
-    <WorkflowStudioApp />
-  </OverlayRoot>
+  <ThemeProvider brightness="dark">
+    <OverlayRoot>
+      <WorkflowStudioApp />
+    </OverlayRoot>
+  </ThemeProvider>
 ));

@@ -32,6 +32,7 @@ pub struct WebViewOptions {
     pub async_navigation_decisions: Option<bool>,
     pub navigation_timeout_ms: Option<u32>,
     pub navigation_timeout_policy: Option<String>,
+    pub android_composition: Option<String>,
 }
 #[derive(Clone, ImpastoType, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

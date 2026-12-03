@@ -70,6 +70,9 @@ struct Inner {
     pub(super) fonts: RefCell<FontBook>,
     /// Sources passed to `reload` since the last [`Session::take_reloads`].
     pub(super) reloads: RefCell<Vec<String>>,
+    pub(super) prefetches: RefCell<Vec<String>>,
+    pub(super) prefetch_cancels: RefCell<Vec<String>>,
+    pub(super) cache_clears: RefCell<Vec<crate::session::ImageCacheScope>>,
     pub(super) marks: FrameMarks,
     pub(super) static_styles: RefCell<Vec<crate::style::Style>>,
     pub(super) static_classes: RefCell<Vec<crate::style::StaticClass>>,
@@ -94,6 +97,11 @@ struct Inner {
 }
 
 impl Inner {
+    fn apply_viewport(&self, metrics: Metrics) {
+        let mut tree = self.tree.borrow_mut();
+        let _ = tree.set_viewport(0.0, 0.0, metrics.width.max(0.0), metrics.height.max(0.0));
+    }
+
     fn new(
         shaper: impl Shaper + 'static,
         log: crate::js::ConsoleLog,
@@ -118,6 +126,9 @@ impl Inner {
             paused: Cell::new(false),
             fonts: RefCell::new(FontBook::new()),
             reloads: RefCell::new(Vec::new()),
+            prefetches: RefCell::new(Vec::new()),
+            prefetch_cancels: RefCell::new(Vec::new()),
+            cache_clears: RefCell::new(Vec::new()),
             marks: FrameMarks::default(),
             static_styles: RefCell::new(Vec::new()),
             static_classes: RefCell::new(Vec::new()),
@@ -138,7 +149,6 @@ impl Inner {
         }
     }
 }
-
 struct ImeSlot {
     shown: bool,
     announced: bool,
@@ -512,23 +522,59 @@ impl Session for JsSession {
         JsSession::take_script_error(self)
     }
 
+    fn image_observations(&self) -> Vec<crate::session::ImageObservation> {
+        self.vm.host.image_observations()
+    }
+
+    fn image_status(
+        &mut self,
+        observation: crate::session::ImageObservation,
+        status: crate::session::ImageLoadStatus,
+    ) {
+        if let Err(message) = self.vm.host.image_status(observation, status) {
+            self.note_script_error(message);
+        }
+    }
+
+    fn take_image_prefetches(&mut self) -> Vec<String> {
+        std::mem::take(&mut *self.inner.prefetches.borrow_mut())
+    }
+
+    fn take_image_prefetch_cancels(&mut self) -> Vec<String> {
+        std::mem::take(&mut *self.inner.prefetch_cancels.borrow_mut())
+    }
+
+    fn take_image_cache_clears(&mut self) -> Vec<crate::session::ImageCacheScope> {
+        std::mem::take(&mut *self.inner.cache_clears.borrow_mut())
+    }
+
+    fn image_prefetch_done(
+        &mut self,
+        source: Arc<str>,
+        status: Result<(), (crate::session::ImageErrorCode, String)>,
+    ) {
+        if let Err(message) = self.vm.host.image_prefetch_done(&source, status) {
+            self.note_script_error(message);
+        }
+    }
+
+    fn image_cache_cleared(&mut self, scope: crate::session::ImageCacheScope) {
+        if let Err(message) = self.vm.host.image_cache_cleared(scope) {
+            self.note_script_error(message);
+        }
+    }
+
     fn take_faults(&mut self) -> Vec<crate::session::ScriptFault> {
         JsSession::take_faults(self)
     }
 
     fn metrics(&mut self, metrics: &Metrics) {
         let inner = &self.inner;
-        let left = metrics.inset_left.max(0.0);
-        let top = metrics.inset_top.max(0.0);
-        let right = metrics.inset_right.max(0.0);
-        let bottom = metrics.inset_bottom.max(0.0);
+        let previous = inner.window_metrics.replace(*metrics);
+        if previous.width != metrics.width || previous.height != metrics.height {
+            inner.apply_viewport(*metrics);
+        }
         let mut tree = inner.tree.borrow_mut();
-        let _ = tree.set_viewport(
-            left,
-            top,
-            (metrics.width - left - right).max(0.0),
-            (metrics.height - top - bottom).max(0.0),
-        );
         let _ = tree.set_safe_area(
             metrics.width,
             metrics.height,
@@ -541,7 +587,7 @@ impl Session for JsSession {
             let _ = tree.set_pixel_scale(metrics.device_pixel_ratio);
         }
         drop(tree);
-        if inner.window_metrics.replace(*metrics) != *metrics
+        if previous != *metrics
             && let Err(message) = self.vm.host.apply_window_metrics("input")
         {
             self.note_script_error(message);
@@ -705,6 +751,45 @@ impl Session for JsSession {
                 }
                 return;
             }
+            InputEvent::ImeAction { client, action } => {
+                use crate::session::TextInputAction;
+
+                let focused = inner.tree.borrow().focused();
+                let Some(node) = focused else { return };
+                {
+                    let ime = inner.ime.borrow();
+                    if !ime.shown || ime.target != focused || ime.state.client != client {
+                        return;
+                    }
+                }
+                bump(&inner.marks.edits);
+                match self.vm.host.ime_action(node.to_raw(), action) {
+                    Ok(false) => {}
+                    Ok(true) => return,
+                    Err(error) => {
+                        self.note_script_error(error);
+                        return;
+                    }
+                }
+                if inner.tree.borrow().focused() != focused {
+                    return;
+                }
+                let direction = match action {
+                    TextInputAction::Next => Some(FocusDirection::Next),
+                    TextInputAction::Previous => Some(FocusDirection::Previous),
+                    _ => None,
+                };
+                let result = if let Some(direction) = direction {
+                    let gestures = inner.tree.borrow_mut().focus_step(direction);
+                    dispatch_gestures(&self.vm.host, gestures)
+                } else {
+                    dispatch_input(&self.vm.host, node, 8, Some("Enter"), None)
+                };
+                if let Err(message) = result {
+                    self.note_script_error(message);
+                }
+                return;
+            }
             event => event,
         };
         match &event {
@@ -718,7 +803,8 @@ impl Session for JsSession {
             | InputEvent::Edit(_)
             | InputEvent::Replace { .. }
             | InputEvent::ReplaceIme { .. }
-            | InputEvent::DismissIme(_) => bump(&inner.marks.edits),
+            | InputEvent::DismissIme(_)
+            | InputEvent::ImeAction { .. } => bump(&inner.marks.edits),
         }
         if let InputEvent::Key(press) | InputEvent::KeyUp(press) = &event {
             let focused = inner.tree.borrow().focused();
@@ -862,7 +948,8 @@ impl Session for JsSession {
             InputEvent::Back
             | InputEvent::Replace { .. }
             | InputEvent::ReplaceIme { .. }
-            | InputEvent::DismissIme(_) => return,
+            | InputEvent::DismissIme(_)
+            | InputEvent::ImeAction { .. } => return,
         };
         if let Err(message) = dispatch_input(&self.vm.host, id, kind, text.as_deref(), None) {
             self.note_script_error(message);
@@ -1139,8 +1226,11 @@ impl Session for JsSession {
             }
             measure_script(&inner.marks, &mut job_checkpoints_ms[2], || {
                 let _span = tracing::trace_span!(target: "impasto::script", "motion_end").entered();
-                let ends = inner.tree.borrow_mut().take_motion_ends();
-                for (id, prop) in ends {
+                let ends = inner.tree.borrow_mut().take_motion_end_ids();
+                if let Err(message) = host.timing_ends(&ends) {
+                    self.note_script_error(message);
+                }
+                for (_, id, prop) in ends {
                     if let Err(message) = host.motion_end(id.to_raw(), prop.script_name()) {
                         self.note_script_error(message);
                     }
@@ -1792,10 +1882,13 @@ impl Session for JsSession {
         if host.observes_frame() {
             return Err(CompositorBlockReason::GlobalFrameHook);
         }
-        inner
-            .tree
-            .borrow()
-            .compositor_eligibility(tracks, |node| host.observes_scroll(node.to_raw()))?;
+        let tree = inner.tree.borrow();
+        if let Some(node) = canvas::compositor_observer(inner, &tree) {
+            return Err(CompositorBlockReason::CanvasVisibilityObserver {
+                node: node.to_raw(),
+            });
+        }
+        tree.compositor_eligibility(tracks, |node| host.observes_scroll(node.to_raw()))?;
         if self.ui_work_pending || inner.paused.get() || inner.graph.has_updates() {
             return Err(CompositorBlockReason::PendingUiWork);
         }

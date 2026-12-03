@@ -85,6 +85,53 @@ pub enum BlendMode {
 /// Four rows of straight linear RGBA coefficients, with a bias in each row.
 pub type ColorMatrix = [[f32; 5]; 4];
 
+/// Per-side rectangle border widths and RGBA colors in `[top, right, bottom, left]` order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeBorders {
+    pub widths: [f32; 4],
+    pub colors: [[u8; 4]; 4],
+}
+
+impl EdgeBorders {
+    pub const NONE: Self = Self {
+        widths: [0.0; 4],
+        colors: [[0; 4]; 4],
+    };
+
+    pub fn is_empty(&self) -> bool {
+        self.widths.iter().all(|&w| !(w.is_finite() && w > 0.0))
+    }
+
+    pub fn max_width(&self) -> f32 {
+        self.widths
+            .iter()
+            .copied()
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .fold(0.0, f32::max)
+    }
+
+    /// Returns `Some((width, color))` when all 4 sides have equal positive width and color.
+    pub fn uniform(&self) -> Option<(f32, [u8; 4])> {
+        let w = self.widths[0];
+        if !(w.is_finite() && w > 0.0) {
+            return None;
+        }
+        if self.widths.iter().all(|&side| (side - w).abs() <= 1e-4)
+            && self.colors.iter().all(|&color| color == self.colors[0])
+        {
+            Some((w, self.colors[0]))
+        } else {
+            None
+        }
+    }
+}
+
+impl Default for EdgeBorders {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
 /// Blur and color treatment for a first-class backdrop material.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BackdropMaterial {

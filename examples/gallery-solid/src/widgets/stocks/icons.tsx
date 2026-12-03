@@ -29,6 +29,7 @@ export function Icon(props: { name: IconName; size?: number; color?: IconColor }
   const side = () => props.size ?? 20;
   const tint = () => (typeof props.color === "function" ? props.color() : (props.color ?? colors.ink));
   return <Canvas style={{ width: side(), height: side(), flexShrink: 0 }}
+    deferWhenOffscreen={false}
     draw={(ctx, { width }) => {
       const color = tint();
       if (color.length === 0) return;

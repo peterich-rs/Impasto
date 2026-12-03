@@ -14,7 +14,7 @@ use super::{Inner, bootstrap, reactive};
 use crate::js::{Error, compiler};
 
 mod bindings;
-mod canvas;
+pub(super) mod canvas;
 mod drivers;
 mod modules;
 mod renderer;
@@ -49,8 +49,13 @@ struct References {
     keymaps: Vec<Keymap>,
     shortcuts: Vec<(String, Saved)>,
     settings: Vec<(u64, Saved)>,
+    focus_changes: Vec<(u64, Saved)>,
     window_metrics: Vec<(u64, Saved)>,
     motions: Vec<(u64, u64, String, Saved)>,
+    timing_end: Vec<(crate::scene::CompositorTrackId, Saved)>,
+    images: HashMap<crate::NodeId, (crate::session::ImageObservation, Saved)>,
+    prefetches: HashMap<Arc<str>, Vec<(u64, Saved)>>,
+    cache_clears: Vec<(crate::session::ImageCacheScope, Saved)>,
 }
 
 pub(super) use javascript::runtime::extension::Timer;

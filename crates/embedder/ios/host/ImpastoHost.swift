@@ -665,16 +665,26 @@ public final class ImpastoHost {
         impasto_ios_ime_dismiss(handle, surface.id, client)
     }
 
-    func updateKeyboard(_ candidate: ImpastoViewController, bottom: CGFloat, occlusion: CGRect) {
+    func editingAction(_ candidate: ImpastoViewController, client: UInt64, action: Int32) {
+        guard controller === candidate, let handle = connection.handle, let surface else { return }
+        impasto_ios_ime_action(handle, surface.id, client, action)
+    }
+
+    func updateKeyboard(
+        _ candidate: ImpastoViewController, bottom: CGFloat, occlusion: CGRect,
+        durationMs: UInt32, curve: Int32
+    ) {
         guard controller === candidate, let handle = connection.handle, let surface,
-              surface.keyboardBottom != bottom || surface.keyboardOcclusion != occlusion
+              surface.keyboardBottom != bottom || surface.keyboardOcclusion != occlusion ||
+              surface.keyboardDurationMs != durationMs || surface.keyboardCurve != curve
         else { return }
         self.surface?.keyboardBottom = bottom
         self.surface?.keyboardOcclusion = occlusion
-        impasto_ios_keyboard_inset(handle, surface.id, Float(bottom))
-        impasto_ios_keyboard_occlusion(
-            handle, surface.id, Float(occlusion.minX), Float(occlusion.minY),
-            Float(occlusion.width), Float(occlusion.height)
+        self.surface?.keyboardDurationMs = durationMs
+        self.surface?.keyboardCurve = curve
+        impasto_ios_keyboard_geometry(
+            handle, surface.id, Float(bottom), Float(occlusion.minX), Float(occlusion.minY),
+            Float(occlusion.width), Float(occlusion.height), durationMs, curve
         )
     }
 
@@ -822,6 +832,8 @@ private struct Surface {
     var metrics: ViewMetrics
     var keyboardBottom: CGFloat = 0
     var keyboardOcclusion = CGRect.zero
+    var keyboardDurationMs: UInt32 = 0
+    var keyboardCurve: Int32 = -1
     var waitingForFrame = true
     var submitted = false
 }

@@ -180,6 +180,12 @@ pub enum AnimProp {
     OverscrollY,
     /// Indexed runtime effect uniform in the shader's own units.
     ShaderUniform(u8),
+    ScaleX,
+    ScaleY,
+    BorderRadius,
+    BackgroundColor,
+    BorderColor,
+    Color,
 }
 
 impl AnimProp {
@@ -193,10 +199,32 @@ impl AnimProp {
             Self::TranslateY => "translateY",
             Self::Rotate => "rotate",
             Self::Scale => "scale",
+            Self::ScaleX => "scaleX",
+            Self::ScaleY => "scaleY",
+            Self::BorderRadius => "borderRadius",
+            Self::BackgroundColor => "backgroundColor",
+            Self::BorderColor => "borderColor",
+            Self::Color => "color",
             Self::OverscrollX => "overscrollX",
             Self::OverscrollY => "overscrollY",
             Self::ShaderUniform(_) => "shaderUniform",
         }
+    }
+
+    pub fn is_color(self) -> bool {
+        matches!(
+            self,
+            Self::BackgroundColor | Self::BorderColor | Self::Color
+        )
+    }
+
+    pub(crate) fn conflicts(self, other: Self) -> bool {
+        use AnimProp::{Scale, ScaleX, ScaleY};
+        self == other
+            || matches!(
+                (self, other),
+                (Scale, ScaleX | ScaleY) | (ScaleX | ScaleY, Scale)
+            )
     }
 }
 
@@ -683,6 +711,9 @@ mod tests {
         assert_eq!(AnimProp::TranslateY.script_name(), "translateY");
         assert_eq!(AnimProp::Rotate.script_name(), "rotate");
         assert_eq!(AnimProp::Scale.script_name(), "scale");
+        assert_eq!(AnimProp::BackgroundColor.script_name(), "backgroundColor");
+        assert_eq!(AnimProp::BorderColor.script_name(), "borderColor");
+        assert_eq!(AnimProp::Color.script_name(), "color");
         assert_eq!(AnimProp::OverscrollX.script_name(), "overscrollX");
         assert_eq!(AnimProp::OverscrollY.script_name(), "overscrollY");
     }

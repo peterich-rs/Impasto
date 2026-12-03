@@ -182,36 +182,59 @@ impl Constants {
     pub(super) fn theme_token(&self, property: &str, expression: &Expression<'_>) -> Option<Json> {
         use engine::style::{Environment, codec};
 
+        let is_color = color_property(property);
         let Expression::StaticMemberExpression(member) = expression.get_inner_expression() else {
             return None;
         };
-        let Expression::StaticMemberExpression(group) = member.object.get_inner_expression() else {
+        let Expression::StaticMemberExpression(parent) = member.object.get_inner_expression()
+        else {
             return None;
         };
-        let Expression::CallExpression(read) = group.object.get_inner_expression() else {
+        let (group_object, group_name, name) = match parent.object.get_inner_expression() {
+            Expression::CallExpression(read) => {
+                if parent.optional || member.optional {
+                    return None;
+                }
+                let key = member.property.name.as_str();
+                let name = match parent.property.name.as_str() {
+                    "color" if is_color && Environment::is_builtin_color(key) => key.to_owned(),
+                    prefix @ ("space" | "shape") if !is_color => {
+                        let name = format!("{prefix}.{key}");
+                        Environment::is_builtin_length(&name).then_some(name)?
+                    }
+                    _ => return None,
+                };
+                (read, parent.property.name.as_str(), name)
+            }
+            Expression::StaticMemberExpression(group) => {
+                let Expression::CallExpression(read) = group.object.get_inner_expression() else {
+                    return None;
+                };
+                if is_color
+                    || group.optional
+                    || parent.optional
+                    || member.optional
+                    || group.property.name.as_str() != "typography"
+                    || member.property.name.as_str() != "size"
+                {
+                    return None;
+                }
+                let name = format!("typography.{}.size", parent.property.name.as_str());
+                let name = Environment::is_builtin_length(&name).then_some(name)?;
+                (read, group.property.name.as_str(), name)
+            }
+            _ => return None,
+        };
+        let _ = group_name;
+        let Expression::Identifier(binding) = group_object.callee.get_inner_expression() else {
             return None;
         };
-        let Expression::Identifier(binding) = read.callee.get_inner_expression() else {
-            return None;
-        };
-        if read.optional
-            || group.optional
-            || member.optional
-            || !read.arguments.is_empty()
+        if group_object.optional
+            || !group_object.arguments.is_empty()
             || !self.themes.contains(&binding.span)
         {
             return None;
         }
-        let is_color = color_property(property);
-        let key = member.property.name.as_str();
-        let name = match group.property.name.as_str() {
-            "color" if is_color && Environment::is_builtin_color(key) => key.to_owned(),
-            prefix @ ("space" | "shape" | "radius" | "fontSize") if !is_color => {
-                let name = format!("{prefix}.{key}");
-                Environment::is_builtin_length(&name).then_some(name)?
-            }
-            _ => return None,
-        };
         let token = serde_json::json!({ "token": name });
         codec::declarations(property, &style_value(&token)).ok()?;
         Some(token)
@@ -234,7 +257,17 @@ impl Constants {
 fn color_property(name: &str) -> bool {
     matches!(
         name,
-        "color" | "backgroundColor" | "borderColor" | "outlineColor"
+        "color"
+            | "backgroundColor"
+            | "borderColor"
+            | "borderTopColor"
+            | "borderRightColor"
+            | "borderBottomColor"
+            | "borderLeftColor"
+            | "borderInlineStartColor"
+            | "borderInlineEndColor"
+            | "tintColor"
+            | "outlineColor"
     )
 }
 

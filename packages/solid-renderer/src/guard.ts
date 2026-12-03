@@ -16,9 +16,25 @@ export type LayerTreeStats = { epoch: number; layers: number; pictures: number }
 export type RecognizerSpec = {
   tap?: boolean;
   longPress?: boolean;
+  longPressPointers?: import("./scene.ts").PointerMask;
+  dragPointers?: import("./scene.ts").PointerMask;
   drag?: "none" | "free" | "horizontal" | "vertical";
   /** Double-tap window in milliseconds. Omitted means the scene default. */
   doubleTapMs?: number;
+  swipe?:
+    | boolean
+    | {
+        directions?:
+          | "left"
+          | "right"
+          | "up"
+          | "down"
+          | "all"
+          | readonly ("left" | "right" | "up" | "down")[];
+        minDistance?: number;
+        minVelocity?: number;
+      };
+  rotate?: boolean;
 };
 
 export type SemanticsHint = {
@@ -75,9 +91,14 @@ export function animate(
   stiffness: number,
   damping: number,
   retarget?: boolean,
-): void {
+): number {
+  const impl = fn("animate");
+  if (impl === null) {
+    return 0;
+  }
   const args = [id, prop, from, to, stiffness, damping];
-  callVoid("animate", retarget ? [...args, retarget] : args);
+  const value = impl.apply(bag(), retarget ? [...args, retarget] : args);
+  return typeof value === "number" ? value : 0;
 }
 
 export function flingTarget(id: NodeHandle): { x: number; y: number } | null {

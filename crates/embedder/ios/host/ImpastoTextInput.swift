@@ -16,6 +16,11 @@ struct ImpastoEditingState: Decodable {
     let h: CGFloat?
     let action: String?
     let keyboard: String?
+    let multiline: Bool?
+    let secure: Bool?
+    let autocorrect: Bool?
+    let spellcheck: Bool?
+    let autocapitalize: String?
     let autofill: String?
     let fieldX: CGFloat?
     let fieldY: CGFloat?
@@ -207,6 +212,7 @@ final class ImpastoTextInput: NSObject, UITextViewDelegate {
     private func configure(_ view: EditingProxy, state: ImpastoEditingState) {
         let keyboard: UIKeyboardType = switch state.keyboard {
         case "number": .numberPad
+        case "decimal": .decimalPad
         case "phone": .phonePad
         case "email": .emailAddress
         case "url": .URL
@@ -221,11 +227,21 @@ final class ImpastoTextInput: NSObject, UITextViewDelegate {
         case "send": .send
         default: .default
         }
-        let secure = state.keyboard == "password"
+        let secure = state.secure ?? (state.keyboard == "password")
+        let correction: UITextAutocorrectionType = (state.autocorrect ?? !secure) ? .yes : .no
+        let spelling: UITextSpellCheckingType = (state.spellcheck ?? !secure) ? .yes : .no
+        let capitalization: UITextAutocapitalizationType = switch state.autocapitalize {
+        case "none": .none
+        case "words": .words
+        case "characters": .allCharacters
+        default: secure ? .none : .sentences
+        }
         let hint = state.autofill ?? focusedNode.flatMap { id in nodes.first { $0.id == id }?.autofill }
         let contentType = ImpastoTextInput.contentType(hint)
         let changed = view.keyboardType != keyboard || view.returnKeyType != action ||
-            view.isSecureTextEntry != secure || view.textContentType != contentType
+            view.isSecureTextEntry != secure || view.textContentType != contentType ||
+            view.autocorrectionType != correction || view.spellCheckingType != spelling ||
+            view.autocapitalizationType != capitalization
         guard changed else { return }
         applying = true
         defer { applying = false }
@@ -233,9 +249,9 @@ final class ImpastoTextInput: NSObject, UITextViewDelegate {
         view.returnKeyType = action
         view.textContentType = contentType
         view.isSecureTextEntry = secure
-        view.autocorrectionType = secure ? .no : .default
-        view.spellCheckingType = secure ? .no : .default
-        view.autocapitalizationType = secure ? .none : .sentences
+        view.autocorrectionType = correction
+        view.spellCheckingType = spelling
+        view.autocapitalizationType = capitalization
         if view.isFirstResponder { view.reloadInputViews() }
     }
 
@@ -394,10 +410,20 @@ final class ImpastoTextInput: NSObject, UITextViewDelegate {
     func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
         guard let view, view === textView, let state else { return false }
         if applying || text != "\n" || view.markedTextRange != nil { return true }
-        if state.action == "newline" || (state.keyboard == "multiline" && state.action == "none") { return true }
-        if let controller {
+        let multiline = state.multiline ?? (state.keyboard == "multiline")
+        if multiline && state.action == "newline" { return true }
+        if let controller, let client = state.client {
+            let action: Int32 = switch state.action {
+            case "done": 1
+            case "next": 2
+            case "search": 3
+            case "go": 4
+            case "send": 5
+            case "previous": 6
+            default: 0
+            }
             sendEdit(from: view)
-            _ = controller.host.key(controller, name: "Enter", modifiers: 0)
+            controller.host.editingAction(controller, client: client, action: action)
         }
         return false
     }

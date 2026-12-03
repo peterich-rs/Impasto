@@ -212,7 +212,7 @@ export function RefreshControl(props: RefreshControlProps): NodeHandle {
             }));
           }}
         >
-          <Text style={{ color: theme().color.textMuted, fontSize: theme().fontSize.body }}>
+          <Text style={{ color: theme().color.textMuted, fontSize: theme().typography.body.size }}>
             {theme().locale.startsWith("zh")
               ? (busy() ? "正在刷新" : ready() ? "松开刷新" : "下拉刷新")
               : (busy() ? "Refreshing…" : ready() ? "Release to refresh" : "Pull to refresh")}

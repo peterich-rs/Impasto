@@ -1,19 +1,19 @@
 import { createSignal, Show } from "solid-js";
-import { Column, Dialog, Row, ScrollArea, View } from "@impasto/solid-ui";
+import { Column, Dialog, Row, ScrollArea, View, useToast } from "@impasto/solid-ui";
 import type { NodeHandle } from "@impasto/solid-renderer";
 import { store as devtools } from "@impasto/devtools";
 import { loc } from "../copy.ts";
 import { settingsSig, updateSettings, type Updown } from "../state/settings.ts";
 import { accountRef } from "../state/account-ref.ts";
-import { showToast } from "../state/toast.ts";
 import { Action, colors, filling, Glyph, Label, Rule, Section, Segments, tone } from "../widgets/stocks/ui.tsx";
 
 const updowns: readonly Updown[] = ["cn", "intl"];
 const locales: readonly ("zh" | "en")[] = ["zh", "en"];
 const speeds: readonly number[] = [1, 60, 240];
 
-export function SettingsPage(_props: { router: unknown }): NodeHandle {
+export function SettingsPage(props: { router: { push(path: string): unknown } }): NodeHandle {
   const account = accountRef();
+  const toast = useToast();
   const [confirmReset, setConfirmReset] = createSignal(false);
   const updownLabel = (value: Updown) => value === "cn" ? loc("红涨绿跌", "Red up") : loc("绿涨红跌", "Green up");
   const speedLabel = (scale: number) => scale === 1 ? loc("实时", "Realtime") : `${scale}×`;
@@ -41,6 +41,10 @@ export function SettingsPage(_props: { router: unknown }): NodeHandle {
         onSelect={(value) => updateSettings({ timeScale: value })} />
     </Section>
     <Rule />
+    <Section title={loc("排版与交互", "Typography")}>
+      <Action label={loc("富文本选区", "Rich text selection")} onClick={() => props.router.push("/text-selection")} />
+    </Section>
+    <Rule />
     <Section title={loc("模拟账户", "Paper account")}>
       <Column style={{ gap: 8 }}>
         <Action label={loc("重置模拟账户", "Reset paper account")} onClick={() => setConfirmReset(true)} />
@@ -59,7 +63,7 @@ export function SettingsPage(_props: { router: unknown }): NodeHandle {
         <Label size={14} style={{ maxLines: 3 }}>{loc("确认清空模拟账户？自选和设置不会改动。", "Reset the paper account? Watchlist and settings stay.")}</Label>
         <Row style={{ gap: 8 }}>
           <Action label={loc("取消", "Cancel")} onClick={() => setConfirmReset(false)} style={{ flex: 1 }} />
-          <Action label={loc("确认重置", "Reset")} primary onClick={() => { account.reset(); setConfirmReset(false); showToast(loc("账户已重置", "Account reset")); }} style={{ flex: 1 }} />
+          <Action label={loc("确认重置", "Reset")} primary onClick={() => { account.reset(); setConfirmReset(false); toast.show({ text: loc("账户已重置", "Account reset") }); }} style={{ flex: 1 }} />
         </Row>
       </Column>
     </Dialog>

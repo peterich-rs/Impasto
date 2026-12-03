@@ -54,6 +54,7 @@ pub struct PaintSlot {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerTree {
+    pub hidden_image_demands: Vec<HiddenImageDemand>,
     pub layers: Vec<Layer>,
     pub pictures: Vec<Arc<Picture>>,
     pub tracks: Arc<[super::CompositorTrack]>,
@@ -65,9 +66,18 @@ pub struct LayerTree {
     pub shader_programs: Arc<[ShaderProgram]>,
 }
 
+/// Decode demand for a laid-out image omitted solely because of its opacity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HiddenImageDemand {
+    pub source: Arc<str>,
+    pub required: bool,
+    pub extent: Option<[f32; 2]>,
+}
+
 impl LayerTree {
     pub fn empty() -> Self {
         Self {
+            hidden_image_demands: Vec::new(),
             layers: Vec::new(),
             pictures: Vec::new(),
             tracks: Arc::default(),
@@ -119,6 +129,13 @@ impl LayerTree {
     /// Destination sizes in scene points for sources that can be decoded smaller.
     /// Canvas, shaders and pixel-addressed images require the original source.
     pub fn image_decode_extents(&self) -> HashMap<Arc<str>, [f32; 2]> {
+        if self.layers.is_empty() {
+            return self
+                .hidden_image_extents()
+                .into_iter()
+                .filter_map(|(source, extent)| extent.map(|extent| (source, extent)))
+                .collect();
+        }
         let mut scales = HashMap::<PictureId, f32>::new();
         let mut pending = vec![(self.root, 1.0_f32)];
         let mut visited = vec![false; self.layers.len()];
@@ -149,7 +166,7 @@ impl LayerTree {
                 pending.push((child, scale));
             }
         }
-        let mut extents = HashMap::<Arc<str>, Option<[f32; 2]>>::new();
+        let mut extents = self.hidden_image_extents();
         for picture in &self.pictures {
             let Some(&scale) = scales.get(&picture.id) else {
                 continue;
@@ -169,7 +186,7 @@ impl LayerTree {
                             mode,
                             ..
                         } if can_resize
-                            && !matches!(mode, image::ContentMode::NineSlice { .. })
+                            && !mode.needs_natural_size()
                             && width.is_finite()
                             && height.is_finite()
                             && *width > 0.0
@@ -179,14 +196,7 @@ impl LayerTree {
                         }
                         _ => None,
                     };
-                    extents
-                        .entry(Arc::clone(source))
-                        .and_modify(|existing| {
-                            *existing = existing
-                                .zip(size)
-                                .map(|([a, b], [c, d])| [a.max(c), b.max(d)]);
-                        })
-                        .or_insert(size);
+                    merge_extent(&mut extents, source, size);
                 }
             }
         }
@@ -196,17 +206,49 @@ impl LayerTree {
             .collect()
     }
 
+    fn hidden_image_extents(&self) -> HashMap<Arc<str>, Option<[f32; 2]>> {
+        let mut extents = HashMap::new();
+        for demand in &self.hidden_image_demands {
+            merge_extent(&mut extents, &demand.source, demand.extent);
+        }
+        extents
+    }
+
     /// Image sources that will be drawn into some picture, including ones a
     /// viewport clip would drop from a flattened list.
     pub fn image_requirements(&self) -> Vec<(Arc<str>, bool)> {
-        image::dedup(self.pictures.iter().flat_map(|picture| {
-            picture
-                .images()
+        image::dedup(
+            self.pictures
                 .iter()
-                .filter(|(source, _)| !image::is_inline_source(source))
-                .map(|(source, required)| (source, *required))
-        }))
+                .flat_map(|picture| {
+                    picture
+                        .images()
+                        .iter()
+                        .filter(|(source, _)| !image::is_inline_source(source))
+                        .map(|(source, required)| (source, *required))
+                })
+                .chain(
+                    self.hidden_image_demands
+                        .iter()
+                        .map(|demand| (&demand.source, demand.required)),
+                ),
+        )
     }
+}
+
+fn merge_extent(
+    extents: &mut HashMap<Arc<str>, Option<[f32; 2]>>,
+    source: &Arc<str>,
+    size: Option<[f32; 2]>,
+) {
+    extents
+        .entry(Arc::clone(source))
+        .and_modify(|existing| {
+            *existing = existing
+                .zip(size)
+                .map(|([a, b], [c, d])| [a.max(c), b.max(d)]);
+        })
+        .or_insert(size);
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -291,6 +333,7 @@ pub enum LayerKind {
     /// A native view interleaves the pictures before and after this node.
     PlatformView {
         node: u64,
+        bounds: [f32; 4],
     },
 }
 
@@ -370,6 +413,8 @@ mod tests {
             h: 10.0,
             source,
             mode: ContentMode::Fill,
+            natural_size: None,
+            tint: None,
             required,
         };
         let first = Arc::new(Picture::new(

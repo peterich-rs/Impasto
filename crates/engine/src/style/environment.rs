@@ -254,6 +254,7 @@ impl Environment {
             .into_iter()
             .map(|(name, value)| (Arc::from(name), value))
             .collect();
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Whether a color is supplied by the framework palettes.
@@ -402,12 +403,12 @@ fn default_length(name: &str) -> Option<f32> {
     Some(match name {
         "shape.none" => 0.,
         "shape.xs" => 2.,
-        "space.s" | "radius.s" | "shape.s" => 4.,
-        "radius.m" | "shape.m" => 6.,
+        "space.s" | "shape.s" => 4.,
+        "shape.m" => 6.,
         "space.m" => 8.,
         "shape.l" => 12.,
-        "space.l" | "fontSize.body" | "typography.body.size" => 16.,
-        "fontSize.title" | "typography.title.size" => 20.,
+        "space.l" | "typography.body.size" => 16.,
+        "typography.title.size" => 20.,
         "typography.label.size" => 14.,
         "typography.caption.size" => 12.,
         "typography.headline.size" => 24.,

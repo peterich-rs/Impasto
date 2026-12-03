@@ -429,6 +429,7 @@ fn module_config_literal_and_shared_slots_keep_their_defaults() {
     )]));
     let config = ModuleConfig {
         asset_reader: None,
+        platform_view_capabilities: None,
         registry: Arc::clone(&registry),
         exec: Arc::new(ImmediateExec),
         post_delivery: None,

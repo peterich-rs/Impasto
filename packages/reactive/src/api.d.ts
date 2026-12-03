@@ -24,3 +24,4 @@ export function createContext<T>(defaultValue: T): Context<T>;
 export function createContext<T>(): Context<T | undefined>;
 export function useContext<T>(context: Context<T>): T;
 export { Show, Switch, Match, For, Errored } from "./flow.ts";
+export { splitProps } from "./signals.ts";

@@ -41,8 +41,11 @@ impl Tree {
             let env = Rc::make_mut(&mut self.style_env);
             env.window_width = next_width;
             env.window_height = next_height;
-        }
-        if window_changed {
+            for (_, entry) in self.style_envs.values_mut() {
+                let env = Rc::make_mut(entry);
+                env.window_width = next_width;
+                env.window_height = next_height;
+            }
             self.invalidate_style_deps(crate::style::DepMask::WINDOW);
         }
         self.note_layout(LayoutCause::Viewport);
@@ -308,7 +311,7 @@ impl Tree {
             .get(&id)
             .is_some_and(|value| value.requires_clip_layer());
         self.get(id).is_some_and(|node| {
-            node.renders_layers(subtree)
+            node.renders_layers(subtree || node.external().is_some())
                 || node.paint_flags.contains(PaintFlags::PICTURE_FROM_BOUNDARY)
         }) || self.uses_paint_slot(id)
             || self.motion_layers.get(&id).is_some_and(|layers| {
@@ -417,6 +420,37 @@ impl Tree {
             height: length(gap),
         };
         self.write_style(id, style)
+    }
+
+    pub fn set_layout_spec(
+        &mut self,
+        id: NodeId,
+        spec: Option<super::LayoutSpec>,
+    ) -> Result<(), Error> {
+        if !self.node(id)?.is_box() {
+            return Err(Error::WrongKind);
+        }
+        if let Some(super::LayoutSpec::Masonry {
+            columns,
+            column_gap,
+            row_gap,
+        }) = spec
+            && (!(1..=super::MAX_MASONRY_COLUMNS).contains(&columns)
+                || !column_gap.is_finite()
+                || column_gap < 0.0
+                || !row_gap.is_finite()
+                || row_gap < 0.0)
+        {
+            return Err(Error::BadNumber);
+        }
+        let node = self.node_mut(id)?;
+        node.layout_spec = spec;
+        if let Some(taffy_id) = node.taffy {
+            self.taffy.set_layout_spec(taffy_id, spec)?;
+        }
+        self.mark_layout_from(id);
+        self.dirty_every_picture();
+        Ok(())
     }
 
     /// Sets flex grow on this node. The value must be zero or positive.
@@ -675,6 +709,13 @@ impl Tree {
         let previous = alpha_bucket(self.node(id)?.alpha());
         self.node_mut(id)?
             .write_paint(|paint| paint.alpha = Some(alpha));
+        if self.node(id)?.image().is_some() {
+            if alpha == 0 {
+                self.zero_alpha_images.insert(id);
+            } else {
+                self.zero_alpha_images.remove(&id);
+            }
+        }
         let next = alpha_bucket(self.node(id)?.alpha());
         if previous == next {
             if !self.update_opacity_slot(id, alpha) {
@@ -1000,7 +1041,7 @@ impl Tree {
         self.constraints.finish_motions();
         let motions = std::mem::take(&mut self.motions);
         for motion in motions {
-            self.motion_ends.push((motion.node, motion.prop));
+            self.motion_ends.push((motion.id, motion.node, motion.prop));
             let value = match motion.prop {
                 crate::motion::AnimProp::OverscrollX | crate::motion::AnimProp::OverscrollY => 0.0,
                 crate::motion::AnimProp::ScrollX | crate::motion::AnimProp::ScrollY => {
@@ -1014,8 +1055,10 @@ impl Tree {
                 }
                 _ => motion.simulation.terminal(),
             };
-            let _ = self.apply_motion(motion.node, motion.prop, value);
-            self.settle_style_motion(motion.node, motion.prop, value);
+            let _ = self.apply_motion(motion.node, motion.prop, value, motion.color_endpoints);
+            if motion.origin == super::MotionOrigin::Imperative {
+                self.settle_style_motion(motion.node, motion.prop, value, motion.color_endpoints);
+            }
         }
     }
 
@@ -1053,6 +1096,10 @@ impl Tree {
         let mut index = 0;
         while index < self.motions.len() {
             let started = self.motions[index].started_ms;
+            if target_ms < started {
+                index += 1;
+                continue;
+            }
             let t = (target_ms - started).max(0.0);
             let mut value = self.motions[index].simulation.x(t);
             let mut finished = self.motions[index].simulation.done(t);
@@ -1060,6 +1107,8 @@ impl Tree {
             let node = self.motions[index].node;
             let prop = self.motions[index].prop;
             let snap = self.motions[index].snap;
+            let color_endpoints = self.motions[index].color_endpoints;
+            let origin = self.motions[index].origin;
             if matches!(
                 prop,
                 crate::motion::AnimProp::OverscrollX | crate::motion::AnimProp::OverscrollY
@@ -1079,11 +1128,13 @@ impl Tree {
                     finished = true;
                 }
             }
-            let stop = self.apply_motion(node, prop, value) || finished;
+            let stop = self.apply_motion(node, prop, value, color_endpoints) || finished;
             if stop {
-                self.settle_style_motion(node, prop, value);
-                self.motion_ends.push((node, prop));
-                self.motions.remove(index);
+                if origin == super::MotionOrigin::Imperative {
+                    self.settle_style_motion(node, prop, value, color_endpoints);
+                }
+                let ended = self.motions.remove(index);
+                self.motion_ends.push((ended.id, node, prop));
                 if matches!(
                     prop,
                     crate::motion::AnimProp::ScrollX | crate::motion::AnimProp::ScrollY
@@ -1108,6 +1159,19 @@ impl Tree {
 
     /// Motions removed by [`Tree::tick_motions`] or [`Tree::finish_motions`] since the last take.
     pub fn take_motion_ends(&mut self) -> Vec<(NodeId, crate::motion::AnimProp)> {
+        self.take_motion_end_ids()
+            .into_iter()
+            .map(|(_, node, prop)| (node, prop))
+            .collect()
+    }
+
+    pub(crate) fn take_motion_end_ids(
+        &mut self,
+    ) -> Vec<(
+        crate::scene::CompositorTrackId,
+        NodeId,
+        crate::motion::AnimProp,
+    )> {
         std::mem::take(&mut self.motion_ends)
     }
 
@@ -1117,18 +1181,166 @@ impl Tree {
         id: NodeId,
         prop: crate::motion::AnimProp,
         simulation: Box<dyn crate::motion::Simulation>,
-    ) {
+    ) -> crate::scene::CompositorTrackId {
+        self.start_motion(id, prop, simulation, 0.0)
+    }
+
+    pub(super) fn start_motion(
+        &mut self,
+        id: NodeId,
+        prop: crate::motion::AnimProp,
+        simulation: Box<dyn crate::motion::Simulation>,
+        delay_ms: f64,
+    ) -> crate::scene::CompositorTrackId {
+        self.start_motion_entry(
+            id,
+            prop,
+            simulation,
+            delay_ms,
+            super::MotionOrigin::Imperative,
+            None,
+        )
+    }
+
+    pub(super) fn start_motion_entry(
+        &mut self,
+        id: NodeId,
+        prop: crate::motion::AnimProp,
+        simulation: Box<dyn crate::motion::Simulation>,
+        delay_ms: f64,
+        origin: super::MotionOrigin,
+        color_endpoints: Option<([f32; 4], [f32; 4])>,
+    ) -> crate::scene::CompositorTrackId {
         self.motions
-            .retain(|motion| !(motion.node == id && motion.prop == prop));
-        self.next_motion_id = self.next_motion_id.wrapping_add(1);
+            .retain(|motion| !(motion.node == id && motion.prop.conflicts(prop)));
+        self.next_motion_id = self.next_motion_id.wrapping_add(1).max(1);
+        let track = crate::scene::CompositorTrackId(self.next_motion_id);
         self.motions.push(super::ActiveMotion {
-            id: crate::scene::CompositorTrackId(self.next_motion_id),
-            started_ms: self.clock_ms,
+            id: track,
+            started_ms: self.clock_ms + delay_ms,
             node: id,
             prop,
             simulation,
             snap: false,
+            origin,
+            color_endpoints,
         });
+        track
+    }
+
+    /// Starts a fixed-duration motion using the same scene clock as springs.
+    pub fn animate_timing(
+        &mut self,
+        node: NodeId,
+        prop: crate::motion::AnimProp,
+        tween: crate::motion::Tween,
+        delay_ms: f64,
+    ) -> Result<crate::scene::CompositorTrackId, Error> {
+        self.node(node)?;
+        if prop.is_color()
+            || !tween.from.is_finite()
+            || !tween.to.is_finite()
+            || !tween.duration_ms.is_finite()
+            || tween.duration_ms < 0.0
+            || !delay_ms.is_finite()
+            || delay_ms < 0.0
+            || !tween.easing.is_valid()
+        {
+            return Err(Error::BadNumber);
+        }
+        Ok(self.start_motion(node, prop, Box::new(tween), delay_ms))
+    }
+
+    /// Starts a fixed-duration color motion in premultiplied linear sRGB space.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches animate_timing parameters with separate start/end RGBA colors"
+    )]
+    pub fn animate_color(
+        &mut self,
+        node: NodeId,
+        prop: crate::motion::AnimProp,
+        from: [u8; 4],
+        to: [u8; 4],
+        duration_ms: f64,
+        easing: crate::motion::Easing,
+        delay_ms: f64,
+    ) -> Result<crate::scene::CompositorTrackId, Error> {
+        self.animate_color_with_origin(
+            node,
+            prop,
+            from,
+            to,
+            duration_ms,
+            easing,
+            delay_ms,
+            super::MotionOrigin::Imperative,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared color track constructor parameterized by MotionOrigin"
+    )]
+    pub(super) fn animate_color_with_origin(
+        &mut self,
+        node: NodeId,
+        prop: crate::motion::AnimProp,
+        from: [u8; 4],
+        to: [u8; 4],
+        duration_ms: f64,
+        easing: crate::motion::Easing,
+        delay_ms: f64,
+        origin: super::MotionOrigin,
+    ) -> Result<crate::scene::CompositorTrackId, Error> {
+        self.node(node)?;
+        if !prop.is_color()
+            || !duration_ms.is_finite()
+            || duration_ms < 0.0
+            || !delay_ms.is_finite()
+            || delay_ms < 0.0
+            || !easing.is_valid()
+        {
+            return Err(Error::BadNumber);
+        }
+        if matches!(
+            prop,
+            crate::motion::AnimProp::BackgroundColor | crate::motion::AnimProp::BorderColor
+        ) {
+            self.arm_paint_slot_for_motion(node);
+        }
+        let endpoints = (
+            crate::scene::srgb_bytes_to_linear(from),
+            crate::scene::srgb_bytes_to_linear(to),
+        );
+        let tween = crate::motion::Tween {
+            from: 0.0,
+            to: 1.0,
+            duration_ms,
+            easing,
+        };
+        Ok(self.start_motion_entry(
+            node,
+            prop,
+            Box::new(tween),
+            delay_ms,
+            origin,
+            Some(endpoints),
+        ))
+    }
+
+    pub fn cancel_motion(&mut self, id: crate::scene::CompositorTrackId) {
+        let Some(position) = self.motions.iter().position(|motion| motion.id == id) else {
+            return;
+        };
+        let removed = self.motions.remove(position);
+        if removed.origin == super::MotionOrigin::Transition {
+            self.restore_authored_motion_prop(removed.node, removed.prop);
+        }
+    }
+
+    pub fn has_motion(&self, id: crate::scene::CompositorTrackId) -> bool {
+        self.motions.iter().any(|motion| motion.id == id)
     }
 
     pub(super) fn animate_snap(
@@ -1153,6 +1365,7 @@ impl Tree {
         id: NodeId,
         prop: crate::motion::AnimProp,
         value: f32,
+        color_endpoints: Option<([f32; 4], [f32; 4])>,
     ) -> bool {
         self.applying_motion = true;
         let stop = match prop {
@@ -1166,7 +1379,15 @@ impl Tree {
             crate::motion::AnimProp::TranslateX
             | crate::motion::AnimProp::TranslateY
             | crate::motion::AnimProp::Rotate
-            | crate::motion::AnimProp::Scale => self.apply_transform_prop(id, prop, value),
+            | crate::motion::AnimProp::Scale
+            | crate::motion::AnimProp::ScaleX
+            | crate::motion::AnimProp::ScaleY => self.apply_transform_prop(id, prop, value),
+            crate::motion::AnimProp::BorderRadius => self.set_radius(id, value.max(0.0)).is_err(),
+            crate::motion::AnimProp::BackgroundColor
+            | crate::motion::AnimProp::BorderColor
+            | crate::motion::AnimProp::Color => {
+                self.apply_color_motion(id, prop, value, color_endpoints)
+            }
             crate::motion::AnimProp::OverscrollX | crate::motion::AnimProp::OverscrollY => {
                 self.apply_overscroll(id, prop, value)
             }
@@ -1176,6 +1397,49 @@ impl Tree {
         };
         self.applying_motion = false;
         stop
+    }
+
+    fn apply_color_motion(
+        &mut self,
+        id: NodeId,
+        prop: crate::motion::AnimProp,
+        t: f32,
+        endpoints: Option<([f32; 4], [f32; 4])>,
+    ) -> bool {
+        let Some((from, to)) = endpoints else {
+            return true;
+        };
+        let t = t.clamp(0.0, 1.0);
+        let rgba = crate::scene::linear_color_bytes([
+            from[0] + (to[0] - from[0]) * t,
+            from[1] + (to[1] - from[1]) * t,
+            from[2] + (to[2] - from[2]) * t,
+            from[3] + (to[3] - from[3]) * t,
+        ]);
+        match prop {
+            crate::motion::AnimProp::BackgroundColor => {
+                let Ok(node) = self.node_mut(id) else {
+                    return true;
+                };
+                node.write_paint(|paint| paint.fill = Some(rgba));
+                if !self.update_rect_slot(id) {
+                    self.mark_repaint(id);
+                }
+                false
+            }
+            crate::motion::AnimProp::BorderColor => {
+                let Ok(node) = self.node_mut(id) else {
+                    return true;
+                };
+                node.write_paint(|paint| paint.borders.colors = [rgba; 4]);
+                if !self.update_rect_slot(id) {
+                    self.mark_repaint(id);
+                }
+                false
+            }
+            crate::motion::AnimProp::Color => self.set_color(id, rgba).is_err(),
+            _ => true,
+        }
     }
 
     pub(super) fn apply_transform_prop(
@@ -1191,15 +1455,17 @@ impl Tree {
         let mut translate_x = current.translate_x;
         let mut translate_y = current.translate_y;
         let mut rotate = current.rotate_rad;
-        let mut scale = current.scale_x;
+        let mut scale = [current.scale_x, current.scale_y];
         match prop {
             crate::motion::AnimProp::TranslateX => translate_x = value,
             crate::motion::AnimProp::TranslateY => translate_y = value,
             crate::motion::AnimProp::Rotate => rotate = value,
-            crate::motion::AnimProp::Scale => scale = value,
+            crate::motion::AnimProp::Scale => scale = [value; 2],
+            crate::motion::AnimProp::ScaleX => scale[0] = value,
+            crate::motion::AnimProp::ScaleY => scale[1] = value,
             _ => return true,
         }
-        self.set_transform(id, translate_x, translate_y, rotate, scale)
+        self.set_transform_channels(id, translate_x, translate_y, rotate, scale)
             .is_err()
     }
 
@@ -1214,17 +1480,29 @@ impl Tree {
         rotate_rad: f32,
         scale: f32,
     ) -> Result<(), Error> {
+        self.set_transform_channels(id, translate_x, translate_y, rotate_rad, [scale; 2])
+    }
+
+    fn set_transform_channels(
+        &mut self,
+        id: NodeId,
+        translate_x: f32,
+        translate_y: f32,
+        rotate_rad: f32,
+        scale: [f32; 2],
+    ) -> Result<(), Error> {
         finite_number(translate_x)?;
         finite_number(translate_y)?;
         finite_number(rotate_rad)?;
-        finite_number(scale)?;
+        finite_number(scale[0])?;
+        finite_number(scale[1])?;
         if self.node(id)?.paint_flags.contains(PaintFlags::TRANSFORM) {
             let geom = self.node(id)?.transform();
             if geom.translate_x == translate_x
                 && geom.translate_y == translate_y
                 && geom.rotate_rad == rotate_rad
-                && geom.scale_x == scale
-                && geom.scale_y == scale
+                && geom.scale_x == scale[0]
+                && geom.scale_y == scale[1]
             {
                 return Ok(());
             }
@@ -1232,14 +1510,22 @@ impl Tree {
         let was_identity = self.node(id)?.transform().is_identity();
         {
             let node = self.node_mut(id)?;
-            let Some(geom) = node.transform_mut() else {
-                return Err(Error::WrongKind);
-            };
+            if node.transform.is_none()
+                && translate_x == 0.0
+                && translate_y == 0.0
+                && rotate_rad == 0.0
+                && scale == [1.0; 2]
+            {
+                return Ok(());
+            }
+            let geom = node
+                .transform
+                .get_or_insert_with(|| Box::new(super::node::TransformGeom::centered()));
             geom.translate_x = translate_x;
             geom.translate_y = translate_y;
             geom.rotate_rad = rotate_rad;
-            geom.scale_x = scale;
-            geom.scale_y = scale;
+            [geom.scale_x, geom.scale_y] = scale;
+            node.paint_flags.insert(PaintFlags::TRANSFORM);
         }
         self.semantics_geometry_changed(Some(id));
         let is_identity = self.node(id)?.transform().is_identity();
@@ -1299,7 +1585,11 @@ impl Tree {
                 text_shaped: &self.text_shaped,
                 provisional: HashMap::new(),
             };
-            let mut measure = |inputs, context, style: &Style, needs_baseline| {
+            let mut measure = |inputs,
+                               context,
+                               style: &Style,
+                               needs_baseline,
+                               inline: &[crate::text::InlineBoxKey]| {
                 leaf_output(inputs, style, |known, available| {
                     measure_leaf(
                         &mut env,
@@ -1308,6 +1598,7 @@ impl Tree {
                         context,
                         &mut measured,
                         needs_baseline,
+                        inline,
                     )
                 })
             };
@@ -1361,6 +1652,13 @@ impl Tree {
 
     pub(super) fn queue_text_measure(&mut self, id: NodeId) {
         self.note_layout(LayoutCause::Text);
+        if self
+            .get(id)
+            .and_then(|node| node.text())
+            .is_some_and(|text| !text.inline_anchors.is_empty())
+        {
+            let _ = self.refresh_inline_layout(id);
+        }
         self.note_text(id);
         if !self.changed_text.contains(&id) {
             self.changed_text.push(id);
@@ -1392,6 +1690,7 @@ impl Tree {
             };
             let reuse = if let Some(text) = node.text()
                 && self.laid_out
+                && text.inline_anchors.is_empty()
                 && self.taffy.can_probe_text(taffy)
             {
                 let width = text.max_width.get();
@@ -1407,7 +1706,7 @@ impl Tree {
                 let trace = &mut self.text_probes;
                 let same = self.taffy.text_outputs_match(
                     taffy,
-                    |inputs, context, style, needs_baseline| {
+                    |inputs, context, style, needs_baseline, inline| {
                         leaf_output(inputs, style, |known, available| {
                             let intrinsic = matches!(available.width, AvailableSpace::MinContent);
                             let key = (line_limit(available.width).to_bits(), intrinsic);
@@ -1436,6 +1735,7 @@ impl Tree {
                                     context,
                                     &mut Vec::new(),
                                     needs_baseline,
+                                    inline,
                                 );
                                 if let Some(started) = measure_started {
                                     trace.measure_time += started.elapsed();
@@ -1481,7 +1781,19 @@ impl Tree {
 
     /// The pointer region wins a drag on the claimed axis before scrolling does.
     pub fn set_drag_claim(&mut self, id: NodeId, claim: super::DragClaim) -> Result<(), Error> {
-        self.node_mut(id)?.behavior_mut().drag_claim = claim;
+        self.set_drag_claim_for(id, claim, crate::input::PointerMask::ALL)
+    }
+
+    /// Limits a drag claim to the given pointer sources.
+    pub fn set_drag_claim_for(
+        &mut self,
+        id: NodeId,
+        claim: super::DragClaim,
+        pointers: crate::input::PointerMask,
+    ) -> Result<(), Error> {
+        let behavior = self.node_mut(id)?.behavior_mut();
+        behavior.drag_claim = claim;
+        behavior.recognizers.drag_pointers = pointers;
         Ok(())
     }
 
@@ -1539,7 +1851,7 @@ impl Tree {
         self.taffy.compute_layout_with_measure(
             taffy_id,
             Size { width, height },
-            |inputs, context, style, needs_baseline| {
+            |inputs, context, style, needs_baseline, inline| {
                 leaf_output(inputs, style, |known, available| {
                     measure_leaf(
                         &mut env,
@@ -1548,6 +1860,7 @@ impl Tree {
                         context,
                         measured,
                         needs_baseline,
+                        inline,
                     )
                 })
             },
@@ -1767,7 +2080,18 @@ impl Tree {
     }
 
     pub(super) fn place_boundary(&mut self, id: NodeId) -> Result<(), Error> {
-        self.write_box_from_taffy(id)?;
+        self.place_boundary_at(id, None)
+    }
+
+    fn place_boundary_at(&mut self, id: NodeId, origin: Option<(f32, f32)>) -> Result<(), Error> {
+        if origin.is_some() {
+            self.write_box_at(id, origin)?;
+        } else {
+            self.write_box_from_taffy(id)?;
+        }
+        if self.node(id)?.kind == Kind::Text {
+            return self.place_inline_children(id);
+        }
         let mut child = self.node(id)?.first_child;
         while let Some(current) = child {
             let next = self.node(current)?.next;
@@ -1786,6 +2110,48 @@ impl Tree {
         Ok(())
     }
 
+    fn place_inline_children(&mut self, id: NodeId) -> Result<(), Error> {
+        if self.node(id)?.first_child.is_some() {
+            self.sync_metrics_one(id);
+            let node = self.node(id)?;
+            let content = (node.content_x, node.content_y);
+            let placements = node
+                .text()
+                .and_then(|text| text.metrics.as_ref())
+                .map_or_else(
+                    || Arc::from([]),
+                    |metrics| Arc::clone(&metrics.inline_placements),
+                );
+            let mut child = node.first_child;
+            while let Some(current) = child {
+                let placed = placements
+                    .iter()
+                    .find(|placement| placement.id == current.to_raw() && !placement.hidden);
+                let node = self.node_mut(current)?;
+                let hidden = node.layout_flags.contains(LayoutFlags::INLINE_HIDDEN);
+                node.layout_flags
+                    .set(LayoutFlags::INLINE_HIDDEN, placed.is_none());
+                child = node.next;
+                if hidden != placed.is_none() {
+                    self.invalidate_subtree_layers(current);
+                    self.mark_semantics_chain(current);
+                    if placed.is_none() {
+                        let gestures = self.conceal(current);
+                        self.arena.pending.extend(gestures);
+                    }
+                }
+                if let Some(placement) = placed {
+                    self.place_boundary_at(
+                        current,
+                        Some((content.0 + placement.x, content.1 + placement.y)),
+                    )?;
+                }
+            }
+        }
+        self.clear_layout_flags(id);
+        Ok(())
+    }
+
     #[cfg(feature = "js")]
     pub(crate) fn layout_geometry_epoch(&self) -> u64 {
         self.layout_geometry_epoch
@@ -1797,13 +2163,30 @@ impl Tree {
     }
 
     pub(super) fn write_box_from_taffy(&mut self, id: NodeId) -> Result<(), Error> {
-        let taffy_id = self.node(id)?.taffy.ok_or(Error::UnknownNode)?;
+        self.write_box_at(id, None)
+    }
+
+    fn write_box_at(&mut self, id: NodeId, origin: Option<(f32, f32)>) -> Result<(), Error> {
+        let scene_node = self.node(id)?;
+        let taffy_id = scene_node.taffy.ok_or(Error::UnknownNode)?;
+        let origin = if origin.is_none()
+            && let Some(parent) = scene_node.parent
+            && let Some(owner) = self.taffy.hoisted_owner(taffy_id)
+        {
+            let location = self.taffy.layout(taffy_id)?.location;
+            let (px, py) = self.layout_point(parent)?;
+            let (ox, oy) = self.layout_point(owner)?;
+            Some((location.x + ox - px, location.y + oy - py))
+        } else {
+            origin
+        };
         let (x, y, w, h, content_x, content_y, content_w, content_h) = {
             let layout = self.taffy.layout(taffy_id)?;
             let (content_x, content_y, content_w, content_h) = super::geometry::content_box(layout);
+            let (x, y) = origin.unwrap_or((layout.location.x, layout.location.y));
             (
-                layout.location.x,
-                layout.location.y,
+                x,
+                y,
                 layout.size.width,
                 layout.size.height,
                 content_x,
@@ -2224,6 +2607,7 @@ fn measure_leaf(
     context: Option<usize>,
     measured: &mut Vec<NodeId>,
     needs_baseline: bool,
+    inline: &[crate::text::InlineBoxKey],
 ) -> (Size<f32>, Option<f32>) {
     let Some(index) = context else {
         return (Size::ZERO, None);
@@ -2238,7 +2622,38 @@ fn measure_leaf(
     let size = if let Some(text) = node.text() {
         // A min-content query uses the shaper's intrinsic width for the full
         // metrics key: family, weight, and runs, not a whitespace split alone.
-        if matches!(available.width, AvailableSpace::MinContent) {
+        if !inline.is_empty() {
+            let font_size = text.font_size * env.text_scale;
+            let max_width = line_limit(available.width);
+            let mut key = crate::text::metrics_key(
+                Arc::clone(&text.utf8),
+                Arc::clone(&text.style),
+                &text.spans,
+                font_size,
+                max_width,
+            );
+            key.inline_boxes = Arc::from(inline);
+            let metrics = env.shaper.metrics(&key);
+            baseline = needs_baseline.then(|| metrics.first_baseline());
+            let width = if available.width == AvailableSpace::MinContent {
+                env.shaper.intrinsic_width(&key)
+            } else {
+                max_width
+            };
+            text.max_width.set(max_width);
+            measured.push(NodeId {
+                index: crate::cast::u32_from_usize(index),
+                generation: slot.generation,
+            });
+            TextSize {
+                width: if available.width == AvailableSpace::MinContent {
+                    width
+                } else {
+                    metrics.size.width
+                },
+                height: metrics.size.height,
+            }
+        } else if matches!(available.width, AvailableSpace::MinContent) {
             let font_size = text.font_size * env.text_scale;
             let key = crate::text::metrics_key(
                 Arc::clone(&text.utf8),
@@ -2672,5 +3087,163 @@ fn second_layout_touches_cached_text_and_color_only_repaints() -> Result<(), Err
     assert_eq!(*color, [255, 0, 0, 255]);
     assert!(span_paints.is_empty());
     assert!(shaped.as_ref().is_some_and(|shaped| !shaped.is_empty()));
+    Ok(())
+}
+
+#[test]
+fn masonry_layout_places_items_into_shortest_columns_supports_rtl_and_clears() -> Result<(), Error>
+{
+    let mut tree = Tree::new(crate::text::MonoShaper::new());
+    let root = tree.column(0.0)?;
+    tree.set_size(root, 230.0, 400.0)?;
+    let grid = tree.view()?;
+    tree.set_padding_edges(grid, Edges::all(10.0))?;
+    tree.set_layout_spec(
+        grid,
+        Some(super::LayoutSpec::Masonry {
+            columns: 2,
+            column_gap: 10.0,
+            row_gap: 8.0,
+        }),
+    )?;
+    // Inner width = 230 - 20 = 210, column width = (210 - 10) / 2 = 100.
+    let a = tree.sized(10.0, 40.0)?;
+    let b = tree.sized(10.0, 20.0)?;
+    let c = tree.sized(10.0, 30.0)?;
+    let d = tree.sized(10.0, 25.0)?;
+    tree.set_size_axis(a, 0, AxisSize::Auto)?;
+    tree.set_size_axis(b, 0, AxisSize::Auto)?;
+    tree.set_size_axis(c, 0, AxisSize::Auto)?;
+    tree.set_size_axis(d, 0, AxisSize::Auto)?;
+    for item in [a, b, c, d] {
+        tree.add_child(grid, item)?;
+    }
+    tree.add_child(root, grid)?;
+    tree.layout()?;
+
+    let ra = tree.rect(a)?;
+    let rb = tree.rect(b)?;
+    let rc = tree.rect(c)?;
+    let rd = tree.rect(d)?;
+    assert_eq!((ra.x, ra.y, ra.w, ra.h), (10.0, 10.0, 100.0, 40.0));
+    assert_eq!((rb.x, rb.y, rb.w, rb.h), (120.0, 10.0, 100.0, 20.0));
+    // Column 1 is shorter (20 vs 40), so `c` goes under `b`.
+    assert_eq!((rc.x, rc.y, rc.w, rc.h), (120.0, 38.0, 100.0, 30.0));
+    // Now Column 0 is shorter (40 vs 58), so `d` goes under `a`.
+    assert_eq!((rd.x, rd.y, rd.w, rd.h), (10.0, 58.0, 100.0, 25.0));
+
+    // Switch container to RTL and re-layout.
+    tree.set_style(
+        grid,
+        crate::style::Style::fragment(vec![crate::style::Declaration::set(
+            crate::style::Property::LayoutDirection(crate::style::DirectionMode::Rtl),
+        )])?,
+    )?;
+    tree.layout()?;
+    assert_eq!(tree.rect(a)?.x, 120.0);
+    assert_eq!(tree.rect(b)?.x, 10.0);
+    assert_eq!(tree.rect(c)?.x, 10.0);
+    assert_eq!(tree.rect(d)?.x, 120.0);
+
+    // Clearing restores flex column stacking.
+    tree.set_layout_spec(grid, None)?;
+    tree.layout()?;
+    assert_eq!(tree.rect(a)?.x, tree.rect(b)?.x);
+    assert_eq!(tree.rect(b)?.y, 50.0);
+    Ok(())
+}
+
+#[test]
+fn masonry_lays_out_absolute_children_enforces_column_cap_and_persists_spec_across_revive()
+-> Result<(), Error> {
+    let mut tree = Tree::new(crate::text::MonoShaper::default());
+    let root = tree.column(0.0)?;
+    tree.set_size(root, 240.0, 300.0)?;
+    let spacer = tree.sized(10.0, 30.0)?;
+    tree.add_child(root, spacer)?;
+    let masonry = tree.view()?;
+    tree.set_size(masonry, 240.0, 100.0)?;
+    tree.set_layout_spec(
+        masonry,
+        Some(super::LayoutSpec::Masonry {
+            columns: 2,
+            column_gap: 0.0,
+            row_gap: 0.0,
+        }),
+    )?;
+    assert!(matches!(
+        tree.set_layout_spec(
+            masonry,
+            Some(super::LayoutSpec::Masonry {
+                columns: super::MAX_MASONRY_COLUMNS + 1,
+                column_gap: 0.0,
+                row_gap: 0.0,
+            })
+        ),
+        Err(Error::BadNumber)
+    ));
+    let first = tree.sized(10.0, 20.0)?;
+    let second = tree.sized(10.0, 20.0)?;
+    let badge = tree.sized(31.0, 17.0)?;
+    let static_parent = tree.sized(10.0, 20.0)?;
+    let mut style = tree.node(static_parent)?.style.as_ref().clone();
+    style.position = Position::Static;
+    tree.write_style(static_parent, style)?;
+    let nested_badge = tree.sized(11.0, 13.0)?;
+    tree.set_position(nested_badge, true)?;
+    tree.add_child(static_parent, nested_badge)?;
+    let fixed_badge = tree.sized(12.0, 14.0)?;
+    let mut style = tree.node(fixed_badge)?.style.as_ref().clone();
+    style.position = Position::Fixed;
+    tree.write_style(fixed_badge, style)?;
+    tree.set_inset(
+        fixed_badge,
+        Inset {
+            left: Some(19.0),
+            top: Some(21.0),
+            right: None,
+            bottom: None,
+        },
+    )?;
+    tree.set_position(badge, true)?;
+    tree.set_inset(
+        badge,
+        Inset {
+            left: Some(7.0),
+            top: Some(9.0),
+            right: None,
+            bottom: None,
+        },
+    )?;
+    for child in [first, second, badge, static_parent, fixed_badge] {
+        tree.add_child(masonry, child)?;
+    }
+    tree.add_child(root, masonry)?;
+    tree.layout()?;
+    assert_eq!(tree.rect(second)?.x, 120.0);
+    let rect = tree.rect(badge)?;
+    assert_eq!((rect.x, rect.y, rect.w, rect.h), (7.0, 39.0, 31.0, 17.0));
+
+    let nested = tree.rect(nested_badge)?;
+    let parent = tree.rect(static_parent)?;
+    assert_eq!(
+        (nested.x, nested.y, nested.w, nested.h),
+        (parent.x, parent.y, 11.0, 13.0)
+    );
+    let fixed = tree.rect(fixed_badge)?;
+    assert_eq!(
+        (fixed.x, fixed.y, fixed.w, fixed.h),
+        (19.0, 21.0, 12.0, 14.0)
+    );
+
+    tree.detach(root, masonry)?;
+    tree.release_taffy(masonry)?;
+    assert!(tree.node(masonry)?.taffy.is_none());
+    tree.add_child(root, masonry)?;
+    tree.layout()?;
+    assert_eq!(tree.rect(second)?.x, 120.0);
+    assert_eq!(tree.rect(badge)?, rect);
+    assert_eq!(tree.rect(nested_badge)?, nested);
+    assert_eq!(tree.rect(fixed_badge)?, fixed);
     Ok(())
 }

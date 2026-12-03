@@ -1,12 +1,13 @@
 name = "gallery"
 version = "0.1.0"
 targets = ["macos", "android", "ios"]
-assets = "../../crates/embedder/macos/assets"
+assets = "assets"
 
 [android]
 application_id = "dev.impasto.gallery"
 
 [dependencies]
+"@impasto/app" = "builtin"
 "@impasto/async-storage" = "builtin"
 "@impasto/devtools" = "builtin"
 "@impasto/linking" = "builtin"

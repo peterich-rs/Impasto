@@ -2,7 +2,10 @@ use devtools_protocol::{CompositorBlock, FrameRecord, GpuPass, GpuTiming, Runtim
 
 use super::FrameSample;
 
-pub(super) fn record(frame: &FrameSample) -> FrameRecord {
+pub(super) fn record(
+    frame: &FrameSample,
+    repaints: Option<&engine::tree::FrameRepaintBatch>,
+) -> FrameRecord {
     let timing = frame.schedule;
     let raster = &frame.raster;
     let render = raster.render;
@@ -39,9 +42,22 @@ pub(super) fn record(frame: &FrameSample) -> FrameRecord {
         input_events: frame.input_events(),
         topology: timing.topology.map(str::to_owned),
         skip_reason: timing.skip_reason.map(str::to_owned),
-        compositor_block: timing.compositor_block.map(|reason| CompositorBlock {
-            reason: reason.name().to_owned(),
-            node: reason.node().map(|id| id.to_string()),
+        compositor_block: timing.compositor_block.map(|reason| {
+            let source = reason.node().zip(repaints).and_then(|(node, batch)| {
+                batch
+                    .entries
+                    .iter()
+                    .find(|entry| entry.node.to_raw() == node)?
+                    .source
+                    .as_ref()
+            });
+            CompositorBlock {
+                reason: reason.name().to_owned(),
+                node: reason.node().map(|id| id.to_string()),
+                secondary_node: reason.secondary_node().map(|id| id.to_string()),
+                component: source.map(|(component, _, _, _)| component.clone()),
+                source: source.map(|(_, path, line, column)| format!("{path}:{line}:{column}")),
+            }
         }),
         in_flight_depth: timing.in_flight_depth,
         motion_ms: phase.motion_ms,
@@ -143,6 +159,8 @@ pub(super) fn record(frame: &FrameSample) -> FrameRecord {
         offscreen_peak_bytes: render.offscreen_peak_bytes,
         offscreen_passes: render.offscreen_passes,
         direct_present: render.direct_present,
+        partial_redraw: render.partial_redraw,
+        damage_area_pct: render.damage_area_pct,
         runtime_sample: frame.runtime.map(|sample| RuntimeSample {
             promises: sample.promises,
             timers: sample.timers,

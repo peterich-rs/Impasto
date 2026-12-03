@@ -117,6 +117,7 @@ struct Staged {
 struct PickedMedia {
     kind: Kind,
     relative_path: String,
+    uri: String,
     scope: OutputScope,
     file_name: String,
     mime_type: String,
@@ -383,9 +384,15 @@ fn finish(
             Err(_) => return Err(MediaError::io()),
         }
     };
+    let relative_path = format!("image-picker/{name}");
+    let scope_name = match scope {
+        OutputScope::Cache => "cache",
+        OutputScope::Temp => "temp",
+    };
     Ok(PickedMedia {
         kind: staged.kind,
-        relative_path: format!("image-picker/{name}"),
+        uri: format!("sandbox://{scope_name}/{relative_path}"),
+        relative_path,
         scope,
         file_name: staged.file_name,
         mime_type: mime,

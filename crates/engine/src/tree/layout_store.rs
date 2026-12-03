@@ -1,23 +1,29 @@
 //! Storage and dispatch for Taffy's layout algorithms.
 
-use std::collections::HashSet;
+use crate::text::InlineBoxKey;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use taffy::prelude::*;
-use taffy::style::Overflow;
+use taffy::style::{BoxSizing, Direction, Overflow};
 use taffy::{
-    BlockContext, Cache, CacheTree, DetailedGridInfo, DetailedLayoutInfo, Layout,
-    LayoutBlockContainer, LayoutContainingBlock, LayoutFlexboxContainer, LayoutGridContainer,
-    LayoutInput, LayoutOutput, LayoutPartialTree, Point, RoundTree, RunMode, TaffyError,
-    TraversePartialTree, TraverseTree, compute_block_layout, compute_cached_layout,
-    compute_flexbox_layout, compute_grid_layout, compute_hidden_layout, compute_oof_layout,
-    compute_root_layout, round_layout,
+    AxisStaticEdge, AxisStaticPosition, BlockContext, Cache, CacheTree, DetailedGridInfo,
+    DetailedLayoutInfo, Layout, LayoutBlockContainer, LayoutContainingBlock,
+    LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree,
+    MaybeResolve, OofCandidate, OofCandidates, OofPositioningArea, Point, RequestedAxis,
+    ResolveOrZero, RoundTree, RunMode, SizingMode, TaffyError, TraversePartialTree, TraverseTree,
+    compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_layout,
+    compute_hidden_layout, compute_oof_layout, compute_root_layout, round_layout,
 };
 
 use super::layout::RootLayoutTrigger;
 
 type Result<T> = std::result::Result<T, TaffyError>;
 type Query = (LayoutInput, LayoutOutput);
+
+/// Maximum number of columns accepted by the Masonry layout solver.
+pub const MAX_MASONRY_COLUMNS: u32 = 64;
 
 const QUERY_LIMIT: usize = 8;
 const ROUND_PARENT: NodeId = NodeId::new(u64::MAX);
@@ -43,17 +49,28 @@ impl Queries {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LayoutSpec {
+    Masonry {
+        columns: u32,
+        column_gap: f32,
+        row_gap: f32,
+    },
+}
+
 #[derive(Default)]
 struct LayoutNode {
     style: Rc<Style>,
     owner: Option<super::NodeId>,
     measure: bool,
     needs_baseline: bool,
+    baseline: Option<f32>,
     parent: Option<NodeId>,
     containing: Option<NodeId>,
     children: Vec<NodeId>,
     hoisted: Vec<NodeId>,
     details: Option<DetailedLayoutInfo>,
+    layout_spec: Option<LayoutSpec>,
     cache: Cache,
     unrounded: Layout,
     rounded: Layout,
@@ -70,9 +87,17 @@ impl LayoutNode {
 }
 
 #[derive(Default)]
+struct InlineChildren {
+    anchors: Arc<[(NodeId, InlineBoxKey)]>,
+    measured: Arc<[InlineBoxKey]>,
+}
+
+#[derive(Default)]
 pub(super) struct LayoutStore {
     nodes: Vec<Option<LayoutNode>>,
     free: Vec<NodeId>,
+    inline: HashMap<NodeId, InlineChildren>,
+    inline_owner: HashMap<NodeId, NodeId>,
     // Count in reverse depth order during replay so a boundary sees the
     // results of any changed boundaries inside it.
     pending: HashSet<NodeId>,
@@ -143,6 +168,68 @@ impl LayoutStore {
 
     pub(super) fn layout(&self, id: NodeId) -> Result<&Layout> {
         Ok(&self.get(id)?.rounded)
+    }
+
+    pub(super) fn hoisted_owner(&self, id: NodeId) -> Option<super::NodeId> {
+        let node = self.get(id).ok()?;
+        let containing = node.containing?;
+        if node.parent == Some(containing) {
+            return None;
+        }
+        self.get(containing).ok()?.owner
+    }
+
+    pub(super) fn set_layout_spec(&mut self, id: NodeId, spec: Option<LayoutSpec>) -> Result<()> {
+        let current = &mut self.get_mut(id)?.layout_spec;
+        if *current == spec {
+            return Ok(());
+        }
+        *current = spec;
+        self.invalidate(id, id, "layout_spec");
+        Ok(())
+    }
+
+    pub(super) fn set_inline(&mut self, paragraph: NodeId, anchors: Vec<(NodeId, InlineBoxKey)>) {
+        if let Some(old) = self.inline.remove(&paragraph) {
+            for &(child, _) in old.anchors.iter() {
+                self.inline_owner.remove(&child);
+            }
+        }
+        if !anchors.is_empty() {
+            for &(child, _) in &anchors {
+                self.inline_owner.insert(child, paragraph);
+            }
+            self.inline.insert(
+                paragraph,
+                InlineChildren {
+                    anchors: anchors.into(),
+                    ..InlineChildren::default()
+                },
+            );
+        }
+        self.invalidate(paragraph, paragraph, "inline_objects");
+    }
+
+    pub(super) fn inline_metrics(&self, paragraph: NodeId) -> Arc<[InlineBoxKey]> {
+        self.inline
+            .get(&paragraph)
+            .map_or_else(|| Arc::from([]), |inline| Arc::clone(&inline.measured))
+    }
+
+    fn layout_parent(&self, id: NodeId) -> Option<NodeId> {
+        self.at(id)
+            .parent
+            .or_else(|| self.inline_owner.get(&id).copied())
+    }
+
+    fn mark_rounded_change(&mut self, id: NodeId) {
+        let mut current = Some(id);
+        while let Some(id) = current {
+            if !self.rounded_changes.insert(id) {
+                break;
+            }
+            current = self.layout_parent(id);
+        }
     }
 
     pub(super) fn insert_child_at_index(
@@ -255,6 +342,22 @@ impl LayoutStore {
         if let Some(parent) = self.get(id)?.parent {
             self.remove_child(parent, id)?;
         }
+        if let Some(owner) = self.inline_owner.remove(&id) {
+            if let Some(inline) = self.inline.get_mut(&owner) {
+                inline.anchors = inline
+                    .anchors
+                    .iter()
+                    .copied()
+                    .filter(|(child, _)| *child != id)
+                    .collect();
+            }
+            self.invalidate(owner, owner, "inline_objects");
+        }
+        if let Some(inline) = self.inline.remove(&id) {
+            for &(child, _) in inline.anchors.iter() {
+                self.inline_owner.remove(&child);
+            }
+        }
         self.detach_from_containing(id);
         let (children, hoisted) = {
             let node = self.get_mut(id)?;
@@ -295,8 +398,8 @@ impl LayoutStore {
         node.latest_layout = None;
         node.queries = Queries::default();
         self.pending.remove(&id);
-        // Position and flex inputs are read by the parent.
-        if let Some(parent) = self.at(id).parent {
+        // Position, flex inputs, and inline dimensions are read by the owner.
+        if let Some(parent) = self.layout_parent(id) {
             self.invalidate(parent, id, "style");
         }
         Ok(())
@@ -322,7 +425,7 @@ impl LayoutStore {
         loop {
             let node = self.at_mut(id);
             node.cache.clear();
-            if let Some(parent) = node.parent {
+            if let Some(parent) = self.layout_parent(id) {
                 id = parent;
             } else {
                 break;
@@ -333,17 +436,32 @@ impl LayoutStore {
     fn invalidate(&mut self, mut id: NodeId, origin: NodeId, cause: &'static str) {
         loop {
             self.at_mut(id).cache.clear();
-            if self.can_relayout(id) {
+            if self.can_relayout(id) && !self.in_inline_subtree(id) {
                 self.pending.insert(id);
                 return;
             }
             self.at_mut(id).queries = Queries::default();
-            if let Some(parent) = self.at(id).parent {
+            if let Some(parent) = self.layout_parent(id) {
                 id = parent;
             } else {
                 self.note_root(origin, cause);
                 return;
             }
+        }
+    }
+
+    fn in_inline_subtree(&self, mut id: NodeId) -> bool {
+        if self.inline_owner.is_empty() {
+            return false;
+        }
+        loop {
+            if self.inline_owner.contains_key(&id) {
+                return true;
+            }
+            let Some(parent) = self.at(id).parent else {
+                return false;
+            };
+            id = parent;
         }
     }
 
@@ -458,7 +576,13 @@ impl LayoutStore {
     pub(super) fn text_outputs_match(
         &self,
         id: NodeId,
-        mut measure: impl FnMut(LayoutInput, Option<usize>, &Style, bool) -> LayoutOutput,
+        mut measure: impl FnMut(
+            LayoutInput,
+            Option<usize>,
+            &Style,
+            bool,
+            &[InlineBoxKey],
+        ) -> LayoutOutput,
     ) -> bool {
         let node = self.at(id);
         node.queries.entries.iter().all(|(input, previous)| {
@@ -473,6 +597,7 @@ impl LayoutStore {
                 node.measure_index(),
                 &node.style,
                 node.needs_baseline,
+                &[],
             );
             if input.run_mode == RunMode::PerformLayout
                 && overflow_inside_box(&current)
@@ -490,7 +615,13 @@ impl LayoutStore {
     pub(super) fn relayout(
         &mut self,
         force_root: bool,
-        mut measure: impl FnMut(LayoutInput, Option<usize>, &Style, bool) -> LayoutOutput,
+        mut measure: impl FnMut(
+            LayoutInput,
+            Option<usize>,
+            &Style,
+            bool,
+            &[InlineBoxKey],
+        ) -> LayoutOutput,
     ) -> (Option<RootLayoutTrigger>, Vec<super::NodeId>) {
         let mut candidates: Vec<_> = self.pending.drain().collect();
         candidates.sort_unstable_by_key(|&id| std::cmp::Reverse(self.depth(id)));
@@ -558,7 +689,13 @@ impl LayoutStore {
         &mut self,
         id: NodeId,
         available: Size<AvailableSpace>,
-        mut measure: impl FnMut(LayoutInput, Option<usize>, &Style, bool) -> LayoutOutput,
+        mut measure: impl FnMut(
+            LayoutInput,
+            Option<usize>,
+            &Style,
+            bool,
+            &[InlineBoxKey],
+        ) -> LayoutOutput,
     ) {
         let needs_baseline = self.ancestor_baseline(id);
         let mut view = View {
@@ -655,8 +792,66 @@ impl<M> TraverseTree for View<'_, M> {}
 
 impl<M> View<'_, M>
 where
-    M: FnMut(LayoutInput, Option<usize>, &Style, bool) -> LayoutOutput,
+    M: FnMut(LayoutInput, Option<usize>, &Style, bool, &[InlineBoxKey]) -> LayoutOutput,
 {
+    fn measure_leaf(&mut self, id: NodeId, input: LayoutInput, baseline: bool) -> LayoutOutput {
+        let Some(inline) = self.store.inline.get(&id) else {
+            let node = self.store.at(id);
+            return (self.measure)(input, node.measure_index(), &node.style, baseline, &[]);
+        };
+        let anchors = Arc::clone(&inline.anchors);
+        let style = Rc::clone(&self.store.at(id).style);
+        let mut width = input.available_space.width;
+        // Get the same content-box width that the paragraph's measurement sees.
+        taffy::compute_leaf_layout(
+            input,
+            style.as_ref(),
+            |_, _| 0.0,
+            |_, available| {
+                width = available.width;
+                Size::ZERO
+            },
+        );
+        let mut boxes = Vec::with_capacity(anchors.len());
+        let inherited = self.needs_baseline;
+        self.needs_baseline = true;
+        for &(child, mut spec) in anchors.iter() {
+            let available = Size {
+                width,
+                height: AvailableSpace::MaxContent,
+            };
+            let (size, baseline) = if input.run_mode == RunMode::PerformLayout {
+                compute_root_layout(self, child, available);
+                round_layout(self, child);
+                let node = self.store.at(child);
+                (node.rounded.size, node.baseline)
+            } else {
+                let probe = LayoutInput {
+                    run_mode: RunMode::ComputeSize,
+                    available_space: available,
+                    parent_size: available.into_options(),
+                    ..LayoutInput::HIDDEN
+                };
+                let result = self.compute(child, probe, None);
+                (result.size, result.baselines.first)
+            };
+            spec.width_bits = size.width.to_bits();
+            spec.height_bits = size.height.to_bits();
+            spec.baseline_bits = baseline.map(f32::to_bits);
+            boxes.push(spec);
+        }
+        self.needs_baseline = inherited;
+        let node = self.store.at(id);
+        let output = (self.measure)(input, node.measure_index(), &style, baseline, &boxes);
+        if input.run_mode == RunMode::PerformLayout {
+            if let Some(inline) = self.store.inline.get_mut(&id) {
+                inline.measured = boxes.into();
+            }
+            self.store.mark_rounded_change(id);
+        }
+        output
+    }
+
     fn compute(
         &mut self,
         id: NodeId,
@@ -680,27 +875,46 @@ where
             node.cache.clear();
             node.queries = Queries::default();
         }
+        // Inline children commit their authored constraints and final layouts
+        // together. A cached output from a different final probe cannot restore
+        // the detached roots' geometry.
+        if input.run_mode == RunMode::PerformLayout
+            && node.latest_layout != Some(input)
+            && self.store.inline.contains_key(&id)
+        {
+            self.store.at_mut(id).cache.clear();
+        }
+        let node = self.store.at(id);
         let display = node.style.display;
+        let layout_spec = node.layout_spec;
         let track = block.is_none() && (self.store.at(id).measure || self.store.eligible(id));
         let output = compute_cached_layout(self, id, input, |tree, id, input| {
-            let mut output = match (display, tree.child_count(id)) {
-                (Display::None, _) => {
+            let mut output = match (display, tree.child_count(id), layout_spec) {
+                (Display::None, _, _) => {
                     if input.run_mode == RunMode::PerformLayout {
                         tree.clear_hoisted_children(id);
                     }
                     compute_hidden_layout(tree, id)
                 }
-                (_, 0) => {
+                (_, 0, _) => {
                     if input.run_mode == RunMode::PerformLayout {
                         tree.clear_hoisted_children(id);
                     }
-                    let node = tree.store.at(id);
-                    (tree.measure)(input, node.measure_index(), &node.style, needs_baseline)
+                    tree.measure_leaf(id, input, needs_baseline)
                 }
-                (Display::Block, _) => compute_block_layout(tree, id, input, block),
-                (Display::FlowRoot, _) => compute_block_layout(tree, id, input, None),
-                (Display::Flex, _) => compute_flexbox_layout(tree, id, input),
-                (Display::Grid, _) => compute_grid_layout(tree, id, input),
+                (
+                    _,
+                    _,
+                    Some(LayoutSpec::Masonry {
+                        columns,
+                        column_gap,
+                        row_gap,
+                    }),
+                ) => compute_masonry_layout(tree, id, input, columns, column_gap, row_gap),
+                (Display::Block, _, _) => compute_block_layout(tree, id, input, block),
+                (Display::FlowRoot, _, _) => compute_block_layout(tree, id, input, None),
+                (Display::Flex, _, _) => compute_flexbox_layout(tree, id, input),
+                (Display::Grid, _, _) => compute_grid_layout(tree, id, input),
             };
             if input.run_mode == RunMode::PerformLayout {
                 compute_oof_layout(tree, id, &mut output);
@@ -708,6 +922,9 @@ where
             output
         });
         self.needs_baseline = inherited_baseline;
+        if input.run_mode == RunMode::PerformLayout && self.store.inline_owner.contains_key(&id) {
+            self.store.at_mut(id).baseline = output.baselines.first;
+        }
         if track && display != Display::None {
             let node = self.store.at_mut(id);
             node.queries.push(input, &output);
@@ -721,7 +938,7 @@ where
 
 impl<M> LayoutPartialTree for View<'_, M>
 where
-    M: FnMut(LayoutInput, Option<usize>, &Style, bool) -> LayoutOutput,
+    M: FnMut(LayoutInput, Option<usize>, &Style, bool, &[InlineBoxKey]) -> LayoutOutput,
 {
     type CoreContainerStyle<'a>
         = &'a Style
@@ -767,7 +984,7 @@ impl<M> CacheTree for View<'_, M> {
 
 impl<M> LayoutContainingBlock for View<'_, M>
 where
-    M: FnMut(LayoutInput, Option<usize>, &Style, bool) -> LayoutOutput,
+    M: FnMut(LayoutInput, Option<usize>, &Style, bool, &[InlineBoxKey]) -> LayoutOutput,
 {
     type OofItemStyle<'a>
         = &'a Style
@@ -809,7 +1026,7 @@ where
 
 impl<M> LayoutBlockContainer for View<'_, M>
 where
-    M: FnMut(LayoutInput, Option<usize>, &Style, bool) -> LayoutOutput,
+    M: FnMut(LayoutInput, Option<usize>, &Style, bool, &[InlineBoxKey]) -> LayoutOutput,
 {
     type BlockContainerStyle<'a>
         = &'a Style
@@ -839,7 +1056,7 @@ where
 
 impl<M> LayoutFlexboxContainer for View<'_, M>
 where
-    M: FnMut(LayoutInput, Option<usize>, &Style, bool) -> LayoutOutput,
+    M: FnMut(LayoutInput, Option<usize>, &Style, bool, &[InlineBoxKey]) -> LayoutOutput,
 {
     type FlexboxContainerStyle<'a>
         = &'a Style
@@ -860,7 +1077,7 @@ where
 
 impl<M> LayoutGridContainer for View<'_, M>
 where
-    M: FnMut(LayoutInput, Option<usize>, &Style, bool) -> LayoutOutput,
+    M: FnMut(LayoutInput, Option<usize>, &Style, bool, &[InlineBoxKey]) -> LayoutOutput,
 {
     type GridContainerStyle<'a>
         = &'a Style
@@ -898,17 +1115,17 @@ impl<M> RoundTree for View<'_, M> {
     }
 
     fn set_final_layout(&mut self, id: NodeId, layout: &Layout) {
-        if id == ROUND_PARENT || self.store.at(id).rounded == *layout {
+        if id == ROUND_PARENT {
+            return;
+        }
+        let unchanged = self.store.at(id).rounded == *layout;
+        // A hoisted box can have a new position relative to its scene parent even
+        // when the box's layout relative to its containing block stays the same.
+        if unchanged && self.store.hoisted_owner(id).is_none() {
             return;
         }
         self.store.at_mut(id).rounded = *layout;
-        let mut current = Some(id);
-        while let Some(id) = current {
-            if !self.store.rounded_changes.insert(id) {
-                break;
-            }
-            current = self.store.at(id).parent;
-        }
+        self.store.mark_rounded_change(id);
     }
 
     fn is_out_of_flow(&self, id: NodeId) -> bool {
@@ -928,5 +1145,312 @@ impl<M> RoundTree for View<'_, M> {
 
     fn get_hoisted_child_id(&self, id: NodeId, index: usize) -> NodeId {
         self.store.at(id).hoisted[index]
+    }
+}
+
+fn clamp_opt(value: f32, min: Option<f32>, max: Option<f32>) -> f32 {
+    let value = match max {
+        Some(limit) if value > limit => limit,
+        _ => value,
+    };
+    match min {
+        Some(limit) if value < limit => limit,
+        _ => value,
+    }
+    .max(0.0)
+}
+
+fn box_adjustment(style: &Style, padding_border: Size<f32>) -> Size<f32> {
+    if style.box_sizing == BoxSizing::ContentBox {
+        padding_border
+    } else {
+        Size::ZERO
+    }
+}
+
+fn compute_masonry_layout<M>(
+    tree: &mut View<'_, M>,
+    id: NodeId,
+    input: LayoutInput,
+    columns: u32,
+    column_gap: f32,
+    row_gap: f32,
+) -> LayoutOutput
+where
+    M: FnMut(LayoutInput, Option<usize>, &Style, bool, &[InlineBoxKey]) -> LayoutOutput,
+{
+    let style = tree.get_core_container_style(id);
+    let cols = usize::try_from(columns.max(1)).unwrap_or(1);
+    let col_gap = if column_gap.is_finite() && column_gap >= 0.0 {
+        column_gap
+    } else {
+        0.0
+    };
+    let r_gap = if row_gap.is_finite() && row_gap >= 0.0 {
+        row_gap
+    } else {
+        0.0
+    };
+    let rtl = style.direction == Direction::Rtl;
+    let calc = |_: *const (), _: f32| 0.0;
+    let padding = style.padding.resolve_or_zero(input.parent_size.width, calc);
+    let border = style.border.resolve_or_zero(input.parent_size.width, calc);
+    let padding_border = Size {
+        width: padding.left + padding.right + border.left + border.right,
+        height: padding.top + padding.bottom + border.top + border.bottom,
+    };
+    let box_adj = box_adjustment(style, padding_border);
+    let style_size = style.size.maybe_resolve(input.parent_size, calc);
+    let min_size = style.min_size.maybe_resolve(input.parent_size, calc);
+    let max_size = style.max_size.maybe_resolve(input.parent_size, calc);
+    let min_w = min_size.width.map(|v| v + box_adj.width);
+    let max_w = max_size.width.map(|v| v + box_adj.width);
+    let min_h = min_size.height.map(|v| v + box_adj.height);
+    let max_h = max_size.height.map(|v| v + box_adj.height);
+
+    let known_w = input.known_dimensions.width.or_else(|| {
+        style_size
+            .width
+            .map(|v| clamp_opt(v + box_adj.width, min_w, max_w))
+    });
+
+    let child_count = tree.child_count(id);
+    if input.run_mode == RunMode::PerformLayout {
+        tree.clear_hoisted_children(id);
+    }
+
+    let mut children = Vec::with_capacity(child_count);
+    let mut oof_candidates = OofCandidates::NONE;
+    for idx in 0..child_count {
+        let child = tree.get_child_id(id, idx);
+        let (display, position) = {
+            let s = tree.get_core_container_style(child);
+            (s.display, s.position)
+        };
+        if display == Display::None {
+            if input.run_mode == RunMode::PerformLayout {
+                let _ = tree.compute_child_layout(child, LayoutInput::HIDDEN);
+            }
+            continue;
+        }
+        children.push((idx, child, position));
+    }
+
+    let container_w = if let Some(w) = known_w {
+        w
+    } else if let AvailableSpace::Definite(avail_w) = input.available_space.width {
+        clamp_opt(avail_w, min_w, max_w)
+    } else {
+        let mut widest = 0.0f32;
+        for &(_, child, position) in &children {
+            if position.is_out_of_flow() {
+                continue;
+            }
+            let child_margin = tree.get_core_container_style(child).margin;
+            let m_h = child_margin.left.resolve_or_zero(None::<f32>, calc)
+                + child_margin.right.resolve_or_zero(None::<f32>, calc);
+            let probe = tree.compute_child_layout(
+                child,
+                LayoutInput {
+                    run_mode: RunMode::ComputeSize,
+                    sizing_mode: SizingMode::InherentSize,
+                    axis: RequestedAxis::Horizontal,
+                    known_dimensions: Size::NONE,
+                    parent_size: Size::NONE,
+                    available_space: Size {
+                        width: input.available_space.width,
+                        height: AvailableSpace::MaxContent,
+                    },
+                    vertical_margins_are_collapsible: Line::FALSE,
+                    ..LayoutInput::HIDDEN
+                },
+            );
+            widest = widest.max(probe.size.width + m_h);
+        }
+        let natural =
+            widest * cols as f32 + col_gap * (cols.saturating_sub(1) as f32) + padding_border.width;
+        clamp_opt(natural, min_w, max_w)
+    };
+
+    let content_w = (container_w - padding_border.width).max(0.0);
+    let total_col_gaps = col_gap * (cols.saturating_sub(1) as f32);
+    let col_w = ((content_w - total_col_gaps) / cols as f32).max(0.0);
+    let origin_x = padding.left + border.left;
+    let origin_y = padding.top + border.top;
+    let mut col_heights = vec![0.0f32; cols];
+    let mut max_child_right = 0.0f32;
+
+    for (order_idx, child, position) in children {
+        if position.is_out_of_flow() {
+            if input.run_mode == RunMode::PerformLayout {
+                let (anchor, edge) = if rtl {
+                    (origin_x + content_w, AxisStaticEdge::End)
+                } else {
+                    (origin_x, AxisStaticEdge::Start)
+                };
+                oof_candidates.push(OofCandidate {
+                    node: child,
+                    order: u32::try_from(order_idx).unwrap_or(u32::MAX),
+                    position,
+                    static_position: Point {
+                        x: AxisStaticPosition::from_edge(anchor, edge),
+                        y: AxisStaticPosition::from_edge(origin_y, AxisStaticEdge::Start),
+                    },
+                });
+            }
+            continue;
+        }
+        let (
+            child_margin,
+            child_padding,
+            child_border,
+            child_size,
+            child_min,
+            child_max,
+            child_box_sizing,
+        ) = {
+            let s = tree.get_core_container_style(child);
+            (
+                s.margin,
+                s.padding,
+                s.border,
+                s.size,
+                s.min_size,
+                s.max_size,
+                s.box_sizing,
+            )
+        };
+        let m_left = child_margin.left.resolve_or_zero(Some(col_w), calc);
+        let m_right = child_margin.right.resolve_or_zero(Some(col_w), calc);
+        let m_top = child_margin.top.resolve_or_zero(Some(col_w), calc);
+        let m_bottom = child_margin.bottom.resolve_or_zero(Some(col_w), calc);
+        let slot_w = (col_w - m_left - m_right).max(0.0);
+
+        let mut col = 0usize;
+        let mut best_y = col_heights[0];
+        for (idx, &h) in col_heights.iter().enumerate().skip(1) {
+            if h < best_y {
+                best_y = h;
+                col = idx;
+            }
+        }
+
+        let explicit_w = child_size.width.maybe_resolve(Some(col_w), calc);
+        let c_pad = child_padding.resolve_or_zero(Some(col_w), calc);
+        let c_bdr = child_border.resolve_or_zero(Some(col_w), calc);
+        let c_pb_w = c_pad.left + c_pad.right + c_bdr.left + c_bdr.right;
+        let c_adj_w = if child_box_sizing == BoxSizing::ContentBox {
+            c_pb_w
+        } else {
+            0.0
+        };
+        let c_min_w = child_min
+            .width
+            .maybe_resolve(Some(col_w), calc)
+            .map(|v| v + c_adj_w);
+        let c_max_w = child_max
+            .width
+            .maybe_resolve(Some(col_w), calc)
+            .map(|v| v + c_adj_w);
+        let known_child_w = if explicit_w.is_some() {
+            None
+        } else {
+            Some(clamp_opt(slot_w, c_min_w, c_max_w))
+        };
+
+        let mut child_out = tree.compute_child_layout(
+            child,
+            LayoutInput {
+                run_mode: input.run_mode,
+                sizing_mode: SizingMode::InherentSize,
+                axis: RequestedAxis::Both,
+                known_dimensions: Size {
+                    width: known_child_w,
+                    height: None,
+                },
+                parent_size: Size {
+                    width: Some(col_w),
+                    height: None,
+                },
+                available_space: Size {
+                    width: AvailableSpace::Definite(slot_w),
+                    height: AvailableSpace::MaxContent,
+                },
+                vertical_margins_are_collapsible: Line::FALSE,
+                ..LayoutInput::HIDDEN
+            },
+        );
+
+        let gap_before = if best_y > 0.0 { r_gap } else { 0.0 };
+        let y = origin_y + best_y + gap_before + m_top;
+        let col_offset = col as f32 * (col_w + col_gap);
+        let x = if rtl {
+            origin_x + content_w - col_offset - m_right - child_out.size.width
+        } else {
+            origin_x + col_offset + m_left
+        };
+
+        col_heights[col] = best_y + gap_before + m_top + child_out.size.height + m_bottom;
+        max_child_right = max_child_right.max(x + child_out.size.width);
+
+        if input.run_mode == RunMode::PerformLayout {
+            child_out.oof_candidates.translate(Point { x, y });
+            oof_candidates.append(&mut child_out.oof_candidates);
+            tree.set_unrounded_layout(
+                child,
+                &Layout {
+                    location: Point { x, y },
+                    size: child_out.size,
+                    scrollable_overflow_rect: child_out.scrollable_overflow_rect,
+                    padding: c_pad,
+                    border: c_bdr,
+                    margin: Rect {
+                        left: m_left,
+                        right: m_right,
+                        top: m_top,
+                        bottom: m_bottom,
+                    },
+                    ..Layout::with_order(u32::try_from(order_idx).unwrap_or(u32::MAX))
+                },
+            );
+        }
+    }
+
+    let content_h = col_heights.into_iter().fold(0.0f32, f32::max);
+    let container_h = input
+        .known_dimensions
+        .height
+        .or_else(|| {
+            style_size
+                .height
+                .map(|v| clamp_opt(v + box_adj.height, min_h, max_h))
+        })
+        .unwrap_or_else(|| clamp_opt(content_h + padding_border.height, min_h, max_h));
+
+    LayoutOutput {
+        oof_candidates,
+        oof_positioning_area: (input.run_mode == RunMode::PerformLayout).then_some(
+            OofPositioningArea {
+                size: Size {
+                    width: (container_w - border.left - border.right).max(0.0),
+                    height: (container_h - border.top - border.bottom).max(0.0),
+                },
+                offset: Point {
+                    x: border.left,
+                    y: border.top,
+                },
+            },
+        ),
+        size: Size {
+            width: container_w,
+            height: container_h,
+        },
+        scrollable_overflow_rect: Rect {
+            left: 0.0,
+            right: max_child_right.max(content_w + origin_x),
+            top: 0.0,
+            bottom: content_h + origin_y + padding.bottom + border.bottom,
+        },
+        ..LayoutOutput::DEFAULT
     }
 }

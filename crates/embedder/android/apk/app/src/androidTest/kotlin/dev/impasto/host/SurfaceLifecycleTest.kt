@@ -181,10 +181,12 @@ class SurfaceLifecycleTest(private val renderer: ImpastoHost.Renderer) {
                 var transform = 0
                 while (!layer.isAtEnd) {
                     val tag = layer.readTag()
-                    when (WireFormat.getTagFieldNumber(tag)) {
-                        2 -> name = layer.readString()
-                        27 -> size = bufferSize(CodedInputStream.newInstance(layer.readByteArray()))
-                        39 -> transform = bufferTransform(CodedInputStream.newInstance(layer.readByteArray()))
+                    when (tag) {
+                        (2 shl 3) or WireFormat.WIRETYPE_LENGTH_DELIMITED -> name = layer.readString()
+                        (27 shl 3) or WireFormat.WIRETYPE_LENGTH_DELIMITED ->
+                            size = bufferSize(CodedInputStream.newInstance(layer.readByteArray()))
+                        (39 shl 3) or WireFormat.WIRETYPE_LENGTH_DELIMITED ->
+                            transform = bufferTransform(CodedInputStream.newInstance(layer.readByteArray()))
                         else -> layer.skipField(tag)
                     }
                 }

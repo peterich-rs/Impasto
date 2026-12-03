@@ -11,6 +11,8 @@ pub fn platform_views_value(views: &[engine::tree::PlatformViewPlacement]) -> Va
                 json!({
                     "id": view.node.to_raw(), "kind": view.kind.as_ref(),
                     "rect": rect(view.rect), "clip": rect(view.clip),
+                    "paintOrder": view.paint_order,
+                    "interactive": view.interactive,
                     "geometry": {
                         "width": view.geometry.width, "height": view.geometry.height,
                         "transform": view.geometry.transform, "opacity": view.geometry.opacity,
@@ -21,6 +23,7 @@ pub fn platform_views_value(views: &[engine::tree::PlatformViewPlacement]) -> Va
                         })).collect::<Vec<_>>()
                     },
                     "occluders": view.occluders.iter().copied().map(rect).collect::<Vec<_>>(),
+                    "inputOccluders": view.input_occluders.iter().copied().map(rect).collect::<Vec<_>>(),
                 })
             })
             .collect(),

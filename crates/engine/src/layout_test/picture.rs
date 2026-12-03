@@ -123,6 +123,43 @@ fn decorated_records_its_corner_radius() -> Result<(), crate::Error> {
 }
 
 #[test]
+fn transparent_image_demands_decode_until_paint_culled() -> Result<(), crate::Error> {
+    use crate::style::{Declaration, Property, SizeValue, Style};
+    let mut tree = Tree::new(MonoShaper::default());
+    let root = tree.sized(100.0, 100.0)?;
+    let image = tree.image("asset:fade", 10.0, 12.0)?;
+    tree.add_child(root, image)?;
+    let mut style = Style::new();
+    style.push_fragment(vec![
+        Declaration::set(Property::Width(SizeValue::points(10.0))),
+        Declaration::set(Property::Height(SizeValue::points(12.0))),
+        Declaration::set(Property::Opacity(0.0)),
+    ])?;
+    tree.set_inline_style(image, style)?;
+    tree.layout()?;
+    assert!(
+        !tree
+            .record()?
+            .commands
+            .iter()
+            .any(|command| matches!(command, crate::scene::Command::Image { .. }))
+    );
+    let source = std::sync::Arc::<str>::from("asset:fade");
+    assert_eq!(
+        tree.layer_tree().image_requirements(),
+        vec![(std::sync::Arc::clone(&source), false)]
+    );
+    assert_eq!(
+        tree.layer_tree().image_decode_extents().get(&source),
+        Some(&[10.0, 12.0])
+    );
+    tree.set_cull_paint(image, true)?;
+    tree.record_layers()?;
+    assert!(tree.layer_tree().image_requirements().is_empty());
+    Ok(())
+}
+
+#[test]
 fn clip_wraps_an_image_and_nested_clips_stay_balanced() -> Result<(), crate::Error> {
     let mut tree = Tree::new(MonoShaper::default());
     let clip = tree.clip(4.0)?;
@@ -288,10 +325,7 @@ fn transform_wraps_children_and_hit_uses_the_inverse() -> Result<(), crate::Erro
             && *y == before.y
     ));
     assert_eq!(crate::text::test_support::texts(&tree.record()?), ["Hi"]);
-    assert!(matches!(
-        tree.set_transform(text, 0.0, 0.0, 0.0, 1.0),
-        Err(crate::Error::WrongKind)
-    ));
+    assert!(tree.set_transform(text, 0.0, 0.0, 0.0, 1.0).is_ok());
 
     let mut tree = Tree::new(MonoShaper::default());
     let shifted = tree.transform()?;

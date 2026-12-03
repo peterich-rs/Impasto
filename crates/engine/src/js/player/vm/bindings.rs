@@ -49,6 +49,9 @@ pub(super) const GESTURES: &[(&str, i32)] = &[
     ("onZoom", 20),
     ("observeScrollOffset", 22),
     ("onKeyUp", 23),
+    ("onSwipe", 29),
+    ("onRotate", 30),
+    ("onImeAction", 31),
 ];
 const CORE_NAMES: &[&str] = &[
     "_insertNode",
@@ -62,6 +65,10 @@ const CORE_NAMES: &[&str] = &[
     "_commitMutations",
     "setTextRuns",
     "setImage",
+    "observeImage",
+    "prefetchImage",
+    "cancelImagePrefetch",
+    "clearImageCache",
     "setStyleSurface",
     "setFocusable",
     "setPointerCapture",
@@ -76,6 +83,7 @@ const CORE_NAMES: &[&str] = &[
     "setScrollChain",
     "_reactiveCall",
     "setStyleEnvironment",
+    "setNodeStyleEnvironment",
     "createStyleSource",
     "setStyleSource",
     "removeStyleSource",
@@ -125,6 +133,8 @@ const CORE_NAMES: &[&str] = &[
     "penSample",
     "onWindowMetrics",
     "offWindowMetrics",
+    "onFocusChange",
+    "offFocusChange",
     "listDriver",
     "scrollController",
     "onDriver",
@@ -364,14 +374,21 @@ fn native<'js>(
 ) -> rquickjs::Result<Value<'js>> {
     let undefined = || Value::new_undefined(ctx.clone());
     let minimum = match name {
-        "setStyle" | "patchStyle" | "setComponentStyle" | "setClass" | "setStyleSource"
-        | "createStyleSource" => 2,
+        "setStyle"
+        | "patchStyle"
+        | "setComponentStyle"
+        | "setClass"
+        | "setStyleSource"
+        | "createStyleSource"
+        | "setNodeStyleEnvironment" => 2,
         "clearStyle"
         | "removeStyleSource"
         | "setStyleEnvironment"
         | "offBack"
         | "offSettings"
-        | "offWindowMetrics" => 1,
+        | "offWindowMetrics"
+        | "onFocusChange"
+        | "offFocusChange" => 1,
         _ if GESTURES.iter().any(|(n, _)| *n == name) => 2,
         _ => 0,
     };
@@ -502,6 +519,79 @@ fn native<'js>(
                 },
             )?;
         }
+        "observeImage" => {
+            let node = node_id(ctx, args, 0)?;
+            let source = value(ctx, args, 1);
+            if source.is_null() || source.is_undefined() {
+                host.refs.borrow_mut().images.remove(&node);
+            } else {
+                let source = String::from_js(ctx, source)?;
+                let callback = saved_function(ctx, args, 2)?;
+                if !host.inner().tree.borrow().has_node(node) {
+                    return Err(type_error(ctx, "observeImage requires a live node"));
+                }
+                let generation = host.runtime.allocate_timer_id().ok_or_else(|| {
+                    rquickjs::Exception::throw_range(ctx, "image observer IDs exhausted")
+                })?;
+                let observation = crate::session::ImageObservation {
+                    node,
+                    source: source.into(),
+                    generation,
+                };
+                host.refs
+                    .borrow_mut()
+                    .images
+                    .insert(node, (observation, callback));
+                host.wants_frame.set(true);
+            }
+        }
+        "prefetchImage" => {
+            let source: Arc<str> = string(ctx, args, 0)?.into();
+            if source.is_empty() {
+                return Err(type_error(ctx, "prefetchImage requires a non-empty source"));
+            }
+            let token = handle(ctx, args, 1)?;
+            let callback = saved_function(ctx, args, 2)?;
+            let mut refs = host.refs.borrow_mut();
+            let list = refs.prefetches.entry(Arc::clone(&source)).or_default();
+            let first = list.is_empty();
+            list.push((token, callback));
+            drop(refs);
+            if first {
+                host.inner()
+                    .prefetches
+                    .borrow_mut()
+                    .push(source.to_string());
+                host.wants_frame.set(true);
+            }
+        }
+        "cancelImagePrefetch" => {
+            let source = string(ctx, args, 0)?;
+            let token = handle(ctx, args, 1)?;
+            let mut refs = host.refs.borrow_mut();
+            if let Some(list) = refs.prefetches.get_mut(source.as_str()) {
+                if let Some(pos) = list.iter().position(|(id, _)| *id == token) {
+                    list.swap_remove(pos);
+                }
+                if list.is_empty() {
+                    refs.prefetches.remove(source.as_str());
+                    host.inner().prefetch_cancels.borrow_mut().push(source);
+                    host.wants_frame.set(true);
+                }
+            }
+        }
+        "clearImageCache" => {
+            let scope = match string(ctx, args, 0)?.as_str() {
+                "memory" => crate::session::ImageCacheScope::Memory,
+                "disk" => crate::session::ImageCacheScope::Disk,
+                "all" => crate::session::ImageCacheScope::All,
+                _ => return Err(type_error(ctx, "unknown image cache scope")),
+            };
+            let callback = saved_function(ctx, args, 1)?;
+            host.refs.borrow_mut().cache_clears.push((scope, callback));
+            host.inner().cache_clears.borrow_mut().push(scope);
+            host.wants_frame.set(true);
+        }
         "setStyleSurface" => {
             let id = node_id(ctx, args, 0)?;
             let surface = StyleSurface::parse(&string(ctx, args, 1)?)
@@ -580,13 +670,27 @@ fn native<'js>(
         }
         "setDragClaim" => {
             let id = node_id(ctx, args, 0)?;
-            let claim = match string(ctx, args, 1)?.as_str() {
-                "none" => DragClaim::None,
-                "horizontal" => DragClaim::Horizontal,
-                "free" => DragClaim::Free,
+            let claim = match Option::<String>::from_js(ctx, value(ctx, args, 1))?.as_deref() {
+                None | Some("none") => DragClaim::None,
+                Some("horizontal") => DragClaim::Horizontal,
+                Some("free") => DragClaim::Free,
                 _ => return Err(type_error(ctx, "unknown drag claim")),
             };
-            apply(host, ctx, Mutation::DragClaim { id, claim })?;
+            let mask = value(ctx, args, 2);
+            let pointers = if mask.is_undefined() {
+                crate::input::PointerMask::ALL
+            } else {
+                scene::pointer_mask(ctx, Some(&string(ctx, args, 2)?))?
+            };
+            apply(
+                host,
+                ctx,
+                Mutation::DragClaim {
+                    id,
+                    claim,
+                    pointers,
+                },
+            )?;
         }
         "setTextLimit" => {
             let id = node_id(ctx, args, 0)?;
@@ -682,6 +786,20 @@ fn native<'js>(
             let environment = decode_style(ctx, value(ctx, args, 0), 0, &mut 0)?;
             apply(host, ctx, Mutation::StyleEnvironment(environment))?;
         }
+        "setNodeStyleEnvironment" => {
+            let id = node_id(ctx, args, 0)?;
+            let raw = value(ctx, args, 1);
+            let environment = if raw.is_null() || raw.is_undefined() {
+                StyleValue::Null
+            } else {
+                decode_style(ctx, raw, 0, &mut 0)?
+            };
+            apply(
+                host,
+                ctx,
+                Mutation::NodeStyleEnvironment { id, environment },
+            )?;
+        }
         "createStyleSource" => {
             let origin = match string(ctx, args, 1)?.as_str() {
                 "component" => StyleOrigin::Component,
@@ -765,7 +883,7 @@ fn native<'js>(
                 .set_semantics_hidden(NodeId::from_raw(id), hidden)
                 .map_err(|_| type_error(ctx, "setSemanticsHidden requires a live node"))?;
         }
-        "onBack" | "onSettings" | "onWindowMetrics" => {
+        "onBack" | "onSettings" | "onWindowMetrics" | "onFocusChange" => {
             let callback = saved_function(ctx, args, 0)?;
             let id = host
                 .runtime
@@ -778,17 +896,19 @@ fn native<'js>(
             let callbacks = match name {
                 "onBack" => &mut refs.backs,
                 "onSettings" => &mut refs.settings,
+                "onFocusChange" => &mut refs.focus_changes,
                 _ => &mut refs.window_metrics,
             };
             callbacks.push((id, callback));
             return (id as f64).into_js(ctx);
         }
-        "offBack" | "offSettings" | "offWindowMetrics" => {
+        "offBack" | "offSettings" | "offWindowMetrics" | "offFocusChange" => {
             let id = num(ctx, args, 0)? as u64;
             let mut refs = host.refs.borrow_mut();
             let callbacks = match name {
                 "offBack" => &mut refs.backs,
                 "offSettings" => &mut refs.settings,
+                "offFocusChange" => &mut refs.focus_changes,
                 _ => &mut refs.window_metrics,
             };
             callbacks.retain(|(i, _)| *i != id);
@@ -1045,8 +1165,20 @@ fn native<'js>(
     Ok(undefined())
 }
 
+fn window_insets<'js>(
+    ctx: &Ctx<'js>,
+    value: crate::session::Insets,
+) -> rquickjs::Result<Object<'js>> {
+    let insets = Object::new(ctx.clone())?;
+    insets.set("left", value.left)?;
+    insets.set("top", value.top)?;
+    insets.set("right", value.right)?;
+    insets.set("bottom", value.bottom)?;
+    Ok(insets)
+}
+
 pub(super) fn window_metrics<'js>(host: &Host, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-    use crate::session::{DisplayFeatureKind, FoldPosture};
+    use crate::session::{DisplayFeatureKind, FoldPosture, KeyboardCurve};
 
     let metrics = host.inner().window_metrics.get();
     let display = host.inner().window_display.borrow();
@@ -1062,6 +1194,22 @@ pub(super) fn window_metrics<'js>(host: &Host, ctx: &Ctx<'js>) -> rquickjs::Resu
         (metrics.height * metrics.device_pixel_ratio).round(),
     )?;
     snapshot.set("devicePixelRatio", metrics.device_pixel_ratio)?;
+    if let Some(animation) = metrics.keyboard_animation {
+        let value = Object::new(ctx.clone())?;
+        value.set("durationMs", animation.duration_ms)?;
+        value.set(
+            "curve",
+            match animation.curve {
+                KeyboardCurve::Linear => "linear",
+                KeyboardCurve::EaseInOut => "ease-in-out",
+                KeyboardCurve::EaseIn => "ease-in",
+                KeyboardCurve::EaseOut => "ease-out",
+                KeyboardCurve::PlatformKeyboard => "ios-keyboard",
+                KeyboardCurve::Unknown => "unknown",
+            },
+        )?;
+        snapshot.set("keyboardAnimation", value)?;
+    }
     snapshot.set("displayId", display.display_id)?;
     snapshot.set("refreshRate", display.refresh_rate)?;
     let features = Array::new(ctx.clone())?;
@@ -1103,12 +1251,7 @@ pub(super) fn window_metrics<'js>(host: &Host, ctx: &Ctx<'js>) -> rquickjs::Resu
         ("viewInsets", metrics.view_insets),
         ("systemGestureInsets", metrics.system_gesture_insets),
     ] {
-        let insets = Object::new(ctx.clone())?;
-        insets.set("left", value.left)?;
-        insets.set("top", value.top)?;
-        insets.set("right", value.right)?;
-        insets.set("bottom", value.bottom)?;
-        snapshot.set(name, insets)?;
+        snapshot.set(name, window_insets(ctx, value)?)?;
     }
     Ok(snapshot.into_value())
 }

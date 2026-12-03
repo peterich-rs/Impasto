@@ -259,7 +259,7 @@ fn can_fold_opacity(scopes: &[Scope], expected_groups: usize, origin: Affine, sc
                 Draw::Rects(run) if run.blend == BlendKey::SrcOver => {
                     run.rects.iter().all(|rect| {
                         matches!(rect.kind, batch::RECT_FILL | batch::RECT_STROKE)
-                            && add(rect.rect, rect.stroke_width * 0.5)
+                            && add(rect.rect, 0.0)
                     })
                 }
                 Draw::Images {

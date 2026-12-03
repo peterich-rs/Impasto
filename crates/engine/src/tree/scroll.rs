@@ -232,6 +232,192 @@ impl Tree {
         let _ = self.resolve_scroll(id, cx + rest_x, cy + rest_y);
     }
 
+    pub(super) fn chained_scroll_targets(&self, id: NodeId) -> Vec<NodeId> {
+        let mut targets = vec![id];
+        let mut current = id;
+        while self.chain_enabled(current) {
+            let Some(parent) = self.scroll_parent(current) else {
+                break;
+            };
+            targets.push(parent);
+            current = parent;
+        }
+        targets
+    }
+
+    pub(super) fn has_pre_scroll_ancestor(&self, id: NodeId) -> bool {
+        self.chained_scroll_targets(id)
+            .into_iter()
+            .skip(1)
+            .any(|ancestor| {
+                self.get(ancestor)
+                    .and_then(|node| node.scroll_geom())
+                    .is_some_and(|geom| {
+                        matches!(geom.chain_mode, super::ScrollChainMode::PreScroll { .. })
+                    })
+            })
+    }
+
+    pub(super) fn overscroll_target(&self, id: NodeId) -> Option<NodeId> {
+        self.chained_scroll_targets(id)
+            .into_iter()
+            .rev()
+            .find(|&node| {
+                self.overscroll(node)
+                    .is_ok_and(|(x, y)| x != 0.0 || y != 0.0)
+            })
+    }
+
+    pub(super) fn cancel_chained_scroll_motion(&mut self, id: NodeId) {
+        for node in self.chained_scroll_targets(id) {
+            self.cancel_scroll_motion(node);
+        }
+    }
+
+    pub(super) fn arm_chained_overscroll_spring(&mut self, id: NodeId, vx: f32, vy: f32) {
+        for node in self.chained_scroll_targets(id) {
+            self.arm_overscroll_spring(node, vx, vy);
+            self.sync_scroll_phase(node);
+        }
+    }
+
+    pub(super) fn arm_chained_wheel_return(&mut self, id: NodeId, vx: f32, vy: f32) {
+        for node in self.chained_scroll_targets(id) {
+            if !self.has_overscroll_motion(node) {
+                self.arm_wheel_return(node, vx, vy);
+            }
+            self.sync_scroll_phase(node);
+        }
+    }
+
+    /// 4-phase incremental delta distribution across nested scroll containers:
+    /// 1) PreScroll ancestors consume forward deltas up to `[min, max]`,
+    /// 2) `id` consumes remaining delta inside `[0, limits]`,
+    /// 3) chained ancestors consume remaining delta inside `[min, limits]`,
+    /// 4) only the final receiver enters overscroll.
+    pub fn apply_chained_delta(
+        &mut self,
+        id: NodeId,
+        dx: f32,
+        dy: f32,
+    ) -> Result<ScrollSample, Error> {
+        finite_number(dx)?;
+        finite_number(dy)?;
+        if self.node(id)?.kind != Kind::Scroll {
+            return Err(Error::WrongKind);
+        }
+        let chain = self.chained_scroll_targets(id);
+        let chain_ancestors = &chain[1..];
+        let mut rem_x = dx;
+        let mut rem_y = dy;
+        let mut overscroll_receiver = chain_ancestors.last().copied().unwrap_or(id);
+
+        // Phase 1: PreScroll ancestors (outermost -> innermost) consume positive delta up to max.
+        for &anc in chain_ancestors.iter().rev() {
+            let Ok(node) = self.node(anc) else {
+                continue;
+            };
+            let Some(geom) = node.scroll_geom() else {
+                continue;
+            };
+            let super::ScrollChainMode::PreScroll {
+                min: _,
+                max,
+                axis: mode_axis,
+            } = geom.chain_mode
+            else {
+                continue;
+            };
+            let anc_axis = geom.axis;
+            let (ax, ay) = (geom.offset_x, geom.offset_y);
+            let (amax_x, amax_y) = self.scroll_limits(anc);
+            let mut nx = ax;
+            let mut ny = ay;
+            if rem_x > 0.0 && mode_axis.allows_x() && anc_axis.allows_x() {
+                let cap = amax_x.min(max).max(0.0);
+                let take = rem_x.min((cap - ax).max(0.0));
+                if take > 0.0 {
+                    nx = ax + take;
+                    rem_x -= take;
+                }
+            }
+            if rem_y > 0.0 && mode_axis.allows_y() && anc_axis.allows_y() {
+                let cap = amax_y.min(max).max(0.0);
+                let take = rem_y.min((cap - ay).max(0.0));
+                if take > 0.0 {
+                    ny = ay + take;
+                    rem_y -= take;
+                }
+            }
+            if nx != ax || ny != ay {
+                let _ = self.resolve_scroll(anc, nx, ny);
+            }
+        }
+
+        // Phase 2: Inner container consumes within its own clamped limits [0, max].
+        {
+            let (ix, iy) = self.scroll_offset(id)?;
+            let (imax_x, imax_y) = self.scroll_limits(id);
+            let (fx, fy) = self.axis_of(id).filter(rem_x, rem_y);
+            let nx = (ix + fx).clamp(0.0, imax_x.max(0.0));
+            let ny = (iy + fy).clamp(0.0, imax_y.max(0.0));
+            if nx != ix || ny != iy {
+                let _ = self.resolve_scroll(id, nx, ny);
+                rem_x -= nx - ix;
+                rem_y -= ny - iy;
+            }
+        }
+
+        // Phase 3: PostScroll ancestors (innermost -> outermost) consume within clamped bounds.
+        if (rem_x != 0.0 || rem_y != 0.0) && self.chain_enabled(id) {
+            for &anc in chain_ancestors {
+                let Ok(node) = self.node(anc) else {
+                    continue;
+                };
+                let Some(geom) = node.scroll_geom() else {
+                    continue;
+                };
+                let min_bound = match geom.chain_mode {
+                    super::ScrollChainMode::PreScroll { min, .. } => min.max(0.0),
+                    _ => 0.0,
+                };
+                let (ax, ay) = (geom.offset_x, geom.offset_y);
+                let (amax_x, amax_y) = self.scroll_limits(anc);
+                let (fx, fy) = geom.axis.filter(rem_x, rem_y);
+                let nx = (ax + fx).clamp(min_bound.min(amax_x.max(0.0)), amax_x.max(0.0));
+                let ny = (ay + fy).clamp(min_bound.min(amax_y.max(0.0)), amax_y.max(0.0));
+                if nx != ax || ny != ay {
+                    let _ = self.resolve_scroll(anc, nx, ny);
+                    rem_x -= nx - ax;
+                    rem_y -= ny - ay;
+                }
+            }
+        }
+
+        // Phase 4: Overscroll only on the final receiver capable of handling remaining delta.
+        if rem_x != 0.0 || rem_y != 0.0 {
+            let (fx, fy) = self.axis_of(overscroll_receiver).filter(rem_x, rem_y);
+            if fx == 0.0 && fy == 0.0 {
+                overscroll_receiver = id;
+            }
+            let (rx, ry) = self.axis_of(overscroll_receiver).filter(rem_x, rem_y);
+            if rx != 0.0 || ry != 0.0 {
+                let (ux, uy) = self.unclamped_scroll_offset(overscroll_receiver);
+                let _ = self.resolve_scroll(overscroll_receiver, ux + rx, uy + ry);
+                self.note_overscroll_pull(overscroll_receiver);
+            }
+        }
+
+        let (ox, oy) = self.scroll_offset(id)?;
+        let (sx, sy) = self.node(id)?.overscroll();
+        Ok(ScrollSample {
+            offset_x: ox,
+            offset_y: oy,
+            overscroll_x: sx,
+            overscroll_y: sy,
+        })
+    }
+
     /// Floor used by `Tree::scroll_limits`. Does not run layout.
     pub fn set_content_min(&mut self, id: NodeId, min: f32) -> Result<(), Error> {
         finite_number(min)?;
@@ -432,6 +618,30 @@ impl Tree {
             return Err(Error::WrongKind);
         };
         geom.chain = chain;
+        geom.chain_mode = if chain {
+            super::ScrollChainMode::Default
+        } else {
+            super::ScrollChainMode::None
+        };
+        Ok(())
+    }
+
+    pub fn set_scroll_chain_mode(
+        &mut self,
+        id: NodeId,
+        mode: super::ScrollChainMode,
+    ) -> Result<(), Error> {
+        if let super::ScrollChainMode::PreScroll { min, max, .. } = mode
+            && (!min.is_finite() || !max.is_finite() || min < 0.0 || max < min)
+        {
+            return Err(Error::BadNumber);
+        }
+        let Some(geom) = self.node_mut(id)?.scroll_mut() else {
+            return Err(Error::WrongKind);
+        };
+        geom.chain_mode = mode;
+        geom.chain = !matches!(mode, super::ScrollChainMode::None);
+        geom.pre_scroll_child = None;
         Ok(())
     }
 
@@ -731,14 +941,36 @@ impl Tree {
             return true;
         };
         let (max_x, max_y) = self.scroll_limits(id);
+        let pre_scroll_cap = self.node(id).ok().and_then(|node| {
+            let geom = node.scroll_geom()?;
+            let child = geom.pre_scroll_child?;
+            match geom.chain_mode {
+                super::ScrollChainMode::PreScroll { max, axis, .. } if axis.allows(prop) => {
+                    Some((child, max))
+                }
+                _ => None,
+            }
+        });
         let (nx, ny, hit) = if prop == crate::motion::AnimProp::ScrollX {
-            let limit = max_x.max(0.0);
+            let limit = pre_scroll_cap
+                .map_or(max_x, |(_, cap)| max_x.min(cap))
+                .max(0.0);
             let next = value.clamp(0.0, limit);
-            (next, y, value < -0.5 || value > limit + 0.5)
+            (
+                next,
+                y,
+                value < -0.5 || value > limit + 0.5 || (pre_scroll_cap.is_some() && value >= limit),
+            )
         } else {
-            let limit = max_y.max(0.0);
+            let limit = pre_scroll_cap
+                .map_or(max_y, |(_, cap)| max_y.min(cap))
+                .max(0.0);
             let next = value.clamp(0.0, limit);
-            (x, next, value < -0.5 || value > limit + 0.5)
+            (
+                x,
+                next,
+                value < -0.5 || value > limit + 0.5 || (pre_scroll_cap.is_some() && value >= limit),
+            )
         };
         if ((nx - x).abs() > f32::EPSILON || (ny - y).abs() > f32::EPSILON)
             && self.set_scroll_offset(id, nx, ny).is_ok()
@@ -857,7 +1089,8 @@ impl Tree {
         std::mem::take(&mut self.scroll_notices)
     }
 
-    pub(super) fn scroll_limits(&self, id: NodeId) -> (f32, f32) {
+    /// Maximum logical scroll offsets on each axis.
+    pub fn scroll_limits(&self, id: NodeId) -> (f32, f32) {
         let Ok(node) = self.node(id) else {
             return (0.0, 0.0);
         };
@@ -923,7 +1156,18 @@ impl Tree {
             return;
         }
         let sim_v = -finger_v;
-        let owner = self.fling_owner(id, prop, sim_v);
+        let owner = if sim_v > 0.0 {
+            if let Some(anc) = self.pre_scroll_ancestor_for_fling(id, prop, sim_v) {
+                if let Some(geom) = self.node_mut(anc).ok().and_then(|n| n.scroll_mut()) {
+                    geom.pre_scroll_child = Some(id);
+                }
+                anc
+            } else {
+                self.fling_owner(id, prop, sim_v)
+            }
+        } else {
+            self.fling_owner(id, prop, sim_v)
+        };
         let Ok((over_x, over_y)) = self.overscroll(owner) else {
             return;
         };
@@ -953,6 +1197,52 @@ impl Tree {
                 tau_ms: self.scroll_tau(owner),
             }),
         );
+    }
+
+    fn pre_scroll_ancestor_for_fling(
+        &self,
+        id: NodeId,
+        prop: crate::motion::AnimProp,
+        sim_v: f32,
+    ) -> Option<NodeId> {
+        if sim_v <= 0.0 {
+            return None;
+        }
+        let mut candidates = Vec::new();
+        let mut cursor = self.scroll_parent(id);
+        while let Some(anc) = cursor {
+            candidates.push(anc);
+            if !self.chain_enabled(anc) {
+                break;
+            }
+            cursor = self.scroll_parent(anc);
+        }
+        for &anc in candidates.iter().rev() {
+            let geom = self.node(anc).ok()?.scroll_geom()?;
+            if let super::ScrollChainMode::PreScroll { max, axis, .. } = geom.chain_mode
+                && axis.allows(prop)
+                && geom.axis.allows(prop)
+            {
+                let (max_x, max_y) = self.scroll_limits(anc);
+                let (offset, limit) = if prop == crate::motion::AnimProp::ScrollX {
+                    (geom.offset_x, max_x.min(max))
+                } else {
+                    (geom.offset_y, max_y.min(max))
+                };
+                if offset < limit - 0.5 {
+                    return Some(anc);
+                }
+            }
+        }
+        None
+    }
+
+    fn take_pre_scroll_child(&mut self, id: NodeId) -> Option<NodeId> {
+        self.node_mut(id)
+            .ok()?
+            .scroll_mut()?
+            .pre_scroll_child
+            .take()
     }
 
     /// The scroll that should coast. Walks ancestors when `id` is already at the edge.
@@ -1019,6 +1309,16 @@ impl Tree {
         velocity: f32,
         snap: bool,
     ) {
+        if !snap
+            && velocity > 0.02
+            && let Some(child) = self.take_pre_scroll_child(id)
+            && self.can_take_velocity(child, prop, velocity)
+        {
+            self.arm_scroll_axis(child, prop, -velocity);
+            self.sync_scroll_phase(child);
+            self.note_scroll_phase(id, crate::motion::ScrollPhase::Idle, 0.0, 0.0);
+            return;
+        }
         if !snap && velocity.abs() >= 0.02 && self.axis_blocked(id, prop, velocity) {
             if self.handoff_fling(id, prop, velocity) {
                 self.note_scroll_phase(id, crate::motion::ScrollPhase::Idle, 0.0, 0.0);

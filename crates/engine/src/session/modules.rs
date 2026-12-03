@@ -20,6 +20,29 @@ pub enum ScriptExecution {
 /// Read a validated package-relative asset with a byte limit.
 pub type AssetReader = Arc<dyn Fn(&str, usize) -> Result<Arc<[u8]>, String> + Send + Sync>;
 
+/// Composition capabilities reported by the embedder for a platform view kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlatformViewCapabilities {
+    pub rect_overlay: bool,
+    pub scene_composited: bool,
+    pub accessible: bool,
+    pub interactive: bool,
+}
+
+impl Default for PlatformViewCapabilities {
+    fn default() -> Self {
+        Self {
+            rect_overlay: true,
+            scene_composited: false,
+            accessible: true,
+            interactive: true,
+        }
+    }
+}
+
+/// Closure returning embedder composition capabilities for a platform view kind.
+pub type PlatformViewCapabilitiesFn = Arc<dyn Fn(&str) -> PlatformViewCapabilities + Send + Sync>;
+
 /// Registry, executor, and shared slots installed on a language session.
 #[derive(Clone)]
 pub struct ModuleConfig {
@@ -32,6 +55,7 @@ pub struct ModuleConfig {
     pub transport_clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
     pub script_execution: ScriptExecution,
     pub asset_reader: Option<AssetReader>,
+    pub platform_view_capabilities: Option<PlatformViewCapabilitiesFn>,
 }
 
 impl ModuleConfig {
@@ -57,6 +81,7 @@ impl ModuleConfig {
             transport_clock: None,
             script_execution: ScriptExecution::default(),
             asset_reader: None,
+            platform_view_capabilities: None,
         }
     }
 }

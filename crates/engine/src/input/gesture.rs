@@ -80,14 +80,134 @@ impl Default for DoubleTapConfig {
     }
 }
 
+bitflags::bitflags! {
+    /// Pointer sources allowed to enter a node's gesture recognizer.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PointerMask: u8 {
+        const TOUCH = 1 << 0;
+        const NON_TOUCH = 1 << 1;
+        const ALL = Self::TOUCH.bits() | Self::NON_TOUCH.bits();
+    }
+}
+
+impl Default for PointerMask {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl PointerMask {
+    pub(crate) fn matches(self, kind: PointerKind) -> bool {
+        self.contains(if kind == PointerKind::Touch {
+            Self::TOUCH
+        } else {
+            Self::NON_TOUCH
+        })
+    }
+}
+
+bitflags::bitflags! {
+    /// Directions accepted by a swipe recognizer.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SwipeDirection: u8 {
+        const LEFT = 1 << 0;
+        const RIGHT = 1 << 1;
+        const UP = 1 << 2;
+        const DOWN = 1 << 3;
+        const ALL = Self::LEFT.bits() | Self::RIGHT.bits() | Self::UP.bits() | Self::DOWN.bits();
+    }
+}
+
+impl Default for SwipeDirection {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl SwipeDirection {
+    pub fn from_delta(dx: f32, dy: f32) -> Self {
+        if dx.abs() >= dy.abs() {
+            if dx >= 0.0 { Self::RIGHT } else { Self::LEFT }
+        } else if dy >= 0.0 {
+            Self::DOWN
+        } else {
+            Self::UP
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        if self.contains(Self::LEFT) {
+            "left"
+        } else if self.contains(Self::RIGHT) {
+            "right"
+        } else if self.contains(Self::UP) {
+            "up"
+        } else {
+            "down"
+        }
+    }
+}
+
+/// Displacement and speed thresholds for a swipe recognizer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwipeConfig {
+    pub directions: SwipeDirection,
+    pub min_distance: f32,
+    pub min_velocity: f32,
+}
+
+impl Default for SwipeConfig {
+    fn default() -> Self {
+        Self {
+            directions: SwipeDirection::ALL,
+            min_distance: 32.0,
+            min_velocity: 0.3,
+        }
+    }
+}
+
+/// Recognizer kinds referenced by [`GestureRelation`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GestureRecognizerKind {
+    Tap,
+    DoubleTap,
+    LongPress,
+    Drag,
+    Scroll,
+    Swipe,
+    Rotate,
+}
+
+/// A recognizer endpoint in a scoped composition relation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RecognizerRef {
+    pub node: NodeId,
+    pub kind: GestureRecognizerKind,
+}
+
+/// Relationship constraint evaluated across active contenders in the gesture arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GestureRelation {
+    Simultaneous(RecognizerRef, RecognizerRef),
+    Exclusive(RecognizerRef, RecognizerRef),
+    RequireFailure {
+        dependent: RecognizerRef,
+        target: RecognizerRef,
+    },
+}
+
 /// Which optional gestures a node contributes. Scroll and text selection
 /// come from the node kind, not from this set. This is configuration, not a contest.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RecognizerSet {
     pub tap: bool,
     pub long_press: bool,
+    pub long_press_pointers: PointerMask,
     pub drag: Option<DragAxis>,
+    pub drag_pointers: PointerMask,
     pub double_tap: Option<DoubleTapConfig>,
+    pub swipe: Option<SwipeConfig>,
+    pub rotate: bool,
 }
 
 /// Default distance between the taps in a double tap.

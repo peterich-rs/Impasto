@@ -2,7 +2,8 @@ use std::ffi::c_char;
 
 use embedder::{Command, ProjectedNode};
 use engine::session::{
-    BackGesture, ImeUpdate, InputEvent, Key, KeyPress, KeyboardType, TextInputAction,
+    BackGesture, ImeUpdate, InputEvent, Key, KeyPress, KeyboardAnimation, KeyboardCurve,
+    KeyboardType, TextInputAction,
 };
 use engine::{
     input::{
@@ -109,25 +110,22 @@ pub(super) fn ime_message(update: &ImeUpdate) -> String {
         ImeUpdate::Show(state) | ImeUpdate::Update(state) => state,
         ImeUpdate::Hide => return "{\"shown\":false}".to_owned(),
     };
-    let action = match state.action {
-        TextInputAction::None => "none",
-        TextInputAction::Done => "done",
-        TextInputAction::Next => "next",
-        TextInputAction::Search => "search",
-        TextInputAction::Go => "go",
-        TextInputAction::Send => "send",
-        TextInputAction::Previous => "previous",
-        TextInputAction::Newline => "newline",
-    };
     let keyboard = match state.keyboard {
         KeyboardType::Text => "text",
-        KeyboardType::Multiline => "multiline",
         KeyboardType::Number => "number",
+        KeyboardType::Decimal => "decimal",
         KeyboardType::Phone => "phone",
         KeyboardType::Email => "email",
         KeyboardType::Url => "url",
         KeyboardType::Name => "name",
         KeyboardType::Password => "password",
+    };
+    use engine::session::AutoCapitalize;
+    let auto_capitalize = match state.options.autocapitalize {
+        AutoCapitalize::None => "none",
+        AutoCapitalize::Sentences => "sentences",
+        AutoCapitalize::Words => "words",
+        AutoCapitalize::Characters => "characters",
     };
     let (compose_start, compose_end) = state.composing.as_ref().map_or((-1, -1), |r| {
         (
@@ -138,7 +136,10 @@ pub(super) fn ime_message(update: &ImeUpdate) -> String {
     json!({
         "shown": true, "client": state.client, "ack": state.ack, "node": state.node,
         "text": state.text, "start": state.selection.start, "end": state.selection.end,
-        "composeStart": compose_start, "composeEnd": compose_end, "action": action,
+        "composeStart": compose_start, "composeEnd": compose_end, "action": state.action.name(),
+        "multiline": state.options.multiline, "secure": state.options.secure,
+        "autocorrect": state.options.autocorrect, "spellcheck": state.options.spellcheck,
+        "autocapitalize": auto_capitalize,
         "keyboard": keyboard, "autofill": state.autofill,
         "x": state.caret.x, "y": state.caret.y, "w": state.caret.w, "h": state.caret.h,
     })
@@ -252,41 +253,61 @@ pub unsafe extern "C" fn impasto_ios_ime_dismiss(
     });
 }
 
+/// # Safety
+/// `host` must be null or a live host on its platform thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn impasto_ios_keyboard_inset(
+pub unsafe extern "C" fn impasto_ios_ime_action(
+    host: *mut ImpastoIOSHost,
+    surface: u64,
+    client: u64,
+    action: i32,
+) {
+    with_host(host, |host| {
+        if host.current_surface(surface) {
+            host.link.post(Command::Input(InputEvent::ImeAction {
+                client,
+                action: TextInputAction::from_code(action),
+            }));
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+/// `host` must be null or a live host on its platform thread.
+pub unsafe extern "C" fn impasto_ios_keyboard_geometry(
     host: *mut ImpastoIOSHost,
     surface: u64,
     bottom: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    duration_ms: u32,
+    curve: i32,
 ) {
     with_host(host, |host| {
-        if !host.current_surface(surface) || !bottom.is_finite() {
+        if !host.current_surface(surface)
+            || [bottom, x, y, w, h].iter().any(|value| !value.is_finite())
+        {
             return;
         }
         let previous = *host.viewport.borrow();
         if let Some(mut metrics) = previous {
             metrics.view_insets.bottom = bottom.clamp(0.0, metrics.height);
             metrics.inset_bottom = metrics.padding.bottom.max(metrics.view_insets.bottom);
-            host.update_viewport(surface, metrics);
-        }
-    });
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn impasto_ios_keyboard_occlusion(
-    host: *mut ImpastoIOSHost,
-    surface: u64,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-) {
-    with_host(host, |host| {
-        if !host.current_surface(surface) || [x, y, w, h].iter().any(|v| !v.is_finite()) {
-            return;
-        }
-        let previous = *host.viewport.borrow();
-        if let Some(mut metrics) = previous {
             metrics.keyboard_occlusion = (w > 0.0 && h > 0.0).then_some(Rect { x, y, w, h });
+            metrics.keyboard_animation = (duration_ms > 0).then_some(KeyboardAnimation {
+                duration_ms,
+                curve: match curve {
+                    0 => KeyboardCurve::EaseInOut,
+                    1 => KeyboardCurve::EaseIn,
+                    2 => KeyboardCurve::EaseOut,
+                    3 => KeyboardCurve::Linear,
+                    7 => KeyboardCurve::PlatformKeyboard,
+                    _ => KeyboardCurve::Unknown,
+                },
+            });
             host.update_viewport(surface, metrics);
         }
     });

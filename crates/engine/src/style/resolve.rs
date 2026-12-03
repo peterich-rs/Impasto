@@ -1,20 +1,29 @@
 //! Merge source layers into the winning longhands.
-//!
-//! `Reset` stays as [`WinningDeclaration::Initial`]. It is not the same as an
-//! omitted key: a reset hides lower sources until `clear` removes it.
 
 use std::collections::BTreeMap;
 
 use super::{Declaration, Key, Property, Style};
 
-/// One key after every source layer has been applied, before inheritance.
+/// One winning longhand and its position in the cascade.
 #[derive(Clone, Debug, PartialEq)]
-pub enum WinningDeclaration {
-    Value(Property),
-    /// `null` / reset. The node preset shows through and inheritance stops.
-    Initial,
-    /// Explicit inherit. A parent value is copied when one exists.
-    Inherit,
+pub struct WinningDeclaration {
+    pub declaration: Declaration,
+    pub layer: usize,
+    pub order: usize,
+}
+
+impl WinningDeclaration {
+    pub(crate) fn value(property: Property) -> Self {
+        Self {
+            declaration: Declaration::Set(property),
+            layer: 0,
+            order: 0,
+        }
+    }
+
+    pub(crate) fn priority(&self) -> (usize, usize) {
+        (self.layer, self.order)
+    }
 }
 
 /// The computed declarations after every layer has been applied.
@@ -24,35 +33,94 @@ pub struct Resolved {
 }
 
 pub fn merge_layers(layers: &[&Style]) -> Resolved {
-    let mut slots = [None; Key::ContainerType as usize + 1];
-    for declaration in layers.iter().flat_map(|style| style.fragments()).flatten() {
-        slots[declaration.key() as usize] = Some(declaration);
+    let mut slots = std::array::from_fn::<_, { Key::SLOT_COUNT }, _>(|_| None);
+    for (layer, style) in layers.iter().enumerate() {
+        for (order, declaration) in style.fragments().iter().flatten().enumerate() {
+            let mut write = |declaration: Declaration| {
+                let slot = declaration.key() as usize;
+                slots[slot] = Some(WinningDeclaration {
+                    declaration,
+                    layer,
+                    order,
+                });
+            };
+            use Declaration::{Inherit, Reset, Set};
+            use Property as P;
+            match declaration {
+                Set(P::BorderWidth(width)) => {
+                    for edge in [
+                        P::BorderTopWidth,
+                        P::BorderRightWidth,
+                        P::BorderBottomWidth,
+                        P::BorderLeftWidth,
+                    ] {
+                        write(Set(edge(width.clone())));
+                    }
+                }
+                Set(P::BorderColor(color)) => {
+                    for edge in [
+                        P::BorderTopColor,
+                        P::BorderRightColor,
+                        P::BorderBottomColor,
+                        P::BorderLeftColor,
+                    ] {
+                        write(Set(edge(color.clone())));
+                    }
+                }
+                Reset(Key::BorderWidth) | Inherit(Key::BorderWidth) => {
+                    for key in [
+                        Key::BorderTopWidth,
+                        Key::BorderRightWidth,
+                        Key::BorderBottomWidth,
+                        Key::BorderLeftWidth,
+                        Key::BorderInlineStartWidth,
+                        Key::BorderInlineEndWidth,
+                    ] {
+                        write(if matches!(declaration, Reset(_)) {
+                            Reset(key)
+                        } else {
+                            Inherit(key)
+                        });
+                    }
+                }
+                Reset(Key::BorderColor) | Inherit(Key::BorderColor) => {
+                    for key in [
+                        Key::BorderTopColor,
+                        Key::BorderRightColor,
+                        Key::BorderBottomColor,
+                        Key::BorderLeftColor,
+                        Key::BorderInlineStartColor,
+                        Key::BorderInlineEndColor,
+                    ] {
+                        write(if matches!(declaration, Reset(_)) {
+                            Reset(key)
+                        } else {
+                            Inherit(key)
+                        });
+                    }
+                }
+                _ => write(declaration.clone()),
+            }
+        }
     }
     let values = slots
         .into_iter()
         .flatten()
-        .map(|declaration| {
-            let winning = match declaration {
-                Declaration::Reset(_) => WinningDeclaration::Initial,
-                Declaration::Inherit(_) => WinningDeclaration::Inherit,
-                Declaration::Set(property) => WinningDeclaration::Value(property.clone()),
-            };
-            (declaration.key(), winning)
-        })
+        .map(|winner| (winner.declaration.key(), winner))
         .collect();
     Resolved { values }
 }
 
 impl Resolved {
     pub fn explicit_keys(&self) -> impl Iterator<Item = Key> + '_ {
-        self.values.iter().filter_map(|(key, declaration)| {
-            matches!(declaration, WinningDeclaration::Value(_)).then_some(*key)
+        self.values.iter().filter_map(|(key, winner)| {
+            matches!(winner.declaration, Declaration::Set(_)).then_some(*key)
         })
     }
 
     pub fn property(&self, key: Key) -> Option<&Property> {
-        match self.values.get(&key) {
-            Some(WinningDeclaration::Value(property)) => Some(property),
+        match &self.values.get(&key)?.declaration {
+            Declaration::Set(property) => Some(property),
             _ => None,
         }
     }
@@ -62,34 +130,38 @@ impl Resolved {
         self.clone().inherit(parent)
     }
 
-    pub(crate) fn inherit(self, parent: Option<&Resolved>) -> Resolved {
-        let mut explicit = [None; Key::ContainerType as usize + 1];
-        for (key, value) in &self.values {
-            if matches!(value, WinningDeclaration::Inherit) {
-                explicit[*key as usize] = Some(*key);
+    pub(crate) fn inherit(mut self, parent: Option<&Resolved>) -> Resolved {
+        let mut explicit = [None; Key::SLOT_COUNT];
+        for (&key, winner) in &self.values {
+            if matches!(winner.declaration, Declaration::Inherit(_)) {
+                explicit[key as usize] = Some(key);
             }
         }
-        let mut values = self.values;
         for key in KEYS_INHERITED
             .iter()
             .copied()
             .chain(explicit.into_iter().flatten())
         {
-            let key = &key;
-            match values.get(key) {
-                Some(WinningDeclaration::Value(_) | WinningDeclaration::Initial) => {}
-                Some(WinningDeclaration::Inherit) | None => {
-                    if let Some(WinningDeclaration::Value(property)) =
-                        parent.and_then(|parent| parent.values.get(key))
-                    {
-                        values.insert(*key, WinningDeclaration::Value(property.clone()));
-                    } else if matches!(values.get(key), Some(WinningDeclaration::Inherit)) {
-                        values.remove(key);
-                    }
-                }
+            let current = self.values.get(&key);
+            if current.is_some_and(|winner| !matches!(winner.declaration, Declaration::Inherit(_)))
+            {
+                continue;
+            }
+            if let Some(property) = parent.and_then(|parent| parent.property(key)) {
+                let (layer, order) = current.map_or((0, 0), WinningDeclaration::priority);
+                self.values.insert(
+                    key,
+                    WinningDeclaration {
+                        declaration: Declaration::Set(property.clone()),
+                        layer,
+                        order,
+                    },
+                );
+            } else {
+                self.values.remove(&key);
             }
         }
-        Resolved { values }
+        self
     }
 }
 

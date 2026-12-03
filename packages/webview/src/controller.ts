@@ -18,6 +18,7 @@ export function createWebViewController(
     javascriptEnabled: options.javaScriptEnabled,
     userAgent: options.userAgent,
     incognito: options.incognito,
+    androidComposition: options.androidComposition,
     asyncNavigationDecisions: !!options.onShouldStartLoad,
   });
   let version = 0;

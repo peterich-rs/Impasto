@@ -5,10 +5,10 @@ import type { PickedMedia } from "../src/types";
 
 test("image picker handles multiple selections and a cancelled picker", async () => {
   const image: PickedMedia = {
-    kind: "image", relativePath: "image-picker/one.png", scope: "cache", fileName: "one.png",
+    kind: "image", relativePath: "image-picker/one.png", uri: "sandbox://cache/image-picker/one.png", scope: "cache", fileName: "one.png",
     mimeType: "image/png", size: 68, width: 1, height: 1, durationMs: null,
   };
-  const mock = mockImagePicker([image, { ...image, relativePath: "image-picker/two.png" }]);
+  const mock = mockImagePicker([image, { ...image, relativePath: "image-picker/two.png", uri: "sandbox://cache/image-picker/two.png" }]);
   try {
     assert.deepEqual(await pickMedia({ multiple: true, maxSelection: 1 }), [image]);
     assert.deepEqual(await capturePhoto(), image);

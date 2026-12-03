@@ -24,6 +24,7 @@ export function Tape(props: { ticks: readonly Tick[]; rows: number; dayStart: nu
       <Legend label={loc("大单", "Blocks")} value={String(totals().blocks)} color={colors.lime} valueStyle={numberStyle()} />
     </Row>
     <Canvas style={{ width: "100%", height: 20 + 25 * Math.max(1, props.rows) }}
+      deferWhenOffscreen={false}
       accessibilityLabel={loc("逐笔成交明细：时间、价格和数量", "Trades: time, price and size")}
       draw={(ctx, { width }) => {
         const ticks = props.ticks;
@@ -73,7 +74,7 @@ export function Flow(props: { data: Pick<Analytics, "buy" | "sell"> }) {
       <Label size={23} weight={600}>{signedQty(net())}</Label>
       <Label size={12} color={big() >= 0 ? colors.up : colors.down}>{loc(`净量 · ${signedQty(big())} 大单`, `net · ${signedQty(big())} large orders`)}</Label>
     </Row>
-    <Canvas style={{ width: "100%", height: 168 }} accessibilityLabel={loc("按成交量分档的买卖对比", "Buy and sell volume by trade size")}
+    <Canvas style={{ width: "100%", height: 168 }} deferWhenOffscreen={false} accessibilityLabel={loc("按成交量分档的买卖对比", "Buy and sell volume by trade size")}
       draw={(ctx, { width }) => {
         const { buy, sell } = props.data;
         const half = width / 2;
@@ -129,7 +130,7 @@ export function Ranges(props: { bars: readonly Bar[]; quote: Quote }) {
       <Column style={{ width: 44, flexShrink: 0, paddingTop: 3, gap: 32, height: 154 }}>
         {horizons.map((days) => <Label size={11} color={colors.faint} style={{ height: 14 }}>{loc(`${days}日`, `${days}d`)}</Label>)}
       </Column>
-      <Canvas style={{ flex: 1, minWidth: 0, height: 154 }} accessibilityLabel={loc("5 日至 120 日价格区间", "5 to 120 day price ranges")}
+      <Canvas style={{ flex: 1, minWidth: 0, height: 154 }} deferWhenOffscreen={false} accessibilityLabel={loc("5 日至 120 日价格区间", "5 to 120 day price ranges")}
         draw={(ctx, { width, height }) => {
           if (width < 100) return;
           const quote = props.quote;

@@ -595,7 +595,12 @@ fn request_v2(
         "frame.detail" => match params["frame_id"].as_u64() {
             Some(frame_id) => hub.frame_detail(frame_id).map_or_else(
                 || fail(-32003, "frame is outside the retained window"),
-                |frame| ok(json!(remote_frame::record(&frame))),
+                |frame| {
+                    ok(json!(remote_frame::record(
+                        &frame,
+                        hub.frame_repaints(frame_id).as_deref()
+                    )))
+                },
             ),
             None => fail(-32602, "expected frame_id"),
         },
@@ -960,7 +965,7 @@ fn frame_spans(capture: &TraceCapture, frame_id: u64) -> Option<Value> {
         })
     }).collect();
     Some(json!({
-        "capture_id": capture.id, "frame": remote_frame::record(frame),
+        "capture_id": capture.id, "frame": remote_frame::record(frame, None),
         "spans": spans, "omitted_spans": omitted,
     }))
 }

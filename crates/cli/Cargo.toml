@@ -35,16 +35,17 @@ javascript = { workspace = true, features = ["runtime"] }
 bundler = { path = "../bundler" }
 testing = { path = "../testing" }
 impasto-bundled-plugins = { path = "../embedder/bundled" }
+impasto-camera = { path = "../../packages/camera/rust" }
 impasto-intl = { path = "../../packages/intl/rust", features = ["datagen"] }
 base64 = "0.22"
 oxc_sourcemap = "9"
 flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
 sha2 = "0.11"
 tar = { version = "0.4", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
 plist = "1"
 
 [dev-dependencies]

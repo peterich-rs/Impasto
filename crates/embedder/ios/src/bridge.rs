@@ -584,6 +584,7 @@ pub unsafe extern "C" fn impasto_ios_resize(
                 metrics.view_insets = previous.view_insets;
                 metrics.inset_bottom = metrics.padding.bottom.max(metrics.view_insets.bottom);
                 metrics.keyboard_occlusion = previous.keyboard_occlusion;
+                metrics.keyboard_animation = previous.keyboard_animation;
             }
             host.update_viewport(surface, metrics);
         }

@@ -1,6 +1,6 @@
 import { createSignal, For, Show, onCleanup, untrack } from "solid-js";
 import { onFrame, requestFrame } from "@impasto/solid-renderer";
-import { Column, Dialog, Row, Sheet, View } from "@impasto/solid-ui";
+import { Column, Dialog, Row, Sheet, View, useToast } from "@impasto/solid-ui";
 import type { Router } from "@impasto/solid-router";
 import { loc } from "../copy.ts";
 import { fmtPrice, fmtQty } from "../format.ts";
@@ -8,7 +8,6 @@ import type { QuoteEngine } from "../engine/engine.ts";
 import type { OrderSide, OrderType } from "../engine/types.ts";
 import { marketPulse, useQuotes } from "../state/quotes-provider.tsx";
 import { accountRef } from "../state/account-ref.ts";
-import { showToast } from "../state/toast.ts";
 import { Action, code, colors, Label, Rule, Segments } from "../widgets/stocks/ui.tsx";
 import { Glyph } from "../widgets/stocks/icons.tsx";
 
@@ -52,6 +51,7 @@ function OrderTicket(props: { engine: QuoteEngine; symbol: string; seed: TicketS
   const fee = () => account.feeOf(amount());
   const balance = () => side() === "buy" ? account.availableCash() : account.availableHolding(symbol);
   const percent = () => side() === "buy" ? (amount() + fee()) / Math.max(balance(), 1) : qty() / Math.max(balance(), 1);
+  const toast = useToast();
   const submit = () => {
     const quote = price();
     const result = account.submit(symbol, side(), type(), quote, qty());
@@ -59,7 +59,7 @@ function OrderTicket(props: { engine: QuoteEngine; symbol: string; seed: TicketS
       setError(result.reason);
       return;
     }
-    showToast(loc(`${sideLabel(side())} ${code(symbol)} · 已提交模拟订单`, `${sideLabel(side())} ${code(symbol)} · Paper order placed`));
+    toast.show({ text: loc(`${sideLabel(side())} ${code(symbol)} · 已提交模拟订单`, `${sideLabel(side())} ${code(symbol)} · Paper order placed`) });
     props.onClose();
   };
 
@@ -140,5 +140,5 @@ export function TicketOverlay(props: { engine: QuoteEngine; symbol: string; seed
 export function OrderSheetHost(props: { router: Router; symbol: string }) {
   const { engine } = useQuotes();
   return <TicketOverlay engine={engine} symbol={props.symbol} seed={{ side: "buy", price: engine.quote(props.symbol).last }}
-    open wide={false} onClose={() => props.router.pop()} />;
+    open wide={false} onClose={() => void props.router.pop()} />;
 }

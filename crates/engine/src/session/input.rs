@@ -126,18 +126,82 @@ pub enum TextInputAction {
     Newline,
 }
 
+impl TextInputAction {
+    /// Stable action codes used by the scene and native editing bridges.
+    pub fn from_code(code: i32) -> Self {
+        match code {
+            1 => Self::Done,
+            2 => Self::Next,
+            3 => Self::Search,
+            4 => Self::Go,
+            5 => Self::Send,
+            6 => Self::Previous,
+            7 => Self::Newline,
+            _ => Self::None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Done => "done",
+            Self::Next => "next",
+            Self::Search => "search",
+            Self::Go => "go",
+            Self::Send => "send",
+            Self::Previous => "previous",
+            Self::Newline => "newline",
+        }
+    }
+}
+
 /// Which software keyboard the platform should show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum KeyboardType {
     #[default]
     Text,
-    Multiline,
     Number,
     Phone,
     Email,
     Url,
     Name,
     Password,
+    Decimal,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AutoCapitalize {
+    None,
+    #[default]
+    Sentences,
+    Words,
+    Characters,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImeOptions {
+    pub multiline: bool,
+    pub secure: bool,
+    pub autocorrect: bool,
+    pub spellcheck: bool,
+    pub autocapitalize: AutoCapitalize,
+}
+
+impl ImeOptions {
+    pub fn for_keyboard(keyboard: KeyboardType) -> Self {
+        let plain = matches!(keyboard, KeyboardType::Text | KeyboardType::Name);
+        Self {
+            multiline: false,
+            secure: keyboard == KeyboardType::Password,
+            autocorrect: plain,
+            spellcheck: plain,
+            autocapitalize: match keyboard {
+                KeyboardType::Name => AutoCapitalize::Words,
+                KeyboardType::Text => AutoCapitalize::Sentences,
+                _ => AutoCapitalize::None,
+            },
+        }
+    }
 }
 
 /// Full editing state for the platform keyboard.
@@ -156,6 +220,7 @@ pub struct ImeState {
     pub caret: Rect,
     pub action: TextInputAction,
     pub keyboard: KeyboardType,
+    pub options: ImeOptions,
 }
 
 impl ImeState {
@@ -178,6 +243,7 @@ impl ImeState {
             },
             action: TextInputAction::Done,
             keyboard: KeyboardType::Text,
+            options: ImeOptions::for_keyboard(KeyboardType::Text),
         }
     }
 }
@@ -246,4 +312,9 @@ pub enum InputEvent {
         compose_end: i32,
     },
     DismissIme(u64),
+    /// A software keyboard action addressed to its originating edit connection.
+    ImeAction {
+        client: u64,
+        action: TextInputAction,
+    },
 }

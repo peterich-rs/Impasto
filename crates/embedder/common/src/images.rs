@@ -1,6 +1,8 @@
 //! Image bytes decoded on `io` and installed on the render thread.
 
 mod aliases;
+pub mod animated;
+pub(crate) mod disk_cache;
 pub(crate) mod remote;
 pub(crate) use aliases::AliasIndex;
 
@@ -47,9 +49,30 @@ pub struct ImageHandle {
     pub source: Arc<str>,
     pub generation: u64,
     pub size: [u32; 2],
+    pub original_size: [u32; 2],
+    pub animated: bool,
     pub pixels: Arc<[u8]>,
     /// Present blits this. Empty pixels are fine once it is set.
     pub gpu: Option<Box<raster::GpuImage>>,
+}
+
+impl ImageHandle {
+    /// Oriented dimensions of the source before decode-time downsampling.
+    pub fn natural_size(&self) -> [u32; 2] {
+        display_pixel_size(self.geometry, self.original_size)
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "reported display dimensions are rounded to whole pixels"
+)]
+pub(crate) fn display_pixel_size(
+    geometry: impasto::FrameGeometry,
+    [width, height]: [u32; 2],
+) -> [u32; 2] {
+    let (width, height) = geometry.display_size(width, height);
+    [width.round() as u32, height.round() as u32]
 }
 
 #[derive(Debug)]
@@ -68,6 +91,7 @@ pub enum ImageReady {
     Failed {
         source: Arc<str>,
         generation: u64,
+        code: engine::session::ImageErrorCode,
         message: String,
     },
 }
@@ -83,10 +107,43 @@ impl ImageReady {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImageError {
     Missing,
+    Coded {
+        code: engine::session::ImageErrorCode,
+        message: String,
+    },
     Failed(String),
+}
+
+impl ImageError {
+    pub fn coded(code: engine::session::ImageErrorCode, message: impl Into<String>) -> Self {
+        Self::Coded {
+            code,
+            message: message.into(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code(&self) -> engine::session::ImageErrorCode {
+        match self {
+            Self::Missing => engine::session::ImageErrorCode::Missing,
+            Self::Coded { code, .. } => *code,
+            Self::Failed(_) => engine::session::ImageErrorCode::Decode,
+        }
+    }
+
+    pub(crate) fn into_parts(self) -> (engine::session::ImageErrorCode, String) {
+        match self {
+            Self::Missing => (
+                engine::session::ImageErrorCode::Missing,
+                "Image was not found".to_owned(),
+            ),
+            Self::Coded { code, message } => (code, message),
+            Self::Failed(message) => (engine::session::ImageErrorCode::Decode, message),
+        }
+    }
 }
 
 /// A physical display size rounded up to stable 64-pixel decode buckets.
@@ -97,6 +154,7 @@ impl DecodeTarget {
     pub(crate) fn pixels(self) -> [u32; 2] {
         self.0
     }
+
     #[expect(
         clippy::cast_possible_truncation,
         reason = "positive bounds are checked and limited before rounding"
@@ -180,11 +238,19 @@ pub trait ImageDecoder: Send + Sync {
             "image bytes decoder is not linked".into(),
         ))
     }
+
+    fn load_asset_bytes(
+        &self,
+        _source: &str,
+        _scale_bucket: u8,
+    ) -> Option<Result<Arc<[u8]>, ImageError>> {
+        None
+    }
 }
 
 /// Candidate paths for a packaged image, in order of the requested pixel density.
 pub fn asset_image_candidates(source: &str, scale_bucket: u8) -> Vec<String> {
-    const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
+    const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
     let Some(name) = source.strip_prefix("asset:") else {
         return Vec::new();
     };
@@ -286,6 +352,8 @@ enum Entry {
     },
     Failed {
         at: Instant,
+        code: engine::session::ImageErrorCode,
+        message: String,
     },
 }
 
@@ -318,6 +386,14 @@ pub fn source_log(source: &str) -> String {
     } else if let Some(rest) = source.strip_prefix("asset:") {
         let name = rest.split(['?', '#']).next().unwrap_or(rest);
         format!("asset:{name}")
+    } else if source.starts_with("data:")
+        || source.starts_with("sandbox:")
+        || source.starts_with("file:")
+    {
+        source
+            .split_once(':')
+            .map_or("image:", |(scheme, _)| scheme)
+            .to_owned()
     } else {
         source.split(['?', '#']).next().unwrap_or(source).to_owned()
     }
@@ -335,7 +411,14 @@ impl Drop for PendingImage {
     }
 }
 
-type ImageSnapshot = (String, u32, u32, Arc<[u8]>, impasto::FrameGeometry);
+type ImageSnapshot = (
+    String,
+    u32,
+    u32,
+    Arc<[u8]>,
+    impasto::FrameGeometry,
+    [u32; 2],
+);
 
 /// Render-thread cache. Pending sources are not inserted until [`ImageReady`].
 pub struct ImageCache {
@@ -351,6 +434,32 @@ pub struct ImageCache {
 }
 
 impl ImageCache {
+    pub(crate) fn status(
+        &self,
+        source: &Arc<str>,
+        bucket: u8,
+    ) -> Option<engine::session::ImageLoadStatus> {
+        use engine::session::ImageLoadStatus;
+        let key = CacheKey {
+            source: Arc::clone(source),
+            bucket,
+        };
+        let entry = self.entries.get(&key)?;
+        if !self.fresh(entry) {
+            return None;
+        }
+        Some(match entry {
+            Entry::Ready { handle, .. } => {
+                let [width, height] = handle.natural_size();
+                ImageLoadStatus::Loaded { width, height }
+            }
+            Entry::Missing { .. } => ImageLoadStatus::Missing,
+            Entry::Failed { code, message, .. } => ImageLoadStatus::Failed {
+                code: *code,
+                message: message.clone(),
+            },
+        })
+    }
     pub fn new() -> Self {
         Self {
             entries: HashMap::new(),
@@ -445,6 +554,7 @@ impl ImageCache {
                     handle.size[1],
                     Arc::clone(&handle.pixels),
                     handle.geometry,
+                    handle.original_size,
                 ));
             }
         }
@@ -509,7 +619,7 @@ impl ImageCache {
         match entry {
             Entry::Ready { .. } => true,
             Entry::Missing { at } => at.elapsed() < MISSING_TTL,
-            Entry::Failed { at } => at.elapsed() < FAILED_TTL,
+            Entry::Failed { at, .. } => at.elapsed() < FAILED_TTL,
         }
     }
 
@@ -601,8 +711,14 @@ impl ImageCache {
             ImageReady::Aliased { .. } => None,
             ImageReady::Decoded(handle) => {
                 if !pixel_count_ok(handle.size) {
-                    self.entries
-                        .insert(key, Entry::Failed { at: Instant::now() });
+                    self.entries.insert(
+                        key,
+                        Entry::Failed {
+                            at: Instant::now(),
+                            code: engine::session::ImageErrorCode::TooLarge,
+                            message: "image pixel count exceeds limit".to_owned(),
+                        },
+                    );
                     return Some(format!(
                         "image failed: {} (pixel limit)",
                         source_log(&source)
@@ -622,8 +738,14 @@ impl ImageCache {
                         self.entries.insert(key, previous);
                         return None;
                     }
-                    self.entries
-                        .insert(key, Entry::Failed { at: Instant::now() });
+                    self.entries.insert(
+                        key,
+                        Entry::Failed {
+                            at: Instant::now(),
+                            code: engine::session::ImageErrorCode::TooLarge,
+                            message: "image cache over budget".to_owned(),
+                        },
+                    );
                     if !self.logged_over_budget {
                         self.logged_over_budget = true;
                         return Some("image cache over budget".to_owned());
@@ -650,10 +772,19 @@ impl ImageCache {
                     .then(|| format!("image missing: {}", source_log(&source)))
             }
             ImageReady::Failed {
-                source, message, ..
+                source,
+                code,
+                message,
+                ..
             } => {
-                self.entries
-                    .insert(key.clone(), Entry::Failed { at: Instant::now() });
+                self.entries.insert(
+                    key.clone(),
+                    Entry::Failed {
+                        at: Instant::now(),
+                        code,
+                        message: message.clone(),
+                    },
+                );
                 self.logged_missing
                     .insert(key)
                     .then(|| format!("image failed: {} ({message})", source_log(&source)))
@@ -661,17 +792,49 @@ impl ImageCache {
         }
     }
 
-    fn admit_ready(&mut self, extra: usize) -> bool {
-        if self.fits(extra) {
-            return true;
-        }
-        self.evict_for(extra);
-        self.fits(extra)
+    fn admit_ready(&mut self, bytes: usize) -> bool {
+        self.admit_ready_delta(1, bytes, None)
     }
 
-    fn fits(&self, extra: usize) -> bool {
+    fn admit_ready_delta(
+        &mut self,
+        extra_count: usize,
+        extra_bytes: usize,
+        protected: Option<&CacheKey>,
+    ) -> bool {
+        if extra_count == 0 && extra_bytes == 0 {
+            return true;
+        }
         let (count, bytes) = self.ready_usage();
-        count < READY_LIMIT && bytes.saturating_add(extra) <= BYTE_BUDGET
+        let mut count = count.saturating_add(extra_count);
+        let mut bytes = bytes.saturating_add(extra_bytes);
+        if count <= READY_LIMIT && bytes <= BYTE_BUDGET {
+            return true;
+        }
+        let mut victims: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|(key, entry)| match entry {
+                Entry::Ready {
+                    bytes, used_frame, ..
+                } if !self.pinned.contains(key) && Some(key) != protected => {
+                    Some((key.clone(), *used_frame, *bytes))
+                }
+                _ => None,
+            })
+            .collect();
+        victims.sort_unstable_by_key(|(_, used, _)| *used);
+        for (index, (_, _, size)) in victims.iter().enumerate() {
+            count -= 1;
+            bytes -= size;
+            if count <= READY_LIMIT && bytes <= BYTE_BUDGET {
+                for (key, _, _) in &victims[..=index] {
+                    self.entries.remove(key);
+                }
+                return true;
+            }
+        }
+        false
     }
 
     fn ready_usage(&self) -> (usize, usize) {
@@ -684,28 +847,6 @@ impl ImageCache {
             }
         }
         (count, bytes)
-    }
-
-    fn evict_for(&mut self, extra: usize) {
-        loop {
-            if self.fits(extra) {
-                return;
-            }
-            let victim = self
-                .entries
-                .iter()
-                .filter_map(|(key, entry)| match entry {
-                    Entry::Ready { used_frame, .. } if !self.pinned.contains(key) => {
-                        Some((key.clone(), *used_frame))
-                    }
-                    _ => None,
-                })
-                .min_by_key(|(_, used)| *used);
-            let Some((key, _)) = victim else {
-                return;
-            };
-            self.entries.remove(&key);
-        }
     }
 
     /// Drops decoded pixels and in-flight keys. A late decode for the old generation is ignored.
@@ -749,6 +890,104 @@ impl ImageCache {
         self.failed_upgrades.clear();
         self.logged_missing.clear();
         self.pinned.clear();
+    }
+
+    pub(crate) fn clear_inactive_memory_sources(&mut self) -> Vec<Arc<str>> {
+        let active = |key: &CacheKey| {
+            self.counts.get(&key.source).copied().unwrap_or(0) > 0 || self.pinned.contains(key)
+        };
+        let mut sources = HashSet::new();
+        self.entries.retain(|key, _| {
+            if active(key) {
+                return true;
+            }
+            sources.insert(Arc::clone(&key.source));
+            false
+        });
+        self.pending.retain(|key, _| active(key));
+        self.failed_upgrades
+            .retain(|key, _| active(key) && self.entries.contains_key(key));
+        self.logged_missing
+            .retain(|key| active(key) && self.entries.contains_key(key));
+        for key in &self.pinned {
+            sources.remove(&key.source);
+        }
+        sources.into_iter().collect()
+    }
+
+    /// Stores a completed background prefetch into the render-thread cache without
+    /// evicting already-active items if over budget.
+    pub(crate) fn apply_prefetched(&mut self, bucket: u8, handle: ImageHandle) {
+        if !pixel_count_ok(handle.size) {
+            return;
+        }
+        let key = CacheKey {
+            source: Arc::clone(&handle.source),
+            bucket,
+        };
+        if matches!(self.entries.get(&key), Some(Entry::Ready { .. })) {
+            return;
+        }
+        let bytes = if handle.gpu.is_some() {
+            handle.size[0]
+                .saturating_mul(handle.size[1])
+                .saturating_mul(4) as usize
+        } else {
+            handle.pixels.len()
+        };
+        if !self.admit_ready(bytes) {
+            return;
+        }
+        self.entries.insert(
+            key,
+            Entry::Ready {
+                handle,
+                bytes,
+                used_frame: self.frame,
+                target: None,
+            },
+        );
+    }
+
+    /// Replaces the current displayed frame of an active animated image without triggering a reload.
+    pub(crate) fn replace_animated_frame(&mut self, bucket: u8, handle: ImageHandle) -> bool {
+        if !pixel_count_ok(handle.size)
+            || self.counts.get(&handle.source).copied().unwrap_or(0) == 0
+        {
+            return false;
+        }
+        let key = CacheKey {
+            source: Arc::clone(&handle.source),
+            bucket,
+        };
+        let bytes = if handle.gpu.is_some() {
+            handle.size[0]
+                .saturating_mul(handle.size[1])
+                .saturating_mul(4) as usize
+        } else {
+            handle.pixels.len()
+        };
+        let (existing_count, existing_bytes, target) = match self.entries.get(&key) {
+            Some(Entry::Ready { bytes, target, .. }) => (1, *bytes, *target),
+            _ => (0, 0, None),
+        };
+        if !self.admit_ready_delta(
+            1 - existing_count,
+            bytes.saturating_sub(existing_bytes),
+            Some(&key),
+        ) {
+            return false;
+        }
+        self.entries.insert(
+            key,
+            Entry::Ready {
+                handle,
+                bytes,
+                used_frame: self.frame,
+                target,
+            },
+        );
+        true
     }
 
     /// CPU-only entries can still be uploaded. GPU-only entries are requested
@@ -805,6 +1044,7 @@ pub fn attach_upload(handle: &mut ImageHandle, factory: Option<&raster::TextureF
     };
     let mut gpu = gpu;
     gpu.geometry = handle.geometry;
+    gpu.set_original_size(handle.original_size);
     handle.gpu = Some(Box::new(gpu));
     handle.pixels = Arc::from([]);
 }
@@ -836,6 +1076,8 @@ mod tests {
             source: Arc::from(source),
             generation,
             size: [1, 1],
+            original_size: [1, 1],
+            animated: false,
             pixels: Arc::from(vec![0u8; bytes.max(4)]),
             gpu: None,
         }

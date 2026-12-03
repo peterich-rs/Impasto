@@ -51,6 +51,7 @@ enum ListWindow {
 }
 
 struct Plan {
+    platform_views: Arc<[engine::tree::PlatformViewPlacement]>,
     tree: Arc<engine::scene::LayerTree>,
     revision: u64,
     requirements: Arc<[(Arc<str>, bool)]>,
@@ -430,6 +431,7 @@ impl CompositorMode {
             return Ok(None);
         }
         let plan = Arc::new(Plan {
+            platform_views: submission.platform_views,
             tree,
             revision: submission.revision,
             scale: submission.scale,
@@ -532,7 +534,8 @@ impl Plan {
             tree: Some(Arc::clone(&self.tree)),
             scene_delta: None,
             requirements: Arc::default(),
-            platform_views: Arc::default(),
+            image_observations: Vec::new(),
+            platform_views: Arc::clone(&self.platform_views),
             placements_changed: false,
             layers_changed: false,
             reloads: Vec::new(),
@@ -582,6 +585,7 @@ pub(super) fn activate(runtime: &mut UiHost, completion: &RasterCompletion) -> b
     }
     let token = runtime.compositor_mode.begin(
         Plan {
+            platform_views: Arc::clone(&submission.platform_views),
             tree,
             revision: submission.revision,
             requirements: Arc::clone(&submission.requirements),
@@ -646,6 +650,7 @@ mod tests {
 
     fn plan() -> Plan {
         Plan {
+            platform_views: Arc::default(),
             tree: Arc::new(LayerTree::empty()),
             revision: 0,
             requirements: Arc::default(),
@@ -683,6 +688,81 @@ mod tests {
         assert_eq!(schedule.target_lead_ms(), Some(8.));
         assert_eq!(schedule.ui_ms(), 0.);
         assert_eq!(schedule.queue_ms(), 3.);
+    }
+
+    #[test]
+    fn compositor_submission_keeps_native_views_in_record_order() -> Result<(), engine::Error> {
+        use engine::{
+            motion::{AnimProp, Easing, Tween},
+            scene::LayerKind,
+            session::FrameTime,
+            text::MonoShaper,
+            tree::Tree,
+        };
+        use std::time::Instant;
+
+        let mut tree = Tree::new(MonoShaper::default());
+        let root = tree.column(0.0)?;
+        let a = tree.sized(40.0, 20.0)?;
+        let b = tree.sized(40.0, 20.0)?;
+        let scroll = tree.scroll()?;
+        let content = tree.sized(40.0, 200.0)?;
+        tree.add_child(root, b)?;
+        tree.add_child(root, a)?;
+        tree.add_child(root, scroll)?;
+        tree.add_child(scroll, content)?;
+        tree.set_size(scroll, 40.0, 50.0)?;
+        tree.set_platform_view(a, "a")?;
+        tree.set_platform_view(b, "b")?;
+        tree.layout()?;
+        tree.animate(
+            scroll,
+            AnimProp::ScrollY,
+            Box::new(Tween {
+                from: 0.0,
+                to: 100.0,
+                duration_ms: 500.0,
+                easing: Easing::Linear,
+            }),
+        );
+        tree.record_layers()?;
+        tree.clear_paint();
+        let scene = tree.layer_tree();
+        assert_eq!(
+            tree.compositor_eligibility(&scene.tracks, |_| false),
+            Ok(())
+        );
+        assert_eq!(scene.tracks.len(), 1);
+        let native_layers: Vec<_> = scene
+            .layers
+            .iter()
+            .filter_map(|layer| match layer.kind {
+                LayerKind::PlatformView { node, .. } => Some(node),
+                _ => None,
+            })
+            .collect();
+        let plan = Plan {
+            tree: Arc::new(scene),
+            platform_views: tree.platform_views().into(),
+            ..plan()
+        };
+        let now = Instant::now();
+        assert_eq!(native_layers, [b.to_raw(), a.to_raw()]);
+        for target in [120.0, 136.0] {
+            let frame = plan.submission(FrameTime::at(target), now, now);
+            assert!(frame.compositor_frame);
+            assert!(!frame.placements_changed);
+            assert_eq!(
+                frame
+                    .platform_views
+                    .iter()
+                    .map(|view| view.node.to_raw())
+                    .collect::<Vec<_>>(),
+                native_layers
+            );
+            assert!(Arc::ptr_eq(&frame.platform_views, &plan.platform_views));
+        }
+        Ok(())
     }
 
     #[test]

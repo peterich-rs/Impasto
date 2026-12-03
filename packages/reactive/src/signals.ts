@@ -52,3 +52,18 @@ export function merge(...sources: Source[]): Record<string, unknown> {
   );
 }
 
+/** Split JSX props while forwarding reads to the original reactive getters. */
+export function splitProps<T extends object, K extends keyof T>(
+  props: T, keys: readonly K[],
+): [Pick<T, K>, Omit<T, K>] {
+  const selected = {};
+  const remaining = {};
+  const split = new Set<PropertyKey>(keys);
+  for (const key of new Set([...Reflect.ownKeys(props), ...keys])) {
+    Object.defineProperty(split.has(key) ? selected : remaining, key, {
+      enumerable: true,
+      get: () => props[key as keyof T],
+    });
+  }
+  return [selected as Pick<T, K>, remaining as Omit<T, K>];
+}

@@ -18,8 +18,8 @@ assert.equal(dialog.includes("setAlign("), false);
 assert.equal(sheet.includes("setAlign("), false);
 
 assert.equal(toast.includes("setAlign("), false);
-assert.ok(toast.includes('alignItems: "end"'));
-assert.ok(button.includes("minTarget(size(), theme().density) * scale()"));
+assert.ok(toast.includes('position: "absolute"'));
+assert.ok(button.includes("minTarget(size(), density) * textScale"));
 
 test("a portal retains its context and revokes descendant refs on removal", async () => {
   const Theme = createContext("fallback");

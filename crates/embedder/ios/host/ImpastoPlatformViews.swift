@@ -18,6 +18,8 @@ struct ImpastoPlatformViewPlacement: Decodable, Equatable {
     let clip: ImpastoPlatformRect
     let geometry: ImpastoPlatformGeometry?
     let occluders: [ImpastoPlatformRect]?
+    let inputOccluders: [ImpastoPlatformRect]?
+    let interactive: Bool?
 }
 
 struct ImpastoPlatformGeometry: Decodable, Equatable {
@@ -122,7 +124,8 @@ final class ImpastoPlatformViews {
             wrapper.isHidden = clip.isEmpty
             if clip.isEmpty { return }
             wrapper.frame = clip
-            wrapper.occluders = placement.occluders?.map(\.rect) ?? []
+            wrapper.occluders = (placement.inputOccluders ?? placement.occluders)?.map(\.rect) ?? []
+            wrapper.isUserInteractionEnabled = placement.interactive ?? true
 
             if let geometry = placement.geometry {
                 guard geometry.width > 0, geometry.height > 0,

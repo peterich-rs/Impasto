@@ -16,11 +16,20 @@ use super::NodeId;
 use super::Tree;
 use super::node::{Kind, LayoutFlags, PaintFlags, PaintProps, TransformGeom};
 
+/// How a consumed window inset modifies a node's authored style.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InsetMode {
+    Padding,
+    Margin,
+    Translate,
+}
+
 #[derive(Clone)]
 pub(super) struct NodeStyle {
     pub(super) generation: u32,
     pub(super) preset: Rc<taffy::Style>,
     component: Style,
+    layout_inset: Option<([f32; 4], InsetMode)>,
     class_text: Arc<str>,
     compiled_class: Option<Arc<ParsedClass>>,
     class_list: String,
@@ -42,6 +51,8 @@ pub(super) struct NodeStyle {
     deps: DepMask,
     /// Explicit surface. Stack and scroll kinds still win unless this is list content.
     surface: StyleSurface,
+    /// Last authored presentation committed to this node, used to diff declarative transitions.
+    last_presentation: Option<Rc<Presentation>>,
 }
 
 #[derive(Clone)]
@@ -91,7 +102,7 @@ impl Prepared {
                 )?;
                 Rc::make_mut(&mut self.resolved)
                     .values
-                    .insert(property.key(), WinningDeclaration::Value(property.clone()));
+                    .insert(property.key(), WinningDeclaration::value(property.clone()));
                 self.deps |= crate::style::dependencies(property);
             }
         }
@@ -102,6 +113,7 @@ impl Prepared {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct ClassVariant {
     class: usize,
+    env_id: u64,
     states: DepMask,
     container: u8,
     group: super::NodeState,
@@ -109,7 +121,12 @@ struct ClassVariant {
 }
 
 impl ClassVariant {
-    fn new(class: &Arc<ParsedClass>, env: &crate::style::Environment, state: Interaction) -> Self {
+    fn new(
+        class: &Arc<ParsedClass>,
+        env_id: u64,
+        env: &crate::style::Environment,
+        state: Interaction,
+    ) -> Self {
         let states = [
             (DepMask::HOVER, state.hover),
             (DepMask::FOCUS, state.focus),
@@ -148,6 +165,7 @@ impl ClassVariant {
         }
         Self {
             class: Arc::as_ptr(class) as usize,
+            env_id,
             states,
             container: if class.deps.contains(DepMask::CONTAINER) {
                 state.container_breakpoints
@@ -228,18 +246,59 @@ impl Presentation {
     }
 
     fn transform_mut(&mut self) -> &mut TransformGeom {
-        self.transform.get_or_insert_with(|| TransformGeom {
-            pivot: Some((0.0, 0.0, 0.5, 0.5)),
-            ..TransformGeom::identity()
-        })
+        self.transform.get_or_insert_with(TransformGeom::centered)
     }
 
-    fn apply(&mut self, property: &Property, env: &crate::style::Environment) -> Result<(), Error> {
+    fn apply(
+        &mut self,
+        property: &Property,
+        env: &crate::style::Environment,
+        rtl: bool,
+    ) -> Result<(), Error> {
         use Property as P;
         match property {
             P::BackgroundColor(color) => self.paint.fill = Some(env.resolve_color(color)?),
-            P::BorderColor(color) => self.paint.stroke_color = env.resolve_color(color)?,
-            P::BorderWidth(length) => self.paint.stroke_width = env.resolve_points(length)?,
+            P::BorderColor(color) => self.paint.borders.colors = [env.resolve_color(color)?; 4],
+            P::BorderTopColor(color) => self.paint.borders.colors[0] = env.resolve_color(color)?,
+            P::BorderRightColor(color) => {
+                self.paint.borders.colors[1] = env.resolve_color(color)?
+            }
+            P::BorderBottomColor(color) => {
+                self.paint.borders.colors[2] = env.resolve_color(color)?
+            }
+            P::BorderLeftColor(color) => self.paint.borders.colors[3] = env.resolve_color(color)?,
+            P::BorderInlineStartColor(color) => {
+                let side = if rtl { 1 } else { 3 };
+                self.paint.borders.colors[side] = env.resolve_color(color)?;
+            }
+            P::BorderInlineEndColor(color) => {
+                let side = if rtl { 3 } else { 1 };
+                self.paint.borders.colors[side] = env.resolve_color(color)?;
+            }
+            P::TintColor(color) => self.paint.tint = Some(env.resolve_color(color)?),
+            P::BorderWidth(length) => {
+                self.paint.borders.widths = [env.resolve_points(length)?; 4];
+            }
+            P::BorderTopWidth(length) => {
+                self.paint.borders.widths[0] = env.resolve_points(length)?;
+            }
+            P::BorderRightWidth(length) => {
+                self.paint.borders.widths[1] = env.resolve_points(length)?;
+            }
+            P::BorderBottomWidth(length) => {
+                self.paint.borders.widths[2] = env.resolve_points(length)?;
+            }
+            P::BorderLeftWidth(length) => {
+                self.paint.borders.widths[3] = env.resolve_points(length)?;
+            }
+            P::BorderInlineStartWidth(length) => {
+                let side = if rtl { 1 } else { 3 };
+                self.paint.borders.widths[side] = env.resolve_points(length)?;
+            }
+            P::BorderInlineEndWidth(length) => {
+                let side = if rtl { 3 } else { 1 };
+                self.paint.borders.widths[side] = env.resolve_points(length)?;
+            }
             P::OutlineColor(color) => self.paint.outline_color = env.resolve_color(color)?,
             P::OutlineWidth(length) => self.paint.outline_width = env.resolve_points(length)?,
             P::BorderRadius(length) => self.paint.corner_radius = env.resolve_points(length)?,
@@ -380,6 +439,29 @@ fn origin_mut(sources: &mut NodeStyle, origin: StyleOrigin) -> Result<&mut Style
 /// Declarations collected across mutations and committed as one source write.
 impl Tree {
     /// Replace the imperative source. `style` is validated before the node changes.
+    /// Adds physical window insets to the node's authored absolute box edges.
+    pub fn set_layout_inset(
+        &mut self,
+        id: NodeId,
+        edges: [f32; 4],
+        mode: InsetMode,
+    ) -> Result<(), Error> {
+        if edges.iter().any(|edge| !edge.is_finite() || *edge < 0.0) {
+            return Err(Error::BadNumber);
+        }
+        self.ensure_style(id)?;
+        let slot = self.style_slot_mut(id)?;
+        let inset = edges
+            .iter()
+            .any(|edge| *edge > 0.0)
+            .then_some((edges, mode));
+        if slot.layout_inset != inset {
+            slot.layout_inset = inset;
+            self.enqueue_style(id);
+        }
+        Ok(())
+    }
+
     pub fn set_style(&mut self, id: NodeId, style: Style) -> Result<(), Error> {
         self.replace_origin(id, StyleOrigin::Imperative, style)
     }
@@ -548,19 +630,15 @@ impl Tree {
                 .into());
             }
             if let Declaration::Set(property) = declaration {
+                let env = self.effective_style_env(id);
                 if declaration
                     .key()
                     .impact()
                     .contains(crate::style::Impact::LAYOUT)
                 {
-                    crate::style::taffy::apply_layout(
-                        &mut layout,
-                        property,
-                        &self.style_env,
-                        false,
-                    )?;
+                    crate::style::taffy::apply_layout(&mut layout, property, &env, false)?;
                 }
-                validation.apply(property, &self.style_env)?;
+                validation.apply(property, &env, false)?;
             }
         }
         let source = &mut self.style_slot_mut(id)?.inline;
@@ -579,7 +657,7 @@ impl Tree {
         self.ensure_style(id)?;
         let mut next = self.style_slot_mut(id)?.clone();
         write(&mut next)?;
-        let env = Rc::clone(&self.style_env);
+        let env = self.effective_style_env(id);
         if self.defer_style_writes {
             let hidden = self.validate_deferred_sources(id, &next, &env)?;
             let changes_visibility =
@@ -715,7 +793,7 @@ impl Tree {
             .cloned()
             .ok_or(Error::UnknownNode)?;
         next.surface = surface;
-        let env = Rc::clone(&self.style_env);
+        let env = self.effective_style_env(id);
         let _ = self.prepare_style(id, &next, &env)?;
         if let Some(slot) = self.style_nodes.get_mut(&id.index) {
             slot.surface = surface;
@@ -750,14 +828,15 @@ impl Tree {
         }
     }
 
-    /// A finished opacity, translation, rotation, or scale stays on the imperative source.
+    /// A finished opacity, translation, rotation, scale, radius, or color stays on the imperative source.
     pub(super) fn settle_style_motion(
         &mut self,
         id: NodeId,
         prop: crate::motion::AnimProp,
         value: f32,
+        color_endpoints: Option<([f32; 4], [f32; 4])>,
     ) {
-        let Some(properties) = motion_properties(prop, value) else {
+        let Some(properties) = motion_properties(prop, value, color_endpoints) else {
             return;
         };
         let mut patch = Patch::new();
@@ -767,6 +846,345 @@ impl Tree {
             }
         }
         let _ = self.patch_style(id, patch);
+    }
+
+    pub(super) fn restore_authored_motion_prop(
+        &mut self,
+        id: NodeId,
+        prop: crate::motion::AnimProp,
+    ) {
+        let Some(authored) = self
+            .style_nodes
+            .get(&id.index)
+            .filter(|slot| slot.generation == id.generation)
+            .and_then(|slot| slot.last_presentation.clone())
+        else {
+            return;
+        };
+        match prop {
+            crate::motion::AnimProp::Opacity => {
+                let value = f32::from(authored.paint.alpha.unwrap_or(255));
+                let _ = self.apply_motion(id, prop, value, None);
+            }
+            crate::motion::AnimProp::BorderRadius => {
+                let _ = self.apply_motion(id, prop, authored.paint.corner_radius, None);
+            }
+            crate::motion::AnimProp::TranslateX
+            | crate::motion::AnimProp::TranslateY
+            | crate::motion::AnimProp::Rotate
+            | crate::motion::AnimProp::Scale
+            | crate::motion::AnimProp::ScaleX
+            | crate::motion::AnimProp::ScaleY => {
+                let geom = authored.transform.unwrap_or_else(TransformGeom::identity);
+                let value = match prop {
+                    crate::motion::AnimProp::TranslateX => geom.translate_x,
+                    crate::motion::AnimProp::TranslateY => geom.translate_y,
+                    crate::motion::AnimProp::Rotate => geom.rotate_rad,
+                    crate::motion::AnimProp::Scale | crate::motion::AnimProp::ScaleX => {
+                        geom.scale_x
+                    }
+                    crate::motion::AnimProp::ScaleY => geom.scale_y,
+                    _ => return,
+                };
+                let _ = self.apply_motion(id, prop, value, None);
+            }
+            crate::motion::AnimProp::BackgroundColor => {
+                if let Ok(node) = self.node_mut(id) {
+                    node.write_paint(|paint| paint.fill = authored.paint.fill);
+                    if !self.update_rect_slot(id) {
+                        self.mark_repaint(id);
+                    }
+                }
+            }
+            crate::motion::AnimProp::BorderColor => {
+                if let Ok(node) = self.node_mut(id) {
+                    node.write_paint(|paint| paint.borders.colors = authored.paint.borders.colors);
+                    if !self.update_rect_slot(id) {
+                        self.mark_repaint(id);
+                    }
+                }
+            }
+            crate::motion::AnimProp::Color => {
+                if let Some(text) = &authored.text {
+                    let _ = self.set_color(id, text.color);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn cancel_transition_motions(&mut self, id: NodeId) {
+        self.motions.retain(|motion| {
+            !(motion.node == id && motion.origin == super::MotionOrigin::Transition)
+        });
+    }
+
+    fn has_transition_motion(&self, id: NodeId, prop: crate::motion::AnimProp) -> bool {
+        self.motions.iter().any(|motion| {
+            motion.node == id
+                && motion.origin == super::MotionOrigin::Transition
+                && motion.prop.conflicts(prop)
+        })
+    }
+
+    fn cancel_transition_prop(&mut self, id: NodeId, prop: crate::motion::AnimProp) {
+        self.motions.retain(|motion| {
+            !(motion.node == id
+                && motion.origin == super::MotionOrigin::Transition
+                && motion.prop.conflicts(prop))
+        });
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "drives a single transitioned scalar property with restore closure"
+    )]
+    fn drive_scalar_transition(
+        &mut self,
+        id: NodeId,
+        spec: &crate::style::TransitionSpec,
+        trans_prop: crate::style::TransitionProperty,
+        anim_prop: crate::motion::AnimProp,
+        old_v: f32,
+        new_v: f32,
+        live_v: f32,
+        out: &mut Presentation,
+        restore: fn(&mut Presentation, f32),
+    ) {
+        if (old_v - new_v).abs() > 1e-4 {
+            if let Some(rule) = spec.rule_for(trans_prop)
+                && rule.duration_ms > 0.0
+                && (live_v - new_v).abs() > 1e-4
+            {
+                let tween = crate::motion::Tween {
+                    from: live_v,
+                    to: new_v,
+                    duration_ms: f64::from(rule.duration_ms),
+                    easing: rule.easing.into(),
+                };
+                self.start_motion_entry(
+                    id,
+                    anim_prop,
+                    Box::new(tween),
+                    f64::from(rule.delay_ms),
+                    super::MotionOrigin::Transition,
+                    None,
+                );
+                restore(out, live_v);
+            } else {
+                self.cancel_transition_prop(id, anim_prop);
+            }
+        } else if self.has_transition_motion(id, anim_prop) {
+            restore(out, live_v);
+        }
+    }
+
+    fn drive_transitions(
+        &mut self,
+        id: NodeId,
+        prev: &Presentation,
+        next: &Presentation,
+        out: &mut Presentation,
+        spec: &crate::style::TransitionSpec,
+    ) {
+        use crate::motion::AnimProp;
+        use crate::style::TransitionProperty as TP;
+
+        let Ok(live) = self.node(id).map(Presentation::capture) else {
+            return;
+        };
+
+        fn restore_alpha(p: &mut Presentation, v: f32) {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "clamped byte range 0..=255"
+            )]
+            let b = v.round().clamp(0.0, 255.0) as u8;
+            p.paint.alpha = (b < 255).then_some(b);
+        }
+        fn restore_radius(p: &mut Presentation, v: f32) {
+            p.paint.corner_radius = v.max(0.0);
+        }
+        fn restore_tx(p: &mut Presentation, v: f32) {
+            p.transform_mut().translate_x = v;
+        }
+        fn restore_ty(p: &mut Presentation, v: f32) {
+            p.transform_mut().translate_y = v;
+        }
+        fn restore_rotate(p: &mut Presentation, v: f32) {
+            p.transform_mut().rotate_rad = v;
+        }
+        fn restore_sx(p: &mut Presentation, v: f32) {
+            p.transform_mut().scale_x = v;
+        }
+        fn restore_sy(p: &mut Presentation, v: f32) {
+            p.transform_mut().scale_y = v;
+        }
+
+        self.drive_scalar_transition(
+            id,
+            spec,
+            TP::Opacity,
+            AnimProp::Opacity,
+            f32::from(prev.paint.alpha.unwrap_or(255)),
+            f32::from(next.paint.alpha.unwrap_or(255)),
+            f32::from(live.paint.alpha.unwrap_or(255)),
+            out,
+            restore_alpha,
+        );
+        self.drive_scalar_transition(
+            id,
+            spec,
+            TP::BorderRadius,
+            AnimProp::BorderRadius,
+            prev.paint.corner_radius,
+            next.paint.corner_radius,
+            live.paint.corner_radius,
+            out,
+            restore_radius,
+        );
+
+        let pt = prev.transform.unwrap_or_else(TransformGeom::identity);
+        let nt = next.transform.unwrap_or_else(TransformGeom::identity);
+        let lt = live.transform.unwrap_or_else(TransformGeom::identity);
+        self.drive_scalar_transition(
+            id,
+            spec,
+            TP::TranslateX,
+            AnimProp::TranslateX,
+            pt.translate_x,
+            nt.translate_x,
+            lt.translate_x,
+            out,
+            restore_tx,
+        );
+        self.drive_scalar_transition(
+            id,
+            spec,
+            TP::TranslateY,
+            AnimProp::TranslateY,
+            pt.translate_y,
+            nt.translate_y,
+            lt.translate_y,
+            out,
+            restore_ty,
+        );
+        self.drive_scalar_transition(
+            id,
+            spec,
+            TP::Rotate,
+            AnimProp::Rotate,
+            pt.rotate_rad,
+            nt.rotate_rad,
+            lt.rotate_rad,
+            out,
+            restore_rotate,
+        );
+        self.drive_scalar_transition(
+            id,
+            spec,
+            TP::ScaleX,
+            AnimProp::ScaleX,
+            pt.scale_x,
+            nt.scale_x,
+            lt.scale_x,
+            out,
+            restore_sx,
+        );
+        self.drive_scalar_transition(
+            id,
+            spec,
+            TP::ScaleY,
+            AnimProp::ScaleY,
+            pt.scale_y,
+            nt.scale_y,
+            lt.scale_y,
+            out,
+            restore_sy,
+        );
+
+        // Color transitions
+        if (prev.paint.fill != next.paint.fill)
+            && (prev.paint.fill.is_some() || next.paint.fill.is_some())
+        {
+            let from = live.paint.fill.unwrap_or([0; 4]);
+            let to = next.paint.fill.unwrap_or([0; 4]);
+            if let Some(rule) = spec.rule_for(TP::BackgroundColor)
+                && rule.duration_ms > 0.0
+                && from != to
+            {
+                let _ = self.animate_color_with_origin(
+                    id,
+                    AnimProp::BackgroundColor,
+                    from,
+                    to,
+                    f64::from(rule.duration_ms),
+                    rule.easing.into(),
+                    f64::from(rule.delay_ms),
+                    super::MotionOrigin::Transition,
+                );
+                out.paint.fill = live.paint.fill;
+            } else {
+                self.cancel_transition_prop(id, AnimProp::BackgroundColor);
+            }
+        } else if self.has_transition_motion(id, AnimProp::BackgroundColor) {
+            out.paint.fill = live.paint.fill;
+        }
+
+        if prev.paint.borders.colors != next.paint.borders.colors {
+            let from = live.paint.borders.colors[0];
+            let to = next.paint.borders.colors[0];
+            if let Some(rule) = spec.rule_for(TP::BorderColor)
+                && rule.duration_ms > 0.0
+                && from != to
+            {
+                let _ = self.animate_color_with_origin(
+                    id,
+                    AnimProp::BorderColor,
+                    from,
+                    to,
+                    f64::from(rule.duration_ms),
+                    rule.easing.into(),
+                    f64::from(rule.delay_ms),
+                    super::MotionOrigin::Transition,
+                );
+                out.paint.borders.colors = live.paint.borders.colors;
+            } else {
+                self.cancel_transition_prop(id, AnimProp::BorderColor);
+            }
+        } else if self.has_transition_motion(id, AnimProp::BorderColor) {
+            out.paint.borders.colors = live.paint.borders.colors;
+        }
+
+        if let (Some(pt), Some(nt), Some(lt)) = (&prev.text, &next.text, &live.text) {
+            if pt.color != nt.color {
+                if let Some(rule) = spec.rule_for(TP::Color)
+                    && rule.duration_ms > 0.0
+                    && lt.color != nt.color
+                {
+                    let _ = self.animate_color_with_origin(
+                        id,
+                        AnimProp::Color,
+                        lt.color,
+                        nt.color,
+                        f64::from(rule.duration_ms),
+                        rule.easing.into(),
+                        f64::from(rule.delay_ms),
+                        super::MotionOrigin::Transition,
+                    );
+                    if let Some(out_text) = out.text.as_mut() {
+                        out_text.color = lt.color;
+                    }
+                } else {
+                    self.cancel_transition_prop(id, AnimProp::Color);
+                }
+            } else if self.has_transition_motion(id, AnimProp::Color)
+                && let Some(out_text) = out.text.as_mut()
+            {
+                out_text.color = lt.color;
+            }
+        }
     }
 
     /// Layout direction for canvas text. A flushed declaration wins. Otherwise
@@ -787,14 +1205,154 @@ impl Tree {
             if node.style.direction == taffy::style::Direction::Rtl {
                 return Some(true);
             }
+            if let Some((_, env)) = self.style_envs.get(&current.index) {
+                return Some(env.direction == crate::style::DirectionMode::Rtl);
+            }
             cursor = node.parent;
         }
         Some(self.style_env.direction == crate::style::DirectionMode::Rtl)
     }
 
+    pub(super) fn effective_style_env_entry(
+        &self,
+        id: NodeId,
+    ) -> (u64, Rc<crate::style::Environment>) {
+        if self.style_envs.is_empty() {
+            return (0, Rc::clone(&self.style_env));
+        }
+        let mut cursor = Some(id);
+        while let Some(current) = cursor {
+            if let Some((env_id, env)) = self.style_envs.get(&current.index) {
+                return (*env_id, Rc::clone(env));
+            }
+            cursor = self.get(current).and_then(|node| node.parent);
+        }
+        (0, Rc::clone(&self.style_env))
+    }
+
+    pub(crate) fn effective_style_env(&self, id: NodeId) -> Rc<crate::style::Environment> {
+        self.effective_style_env_entry(id).1
+    }
+
+    fn collect_env_subtree(&self, root: NodeId) -> Vec<NodeId> {
+        let mut nodes = Vec::new();
+        let mut stack = vec![root];
+        while let Some(current) = stack.pop() {
+            let Some(node) = self.get(current) else {
+                continue;
+            };
+            if self
+                .style_nodes
+                .get(&current.index)
+                .is_some_and(|slot| slot.generation == current.generation)
+            {
+                nodes.push(current);
+            }
+            let mut child = node.first_child;
+            while let Some(next_child) = child {
+                if !self.style_envs.contains_key(&next_child.index) {
+                    stack.push(next_child);
+                }
+                child = self.get(next_child).and_then(|item| item.next);
+            }
+        }
+        nodes
+    }
+
+    pub(super) fn enqueue_style_env_subtree(&mut self, root: NodeId) {
+        let nodes = self.collect_env_subtree(root);
+        for id in nodes {
+            self.enqueue_style(id);
+        }
+    }
+
     /// The session environment, including current window dimensions.
     pub fn style_environment(&self) -> &crate::style::Environment {
         &self.style_env
+    }
+
+    /// Override or clear the native style environment scoped to `id`'s subtree.
+    pub fn set_node_style_environment(
+        &mut self,
+        id: NodeId,
+        env: Option<crate::style::Environment>,
+    ) -> Result<(), Error> {
+        self.node(id)?;
+        let parent_env = self
+            .node(id)?
+            .parent
+            .map(|parent| self.effective_style_env(parent))
+            .unwrap_or_else(|| Rc::clone(&self.style_env));
+        let old_env = self
+            .style_envs
+            .get(&id.index)
+            .map(|(_, entry)| Rc::clone(entry))
+            .unwrap_or_else(|| Rc::clone(&parent_env));
+        let Some(mut next_env) = env else {
+            if !self.style_envs.contains_key(&id.index) {
+                return Ok(());
+            }
+            self.flush_styles()?;
+            let changed = environment_delta(&old_env, &parent_env);
+            let subtree = self.collect_env_subtree(id);
+            let affected: Vec<NodeId> = subtree
+                .into_iter()
+                .filter(|node_id| {
+                    self.style_nodes
+                        .get(&node_id.index)
+                        .is_some_and(|slot| slot.deps.intersects(changed))
+                })
+                .collect();
+            for &node_id in &affected {
+                let source = self
+                    .style_nodes
+                    .get(&node_id.index)
+                    .ok_or(Error::UnknownNode)?
+                    .clone();
+                let _ = self.prepare_style(node_id, &source, &parent_env)?;
+            }
+            self.style_envs.remove(&id.index);
+            if changed.contains(DepMask::THEME) {
+                self.resolved_classes.0.clear();
+            }
+            for node_id in affected {
+                self.enqueue_style(node_id);
+            }
+            return self.flush_styles();
+        };
+        next_env.validate()?;
+        next_env.window_width = self.style_env.window_width;
+        next_env.window_height = self.style_env.window_height;
+        self.flush_styles()?;
+        let changed = environment_delta(&old_env, &next_env);
+        let subtree = self.collect_env_subtree(id);
+        let affected: Vec<NodeId> = subtree
+            .into_iter()
+            .filter(|node_id| {
+                self.style_nodes
+                    .get(&node_id.index)
+                    .is_some_and(|slot| slot.deps.intersects(changed))
+            })
+            .collect();
+        for &node_id in &affected {
+            let source = self
+                .style_nodes
+                .get(&node_id.index)
+                .ok_or(Error::UnknownNode)?
+                .clone();
+            let _ = self.prepare_style(node_id, &source, &next_env)?;
+        }
+        let env_id = self.next_style_env_id;
+        self.next_style_env_id = self.next_style_env_id.wrapping_add(1).max(1);
+        self.style_envs
+            .insert(id.index, (env_id, Rc::new(next_env)));
+        if changed.contains(DepMask::THEME) {
+            self.resolved_classes.0.clear();
+        }
+        for node_id in affected {
+            self.enqueue_style(node_id);
+        }
+        self.flush_styles()
     }
 
     /// Validate every affected candidate before replacing the shared environment.
@@ -810,6 +1368,7 @@ impl Tree {
                 index: *index,
                 generation: slot.generation,
             })
+            .filter(|id| self.style_envs.is_empty() || self.effective_style_env_entry(*id).0 == 0)
             .collect();
         for id in &nodes {
             let source = self
@@ -875,6 +1434,7 @@ impl Tree {
 
     pub(super) fn drop_style(&mut self, index: u32) {
         self.style_nodes.remove(&index);
+        self.style_envs.remove(&index);
         self.style_source_owners
             .retain(|_, owner| owner.index != index);
         self.style_queue.retain(|id| id.index != index);
@@ -888,7 +1448,8 @@ impl Tree {
         else {
             return;
         };
-        let env = &self.style_env;
+        let env_rc = self.effective_style_env(id);
+        let env = env_rc.as_ref();
         let interaction = self.interaction(id);
         let combined;
         let base = if let Some(parsed) = &sources.compiled_class
@@ -975,7 +1536,8 @@ impl Tree {
             .clone()
             .fold(DepMask::empty(), |deps, class| deps | class.deps);
         let state = self.interaction(id);
-        let cacheable = std::ptr::eq(self.style_env.as_ref(), env)
+        let (env_id, active_env) = self.effective_style_env_entry(id);
+        let cacheable = std::ptr::eq(active_env.as_ref(), env)
             && base_class
                 .as_ref()
                 .is_none_or(|class| !class.named_groups());
@@ -986,7 +1548,7 @@ impl Tree {
                     .as_ref()
                     .filter(|_| sources.compiled_class_list.is_empty()),
             )
-            .map(|class| ClassVariant::new(class, env, state));
+            .map(|class| ClassVariant::new(class, env_id, env, state));
         let class_style = if let Some(key) = variant
             && let Some(class) = base_class.as_ref()
         {
@@ -1069,40 +1631,18 @@ impl Tree {
         env: &crate::style::Environment,
     ) -> Result<bool, Error> {
         let selected = self.select_sources(id, sources, env)?;
-        let mut winners = [None; Key::ContainerType as usize + 1];
-        for (origin, layer) in source_layers(&selected.sources, &selected.class) {
-            for style in std::iter::once(layer).chain(
-                selected
-                    .sources
-                    .extra
-                    .iter()
-                    .filter_map(|extra| (extra.origin == origin).then_some(&extra.style)),
-            ) {
-                for declaration in style.fragments().iter().flatten() {
-                    winners[declaration.key() as usize] = Some(declaration);
-                }
-            }
-        }
-        let ancestor = winners
-            .iter()
-            .any(|winner| matches!(winner, Some(Declaration::Inherit(_))))
-            .then(|| self.ancestor_computed(id, env).0);
-        let mut properties = [None; Key::ContainerType as usize + 1];
-        for declaration in winners.into_iter().flatten() {
-            let key = declaration.key();
-            properties[key as usize] = match declaration {
-                Declaration::Set(property) => Some(property),
-                Declaration::Inherit(_) => {
-                    ancestor.as_ref().and_then(|parent| parent.property(key))
-                }
-                Declaration::Reset(_) => None,
-            };
-        }
-
+        let ancestor = self.ancestor_computed(id, env).0;
+        let resolved = merge_owned(&selected.sources, &selected.class).inherit(Some(&ancestor));
+        let rtl = matches!(
+            resolved.property(Key::LayoutDirection),
+            Some(Property::LayoutDirection(crate::style::DirectionMode::Rtl))
+        );
         // Only fallible conversions need to run before the write is accepted.
         // Inherited values and layout are built with the current parent at flush.
-        for property in properties.into_iter().flatten() {
-            let key = property.key();
+        for (&key, winner) in &resolved.values {
+            let Declaration::Set(property) = &winner.declaration else {
+                continue;
+            };
             property.validate()?;
             if key.impact().contains(crate::style::Impact::LAYOUT)
                 && (!crate::style::dependencies(property).is_empty()
@@ -1113,19 +1653,19 @@ impl Tree {
                             | Key::GridAutoColumns
                             | Key::GridAutoRows
                     ))
-                && !skips_logical(key, |key| properties[key as usize].is_some())
+                && authored_key_wins(key, rtl, &resolved)
             {
                 crate::style::taffy::apply_layout(
                     &mut taffy::Style::default(),
                     property,
                     env,
-                    false,
+                    rtl,
                 )?;
             }
             validate_presentation(property, env)?;
         }
         Ok(matches!(
-            properties[Key::Display as usize],
+            resolved.property(Key::Display),
             Some(Property::Display(crate::style::DisplayMode::None))
         ))
     }
@@ -1161,6 +1701,7 @@ impl Tree {
             });
         let prepared_key = variant.filter(|_| {
             sources.extra.is_empty()
+                && sources.layout_inset.is_none()
                 && sources.component.is_empty()
                 && inline_dimensions
                 && sources.imperative.is_empty()
@@ -1195,19 +1736,59 @@ impl Tree {
         );
         for (&key, winning) in &resolved.values {
             if key.impact().contains(crate::style::Impact::LAYOUT)
-                && !skips_logical(key, |key| resolved.property(key).is_some())
-                && let WinningDeclaration::Value(property) = winning
+                && authored_key_wins(key, rtl, &resolved)
+                && let Declaration::Set(property) = &winning.declaration
             {
                 crate::style::taffy::apply_layout(&mut layout, property, env, rtl)?;
             }
         }
+        if let Some(([top, right, bottom, left], mode)) = sources.layout_inset {
+            if mode == InsetMode::Margin {
+                for (edge, inset) in [
+                    (&mut layout.margin.top, top),
+                    (&mut layout.margin.right, right),
+                    (&mut layout.margin.bottom, bottom),
+                    (&mut layout.margin.left, left),
+                ] {
+                    use taffy::style::ExpandedLengthPercentageAuto as Edge;
+                    if inset != 0.0 {
+                        match edge.expand() {
+                            Edge::Length(points) => {
+                                *edge = taffy::LengthPercentageAuto::length(points + inset)
+                            }
+                            Edge::Auto => *edge = taffy::LengthPercentageAuto::length(inset),
+                            Edge::Percent(_) => {}
+                        }
+                    }
+                }
+            } else if mode == InsetMode::Padding {
+                for (edge, inset) in [
+                    (&mut layout.padding.top, top),
+                    (&mut layout.padding.right, right),
+                    (&mut layout.padding.bottom, bottom),
+                    (&mut layout.padding.left, left),
+                ] {
+                    if inset != 0.0
+                        && let taffy::style::ExpandedLengthPercentage::Length(points) =
+                            edge.expand()
+                    {
+                        *edge = taffy::LengthPercentage::length(points + inset);
+                    }
+                }
+            }
+        }
         let mut presentation = sources.initial.clone();
-        for winning in resolved.values.values() {
-            if let WinningDeclaration::Value(property) = winning {
+        for (&key, winning) in &resolved.values {
+            if authored_key_wins(key, rtl, &resolved)
+                && let Declaration::Set(property) = &winning.declaration
+            {
                 property.validate()?;
                 deps |= crate::style::dependencies(property);
-                presentation.apply(property, env)?;
+                presentation.apply(property, env, rtl)?;
             }
+        }
+        if let Some(([top, _, bottom, _], InsetMode::Translate)) = sources.layout_inset {
+            presentation.transform_mut().translate_y += top - bottom;
         }
         let prepared = Prepared {
             resolved: Rc::new(resolved),
@@ -1242,7 +1823,7 @@ impl Tree {
         else {
             return Ok(());
         };
-        let env = Rc::clone(&self.style_env);
+        let env = self.effective_style_env(id);
         let prepared = self.prepare_style(id, &sources, &env)?;
         let inherited = inherited_changed(&sources.computed, &prepared.resolved);
         self.apply_prepared(id, prepared, inherited)
@@ -1265,7 +1846,24 @@ impl Tree {
                 }
             }
         }
-        self.apply_presentation(id, prepared.presentation.as_ref().clone())?;
+        let next_author = Rc::clone(&prepared.presentation);
+        let mut presentation = prepared.presentation.as_ref().clone();
+        let prev_author = self
+            .style_nodes
+            .get(&id.index)
+            .filter(|slot| slot.generation == id.generation && slot.computed_ready)
+            .and_then(|slot| slot.last_presentation.clone());
+        if !self.applying_motion {
+            if let (Some(prev), Some(Property::Transition(spec))) = (
+                prev_author.as_deref(),
+                prepared.resolved.property(Key::Transition),
+            ) {
+                self.drive_transitions(id, prev, &next_author, &mut presentation, spec);
+            } else {
+                self.cancel_transition_motions(id);
+            }
+        }
+        self.apply_presentation(id, presentation)?;
         self.apply_box_flags(id, &prepared.resolved)?;
         let is_container = matches!(prepared.resolved.property(Key::ContainerType),Some(Property::ContainerType(kind)) if *kind != crate::style::ContainerType::Normal);
         if is_container != self.containers.contains_key(&id) {
@@ -1299,6 +1897,7 @@ impl Tree {
             self.arena.hit_dirty |= (slot.deps ^ prepared.deps).contains(DepMask::HOVER);
             slot.computed = prepared.resolved;
             slot.computed_ready = true;
+            slot.last_presentation = Some(next_author);
             slot.deps = prepared.deps;
         }
         if inherited {
@@ -1325,14 +1924,16 @@ impl Tree {
             .alpha
             .filter(|_| paint_changed && !picture_changed && same_layer_effects);
         picture_paint.fill = next.paint.fill;
-        picture_paint.stroke_color = next.paint.stroke_color;
-        picture_paint.stroke_width = next.paint.stroke_width;
+        picture_paint.borders = next.paint.borders;
         picture_paint.corner_radius = next.paint.corner_radius;
         picture_paint.corner_radii = next.paint.corner_radii;
         picture_paint.corner_curve = next.paint.corner_curve;
+        let uniform_borders = |b: &crate::scene::EdgeBorders| b.is_empty() || b.uniform().is_some();
         let rect_only = paint_changed
             && same_layer_effects
             && old_paint.alpha == next.paint.alpha
+            && uniform_borders(&old_paint.borders)
+            && uniform_borders(&next.paint.borders)
             && picture_paint == next.paint;
         let topology_changed = alpha_bucket(old_paint.alpha.unwrap_or(255))
             != alpha_bucket(next.paint.alpha.unwrap_or(255))
@@ -1348,8 +1949,8 @@ impl Tree {
         let clip_only = rect_only
             && old_paint.fill.is_none()
             && next.paint.fill.is_none()
-            && old_paint.stroke_width <= 0.0
-            && next.paint.stroke_width <= 0.0;
+            && old_paint.borders.is_empty()
+            && next.paint.borders.is_empty();
         let transform_changed = node.transform.as_deref().copied() != next.transform;
         let mut measure_changed = false;
         let mut text_changed = false;
@@ -1371,6 +1972,10 @@ impl Tree {
             self.stage_repaint(id, super::RepaintReason::EFFECT_LAYER);
         }
         let node = self.node_mut(id)?;
+        let zero_alpha_image = node
+            .image()
+            .is_some()
+            .then_some(next.paint.alpha == Some(0));
         if paint_changed {
             node.paint = Some(Box::new(next.paint));
         }
@@ -1386,6 +1991,13 @@ impl Tree {
         }
         if let (Some(image), Some(mode)) = (node.image_mut(), next.image) {
             image.mode = mode;
+        }
+        if let Some(hidden) = zero_alpha_image {
+            if hidden {
+                self.zero_alpha_images.insert(id);
+            } else {
+                self.zero_alpha_images.remove(&id);
+            }
         }
         if transform_changed {
             self.semantics_geometry_changed(Some(id));
@@ -1438,7 +2050,7 @@ impl Tree {
         ] {
             resolved
                 .values
-                .insert(property.key(), WinningDeclaration::Value(property));
+                .insert(property.key(), WinningDeclaration::value(property));
         }
         (Rc::new(resolved), true)
     }
@@ -1547,7 +2159,7 @@ impl Tree {
         while let Some(node) = parent {
             if let Some(width) = self.containers.get(&node) {
                 return width.map_or(0, |width| {
-                    self.style_env.breakpoints[..3]
+                    self.effective_style_env(id).breakpoints[..3]
                         .iter()
                         .enumerate()
                         .fold(0, |bits, (index, threshold)| {
@@ -1729,6 +2341,7 @@ impl Tree {
                 generation,
                 preset,
                 component: Style::new(),
+                layout_inset: None,
                 class_text: Arc::default(),
                 compiled_class: None,
                 class_list: String::new(),
@@ -1745,6 +2358,7 @@ impl Tree {
                 initial_clip: self.node(id)?.paint_flags.contains(PaintFlags::CLIP),
                 deps: DepMask::empty(),
                 surface: StyleSurface::General,
+                last_presentation: None,
             },
         );
         Ok(())
@@ -1829,10 +2443,24 @@ fn merge_owned(sources: &NodeStyle, class_style: &Style) -> crate::style::Resolv
     merge_layers(&layers)
 }
 
-fn motion_properties(prop: crate::motion::AnimProp, value: f32) -> Option<Vec<Property>> {
+fn motion_properties(
+    prop: crate::motion::AnimProp,
+    value: f32,
+    color_endpoints: Option<([f32; 4], [f32; 4])>,
+) -> Option<Vec<Property>> {
     if !value.is_finite() {
         return None;
     }
+    let color_bytes = || {
+        let (from, to) = color_endpoints?;
+        let t = value.clamp(0.0, 1.0);
+        Some(crate::scene::linear_color_bytes([
+            from[0] + (to[0] - from[0]) * t,
+            from[1] + (to[1] - from[1]) * t,
+            from[2] + (to[2] - from[2]) * t,
+            from[3] + (to[3] - from[3]) * t,
+        ]))
+    };
     match prop {
         crate::motion::AnimProp::Opacity => {
             Some(vec![Property::Opacity((value / 255.0).clamp(0.0, 1.0))])
@@ -1847,6 +2475,26 @@ fn motion_properties(prop: crate::motion::AnimProp, value: f32) -> Option<Vec<Pr
         crate::motion::AnimProp::Scale => {
             Some(vec![Property::ScaleX(value), Property::ScaleY(value)])
         }
+        crate::motion::AnimProp::ScaleX => Some(vec![Property::ScaleX(value)]),
+        crate::motion::AnimProp::ScaleY => Some(vec![Property::ScaleY(value)]),
+        crate::motion::AnimProp::BorderRadius => Some(vec![Property::BorderRadius(
+            crate::style::Length::points(value.max(0.0)),
+        )]),
+        crate::motion::AnimProp::BackgroundColor => Some(vec![Property::BackgroundColor(
+            crate::style::PaintColor::rgba(color_bytes()?),
+        )]),
+        crate::motion::AnimProp::BorderColor => {
+            let rgba = crate::style::PaintColor::rgba(color_bytes()?);
+            Some(vec![
+                Property::BorderTopColor(rgba.clone()),
+                Property::BorderRightColor(rgba.clone()),
+                Property::BorderBottomColor(rgba.clone()),
+                Property::BorderLeftColor(rgba),
+            ])
+        }
+        crate::motion::AnimProp::Color => Some(vec![Property::Color(
+            crate::style::PaintColor::rgba(color_bytes()?),
+        )]),
         _ => None,
     }
 }
@@ -1962,11 +2610,24 @@ fn validate_presentation(
     match property {
         P::BackgroundColor(color)
         | P::BorderColor(color)
+        | P::BorderTopColor(color)
+        | P::BorderRightColor(color)
+        | P::BorderBottomColor(color)
+        | P::BorderLeftColor(color)
+        | P::BorderInlineStartColor(color)
+        | P::BorderInlineEndColor(color)
+        | P::TintColor(color)
         | P::OutlineColor(color)
         | P::Color(color) => {
             env.resolve_color(color)?;
         }
         P::BorderWidth(length)
+        | P::BorderTopWidth(length)
+        | P::BorderRightWidth(length)
+        | P::BorderBottomWidth(length)
+        | P::BorderLeftWidth(length)
+        | P::BorderInlineStartWidth(length)
+        | P::BorderInlineEndWidth(length)
         | P::OutlineWidth(length)
         | P::BorderRadius(length)
         | P::TranslateX(length)
@@ -2024,8 +2685,9 @@ fn clear_keys(style: &mut Style, keys: &[Key]) {
     }
 }
 
-fn skips_logical(key: Key, set: impl Fn(Key) -> bool) -> bool {
-    match key {
+fn authored_key_wins(key: Key, rtl: bool, resolved: &crate::style::Resolved) -> bool {
+    let set = |key| resolved.property(key).is_some();
+    !match key {
         Key::PaddingInlineStart | Key::PaddingInlineEnd => {
             set(Key::PaddingLeft) || set(Key::PaddingRight)
         }
@@ -2033,6 +2695,28 @@ fn skips_logical(key: Key, set: impl Fn(Key) -> bool) -> bool {
             set(Key::MarginLeft) || set(Key::MarginRight)
         }
         Key::InsetInlineStart | Key::InsetInlineEnd => set(Key::Left) || set(Key::Right),
+        Key::BorderInlineStartWidth
+        | Key::BorderInlineEndWidth
+        | Key::BorderInlineStartColor
+        | Key::BorderInlineEndColor => {
+            let physical = match (key, rtl) {
+                (Key::BorderInlineStartWidth, false) | (Key::BorderInlineEndWidth, true) => {
+                    Key::BorderLeftWidth
+                }
+                (Key::BorderInlineEndWidth, false) | (Key::BorderInlineStartWidth, true) => {
+                    Key::BorderRightWidth
+                }
+                (Key::BorderInlineStartColor, false) | (Key::BorderInlineEndColor, true) => {
+                    Key::BorderLeftColor
+                }
+                _ => Key::BorderRightColor,
+            };
+            resolved
+                .values
+                .get(&physical)
+                .zip(resolved.values.get(&key))
+                .is_some_and(|(physical, logical)| physical.priority() > logical.priority())
+        }
         _ => false,
     }
 }
@@ -2234,6 +2918,221 @@ mod tests {
         assert!(tree.hit_root(10.0, 10.0).is_none());
         let painted = tree.record()?;
         assert!(painted.commands.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rtl_logical_borders_resolve_to_physical_right_and_uniform_stays_rect() -> Result<(), Error> {
+        use crate::scene::{Command, EdgeBorders};
+        use crate::style::{DirectionMode, Length, PaintColor};
+
+        let mut tree = Tree::new(MonoShaper::default());
+        let rtl_view = tree.view()?;
+        tree.set_size(rtl_view, 80.0, 40.0)?;
+        tree.set_style(
+            rtl_view,
+            Style::fragment(vec![
+                Declaration::set(Property::LayoutDirection(DirectionMode::Rtl)),
+                Declaration::set(Property::BorderInlineStartWidth(Length::points(5.0))),
+                Declaration::set(Property::BorderInlineStartColor(PaintColor::Rgba([
+                    10, 20, 30, 255,
+                ]))),
+            ])?,
+        )?;
+        let uniform_view = tree.view()?;
+        tree.set_size(uniform_view, 80.0, 40.0)?;
+        tree.set_style(
+            uniform_view,
+            Style::fragment(vec![
+                Declaration::set(Property::BorderTopWidth(Length::points(2.0))),
+                Declaration::set(Property::BorderRightWidth(Length::points(2.0))),
+                Declaration::set(Property::BorderBottomWidth(Length::points(2.0))),
+                Declaration::set(Property::BorderLeftWidth(Length::points(2.0))),
+                Declaration::set(Property::BorderTopColor(PaintColor::Rgba([
+                    40, 50, 60, 255,
+                ]))),
+                Declaration::set(Property::BorderRightColor(PaintColor::Rgba([
+                    40, 50, 60, 255,
+                ]))),
+                Declaration::set(Property::BorderBottomColor(PaintColor::Rgba([
+                    40, 50, 60, 255,
+                ]))),
+                Declaration::set(Property::BorderLeftColor(PaintColor::Rgba([
+                    40, 50, 60, 255,
+                ]))),
+            ])?,
+        )?;
+        let root = tree.column(0.0)?;
+        tree.add_child(root, rtl_view)?;
+        tree.add_child(root, uniform_view)?;
+        tree.layout()?;
+        let list = tree.record()?;
+        assert!(list.commands.iter().any(|command| matches!(
+            command,
+            Command::BorderRect {
+                borders: EdgeBorders {
+                    widths: [0.0, 5.0, 0.0, 0.0],
+                    colors: [_, [10, 20, 30, 255], _, _],
+                },
+                ..
+            }
+        )));
+        assert!(list.commands.iter().any(|command| matches!(
+            command,
+            Command::Rect {
+                stroke_width: 2.0,
+                stroke_color: [40, 50, 60, 255],
+                ..
+            }
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn subtree_style_environment_scopes_dark_tokens_viewport_reparenting_and_rollback()
+    -> Result<(), Error> {
+        use crate::style::{Environment, PaintColor};
+
+        let mut tree = Tree::new(MonoShaper::default());
+        let root = tree.column(0.0)?;
+        let outer = tree.view()?;
+        let inner = tree.view()?;
+        let nested = tree.view()?;
+        tree.add_child(root, outer)?;
+        tree.add_child(outer, inner)?;
+        tree.add_child(outer, nested)?;
+        tree.set_size(outer, 100.0, 100.0)?;
+        tree.set_size(inner, 40.0, 40.0)?;
+        tree.set_size(nested, 40.0, 40.0)?;
+
+        tree.set_class(outer, "bg-surface sm:w-20")?;
+        tree.set_class(inner, "bg-surface dark:rounded-lg")?;
+        tree.set_class(nested, "bg-surface")?;
+        tree.flush_styles()?;
+
+        let mut dark = Environment::dark();
+        dark.install_palette(&[("surface", [12, 34, 56, 255])]);
+        tree.set_node_style_environment(inner, Some(dark.clone()))?;
+        assert_eq!(tree.node(outer)?.fill(), Some([255, 255, 255, 255]));
+        assert_eq!(tree.node(inner)?.fill(), Some([12, 34, 56, 255]));
+        assert!(tree.node(inner)?.corner_radius() > 0.0);
+
+        let mut custom = Environment::light();
+        custom.install_palette(&[("surface", [99, 88, 77, 255])]);
+        tree.set_node_style_environment(nested, Some(custom))?;
+        assert_eq!(tree.node(nested)?.fill(), Some([99, 88, 77, 255]));
+
+        // Root environment updates do not overwrite subtree-scoped nodes.
+        tree.set_style_environment(Environment::dark())?;
+        assert_eq!(tree.node(outer)?.fill(), Some([0x1C, 0x24, 0x20, 255]));
+        assert_eq!(tree.node(nested)?.fill(), Some([99, 88, 77, 255]));
+
+        // Viewport updates propagate to subtree environments too.
+        tree.set_viewport(0.0, 0.0, 800.0, 600.0)?;
+        assert_eq!(tree.effective_style_env(nested).window_width, 800.0);
+
+        // Reparenting a plain node into a subtree override picks up that override on flush.
+        let orphan = tree.view()?;
+        tree.set_class(orphan, "bg-surface")?;
+        tree.flush_styles()?;
+        assert_eq!(tree.node(orphan)?.fill(), Some([0x1C, 0x24, 0x20, 255]));
+        tree.add_child(nested, orphan)?;
+        tree.flush_styles()?;
+        assert_eq!(tree.node(orphan)?.fill(), Some([99, 88, 77, 255]));
+
+        // Transactional rollback when a child references a missing token in a replacement env.
+        tree.set_style(
+            orphan,
+            Style::fragment(vec![Declaration::set(Property::BackgroundColor(
+                PaintColor::token("surface"),
+            ))])?,
+        )?;
+        let mut missing_surface = Environment::light();
+        missing_surface.install_palette(&[]);
+        assert!(
+            tree.set_node_style_environment(nested, Some(missing_surface))
+                .is_err()
+        );
+        assert_eq!(tree.node(orphan)?.fill(), Some([99, 88, 77, 255]));
+
+        // Clearing subtree env reverts back to the inherited root env.
+        tree.set_node_style_environment(nested, None)?;
+        assert_eq!(tree.node(nested)?.fill(), Some([0x1C, 0x24, 0x20, 255]));
+        assert_eq!(tree.node(orphan)?.fill(), Some([0x1C, 0x24, 0x20, 255]));
+        Ok(())
+    }
+
+    #[test]
+    fn declarative_transition_animates_retargets_and_restores_without_writing_imperative()
+    -> Result<(), Error> {
+        use crate::style::{
+            PaintColor, TransitionEasing, TransitionProperty, TransitionRule, TransitionSpec,
+        };
+
+        let mut tree = Tree::new(MonoShaper::default());
+        let root = tree.column(0.0)?;
+        let box_node = tree.view()?;
+        tree.set_size(box_node, 100.0, 40.0)?;
+        tree.add_child(root, box_node)?;
+
+        let rule = TransitionRule {
+            properties: vec![
+                TransitionProperty::Opacity,
+                TransitionProperty::BackgroundColor,
+                TransitionProperty::TranslateX,
+            ],
+            duration_ms: 100.0,
+            easing: TransitionEasing::Linear,
+            delay_ms: 0.0,
+        };
+        let initial_style = Style::fragment(vec![
+            Declaration::set(Property::Opacity(1.0)),
+            Declaration::set(Property::TranslateX(crate::style::Length::points(0.0))),
+            Declaration::set(Property::BackgroundColor(PaintColor::Rgba([
+                255, 0, 0, 255,
+            ]))),
+            Declaration::set(Property::Transition(TransitionSpec {
+                rules: vec![rule.clone()],
+            })),
+        ])?;
+        tree.set_inline_style(box_node, initial_style)?;
+        tree.layout()?;
+        assert!(!tree.motion_active());
+        assert_eq!(tree.node(box_node)?.fill(), Some([255, 0, 0, 255]));
+
+        // Updating author style triggers declarative transitions without touching Imperative origin.
+        let next_style = Style::fragment(vec![
+            Declaration::set(Property::Opacity(0.0)),
+            Declaration::set(Property::TranslateX(crate::style::Length::points(100.0))),
+            Declaration::set(Property::BackgroundColor(PaintColor::Rgba([0, 0, 255, 0]))),
+            Declaration::set(Property::Transition(TransitionSpec { rules: vec![rule] })),
+        ])?;
+        tree.set_inline_style(box_node, next_style)?;
+        tree.flush_styles()?;
+        assert!(tree.motion_active());
+
+        // Advance halfway: live values move, while Imperative layer stays empty.
+        tree.tick_motions(50.0);
+        let alpha = tree.node(box_node)?.alpha().unwrap_or(255);
+        assert!(alpha > 90 && alpha < 165, "mid alpha {alpha}");
+        let mid_fill = tree.node(box_node)?.fill().unwrap_or([0; 4]);
+        assert!(
+            mid_fill[3] > 90 && mid_fill[3] < 165,
+            "mid fill {mid_fill:?}"
+        );
+        assert!((tree.node(box_node)?.transform().translate_x - 50.0).abs() < 1.0);
+        assert!(tree.style_nodes[&box_node.index].imperative.is_empty());
+
+        // Cancel mid-flight transition: node immediately exposes the latest authored values!
+        let track_ids: Vec<_> = tree.motions.iter().map(|m| m.id).collect();
+        for id in track_ids {
+            tree.cancel_motion(id);
+        }
+        assert!(!tree.motion_active());
+        assert_eq!(tree.node(box_node)?.alpha(), Some(0));
+        assert_eq!(tree.node(box_node)?.fill(), Some([0, 0, 255, 0]));
+        assert_eq!(tree.node(box_node)?.transform().translate_x, 100.0);
+        assert!(tree.style_nodes[&box_node.index].imperative.is_empty());
         Ok(())
     }
 }

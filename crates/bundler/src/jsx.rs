@@ -1042,11 +1042,7 @@ impl<'a> Compiler<'a, '_> {
                         parts.push(quote(&text));
                         text.clear();
                     }
-                    parts.push(format!(
-                        "{}.textContent(({}))",
-                        self.namespace,
-                        code.expression(expression)
-                    ));
+                    parts.push(format!("({})", code.expression(expression)));
                 }
                 _ => {}
             }
@@ -1060,8 +1056,8 @@ impl<'a> Compiler<'a, '_> {
         let rt = &self.namespace;
         let _ = write!(
             template.bindings,
-            "{rt}.bindTextValue({node}, () => ({}));",
-            parts.join(" + "),
+            "{rt}.bindTextChildren({node}, () => [{}]);",
+            parts.join(", "),
         );
         String::new()
     }
@@ -1592,6 +1588,8 @@ fn is_box_prop(name: &str) -> bool {
             | "classList"
             | "focusable"
             | "recognizers"
+            | "hitSlop"
+            | "dragClaim"
             | "onClick"
             | "onPress"
             | "onRelease"
@@ -1629,6 +1627,9 @@ fn is_box_prop(name: &str) -> bool {
             | "onSecondaryClick"
             | "onZoom"
             | "onLongPress"
+            | "onDoubleTap"
+            | "onSwipe"
+            | "onRotate"
             | "onWheel"
     ) || semantics_index(name).is_some()
 }

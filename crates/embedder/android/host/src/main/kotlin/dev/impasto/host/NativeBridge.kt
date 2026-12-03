@@ -132,6 +132,8 @@ internal object NativeBridge {
 
     external fun nativeSync(
         handle: Long,
+        client: Long,
+        sequence: Long,
         text: String,
         selStart: Int,
         selEnd: Int,
@@ -141,11 +143,14 @@ internal object NativeBridge {
 
     external fun nativeAction(handle: Long)
 
+    external fun nativeImeAction(handle: Long, client: Long, action: Int)
+
     external fun nativeContext(handle: Long, kind: Int)
 
     external fun nativeAccept(
         handle: Long,
         op: Int,
+        client: Long,
         text: String,
         selStart: Int,
         selEnd: Int,

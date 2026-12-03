@@ -50,7 +50,7 @@ fn rect_point(vertex: u32, data: RectVertex) -> vec2<f32> {
         vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
         vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0)
     );
-    let margin = (data.shape.y * 0.5 + 1.0 / max(view.info.x, 0.001));
+    let margin = 1.0 / max(view.info.x, 0.001);
     return data.rect.xy - vec2(margin) + corners[vertex] * (data.rect.zw + vec2(2.0 * margin));
 }
 
@@ -297,6 +297,16 @@ fn fs_shadow_impl(in: ShadowOut, circular_shadow: bool) -> vec4<f32> {
     return in.color * shadow_alpha(circular_shadow, in) * clip_coverage(in.position.xy);
 }
 
+fn unpack_pair(v: f32) -> vec2<f32> {
+    let hi = floor(v * 0.000244140625);
+    let lo = v - hi * 4096.0;
+    return vec2<f32>(hi, lo) * (1.0 / 4095.0);
+}
+
+fn unpack_border_color(packed_rg_ba: vec2<f32>) -> vec4<f32> {
+    return vec4<f32>(unpack_pair(packed_rg_ba.x), unpack_pair(packed_rg_ba.y));
+}
+
 fn fs_main_impl(in: VertexOut, unclipped: bool, output_dither: bool, reduced_color_precision: bool) -> vec4<f32> {
     let data = in;
     let aa = geometry_aa(in.local_coverage.xy, in.aa);
@@ -313,6 +323,53 @@ fn fs_main_impl(in: VertexOut, unclipped: bool, output_dither: bool, reduced_col
     } else if (kind == 5u) {
         // Mesh: lyon wrote per-vertex coverage; the brush is the color.
         color = data.color;
+    } else if (kind == 6u) {
+        let d_out = box_distance(data, p, extra.corners);
+        let out_cov = clamp(0.5 - d_out / aa, 0.0, 1.0);
+        let widths = max(extra.geometry, vec4<f32>(0.0));
+        let wt = widths.x;
+        let wr = widths.y;
+        let wb = widths.z;
+        let wl = widths.w;
+        let in_min = data.rect.xy + vec2<f32>(wl, wt);
+        let in_max = data.rect.xy + data.rect.zw - vec2<f32>(wr, wb);
+        var in_cov = 0.0;
+        if (in_min.x < in_max.x && in_min.y < in_max.y) {
+            let shaped = (u32(data.shape.w) & 2u) != 0u;
+            let outer_radii = select(vec4<f32>(data.shape.x), extra.corners, shaped);
+            let curve = select(2.0, data.curve, shaped);
+            let in_radii = max(
+                outer_radii - vec4<f32>(max(wl, wt), max(wr, wt), max(wr, wb), max(wl, wb)),
+                vec4<f32>(0.0)
+            );
+            let in_half = (in_max - in_min) * 0.5;
+            let in_center = (in_min + in_max) * 0.5;
+            let d_in = sd_shaped_box(p - in_center, in_half, in_radii, curve);
+            in_cov = clamp(0.5 - d_in / aa, 0.0, 1.0);
+        }
+        let mask = clamp(out_cov - in_cov, 0.0, 1.0);
+        let dt = p.y - data.rect.y;
+        let dr = (data.rect.x + data.rect.z) - p.x;
+        let db = (data.rect.y + data.rect.w) - p.y;
+        let dl = p.x - data.rect.x;
+        let nt = select(1e9, dt / wt, wt > 0.0);
+        let nr = select(1e9, dr / wr, wr > 0.0);
+        let nb = select(1e9, db / wb, wb > 0.0);
+        let nl = select(1e9, dl / wl, wl > 0.0);
+        var packed = extra.shadow.xy;
+        var best = nt;
+        if (nr < best) {
+            best = nr;
+            packed = extra.shadow.zw;
+        }
+        if (nb < best) {
+            best = nb;
+            packed = extra.stroke.xy;
+        }
+        if (nl < best) {
+            packed = extra.stroke.zw;
+        }
+        color = unpack_border_color(packed) * mask;
     } else {
         let d = box_distance(data, p, extra.corners);
         if (kind == 0u || kind == 2u) {
@@ -325,8 +382,18 @@ fn fs_main_impl(in: VertexOut, unclipped: bool, output_dither: bool, reduced_col
         }
         if (kind == 1u || kind == 2u) {
             let w = max(data.shape.y, 0.0);
-            let sd = abs(d) - w * 0.5;
-            let sc = clamp(0.5 - sd / aa, 0.0, 1.0);
+            let out_cov = clamp(0.5 - d / aa, 0.0, 1.0);
+            let half = data.rect.zw * 0.5;
+            var in_cov = 0.0;
+            if (w < min(half.x, half.y)) {
+                let shaped = (u32(data.shape.w) & 2u) != 0u;
+                let outer_radii = select(vec4<f32>(data.shape.x), extra.corners, shaped);
+                let curve = select(2.0, data.curve, shaped);
+                let radii = max(outer_radii - vec4<f32>(w), vec4<f32>(0.0));
+                let d_in = sd_shaped_box(p - data.rect.xy - half, half - vec2<f32>(w), radii, curve);
+                in_cov = clamp(0.5 - d_in / aa, 0.0, 1.0);
+            }
+            let sc = clamp(out_cov - in_cov, 0.0, 1.0);
             let src = extra.stroke * sc;
             color = stroke_over(reduced_color_precision, src, color);
         }

@@ -81,6 +81,7 @@ fn shader_effect_composites_inputs_and_degrades_on_error() {
     raster
         .submit_layers(&scene, 1.0, |source| {
             (source == "blue").then_some(crate::ImagePixels {
+                original_size: None,
                 geometry: Default::default(),
                 width: 1,
                 height: 1,
@@ -315,6 +316,8 @@ fn gpu_view_composes_without_upload_and_recreates_after_device_loss() {
                     h: 12.0,
                     source: Arc::clone(&source),
                     mode: ContentMode::Fill,
+                    natural_size: None,
+                    tint: None,
                     required: false,
                 },
                 Command::Pop,
@@ -383,6 +386,8 @@ fn backdrop_blur_samples_native_gpu_view_pixels() {
                 h: 16.0,
                 source,
                 mode: ContentMode::Fill,
+                natural_size: None,
+                tint: None,
                 required: false,
             },
             Command::PushBackdropBlur {
@@ -433,6 +438,8 @@ fn gpu_timing_attributes_shader_and_native_producer_work() {
                 h: 12.0,
                 source,
                 mode: ContentMode::Fill,
+                natural_size: None,
+                tint: None,
                 required: false,
             },
             effect(2, [0.0, 0.0, 6.0, 6.0], &[], &[]),

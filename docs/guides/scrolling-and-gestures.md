@@ -76,3 +76,18 @@ In the DevTools Performance view, each frame indicates whether it ran on the Ras
 - `list_window_not_settled`: a `VirtualList` mounted window is still measuring or updating.
 
 Input, expired timers, and external updates wake UI and cancel the matching Raster frame request by `FrameToken`, writing back the most recently presented scroll offset while allowing already-submitted Raster frames to finish presenting.
+
+## Rich text and selection
+
+Wrap each selectable paragraph in `SelectableText`. Place paragraphs inside a common `SelectionArea` to copy a range across them. Drag with a mouse or trackpad. On touch, vertical drags continue to scroll until a long press selects a word. The handles extend the active range and scroll at the edge of the surrounding viewport.
+
+Use `InlineBox` directly inside `Text` or `SelectableText` for a badge, icon, or interactive control. Use strings and `TextRun` objects in the same children sequence to place styled spans around a box. Give the box an `alt` value if copied text should include a label. Paragraph boundaries are copied as newlines.
+
+```tsx
+<SelectionArea>
+  <SelectableText>
+    Quote status: <InlineBox align="middle" alt="Live"><QuoteBadge /></InlineBox>
+  </SelectableText>
+  <SelectableText>Prices update through the session.</SelectableText>
+</SelectionArea>
+```

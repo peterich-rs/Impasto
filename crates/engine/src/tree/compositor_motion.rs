@@ -1,6 +1,6 @@
 //! Picks motions whose source state can sleep until a compositor handoff.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use crate::motion::{AnimProp, MotionCurve};
 use crate::scene::{
@@ -24,6 +24,7 @@ pub(super) struct MotionLayers {
     pub(super) blur: Option<LayerId>,
     pub(super) backdrop: Option<LayerId>,
     pub(super) fill: Option<LayerId>,
+    pub(super) paint: Option<LayerId>,
     pub(super) linked_effect: bool,
 }
 
@@ -45,6 +46,17 @@ pub(super) struct ListCompositorLink {
     pub maximum: Option<f32>,
 }
 
+fn scene_prop(prop: AnimProp) -> CompositorProp {
+    match prop {
+        AnimProp::ScrollX => CompositorProp::ScrollX,
+        AnimProp::ScrollY => CompositorProp::ScrollY,
+        AnimProp::OverscrollX => CompositorProp::OverscrollX,
+        AnimProp::OverscrollY => CompositorProp::OverscrollY,
+        // Only scroll properties participate in ScrollSource.
+        _ => CompositorProp::Opacity,
+    }
+}
+
 impl Tree {
     pub(super) fn begin_compositor_record(&mut self) {
         self.motion_layers.clear();
@@ -57,7 +69,7 @@ impl Tree {
             }
         }
 
-        if self.platform_views.is_empty() {
+        if self.platform_view_conflict().is_none() {
             for motion in &self.motions {
                 let freeze = self
                     .get(motion.node)
@@ -69,7 +81,9 @@ impl Tree {
                         AnimProp::TranslateX
                         | AnimProp::TranslateY
                         | AnimProp::Rotate
-                        | AnimProp::Scale => {
+                        | AnimProp::Scale
+                        | AnimProp::ScaleX
+                        | AnimProp::ScaleY => {
                             layers.linked_transform = true;
                         }
                         _ => {}
@@ -133,13 +147,21 @@ impl Tree {
                 };
                 (layers.scroll?, prop, Some([0.0, limit]), None)
             }
-            AnimProp::TranslateX | AnimProp::TranslateY | AnimProp::Rotate | AnimProp::Scale => {
+            AnimProp::TranslateX
+            | AnimProp::TranslateY
+            | AnimProp::Rotate
+            | AnimProp::Scale
+            | AnimProp::ScaleX
+            | AnimProp::ScaleY => {
                 let (layer, base) = layers.transform?;
                 let prop = match motion.prop {
                     AnimProp::TranslateX => CompositorProp::TranslateX,
                     AnimProp::TranslateY => CompositorProp::TranslateY,
                     AnimProp::Rotate => CompositorProp::Rotate,
-                    _ => CompositorProp::Scale,
+                    AnimProp::Scale => CompositorProp::Scale,
+                    AnimProp::ScaleX => CompositorProp::ScaleX,
+                    AnimProp::ScaleY => CompositorProp::ScaleY,
+                    _ => return None,
                 };
                 (layer, prop, None, Some(base))
             }
@@ -165,6 +187,16 @@ impl Tree {
                     None,
                     None,
                 )
+            }
+            AnimProp::BorderRadius | AnimProp::Color => return None,
+            AnimProp::BackgroundColor => {
+                motion.color_endpoints?;
+                (layers.paint?, CompositorProp::BackgroundColor, None, None)
+            }
+            AnimProp::BorderColor => {
+                motion.color_endpoints?;
+                self.node(motion.node).ok()?.borders().uniform()?;
+                (layers.paint?, CompositorProp::BorderColor, None, None)
             }
             AnimProp::OverscrollX | AnimProp::OverscrollY => {
                 if !matches!(curve, MotionCurve::Spring { .. })
@@ -192,6 +224,7 @@ impl Tree {
             clamp,
             transform,
         );
+        track.color_endpoints = motion.color_endpoints;
         track.freeze_subtree = matches!(
             prop,
             CompositorProp::Opacity
@@ -199,6 +232,8 @@ impl Tree {
                 | CompositorProp::TranslateY
                 | CompositorProp::Rotate
                 | CompositorProp::Scale
+                | CompositorProp::ScaleX
+                | CompositorProp::ScaleY
         ) && self
             .node(motion.node)
             .ok()?
@@ -335,15 +370,158 @@ impl Tree {
         Some(track)
     }
 
-    pub(super) fn list_scroll_prediction(&self, node: NodeId) -> Option<f32> {
+    pub(super) fn list_scroll_prediction(&self, node: NodeId, horizontal: bool) -> Option<f32> {
+        let prop = if horizontal {
+            AnimProp::ScrollX
+        } else {
+            AnimProp::ScrollY
+        };
         let motion = self
             .motions
             .iter()
-            .find(|motion| motion.node == node && motion.prop == AnimProp::ScrollY)?;
+            .find(|motion| motion.node == node && motion.prop == prop)?;
         let curve = motion.simulation.compositor_curve()?;
         let predicted =
             crate::scene::list_scroll_prediction(curve, motion.started_ms, self.clock_ms);
-        Some(predicted.clamp(0.0, self.scroll_limits(node).1))
+        let (x, y) = self.scroll_limits(node);
+        Some(predicted.clamp(0.0, if horizontal { x } else { y }))
+    }
+
+    fn motion_targets(&self, motion: &ActiveMotion) -> impl Iterator<Item = (NodeId, bool)> + '_ {
+        let node = motion.node;
+        let prop = motion.prop;
+        let scroll = matches!(
+            prop,
+            AnimProp::ScrollX | AnimProp::ScrollY | AnimProp::OverscrollX | AnimProp::OverscrollY
+        );
+        let links = self
+            .list_compositor_windows
+            .get(&node)
+            .and_then(Option::as_ref);
+        let list = links
+            .into_iter()
+            .flat_map(move |window| match prop {
+                AnimProp::ScrollX => [window.horizontal_thumb, None],
+                AnimProp::ScrollY => [window.vertical_thumb, window.sticky],
+                _ => [None, None],
+            })
+            .flatten()
+            .map(|link| (link.node, false));
+        let bindings = self
+            .scroll_bindings
+            .iter()
+            .filter_map(move |(&target, rules)| {
+                let mut active = rules
+                    .values()
+                    .filter(|rule| {
+                        matches!(
+                            rule.source, BindingSource::Scroll { node: source, channel }
+                                if source == node && channel.prop() == scene_prop(prop)
+                        )
+                    })
+                    .peekable();
+                active.peek()?;
+                Some((
+                    target,
+                    active.all(|rule| rule.prop.scroll_channel().is_some()),
+                ))
+            });
+        std::iter::once((node, scroll)).chain(list).chain(bindings)
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn observes_compositor_motion(&self, node: NodeId) -> bool {
+        self.motions.iter().any(|motion| {
+            self.motion_targets(motion)
+                .any(|(target, _)| self.contains(target, node))
+        })
+    }
+
+    fn platform_view_conflict(&self) -> Option<(NodeId, NodeId)> {
+        let root = self.root?;
+        if self.platform_views.is_empty() || self.motions.is_empty() {
+            return None;
+        }
+        let mut order = HashMap::new();
+        let mut views = Vec::new();
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            order.insert(id, order.len());
+            if self.platform_views.contains(&id) {
+                views.push(id);
+            }
+            if let Some(children) = self.ordered_children(id, true) {
+                pending.extend(children);
+            } else if let Some(node) = self.get(id) {
+                let mut child = node.last_child;
+                while let Some(id) = child {
+                    pending.push(id);
+                    child = self.get(id).and_then(|node| node.prev);
+                }
+            }
+        }
+        let targets: Vec<_> = self
+            .motions
+            .iter()
+            .flat_map(|motion| {
+                self.motion_targets(motion)
+                    .map(|(target, scroll)| (target, scroll, motion.node))
+            })
+            .collect();
+        for view in views {
+            let clip = self.visible_scene_rect(view).ok();
+            for &(target, scroll, source) in &targets {
+                let Some(&rank) = order.get(&target) else {
+                    continue;
+                };
+                if self.contains(target, view) {
+                    return Some((view, source));
+                }
+                if rank <= order[&view] || clip.is_some_and(|rect| rect.w <= 0.0 || rect.h <= 0.0) {
+                    continue;
+                }
+                let envelope = self.conservative_motion_bounds(target, scroll, &targets);
+                if clip.zip(envelope).is_none_or(|(a, b)| {
+                    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+                }) {
+                    return Some((view, source));
+                }
+            }
+        }
+        None
+    }
+
+    fn conservative_motion_bounds(
+        &self,
+        target: NodeId,
+        scroll: bool,
+        targets: &[(NodeId, bool, NodeId)],
+    ) -> Option<super::Rect> {
+        let node = self.get(target)?;
+        // A fixed clip bounds the entire dynamic subtree, including overflowing
+        // descendants and combinations of transforms. A scroll moves its content
+        // inside its viewport. Other motion on that viewport invalidates the bound.
+        let mut clip = if scroll && node.is_scroll() {
+            Some(target)
+        } else {
+            node.parent
+        };
+        while let Some(id) = clip {
+            let node = self.get(id)?;
+            if (node.is_scroll() || node.paint_flags.contains(PaintFlags::CLIP))
+                && targets.iter().all(|&(moving, scroll, _)| {
+                    !self.contains(moving, id) || moving == id && scroll
+                })
+            {
+                return self.scene_rect(id).ok().filter(|rect| {
+                    [rect.x, rect.y, rect.w, rect.h]
+                        .into_iter()
+                        .all(f32::is_finite)
+                });
+            }
+            clip = node.parent;
+        }
+        None
     }
 
     /// Whether all active source motions still match the installed layer tracks.
@@ -358,8 +536,12 @@ impl Tree {
         }
 
         for motion in &self.motions {
-            if self.tracks_geometry_below(motion.node) {
-                return Err(CompositorBlockReason::PendingUiWork);
+            for (target, _) in self.motion_targets(motion) {
+                if let Some(node) = self.geometry_observer_below(target) {
+                    return Err(CompositorBlockReason::GeometryObserver {
+                        node: node.to_raw(),
+                    });
+                }
             }
             if matches!(
                 motion.prop,
@@ -386,8 +568,11 @@ impl Tree {
                 }
             }
         }
-        if !self.platform_views.is_empty() {
-            return Err(CompositorBlockReason::PlatformViewPresent);
+        if let Some((view, motion)) = self.platform_view_conflict() {
+            return Err(CompositorBlockReason::PlatformViewPresent {
+                node: view.to_raw(),
+                motion_node: motion.to_raw(),
+            });
         }
         if self.needs_layout() || self.needs_paint() {
             return Err(CompositorBlockReason::PendingUiWork);
@@ -430,7 +615,8 @@ impl Tree {
             if let Some(motion) = self.motions.iter().find(|motion| motion.id == sample.id) {
                 let node = motion.node;
                 let prop = motion.prop;
-                self.apply_motion(node, prop, sample.value);
+                let color_endpoints = motion.color_endpoints;
+                self.apply_motion(node, prop, sample.value, color_endpoints);
                 if let Some(Some(window)) = self.list_compositor_windows.get(&node).copied() {
                     let links = match prop {
                         AnimProp::ScrollX => [window.horizontal_thumb, None],
@@ -623,6 +809,187 @@ mod tests {
         tree.tick_motions(100.0);
         assert_eq!(tree.take_motion_ends(), vec![(scroll, AnimProp::ScrollY)]);
         assert!(tree.take_motion_ends().is_empty());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod platform_conflicts {
+    use crate::motion::{AnimProp, Easing, Tween};
+    use crate::scene::CompositorBlockReason;
+    use crate::text::MonoShaper;
+    use crate::{Error, NodeId};
+
+    use super::Tree;
+
+    fn animate(tree: &mut Tree, node: NodeId, prop: AnimProp, to: f32) {
+        tree.animate(
+            node,
+            prop,
+            Box::new(Tween {
+                from: 0.0,
+                to,
+                duration_ms: 300.0,
+                easing: Easing::Linear,
+            }),
+        );
+    }
+
+    #[test]
+    fn static_platform_view_allows_an_independent_scroll_and_keeps_its_layer() -> Result<(), Error>
+    {
+        let mut tree = Tree::new(MonoShaper::default());
+        let root = tree.column(16.0)?;
+        let view = tree.sized(80.0, 40.0)?;
+        let scroll = tree.scroll()?;
+        let content = tree.sized(80.0, 250.0)?;
+        tree.set_size(scroll, 80.0, 60.0)?;
+        tree.add_child(root, view)?;
+        tree.add_child(root, scroll)?;
+        tree.add_child(scroll, content)?;
+        tree.set_platform_view(view, "native")?;
+        tree.layout()?;
+        animate(&mut tree, scroll, AnimProp::ScrollY, 80.0);
+        tree.record_layers()?;
+        tree.clear_paint();
+        let scene = tree.layer_tree();
+        assert_eq!(
+            tree.compositor_eligibility(&scene.tracks, |_| false),
+            Ok(())
+        );
+        assert_eq!(scene.tracks.len(), 1);
+        assert_eq!(tree.platform_views()[0].node, view);
+
+        tree.observe_rect(content)?;
+        assert_eq!(
+            tree.compositor_eligibility(&scene.tracks, |_| false),
+            Err(CompositorBlockReason::GeometryObserver {
+                node: content.to_raw()
+            }),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn clipped_or_moving_native_views_still_block() -> Result<(), Error> {
+        let mut tree = Tree::new(MonoShaper::default());
+        let scroll = tree.scroll()?;
+        tree.set_size(scroll, 80.0, 60.0)?;
+        let content = tree.column(0.0)?;
+        tree.add_child(scroll, content)?;
+        let spacer = tree.sized(80.0, 120.0)?;
+        let view = tree.sized(80.0, 40.0)?;
+        tree.add_child(content, spacer)?;
+        tree.add_child(content, view)?;
+        tree.set_platform_view(view, "native")?;
+        tree.layout()?;
+        assert!(tree.platform_views().is_empty());
+        animate(&mut tree, scroll, AnimProp::ScrollY, 100.0);
+        assert_eq!(tree.platform_view_conflict(), Some((view, scroll)));
+        tree.motions.clear();
+        animate(&mut tree, view, AnimProp::TranslateY, -100.0);
+        assert_eq!(tree.platform_view_conflict(), Some((view, view)));
+        Ok(())
+    }
+
+    #[test]
+    fn geometry_observer_on_a_linked_sibling_blocks_scroll_compositing() -> Result<(), Error> {
+        use crate::scene::{ScrollCurve, ScrollSource, ScrollTargetProp};
+
+        let mut tree = Tree::new(MonoShaper::default());
+        let root = tree.column(0.0)?;
+        let scroll = tree.scroll()?;
+        let content = tree.sized(90.0, 200.0)?;
+        let linked = tree.sized(90.0, 40.0)?;
+        tree.set_size(scroll, 90.0, 50.0)?;
+        tree.add_child(root, scroll)?;
+        tree.add_child(scroll, content)?;
+        tree.add_child(root, linked)?;
+        tree.add_scroll_binding(
+            scroll,
+            ScrollSource::Y,
+            linked,
+            ScrollTargetProp::TranslateY,
+            ScrollCurve::Linear {
+                factor: 0.5,
+                offset: 0.0,
+                maximum: None,
+            },
+        )?;
+        tree.layout()?;
+        animate(&mut tree, scroll, AnimProp::ScrollY, 100.0);
+        tree.observe_rect(linked)?;
+        assert_eq!(
+            tree.compositor_eligibility(&[], |_| false),
+            Err(CompositorBlockReason::GeometryObserver {
+                node: linked.to_raw()
+            }),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn independent_drawer_with_combined_tracks_blocks_when_overlap_is_possible() -> Result<(), Error>
+    {
+        let mut tree = Tree::new(MonoShaper::default());
+        let root = tree.column(80.0)?;
+        let view = tree.sized(40.0, 20.0)?;
+        let drawer = tree.sized(40.0, 20.0)?;
+        tree.add_child(root, view)?;
+        tree.add_child(root, drawer)?;
+        tree.set_platform_view(view, "native")?;
+        tree.layout()?;
+        animate(&mut tree, drawer, AnimProp::TranslateX, 60.0);
+        animate(&mut tree, drawer, AnimProp::TranslateY, -100.0);
+        assert_eq!(tree.platform_view_conflict(), Some((view, drawer)));
+        Ok(())
+    }
+
+    #[test]
+    fn color_animation_offloads_to_paint_slot_and_interpolates_transparent_endpoints()
+    -> Result<(), Error> {
+        use crate::scene::{CompositorProp, LayerKind};
+        let mut tree = Tree::new(MonoShaper::default());
+        let root = tree.column(0.0)?;
+        let card = tree.sized(60.0, 40.0)?;
+        tree.set_inline_style(
+            card,
+            crate::style::Style::fragment(vec![crate::style::Declaration::set(
+                crate::style::Property::BackgroundColor(crate::style::PaintColor::Rgba([
+                    255, 0, 0, 255,
+                ])),
+            )])?,
+        )?;
+        tree.add_child(root, card)?;
+        tree.layout()?;
+        tree.record_layers()?;
+
+        let _track = tree.animate_color(
+            card,
+            AnimProp::BackgroundColor,
+            [255, 0, 0, 255],
+            [0, 255, 0, 0],
+            100.0,
+            Easing::Linear,
+            0.0,
+        )?;
+        tree.record_layers()?;
+        let snapshot = tree.layer_tree();
+        assert_eq!(snapshot.tracks.len(), 1);
+        assert_eq!(snapshot.tracks[0].prop, CompositorProp::BackgroundColor);
+        let sample = snapshot.tracks[0].sample(50.0).expect("mid sample");
+        assert!((sample.value - 0.5).abs() < 1e-4);
+        let sampled_layers =
+            crate::scene::compositor_layer_samples(&snapshot.layers, &snapshot.tracks, &[sample])
+                .expect("paint slot sample");
+        let mid = sampled_layers
+            .values()
+            .find_map(|layer| match layer.kind {
+                LayerKind::Paint(slot) => Some(slot.color),
+                _ => None,
+            })
+            .expect("sampled PaintSlot color");
+        assert!(mid[3] > 100 && mid[3] < 160, "mid alpha {mid:?}");
         Ok(())
     }
 }

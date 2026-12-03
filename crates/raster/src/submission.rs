@@ -71,7 +71,7 @@ impl Rasterizer {
             pictures,
             mut stats,
             has_glyphs,
-            has_images,
+            mut has_images,
             rebuilt_atlas_pictures,
         } = prepare_pictures(
             &tree,
@@ -83,7 +83,14 @@ impl Rasterizer {
         let mut views = Vec::new();
         for &id in &order {
             match tree.layers[id.0 as usize].kind {
-                LayerKind::PlatformView { node } => views.push(node),
+                LayerKind::PlatformView { node, .. } => {
+                    let key = format!("external:platform-view-{node}");
+                    if textures.get(&key).is_some() {
+                        textures.touch(&key);
+                        has_images = true;
+                    }
+                    views.push(node);
+                }
                 LayerKind::Picture { picture } if !pictures.contains_key(&picture) => {
                     return Err(Status::BadScene);
                 }
@@ -98,7 +105,22 @@ impl Rasterizer {
             let mut current = HashSet::new();
             for &id in &order {
                 match tree.layers[id.0 as usize].kind {
-                    LayerKind::PlatformView { .. } => slices.push(std::mem::take(&mut current)),
+                    LayerKind::PlatformView { node, .. } => {
+                        if textures
+                            .get(&format!("external:platform-view-{node}"))
+                            .is_some()
+                        {
+                            let mut ancestor = Some(id);
+                            while let Some(parent) = ancestor {
+                                if !current.insert(parent) {
+                                    break;
+                                }
+                                ancestor = tree.layers[parent.0 as usize].parent;
+                            }
+                        } else {
+                            slices.push(std::mem::take(&mut current));
+                        }
+                    }
                     LayerKind::Picture { .. } | LayerKind::Fill { .. } | LayerKind::Paint(_) => {
                         let mut ancestor = Some(id);
                         while let Some(parent) = ancestor {
@@ -311,10 +333,7 @@ impl Rasterizer {
                 device
                     .textures
                     .get(source)
-                    .map_or(crate::textures::Load::Failed, |image| {
-                        let (width, height) = image.display_size();
-                        crate::textures::Load::Ready { width, height }
-                    })
+                    .map_or(crate::textures::Load::Failed, crate::GpuImage::load)
             })?
             .install(&device.gpu, device.generation, true)?;
             if let Some(mesh) = compiled
@@ -419,12 +438,7 @@ fn prepare_pictures(
                     });
                 (!cached).then_some((picture.as_ref(), scale))
             }),
-            |source| {
-                context
-                    .textures
-                    .get(source)
-                    .map(|image| image.display_size())
-            },
+            |source| context.textures.get(source).map(crate::GpuImage::load),
         )
     } else {
         (None, HashMap::new())

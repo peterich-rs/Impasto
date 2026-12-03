@@ -59,7 +59,7 @@ impl Tree {
             }
             return self.queue_layer_patch(layer, crate::scene::LayerKind::Paint(slot));
         }
-        if node.fill().is_none() && node.stroke_width() <= 0.0 {
+        if node.fill().is_none() && !node.has_border() {
             return false;
         }
         if self.laid_out && self.retained_layers.paint_nodes.insert(id) {
@@ -73,7 +73,7 @@ impl Tree {
         self.stage_repaint(id, super::super::RepaintReason::CLIP_OR_RADIUS);
         self.get(id).is_some_and(|node| {
             node.fill().is_none()
-                && node.stroke_width() <= 0.0
+                && !node.has_border()
                 && node.gradient().is_none()
                 && node.shadow().is_none()
                 && node.box_shadows().is_empty()
@@ -84,6 +84,15 @@ impl Tree {
         }) && self
             .clip_slot(id)
             .is_some_and(|(layer, kind)| self.queue_layer_patch(layer, kind))
+    }
+
+    pub(in crate::tree) fn arm_paint_slot_for_motion(&mut self, id: NodeId) {
+        if self.laid_out
+            && self.get(id).is_some_and(slot_compatible)
+            && self.retained_layers.paint_nodes.insert(id)
+        {
+            self.repaint_ancestors(id);
+        }
     }
 
     fn clip_slot(&self, id: NodeId) -> Option<(crate::scene::LayerId, crate::scene::LayerKind)> {
@@ -402,18 +411,23 @@ pub(super) fn clip_kind(
 }
 
 fn slot_compatible(node: &Node) -> bool {
-    node.gradient().is_none() && node.shadow().is_none() && node.box_shadows().is_empty()
+    let borders = node.borders();
+    node.gradient().is_none()
+        && node.shadow().is_none()
+        && node.box_shadows().is_empty()
+        && (borders.is_empty() || borders.uniform().is_some())
 }
 
 pub(super) fn rect_slot(node: &Node, bounds: [f32; 4]) -> crate::scene::PaintSlot {
     let paint = rect_paint(node);
+    let (stroke_width, stroke_color) = paint.borders.uniform().unwrap_or((0.0, [0; 4]));
     crate::scene::PaintSlot {
         bounds,
         radius: node.corner_radius(),
         corners: node.corners(),
         color: paint.fill.unwrap_or([0; 4]),
-        stroke_width: paint.stroke_width,
-        stroke_color: paint.stroke_color,
+        stroke_width,
+        stroke_color,
     }
 }
 

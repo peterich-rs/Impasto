@@ -17,4 +17,4 @@ export {
 export { Errored, For, Match, Show, Switch, mapFor } from "./flow.ts";
 export type { Accessor, JSX } from "./types.ts";
 
-export { merge } from "./signals.ts";
+export { merge, splitProps } from "./signals.ts";
