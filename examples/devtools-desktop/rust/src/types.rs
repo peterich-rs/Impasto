@@ -108,6 +108,8 @@ pub struct TickSummary {
 #[derive(Clone, Default, ImpastoType)]
 pub struct Row {
     pub id: String,
+    pub node_id: Option<String>,
+    pub secondary_node_id: Option<String>,
     pub name: String,
     pub kind: String,
     pub detail: String,

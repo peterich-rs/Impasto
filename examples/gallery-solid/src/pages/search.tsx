@@ -26,11 +26,11 @@ export function SearchPage(props: { router: Router }): NodeHandle {
   const open = (symbol: string) => {
     clearTimeout(debounce);
     field?.load(symbol);
-    props.router.push(`/stock/${symbol}`);
+    void props.router.push(`/stock/${symbol}`);
   };
   return <Column style={[filling, { backgroundColor: colors.bg }]}>
     <Row style={{ minHeight: 52, paddingLeft: 8, paddingRight: 12, alignItems: "center", gap: 8 }}>
-      <Glyph name="back" title={loc("返回", "Back")} onClick={() => props.router.pop()} />
+      <Glyph name="back" title={loc("返回", "Back")} onClick={() => void props.router.pop()} />
       <Label size={18} weight={600} style={{ flex: 1 }}>{loc("搜索", "Search")}</Label>
     </Row>
     <Rule />

@@ -73,14 +73,19 @@ fn chart_recorded_volume(frame: &session::FrameOutput, height: f32) -> bool {
     found
 }
 
-/// Center of the first button whose accessible label matches exactly.
+/// Center of the first button or tab whose accessible label matches exactly.
 /// Icon controls have no text to spot, so the tests reach them by label.
 fn label_spot(session: &mut JsSession, label: &str) -> Option<(f32, f32)> {
     let update = session.semantics()?;
     update
         .nodes
         .iter()
-        .find(|node| node.role == crate::semantics::SemanticsRole::Button && node.label == label)
+        .find(|node| {
+            matches!(
+                node.role,
+                crate::semantics::SemanticsRole::Button | crate::semantics::SemanticsRole::Tab
+            ) && node.label == label
+        })
         .map(|node| {
             (
                 node.rect.x + node.rect.w / 2.0,
@@ -188,6 +193,7 @@ fn gallery_host() -> ModuleConfig {
         post_delivery: None,
         transport_clock: None,
         script_execution: Default::default(),
+        platform_view_capabilities: None,
     }
 }
 

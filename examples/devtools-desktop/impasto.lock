@@ -1,5 +1,6 @@
 version = 2
 roots = [
+    "@impasto/app",
     "@impasto/clipboard",
     "@impasto/file-system",
     "@impasto/solid-renderer",
@@ -7,6 +8,7 @@ roots = [
 ]
 
 [graph]
+"@impasto/app" = []
 "@impasto/clipboard" = []
 "@impasto/file-system" = []
 "@impasto/solid-renderer" = []

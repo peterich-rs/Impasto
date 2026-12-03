@@ -8,6 +8,7 @@ import { Bar, Divider, Empty, KeyValues, Label, Pane, Readable, Search, Section,
 import { SliceTable, TableRow } from "../components/SliceTable";
 import { PageLayout } from "../shell/PageLayout";
 import { formatCadence, useWorkspace } from "../state/workspace";
+import { FrameBlock } from "./FrameBlock";
 
 const inspectorTabs = [{ id: "breakdown", label: "Breakdown" }, { id: "repaints", label: "Repainted views" }, { id: "js", label: "JS & reactive" }];
 const pageTabs = [{ id: "timeline", label: "Timeline" }, { id: "capture", label: "Capture summary" }];
@@ -195,8 +196,7 @@ export function FramesPage() {
                   }}</For>
                 </Row>
                 <For each={context().filter(row => row.kind === "block")} keyed={row => row.id}>{row =>
-                  <Tool label={`Blocked · ${row().name}`} icon="chevron" onClick={() =>
-                    ws.nav.go({ kind: "view", nodeId: row().id, highlight: true, fromFrameId: id() })} />
+                  <FrameBlock row={row()} frameId={id()} navigate={ws.nav.go} showScript={() => ws.setFrameTab("js")} />
                 }</For>
                 <Row style={{ gap: 4, flexWrap: "wrap" }}>
                   <Tool label={baseline() === id() ? "Clear A" : "Pin as A"} onClick={() => setBaseline(baseline() === id() ? undefined : id())} />

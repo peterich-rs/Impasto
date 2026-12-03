@@ -314,7 +314,7 @@ export function InspectorPanel(props: {
               </Text>
             </View>
             <Button
-              size="compact"
+              size="sm"
               label={props.compactText() ? "Dense" : "Relaxed"}
               accessibilityLabel="Toggle compact text"
               style={{

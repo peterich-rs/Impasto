@@ -36,6 +36,76 @@ use types::{
     number, string,
 };
 
+fn compositor_block_row(
+    frame: u64,
+    block: &devtools_protocol::CompositorBlock,
+    metadata: Option<&Value>,
+) -> Row {
+    let source = metadata.and_then(|entry| entry.get("source"));
+    let component = block
+        .component
+        .as_deref()
+        .or_else(|| source.and_then(|source| source["component"].as_str()));
+    let location = block.source.clone().or_else(|| {
+        let source = source?;
+        Some(format!(
+            "{}:{}:{}",
+            source["path"].as_str()?,
+            source["line"],
+            source["column"]
+        ))
+    });
+    Row {
+        id: format!("block:{frame}"),
+        name: block.reason.clone(),
+        kind: "block".to_owned(),
+        node_id: block.node.clone(),
+        secondary_node_id: block.secondary_node.clone(),
+        detail: component
+            .into_iter()
+            .chain(location.as_deref())
+            .collect::<Vec<_>>()
+            .join(" · "),
+        ..Row::default()
+    }
+}
+
+#[cfg(test)]
+mod compositor_block_tests {
+    use super::compositor_block_row;
+    use devtools_protocol::CompositorBlock;
+
+    #[test]
+    fn frames_keep_navigation_and_source_for_unmounted_or_node_less_blockers() {
+        let frame_hook = compositor_block_row(
+            17,
+            &CompositorBlock {
+                reason: "global_frame_hook".to_owned(),
+                ..CompositorBlock::default()
+            },
+            None,
+        );
+        assert_eq!(frame_hook.id, "block:17");
+        assert_eq!(frame_hook.kind, "block");
+        assert!(frame_hook.node_id.is_none());
+
+        let detached = compositor_block_row(
+            18,
+            &CompositorBlock {
+                reason: "platform_view_present".to_owned(),
+                node: Some("4294967299".to_owned()),
+                secondary_node: Some("4294967300".to_owned()),
+                component: Some("Preview".to_owned()),
+                source: Some("Preview.tsx:9:2".to_owned()),
+            },
+            None,
+        );
+        assert_eq!(detached.node_id.as_deref(), Some("4294967299"));
+        assert_eq!(detached.secondary_node_id.as_deref(), Some("4294967300"));
+        assert_eq!(detached.detail, "Preview · Preview.tsx:9:2");
+    }
+}
+
 #[impasto::module(specifier = "@app/devtools-core", init = from_context)]
 pub struct Desktop {
     runtime: Runtime,
@@ -619,15 +689,12 @@ impl Desktop {
             return Vec::new();
         };
         let mut result = Vec::new();
-        if let Some(block) = &record.compositor_block
-            && let Some(node) = &block.node
-        {
-            result.push(Row {
-                id: node.clone(),
-                name: block.reason.clone(),
-                kind: "block".to_owned(),
-                ..Row::default()
-            });
+        if let Some(block) = &record.compositor_block {
+            let metadata = block
+                .node
+                .as_deref()
+                .and_then(|node| state.data.view.detail(node));
+            result.push(compositor_block_row(frame, block, metadata.as_ref()));
         }
         for sample in state
             .data

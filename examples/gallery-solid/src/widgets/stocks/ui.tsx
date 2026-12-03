@@ -16,7 +16,7 @@ export function Label(props: { ref?: NodeRef; children?: unknown; color?: string
 }
 
 export function Rule(props: { vertical?: boolean }) {
-  return <View style={{ [props.vertical ? "width" : "height"]: 1, backgroundColor: colors.line, flexShrink: 0 }} />;
+  return <View style={[{ backgroundColor: colors.line, flexShrink: 0 }, props.vertical ? { width: 1 } : { height: 1 }]} />;
 }
 
 export function Section(props: { children?: UIChildren; title?: string; note?: string; action?: UIChildren }) {

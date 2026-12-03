@@ -12,5 +12,8 @@ From the repository root, run the application on a configured host with `impasto
 | Play tone | A one-second 440 Hz tone plays alongside the silent video. |
 | Pause video | The last video frame remains visible. |
 | WebView focus | The HTML input accepts native text input. Clicking a playback button returns control to Impasto. |
+| WebView overlay | Open the dialog while the page is visible. On a scene-composited Android host, the page remains visible beneath the scrim and receives taps again after closing the dialog. |
+
+The example requests scene composition for Android. The status line reports the capability returned for the registered WebView. This path requires a hardware texture import backend. GLES and unsupported Android devices use the native rectangular overlay. Record the Android API level and renderer when reporting WebView pixel, focus, or accessibility results.
 
 The macOS native-layer geometry and hit-testing fixture is also available through `tools/macos-composition-test.sh`. The camera example exercises live sensor orientation, still capture and focus mapping.
