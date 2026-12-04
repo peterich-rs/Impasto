@@ -1,7 +1,7 @@
 import { View as HostView } from "@impasto/solid-renderer/host";
 /** Performance page: frame bars plus the selected frame's phase table. */
 import { createMemo, createSignal, For, onCleanup, Show } from "solid-js";
-import { Button, Text, useTheme } from "@impasto/solid-ui";
+import { Button, Row, ScrollArea, Text, useTheme } from "@impasto/solid-ui";
 import { frameSnapshot, frames, store, traceResult, type FrameSample } from "../store.ts";
 import { effectiveBudget, frameStageFlags, frameStageMs, summarizeFrames } from "../metrics.ts";
 const BAR_MAX = 96;
@@ -105,8 +105,10 @@ export function PerformancePage() {
         minHeight: 0,
       }}
     >
-      <Button label="刷新快照" onClick={store.sampleFrames} />
-      <Button label="录制 5 秒并导出 Trace" onClick={() => { void store.recordTrace(); }} />
+      <Row style={{ gap: 8, flexWrap: "wrap", flexShrink: 0 }}>
+        <Button size="xs" label="刷新快照" onClick={store.sampleFrames} />
+        <Button size="xs" label="录制 5 秒并导出 Trace" onClick={() => { void store.recordTrace(); }} />
+      </Row>
       <Show when={traceResult()}>
         {(result) => <Text style={{ fontSize: 11, color: theme().color.textMuted }}>{result()}</Text>}
       </Show>
@@ -152,16 +154,11 @@ export function PerformancePage() {
       </HostView>
       <Show when={current()} keyed>
         {(frame) => (
-          <HostView
-            style={{
-              gap: 1,
-              flex: 1,
-            }}
-          >
+          <ScrollArea style={{ flex: 1, minHeight: 0 }} contentProps={{ style: { gap: 1 } }}>
             <Show when={gpu()} keyed>
               {(timing) => (
                 <HostView>
-                  <Text>GPU 区间 {timing.frameSpanUs.toFixed(1)} μs · Pass 合计 {timing.passesSumUs.toFixed(1)} μs</Text>
+                  <Text style={{ fontSize: 11, color: theme().color.text }}>GPU 区间 {timing.frameSpanUs.toFixed(1)} μs · Pass 合计 {timing.passesSumUs.toFixed(1)} μs</Text>
                   <For each={timing.passes}>
                     {(pass) => (
                       <Text style={{ fontSize: 10, color: theme().color.text }}>
@@ -184,7 +181,7 @@ export function PerformancePage() {
                 </Text>
               )}
             </For>
-          </HostView>
+          </ScrollArea>
         )}
       </Show>
     </HostView>

@@ -10,7 +10,8 @@ import {
   registerTopLayer,
   type NodeHandle,
 } from "@impasto/solid-renderer";
-import { ScrollArea, Text, useTheme } from "@impasto/solid-ui";
+import { Button, Row, ScrollArea, Text, View, useTheme } from "@impasto/solid-ui";
+import { DismissableLayer, FocusTrap, Tabs } from "@impasto/solid-ui/primitives";
 import { HighlightLayer } from "./highlight.tsx";
 import { bannerError, highlights, store, traceRecording, unseenErrors } from "./store.ts";
 import { devtoolPages, type DevtoolPage } from "./registry.ts";
@@ -206,104 +207,42 @@ function Panel(props: { close(): void; page: () => string; selectPage(page: stri
   const pages = devtoolPages();
   const current = () => pages.find((entry) => entry.id === page()) ?? pages[0];
   return (
-    <HostStack
-      ref={(node) => {
-        if (node === null) return;
-        scene.setComponentStyle(node, {
-          gridTemplateColumns: "minmax(0, 1fr)",
-          gridTemplateRows: "minmax(0, 1fr)",
-        });
-      }}
-      style={{
-        width: "100%",
-        height: "100%",
-        flex: 1,
-        flexShrink: 1,
-        minWidth: 0,
-        minHeight: 0,
-      }}
-    >
-      <HostView onClick={() => props.close()}>
-        <HostView
+    <FocusTrap style={{ width: "100%", height: "100%", pointerEvents: "box-none" }}>
+      <DismissableLayer modal onDismiss={props.close} style={{
+        padding: 16, backgroundColor: theme().color.scrim,
+      }}>
+        <Tabs.Root value={page()} onValueChange={props.selectPage}
           style={{
-            width: "100%",
-            height: "100%",
-            flex: 1,
-            flexShrink: 1,
-            minWidth: 0,
-            minHeight: 0,
-            backgroundColor: theme().color.scrim,
-          }}
-        />
-      </HostView>
-      <HostView
-        style={{
-          padding: 24,
-        }}
-      >
-        <HostView
-          style={{
-            backgroundColor: theme().color.background,
-            borderRadius: 12,
-            flex: 1,
-          }}
-        >
-          <HostView
-            style={{
-              width: "100%",
-              height: "100%",
-              flex: 1,
-              flexShrink: 1,
-              minWidth: 0,
-              minHeight: 0,
-            }}
-          >
-            <HostView
-              style={{
-                flexDirection: "row",
-                gap: 4,
-              }}
-            >
+            flex: 1, minWidth: 0, minHeight: 0, pointerEvents: "opaque",
+            backgroundColor: theme().color.background, borderRadius: 12, padding: 8, gap: 8,
+          }}>
+          <Row style={{ gap: 4, alignItems: "flex-start", flexShrink: 0 }}>
+            <Tabs.List style={{ gap: 4, flex: 1, minWidth: 0, flexWrap: "wrap" }}>
               <For each={pages}>
                 {(entry: DevtoolPage) => (
-                  <HostView onClick={() => props.selectPage(entry.id)} focusable>
-                    <HostView
-                      style={{
-                        backgroundColor:
-                          page() === entry.id
-                            ? theme().color.primary
-                            : theme().color.surface,
-                        borderRadius: 6,
-                      }}
-                    >
-                      <HostView
-                        style={{
-                          padding: 6,
-                        }}
-                      >
-                        <Text
-                          style={{
-                            fontSize: 11,
-                            color: theme().color.text,
-                          }}
-                        >
-                          {entry.title}
-                        </Text>
-                      </HostView>
-                    </HostView>
-                  </HostView>
+                  <Tabs.Trigger value={entry.id} accessibilityLabel={entry.title} style={{
+                    padding: 6, borderRadius: 6, backgroundColor: theme().color.surface,
+                    _selected: { backgroundColor: theme().color.primary },
+                  }}>
+                    <Text style={{ fontSize: 11,
+                      color: page() === entry.id ? theme().color.onPrimary : theme().color.text }}>
+                      {entry.title}
+                    </Text>
+                  </Tabs.Trigger>
                 )}
               </For>
-            </HostView>
-            <Show when={current()} keyed>
-              {(entry) => (
-                <ScrollArea axis="vertical">{entry.render()}</ScrollArea>
-              )}
-            </Show>
-          </HostView>
-        </HostView>
-      </HostView>
-    </HostStack>
+            </Tabs.List>
+            <Button variant="ghost" size="xs" label="×" accessibilityLabel="关闭调试面板"
+              onClick={props.close} style={{ flexShrink: 0 }} />
+          </Row>
+          <Show when={current()} keyed>
+            {(entry) => entry.id === "errors" || entry.id === "inspector" || entry.id === "performance"
+              ? <View style={{ flex: 1, minHeight: 0 }}>{entry.render()}</View>
+              : <ScrollArea style={{ flex: 1, minHeight: 0 }}>{entry.render()}</ScrollArea>}
+          </Show>
+        </Tabs.Root>
+      </DismissableLayer>
+    </FocusTrap>
   );
 }
 
@@ -343,7 +282,7 @@ export function DevtoolsLayer(props: { launcher?: boolean } = {}): NodeHandle {
       </Show>
     </HostStack>
   );
-  scene.debugSetOwned?.(root, true);
+  markDevtoolsRoot(root);
   return root;
 }
 

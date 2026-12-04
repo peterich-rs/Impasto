@@ -1,7 +1,7 @@
 import { View as HostView } from "@impasto/solid-renderer/host";
 /** Inspector page: tree snapshot plus pointer probe with breadcrumbs. */
 import { createSignal, For, Show } from "solid-js";
-import { Text, useTheme } from "@impasto/solid-ui";
+import { Button, Row, ScrollArea, Text, useTheme } from "@impasto/solid-ui";
 import {
   scene,
   onCleanup,
@@ -50,7 +50,10 @@ export function InspectorPage() {
   const [selected, setSelected] = createSignal<number | null>(null);
   const [probing, setProbing] = createSignal(false);
   const [chain, setChain] = createSignal<string>("");
+  let stopProbeFrame: (() => void) | undefined;
   const stopProbe = () => {
+    stopProbeFrame?.();
+    stopProbeFrame = undefined;
     if (probing()) {
       scene.debugSetPointerTrace?.(false, false);
       setProbing(false);
@@ -58,7 +61,7 @@ export function InspectorPage() {
   };
   onCleanup(stopProbe);
   const refresh = () => {
-    const text = scene.debugSnapshot?.() ?? "null";
+    const text = scene.debugSnapshot?.(300) ?? "null";
     try {
       const parsed = JSON.parse(text) as {
         root: SnapshotNode | null;
@@ -70,9 +73,10 @@ export function InspectorPage() {
       setRows([]);
     }
   };
+  refresh();
   const boxOf = (id: number, color: string) => {
     try {
-      const rect = scene.rect(id);
+      const rect = scene.sceneRect(id);
       if (!rect) {
         return;
       }
@@ -93,7 +97,7 @@ export function InspectorPage() {
     scene.debugSetPointerTrace?.(true, true);
     setProbing(true);
     setChain("");
-    const stop = onFrame(() => {
+    stopProbeFrame = onFrame(() => {
       const last = scene.debugLastPointer?.() ?? "null";
       if (typeof last !== "string") {
         return;
@@ -125,7 +129,7 @@ export function InspectorPage() {
       }
       requestFrame();
     });
-    onCleanup(stop);
+    requestFrame();
   };
   const current = () =>
     rows().find((row) => row.node.id === selected()) ?? null;
@@ -140,66 +144,11 @@ export function InspectorPage() {
         minHeight: 0,
       }}
     >
-      <HostView
-        style={{
-          flexDirection: "row",
-          gap: 8,
-        }}
-      >
-        <HostView onClick={refresh} focusable>
-          <HostView
-            style={{
-              backgroundColor: theme().color.primary,
-              borderRadius: 6,
-            }}
-          >
-            <HostView
-              style={{
-                padding: 6,
-              }}
-            >
-              <Text
-                style={{
-                  fontSize: 11,
-                  color: theme().color.onPrimary,
-                }}
-              >
-                树
-              </Text>
-            </HostView>
-          </HostView>
-        </HostView>
-        <HostView
-          onClick={() => (probing() ? stopProbe() : startProbe())}
-          focusable
-        >
-          <HostView
-            style={{
-              backgroundColor: probing()
-                ? theme().color.danger
-                : theme().color.surface,
-              borderRadius: 6,
-            }}
-          >
-            <HostView
-              style={{
-                padding: 6,
-              }}
-            >
-              <Text
-                style={{
-                  fontSize: 11,
-                  color: probing()
-                    ? theme().color.onPrimary
-                    : theme().color.text,
-                }}
-              >
-                {probing() ? "点屏幕…" : "选点"}
-              </Text>
-            </HostView>
-          </HostView>
-        </HostView>
-      </HostView>
+      <Row style={{ gap: 8, flexShrink: 0 }}>
+        <Button size="xs" label="树" onClick={refresh} />
+        <Button size="xs" label={probing() ? "点屏幕…" : "选点"}
+          active={probing()} onClick={() => probing() ? stopProbe() : startProbe()} />
+      </Row>
       <Show when={chain() !== ""}>
         <Text
           style={{
@@ -210,12 +159,7 @@ export function InspectorPage() {
           {chain()}
         </Text>
       </Show>
-      <HostView
-        style={{
-          gap: 1,
-          flex: 1,
-        }}
-      >
+      <ScrollArea style={{ flex: 1, minHeight: 0 }} contentProps={{ style: { gap: 1 } }}>
         <For each={rows().slice(0, 200)}>
           {(row) => (
             <HostView
@@ -256,7 +200,7 @@ export function InspectorPage() {
             </HostView>
           )}
         </For>
-      </HostView>
+      </ScrollArea>
       <Show when={current() !== null}>
         <Text
           style={{
