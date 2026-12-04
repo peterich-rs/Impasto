@@ -897,6 +897,11 @@ impl Tree {
         Ok(self.node(id)?.first_child)
     }
 
+    #[cfg(all(test, feature = "gallery-tests"))]
+    pub(crate) fn live_node_count(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.node.is_some()).count()
+    }
+
     pub fn next_sibling(&self, id: NodeId) -> Result<Option<NodeId>, Error> {
         Ok(self.node(id)?.next)
     }

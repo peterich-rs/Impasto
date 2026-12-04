@@ -923,3 +923,55 @@ fn stocks_phone_reopens_during_exit_without_leaving_a_detail() {
         texts(&landed).iter().take(20).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn repeated_stock_navigation_releases_reactive_nodes_and_quickjs_heap() {
+    let framework = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let source = bundler::bundle(bundler::BundleOptions {
+        entry: framework.join("examples/gallery-solid/tools/fixtures/paused-quotes.ts"),
+        root: framework.clone(),
+        framework,
+        ..Default::default()
+    })
+    .expect("bundle paused market fixture")
+    .code;
+    let mut session = open_gallery_source(&source).expect("open paused market");
+    session.metrics(&phone());
+    let mut time = 0.;
+    let home = wait_for_text(session.as_mut(), &mut time, "腾讯控股");
+    let (x, y) = text_spot(&home, "腾讯控股");
+
+    let mut round_trip = |session: &mut JsSession| {
+        click(session, x, y);
+        wait_for_text(session, &mut time, "价格区间");
+        click_label(session, "返回");
+        for _ in 0..60 {
+            time += 16.0;
+            session.frame(session::FrameTime::at(time));
+            let faults = session.take_faults();
+            assert!(faults.is_empty(), "{faults:?}");
+        }
+    };
+    round_trip(session.as_mut());
+    let before = session
+        .run_js_gc()
+        .expect("initial garbage collection")
+        .after;
+    let counts_before = session.test_live_counts();
+    for _ in 0..24 {
+        round_trip(session.as_mut());
+    }
+    let after = session.run_js_gc().expect("final garbage collection").after;
+    let counts_after = session.test_live_counts();
+    eprintln!(
+        "Gallery 24 stock round trips at paused market: malloc {} -> {} bytes, live {} -> {} bytes, graph/scene {counts_before:?} -> {counts_after:?}",
+        before.malloc_size, after.malloc_size, before.memory_used_size, after.memory_used_size,
+    );
+    assert_eq!(counts_after, counts_before);
+    assert!(
+        after.malloc_size <= before.malloc_size + (512 << 10),
+        "heap grew from {} to {} bytes",
+        before.malloc_size,
+        after.malloc_size,
+    );
+}

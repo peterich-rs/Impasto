@@ -688,3 +688,46 @@ fn sampler_configuration_caps_entries_and_labels_script_turn()
     );
     Ok(())
 }
+
+#[test]
+fn bounded_heap_clamps_automatic_gc_threshold_across_cycles()
+-> Result<(), Box<dyn std::error::Error>> {
+    use javascript::runtime::{Runtime, RuntimeLimits};
+
+    let mut runtime = Runtime::builder()
+        .limits(RuntimeLimits {
+            heap_bytes: 8 << 20,
+            eval_budget_ms: 5_000,
+            callback_budget_ms: 5_000,
+            ..RuntimeLimits::default()
+        })
+        .build()?;
+    // Retain ~5.6 MiB so 1.5x auto-GC threshold would exceed the 8 MiB limit if unclamped.
+    runtime.eval_script(
+        "globalThis.held = Array.from({ length: 1020 }, () => new Uint8Array(4096));",
+        "hold.js",
+    )?;
+    let retained = runtime.memory_detail().expect("open runtime").malloc_size;
+    assert!(
+        (5_400_000..7_000_000).contains(&retained),
+        "unexpected retained malloc_size: {retained}"
+    );
+    for round in 0..24 {
+        runtime.eval_script(
+            &format!(
+                "(() => {{
+                    let prev = null;
+                    for (let i = 0; i < 400; i++) {{
+                        const a = {{ buf: new Uint8Array(2048), peer: null }};
+                        const b = {{ ref: a }};
+                        a.peer = b;
+                        prev = a;
+                    }}
+                    globalThis.lastRound = {round};
+                }})();"
+            ),
+            "cycles.js",
+        )?;
+    }
+    Ok(())
+}

@@ -364,6 +364,15 @@ impl JsSession {
         inner.tree.borrow().picture_writes()
     }
 
+    #[cfg(all(test, feature = "gallery-tests"))]
+    pub(super) fn test_live_counts(&self) -> (u64, usize) {
+        let inner = &self.inner;
+        (
+            inner.graph.node_count(),
+            inner.tree.borrow().live_node_count(),
+        )
+    }
+
     pub fn semantics(&mut self) -> Option<crate::semantics::SemanticsUpdate> {
         let inner = &self.inner;
         inner.tree.borrow().semantics()
@@ -447,14 +456,10 @@ impl Session for JsSession {
     }
 
     fn finish_platform_handoff(&mut self) {
-        self.vm
-            .host
-            .runtime
-            .finish_migration(&javascript::runtime::RuntimeLimits {
-                eval_budget_ms: 500,
-                callback_budget_ms: 32,
-                ..Default::default()
-            });
+        self.vm.host.runtime.finish_migration(&execution_limits(
+            crate::session::ScriptExecution::PlatformUi,
+            false,
+        ));
     }
 
     fn register_shader_program(
@@ -1906,6 +1911,11 @@ impl Session for JsSession {
         if let Err(error) = self.vm.host.memory_pressure() {
             self.note_script_error(error);
         }
+        if let Err(error) = self.run_reactive() {
+            self.note_script_error(error);
+        }
+        sweep_detached(&self.vm.host);
+        let _ = self.vm.host.runtime.run_gc();
     }
 
     fn lifecycle(&mut self, event: crate::session::Lifecycle) {
