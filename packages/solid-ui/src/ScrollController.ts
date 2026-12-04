@@ -88,8 +88,9 @@ function wrapScroll(native: ScrollDriver): ScrollController {
   function syncOffsets(): void {
     const next = offsetListeners.size === 0 ? 0 : viewport();
     if (next === observed) return;
-    if (observed !== 0) scene.observeScrollOffset(observed);
+    const previous = observed;
     observed = next;
+    if (previous !== 0) scene.observeScrollOffset(previous, undefined);
     if (next !== 0) {
       scene.observeScrollOffset(next, (x, y) => controller.noteOffset({ x, y }));
     }

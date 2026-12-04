@@ -7,6 +7,7 @@ import { bindImage } from "./image.ts";
 import {
   bindFrames,
   bindLayouts,
+  bindLayoutScheduler,
   onFrame,
   onLayout as listenLayout,
 } from "./frames.ts";
@@ -387,6 +388,8 @@ export function boot(component: () => Node) {
   overlayId = overlay;
   // The shell flushes the graph around these listeners. They only write signals.
   bindFrames((callback) => scene.onFrame(callback));
+  const scheduleLayoutSync = scene.scheduleLayoutSync;
+  if (typeof scheduleLayoutSync === "function") bindLayoutScheduler(scheduleLayoutSync);
   bindLayouts((callback, nodes) => scene.onLayout(callback, nodes));
   if (typeof scene.onScrollState === "function") {
     scene.onScrollState((node, phase, vx, vy, ox, oy) => {

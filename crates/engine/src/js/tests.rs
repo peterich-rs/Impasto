@@ -4691,10 +4691,6 @@ fn debug_update_checks_the_candidate_first_frame_before_replacing_the_program() 
     );
 }
 
-#[cfg(feature = "gallery-tests")]
-#[path = "../../../../examples/gallery-solid/tools/engine_tests.rs"]
-mod gallery_tests;
-
 const FRAME_REPLAY: &str = include_str!("../../../testing/fixtures/frame-replay.js");
 
 #[test]
@@ -4957,3 +4953,90 @@ setTimeout(() => binding.release(), 75);
         .map_or(layers.tracks.as_ref(), |scene| &scene.tracks);
     assert_eq!(session.compositor_eligibility(tracks), Ok(()));
 }
+
+#[test]
+fn compiled_scene_batches_layout_bridge_registration_and_cleanup() {
+    let source = super::fixture_bundle("layout-bridge.tsx");
+    let bytes = super::compile(&source, "layout-bridge.js", true).expect("compile module");
+    let lines = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let output = std::rc::Rc::clone(&lines);
+    let mut session = super::open_compiled(
+        &bytes,
+        "layout-bridge.bin",
+        crate::text::MonoShaper::default(),
+        Box::new(move |_, line| output.borrow_mut().push(line.to_owned())),
+        ModuleConfig::disconnected(),
+    )
+    .expect("load bytecode");
+    session.metrics(&metrics());
+    for time in [0.0, 16.0, 32.0, 48.0, 64.0, 80.0] {
+        session.frame(session::FrameTime::at(time));
+        let faults = session.take_faults();
+        if (time - 48.0).abs() < f64::EPSILON {
+            assert_eq!(faults.len(), 1, "expected commit failure fault: {faults:?}");
+        } else {
+            assert!(faults.is_empty(), "{faults:?}");
+        }
+    }
+    assert!(
+        lines
+            .borrow()
+            .iter()
+            .any(|line| line == "layout bridge verified"),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn scene_scroll_observer_unsubscribes_stale_handles_and_probe_uses_xy() {
+    let source = r#"
+        import { scene } from "scene";
+        const root = scene.createElement("view");
+        const scroll = scene.createElement("scroll");
+        scene.append(root, scroll);
+        scene.observeScrollOffset(scroll, () => {});
+        scene.observeScrollOffset(scroll);
+        scene.observeScrollOffset(scroll, () => {});
+        scene.remove(root, scroll);
+        scene.observeScrollOffset(scroll, undefined);
+        const point = JSON.parse(scene.debugProbe(12.5, 48.25)).point;
+        if (point.x !== 12.5 || point.y !== 48.25) throw new Error(JSON.stringify(point));
+
+        const countNodes = (node) => !node ? 0 : 1 + node.children.reduce((acc, c) => acc + countNodes(c), 0);
+        const childA = scene.createElement("view");
+        const childB = scene.createElement("view");
+        scene.append(root, childA);
+        scene.append(root, childB);
+        if (JSON.parse(scene.debugSnapshot(0)).root !== null) {
+            throw new Error("limit 0 must return null root");
+        }
+        const one = JSON.parse(scene.debugSnapshot(1));
+        if (countNodes(one.root) !== 1 || one.root.children.length !== 0) {
+            throw new Error("limit 1 mismatch: " + JSON.stringify(one));
+        }
+        const two = JSON.parse(scene.debugSnapshot(2));
+        if (countNodes(two.root) !== 2) {
+            throw new Error("limit 2 mismatch: " + JSON.stringify(two));
+        }
+        const full = JSON.parse(scene.debugSnapshot());
+        if (countNodes(full.root) !== 3) {
+            throw new Error("full snapshot mismatch: " + JSON.stringify(full));
+        }
+        for (const bad of [-1, 1.5, NaN, Infinity, "2"]) {
+            let threw = false;
+            try { scene.debugSnapshot(bad); } catch (e) { threw = e instanceof TypeError; }
+            if (!threw) throw new Error("expected TypeError for " + String(bad));
+        }
+    "#;
+    let session = open(
+        source,
+        "debug-bindings.js",
+        crate::text::MonoShaper::default(),
+        no_log(),
+    );
+    assert!(session.is_ok(), "{:?}", session.err());
+}
+
+#[cfg(feature = "gallery-tests")]
+#[path = "../../../../examples/gallery-solid/tools/engine_tests.rs"]
+mod gallery_tests;

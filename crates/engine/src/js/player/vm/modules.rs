@@ -58,6 +58,7 @@ const SCENE_ADAPTER_NAMES: &[&str] = &[
     "patchScalarStyle",
     "queueText",
     "queueClass",
+    "scheduleLayoutSync",
     "queueInlineStyle",
     "queueScalarStyle",
     "defineClass",

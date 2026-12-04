@@ -492,7 +492,8 @@ export interface SceneModule {
   log(level: string, message: string): void;
   /** Overflow report JSON. Present when the scene linked the debug bindings. */
   debugLayoutIssues(): string | null;
-  debugSnapshot(): string | null;
+  debugSnapshot(maxNodes?: number): string | null;
+  scheduleLayoutSync?(flush: () => void): void;
   debugProbe(x: number, y: number): string | null;
   debugLastPointer(): string | null;
   debugSetScan(on: boolean): void;

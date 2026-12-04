@@ -56,6 +56,7 @@
   // Any synchronous scene operation drains them before accessing the tree.
   var batch = null;
   var last = null;
+  var pendingLayoutSync = null;
   var commit = core._commitMutations;
   function flush() {
     if (!batch || !batch.length) return;
@@ -84,8 +85,35 @@
     last = new Map();
   };
   core._endMutationBatch = function () {
-    try { flush(); }
-    finally { batch = last = null; }
+    try {
+      flush();
+      while (pendingLayoutSync) {
+        var sync = pendingLayoutSync;
+        pendingLayoutSync = null;
+        try {
+          sync();
+        } catch (error) {
+          if (!pendingLayoutSync) pendingLayoutSync = sync;
+          throw error;
+        }
+      }
+      flush();
+    } finally {
+      batch = last = null;
+    }
+  };
+  core.scheduleLayoutSync = function (fn) {
+    if (batch === null) {
+      pendingLayoutSync = null;
+      try {
+        fn();
+      } catch (error) {
+        if (!pendingLayoutSync) pendingLayoutSync = fn;
+        throw error;
+      }
+      return;
+    }
+    pendingLayoutSync = fn;
   };
   core._wrapRenderer = function (fn) {
     return function (...args) {
@@ -95,7 +123,7 @@
   };
   for (const name of Object.keys(core)) {
     if (name === "Path2D" || name === "_reactiveCall" || name === "_isNode" || name === "_commitMutations"
-      || name === "_beginMutationBatch" || name === "_endMutationBatch" || name === "_wrapRenderer") continue;
+      || name === "scheduleLayoutSync" || name === "_beginMutationBatch" || name === "_endMutationBatch" || name === "_wrapRenderer") continue;
     core[name] = core._wrapRenderer(core[name]);
   }
   core.queueText = function (node, value) {
