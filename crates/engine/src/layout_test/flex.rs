@@ -377,3 +377,31 @@ fn a_row_end_cross_axis_pins_a_short_child() -> Result<(), crate::Error> {
     assert!((stretched.h - 40.0).abs() < 0.5, "h={}", stretched.h);
     Ok(())
 }
+
+#[test]
+fn overflowing_nested_columns_remeasure_wrapped_text_at_final_cross_width()
+-> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    tree.set_viewport(0., 0., 80., 300.)?;
+    tree.trace_text_probes(true);
+    let root = tree.column(0.)?;
+    let mut parent = root;
+    for _ in 0..6 {
+        let column = tree.column(0.)?;
+        tree.add_child(parent, column)?;
+        parent = column;
+    }
+    let wide = tree.sized(120., 10.)?;
+    let text = tree.text("a few words that fit one line", 10., [0, 0, 0, 255])?;
+    let tail = tree.sized(10., 10.)?;
+    for child in [wide, text, tail] {
+        tree.add_child(parent, child)?;
+    }
+    tree.layout()?;
+    let label = tree.rect(text)?;
+    assert_eq!(label.w, 120.);
+    assert_eq!(tree.rect(tail)?.y, label.y + label.h);
+    let trace = tree.take_layout_trace();
+    assert!(trace.text_probes.queries <= 24, "{:?}", trace.text_probes);
+    Ok(())
+}

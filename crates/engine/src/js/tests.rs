@@ -5040,3 +5040,198 @@ fn scene_scroll_observer_unsubscribes_stale_handles_and_probe_uses_xy() {
 #[cfg(feature = "gallery-tests")]
 #[path = "../../../../examples/gallery-solid/tools/engine_tests.rs"]
 mod gallery_tests;
+
+#[test]
+fn reactive_exports_report_runaway_flushes_as_recoverable_range_errors() {
+    let source = r##"
+        import * as graph from "#reactive";
+        import {batch, createSignal, createRoot, createTrackedEffect} from "reactive";
+        for (const flush of [
+            () => graph.runUpdates(),
+            () => batch(() => {}),
+        ]) {
+            let iterations = 0;
+            const [sibRead, sibWrite] = createSignal(0);
+            let sibSeen = 0;
+            const dispose = createRoot(dispose => {
+                const [read, write] = createSignal(0);
+                createTrackedEffect(() => {
+                    iterations++;
+                    write(read() + 1);
+                });
+                createTrackedEffect(() => {
+                    sibSeen = sibRead();
+                });
+                return dispose;
+            });
+            sibWrite(42);
+            try {
+                flush();
+                throw new Error("missing execution limit");
+            } catch (error) {
+                if (!(error instanceof RangeError) || error.message !== "reactive flush exceeded execution limit") throw error;
+            }
+            if (iterations !== 100) throw new Error("wrong execution count: " + iterations);
+            if (sibSeen !== 42) throw new Error("independent sibling dropped in cycle flush: " + sibSeen);
+            graph.runUpdates();
+            if (iterations !== 100) throw new Error("runaway effect ran again");
+            dispose();
+        }
+        const [read, write] = createSignal(0);
+        let independent;
+        createTrackedEffect(() => { independent = read(); });
+        batch(() => write(7));
+        if (independent !== 7) throw new Error("independent effect did not run");
+    "##;
+    open(
+        source,
+        "flush-limit.js",
+        crate::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("recoverable execution limit");
+}
+
+#[test]
+fn thrown_render_effect_recovers_without_reusing_a_disposed_owner() {
+    let source = r##"
+        import * as graph from "#reactive";
+        import {catchError, createRoot, createSignal, createRenderEffect, onCleanup} from "reactive";
+        const [read, write] = createSignal(0);
+        const seen = [];
+        createRoot(dispose => {
+            catchError(() => {
+                createRenderEffect(read, value => {
+                    seen.push(value);
+                    if (value === 0) throw new Error("first call failed");
+                    if (value === 1) onCleanup(dispose);
+                });
+            }, failure => seen.push(failure.message));
+        });
+        write(1);
+        graph.runUpdates();
+        write(2);
+        graph.runUpdates();
+        if (JSON.stringify(seen) !== '[0,"first call failed",1]') {
+            throw new Error("unexpected effect executions: " + JSON.stringify(seen));
+        }
+    "##;
+    open(
+        source,
+        "effect-recovery.js",
+        crate::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("effect recovered and its cleanup prevented a dead callback");
+}
+
+#[test]
+fn session_reports_a_runaway_update_once() {
+    let source = r#"
+        import {createElement, onFrame} from "scene";
+        createElement("view");
+        import {createSignal, createTrackedEffect} from "reactive";
+        const [read, write] = createSignal(0);
+        createTrackedEffect(() => {
+            const value = read();
+            if (value > 0) write(value + 1);
+        });
+        onFrame(() => {
+            onFrame();
+            write(1);
+        });
+    "#;
+    let mut session = open(
+        source,
+        "frame-flush-limit.js",
+        crate::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("open frame fixture");
+    session.metrics(&metrics());
+    session.frame(session::FrameTime::at(0.));
+    let faults = session.take_faults();
+    assert!(
+        faults.iter().any(|fault| fault.source == "reactive"
+            && fault
+                .message
+                .contains("reactive flush exceeded execution limit")),
+        "{faults:?}",
+    );
+    session.frame(session::FrameTime::at(16.));
+    let faults = session.take_faults();
+    assert!(faults.is_empty(), "{faults:?}");
+}
+
+#[test]
+fn post_layout_container_query_hiding_dragged_scroller_settles_drag_end_in_same_frame() {
+    let source = r##"
+        import * as core from "scene";
+        import { createSignal } from "reactive";
+
+        const [wide, setWide] = createSignal(false);
+        const [ended, setEnded] = createSignal(false);
+
+        const root = core.createElement("view", {
+            style: { width: "100%", height: "100%" },
+        });
+        const container = core.createElement("view", {
+            style: { width: 300, height: 200, containerType: "inline-size", flexDirection: "column" },
+        });
+        const scroll = core.createElement("scroll", {
+            class: "@md:hidden",
+            style: { width: 120, height: 80 },
+        });
+        const tall = core.createElement("view", {
+            style: { width: 100, height: 400 },
+        });
+        core.append(scroll, tall);
+        const status = core.createElement("text", {
+            value: "idle",
+            style: { width: 220, height: 16, fontSize: 16, color: [0, 0, 0, 255] },
+        });
+        const marker = core.createElement("text", {
+            value: "below",
+            style: { fontSize: 16, color: [0, 0, 0, 255] },
+        });
+        core.append(container, scroll);
+        core.append(container, status);
+        core.append(container, marker);
+        core.append(root, container);
+
+        core.onDragBegin(scroll, () => {
+            setWide(true);
+            core.patchStyle(container, { width: 800 });
+        });
+        core.onDragEnd(scroll, () => {
+            setEnded(true);
+            core.setText(status, "ended-after-hide");
+            core.patchStyle(status, { height: 64 });
+        });
+    "##;
+    let mut session = open(
+        source,
+        "post-layout-drag-end.js",
+        crate::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("open post-layout drag end fixture");
+    session.metrics(&metrics());
+    session.frame(session::FrameTime::at(0.0));
+
+    // Start dragging inside the scroller; DragBegin schedules widening the container
+    // so layout()'s post-layout container query hides `scroll` and emits DragEnd.
+    session.pointer(PointerEvent::new(Phase::Down, 40.0, 30.0, 0.0));
+    session.pointer(PointerEvent::new(Phase::Move, 40.0, 10.0, 16.0));
+    let frame = session.frame(session::FrameTime::at(16.0));
+    assert!(
+        texts(&frame).contains(&"ended-after-hide".to_owned()),
+        "expected DragEnd emitted by post-layout container query to settle in same frame: {:?}",
+        texts(&frame)
+    );
+    let (_, marker_y) = text_spot(&frame, "below");
+    assert!(
+        marker_y >= 64.0,
+        "expected DragEnd layout mutation on `status` to shift `below` in the same frame, got marker_y={marker_y}"
+    );
+}

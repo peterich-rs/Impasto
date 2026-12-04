@@ -275,6 +275,21 @@ pub struct JsSession {
     gesture_clock_offset_ms: f64,
 }
 
+struct BatchGuard<'a>(&'a reactive::Graph);
+
+impl<'a> BatchGuard<'a> {
+    fn new(graph: &'a reactive::Graph) -> Self {
+        graph.push_batch();
+        Self(graph)
+    }
+}
+
+impl Drop for BatchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.pop_batch_without_flush();
+    }
+}
+
 impl JsSession {
     pub fn open(
         script: &str,
@@ -388,6 +403,84 @@ impl JsSession {
     }
 
     /// Flush pending graph updates at a frame boundary.
+    fn settle_styles_and_layout(
+        &mut self,
+        style_flush_ms: &mut f64,
+        span: &'static str,
+    ) -> Result<bool, String> {
+        const MAX_SETTLE_PASSES: usize = 4;
+        let vm_host = Rc::clone(&self.vm.host);
+        let host = &*vm_host;
+        let inner = host.inner();
+        let mut laid_out = false;
+        for _ in 0..MAX_SETTLE_PASSES {
+            let style_notices = {
+                let _trace =
+                    tracing::debug_span!(target: "impasto::layout", "styles", stage = span)
+                        .entered();
+                let mut tree = inner.tree.borrow_mut();
+                measure(style_flush_ms, || {
+                    drain_fonts(inner, &mut tree);
+                    tree.flush_styles()
+                })
+                .map_err(|error| error.to_string())?;
+                tree.take_style_gestures()
+            };
+            if !style_notices.is_empty() {
+                if let Err(message) = dispatch_gestures(host, style_notices) {
+                    self.note_script_error(message);
+                }
+                if let Err(message) = self.run_reactive() {
+                    self.note_script_error(message);
+                }
+                continue;
+            }
+            let post_layout_notices = {
+                let mut tree = inner.tree.borrow_mut();
+                if !tree.needs_layout() {
+                    return Ok(laid_out);
+                }
+                let _trace = tracing::debug_span!(
+                    target: "impasto::layout",
+                    "layout_settle",
+                    stage = span
+                )
+                .entered();
+                tree.layout().map_err(|error| error.to_string())?;
+                laid_out = true;
+                tree.take_style_gestures()
+            };
+            if post_layout_notices.is_empty() {
+                return Ok(laid_out);
+            }
+            if let Err(message) = dispatch_gestures(host, post_layout_notices) {
+                self.note_script_error(message);
+            }
+            if let Err(message) = self.run_reactive() {
+                self.note_script_error(message);
+            }
+        }
+        let mut tree = inner.tree.borrow_mut();
+        measure(style_flush_ms, || {
+            drain_fonts(inner, &mut tree);
+            tree.flush_styles()
+        })
+        .map_err(|error| error.to_string())?;
+        let _ = tree.take_style_gestures();
+        if tree.needs_layout() {
+            let _trace = tracing::debug_span!(
+                target: "impasto::layout",
+                "layout_settle",
+                stage = span
+            )
+            .entered();
+            tree.layout().map_err(|error| error.to_string())?;
+            laid_out = true;
+            let _ = tree.take_style_gestures();
+        }
+        Ok(laid_out)
+    }
+
     fn run_reactive(&mut self) -> Result<(), String> {
         let inner = &self.inner;
         if !inner.graph.has_updates() {
@@ -1290,72 +1383,41 @@ impl Session for JsSession {
             let mut style_flush_ms = 0.0;
             let mut layout_cb_sync_ms = 0.0;
             drop(script_trace);
-            let style_trace = tracing::debug_span!(target: "impasto::layout", "styles").entered();
-            let mut tree = inner.tree.borrow_mut();
-            if let Err(error) = measure(&mut style_flush_ms, || {
-                drain_fonts(inner, &mut tree);
-                tree.flush_styles()
-            }) {
-                let message = error.to_string();
-                drop(tree);
+            let before_layout = self.layout_notified_epoch;
+            if let Err(message) = self.settle_styles_and_layout(&mut style_flush_ms, "layout") {
                 return self.hold_layout(message);
             }
-            let style_notices = tree.take_style_gestures();
-            drop(tree);
-            if let Err(message) = dispatch_gestures(host, style_notices) {
-                self.note_script_error(message);
-            }
-            drop(style_trace);
-            let mut tree = inner.tree.borrow_mut();
-            let before_layout = self.layout_notified_epoch;
-            if tree.needs_layout() {
-                let _trace = tracing::debug_span!(target: "impasto::layout", "layout").entered();
-                if let Err(error) = tree.layout() {
-                    let message = error.to_string();
-                    drop(tree);
-                    return self.hold_layout(message);
-                }
-            }
-            drop(tree);
             inner.tree.borrow_mut().sync_scroll_offsets();
             let driver_trace =
                 tracing::debug_span!(target: "impasto::layout", "list_driver").entered();
             let driver_started = std::time::Instant::now();
             let sync_before = inner.marks.sync_layout_ms.get();
             let mut list_ops = 0_u32;
-            for event in driver::collect_driver_tick(inner) {
-                let _trace =
-                    matches!(event, crate::tree::list::DriverEvent::ListOp { .. }).then(|| {
-                        list_ops = list_ops.saturating_add(1);
-                        tracing::trace_span!(target: "impasto::layout", "list_op").entered()
-                    });
-                if let Err(message) = host.driver(&event) {
-                    self.note_script_error(message);
+            let driver_events = driver::collect_driver_tick(inner);
+            if !driver_events.is_empty() {
+                let batch = BatchGuard::new(&inner.graph);
+                for event in driver_events {
+                    let _trace = matches!(event, crate::tree::list::DriverEvent::ListOp { .. })
+                        .then(|| {
+                            list_ops = list_ops.saturating_add(1);
+                            tracing::trace_span!(target: "impasto::layout", "list_op").entered()
+                        });
+                    if let Err(message) = host.driver(&event) {
+                        self.note_script_error(message);
+                    }
+                }
+                drop(batch);
+                if let Err(message) = self.run_reactive() {
+                    return self.hold_frame(message);
                 }
             }
             let mut driver_ms =
                 elapsed_ms(driver_started) - (inner.marks.sync_layout_ms.get() - sync_before);
             drop(driver_trace);
+            if let Err(message) =
+                self.settle_styles_and_layout(&mut style_flush_ms, "layout_after_drivers")
             {
-                let mut tree = inner.tree.borrow_mut();
-                if let Err(error) = measure(&mut style_flush_ms, || {
-                    drain_fonts(inner, &mut tree);
-                    tree.flush_styles()
-                }) {
-                    let message = error.to_string();
-                    drop(tree);
-                    return self.hold_layout(message);
-                }
-                if tree.needs_layout() {
-                    let _trace =
-                        tracing::debug_span!(target: "impasto::layout", "layout_after_drivers")
-                            .entered();
-                    if let Err(error) = tree.layout() {
-                        let message = error.to_string();
-                        drop(tree);
-                        return self.hold_layout(message);
-                    }
-                }
+                return self.hold_layout(message);
             }
             let layout_epoch = || {
                 let tree = inner.tree.borrow();
@@ -1385,26 +1447,11 @@ impl Session for JsSession {
                 layout_cb_ms = elapsed_ms(callback_started);
                 layout_cb_sync_ms += inner.marks.sync_layout_ms.get() - sync_before;
             }
-            let mut tree = inner.tree.borrow_mut();
-            if let Err(error) = measure(&mut style_flush_ms, || {
-                drain_fonts(inner, &mut tree);
-                tree.flush_styles()
-            }) {
-                let message = error.to_string();
-                drop(tree);
+            if let Err(message) =
+                self.settle_styles_and_layout(&mut style_flush_ms, "layout_after_callbacks")
+            {
                 return self.hold_layout(message);
             }
-            if tree.needs_layout() {
-                let _trace =
-                    tracing::debug_span!(target: "impasto::layout", "layout_after_callbacks")
-                        .entered();
-                if let Err(error) = tree.layout() {
-                    let message = error.to_string();
-                    drop(tree);
-                    return self.hold_layout(message);
-                }
-            }
-            drop(tree);
             let driver_started = std::time::Instant::now();
             let sync_before = inner.marks.sync_layout_ms.get();
             let thresholds = inner.tree.borrow_mut().update_scroll_thresholds();
@@ -1421,17 +1468,10 @@ impl Session for JsSession {
                 }
                 driver_ms +=
                     elapsed_ms(driver_started) - (inner.marks.sync_layout_ms.get() - sync_before);
-                let mut tree = inner.tree.borrow_mut();
-                let layout = measure(&mut style_flush_ms, || tree.flush_styles()).and_then(|()| {
-                    if tree.needs_layout() {
-                        tree.layout().map(|()| true)
-                    } else {
-                        Ok(false)
-                    }
-                });
-                drop(tree);
+                let layout =
+                    self.settle_styles_and_layout(&mut style_flush_ms, "layout_after_thresholds");
                 match layout {
-                    Err(error) => return self.hold_layout(error.to_string()),
+                    Err(message) => return self.hold_layout(message),
                     Ok(true) if !sent_layout && layout_due() => {
                         let started = std::time::Instant::now();
                         let sync_before = inner.marks.sync_layout_ms.get();
@@ -1440,12 +1480,9 @@ impl Session for JsSession {
                         }
                         layout_cb_ms += elapsed_ms(started);
                         layout_cb_sync_ms += inner.marks.sync_layout_ms.get() - sync_before;
-                        let mut tree = inner.tree.borrow_mut();
-                        if tree.needs_layout()
-                            && let Err(error) = tree.layout()
+                        if let Err(message) = self
+                            .settle_styles_and_layout(&mut style_flush_ms, "layout_after_callbacks")
                         {
-                            let message = error.to_string();
-                            drop(tree);
                             return self.hold_layout(message);
                         }
                     }
@@ -1468,17 +1505,17 @@ impl Session for JsSession {
                 {
                     return self.hold_frame(message);
                 }
-                let mut tree = inner.tree.borrow_mut();
-                if let Err(error) = tree.flush_styles().and_then(|()| {
-                    if tree.needs_layout() {
-                        tree.layout()
-                    } else {
-                        tree.solve_post_layout_constraints()
+                match self
+                    .settle_styles_and_layout(&mut style_flush_ms, "layout_after_rect_changes")
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let result = inner.tree.borrow_mut().solve_post_layout_constraints();
+                        if let Err(error) = result {
+                            return self.hold_layout(error.to_string());
+                        }
                     }
-                }) {
-                    let message = error.to_string();
-                    drop(tree);
-                    return self.hold_layout(message);
+                    Err(message) => return self.hold_layout(message),
                 }
             }
             if changed_geometry() || inner.tree.borrow().hover_needs_refresh() {
@@ -1496,17 +1533,9 @@ impl Session for JsSession {
                     }
                     driver_ms += elapsed_ms(driver_started)
                         - (inner.marks.sync_layout_ms.get() - sync_before);
-                    let mut tree = inner.tree.borrow_mut();
-                    if let Err(error) = measure(&mut style_flush_ms, || tree.flush_styles()) {
-                        let message = error.to_string();
-                        drop(tree);
-                        return self.hold_layout(message);
-                    }
-                    if tree.needs_layout()
-                        && let Err(error) = tree.layout()
+                    if let Err(message) =
+                        self.settle_styles_and_layout(&mut style_flush_ms, "layout_after_hover")
                     {
-                        let message = error.to_string();
-                        drop(tree);
                         return self.hold_layout(message);
                     }
                 }

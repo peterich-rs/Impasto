@@ -175,6 +175,7 @@ pub struct ListDriver {
     pending_anchor: Option<(f32, f32)>,
     pending_scroll_to: Option<PendingScrollToIndex>,
     prefix: PrefixHeights,
+    row_prefix: PrefixHeights,
     cache: HashMap<String, f32>,
     mounted: HashMap<String, Mounted>,
     range: WindowRange,
@@ -221,12 +222,22 @@ impl ListDriver {
             return Ok(());
         }
         let axis_changed = self.axis != layout.axis;
+        let columns_changed = self.layout.columns != layout.columns;
+        let gap_changed = self.layout.main_gap != layout.main_gap;
         self.layout = layout;
         self.axis = layout.axis;
         if axis_changed {
             self.cache.clear();
             self.rebuild_prefix();
             self.placed = false;
+        } else if self.cols() > 1 && (columns_changed || gap_changed) {
+            self.rebuild_row_prefix();
+        }
+        if columns_changed {
+            self.range = WindowRange::EMPTY;
+            if self.cols() == 1 {
+                self.row_prefix = PrefixHeights::default();
+            }
         }
         self.force = true;
         Ok(())
@@ -237,55 +248,79 @@ impl ListDriver {
     }
 
     fn item_main_size(&self, index: usize) -> f32 {
-        let cols = self.cols();
-        if cols <= 1 {
+        if self.cols() == 1 {
             return self.prefix.height_at(index);
         }
-        let row = index / cols;
-        let start = row * cols;
-        let end = (start + cols).min(self.prefix.len());
-        (start..end)
-            .map(|i| self.prefix.height_at(i))
-            .fold(0.0f32, f32::max)
+        let row = index / self.cols();
+        self.row_prefix.height_at(row) - self.row_gap_after(row)
     }
 
     fn item_main_start(&self, index: usize) -> f32 {
         let cols = self.cols();
-        if cols <= 1 {
+        if cols == 1 {
             return self.prefix.item_start(index) + index as f32 * self.layout.main_gap;
         }
-        let target_row = index / cols;
-        let mut y = 0.0f32;
-        for row in 0..target_row {
-            let start = row * cols;
-            let end = (start + cols).min(self.prefix.len());
-            let h = (start..end)
-                .map(|i| self.prefix.height_at(i))
-                .fold(0.0f32, f32::max);
-            y += h + self.layout.main_gap;
-        }
-        y
+        self.row_prefix.item_start(index / cols)
     }
 
     fn items_total_extent(&self) -> f32 {
+        if self.cols() > 1 {
+            return self.row_prefix.total();
+        }
         let len = self.prefix.len();
-        if len == 0 {
-            return 0.0;
+        self.prefix.total() + self.layout.main_gap * (len.saturating_sub(1) as f32)
+    }
+
+    fn window_prefix(&self) -> &PrefixHeights {
+        if self.cols() == 1 {
+            &self.prefix
+        } else {
+            &self.row_prefix
         }
+    }
+
+    fn row_window(&self, range: WindowRange) -> WindowRange {
         let cols = self.cols();
-        if cols <= 1 {
-            return self.prefix.total() + self.layout.main_gap * (len.saturating_sub(1) as f32);
+        let count = self.row_prefix.len();
+        WindowRange {
+            start: (range.start / cols).min(count),
+            end: range.end.div_ceil(cols).min(count),
+            ..range
         }
-        let rows = len.div_ceil(cols);
-        let mut total = self.layout.main_gap * (rows.saturating_sub(1) as f32);
-        for row in 0..rows {
-            let start = row * cols;
-            let end = (start + cols).min(len);
-            total += (start..end)
-                .map(|i| self.prefix.height_at(i))
-                .fold(0.0f32, f32::max);
+    }
+
+    fn covers(&self, offset: f32, view: f32) -> bool {
+        if self.cols() == 1 {
+            window_covers(&self.prefix, self.range, offset, view)
+        } else {
+            window_covers(
+                &self.row_prefix,
+                self.row_window(self.range),
+                self.logical_items_offset(offset, view),
+                view,
+            )
         }
-        total
+    }
+
+    fn item_at_offset(&self, offset: f32) -> usize {
+        self.window_prefix().find_index(offset) * self.cols()
+    }
+
+    fn row_gap_after(&self, row: usize) -> f32 {
+        if row + 1 < self.prefix.len().div_ceil(self.cols()) {
+            self.layout.main_gap
+        } else {
+            0.0
+        }
+    }
+
+    fn row_extent(&self, row: usize) -> f32 {
+        let start = row * self.cols();
+        let end = (start + self.cols()).min(self.prefix.len());
+        (start..end)
+            .map(|i| self.prefix.height_at(i))
+            .fold(0.0, f32::max)
+            + self.row_gap_after(row)
     }
 
     fn total_extent(&self) -> f32 {
@@ -374,14 +409,25 @@ impl ListDriver {
         }
         let rows = self.items.get(self.range.start..self.range.end)?;
         let (mut top, mut bottom) = (None, 0.0_f32);
-        for item in rows {
+        let cols = self.cols();
+        for (offset, item) in rows.iter().enumerate() {
             let rect = tree.rect(self.mounted.get(&item.key)?.node).ok()?;
             let y = rect.y - view.y;
-            if rect.h <= 0.0 || top.is_some() && y > bottom + HEIGHT_EPS {
+            let new_row = offset.is_multiple_of(cols);
+            let gap = if cols > 1 && new_row {
+                self.layout.main_gap
+            } else {
+                0.0
+            };
+            if rect.h <= 0.0 || top.is_some() && y > bottom + gap + HEIGHT_EPS {
                 return None;
             }
             top.get_or_insert(y);
-            bottom = y + rect.h;
+            if new_row {
+                bottom = y + rect.h;
+            } else {
+                bottom = bottom.max(y + rect.h);
+            }
         }
         let top = top?;
         let slack = (view.h * 0.25).min(((bottom - top - view.h).max(0.0)) * 0.5);
@@ -398,12 +444,12 @@ impl ListDriver {
             .enumerate()
             .skip(pin.map_or(0, |i| i + 1))
             .find(|(_, item)| item.sticky)
-            .map(|(index, _)| self.prefix.item_start(index));
+            .map(|(index, _)| self.sticky_start(index));
         if let Some(start) = next_start {
             high = high.min(start);
         }
         if let Some(index) = pin {
-            low = low.max(self.prefix.item_start(index));
+            low = low.max(self.sticky_start(index));
         }
         let limit = tree.scroll_limits(viewport).1;
         let covered_start = offset >= low || (offset == 0.0 && low.abs() <= HEIGHT_EPS);
@@ -415,7 +461,7 @@ impl ListDriver {
             (Some(index), Some(start)) => Some(ListCompositorLink {
                 node: self.nodes.pin?,
                 factor: -1.0,
-                offset: start - self.prefix.height_at(index),
+                offset: start - self.item_main_size(index),
                 maximum: Some(0.0),
             }),
             _ => None,
@@ -435,7 +481,11 @@ impl ListDriver {
         let vertical_thumb = thumb(
             self.nodes.v_thumb,
             view.h,
-            self.prefix.total(),
+            if cols == 1 {
+                self.prefix.total()
+            } else {
+                self.total_extent()
+            },
             self.chrome.thumb_on,
         );
         let horizontal_thumb = thumb(self.nodes.h_thumb, view.w, self.content_w, self.chrome.h_on);
@@ -469,6 +519,7 @@ impl ListDriver {
             pending_anchor: None,
             pending_scroll_to: None,
             prefix: PrefixHeights::default(),
+            row_prefix: PrefixHeights::default(),
             cache: HashMap::new(),
             mounted: HashMap::new(),
             range: WindowRange::EMPTY,
@@ -515,7 +566,10 @@ impl ListDriver {
         if self.estimate == estimate && self.overscan == overscan && self.blocked == blocked {
             return;
         }
-        self.estimate = estimate;
+        if self.estimate != estimate {
+            self.estimate = estimate;
+            self.rebuild_prefix();
+        }
         self.overscan = overscan;
         self.blocked = blocked;
         self.force = true;
@@ -583,16 +637,55 @@ impl ListDriver {
     }
 
     fn anchor(&self, offset: f32) -> Option<(usize, f32)> {
+        let offset = if self.cols() == 1 {
+            offset
+        } else {
+            let items_offset =
+                self.logical_offset(offset, self.placed_h) - self.layout.header_extent;
+            if !(0.0..self.items_total_extent()).contains(&items_offset) {
+                return None;
+            }
+            items_offset
+        };
         let index = self
-            .prefix
-            .find_index(offset)
+            .item_at_offset(offset)
             .min(self.items.len().checked_sub(1)?);
-        Some((index, offset - self.prefix.item_start(index)))
+        Some((index, offset - self.anchor_start(index)))
     }
 
     fn anchored_offset(&self, index: usize, inside: f32) -> f32 {
-        self.prefix.item_start(index)
-            + inside.clamp(0.0, (self.prefix.height_at(index) - HEIGHT_EPS).max(0.0))
+        let offset = self.anchor_start(index)
+            + inside.clamp(0.0, (self.item_main_size(index) - HEIGHT_EPS).max(0.0));
+        if self.cols() == 1 {
+            offset
+        } else {
+            self.logical_offset(self.layout.header_extent + offset, self.placed_h)
+        }
+    }
+
+    // The RTL reflection converts between physical and logical offsets in either direction.
+    fn logical_offset(&self, offset: f32, viewport: f32) -> f32 {
+        if self.axis == ListAxis::Horizontal && self.layout.rtl {
+            (self.total_extent() - viewport).max(0.0) - offset
+        } else {
+            offset
+        }
+    }
+
+    fn sticky_start(&self, index: usize) -> f32 {
+        if self.cols() == 1 {
+            self.prefix.item_start(index)
+        } else {
+            self.layout.header_extent + self.item_main_start(index)
+        }
+    }
+
+    fn anchor_start(&self, index: usize) -> f32 {
+        if self.cols() == 1 {
+            self.prefix.item_start(index)
+        } else {
+            self.item_main_start(index)
+        }
     }
 
     fn own_rows(&self, tree: &mut Tree) {
@@ -642,11 +735,11 @@ impl ListDriver {
         let scrolling_up = self.placed && offset_y < self.previous_offset - HEIGHT_EPS;
         let items_offset_before = self.logical_items_offset(offset_y, main);
         let up_idx = if scrolling_up && !anchor_enabled && self.prefix.len() > 0 {
-            Some(self.prefix.find_index(items_offset_before))
+            Some(self.item_at_offset(items_offset_before))
         } else {
             None
         };
-        let up_before = up_idx.map(|idx| self.prefix.item_start(idx));
+        let up_before = up_idx.map(|idx| self.anchor_start(idx));
         let updated = self
             .pending_anchor
             .take()
@@ -657,7 +750,7 @@ impl ListDriver {
         self.apply_scale(tree.text_scale());
         let pending_measure = self.measure(tree);
         if let (Some(idx), Some(before_start)) = (up_idx, up_before) {
-            let after_start = self.prefix.item_start(idx);
+            let after_start = self.anchor_start(idx);
             let shift = after_start - before_start;
             if shift.abs() > HEIGHT_EPS {
                 let target = (offset_y + shift).clamp(0.0, (self.total_extent() - main).max(0.0));
@@ -733,11 +826,11 @@ impl ListDriver {
         let must_place = self.force
             || pending_measure
             || size_changed
-            || !window_covers(&self.prefix, self.range, offset_y, main)
+            || !self.covers(offset_y, main)
             || predicted.is_some_and(|future| {
                 (future < offset_y && self.range.start > 0
                     || future > offset_y && self.range.end < self.items.len())
-                    && !window_covers(&self.prefix, self.range, future, main)
+                    && !self.covers(future, main)
             });
         if must_place {
             self.place(tree, placed, fling_y, refresh_width);
@@ -794,6 +887,15 @@ impl ListDriver {
             .map(|item| self.cache.get(&item.key).copied().unwrap_or(estimate))
             .collect();
         self.prefix.rebuild(&heights);
+        if self.cols() > 1 {
+            self.rebuild_row_prefix();
+        }
+    }
+
+    fn rebuild_row_prefix(&mut self) {
+        let rows = self.prefix.len().div_ceil(self.cols());
+        let heights: Vec<_> = (0..rows).map(|row| self.row_extent(row)).collect();
+        self.row_prefix.rebuild(&heights);
     }
 
     fn apply_scale(&mut self, scale: f32) {
@@ -843,6 +945,11 @@ impl ListDriver {
             let delta = (extent - prev).abs();
             if delta > HEIGHT_EPS && index < self.prefix.len() {
                 self.prefix.add(index, extent - prev);
+                if self.cols() > 1 {
+                    let row = index / self.cols();
+                    self.row_prefix
+                        .add(row, self.row_extent(row) - self.row_prefix.height_at(row));
+                }
                 changed = true;
                 changed_rows += 1;
                 shift += delta;
@@ -905,9 +1012,24 @@ impl ListDriver {
         };
         let item_off = self.logical_items_offset(offset_y, view_h);
         let item_far = far.map(|v| self.logical_items_offset(v, view_h));
-        let next = window_range_for_offset(&self.prefix, item_off, view_h, self.overscan, item_far);
+        let prefix = self.window_prefix();
+        let next = window_range_for_offset(prefix, item_off, view_h, self.overscan, item_far);
         let previous = self.range;
-        self.range = stabilize_window(&self.prefix, self.range, next, self.overscan);
+        if self.cols() == 1 {
+            self.range = stabilize_window(prefix, previous, next, self.overscan);
+        } else {
+            let mut range =
+                stabilize_window(prefix, self.row_window(previous), next, self.overscan);
+            if range.start < range.end {
+                // The mounted rows supply internal gaps. The bottom spacer
+                // supplies the gap between the last mounted and first hidden row.
+                range.bottom += self.row_gap_after(range.end - 1);
+            }
+            range.start *= self.cols();
+            range.end = (range.end * self.cols()).min(self.items.len());
+            range.start = range.start.min(range.end);
+            self.range = range;
+        }
         let top_changed = (self.range.top - previous.top).abs() > HEIGHT_EPS
             || (self.range.bottom - previous.bottom).abs() > HEIGHT_EPS;
         if self.range.start != previous.start || self.range.end != previous.end || top_changed {
@@ -936,7 +1058,7 @@ impl ListDriver {
     fn note_gap(&mut self, offset_y: f32, view_h: f32) {
         let collapsed = self.range.start > 0
             && offset_y <= 1.0
-            && self.prefix.item_start(self.range.start) <= offset_y + 1.0;
+            && self.anchor_start(self.range.start) <= offset_y + 1.0;
         let blank = self.range.start > 0 && offset_y + 1.0 < self.range.top;
         let gap = collapsed || blank;
         if gap && !self.gap_open {
@@ -1002,7 +1124,12 @@ impl ListDriver {
             std::mem::swap(&mut self.chrome.thumb_len, &mut self.chrome.h_len);
             std::mem::swap(&mut self.chrome.thumb_off, &mut self.chrome.h_off);
         }
-        self.write_sticky(offset_y);
+        let sticky_offset = if self.cols() == 1 {
+            offset_y
+        } else {
+            self.logical_offset(offset_y, view_h)
+        };
+        self.write_sticky(sticky_offset);
         self.cull_pinned_row(tree);
         self.chrome.extent = content;
         self.write_nodes(tree);
@@ -1028,7 +1155,7 @@ impl ListDriver {
             if !item.sticky {
                 continue;
             }
-            if self.prefix.item_start(index) <= offset_y {
+            if self.sticky_start(index) <= offset_y {
                 current = crate::cast::i32_from_usize(index);
             } else {
                 break;
@@ -1043,11 +1170,11 @@ impl ListDriver {
         let mut next_start = None;
         for index in (current as usize + 1)..self.items.len() {
             if self.items[index].sticky {
-                next_start = Some(self.prefix.item_start(index));
+                next_start = Some(self.sticky_start(index));
                 break;
             }
         }
-        let height = self.prefix.height_at(current as usize);
+        let height = self.item_main_size(current as usize);
         self.chrome.pin_y = sticky_translate(next_start, offset_y, height);
         self.chrome.pin_index = current;
         let key = self.items[current as usize].key.as_str();
@@ -1091,7 +1218,7 @@ impl ListDriver {
             {
                 let (w, h) = self
                     .axis
-                    .dimensions(self.prefix.height_at(index), self.content_view_w);
+                    .dimensions(self.item_main_size(index), self.content_view_w);
                 let _ = tree.set_size(id, w, h);
             }
             let (x, y) = self.axis.dimensions(self.chrome.pin_y, 0.0);

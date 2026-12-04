@@ -1,5 +1,7 @@
 //! Geometry relationships resolved after flow layout and scrolling.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+
+use crate::motion::{Simulation, Spring};
 
 use super::{NodeId, SubtreeSpace, Tree};
 use crate::{Error, Rect};
@@ -98,6 +100,7 @@ pub struct NodeRectChange {
 
 struct BoundsMotion {
     from: [f32; 4],
+    vel: [f32; 4],
     target: Option<[f32; 4]>,
     started: f64,
     stiffness: f32,
@@ -105,26 +108,41 @@ struct BoundsMotion {
 }
 
 impl BoundsMotion {
-    fn sample(&mut self, target: [f32; 4], clock: f64) -> Option<[f32; 4]> {
-        use crate::motion::{Simulation, Spring};
-        if self
-            .target
-            .replace(target)
-            .is_some_and(|previous| previous != target)
-        {
-            return None;
+    fn spring(&self, axis: usize, target: f32) -> Spring {
+        Spring {
+            x0: self.from[axis],
+            v0: self.vel[axis],
+            target,
+            stiffness: self.stiffness,
+            damping: self.damping,
         }
-        let elapsed = (clock - self.started).max(0.);
+    }
+
+    fn position_velocity(&self, target: [f32; 4], clock: f64) -> ([f32; 4], [f32; 4]) {
+        let elapsed = (clock - self.started).max(0.0);
+        let mut pos = target;
+        let mut vel = [0.0; 4];
+        for (i, value) in pos.iter_mut().enumerate() {
+            let spring = self.spring(i, *value);
+            *value = spring.x(elapsed);
+            vel[i] = spring.dx(elapsed);
+        }
+        (pos, vel)
+    }
+
+    fn sample(&mut self, target: [f32; 4], clock: f64) -> Option<[f32; 4]> {
+        if let Some(previous) = self.target
+            && previous != target
+        {
+            (self.from, self.vel) = self.position_velocity(previous, clock);
+            self.started = clock;
+        }
+        self.target = Some(target);
+        let elapsed = (clock - self.started).max(0.0);
         let mut values = target;
         let mut settled = true;
         for (i, value) in values.iter_mut().enumerate() {
-            let spring = Spring {
-                x0: self.from[i],
-                v0: 0.,
-                target: *value,
-                stiffness: self.stiffness,
-                damping: self.damping,
-            };
+            let spring = self.spring(i, *value);
             if !spring.done(elapsed) {
                 *value = spring.x(elapsed);
                 settled = false;
@@ -142,7 +160,8 @@ pub(super) struct Constraints {
     measured: HashMap<NodeId, (u64, f32)>,
     epoch: Option<u64>,
     observed: HashMap<NodeId, Option<NodeRectChange>>,
-    observed_epoch: Option<u64>,
+    observed_epoch: Option<(u64, u64)>,
+    constraints_structure_epoch: Option<u64>,
     bounds_motion: HashMap<NodeId, BoundsMotion>,
 }
 
@@ -183,16 +202,27 @@ impl Tree {
         self.node(marker)?;
         if let Some((scroll, targets)) = &pager {
             self.scroll_offset(*scroll)?;
+            if self.contains(marker, *scroll) {
+                return Err(Error::NotAChild);
+            }
             for target in targets {
                 self.node(*target)?;
+                if self.contains(marker, *target) {
+                    return Err(Error::NotAChild);
+                }
             }
         }
         if self.constraints.pagers.get(&marker) != pager.as_ref() {
+            let mut next_pagers = self.constraints.pagers.clone();
             if let Some(binding) = pager {
-                self.constraints.pagers.insert(marker, binding);
+                next_pagers.insert(marker, binding);
             } else {
-                self.constraints.pagers.remove(&marker);
+                next_pagers.remove(&marker);
             }
+            let ordered = self.order_constraints(&self.constraints.entries, &next_pagers)?;
+            self.constraints.pagers = next_pagers;
+            self.constraints.entries = ordered;
+            self.constraints.constraints_structure_epoch = Some(self.structure_epoch);
             self.constraints.epoch = None;
             self.mark_paint();
         }
@@ -204,7 +234,7 @@ impl Tree {
         marker: NodeId,
         link: BoundsLink,
         parent: NodeId,
-    ) -> Result<Option<Rect>, Error> {
+    ) -> Result<Option<(Rect, bool)>, Error> {
         if let Some((pager, targets)) = self.constraints.pagers.get(&marker) {
             let width = self.node(*pager)?.w;
             if width > 0. && !targets.is_empty() {
@@ -222,21 +252,26 @@ impl Tree {
                     && let Some(a) = self.relative_bounds(targets[first], parent)?
                 {
                     if first == last {
-                        return Ok(Some(a));
+                        return Ok(Some((a, true)));
                     }
                     if let Some(b) = self.relative_bounds(targets[last], parent)? {
                         let mix = |x: f32, y: f32| x + (y - x) * fraction;
-                        return Ok(Some(Rect {
-                            x: mix(a.x, b.x),
-                            y: mix(a.y, b.y),
-                            w: mix(a.w, b.w),
-                            h: mix(a.h, b.h),
-                        }));
+                        return Ok(Some((
+                            Rect {
+                                x: mix(a.x, b.x),
+                                y: mix(a.y, b.y),
+                                w: mix(a.w, b.w),
+                                h: mix(a.h, b.h),
+                            },
+                            true,
+                        )));
                     }
                 }
             }
         }
-        self.relative_bounds(link.target, parent)
+        Ok(self
+            .relative_bounds(link.target, parent)?
+            .map(|rect| (rect, false)))
     }
 
     pub fn set_constraint(
@@ -263,23 +298,7 @@ impl Tree {
             }
             pending.push((id, spec));
         }
-        let mut ordered = Vec::with_capacity(pending.len());
-        while !pending.is_empty() {
-            let ready = pending
-                .iter()
-                .position(|(node, spec)| {
-                    !pending.iter().any(|(other, _)| {
-                        (*node != *other && self.contains(*other, *node))
-                            || spec
-                                .dependencies()
-                                .into_iter()
-                                .flatten()
-                                .any(|dep| self.contains(*other, dep))
-                    })
-                })
-                .ok_or(Error::NotAChild)?;
-            ordered.push(pending.remove(ready));
-        }
+        let ordered = self.order_constraints(&pending, &self.constraints.pagers)?;
         let old = self
             .constraints
             .entries
@@ -290,10 +309,21 @@ impl Tree {
                 if previous.target != next.target =>
             {
                 let node = self.node(id)?;
+                let (from, vel) = self
+                    .constraints
+                    .bounds_motion
+                    .get(&id)
+                    .and_then(|motion| {
+                        motion
+                            .target
+                            .map(|target| motion.position_velocity(target, self.clock_ms))
+                    })
+                    .unwrap_or(([node.x, node.y, node.w, node.h], [0.0; 4]));
                 next.animate
                     .filter(|(k, d)| k.is_finite() && *k > 0. && d.is_finite() && *d > 0.)
                     .map(|(stiffness, damping)| BoundsMotion {
-                        from: [node.x, node.y, node.w, node.h],
+                        from,
+                        vel,
                         target: None,
                         started: self.clock_ms,
                         stiffness,
@@ -308,6 +338,7 @@ impl Tree {
             self.constraints.bounds_motion.remove(&id);
         }
         self.constraints.entries = ordered;
+        self.constraints.constraints_structure_epoch = Some(self.structure_epoch);
         self.constraints.measured.remove(&id);
         self.constraints.epoch = None;
         self.node_mut(id)?
@@ -317,12 +348,86 @@ impl Tree {
         Ok(())
     }
 
+    fn constraint_dependencies<'a>(
+        &'a self,
+        node: NodeId,
+        spec: Constraint,
+        pagers: &'a HashMap<NodeId, (NodeId, Vec<NodeId>)>,
+    ) -> impl Iterator<Item = NodeId> + 'a {
+        let pager = matches!(spec, Constraint::Bounds(_))
+            .then(|| pagers.get(&node))
+            .flatten();
+        spec.dependencies().into_iter().flatten().chain(
+            pager.into_iter().flat_map(|(scroll, targets)| {
+                std::iter::once(*scroll).chain(targets.iter().copied())
+            }),
+        )
+    }
+
+    fn order_constraints(
+        &self,
+        entries: &[(NodeId, Constraint)],
+        pagers: &HashMap<NodeId, (NodeId, Vec<NodeId>)>,
+    ) -> Result<Vec<(NodeId, Constraint)>, Error> {
+        if entries.iter().any(|(node, spec)| {
+            self.constraint_dependencies(*node, *spec, pagers)
+                .any(|dep| self.contains(*node, dep))
+        }) {
+            return Err(Error::NotAChild);
+        }
+        if entries.len() <= 1 {
+            return Ok(entries.to_vec());
+        }
+        let mut edges = vec![Vec::new(); entries.len()];
+        let mut incoming = vec![0; entries.len()];
+        for (source, &(other, _)) in entries.iter().enumerate() {
+            for (target, &(node, spec)) in entries.iter().enumerate() {
+                if source != target
+                    && (self.contains(other, node)
+                        || self
+                            .constraint_dependencies(node, spec, pagers)
+                            .any(|dep| self.contains(other, dep)))
+                {
+                    edges[source].push(target);
+                    incoming[target] += 1;
+                }
+            }
+        }
+        let mut ready: VecDeque<_> = incoming
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &count)| (count == 0).then_some(index))
+            .collect();
+        let mut ordered = Vec::with_capacity(entries.len());
+        while let Some(index) = ready.pop_front() {
+            ordered.push(entries[index]);
+            for &target in &edges[index] {
+                incoming[target] -= 1;
+                if incoming[target] == 0 {
+                    ready.push_back(target);
+                }
+            }
+        }
+        if ordered.len() != entries.len() {
+            return Err(Error::NotAChild);
+        }
+        Ok(ordered)
+    }
+
     pub fn solve_post_layout_constraints(&mut self) -> Result<(), Error> {
         for (id, page) in std::mem::take(&mut self.constraints.resized_pages) {
             let width = self.node(id)?.w;
             let (_, y) = self.scroll_offset(id)?;
             self.stop_scroll(id)?;
             self.set_scroll_offset(id, page as f32 * width, y)?;
+        }
+        if !self.constraints.entries.is_empty()
+            && self.constraints.constraints_structure_epoch != Some(self.structure_epoch)
+        {
+            self.constraints.entries =
+                self.order_constraints(&self.constraints.entries, &self.constraints.pagers)?;
+            self.constraints.constraints_structure_epoch = Some(self.structure_epoch);
+            self.constraints.epoch = None;
         }
         if !self.laid_out
             || self.constraints.entries.is_empty()
@@ -337,7 +442,7 @@ impl Tree {
                 self.constraints.bounds_motion.remove(&id);
                 continue;
             };
-            let local = match constraint {
+            let (local, pager_driven) = match constraint {
                 Constraint::Anchor(spec) => {
                     let anchor = match spec.anchor {
                         AnchorTarget::Node(id) => self.scene_rect(id)?,
@@ -371,15 +476,19 @@ impl Tree {
                         if spec.match_width { width } else { panel.w },
                         panel.h,
                     );
-                    self.pointer_local(parent, scene.x, scene.y)
-                        .map(|(x, y)| Rect { x, y, ..scene })
+                    (
+                        self.pointer_local(parent, scene.x, scene.y)
+                            .map(|(x, y)| Rect { x, y, ..scene }),
+                        false,
+                    )
                 }
                 Constraint::Bounds(link) => {
                     if !self.contains(link.space, link.target) || !self.contains(link.space, id) {
                         self.constraints.bounds_motion.remove(&id);
                         continue;
                     }
-                    let Some(mut rect) = self.indicator_bounds(id, link, parent)? else {
+                    let Some((mut rect, pager_driven)) = self.indicator_bounds(id, link, parent)?
+                    else {
                         self.constraints.bounds_motion.remove(&id);
                         continue;
                     };
@@ -398,7 +507,7 @@ impl Tree {
                         }
                         BoundsLinkMode::MatchRect => {}
                     }
-                    Some(rect)
+                    (Some(rect), pager_driven)
                 }
             };
             let Some(local) = local else {
@@ -407,7 +516,9 @@ impl Tree {
             };
             let (sx, sy) = self.node(parent)?.scroll_paint();
             let mut rect = [local.x + sx, local.y + sy, local.w, local.h];
-            if let Some(motion) = self.constraints.bounds_motion.get_mut(&id) {
+            if pager_driven {
+                self.constraints.bounds_motion.remove(&id);
+            } else if let Some(motion) = self.constraints.bounds_motion.get_mut(&id) {
                 if let Some(sample) = motion.sample(rect, self.clock_ms) {
                     rect = sample;
                 } else {
@@ -520,9 +631,10 @@ impl Tree {
     }
 
     pub fn take_rect_changes(&mut self) -> Vec<(NodeId, NodeRectChange)> {
+        let epoch = (self.canvas_geometry_epoch, self.layout_geometry_epoch);
         if !self.laid_out
             || self.constraints.observed.is_empty()
-            || self.constraints.observed_epoch == Some(self.canvas_geometry_epoch)
+            || self.constraints.observed_epoch == Some(epoch)
         {
             return Vec::new();
         }
@@ -551,7 +663,7 @@ impl Tree {
         for &(id, next) in &changes {
             self.constraints.observed.insert(id, Some(next));
         }
-        self.constraints.observed_epoch = Some(self.canvas_geometry_epoch);
+        self.constraints.observed_epoch = Some(epoch);
         changes
     }
 }

@@ -59,6 +59,7 @@ impl Tree {
             layer_epoch: 0,
             constraints: Default::default(),
             canvas_geometry_epoch: 0,
+            structure_epoch: 0,
             layout_geometry_epoch: 0,
             layers: crate::scene::LayerTree::empty(),
             retained_layers: Default::default(),
@@ -690,6 +691,7 @@ impl Tree {
         let node = self.node_mut(parent)?;
         node.first_child = desired.first().copied();
         node.last_child = desired.last().copied();
+        node.child_count = crate::cast::u32_from_usize(desired.len());
         let mut prev = None;
         for (index, &child) in desired.iter().enumerate() {
             let node = self.node_mut(child)?;
@@ -1157,13 +1159,7 @@ impl Tree {
     }
 
     pub(super) fn child_count(&self, id: NodeId) -> Result<usize, Error> {
-        let mut count = 0;
-        let mut child = self.node(id)?.first_child;
-        while let Some(current) = child {
-            count += 1;
-            child = self.node(current)?.next;
-        }
-        Ok(count)
+        Ok(self.node(id)?.child_count as usize)
     }
 
     pub(super) fn child_index(&self, parent: NodeId, child: NodeId) -> Result<usize, Error> {
@@ -1179,17 +1175,13 @@ impl Tree {
         Err(Error::NotAChild)
     }
 
-    /// `child` is already detached. Returns the Taffy insert index.
+    /// Links a detached child at its new position.
     pub(super) fn attach_links(
         &mut self,
         parent: NodeId,
         child: NodeId,
         before: Option<NodeId>,
-    ) -> Result<usize, Error> {
-        let index = match before {
-            Some(anchor) => self.child_index(parent, anchor)?,
-            None => self.child_count(parent)?,
-        };
+    ) -> Result<(), Error> {
         let prev = match before {
             Some(anchor) => self.node(anchor)?.prev,
             None => self.node(parent)?.last_child,
@@ -1210,8 +1202,9 @@ impl Tree {
         } else {
             self.node_mut(parent)?.last_child = Some(child);
         }
+        self.node_mut(parent)?.child_count += 1;
         self.mark_semantics_chain(parent);
-        Ok(index)
+        Ok(())
     }
 
     pub(super) fn detach_links(&mut self, child: NodeId) -> Result<(), Error> {
@@ -1234,6 +1227,7 @@ impl Tree {
         node.prev = None;
         node.next = None;
         if let Some(parent) = parent {
+            self.node_mut(parent)?.child_count -= 1;
             self.mark_semantics_chain(parent);
         }
         Ok(())
@@ -1324,6 +1318,7 @@ impl Tree {
     }
 
     pub(super) fn mark_structure(&mut self) {
+        self.structure_epoch = self.structure_epoch.wrapping_add(1);
         self.note_layout(super::LayoutCause::Structure);
         self.semantics_geometry_changed(None);
         self.mark_layout();

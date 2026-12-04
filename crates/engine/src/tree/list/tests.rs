@@ -535,3 +535,204 @@ fn list_driver_supports_header_footer_rtl_anchor_and_bounded_scroll_to_index()
     assert!(close(tree.scroll_offset(scroll)?.1, 170.0));
     Ok(())
 }
+
+#[test]
+fn fractional_fenwick_boundaries_survive_linear_build_and_point_updates() {
+    let mut prefix = PrefixHeights::default();
+    prefix.rebuild(&[2.5, 3.25, 7.125, 1.75, 4.375]);
+    for (index, offset) in [0., 2.5, 5.75, 12.875, 14.625, 19.].into_iter().enumerate() {
+        assert_eq!(prefix.item_start(index), offset);
+        assert_eq!(prefix.find_index(offset), index);
+        if index > 0 {
+            assert_eq!(prefix.find_index(offset - 0.001), index - 1);
+        }
+    }
+    prefix.add(2, -0.375);
+    assert_eq!(prefix.total(), 18.625);
+    assert_eq!(window_range(&prefix, 5.75, 6.75, 0).end, 3);
+}
+
+#[test]
+fn estimate_only_update_changes_unmeasured_item_offsets() {
+    use super::driver::{ListAlign, ListDriver};
+    let mut driver = ListDriver::new(0, 10.);
+    driver.begin_items();
+    for key in ["a", "b", "c"] {
+        driver.push_item(ListItem {
+            key: key.into(),
+            ty: "row".into(),
+            sticky: false,
+        });
+    }
+    driver.end_items();
+    assert_eq!(driver.offset_for_index(1, ListAlign::Start, 5.), Some(10.));
+    driver.configure(25., 0, false);
+    assert_eq!(driver.offset_for_index(1, ListAlign::Start, 5.), Some(25.));
+}
+
+#[test]
+fn multi_column_windows_and_sticky_offsets_use_row_maxima_and_gaps() -> Result<(), crate::Error> {
+    use super::driver::{ListAlign, ListDriver, ListLayout};
+    let mut tree = Tree::new(MonoShaper::default());
+    let view = tree.scroll()?;
+    tree.set_size(view, 100., 25.)?;
+    let content = tree.column(0.)?;
+    let top = tree.sized(1., 0.)?;
+    let bottom = tree.sized(1., 0.)?;
+    let rows = tree.column(0.)?;
+    tree.add_child(view, content)?;
+    for id in [top, rows, bottom] {
+        tree.add_child(content, id)?;
+    }
+    let mut driver = ListDriver::new(0, 20.);
+    driver
+        .configure_layout(ListLayout {
+            columns: std::num::NonZeroU16::new(2).unwrap(),
+            main_gap: 5.,
+            ..ListLayout::default()
+        })
+        .unwrap();
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        rows: Some(rows),
+        top: Some(top),
+        bottom: Some(bottom),
+        ..ListNodes::default()
+    });
+    driver.begin_items();
+    let mut nodes = Vec::new();
+    for (index, height) in [30., 10., 45., 25., 35., 15., 20.].into_iter().enumerate() {
+        let key = index.to_string();
+        let node = tree.sized(100., height)?;
+        tree.add_child(rows, node)?;
+        driver.push_item(ListItem {
+            key,
+            ty: "cell".into(),
+            sticky: index == 0 || index == 2,
+        });
+        nodes.push(node);
+    }
+    driver.end_items();
+    for (index, &node) in nodes.iter().enumerate() {
+        driver.note_row(&index.to_string(), Some(node));
+    }
+    tree.layout()?;
+    let (ops, chrome, _, _) = driver.tick(&mut tree);
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, ListOp::Adopt { index: 1, .. }))
+    );
+    assert!(
+        !ops.iter()
+            .any(|op| matches!(op, ListOp::Adopt { index: 2, .. }))
+    );
+    let chrome = chrome.unwrap();
+    assert_eq!(chrome.extent, 145.);
+    assert_eq!(chrome.pin_index, 0);
+    tree.layout()?;
+    // The visible row supplies 30 points. Its trailing gap belongs to the spacer.
+    assert_eq!(tree.rect(bottom)?.h, 115.);
+    assert_eq!(driver.offset_for_index(4, ListAlign::Start, 25.), Some(85.));
+    tree.set_size(nodes[2], 100., 12.)?;
+    tree.layout()?;
+    let (_, chrome, _, _) = driver.tick(&mut tree);
+    assert_eq!(chrome.unwrap().extent, 125.);
+    assert_eq!(driver.offset_for_index(4, ListAlign::Start, 25.), Some(65.));
+    tree.set_scroll_offset(view, 0., 40.)?;
+    let (_, chrome, _, _) = driver.tick(&mut tree);
+    assert_eq!(chrome.unwrap().pin_index, 2);
+    driver
+        .configure_layout(ListLayout {
+            columns: std::num::NonZeroU16::new(3).unwrap(),
+            main_gap: 5.,
+            ..ListLayout::default()
+        })
+        .unwrap();
+    assert_eq!(driver.offset_for_index(3, ListAlign::Start, 25.), Some(35.));
+    Ok(())
+}
+
+#[test]
+fn large_leading_offset_does_not_defeat_virtual_window_or_adoption() -> Result<(), crate::Error> {
+    use super::driver::ListDriver;
+
+    let lead_height = 33_554_432.0f32;
+    let small_rows = 100_000usize;
+    let mut heights = Vec::with_capacity(small_rows + 1);
+    heights.push(lead_height);
+    heights.resize(small_rows + 1, 1.0);
+
+    let mut prefix = PrefixHeights::default();
+    prefix.rebuild(&heights);
+    let range = window_range(&prefix, lead_height, 16.0, 0);
+    assert_eq!(range.start, 1);
+    assert_eq!(range.end, 17);
+    assert!(close(range.top, lead_height));
+    assert!(close(range.bottom, (small_rows - 16) as f32));
+
+    let mut tree = Tree::new(MonoShaper::default());
+    let view = tree.scroll()?;
+    tree.set_size(view, 100., 16.)?;
+    let content = tree.column(0.)?;
+    let top = tree.sized(1., 0.)?;
+    let bottom = tree.sized(1., 0.)?;
+    let rows = tree.column(0.)?;
+    tree.add_child(view, content)?;
+    for id in [top, rows, bottom] {
+        tree.add_child(content, id)?;
+    }
+    let mut driver = ListDriver::new(0, 1.0);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        rows: Some(rows),
+        top: Some(top),
+        bottom: Some(bottom),
+        ..ListNodes::default()
+    });
+    driver.begin_items();
+    for index in 0..=small_rows {
+        driver.push_item(ListItem {
+            key: index.to_string(),
+            ty: "cell".into(),
+            sticky: false,
+        });
+    }
+    driver.end_items();
+
+    // Prime the list so row 0 exists, then measure row 0 at 33,554,432 pt.
+    tree.layout()?;
+    let (ops, _, _, _) = driver.tick(&mut tree);
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, ListOp::Adopt { index: 0, .. }))
+    );
+    let row0_node = tree.sized(100., lead_height)?;
+    tree.add_child(rows, row0_node)?;
+    driver.note_row("0", Some(row0_node));
+    tree.layout()?;
+    let _ = driver.tick(&mut tree);
+    tree.layout()?;
+
+    // Jump right past the huge first row into the 1pt tail rows.
+    tree.set_scroll_offset(view, 0., lead_height)?;
+    let (tail_ops, _, _, _) = driver.tick(&mut tree);
+    let adopted: Vec<u32> = tail_ops
+        .iter()
+        .filter_map(|op| match op {
+            ListOp::Adopt { index, .. } => Some(*index),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !adopted.is_empty() && adopted.len() <= 32,
+        "expected only a small visible slice to be adopted, got {} rows",
+        adopted.len()
+    );
+    assert!(
+        adopted.iter().all(|&index| (1..=48).contains(&index)),
+        "expected adopted indices near viewport, got {adopted:?}"
+    );
+    Ok(())
+}

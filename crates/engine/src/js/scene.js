@@ -6,6 +6,7 @@
   var typedOffset = Object.getOwnPropertyDescriptor(typedPrototype, "byteOffset").get;
   var typedLength = Object.getOwnPropertyDescriptor(typedPrototype, "byteLength").get;
   var applyIntrinsic = Reflect.apply;
+  var callIntrinsic = Function.prototype.call.bind(Function.prototype.call);
   var ByteView = Uint8Array;
   core._bytesView = function (value) {
     var buffer;
@@ -55,22 +56,33 @@
   // The compiler queues pure leaf writes during a render-effect flush.
   // Any synchronous scene operation drains them before accessing the tree.
   var batch = null;
-  var last = null;
+  var lastText, lastClass, lastInline, lastScalar;
   var pendingLayoutSync = null;
   var commit = core._commitMutations;
   function flush() {
     if (!batch || !batch.length) return;
     var pending = batch;
     batch = [];
-    last = new Map();
+    resetWrites();
     commit(pending);
   }
-  function enqueue(tag, node, key, value, group) {
+  function resetWrites() {
+    lastText = lastClass = lastInline = lastScalar = null;
+  }
+  function enqueue(tag, node, key, value) {
     if (batch.length === 512) flush();
-    var dedup = group + ":" + node + ":" + key;
-    var previous = last.get(dedup);
+    var writes;
+    if (tag === 0 || tag === 3) {
+      writes = tag === 0 ? (lastText ??= new Map()) : (lastClass ??= new Map());
+      key = node;
+    } else {
+      var nodes = tag === 1 ? (lastInline ??= new Map()) : (lastScalar ??= new Map());
+      writes = nodes.get(node);
+      if (!writes) nodes.set(node, writes = new Map());
+    }
+    var previous = writes.get(key);
     if (previous !== undefined) batch[previous] = null;
-    last.set(dedup, batch.length);
+    writes.set(key, batch.length);
     batch.push([tag, node, tag === 0 || tag === 3 ? value : key, value]);
   }
 
@@ -82,7 +94,7 @@
   }
   core._beginMutationBatch = function () {
     batch = [];
-    last = new Map();
+    resetWrites();
   };
   core._endMutationBatch = function () {
     try {
@@ -99,7 +111,7 @@
       }
       flush();
     } finally {
-      batch = last = null;
+      batch = lastText = lastClass = lastInline = lastScalar = null;
     }
   };
   core.scheduleLayoutSync = function (fn) {
@@ -116,9 +128,16 @@
     pendingLayoutSync = fn;
   };
   core._wrapRenderer = function (fn) {
-    return function (...args) {
-      flush();
-      return applyIntrinsic(fn, this, args);
+    return function (a, b, c, d) {
+      if (batch && batch.length) flush();
+      switch (arguments.length) {
+        case 0: return callIntrinsic(fn, this);
+        case 1: return callIntrinsic(fn, this, a);
+        case 2: return callIntrinsic(fn, this, a, b);
+        case 3: return callIntrinsic(fn, this, a, b, c);
+        case 4: return callIntrinsic(fn, this, a, b, c, d);
+        default: return applyIntrinsic(fn, this, arguments);
+      }
     };
   };
   for (const name of Object.keys(core)) {
@@ -127,20 +146,20 @@
     core[name] = core._wrapRenderer(core[name]);
   }
   core.queueText = function (node, value) {
-    if (batch && typeof value === "string") enqueue(0, node, "", value, "text");
+    if (batch && typeof value === "string") enqueue(0, node, "", value);
     else core.setText(node, value);
   };
   core.queueClass = function (node, value) {
-    if (batch && typeof value === "string") enqueue(3, node, "", value, "class");
+    if (batch && typeof value === "string") enqueue(3, node, "", value);
     else core.setClass(node, value);
   };
   core.queueInlineStyle = function (fn, node, selector, value) {
     if (batch && typeof selector === "string" && primitive(value)) {
-      enqueue(1, node, selector, value, "inline");
+      enqueue(1, node, selector, value);
     } else fn(node, selector, value);
   };
   core.queueScalarStyle = function (fn, node, opcode, value) {
-    if (batch && primitive(value)) enqueue(2, node, opcode, value, "scalar");
+    if (batch && primitive(value)) enqueue(2, node, opcode, value);
     else fn(node, opcode, value);
   };
 
