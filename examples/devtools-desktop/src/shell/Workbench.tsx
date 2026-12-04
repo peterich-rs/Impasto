@@ -128,7 +128,7 @@ export function Workbench() {
     </Show>
 
     <Row style={{ flex: 1, minHeight: 0, minWidth: 0 }}>
-      <Column style={{ width: 72, flexShrink: 0, backgroundColor: c().panel, paddingTop: 6, alignItems: "center", gap: 3 }}>
+      <Column style={{ width: 72, flexShrink: 0, overflow: "clip", backgroundColor: c().panel, paddingTop: 6, alignItems: "center", gap: 3 }}>
         <For each={pages}>{page => {
           const active = () => ws.page() === page.id;
           return <Pressable role={1} accessibilityLabel={page.label} onClick={() => ws.nav.go({ kind: page.id })}
@@ -148,17 +148,19 @@ export function Workbench() {
         <View style={{ height: 4 }} />
       </Column>
       <Divider vertical />
+      <Column style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
         <Show when={ws.page() === "overview"}><OverviewPage /></Show>
         <Show when={ws.page() === "frame"}><FramesPage /></Show>
         <Show when={ws.page() === "view"}><ViewsPage /></Show>
         <Show when={ws.page() === "js"}><JsRuntimePage /></Show>
         <Show when={ws.page() === "network"}><NetworkPage /></Show>
         <Show when={ws.page() === "resources"}><ResourcesPage /></Show>
+        <Show when={ws.drawer()}>
+          <SplitHandle resize={delta => ws.setConsoleHeight(height => Math.max(110, Math.min(360, height + delta)))} />
+          <ConsoleDrawer height={ws.consoleHeight()} />
+        </Show>
+      </Column>
     </Row>
-    <Show when={ws.drawer()}>
-      <SplitHandle resize={delta => ws.setConsoleHeight(height => Math.max(110, Math.min(360, height + delta)))} />
-      <ConsoleDrawer height={ws.consoleHeight()} />
-    </Show>
     <Divider />
     <Row style={{ height: 27, flexShrink: 0, paddingLeft: 8, paddingRight: 9, backgroundColor: c().panel, alignItems: "center", gap: 9 }}>
       <Tool label="Back" icon="left" iconOnly disabled={ws.nav.position().index === 0} onClick={() => ws.nav.step(-1)} />
@@ -181,7 +183,7 @@ export function Workbench() {
         <For each={menu().actions}>{action => <Tool label={action.label} onClick={() => { ws.dismissMenu(); action.run(); }} />}</For>
       </Menu>}</Show>
     <Dialog open={shortcuts()} onClose={() => showShortcuts(false)}
-      style={{width:420,backgroundColor:c().panel,borderRadius:6,padding:12,gap:5}}>
+      style={{width:420,backgroundColor:c().panel,borderColor:c().strong,borderRadius:6,padding:12,gap:5}}>
         <Bar><Label weight={600}>Keyboard shortcuts</Label><Spacer /><Tool label="Close" onClick={() => showShortcuts(false)} /></Bar>
         <For each={[
           ["⌘K", "Command palette"], ["⌘F", "Focus search"], ["⌘O", "Open artifact"], ["⌘E", "Export session"],
@@ -211,7 +213,7 @@ export function Workbench() {
         </Show>
     </Popover>
     <Dialog open={ws.command()} onClose={() => ws.setCommand(false)}
-      scrimProps={{style:{backgroundColor:"#00000060"}}} style={{padding:0,backgroundColor:c().panel}}>
+      scrimProps={{style:{backgroundColor:"#00000060"}}} style={{ padding: 0, borderWidth: 0, backgroundColor: "transparent" }}>
       <CommandPalette />
     </Dialog>
   </Column>;

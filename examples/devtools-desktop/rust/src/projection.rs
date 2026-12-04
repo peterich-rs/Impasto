@@ -922,38 +922,43 @@ pub(crate) fn heap_values(value: &Value) -> [f64; 7] {
     amounts
 }
 
-pub(crate) fn resources(
+fn resource_time_bounds(data: &Recording) -> Option<(f64, f64)> {
+    let runtime_times = data.runtime.iter().filter_map(|entry| {
+        entry["value"]["detail"]["memory_used_size"].as_f64()?;
+        entry["at_ms"].as_f64()
+    });
+    let mut times = data
+        .resource_samples
+        .iter()
+        .map(|sample| sample.at_ms)
+        .chain(runtime_times);
+    let first = times.next()?;
+    let (min, max) = times.fold((first, first), |(min, max), at| (min.min(at), max.max(at)));
+    Some((min, max.max(min + 1.0)))
+}
+
+pub(crate) fn resource_track(
     data: &Recording,
+    track: u32,
     width: f64,
     height: f64,
     start: f64,
     end: f64,
-) -> Vec<ProjectedCanvas> {
-    let samples = &data.resource_samples;
+) -> Option<ProjectedCanvas> {
+    let series = resource_series(data, track);
+    let mut times = series
+        .iter()
+        .flat_map(|entry| entry.points.iter().map(|&(at, _)| at));
     let (start, end) = if end > start {
+        if !times.any(|at| (start..=end).contains(&at)) {
+            return None;
+        }
         (start, end)
     } else {
-        let start = samples.front().map_or(0., |sample| sample.at_ms);
-        (
-            start,
-            samples
-                .back()
-                .map_or(start, |sample| sample.at_ms)
-                .max(start + 1.),
-        )
+        times.next()?;
+        resource_time_bounds(data)?
     };
-    (0..3)
-        .map(|track| {
-            tracks(
-                width,
-                height,
-                start,
-                end,
-                &resource_series(data, track),
-                None,
-            )
-        })
-        .collect()
+    Some(tracks(width, height, start, end, &series, None))
 }
 
 fn resource_series(data: &Recording, track: u32) -> Vec<Series> {
@@ -980,11 +985,11 @@ fn resource_series(data: &Recording, track: u32) -> Vec<Series> {
             ),
             series(
                 52,
-                data.runtime.iter().map(|entry| {
-                    (
-                        number(entry, "at_ms"),
-                        number(&entry["value"]["detail"], "memory_used_size") / 1048576.,
-                    )
+                data.runtime.iter().filter_map(|entry| {
+                    Some((
+                        entry["at_ms"].as_f64()?,
+                        entry["value"]["detail"]["memory_used_size"].as_f64()? / 1048576.,
+                    ))
                 }),
             ),
         ],
@@ -1178,5 +1183,94 @@ mod tests {
             Some("9".to_owned())
         );
         assert!(hit_frame_strip(&data, 100., 100., 0, 2).is_none());
+    }
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+    use crate::store::resources;
+
+    #[test]
+    fn empty_and_runtime_only_resources() {
+        let mut data = Recording::default();
+        for track in 0..3 {
+            assert!(resource_track(&data, track, 160., 60., 0., 0.).is_none());
+        }
+        for at_ms in [40., 90.] {
+            data.runtime.push_back(json!({
+                "at_ms": at_ms,
+                "value": { "detail": { "memory_used_size": 4_194_304 } }
+            }));
+        }
+        let plot = resource_track(&data, 0, 160., 60., 0., 0.).expect("heap plot");
+        assert!((plot.min_x - 40.).abs() < f64::EPSILON);
+        assert!((plot.max_x - 90.).abs() < f64::EPSILON);
+        assert!(plot.max_y > 4.);
+        for track in [1, 2] {
+            assert!(resource_track(&data, track, 160., 60., 0., 0.).is_none());
+        }
+        assert!(resource_track(&data, 0, 160., 60., 100., 200.).is_none());
+    }
+
+    #[test]
+    fn resource_only_tracks_include_single_sample() {
+        let mut data = Recording::default();
+        resources::note(
+            &mut data.resource_samples,
+            &[FrameRecord {
+                presented: true,
+                at_ms: 52.,
+                atlas_bytes: 2_097_152,
+                atlas_hits: 10,
+                textures: 3,
+                ..FrameRecord::default()
+            }],
+        );
+        for track in 0..3 {
+            let plot = resource_track(&data, track, 160., 60., 0., 0.).expect("resource plot");
+            assert!((plot.min_x - 52.).abs() < f64::EPSILON);
+            assert!((plot.max_x - 53.).abs() < f64::EPSILON);
+            assert!(resource_track(&data, track, 160., 60., 51., 53.).is_some());
+            assert!(resource_track(&data, track, 160., 60., 53., 54.).is_none());
+        }
+    }
+
+    #[test]
+    fn resource_tracks_share_time_bounds_across_series() {
+        let mut data = Recording::default();
+        resources::note(
+            &mut data.resource_samples,
+            &[
+                FrameRecord {
+                    presented: true,
+                    at_ms: 100.,
+                    atlas_bytes: 1_048_576,
+                    textures: 2,
+                    atlas_hits: 5,
+                    ..FrameRecord::default()
+                },
+                FrameRecord {
+                    presented: true,
+                    at_ms: 200.,
+                    atlas_bytes: 2_097_152,
+                    textures: 4,
+                    atlas_hits: 10,
+                    ..FrameRecord::default()
+                },
+            ],
+        );
+        for at_ms in [0., 300.] {
+            data.runtime.push_back(json!({
+                "at_ms": at_ms,
+                "value": { "detail": { "memory_used_size": 2_097_152 } }
+            }));
+        }
+        for track in 0..3 {
+            let plot = resource_track(&data, track, 160., 60., 0., 0.).expect("shared bounds");
+            assert!((plot.min_x - 0.).abs() < f64::EPSILON);
+            assert!((plot.max_x - 300.).abs() < f64::EPSILON);
+        }
+        assert!(resource_track(&data, 3, 160., 60., 0., 0.).is_none());
     }
 }

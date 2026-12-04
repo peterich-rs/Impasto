@@ -2225,14 +2225,15 @@ impl Desktop {
         analyzer::audits::evidence(&self.read().data, &finding)
     }
 
-    pub fn project_resource_trends(
+    pub fn project_resource_track(
         &self,
+        track: u32,
         width: f64,
         height: f64,
         start: f64,
         end: f64,
-    ) -> Vec<ProjectedCanvas> {
-        projection::resources(&self.read().data, width, height, start, end)
+    ) -> Option<ProjectedCanvas> {
+        projection::resource_track(&self.read().data, track, width, height, start, end)
     }
 
     pub fn track_readings(

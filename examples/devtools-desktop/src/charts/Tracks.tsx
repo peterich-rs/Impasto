@@ -37,7 +37,7 @@ export function Tracks(props: {
   const [selection, select] = createSignal<[number, number]>();
   let dragStart: number | undefined;
   let dragged = false;
-  let dragWindow: TimeWindow = [0, 0];
+  let dragWindow: TimeWindow | undefined;
   const height = () => props.height ?? 63;
   const plots = createMemo(() => width() && props.project ? props.project(width(), height(), window()) : []);
   return <Column style={{ width: "100%" }}>
@@ -79,17 +79,29 @@ export function Tracks(props: {
           onZoom={(scale, point) => { if (plot()) setWindow(zoomWindow(bounds(), scale, point.x / point.width, 50, 600_000)); }}
           onWheel={(dx, dy, size) => { if (plot() && Math.abs(dx) > Math.abs(dy)) setWindow(panWindow(bounds(), dx / size.width)); }}
           onReset={() => setZoom(undefined)}
-          onPress={point => { dragStart = point.x / point.width; dragWindow = bounds(); dragged = false; }}
+          onPress={point => {
+            dragged = false;
+            if (!plot() || point.width <= 0) {
+              dragStart = undefined;
+              dragWindow = undefined;
+              return;
+            }
+            dragStart = point.x / point.width;
+            dragWindow = bounds();
+          }}
           onDrag={point => {
+            if (dragStart == null || point.width <= 0) return;
             const end = Math.max(0, Math.min(1, point.x / point.width));
-            if (dragStart == null) return;
             dragged = true;
             select([Math.min(dragStart, end), Math.max(dragStart, end)]);
           }}
           onDragEnd={() => {
             const range = selection();
-            select(undefined); dragStart = undefined;
-            if (range && range[1] - range[0] > 0.004) props.onRange?.(time(range[0], dragWindow), time(range[1], dragWindow));
+            const activeWindow = dragWindow;
+            select(undefined); dragStart = undefined; dragWindow = undefined;
+            if (range && activeWindow && activeWindow[1] > activeWindow[0] && range[1] - range[0] > 0.004) {
+              props.onRange?.(time(range[0], activeWindow), time(range[1], activeWindow));
+            }
           }}
           onHover={point => setCursor(Math.max(0, Math.min(1, point.x / Math.max(1, point.width))))}
           onLeave={() => setCursor(undefined)}

@@ -68,27 +68,30 @@ export function ConsoleDrawer(props: { full?: boolean; height?: number }) {
   ws.bindCopy("console", () => selected() ? core.consoleEntryJson(selected()!.id, errors()) ?? undefined : undefined);
   return <Column style={{ height: props.height, flex: props.full ? 1 : undefined, minHeight: 0,
     backgroundColor: c().panel, overflow: "hidden" }}>
-    <Bar>
-      <Tabs items={canEval() ? [...modes, { id: "eval", label: "Evaluate" }] : modes} selected={tab()} select={value => { setTab(value); select(undefined); setRaw(false); }} />
-      <Show when={tab() !== "eval"}>
-      <Search value={search()} change={setSearch} placeholder="Search console" width={185} controller={ws.bindSearch} />
-      <Show when={!errors()}>
-        <Tool label="All levels" active={!level()} onClick={() => setLevel("")} />
-        <For each={levels}>{value => <Tool label={value} active={chosen().includes(value)} onClick={() => {
-          const current = chosen().filter(item => levels.includes(item));
-          const next = current.includes(value) ? current.filter(item => item !== value) : [...current, value];
-          setLevel(next.length === levels.length ? "" : next.join(",") || "none");
-        }} />}</For>
-      </Show>
-      <Tool label={source() || "All sources"} onClick={() => setSource(sources[(sources.indexOf(source()) + 1) % sources.length])} />
-      <Show when={frame()}><Tool label={`Frame #${frame()} ×`} active onClick={() => setFrame("")} /></Show>
-      <Tool label="Export .log" onClick={() => void ws.saveFile(core.stageConsoleExport("log", errors()), "console.log", "log")} />
-      <Tool label="Export JSON" onClick={() => void ws.saveFile(core.stageConsoleExport("json", errors()), "console.json", "json")} />
-      </Show>
-      <Spacer />
-      <Show when={!props.full}><Tool label="Close console" icon="close" iconOnly onClick={() => ws.showDrawer(false)} /></Show>
-      <Tool label="Clear" disabled={!ws.live()} onClick={() => { if (tab() === "eval") setReplies([]); else void ws.run(() => core.clearSession("logs")); select(undefined); }} />
-    </Bar>
+    <Row style={{ alignItems: "center", minHeight: 36, paddingLeft: 10, paddingRight: 10, gap: 6, flexShrink: 0 }}>
+      <Row style={{ flex: 1, minWidth: 0, alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+        <Tabs items={canEval() ? [...modes, { id: "eval", label: "Evaluate" }] : modes} selected={tab()} select={value => { setTab(value); select(undefined); setRaw(false); }} />
+        <Show when={tab() !== "eval"}>
+          <Search value={search()} change={setSearch} placeholder="Search console" width={145} controller={ws.bindSearch} />
+          <Show when={!errors()}>
+            <Tool label="All" active={!level()} onClick={() => setLevel("")} />
+            <For each={levels}>{value => <Tool label={value} active={chosen().includes(value)} onClick={() => {
+              const current = chosen().filter(item => levels.includes(item));
+              const next = current.includes(value) ? current.filter(item => item !== value) : [...current, value];
+              setLevel(next.length === levels.length ? "" : next.join(",") || "none");
+            }} />}</For>
+          </Show>
+          <Tool label={source() || "Sources"} onClick={() => setSource(sources[(sources.indexOf(source()) + 1) % sources.length])} />
+          <Show when={frame()}><Tool label={`Frame #${frame()} ×`} active onClick={() => setFrame("")} /></Show>
+          <Tool label="Export .log" onClick={() => void ws.saveFile(core.stageConsoleExport("log", errors()), "console.log", "log")} />
+          <Tool label="Export JSON" onClick={() => void ws.saveFile(core.stageConsoleExport("json", errors()), "console.json", "json")} />
+        </Show>
+      </Row>
+      <Row style={{ alignItems: "center", alignSelf: "flex-start", marginTop: 4, gap: 4, flexShrink: 0 }}>
+        <Tool label="Clear" disabled={!ws.live()} onClick={() => { if (tab() === "eval") setReplies([]); else void ws.run(() => core.clearSession("logs")); select(undefined); }} />
+        <Show when={!props.full}><Tool label="Close console" icon="close" iconOnly onClick={() => ws.showDrawer(false)} /></Show>
+      </Row>
+    </Row>
     <Divider />
     <Show when={tab() !== "eval"} fallback={<>
       <Pane><View style={{ padding: 10, gap: 6 }}>

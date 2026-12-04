@@ -13,7 +13,7 @@ const inspectorTabs = [{ id: "timing", label: "Timing" }, { id: "headers", label
   { id: "body", label: "Payload" }, { id: "ws", label: "WS frames" }];
 const kinds = [{ id: "", label: "All" }, { id: "http", label: "HTTP" }, { id: "socket", label: "WS" }, { id: "image", label: "Images" }];
 const statusFilters = ["all", "pending", "2xx", "3xx", "4xx", "5xx", "failed", "error"];
-const columnSizes = [65, 45, 0, 72, 54, 65, 74, 112];
+const columnSizes = [48, 38, 0, 62, 48, 52, 54, 72];
 const sortFields = ["status", "", "start", "", "", "size", "time", ""];
 
 function Waterfall(props: { segments: readonly number[]; width: number }) {
@@ -173,7 +173,7 @@ export function NetworkPage() {
   const [status, setStatus] = ws.preference("network.status", "all");
   const [sort, setSort] = ws.preference("network.sort", "start");
   const [widths, setWidths] = createSignal(columnSizes);
-  const column = (index: number) => ({ width: widths()[index] || undefined, flex: index === 2 && !widths()[2] ? 1 : undefined, minWidth: 0 });
+  const column = (index: number) => ({ width: widths()[index] || undefined, flex: index === 2 && !widths()[2] ? 1 : undefined, minWidth: 0, overflow: "clip" as const });
   const resize = (index: number, delta: number, measured: number) => setWidths(old => old.map((value, i) => i === index
     ? Math.max(38, Math.min(600, (value || measured) + delta)) : value));
   const [token, select] = createSignal("");
@@ -267,8 +267,11 @@ export function NetworkPage() {
         return <Row ref={node => { header = node; }} style={{ ...column(index()), alignItems: "center", justifyContent: "space-between" }}>
           <Show when={sortFields[index()]} fallback={<Label subtle size={11}>{label}</Label>}>{field => {
             const active = () => sort().split(":")[0] === field();
-            return <Tool label={`${label}${active() ? sort().endsWith(":asc") ? " ↑" : " ↓" : ""}`}
-              active={active()} onClick={() => setSort(active() && !sort().endsWith(":asc") ? `${field()}:asc` : field())} />;
+            return <View style={{ flex: 1, minWidth: 0, overflow: "clip" }}>
+              <Tool style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%", justifyContent: "flex-start" }}
+                label={`${label}${active() ? sort().endsWith(":asc") ? " ↑" : " ↓" : ""}`}
+                              active={active()} onClick={() => setSort(active() && !sort().endsWith(":asc") ? `${field()}:asc` : field())} />
+            </View>;
           }}</Show>
             <View accessibilityLabel={`Resize ${label}`} style={{ height: 24, width: 5, flexShrink: 0, cursor: "col-resize", backgroundColor: c().border }}
               ref={node => { if (node !== null) scene.setDragClaim(node, "horizontal"); }} onDragBy={dx => resize(index(), dx, header === null ? 160 : scene.rect(header).w)} />

@@ -136,7 +136,11 @@ export function ResourcesPage() {
     }>
       <Pane><Section title="Resource trends">
         <Tracks tracks={tracks} height={100} reset={ws.generation()} onRange={ws.framesInTime}
-          project={(width, height, window) => { ws.frame(); ws.runtime(); return core.projectResourceTrends(width, height, window?.[0] ?? 0, window?.[1] ?? 0); }} />
+          projectTrack={(track, width, height, window) => {
+            ws.frame();
+            ws.runtime();
+            return core.projectResourceTrack(track, width, height, window?.[0] ?? 0, window?.[1] ?? 0) ?? undefined;
+          }} />
       </Section></Pane>
     </Show>
   </PageLayout>;
