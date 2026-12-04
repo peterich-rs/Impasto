@@ -52,6 +52,10 @@ export function Portal(props: {
         height: "100%",
       },
     });
+    scene.setComponentStyle(layer, {
+      gridTemplateColumns: "minmax(0, 1fr)",
+      gridTemplateRows: "minmax(0, 1fr)",
+    });
     if (envAccessor) {
       createRenderEffect(
         () => envAccessor(),

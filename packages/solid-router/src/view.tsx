@@ -111,9 +111,6 @@ function plainError(error: unknown, reset: () => void): NodeHandle {
     </HostView>
   );
 }
-function unwrapError(error: unknown): unknown {
-  return typeof error === "function" ? (error as () => unknown)() : error;
-}
 function loggedError(error: unknown): string {
   if (!(error instanceof Error)) {
     return String(error);
@@ -389,8 +386,7 @@ function RouteHost(props: {
             get children() {
               return (
                 <Errored
-                  fallback={(err, reset) => {
-                    const error = unwrapError(err);
+                  fallback={(error, reset) => {
                     console.error(loggedError(error));
                     const fallback = props.errorFallback ?? plainError;
                     return fallback(error, () => reset());

@@ -5,6 +5,9 @@ export type Messages = {
   retry: string;
   back: string;
   errorTitle: string;
+  copyError: string;
+  copied: string;
+  copyRequested: string;
 };
 const ZH: Messages = {
   switchOn: "开",
@@ -12,6 +15,9 @@ const ZH: Messages = {
   retry: "重试",
   back: "返回",
   errorTitle: "出错了",
+  copyError: "复制错误信息",
+  copied: "已复制",
+  copyRequested: "已请求复制",
 };
 const EN: Messages = {
   switchOn: "On",
@@ -19,6 +25,9 @@ const EN: Messages = {
   retry: "Retry",
   back: "Back",
   errorTitle: "Something went wrong",
+  copyError: "Copy error",
+  copied: "Copied",
+  copyRequested: "Copy requested",
 };
 export function messagesFor(locale: string): Messages {
   return locale.startsWith("zh") ? ZH : EN;

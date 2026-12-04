@@ -7,6 +7,9 @@ assert.deepEqual(messagesFor("zh-CN"), {
   retry: "重试",
   back: "返回",
   errorTitle: "出错了",
+  copyError: "复制错误信息",
+  copied: "已复制",
+  copyRequested: "已请求复制",
 });
 assert.equal(messagesFor("en").switchOn, "On");
 assert.equal(messagesFor("fr").switchOff, "Off");

@@ -1,7 +1,7 @@
 import { assert, fire, screen, test, advanceFrames } from "impasto:test";
 import { createSignal } from "solid-js";
 import { scene, timing, type NodeHandle } from "@impasto/solid-renderer";
-import { Button, Checkbox, Column, Field, Image, KeyboardAvoidingView, NestedScrollView, Pressable, ProgressBar, SafeAreaView, ScrollArea, Slider, Text, View, ViewPager, VirtualGrid, VirtualList,
+import { Button, Checkbox, Column, Field, Image, KeyboardAvoidingView, NestedScrollView, Pressable, ProgressBar, SafeAreaView, ScrollArea, Slider, Text, TextArea, View, ViewPager, VirtualGrid, VirtualList,
   createViewPagerController, createVirtualListController, type ViewPagerController,
   type FieldController, type VirtualListController } from "./index.tsx";
 
@@ -394,4 +394,37 @@ test("ProgressBar switches to indeterminate without requiring a value", async ()
   setIndeterminate(false);
   await advanceFrames();
   assert.ok(await screen.byLabel("Progress"));
+});
+
+test("fields center placeholder and populated text while text areas retain line height", async () => {
+  const controls: NodeHandle[] = [];
+  const [value, setValue] = createSignal("");
+  await screen.viewport(360, 640);
+  await screen.mount(() => <Column style={{ width: 250 }}>
+    <Field inputRef={node => { if (node) controls[0] = node; }}
+      controlProps={{ style: { height: 28, minHeight: 28, padding: 0 } }}
+      value={value()} placeholder="Desktop placeholder" />
+    <Field inputRef={node => { if (node) controls[1] = node; }}
+      controlProps={{ style: { height: 48, minHeight: 48 } }}
+      value={value()} placeholder="Mobile placeholder" />
+    <TextArea inputRef={node => { if (node) controls[2] = node; }}
+      rows={3} value={"First line\nSecond line"} />
+  </Column>);
+  const check = (leaf: NodeHandle, control: NodeHandle, height: number) => {
+    const text = scene.sceneRect(leaf);
+    const box = scene.sceneRect(control);
+    assert.equal(box.h, height);
+    assert.ok(text.h > 0 && Math.abs(text.y + text.h / 2 - box.y - box.h / 2) <= 1,
+      JSON.stringify({ text, box }));
+  };
+  const desktop = await screen.byText("Desktop placeholder");
+  const mobile = await screen.byText("Mobile placeholder");
+  check(desktop, controls[0]!, 28);
+  check(mobile, controls[1]!, 48);
+  setValue("Populated");
+  await screen.advanceFrames();
+  assert.equal(scene.copyTextRange(desktop, 0, scene.textLength(desktop)), "Populated");
+  check(desktop, controls[0]!, 28);
+  check(mobile, controls[1]!, 48);
+  assert.ok(scene.sceneRect(controls[2]!).h >= 66);
 });
