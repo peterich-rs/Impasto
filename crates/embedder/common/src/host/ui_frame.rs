@@ -947,8 +947,9 @@ fn apply_session_updates(runtime: &mut UiHost, output: &mut FrameOutput) -> bool
         && let Err(message) = runtime.registry.call(
             "Clipboard",
             "setString",
-            &[engine::session::PluginValue::Str(text)],
+            &[engine::session::PluginValue::Str(text.clone())],
         )
+        && !runtime.services.borrow().set_clipboard(&text)
     {
         tracing::error!(target: "impasto::shell", "{message}");
     }

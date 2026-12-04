@@ -3,8 +3,8 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use embedder::{
@@ -18,9 +18,10 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel}
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, available, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType,
-    NSCursor, NSEvent, NSEventModifierFlags, NSEventPhase, NSFont, NSFontTextStyleBody, NSScreen,
-    NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowDelegate,
-    NSWindowOcclusionState, NSWindowStyleMask, NSWorkspace,
+    NSCursor, NSEvent, NSEventModifierFlags, NSEventPhase, NSEventType, NSFont,
+    NSFontTextStyleBody, NSPasteboard, NSScreen, NSTextInputClient, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWindow, NSWindowDelegate, NSWindowOcclusionState,
+    NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -740,12 +741,47 @@ fn skip_launch_duplicate(launched: bool, initial: Option<&str>, url: &str) -> bo
     !launched && initial == Some(url)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoopState {
+    BeforeRun,
+    Running,
+    Finished,
+}
+
+struct AppExit {
+    requested: AtomicBool,
+    host_exited: AtomicBool,
+    loop_state: AtomicU8,
+    error: Mutex<Option<BootError>>,
+}
+
+impl AppExit {
+    fn new() -> Self {
+        Self {
+            requested: AtomicBool::new(false),
+            host_exited: AtomicBool::new(false),
+            loop_state: AtomicU8::new(LoopState::BeforeRun as u8),
+            error: Mutex::new(None),
+        }
+    }
+
+    fn record_error(&self, error: BootError) {
+        if !matches!(error, BootError::Cancelled) {
+            self.error
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get_or_insert(error);
+        }
+    }
+}
+
 struct HostState {
+    exit: Arc<AppExit>,
     window: Retained<NSWindow>,
     layer: Retained<CAMetalLayer>,
     surface: Cell<Option<embedder::SurfaceId>>,
     vsync: Arc<DisplayLink>,
-    link: Link,
+    link: Arc<Link>,
     /// `--url` at process start. `set_launch_url` does not overwrite this copy.
     initial_url: Option<String>,
     native: RefCell<Option<crate::native::Host>>,
@@ -768,6 +804,10 @@ define_class!(
     unsafe impl NSApplicationDelegate for Host {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _notification: &NSNotification) {
+            if self.ivars().exit.requested.load(Ordering::Acquire) {
+                stop_main(self.mtm());
+                return;
+            }
             self.ivars().launched.set(true);
             self.finish_launching();
         }
@@ -798,7 +838,7 @@ define_class!(
 
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
-            self.detach();
+            self.finish_detach();
         }
 
         #[unsafe(method(applicationDidChangeScreenParameters:))]
@@ -848,8 +888,10 @@ define_class!(
     unsafe impl NSWindowDelegate for Host {
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
-            self.detach();
-            NSApplication::sharedApplication(self.mtm()).terminate(None);
+            self.begin_detach();
+            if self.ivars().exit.host_exited.load(Ordering::Acquire) {
+                stop_main(self.mtm());
+            }
         }
 
         #[unsafe(method(windowDidResize:))]
@@ -918,7 +960,7 @@ define_class!(
 );
 
 impl Host {
-    fn detach(&self) {
+    fn begin_detach(&self) {
         if let Some(compositor) = &self.ivars().compositor {
             compositor.close();
         }
@@ -929,7 +971,17 @@ impl Host {
             state
                 .link
                 .post(Command::Lifecycle(engine::session::Lifecycle::Detached));
-            let _ = state.link.shutdown_and_join();
+            state.link.request_shutdown();
+        }
+    }
+
+    fn finish_detach(&self) {
+        self.begin_detach();
+        let state = self.ivars();
+        if !state.exit.host_exited.load(Ordering::Acquire)
+            && let Err(error) = state.link.shutdown_and_join()
+        {
+            state.exit.record_error(error);
         }
     }
 
@@ -1183,10 +1235,22 @@ fn command_key(selector: &str) -> Option<engine::session::KeyPress> {
 }
 
 struct MacServices {
+    exit: Arc<AppExit>,
+    shutdown: Arc<OnceLock<Weak<Link>>>,
     platform_views: bool,
     app_display_name: Option<String>,
     font: Vec<u8>,
     ime_view: Arc<AtomicPtr<c_void>>,
+}
+
+impl MacServices {
+    fn request_shutdown(&self) {
+        if let Some(link) = self.shutdown.get().and_then(Weak::upgrade) {
+            link.request_shutdown();
+        } else {
+            wake_main(&self.exit);
+        }
+    }
 }
 
 /// Source maps larger than this stay off the panel. The bundle's map is small.
@@ -1202,6 +1266,10 @@ fn load_source_map(script: &str) -> Option<Arc<String>> {
 }
 
 impl Services for MacServices {
+    fn set_clipboard(&self, text: &str) -> bool {
+        write_pasteboard(text)
+    }
+
     fn semantics_include_platform_views(&self) -> bool {
         self.platform_views
     }
@@ -1305,11 +1373,11 @@ impl Services for MacServices {
     }
 
     fn inspect_finished(&self) {
-        wake_main();
+        self.request_shutdown();
     }
 
     fn request_exit(&self) {
-        wake_main();
+        self.request_shutdown();
     }
 }
 
@@ -1366,6 +1434,7 @@ pub fn run(
         .map(PathBuf::from)
         .or_else(|| inspect.as_ref().map(|dir| dir.join("frame.png")));
     let exit_code = Arc::new(AtomicI32::new(0));
+    let exit = Arc::new(AppExit::new());
     let Launch::Script {
         name,
         source,
@@ -1400,10 +1469,7 @@ pub fn run(
         }
         .map_err(|error| match error {
             engine::js::Error::Runtime => SessionError::Runtime,
-            engine::js::Error::Script(text) => {
-                tracing::error!(target: "impasto::script", "{text}");
-                SessionError::Script(text)
-            }
+            engine::js::Error::Script(text) => SessionError::Script(text),
         })
     });
     // SAFETY: The factory keeps the shaper, VM and log callback in the JS session.
@@ -1414,18 +1480,15 @@ pub fn run(
     let decoder = Arc::new(PngDecoder { directory: assets });
     let launch_url = engine::session::shared(initial_url.clone());
     let devtools = diagnostics.then(|| Arc::new(embedder::DiagnosticsHub::new()));
-    fn log_directory() -> Option<PathBuf> {
-        let home = std::env::var_os("HOME")?;
-        let dir = PathBuf::from(home).join("Library/Logs/impasto");
-        std::fs::create_dir_all(&dir).ok()?;
-        Some(dir)
-    }
     let compositor = native.compositor();
     let render_compositor = compositor.clone();
+    let shutdown_slot = Arc::new(OnceLock::new());
     let boot = Boot {
         font_family: FONT_FAMILY.to_string(),
         launch: embedder_launch,
         services: Box::new(MacServices {
+            exit: Arc::clone(&exit),
+            shutdown: Arc::clone(&shutdown_slot),
             platform_views: compositor.is_some(),
             app_display_name: crate::window::bundled_app_name(),
             font: font.to_vec(),
@@ -1475,22 +1538,20 @@ pub fn run(
         inspect_dir,
         log_dir: log_directory(),
     };
-    let startup_error = Arc::new(Mutex::new(None));
-    let link = embedder::start_async(move || Ok(boot), {
-        let startup_error = Arc::clone(&startup_error);
-        move |result| {
-            if let Err(error) = result
-                && !matches!(error, BootError::Cancelled)
-            {
-                eprintln!("impasto: {error}");
-                *startup_error
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(error);
-                wake_main();
+    let link = Arc::new(
+        embedder::start_async_with_exit(move || Ok(boot), |_| {}, {
+            let exit = Arc::clone(&exit);
+            move |result| {
+                if let Err(error) = result {
+                    exit.record_error(error);
+                }
+                exit.host_exited.store(true, Ordering::Release);
+                wake_main(&exit);
             }
-        }
-    })
-    .map_err(RunError::Boot)?;
+        })
+        .map_err(startup_failure)?,
+    );
+    let _ = shutdown_slot.set(Arc::downgrade(&link));
 
     #[cfg(debug_assertions)]
     let _development = development
@@ -1562,6 +1623,7 @@ pub fn run(
     let host = Host::new(
         mtm,
         HostState {
+            exit: Arc::clone(&exit),
             window,
             layer,
             surface: Cell::new(None),
@@ -1583,20 +1645,41 @@ pub fn run(
     watch_appearance(&host);
     let accessibility = AccessibilityObserver::watch(host.ivars().accessibility.clone());
     host.ivars().accessibility.refresh();
-    app.run();
+    if !exit.requested.load(Ordering::Acquire) {
+        exit.loop_state
+            .store(LoopState::Running as u8, Ordering::Release);
+        app.run();
+    }
+    exit.loop_state
+        .store(LoopState::Finished as u8, Ordering::Release);
     accessibility.unwatch();
-    host.detach();
-    if let Some(error) = startup_error
+    host.finish_detach();
+    if let Some(error) = exit
+        .error
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .take()
     {
-        return Err(RunError::Boot(error));
+        return Err(startup_failure(error));
     }
     if exit_code.load(Ordering::SeqCst) != 0 {
         return Err(RunError::Dump);
     }
     Ok(())
+}
+
+fn log_directory() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let dir = PathBuf::from(home).join("Library/Logs/impasto");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+fn startup_failure(error: BootError) -> RunError {
+    if let Some(dir) = log_directory() {
+        let _ = std::fs::write(dir.join("last-startup-error.log"), format!("{error}\n"));
+    }
+    RunError::Boot(error)
 }
 
 #[cfg(debug_assertions)]
@@ -1864,6 +1947,188 @@ mod url_tests {
             "https://app.example/item"
         ));
     }
+
+    #[test]
+    fn cold_start_close_with_exit_callback_records_no_error_on_cancellation() {
+        use std::sync::{Arc, atomic::Ordering, mpsc};
+        use std::time::Duration;
+
+        use embedder::BootError;
+
+        use super::AppExit;
+
+        let exit = Arc::new(AppExit::new());
+        let (entered, preparing) = mpsc::channel();
+        let (proceed, released) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let exit_cb = Arc::clone(&exit);
+        let link = embedder::start_async_with_exit(
+            move || {
+                let _ = entered.send(());
+                let _ = released.recv_timeout(timeout);
+                Err(BootError::Platform("delayed cold-start".into()))
+            },
+            |_| {},
+            move |result| {
+                let is_cancelled = matches!(result, Err(BootError::Cancelled));
+                if let Err(error) = result {
+                    exit_cb.record_error(error);
+                }
+                exit_cb.host_exited.store(true, Ordering::Release);
+                let _ = done_tx.send(is_cancelled);
+            },
+        )
+        .expect("start_async_with_exit");
+
+        preparing.recv_timeout(timeout).expect("prepare started");
+        link.request_shutdown();
+        proceed.send(()).expect("release prepare");
+
+        let is_cancelled = done_rx.recv_timeout(timeout).expect("on_exit fired");
+        assert!(is_cancelled);
+        assert!(exit.host_exited.load(Ordering::Acquire));
+        assert!(
+            exit.error
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cold_start_close_during_migrating_session_open_records_no_error() {
+        use std::cell::Cell;
+        use std::sync::{Arc, OnceLock, Weak, atomic::Ordering, mpsc};
+        use std::time::Duration;
+
+        use embedder::{
+            AppPaths, Boot, BootError, FrameToken, ImageDecoder, ImageError, ImageHandle,
+            Launch as EmbedderLaunch, PlatformTaskRunner, PluginServices, Services, SessionError,
+            Vsync,
+        };
+        use engine::session::{FrameTime, ImeUpdate};
+
+        thread_local! {
+            static MOCK_PLATFORM_THREAD: Cell<bool> = const { Cell::new(false) };
+        }
+        struct ThreadFlagReset;
+        impl Drop for ThreadFlagReset {
+            fn drop(&mut self) {
+                MOCK_PLATFORM_THREAD.set(false);
+            }
+        }
+        fn is_mock_platform_thread() -> bool {
+            MOCK_PLATFORM_THREAD.get()
+        }
+
+        struct TestServices(&'static [u8]);
+        impl Services for TestServices {
+            fn font(&self, family: &str) -> Option<&[u8]> {
+                (family == "Sans").then_some(self.0)
+            }
+            fn apply_ime(&self, _: &ImeUpdate) {}
+        }
+
+        struct TestVsync;
+        impl Vsync for TestVsync {
+            fn bind(&self, _: Arc<dyn Fn(FrameToken, FrameTime) + Send + Sync>) {}
+            fn request_frame(&self, _: FrameToken) {}
+            fn cancel_if_token(&self, _: FrameToken) {}
+        }
+
+        struct TestDecoder;
+        impl ImageDecoder for TestDecoder {
+            fn decode(&self, _: &str) -> Result<ImageHandle, ImageError> {
+                Err(ImageError::Missing)
+            }
+        }
+
+        use super::AppExit;
+
+        MOCK_PLATFORM_THREAD.set(true);
+        let _reset = ThreadFlagReset;
+
+        let font = include_bytes!("../../android/assets/fonts/Sans.ttf");
+        let exit = Arc::new(AppExit::new());
+        let (entered, opening) = mpsc::channel();
+        let (proceed, released) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let exit_cb = Arc::clone(&exit);
+
+        let factory: embedder::SessionFactory = Box::new(move |_, _| {
+            let _ = entered.send(());
+            let _ = released.recv_timeout(timeout);
+            Err(SessionError::Runtime)
+        });
+        #[expect(
+            unsafe_code,
+            reason = "test migrating factory owns no non-Send state across threads"
+        )]
+        // SAFETY: `factory` captures only Send channel handles and moves exclusively into ui-boot.
+        let launch = unsafe { EmbedderLaunch::migrating(factory) };
+        let boot = Boot {
+            font_family: "Sans".to_owned(),
+            launch,
+            services: Box::new(TestServices(font)),
+            vsync: Arc::new(TestVsync),
+            decoder: Arc::new(TestDecoder),
+            modules: Vec::new(),
+            plugin_services: PluginServices {
+                paths: AppPaths::new(None, None, None),
+                ..PluginServices::default()
+            },
+            platform_runner: Some(PlatformTaskRunner::new(
+                Arc::new(|_| {}),
+                |_, _| {},
+                is_mock_platform_thread,
+            )),
+            launch_url: engine::session::shared(None),
+            open_raster: Box::new(|_| Err(raster::Status::DeviceLost)),
+            open_surface: Box::new(|_, _| Err(raster::Status::SurfaceLost)),
+            dump_list: false,
+            inspect: None,
+            devtools: None,
+            devtools_source_map: None,
+            inspect_dir: None,
+            log_dir: None,
+        };
+
+        let shutdown_slot: Arc<OnceLock<Weak<embedder::Link>>> = Arc::default();
+        let link = Arc::new(
+            embedder::start_async_with_exit(
+                move || Ok(boot),
+                |_| {},
+                move |result| {
+                    let is_cancelled = matches!(result, Err(BootError::Cancelled));
+                    if let Err(error) = result {
+                        exit_cb.record_error(error);
+                    }
+                    exit_cb.host_exited.store(true, Ordering::Release);
+                    let _ = done_tx.send(is_cancelled);
+                },
+            )
+            .expect("start_async_with_exit"),
+        );
+        let _ = shutdown_slot.set(Arc::downgrade(&link));
+
+        opening.recv_timeout(timeout).expect("session open started");
+        if let Some(link) = shutdown_slot.get().and_then(Weak::upgrade) {
+            link.request_shutdown();
+        }
+        proceed.send(()).expect("release session open");
+
+        let is_cancelled = done_rx.recv_timeout(timeout).expect("on_exit fired");
+        assert!(is_cancelled);
+        assert!(exit.host_exited.load(Ordering::Acquire));
+        assert!(
+            exit.error
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_none()
+        );
+    }
 }
 
 fn sandbox_directory(directory: objc2_foundation::NSSearchPathDirectory) -> Option<PathBuf> {
@@ -1907,12 +2172,48 @@ fn pasteboard_string(kind: &str) -> String {
     unsafe { &*value.cast::<NSString>() }.to_string()
 }
 
-fn wake_main() {
-    dispatch_main(Box::new(|| {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        NSApplication::sharedApplication(mtm).terminate(None);
+fn write_pasteboard(text: &str) -> bool {
+    objc2::rc::autoreleasepool(|_| {
+        let pasteboard = NSPasteboard::generalPasteboard();
+        pasteboard.clearContents();
+        pasteboard.setString_forType(
+            &NSString::from_str(text),
+            &NSString::from_str("public.utf8-plain-text"),
+        )
+    })
+}
+
+fn stop_main(mtm: MainThreadMarker) {
+    let app = NSApplication::sharedApplication(mtm);
+    app.stop(None);
+    if let Some(event) =
+        NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+            NSEventType::ApplicationDefined,
+            NSPoint::ZERO,
+            NSEventModifierFlags::empty(),
+            0.0,
+            0,
+            None,
+            0,
+            0,
+            0,
+        )
+    {
+        app.postEvent_atStart(&event, true);
+    }
+}
+
+fn wake_main(exit: &Arc<AppExit>) {
+    if exit.requested.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let exit = Arc::clone(exit);
+    dispatch_main(Box::new(move || {
+        if exit.loop_state.load(Ordering::Acquire) == LoopState::Running as u8
+            && let Some(mtm) = MainThreadMarker::new()
+        {
+            stop_main(mtm);
+        }
     }));
 }
 
