@@ -990,6 +990,12 @@ pub(in crate::js::player) fn paint(host: &Host) -> CanvasStats {
     host.with(|ctx| {
         sync_revisions(host, &ctx);
         host.inner().graph.run_paints(JsEval);
+        if host.inner().graph.take_cycle_exceeded() {
+            let error =
+                rquickjs::Exception::throw_range(&ctx, "reactive flush exceeded execution limit");
+            host.stash(&ctx, error);
+            host.report("canvas");
+        }
     });
     finish_turn(host)
 }

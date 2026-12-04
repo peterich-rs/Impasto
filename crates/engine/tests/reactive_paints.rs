@@ -388,3 +388,248 @@ fn paint_rerun_cleanup_cannot_write_signals() {
     assert!(graph.take_paint_blocked());
     assert!(!graph.take_paint_blocked());
 }
+
+#[test]
+fn recycled_paint_child_waits_for_outer_owner_through_intervening_root() {
+    let graph = Graph::<RustEval>::new();
+    let source = graph.create_signal(0);
+    let spare = graph.open_root();
+    let child = Rc::new(Cell::new(None));
+    let old_child = Rc::clone(&child);
+    let runs = Rc::new(Cell::new(0));
+    let child_runs = Rc::clone(&runs);
+    let parent = graph.create_paint_effect(effect(move |graph| {
+        if graph.get(RustEval, source) == Some(0) {
+            graph.create_root(RustEval, |graph| {
+                graph.dispose(RustEval, spare);
+                let child_runs = Rc::clone(&child_runs);
+                old_child.set(Some(graph.create_paint_effect(effect(move |graph| {
+                    graph.get(RustEval, source);
+                    child_runs.set(child_runs.get() + 1);
+                    None
+                }))));
+            });
+        }
+        None
+    }));
+    assert!(graph.has_paints());
+    assert!(!graph.has_updates());
+    graph.run_paints(RustEval);
+    let child = child.get().unwrap();
+    assert!((child.to_raw() & u64::from(u32::MAX)) < parent.to_raw() & u64::from(u32::MAX));
+    assert_eq!(runs.get(), 1);
+    assert!(!graph.has_paints());
+    assert!(!graph.has_updates());
+    graph.set(RustEval, source, 1);
+    assert!(graph.has_paints());
+    assert!(!graph.has_updates());
+    graph.run_updates(RustEval);
+    assert!(graph.has_paints());
+    graph.run_paints(RustEval);
+    assert_eq!(runs.get(), 1);
+    assert!(!graph.is_live(child));
+    assert!(!graph.has_paints());
+    assert!(!graph.has_updates());
+}
+
+#[test]
+fn equal_render_compute_keeps_effect_children_and_both_kinds_of_cleanup() {
+    let graph = Graph::<RustEval>::new();
+    let source = graph.create_signal(1);
+    let child_source = graph.create_signal(0);
+    let root = graph.open_root();
+    let owner = Rc::new(Cell::new(None));
+    let effect_owner = Rc::clone(&owner);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let body_events = Rc::clone(&events);
+    graph.run_with_owner(Some(root), |graph| {
+        graph.create_render_effect(
+            RustEval,
+            compute(move |graph| graph.get(RustEval, source).unwrap() % 2),
+            effect(move |graph| {
+                effect_owner.set(graph.owner());
+                body_events.borrow_mut().push("effect");
+                let e = Rc::clone(&body_events);
+                graph.on_cleanup(Rc::new(move |_| e.borrow_mut().push("registered")));
+                let e = Rc::clone(&body_events);
+                graph.create_paint_effect(effect(move |graph| {
+                    graph.get(RustEval, child_source);
+                    e.borrow_mut().push("paint");
+                    None
+                }));
+                let e = Rc::clone(&body_events);
+                Some(Rc::new(move |_| e.borrow_mut().push("returned")))
+            }),
+        );
+    });
+    let late_events = Rc::clone(&events);
+    graph.run_with_owner(owner.get(), |graph| {
+        graph.on_cleanup(Rc::new(move |_| late_events.borrow_mut().push("late")));
+    });
+    graph.run_paints(RustEval);
+    graph.set(RustEval, source, 3);
+    graph.run_updates(RustEval);
+    assert_eq!(*events.borrow(), ["effect", "paint"]);
+    assert!(!graph.has_updates());
+    graph.set(RustEval, child_source, 1);
+    assert!(graph.has_paints());
+    graph.run_paints(RustEval);
+    assert_eq!(*events.borrow(), ["effect", "paint", "paint"]);
+    graph.set(RustEval, source, 4);
+    graph.run_updates(RustEval);
+    assert_eq!(
+        *events.borrow(),
+        [
+            "effect",
+            "paint",
+            "paint",
+            "late",
+            "registered",
+            "returned",
+            "effect"
+        ]
+    );
+    assert!(graph.has_paints());
+    graph.dispose(RustEval, root);
+    assert!(!graph.has_paints());
+}
+
+#[test]
+fn failed_effect_can_run_again_and_reentrant_cleanup_prevents_dead_calls() {
+    for cleanup_in_compute in [false, true] {
+        let graph = Graph::<RustEval>::new();
+        let root = graph.open_root();
+        let source = graph.create_signal(0);
+        let calls = Rc::new(Cell::new(0));
+        let applied = Rc::clone(&calls);
+        let compute = compute(move |graph| {
+            let value = graph.get(RustEval, source).unwrap();
+            if value == 1 && cleanup_in_compute {
+                graph.on_cleanup(Rc::new(move |graph| graph.dispose(RustEval, root)));
+            }
+            value
+        });
+        let apply: Func = Rc::new(move |graph, prev| {
+            let value = prev.unwrap();
+            applied.set(applied.get() + 1);
+            match value {
+                0 => CallResult::Failed,
+                1 if !cleanup_in_compute => CallResult::Value {
+                    value: None,
+                    cleanup: Some(Rc::new(move |graph| graph.dispose(RustEval, root))),
+                },
+                1 => CallResult::Value {
+                    value: None,
+                    cleanup: None,
+                },
+                _ => {
+                    graph.create_signal(value);
+                    panic!("a disposed effect body must not run");
+                }
+            }
+        });
+        graph.run_with_owner(Some(root), |graph| {
+            graph.create_render_effect(RustEval, compute, apply)
+        });
+        assert_eq!(calls.get(), 1);
+        graph.set(RustEval, source, 1);
+        graph.run_updates(RustEval);
+        assert_eq!(calls.get(), 2);
+        graph.set(RustEval, source, 2);
+        graph.run_updates(RustEval);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(graph.node_count(), 1);
+        assert!(!graph.has_updates());
+        assert!(!graph.has_paints());
+    }
+}
+
+#[test]
+fn cross_phase_update_child_under_dirty_paint_owner_defers_until_paint_disposes_it() {
+    let graph = Graph::<RustEval>::new();
+    let paint_sig = graph.create_signal(0);
+    let update_sig = graph.create_signal(0);
+    let child_runs = Rc::new(Cell::new(0));
+    let keep_child = Rc::new(Cell::new(true));
+
+    let k = Rc::clone(&keep_child);
+    let runs = Rc::clone(&child_runs);
+    graph.create_paint_effect(effect(move |graph| {
+        let _ = graph.get(RustEval, paint_sig);
+        if k.get() {
+            let child_count = Rc::clone(&runs);
+            graph.create_tracked_effect(effect(move |graph| {
+                let _ = graph.get(RustEval, update_sig);
+                child_count.set(child_count.get() + 1);
+                None
+            }));
+        }
+        None
+    }));
+
+    graph.run_paints(RustEval);
+    graph.run_updates(RustEval);
+    assert_eq!(child_runs.get(), 1);
+
+    // Dirty BOTH the Paint owner and its Update child; stop creating the child next paint.
+    keep_child.set(false);
+    graph.set(RustEval, paint_sig, 1);
+    graph.set(RustEval, update_sig, 1);
+
+    // Update child must defer while its Paint owner is dirty.
+    graph.run_updates(RustEval);
+    assert_eq!(child_runs.get(), 1);
+    assert!(graph.has_updates());
+
+    // Paint flush settles the Paint owner, disposing the Update child.
+    graph.run_paints(RustEval);
+    assert_eq!(child_runs.get(), 1);
+    assert!(!graph.has_updates());
+    assert!(!graph.has_paints());
+}
+
+#[test]
+fn cross_phase_paint_child_defers_while_update_owner_is_dirty_and_runs_if_owner_survives() {
+    let graph = Graph::<RustEval>::new();
+    let update_sig = graph.create_signal(0);
+    let paint_sig = graph.create_signal(0);
+    let paint_child_runs = Rc::new(Cell::new(0));
+    let runs = Rc::clone(&paint_child_runs);
+
+    graph.create_render_effect(
+        RustEval,
+        compute(move |graph| graph.get(RustEval, update_sig).unwrap() % 2),
+        effect(move |graph| {
+            let count = Rc::clone(&runs);
+            graph.create_paint_effect(effect(move |graph| {
+                let _ = graph.get(RustEval, paint_sig);
+                count.set(count.get() + 1);
+                None
+            }));
+            None
+        }),
+    );
+
+    graph.run_paints(RustEval);
+    assert_eq!(paint_child_runs.get(), 1);
+
+    // Dirty the Update RenderEffect (0 -> 2 keeps value % 2 == 0) AND the Paint child.
+    graph.set(RustEval, update_sig, 2);
+    graph.set(RustEval, paint_sig, 1);
+
+    // Paint flush sees the Update owner is dirty -> defers the Paint child.
+    graph.run_paints(RustEval);
+    assert_eq!(paint_child_runs.get(), 1);
+    assert!(graph.has_paints());
+
+    // Update flush recomputes 2 % 2 == 0 (unchanged), so effect body does not re-run
+    // and the Paint child survives.
+    graph.run_updates(RustEval);
+    assert!(!graph.has_updates());
+    assert!(graph.has_paints());
+
+    // Next paint flush runs the preserved deferred Paint child.
+    graph.run_paints(RustEval);
+    assert_eq!(paint_child_runs.get(), 2);
+    assert!(!graph.has_paints());
+}

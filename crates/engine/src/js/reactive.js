@@ -2,11 +2,18 @@
 import * as graph from "#reactive";
 function createSignal(value) {
   const id = graph.createSignal(value);
-  return [() => graph.get(id), next => untrack(() => {
-    const value = typeof next === "function" ? next(graph.get(id)) : next;
-    graph.set(id, value);
-    return value;
-  })];
+  return [() => graph.get(id), next => {
+    if (typeof next !== "function") {
+      graph.set(id, next);
+      return next;
+    }
+    const reader = graph.pushUntrack();
+    try {
+      const value = next(graph.get(id));
+      graph.set(id, value);
+      return value;
+    } finally { graph.popUntrack(reader); }
+  }];
 }
 function createMemo(compute) {
   const id = graph.createMemo(compute);
@@ -50,13 +57,17 @@ function createContext(defaultValue, options) {
   const id = Symbol(options?.name);
   function context(props) {
     return createRoot(() => {
-    const owner = getOwner();
-    if (owner !== null) {
-      let values = contexts.get(owner);
-      if (!values) { contexts.set(owner, values = new Map()); onCleanup(() => contexts.delete(owner)); }
-      values.set(id, props.value);
-    }
-    return children(() => props.children);
+      const owner = getOwner();
+      if (owner !== null) {
+        let values = contexts.get(owner);
+        if (!values) {
+          contexts.set(owner, values = new Map());
+          graph.markContext(owner);
+          onCleanup(() => contexts.delete(owner));
+        }
+        values.set(id, props.value);
+      }
+      return children(() => props.children);
     });
   }
   context.id = id;
@@ -69,7 +80,7 @@ function useContext(context) {
   while (owner) {
     const values = contexts.get(owner);
     if (values?.has(context.id)) return values.get(context.id);
-    owner = graph.parentOwner(owner);
+    owner = graph.contextOwner(owner);
   }
   return context.defaultValue;
 }

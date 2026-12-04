@@ -664,8 +664,16 @@ impl Host {
             self.api(&ctx, false, "_beginMutationBatch", vec![])
                 .map_err(|error| self.stash_fault(&ctx, "reactive", error))?;
             self.inner().graph.run_updates(reactive::JsEval);
+            let limit_reached = self.inner().graph.take_cycle_exceeded();
             self.api(&ctx, false, "_endMutationBatch", vec![])
                 .map_err(|error| self.stash_fault(&ctx, "reactive", error))?;
+            if limit_reached {
+                let error = rquickjs::Exception::throw_range(
+                    &ctx,
+                    "reactive flush exceeded execution limit",
+                );
+                return Err(self.stash_fault(&ctx, "reactive", error));
+            }
             Ok::<_, String>(())
         })?;
         if self.reactive_failed.get() {

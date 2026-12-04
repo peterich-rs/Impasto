@@ -345,3 +345,334 @@ fn rerun_disposes_owned_children_and_registered_cleanup() {
     graph.run_updates(RustEval);
     assert_eq!(take_log(), ["child", "cleanup"]);
 }
+
+#[test]
+fn recycled_render_child_waits_for_dirty_memo_owner() {
+    let graph = Graph::<RustEval>::new();
+    let source = graph.create_signal(0);
+    let spare = graph.open_root();
+    let child_id = Rc::new(Cell::new(None));
+    let child = Rc::clone(&child_id);
+    let parent = graph.create_memo(memo(move |graph| {
+        let value = graph.get(RustEval, source).unwrap();
+        if value == 0 {
+            graph.dispose(RustEval, spare);
+            let child = Rc::clone(&child);
+            let (compute, apply) = render(
+                move |graph| {
+                    child.set(graph.owner());
+                    log("child compute");
+                    graph.get(RustEval, source).unwrap()
+                },
+                |_| {
+                    log("child effect");
+                    None
+                },
+            );
+            graph.create_render_effect(RustEval, compute, apply);
+        }
+        value
+    }));
+    assert_eq!(graph.get(RustEval, parent), Some(0));
+    assert!(
+        (child_id.get().unwrap().to_raw() & u64::from(u32::MAX))
+            < parent.to_raw() & u64::from(u32::MAX)
+    );
+    assert_eq!(take_log(), ["child compute", "child effect"]);
+    assert!(!graph.has_updates());
+    assert!(!graph.has_paints());
+    graph.set(RustEval, source, 1);
+    assert!(graph.has_updates());
+    assert!(!graph.has_paints());
+    graph.run_updates(RustEval);
+    assert!(take_log().is_empty());
+    assert!(!graph.is_live(child_id.get().unwrap()));
+    assert!(!graph.has_updates());
+    assert!(!graph.has_paints());
+}
+
+#[test]
+fn render_child_waits_for_dirty_tracked_owner_but_survives_unchanged_check() {
+    for owner_changes in [false, true] {
+        let graph = Graph::<RustEval>::new();
+        let source = graph.create_signal(1);
+        let parity = graph.create_memo(memo(move |graph| graph.get(RustEval, source).unwrap() % 2));
+        let spare_child = graph.open_root();
+        let first_run = Cell::new(true);
+        graph.create_tracked_effect(tracked(move |graph| {
+            graph.get(RustEval, if owner_changes { source } else { parity });
+            log("owner");
+            if first_run.replace(false) {
+                graph.create_root(RustEval, |graph| {
+                    graph.dispose(RustEval, spare_child);
+                    let (compute, apply) = render(
+                        move |graph| {
+                            log("child compute");
+                            graph.get(RustEval, source).unwrap()
+                        },
+                        |_| {
+                            log("child effect");
+                            None
+                        },
+                    );
+                    graph.create_render_effect(RustEval, compute, apply);
+                });
+            }
+            None
+        }));
+        assert!(graph.has_updates());
+        assert!(!graph.has_paints());
+        graph.run_updates(RustEval);
+        assert_eq!(take_log(), ["owner", "child compute", "child effect"]);
+        assert!(!graph.has_updates());
+        assert!(!graph.has_paints());
+        graph.set(RustEval, source, 3);
+        assert!(graph.has_updates());
+        assert!(!graph.has_paints());
+        graph.run_updates(RustEval);
+        if owner_changes {
+            assert_eq!(take_log(), ["owner"]);
+        } else {
+            assert_eq!(take_log(), ["child compute", "child effect"]);
+        }
+        assert!(!graph.has_updates());
+        assert!(!graph.has_paints());
+    }
+}
+
+#[test]
+fn dirty_check_stops_after_first_changed_memo() {
+    let graph = Graph::<RustEval>::new();
+    let source = graph.create_signal(0);
+    let first = graph.create_memo(memo(move |graph| graph.get(RustEval, source).unwrap()));
+    let second = graph.create_memo(memo(move |graph| {
+        log("second");
+        graph.get(RustEval, source).unwrap()
+    }));
+    graph.create_tracked_effect(tracked(move |graph| {
+        if graph.get(RustEval, first) == Some(0) {
+            graph.get(RustEval, second);
+        }
+        None
+    }));
+    graph.run_updates(RustEval);
+    assert_eq!(take_log(), ["second"]);
+    graph.set(RustEval, source, 1);
+    assert!(graph.has_updates());
+    graph.run_updates(RustEval);
+    assert!(take_log().is_empty());
+    assert!(!graph.has_updates());
+    assert_eq!(graph.get(RustEval, second), Some(1));
+    assert_eq!(take_log(), ["second"]);
+}
+
+#[test]
+fn runaway_flush_stops_at_the_limit_and_other_signals_still_work() {
+    let graph = Graph::<RustEval>::new();
+    let source = graph.create_signal(0);
+    let other = graph.create_signal(0);
+    graph.create_tracked_effect(tracked(move |graph| {
+        let value = graph.get(RustEval, source).unwrap();
+        graph.set(RustEval, source, value + 1);
+        None
+    }));
+    graph.run_updates(RustEval);
+    assert!(graph.take_cycle_exceeded());
+    assert_eq!(graph.get(RustEval, source), Some(100));
+    assert!(!graph.has_updates());
+    assert!(!graph.has_paints());
+    assert!(!graph.is_painting());
+    assert_eq!(graph.owner(), None);
+    graph.run_updates(RustEval);
+    assert!(!graph.take_cycle_exceeded());
+    assert_eq!(graph.get(RustEval, source), Some(100));
+    let (compute, apply) = render(
+        move |graph| graph.get(RustEval, other).unwrap(),
+        |value| {
+            log(value.to_string());
+            None
+        },
+    );
+    graph.create_render_effect(RustEval, compute, apply);
+    assert_eq!(take_log(), ["0"]);
+    graph.set(RustEval, other, 1);
+    graph.run_updates(RustEval);
+    assert_eq!(take_log(), ["1"]);
+}
+
+#[test]
+fn context_skip_links_follow_nested_roots_and_late_registration() {
+    let graph = Graph::<RustEval>::new();
+    let outer = graph.open_root();
+    let mut middle = outer;
+    let mut inner = outer;
+    let mut leaf = outer;
+    graph.run_with_owner(Some(outer), |graph| {
+        middle = graph.open_root();
+        graph.run_with_owner(Some(middle), |graph| inner = graph.open_root());
+    });
+    assert_eq!(graph.context_owner(inner), None);
+    graph.mark_context(outer);
+    assert_eq!(graph.context_owner(inner), Some(outer));
+    assert_eq!(graph.context_owner(outer), None);
+    graph.mark_context(middle);
+    graph.run_with_owner(Some(inner), |graph| leaf = graph.create_signal(0));
+    assert_eq!(graph.context_owner(leaf), Some(middle));
+    assert_eq!(graph.context_owner(middle), Some(outer));
+    graph.dispose(RustEval, middle);
+    let reused = graph.run_with_owner(Some(outer), Graph::open_root);
+    assert_eq!(graph.context_owner(leaf), None);
+    assert_eq!(graph.context_owner(reused), Some(outer));
+}
+
+#[test]
+fn sibling_effects_keep_their_relative_order_when_invalidated_together() {
+    let graph = Graph::<RustEval>::new();
+    let source = graph.create_signal(0);
+    for name in ["first", "second"] {
+        graph.create_tracked_effect(tracked(move |graph| {
+            graph.get(RustEval, source);
+            log(name);
+            None
+        }));
+    }
+    graph.run_updates(RustEval);
+    assert_eq!(take_log(), ["first", "second"]);
+    graph.set(RustEval, source, 1);
+    graph.run_updates(RustEval);
+    assert_eq!(take_log(), ["first", "second"]);
+}
+
+#[test]
+fn disposing_root_retires_queued_children_before_sibling_cleanups_flush() {
+    let child_runs = Rc::new(Cell::new(0));
+    let g = Rc::new(Graph::<RustEval>::new());
+    let g_cleanup = Rc::clone(&g);
+    let runs_child = Rc::clone(&child_runs);
+    let root = g.create_root(RustEval, |graph| {
+        graph.create_tracked_effect(tracked(move |_| {
+            runs_child.set(runs_child.get() + 1);
+            None
+        }));
+        let cleanup_graph = Rc::clone(&g_cleanup);
+        graph.on_cleanup(Rc::new(move || {
+            cleanup_graph.batch(RustEval, |_| {});
+        }));
+    });
+    g.dispose(RustEval, root);
+    assert_eq!(child_runs.get(), 0);
+    assert!(!g.has_updates());
+}
+
+#[test]
+fn pending_render_body_skips_when_earlier_pending_body_dirties_its_tracked_owner() {
+    let g = Rc::new(Graph::<RustEval>::new());
+    let s_shared = g.create_signal(0);
+    let s_owner = g.create_signal(0);
+    let second_applied = Rc::new(Cell::new(0));
+    let g1 = Rc::clone(&g);
+    let second_runs = Rc::clone(&second_applied);
+    let r1_effect: EffectRun = Rc::new(move |val| {
+        if val == 1 {
+            g1.set(RustEval, s_owner, 1);
+        }
+        None
+    });
+    g.create_render_effect(
+        RustEval,
+        Func::Compute(Rc::new(move |graph| graph.get(RustEval, s_shared).unwrap())),
+        Func::Effect(r1_effect),
+    );
+    g.create_tracked_effect(tracked(move |graph| {
+        let gate = graph.get(RustEval, s_owner).unwrap();
+        if gate == 0 {
+            let applied = Rc::clone(&second_runs);
+            graph.render_effect(
+                RustEval,
+                Func::Compute(Rc::new(move |graph| graph.get(RustEval, s_shared).unwrap())),
+                Func::Effect(Rc::new(move |val| {
+                    applied.set(applied.get() + 10 + val);
+                    None
+                })),
+                true,
+            );
+        }
+        None
+    }));
+    g.run_updates(RustEval);
+    assert_eq!(second_applied.get(), 10);
+
+    g.set(RustEval, s_shared, 1);
+    g.run_updates(RustEval);
+    // First pending body dirtied `s_owner`, so second pending body must NOT run for 1.
+    assert_eq!(second_applied.get(), 10);
+    assert!(!g.has_updates());
+}
+
+#[test]
+fn ten_thousand_and_ten_thousand_one_independent_effects_complete_without_fault() {
+    for count in [10_000usize, 10_001usize] {
+        let graph = Graph::<RustEval>::new();
+        let source = graph.create_signal(1);
+        let ran = Rc::new(Cell::new(0usize));
+        for _ in 0..count {
+            let ran_cell = Rc::clone(&ran);
+            graph.create_tracked_effect(tracked(move |graph| {
+                let _ = graph.get(RustEval, source);
+                ran_cell.set(ran_cell.get() + 1);
+                None
+            }));
+        }
+        graph.run_updates(RustEval);
+        assert!(!graph.take_cycle_exceeded());
+        assert!(!graph.has_updates());
+        assert_eq!(ran.get(), count);
+
+        ran.set(0);
+        graph.set(RustEval, source, 2);
+        graph.run_updates(RustEval);
+        assert!(!graph.take_cycle_exceeded());
+        assert!(!graph.has_updates());
+        assert_eq!(ran.get(), count);
+    }
+}
+
+#[test]
+fn runaway_cycle_halts_cyclic_node_without_dropping_independent_siblings() {
+    let graph = Graph::<RustEval>::new();
+    let cycle = graph.create_signal(0);
+    let sibling_sig = graph.create_signal(0);
+    let sibling_seen = Rc::new(Cell::new(-1));
+    let render_seen = Rc::new(Cell::new(-1));
+
+    graph.create_tracked_effect(tracked(move |graph| {
+        let value = graph.get(RustEval, cycle).unwrap();
+        graph.set(RustEval, cycle, value + 1);
+        None
+    }));
+    let seen_clone = Rc::clone(&sibling_seen);
+    graph.create_tracked_effect(tracked(move |graph| {
+        seen_clone.set(graph.get(RustEval, sibling_sig).unwrap());
+        None
+    }));
+    let r_seen = Rc::clone(&render_seen);
+    graph.create_render_effect(
+        RustEval,
+        Func::Compute(Rc::new(move |graph| {
+            graph.get(RustEval, sibling_sig).unwrap()
+        })),
+        Func::Effect(Rc::new(move |val| {
+            r_seen.set(val);
+            None
+        })),
+    );
+
+    graph.batch(RustEval, |graph| {
+        graph.set(RustEval, sibling_sig, 42);
+    });
+    assert!(graph.take_cycle_exceeded());
+    assert_eq!(graph.get(RustEval, cycle), Some(100));
+    assert_eq!(sibling_seen.get(), 42);
+    assert_eq!(render_seen.get(), 42);
+    assert!(!graph.has_updates());
+}

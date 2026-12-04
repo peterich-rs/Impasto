@@ -28,25 +28,26 @@ pub(super) enum Cleanup {
     UnattachedNode(Weak<Host>, crate::tree::NodeId),
 }
 
-impl Eval for JsEval {
-    type Value = Value;
-    type Func = Value;
-    type Cleanup = Cleanup;
-    fn dup(self, value: &Value) -> Value {
-        value.clone()
-    }
-    fn free(self, value: Value) {
-        drop(value);
-    }
-    fn call(
+enum CallReturn {
+    Value,
+    Cleanup,
+    Discard,
+}
+
+impl JsEval {
+    fn invoke(
         self,
         graph: &Arena<Self>,
         func: &Value,
         prev: Option<Value>,
+        mode: CallReturn,
     ) -> CallResult<Value, Cleanup> {
         let Some(host) = func.host.upgrade() else {
             return CallResult::Failed;
         };
+        if matches!(mode, CallReturn::Discard) && host.is_closing() && host.past_deadline() {
+            return CallResult::Failed;
+        }
         let marks = &host.inner().marks;
         let started = if marks.trace_enabled.get() {
             super::frame::bump(&marks.callbacks);
@@ -65,9 +66,21 @@ impl Eval for JsEval {
                 function.call_arg::<JsValue>(args)
             })();
             match result {
-                Ok(value) => CallResult::Value {
-                    value: Some(Value::save(&ctx, &host, value)),
-                    cleanup: None,
+                Ok(value) => match mode {
+                    CallReturn::Value => CallResult::Value {
+                        value: Some(Value::save(&ctx, &host, value)),
+                        cleanup: None,
+                    },
+                    CallReturn::Cleanup => CallResult::Value {
+                        value: None,
+                        cleanup: value
+                            .is_function()
+                            .then(|| Cleanup::Script(Value::save(&ctx, &host, value))),
+                    },
+                    CallReturn::Discard => CallResult::Value {
+                        value: None,
+                        cleanup: None,
+                    },
                 },
                 Err(error) => {
                     if !error.is_exception() {
@@ -86,32 +99,32 @@ impl Eval for JsEval {
         }
         result
     }
+}
+impl Eval for JsEval {
+    type Value = Value;
+    type Func = Value;
+    type Cleanup = Cleanup;
+    fn dup(self, value: &Value) -> Value {
+        value.clone()
+    }
+    fn free(self, value: Value) {
+        drop(value);
+    }
+    fn call(
+        self,
+        graph: &Arena<Self>,
+        func: &Value,
+        prev: Option<Value>,
+    ) -> CallResult<Value, Cleanup> {
+        self.invoke(graph, func, prev, CallReturn::Value)
+    }
     fn effect(
         self,
         graph: &Arena<Self>,
         func: &Value,
         prev: Option<Value>,
     ) -> CallResult<Value, Cleanup> {
-        match self.call(graph, func, prev) {
-            CallResult::Value {
-                value: Some(value), ..
-            } => {
-                let is_function = value.host.upgrade().is_some_and(|host| {
-                    host.with(|ctx| {
-                        value
-                            .saved
-                            .clone()
-                            .restore(&ctx)
-                            .is_ok_and(|v| v.is_function())
-                    })
-                });
-                CallResult::Value {
-                    value: None,
-                    cleanup: is_function.then_some(Cleanup::Script(value)),
-                }
-            }
-            result => result,
-        }
+        self.invoke(graph, func, prev, CallReturn::Cleanup)
     }
     fn same(self, a: &Value, b: &Value) -> bool {
         a.host
@@ -122,11 +135,9 @@ impl Eval for JsEval {
     fn run_cleanup(self, graph: &Arena<Self>, cleanup: Cleanup) {
         match cleanup {
             Cleanup::Script(cleanup) => {
-                if let Some(host) = cleanup.host.upgrade()
-                    && (!host.is_closing() || !host.past_deadline())
-                {
-                    drop(graph.untrack(|graph| self.call(graph, &cleanup, None)));
-                }
+                drop(
+                    graph.untrack(|graph| self.invoke(graph, &cleanup, None, CallReturn::Discard)),
+                );
             }
             Cleanup::UnattachedNode(host, id) => {
                 if let Some(host) = host.upgrade() {
