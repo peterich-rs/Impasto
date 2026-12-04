@@ -1,5 +1,5 @@
 import { View as HostView, Stack as HostStack } from "@impasto/solid-renderer/host";
-import { For, Show, createMemo, createSignal, createTrackedEffect, getOwner, onCleanup, untrack } from "solid-js";
+import { For, Show, batch, createMemo, createRenderEffect, createSignal, createTrackedEffect, onCleanup, untrack } from "solid-js";
 import {
   Text,
   bindListRenderer,
@@ -105,8 +105,8 @@ function List<T>(props: VirtualListProps<T> & {
   const [headerExtent, setHeaderExtent] = createSignal(0);
   const [footerExtent, setFooterExtent] = createSignal(0);
   const isRtl = () => props.rtl ?? directionFor(theme().locale) === "rtl";
-  let headerNode = 0;
-  let footerNode = 0;
+  const [headerNode, setHeaderNode] = createSignal(0);
+  const [footerNode, setFooterNode] = createSignal(0);
   let viewport = 0;
   let contentId = 0;
   let top = 0;
@@ -134,7 +134,6 @@ function List<T>(props: VirtualListProps<T> & {
     );
   }
   createTrackedEffect(() => {
-    const rows = items();
     native.configure(
       estimate(),
       props.overscan ?? 4,
@@ -156,15 +155,20 @@ function List<T>(props: VirtualListProps<T> & {
     } else if (props.onRefresh) {
       scroll.setPull(2, 64);
     }
+  });
+  let syncItems: ((list: readonly T[], keyOf: (item: T, index: number) => string) => void) | undefined;
+  createTrackedEffect(() => {
+    const list = items();
     native.setItems(
-      rows.map((item, index) => ({
+      list.map((item, index) => ({
         key: String(props.itemKey(item)),
         type: props.recycle ? props.recycle.typeOf(item) : "item",
         sticky: props.sticky?.(item, index) === true,
       })),
     );
+    syncItems?.(list, (item) => String(props.itemKey(item)));
   });
-  const listOwner = getOwner();
+  let appliedPin: Pin | null = null;
   onCleanup(
     bindListRenderer(native, {
       parent: () => rows,
@@ -177,23 +181,27 @@ function List<T>(props: VirtualListProps<T> & {
         if (props.renderRow) return props.renderRow(item, index);
         return () => props.children?.(item(), index());
       },
-      createSlot: (initial, at, render) => createSlot(initial, at, render, listOwner),
+      createSlot,
+      onReady(controls) {
+        syncItems = controls.syncItems;
+      },
       onChrome(chrome) {
-        setExtent(chrome.extent);
-        setThumbOn(chrome.thumbOn);
-        setThumbH(chrome.thumbLen);
-        setHThumbOn(chrome.hThumbOn);
-        setHThumbW(chrome.hThumbLen);
-        if (chrome.pinIndex >= 0) {
-          setPin({
-            index: chrome.pinIndex,
-            key: chrome.pinKey,
-          });
-          props.onPin?.(chrome.pinKey);
-        } else {
-          setPin(null);
-          props.onPin?.(null);
-        }
+        batch(() => {
+          setExtent(chrome.extent);
+          setThumbOn(chrome.thumbOn);
+          setThumbH(chrome.thumbLen);
+          setHThumbOn(chrome.hThumbOn);
+          setHThumbW(chrome.hThumbLen);
+          if (chrome.pinIndex < 0) {
+            if (appliedPin === null) return;
+            appliedPin = null;
+          } else {
+            if (appliedPin?.index === chrome.pinIndex && appliedPin?.key === chrome.pinKey) return;
+            appliedPin = { index: chrome.pinIndex, key: chrome.pinKey };
+          }
+          setPin(appliedPin);
+          props.onPin?.(appliedPin?.key ?? null);
+        });
       },
 
     }),
@@ -203,16 +211,23 @@ function List<T>(props: VirtualListProps<T> & {
       onCleanup(refreshListener(scroll, () => props.onRefresh?.()));
     }
   });
-  onCleanup(onLayout(() => {
-    if (headerNode !== 0) {
-      const rect = scene.rect(headerNode);
-      setHeaderExtent(horizontal ? rect.w : rect.h);
-    }
-    if (footerNode !== 0) {
-      const rect = scene.rect(footerNode);
-      setFooterExtent(horizontal ? rect.w : rect.h);
-    }
-  }));
+  createRenderEffect(
+    () => [headerNode(), footerNode()] as const,
+    ([header, footer]) => {
+      const nodes = [header, footer].filter(Boolean);
+      const measure = (node: number) => {
+        if (!node || !scene.hasNode(node)) return 0;
+        const rect = scene.rect(node);
+        return horizontal ? rect.w : rect.h;
+      };
+      const updateExtents = () => {
+        setHeaderExtent(measure(header));
+        setFooterExtent(measure(footer));
+      };
+      updateExtents();
+      if (nodes.length > 0) return onLayout(updateExtents, nodes);
+    },
+  );
   onCleanup(() => {
     if (restoreKey) {
       restoredOffsets.set(restoreKey, scroll.offset());
@@ -354,15 +369,7 @@ function List<T>(props: VirtualListProps<T> & {
             ) : null}
             <Show when={props.header !== undefined}>
               <HostView
-                ref={(node) => {
-                  headerNode = node ?? 0;
-                  if (headerNode !== 0) {
-                    const rect = scene.rect(headerNode);
-                    setHeaderExtent(horizontal ? rect.w : rect.h);
-                  } else {
-                    setHeaderExtent(0);
-                  }
-                }}
+                ref={(node) => setHeaderNode(node ?? 0)}
                 style={{ flexShrink: 0 }}
               >
                 {props.header?.()}
@@ -414,15 +421,7 @@ function List<T>(props: VirtualListProps<T> & {
             />
             <Show when={props.footer !== undefined}>
               <HostView
-                ref={(node) => {
-                  footerNode = node ?? 0;
-                  if (footerNode !== 0) {
-                    const rect = scene.rect(footerNode);
-                    setFooterExtent(horizontal ? rect.w : rect.h);
-                  } else {
-                    setFooterExtent(0);
-                  }
-                }}
+                ref={(node) => setFooterNode(node ?? 0)}
                 style={{ flexShrink: 0 }}
               >
                 {props.footer?.()}

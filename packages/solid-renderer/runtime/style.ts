@@ -31,18 +31,16 @@ export function bindStyleTo(
   let lastClasses = "";
   let hasInline = false;
   createRenderEffect(
-    () => ({
-      defaults: spec.defaults,
-      classes: [
-        spec.class ?? "",
-        ...Object.entries(spec.classList ?? {})
-          .filter(([, on]) => on)
-          .map(([name]) => name),
-      ]
-        .join(" ")
-        .trim(),
-      style: spec.style,
-    }),
+    () => {
+      const defaults = spec.defaults;
+      const className = spec.class ?? "";
+      const classList = spec.classList;
+      const classes = classList == null ? className : [
+        className,
+        ...Object.entries(classList).filter(([, on]) => on).map(([name]) => name),
+      ].join(" ").trim();
+      return { defaults, classes, style: spec.style };
+    },
     (value) => {
       if (hasDefaults || value.defaults != null) {
         port.setStyleSource(defaults, value.defaults);

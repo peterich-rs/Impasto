@@ -327,6 +327,9 @@ export function registerTopLayer(factory: TopLayerFactory): () => void {
 
 /** Drops `node` from its parent and forgets the renderer tables for that subtree. */
 export function removeNode(node: Node): void {
+  if (!scene.hasNode(node)) {
+    return;
+  }
   const parent = scene.parent(node);
   if (parent) {
     scene.remove(parent, node);

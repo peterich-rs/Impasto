@@ -90,6 +90,27 @@ function acceptCode(accept: ScrollPhysics["accept"]): number {
   return 0;
 }
 
+export function createScrollRestoration(read: () => ScrollAreaProps["initialOffset"]) {
+  let restoredViewport = 0;
+  let stop = () => {};
+  return {
+    bind(viewport: NodeHandle, content: NodeHandle) {
+      stop();
+      const initial = read();
+      if (!viewport || viewport === restoredViewport || initial === undefined || (initial.x === 0 && initial.y === 0)) return;
+      stop = onLayout(() => {
+        if (!content) return;
+        stop();
+        restoredViewport = viewport;
+        scene.setScrollOffset(viewport, initial.x, initial.y);
+      }, content ? [viewport, content] : [viewport]);
+    },
+    dispose() {
+      stop();
+    },
+  };
+}
+
 /**
  * Defaults to a vertical scroller with an elastic edge when content overflows.
  * Pass `horizontal` for a pager, or set `accept: "always"` to pull short content.
@@ -99,7 +120,7 @@ export function ScrollArea(props: ScrollAreaProps): NodeHandle {
   let viewport = 0;
   let content = 0;
   let minSource = 0;
-  let stopRestoring = () => {};
+  const restoration = createScrollRestoration(() => props.initialOffset);
   function applyContentMin(): void {
     const min = props.contentMin ?? 0;
     ctrl.setContentMin(min);
@@ -115,7 +136,7 @@ export function ScrollArea(props: ScrollAreaProps): NodeHandle {
     );
   }
   onCleanup(() => {
-    stopRestoring();
+    restoration.dispose();
     if (ctrl.node() === viewport && viewport !== 0) ctrl.bind(0);
     if (minSource !== 0) scene.removeStyleSource(minSource);
   });
@@ -186,15 +207,7 @@ export function ScrollArea(props: ScrollAreaProps): NodeHandle {
           const listener = props.onOffset;
           if (listener) onCleanup(ctrl.onOffset((offset) => listener(offset, node)));
         });
-        const initial = props.initialOffset;
-        stopRestoring();
-        if (initial !== undefined && (initial.x !== 0 || initial.y !== 0)) {
-          stopRestoring = onLayout(() => {
-            if (content === 0 || viewport !== node) return;
-            stopRestoring();
-            scene.setScrollOffset(node, initial.x, initial.y);
-          });
-        }
+        restoration.bind(viewport, content);
       }}
       onDragBy={
         props.onDragBy === undefined ? undefined : () => props.onDragBy?.()
@@ -208,6 +221,7 @@ export function ScrollArea(props: ScrollAreaProps): NodeHandle {
           if (node === null) return;
           content = node;
           ctrl.bindContent(node);
+          restoration.bind(viewport, content);
           bindStyle(node, {
             get class() {
               return props.contentProps?.class;

@@ -110,10 +110,22 @@ function paragraph(value: unknown, runs: readonly TextRun[] | undefined) {
 
 export function bindTextChildren(node: Node, read: () => unknown, runs?: () => readonly TextRun[] | undefined): void {
   let attached: Node[] = [];
+  let hadSpans = false;
   createRenderEffect(
-    () => paragraph(read(), runs?.()),
-    ({ text, spans, anchors }) => {
-      if (!spans && !anchors.length && !attached.length) {
+    () => {
+      const value = read();
+      const currentRuns = runs?.();
+      if (currentRuns === undefined && attached.length === 0 && !hadSpans
+        && (typeof value === "string" || typeof value === "number")) return String(value);
+      return paragraph(value, currentRuns);
+    },
+    (value) => {
+      if (typeof value === "string") {
+        options.replaceText(node, value);
+        return;
+      }
+      const { text, spans, anchors } = value;
+      if (!spans && !anchors.length && !attached.length && !hadSpans) {
         options.replaceText(node, text);
         return;
       }
@@ -132,6 +144,7 @@ export function bindTextChildren(node: Node, read: () => unknown, runs?: () => r
       if (spans) scene.setTextRuns(node, spans);
       else scene.setText(node, text);
       scene.setTextInlineBoxes(node, anchors);
+      hadSpans = spans !== undefined;
     },
   );
 }

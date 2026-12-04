@@ -1,8 +1,8 @@
 import { assert, screen, test } from "impasto:test";
 import { readText } from "impasto:test/fixtures";
-import { createContext, createSignal, Show, useContext } from "solid-js";
+import { createContext, createSignal, getOwner, runWithOwner, Show, useContext } from "solid-js";
 import { Portal, PortalParentContext, scene, Text, type NodeHandle } from "@impasto/solid-renderer";
-import { Dialog } from "./index.tsx";
+import { Dialog, Popover } from "./index.tsx";
 import { View } from "./View.tsx";
 
 function source(name: string): string {
@@ -88,4 +88,124 @@ test("dialog scrim and panel center in the viewport and an explicit portal targe
   useTarget(true);
   await screen.advanceFrames();
   check(40, 60, 240, 340);
+});
+
+
+test("Popover deduplicates repeated refs and clears keymaps and anchors on release", async () => {
+  const refs: (NodeHandle | null)[] = [];
+  const anchors: [NodeHandle, boolean][] = [];
+  const bound: number[] = [];
+  const released: number[] = [];
+  const bindKeymap = scene.bindKeymap;
+  const unbindKeymap = scene.unbindKeymap;
+  const setAnchor = scene.setAnchor;
+  const [anchorNode, setAnchorNode] = createSignal(0);
+  let first = 0;
+  let second = 0;
+  let update = (_node: NodeHandle | null) => {};
+  scene.bindKeymap = (node, keys, callback) => {
+    const keymap = bindKeymap(node, keys, callback);
+    if (node === anchorNode()) bound.push(keymap);
+    return keymap;
+  };
+  scene.unbindKeymap = id => {
+    if (bound.includes(id)) released.push(id);
+    return unbindKeymap(id);
+  };
+  scene.setAnchor = (node, spec) => {
+    if (node === first || node === second) anchors.push([node, spec !== null]);
+    setAnchor(node, spec);
+  };
+  try {
+    await screen.mount(() => <View>
+      <View ref={node => setAnchorNode(node ?? 0)} style={{ width: 30, height: 20 }} />
+      <Popover open anchor={anchorNode()} focusOnOpen={false}
+        onClose={() => {}} ref={node => refs.push(node)}
+        asChild={({ ref }) => {
+          const owner = getOwner();
+          update = node => runWithOwner(owner, () => ref(node));
+          return <View>
+            <View ref={node => { if (node) { first = node; update(node); update(node); } }} />
+            <View ref={node => { if (node) second = node; }} />
+          </View>;
+        }}
+      />
+    </View>);
+    assert.ok(first && second);
+    assert.deepEqual(refs, [first]);
+    assert.deepEqual(anchors, [[first, true]]);
+    update(second);
+    update(second);
+    assert.deepEqual(refs, [first, null, second]);
+    assert.deepEqual(anchors, [[first, true], [first, false], [second, true]]);
+    update(null);
+    update(null);
+    assert.deepEqual(refs, [first, null, second, null]);
+    assert.deepEqual(anchors, [[first, true], [first, false], [second, true], [second, false]]);
+    assert.equal(bound.length, 2);
+    assert.deepEqual(released, bound);
+  } finally {
+    scene.setAnchor = setAnchor;
+    scene.bindKeymap = bindKeymap;
+    scene.unbindKeymap = unbindKeymap;
+  }
+});
+
+test("Popover rebinds its anchor keymap when props.anchor swaps on an open panel", async () => {
+  const events: Array<["bind" | "unbind", number, number]> = [];
+  const bindKeymap = scene.bindKeymap;
+  const unbindKeymap = scene.unbindKeymap;
+  const keymapNodes = new Map<number, number>();
+  const [open, setOpen] = createSignal(true);
+  const [anchor, setAnchor] = createSignal<NodeHandle>(0);
+  let anchorA = 0;
+  let anchorB = 0;
+  scene.bindKeymap = (node, keys, callback) => {
+    const id = bindKeymap(node, keys, callback);
+    if (node === anchorA || node === anchorB) {
+      keymapNodes.set(id, node);
+      events.push(["bind", node, id]);
+    }
+    return id;
+  };
+  scene.unbindKeymap = id => {
+    const node = keymapNodes.get(id);
+    if (node !== undefined) {
+      keymapNodes.delete(id);
+      events.push(["unbind", node, id]);
+    }
+    return unbindKeymap(id);
+  };
+  try {
+    await screen.mount(() => (
+      <View>
+        <View ref={node => { anchorA = node ?? 0; setAnchor(node ?? 0); }} style={{ width: 30, height: 20 }} />
+        <View ref={node => { anchorB = node ?? 0; }} style={{ width: 30, height: 20 }} />
+        <Popover open={open()} anchor={anchor()} focusOnOpen={false} onClose={() => {}}>
+          <Text>Menu</Text>
+        </Popover>
+      </View>
+    ));
+    await screen.advanceFrames(1);
+    assert.ok(anchorA && anchorB);
+    assert.equal(events.length, 1);
+    assert.equal(events[0]![0], "bind");
+    assert.equal(events[0]![1], anchorA);
+
+    setAnchor(anchorB);
+    await screen.advanceFrames(1);
+    assert.equal(events.length, 3);
+    assert.deepEqual(
+      events.slice(1).map(([kind, node]) => [kind, node]),
+      [["unbind", anchorA], ["bind", anchorB]],
+    );
+
+    setOpen(false);
+    await screen.advanceFrames(1);
+    assert.equal(events.length, 4);
+    assert.deepEqual(events[3]!.slice(0, 2), ["unbind", anchorB]);
+  } finally {
+    scene.bindKeymap = bindKeymap;
+    scene.unbindKeymap = unbindKeymap;
+  }
 });

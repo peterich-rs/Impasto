@@ -112,7 +112,10 @@ function removeLayout(id: number): void {
 export function onLayout(fn: () => void, nodes?: readonly number[]): () => void {
   const id = nextTick;
   nextTick += 1;
-  const unique = nodes === undefined ? undefined : [...new Set(nodes)];
+  const unique = nodes === undefined ? undefined
+    : nodes.length === 0 ? []
+    : nodes.length === 1 ? [nodes[0]!]
+    : [...new Set(nodes)];
   layouts.set(id, { fn, nodes: unique });
   let changed: boolean;
   if (unique === undefined) {

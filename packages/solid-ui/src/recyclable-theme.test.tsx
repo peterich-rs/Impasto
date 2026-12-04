@@ -2,6 +2,7 @@ import { assert, fire, screen, test } from "impasto:test";
 import { createSignal, onCleanup } from "solid-js";
 import { scene, Text, type NodeHandle } from "@impasto/solid-renderer";
 import { View } from "./View.tsx";
+import { Recycler } from "./Recycler.tsx";
 import { ThemeProvider } from "./ThemeProvider.tsx";
 import { VirtualList } from "./VirtualList.tsx";
 import { useTheme } from "./use-theme.ts";
@@ -112,4 +113,19 @@ test("recyclable list rows inherit local ThemeContext, switch across themes, and
   await screen.advanceFrames();
   assert.equal(darkDisposes, 2);
   assert.equal(darkRefs.at(-1), null);
+});
+
+
+test("Recycler rows inherit their enclosing ThemeProvider when reused", async () => {
+  const [items, setItems] = createSignal(["Before"]);
+  await screen.mount(() => <ThemeProvider tokens={{ color: { surface: "#151617" } }}>
+    <Recycler each={items()} keyOf={String} typeOf={() => "row"} render={item => {
+      const theme = useTheme();
+      return <Text>{item()}:{theme().color.surface}</Text>;
+    }} />
+  </ThemeProvider>);
+  const text = await screen.byText("Before:#151617");
+  setItems(["After"]);
+  await screen.advanceFrames();
+  assert.equal(await screen.byText("After:#151617"), text);
 });

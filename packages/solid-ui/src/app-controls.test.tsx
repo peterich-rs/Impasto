@@ -1,5 +1,6 @@
 import { assert, fire, screen, test, advanceFrames } from "impasto:test";
 import { createSignal } from "solid-js";
+import { createScrollRestoration } from "./ScrollArea.tsx";
 import { scene, timing, type NodeHandle } from "@impasto/solid-renderer";
 import { Button, Checkbox, Column, Field, Image, KeyboardAvoidingView, NestedScrollView, Pressable, ProgressBar, SafeAreaView, ScrollArea, Slider, Text, TextArea, View, ViewPager, VirtualGrid, VirtualList,
   createViewPagerController, createVirtualListController, type ViewPagerController,
@@ -427,4 +428,145 @@ test("fields center placeholder and populated text while text areas retain line 
   check(desktop, controls[0]!, 28);
   check(mobile, controls[1]!, 48);
   assert.ok(scene.sceneRect(controls[2]!).h >= 66);
+});
+
+
+test("a recycled VirtualList row and chrome commit on the adoption frame", async () => {
+  const [items, setItems] = createSignal(["Old"]);
+  const controller = createVirtualListController();
+  const watches: (readonly number[] | undefined)[] = [];
+  const onLayout = scene.onLayout;
+  scene.onLayout = (callback, nodes) => {
+    if (callback) watches.push(nodes);
+    onLayout(callback, nodes);
+  };
+  try {
+    await screen.mount(() => <VirtualList
+      controller={controller} items={items()} itemKey={String}
+      estimatedItemSize={25} overscan={0}
+      header={() => <View style={{ height: 10 }} />}
+      viewportProps={{ style: { height: 74, flex: 0 } }}
+      recycle={{
+        typeOf: () => "row",
+        render: (item, index) => <Text style={{ height: 25 }}>{item()}:{index()}</Text>,
+      }}
+      style={{ width: 150, height: 74 }}
+    />);
+    await advanceFrames(3);
+    const old = await screen.byText("Old:0");
+    setItems(["New", "Second", "Third", "Fourth"]);
+    await advanceFrames(1);
+    assert.equal(await screen.byText("New:0"), old);
+    assert.ok(await screen.byText("Second:1"));
+    assert.equal((await screen.nodes("text", "Old:0")).length, 0);
+    const viewport = controller.scroll.node();
+    assert.ok(viewport);
+    const limits = scene.scrollLimits(viewport);
+    assert.equal(limits.y, 36);
+    const thumb = scene.nextSibling(viewport);
+    assert.ok(thumb && scene.rect(thumb).h > 0, "the vertical thumb is visible on the adoption frame");
+    assert.ok(watches.length > 0 && watches.every(nodes => nodes && nodes.length > 0), `layout subscriptions: ${JSON.stringify(watches)}`);
+  } finally {
+    scene.onLayout = onLayout;
+  }
+});
+
+test("ScrollArea restores its offset after content and viewport refs are available", async () => {
+  const registrations: (readonly number[] | null | undefined)[] = [];
+  const onLayout = scene.onLayout;
+  scene.onLayout = (callback, nodes) => {
+    registrations.push(callback ? nodes : null);
+    onLayout(callback, nodes);
+  };
+  let viewport = 0;
+  let content = 0;
+  try {
+    await screen.mount(() => <ScrollArea
+      initialOffset={{ x: 0, y: 55 }}
+      viewportRef={node => { viewport = node ?? 0; }}
+      contentRef={node => { content = node ?? 0; }}
+      style={{ width: 100, height: 80, flex: 0 }}
+    ><View style={{ width: 100, height: 240 }} /></ScrollArea>);
+    await advanceFrames(1);
+    assert.equal(scene.scrollOffset(viewport).y, 55);
+    assert.ok(registrations.some(nodes => nodes?.includes(viewport) && nodes.includes(content)));
+    const remaining = registrations.at(-1);
+    assert.ok(!remaining?.includes(viewport) && !remaining?.includes(content));
+  } finally {
+    scene.onLayout = onLayout;
+  }
+});
+
+test("initial scroll restoration waits when content attaches one frame after the viewport", async () => {
+  const restoration = createScrollRestoration(() => ({ x: 0, y: 55 }));
+  let viewport = 0;
+  await screen.mount(() => {
+    viewport = scene.createElement("scroll", { style: { width: 100, height: 80, flex: 0 } });
+    return viewport;
+  });
+  try {
+    restoration.bind(viewport, 0);
+    await advanceFrames(1);
+    assert.equal(scene.scrollOffset(viewport).y, 0);
+
+    const content = scene.createElement("view", { style: { width: 100, height: 240, flexShrink: 0 } });
+    scene.insertNode(viewport, content, 0);
+    restoration.bind(viewport, content);
+    await advanceFrames(1);
+    assert.equal(scene.scrollOffset(viewport).y, 55, JSON.stringify({
+      viewport: scene.rect(viewport), content: scene.rect(content),
+      limits: scene.scrollLimits(viewport), parent: scene.parent(content),
+    }));
+
+    scene.setScrollOffset(viewport, 0, 20);
+    restoration.bind(viewport, content);
+    await advanceFrames(1);
+    assert.equal(scene.scrollOffset(viewport).y, 20);
+  } finally {
+    restoration.dispose();
+  }
+});
+
+test("VirtualList updates mounted rows when item payloads change with identical keys and metadata", async () => {
+  type Entry = { id: string; label: string };
+  const [items, setItems] = createSignal<Entry[]>([
+    { id: "a", label: "Alpha v1" },
+    { id: "b", label: "Beta v1" },
+  ]);
+  await screen.mount(() => (
+    <VirtualList
+      items={items()}
+      itemKey={item => item.id}
+      estimatedItemSize={25}
+      overscan={0}
+      viewportProps={{ style: { height: 60, flex: 0 } }}
+      recycle={{
+        typeOf: () => "row",
+        render: (item, index) => <Text style={{ height: 25 }}>{item().label}:{index()}</Text>,
+      }}
+      style={{ width: 150, height: 60 }}
+    />
+  ));
+  await advanceFrames(2);
+  const firstNode = await screen.byText("Alpha v1:0");
+  const secondNode = await screen.byText("Beta v1:1");
+  assert.ok(firstNode && secondNode);
+
+  // Replace payloads while keeping identical keys, types, sticky flags, and indices.
+  setItems([
+    { id: "a", label: "Alpha v2" },
+    { id: "b", label: "Beta v2" },
+  ]);
+  await advanceFrames(1);
+  assert.equal(await screen.byText("Alpha v2:0"), firstNode);
+  assert.equal(await screen.byText("Beta v2:1"), secondNode);
+
+  // Reorder AND update payloads in the same update.
+  setItems([
+    { id: "b", label: "Beta v3" },
+    { id: "a", label: "Alpha v3" },
+  ]);
+  await advanceFrames(1);
+  assert.equal(await screen.byText("Beta v3:0"), secondNode);
+  assert.equal(await screen.byText("Alpha v3:1"), firstNode);
 });
