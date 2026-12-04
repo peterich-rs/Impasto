@@ -463,27 +463,7 @@ impl JsVm {
         if let Some(clock) = &inner.config.transport_clock {
             builder = builder.transport_clock(Arc::clone(clock));
         }
-        let mut limits = match inner.config.script_execution {
-            crate::session::ScriptExecution::DedicatedUi => Default::default(),
-            crate::session::ScriptExecution::PlatformUi => javascript::runtime::RuntimeLimits {
-                eval_budget_ms: 500,
-                callback_budget_ms: 32,
-                ..Default::default()
-            },
-            crate::session::ScriptExecution::HeadlessTest => javascript::runtime::RuntimeLimits {
-                heap_bytes: 128 << 20,
-                eval_budget_ms: 5_000,
-                callback_budget_ms: 5_000,
-                job_batch: 256,
-                ..Default::default()
-            },
-        };
-        if development {
-            // Source factories initialize their dependency graph on the first
-            // turn. The frame callback limit remains the host's normal limit.
-            limits.eval_budget_ms = 5_000;
-        }
-        builder = builder.limits(limits);
+        builder = builder.limits(execution_limits(inner.config.script_execution, development));
         let runtime = builder.build_unstarted().map_err(|_| Error::Runtime)?;
         let host = Rc::new_cyclic(|weak| Host {
             runtime,
@@ -645,6 +625,41 @@ fn host_from_ctx(ctx: &Ctx<'_>) -> rquickjs::Result<Rc<Host>> {
 struct LayoutWatch {
     viewport: Option<(f32, f32)>,
     nodes: Vec<(crate::tree::NodeId, Option<crate::Rect>)>,
+}
+
+pub(in crate::js::player) fn execution_limits(
+    mode: crate::session::ScriptExecution,
+    development: bool,
+) -> javascript::runtime::RuntimeLimits {
+    use crate::session::ScriptExecution;
+    use javascript::runtime::RuntimeLimits;
+    let mut limits = match mode {
+        ScriptExecution::DedicatedUi => RuntimeLimits {
+            heap_bytes: 128 << 20,
+            eval_budget_ms: 1_000,
+            callback_budget_ms: 128,
+            ..Default::default()
+        },
+        ScriptExecution::PlatformUi => RuntimeLimits {
+            heap_bytes: 128 << 20,
+            eval_budget_ms: 500,
+            callback_budget_ms: 32,
+            ..Default::default()
+        },
+        ScriptExecution::HeadlessTest => RuntimeLimits {
+            heap_bytes: 128 << 20,
+            eval_budget_ms: 5_000,
+            callback_budget_ms: 5_000,
+            job_batch: 256,
+            ..Default::default()
+        },
+    };
+    if development {
+        // Source factories initialize their dependency graph on the first
+        // turn. The frame callback limit remains the host's normal limit.
+        limits.eval_budget_ms = 5_000;
+    }
+    limits
 }
 
 #[cfg(test)]

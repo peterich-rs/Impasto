@@ -19,10 +19,10 @@ export function SettingsPage(props: { router: { push(path: string): unknown } })
   const speedLabel = (scale: number) => scale === 1 ? loc("实时", "Realtime") : `${scale}×`;
   return <Column style={[filling, { backgroundColor: colors.bg }]}>
     <ScrollArea style={filling}>
-    <Section title={loc("设置", "Settings")}>
+    <Section title={loc("设置", "Settings")} style={{ paddingTop: 8, paddingBottom: 8 }} action={
       <Show when={devtools.available()}><Glyph name="more" title={loc("调试", "Devtools")} onClick={() => devtools.open()} size={18} color={colors.dim}
-        compact style={{ alignSelf: "flex-end", backgroundColor: "#00000000" }} /></Show>
-    </Section>
+        compact style={{ backgroundColor: "#00000000" }} /></Show>
+    } />
     <Rule />
     <Section title={loc("涨跌配色", "Up/down colors")} note={loc("示例 上涨 · 下跌", "sample up · down")}>
       <Segments options={updowns} selected={settingsSig().updown} label={updownLabel} onSelect={(value) => updateSettings({ updown: value })} />
@@ -56,7 +56,7 @@ export function SettingsPage(props: { router: { push(path: string): unknown } })
       <Label size={12} color={colors.faint} style={{ textAlign: "center" }}>{loc("Impasto Quotes · 模拟盘 · 数据均为虚构", "Impasto Quotes · paper trading · fictional data")}</Label>
     </Section>
     {/* Clears the floating route capsule. */}
-    <View style={{ height: 72, flexShrink: 0 }} />
+    <View style={{ height: 84, flexShrink: 0 }} />
     </ScrollArea>
     <Dialog open={confirmReset()} onClose={() => setConfirmReset(false)} title={loc("重置账户", "Reset account")}>
       <Column style={{ gap: 12 }}>

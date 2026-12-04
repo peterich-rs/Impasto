@@ -35,7 +35,7 @@ export function SearchPage(props: { router: Router }): NodeHandle {
     </Row>
     <Rule />
     <Column style={{ padding: 16, gap: 12, flex: 1, minHeight: 0 }}>
-      <Field placeholder={loc("代码或名称", "Symbol or name")} action="search" label={loc("搜索", "Search")}
+      <Field placeholder={loc("代码或名称", "Symbol or name")} action="search" accessibilityLabel={loc("搜索", "Search")}
         controller={(ctl) => { field = ctl; }}
         onChange={(value) => { clearTimeout(debounce); debounce = setTimeout(() => setQuery(value), DEBOUNCE_MS); }}
         onSubmit={(value) => { clearTimeout(debounce); setQuery(value); }} />

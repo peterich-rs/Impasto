@@ -1,7 +1,7 @@
 import { assert, clock, fire, screen, test } from "impasto:test";
-import { createSignal } from "solid-js";
+import { createSignal, Show } from "solid-js";
 import { scene, type NodeHandle } from "@impasto/solid-renderer";
-import { InlineBox, Role, ScrollArea, SelectableText, SelectionArea, Text, View } from "../index.tsx";
+import { createScrollController, InlineBox, Role, ScrollArea, SelectableText, SelectionArea, Text, View } from "../index.tsx";
 
 test("slow mouse drag spans three paragraphs and copies inline alternative text", async () => {
   await clock.install();
@@ -171,4 +171,120 @@ test("multi-span styled runs and BiDi paragraphs compute selection rects and cop
   assert.equal(selected, `Bold mono tail\n${bidi}`);
   await fire.selection("copy");
   assert.equal(await fire.readClipboard(), `Bold mono tail\n${bidi}`);
+});
+
+test("successive drags repaint a stationary paragraph, then scroll and dispose its endpoint", async () => {
+  await clock.install();
+  const [mounted, mount] = createSignal(true);
+  let selected = "";
+  let leaf = 0;
+  let endpoint = 0;
+  let scroll = 0;
+  let area = 0;
+  await screen.mount(() => <ScrollArea ref={node => { scroll = node ?? 0; }}
+    style={{ width: 300, height: 120, flexBasis: 120, flexGrow: 0, flexShrink: 0 }}>
+    <SelectionArea ref={node => { area = node ?? 0; }} onSelectionChange={text => { selected = text; }} style={{ gap: 12 }}>
+      <SelectableText ref={node => { leaf = node ?? 0; }}>abcdefghijklmno</SelectableText>
+      <Show when={mounted()}><SelectableText ref={node => { endpoint = node ?? 0; }}>Second paragraph</SelectableText></Show>
+      <View style={{ height: 180, flexShrink: 0 }} />
+    </SelectionArea>
+  </ScrollArea>);
+  const first = leaf;
+  function caret(node: NodeHandle, unit: number) {
+    const box = scene.caretSceneRect(node, unit, false);
+    return { x: box.x, y: box.y + box.h / 2 };
+  }
+  const start = caret(first, 0);
+  await fire.pointer("down", { ...start, x: start.x + 1 });
+  assert.equal(scene.focused(), area, JSON.stringify({ probe: scene.debugProbe(start.x + 1, start.y), area, scroll: scene.sceneRect(scroll), visible: scene.visibleSceneRect(first) }));
+  await clock.advance(80);
+  await fire.pointer("move", caret(first, 5));
+  await clock.advance(32);
+  const wrapper = scene.parent(first);
+  const small = scene.rect(scene.firstChild(wrapper)).w;
+  assert.equal(selected, "abcde", JSON.stringify({ selected, small, first, start, next: caret(first, 5), bounds: scene.sceneRect(first) }));
+  await fire.pointer("move", caret(first, 10));
+  await clock.advance(32);
+  const large = scene.rect(scene.firstChild(wrapper)).w;
+  assert.equal(selected, "abcdefghij");
+  assert.ok(large > small && small > 0, JSON.stringify({ small, large }));
+  await fire.pointer("move", caret(endpoint, 6));
+  await fire.pointer("up", caret(endpoint, 6));
+  assert.equal(selected, "abcdefghijklmno\nSecond");
+  scene.setScrollOffset(scroll, 0, 24);
+  await screen.advanceFrames();
+  assert.equal(selected, "abcdefghijklmno\nSecond");
+  const dead = endpoint;
+  mount(false);
+  await screen.advanceFrames();
+  assert.equal(selected, "");
+  assert.equal(scene.hasNode(dead), false);
+});
+
+test("scroll offset observers rebind and dispose when the old viewport is gone", async () => {
+  const [which, setWhich] = createSignal(1);
+  let controller: ReturnType<typeof createScrollController>;
+  const offsets: number[] = [];
+  await screen.mount(() => {
+    controller = createScrollController();
+    return <Show when={which()} keyed>{() =>
+      <ScrollArea controller={controller}
+        style={{ width: 180, height: 96, flexGrow: 0, flexShrink: 0 }} contentMin={300}>
+        <View style={{ height: 280, flexShrink: 0 }} />
+      </ScrollArea>
+    }</Show>;
+  });
+  const stop = controller!.onOffset(({ y }) => offsets.push(y));
+  const previous = controller!.node();
+  scene.setScrollOffset(previous, 0, 24);
+  await screen.advanceFrames();
+  assert.ok(offsets.includes(24));
+  setWhich(2);
+  await screen.advanceFrames();
+  const next = controller!.node();
+  assert.ok(next !== previous && scene.hasNode(next));
+  assert.equal(scene.hasNode(previous), false);
+  scene.observeScrollOffset(previous);
+  scene.observeScrollOffset(previous, undefined);
+  scene.setScrollOffset(next, 0, 36);
+  await screen.advanceFrames();
+  assert.ok(offsets.includes(36));
+  setWhich(0);
+  await screen.advanceFrames();
+  stop();
+  scene.observeScrollOffset(next, undefined);
+  assert.equal(scene.hasNode(next), false);
+});
+
+test("reordering the same paragraph handles invalidates selection order before copy", async () => {
+  const [reversed, setReversed] = createSignal(false);
+  let selected = "";
+  let first = 0;
+  let second = 0;
+  await screen.mount(() => (
+    <SelectionArea onSelectionChange={text => { selected = text; }} style={{ width: 220 }}>
+      <View style={{ flexDirection: reversed() ? "column-reverse" : "column", gap: 8 }}>
+        <SelectableText ref={node => { if (node) first = node; }}>1234</SelectableText>
+        <SelectableText ref={node => { if (node) second = node; }}>5678</SelectableText>
+      </View>
+    </SelectionArea>
+  ));
+  const caret = (node: NodeHandle, unit: number) => {
+    const box = scene.caretSceneRect(node, unit, false);
+    return { x: box.x, y: box.y + box.h / 2 };
+  };
+  await fire.pointer("down", caret(first, 1));
+  await fire.pointer("move", caret(second, 3));
+  await fire.pointer("up", caret(second, 3));
+  assert.equal(selected, "234\n567");
+  const initialFirst = first;
+  const initialSecond = second;
+  setReversed(true);
+  await screen.advanceFrames(2);
+  assert.equal(first, initialFirst);
+  assert.equal(second, initialSecond);
+  assert.ok(scene.sceneRect(second).y < scene.sceneRect(first).y);
+  assert.equal(selected, "8\n1");
+  await fire.selection("copy");
+  assert.equal(await fire.readClipboard(), "8\n1");
 });

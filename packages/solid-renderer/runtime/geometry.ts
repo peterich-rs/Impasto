@@ -1,4 +1,5 @@
 import {
+  batch,
   createContext,
   useContext,
   createRenderEffect,
@@ -52,6 +53,10 @@ export function Portal(props: {
         height: "100%",
       },
     });
+    scene.setComponentStyle(layer, {
+      gridTemplateColumns: "minmax(0, 1fr)",
+      gridTemplateRows: "minmax(0, 1fr)",
+    });
     if (envAccessor) {
       createRenderEffect(
         () => envAccessor(),
@@ -73,6 +78,23 @@ export function Portal(props: {
   return null;
 }
 
+const anchoredProps = new Set([
+  "anchor",
+  "placement",
+  "flip",
+  "shift",
+  "matchWidth",
+  "boundary",
+  "offsetX",
+  "offsetY",
+  "children",
+  "ref",
+  "style",
+  "defaults",
+  "class",
+  "classList",
+]);
+
 export function Anchored(props: AnchorSpec & HostProps & { defaults?: StyleInput }): NodeHandle {
   const panel = scene.createElement("view");
   bindStyle(panel, {
@@ -87,28 +109,12 @@ export function Anchored(props: AnchorSpec & HostProps & { defaults?: StyleInput
       return props.classList;
     },
   });
-  const own = new Set([
-    "anchor",
-    "placement",
-    "flip",
-    "shift",
-    "matchWidth",
-    "boundary",
-    "offsetX",
-    "offsetY",
-    "children",
-    "ref",
-    "style",
-    "defaults",
-    "class",
-    "classList",
-  ]);
   spread(
     panel,
     () =>
       Object.fromEntries(
         Object.keys(props)
-          .filter((key) => !own.has(key))
+          .filter((key) => !anchoredProps.has(key))
           .map((key) => [key, props[key as keyof typeof props]]),
       ),
     true,
@@ -150,13 +156,13 @@ export function useNodeRect(node: () => NodeHandle | null): Accessor<NodeRect> {
     setRect(empty);
     if (!id) return;
     if (!listeners.size)
-      scene.onRectChanges((changes) => {
+      scene.onRectChanges((changes) => batch(() => {
         for (const change of changes) {
           latest.set(change.node, change);
-          for (const listener of listeners.get(change.node) ?? [])
+          for (const listener of [...(listeners.get(change.node) ?? [])])
             listener(change);
         }
-      });
+      }));
     let subscribers = listeners.get(id);
     if (!subscribers) {
       subscribers = new Set();

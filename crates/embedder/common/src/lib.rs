@@ -139,6 +139,9 @@ pub trait Services: Send {
         None
     }
     fn back_enabled(&self, _enabled: bool) {}
+    fn set_clipboard(&self, _text: &str) -> bool {
+        false
+    }
     /// Applies a pointer cursor. Hosts without a desktop pointer may ignore it.
     fn set_cursor(&self, _cursor: engine::style::CursorStyle) {}
     fn window_session(&self) -> WindowSession {

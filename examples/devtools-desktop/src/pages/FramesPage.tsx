@@ -35,7 +35,7 @@ export function FramesPage() {
   const [baseline, setBaseline] = createSignal<string>();
   const [fieldSearch, setFieldSearch] = createSignal("");
   const [hideZero, setHideZero] = createSignal(false);
-  const [groups, setGroups] = createSignal<string[]>(["Budget & Cadence", "UI & Script"]);
+  const [groups, setGroups] = createSignal<string[]>(["Budget & Cadence"]);
   const [span, setSpan] = createSignal<core.Hit>();
   const [mode, setMode] = createSignal("timeline");
   const [repaintPath, setRepaintPath] = createSignal("");

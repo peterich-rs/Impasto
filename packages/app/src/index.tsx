@@ -1,7 +1,7 @@
 import { createContext, createRenderEffect, createSignal, Errored, onCleanup, useContext, type Accessor } from "solid-js";
 import { scene, SubtreeVisibleContext, type NodeHandle, type UIChildren } from "@impasto/solid-renderer";
 import {
-  ErrorPage, installErrorHooks, messageOf, OverlayRoot, ThemeProvider, ToastProvider, View,
+  ErrorPage, installErrorHooks, messageOf, stackOf, OverlayRoot, ThemeProvider, ToastProvider, View,
   type ThemeProviderProps,
 } from "@impasto/solid-ui";
 import { createRouter, type RouteDef, type Router } from "@impasto/solid-router";
@@ -84,16 +84,18 @@ export function AppRoot(props: AppRootProps): NodeHandle {
     <ThemeProvider {...props.theme} root>
       <OverlayRoot>
         <ToastProvider>
-          <Errored fallback={(error, reset) => props.errorFallback
-            ? <View style={{ flex: 1 }}>{props.errorFallback(error, reset)}</View>
-            : <ErrorPage message={messageOf(error)} retry={reset} />
-          }>
-            <AppActiveContext value={active}>
-              <SubtreeVisibleContext value={visible}>
-                <View style={{ flex: 1, minHeight: 0 }}>{props.children}</View>
-              </SubtreeVisibleContext>
-            </AppActiveContext>
-          </Errored>
+          <AppActiveContext value={active}>
+            <SubtreeVisibleContext value={visible}>
+              <View style={{ flex: 1, minHeight: 0 }}>
+                <Errored fallback={(error, reset) => props.errorFallback
+                  ? <View style={{ flex: 1, minHeight: 0 }}>{props.errorFallback(error, reset)}</View>
+                  : <ErrorPage message={messageOf(error)} stack={stackOf(error)} retry={reset} />
+                }>
+                  {props.children as NodeHandle}
+                </Errored>
+              </View>
+            </SubtreeVisibleContext>
+          </AppActiveContext>
         </ToastProvider>
       </OverlayRoot>
     </ThemeProvider>

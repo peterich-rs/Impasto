@@ -1,5 +1,6 @@
 import { For, Show } from "solid-js";
-import { Divider as UiDivider, Tabs as StyledTabs, Button, Column, Field, Row, ScrollArea, SelectableText, Text, View, type UIChildren } from "@impasto/solid-ui";
+import { Divider as UiDivider, Tabs as StyledTabs, Button, Column, Field, Pressable, Role, Row, ScrollArea, SelectableText, SelectionArea, Text, View, type UIChildren } from "@impasto/solid-ui";
+import type { ViewStyle } from "@impasto/solid-renderer";
 import type { FieldController } from "@impasto/solid-ui";
 import type { DetailField } from "@app/devtools-core";
 import { useWorkspace } from "../state/workspace";
@@ -26,13 +27,13 @@ export function Readable(props: { children: string; lines?: number; mono?: boole
     ...(props.mono ? mono : {}), maxLines: props.lines, textOverflow: "ellipsis" }}>{props.children}</SelectableText>;
 }
 
-export function Tool(props: { ref?: (node: number | null) => void; label: string; icon?: Glyph; active?: boolean; disabled?: boolean; iconOnly?: boolean; tone?: string; onClick: () => void }) {
+export function Tool(props: { ref?: (node: number | null) => void; label: string; icon?: Glyph; active?: boolean; disabled?: boolean; iconOnly?: boolean; tone?: string; style?: ViewStyle; onClick: () => void }) {
   const c = useTokens();
   return <Button ref={props.ref} label={props.label} iconOnly={props.iconOnly} active={props.active}
     disabled={props.disabled} onClick={props.onClick} variant="ghost" size="xs"
-    style={{ minWidth: 28, height: 28, minHeight: 28, borderRadius: 4, flexShrink: 0,
+    style={[{ minWidth: 28, height: 28, minHeight: 28, borderRadius: 4, flexShrink: 0,
       paddingTop: 0, paddingBottom: 0, paddingLeft: 6, paddingRight: 6,
-      _hover: { backgroundColor: c().hover }, _selected: { backgroundColor: c().selected } }}
+      _hover: { backgroundColor: c().hover }, _selected: { backgroundColor: c().selected } }, props.style]}
     labelProps={{ style: { fontSize: 12, color: props.tone ?? (props.active ? c().accent : c().primary) } }}
     icon={props.icon && <Icon name={props.icon} color={props.tone ?? (props.active ? c().accent : undefined)} />} />;
 }
@@ -98,7 +99,14 @@ export function KeyValues(props: { fields: readonly DetailField[]; empty?: strin
       <Text style={{ color: c().secondary, fontSize: 11, paddingLeft: Math.min(field().depth, 3) * 5, width: "43%", flexShrink: 0, maxLines: 2 }}>{field().name}</Text>
       <View style={{ flex: 1, minWidth: 0 }}><Readable mono size={11}>{field().value}</Readable></View>
       <View style={{ width: 42, flexShrink: 0 }}>
-        <View style={{display:"none","_groupHover/field":{display:"flex"}}}><Tool label="Copy" onClick={() => void ws.copy(field().value, field().name)} /></View>
+        <View style={{display:"none","_groupHover/field":{display:"flex"}}}>
+          <Pressable role={Role.Button} accessibilityLabel={`Copy ${field().name}`}
+            onClick={() => void ws.copy(field().value, field().name)}
+            style={{ height: 22, paddingLeft: 6, paddingRight: 6, borderRadius: 4, alignItems: "center", justifyContent: "center", cursor: "pointer",
+              _hover: { backgroundColor: c().hover } }}>
+            <Text style={{ fontSize: 11, color: c().primary }}>Copy</Text>
+          </Pressable>
+        </View>
       </View>
     </Row>; }}</For>
   </Show>;
@@ -106,7 +114,7 @@ export function KeyValues(props: { fields: readonly DetailField[]; empty?: strin
 
 export function Pane(props: { children?: UIChildren }) {
   return <ScrollArea style={{ flex: 1, minWidth: 0, minHeight: 0 }} contentProps={{ style: { width: "100%" } }}>
-    {props.children}
+    <SelectionArea style={{ width: "100%", minHeight: "100%" }}>{props.children}</SelectionArea>
   </ScrollArea>;
 }
 

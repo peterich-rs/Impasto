@@ -10,7 +10,15 @@ export function Dialog(props: DialogProps) {
   return (
     <DialogPrimitive
       {...props}
-      componentStyle={{ gap: theme().space.m }}
+      componentStyle={{
+        backgroundColor: theme().color.surface,
+        borderRadius: theme().shape.l,
+        borderWidth: 1,
+        borderColor: theme().color.outlineVariant,
+        padding: theme().space.l,
+        maxWidth: "90%",
+        gap: theme().space.m,
+      }}
       scrimComponentStyle={{ backgroundColor: theme().color.scrim }}
     >
       <Show when={props.title}>

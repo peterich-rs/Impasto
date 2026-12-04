@@ -328,6 +328,7 @@ export interface ErrorPageProps extends ViewProps {
   message: string;
   stack?: string;
   retry: () => void;
+  onCopy?: (text: string) => void | boolean | Promise<void | boolean>;
   onBack?: () => void;
   textProps?: StyleProps;
   actionProps?: StyleProps;

@@ -567,6 +567,7 @@ pub(super) struct Node {
     pub(super) parent: Option<NodeId>,
     pub(super) first_child: Option<NodeId>,
     pub(super) last_child: Option<NodeId>,
+    pub(super) child_count: u32,
     pub(super) next: Option<NodeId>,
     pub(super) prev: Option<NodeId>,
     /// Parent-relative border position. `Tree::rect` adds the viewport origin.
@@ -727,6 +728,7 @@ impl Node {
             parent: None,
             first_child: None,
             last_child: None,
+            child_count: 0,
             next: None,
             prev: None,
             x: 0.0,

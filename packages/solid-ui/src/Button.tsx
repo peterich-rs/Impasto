@@ -64,7 +64,11 @@ export function Button(props: ButtonProps): NodeHandle {
       backgroundColor: surfaces[kind],
       color: text,
       cursor: "pointer",
-      _selected: feedback === "none" ? undefined : { outlineWidth: 1, outlineColor: color.accent },
+      _selected: feedback === "none"
+        ? undefined
+        : kind === "secondary"
+          ? { backgroundColor: color.surfaceContainer, borderWidth: 1, borderColor: color.accent }
+          : { backgroundColor: color.primaryContainer, color: color.onPrimaryContainer },
       _hover: feedback === "default"
         ? kind === "quiet" || kind === "ghost"
           ? { backgroundColor: color.surfaceContainer }

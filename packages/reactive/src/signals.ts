@@ -9,14 +9,15 @@ export function merge(...sources: Source[]): Record<string, unknown> {
     return present[0] as Record<string, unknown>;
   }
   const resolved = present.map((source) =>
-    typeof source === "function" ? createMemo(source) : () => source,
+    typeof source === "function" ? createMemo(source) : source,
   );
+  const read = (source: Source) => typeof source === "function" ? source() : source;
   return new Proxy(
     {},
     {
       get(_target, key) {
         for (let index = resolved.length - 1; index >= 0; index -= 1) {
-          const source = resolved[index]();
+          const source = read(resolved[index]!);
           if (source != null && key in source) {
             return (source as Record<string | symbol, unknown>)[key];
           }
@@ -24,15 +25,15 @@ export function merge(...sources: Source[]): Record<string, unknown> {
         return undefined;
       },
       has(_target, key) {
-        return resolved.some((read) => {
-          const source = read();
+        return resolved.some((entry) => {
+          const source = read(entry);
           return source != null && key in source;
         });
       },
       ownKeys() {
         const seen = new Set<string | symbol>();
-        for (const read of resolved) {
-          const source = read();
+        for (const entry of resolved) {
+          const source = read(entry);
           if (source != null) {
             for (const key of Reflect.ownKeys(source)) seen.add(key);
           }
@@ -41,7 +42,7 @@ export function merge(...sources: Source[]): Record<string, unknown> {
       },
       getOwnPropertyDescriptor(_target, key) {
         for (let index = resolved.length - 1; index >= 0; index -= 1) {
-          const source = resolved[index]();
+          const source = read(resolved[index]!);
           if (source != null && key in source) {
             return { configurable: true, enumerable: true, writable: true, value: source[key as string] };
           }

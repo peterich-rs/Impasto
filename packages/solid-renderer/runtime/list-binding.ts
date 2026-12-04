@@ -1,4 +1,4 @@
-import type { getOwner } from "solid-js";
+import { batch, getOwner } from "solid-js";
 import type { ListDriver } from "../src/scene.ts";
 import type { UIChildren } from "../src/jsx.ts";
 import { listenList, type ListChrome, type ListOp } from "./driver.ts";
@@ -126,47 +126,88 @@ export function bindListRenderer<T>(
     ): Slot<T>;
     onChrome(chrome: ListChrome): void;
     onEnd?(): void;
+    onReady?(controls: { syncItems(items: readonly T[], keyOf: (item: T, index: number) => string): void }): void;
   },
 ): () => void {
   const state: ListBindingState<T> = { live: new Map(), pools: new Map() };
+  const indices = new Map<string, number>();
   const id = driver.id();
+  const owner = getOwner();
+  const hooks: ApplyHooks<T> = {
+    parent: options.parent,
+    poolSize: options.poolSize,
+    itemAt: options.itemAt,
+    note(key, node) {
+      driver.noteRow(key, node);
+    },
+    create(type, item, index, key) {
+      const slot = options.createSlot(item, index, options.render, owner);
+      return {
+        key,
+        type,
+        get node() {
+          return slot.node;
+        },
+        set(next, at) {
+          slot.set(next, at);
+        },
+        detach() {
+          slot.detach();
+        },
+        discard() {
+          slot.discard();
+        },
+        place(parent, anchor) {
+          slot.place(parent, anchor);
+        },
+      };
+    },
+  };
   const unlisten = listenList({
     id,
     onOp(op) {
-      applyListOp(state, op, {
-        parent: options.parent,
-        poolSize: options.poolSize,
-        itemAt: options.itemAt,
-        note(key, node) {
-          driver.noteRow(key, node);
-        },
-        create(type, item, index, key) {
-          const slot = options.createSlot(item, index, options.render);
-          return {
-            key,
-            type,
-            get node() {
-              return slot.node;
-            },
-            set(next, at) {
-              slot.set(next, at);
-            },
-            detach() {
-              slot.detach();
-            },
-            discard() {
-              slot.discard();
-            },
-            place(parent, anchor) {
-              slot.place(parent, anchor);
-            },
-          };
-        },
-      });
+      if (op.kind === "detach") {
+        indices.delete(op.key);
+      } else if (op.kind === "adopt" || op.kind === "set") {
+        indices.set(op.key, op.index);
+      }
+      applyListOp(state, op, hooks);
     },
     onChrome: options.onChrome,
     onEnd: options.onEnd ?? (() => {}),
   });
+  const syncItems = (items: readonly T[], keyOf: (item: T, index: number) => string) => {
+    if (state.live.size === 0) return;
+    let moved: Map<string, { item: T; index: number }> | undefined;
+    batch(() => {
+      for (const [key, slot] of state.live) {
+        const index = indices.get(key);
+        if (index !== undefined && index >= 0 && index < items.length) {
+          const item = items[index]!;
+          if (keyOf(item, index) === key) {
+            slot.set(item, index);
+            continue;
+          }
+        }
+        if (moved === undefined) {
+          moved = new Map();
+          for (let i = 0; i < items.length; i++) {
+            const candidate = items[i]!;
+            const candidateKey = keyOf(candidate, i);
+            if (state.live.has(candidateKey)) {
+              moved.set(candidateKey, { item: candidate, index: i });
+            }
+          }
+        }
+        const match = moved.get(key);
+        if (match !== undefined) {
+          indices.set(key, match.index);
+          slot.set(match.item, match.index);
+        }
+      }
+    });
+  };
+  options.onReady?.({ syncItems });
   return () => {
     unlisten();
     for (const slot of state.live.values()) slot.discard();
@@ -175,5 +216,6 @@ export function bindListRenderer<T>(
     }
     state.live.clear();
     state.pools.clear();
+    indices.clear();
   };
 }

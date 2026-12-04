@@ -392,6 +392,32 @@ impl Tree {
         let node = self.node(id)?;
         let (bx, by) = self.layout_point(id)?;
         let (w, h) = (node.w, node.h);
+        let mut scroll_x = 0.0;
+        let mut scroll_y = 0.0;
+        let mut current = Some(id);
+        while let Some(ancestor) = current {
+            let node = self.node(ancestor)?;
+            if self
+                .effective_transform(ancestor)
+                .is_some_and(|transform| !transform.is_identity())
+            {
+                break;
+            }
+            if ancestor != id && node.is_scroll() {
+                let (x, y) = node.scroll_paint();
+                scroll_x += x;
+                scroll_y += y;
+            }
+            current = node.parent;
+        }
+        if current.is_none() {
+            return Ok(super::Rect {
+                x: bx - scroll_x,
+                y: by - scroll_y,
+                w,
+                h,
+            });
+        }
         let corners = [(bx, by), (bx + w, by), (bx + w, by + h), (bx, by + h)];
         let mut min_x = f32::MAX;
         let mut min_y = f32::MAX;

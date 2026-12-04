@@ -7,6 +7,7 @@ import { bindImage } from "./image.ts";
 import {
   bindFrames,
   bindLayouts,
+  bindLayoutScheduler,
   onFrame,
   onLayout as listenLayout,
 } from "./frames.ts";
@@ -326,6 +327,9 @@ export function registerTopLayer(factory: TopLayerFactory): () => void {
 
 /** Drops `node` from its parent and forgets the renderer tables for that subtree. */
 export function removeNode(node: Node): void {
+  if (!scene.hasNode(node)) {
+    return;
+  }
   const parent = scene.parent(node);
   if (parent) {
     scene.remove(parent, node);
@@ -387,6 +391,8 @@ export function boot(component: () => Node) {
   overlayId = overlay;
   // The shell flushes the graph around these listeners. They only write signals.
   bindFrames((callback) => scene.onFrame(callback));
+  const scheduleLayoutSync = scene.scheduleLayoutSync;
+  if (typeof scheduleLayoutSync === "function") bindLayoutScheduler(scheduleLayoutSync);
   bindLayouts((callback, nodes) => scene.onLayout(callback, nodes));
   if (typeof scene.onScrollState === "function") {
     scene.onScrollState((node, phase, vx, vy, ox, oy) => {

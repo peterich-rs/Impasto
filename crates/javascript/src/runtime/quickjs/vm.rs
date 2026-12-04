@@ -48,6 +48,8 @@ pub enum JobStop {
 pub struct Vm {
     context: Option<Context>,
     runtime: Option<Runtime>,
+    memory_limit: usize,
+    clamped_gc_threshold: Cell<usize>,
     active: Cell<*const ()>,
     pub deadline: Cell<i64>,
     pub entry: Cell<(&'static str, u64)>,
@@ -112,9 +114,14 @@ impl Vm {
     pub(crate) fn run_gc(&self) -> Option<JsGcResult> {
         let before = self.memory_detail()?;
         let start = Instant::now();
-        self.runtime.as_ref()?.run_gc();
+        let runtime = self.runtime.as_ref()?;
+        runtime.run_gc();
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         let after = self.memory_detail()?;
+        self.clamp_gc_threshold(
+            runtime,
+            usize::try_from(after.malloc_size).unwrap_or(usize::MAX),
+        );
         Some(JsGcResult {
             before,
             after,
@@ -123,6 +130,82 @@ impl Vm {
                 .memory_used_size
                 .saturating_sub(after.memory_used_size),
         })
+    }
+
+    fn gc_threshold_ceiling(limit: usize) -> usize {
+        if limit == 0 {
+            usize::MAX
+        } else {
+            limit - limit.div_ceil(8)
+        }
+    }
+
+    fn bounded_gc_threshold(live_bytes: usize, limit: usize) -> usize {
+        if limit == 0 {
+            return live_bytes.saturating_add(live_bytes / 2).max(256 << 10);
+        }
+        let floor = (256 << 10).min(limit / 2);
+        let ceiling = Self::gc_threshold_ceiling(limit);
+        if live_bytes >= ceiling {
+            let headroom = limit.saturating_sub(live_bytes);
+            live_bytes
+                .saturating_add((headroom / 2).max(1))
+                .clamp(floor, limit.saturating_sub(1))
+        } else {
+            live_bytes
+                .saturating_add(live_bytes / 2)
+                .clamp(floor, ceiling)
+        }
+    }
+
+    fn clamped_threshold_for_auto(
+        current: usize,
+        limit: usize,
+        last_clamped: usize,
+    ) -> Option<usize> {
+        if limit == 0 {
+            return None;
+        }
+        let ceiling = Self::gc_threshold_ceiling(limit);
+        if current <= ceiling || current == last_clamped {
+            return None;
+        }
+        // QuickJS sets auto-GC threshold to 1.5x live malloc_size.
+        let estimated_live = (current / 3).saturating_mul(2);
+        let target = if estimated_live < ceiling {
+            ceiling
+        } else {
+            let headroom = limit.saturating_sub(estimated_live);
+            estimated_live
+                .saturating_add((headroom / 2).max(1))
+                .min(limit.saturating_sub(1))
+        };
+        (target < current).then_some(target)
+    }
+
+    fn clamp_gc_threshold(&self, runtime: &Runtime, live_bytes: usize) {
+        let target = Self::bounded_gc_threshold(live_bytes, self.memory_limit);
+        self.clamped_gc_threshold.set(target);
+        runtime.set_gc_threshold(target);
+    }
+
+    fn enforce_gc_threshold_raw(&self, rt: *mut rquickjs::qjs::JSRuntime) {
+        if self.memory_limit == 0 {
+            return;
+        }
+        // SAFETY: `rt` is the live JSRuntime owned exclusively by this thread.
+        let current = unsafe { rquickjs::qjs::JS_GetGCThreshold(rt) };
+        let current = usize::try_from(current).unwrap_or(usize::MAX);
+        if let Some(target) = Self::clamped_threshold_for_auto(
+            current,
+            self.memory_limit,
+            self.clamped_gc_threshold.get(),
+        ) && let Ok(raw_target) = rquickjs::qjs::size_t::try_from(target)
+        {
+            self.clamped_gc_threshold.set(target);
+            // SAFETY: `rt` is live on its owning thread and `raw_target` bounds automatic GC triggering.
+            unsafe { rquickjs::qjs::JS_SetGCThreshold(rt, raw_target) };
+        }
     }
 
     pub(crate) fn set_sampler(&self, config: SamplerConfig) -> bool {
@@ -151,6 +234,10 @@ impl Vm {
         #[cfg(test)]
         let runtime_probe = AcquireProbe::new(0);
         runtime.set_memory_limit(limits.heap_bytes);
+        let initial_threshold = (limits.heap_bytes / 8)
+            .clamp(256 << 10, 4 << 20)
+            .min(Self::gc_threshold_ceiling(limits.heap_bytes));
+        runtime.set_gc_threshold(initial_threshold);
         runtime.set_max_stack_size(limits.stack_bytes);
         if stop == Some(AcquireStop::Context) {
             return Err("context did not start");
@@ -165,6 +252,8 @@ impl Vm {
         Ok(Self {
             context: Some(context),
             runtime: Some(runtime),
+            memory_limit: limits.heap_bytes,
+            clamped_gc_threshold: Cell::new(initial_threshold),
             active: Cell::new(std::ptr::null()),
             deadline: Cell::new(i64::MAX),
             entry: Cell::new(("", 0)),
@@ -271,6 +360,11 @@ impl Vm {
             runtime.set_interrupt_handler(Some(Box::new(move || {
                 // SAFETY: `this` still addresses the armed `Vm`.
                 let vm = unsafe { &*this };
+                if let Some(context) = &vm.context {
+                    // SAFETY: QuickJS calls the interrupt handler while holding this thread's runtime lock.
+                    let rt = unsafe { rquickjs::qjs::JS_GetRuntime(context.as_raw().as_ptr()) };
+                    vm.enforce_gc_threshold_raw(rt);
+                }
                 let expired = monotonic_ms() > vm.deadline.get();
                 if expired {
                     vm.interrupted.set(true);
@@ -495,6 +589,15 @@ pub struct Budget<'a> {
 
 impl Drop for Budget<'_> {
     fn drop(&mut self) {
+        if let Some(context) = &self.vm.context {
+            // SAFETY: `context` belongs to this thread and stays alive until `Vm::close`.
+            let rt = unsafe { rquickjs::qjs::JS_GetRuntime(context.as_raw().as_ptr()) };
+            if self.vm.is_active() {
+                self.vm.enforce_gc_threshold_raw(rt);
+            } else {
+                context.with(|_| self.vm.enforce_gc_threshold_raw(rt));
+            }
+        }
         if self.vm.interrupted.replace(self.previous_interrupt) {
             let count = self.vm.budget_overruns.get();
             self.vm.budget_overruns.set(count.saturating_add(1));

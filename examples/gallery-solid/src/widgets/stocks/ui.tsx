@@ -19,8 +19,8 @@ export function Rule(props: { vertical?: boolean }) {
   return <View style={[{ backgroundColor: colors.line, flexShrink: 0 }, props.vertical ? { width: 1 } : { height: 1 }]} />;
 }
 
-export function Section(props: { children?: UIChildren; title?: string; note?: string; action?: UIChildren }) {
-  return <Column style={{ gap: 12, padding: 16, minWidth: 0 }}>
+export function Section(props: { children?: UIChildren; title?: string; note?: string; action?: UIChildren; style?: ViewStyle }) {
+  return <Column style={[{ gap: 12, padding: 16, minWidth: 0 }, props.style]}>
     {() => props.title ? <Row style={{ gap: 8, alignItems: "center", justifyContent: "space-between" }}>
       <Label size={15} weight={600} style={{ flex: 1 }}>{props.title}</Label>
       {props.action ?? <Label color={colors.faint} size={11}>{props.note ?? ""}</Label>}

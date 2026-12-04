@@ -1,7 +1,7 @@
 //! Taffy styles, measure, and the viewport.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -344,27 +344,16 @@ impl Tree {
             return;
         };
         let _ = self.sweep_subtree_layers(root);
-        let ids: Vec<NodeId> = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(index, slot)| {
-                slot.node.as_ref()?;
-                Some(NodeId {
-                    index: crate::cast::u32_from_usize(index),
-                    generation: slot.generation,
-                })
-            })
-            .collect();
-        let owners: Vec<NodeId> = ids
-            .into_iter()
-            .filter(|id| {
-                self.get(*id).is_some_and(|node| node.parent.is_none())
-                    || self.renders_layer_node(*id)
-            })
-            .collect();
-        for id in owners {
-            self.mark_picture_dirty(id);
+        for index in 0..self.slots.len() {
+            let slot = &self.slots[index];
+            let Some(node) = &slot.node else { continue };
+            let id = NodeId {
+                index: crate::cast::u32_from_usize(index),
+                generation: slot.generation,
+            };
+            if node.parent.is_none() || self.renders_layer_node(id) {
+                self.mark_picture_dirty(id);
+            }
         }
     }
 
@@ -1541,8 +1530,26 @@ impl Tree {
 
     pub fn layout(&mut self) -> Result<(), Error> {
         self.layout_flow()?;
-        if !self.containers.is_empty() && self.commit_container_sizes() {
+        const MAX_CONTAINER_PASSES: usize = 32;
+        let mut seen: HashSet<Vec<(u64, Option<u32>)>> = HashSet::new();
+        for _ in 0..MAX_CONTAINER_PASSES {
+            if self.containers.is_empty() || !self.commit_container_sizes() {
+                return self.solve_post_layout_constraints();
+            }
+            let mut snapshot: Vec<_> = self
+                .containers
+                .iter()
+                .map(|(&id, &width)| (id.to_raw(), width.map(f32::to_bits)))
+                .collect();
+            snapshot.sort_unstable();
+            if !seen.insert(snapshot) {
+                self.flush_styles()?;
+                return self.solve_post_layout_constraints();
+            }
             self.layout_flow()?;
+        }
+        if self.commit_container_sizes() {
+            self.flush_styles()?;
         }
         self.solve_post_layout_constraints()
     }
@@ -1834,8 +1841,8 @@ impl Tree {
     fn measure_subtree(
         &mut self,
         taffy_id: taffy::NodeId,
-        width: AvailableSpace,
-        height: AvailableSpace,
+        definite: Size<Option<f32>>,
+        available: Size<AvailableSpace>,
         measured: &mut Vec<NodeId>,
     ) -> Result<Size<f32>, Error> {
         let _trace = tracing::trace_span!(target: "impasto::layout", "measure_subtree").entered();
@@ -1848,9 +1855,10 @@ impl Tree {
             text_shaped: &self.text_shaped,
             provisional: HashMap::new(),
         };
-        self.taffy.compute_layout_with_measure(
+        self.taffy.compute_panel_layout_with_measure(
             taffy_id,
-            Size { width, height },
+            definite,
+            available,
             |inputs, context, style, needs_baseline, inline| {
                 leaf_output(inputs, style, |known, available| {
                     measure_leaf(
@@ -1865,7 +1873,6 @@ impl Tree {
                 })
             },
         );
-        self.taffy.forget_parent_input(taffy_id);
         Ok(self.taffy.layout(taffy_id)?.size)
     }
 
@@ -1877,34 +1884,31 @@ impl Tree {
     /// and `Definite` lays out with the given width.
     pub fn measure_panel(&mut self, id: NodeId, space: SubtreeSpace) -> Result<(f32, f32), Error> {
         let taffy_id = self.node(id)?.taffy.ok_or(Error::NoRoot)?;
-        let (first_width, recheck_cap) = match space {
-            SubtreeSpace::MaxContent | SubtreeSpace::CappedMax(_) => {
-                (AvailableSpace::MaxContent, None)
-            }
-            SubtreeSpace::Definite { width, .. } => (AvailableSpace::Definite(width), Some(width)),
-        };
-        let first_height = match space {
-            SubtreeSpace::Definite {
-                height: Some(h), ..
-            } => AvailableSpace::Definite(h),
-            _ => AvailableSpace::MaxContent,
+        let definite = match space {
+            SubtreeSpace::Definite { width, height } => Size {
+                width: Some(width),
+                height,
+            },
+            SubtreeSpace::MaxContent | SubtreeSpace::CappedMax(_) => Size::NONE,
         };
         let started = Instant::now();
         let mut measured = Vec::new();
         self.open_measure();
-        let natural = self.measure_subtree(taffy_id, first_width, first_height, &mut measured)?;
-        let mut size = natural;
-        if let SubtreeSpace::CappedMax(cap) = space {
-            if natural.width > cap {
-                size = self.measure_subtree(
-                    taffy_id,
-                    AvailableSpace::Definite(cap),
-                    AvailableSpace::MaxContent,
-                    &mut measured,
-                )?;
-            }
-        } else if let Some(cap) = recheck_cap {
-            let _ = cap;
+        let available =
+            definite.map(|size| size.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite));
+        let mut size = self.measure_subtree(taffy_id, definite, available, &mut measured)?;
+        if let SubtreeSpace::CappedMax(cap) = space
+            && size.width > cap
+        {
+            size = self.measure_subtree(
+                taffy_id,
+                Size::NONE,
+                Size {
+                    width: AvailableSpace::Definite(cap),
+                    height: AvailableSpace::MaxContent,
+                },
+                &mut measured,
+            )?;
         }
         for id in measured {
             self.note_text(id);

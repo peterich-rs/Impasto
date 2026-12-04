@@ -61,6 +61,7 @@ pub enum LayoutSpec {
 #[derive(Default)]
 struct LayoutNode {
     style: Rc<Style>,
+    reads_parent: Size<bool>,
     owner: Option<super::NodeId>,
     measure: bool,
     needs_baseline: bool,
@@ -96,6 +97,7 @@ struct InlineChildren {
 pub(super) struct LayoutStore {
     nodes: Vec<Option<LayoutNode>>,
     free: Vec<NodeId>,
+    hoisted_count: u32,
     inline: HashMap<NodeId, InlineChildren>,
     inline_owner: HashMap<NodeId, NodeId>,
     // Count in reverse depth order during replay so a boundary sees the
@@ -151,6 +153,7 @@ impl LayoutStore {
         measure: bool,
     ) -> NodeId {
         let node = LayoutNode {
+            reads_parent: reads_parent(&style),
             style,
             owner: Some(owner),
             measure,
@@ -256,6 +259,7 @@ impl LayoutStore {
 
     fn detach_from_containing(&mut self, child: NodeId) -> Option<NodeId> {
         let containing = self.get_mut(child).ok()?.containing.take()?;
+        self.hoisted_count -= 1;
         if let Ok(owner) = self.get_mut(containing) {
             owner.hoisted.retain(|&id| id != child);
             Some(containing)
@@ -265,6 +269,9 @@ impl LayoutStore {
     }
 
     fn detach_subtree_from_ancestors(&mut self, root: NodeId, origin: NodeId) {
+        if self.hoisted_count == 0 {
+            return;
+        }
         let mut subtree = HashSet::new();
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
@@ -378,6 +385,7 @@ impl LayoutStore {
                 && node.containing == Some(id)
             {
                 node.containing = None;
+                self.hoisted_count -= 1;
             }
         }
         self.pending.remove(&id);
@@ -393,14 +401,26 @@ impl LayoutStore {
             node.style = style;
             return Ok(());
         }
+        let old_containing = node.containing;
+        let detach = old_containing.is_some()
+            && (!matches!(style.position, Position::Absolute | Position::Fixed)
+                || style.display == Display::None);
+        node.reads_parent = reads_parent(&style);
         node.style = style;
         node.cache.clear();
         node.latest_layout = None;
         node.queries = Queries::default();
+        if detach {
+            self.detach_from_containing(id);
+        }
         self.pending.remove(&id);
         // Position, flex inputs, and inline dimensions are read by the owner.
-        if let Some(parent) = self.layout_parent(id) {
+        let parent = self.layout_parent(id);
+        if let Some(parent) = parent {
             self.invalidate(parent, id, "style");
+        }
+        if let Some(containing) = old_containing.filter(|&containing| Some(containing) != parent) {
+            self.invalidate(containing, id, "style");
         }
         Ok(())
     }
@@ -512,7 +532,8 @@ impl LayoutStore {
                         && input.known_dimensions.height.is_some())
             })
             && node.queries.complete
-            && (node.style.position != Position::Absolute || node.containing == node.parent)
+            && (!matches!(node.style.position, Position::Absolute | Position::Fixed)
+                || (node.containing.is_some() && node.containing == node.parent))
             && node
                 .queries
                 .entries
@@ -643,6 +664,8 @@ impl LayoutStore {
                 measure: &mut measure,
                 needs_baseline,
                 rounding: None,
+                in_block: false,
+                root: None,
             };
             let same = previous.entries.iter().all(|(input, output)| {
                 *input == layout_input
@@ -670,15 +693,24 @@ impl LayoutStore {
     }
 
     fn rounding_parent(&self, id: NodeId) -> Point<f32> {
-        let mut ancestors = Vec::new();
+        let mut ancestors = [Point::ZERO; 32];
+        let mut len = 0;
+        let mut overflow = Vec::new();
         let mut current = id;
         while let Some(parent) = self.at(current).containing.or(self.at(current).parent) {
-            ancestors.push(self.at(parent).unrounded.location);
+            let point = self.at(parent).unrounded.location;
+            if let Some(slot) = ancestors.get_mut(len) {
+                *slot = point;
+                len += 1;
+            } else {
+                overflow.push(point);
+            }
             current = parent;
         }
-        ancestors
+        overflow
             .into_iter()
             .rev()
+            .chain(ancestors[..len].iter().rev().copied())
             .fold(Point::ZERO, |origin, point| Point {
                 x: origin.x + point.x,
                 y: origin.y + point.y,
@@ -703,9 +735,75 @@ impl LayoutStore {
             measure: &mut measure,
             needs_baseline,
             rounding: None,
+            in_block: false,
+            root: Some(id),
         };
         compute_root_layout(&mut view, id, available);
         round_layout(&mut view, id);
+    }
+
+    pub(super) fn compute_panel_layout_with_measure(
+        &mut self,
+        id: NodeId,
+        definite: Size<Option<f32>>,
+        available: Size<AvailableSpace>,
+        measure: impl FnMut(LayoutInput, Option<usize>, &Style, bool, &[InlineBoxKey]) -> LayoutOutput,
+    ) {
+        let original = if definite == Size::NONE {
+            None
+        } else {
+            let calc = |_: *const (), _: f32| 0.0;
+            let parent_width = available.into_options().width;
+            let node = self.at_mut(id);
+            let original = Rc::clone(&node.style);
+            let original_reads = node.reads_parent;
+            let style = Rc::make_mut(&mut node.style);
+            let (extra_w, extra_h) = if style.box_sizing == BoxSizing::ContentBox {
+                let padding = style.padding.resolve_or_zero(parent_width, calc);
+                let border = style.border.resolve_or_zero(parent_width, calc);
+                (
+                    padding.left + padding.right + border.left + border.right,
+                    padding.top + padding.bottom + border.top + border.bottom,
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            if let Some(width) = definite.width {
+                style.size.width = Dimension::length((width - extra_w).max(0.0));
+            }
+            if let Some(height) = definite.height {
+                style.size.height = Dimension::length((height - extra_h).max(0.0));
+            }
+            node.reads_parent = reads_parent(style);
+            node.cache.clear();
+            Some((original, original_reads))
+        };
+        self.compute_layout_with_measure(id, available, measure);
+        if let Some((style, reads)) = original {
+            let node = self.at_mut(id);
+            node.style = style;
+            node.reads_parent = reads;
+            node.cache.clear();
+        }
+        self.forget_parent_input(id);
+    }
+
+    fn normalize_cache_key(
+        &self,
+        id: NodeId,
+        mut input: LayoutInput,
+        in_block: bool,
+    ) -> LayoutInput {
+        let node = self.at(id);
+        if !in_block && node.parent.is_some() {
+            if !node.reads_parent.width {
+                input.parent_size.width = None;
+            }
+            if !node.reads_parent.height {
+                input.parent_size.height = None;
+            }
+        }
+        input
     }
 
     pub(super) fn dirty_root(&mut self, id: NodeId, cause: &'static str) {
@@ -722,6 +820,45 @@ impl LayoutStore {
     pub(super) fn forget_parent_input(&mut self, id: NodeId) {
         self.at_mut(id).latest_layout = None;
         self.at_mut(id).queries = Queries::default();
+    }
+}
+
+fn reads_parent(style: &Style) -> Size<bool> {
+    let percent = CompactLength::uses_percentage;
+    Size {
+        width: percent(style.size.width.into_raw())
+            || percent(style.min_size.width.into_raw())
+            || percent(style.max_size.width.into_raw())
+            || percent(style.inset.left.into_raw())
+            || percent(style.inset.right.into_raw())
+            || percent(style.flex_basis.into_raw())
+            || [
+                style.padding.left,
+                style.padding.right,
+                style.padding.top,
+                style.padding.bottom,
+                style.border.left,
+                style.border.right,
+                style.border.top,
+                style.border.bottom,
+            ]
+            .into_iter()
+            .any(|value| percent(value.into_raw()))
+            || [
+                style.margin.left,
+                style.margin.right,
+                style.margin.top,
+                style.margin.bottom,
+            ]
+            .into_iter()
+            .any(|value| percent(value.into_raw())),
+        // Flex basis is measured on the owning flex container's main axis.
+        height: percent(style.size.height.into_raw())
+            || percent(style.min_size.height.into_raw())
+            || percent(style.max_size.height.into_raw())
+            || percent(style.inset.top.into_raw())
+            || percent(style.inset.bottom.into_raw())
+            || percent(style.flex_basis.into_raw()),
     }
 }
 
@@ -746,6 +883,8 @@ struct View<'a, M> {
     store: &'a mut LayoutStore,
     measure: &'a mut M,
     needs_baseline: bool,
+    in_block: bool,
+    root: Option<NodeId>,
     // Taffy's rounding starts at (0, 0). A synthetic parent supplies the
     // same cumulative origin as a full pass, including fractional offsets.
     rounding: Option<(NodeId, Point<f32>)>,
@@ -852,6 +991,35 @@ where
         output
     }
 
+    fn compute_flex_layout(&mut self, id: NodeId, mut input: LayoutInput) -> LayoutOutput {
+        let vertical = matches!(
+            self.store.at(id).style.flex_direction,
+            FlexDirection::Column | FlexDirection::ColumnReverse
+        );
+        if vertical
+            && input.axis != RequestedAxis::Horizontal
+            && input.known_dimensions.width.is_none()
+            && let AvailableSpace::Definite(space) = input.available_space.width
+        {
+            let width = self
+                .compute(
+                    id,
+                    LayoutInput {
+                        run_mode: RunMode::ComputeSize,
+                        axis: RequestedAxis::Horizontal,
+                        ..input
+                    },
+                    None,
+                )
+                .size
+                .width;
+            if width > space {
+                input.known_dimensions.width = Some(width);
+            }
+        }
+        compute_flexbox_layout(self, id, input)
+    }
+
     fn compute(
         &mut self,
         id: NodeId,
@@ -913,7 +1081,7 @@ where
                 ) => compute_masonry_layout(tree, id, input, columns, column_gap, row_gap),
                 (Display::Block, _, _) => compute_block_layout(tree, id, input, block),
                 (Display::FlowRoot, _, _) => compute_block_layout(tree, id, input, None),
-                (Display::Flex, _, _) => compute_flexbox_layout(tree, id, input),
+                (Display::Flex, _, _) => tree.compute_flex_layout(id, input),
                 (Display::Grid, _, _) => compute_grid_layout(tree, id, input),
             };
             if input.run_mode == RunMode::PerformLayout {
@@ -961,7 +1129,10 @@ where
 
 impl<M> CacheTree for View<'_, M> {
     fn cache_get(&mut self, id: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
-        let result = self.store.at_mut(id).cache.get(input);
+        let key =
+            self.store
+                .normalize_cache_key(id, *input, self.in_block || self.root == Some(id));
+        let result = self.store.at_mut(id).cache.get(&key);
         let count = if result.is_some() {
             &mut self.store.cache_hits
         } else {
@@ -972,7 +1143,10 @@ impl<M> CacheTree for View<'_, M> {
     }
 
     fn cache_store(&mut self, id: NodeId, input: &LayoutInput, output: LayoutOutput) {
-        self.store.at_mut(id).cache.store(input, output);
+        let key =
+            self.store
+                .normalize_cache_key(id, *input, self.in_block || self.root == Some(id));
+        self.store.at_mut(id).cache.store(&key, output);
     }
 
     fn cache_clear(&mut self, id: NodeId) {
@@ -1004,14 +1178,20 @@ where
                 .is_ok_and(|node| node.containing == Some(id))
             {
                 self.store.at_mut(child).containing = None;
+                self.store.hoisted_count -= 1;
             }
         }
     }
 
     fn add_hoisted_children(&mut self, id: NodeId, children: &[NodeId]) {
-        self.store.at_mut(id).hoisted.extend_from_slice(children);
         for &child in children {
+            if self.store.at(child).containing == Some(id) {
+                continue;
+            }
+            self.store.detach_from_containing(child);
             self.store.at_mut(child).containing = Some(id);
+            self.store.at_mut(id).hoisted.push(child);
+            self.store.hoisted_count += 1;
         }
     }
 
@@ -1050,7 +1230,10 @@ where
         input: LayoutInput,
         block: Option<&mut BlockContext<'_>>,
     ) -> LayoutOutput {
-        self.compute(id, input, block)
+        let previous = std::mem::replace(&mut self.in_block, true);
+        let output = self.compute(id, input, block);
+        self.in_block = previous;
+        output
     }
 }
 
@@ -1452,5 +1635,170 @@ where
             bottom: content_h + origin_y + padding.bottom + border.bottom,
         },
         ..LayoutOutput::DEFAULT
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owner(index: u32) -> super::super::NodeId {
+        super::super::NodeId {
+            index,
+            generation: 1,
+        }
+    }
+
+    fn measure(
+        input: LayoutInput,
+        _: Option<usize>,
+        style: &Style,
+        _: bool,
+        _: &[InlineBoxKey],
+    ) -> LayoutOutput {
+        taffy::compute_leaf_layout(
+            input,
+            style,
+            |_, _| 0.,
+            |_, _| Size {
+                width: 20.,
+                height: 10.,
+            },
+        )
+    }
+
+    #[test]
+    fn repeated_root_layout_does_not_duplicate_fixed_children_and_reuses_removed_slots()
+    -> Result<()> {
+        let mut store = LayoutStore::default();
+        let root = store.new_node(Rc::new(Style::default()), owner(0), false);
+        let wrapper = store.new_node(Rc::new(Style::default()), owner(1), false);
+        let fixed_style = Rc::new(Style {
+            position: Position::Fixed,
+            size: Size {
+                width: Dimension::length(20.),
+                height: Dimension::length(10.),
+            },
+            ..Style::default()
+        });
+        let fixed = store.new_node(Rc::clone(&fixed_style), owner(2), false);
+        store.set_children(root, &[wrapper])?;
+        store.set_children(wrapper, &[fixed])?;
+        let available = Size {
+            width: AvailableSpace::Definite(200.),
+            height: AvailableSpace::Definite(100.),
+        };
+        for _ in 0..5 {
+            store.compute_layout_with_measure(root, available, measure);
+            assert_eq!(store.at(root).hoisted, [fixed]);
+            assert_eq!(store.hoisted_count, 1);
+        }
+        store.remove(fixed)?;
+        assert_eq!(store.hoisted_count, 0);
+        assert!(store.at(root).hoisted.is_empty());
+        let reused = store.new_node(fixed_style, owner(3), false);
+        assert_eq!(reused, fixed);
+        assert!(!store.can_relayout(reused));
+        store.set_children(wrapper, &[reused])?;
+        store.compute_layout_with_measure(root, available, measure);
+        assert_eq!(store.at(root).hoisted, [reused]);
+        assert_eq!(store.hoisted_count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn cache_keys_ignore_unused_parent_height_but_preserve_input_for_replay() -> Result<()> {
+        let mut store = LayoutStore::default();
+        let root = store.new_node(Rc::new(Style::default()), owner(0), false);
+        let leaf = store.new_node(Rc::new(Style::default()), owner(1), true);
+        store.set_children(root, &[leaf])?;
+        let mut calls = 0;
+        let mut counted = |input, id, style: &Style, baseline, inline: &[InlineBoxKey]| {
+            calls += 1;
+            measure(input, id, style, baseline, inline)
+        };
+        let mut view = View {
+            store: &mut store,
+            measure: &mut counted,
+            needs_baseline: false,
+            rounding: None,
+            in_block: false,
+            root: Some(root),
+        };
+        for height in [100., 200.] {
+            let input = LayoutInput {
+                parent_size: Size {
+                    width: Some(100.),
+                    height: Some(height),
+                },
+                run_mode: RunMode::PerformLayout,
+                ..LayoutInput::HIDDEN
+            };
+            view.compute_child_layout(leaf, input);
+            assert_eq!(view.store.at(leaf).latest_layout, Some(input));
+        }
+        assert_eq!(view.store.take_cache_counts(), (1, 1));
+        assert_eq!(calls, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn changes_to_hoisted_children_invalidate_the_containing_block() -> Result<()> {
+        for position in [Position::Absolute, Position::Fixed] {
+            let mut store = LayoutStore::default();
+            let root = store.new_node(
+                Rc::new(Style {
+                    position: Position::Relative,
+                    ..Style::default()
+                }),
+                owner(0),
+                false,
+            );
+            let wrapper = store.new_node(
+                Rc::new(Style {
+                    position: if position == Position::Absolute {
+                        Position::Static
+                    } else {
+                        Position::Relative
+                    },
+                    size: Size {
+                        width: Dimension::length(80.),
+                        height: Dimension::length(60.),
+                    },
+                    ..Style::default()
+                }),
+                owner(1),
+                false,
+            );
+            let mut item_style = Style {
+                position,
+                size: Size {
+                    width: Dimension::length(20.),
+                    height: Dimension::length(10.),
+                },
+                ..Style::default()
+            };
+            let item = store.new_node(Rc::new(item_style.clone()), owner(2), false);
+            store.set_children(root, &[wrapper])?;
+            store.set_children(wrapper, &[item])?;
+            let available = Size {
+                width: AvailableSpace::Definite(200.),
+                height: AvailableSpace::Definite(100.),
+            };
+            store.compute_layout_with_measure(root, available, measure);
+            assert_eq!(store.at(item).containing, Some(root), "{position:?}");
+            store.root_dirty = None;
+            item_style.inset.left = LengthPercentageAuto::length(35.);
+            store.set_style(item, Rc::new(item_style.clone()))?;
+            assert!(store.root_dirty.is_some(), "{position:?}");
+            assert!(!store.can_relayout(item));
+            store.compute_layout_with_measure(root, available, measure);
+            assert_eq!(store.layout(item)?.location.x, 35.);
+            item_style.display = Display::None;
+            store.set_style(item, Rc::new(item_style))?;
+            assert_eq!(store.at(item).containing, None);
+            assert_eq!(store.hoisted_count, 0);
+        }
+        Ok(())
     }
 }

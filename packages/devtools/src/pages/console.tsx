@@ -28,6 +28,7 @@ export function ConsolePage() {
         flexShrink: 1,
         minWidth: 0,
         minHeight: 0,
+        gap: 6,
       }}
     >
       <HostView
@@ -77,8 +78,12 @@ export function ConsolePage() {
           </Text>
         </HostView>
       </HostView>
-      <Field value={target()} placeholder="target" onChange={setTarget} />
-      <Field value={query()} placeholder="搜索" onChange={setQuery} />
+      <Field value={target()} placeholder="target" onChange={setTarget}
+        controlProps={{ style: { minHeight: 32, height: 32, paddingTop: 0, paddingBottom: 0 } }}
+        textProps={{ style: { fontSize: 12 } }} />
+      <Field value={query()} placeholder="搜索" onChange={setQuery}
+        controlProps={{ style: { minHeight: 32, height: 32, paddingTop: 0, paddingBottom: 0 } }}
+        textProps={{ style: { fontSize: 12 } }} />
       <Text
         style={{
           fontSize: 11,

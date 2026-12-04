@@ -1,8 +1,9 @@
 //! App-confined file loading and the native scene, reactive and host modules.
 use super::*;
+use crate::reactive::Id;
 use rquickjs::{
     Module, Runtime,
-    function::Rest,
+    function::{Opt, Rest},
     loader::{ImportAttributes, Loader, Resolver},
     module::{Declarations, Exports, ModuleDef},
 };
@@ -27,6 +28,8 @@ pub(super) const GRAPH_NAMES: &[&str] = &[
     "popBatch",
     "parentOwner",
     "isLive",
+    "markContext",
+    "contextOwner",
 ];
 const REACTIVE_NAMES: &[&str] = &[
     "createSignal",
@@ -58,6 +61,7 @@ const SCENE_ADAPTER_NAMES: &[&str] = &[
     "patchScalarStyle",
     "queueText",
     "queueClass",
+    "scheduleLayoutSync",
     "queueInlineStyle",
     "queueScalarStyle",
     "defineClass",
@@ -195,15 +199,199 @@ impl ModuleDef for GraphModule {
         Ok(())
     }
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> rquickjs::Result<()> {
-        for &name in GRAPH_NAMES {
-            let function =
-                Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
-                    let host = host_from_ctx(&ctx)?;
-                    host.with_current(&ctx, || graph_call(&host, &ctx, name, &args.0))
+        use reactive::{Cleanup, JsEval};
+
+        macro_rules! export {
+            ($name:literal, $ctx:ident, $host:ident, $graph:ident, $mutation:expr,
+             ($($arg:ident),*), $body:expr) => {{
+                let function = Function::new(ctx.clone(), move |$ctx: Ctx<'js>, $($arg: Opt<Value<'js>>),*| {
+                    let $host = host_from_ctx(&$ctx)?;
+                    $host.with_current(&$ctx, || {
+                        if $mutation {
+                            canvas::side_effect(&$ctx)?;
+                        }
+                        let $graph = &$host.inner().graph;
+                        let value = $body;
+                        if $ctx.has_exception() {
+                            return Err(rquickjs::Error::Exception);
+                        }
+                        Ok(value)
+                    })
                 })?;
-            function.set_name(name)?;
-            exports.export(name, function)?;
+                function.set_name($name)?;
+                exports.export($name, function)?;
+            }};
         }
+
+        export!("createSignal", ctx, host, graph, true, (value), {
+            id_value(
+                &ctx,
+                value
+                    .0
+                    .map(|value| graph.create_signal(reactive::Value::save(&ctx, &host, value))),
+            )
+        });
+        export!("get", ctx, host, graph, false, (handle), {
+            graph
+                .get(JsEval, graph_id(handle).unwrap_or_else(|| Id::from_raw(0)))
+                .map_or_else(
+                    || Ok(Value::new_undefined(ctx.clone())),
+                    |value| value.restore(&ctx),
+                )?
+        });
+        export!("set", ctx, host, graph, true, (handle, value), {
+            value.0.map_or_else(
+                || Value::new_undefined(ctx.clone()),
+                |value| {
+                    let id = graph_id(handle).unwrap_or_else(|| Id::from_raw(0));
+                    Value::new_int(
+                        ctx.clone(),
+                        i32::from(graph.set(JsEval, id, reactive::Value::save(&ctx, &host, value))),
+                    )
+                },
+            )
+        });
+        export!("createMemo", ctx, host, graph, true, (compute), {
+            id_value(
+                &ctx,
+                compute
+                    .0
+                    .map(|compute| graph.create_memo(reactive::Value::save(&ctx, &host, compute))),
+            )
+        });
+        export!(
+            "createRenderEffect",
+            ctx,
+            host,
+            graph,
+            true,
+            (compute, effect, schedule),
+            {
+                if let (Some(compute), Some(effect)) = (compute.0, effect.0) {
+                    let scheduled = schedule.0.is_some_and(|value| {
+                        value
+                            .as_number()
+                            .is_none_or(|number| raw_handle(number) != 0)
+                    });
+                    graph.render_effect(
+                        JsEval,
+                        reactive::Value::save(&ctx, &host, compute),
+                        reactive::Value::save(&ctx, &host, effect),
+                        scheduled,
+                    );
+                }
+                Value::new_undefined(ctx.clone())
+            }
+        );
+        export!("createTrackedEffect", ctx, host, graph, true, (compute), {
+            if let Some(compute) = compute.0 {
+                graph.create_tracked_effect(reactive::Value::save(&ctx, &host, compute));
+            }
+            Value::new_undefined(ctx.clone())
+        });
+        export!(
+            "pushOwner",
+            ctx,
+            host,
+            graph,
+            false,
+            (owner),
+            id_value(&ctx, graph.push_owner(graph_id(owner)))
+        );
+        export!("dispose", ctx, host, graph, true, (handle), {
+            if let Some(id) = graph_id(handle) {
+                graph.dispose(JsEval, id);
+            }
+            Value::new_undefined(ctx.clone())
+        });
+        export!(
+            "owner",
+            ctx,
+            host,
+            graph,
+            false,
+            (),
+            id_value(&ctx, graph.owner())
+        );
+        export!(
+            "root",
+            ctx,
+            host,
+            graph,
+            true,
+            (),
+            id_value(&ctx, Some(graph.open_root()))
+        );
+        export!("onCleanup", ctx, host, graph, true, (cleanup), {
+            if let Some(cleanup) = cleanup.0 {
+                graph.on_cleanup(Cleanup::Script(reactive::Value::save(&ctx, &host, cleanup)));
+            }
+            Value::new_undefined(ctx.clone())
+        });
+        export!(
+            "pushUntrack",
+            ctx,
+            host,
+            graph,
+            false,
+            (),
+            id_value(&ctx, graph.push_untrack())
+        );
+        export!("popUntrack", ctx, host, graph, false, (reader), {
+            graph.pop_reader(graph_id(reader));
+            Value::new_undefined(ctx.clone())
+        });
+        export!("runUpdates", ctx, host, graph, true, (), {
+            graph.run_updates(JsEval);
+            flush_result(&ctx, graph)?
+        });
+        export!("pushBatch", ctx, host, graph, true, (), {
+            graph.push_batch();
+            Value::new_undefined(ctx.clone())
+        });
+        export!("popBatch", ctx, host, graph, true, (), {
+            graph.pop_batch(JsEval);
+            flush_result(&ctx, graph)?
+        });
+        export!(
+            "parentOwner",
+            ctx,
+            host,
+            graph,
+            false,
+            (handle),
+            id_value(&ctx, graph_id(handle).and_then(|id| graph.owner_parent(id)))
+        );
+        export!(
+            "isLive",
+            ctx,
+            host,
+            graph,
+            false,
+            (handle),
+            Value::new_int(
+                ctx.clone(),
+                i32::from(graph_id(handle).is_some_and(|id| graph.is_live(id)))
+            )
+        );
+        export!("markContext", ctx, host, graph, true, (handle), {
+            if let Some(id) = graph_id(handle) {
+                graph.mark_context(id);
+            }
+            Value::new_undefined(ctx.clone())
+        });
+        export!(
+            "contextOwner",
+            ctx,
+            host,
+            graph,
+            false,
+            (handle),
+            id_value(
+                &ctx,
+                graph_id(handle).and_then(|id| graph.context_owner(id))
+            )
+        );
         Ok(())
     }
 }
@@ -212,106 +400,27 @@ impl ModuleDef for GraphModule {
     clippy::cast_possible_truncation,
     reason = "reactive handles are exact nonnegative JS numbers within the ID range"
 )]
-fn graph_call<'js>(
-    host: &Host,
-    ctx: &Ctx<'js>,
-    name: &str,
-    args: &[Value<'js>],
-) -> rquickjs::Result<Value<'js>> {
-    use crate::reactive::Id;
-    use reactive::{Cleanup, JsEval};
+fn raw_handle(number: f64) -> u64 {
+    number as u64
+}
 
-    if matches!(
-        name,
-        "createSignal"
-            | "set"
-            | "createMemo"
-            | "createRenderEffect"
-            | "createTrackedEffect"
-            | "dispose"
-            | "root"
-            | "onCleanup"
-            | "runUpdates"
-            | "pushBatch"
-            | "popBatch"
-    ) {
-        canvas::side_effect(ctx)?;
+fn graph_id(value: Opt<Value<'_>>) -> Option<Id> {
+    let raw = raw_handle(value.0.as_ref()?.as_number()?);
+    (raw != 0).then(|| Id::from_raw(raw))
+}
+
+fn id_value<'js>(ctx: &Ctx<'js>, id: Option<Id>) -> Value<'js> {
+    Value::new_float(ctx.clone(), id.map_or(0, Id::to_raw) as f64)
+}
+
+fn flush_result<'js>(ctx: &Ctx<'js>, graph: &reactive::Graph) -> rquickjs::Result<Value<'js>> {
+    if graph.take_cycle_exceeded() {
+        return Err(rquickjs::Exception::throw_range(
+            ctx,
+            "reactive flush exceeded execution limit",
+        ));
     }
-
-    let graph = &host.inner().graph;
-    let raw_id = args.first().and_then(Value::as_number).unwrap_or_default() as u64;
-    let id = Id::from_raw(raw_id);
-    let optional_id = (raw_id != 0).then_some(id);
-    let id_value = |id: Option<Id>| Value::new_float(ctx.clone(), id.map_or(0, Id::to_raw) as f64);
-    let saved = |index: usize| {
-        args.get(index)
-            .map(|value| reactive::Value::save(ctx, host, value.clone()))
-    };
-    let undefined = || Value::new_undefined(ctx.clone());
-    let value = match name {
-        "createSignal" => id_value(saved(0).map(|value| graph.create_signal(value))),
-        "get" => graph
-            .get(JsEval, id)
-            .map_or_else(|| Ok(undefined()), |value| value.restore(ctx))?,
-        "set" => saved(1).map_or_else(undefined, |value| {
-            Value::new_int(ctx.clone(), i32::from(graph.set(JsEval, id, value)))
-        }),
-        "createMemo" => id_value(saved(0).map(|compute| graph.create_memo(compute))),
-        "createRenderEffect" => {
-            if let (Some(compute), Some(effect)) = (saved(0), saved(1)) {
-                let scheduled = args
-                    .get(2)
-                    .is_some_and(|value| value.as_number().is_none_or(|number| number as u64 != 0));
-                graph.render_effect(JsEval, compute, effect, scheduled);
-            }
-            undefined()
-        }
-        "createTrackedEffect" => {
-            if let Some(compute) = saved(0) {
-                graph.create_tracked_effect(compute);
-            }
-            undefined()
-        }
-        "pushOwner" => id_value(graph.push_owner(optional_id)),
-        "dispose" => {
-            graph.dispose(JsEval, id);
-            undefined()
-        }
-        "owner" => id_value(graph.owner()),
-        "root" => id_value(Some(graph.open_root())),
-        "onCleanup" => {
-            if let Some(cleanup) = saved(0) {
-                graph.on_cleanup(Cleanup::Script(cleanup));
-            }
-            undefined()
-        }
-        "pushUntrack" => id_value(graph.push_untrack()),
-        "popUntrack" => {
-            graph.pop_reader(optional_id);
-            undefined()
-        }
-        "runUpdates" => {
-            graph.run_updates(JsEval);
-            undefined()
-        }
-        "pushBatch" => {
-            graph.push_batch();
-            undefined()
-        }
-        "popBatch" => {
-            graph.pop_batch(JsEval);
-            undefined()
-        }
-        "parentOwner" => id_value(graph.owner_parent(id)),
-        "isLive" => Value::new_int(ctx.clone(), i32::from(graph.is_live(id))),
-        _ => return Err(type_error(ctx, "unknown reactive operation")),
-    };
-
-    if ctx.has_exception() {
-        Err(rquickjs::Error::Exception)
-    } else {
-        Ok(value)
-    }
+    Ok(Value::new_undefined(ctx.clone()))
 }
 
 fn is_host(name: &str) -> bool {

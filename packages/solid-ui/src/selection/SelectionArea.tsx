@@ -1,5 +1,5 @@
-import { Portal, onBack, onFrame, requestFrame, scene, type NodeHandle, type StyleProps, type UIChildren } from "@impasto/solid-renderer";
-import { Show, createMemo, createRenderEffect, createSignal } from "solid-js";
+import { Portal, onBack, onFrame, onLayout, requestFrame, scene, type NodeHandle, type NodeRef, type StyleProps, type UIChildren } from "@impasto/solid-renderer";
+import { Show, createMemo, createRenderEffect, createSignal, untrack } from "solid-js";
 import { View } from "../View.tsx";
 import { useOverlay } from "../overlay/OverlayRoot.tsx";
 import { SelectionHandle, selectionControlHeight, type HandlePoint } from "./Handles.tsx";
@@ -8,6 +8,8 @@ import { SelectionAreaContext, type SelectionAction, type SelectionAreaControlle
 
 export interface SelectionAreaProps extends StyleProps {
   children: UIChildren;
+  autoFocus?: boolean;
+  ref?: NodeRef;
   selectionColor?: string;
   showHandles?: "auto" | "always" | "never";
   actions?: readonly SelectionAction[];
@@ -24,7 +26,9 @@ const clamp = (x: number, min: number, max: number) => Math.min(max, Math.max(mi
 
 export function SelectionArea(props: SelectionAreaProps): NodeHandle {
   const overlay = useOverlay();
-  const [participants, setParticipants] = createSignal<readonly NodeHandle[]>([]);
+  const participants = new Set<NodeHandle>();
+  const [participantVersion, setParticipantVersion] = createSignal(0);
+  const [layoutVersion, setLayoutVersion] = createSignal(0);
   const [range, setRange] = createSignal<Range>();
   const [touch, setTouch] = createSignal(false);
   const [dragging, setDragging] = createSignal<End>();
@@ -43,25 +47,28 @@ export function SelectionArea(props: SelectionAreaProps): NodeHandle {
   let toolbarPress = false;
 
   function ordered() {
-    return participants().filter(node => scene.hasNode(node)).map((node, index) => ({ node, index, rect: scene.sceneRect(node) }))
+    return [...participants].filter(node => scene.hasNode(node)).map((node, index) => ({ node, index, rect: scene.sceneRect(node) }))
       .sort((a, b) => a.rect.y - b.rect.y || a.rect.x - b.rect.x || a.index - b.index);
   }
 
-  function normalized() {
+  const normalized = createMemo(() => {
     const active = range();
     if (!active) return;
+    participantVersion();
+    layoutVersion();
     const nodes = ordered();
-    const a = nodes.findIndex(item => item.node === active.base.node);
-    const b = nodes.findIndex(item => item.node === active.extent.node);
+    const indexByNode = new Map(nodes.map(({ node }, index) => [node, index]));
+    const a = indexByNode.get(active.base.node) ?? -1;
+    const b = indexByNode.get(active.extent.node) ?? -1;
     if (a < 0 || b < 0) return;
     const forward = a < b || (a === b && active.base.unit <= active.extent.unit);
     return {
-      nodes, forward,
+      nodes, indexByNode, forward,
       start: forward ? active.base : active.extent,
       end: forward ? active.extent : active.base,
       first: Math.min(a, b), last: Math.max(a, b),
     };
-  }
+  });
 
   function interval(state: NonNullable<ReturnType<typeof normalized>>, node: NodeHandle, index: number) {
     const length = scene.textLength(node);
@@ -123,18 +130,21 @@ export function SelectionArea(props: SelectionAreaProps): NodeHandle {
 
   const context: SelectionAreaController = {
     register({ node }) {
-      setParticipants(old => [...old, node]);
+      participants.add(node);
+      if (untrack(range)) setParticipantVersion(version => version + 1);
       return () => {
-        const current = range();
-        if (current && (current.base.node === node || current.extent.node === node)) clear();
-        setParticipants(old => old.filter(id => id !== node));
+        if (!participants.delete(node)) return;
+        const current = untrack(range);
+        if (!current) return;
+        if (current.base.node === node || current.extent.node === node) clear();
+        else setParticipantVersion(version => version + 1);
       };
     },
     range(node) {
       const state = normalized();
       if (!state) return;
-      const index = state.nodes.findIndex(item => item.node === node);
-      if (index >= state.first && index <= state.last) return interval(state, node, index);
+      const index = state.indexByNode.get(node);
+      if (index !== undefined && index >= state.first && index <= state.last) return interval(state, node, index);
     },
     begin(point, node, pointer) {
       if (handlePointer || bodyPointer) return;
@@ -210,7 +220,15 @@ export function SelectionArea(props: SelectionAreaProps): NodeHandle {
     updateGeometry(next);
   }
 
-  createRenderEffect(range, refresh);
+  createRenderEffect(() => [range(), participantVersion(), layoutVersion()], refresh);
+  createRenderEffect(
+    () => {
+      if (!range()) return null;
+      participantVersion();
+      return [...participants];
+    },
+    nodes => (nodes && nodes.length > 0 ? onLayout(() => setLayoutVersion(version => version + 1), nodes) : undefined),
+  );
   createRenderEffect(() => selected() || dragging() !== undefined, active => {
     if (!active) return;
     const release = overlay.register({ modal: false, close: clear });
@@ -331,7 +349,15 @@ export function SelectionArea(props: SelectionAreaProps): NodeHandle {
   };
 
   return <SelectionAreaContext value={context}>
-    <View ref={node => { root = node; }} focusable onKey={key}
+    <View ref={node => {
+      root = node;
+      props.ref?.(node);
+      if (node && props.autoFocus) {
+        queueMicrotask(() => {
+          if (root === node && scene.hasNode(node)) scene.focus(node);
+        });
+      }
+    }} focusable onKey={key}
       onPointerDown={event => {
         const inText = ordered().some(({ rect }) => event.sceneX >= rect.x && event.sceneX <= rect.x + rect.w
           && event.sceneY >= rect.y && event.sceneY <= rect.y + rect.h);

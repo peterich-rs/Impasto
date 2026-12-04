@@ -14,6 +14,15 @@ import { MarketsPage, WatchlistPage } from "./pages/stocks.tsx";
 import { colors } from "./widgets/stocks/theme.ts";
 import { loc } from "./copy.ts";
 
+const galleryPalette = {
+  bg: colors.bg, background: colors.bg, surface: colors.bar, surfaceContainer: colors.raised,
+  outline: colors.line, outlineVariant: colors.line, text: colors.ink,
+  onBackground: colors.ink, onSurface: colors.ink, onSurfaceContainer: colors.ink, textMuted: colors.dim,
+  accent: colors.lime, primary: colors.lime, focusRing: colors.lime, onPrimary: colors.bg,
+  primaryContainer: colors.raised, onPrimaryContainer: colors.ink,
+  danger: colors.down, success: colors.up, warning: colors.amber,
+};
+
 const TEXT_SELECTION = "/text-selection";
 const TAB_PATHS = ["/watchlist", "/account", "/settings"];
 
@@ -76,7 +85,7 @@ export function App(props: { initial?: string }): NodeHandle {
     },
   );
   return (
-    <AppRoot router={router} theme={{ brightness: "dark" }}>
+    <AppRoot router={router} theme={{ brightness: "dark", tokens: { color: galleryPalette } }}>
       <SafeAreaView
         style={{
           flex: 1,
@@ -94,8 +103,8 @@ export function App(props: { initial?: string }): NodeHandle {
           opaque
           errorFallback={(err, reset) => (
             <UiErrorPage
-              message={uiMessageOf(typeof err === "function" ? err() : err)}
-              stack={uiStackOf(typeof err === "function" ? err() : err)}
+              message={uiMessageOf(err)}
+              stack={uiStackOf(err)}
               retry={() => reset()}
               onBack={() => void router.pop()}
             />

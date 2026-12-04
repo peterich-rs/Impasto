@@ -1388,13 +1388,13 @@ impl Tree {
         self.flush_styles()
     }
 
-    /// Gestures produced while hiding a subtree. The session dispatches them
     /// Returns the number of style resolutions since the last drain.
-    #[cfg(feature = "js")]
+    #[cfg(any(test, feature = "js"))]
     pub(crate) fn take_style_resolves(&mut self) -> u32 {
         std::mem::take(&mut self.style_resolves)
     }
 
+    /// Gestures produced while hiding a subtree. The session dispatches them
     /// after it releases the tree borrow.
     pub fn take_style_gestures(&mut self) -> Vec<super::Gesture> {
         std::mem::take(&mut self.style_gestures)
@@ -1410,7 +1410,7 @@ impl Tree {
             let mut pending = Vec::new();
             while !self.style_queue.is_empty() {
                 std::mem::swap(&mut pending, &mut self.style_queue);
-                pending.sort_by_key(|id| self.depth_of(*id));
+                pending.sort_by_cached_key(|&id| self.depth_of(id));
                 for (index, &id) in pending.iter().enumerate() {
                     if let Some(slot) = self
                         .style_nodes
@@ -1433,11 +1433,15 @@ impl Tree {
     }
 
     pub(super) fn drop_style(&mut self, index: u32) {
-        self.style_nodes.remove(&index);
+        if let Some(slot) = self.style_nodes.remove(&index) {
+            for source in slot.extra {
+                self.style_source_owners.remove(&source.source);
+            }
+            if slot.queued {
+                self.style_queue.retain(|id| id.index != index);
+            }
+        }
         self.style_envs.remove(&index);
-        self.style_source_owners
-            .retain(|_, owner| owner.index != index);
-        self.style_queue.retain(|id| id.index != index);
     }
 
     pub(super) fn inspect_style_origins(&self, id: NodeId, out: &mut String) {
@@ -1872,7 +1876,7 @@ impl Tree {
             } else {
                 self.containers.remove(&id);
             }
-            self.invalidate_container_children(id);
+            self.invalidate_container_children(id, None);
         }
         let policy = match prepared.resolved.property(Key::PointerEvents) {
             Some(Property::PointerEvents(policy)) => *policy,
@@ -2159,12 +2163,7 @@ impl Tree {
         while let Some(node) = parent {
             if let Some(width) = self.containers.get(&node) {
                 return width.map_or(0, |width| {
-                    self.effective_style_env(id).breakpoints[..3]
-                        .iter()
-                        .enumerate()
-                        .fold(0, |bits, (index, threshold)| {
-                            bits | (u8::from(width >= *threshold) << index)
-                        })
+                    breakpoint_mask(&self.effective_style_env(id).breakpoints, width)
                 });
             }
             parent = self.get(node).and_then(|n| n.parent);
@@ -2178,17 +2177,24 @@ impl Tree {
             .iter()
             .filter_map(|(&id, &old)| {
                 let width = self.get(id)?.content_w;
-                (Some(width) != old).then_some((id, width))
+                (Some(width) != old).then_some((id, old, width))
             })
             .collect();
-        for (id, width) in changes {
+        for (id, old, width) in changes {
             self.containers.insert(id, Some(width));
-            self.invalidate_container_children(id);
+            if self.style_envs.is_empty()
+                && let Some(old) = old
+                && breakpoint_mask(&self.style_env.breakpoints, old)
+                    == breakpoint_mask(&self.style_env.breakpoints, width)
+            {
+                continue;
+            }
+            self.invalidate_container_children(id, old.map(|old| (old, width)));
         }
         !self.style_queue.is_empty()
     }
 
-    fn invalidate_container_children(&mut self, parent: NodeId) {
+    fn invalidate_container_children(&mut self, parent: NodeId, widths: Option<(f32, f32)>) {
         let mut child = self.get(parent).and_then(|n| n.first_child);
         while let Some(id) = child {
             child = self.get(id).and_then(|n| n.next);
@@ -2196,11 +2202,16 @@ impl Tree {
                 .style_nodes
                 .get(&id.index)
                 .is_some_and(|s| s.deps.contains(DepMask::CONTAINER))
+                && widths.is_none_or(|(old, width)| {
+                    let env = self.effective_style_env(id);
+                    breakpoint_mask(&env.breakpoints, old)
+                        != breakpoint_mask(&env.breakpoints, width)
+                })
             {
                 self.enqueue_style(id);
             }
             if !self.containers.contains_key(&id) {
-                self.invalidate_container_children(id);
+                self.invalidate_container_children(id, widths);
             }
         }
     }
@@ -2277,7 +2288,7 @@ impl Tree {
                 self.enqueue_style(id);
             }
             if !self.containers.contains_key(&id) {
-                self.invalidate_container_children(id);
+                self.invalidate_container_children(id, None);
             }
         }
         if self.groups.is_empty() {
@@ -2499,6 +2510,15 @@ fn motion_properties(
     }
 }
 
+fn breakpoint_mask(breakpoints: &[f32; 5], width: f32) -> u8 {
+    breakpoints[..3]
+        .iter()
+        .enumerate()
+        .fold(0, |bits, (index, threshold)| {
+            bits | (u8::from(width >= *threshold) << index)
+        })
+}
+
 fn environment_delta(
     previous: &crate::style::Environment,
     next: &crate::style::Environment,
@@ -2511,6 +2531,9 @@ fn environment_delta(
         || previous.root_rem != next.root_rem
     {
         changed |= DepMask::WINDOW;
+    }
+    if previous.breakpoints != next.breakpoints {
+        changed |= DepMask::CONTAINER;
     }
     if previous.dark != next.dark {
         changed |= DepMask::DARK;

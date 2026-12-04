@@ -307,6 +307,9 @@ impl Tree {
     /// Record pointer events for `debugLastPointer`. When suppress is set,
     /// listeners do not fire; the app stays inert while the inspector selects.
     pub fn set_pointer_trace(&mut self, on: bool, suppress: bool) {
+        if on && !self.debug.pointer_trace {
+            self.debug.last_pointer = None;
+        }
         self.debug.pointer_trace = on;
         self.debug.suppress_dispatch = suppress;
     }
@@ -341,8 +344,10 @@ impl Tree {
     fn write_snapshot(&self, mut remaining: usize, inspect_styles: bool) -> String {
         let mut out = String::from("{\"root\":");
         match self.root {
-            Some(root) => self.write_snapshot_node(root, &mut out, &mut remaining, inspect_styles),
-            None => out.push_str("null"),
+            Some(root) if remaining > 0 => {
+                self.write_snapshot_node(root, &mut out, &mut remaining, inspect_styles)
+            }
+            _ => out.push_str("null"),
         }
         out.push('}');
         out

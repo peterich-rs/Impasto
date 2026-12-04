@@ -150,6 +150,7 @@ pub struct Tree {
     /// Bumps when a picture is rebuilt or a layer property changes.
     layer_epoch: u64,
     constraints: constraints::Constraints,
+    structure_epoch: u64,
     canvas_geometry_epoch: u64,
     layout_geometry_epoch: u64,
     layers: crate::scene::LayerTree,

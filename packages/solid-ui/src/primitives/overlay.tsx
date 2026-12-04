@@ -3,6 +3,7 @@ import {
   createContext,
   useContext,
   createRenderEffect,
+  createRoot,
   createSignal,
   onCleanup,
   untrack,
@@ -32,8 +33,12 @@ export function FocusTrap(
   },
 ) {
   const [shell, setShell] = createSignal<NodeHandle | null>(null);
-  createRenderEffect(
-    () => ({ node: shell(), active: props.active ?? true }),
+  createRenderEffect<{ node: NodeHandle | null; active: boolean }>(
+    (prev) => {
+      const node = shell();
+      const active = props.active ?? true;
+      return prev?.node === node && prev.active === active ? prev : { node, active };
+    },
     ({ node, active }) => {
       if (!node || !active) return;
       const previous = scene.focused();
@@ -136,34 +141,48 @@ export function DismissableLayer(
 export function Popover(
   props: MenuProps & { focusOnOpen?: boolean; componentStyle?: StyleInput; asChild?: SlotHost },
 ) {
-  function focusPanel(node: NodeHandle | null) {
-    props.ref?.(node);
-    if (!node) return;
-    const previous = scene.focused();
-    let mounted = true;
-    const handles: number[] = [];
-    if (typeof props.anchor === "number" && props.anchor) {
-      handles.push(
-        scene.bindKeymap(
-          props.anchor,
-          [
+  let panel: NodeHandle | null = null;
+  let disposePanel: (() => void) | undefined;
+  function focusPanel(node: NodeHandle | null, bind?: (node: NodeHandle) => void) {
+    if (node === panel) return;
+    disposePanel?.();
+    if (node === null) return;
+    createRoot(dispose => {
+      panel = node;
+      disposePanel = dispose;
+      onCleanup(() => {
+        panel = null;
+        disposePanel = undefined;
+        props.ref?.(null);
+      });
+      const previous = scene.focused();
+      let mounted = true;
+      createRenderEffect(
+        () => {
+          const anchor = props.anchor;
+          return typeof anchor === "number" && anchor ? anchor : 0;
+        },
+        (anchor) => {
+          if (!anchor) return;
+          const keymap = scene.bindKeymap(anchor, [
             { key: "Escape", action: "dismiss" },
             { key: "Down", action: "enter" },
-          ],
-          (action) => {
+          ], (action) => {
             if (action === "enter") takeInitialFocus(node);
             else props.onClose();
-          },
-        ),
+          });
+          onCleanup(() => scene.unbindKeymap(keymap));
+        },
       );
-    }
-    queueMicrotask(() => {
-      if (mounted && props.focusOnOpen !== false) takeInitialFocus(node);
-    });
-    onCleanup(() => {
-      mounted = false;
-      for (const id of handles) scene.unbindKeymap(id);
-      if (props.focusOnOpen !== false) restoreFocus(previous);
+      onCleanup(() => {
+        mounted = false;
+        if (props.focusOnOpen !== false) restoreFocus(previous);
+      });
+      bind?.(node);
+      queueMicrotask(() => {
+        if (mounted && props.focusOnOpen !== false) takeInitialFocus(node);
+      });
+      props.ref?.(node);
     });
   }
   const asChild = untrack(() => props.asChild);
@@ -172,9 +191,7 @@ export function Popover(
       <Portal when={props.open && !!props.anchor}>
         <DismissableLayer onDismiss={props.onClose}>
           {asChild({
-            ref: (node) => {
-              focusPanel(node);
-              if (node === null) return;
+            ref: (node) => focusPanel(node, node => {
               bindStyle(node, {
                 defaults: [{ position: "absolute", pointerEvents: "opaque" }, ...[props.componentStyle].flat()],
                 get style() {
@@ -197,7 +214,10 @@ export function Popover(
                 }),
                 (spec) => scene.setAnchor(node, spec.anchor ? spec : null),
               );
-            },
+              onCleanup(() => {
+                if (scene.hasNode(node)) scene.setAnchor(node, null);
+              });
+            }),
             get children() {
               return props.children;
             },

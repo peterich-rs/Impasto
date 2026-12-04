@@ -84,6 +84,9 @@ export function bindSlotEvents(node: NodeHandle, props: SlotEventHandlers, primi
     const registry = subscriptions.get(node);
     const binding = registry?.get(name);
     if (!entry || !registry || !binding) return;
+    if (binding.subscriptions.size === 1 && scene.hasNode(node)) {
+      scene.setProp(node, name, undefined);
+    }
     owned.delete(name);
     binding.subscriptions.delete(entry);
     if (binding.subscriptions.size > 0) {
@@ -92,30 +95,41 @@ export function bindSlotEvents(node: NodeHandle, props: SlotEventHandlers, primi
     }
     registry.delete(name);
     if (!registry.size) subscriptions.delete(node);
-    if (scene.hasNode(node)) scene.setProp(node, name, undefined);
   }
-  createRenderEffect(() => slotEvents.map(name => props[name]), (callbacks, previous) => {
+  const snapshot: (SlotHandler | undefined)[] = [];
+  const applied: (SlotHandler | undefined)[] = [];
+  let version = 0;
+  createRenderEffect(() => {
+    let changed = false;
     for (const [index, name] of slotEvents.entries()) {
-      const callback = callbacks[index] as SlotHandler | undefined;
-      if (callback === previous?.[index]) continue;
+      const callback = props[name] as SlotHandler | undefined;
+      snapshot[index] = callback;
+      changed ||= callback !== applied[index];
+    }
+    if (changed) version += 1;
+    return version;
+  }, () => {
+    for (const [index, name] of slotEvents.entries()) {
+      const callback = snapshot[index];
+      if (callback === applied[index]) continue;
       remove(name);
+      applied[index] = undefined;
       if (!callback) continue;
       let registry = subscriptions.get(node);
-      if (!registry) {
-        registry = new Map();
-        subscriptions.set(node, registry);
-      }
-      let binding = registry.get(name);
+      let binding = registry?.get(name);
       if (!binding) {
         const entry: SlotBinding = { subscriptions: new Set() };
-        registry.set(name, entry);
         scene.setProp(node, name, (...args: unknown[]) => entry.dispatch?.(...args));
+        registry ??= new Map();
+        registry.set(name, entry);
+        subscriptions.set(node, registry);
         binding = entry;
       }
       const entry = { callback, primitive };
       owned.set(name, entry);
       binding.subscriptions.add(entry);
       updateDispatch(binding);
+      applied[index] = callback;
     }
   });
   onCleanup(() => {
@@ -143,11 +157,27 @@ export function bindViewEvents(node: NodeHandle, props: ViewEvents, press: Press
     get onPointerEnter() { return props.onPointerEnter; },
     get onPointerLeave() { return props.onPointerLeave; },
   }, true);
+  const snapshot: unknown[] = [];
+  const applied: unknown[] = [];
+  let version = 0;
   createRenderEffect(
-    () => forwardedPressEvents.map(name => props[name]),
-    (next, previous) => {
-      for (let index = 0; index < next.length; index++) {
-        if (next[index] !== previous?.[index]) scene.setProp(node, forwardedPressEvents[index], next[index]);
+    () => {
+      let changed = false;
+      for (const [index, name] of forwardedPressEvents.entries()) {
+        const value = props[name];
+        snapshot[index] = value;
+        changed ||= value !== applied[index];
+      }
+      if (changed) version += 1;
+      return version;
+    },
+    () => {
+      for (const [index, name] of forwardedPressEvents.entries()) {
+        const value = snapshot[index];
+        if (value !== applied[index]) {
+          scene.setProp(node, name, value);
+          applied[index] = value;
+        }
       }
     },
   );
@@ -182,7 +212,14 @@ export function bindBox(
   createRenderEffect(() => props.semanticsHidden, (hidden, previous) => {
     if (hidden !== undefined || previous !== undefined) scene.setSemanticsHidden?.(node, !!hidden);
   });
-  let installed = false;
+  let appliedFocusable: boolean | undefined;
+  let appliedSemantics: {
+    role: ViewProps["role"];
+    label: ViewProps["accessibilityLabel"];
+    hint: ViewProps["accessibilityHint"];
+    value: ViewProps["accessibilityValue"];
+    off: boolean | undefined;
+  } | undefined;
   createRenderEffect(
     () => ({
       role: props.role,
@@ -193,17 +230,22 @@ export function bindBox(
       off: disabled?.(),
     }),
     ({ role, label, value, hint, focusable, off }) => {
+      const nextFocusable = off === undefined ? focusable : !off;
+      if (nextFocusable !== undefined && nextFocusable !== appliedFocusable) {
+        scene.setFocusable(node, nextFocusable);
+        appliedFocusable = nextFocusable;
+      }
       const labeled = role !== undefined || label !== undefined || value !== undefined || hint !== undefined;
-      if (off !== undefined) scene.setFocusable(node, !off);
-      else if (focusable !== undefined) scene.setFocusable(node, focusable);
-      if (!labeled && !installed && off === undefined) return;
-      installed = labeled || off !== undefined;
+      if (!labeled && !appliedSemantics && off === undefined) return;
+      if (appliedSemantics && role === appliedSemantics.role && label === appliedSemantics.label
+        && hint === appliedSemantics.hint && value === appliedSemantics.value && off === appliedSemantics.off) return;
       scene.setSemantics(
         node, role ?? Role.Generic, label,
         value, undefined, undefined, undefined,
         off === undefined ? undefined : off ? 1 : 0,
         undefined, undefined, hint,
       );
+      appliedSemantics = labeled || off !== undefined ? { role, label, value, hint, off } : undefined;
     },
   );
 }

@@ -1,5 +1,5 @@
 import { View as HostView } from "@impasto/solid-renderer/host";
-import { createRenderEffect, createSignal, onCleanup } from "solid-js";
+import { createRenderEffect, createSignal, getOwner, onCleanup } from "solid-js";
 import { bindNodeRef, bindStyle, createSlot } from "@impasto/solid-renderer";
 import type { RecyclerProps } from "./props.ts";
 import {
@@ -13,6 +13,7 @@ export function Recycler<T>(props: RecyclerProps<T>) {
     live: new Map(),
     pools: new Map(),
   };
+  const owner = getOwner();
   const [parent, setParent] = createSignal(0);
 
   // The sync callback must not run inside this effect's recomputation.
@@ -36,7 +37,7 @@ export function Recycler<T>(props: RecyclerProps<T>) {
         entries,
         poolSize: limit,
         create(type, item, index) {
-          const slot = createSlot(item, index, props.render);
+          const slot = createSlot(item, index, props.render, owner);
           const wrapped: RecyclerSlot<T> = {
             key: "",
             type,
@@ -59,7 +60,8 @@ export function Recycler<T>(props: RecyclerProps<T>) {
           return wrapped;
         },
       });
-      if (column === 0) {
+      const onMounted = props.onMounted;
+      if (column === 0 || onMounted === undefined) {
         return;
       }
       const rows: {
@@ -77,7 +79,7 @@ export function Recycler<T>(props: RecyclerProps<T>) {
           });
         }
       }
-      props.onMounted?.(rows);
+      onMounted(rows);
     },
   );
   onCleanup(() => {

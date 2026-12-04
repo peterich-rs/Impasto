@@ -1,7 +1,6 @@
 import { View as HostView, Stack as HostStack, Scroll as HostScroll } from "@impasto/solid-renderer/host";
 import { createTrackedEffect, createSignal, onCleanup, untrack } from "solid-js";
 import {
-  Text,
   bindNodeRef,
   bindStyle,
   scene,
@@ -384,13 +383,18 @@ export function FieldShell(props: FieldProps): NodeHandle {
       }}
     >
       {(props.label ?? "").length > 0 ? (
-        <Text
+        <StyledText
+          defaults={{
+            fontSize: theme().typography.label.size,
+            fontWeight: theme().typography.label.weight,
+            color: theme().color.onSurface,
+          }}
           class={props.labelProps?.class}
           classList={props.labelProps?.classList}
           style={props.labelProps?.style}
         >
           {props.label}
-        </Text>
+        </StyledText>
       ) : null}
       <HostView
         ref={(handle) => {
@@ -541,7 +545,12 @@ export function FieldShell(props: FieldProps): NodeHandle {
           paint();
         }}
       >
-        <HostScroll axis={multiline() ? "vertical" : "horizontal"} style={{ width: "100%" }}>
+        <HostScroll
+          axis={multiline() ? "vertical" : "horizontal"}
+          style={multiline()
+            ? { width: "100%", flex: 1, minHeight: 0 }
+            : { width: "100%", flexGrow: 0, flexShrink: 1, alignItems: "center" }}
+        >
           <HostStack style={{ paddingRight: 2, opacity: blocked() ? 0.4 : 1 }}>
             <StyledText
               class={props.textProps?.class}

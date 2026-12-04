@@ -45,32 +45,93 @@ export function runFrames(targetMs: number, intervalMs: number): void {
 const layouts = new Map<number, { fn: () => void; nodes?: readonly number[] }>();
 let layoutBridge: ((callback?: typeof runLayouts, nodes?: readonly number[]) => void) | undefined;
 
-export function bindLayouts(bridge: NonNullable<typeof layoutBridge>): void {
-  layoutBridge = bridge;
-  syncLayoutBridge();
+let wildcardCount = 0;
+const watchedNodeCounts = new Map<number, number>();
+let layoutBridgeDirty = false;
+let lastBridgeMode: "none" | "all" | "nodes" = "none";
+let scheduleSync: ((flush: () => void) => void) | undefined;
+
+export function bindLayoutScheduler(scheduler: typeof scheduleSync): void {
+  scheduleSync = scheduler;
 }
 
-function syncLayoutBridge(): void {
-  if (!layouts.size) {
-    layoutBridge?.();
-    return;
+export function bindLayouts(bridge: NonNullable<typeof layoutBridge>): void {
+  layoutBridge = bridge;
+  lastBridgeMode = "none";
+  layoutBridgeDirty = true;
+  flushLayoutBridge();
+}
+
+export function flushLayoutBridge(): void {
+  if (!layoutBridgeDirty || !layoutBridge) return;
+  if (layouts.size === 0) {
+    if (lastBridgeMode !== "none") {
+      layoutBridge();
+      lastBridgeMode = "none";
+    }
+  } else if (wildcardCount > 0) {
+    if (lastBridgeMode !== "all") {
+      layoutBridge(runLayouts, undefined);
+      lastBridgeMode = "all";
+    }
+  } else {
+    layoutBridge(runLayouts, [...watchedNodeCounts.keys()]);
+    lastBridgeMode = "nodes";
   }
-  const listeners = [...layouts.values()];
-  const nodes = listeners.some((listener) => listener.nodes === undefined)
-    ? undefined
-    : [...new Set(listeners.flatMap((listener) => listener.nodes ?? []))];
-  layoutBridge?.(runLayouts, nodes);
+  layoutBridgeDirty = false;
+}
+
+function requestLayoutBridgeSync(): void {
+  layoutBridgeDirty = true;
+  if (scheduleSync) scheduleSync(flushLayoutBridge);
+  else flushLayoutBridge();
+}
+
+function removeLayout(id: number): void {
+  const entry = layouts.get(id);
+  if (!entry) return;
+  layouts.delete(id);
+  let changed = layouts.size === 0;
+  if (entry.nodes === undefined) {
+    wildcardCount -= 1;
+    changed ||= wildcardCount === 0;
+  } else {
+    for (const node of entry.nodes) {
+      const count = watchedNodeCounts.get(node) ?? 0;
+      if (count > 1) watchedNodeCounts.set(node, count - 1);
+      else {
+        watchedNodeCounts.delete(node);
+        changed ||= wildcardCount === 0;
+      }
+    }
+  }
+  if (changed) requestLayoutBridgeSync();
 }
 
 /** Runs when layout changes the viewport or a watched node's box. By default all boxes are watched. */
 export function onLayout(fn: () => void, nodes?: readonly number[]): () => void {
   const id = nextTick;
   nextTick += 1;
-  layouts.set(id, { fn, nodes });
-  syncLayoutBridge();
-  return () => {
-    if (layouts.delete(id)) syncLayoutBridge();
-  };
+  const unique = nodes === undefined ? undefined
+    : nodes.length === 0 ? []
+    : nodes.length === 1 ? [nodes[0]!]
+    : [...new Set(nodes)];
+  layouts.set(id, { fn, nodes: unique });
+  let changed: boolean;
+  if (unique === undefined) {
+    wildcardCount += 1;
+    changed = wildcardCount === 1 || lastBridgeMode !== "all";
+  } else {
+    let addedNode = false;
+    for (const node of unique) {
+      const count = watchedNodeCounts.get(node) ?? 0;
+      watchedNodeCounts.set(node, count + 1);
+      addedNode ||= count === 0;
+    }
+    changed = wildcardCount === 0 && (addedNode || lastBridgeMode !== "nodes");
+  }
+  if (changed || layouts.size === 1) requestLayoutBridgeSync();
+  return () => removeLayout(id);
 }
 
 export function layoutListenerCount(): number {
@@ -79,12 +140,13 @@ export function layoutListenerCount(): number {
 
 /** A listener that throws is removed and the error propagates. */
 export function runLayouts(): void {
-  for (const [id, { fn }] of layouts) {
+  for (const [id, { fn }] of [...layouts]) {
+    if (!layouts.has(id)) continue;
     try {
       fn();
     } catch (error) {
-      layouts.delete(id);
-      syncLayoutBridge();
+      removeLayout(id);
+      flushLayoutBridge();
       throw error;
     }
   }

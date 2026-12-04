@@ -1,4 +1,4 @@
-import { createRoot, createSignal, getOwner, runWithOwner, untrack } from "solid-js";
+import { batch, createRoot, createSignal, getOwner, runWithOwner, untrack } from "solid-js";
 
 import type { SceneModule, NodeHandle } from "../src/scene.ts";
 import type { UIChildren } from "../src/jsx.ts";
@@ -38,8 +38,11 @@ export function bindSlot(deps: SlotDeps) {
         const [state, writeItem] = createSignal({ value: initial });
         const item = () => state().value;
         const [index, writeIndex] = createSignal(at);
+        let current = initial;
         setItem = (value) => {
-          writeItem(previous => Object.is(previous.value, value) ? previous : { value });
+          if (Object.is(current, value)) return;
+          current = value;
+          writeItem({ value });
         };
         setIndex = writeIndex;
         root = deps.createElement("view", { style: { gap: 0 } });
@@ -53,13 +56,18 @@ export function bindSlot(deps: SlotDeps) {
         return root;
       },
       set(next, index) {
-        setItem(next);
-        setIndex(index);
+        batch(() => {
+          setItem(next);
+          setIndex(index);
+        });
       },
       attach(parent, anchor) {
         deps.scene.insertNode(parent, root, anchor ?? 0);
       },
       detach() {
+        if (!deps.scene.hasNode(root)) {
+          return;
+        }
         const parent = deps.scene.parent(root);
         if (parent !== 0) {
           deps.scene.detach(parent, root);
@@ -75,13 +83,20 @@ export function bindSlot(deps: SlotDeps) {
         deps.scene.insertNode(parent, root, anchor);
       },
       discard() {
-        const parent = deps.scene.parent(root);
-        if (parent !== 0) {
-          deps.scene.detach(parent, root);
+        try {
+          if (deps.scene.hasNode(root)) {
+            const parent = deps.scene.parent(root);
+            if (parent !== 0) {
+              deps.scene.detach(parent, root);
+            }
+          }
+        } finally {
+          dispose();
+          deps.forget(root);
+          if (deps.scene.hasNode(root)) {
+            deps.scene.discard(root);
+          }
         }
-        dispose();
-        deps.forget(root);
-        deps.scene.discard(root);
       },
     };
   };

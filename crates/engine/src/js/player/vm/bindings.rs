@@ -388,7 +388,8 @@ fn native<'js>(
         | "offSettings"
         | "offWindowMetrics"
         | "onFocusChange"
-        | "offFocusChange" => 1,
+        | "offFocusChange"
+        | "observeScrollOffset" => 1,
         _ if GESTURES.iter().any(|(n, _)| *n == name) => 2,
         _ => 0,
     };
@@ -1060,16 +1061,53 @@ fn native<'js>(
             );
             return format!("{{\"mallocBytes\":{malloc},\"objects\":{objects},\"atoms\":{atoms},\"strings\":{strings}}}").into_js(ctx);
         }
-        "debugLayoutIssues" | "debugSnapshot" | "debugProbe" | "debugLastPointer" => {
-            let _ = handle(ctx, args, 0)?;
-            let x = optional_num(ctx, args, 1)? as f32;
-            let y = optional_num(ctx, args, 2)? as f32;
+        "debugProbe" => {
+            let x = optional_num(ctx, args, 0)? as f32;
+            let y = optional_num(ctx, args, 1)? as f32;
+            let text = super::super::vm_entry!(None, {
+                Some(host.inner().tree.borrow().debug_probe(x, y))
+            });
+            return text.into_js(ctx);
+        }
+        "debugLayoutIssues" | "debugSnapshot" | "debugLastPointer" => {
+            let snapshot_limit = if name == "debugSnapshot" {
+                match args.first() {
+                    None => None,
+                    Some(arg) if arg.is_undefined() => None,
+                    Some(arg) => {
+                        let parsed = if let Some(n) = arg.as_int() {
+                            usize::try_from(n).ok()
+                        } else if let Some(f) = arg.as_float()
+                            && f.is_finite()
+                            && f >= 0.0
+                            && f.fract() == 0.0
+                            && f <= 9_007_199_254_740_991.0
+                        {
+                            #[allow(
+                                clippy::cast_possible_truncation,
+                                clippy::cast_sign_loss,
+                                reason = "checked finite non-negative integer within 2^53 - 1"
+                            )]
+                            let n = f as u64;
+                            usize::try_from(n).ok()
+                        } else {
+                            None
+                        };
+                        let Some(limit) = parsed else {
+                            return Err(type_error(ctx, "invalid snapshot limit"));
+                        };
+                        Some(limit)
+                    }
+                }
+            } else {
+                None
+            };
             let text = super::super::vm_entry!(None, {
                 let mut tree = host.inner().tree.borrow_mut();
                 Some(match name {
                     "debugLayoutIssues" => tree.inspect_layout_issues(),
-                    "debugSnapshot" => tree.debug_snapshot(),
-                    "debugProbe" => tree.debug_probe(x, y),
+                    "debugSnapshot" => snapshot_limit
+                        .map_or_else(|| tree.debug_snapshot(), |n| tree.debug_snapshot_limited(n)),
                     _ => match tree.debug_last_pointer() {
                         Some((px, py, phase)) => {
                             format!("{{\"x\":{px:.2},\"y\":{py:.2},\"phase\":\"{phase}\"}}")

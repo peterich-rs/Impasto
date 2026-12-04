@@ -19,7 +19,7 @@ function Paragraph(props: SelectableTextProps & { selection: SelectionAreaContro
     const parent = wrapper();
     const range = current();
     if (!node || !parent || !range || range[0] === range[1] || !scene.hasNode(node) || !scene.hasNode(parent)) {
-      if (boxes().length) setBoxes([]);
+      if ((boxes() ?? []).length) setBoxes([]);
       return;
     }
     const origin = scene.textOrigin(node);
@@ -27,7 +27,7 @@ function Paragraph(props: SelectableTextProps & { selection: SelectionAreaContro
     const next = scene.selectionRects(node, range[0], range[1]).map(rect => ({
       ...rect, x: rect.x + origin.x - container.x, y: rect.y + origin.y - container.y,
     }));
-    const old = boxes();
+    const old = boxes() ?? [];
     if (next.length !== old.length || next.some(({x, y, w, h}, i) =>
       x !== old[i]?.x || y !== old[i]?.y || w !== old[i]?.w || h !== old[i]?.h
     )) setBoxes(next);
@@ -35,16 +35,27 @@ function Paragraph(props: SelectableTextProps & { selection: SelectionAreaContro
   let disconnect = () => {};
   function attach(node: NodeHandle | null) {
     disconnect();
+    disconnect = () => {};
     setLeaf(node);
     if (node) {
       const unregister = props.selection.register({ node });
-      const stop = onLayout(paint, [node]);
-      disconnect = () => { stop(); unregister(); };
+      disconnect = () => {
+        disconnect = () => {};
+        unregister();
+      };
     }
     props.ref?.(node);
   }
   onCleanup(() => disconnect());
   createRenderEffect(current, paint);
+  createRenderEffect(
+    () => {
+      const node = leaf();
+      const range = current();
+      return node && range && range[0] !== range[1] ? node : null;
+    },
+    node => node ? onLayout(paint, [node]) : undefined,
+  );
 
   return <View ref={setWrapper} style={{ position: "relative", minWidth: 0, flexShrink: 1, cursor: "text" }}
     recognizers={{ drag: "free", dragPointers: "non-touch", longPress: true, longPressPointers: "touch" }}

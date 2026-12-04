@@ -938,15 +938,17 @@ impl Tree {
     }
 
     pub(super) fn note_text_tree(&mut self, id: NodeId) {
-        self.note_text(id);
-        let mut child = self.get(id).and_then(|node| node.first_child);
-        let mut kids = Vec::new();
-        while let Some(current) = child {
-            kids.push(current);
-            child = self.get(current).and_then(|node| node.next);
-        }
-        for child in kids {
-            self.note_text_tree(child);
+        let mut stack = Vec::new();
+        let mut next = Some(id);
+        while let Some(current) = next {
+            self.note_text(current);
+            let Some(node) = self.get(current) else { break };
+            if current != id
+                && let Some(sibling) = node.next
+            {
+                stack.push(sibling);
+            }
+            next = node.first_child.or_else(|| stack.pop());
         }
     }
 
