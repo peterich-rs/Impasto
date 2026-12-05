@@ -1,0 +1,1132 @@
+#!/usr/bin/env python3
+"""Self-contained verification harness for Impasto (macOS Metal host, DevTools v2 RPC, CLI)."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import ctypes
+import hashlib
+import json
+import os
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+BINARY_MAGIC = b"IMDT"
+BINARY_HEADER_LEN = 20
+BINARY_FLAG_ZSTD = 1
+PROTOCOL_VERSION_V2 = 2
+BINARY_MSG_TYPES = {
+    1: "RpcResponse",
+    2: "TraceExport",
+    3: "NetBody",
+    4: "ViewSnapshot",
+    5: "FrameRepaints",
+}
+
+HOST_BIN_NAME = "macos"
+CLI_BIN_NAME = "impasto"
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class ControlError(RuntimeError):
+    """Expected verification harness failure with actionable message."""
+
+
+def repo_root() -> Path:
+    override = os.environ.get("IMPASTO_REPO_ROOT")
+    if override:
+        return Path(override).resolve()
+    return Path(__file__).resolve().parents[4]
+
+
+def default_run_id() -> str:
+    return os.environ.get("IMPASTO_VERIFY_RUN_ID", "default")
+
+
+def run_dir_for(run_id: str) -> Path:
+    return Path(f"/tmp/impasto-verify-run-{run_id}")
+
+
+def evidence_dir_for(run_id: str) -> Path:
+    return Path(f"/tmp/impasto-verify-evidence/{run_id}")
+
+
+def host_binary(root: Path) -> Path:
+    return root / "target" / "debug" / HOST_BIN_NAME
+
+
+def cli_binary(root: Path) -> Path:
+    return root / "target" / "debug" / CLI_BIN_NAME
+
+
+def git_revision(root: Path) -> str:
+    proc = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else "unknown"
+
+
+def app_preset(root: Path, app: str) -> dict[str, Any]:
+    if app == "gallery":
+        return {
+            "script": root / "examples" / "gallery-solid" / "dist" / "quotes.js",
+            "assets": root / "crates" / "embedder" / "macos" / "assets",
+            "project": root / "examples" / "gallery-solid",
+            "title": "Impasto Gallery (verify)",
+            "width": 430,
+            "height": 932,
+        }
+    raise ControlError(f"Unsupported app preset: {app}")
+
+
+def process_comm(pid: int) -> str | None:
+    proc = subprocess.run(
+        ["ps", "-p", str(pid), "-o", "comm="],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    comm = proc.stdout.strip()
+    return comm or None
+
+
+def is_owned_host_alive(pid: int) -> bool:
+    comm = process_comm(pid)
+    if comm is None:
+        return False
+    return Path(comm).name == HOST_BIN_NAME
+
+
+def macos_display_state() -> dict[str, Any] | None:
+    if sys.platform != "darwin":
+        return None
+    try:
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cg.CGMainDisplayID.restype = ctypes.c_uint32
+        cg.CGDisplayIsAsleep.argtypes = [ctypes.c_uint32]
+        cg.CGDisplayIsAsleep.restype = ctypes.c_int
+        cg.CGDisplayIsActive.argtypes = [ctypes.c_uint32]
+        cg.CGDisplayIsActive.restype = ctypes.c_int
+        display_id = int(cg.CGMainDisplayID())
+        asleep = bool(cg.CGDisplayIsAsleep(display_id))
+        active = bool(cg.CGDisplayIsActive(display_id))
+        return {"id": display_id, "asleep": asleep, "active": active}
+    except OSError:
+        return None
+
+
+def require_awake_display() -> None:
+    state = macos_display_state()
+    if state is not None and (state["asleep"] or not state["active"]):
+        raise ControlError(
+            f"macOS display {state['id']} is asleep or inactive (asleep={state['asleep']}, "
+            f"active={state['active']}); AppKit CADisplayLink will not tick frames while the screen "
+            "is locked or asleep. Wake/unlock the display for live Metal host launch/capture, or "
+            "run CLI/QuickJS recipes (`control-impasto doctor --cli-only`, "
+            "`app-scaffold-and-check`, `release-bundle-and-symbolicate`)."
+        )
+
+
+def ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
+def read_run_state(run_id: str) -> tuple[Path, dict[str, Any]]:
+    rdir = run_dir_for(run_id)
+    run_file = rdir / "run.json"
+    if not run_file.is_file():
+        raise ControlError(f"No active run found for run-id '{run_id}' at {run_file}")
+    try:
+        return rdir, json.loads(run_file.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ControlError(f"Corrupt run metadata at {run_file}: {exc}") from exc
+
+
+def read_session_entry(discovery_dir: Path, pid: int) -> dict[str, Any]:
+    session_file = discovery_dir / "sessions" / f"{pid}.json"
+    if not session_file.is_file():
+        raise ControlError(f"Missing DevTools discovery registration: {session_file}")
+    try:
+        entry = json.loads(session_file.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ControlError(f"Invalid DevTools discovery JSON in {session_file}: {exc}") from exc
+    if entry.get("pid") != pid:
+        raise ControlError(
+            f"Discovery PID mismatch in {session_file}: expected {pid}, got {entry.get('pid')}"
+        )
+    return entry
+
+
+def tail_text(path: Path, lines: int = 40) -> str:
+    if not path.is_file():
+        return ""
+    content = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return "\n".join(content[-lines:])
+
+
+def maybe_decompress_zstd(payload: bytes) -> bytes:
+    try:
+        from compression import zstd  # type: ignore[attr-defined]
+
+        return zstd.decompress(payload)
+    except ImportError:
+        pass
+    try:
+        import zstandard  # type: ignore[import-not-found]
+
+        return zstandard.ZstdDecompressor().decompress(payload)
+    except ImportError as exc:
+        raise ControlError("Received zstd-compressed IMDT frame but no zstd decoder is available") from exc
+
+
+def decode_imdt_frame(raw: bytes) -> tuple[int, str, bytes]:
+    if len(raw) < BINARY_HEADER_LEN:
+        raise ControlError(f"Truncated IMDT header ({len(raw)} bytes)")
+    magic, version, msg_type, flags, request_id, payload_len = struct.unpack(
+        "<4sBBHQI", raw[:BINARY_HEADER_LEN]
+    )
+    if magic != BINARY_MAGIC or version != PROTOCOL_VERSION_V2:
+        raise ControlError(f"Unexpected IMDT header: magic={magic!r}, version={version}")
+    if flags & ~BINARY_FLAG_ZSTD:
+        raise ControlError(f"Unsupported IMDT flags: {flags:#x}")
+    payload = raw[BINARY_HEADER_LEN:]
+    if len(payload) != payload_len:
+        raise ControlError(f"IMDT length mismatch: header={payload_len}, actual={len(payload)}")
+    if flags & BINARY_FLAG_ZSTD:
+        payload = maybe_decompress_zstd(payload)
+    kind = BINARY_MSG_TYPES.get(msg_type)
+    if kind is None:
+        raise ControlError(f"Unknown IMDT message type: {msg_type}")
+    return request_id, kind, payload
+
+
+class LoopbackWebSocket:
+    """Minimal stdlib RFC 6455 loopback client without an Origin header."""
+
+    def __init__(self, host: str, port: int, path: str = "/devtools", timeout: float = 10.0) -> None:
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        self.sock.settimeout(timeout)
+        self._buf = bytearray()
+        self._next_id = 1
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        request = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n"
+            f"\r\n"
+        ).encode("ascii")
+        self.sock.sendall(request)
+
+        while b"\r\n\r\n" not in self._buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ControlError("WebSocket handshake closed before HTTP headers completed")
+            self._buf.extend(chunk)
+
+        header_end = self._buf.index(b"\r\n\r\n")
+        header_bytes = bytes(self._buf[:header_end])
+        del self._buf[: header_end + 4]
+        lines = header_bytes.decode("latin1").split("\r\n")
+        if not lines or " 101 " not in lines[0]:
+            raise ControlError(f"WebSocket upgrade rejected: {lines[0] if lines else 'empty'}")
+
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+
+        expected_accept = base64.b64encode(
+            hashlib.sha1((key + WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        if headers.get("sec-websocket-accept") != expected_accept:
+            raise ControlError("Invalid Sec-WebSocket-Accept from DevTools server")
+
+    def close(self) -> None:
+        try:
+            self._send_frame(0x8, b"")
+        except OSError:
+            pass
+        finally:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+
+    def __enter__(self) -> LoopbackWebSocket:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def _read_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self.sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                raise ControlError("DevTools WebSocket connection closed unexpectedly")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        mask = os.urandom(4)
+        first = 0x80 | (opcode & 0x0F)
+        length = len(payload)
+        if length < 126:
+            header = struct.pack("!BB", first, 0x80 | length)
+        elif length < 65536:
+            header = struct.pack("!BBH", first, 0x80 | 126, length)
+        else:
+            header = struct.pack("!BBQ", first, 0x80 | 127, length)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(header + mask + masked)
+
+    def _read_frame(self) -> tuple[bool, int, bytes]:
+        b1, b2 = self._read_exact(2)
+        fin = bool(b1 & 0x80)
+        opcode = b1 & 0x0F
+        masked = bool(b2 & 0x80)
+        length = b2 & 0x7F
+        if length == 126:
+            (length,) = struct.unpack("!H", self._read_exact(2))
+        elif length == 127:
+            (length,) = struct.unpack("!Q", self._read_exact(8))
+        mask = self._read_exact(4) if masked else b""
+        payload = self._read_exact(length)
+        if masked:
+            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        return fin, opcode, payload
+
+    def recv_message(self) -> tuple[int, bytes]:
+        frag_opcode: int | None = None
+        chunks: list[bytes] = []
+        while True:
+            fin, opcode, payload = self._read_frame()
+            if opcode == 0x9:  # Ping
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+            if opcode == 0x8:  # Close
+                raise ControlError("DevTools server closed the WebSocket")
+            if opcode in (0x1, 0x2):
+                if fin:
+                    return opcode, payload
+                frag_opcode = opcode
+                chunks = [payload]
+            elif opcode == 0x0:
+                if frag_opcode is None:
+                    raise ControlError("Unexpected WebSocket continuation frame")
+                chunks.append(payload)
+                if fin:
+                    return frag_opcode, b"".join(chunks)
+            else:
+                raise ControlError(f"Unsupported WebSocket opcode: {opcode:#x}")
+
+    def send_json(self, obj: dict[str, Any]) -> None:
+        self._send_frame(0x1, json.dumps(obj, separators=(",", ":")).encode("utf-8"))
+
+    def rpc(self, method: str, params: dict[str, Any] | None = None, timeout: float = 10.0) -> tuple[str, Any]:
+        req_id = self._next_id
+        self._next_id += 1
+        self.sock.settimeout(timeout)
+        self.send_json(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": method,
+                "params": params or {},
+            }
+        )
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ControlError(f"Timed out waiting for RPC '{method}'")
+            self.sock.settimeout(remaining)
+            opcode, payload = self.recv_message()
+            if opcode == 0x1:
+                msg = json.loads(payload.decode("utf-8"))
+                if msg.get("id") != req_id:
+                    continue
+                if "error" in msg and msg["error"] is not None:
+                    err = msg["error"]
+                    raise ControlError(
+                        f"RPC '{method}' failed ({err.get('code')}): {err.get('message')}"
+                    )
+                return "json", msg.get("result")
+            if opcode == 0x2:
+                frame_id, kind, data = decode_imdt_frame(payload)
+                if frame_id != req_id:
+                    continue
+                if kind in ("RpcResponse", "ViewSnapshot", "FrameRepaints"):
+                    return kind, json.loads(data.decode("utf-8"))
+                return kind, data
+
+    def authenticate(self, token: str) -> dict[str, Any]:
+        _, result = self.rpc("authenticate", {"version": PROTOCOL_VERSION_V2, "token": token})
+        if not isinstance(result, dict) or result.get("version") != PROTOCOL_VERSION_V2:
+            raise ControlError(f"Unexpected authenticate reply: {result}")
+        return result
+
+
+def open_devtools(run_id: str, timeout: float = 10.0) -> tuple[dict[str, Any], LoopbackWebSocket]:
+    _, meta = read_run_state(run_id)
+    pid = int(meta["pid"])
+    if not is_owned_host_alive(pid):
+        raise ControlError(f"Host process {pid} for run-id '{run_id}' is not running")
+    entry = read_session_entry(Path(meta["discovery_dir"]), pid)
+    ws = LoopbackWebSocket("127.0.0.1", int(entry["port"]), timeout=timeout)
+    try:
+        ws.authenticate(str(entry["token"]))
+    except Exception:
+        ws.close()
+        raise
+    return meta, ws
+
+
+def summarize_tree(snapshot: dict[str, Any]) -> dict[str, Any]:
+    root = snapshot.get("root")
+    if not isinstance(root, dict):
+        raise ControlError("Snapshot root is null")
+    node_count = 0
+    kinds: dict[str, int] = {}
+    texts: list[str] = []
+    seen_texts: set[str] = set()
+
+    stack: list[Any] = [root]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        node_count += 1
+        kind = str(node.get("kind", "unknown"))
+        kinds[kind] = kinds.get(kind, 0) + 1
+        text = node.get("text")
+        if isinstance(text, str):
+            stripped = text.strip()
+            if stripped and stripped not in seen_texts:
+                seen_texts.add(stripped)
+                texts.append(stripped)
+        children = node.get("children") or []
+        for child in reversed(children):
+            if isinstance(child, dict):
+                stack.append(child)
+
+    return {
+        "node_count": node_count,
+        "root_rect": {
+            "x": root.get("x"),
+            "y": root.get("y"),
+            "w": root.get("w"),
+            "h": root.get("h"),
+        },
+        "kinds": kinds,
+        "text_samples": texts[:40],
+        "unique_text_count": len(texts),
+    }
+
+
+def cmd_build(args: argparse.Namespace) -> int:
+    root = repo_root()
+    cargo_cmd = ["cargo", "build", "--locked", "-p", "cli", "-p", "embedder-macos"]
+    proc = subprocess.run(cargo_cmd, cwd=root, check=False)
+    if proc.returncode != 0:
+        return proc.returncode
+
+    cli = cli_binary(root)
+    if not cli.is_file():
+        raise ControlError(f"Expected CLI binary missing after build: {cli}")
+
+    packed: list[str] = []
+    targets = [args.app]
+    for target in targets:
+        if target == "gallery":
+            entry = root / "examples" / "gallery-solid" / "src" / "quotes.tsx"
+            out = root / "examples" / "gallery-solid" / "dist" / "quotes.js"
+        else:
+            raise ControlError(f"Unknown build target: {target}")
+        pack_proc = subprocess.run(
+            [str(cli), "pack", str(entry), str(out)],
+            cwd=root,
+            check=False,
+        )
+        if pack_proc.returncode != 0:
+            return pack_proc.returncode
+        packed.append(str(out))
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "git_rev": git_revision(root),
+                "cli_binary": str(cli),
+                "host_binary": str(host_binary(root)),
+                "packed": packed,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def resolve_launch_target(root: Path, args: argparse.Namespace) -> tuple[Path, Path, Path, str, int, int]:
+    preset = app_preset(root, args.app)
+    script = Path(args.script).resolve() if args.script else preset["script"]
+    assets = Path(args.assets).resolve() if args.assets else preset["assets"]
+    project = preset["project"]
+    title = args.title if args.title else preset["title"]
+    width = args.width if args.width is not None else int(preset["width"])
+    height = args.height if args.height is not None else int(preset["height"])
+    if not script.is_file():
+        raise ControlError(f"Script not found: {script} (run `control-impasto build --app {args.app}`)")
+    if not assets.is_dir():
+        raise ControlError(f"Assets directory not found: {assets}")
+    return script, assets, project, title, width, height
+
+
+def terminate_pid(pid: int) -> None:
+    if not is_owned_host_alive(pid):
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if not is_owned_host_alive(pid):
+            return
+        time.sleep(0.1)
+    if is_owned_host_alive(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def cmd_launch(args: argparse.Namespace) -> int:
+    root = repo_root()
+    binary = host_binary(root)
+    if not binary.is_file():
+        raise ControlError(f"Host binary missing: {binary} (run `control-impasto build`)")
+
+    rdir = run_dir_for(args.run_id)
+    run_file = rdir / "run.json"
+    if run_file.is_file():
+        try:
+            existing = json.loads(run_file.read_text(encoding="utf-8"))
+            existing_pid = int(existing.get("pid", -1))
+            if existing_pid > 0 and is_owned_host_alive(existing_pid):
+                raise ControlError(
+                    f"Run '{args.run_id}' already has a live host process (pid {existing_pid}). "
+                    "Use a distinct --run-id or run cleanup first."
+                )
+        except (ValueError, json.JSONDecodeError):
+            pass
+        shutil.rmtree(rdir, ignore_errors=True)
+
+    require_awake_display()
+
+    script, assets, project, title, width, height = resolve_launch_target(root, args)
+
+    rdir.mkdir(parents=True, exist_ok=True)
+    discovery_dir = rdir / "devtools"
+    ensure_private_dir(discovery_dir)
+    ensure_private_dir(discovery_dir / "sessions")
+    work_dir = rdir / "work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    evidence_dir = evidence_dir_for(args.run_id)
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    host_log = rdir / "host.log"
+
+    cmd = [
+        str(binary),
+        "--title",
+        title,
+        "--width",
+        str(width),
+        "--height",
+        str(height),
+    ]
+    if args.url:
+        cmd.extend(["--url", args.url])
+    cmd.extend(["--js", str(script), str(assets)])
+
+    env = os.environ.copy()
+    env["IMPASTO_DEVTOOLS"] = "1"
+    env["IMPASTO_DEVTOOLS_DISCOVERY_DIR"] = str(discovery_dir)
+    env["IMPASTO_DEVTOOLS_APP_NAME"] = f"verify-{args.app}-{args.run_id}"
+    env["IMPASTO_DEVTOOLS_PROJECT"] = str(project)
+    env["IMPASTO_DEVTOOLS_FRAMEWORK"] = str(root)
+    source_map = script.with_suffix(script.suffix + ".map")
+    if source_map.is_file():
+        env["IMPASTO_DEVTOOLS_SOURCE_MAP"] = str(source_map)
+    if args.eval:
+        env["IMPASTO_DEVTOOLS_EVAL"] = "1"
+    else:
+        env.pop("IMPASTO_DEVTOOLS_EVAL", None)
+    env.pop("IMPASTO_DUMP", None)
+    env.pop("IMPASTO_INSPECT", None)
+
+    with host_log.open("wb") as log_fp:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=root,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+    deadline = time.monotonic() + float(args.timeout)
+    last_error = "waiting for DevTools registration"
+    port: int | None = None
+    session_info: dict[str, Any] | None = None
+    frames_seen = 0
+    root_rect: dict[str, Any] | None = None
+
+    while time.monotonic() < deadline:
+        rc = proc.poll()
+        if rc is not None:
+            log_tail = tail_text(host_log)
+            shutil.rmtree(rdir, ignore_errors=True)
+            raise ControlError(
+                f"Host exited prematurely with code {rc}.\n--- host.log ---\n{log_tail}"
+            )
+        session_file = discovery_dir / "sessions" / f"{proc.pid}.json"
+        if session_file.is_file():
+            try:
+                entry = read_session_entry(discovery_dir, proc.pid)
+                port = int(entry["port"])
+                with LoopbackWebSocket("127.0.0.1", port, timeout=3.0) as ws:
+                    ws.authenticate(str(entry["token"]))
+                    _, info = ws.rpc("session.info", {}, timeout=3.0)
+                    _, sub = ws.rpc(
+                        "subscribe",
+                        {"channels": ["frames", "errors"]},
+                        timeout=3.0,
+                    )
+                    _, snap = ws.rpc("view.snapshot", {"max_nodes": 512}, timeout=3.0)
+                errors = ((sub or {}).get("errors") or {}).get("entries") or []
+                if errors:
+                    raise ControlError(f"Runtime errors reported during startup: {errors}")
+                frames = ((sub or {}).get("frames") or {}).get("entries") or []
+                frames_seen = len(frames)
+                root_node = (snap or {}).get("root") if isinstance(snap, dict) else None
+                if (
+                    isinstance(info, dict)
+                    and info.get("pid") == proc.pid
+                    and isinstance(root_node, dict)
+                    and (frames_seen > 0 or float(root_node.get("w") or 0) > 0)
+                ):
+                    session_info = info
+                    root_rect = {
+                        "x": root_node.get("x"),
+                        "y": root_node.get("y"),
+                        "w": root_node.get("w"),
+                        "h": root_node.get("h"),
+                    }
+                    break
+                last_error = "waiting for non-null view.snapshot root / first frame"
+            except Exception as exc:  # noqa: BLE001 - retry until readiness timeout
+                last_error = str(exc)
+        time.sleep(0.15)
+
+    if session_info is None:
+        log_tail = tail_text(host_log)
+        terminate_pid(proc.pid)
+        shutil.rmtree(rdir, ignore_errors=True)
+        raise ControlError(
+            f"Host did not reach ready state within {args.timeout}s ({last_error}).\n"
+            f"--- host.log ---\n{log_tail}"
+        )
+
+    meta = {
+        "run_id": args.run_id,
+        "pid": proc.pid,
+        "port": port,
+        "app": args.app,
+        "url": args.url,
+        "binary": str(binary),
+        "script": str(script),
+        "assets": str(assets),
+        "git_rev": git_revision(root),
+        "discovery_dir": str(discovery_dir),
+        "host_log": str(host_log),
+        "work_dir": str(work_dir),
+        "evidence_dir": str(evidence_dir),
+        "started_at": int(time.time()),
+    }
+    run_file.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "run_id": args.run_id,
+                "pid": proc.pid,
+                "port": port,
+                "app": args.app,
+                "url": args.url,
+                "git_rev": meta["git_rev"],
+                "run_dir": str(rdir),
+                "evidence_dir": str(evidence_dir),
+                "root_rect": root_rect,
+                "frames_seen": frames_seen,
+                "session": session_info,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    root = repo_root()
+    cli = cli_binary(root)
+    if not cli.is_file() or not os.access(cli, os.X_OK):
+        raise ControlError(f"CLI binary missing or not executable: {cli}")
+
+    head_rev = git_revision(root)
+    if args.cli_only:
+        proc = subprocess.run([str(cli), "doctor"], cwd=root, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise ControlError(f"`impasto doctor` failed ({proc.returncode}):\n{proc.stderr}\n{proc.stdout}")
+        if "OK" not in proc.stdout or "Rust" not in proc.stdout:
+            raise ControlError(f"`impasto doctor` did not report OK Rust:\n{proc.stdout}")
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "mode": "cli-only",
+                    "cli_binary": str(cli),
+                    "git_rev": head_rev,
+                    "display": macos_display_state(),
+                    "doctor_lines": proc.stdout.strip().splitlines(),
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    binary = host_binary(root)
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ControlError(f"Host binary missing or not executable: {binary}")
+
+    meta, ws = open_devtools(args.run_id, timeout=5.0)
+    with ws:
+        pid = int(meta["pid"])
+        _, info = ws.rpc("session.info", {}, timeout=5.0)
+        if not isinstance(info, dict) or info.get("pid") != pid:
+            raise ControlError(f"DevTools session.info PID mismatch: expected {pid}, got {info}")
+        _, sub = ws.rpc("subscribe", {"channels": ["frames", "errors"]}, timeout=5.0)
+        errors = ((sub or {}).get("errors") or {}).get("entries") or []
+        if errors:
+            raise ControlError(f"Runtime reported errors: {errors}")
+        frames = ((sub or {}).get("frames") or {}).get("entries") or []
+        _, snap = ws.rpc("view.snapshot", {"max_nodes": 64}, timeout=5.0)
+        root_node = (snap or {}).get("root") if isinstance(snap, dict) else None
+        if not isinstance(root_node, dict):
+            raise ControlError("view.snapshot returned null root")
+
+    git_rev_matches = meta.get("git_rev") == head_rev
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "mode": "live-host",
+                "run_id": args.run_id,
+                "pid": pid,
+                "port": meta.get("port"),
+                "app": meta.get("app"),
+                "url": meta.get("url"),
+                "git_rev": head_rev,
+                "run_git_rev": meta.get("git_rev"),
+                "git_rev_matches": git_rev_matches,
+                "display": macos_display_state(),
+                "frames_seen": len(frames),
+                "errors": len(errors),
+                "root_rect": {
+                    "x": root_node.get("x"),
+                    "y": root_node.get("y"),
+                    "w": root_node.get("w"),
+                    "h": root_node.get("h"),
+                },
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_rpc(args: argparse.Namespace) -> int:
+    try:
+        params = json.loads(args.params)
+    except json.JSONDecodeError as exc:
+        raise ControlError(f"Invalid JSON params: {exc}") from exc
+    if not isinstance(params, dict):
+        raise ControlError("RPC params must be a JSON object")
+
+    _, ws = open_devtools(args.run_id, timeout=15.0)
+    with ws:
+        kind, payload = ws.rpc(args.method, params, timeout=15.0)
+
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(payload, bytes):
+            out_path.write_bytes(payload)
+            written_bytes = len(payload)
+        else:
+            encoded = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+            out_path.write_text(encoded, encoding="utf-8")
+            written_bytes = len(encoded.encode("utf-8"))
+        if not args.raw:
+            print(json.dumps({"ok": True, "method": args.method, "kind": kind, "out": str(out_path), "bytes": written_bytes}, indent=2))
+            return 0
+
+    if isinstance(payload, bytes):
+        sys.stdout.buffer.write(payload)
+    else:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_snapshot(args: argparse.Namespace) -> int:
+    _, ws = open_devtools(args.run_id, timeout=15.0)
+    with ws:
+        _, snap = ws.rpc("view.snapshot", {"max_nodes": args.max_nodes}, timeout=15.0)
+    if not isinstance(snap, dict):
+        raise ControlError(f"Unexpected view.snapshot payload: {type(snap).__name__}")
+
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(snap, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    summary = summarize_tree(snap)
+    if args.out:
+        summary["out"] = str(args.out)
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_trace(args: argparse.Namespace) -> int:
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _, ws = open_devtools(args.run_id, timeout=20.0)
+    with ws:
+        _, started = ws.rpc(
+            "trace.start",
+            {"detail": args.detail, "gpu": not args.no_gpu},
+            timeout=10.0,
+        )
+        capture_id = int((started or {})["id"])
+        time.sleep(max(0.1, float(args.duration_ms) / 1000.0))
+        _, stopped = ws.rpc("trace.stop", {}, timeout=10.0)
+        _, pftrace = ws.rpc("trace.export_pftrace", {"capture_id": capture_id}, timeout=20.0)
+
+    if not isinstance(pftrace, bytes) or len(pftrace) == 0:
+        raise ControlError("trace.export_pftrace returned empty payload")
+    out_path.write_bytes(pftrace)
+    frame_ids = (stopped or {}).get("frame_ids") or []
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "capture_id": capture_id,
+                "bytes": len(pftrace),
+                "frames": len(frame_ids),
+                "overwritten_frames": (stopped or {}).get("overwritten_frames"),
+                "overwritten_spans": (stopped or {}).get("overwritten_spans"),
+                "out": str(out_path),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def read_png_dimensions(path: Path) -> tuple[int, int]:
+    data = path.read_bytes()
+    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+        raise ControlError(f"Invalid PNG image at {path}")
+    width, height = struct.unpack("!II", data[16:24])
+    if width <= 0 or height <= 0:
+        raise ControlError(f"Zero-sized PNG at {path}: {width}x{height}")
+    return width, height
+
+
+def cmd_capture(args: argparse.Namespace) -> int:
+    root = repo_root()
+    binary = host_binary(root)
+    if not binary.is_file():
+        raise ControlError(f"Host binary missing: {binary} (run `control-impasto build`)")
+
+    require_awake_display()
+
+    script, assets, _, title, width, height = resolve_launch_target(root, args)
+    out_dir = Path(args.out).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    png_path = out_dir / "frame.png"
+    json_path = out_dir / "frame.json"
+    for stale in (png_path, json_path):
+        if stale.exists():
+            stale.unlink()
+
+    cmd = [
+        str(binary),
+        "--title",
+        title,
+        "--width",
+        str(width),
+        "--height",
+        str(height),
+    ]
+    if args.url:
+        cmd.extend(["--url", args.url])
+    cmd.extend(["--js", str(script), str(assets)])
+
+    env = os.environ.copy()
+    env["IMPASTO_INSPECT"] = str(out_dir)
+    env["IMPASTO_DEVTOOLS"] = "0"
+    env.pop("IMPASTO_DUMP", None)
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=root,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=float(args.timeout),
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ControlError(f"One-shot capture timed out after {args.timeout}s") from exc
+
+    if proc.returncode != 0:
+        raise ControlError(
+            f"Capture exited with code {proc.returncode}:\n{proc.stderr}\n{proc.stdout}"
+        )
+    if not png_path.is_file():
+        raise ControlError(f"Capture did not produce {png_path}")
+    if not json_path.is_file():
+        raise ControlError(f"Capture did not produce {json_path}")
+
+    png_w, png_h = read_png_dimensions(png_path)
+    frame_meta = json.loads(json_path.read_text(encoding="utf-8"))
+    timing = frame_meta.get("timing") or {}
+    layers = frame_meta.get("layers") or []
+    issues = frame_meta.get("issues") or []
+    if int(frame_meta.get("frame") or 0) < 1 or int(timing.get("draws") or 0) <= 0 or not layers:
+        raise ControlError(
+            f"Invalid frame.json telemetry in {json_path}: frame={frame_meta.get('frame')}, draws={timing.get('draws')}, layers={len(layers)}"
+        )
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "out": str(out_dir),
+                "png": str(png_path),
+                "frame_json": str(json_path),
+                "png_bytes": png_path.stat().st_size,
+                "png_width": png_w,
+                "png_height": png_h,
+                "frame": frame_meta.get("frame"),
+                "draws": timing.get("draws"),
+                "passes": timing.get("passes"),
+                "ui_ms": timing.get("uiMs"),
+                "raster_ms": timing.get("rasterMs"),
+                "layer_count": timing.get("layers"),
+                "issues_count": len(issues),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_cli(args: argparse.Namespace) -> int:
+    root = repo_root()
+    cli = cli_binary(root)
+    if not cli.is_file() or not os.access(cli, os.X_OK):
+        raise ControlError(f"CLI binary missing or not executable: {cli}")
+
+    cli_args = list(args.args)
+    if cli_args and cli_args[0] == "--":
+        cli_args = cli_args[1:]
+    if not cli_args:
+        raise ControlError("Expected impasto CLI arguments after `cli --`")
+
+    cwd = Path(args.cwd).resolve() if args.cwd else root
+    if not cwd.is_dir():
+        raise ControlError(f"Working directory does not exist: {cwd}")
+
+    cmd = [str(cli), *cli_args]
+    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=False)
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+
+    if args.log:
+        log_path = Path(args.log)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        transcript = (
+            f"$ {' '.join(cmd)}\n"
+            f"cwd: {cwd}\n"
+            f"exit_code: {proc.returncode}\n"
+            f"--- stdout ---\n{proc.stdout}"
+            f"--- stderr ---\n{proc.stderr}"
+        )
+        log_path.write_text(transcript, encoding="utf-8")
+
+    return proc.returncode
+
+
+def cmd_cleanup(args: argparse.Namespace) -> int:
+    rdir = run_dir_for(args.run_id)
+    run_file = rdir / "run.json"
+    killed_pid: int | None = None
+    if run_file.is_file():
+        try:
+            meta = json.loads(run_file.read_text(encoding="utf-8"))
+            pid = int(meta.get("pid", -1))
+            if pid > 0 and is_owned_host_alive(pid):
+                terminate_pid(pid)
+                killed_pid = pid
+        except (ValueError, json.JSONDecodeError):
+            pass
+
+    removed_run_dir = False
+    if rdir.exists():
+        shutil.rmtree(rdir)
+        removed_run_dir = True
+
+    edir = evidence_dir_for(args.run_id)
+    evidence_files = sum(1 for p in edir.rglob("*") if p.is_file()) if edir.is_dir() else 0
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "run_id": args.run_id,
+                "stopped_pid": killed_pid,
+                "removed_run_dir": removed_run_dir,
+                "evidence_dir": str(edir),
+                "evidence_exists": edir.is_dir(),
+                "evidence_file_count": evidence_files,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="control-impasto")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_build = sub.add_parser("build", help="Build CLI + macOS host and pack example apps")
+    p_build.add_argument("--app", choices=["gallery"], default="gallery")
+    p_build.set_defaults(func=cmd_build)
+
+    p_launch = sub.add_parser("launch", help="Start isolated embedder-macos with DevTools v2")
+    p_launch.add_argument("--run-id", default=default_run_id())
+    p_launch.add_argument("--app", choices=["gallery"], default="gallery")
+    p_launch.add_argument("--script")
+    p_launch.add_argument("--assets")
+    p_launch.add_argument("--url")
+    p_launch.add_argument("--width", type=int)
+    p_launch.add_argument("--height", type=int)
+    p_launch.add_argument("--title")
+    p_launch.add_argument("--eval", action="store_true")
+    p_launch.add_argument("--timeout", type=float, default=20.0)
+    p_launch.set_defaults(func=cmd_launch)
+
+    p_doctor = sub.add_parser("doctor", help="Read-only health check for a verification run")
+    p_doctor.add_argument("--run-id", default=default_run_id())
+    p_doctor.add_argument("--cli-only", action="store_true")
+    p_doctor.set_defaults(func=cmd_doctor)
+
+    p_rpc = sub.add_parser("rpc", help="Call a DevTools v2 JSON-RPC method")
+    p_rpc.add_argument("--run-id", default=default_run_id())
+    p_rpc.add_argument("method")
+    p_rpc.add_argument("params", nargs="?", default="{}")
+    p_rpc.add_argument("--out")
+    p_rpc.add_argument("--raw", action="store_true")
+    p_rpc.set_defaults(func=cmd_rpc)
+
+    p_snap = sub.add_parser("snapshot", help="Summarize and optionally save view.snapshot")
+    p_snap.add_argument("--run-id", default=default_run_id())
+    p_snap.add_argument("--max-nodes", type=int, default=4000)
+    p_snap.add_argument("--out")
+    p_snap.set_defaults(func=cmd_snapshot)
+
+    p_trace = sub.add_parser("trace", help="Capture and export a .pftrace Perfetto trace")
+    p_trace.add_argument("--run-id", default=default_run_id())
+    p_trace.add_argument("--duration-ms", type=int, default=1500)
+    p_trace.add_argument("--detail", choices=["stages", "detailed"], default="stages")
+    p_trace.add_argument("--no-gpu", action="store_true")
+    p_trace.add_argument("--out", required=True)
+    p_trace.set_defaults(func=cmd_trace)
+
+    p_cap = sub.add_parser("capture", help="One-shot Metal frame.png + frame.json capture")
+    p_cap.add_argument("--app", choices=["gallery"], default="gallery")
+    p_cap.add_argument("--script")
+    p_cap.add_argument("--assets")
+    p_cap.add_argument("--url")
+    p_cap.add_argument("--width", type=int)
+    p_cap.add_argument("--height", type=int)
+    p_cap.add_argument("--title")
+    p_cap.add_argument("--timeout", type=float, default=30.0)
+    p_cap.add_argument("--out", required=True)
+    p_cap.set_defaults(func=cmd_capture)
+
+    p_cli = sub.add_parser("cli", help="Run the impasto CLI with optional cwd and log file")
+    p_cli.add_argument("--cwd")
+    p_cli.add_argument("--log")
+    p_cli.add_argument("args", nargs=argparse.REMAINDER)
+    p_cli.set_defaults(func=cmd_cli)
+
+    p_clean = sub.add_parser("cleanup", help="Stop run host and remove scratch dir; keep evidence")
+    p_clean.add_argument("--run-id", default=default_run_id())
+    p_clean.set_defaults(func=cmd_cleanup)
+
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        return int(args.func(args))
+    except ControlError as exc:
+        print(f"control-impasto error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
