@@ -8,6 +8,7 @@ members = [
     "crates/raster",
     "crates/shader",
     "crates/javascript",
+    "crates/reactive",
     "crates/embedder/common",
     "crates/embedder/android",
     "crates/embedder/macos",
