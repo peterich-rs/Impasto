@@ -1,5 +1,5 @@
-import { Canvas, Path2D, Pressable, Role } from "@impasto/solid-ui";
-import type { NodeHandle, ViewStyle } from "@impasto/solid-renderer";
+import { Canvas, Path2D, type Node, type ViewStyle } from "impasto";
+import { Pressable, Role } from "../../ui/index.tsx";
 import { loc } from "../../copy.ts";
 import { colors } from "./theme.ts";
 
@@ -135,18 +135,18 @@ export function Glyph(props: {
   size?: number; color?: IconColor; primary?: boolean; style?: ViewStyle;
   /** 32×32 target for inline actions inside dense rows. Default is the 44 accessible minimum. */
   compact?: boolean;
-}): NodeHandle {
+}) {
   const buttonStyle = (): ViewStyle => {
     const target = props.compact ? 32 : 44;
     return { width: target, height: target, minWidth: target, minHeight: target, padding: 0, flexShrink: 0, alignItems: "center", justifyContent: "center",
       borderRadius: target / 2, backgroundColor: props.primary ? colors.lime : colors.raised, ...props.style };
   };
-  return <Pressable role={Role.Button} accessibilityLabel={props.title} onClick={props.onClick} style={buttonStyle()}>
+  return <Pressable role={Role.Button} accessibilityLabel={props.title} onClick={event => { event.stopPropagation(); props.onClick(); }} style={buttonStyle()}>
     <Icon name={props.name} size={props.size} color={props.color ?? (props.primary ? colors.bg : undefined)} />
   </Pressable>;
 }
 
 /** Back control for pushed pages. */
-export function BackButton(props: { onClick: () => void }): NodeHandle {
+export function BackButton(props: { onClick: () => void }) {
   return <Glyph title={loc("返回", "Back")} name="back" onClick={props.onClick} />;
 }

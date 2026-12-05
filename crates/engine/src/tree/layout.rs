@@ -16,7 +16,7 @@ use crate::{
     text::{SINGLE_LINE_MAX, Shaper, TextSize},
 };
 
-pub(super) use crate::style::defaults::{
+pub(super) use super::style_presets::{
     content_box, fill_track, flex_style, scroll_style_for, stack_style,
 };
 
@@ -32,22 +32,13 @@ impl Tree {
         finite_number(width)?;
         finite_number(height)?;
         self.origin = (x, y);
-        self.viewport = Some((width.max(0.0), height.max(0.0)));
-        let next_width = width.max(0.0);
-        let next_height = height.max(0.0);
-        let window_changed = self.style_env.window_width != next_width
-            || self.style_env.window_height != next_height;
-        if window_changed {
-            let env = Rc::make_mut(&mut self.style_env);
-            env.window_width = next_width;
-            env.window_height = next_height;
-            for (_, entry) in self.style_envs.values_mut() {
-                let env = Rc::make_mut(entry);
-                env.window_width = next_width;
-                env.window_height = next_height;
-            }
-            self.invalidate_style_deps(crate::style::DepMask::WINDOW);
-        }
+        let previous = self.viewport.unwrap_or_default();
+        let next = (width.max(0.0), height.max(0.0));
+        self.viewport = Some(next);
+        use crate::style::tailwind::deps;
+        let changed = (u16::from(previous.0 != next.0) * deps::WIDTH)
+            | (u16::from(previous.1 != next.1) * deps::HEIGHT);
+        self.invalidate_style_deps(changed);
         self.note_layout(LayoutCause::Viewport);
         if let Some(root) = self.root {
             if let Some(taffy) = self.node(root)?.taffy {
@@ -83,6 +74,7 @@ impl Tree {
         let safe = (left.max(0.0), top.max(0.0), right.max(0.0), bottom.max(0.0));
         if self.window != window || self.safe != safe {
             self.safe = safe;
+            self.invalidate_style_insets();
             self.window = window;
             self.canvas_geometry_changed();
         }
@@ -1046,7 +1038,7 @@ impl Tree {
             };
             let _ = self.apply_motion(motion.node, motion.prop, value, motion.color_endpoints);
             if motion.origin == super::MotionOrigin::Imperative {
-                self.settle_style_motion(motion.node, motion.prop, value, motion.color_endpoints);
+                self.settle_style_motion(motion.node, motion.prop);
             }
         }
     }
@@ -1120,7 +1112,7 @@ impl Tree {
             let stop = self.apply_motion(node, prop, value, color_endpoints) || finished;
             if stop {
                 if origin == super::MotionOrigin::Imperative {
-                    self.settle_style_motion(node, prop, value, color_endpoints);
+                    self.settle_style_motion(node, prop);
                 }
                 let ended = self.motions.remove(index);
                 self.motion_ends.push((ended.id, node, prop));
@@ -1645,6 +1637,7 @@ impl Tree {
         }
         self.needs_layout = false;
         self.laid_out = true;
+        self.refresh_size_dependent_styles()?;
         self.pending_layout_cause = LayoutCause::None;
         {
             let _span = tracing::trace_span!(target: "impasto::layout", "sync_metrics").entered();
@@ -2022,6 +2015,7 @@ impl Tree {
                 && slot.generation == generation
             {
                 slot.preset = preset;
+                slot.preset_tag = 0;
             }
         }
         self.note_layout(LayoutCause::Style);
@@ -2524,7 +2518,7 @@ fn reusable_text_metrics(
     let cached = text.cached.as_ref()?;
     let metrics = text.metrics.as_ref()?;
     let key = cached;
-    if key.font_size != font_size.to_bits() || key.text.as_ref() != text.utf8.as_ref() {
+    if key.font_size != font_size.to_bits() || key.text.as_ref() != text.display_text().as_ref() {
         return None;
     }
     if key.style.as_ref() != text.style.as_ref() {
@@ -2630,7 +2624,7 @@ fn measure_leaf(
             let font_size = text.font_size * env.text_scale;
             let max_width = line_limit(available.width);
             let mut key = crate::text::metrics_key(
-                Arc::clone(&text.utf8),
+                Arc::clone(text.display_text()),
                 Arc::clone(&text.style),
                 &text.spans,
                 font_size,
@@ -2660,7 +2654,7 @@ fn measure_leaf(
         } else if matches!(available.width, AvailableSpace::MinContent) {
             let font_size = text.font_size * env.text_scale;
             let key = crate::text::metrics_key(
-                Arc::clone(&text.utf8),
+                Arc::clone(text.display_text()),
                 Arc::clone(&text.style),
                 text.spans.as_ref(),
                 font_size,
@@ -2718,7 +2712,7 @@ fn measure_leaf(
                     });
                 }
                 let key = crate::text::metrics_key(
-                    Arc::clone(&text.utf8),
+                    Arc::clone(text.display_text()),
                     Arc::clone(&text.style),
                     text.spans.as_ref(),
                     font_size,
@@ -2777,7 +2771,7 @@ fn mark_descendants_dirty(tree: &mut Tree, id: NodeId) {
 fn short_line_reuses_a_wider_constraint() {
     let mut text = super::node::TextPayload::new("Item 1", 16.0, [0, 0, 0, 255]);
     text.cached = Some(crate::text::metrics_key(
-        Arc::clone(&text.utf8),
+        Arc::clone(text.display_text()),
         Arc::clone(&text.style),
         &[],
         16.0,
@@ -3137,11 +3131,12 @@ fn masonry_layout_places_items_into_shortest_columns_supports_rtl_and_clears() -
     assert_eq!((rd.x, rd.y, rd.w, rd.h), (10.0, 58.0, 100.0, 25.0));
 
     // Switch container to RTL and re-layout.
-    tree.set_style(
+    tree.set_inline_style(
         grid,
-        crate::style::Style::fragment(vec![crate::style::Declaration::set(
-            crate::style::Property::LayoutDirection(crate::style::DirectionMode::Rtl),
-        )])?,
+        Some(style::StylePatch::parse([(
+            "direction",
+            style::StyleValue::Str("rtl"),
+        )])?),
     )?;
     tree.layout()?;
     assert_eq!(tree.rect(a)?.x, 120.0);

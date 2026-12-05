@@ -14,13 +14,10 @@ fmt-check:
 # Same gate as the Linux lint job in `.github/workflows/check.yml`.
 clippy:
     cargo clippy --locked --manifest-path "{{root}}/Cargo.toml" --workspace --exclude embedder-macos --all-targets -- -D warnings
+    cargo clippy --locked --manifest-path "{{root}}/Cargo.toml" -p engine --features gallery-tests --all-targets -- -D warnings
 
-gen:
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p engine --bin style-types -- --root "{{root}}"
-
-# Fail when generated style types or the utility list drift.
-style-check:
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p engine --bin style-types -- --check --root "{{root}}"
+declarations-check:
+    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p engine --features js declarations_match_native_exports
 
 boundaries:
     python3 "{{root}}/tools/check-javascript-boundaries.py"
@@ -32,7 +29,7 @@ standard-check:
 typecheck:
     cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- analyze --framework
 
-check: fmt-check style-check boundaries clippy test solid standard-check typecheck
+check: fmt-check declarations-check boundaries clippy test solid standard-check typecheck
     @echo "check ok"
 
 # ---- Tests ----
@@ -67,12 +64,6 @@ gallery-dist:
 
 host: gallery-dist
     cargo run --manifest-path "{{root}}/Cargo.toml" -p embedder-macos -- --title "Impasto Gallery" --js "{{root}}/examples/gallery-solid/dist/quotes.js" "{{logo}}"
-
-studio-dist:
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- pack "{{root}}/examples/workflow-studio/src/main.tsx" "{{root}}/examples/workflow-studio/dist/main.js"
-
-studio-host: studio-dist
-    cargo run --manifest-path "{{root}}/Cargo.toml" -p embedder-macos -- --title "Kinetix Studio" --width 1440 --height 900 --js "{{root}}/examples/workflow-studio/dist/main.js" "{{root}}/examples/workflow-studio/assets"
 
 # Check the standalone macOS DevTools client, navigation, and generated native bindings.
 devtools-desktop:

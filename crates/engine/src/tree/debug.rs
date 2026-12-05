@@ -53,16 +53,9 @@ pub(crate) struct DebugState {
     pub(crate) last_pointer: Option<(f32, f32, &'static str)>,
     /// Subtrees owned by the devtool layer itself; probes skip them.
     pub(crate) debug_owned: Vec<NodeId>,
-    pub(crate) sources: std::collections::HashMap<u32, SourceLocation>,
+    pub(super) test_ids: std::collections::HashMap<NodeId, String>,
     /// Scratch for the scan walk.
     pub(crate) walk_stack: Vec<WalkFrame>,
-}
-
-pub(crate) struct SourceLocation {
-    pub path: String,
-    pub line: u32,
-    pub column: u32,
-    pub component: String,
 }
 
 pub(crate) struct WalkFrame {
@@ -354,14 +347,26 @@ impl Tree {
     }
 
     #[cfg(feature = "js")]
-    pub(crate) fn set_debug_source(
+    pub(crate) fn set_test_id(
         &mut self,
         id: NodeId,
-        source: SourceLocation,
+        value: Option<String>,
     ) -> Result<(), crate::Error> {
         self.node(id)?;
-        self.debug.sources.insert(id.index, source);
+        if let Some(value) = value {
+            self.debug.test_ids.insert(id, value);
+        } else {
+            self.debug.test_ids.remove(&id);
+        }
         Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn debug_inspector_node(&self, id: NodeId) -> String {
+        let mut out = String::new();
+        let mut remaining = 1;
+        self.write_snapshot_node(id, &mut out, &mut remaining, true);
+        out
     }
 
     fn write_snapshot_node(
@@ -394,6 +399,11 @@ impl Tree {
         push_f32(out, rect.w);
         out.push_str(",\"h\":");
         push_f32(out, rect.h);
+        if let Some(test_id) = self.debug.test_ids.get(&id) {
+            out.push_str(",\"testID\":\"");
+            push_escaped(out, test_id);
+            out.push('"');
+        }
         if let Some(layout) = node.taffy.and_then(|taffy| self.taffy.layout(taffy).ok()) {
             out.push_str(",\"box_model\":{");
             for (index, (name, sides)) in [
@@ -425,8 +435,27 @@ impl Tree {
             push_f32(out, node.content_h);
             out.push_str("]}");
         }
-        if inspect_styles {
-            self.inspect_style_origins(id, out);
+        if inspect_styles && let Ok(Some(style)) = self.inspect_style_debug(id) {
+            out.push_str(",\"style\":{\"class\":\"");
+            push_escaped(out, style.class.unwrap_or_default());
+            out.push_str("\",\"dependencies\":");
+            push_u64(out, u64::from(style.dependencies));
+            out.push_str(",\"unknown\":[");
+            for (index, unknown) in style.unknown_classes.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                push_escaped(out, unknown);
+                out.push('"');
+            }
+            out.push(']');
+            if let Some(inline) = style.inline {
+                out.push_str(",\"inline\":\"");
+                push_escaped(out, &format!("{:?}", inline.decls()));
+                out.push('"');
+            }
+            out.push('}');
         }
         let focusable = node.is_focusable();
         out.push_str(",\"focusable\":");
@@ -436,18 +465,6 @@ impl Tree {
             push_u64(out, stats.total_repaints);
             out.push_str(",\"totalLayouts\":");
             push_u64(out, stats.total_layouts);
-        }
-        if let Some(source) = self.debug.sources.get(&id.index) {
-            use std::fmt::Write as _;
-            out.push_str(",\"source\":{\"path\":\"");
-            push_escaped(out, &source.path);
-            let _ = write!(
-                out,
-                "\",\"line\":{},\"column\":{},\"component\":\"",
-                source.line, source.column
-            );
-            push_escaped(out, &source.component);
-            out.push_str("\"}");
         }
         if let Some(text) = node.text() {
             out.push_str(",\"text\":\"");
@@ -581,47 +598,4 @@ fn push_escaped(out: &mut String, text: &str) {
             c => out.push(c),
         }
     }
-}
-
-pub(super) fn write_style_origins(
-    out: &mut String,
-    computed: &crate::style::Resolved,
-    origins: &std::collections::BTreeMap<crate::style::Key, &'static str>,
-) {
-    use std::fmt::Write as _;
-    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
-    for (key, value) in &computed.values {
-        groups
-            .entry(origins.get(key).copied().unwrap_or("inherited"))
-            .or_default()
-            .push((key, value));
-    }
-    out.push_str(",\"style_origins\":{");
-    for (index, (origin, values)) in groups.into_iter().enumerate() {
-        if index != 0 {
-            out.push(',');
-        }
-        let _ = write!(out, "\"{origin}\":{{");
-        for (index, (key, value)) in values.into_iter().enumerate() {
-            if index != 0 {
-                out.push(',');
-            }
-            let _ = write!(out, "\"{}\":\"", key.name());
-            let text = match &value.declaration {
-                crate::style::Declaration::Set(value) => {
-                    let debug = format!("{value:?}");
-                    debug
-                        .split_once('(')
-                        .and_then(|(_, value)| value.strip_suffix(')'))
-                        .map_or(debug.clone(), str::to_owned)
-                }
-                crate::style::Declaration::Reset(_) => "Initial".to_owned(),
-                crate::style::Declaration::Inherit(_) => "Inherit".to_owned(),
-            };
-            push_escaped(out, &text);
-            out.push('"');
-        }
-        out.push('}');
-    }
-    out.push('}');
 }

@@ -4,90 +4,18 @@ use crate::tree::NodeId;
 
 use super::*;
 
-pub(super) fn text_edit(
-    inner: &Inner,
-    node: NodeId,
-    op: i32,
-    extra: String,
-) -> Option<crate::text::TextEditingValue> {
-    let edit = match op {
-        0 => crate::text::Edit::Load(extra),
-        1 => crate::text::Edit::Left,
-        2 => crate::text::Edit::Right,
-        3 => crate::text::Edit::Backspace,
-        4 => crate::text::Edit::Insert(extra),
-        5 => crate::text::Edit::Composing(if extra.is_empty() { None } else { Some(extra) }),
-        6 => crate::text::Edit::Paste(extra),
-        7 => crate::text::Edit::Undo,
-        8 => crate::text::Edit::Redo,
-        9 => crate::text::Edit::SelectAll,
-        10 => crate::text::Edit::Copy,
-        11 => crate::text::Edit::Cut,
-        12 => crate::text::Edit::SetCaret(extra.parse::<u32>().unwrap_or(0)),
-        13 => crate::text::Edit::ForwardDelete,
-        14 => crate::text::Edit::Newline,
-        15 => crate::text::Edit::WordLeft,
-        16 => crate::text::Edit::WordRight,
-        17 => crate::text::Edit::LineStart,
-        18 => crate::text::Edit::LineEnd,
-        19 => crate::text::Edit::ExtendLeft,
-        20 => crate::text::Edit::ExtendRight,
-        21 => crate::text::Edit::ExtendWordLeft,
-        22 => crate::text::Edit::ExtendWordRight,
-        23 => crate::text::Edit::ExtendLineStart,
-        24 => crate::text::Edit::ExtendLineEnd,
-        25 => crate::text::Edit::Up,
-        26 => crate::text::Edit::Down,
-        27 => crate::text::Edit::ExtendUp,
-        28 => crate::text::Edit::ExtendDown,
-        29 => crate::text::Edit::ExtendCaret(extra.parse::<u32>().unwrap_or(0)),
-        30 => crate::text::Edit::DeleteWordBackward,
-        31 => crate::text::Edit::DeleteWordForward,
-        32 => crate::text::Edit::DeleteToLineStart,
-        33 => crate::text::Edit::DeleteToLineEnd,
-        34 => crate::text::Edit::DocumentStart,
-        35 => crate::text::Edit::DocumentEnd,
-        36 => crate::text::Edit::ExtendDocumentStart,
-        37 => crate::text::Edit::ExtendDocumentEnd,
-        38 => crate::text::Edit::Commit(extra),
-        _ => return None,
-    };
-    let value = inner.tree.borrow_mut().text_edit(node, edit).ok()?;
-    if matches!(op, 10 | 11) {
-        *inner.clipboard.borrow_mut() = inner.tree.borrow().text_clipboard(node).ok().flatten();
-    }
-    Some(value)
-}
-
-pub(super) fn keyboard_type(code: i32) -> crate::session::KeyboardType {
-    use crate::session::KeyboardType;
-    match code {
-        2 => KeyboardType::Number,
-        3 => KeyboardType::Phone,
-        4 => KeyboardType::Email,
-        5 => KeyboardType::Url,
-        6 => KeyboardType::Name,
-        7 => KeyboardType::Password,
-        8 => KeyboardType::Decimal,
-        _ => KeyboardType::Text,
-    }
-}
-
-pub(super) fn snap_grid(interval: f32, align: i32) -> Option<crate::motion::SnapGrid> {
-    if !(interval.is_finite() && interval > 0.5) {
-        return None;
-    }
-    let align = match align {
-        1 => crate::motion::SnapAlign::Center,
-        2 => crate::motion::SnapAlign::End,
-        _ => crate::motion::SnapAlign::Start,
-    };
-    Some(crate::motion::SnapGrid { interval, align })
-}
-
 pub(super) fn sweep_detached(host: &Host) {
     let inner = host.inner();
-    let retired = inner.tree.borrow_mut().discard_detached();
+    let releases = host.with(|ctx| {
+        javascript::runtime::extension::reactive::take_node_releases(&ctx).unwrap_or_default()
+    });
+    let retired = {
+        let mut tree = inner.tree.borrow_mut();
+        for id in releases {
+            tree.discard_if_unattached(NodeId::from_raw(id));
+        }
+        tree.discard_detached()
+    };
     if let Err(message) = dispatch_gestures(host, retired.gestures) {
         (inner.log)(3, &message);
     }
@@ -251,20 +179,12 @@ fn dispatch_gesture_list(host: &Host, gestures: Vec<crate::tree::Gesture>) -> Re
                 dispatch_kind(host, id, 5, f64::from(vx), f64::from(vy))?;
                 continue;
             }
-            crate::tree::Gesture::ScrollPhaseChanged {
-                id,
-                phase,
-                vx,
-                vy,
-                ox,
-                oy,
-            } => {
+            crate::tree::Gesture::ScrollPhaseChanged { phase, .. } => {
                 tracing::debug!(
                     target: "impasto::gesture",
                     phase = phase.name(),
                     "scroll phase"
                 );
-                host.scroll_state(id.to_raw(), phase, (vx, vy), (ox, oy))?;
                 continue;
             }
             crate::tree::Gesture::Zoom { id, scale, x, y } => {
@@ -317,67 +237,4 @@ pub(super) fn dispatch_input(
     span: Option<(i32, i32, i32, i32)>,
 ) -> Result<(), String> {
     host.dispatch_input(id.to_raw(), kind, text, span)
-}
-
-fn named_edit(name: &str, extra: String, record_undo: bool) -> Option<crate::text::Edit> {
-    let unit = |text: &str| text.parse::<u32>().unwrap_or(0);
-    Some(match name {
-        "insert" => crate::text::Edit::Insert(extra),
-        "backspace" => crate::text::Edit::Backspace,
-        "forwardDelete" => crate::text::Edit::ForwardDelete,
-        "newline" => crate::text::Edit::Newline,
-        "undo" => crate::text::Edit::Undo,
-        "redo" => crate::text::Edit::Redo,
-        "selectAll" => crate::text::Edit::SelectAll,
-        "caret" => crate::text::Edit::SetCaret(unit(&extra)),
-        "extendCaret" => crate::text::Edit::ExtendCaret(unit(&extra)),
-        "composing" => {
-            crate::text::Edit::Composing(if extra.is_empty() { None } else { Some(extra) })
-        }
-        "commit" => crate::text::Edit::Commit(extra),
-        "load" => crate::text::Edit::Load(extra),
-        "replace" => crate::text::Edit::Replace {
-            text: extra,
-            record_undo,
-        },
-        "left" => crate::text::Edit::Left,
-        "right" => crate::text::Edit::Right,
-        "extendLeft" => crate::text::Edit::ExtendLeft,
-        "extendRight" => crate::text::Edit::ExtendRight,
-        "wordLeft" => crate::text::Edit::WordLeft,
-        "wordRight" => crate::text::Edit::WordRight,
-        "extendWordLeft" => crate::text::Edit::ExtendWordLeft,
-        "extendWordRight" => crate::text::Edit::ExtendWordRight,
-        "lineStart" => crate::text::Edit::LineStart,
-        "lineEnd" => crate::text::Edit::LineEnd,
-        "extendLineStart" => crate::text::Edit::ExtendLineStart,
-        "extendLineEnd" => crate::text::Edit::ExtendLineEnd,
-        "up" => crate::text::Edit::Up,
-        "down" => crate::text::Edit::Down,
-        "extendUp" => crate::text::Edit::ExtendUp,
-        "extendDown" => crate::text::Edit::ExtendDown,
-        "documentStart" => crate::text::Edit::DocumentStart,
-        "documentEnd" => crate::text::Edit::DocumentEnd,
-        "extendDocumentStart" => crate::text::Edit::ExtendDocumentStart,
-        "extendDocumentEnd" => crate::text::Edit::ExtendDocumentEnd,
-        "deleteWord" => crate::text::Edit::DeleteWordBackward,
-        "deleteWordForward" => crate::text::Edit::DeleteWordForward,
-        "deleteToLineStart" => crate::text::Edit::DeleteToLineStart,
-        "deleteToLineEnd" => crate::text::Edit::DeleteToLineEnd,
-        "copy" => crate::text::Edit::Copy,
-        "cut" => crate::text::Edit::Cut,
-        "paste" => crate::text::Edit::Paste(extra),
-        _ => return None,
-    })
-}
-
-pub(super) fn text_command(
-    inner: &Inner,
-    node: NodeId,
-    name: &str,
-    extra: String,
-    record_undo: bool,
-) -> Option<crate::text::TextEditingValue> {
-    let edit = named_edit(name, extra, record_undo)?;
-    inner.tree.borrow_mut().text_edit(node, edit).ok()
 }

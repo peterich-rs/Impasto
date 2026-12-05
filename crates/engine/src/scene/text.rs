@@ -70,7 +70,6 @@ pub struct DecorationLine {
 
 /// Horizontal alignment of one paragraph. The default is the left edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "style-binary", derive(serde::Serialize, serde::Deserialize))]
 pub enum TextAlign {
     Left,
     Center,
@@ -91,7 +90,6 @@ pub enum FontSlant {
 /// visible line. `Visible` keeps every line, and a line may be wider than the
 /// constraint when soft wrap is off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-#[cfg_attr(feature = "style-binary", derive(serde::Serialize, serde::Deserialize))]
 pub enum TextOverflow {
     #[default]
     Clip,
@@ -265,15 +263,26 @@ fn gradient_eq(left: &Gradient, right: &Gradient) -> bool {
         (
             Gradient::Radial {
                 center: a,
-                radius: b,
+                radii: b,
+                repeat: ra,
                 stops: s,
             },
             Gradient::Radial {
                 center: c,
-                radius: d,
+                radii: d,
+                repeat: rb,
                 stops: t,
             },
-        ) => pair_eq(*a, *c) && num_bits(*b) == num_bits(*d) && stops_eq(s, t),
+        ) => {
+            pair_eq(*a, *c)
+                && pair_eq(*b, *d)
+                && match (*ra, *rb) {
+                    (Some(x), Some(y)) => pair_eq(x, y),
+                    (None, None) => true,
+                    _ => false,
+                }
+                && stops_eq(s, t)
+        }
         (
             Gradient::Sweep {
                 center: a,
@@ -325,12 +334,17 @@ fn hash_gradient<H: Hasher>(gradient: &Gradient, state: &mut H) {
         }
         Gradient::Radial {
             center,
-            radius,
+            radii,
+            repeat,
             stops,
         } => {
             2u8.hash(state);
             hash_pair(*center, state);
-            hash_num(*radius, state);
+            hash_pair(*radii, state);
+            repeat.is_some().hash(state);
+            if let Some(repeat) = repeat {
+                hash_pair(*repeat, state);
+            }
             hash_stops(stops, state);
         }
         Gradient::Sweep {

@@ -1,4 +1,4 @@
-import { createSignal } from "solid-js";
+import { signal } from "impasto";
 import { UNIVERSE } from "../engine/universe.ts";
 
 const KEY = "impasto.quotes.watchlist.v1";
@@ -24,15 +24,15 @@ const defaults = [
     .map(({ symbol }) => symbol),
 ];
 /** Watchlist state. Persisted via async-storage; falls back to memory when unlinked. */
-const [watchlist, setWatchlist] = createSignal<string[]>(defaults);
-const [loaded, setLoaded] = createSignal(false);
+const watchlist = signal<string[]>(defaults);
+const loaded = signal(false);
 export const watchlistSig = watchlist;
 export const watchlistLoaded = loaded;
 export function inWatchlist(symbol: string): boolean {
   return watchlist().includes(symbol);
 }
 export function toggleWatch(symbol: string): void {
-  setWatchlist((list) =>
+  watchlist.update((list) =>
     list.includes(symbol)
       ? list.filter((s) => s !== symbol)
       : [...list, symbol],
@@ -51,14 +51,14 @@ export async function loadWatchlist(): Promise<void> {
   if (loaded()) {
     return;
   }
-  setLoaded(true);
+  loaded.set(true);
   try {
     const { AsyncStorage } = await import("@impasto/async-storage");
     const [[, raw]] = await AsyncStorage.multiGet([KEY]);
     if (raw) {
       const parsed = JSON.parse(raw) as unknown;
       if (Array.isArray(parsed) && parsed.every((s) => typeof s === "string")) {
-        setWatchlist(parsed as string[]);
+        watchlist.set(parsed as string[]);
       }
     }
   } catch {

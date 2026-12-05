@@ -1,5 +1,5 @@
-import { For, Show, createMemo, createSignal } from "solid-js";
-import { Column, Pressable, Row, ScrollArea } from "@impasto/solid-ui";
+import { computed, signal, Scroll } from "impasto";
+import { Column, Pressable, Row } from "../components/ui.tsx";
 import * as core from "@app/devtools-core";
 import { useWorkspace } from "../state/workspace";
 import { useTokens } from "../theme/tokens";
@@ -20,9 +20,9 @@ function matches(label: string, query: string) {
 export function CommandPalette() {
   const ws = useWorkspace();
   const c = useTokens();
-  const [query, setQuery] = createSignal("");
-  const [selected, setSelected] = createSignal(0);
-  const commands = createMemo(() => [
+  const query = signal("");
+  const selected = signal(0);
+  const commands = computed(() => [
     ...pages.map((page, index) => ({ label: `Go to ${page.label}`, hint: `Cmd ${index + 1}`, act: () => ws.nav.go({ kind: page.id }) })),
     ...ws.sessions().map(target => ({ label: `Attach to ${target.name}`, hint: `${target.platform} · ${target.pid == null ? target.id : `PID ${target.pid}`}`, act: () => void ws.attach(target.id) })),
     { label: "Open artifact", hint: "Cmd O", act: () => void ws.openArtifact() },
@@ -54,31 +54,31 @@ export function CommandPalette() {
   function move(key: string): boolean {
     if (key !== "Up" && key !== "Down") return false;
     const delta = key === "Up" ? -1 : 1;
-    setSelected(previous => Math.max(0, Math.min(commands().length - 1, previous + delta)));
+    selected.update(previous => Math.max(0, Math.min(commands().length - 1, previous + delta)));
     return true;
   }
   return <Column style={{ width: 480, maxHeight: 400, alignSelf: "center", backgroundColor: c().panel, borderWidth: 1,
     borderColor: c().strong, borderRadius: 8, overflow: "hidden" }}>
     <Bar>
-      <Search value={query()} change={text => { setQuery(text); setSelected(0); }} width={398}
+      <Search value={query()} change={text => { query.set(text); selected.set(0); }} width={398}
         placeholder="Type a command or target" controller={field => queueMicrotask(() => field.focus())}
         submit={() => execute()} onKeyDown={move} />
       <Spacer /><Tool label="Close commands" icon="close" iconOnly onClick={() => ws.setCommand(false)} />
     </Bar>
     <Divider />
-    <Show when={commands().length > 0} fallback={<Empty title="No matching commands" />}>
-      <ScrollArea style={{ height: Math.min(312, commands().length * 30), minHeight: 0 }}>
-        <For each={commands()}>{(item, index) =>
-          <Pressable role={1} accessibilityLabel={item.label} onClick={() => execute(index())}
-            onHover={() => setSelected(index())}
+    <If when={commands().length > 0} else={<Empty title="No matching commands" />}>
+      <Scroll style={{ height: Math.min(312, commands().length * 30), minHeight: 0 }}>
+        <Each of={commands()}>{(item, index) =>
+          <Pressable role="button" accessibilityLabel={item().label} onClick={() => execute(index())}
+            onHover={() => selected.set(index())}
             style={{ height: 30, paddingLeft: 12, paddingRight: 12, cursor: "pointer",
               backgroundColor: selected() === index() ? c().selected : c().panel }}>
             <Row style={{ flex: 1, alignItems: "center", gap: 8 }}>
-              <Label>{item.label}</Label><Spacer /><Label mono subtle>{item.hint}</Label>
+              <Label>{item().label}</Label><Spacer /><Label mono subtle>{item().hint}</Label>
             </Row>
           </Pressable>
-        }</For>
-      </ScrollArea>
-    </Show>
+        }</Each>
+      </Scroll>
+    </If>
   </Column>;
 }

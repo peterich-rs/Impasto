@@ -2,13 +2,6 @@
 
 use std::path::Path;
 
-#[cfg(feature = "bundle")]
-pub mod i18n;
-#[cfg(feature = "bundle")]
-mod theme;
-#[cfg(feature = "bundle")]
-pub use theme::ThemeTokens;
-
 use oxc::{
     allocator::Allocator,
     codegen::{Codegen, CodegenOptions},
@@ -41,12 +34,12 @@ pub use bundle::{
 #[cfg(feature = "bundle")]
 pub use hot::{DeltaOutcome, ReloadReason, delta};
 
+mod classes;
 #[cfg(feature = "wgsl")]
 mod diagnostics;
+mod imports;
 mod jsx;
-mod pools;
 mod props;
-mod styles;
 #[cfg(all(feature = "wgsl", feature = "bundle"))]
 mod wgsl;
 #[cfg(all(feature = "wgsl", feature = "bundle"))]
@@ -74,16 +67,7 @@ pub fn compile_module(path: &Path, source: &str) -> Result<CompiledModule, Strin
 }
 
 fn compile(path: &Path, source: &str, source_type: SourceType) -> Result<CompiledModule, String> {
-    compile_inner(
-        path,
-        source,
-        source_type,
-        false,
-        None,
-        #[cfg(feature = "bundle")]
-        None,
-    )
-    .map(|(compiled, _)| compiled)
+    compile_inner(path, source, source_type, false, None).map(|(compiled, _)| compiled)
 }
 
 #[cfg(feature = "bundle")]
@@ -91,25 +75,12 @@ type HotMetadata = hot::ComponentModule;
 #[cfg(not(feature = "bundle"))]
 type HotMetadata = ();
 
-#[cfg(feature = "bundle")]
-struct LinkContext<'a> {
-    assets: &'a Path,
-    root: &'a Path,
-    framework: &'a Path,
-    locales: &'a i18n::Locales,
-    theme: &'a ThemeTokens,
-    package_entry: &'a dyn Fn(&str) -> Option<std::path::PathBuf>,
-    release: bool,
-    dependencies: &'a mut std::collections::BTreeSet<std::path::PathBuf>,
-}
-
 fn compile_inner(
     path: &Path,
     source: &str,
     source_type: SourceType,
     hot: bool,
-    pools: Option<&mut pools::PoolModules>,
-    #[cfg(feature = "bundle")] link: Option<LinkContext<'_>>,
+    meta_path: Option<&str>,
 ) -> Result<(CompiledModule, HotMetadata), String> {
     let diagnostic = |error: OxcDiagnostic| {
         format!(
@@ -123,6 +94,16 @@ fn compile_inner(
     if let Some(error) = parsed.diagnostics.into_iter().next() {
         return Err(diagnostic(error));
     }
+    if let Some(module) = parsed
+        .module_record
+        .requested_modules
+        .keys()
+        .find(|module| imports::removed_package(module.as_str()))
+    {
+        return Err(diagnostic(OxcDiagnostic::error(imports::removed_message(
+            module.as_str(),
+        ))));
+    }
     let mut program = parsed.program;
     let semantic = SemanticBuilder::new()
         .with_enum_eval(true)
@@ -131,10 +112,25 @@ fn compile_inner(
     if let Some(error) = semantic.diagnostics.into_iter().next() {
         return Err(diagnostic(error));
     }
-    let warnings = props::check(&program, &semantic.semantic)
+    let mut warnings: Vec<_> = props::check(&program, &semantic.semantic)
         .into_iter()
         .map(diagnostic)
         .collect();
+    if source_type.is_jsx() {
+        warnings.extend(
+            classes::check(&program, semantic.semantic.scoping(), source)
+                .into_iter()
+                .map(|class| {
+                    format!(
+                        "{}:{}:{}: unknown Tailwind class `{}`",
+                        path.display(),
+                        class.line,
+                        class.column,
+                        class.class
+                    )
+                }),
+        );
+    }
     #[cfg(feature = "bundle")]
     let metadata = if hot {
         hot::components(&program, source, &semantic.semantic)
@@ -143,54 +139,6 @@ fn compile_inner(
     };
     #[cfg(not(feature = "bundle"))]
     let metadata = ();
-    #[cfg(feature = "bundle")]
-    let mut link = link;
-    let source_file = if hot {
-        #[cfg(feature = "bundle")]
-        let file = link.as_ref().and_then(|link| {
-            path.strip_prefix(link.root)
-                .ok()
-                .map(|path| path.to_string_lossy().into_owned())
-                .or_else(|| {
-                    path.strip_prefix(link.framework)
-                        .ok()
-                        .map(|path| format!("@framework/{}", path.display()))
-                })
-        });
-        #[cfg(not(feature = "bundle"))]
-        let file: Option<String> = None;
-        file.map(|file| file.replace('\\', "/"))
-    } else {
-        None
-    };
-    let component_names = source_file.as_ref().map_or_else(Default::default, |_| {
-        jsx::component_names(&semantic.semantic)
-    });
-    let constants = if source_type.is_jsx() {
-        let imports = Default::default();
-        #[cfg(feature = "bundle")]
-        let imports = if let Some(link) = &mut link {
-            styles::linked_constants(
-                path,
-                &program,
-                link.assets,
-                link.package_entry,
-                link.dependencies,
-            )
-        } else {
-            imports
-        };
-        let constants = styles::Constants::analyze(&semantic.semantic, imports);
-        #[cfg(feature = "bundle")]
-        let constants = constants.with_theme_tokens(
-            link.as_ref()
-                .filter(|link| path.starts_with(link.root))
-                .map(|link| link.theme),
-        );
-        constants
-    } else {
-        styles::Constants::default()
-    };
     let options = TransformOptions {
         jsx: JsxOptions::disable(),
         typescript: TypeScriptOptions {
@@ -206,34 +154,27 @@ fn compile_inner(
     }
     #[cfg(feature = "wgsl")]
     diagnostics::check_shaders(&program, &transformed.scoping).map_err(diagnostic)?;
+    let scoping = transformed.scoping;
     #[cfg(feature = "bundle")]
-    if let Some(link) = link {
-        link.locales
-            .rewrite(
-                &allocator,
-                &mut program,
-                &transformed.scoping,
-                source,
-                link.release,
-            )
-            .map_err(diagnostic)?;
+    let scoping = if hot {
+        metadata.instrument(&allocator, &path.to_string_lossy(), &mut program)?;
+        SemanticBuilder::new()
+            .build(&program)
+            .semantic
+            .into_scoping()
+    } else {
+        scoping
+    };
+    jsx::transform(&allocator, &mut program, &scoping, source, None, meta_path)
+        .map_err(|error| format!("{}\n{error}", path.display()))?;
+    let semantic = SemanticBuilder::new().build(&program);
+    let scoping = semantic.semantic.into_scoping();
+    if let Some(error) = imports::check_named_imports(&program, &scoping) {
+        return Err(diagnostic(error));
     }
-    jsx::lower(
-        &allocator,
-        &mut program,
-        &transformed.scoping,
-        source,
-        &constants,
-        pools,
-        jsx::LoweringOptions {
-            hot,
-            debug_source: source_file.as_deref().map(|file| jsx::DebugSource {
-                file,
-                components: &component_names,
-            }),
-        },
-    )
-    .map_err(diagnostic)?;
+    if source_type.is_typescript() || source_type.is_jsx() {
+        imports::elide_unused_imports(&mut program, &scoping, source_type.is_typescript());
+    }
     let output = Codegen::new()
         .with_options(CodegenOptions {
             source_map_path: Some(path.to_path_buf()),

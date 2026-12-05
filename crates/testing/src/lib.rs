@@ -23,8 +23,9 @@ use engine::{
 
 #[cfg(feature = "headless-gpu")]
 mod snapshots;
+
 #[cfg(all(test, feature = "linker"))]
-mod workflow_studio;
+mod gallery_gpu;
 
 /// Where a test may compare rendered output with checked-in PNGs.
 #[derive(Debug, Clone)]
@@ -936,6 +937,12 @@ impl Driver {
                 u2.buttons = Buttons::empty();
                 self.session.pointer(u1);
                 self.session.pointer(u2);
+            }
+            "focus" => {
+                let node = engine::NodeId::from_raw(unsigned(args, 1)?);
+                if !self.session.focus_node(node) {
+                    return Err("node cannot be focused".to_owned());
+                }
             }
             "replace" => {
                 let value = text(args, 1)?.to_owned();

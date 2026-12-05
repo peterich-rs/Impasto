@@ -6,12 +6,12 @@ use std::{
 };
 
 use oxc::{
-    allocator::Allocator,
+    allocator::{Allocator, TakeIn},
     ast::ast::{
         BindingPattern, Declaration, ExportDefaultDeclarationKind, Expression, Function, Program,
         Statement, VariableDeclaration, VariableDeclarationKind,
     },
-    ast_visit::{Visit, walk},
+    ast_visit::{Visit, VisitMut, walk, walk_mut},
     parser::Parser,
     semantic::Semantic,
     span::{GetSpan, SourceType, Span},
@@ -253,14 +253,14 @@ fn covers(outer: Span, inner: Span) -> bool {
 fn has_jsx(expression: &Expression<'_>) -> bool {
     let mut jsx = ContainsJsx(false);
     match expression.get_inner_expression() {
-        Expression::ArrowFunctionExpression(function) => {
+        Expression::ArrowFunctionExpression(function) if !function.r#async => {
             if let Some(body) = function.body.as_expression() {
                 jsx.visit_expression(body);
             } else if let Some(body) = function.body.as_function_body() {
                 jsx.visit_function_body(body);
             }
         }
-        Expression::FunctionExpression(function) => {
+        Expression::FunctionExpression(function) if !function.r#async && !function.generator => {
             if let Some(body) = &function.body {
                 jsx.visit_function_body(body);
             }
@@ -297,7 +297,7 @@ fn initializers(
             continue;
         }
         if matches!(
-            value,
+            value.get_inner_expression(),
             Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
         ) {
             continue;
@@ -387,122 +387,118 @@ impl<'a> Visit<'a> for ContainsAwait {
 }
 
 impl ComponentModule {
-    pub(crate) fn instrument(
+    pub(crate) fn instrument<'a>(
         &self,
+        allocator: &'a Allocator,
         id: &str,
-        code: &mut String,
-        map: &mut oxc_sourcemap::SourceMap<'static>,
-    ) {
+        program: &mut Program<'a>,
+    ) -> Result<(), String> {
         if self.replay.is_none() {
-            return;
+            return Ok(());
         }
-        if !self.values.is_empty() || self.default.is_some() {
-            let allocator = Allocator::default();
-            let parsed = Parser::new(&allocator, code, SourceType::mjs()).parse();
-            let mut edits = Vec::new();
-            for statement in &parsed.program.body {
-                let declaration = match statement {
-                    Statement::ExportDefaultDeclaration(export) => {
-                        if let Some(signature) = &self.default
-                            && let Some(expression) = export.declaration.as_expression()
-                        {
-                            let span = expression.span();
-                            edits.push((span, format!(
-                                "globalThis.__impasto_hot.component({id:?}, \"default\", {signature:?}, ("
-                            )));
-                        }
-                        continue;
+        for statement in &mut program.body {
+            let declaration = match statement {
+                Statement::ExportDefaultDeclaration(export) => {
+                    if let Some(signature) = &self.default
+                        && let Some(expression) = export.declaration.as_expression_mut()
+                    {
+                        wrap(
+                            allocator,
+                            expression,
+                            &format!(
+                                "globalThis.__impasto_hot.component({id:?}, \"default\", {signature:?}, __impasto_hot_value)"
+                            ),
+                        )?;
                     }
-                    Statement::VariableDeclaration(declaration) => declaration,
-                    Statement::ExportDeclaration(export) => match &export.declaration {
-                        Declaration::VariableDeclaration(declaration) => declaration,
-                        _ => continue,
-                    },
+                    continue;
+                }
+                Statement::VariableDeclaration(declaration) => declaration,
+                Statement::ExportDeclaration(export) => match &mut export.declaration {
+                    Declaration::VariableDeclaration(declaration) => declaration,
                     _ => continue,
+                },
+                _ => continue,
+            };
+            for item in &mut declaration.declarations {
+                let name = binding_names(item);
+                let Some(value) = &mut item.init else {
+                    continue;
                 };
-                for item in &declaration.declarations {
-                    let Some(value) = &item.init else { continue };
-                    let name = binding_names(item);
-                    let span = value.span();
-                    let prefix = match self.values.get(&name) {
-                        Some(Initializer::Component(signature)) => format!(
-                            "globalThis.__impasto_hot.component({id:?}, {name:?}, {signature:?}, ("
-                        ),
-                        Some(Initializer::Preserve) => {
-                            format!("globalThis.__impasto_hot.keep({id:?}, {name:?}, null, () => (")
-                        }
-                        Some(Initializer::Pure(signature)) => {
-                            format!(
-                                "globalThis.__impasto_hot.keep({id:?}, {name:?}, {signature:?}, () => ("
-                            )
-                        }
-                        None => continue,
-                    };
-                    edits.push((span, prefix));
+                let call = match self.values.get(&name) {
+                    Some(Initializer::Component(signature)) => format!(
+                        "globalThis.__impasto_hot.component({id:?}, {name:?}, {signature:?}, __impasto_hot_value)"
+                    ),
+                    Some(Initializer::Preserve) => format!(
+                        "globalThis.__impasto_hot.keep({id:?}, {name:?}, null, () => (__impasto_hot_value))"
+                    ),
+                    Some(Initializer::Pure(signature)) => format!(
+                        "globalThis.__impasto_hot.keep({id:?}, {name:?}, {signature:?}, () => (__impasto_hot_value))"
+                    ),
+                    None => continue,
+                };
+                wrap(allocator, value, &call)?;
+            }
+        }
+        if !self.functions.is_empty() {
+            use std::fmt::Write as _;
+            let mut text = String::new();
+            for (name, signature) in &self.functions {
+                let _ = writeln!(
+                    text,
+                    "{name} = globalThis.__impasto_hot.component({id:?}, {name:?}, {signature:?}, {name});"
+                );
+            }
+            let parsed =
+                Parser::new(allocator, allocator.alloc_str(&text), SourceType::mjs()).parse();
+            if let Some(error) = parsed.diagnostics.into_iter().next() {
+                return Err(error.to_string());
+            }
+            struct ClearSpans;
+            impl<'a> VisitMut<'a> for ClearSpans {
+                fn visit_span(&mut self, span: &mut Span) {
+                    *span = Span::default();
                 }
             }
-            shift_map(code, map, &edits);
-            for (span, prefix) in edits.into_iter().rev() {
-                code.insert_str(span.end as usize, "))");
-                code.insert_str(span.start as usize, &prefix);
+            let mut body = parsed.program.body;
+            for statement in &mut body {
+                ClearSpans.visit_statement(statement);
             }
+            body.append(&mut program.body);
+            program.body = body;
         }
-        for (name, signature) in &self.functions {
-            use std::fmt::Write as _;
-            let _ = write!(
-                code,
-                "\n{name} = globalThis.__impasto_hot.component({id:?}, {name:?}, {signature:?}, {name});"
-            );
-        }
+        Ok(())
     }
 }
 
-fn shift_map(code: &str, map: &mut oxc_sourcemap::SourceMap<'static>, edits: &[(Span, String)]) {
-    use oxc_sourcemap::{SourceMap, Token};
-    if edits.is_empty() {
-        return;
-    }
-    let starts = std::iter::once(0usize)
-        .chain(code.match_indices('\n').map(|(index, _)| index + 1))
-        .collect::<Vec<_>>();
-    let mut offsets = BTreeMap::<u32, Vec<(u32, u32)>>::new();
-    for (span, prefix) in edits {
-        for (position, width) in [
-            (span.start as usize, prefix.encode_utf16().count()),
-            (span.end as usize, 2),
-        ] {
-            let line = starts.partition_point(|start| *start <= position) - 1;
-            let column = code[starts[line]..position].encode_utf16().count();
-            if let (Ok(line), Ok(column), Ok(width)) = (
-                u32::try_from(line),
-                u32::try_from(column),
-                u32::try_from(width),
-            ) {
-                offsets.entry(line).or_default().push((column, width));
+fn wrap<'a>(
+    allocator: &'a Allocator,
+    expression: &mut Expression<'a>,
+    call: &str,
+) -> Result<(), String> {
+    struct Replace<'a>(Option<Expression<'a>>, Span);
+    impl<'a> VisitMut<'a> for Replace<'a> {
+        fn visit_expression(&mut self, expression: &mut Expression<'a>) {
+            if let Expression::Identifier(id) = expression
+                && id.name == "__impasto_hot_value"
+                && let Some(value) = self.0.take()
+            {
+                *expression = value;
+                return;
             }
+            walk_mut::walk_expression(self, expression);
+        }
+        fn visit_span(&mut self, span: &mut Span) {
+            *span = self.1;
         }
     }
-    let mut parts = std::mem::take(map).into_parts();
-    for token in &mut parts.tokens {
-        let line = token.get_dst_line();
-        let col = token.get_dst_col();
-        if let Some(offsets) = offsets.get(&line) {
-            let shift: u32 = offsets
-                .iter()
-                .filter(|(at, _)| *at <= col)
-                .map(|(_, width)| width)
-                .sum();
-            *token = Token::new(
-                line,
-                col.saturating_add(shift),
-                token.get_src_line(),
-                token.get_src_col(),
-                token.get_source_id(),
-                token.get_name_id(),
-            );
-        }
-    }
-    *map = SourceMap::from_parts(parts);
+    let mut call = Parser::new(allocator, allocator.alloc_str(call), SourceType::mjs())
+        .parse_expression()
+        .map_err(|errors| format!("{errors:?}"))?;
+    let span = expression.span();
+    let value = expression.take_in(&oxc::ast::builder::AstBuilder::new(allocator));
+    Replace(Some(value), span).visit_expression(&mut call);
+    *expression = call;
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -539,8 +535,8 @@ pub(crate) fn script(
 ) -> anyhow::Result<String> {
     use std::fmt::Write as _;
     let mut code = MARKER.to_owned();
-    code.push_str("import { createMemo, createSignal, untrack } from 'reactive';\n");
-    code.push_str("import { compileHotFactory } from 'scene';\n");
+    code.push_str("import { batch, computed, signal, untracked } from 'impasto';\n");
+    code.push_str("import { compileHotFactory } from 'impasto:rt';\n");
     let mut native = String::new();
     for (index, name) in externals.iter().enumerate() {
         writeln!(
@@ -567,13 +563,12 @@ pub(crate) fn script(
         let module = chunk.module_ids.first().map(|module| module.as_str());
         let transformed = module.and_then(|module| metadata.get(module));
         let generated = module.is_some_and(|id| {
-            id.strip_prefix('\0') == Some(crate::i18n::MODULE)
-                || std::path::Path::new(id)
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .is_some_and(|extension| {
-                        matches!(extension, "png" | "jpg" | "jpeg" | "webp" | "wgsl" | "svg")
-                    })
+            std::path::Path::new(id)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    matches!(extension, "png" | "jpg" | "jpeg" | "webp" | "wgsl" | "svg")
+                })
         });
         let dependencies = chunk
             .imports

@@ -1259,17 +1259,33 @@ pub(super) fn prepared_gradient(gradient: &crate::scene::Gradient) -> PreparedGr
                 stops,
             })
         }
-        crate::scene::Gradient::Radial { center, radius, .. } => {
+        crate::scene::Gradient::Radial {
+            center,
+            radii,
+            repeat,
+            ..
+        } => {
             if !center[0].is_finite()
                 || !center[1].is_finite()
-                || !radius.is_finite()
-                || *radius <= 0.0
+                || !radii[0].is_finite()
+                || !radii[1].is_finite()
+                || radii[0] < 0.0
+                || radii[1] < 0.0
+                || repeat.is_some_and(|[first, period]| {
+                    !first.is_finite() || !period.is_finite() || period <= 0.0
+                })
             {
                 return PreparedGradient::Drop;
             }
+            if radii[0] == 0.0 || radii[1] == 0.0 {
+                return PreparedGradient::Solid(
+                    stops.last().map(|stop| stop.color).unwrap_or([0, 0, 0, 0]),
+                );
+            }
             PreparedGradient::Paint(crate::scene::Gradient::Radial {
                 center: *center,
-                radius: *radius,
+                radii: *radii,
+                repeat: *repeat,
                 stops,
             })
         }

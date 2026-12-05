@@ -5,9 +5,9 @@ use std::sync::Arc;
 /// The reserved texture input containing the pixels already drawn into the target.
 pub const BACKDROP_TEXTURE: &str = "backdrop:";
 /// Maximum WGSL source size for one program.
-pub const MAX_SHADER_SOURCE_BYTES: usize = 64 * 1024;
+pub use impasto_api::MAX_SHADER_SOURCE_BYTES;
 /// Maximum byte size of the packed, little-endian f32 uniform array.
-pub const MAX_SHADER_UNIFORM_BYTES: usize = 32 * size_of::<f32>();
+pub use impasto_api::MAX_SHADER_UNIFORM_BYTES;
 /// Maximum number of sampled textures for one effect.
 pub const MAX_SHADER_TEXTURES: usize = 4;
 const MAX_TEXTURE_SOURCE_BYTES: usize = 4096;

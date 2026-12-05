@@ -27,13 +27,32 @@ mod semantics;
 mod shader;
 mod store;
 mod style;
-pub use style::InsetMode;
+mod style_presets;
+pub use self::style::{InsetMode, StateStyle, StyleDebug};
 mod text;
 
 pub use crate::geometry::{NodeId, Rect};
-pub use crate::style::{NodeState, PointerEvents};
-#[cfg(feature = "js")]
-pub(crate) use debug::SourceLocation;
+pub use crate::style::PointerEvents;
+
+bitflags::bitflags! {
+    /// Runtime states consumed by styles, input and semantics.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct NodeState: u16 {
+        const HOVERED = ::style::tailwind::state::HOVERED;
+        const ACTIVE = ::style::tailwind::state::PRESSED;
+        const FOCUSED = ::style::tailwind::state::FOCUSED;
+        const FOCUS_VISIBLE = ::style::tailwind::state::FOCUS_VISIBLE;
+        const FOCUS_WITHIN = ::style::tailwind::state::FOCUS_WITHIN;
+        const DISABLED = ::style::tailwind::state::DISABLED;
+        const SELECTED = ::style::tailwind::state::SELECTED;
+        const CHECKED = ::style::tailwind::state::CHECKED;
+        const EXPANDED = ::style::tailwind::state::EXPANDED;
+        const INVALID = ::style::tailwind::state::INVALID;
+        const INDETERMINATE = ::style::tailwind::state::INDETERMINATE;
+        const ARIA_PRESSED = ::style::tailwind::state::ARIA_PRESSED;
+        const BUSY = ::style::tailwind::state::BUSY;
+    }
+}
 pub use debug::{DebugAxis, LayoutIssue};
 #[cfg(debug_assertions)]
 pub use dev_error::{DevErrorCategory, DevErrorOverlay};
@@ -229,21 +248,19 @@ pub struct Tree {
     containers: HashMap<NodeId, Option<f32>>,
     focus_groups: HashMap<NodeId, gesture::FocusGroup>,
     groups: HashMap<NodeId, Arc<str>>,
-    cursors: HashMap<NodeId, crate::style::CursorStyle>,
+    cursors: HashMap<NodeId, crate::style::Cursor>,
     cursor_pointer: Option<(f32, f32)>,
     cursor_hit: crate::input::HitPath,
-    cursor_sent: crate::style::CursorStyle,
+    cursor_sent: crate::style::Cursor,
     style_nodes: HashMap<u32, style::NodeStyle>,
     style_queue: Vec<NodeId>,
-    style_source_owners: HashMap<crate::style::StyleSourceId, NodeId>,
-    next_style_source: u32,
     style_applying: bool,
-    defer_style_writes: bool,
-    style_env: std::rc::Rc<crate::style::Environment>,
-    style_envs: HashMap<u32, (u64, std::rc::Rc<crate::style::Environment>)>,
-    next_style_env_id: u64,
-    resolved_classes: style::ResolvedClassCache,
-    class_cache: crate::style::ClassCache,
+    class_env: ::style::tailwind::ClassEnvironment,
+    style_theme_rev: u64,
+    style_keyboard_height: f32,
+    resolved_styles: ::style::ResolvedStyleCache,
+    tailwind: ::style::tailwind::Tailwind,
+    size_dependent_styles: HashSet<NodeId>,
     style_gestures: Vec<Gesture>,
     style_resolves: u32,
     repaint_boundaries_dirtied: u32,

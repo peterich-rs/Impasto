@@ -304,14 +304,7 @@ impl Tree {
                             reason,
                             picture_id,
                             command_count,
-                            source: self.debug.sources.get(&node.index).map(|source| {
-                                (
-                                    source.component.clone(),
-                                    source.path.clone(),
-                                    source.line,
-                                    source.column,
-                                )
-                            }),
+                            source: None,
                         }
                     },
                 )

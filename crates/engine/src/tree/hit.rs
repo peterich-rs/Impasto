@@ -104,7 +104,7 @@ impl Tree {
                     || self.cursors.contains_key(&id)
                     || self.has_pointer_style(
                         id,
-                        crate::style::DepMask::HOVER | crate::style::DepMask::ACTIVE,
+                        super::NodeState::HOVERED | super::NodeState::ACTIVE,
                     )),
         )
     }
@@ -191,7 +191,7 @@ impl Tree {
     }
 
     /// Returns a new cursor only when the pointer's resolved shape changes.
-    pub fn take_cursor(&mut self) -> Option<crate::style::CursorStyle> {
+    pub fn take_cursor(&mut self) -> Option<style::Cursor> {
         if self.arena.hit_dirty {
             let gestures = self.refresh_hover();
             self.arena.pending.extend(gestures);
@@ -203,7 +203,7 @@ impl Tree {
             .iter()
             .rev()
             .find_map(|entry| self.cursors.get(&entry.id).copied())
-            .unwrap_or_default();
+            .unwrap_or(style::Cursor::Default);
         if next == self.cursor_sent {
             return None;
         }
@@ -638,8 +638,7 @@ impl Tree {
         loop {
             let node = self.get(id)?;
             if node.pointer_events != super::PointerEvents::BoxNone
-                && (node.accepts_press()
-                    || self.has_pointer_style(id, crate::style::DepMask::ACTIVE))
+                && (node.accepts_press() || self.has_pointer_style(id, super::NodeState::ACTIVE))
             {
                 return Some(id);
             }

@@ -6,7 +6,6 @@
   },
   "include": [
     "**/*.test.ts",
-    "**/*.test.tsx",
-    "**/*.d.ts"
+    "**/*.test.tsx"
   ]
 }

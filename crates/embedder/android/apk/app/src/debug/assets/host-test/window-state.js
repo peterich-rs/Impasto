@@ -1,4 +1,4 @@
-import * as scene from "scene";
+import { Text, effect, mount, onBackGesture, setBackEnabled, windowMetrics } from "impasto";
 import {
   addEventListener,
   getWindowState,
@@ -6,16 +6,19 @@ import {
   setWindowState,
 } from "@impasto/app-state/native";
 
-scene.createElement("text", { value: "Window state", style: { fontSize: 16, color: "#ffffff" } });
 const refresh = () => setRestorationState("shared", getWindowState("selection"));
 refresh();
 addEventListener("windowState", refresh);
-scene.setBackEnabled(true);
-scene.onBackGesture((phase) => {
+setBackEnabled(true);
+onBackGesture(phase => {
   if (phase === "commit") {
     setWindowState("selection", String(Number(getWindowState("selection")) + 1));
   }
 });
-scene.onWindowMetrics(({ width }) => {
-  if (width > 0) setRestorationState("width", String(width));
+mount(() => {
+  effect(() => {
+    const { width } = windowMetrics();
+    if (width > 0) setRestorationState("width", String(width));
+  });
+  return Text({ value: "Window state", style: { fontSize: 16, color: "#ffffff" } });
 });

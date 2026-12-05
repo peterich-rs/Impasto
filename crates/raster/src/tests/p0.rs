@@ -1902,3 +1902,246 @@ fn scrolling_backdrop_preserves_the_grid_at_odd_viewport_edges() {
         }
     }
 }
+
+#[test]
+fn elliptical_radial_gradient_scales_axes_independently() {
+    let Some(mut raster) = headless(FontLibrary::new()) else {
+        return;
+    };
+    let size = PixelSize::new(200, 80);
+    let paint_with = |radii, repeat| {
+        vec![
+            RectPaint {
+                color: [0, 0, 0, 255],
+                stroke_width: 0.0,
+                stroke_color: [0; 4],
+                gradient: Some(Gradient::Radial {
+                    center: [0.5, 0.5],
+                    radii,
+                    repeat,
+                    stops: vec![
+                        ColorStop::srgb(0.0, [255, 0, 0, 255]),
+                        ColorStop::srgb(1.0, [0, 0, 255, 255]),
+                    ],
+                }),
+                shadow: None,
+                box_shadows: [].into(),
+            }
+            .command([0.0, 0.0, 200.0, 80.0], 0.0, None),
+        ]
+    };
+
+    // Elliptical closest-side on 200x80 => rx = 100pt, ry = 40pt ([0.5, 0.5]).
+    let ellipse = capture(&mut raster, 1, paint_with([0.5, 0.5], None), size);
+    let half_x = pixel(&ellipse, 200, 150, 40);
+    let half_y = pixel(&ellipse, 200, 100, 60);
+    assert!(
+        half_x[0] > 80 && half_x[2] > 80 && half_y[0] > 80 && half_y[2] > 80,
+        "midpoint ellipse samples should blend red and blue: x={half_x:?} y={half_y:?}"
+    );
+    assert!(
+        half_x[0].abs_diff(half_y[0]) <= 4 && half_x[2].abs_diff(half_y[2]) <= 4,
+        "ellipse should progress equally along x/rx and y/ry: x={half_x:?} y={half_y:?}"
+    );
+
+    // Circular closest-side on 200x80 => rx = ry = 40pt ([0.2, 0.5]); x=150 is dx=50 > 40 -> pure blue.
+    let circle = capture(&mut raster, 2, paint_with([0.2, 0.5], None), size);
+    let outside_circle = pixel(&circle, 200, 150, 40);
+    assert!(
+        outside_circle[0] <= 4 && outside_circle[2] >= 250,
+        "circular control should reach end stop at dx=50 > r=40: {outside_circle:?}"
+    );
+
+    // Dense 1% repeating ellipse (`closest-side`, 2 authored stops) + visible border.
+    let dense = capture(
+        &mut raster,
+        3,
+        vec![
+            RectPaint {
+                color: [0, 0, 0, 255],
+                stroke_width: 4.0,
+                stroke_color: [0, 255, 0, 255],
+                gradient: Some(Gradient::Radial {
+                    center: [0.5, 0.5],
+                    radii: [0.5, 0.5],
+                    repeat: Some([0.0, 0.01]),
+                    stops: vec![
+                        ColorStop::srgb(0.0, [255, 0, 0, 255]),
+                        ColorStop::srgb(1.0, [0, 0, 255, 255]),
+                    ],
+                }),
+                shadow: None,
+                box_shadows: [].into(),
+            }
+            .command([0.0, 0.0, 200.0, 80.0], 0.0, None),
+        ],
+        size,
+    );
+    let border_px = pixel(&dense, 200, 1, 40);
+    assert!(
+        border_px[1] >= 200 && border_px[0] <= 10,
+        "expected visible green border with dense repeating ellipse: {border_px:?}"
+    );
+    let mut saw_red_phase = false;
+    let mut saw_blue_phase = false;
+    for y in 12..68 {
+        for x in 105..190 {
+            let px = pixel(&dense, 200, x, y);
+            if px[0] > 160 && px[2] < 100 {
+                saw_red_phase = true;
+            }
+            if px[2] > 160 && px[0] < 100 {
+                saw_blue_phase = true;
+            }
+        }
+    }
+    assert!(
+        saw_red_phase && saw_blue_phase,
+        "dense repeating rings must render both red and blue phases: red={saw_red_phase} blue={saw_blue_phase}"
+    );
+
+    // Repeating farthest-corner (`red 0%, blue 50%`) keeps red->blue transitions in the outer ring (75%).
+    let half_sqrt2 = 0.5 * std::f32::consts::SQRT_2;
+    let outer_ring = capture(
+        &mut raster,
+        4,
+        paint_with([half_sqrt2, half_sqrt2], Some([0.0, 0.5])),
+        size,
+    );
+    let ring_75 = pixel(&outer_ring, 200, 175, 70);
+    assert!(
+        ring_75[0] > 80 && ring_75[2] > 80,
+        "outer repeating ring at 75% should blend red and blue: {ring_75:?}"
+    );
+
+    // Non-repeating `closest-side` ending at 200% puts the closest-side boundary at 50% mix.
+    let over_100 = capture(&mut raster, 5, paint_with([1.0, 1.0], None), size);
+    let edge_x = pixel(&over_100, 200, 199, 40);
+    let edge_y = pixel(&over_100, 200, 100, 79);
+    assert!(
+        edge_x[0] > 80 && edge_x[2] > 80 && edge_y[0] > 80 && edge_y[2] > 80,
+        "stops >100% must still be midway at closest-side boundary: x={edge_x:?} y={edge_y:?}"
+    );
+
+    // Oversized gradient stop count (> MAX_STOPS) must fall back to base fill and border instead of dropping the rect.
+    let too_many_stops = (0..300)
+        .map(|i| ColorStop::srgb(i as f32 / 299.0, [255, 0, 0, 255]))
+        .collect();
+    let fallback = capture(
+        &mut raster,
+        6,
+        vec![
+            RectPaint {
+                color: [0, 255, 0, 255],
+                stroke_width: 4.0,
+                stroke_color: [255, 255, 0, 255],
+                gradient: Some(Gradient::Linear {
+                    start: [0.0, 0.0],
+                    end: [1.0, 0.0],
+                    stops: too_many_stops,
+                }),
+                shadow: None,
+                box_shadows: [].into(),
+            }
+            .command([0.0, 0.0, 200.0, 80.0], 0.0, None),
+        ],
+        size,
+    );
+    let fallback_fill = pixel(&fallback, 200, 100, 40);
+    let fallback_border = pixel(&fallback, 200, 1, 40);
+    assert!(
+        fallback_fill[1] >= 250 && fallback_fill[0] <= 4 && fallback_fill[2] <= 4,
+        "failed gradient packing must preserve base fill: {fallback_fill:?}"
+    );
+    assert!(
+        fallback_border[0] >= 240 && fallback_border[1] >= 240 && fallback_border[2] <= 10,
+        "failed gradient packing must preserve border: {fallback_border:?}"
+    );
+}
+
+#[test]
+fn translucent_gradients_preserve_base_fill_across_zero_and_positive_radius() {
+    use engine::text::MonoShaper;
+    use engine::tree::Tree;
+
+    let Some(mut raster) = headless(FontLibrary::new()) else {
+        return;
+    };
+    let size = PixelSize::new(200, 80);
+    let mut render_over_black_parent = |gradient| {
+        let mut tree = Tree::new(MonoShaper::default());
+        tree.set_viewport(0.0, 0.0, 200.0, 80.0).unwrap();
+        let parent = tree.decorated([0, 0, 0, 255], 0.0).unwrap();
+        tree.set_size(parent, 200.0, 80.0).unwrap();
+        let child = tree.decorated([255, 255, 255, 255], 0.0).unwrap();
+        tree.set_size(child, 200.0, 80.0).unwrap();
+        tree.set_gradient(child, Some(gradient)).unwrap();
+        tree.add_child(parent, child).unwrap();
+        tree.layout().unwrap();
+        tree.record_layers().unwrap();
+        raster
+            .submit_layers(&tree.layer_tree(), 1.0, |_| None)
+            .unwrap();
+        raster.render_rgba(size).unwrap()
+    };
+
+    let stops = vec![
+        ColorStop::srgb(0.0, [255, 0, 0, 255]),
+        ColorStop::srgb(1.0, [0, 0, 255, 128]),
+    ];
+
+    // Zero-radius collapsed path (`closest-side at 0% 50%`) composites in engine::tree::record::pass.
+    let collapsed = render_over_black_parent(Gradient::Radial {
+        center: [0.0, 0.5],
+        radii: [0.0, 0.5],
+        repeat: None,
+        stops: stops.clone(),
+    });
+    // Positive-radius GPU path (`closest-side at 1% 50%`) composites over white fill in compiler + ui.wgsl.
+    let positive = render_over_black_parent(Gradient::Radial {
+        center: [0.01, 0.5],
+        radii: [0.01, 0.5],
+        repeat: None,
+        stops,
+    });
+
+    let collapsed_edge = pixel(&collapsed, 200, 190, 40);
+    let positive_edge = pixel(&positive, 200, 190, 40);
+    assert_eq!(
+        collapsed_edge[3], 255,
+        "collapsed translucent stop over white must remain opaque: {collapsed_edge:?}"
+    );
+    assert_eq!(
+        positive_edge[3], 255,
+        "positive-radius translucent gradient over white must remain opaque: {positive_edge:?}"
+    );
+    assert!(
+        positive_edge[0] > 160 && positive_edge[1] > 160 && positive_edge[2] >= 250,
+        "far edge should show translucent blue over white (not black parent): {positive_edge:?}"
+    );
+    for ch in 0..4 {
+        assert!(
+            collapsed_edge[ch].abs_diff(positive_edge[ch]) <= 2,
+            "zero-radius and positive-radius far-edge color diverged on channel {ch}: collapsed={collapsed_edge:?} positive={positive_edge:?}"
+        );
+    }
+
+    // Two-stop translucent linear gradient over white must bypass inline shortcut and keep white base fill.
+    let linear_translucent = render_over_black_parent(Gradient::Linear {
+        start: [0.0, 0.5],
+        end: [1.0, 0.5],
+        stops: vec![
+            ColorStop::srgb(0.0, [255, 0, 0, 128]),
+            ColorStop::srgb(1.0, [0, 0, 255, 128]),
+        ],
+    });
+    let linear_mid = pixel(&linear_translucent, 200, 100, 40);
+    assert_eq!(
+        linear_mid[3], 255,
+        "translucent linear gradient over opaque white must remain opaque: {linear_mid:?}"
+    );
+    assert!(
+        linear_mid[1] > 150,
+        "expected preserved white base fill to contribute green channel: {linear_mid:?}"
+    );
+}

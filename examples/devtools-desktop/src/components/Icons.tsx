@@ -1,5 +1,4 @@
-import { Canvas } from "@impasto/solid-ui";
-import { Path2D } from "@impasto/solid-renderer";
+import { Canvas, Path2D, type Path } from "impasto";
 import { useTokens } from "../theme/tokens";
 
 const paths = {
@@ -28,7 +27,7 @@ const paths = {
 };
 
 export type Glyph = keyof typeof paths;
-const shapes = new Map<Glyph, Path2D>();
+const shapes = new Map<Glyph, Path>();
 export function Icon(props: { name: Glyph; size?: number; color?: string }) {
   const tokens = useTokens();
   const size = () => props.size ?? 16;

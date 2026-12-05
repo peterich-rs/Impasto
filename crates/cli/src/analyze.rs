@@ -1,4 +1,4 @@
-use crate::{app::App, plugins, toolchain};
+use crate::{app::App, plugins, sync, toolchain};
 use anyhow::{Context as _, Result, bail};
 use std::{
     collections::BTreeMap,
@@ -83,37 +83,25 @@ pub fn framework(tsc: Option<&Path>) -> Result<()> {
 
     let entry = sandbox.path().join("framework.ts");
     let mut imports = String::new();
-    let mut paths = BTreeMap::from([
-        (
-            "solid-js".to_owned(),
-            [packages.join("reactive/src/api.d.ts")],
-        ),
-        (
-            "solid-js/jsx-runtime".to_owned(),
-            [packages.join("solid-renderer/src/jsx.ts")],
-        ),
-    ]);
-    let mut files = vec![
-        entry.clone(),
-        packages.join("reactive/src/modules.d.ts"),
-        packages.join("solid-renderer/src/jsx.ts"),
-        framework.join("crates/testing/src/test.d.ts"),
-        framework.join("crates/bundler/assets.d.ts"),
-    ];
+    let types = sandbox.path().join("types");
+    let mut paths = sync::write_builtin_types(&types)?;
+    let mut files = vec![entry.clone()];
+    files.extend(sync::builtin_type_files(&types, &framework));
     for (name, path) in exports {
         anyhow::ensure!(path.is_file(), "导出 {name} 缺少文件 {}", path.display());
         if native.contains_key(&name) {
             // The native declaration describes the application ABI. Check the fallback source too.
             files.push(path);
         } else {
-            paths.insert(name, [path]);
+            paths.insert(name, serde_json::json!([path]));
         }
     }
-    paths.extend(native.into_iter().map(|(name, path)| (name, [path])));
-    for name in paths
-        .keys()
-        .filter(|name| name.as_str() != "solid-js/jsx-runtime")
-    {
+    paths.extend(
+        native
+            .into_iter()
+            .map(|(name, path)| (name, serde_json::json!([path]))),
+    );
+    for name in paths.keys().filter(|name| !name.ends_with("/*")) {
         writeln!(imports, "import {};", serde_json::to_string(name)?)?;
     }
     fs::write(entry, imports)?;
@@ -121,10 +109,9 @@ pub fn framework(tsc: Option<&Path>) -> Result<()> {
     fs::write(
         &config,
         serde_json::to_vec_pretty(&serde_json::json!({
-            "extends": packages.join("solid-ui/tsconfig.types.json"),
             "compilerOptions": {
                 "target": "ES2022", "module": "ESNext", "moduleResolution": "Bundler",
-                "jsx": "preserve", "jsxImportSource": "solid-js", "allowImportingTsExtensions": true,
+                "jsx": "preserve", "allowImportingTsExtensions": true,
                 "strict": true, "noEmit": true, "noUncheckedSideEffectImports": true,
                 "types": [], "paths": paths,
             },

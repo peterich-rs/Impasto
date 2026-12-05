@@ -1,6 +1,4 @@
-import { createContext, useContext } from "solid-js";
-import type { Palette } from "@impasto/solid-ui";
-
+import { context } from "impasto";
 const dark = {
   canvas: "#0D1014", panel: "#14181F", elevated: "#1C222C", hover: "#232A36", selected: "#1E324D",
   border: "#262D3A", strong: "#364154", primary: "#E6ECF5", secondary: "#9AA6B8", muted: "#8492A6",
@@ -36,20 +34,6 @@ export function palette(brightness: "dark" | "light") {
   return { ...theme, buckets };
 }
 
-export function themeColors(brightness: "dark" | "light"): Partial<Palette> {
-  const colors = brightness === "dark" ? dark : light;
-  return {
-    bg: colors.canvas, background: colors.canvas, onBackground: colors.primary,
-    surface: colors.panel, onSurface: colors.primary,
-    surfaceContainer: colors.elevated, onSurfaceContainer: colors.primary,
-    text: colors.primary, textMuted: colors.secondary,
-    accent: colors.accent, primary: colors.accent, onPrimary: brightness === "dark" ? colors.canvas : colors.panel,
-    primaryContainer: colors.selected, onPrimaryContainer: colors.primary,
-    danger: colors.danger, success: colors.ok, warning: colors.warn, focusRing: colors.accent,
-    outline: colors.strong, outlineVariant: colors.border,
-  };
-}
-
-export const Tokens = createContext(() => palette("dark"));
-export const useTokens = () => useContext(Tokens);
+export const Tokens = context(() => palette("dark"));
+export const useTokens = () => Tokens();
 export const mono = { fontFamily: "Monospace" } as const;

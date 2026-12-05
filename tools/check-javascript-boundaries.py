@@ -61,6 +61,9 @@ def dependencies(package, *features):
 
 
 def main():
+    if api_deps := dependencies("impasto-api"):
+        raise SystemExit(f"impasto-api must remain dependency-free: {sorted(api_deps)}")
+
     host_deps = dependencies("javascript")
     if host_deps:
         raise SystemExit(f"host contracts must stay std-only: {sorted(host_deps)}")
@@ -70,6 +73,19 @@ def main():
         name for name in runtime_deps if name in UI_CRATES or name.startswith(("embedder-", *RASTER_PREFIXES))
     }:
         raise SystemExit(f"standalone JavaScript runtime reaches UI crates: {sorted(forbidden)}")
+
+    if unexpected := dependencies("reactive") - {"rustc-hash"}:
+        raise SystemExit(f"reactive reaches dependencies beyond rustc-hash: {sorted(unexpected)}")
+
+    style_deps = dependencies("style")
+    if forbidden := {
+        name for name in style_deps
+        if name in UI_CRATES | {"shader", "kurbo", "raw-window-handle"}
+        or name.startswith(
+            ("embedder", "rquickjs", "quickjs-jit", "skia", "vello", "metal", *RASTER_PREFIXES)
+        )
+    }:
+        raise SystemExit(f"standalone style reaches VM, renderer or host crates: {sorted(forbidden)}")
 
     engine_deps = dependencies("engine")
     raster_deps = dependencies("raster")
@@ -113,7 +129,7 @@ def main():
             raise SystemExit(f"{name} reaches VM, renderer or host crates: {sorted(forbidden)}")
 
     toolchain_crates = {"bundler", "testing"}
-    runtime_crates = UI_CRATES | {"javascript", "impasto", "impasto-macros"}
+    runtime_crates = UI_CRATES | {"impasto-api", "javascript", "reactive", "style", "impasto", "impasto-macros"}
     for package in sorted(set(crates.values())):
         if package in runtime_crates or package.startswith(("embedder-", "impasto-")):
             if forbidden := dependencies(package) & toolchain_crates:
@@ -124,7 +140,7 @@ def main():
             if match := UI_IMPORT.search(path.read_text()):
                 raise SystemExit(f"{path.relative_to(ROOT)} contains {match[0]}")
 
-    print("JavaScript host, standalone runtime, engine, raster, and plugin dependency boundaries passed.")
+    print("Impasto API, JavaScript host, standalone runtime, reactive, style, engine, raster, embedder, and plugin dependency boundaries passed.")
 
 
 if __name__ == "__main__":

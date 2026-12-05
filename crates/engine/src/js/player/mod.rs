@@ -4,18 +4,18 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::session::{InputEvent, Key, Metrics, ModuleConfig, Session};
+use crate::session::{
+    Brightness, InputEvent, Key, Metrics, ModuleConfig, PlatformSettings, Session,
+};
 use crate::{
     text::{Affinity, Shaper},
     tree::{FocusDirection, NodeId, Rect, Tree},
 };
+use style::tailwind::{ClassEnvironment, Platform, Pointer};
 
 use crate::js::Error;
 
-mod bootstrap;
 mod driver;
-mod environment;
-mod reactive;
 
 mod bridge;
 mod frame;
@@ -57,7 +57,7 @@ struct Inner {
     pub(super) ime: RefCell<ImeSlot>,
     pub(super) text_scale: Cell<f32>,
     pub(super) reduce_motion: Cell<bool>,
-    pub(super) platform: RefCell<crate::session::PlatformSettings>,
+    pub(super) platform: RefCell<PlatformSettings>,
     pub(super) window_metrics: Cell<Metrics>,
     pub(super) window_display: RefCell<crate::session::WindowDisplay>,
     pub(super) settings_frame: Cell<bool>,
@@ -68,32 +68,42 @@ struct Inner {
     pub(super) config: ModuleConfig,
     pub(super) paused: Cell<bool>,
     pub(super) fonts: RefCell<FontBook>,
-    /// Sources passed to `reload` since the last [`Session::take_reloads`].
-    pub(super) reloads: RefCell<Vec<String>>,
     pub(super) prefetches: RefCell<Vec<String>>,
-    pub(super) prefetch_cancels: RefCell<Vec<String>>,
     pub(super) cache_clears: RefCell<Vec<crate::session::ImageCacheScope>>,
     pub(super) marks: FrameMarks,
-    pub(super) static_styles: RefCell<Vec<crate::style::Style>>,
-    pub(super) static_classes: RefCell<Vec<crate::style::StaticClass>>,
-    pub(super) static_templates: RefCell<Vec<Box<[mutation::TemplateNode]>>>,
     pub(super) drivers: RefCell<crate::tree::list::DriverSet>,
     pub(super) driver_frame: Cell<bool>,
     last_pointer: Cell<Option<crate::input::PointerEvent>>,
     active_pointers:
         RefCell<std::collections::HashMap<crate::input::PointerId, crate::input::PointerEvent>>,
-    pub(super) last_pen: Cell<Option<crate::input::PointerEvent>>,
     trace: Cell<bool>,
     counters: Cell<bool>,
     /// Script failures waiting for [`crate::session::Session::take_faults`].
     #[cfg(debug_assertions)]
     pub(super) dev_fonts: RefCell<std::collections::HashMap<String, String>>,
     pub(super) faults: RefCell<Vec<crate::session::ScriptFault>>,
-    /// The reactive graph owns Persistent values and temporary transfer slots.
-    pub(super) graph: reactive::Graph,
     /// Paint bindings drop before the budget so a recorder can refund into it.
     pub(super) canvas: RefCell<CanvasSession>,
     pub(super) canvas_budget: RefCell<crate::canvas::Budget>,
+}
+
+fn class_environment(settings: &PlatformSettings, dark: bool) -> ClassEnvironment {
+    let (platform, pointer) = if cfg!(target_os = "android") {
+        (Platform::Android, Pointer::Coarse)
+    } else if cfg!(target_os = "ios") {
+        (Platform::Ios, Pointer::Coarse)
+    } else if cfg!(target_arch = "wasm32") {
+        (Platform::Web, Pointer::Fine)
+    } else {
+        (Platform::Ios, Pointer::Fine)
+    };
+    ClassEnvironment {
+        dark,
+        reduce_motion: settings.reduce_motion,
+        platform,
+        pointer,
+        terminal: false,
+    }
 }
 
 impl Inner {
@@ -107,17 +117,19 @@ impl Inner {
         log: crate::js::ConsoleLog,
         config: ModuleConfig,
     ) -> Self {
+        let settings = PlatformSettings::default();
+        let mut tree = Tree::new(shaper);
+        tree.set_class_environment(class_environment(
+            &settings,
+            settings.brightness == Brightness::Dark,
+        ));
         Self {
-            tree: RefCell::new({
-                let mut tree = Tree::new(shaper);
-                tree.defer_style_writes();
-                tree
-            }),
+            tree: RefCell::new(tree),
             log: Rc::from(log),
             ime: RefCell::new(ImeSlot::new()),
             text_scale: Cell::new(1.0),
             reduce_motion: Cell::new(false),
-            platform: RefCell::new(crate::session::PlatformSettings::default()),
+            platform: RefCell::new(settings),
             window_metrics: Cell::new(Metrics::new(0.0, 0.0, 1.0)),
             window_display: RefCell::new(crate::session::WindowDisplay::default()),
             settings_frame: Cell::new(false),
@@ -125,25 +137,18 @@ impl Inner {
             config,
             paused: Cell::new(false),
             fonts: RefCell::new(FontBook::new()),
-            reloads: RefCell::new(Vec::new()),
             prefetches: RefCell::new(Vec::new()),
-            prefetch_cancels: RefCell::new(Vec::new()),
             cache_clears: RefCell::new(Vec::new()),
             marks: FrameMarks::default(),
-            static_styles: RefCell::new(Vec::new()),
-            static_classes: RefCell::new(Vec::new()),
-            static_templates: RefCell::new(Vec::new()),
             drivers: RefCell::new(crate::tree::list::DriverSet::new()),
             driver_frame: Cell::new(false),
             last_pointer: Cell::new(None),
             active_pointers: RefCell::default(),
-            last_pen: Cell::new(None),
             trace: Cell::new(std::env::var("IMPASTO_TRACE").as_deref() == Ok("1")),
             counters: Cell::new(false),
             #[cfg(debug_assertions)]
             dev_fonts: RefCell::default(),
             faults: RefCell::new(Vec::new()),
-            graph: reactive::Graph::new(),
             canvas: RefCell::new(CanvasSession::new()),
             canvas_budget: RefCell::new(crate::canvas::Budget::session()),
         }
@@ -174,27 +179,38 @@ impl ImeSlot {
     /// Recomputes the platform keyboard state when the focused editor moved.
     fn sync_editor(&mut self, tree: &mut Tree) {
         static NEXT_CLIENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let target = tree.focused();
-        if target != self.target {
-            self.target = target;
+        let editor = tree
+            .focused()
+            .and_then(|id| tree.editor_snapshot(id).map(|snapshot| (id, snapshot)));
+        let Some((id, (revision, value))) = editor else {
+            self.target = None;
+            self.revision = 0;
+            self.state.client = 0;
+            self.state.ack = 0;
+            self.state.node = None;
+            self.state.text.clear();
+            self.state.selection = 0..0;
+            self.state.composing = None;
+            self.state.autofill = None;
+            self.dirty |= self.shown || self.announced;
+            self.shown = false;
+            return;
+        };
+        if self.target != Some(id) {
+            self.target = Some(id);
             self.revision = 0;
             self.state.client = NEXT_CLIENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.state.ack = 0;
-            self.state.node = target.map(NodeId::to_raw);
+            self.state.node = Some(id.to_raw());
+            self.state.caret = crate::session::ImeState::at_end("").caret;
             self.announced = false;
             self.dirty = self.dirty || self.shown;
         }
-        let Some(id) = target else {
-            return;
-        };
         let autofill = tree.editor_autofill_hint(id);
         if self.state.autofill != autofill {
             self.state.autofill = autofill;
             self.dirty = self.dirty || self.shown;
         }
-        let Some((revision, value)) = tree.editor_snapshot(id) else {
-            return;
-        };
         let (start, end) = value.selection.ordered();
         let caret = tree
             .caret_for(id, value.selection.extent, Affinity::Downstream)
@@ -262,6 +278,7 @@ pub struct JsSession {
     platform_views: Arc<[crate::tree::PlatformViewPlacement]>,
     image_generation: u64,
     script_error: RefCell<Option<String>>,
+    halt_reported: Cell<bool>,
     exit: Cell<bool>,
     /// A failed frame must not schedule another frame by itself.
     suppress_demand: Cell<bool>,
@@ -271,23 +288,9 @@ pub struct JsSession {
     reload_frame: Option<crate::session::FrameOutput>,
     record_failing: bool,
     record_frames: u32,
+    development: bool,
     /// Offset from the host's monotonic clock to the platform event clock.
     gesture_clock_offset_ms: f64,
-}
-
-struct BatchGuard<'a>(&'a reactive::Graph);
-
-impl<'a> BatchGuard<'a> {
-    fn new(graph: &'a reactive::Graph) -> Self {
-        graph.push_batch();
-        Self(graph)
-    }
-}
-
-impl Drop for BatchGuard<'_> {
-    fn drop(&mut self) {
-        self.0.pop_batch_without_flush();
-    }
 }
 
 impl JsSession {
@@ -341,7 +344,7 @@ impl JsSession {
         let development = cfg!(debug_assertions)
             && matches!(&program, ProgramKind::Source(bytes) if bytes.starts_with(b"// impasto:hot/1\n"));
         let vm = JsVm::new(Rc::clone(&inner), app_directory(name), development)?;
-        vm.install(bootstrap::SCENE_JS)?;
+        vm.install()?;
         vm.start(program, name)?;
         sweep_detached(&vm.host);
         Ok(Self {
@@ -351,6 +354,7 @@ impl JsSession {
             platform_views: Arc::default(),
             image_generation: u64::MAX,
             script_error: RefCell::new(None),
+            halt_reported: Cell::new(false),
             exit: Cell::new(false),
             suppress_demand: Cell::new(false),
             ui_work_pending: false,
@@ -359,6 +363,7 @@ impl JsSession {
             reload_frame: None,
             record_failing: false,
             record_frames: 0,
+            development,
             gesture_clock_offset_ms: 0.0,
         })
     }
@@ -367,25 +372,60 @@ impl JsSession {
         self.note_script_error(message);
         self.suppress_demand.set(true);
         let inner = &self.inner;
-        sweep_detached(&self.vm.host);
+        if !self.vm.host.is_halted() {
+            sweep_detached(&self.vm.host);
+        }
         inner.marks.reset();
-        inner.graph.take_update_count();
         crate::session::FrameOutput::unchanged()
     }
 
-    #[cfg(test)]
-    pub(crate) fn picture_writes(&self) -> usize {
-        let inner = &self.inner;
-        inner.tree.borrow().picture_writes()
-    }
-
     #[cfg(all(test, feature = "gallery-tests"))]
-    pub(super) fn test_live_counts(&self) -> (u64, usize) {
+    pub(super) fn test_live_counts(&self) -> (usize, usize) {
         let inner = &self.inner;
         (
-            inner.graph.node_count(),
+            self.vm.host.reactive_slots(),
             inner.tree.borrow().live_node_count(),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_eval(&self, script: &str) -> Result<(), String> {
+        self.vm.host.check_exhausted()?;
+        self.vm.host.with(|ctx| {
+            let result = ctx.eval::<(), _>(script);
+            self.vm.host.finish(&ctx, "test", result)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reactive_slots(&self) -> (usize, usize) {
+        self.vm
+            .host
+            .with(|ctx| javascript::runtime::extension::reactive::slots(&ctx).unwrap_or_default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_collect_garbage(&mut self) -> Result<(), String> {
+        self.vm.host.with(|ctx| {
+            let result = javascript::runtime::extension::reactive::collect_and_compact(&ctx);
+            self.vm.host.finish(&ctx, "GC", result)
+        })?;
+        sweep_detached(&self.vm.host);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_text_spans(&self) -> Vec<crate::scene::TextSpan> {
+        self.inner.tree.borrow().test_text_spans()
+    }
+
+    /// Focus a node by its scene identity and dispatch its focus events.
+    pub fn focus_node(&mut self, node: NodeId) -> bool {
+        if self.script_halted() {
+            return false;
+        }
+        let focused = focus_node(&self.vm.host, node);
+        !self.script_halted() && focused
     }
 
     pub fn semantics(&mut self) -> Option<crate::semantics::SemanticsUpdate> {
@@ -482,16 +522,29 @@ impl JsSession {
     }
 
     fn run_reactive(&mut self) -> Result<(), String> {
-        let inner = &self.inner;
-        if !inner.graph.has_updates() {
-            return Ok(());
-        }
-        let _trace =
-            tracing::trace_span!(target: "impasto::script::solid", "reactive_flush").entered();
         self.vm.host.run_updates()
     }
 
+    fn script_halted(&self) -> bool {
+        if let Err(message) = self.vm.host.check_exhausted() {
+            self.note_script_error(message);
+            return true;
+        }
+        false
+    }
+
     fn note_script_error(&self, message: String) {
+        let message = match self.vm.host.check_exhausted() {
+            Ok(()) => message,
+            Err(message) => {
+                self.vm.host.take_wants_frame();
+                self.inner.settings_frame.set(false);
+                if self.halt_reported.replace(true) {
+                    return;
+                }
+                message
+            }
+        };
         tracing::error!(target: "impasto::script", "{message}");
         *self.script_error.borrow_mut() = Some(message);
     }
@@ -519,6 +572,10 @@ impl JsSession {
     }
 
     fn hold_layout(&mut self, message: String) -> crate::session::FrameOutput {
+        if self.script_halted() {
+            self.inner.marks.reset();
+            return crate::session::FrameOutput::unchanged();
+        }
         tracing::error!(target: "impasto::layout", error = %message, "layout failed");
         self.push_fault("layout", &message);
         self.hold_frame(message)
@@ -551,7 +608,7 @@ impl Session for JsSession {
     fn finish_platform_handoff(&mut self) {
         self.vm.host.runtime.finish_migration(&execution_limits(
             crate::session::ScriptExecution::PlatformUi,
-            false,
+            self.development,
         ));
     }
 
@@ -638,10 +695,6 @@ impl Session for JsSession {
         std::mem::take(&mut *self.inner.prefetches.borrow_mut())
     }
 
-    fn take_image_prefetch_cancels(&mut self) -> Vec<String> {
-        std::mem::take(&mut *self.inner.prefetch_cancels.borrow_mut())
-    }
-
     fn take_image_cache_clears(&mut self) -> Vec<crate::session::ImageCacheScope> {
         std::mem::take(&mut *self.inner.cache_clears.borrow_mut())
     }
@@ -681,12 +734,16 @@ impl Session for JsSession {
             metrics.padding.right,
             metrics.padding.bottom,
         );
+        let keyboard_height = metrics
+            .keyboard_occlusion
+            .map_or(metrics.view_insets.bottom, |rect| rect.h);
+        let _ = tree.set_style_keyboard_height(keyboard_height.max(0.0));
         if metrics.device_pixel_ratio.is_finite() && metrics.device_pixel_ratio > 0.0 {
             let _ = tree.set_pixel_scale(metrics.device_pixel_ratio);
         }
         drop(tree);
         if previous != *metrics
-            && let Err(message) = self.vm.host.apply_window_metrics("input")
+            && let Err(message) = self.vm.host.apply_window_metrics()
         {
             self.note_script_error(message);
         }
@@ -701,7 +758,7 @@ impl Session for JsSession {
             }
             *current = display;
         }
-        if let Err(message) = self.vm.host.apply_window_metrics("windowMetrics") {
+        if let Err(message) = self.vm.host.apply_window_metrics() {
             self.note_script_error(message);
         }
     }
@@ -722,9 +779,8 @@ impl Session for JsSession {
         event: crate::input::PointerEvent,
         history: &[crate::input::PointerSample],
     ) {
-        let inner = &self.inner;
-        if event.pen.is_some() {
-            inner.last_pen.set(Some(event));
+        if self.script_halted() {
+            return;
         }
         use crate::input::Phase;
         if event.phase == Phase::Move {
@@ -807,6 +863,9 @@ impl Session for JsSession {
     }
 
     fn input(&mut self, event: InputEvent) {
+        if self.script_halted() {
+            return;
+        }
         let inner = &self.inner;
         let event = match event {
             InputEvent::ReplaceIme {
@@ -993,6 +1052,129 @@ impl Session for JsSession {
         let Some(id) = inner.tree.borrow().focused() else {
             return;
         };
+        if let Some((read_only, multiline)) = self.vm.host.input_config(id) {
+            use crate::text::Edit;
+            let edit = match &event {
+                InputEvent::Text(text) => Some(Edit::Insert(text.clone())),
+                InputEvent::Paste { plain, .. } => Some(Edit::Paste(plain.clone())),
+                InputEvent::Composing(text) => Some(Edit::Composing(text.clone())),
+                InputEvent::Copy => Some(Edit::Copy),
+                InputEvent::Cut => Some(Edit::Cut),
+                InputEvent::SelectAll => Some(Edit::SelectAll),
+                InputEvent::Edit(edit) => Some(edit.clone()),
+                InputEvent::Key(press) => match (press.key, press.shift) {
+                    (Key::Backspace, _) => Some(Edit::Backspace),
+                    (Key::Delete, _) => Some(Edit::ForwardDelete),
+                    (Key::Left, false) => Some(Edit::Left),
+                    (Key::Left, true) => Some(Edit::ExtendLeft),
+                    (Key::Right, false) => Some(Edit::Right),
+                    (Key::Right, true) => Some(Edit::ExtendRight),
+                    (Key::Up, false) => Some(Edit::Up),
+                    (Key::Up, true) => Some(Edit::ExtendUp),
+                    (Key::Down, false) => Some(Edit::Down),
+                    (Key::Down, true) => Some(Edit::ExtendDown),
+                    (Key::Home, false) => Some(Edit::LineStart),
+                    (Key::Home, true) => Some(Edit::ExtendLineStart),
+                    (Key::End, false) => Some(Edit::LineEnd),
+                    (Key::End, true) => Some(Edit::ExtendLineEnd),
+                    (Key::WordLeft, false) => Some(Edit::WordLeft),
+                    (Key::WordLeft, true) => Some(Edit::ExtendWordLeft),
+                    (Key::WordRight, false) => Some(Edit::WordRight),
+                    (Key::WordRight, true) => Some(Edit::ExtendWordRight),
+                    (Key::Enter, _) if multiline => Some(Edit::Newline),
+                    (Key::Enter, _) => {
+                        let _ = self
+                            .vm
+                            .host
+                            .ime_action(id.to_raw(), crate::session::TextInputAction::Done);
+                        return;
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let InputEvent::Replace {
+                text,
+                start,
+                end,
+                compose_start,
+                compose_end,
+            } = &event
+            {
+                if !read_only {
+                    let edit = Edit::SetValue(crate::text::TextEditingValue {
+                        text: text.clone(),
+                        selection: crate::text::TextSelection {
+                            base: *start,
+                            extent: *end,
+                            affinity: Affinity::Downstream,
+                        },
+                        composing: u32::try_from(*compose_start)
+                            .ok()
+                            .zip(u32::try_from(*compose_end).ok())
+                            .map(|(start, end)| start..end),
+                    });
+                    let value = inner.tree.borrow_mut().text_edit(id, edit);
+                    if let Ok(value) = value {
+                        self.vm.host.notify_native_edit(id, &value.text);
+                    }
+                }
+                return;
+            }
+            if let Some(edit) = edit {
+                let copy = matches!(&edit, Edit::Copy | Edit::Cut);
+                if !read_only
+                    || matches!(
+                        &edit,
+                        Edit::Copy
+                            | Edit::SelectAll
+                            | Edit::Left
+                            | Edit::Right
+                            | Edit::ExtendLeft
+                            | Edit::ExtendRight
+                            | Edit::Up
+                            | Edit::Down
+                            | Edit::ExtendUp
+                            | Edit::ExtendDown
+                            | Edit::LineStart
+                            | Edit::LineEnd
+                            | Edit::ExtendLineStart
+                            | Edit::ExtendLineEnd
+                            | Edit::WordLeft
+                            | Edit::WordRight
+                            | Edit::ExtendWordLeft
+                            | Edit::ExtendWordRight
+                            | Edit::DocumentStart
+                            | Edit::DocumentEnd
+                            | Edit::ExtendDocumentStart
+                            | Edit::ExtendDocumentEnd
+                            | Edit::SetCaret(_)
+                            | Edit::ExtendCaret(_)
+                            | Edit::SetSelection { .. }
+                    )
+                {
+                    let value = inner.tree.borrow_mut().text_edit(id, edit);
+                    if let Ok(value) = value {
+                        if copy {
+                            *inner.clipboard.borrow_mut() =
+                                inner.tree.borrow().text_clipboard(id).ok().flatten();
+                        }
+                        self.vm.host.notify_native_edit(id, &value.text);
+                        let raw_event = match &event {
+                            InputEvent::Text(text) => Some((9, Some(text.as_str()))),
+                            InputEvent::Composing(text) => Some((10, text.as_deref())),
+                            _ => None,
+                        };
+                        if let Some((kind, text)) = raw_event
+                            && let Err(error) = dispatch_input(&self.vm.host, id, kind, text, None)
+                        {
+                            self.note_script_error(error);
+                        }
+                    }
+                }
+                return;
+            }
+        }
         if let InputEvent::Replace {
             text,
             start,
@@ -1059,7 +1241,7 @@ impl Session for JsSession {
         inner.ime.borrow_mut().take()
     }
 
-    fn settings(&mut self, settings: &crate::session::PlatformSettings) {
+    fn settings(&mut self, settings: &PlatformSettings) {
         let inner = &self.inner;
         let previous = inner.platform.borrow().clone();
         let changed = previous != *settings;
@@ -1067,8 +1249,12 @@ impl Session for JsSession {
         inner.text_scale.set(settings.text_scale);
         inner.reduce_motion.set(settings.reduce_motion);
         *inner.platform.borrow_mut() = settings.clone();
-        if scale_changed {
-            let _ = inner.tree.borrow_mut().set_text_scale(settings.text_scale);
+        {
+            let mut tree = inner.tree.borrow_mut();
+            tree.set_class_environment(class_environment(settings, self.vm.host.effective_dark()));
+            if scale_changed {
+                let _ = tree.set_text_scale(settings.text_scale);
+            }
         }
         if !changed {
             return;
@@ -1188,11 +1374,6 @@ impl Session for JsSession {
         inner.tree.borrow_mut().set_autofill_enabled(enabled);
     }
 
-    fn take_reloads(&mut self) -> Vec<String> {
-        let inner = &self.inner;
-        std::mem::take(&mut *inner.reloads.borrow_mut())
-    }
-
     fn take_exit(&mut self) -> bool {
         self.exit.replace(false)
     }
@@ -1221,6 +1402,9 @@ impl Session for JsSession {
         reason = "JavaScript f64 values convert to the existing fixed-width callback record and f32 geometry"
     )]
     fn frame(&mut self, time: crate::session::FrameTime) -> crate::session::FrameOutput {
+        if self.script_halted() {
+            return crate::session::FrameOutput::unchanged();
+        }
         let offset = time.vsync_ms - time.mono_ms;
         if offset.is_finite() {
             self.gesture_clock_offset_ms = offset;
@@ -1322,18 +1506,8 @@ impl Session for JsSession {
             }) {
                 return self.hold_frame(message);
             }
-            measure_script(&inner.marks, &mut job_checkpoints_ms[2], || {
-                let _span = tracing::trace_span!(target: "impasto::script", "motion_end").entered();
-                let ends = inner.tree.borrow_mut().take_motion_end_ids();
-                if let Err(message) = host.timing_ends(&ends) {
-                    self.note_script_error(message);
-                }
-                for (_, id, prop) in ends {
-                    if let Err(message) = host.motion_end(id.to_raw(), prop.script_name()) {
-                        self.note_script_error(message);
-                    }
-                }
-            });
+            // Consume the tree's completion queue even without JavaScript listeners.
+            drop(inner.tree.borrow_mut().take_motion_end_ids());
             // Frame listeners can read the graph updated by input, timers, and rAF.
             {
                 let _trace = tracing::debug_span!(target: "impasto::script", "reactive").entered();
@@ -1395,7 +1569,6 @@ impl Session for JsSession {
             let mut list_ops = 0_u32;
             let driver_events = driver::collect_driver_tick(inner);
             if !driver_events.is_empty() {
-                let batch = BatchGuard::new(&inner.graph);
                 for event in driver_events {
                     let _trace = matches!(event, crate::tree::list::DriverEvent::ListOp { .. })
                         .then(|| {
@@ -1406,7 +1579,6 @@ impl Session for JsSession {
                         self.note_script_error(message);
                     }
                 }
-                drop(batch);
                 if let Err(message) = self.run_reactive() {
                     return self.hold_frame(message);
                 }
@@ -1425,9 +1597,8 @@ impl Session for JsSession {
             };
             let changed_geometry = || layout_epoch() != before_layout;
             let layout_due = || {
-                let changed = changed_geometry();
-                let tree = inner.tree.borrow();
-                tree.has_layout() && host.layout_due(&tree, changed)
+                host.observes_layout()
+                    && layout_epoch().is_some_and(|epoch| Some(epoch) != before_layout)
             };
             let mut sent_layout = false;
             let mut layout_cb_ms = 0.0;
@@ -1685,7 +1856,7 @@ impl Session for JsSession {
                 focus: inner.marks.focus.take(),
                 blur: inner.marks.blur.take(),
                 gestures: inner.marks.gestures.take(),
-                updates: inner.graph.take_update_count(),
+                updates: 0,
                 sets: inner.marks.sets.take(),
                 canvas_record_ms: canvas_stats.record_ms,
                 canvas_prepare_ms: canvas_stats.prepare_ms,
@@ -1827,7 +1998,7 @@ impl Session for JsSession {
         use crate::session::ScriptInvalidation;
 
         let host = Rc::clone(&self.vm.host);
-        if self.inner.paused.get() {
+        if self.script_halted() || self.inner.paused.get() {
             return ScriptInvalidation::Unchanged;
         }
         host.set_clock(mono_ms, false);
@@ -1848,7 +2019,6 @@ impl Session for JsSession {
             || tree
                 .next_gesture_deadline_ms()
                 .is_some_and(|deadline| deadline - self.gesture_clock_offset_ms <= mono_ms as f64)
-            || inner.graph.has_updates()
             || inner.driver_frame.get()
             || inner.settings_frame.get()
             || host.jobs_pending()
@@ -1856,7 +2026,7 @@ impl Session for JsSession {
             || host.has_frame_request()
         {
             ScriptInvalidation::Ui
-        } else if tree.needs_paint() || inner.graph.has_paints() {
+        } else if tree.needs_paint() || self.vm.host.has_paints() {
             ScriptInvalidation::Content
         } else {
             ScriptInvalidation::Unchanged
@@ -1874,6 +2044,10 @@ impl Session for JsSession {
     }
 
     fn wants_frame(&mut self) -> bool {
+        if self.script_halted() {
+            self.ui_work_pending = false;
+            return false;
+        }
         let inner = &self.inner;
         if self.suppress_demand.replace(false) {
             self.ui_work_pending = true;
@@ -1896,7 +2070,7 @@ impl Session for JsSession {
         let soon = self.vm.host.needs_frame();
         let explicit = inner.settings_frame.take() || self.vm.host.take_wants_frame();
         let driver = inner.driver_frame.get();
-        let paints = !inner.paused.get() && inner.graph.has_paints();
+        let paints = !inner.paused.get() && self.vm.host.has_paints();
         self.ui_work_pending =
             explicit || visual || jobs || soon || (!self.prefetching_list && driver) || paints;
         self.ui_work_pending || driver || motion
@@ -1923,7 +2097,7 @@ impl Session for JsSession {
             });
         }
         tree.compositor_eligibility(tracks, |node| host.observes_scroll(node.to_raw()))?;
-        if self.ui_work_pending || inner.paused.get() || inner.graph.has_updates() {
+        if self.ui_work_pending || inner.paused.get() {
             return Err(CompositorBlockReason::PendingUiWork);
         }
         Ok(())
@@ -1937,14 +2111,19 @@ impl Session for JsSession {
     }
 
     fn memory_pressure(&mut self) {
+        if self.script_halted() {
+            return;
+        }
         if let Err(error) = self.vm.host.memory_pressure() {
             self.note_script_error(error);
         }
         if let Err(error) = self.run_reactive() {
             self.note_script_error(error);
         }
-        sweep_detached(&self.vm.host);
-        let _ = self.vm.host.runtime.run_gc();
+        if !self.script_halted() {
+            sweep_detached(&self.vm.host);
+            let _ = self.vm.host.runtime.run_gc();
+        }
     }
 
     fn lifecycle(&mut self, event: crate::session::Lifecycle) {
@@ -2001,13 +2180,18 @@ impl Session for JsSession {
 
     fn io_event(&mut self, event: crate::session::IoEvent) {
         self.vm.deliver_event(event);
+        self.script_halted();
     }
 
     fn io_delivery(&mut self, delivery: crate::session::Delivery) {
         self.vm.deliver_routed(delivery);
+        self.script_halted();
     }
 
     fn next_wake_ms(&mut self) -> Option<f64> {
+        if self.script_halted() {
+            return None;
+        }
         let inner = &self.inner;
         if inner.paused.get() {
             return None;
@@ -2026,7 +2210,7 @@ impl Session for JsSession {
             .min_by(f64::total_cmp)
     }
 
-    fn take_cursor(&mut self) -> Option<crate::style::CursorStyle> {
+    fn take_cursor(&mut self) -> Option<style::Cursor> {
         self.inner.tree.borrow_mut().take_cursor()
     }
 

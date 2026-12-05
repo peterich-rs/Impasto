@@ -11,8 +11,5 @@ min_height = 600
 autosave_name = "impasto.devtools.main"
 
 [dependencies]
-"@impasto/app" = "builtin"
-"@impasto/solid-renderer" = "builtin"
-"@impasto/solid-ui" = "builtin"
 "@impasto/file-system" = "builtin"
 "@impasto/clipboard" = "builtin"

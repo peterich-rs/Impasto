@@ -7,11 +7,7 @@ assets = "assets"
 application_id = "dev.impasto.gallery"
 
 [dependencies]
-"@impasto/app" = "builtin"
 "@impasto/async-storage" = "builtin"
 "@impasto/clipboard" = "builtin"
 "@impasto/devtools" = "builtin"
 "@impasto/linking" = "builtin"
-"@impasto/solid-renderer" = "builtin"
-"@impasto/solid-router" = "builtin"
-"@impasto/solid-ui" = "builtin"

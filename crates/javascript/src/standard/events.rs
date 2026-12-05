@@ -465,7 +465,7 @@ pub(super) fn on_abort<'js>(
         .ok_or(rquickjs::Error::Unknown)
 }
 
-fn abort_signal<'js>(signal: &Object<'js>, reason: Option<Value<'js>>) -> Result<()> {
+pub(crate) fn abort_signal<'js>(signal: &Object<'js>, reason: Option<Value<'js>>) -> Result<()> {
     if abort_reason(signal)?.is_some() {
         return Ok(());
     }
@@ -668,7 +668,7 @@ pub(super) fn target_prototype<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     Class::<Target>::prototype(ctx)?.ok_or(rquickjs::Error::Unknown)
 }
 
-pub(super) fn new_signal<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+pub(crate) fn new_signal<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let prototype = Class::<SignalPrototype>::prototype(ctx)?.ok_or(rquickjs::Error::Unknown)?;
     Ok(Class::instance_proto(
         Target {

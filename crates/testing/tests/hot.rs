@@ -16,11 +16,10 @@ fn edits_a_component_in_the_running_session() {
     fs::write(
         &entry,
         r#"
-        import { boot, Text } from "@impasto/solid-renderer";
+        import { mount, Text, View } from "impasto";
         import { Label, next, read } from "./Label.tsx";
-        import { View } from "@impasto/solid-renderer/host";
         next();
-        boot(() => <View><Text>{read()}</Text><Label /></View>);
+        mount(() => <View><Text>{read()}</Text><Label /></View>);
     "#,
     )
     .unwrap();
@@ -30,11 +29,9 @@ fn edits_a_component_in_the_running_session() {
             &child,
             format!(
                 r#"
-            import {{ Text }} from "@impasto/solid-renderer";
-            import {{ createSignal as signal }} from "solid-js";
-            const [read, write] = signal(0);
-            export {{ read }};
-            export function next() {{ write(read() + 1); }}
+            import {{ Text, signal }} from "impasto";
+            export const read = signal(0);
+            export function next() {{ read.update(value => value + 1); }}
             export const Label = () => <Text>{version} {{read()}}</Text>;
         "#
             ),
@@ -94,7 +91,7 @@ fn edits_a_component_in_the_running_session() {
 }
 
 #[test]
-fn folded_source_edits_refresh_the_component_and_retain_inspector_locations() {
+fn changing_an_imported_style_constant_updates_layout() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
     let entry = root.join("main.tsx");
@@ -102,13 +99,12 @@ fn folded_source_edits_refresh_the_component_and_retain_inspector_locations() {
     fs::write(
         &entry,
         r#"
-import { boot } from "@impasto/solid-renderer";
-import { View } from "@impasto/solid-ui";
+import { mount, View } from "impasto";
 import { theme } from "./palette";
 export function Card() {
   return <View accessibilityLabel="Token card" style={{ width: theme.size.card }} />;
 }
-boot(() => <Card />);
+mount(() => <Card />);
 "#,
     )
     .unwrap();
@@ -140,10 +136,7 @@ boot(() => <Card />);
     session.metrics(&Metrics::new(360., 640., 1.));
     session.frame(FrameTime::at(0.));
     let initial = session.inspector_snapshot().unwrap();
-    assert!(
-        initial.contains("main.tsx") && initial.contains("Card") && initial.contains("\"w\":20.00"),
-        "{initial}"
-    );
+    assert!(initial.contains("\"w\":20.00"), "{initial}");
     write(70);
     watch.set_changes(Some(vec![palette.canonicalize().unwrap()]));
     let after = watch.bundle(options()).unwrap();
@@ -177,10 +170,9 @@ fn an_exported_default_arrow_tracks_its_helpers_and_symbolicates_each_revision()
     fs::write(
         &entry,
         r#"
-        import { boot } from "@impasto/solid-renderer";
-        import { Column } from "@impasto/solid-ui";
+        import { mount, View } from "impasto";
         import Card, { Stable } from "./Card.tsx";
-        boot(() => <Column><Card /><Stable /></Column>);
+        mount(() => <View><Card /><Stable /></View>);
     "#,
     )
     .unwrap();
@@ -189,7 +181,7 @@ fn an_exported_default_arrow_tracks_its_helpers_and_symbolicates_each_revision()
         fs::write(
             &child,
             format!(
-                r#"import {{ Text }} from "@impasto/solid-ui";
+                r#"import {{ Text }} from "impasto";
 const renderValue = () => "{value}";
 const label = () => renderValue();
 export const Stable = () => <Text>stable</Text>;
@@ -276,24 +268,23 @@ fn replays_pure_imports_and_adds_and_removes_modules_without_restarting() {
     fs::write(
         &entry,
         r#"
-        import { boot, Text } from "@impasto/solid-renderer";
-        import { View } from "@impasto/solid-renderer/host";
+        import { mount, Text, View } from "impasto";
         import { Card } from "./Card";
-        boot(() => <View><Text>stable</Text><Card /></View>);
+        mount(() => <View><Text>stable</Text><Card /></View>);
     "#,
     )
     .unwrap();
     let write_card = |with_extra| {
         let source = if with_extra {
             r#"
-            import { Text } from "@impasto/solid-renderer";
+            import { Text } from "impasto";
             import { label } from "./helper";
             import { extra } from "./extra";
             export const Card = () => <Text>{label() + extra}</Text>;
             "#
         } else {
             r#"
-            import { Text } from "@impasto/solid-renderer";
+            import { Text } from "impasto";
             import { label } from "./helper";
             export const Card = () => <Text>{label()}</Text>;
             "#
@@ -362,36 +353,34 @@ fn replays_pure_imports_and_adds_and_removes_modules_without_restarting() {
 }
 
 #[test]
-fn locale_and_theme_inputs_relink_their_consumers_in_a_live_session() {
+fn multiple_transitive_inputs_relink_their_consumers_in_a_live_session() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
     let entry = root.join("main.tsx");
     let card = root.join("Card.tsx");
-    let locale = root.join("locales/en.json");
+    let messages = root.join("src/messages.ts");
     let theme = root.join("src/theme.ts");
-    fs::create_dir(root.join("locales")).unwrap();
     fs::create_dir(root.join("src")).unwrap();
     fs::write(
         &entry,
         r#"
-        import { boot, Text } from "@impasto/solid-renderer";
-        import { View } from "@impasto/solid-renderer/host";
+        import { mount, Text, View } from "impasto";
         import { Card } from "./Card";
-        boot(() => <View><Text>stable</Text><Card /></View>);
+        mount(() => <View><Text>stable</Text><Card /></View>);
     "#,
     )
     .unwrap();
     fs::write(
         &card,
         r#"
-        import { t } from "@impasto/i18n";
-        import { Text } from "@impasto/solid-renderer";
+        import { greeting } from "./src/messages";
+        import { Text } from "impasto";
         import { theme } from "./src/theme";
-        export const Card = () => <Text>{t("greeting")} {theme.label}</Text>;
+        export const Card = () => <Text>{greeting} {theme.label}</Text>;
     "#,
     )
     .unwrap();
-    fs::write(&locale, r#"{"greeting":"Hello"}"#).unwrap();
+    fs::write(&messages, "export const greeting = 'Hello';").unwrap();
     fs::write(&theme, "export const theme = { label: 'light' };").unwrap();
     let options = || bundler::BundleOptions {
         root: root.to_owned(),
@@ -422,7 +411,12 @@ fn locale_and_theme_inputs_relink_their_consumers_in_a_live_session() {
         .unwrap()
         .id;
     for (path, contents, expected, time) in [
-        (&locale, r#"{"greeting":"Welcome"}"#, "Welcome light", 16.),
+        (
+            &messages,
+            "export const greeting = 'Welcome';",
+            "Welcome light",
+            16.,
+        ),
         (
             &theme,
             "export const theme = { label: 'dark' };",

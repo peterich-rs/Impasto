@@ -21,3 +21,49 @@ Parley and Fontique — https://github.com/linebender/parley
 Swash — https://github.com/dfrg/swash
 lyon — https://github.com/nical/lyon
 etagere — https://github.com/nical/etagere
+
+Impasto incorporates and modifies code from longbridge/nsh (Apache-2.0).
+https://github.com/longbridge/nsh
+
+- Reactive graph (crates/reactive).
+- QuickJS reactive and resource bindings and heap allocator (crates/javascript).
+- CSS and Tailwind CSS v4 style engine (crates/style).
+- JSX compiler, class and import passes, and DOM runtime contract (crates/bundler
+  and crates/engine).
+
+The style engine also carries material from the following upstream projects.
+
+Zed GPUI (Apache-2.0) — https://github.com/zed-industries/zed
+Geometry and color primitives. The Apache-2.0 license text is in LICENSE.
+
+Tailwind CSS v4 (MIT) — https://github.com/tailwindlabs/tailwindcss
+Default theme and palette.
+Copyright (c) Tailwind Labs, Inc.
+
+shadcn/ui (MIT) — https://github.com/shadcn-ui/ui
+Theme tokens and CSS variable conventions.
+Copyright (c) 2023 shadcn
+
+color-name (MIT) — https://github.com/colorjs/color-name
+CSS named-color table.
+Copyright (c) 2015 Dmitry Ivanov
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

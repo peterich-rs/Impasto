@@ -435,9 +435,10 @@ mod tests {
         let non_pointer = tree.view()?;
         tree.set_size(non_pointer, 100.0, 100.0)?;
         tree.set_position(non_pointer, true)?;
-        let transparent = crate::style::Style::fragment(vec![crate::style::Declaration::set(
-            crate::style::Property::Opacity(0.0),
-        )])?;
+        let transparent = Some(style::StylePatch::parse([(
+            "opacity",
+            style::StyleValue::Number(0.0),
+        )])?);
         tree.set_inline_style(non_pointer, transparent.clone())?;
         tree.add_child(root, non_pointer)?;
 

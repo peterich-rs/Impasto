@@ -1,13 +1,13 @@
-import { createMemo, createSignal, onCleanup } from "solid-js";
+import { computed, signal, cleanup } from "impasto";
 import * as core from "@app/devtools-core";
 
 export function streamTicks(onError: (error: unknown) => void) {
-  const [tick, setTick] = createSignal<core.TickSummary>();
+  const tick = signal<core.TickSummary | undefined>(undefined);
   const cancel = new AbortController();
   const reader = core.watchTicks(cancel.signal).getReader();
   // The native stream index holds a weak reference. Keep the reader rooted
   // for the lifetime of the workspace, including while read() is pending.
-  onCleanup(() => {
+  cleanup(() => {
     cancel.abort();
     void reader.cancel().catch(() => {});
   });
@@ -16,7 +16,7 @@ export function streamTicks(onError: (error: unknown) => void) {
       while (!cancel.signal.aborted) {
         const update = await reader.read();
         if (update.done) break;
-        setTick(update.value);
+        tick.set(update.value);
       }
     } finally {
       reader.releaseLock();
@@ -25,7 +25,7 @@ export function streamTicks(onError: (error: unknown) => void) {
   void consume().catch(error => { if (!cancel.signal.aborted) onError(error); });
 
   const revision = (key: "framesRev" | "repaintsRev" | "networkRev" | "networkRecordsRev" | "logsRev" | "errorsRev" | "runtimeRev" | "resourcesRev" | "auditsRev" | "sessionRev" | "targetsRev") =>
-    createMemo(() => tick()?.[key] ?? 0);
+    computed(() => tick()?.[key] ?? 0);
   return {
     tick,
     frame: revision("framesRev"),

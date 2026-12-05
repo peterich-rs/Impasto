@@ -954,11 +954,10 @@ mod platform_conflicts {
         let card = tree.sized(60.0, 40.0)?;
         tree.set_inline_style(
             card,
-            crate::style::Style::fragment(vec![crate::style::Declaration::set(
-                crate::style::Property::BackgroundColor(crate::style::PaintColor::Rgba([
-                    255, 0, 0, 255,
-                ])),
-            )])?,
+            Some(style::StylePatch::parse([(
+                "backgroundColor",
+                style::StyleValue::Str("#f00"),
+            )])?),
         )?;
         tree.add_child(root, card)?;
         tree.layout()?;

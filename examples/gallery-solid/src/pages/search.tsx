@@ -1,23 +1,23 @@
-import { createSignal, For, Show } from "solid-js";
-import { Column, Row, Field, Pressable, Role, type FieldController } from "@impasto/solid-ui";
-import type { NodeHandle } from "@impasto/solid-renderer";
-import type { Router } from "@impasto/solid-router";
+import { cleanup, Input, signal, View } from "impasto";
+import { Column, Row, Pressable, Role } from "../ui/index.tsx";
+import { type Router } from "../ui/router.tsx";
 import { loc } from "../copy.ts";
-import { fmtPrice } from "../format.ts";
 import type { Instrument } from "../engine/types.ts";
 import { useBinder } from "../state/quotes-provider.tsx";
-import { inWatchlist, toggleWatch } from "../state/watchlist.ts";
 import { Action, change, code, colors, filling, Glyph, Label, PriceTag, Rule, Section } from "../widgets/stocks/ui.tsx";
+
+import { fmtPrice } from "../format.ts";
+import { inWatchlist, toggleWatch } from "../state/watchlist.ts";
 
 const HOT = ["00700.HK", "AAPL.US", "600519.CN", "NVDA.US", "TSLA.US", "09988.HK"];
 const DEBOUNCE_MS = 200;
 
-export function SearchPage(props: { router: Router }): NodeHandle {
+export function SearchPage(props: { router: Router }) {
   const { engine } = useBinder();
-  const [term, setTerm] = createSignal("");
-  const [query, setQuery] = createSignal("");
+  const term = signal("");
+  const query = signal("");
   let debounce: ReturnType<typeof setTimeout> | undefined;
-  let field: FieldController | null = null;
+  cleanup(() => clearTimeout(debounce));
   const results = () => {
     const text = query().trim().toLowerCase();
     if (text.length === 0) return [] as Instrument[];
@@ -25,32 +25,33 @@ export function SearchPage(props: { router: Router }): NodeHandle {
   };
   const open = (symbol: string) => {
     clearTimeout(debounce);
-    field?.load(symbol);
+    term.set(symbol);
     void props.router.push(`/stock/${symbol}`);
   };
-  return <Column style={[filling, { backgroundColor: colors.bg }]}>
+  return <View class="flex-col" style={[filling, { backgroundColor: colors.bg }]}>
     <Row style={{ minHeight: 52, paddingLeft: 8, paddingRight: 12, alignItems: "center", gap: 8 }}>
       <Glyph name="back" title={loc("返回", "Back")} onClick={() => void props.router.pop()} />
       <Label size={18} weight={600} style={{ flex: 1 }}>{loc("搜索", "Search")}</Label>
     </Row>
     <Rule />
-    <Column style={{ padding: 16, gap: 12, flex: 1, minHeight: 0 }}>
-      <Field placeholder={loc("代码或名称", "Symbol or name")} action="search" accessibilityLabel={loc("搜索", "Search")}
-        controller={(ctl) => { field = ctl; }}
-        onChange={(value) => { clearTimeout(debounce); debounce = setTimeout(() => setQuery(value), DEBOUNCE_MS); }}
-        onSubmit={(value) => { clearTimeout(debounce); setQuery(value); }} />
-      <Show when={query().trim().length === 0} fallback={<For each={results()}>{(instrument) => <HitRow instrument={instrument} engine={engine} onOpen={open} />}</For>}>
+    <View class="flex-col p-4 gap-3 min-h-0 flex-1">
+      <Input class="h-10 rounded-lg px-3" style={{ backgroundColor: colors.raised, color: colors.ink }}
+        value={term()} placeholder={loc("代码或名称", "Symbol or name")} returnKeyType="search"
+        accessibilityLabel={loc("搜索", "Search")}
+        onChange={value => { term.set(value); clearTimeout(debounce); debounce = setTimeout(() => query.set(value), DEBOUNCE_MS); }}
+        onSubmit={() => { clearTimeout(debounce); query.set(term()); }} />
+      <If when={query().trim().length === 0} else={<Each of={results()}>{(instrument) => <HitRow instrument={instrument()} engine={engine} onOpen={open} />}</Each>}>
         <Section title={loc("热门", "Hot")}>
           <Row style={{ gap: 8, flexWrap: "wrap" }}>
-            <For each={HOT}>{(symbol) => <Action label={code(symbol)} onClick={() => open(symbol)} />}</For>
+            <Each of={HOT}>{(symbol) => <Action label={code(symbol())} onClick={() => open(symbol())} />}</Each>
           </Row>
         </Section>
-      </Show>
-      <Show when={query().trim().length > 0 && results().length === 0}>
+      </If>
+      <If when={query().trim().length > 0 && results().length === 0}>
         <Label color={colors.dim} style={{ padding: 16, textAlign: "center" }}>{loc("没有匹配的标的", "No matching symbols")}</Label>
-      </Show>
-    </Column>
-  </Column>;
+      </If>
+    </View>
+  </View>;
 }
 
 function HitRow(props: { instrument: Instrument; engine: ReturnType<typeof useBinder>["engine"]; onOpen: (symbol: string) => void }) {

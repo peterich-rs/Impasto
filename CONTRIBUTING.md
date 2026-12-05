@@ -19,7 +19,7 @@ Run the core checks before opening a pull request:
 just check
 ```
 
-`just check` runs formatting (`fmt-check`), generated style contract verification (`style-check`), crate dependency boundary verification (`boundaries`), `clippy` (excluding `embedder-macos`), workspace tests, Solid framework tests, and JavaScript standard library contract tests.
+`just check` runs formatting (`fmt-check`), native declaration verification (`declarations-check`), crate dependency boundary verification (`boundaries`), `clippy` (excluding `embedder-macos`), workspace tests, headless framework tests, framework TypeScript analysis, and JavaScript standard library contract tests.
 
 Platform and GPU checks not included in `just check`:
 
@@ -64,7 +64,7 @@ Workspace lints are configured in [`Cargo.toml`](Cargo.toml) and [`clippy.toml`]
 
 Do not edit generated outputs directly. Modify the source of truth and regenerate:
 
-- `packages/solid-renderer/src/style.gen.ts` and [`docs/style-utilities.gen.md`](docs/style-utilities.gen.md) → generated from `crates/engine/src/style/` via `just gen` (checked by `just style-check`).
+- Native application declarations come from `crates/engine/src/js/declarations.rs` and `crates/style`. Regenerate with `impasto sync` and run `just declarations-check typecheck`.
 - `.impasto/types/` and `.impasto/plugins-manifest.<platform>.json` → generated via `impasto sync` / `impasto analyze`.
 - JavaScript standard library declarations → verified against `crates/javascript/src/standard/` via `just standard-check`.
 

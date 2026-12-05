@@ -39,22 +39,29 @@ pub(super) fn install<'js>(
                 )?));
             }
             let view = buffer::view(&ctx, input.clone())?;
-            if view.len() > 65_536 {
+            let byte_len = view
+                .as_raw()
+                .ok_or_else(|| Exception::throw_type(&ctx, "Detached typed array"))?
+                .len();
+            if byte_len > 65_536 {
                 return Err(ctx.throw(super::events::named_error(
                     &ctx,
                     "QuotaExceededError",
                     "getRandomValues is limited to 65536 bytes",
                 )?));
             }
-            let mut bytes = vec![0; view.len()];
+            let mut bytes = vec![0; byte_len];
             random
                 .fill(&mut bytes)
                 .map_err(|error| Exception::throw_internal(&ctx, &error.to_string()))?;
             let target = view
                 .as_raw()
                 .ok_or_else(|| Exception::throw_type(&ctx, "Detached typed array"))?;
-            // SAFETY: the view is rooted in this context and its byte span has
-            // this exact length. No JavaScript runs while the pointer is live.
+            if target.len() < bytes.len() {
+                return Err(Exception::throw_type(&ctx, "Detached typed array"));
+            }
+            // SAFETY: the view is rooted in this context and `target.len() >= bytes.len()`.
+            // No JavaScript runs while the pointer is live.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     bytes.as_ptr(),

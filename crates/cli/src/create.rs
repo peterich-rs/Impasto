@@ -6,15 +6,9 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use std::{fmt::Write as _, fs, path::Path};
 
-#[derive(Clone, Copy, clap::ValueEnum)]
-pub enum TemplateKind {
-    Blank,
-    Tabs,
-}
-
 const TSCONFIG: &str = "{\n  \"extends\": \"./.impasto/tsconfig.generated.json\"\n}\n";
 
-pub fn create(name: &str, with_rust: bool, template: TemplateKind) -> Result<()> {
+pub fn create(name: &str, with_rust: bool) -> Result<()> {
     validate_name(name)?;
     let root = Path::new(name);
     if root.exists() {
@@ -24,36 +18,20 @@ pub fn create(name: &str, with_rust: bool, template: TemplateKind) -> Result<()>
     fs::create_dir(root.join("src"))?;
     fs::create_dir(root.join("tests"))?;
     fs::create_dir(root.join("assets"))?;
-    let (component, packages) = match template {
-        TemplateKind::Blank => (
-            include_str!("../templates/app/blank.tsx"),
-            &["@impasto/solid-renderer"][..],
-        ),
-        TemplateKind::Tabs => (
-            include_str!("../templates/app/tabs.tsx"),
-            &[
-                "@impasto/app",
-                "@impasto/solid-renderer",
-                "@impasto/solid-router",
-                "@impasto/solid-ui",
-            ][..],
-        ),
-    };
-    let mut dependencies = String::from("\n[dependencies]\n");
-    for package in packages {
-        writeln!(dependencies, "{package:?} = \"builtin\"")?;
-    }
     fs::write(
         root.join("app.toml"),
         format!(
-            "name = \"{name}\"\nversion = \"0.1.0\"\ntargets = [\"macos\", \"android\", \"ios\"]\n{dependencies}"
+            "name = \"{name}\"\nversion = \"0.1.0\"\ntargets = [\"macos\", \"android\", \"ios\"]\n\n[dependencies]\n"
         ),
     )?;
     fs::write(
         root.join("src/main.tsx"),
         include_str!("../templates/app/main.tsx"),
     )?;
-    fs::write(root.join("src/App.tsx"), component)?;
+    fs::write(
+        root.join("src/App.tsx"),
+        include_str!("../templates/app/blank.tsx"),
+    )?;
     fs::write(
         root.join("tests/app.test.tsx"),
         include_str!("../templates/app/app.test.tsx"),

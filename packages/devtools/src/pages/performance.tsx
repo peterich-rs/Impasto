@@ -1,7 +1,7 @@
-import { View as HostView } from "@impasto/solid-renderer/host";
+import { View, computed, signal, cleanup, Scroll, Text } from "impasto";
+import { Button, Row, useTheme } from "../ui.tsx";
 /** Performance page: frame bars plus the selected frame's phase table. */
-import { createMemo, createSignal, For, onCleanup, Show } from "solid-js";
-import { Button, Row, ScrollArea, Text, useTheme } from "@impasto/solid-ui";
+
 import { frameSnapshot, frames, store, traceResult, type FrameSample } from "../store.ts";
 import { effectiveBudget, frameStageFlags, frameStageMs, summarizeFrames } from "../metrics.ts";
 const BAR_MAX = 96;
@@ -68,19 +68,19 @@ function rowsOf(frame: FrameSample, fallback: number): [string, string][] {
 }
 export function PerformancePage() {
   const theme = useTheme();
-  const [selected, setSelected] = createSignal<number>(-1);
+  const selected = signal<number>(-1);
   store.sampleFrames();
-  const fallbackBudget = createMemo(() => {
+  const fallbackBudget = computed(() => {
     const hz = frameSnapshot()?.refreshRate;
     return hz && Number.isFinite(hz) && hz > 0 ? 1000 / hz : 0;
   });
-  const stats = createMemo(() => {
+  const stats = computed(() => {
     const snapshot = frameSnapshot();
     return summarizeFrames(snapshot?.entries ?? [], fallbackBudget(), snapshot);
   });
-  const chartPeak = createMemo(() => frames().reduce((peak, frame) => Math.max(peak, frameStageMs(frame)), 0.01));
+  const chartPeak = computed(() => frames().reduce((peak, frame) => Math.max(peak, frameStageMs(frame)), 0.01));
   const current = () => frames().find((frame) => frame.seq === selected());
-  const gpu = createMemo(() => {
+  const gpu = computed(() => {
     const frame = current();
     return frame?.gpuStatus === "ready" ? store.gpuTiming(frame.number) : null;
   });
@@ -93,9 +93,9 @@ export function PerformancePage() {
       refreshPending();
     }, 200);
   };
-  onCleanup(() => clearTimeout(poll));
+  cleanup(() => clearTimeout(poll));
   return (
-    <HostView
+    <View
       style={{
         width: "100%",
         height: "100%",
@@ -109,9 +109,9 @@ export function PerformancePage() {
         <Button size="xs" label="刷新快照" onClick={store.sampleFrames} />
         <Button size="xs" label="录制 5 秒并导出 Trace" onClick={() => { void store.recordTrace(); }} />
       </Row>
-      <Show when={traceResult()}>
+      <If when={traceResult()}>
         {(result) => <Text style={{ fontSize: 11, color: theme().color.textMuted }}>{result()}</Text>}
-      </Show>
+      </If>
       <Text
         style={{
           fontSize: 11,
@@ -120,56 +120,56 @@ export function PerformancePage() {
       >
         Hitch {stats().hitchMsPerSec.toFixed(1)} ms/s · 掉帧 {stats().droppedFrames} · {stats().presentRateHz.toFixed(1)}/s · {stats().count} 帧 · 峰值 {stats().peakMs.toFixed(1)} ms
       </Text>
-      <HostView
+      <View
         style={{
           flexDirection: "row",
           gap: 1,
           alignItems: "end",
         }}
       >
-        <For each={frames()}>
+        <Each of={frames()}>
           {(frame) => {
-            const height = () => Math.max(2, Math.round((frameStageMs(frame) / chartPeak()) * BAR_MAX));
+            const height = () => Math.max(2, Math.round((frameStageMs(frame()) / chartPeak()) * BAR_MAX));
             return (
-              <HostView onClick={() => { setSelected(frame.seq); refreshPending(); }} focusable={false}>
-                <HostView
+              <View onClick={() => { selected.set(frame().seq); refreshPending(); }} focusable={false}>
+                <View
                   style={{
-                    backgroundColor: frameStageFlags(frame, fallbackBudget()).any || !frame.presented
+                    backgroundColor: frameStageFlags(frame(), fallbackBudget()).any || !frame().presented
                       ? theme().color.danger
                       : theme().color.success,
                     borderRadius: 1,
                   }}
                 >
-                  <HostView
+                  <View
                     style={{
                       width: 4,
                       height: height(),
                     }}
                   />
-                </HostView>
-              </HostView>
+                </View>
+              </View>
             );
           }}
-        </For>
-      </HostView>
-      <Show when={current()} keyed>
+        </Each>
+      </View>
+      <If when={current()} >
         {(frame) => (
-          <ScrollArea style={{ flex: 1, minHeight: 0 }} contentProps={{ style: { gap: 1 } }}>
-            <Show when={gpu()} keyed>
+          <Scroll style={{ flex: 1, minHeight: 0 }}><View class="gap-[1px]">
+            <If when={gpu()} >
               {(timing) => (
-                <HostView>
-                  <Text style={{ fontSize: 11, color: theme().color.text }}>GPU 区间 {timing.frameSpanUs.toFixed(1)} μs · Pass 合计 {timing.passesSumUs.toFixed(1)} μs</Text>
-                  <For each={timing.passes}>
+                <View>
+                  <Text style={{ fontSize: 11, color: theme().color.text }}>GPU 区间 {timing().frameSpanUs.toFixed(1)} μs · Pass 合计 {timing().passesSumUs.toFixed(1)} μs</Text>
+                  <Each of={timing().passes}>
                     {(pass) => (
                       <Text style={{ fontSize: 10, color: theme().color.text }}>
-                        {pass.kind}{pass.sliceIndex === null ? "" : ` · 切片 ${pass.sliceIndex}`} · {pass.draws} Draw · {pass.durationUs.toFixed(1)} μs
+                        {pass().kind}{pass().sliceIndex === null ? "" : ` · 切片 ${pass().sliceIndex}`} · {pass().draws} Draw · {pass().durationUs.toFixed(1)} μs
                       </Text>
                     )}
-                  </For>
-                </HostView>
+                  </Each>
+                </View>
               )}
-            </Show>
-            <For each={rowsOf(frame, fallbackBudget())}>
+            </If>
+            <Each of={rowsOf(frame(), fallbackBudget())}>
               {(row) => (
                 <Text
                   style={{
@@ -177,13 +177,13 @@ export function PerformancePage() {
                     color: theme().color.text,
                   }}
                 >
-                  {row[0]}: {row[1]}
+                  {row()[0]}: {row()[1]}
                 </Text>
               )}
-            </For>
-          </ScrollArea>
+            </Each>
+          </View></Scroll>
         )}
-      </Show>
-    </HostView>
+      </If>
+    </View>
   );
 }

@@ -6,11 +6,13 @@ publish.workspace = true
 
 [features]
 default = ["runtime"]
-runtime = ["dep:getrandom", "dep:libc", "dep:rquickjs", "dep:url"]
+runtime = ["dep:getrandom", "dep:libc", "dep:reactive", "dep:rquickjs", "dep:rustc-hash", "dep:url"]
 
 [dependencies]
 getrandom = { version = "0.3.4", features = ["std"], optional = true }
 libc = { version = "0.2", optional = true }
+reactive = { workspace = true, optional = true }
+rustc-hash = { version = "2", optional = true }
 rquickjs = { workspace = true, optional = true }
 url = { version = "=2.5.8", optional = true }
 
@@ -25,6 +27,10 @@ serde_json = "1"
 
 [[test]]
 name = "standard_contract"
+required-features = ["runtime"]
+
+[[test]]
+name = "reactive_gc"
 required-features = ["runtime"]
 
 [lints]

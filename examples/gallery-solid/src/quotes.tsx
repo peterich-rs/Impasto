@@ -1,5 +1,6 @@
+import { mount } from "impasto";
 import { enabled as hasDevtools } from "@impasto/devtools/native";
-import { boot } from "@impasto/solid-renderer";
+
 import { getInitialURL } from "@impasto/linking";
 import { wireQuotes } from "./state/quotes-provider.tsx";
 import { createAccount } from "./state/account.ts";
@@ -12,11 +13,17 @@ void loadSettings();
 void loadWatchlist();
 const { engine } = wireQuotes();
 setAccount(createAccount(engine));
-const bootGallery = () => boot(() => <App initial={initialPath(getInitialURL())} />);
+const initial = initialPath(getInitialURL());
 if (hasDevtools()) {
   void import("@impasto/devtools").then(({ installDevtools }) => {
-    installDevtools({ launcher: false });
-  }).catch(error => { console.error(error); }).then(bootGallery);
+    mount(() => {
+      installDevtools({ launcher: false });
+      return <App initial={initial} />;
+    });
+  }).catch(error => {
+    console.error(error);
+    mount(() => <App initial={initial} />);
+  });
 } else {
-  bootGallery();
+  mount(() => <App initial={initial} />);
 }

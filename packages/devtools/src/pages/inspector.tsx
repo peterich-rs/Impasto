@@ -1,14 +1,8 @@
-import { View as HostView } from "@impasto/solid-renderer/host";
+import { View, signal, Scroll, Text, cleanup, onFrame, requestFrame, debug } from "impasto";
+import { Button, Row, useTheme } from "../ui.tsx";
 /** Inspector page: tree snapshot plus pointer probe with breadcrumbs. */
-import { createSignal, For, Show } from "solid-js";
-import { Button, Row, ScrollArea, Text, useTheme } from "@impasto/solid-ui";
-import {
-  scene,
-  onCleanup,
-  onFrame,
-  requestFrame,
-} from "@impasto/solid-renderer";
-import { setHighlights } from "../store.ts";
+
+import { highlights } from "../store.ts";
 import { openSource } from "@impasto/devtools/native";
 type SnapshotNode = {
   id: number;
@@ -46,41 +40,41 @@ function flatten(
 }
 export function InspectorPage() {
   const theme = useTheme();
-  const [rows, setRows] = createSignal<FlatRow[]>([]);
-  const [selected, setSelected] = createSignal<number | null>(null);
-  const [probing, setProbing] = createSignal(false);
-  const [chain, setChain] = createSignal<string>("");
+  const rows = signal<FlatRow[]>([]);
+  const selected = signal<number | null>(null);
+  const probing = signal(false);
+  const chain = signal<string>("");
   let stopProbeFrame: (() => void) | undefined;
   const stopProbe = () => {
     stopProbeFrame?.();
     stopProbeFrame = undefined;
     if (probing()) {
-      scene.debugSetPointerTrace?.(false, false);
-      setProbing(false);
+      debug.setPointerTrace?.(false, false);
+      probing.set(false);
     }
   };
-  onCleanup(stopProbe);
+  cleanup(stopProbe);
   const refresh = () => {
-    const text = scene.debugSnapshot?.(300) ?? "null";
+    const text = debug.snapshot?.(300) ?? "null";
     try {
       const parsed = JSON.parse(text) as {
         root: SnapshotNode | null;
       };
       const out: FlatRow[] = [];
       flatten(parsed.root ?? null, 0, out, 300);
-      setRows(out);
+      rows.set(out);
     } catch {
-      setRows([]);
+      rows.set([]);
     }
   };
   refresh();
   const boxOf = (id: number, color: string) => {
     try {
-      const rect = scene.sceneRect(id);
+      const rect = debug.sceneRect(id);
       if (!rect) {
         return;
       }
-      setHighlights([
+      highlights.set([
         {
           x: rect.x,
           y: rect.y,
@@ -90,15 +84,15 @@ export function InspectorPage() {
         },
       ]);
     } catch {
-      setHighlights([]);
+      highlights.set([]);
     }
   };
   const startProbe = () => {
-    scene.debugSetPointerTrace?.(true, true);
-    setProbing(true);
-    setChain("");
+    debug.setPointerTrace?.(true, true);
+    probing.set(true);
+    chain.set("");
     stopProbeFrame = onFrame(() => {
-      const last = scene.debugLastPointer?.() ?? "null";
+      const last = debug.lastPointer?.() ?? "null";
       if (typeof last !== "string") {
         return;
       }
@@ -109,7 +103,7 @@ export function InspectorPage() {
           phase: string;
         };
         if (parsed.phase === "up") {
-          const probe = scene.debugProbe?.(parsed.x, parsed.y) ?? "{}";
+          const probe = debug.probe?.(parsed.x, parsed.y) ?? "{}";
           const walked = JSON.parse(probe) as {
             chain?: {
               id: number;
@@ -117,7 +111,7 @@ export function InspectorPage() {
             }[];
           };
           const chainNodes = walked.chain ?? [];
-          setChain(chainNodes.map((item) => item.kind).join(" → "));
+          chain.set(chainNodes.map((item) => item.kind).join(" → "));
           const leaf = chainNodes[chainNodes.length - 1];
           if (leaf) {
             boxOf(leaf.id, "#ff3b30");
@@ -134,7 +128,7 @@ export function InspectorPage() {
   const current = () =>
     rows().find((row) => row.node.id === selected()) ?? null;
   return (
-    <HostView
+    <View
       style={{
         width: "100%",
         height: "100%",
@@ -149,7 +143,7 @@ export function InspectorPage() {
         <Button size="xs" label={probing() ? "点屏幕…" : "选点"}
           active={probing()} onClick={() => probing() ? stopProbe() : startProbe()} />
       </Row>
-      <Show when={chain() !== ""}>
+      <If when={chain() !== ""}>
         <Text
           style={{
             fontSize: 10,
@@ -158,26 +152,26 @@ export function InspectorPage() {
         >
           {chain()}
         </Text>
-      </Show>
-      <ScrollArea style={{ flex: 1, minHeight: 0 }} contentProps={{ style: { gap: 1 } }}>
-        <For each={rows().slice(0, 200)}>
+      </If>
+      <Scroll style={{ flex: 1, minHeight: 0 }}><View class="gap-[1px]">
+        <Each of={rows().slice(0, 200)}>
           {(row) => (
-            <HostView
+            <View
               onClick={() => {
-                setSelected(row.node.id);
-                boxOf(row.node.id, "#ff3b30");
+                selected.set(row().node.id);
+                boxOf(row().node.id, "#ff3b30");
               }}
             >
-              <HostView
+              <View
                 style={{
                   backgroundColor:
-                    selected() === row.node.id
+                    selected() === row().node.id
                       ? theme().color.primary
                       : theme().color.surface,
                   borderRadius: 4,
                 }}
               >
-                <HostView
+                <View
                   style={{
                     padding: 4,
                   }}
@@ -186,22 +180,22 @@ export function InspectorPage() {
                     style={{
                       fontSize: 10,
                       color: theme().color.text,
-                      maxLines: 1,
+                      numberOfLines: 1,
                       ellipsis: "…",
                     }}
                   >
-                    {"  ".repeat(row.depth)}
-                    {row.node.kind} {row.node.w.toFixed(0)}×
-                    {row.node.h.toFixed(0)}
-                    {row.node.text !== undefined ? ` "${row.node.text}"` : ""}
+                    {"  ".repeat(row().depth)}
+                    {row().node.kind} {row().node.w.toFixed(0)}×
+                    {row().node.h.toFixed(0)}
+                    {row().node.text !== undefined ? ` "${row().node.text}"` : ""}
                   </Text>
-                </HostView>
-              </HostView>
-            </HostView>
+                </View>
+              </View>
+            </View>
           )}
-        </For>
-      </ScrollArea>
-      <Show when={current() !== null}>
+        </Each>
+      </View></Scroll>
+      <If when={current() !== null}>
         <Text
           style={{
             fontSize: 9,
@@ -212,17 +206,17 @@ export function InspectorPage() {
           {current()!.node.y.toFixed(0)}) ·{" "}
           {current()!.node.focusable ? "focusable" : "not focusable"}
         </Text>
-      </Show>
-      <Show when={current()?.node.source}>
-        <HostView focusable onClick={() => {
+      </If>
+      <If when={current()?.node.source}>
+        <View focusable onClick={() => {
           const source = current()?.node.source;
           if (source) openSource(source.path, source.line, source.column);
         }}>
           <Text style={{ fontSize: 10, color: theme().color.primary }}>
             {current()!.node.source!.path}:{current()!.node.source!.line}:{current()!.node.source!.column}
           </Text>
-        </HostView>
-      </Show>
-    </HostView>
+        </View>
+      </If>
+    </View>
   );
 }

@@ -105,6 +105,9 @@ impl Tree {
                     changed
                 }
             };
+            if text_changed {
+                text.update_mask();
+            }
             let cleared_runs = !text.spans.is_empty() || !text.links.is_empty();
             if cleared_runs {
                 text.spans = Arc::from([]);
@@ -533,6 +536,7 @@ impl Tree {
                     })
             }
         }
+        let prior_selection = editor.value().selection;
         let mut query = Query { tree: self, id };
         editor.apply_in(edit, &lines, &mut query);
         let value = editor.value().clone();
@@ -542,13 +546,31 @@ impl Tree {
             text.editor = Some(editor);
             if changed {
                 text.utf8 = Arc::from(value.text.as_str());
+                text.update_mask();
             }
             changed
         };
         if changed {
             self.touch_measure(id)?;
         }
+        if changed || value.selection != prior_selection {
+            self.mark_semantics_text(id);
+        }
         Ok(value)
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn set_input_presentation(
+        &mut self,
+        id: NodeId,
+        placeholder: Arc<str>,
+        secure: bool,
+    ) -> Result<(), Error> {
+        let text = self.node_mut(id)?.text_mut().ok_or(Error::NotText)?;
+        if text.set_input_presentation(placeholder, secure) {
+            self.touch_measure(id)?;
+        }
+        Ok(())
     }
 
     /// Revision and value of the editor on `id`.
@@ -826,7 +848,7 @@ impl Tree {
         let node = live_node(&self.slots, id)?;
         let text = node.text().ok_or(Error::NotText)?;
         let mut key = crate::text::metrics_key(
-            Arc::clone(&text.utf8),
+            Arc::clone(text.display_text()),
             Arc::clone(&text.style),
             text.spans.as_ref(),
             text.font_size * self.text_scale,

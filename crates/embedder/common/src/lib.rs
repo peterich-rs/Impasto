@@ -143,7 +143,7 @@ pub trait Services: Send {
         false
     }
     /// Applies a pointer cursor. Hosts without a desktop pointer may ignore it.
-    fn set_cursor(&self, _cursor: engine::style::CursorStyle) {}
+    fn set_cursor(&self, _cursor: engine::style::Cursor) {}
     fn window_session(&self) -> WindowSession {
         WindowSession::default()
     }

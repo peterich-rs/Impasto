@@ -1,5 +1,6 @@
+import { type CanvasRenderingContext2D } from "impasto";
 import { assert } from "impasto:test";
-import type { CanvasRenderingContext2D } from "@impasto/solid-renderer";
+
 import type { Bar } from "../src/engine/types.ts";
 
 import { buildChartGeometry, paintChart, resolveSelection } from "../src/widgets/stocks/chart-model.ts";

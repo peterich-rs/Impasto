@@ -38,10 +38,14 @@ pub(super) fn emit_rect(
         return;
     }
     let mut color = fill.unwrap_or([0, 0, 0, 0]);
+    let mut has_fill = fill.is_some();
     let gradient = match gradient.as_ref().map(prepared_gradient) {
         Some(PreparedGradient::Paint(gradient)) => Some(gradient),
         Some(PreparedGradient::Solid(stop)) => {
-            color = stop;
+            if stop[3] > 0 {
+                color = composite_srgb_over(stop, color);
+                has_fill = true;
+            }
             None
         }
         None | Some(PreparedGradient::Drop) => None,
@@ -63,8 +67,7 @@ pub(super) fn emit_rect(
         );
         return;
     }
-    let has_body =
-        fill.is_some() || gradient.is_some() || shadow.is_some() || !box_shadows.is_empty();
+    let has_body = has_fill || gradient.is_some() || shadow.is_some() || !box_shadows.is_empty();
     if has_body {
         commands.push(
             SceneRectPaint {
@@ -86,6 +89,63 @@ pub(super) fn emit_rect(
             borders,
         });
     }
+}
+
+fn srgb_to_linear(channel: u8) -> f32 {
+    let s = f32::from(channel) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(linear: f32) -> u8 {
+    let linear = linear.clamp(0.0, 1.0);
+    let s = if linear <= 0.0031308 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped sRGB channel in [0, 255]"
+    )]
+    {
+        (s * 255.0).round().clamp(0.0, 255.0) as u8
+    }
+}
+
+fn composite_srgb_over(src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+    if src[3] == 255 || dst[3] == 0 {
+        return src;
+    }
+    if src[3] == 0 {
+        return dst;
+    }
+    let sa = f32::from(src[3]) / 255.0;
+    let da = f32::from(dst[3]) / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 0.0 {
+        return [0; 4];
+    }
+    let mix_channel = |s: u8, d: u8| {
+        let premul = srgb_to_linear(s) * sa + srgb_to_linear(d) * da * (1.0 - sa);
+        linear_to_srgb(premul / out_a)
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped sRGB alpha in [0, 255]"
+    )]
+    let a_byte = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+    [
+        mix_channel(src[0], dst[0]),
+        mix_channel(src[1], dst[1]),
+        mix_channel(src[2], dst[2]),
+        a_byte,
+    ]
 }
 
 pub(super) fn emit_outline(commands: &mut Vec<Command>, node: &Node, x: f32, y: f32) {
@@ -133,7 +193,7 @@ pub(super) fn emit_text(
     let Some(text) = node.text() else {
         return;
     };
-    if text.utf8.is_empty() {
+    if text.display_text().is_empty() {
         return;
     }
     let clip_overflow = text.style.overflow == crate::scene::TextOverflow::Clip

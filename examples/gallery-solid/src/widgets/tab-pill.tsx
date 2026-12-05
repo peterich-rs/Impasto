@@ -1,8 +1,6 @@
-import { createMemo, For } from "solid-js";
-import { Text, type NodeHandle } from "@impasto/solid-renderer";
-import { View } from "@impasto/solid-ui";
-import { Tabs } from "@impasto/solid-ui/primitives";
-import type { Router } from "@impasto/solid-router";
+import { computed, Text, type Node, View } from "impasto";
+import { Tabs } from "../ui/index.tsx";
+import { type Router } from "../ui/router.tsx";
 import { loc } from "../copy.ts";
 import { colors } from "./stocks/theme.ts";
 import { Icon, type IconName } from "./stocks/icons.tsx";
@@ -22,9 +20,9 @@ const TABS: readonly Tab[] = [
  * Floating route capsule. Tab selection restores the branch stack without a slide.
  * Hidden while a page is pushed on top so detail screens own the full height.
  */
-export function TabPill(props: { router: Router }): NodeHandle {
+export function TabPill(props: { router: Router }) {
   const top = () => props.router.stack().at(-1);
-  const active = createMemo(() => {
+  const active = computed(() => {
     const path = top()?.path ?? "";
     return TABS.find((tab) => path === `/${tab.key}`) ?? null;
   });
@@ -56,15 +54,15 @@ export function TabPill(props: { router: Router }): NodeHandle {
           backgroundColor: colors.bar,
           borderWidth: 1,
           borderColor: colors.line,
-          shadow: { color: "#000000A0", elevation: 6 },
+          boxShadow: "0 4 8 #000000A0",
         }}
       >
-        <For each={TABS}>
+        <Each of={TABS}>
           {(tab) => (
             <Tabs.Trigger
-              group
-              value={tab.key}
-              accessibilityLabel={tab.label}
+              selectedStyle={{ backgroundColor: colors.raised }}
+              value={tab().key}
+              accessibilityLabel={tab().label}
               style={{
                 flexDirection: "row",
                 alignItems: "center",
@@ -74,25 +72,24 @@ export function TabPill(props: { router: Router }): NodeHandle {
                 paddingRight: 14,
                 borderRadius: 22,
                 backgroundColor: "transparent",
-                _selected: { backgroundColor: colors.raised },
+
               }}
             >
-              <View style={{ opacity: 0.6, _groupSelected: { opacity: 1 } }}>
-                <Icon name={tab.icon} size={18} />
+              <View style={{ opacity: active()?.key === tab().key ? 1 : 0.6 }}>
+                <Icon name={tab().icon} size={18} />
               </View>
               <Text
                 style={{
                   fontSize: 14,
                   fontWeight: 600,
-                  color: colors.dim,
-                  _groupSelected: { color: colors.ink },
+                  color: active()?.key === tab().key ? colors.ink : colors.dim,
                 }}
               >
-                {tab.label}
+                {tab().label}
               </Text>
             </Tabs.Trigger>
           )}
-        </For>
+        </Each>
       </Tabs.List>
     </Tabs.Root>
   );

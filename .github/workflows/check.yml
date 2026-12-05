@@ -42,9 +42,9 @@ jobs:
         run: just fmt-check
       - name: dependency and architecture boundaries
         run: just boundaries
-      - name: generated style contracts
-        run: just style-check
-      - name: clippy
+      - name: generated runtime declarations
+        run: just declarations-check
+      - name: Clippy for workspace and Gallery tests
         run: just clippy
 
   test-linux:
@@ -84,7 +84,7 @@ jobs:
           fi
           export VK_DRIVER_FILES="${icds[0]}"
           cargo test --locked -p raster -- --test-threads=1
-          cargo test --locked -p testing --features headless-gpu -- workflow_studio::gpu_tests:: --test-threads=1
+          cargo test --locked -p testing --features headless-gpu -- gallery_gpu::gpu_tests:: --test-threads=1
       - name: Upload raster golden differences
         if: failure()
         uses: actions/upload-artifact@v4

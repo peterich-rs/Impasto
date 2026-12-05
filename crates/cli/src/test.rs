@@ -101,7 +101,12 @@ fn entries(root: &Path, app: Option<&App>, single: Option<&Path>) -> Result<Vec<
             entries.push(app.entry.clone());
         }
     } else {
-        collect(&root.join("packages"), &mut entries)?;
+        for package in fs::read_dir(root.join("packages"))? {
+            let package = package?;
+            if package.file_type()?.is_dir() {
+                collect(&package.path(), &mut entries)?;
+            }
+        }
     }
     entries.sort();
     Ok(entries)

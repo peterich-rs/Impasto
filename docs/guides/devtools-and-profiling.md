@@ -20,6 +20,10 @@ impasto devtools --attach <PID|android:<serial>|ios:<UDID>>
 
 You can also pass `IMPASTO_DEVTOOLS_PORT` and a 32–128 char hex `IMPASTO_DEVTOOLS_TOKEN` manually when launching a debug build (release builds omit the DevTools listener unless built with the `embedder/devtools-server` feature).
 
+## In-app inspector
+
+Add `@impasto/devtools` as a built-in dependency in `app.toml`. Call `installDevtools()` from your app's `mount` callback on hosts with DevTools enabled. The launcher opens the console, network and performance pages, view inspector, and layout diagnostics. The Gallery uses `launcher: false` and opens the inspector from Settings. Run `just solid` for the in-app tests and `just devtools-desktop` for the macOS workbench checks.
+
 ## Telemetry Architecture
 
 ```mermaid
@@ -56,7 +60,7 @@ IMPASTO_TRACE=/tmp/impasto-trace.pftrace just host
 ```
 
 Optional flags:
-- `IMPASTO_TRACE_DETAIL=detailed`: include `TRACE`-level spans, Solid component/reactive flushes, `performance.mark`/`measure` user markers, and ~1 ms QuickJS checkpoint module stacks.
+- `IMPASTO_TRACE_DETAIL=detailed`: include `TRACE`-level spans, component and reactive flushes, `performance.mark`/`measure` user markers, and ~1 ms QuickJS checkpoint module stacks.
 - `IMPASTO_TRACE_GPU=0`: disable GPU timestamp queries during capture.
 
 Output paths must end in `.pftrace` and can be opened directly in [ui.perfetto.dev](https://ui.perfetto.dev) or exported from the DevTools Capture view. For release builds, remap QuickJS stacks to TSX source positions with:

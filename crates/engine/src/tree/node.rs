@@ -296,6 +296,9 @@ pub(super) enum Content {
 
 pub(super) struct TextPayload {
     pub(super) utf8: Arc<str>,
+    placeholder: Arc<str>,
+    secure: bool,
+    masked: Arc<str>,
     pub(super) font_size: f32,
     pub(super) color: [u8; 4],
     /// Paragraph constraint passed to [`crate::text::Shaper::metrics`] for this layout.
@@ -325,9 +328,43 @@ pub(super) struct PaintedForeground {
 }
 
 impl TextPayload {
+    pub(super) fn display_text(&self) -> &Arc<str> {
+        if self.utf8.is_empty() {
+            &self.placeholder
+        } else if self.secure {
+            &self.masked
+        } else {
+            &self.utf8
+        }
+    }
+
+    pub(super) fn update_mask(&mut self) {
+        if self.secure {
+            let len = self.utf8.encode_utf16().count();
+            self.masked = Arc::from("•".repeat(len));
+        }
+    }
+
+    #[cfg(feature = "js")]
+    pub(super) fn set_input_presentation(&mut self, placeholder: Arc<str>, secure: bool) -> bool {
+        if self.placeholder == placeholder && self.secure == secure {
+            return false;
+        }
+        self.placeholder = placeholder;
+        self.secure = secure;
+        if !secure {
+            self.masked = Arc::from("");
+        }
+        self.update_mask();
+        true
+    }
+
     pub(super) fn new(utf8: impl Into<Arc<str>>, font_size: f32, color: [u8; 4]) -> Self {
         Self {
             utf8: utf8.into(),
+            placeholder: Arc::from(""),
+            secure: false,
+            masked: Arc::from(""),
             font_size,
             color,
             max_width: Cell::new(0.0),
@@ -552,7 +589,7 @@ impl TransformGeom {
 
 pub(super) struct Node {
     pub(super) state: super::NodeState,
-    pub(super) pointer_events: crate::style::PointerEvents,
+    pub(super) pointer_events: style::PointerEvents,
     pub(super) kind: Kind,
     pub(super) layout_flags: LayoutFlags,
     pub(super) paint_flags: PaintFlags,

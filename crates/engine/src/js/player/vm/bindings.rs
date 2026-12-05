@@ -4,10 +4,20 @@ use super::*;
 
 mod scene;
 
-use crate::style::codec::Value as StyleValue;
-use crate::style::{StyleOrigin, StyleSourceId, StyleSurface, codec};
 use crate::tree::{DragClaim, NodeId};
 use rquickjs::{Array, Coerced, FromJs, function::Rest};
+
+pub(super) const POINTER_ENTER: i32 = 75;
+pub(super) const POINTER_LEAVE: i32 = 76;
+pub(super) const INPUT_UPDATE: i32 = 80;
+
+pub(super) fn pointer_alias(kind: i32) -> Option<i32> {
+    match kind {
+        11 => Some(POINTER_ENTER),
+        12 => Some(POINTER_LEAVE),
+        _ => None,
+    }
+}
 
 pub(super) const GESTURES: &[(&str, i32)] = &[
     ("onClick", 0),
@@ -22,14 +32,16 @@ pub(super) const GESTURES: &[(&str, i32)] = &[
     ("onText", 9),
     ("onComposing", 10),
     ("onHover", 11),
-    ("onPointerEnter", 11),
-    ("onPointerLeave", 12),
+    ("onPointerEnter", POINTER_ENTER),
+    ("onPointerLeave", POINTER_LEAVE),
     ("onPointerDown", 24),
     ("onPointerMove", 25),
     ("onPointerUp", 26),
     ("onPointerCancel", 27),
     ("onKeyDown", 28),
     ("onClickCapture", 32),
+    ("onPointerEnterCapture", 43),
+    ("onPointerLeaveCapture", 44),
     ("onSecondaryClickCapture", 46),
     ("onWheelCapture", 45),
     ("onPointerDownCapture", 56),
@@ -43,6 +55,7 @@ pub(super) const GESTURES: &[(&str, i32)] = &[
     ("onSecondaryClick", 14),
     ("onScroll", 15),
     ("onTextReplaced", 16),
+    ("inputUpdate", INPUT_UPDATE),
     ("onLink", 17),
     ("onLongPress", 18),
     ("onDoubleTap", 19),
@@ -53,100 +66,6 @@ pub(super) const GESTURES: &[(&str, i32)] = &[
     ("onRotate", 30),
     ("onImeAction", 31),
 ];
-const CORE_NAMES: &[&str] = &[
-    "_insertNode",
-    "_reconcileRange",
-    "_createTextNode",
-    "remove",
-    "detach",
-    "discard",
-    "reparentChildren",
-    "setText",
-    "_commitMutations",
-    "setTextRuns",
-    "setImage",
-    "observeImage",
-    "prefetchImage",
-    "cancelImagePrefetch",
-    "clearImageCache",
-    "setStyleSurface",
-    "setFocusable",
-    "setPointerCapture",
-    "releasePointerCapture",
-    "setRepaintBoundary",
-    "setTransitionSnapshot",
-    "setColorFilter",
-    "setBackdropMaterial",
-    "setDragClaim",
-    "setTextLimit",
-    "setScrollOffset",
-    "setScrollChain",
-    "_reactiveCall",
-    "setStyleEnvironment",
-    "setNodeStyleEnvironment",
-    "createStyleSource",
-    "setStyleSource",
-    "removeStyleSource",
-    "setClass",
-    "setStyle",
-    "patchStyle",
-    "clearStyle",
-    "setComponentStyle",
-    "onScrollState",
-    "onScrollThreshold",
-    "addScrollThreshold",
-    "removeScrollThreshold",
-    "bindScrollProp",
-    "bindBackProgressOpacity",
-    "unbindScrollProp",
-    "requestFrame",
-    "onFrame",
-    "onLayout",
-    "onRectChanges",
-    "onMemoryPressure",
-    "onBack",
-    "offBack",
-    "onBackGesture",
-    "setBackEnabled",
-    "setSemanticsHidden",
-    "onMotionEnd",
-    "offMotionEnd",
-    "onShortcut",
-    "bindKeymap",
-    "unbindKeymap",
-    "activate",
-    "setListenerErrorPolicy",
-    "log",
-    "debugLayoutIssues",
-    "debugSnapshot",
-    "debugProbe",
-    "debugLastPointer",
-    "debugSetScan",
-    "debugSetPointerTrace",
-    "debugSetOwned",
-    "debugSetSource",
-    "debugMemory",
-    "settings",
-    "onSettings",
-    "offSettings",
-    "windowMetrics",
-    "penSample",
-    "onWindowMetrics",
-    "offWindowMetrics",
-    "onFocusChange",
-    "offFocusChange",
-    "listDriver",
-    "scrollController",
-    "onDriver",
-];
-pub(super) fn names() -> impl Iterator<Item = &'static str> {
-    CORE_NAMES
-        .iter()
-        .chain(scene::NAMES)
-        .copied()
-        .chain(GESTURES.iter().map(|&(name, _)| name))
-}
-
 pub(super) fn value<'js>(ctx: &Ctx<'js>, args: &[Value<'js>], index: usize) -> Value<'js> {
     args.get(index)
         .cloned()
@@ -213,6 +132,30 @@ pub(super) fn apply(host: &Host, ctx: &Ctx<'_>, mutation: Mutation) -> rquickjs:
 type NativeCall =
     for<'js> fn(&Host, &Ctx<'js>, &str, &[Value<'js>]) -> rquickjs::Result<Value<'js>>;
 
+fn dispatch_call<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    name: &str,
+    args: &[Value<'js>],
+    call: NativeCall,
+) -> rquickjs::Result<Value<'js>> {
+    super::super::frame::bump(&host.inner().marks.ffi_calls);
+    canvas::check_side_effect(host, ctx)?;
+    call(host, ctx, name, args)
+}
+
+pub(super) fn dispatch<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    name: &str,
+    args: &[Value<'js>],
+) -> rquickjs::Result<Value<'js>> {
+    if scene::NAMES.contains(&name) {
+        return dispatch_call(host, ctx, name, args, scene::call);
+    }
+    dispatch_call(host, ctx, name, args, native)
+}
+
 fn bind<'js>(
     ctx: &Ctx<'js>,
     object: &Object<'js>,
@@ -221,33 +164,21 @@ fn bind<'js>(
 ) -> rquickjs::Result<()> {
     let function = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
         let host = host_from_ctx(&ctx)?;
-        host.with_current(&ctx, || {
-            super::super::frame::bump(&host.inner().marks.ffi_calls);
-            canvas::check_side_effect(&host, &ctx)?;
-            call(&host, &ctx, name, &args.0)
-        })
+        host.with_current(&ctx, || dispatch_call(&host, &ctx, name, &args.0, call))
     })?;
     function.set_name(name)?;
     object.set(name, function)
 }
 
 pub(super) fn install<'js>(host: &Host, ctx: &Ctx<'js>) -> rquickjs::Result<()> {
-    let core = Object::new(ctx.clone())?;
-    for (names, call) in [
-        (CORE_NAMES, native as NativeCall),
-        (scene::NAMES, scene::call),
-    ] {
-        for &name in names {
-            bind(ctx, &core, name, call)?;
-        }
+    let bind_intrinsic = Function::prototype(ctx.clone()).get::<_, Function>("bind")?;
+    let globals = ctx.globals();
+    let string = globals.get::<_, Function>("String")?;
+    {
+        let mut refs = host.refs.borrow_mut();
+        refs.bind = Some(Persistent::save(ctx, bind_intrinsic));
+        refs.string = Some(Persistent::save(ctx, string));
     }
-    for &(name, _) in GESTURES {
-        bind(ctx, &core, name, native)?;
-    }
-    scene::install_node_check(ctx, &core)?;
-    canvas::install_exports(ctx, &core)?;
-    host.refs.borrow_mut().scene = Some(Persistent::save(ctx, core.clone().into_value()));
-    ctx.globals().set("__scene", core)?;
     let weak = host.downgrade();
     host.runtime.install_standard_bindings(ctx, move || {
         if let Some(host) = weak.upgrade() {
@@ -268,7 +199,6 @@ pub(super) fn install<'js>(host: &Host, ctx: &Ctx<'js>) -> rquickjs::Result<()> 
         Some(Arc::clone(&config.settle)),
         config.post_delivery.clone(),
     )?;
-    rquickjs::Module::declare_def::<modules::GraphModule, _>(ctx.clone(), "#reactive")?;
     Ok(())
 }
 
@@ -279,89 +209,6 @@ fn saved_function<'js>(ctx: &Ctx<'js>, args: &[Value<'js>], i: usize) -> rquickj
     }
     Ok(Persistent::save(ctx, value))
 }
-pub(super) fn style_snapshot<'js>(
-    host: &Host,
-    ctx: &Ctx<'js>,
-    id: NodeId,
-    origin: StyleOrigin,
-    replace: bool,
-    value: Value<'js>,
-) -> rquickjs::Result<()> {
-    let decoded = decode_style(ctx, value, 0, &mut 0)?;
-    let style = codec::from_value(&decoded).map_err(|error| type_error(ctx, &error.to_string()))?;
-    apply(
-        host,
-        ctx,
-        Mutation::StyleSnapshot {
-            id,
-            origin,
-            replace,
-            style,
-        },
-    )?;
-    Ok(())
-}
-
-pub(super) fn class_snapshot<'js>(
-    host: &Host,
-    ctx: &Ctx<'js>,
-    id: NodeId,
-    list: bool,
-    value: Value<'js>,
-) -> rquickjs::Result<()> {
-    let value = decode_style(ctx, value, 0, &mut 0)?;
-    let mutation = mutation::class_snapshot(id, list, value)
-        .map_err(|_| type_error(ctx, "invalid class declaration"))?;
-    apply(host, ctx, mutation)?;
-    Ok(())
-}
-
-pub(super) fn decode_style<'js>(
-    ctx: &Ctx<'js>,
-    value: Value<'js>,
-    depth: usize,
-    count: &mut usize,
-) -> rquickjs::Result<StyleValue> {
-    if depth > 64 || *count >= 65536 {
-        return Err(rquickjs::Exception::throw_range(
-            ctx,
-            "style value is too large",
-        ));
-    }
-    *count += 1;
-    Ok(if value.is_undefined() {
-        StyleValue::Undefined
-    } else if value.is_null() {
-        StyleValue::Null
-    } else if let Some(n) = value.as_number() {
-        StyleValue::Number(n)
-    } else if let Some(b) = value.as_bool() {
-        StyleValue::Bool(b)
-    } else if let Some(s) = value.as_string() {
-        StyleValue::String(s.to_string()?)
-    } else if let Some(array) = value.as_array() {
-        if array.len() > 65536 {
-            return Err(type_error(ctx, "style value is too large"));
-        }
-        let mut values = Vec::new();
-        for item in array.iter::<Value>() {
-            values.push(decode_style(ctx, item?, depth + 1, count)?);
-        }
-        StyleValue::Array(values)
-    } else if value.is_object() && !value.is_function() {
-        let mut values = Vec::new();
-        let object = Object::from_value(value)?;
-        for key in object.keys::<String>() {
-            let key = key?;
-            let item = object.get(key.as_str())?;
-            values.push((key, decode_style(ctx, item, depth + 1, count)?));
-        }
-        StyleValue::Object(values)
-    } else {
-        return Err(type_error(ctx, "unsupported style value"));
-    })
-}
-
 #[expect(
     clippy::cast_possible_truncation,
     reason = "JavaScript f64 values convert to the existing fixed-width callback record and f32 geometry"
@@ -374,22 +221,7 @@ fn native<'js>(
 ) -> rquickjs::Result<Value<'js>> {
     let undefined = || Value::new_undefined(ctx.clone());
     let minimum = match name {
-        "setStyle"
-        | "patchStyle"
-        | "setComponentStyle"
-        | "setClass"
-        | "setStyleSource"
-        | "createStyleSource"
-        | "setNodeStyleEnvironment" => 2,
-        "clearStyle"
-        | "removeStyleSource"
-        | "setStyleEnvironment"
-        | "offBack"
-        | "offSettings"
-        | "offWindowMetrics"
-        | "onFocusChange"
-        | "offFocusChange"
-        | "observeScrollOffset" => 1,
+        "offBack" | "observeScrollOffset" => 1,
         _ if GESTURES.iter().any(|(n, _)| *n == name) => 2,
         _ => 0,
     };
@@ -399,6 +231,12 @@ fn native<'js>(
     if let Some((_, kind)) = GESTURES.iter().find(|(n, _)| *n == name) {
         let id = handle(ctx, args, 0)?;
         let value = value(ctx, args, 1);
+        let event = match *kind {
+            POINTER_ENTER => 11,
+            POINTER_LEAVE => 12,
+            kind => kind,
+        };
+        let tracks_event = !matches!(*kind, 22 | INPUT_UPDATE);
         if value.is_null() || value.is_undefined() {
             if name == "onZoom" {
                 apply(
@@ -410,11 +248,18 @@ fn native<'js>(
                     },
                 )?;
             }
-            if *kind != 22 && host.inner().tree.borrow().has_node(NodeId::from_raw(id)) {
+            let also_listening = pointer_alias(event).is_some_and(|alias| {
+                let alternate = if *kind == alias { event } else { alias };
+                host.refs.borrow().callbacks.contains_key(&(id, alternate))
+            });
+            if tracks_event
+                && !also_listening
+                && host.inner().tree.borrow().has_node(NodeId::from_raw(id))
+            {
                 apply(
                     host,
                     ctx,
-                    Mutation::EventListener(NodeId::from_raw(id), *kind as u32, false),
+                    Mutation::EventListener(NodeId::from_raw(id), event as u32, false),
                 )?;
             }
             let mut refs = host.refs.borrow_mut();
@@ -433,11 +278,11 @@ fn native<'js>(
                     enabled: true,
                 },
             )?;
-        } else if name != "observeScrollOffset" {
+        } else if tracks_event {
             apply(
                 host,
                 ctx,
-                Mutation::EventListener(NodeId::from_raw(id), *kind as u32, true),
+                Mutation::EventListener(NodeId::from_raw(id), event as u32, true),
             )?;
         }
         let mut refs = host.refs.borrow_mut();
@@ -447,79 +292,6 @@ fn native<'js>(
         return Ok(undefined());
     }
     match name {
-        "setPointerCapture" | "releasePointerCapture" => {
-            let id = node_id(ctx, args, 0)?;
-            let pointer = crate::input::PointerId(handle(ctx, args, 1)?);
-            let mut tree = host.inner().tree.borrow_mut();
-            if name == "setPointerCapture" {
-                tree.set_pointer_capture(id, pointer)
-                    .map_err(|_| type_error(ctx, "invalid capture target"))?;
-            } else {
-                tree.release_pointer_capture(id, pointer);
-            }
-        }
-        "_insertNode" => return renderer::call(host, ctx, "insertNode", args),
-        "_reconcileRange" => return renderer::reconcile_range(host, ctx, args),
-        "_createTextNode" => return renderer::call(host, ctx, "createTextNode", args),
-        "remove" | "detach" => {
-            let parent = node_id(ctx, args, 0)?;
-            let child = node_id(ctx, args, 1)?;
-            let change = if name == "remove" {
-                Mutation::Remove { parent, child }
-            } else {
-                Mutation::Detach { parent, child }
-            };
-            apply(host, ctx, change)?;
-        }
-        "discard" => {
-            apply(host, ctx, Mutation::Discard(node_id(ctx, args, 0)?))?;
-        }
-        "reparentChildren" => {
-            let from = node_id(ctx, args, 0)?;
-            let to = node_id(ctx, args, 1)?;
-            apply(host, ctx, Mutation::Reparent { from, to })?;
-        }
-        "_commitMutations" => {
-            renderer::commit_mutations(host, ctx, value(ctx, args, 0))?;
-        }
-        "setText" => {
-            let id = node_id(ctx, args, 0)?;
-            let text = string(ctx, args, 1)?;
-            apply(host, ctx, Mutation::SetText { id, text })?;
-        }
-        "setTextRuns" => {
-            let id = node_id(ctx, args, 0)?;
-            let spans = crate::js::text_runs::decode(ctx, value(ctx, args, 1))?;
-            apply(host, ctx, Mutation::TextRuns { id, spans })?;
-        }
-        "setImage" => {
-            let id = node_id(ctx, args, 0)?;
-            let source = value(ctx, args, 1);
-            let source = if source.is_null() || source.is_undefined() {
-                String::new()
-            } else {
-                Coerced::<String>::from_js(ctx, source)?.0
-            };
-            let size = |index| {
-                let value = value(ctx, args, index);
-                if value.is_null() || value.is_undefined() {
-                    Ok(None)
-                } else {
-                    num(ctx, args, index).map(|value| (value >= 0.0).then_some(value as f32))
-                }
-            };
-            let intrinsic = size(2)?.zip(size(3)?);
-            apply(
-                host,
-                ctx,
-                Mutation::SetImage {
-                    id,
-                    source,
-                    intrinsic,
-                    required: Option::<bool>::from_js(ctx, value(ctx, args, 4))?,
-                },
-            )?;
-        }
         "observeImage" => {
             let node = node_id(ctx, args, 0)?;
             let source = value(ctx, args, 1);
@@ -566,21 +338,6 @@ fn native<'js>(
                 host.wants_frame.set(true);
             }
         }
-        "cancelImagePrefetch" => {
-            let source = string(ctx, args, 0)?;
-            let token = handle(ctx, args, 1)?;
-            let mut refs = host.refs.borrow_mut();
-            if let Some(list) = refs.prefetches.get_mut(source.as_str()) {
-                if let Some(pos) = list.iter().position(|(id, _)| *id == token) {
-                    list.swap_remove(pos);
-                }
-                if list.is_empty() {
-                    refs.prefetches.remove(source.as_str());
-                    host.inner().prefetch_cancels.borrow_mut().push(source);
-                    host.wants_frame.set(true);
-                }
-            }
-        }
         "clearImageCache" => {
             let scope = match string(ctx, args, 0)?.as_str() {
                 "memory" => crate::session::ImageCacheScope::Memory,
@@ -593,81 +350,15 @@ fn native<'js>(
             host.inner().cache_clears.borrow_mut().push(scope);
             host.wants_frame.set(true);
         }
-        "setStyleSurface" => {
-            let id = node_id(ctx, args, 0)?;
-            let surface = StyleSurface::parse(&string(ctx, args, 1)?)
-                .ok_or_else(|| type_error(ctx, "unknown style surface"))?;
-            apply(host, ctx, Mutation::SetStyleSurface { id, surface })?;
-        }
-        "setRepaintBoundary" | "setTransitionSnapshot" => {
+        "setRepaintBoundary" => {
             let id = node_id(ctx, args, 0)?;
             let enabled = boolean(ctx, args, 1)?;
-            let change = if name == "setTransitionSnapshot" {
-                Mutation::TransitionSnapshot { id, enabled }
-            } else {
-                Mutation::RepaintBoundary { id, enabled }
-            };
-            apply(host, ctx, change)?;
+            apply(host, ctx, Mutation::RepaintBoundary { id, enabled })?;
         }
-        "setColorFilter" => {
-            let id = node_id(ctx, args, 0)?;
-            let input = value(ctx, args, 1);
-            let matrix = if input.is_null() || input.is_undefined() {
-                None
-            } else {
-                let invalid =
-                    || type_error(ctx, "expected a color matrix with 20 finite coefficients");
-                let entries = input
-                    .as_array()
-                    .filter(|array| array.len() == 20)
-                    .ok_or_else(invalid)?;
-                let mut matrix = [[0.0; 5]; 4];
-                for (index, coefficient) in matrix.iter_mut().flatten().enumerate() {
-                    *coefficient = entries.get::<f32>(index)?;
-                    if !coefficient.is_finite() {
-                        return Err(invalid());
-                    }
-                }
-                Some(Arc::new(matrix))
-            };
-            apply(host, ctx, Mutation::ColorFilter { id, matrix })?;
-        }
-        "setBackdropMaterial" => {
-            let id = node_id(ctx, args, 0)?;
-            let input = value(ctx, args, 1);
-            let material = if input.is_null() || input.is_undefined() {
-                None
-            } else {
-                let entries = input
-                    .as_array()
-                    .filter(|array| array.len() == 8)
-                    .ok_or_else(|| {
-                        type_error(ctx, "expected eight backdrop material parameters")
-                    })?;
-                let mut values = [0.0; 8];
-                for (index, value) in values.iter_mut().enumerate() {
-                    *value = entries.get::<f32>(index)?;
-                }
-                let [sigma, saturation, brightness, taper, r, g, b, a] = values;
-                Some(Arc::new(crate::scene::BackdropMaterial {
-                    sigma,
-                    saturation,
-                    brightness,
-                    tint: [r, g, b, a],
-                    taper,
-                }))
-            };
-            apply(host, ctx, Mutation::BackdropMaterial { id, material })?;
-        }
-        "setFocusable" | "setScrollChain" => {
+        "setFocusable" => {
             let id = node_id(ctx, args, 0)?;
             let enabled = boolean(ctx, args, 1)?;
-            let change = if name == "setFocusable" {
-                Mutation::Focusable { id, enabled }
-            } else {
-                Mutation::ScrollChain { id, enabled }
-            };
-            apply(host, ctx, change)?;
+            apply(host, ctx, Mutation::Focusable { id, enabled })?;
         }
         "setDragClaim" => {
             let id = node_id(ctx, args, 0)?;
@@ -693,174 +384,14 @@ fn native<'js>(
                 },
             )?;
         }
-        "setTextLimit" => {
-            let id = node_id(ctx, args, 0)?;
-            let limit = Coerced::<i32>::from_js(ctx, value(ctx, args, 1))?.0;
-            apply(
-                host,
-                ctx,
-                Mutation::TextLimit {
-                    id,
-                    limit: u32::try_from(limit).ok(),
-                },
-            )?;
-        }
-        "bindScrollProp" | "bindBackProgressOpacity" | "unbindScrollProp" => {
-            return scroll_rules::binding(host, ctx, name, args);
-        }
-        "addScrollThreshold" => {
-            let node = node_id(ctx, args, 0)?;
-            let source = crate::scene::ScrollSource::parse(&string(ctx, args, 1)?)
-                .ok_or_else(|| type_error(ctx, "unknown scroll channel"))?;
-            let rule = crate::scene::ScrollThreshold {
-                source,
-                value: num(ctx, args, 2)? as f32,
-                from_end: boolean(ctx, args, 3)?,
-                hysteresis: num(ctx, args, 4)? as f32,
-            };
-            let id = host
-                .inner()
-                .tree
-                .borrow_mut()
-                .add_scroll_threshold(node, rule)
-                .map_err(|_| type_error(ctx, "invalid scroll threshold"))?;
-            return id.into_js(ctx);
-        }
-        "removeScrollThreshold" => {
-            let id = u32::try_from(handle(ctx, args, 0)?)
-                .map_err(|_| type_error(ctx, "invalid scroll threshold id"))?;
-            host.inner().tree.borrow_mut().remove_scroll_threshold(id);
-        }
-        "setScrollOffset" => {
-            let id = node_id(ctx, args, 0)?;
-            let x = num(ctx, args, 1)? as f32;
-            let y = num(ctx, args, 2)? as f32;
-            apply(host, ctx, Mutation::ScrollOffset { id, x, y })?;
-        }
-        "_reactiveCall" => {
-            let name = string(ctx, args, 0)?;
-            return host.api(ctx, true, &name, args[1..].to_vec());
-        }
-        "setStyle" | "patchStyle" | "setComponentStyle" => {
-            let id = node_id(ctx, args, 0)?;
-            let origin = if name == "setComponentStyle" {
-                StyleOrigin::Component
-            } else {
-                StyleOrigin::Imperative
-            };
-            style_snapshot(
-                host,
-                ctx,
-                id,
-                origin,
-                name != "patchStyle",
-                value(ctx, args, 1),
-            )?;
-        }
-        "setClass" => class_snapshot(
-            host,
-            ctx,
-            node_id(ctx, args, 0)?,
-            false,
-            value(ctx, args, 1),
-        )?,
-        "clearStyle" => {
-            let id = node_id(ctx, args, 0)?;
-            let value = decode_style(ctx, value(ctx, args, 1), 0, &mut 0)?;
-            let mutation = mutation::clear_style(id, value)
-                .map_err(|error| type_error(ctx, &error.to_string()))?;
-            apply(host, ctx, mutation)?;
-        }
-        "setStyleSource" => {
-            let source = StyleSourceId::from_raw(handle(ctx, args, 0)?);
-            let value = decode_style(ctx, value(ctx, args, 1), 0, &mut 0)?;
-            let mutation = if let StyleValue::String(text) = value {
-                Mutation::SourceClass { source, text }
-            } else {
-                let style = codec::from_value(&value)
-                    .map_err(|error| type_error(ctx, &error.to_string()))?;
-                Mutation::SourceSnapshot { source, style }
-            };
-            apply(host, ctx, mutation)?;
-        }
-        "setStyleEnvironment" => {
-            let environment = decode_style(ctx, value(ctx, args, 0), 0, &mut 0)?;
-            apply(host, ctx, Mutation::StyleEnvironment(environment))?;
-        }
-        "setNodeStyleEnvironment" => {
-            let id = node_id(ctx, args, 0)?;
-            let raw = value(ctx, args, 1);
-            let environment = if raw.is_null() || raw.is_undefined() {
-                StyleValue::Null
-            } else {
-                decode_style(ctx, raw, 0, &mut 0)?
-            };
-            apply(
-                host,
-                ctx,
-                Mutation::NodeStyleEnvironment { id, environment },
-            )?;
-        }
-        "createStyleSource" => {
-            let origin = match string(ctx, args, 1)?.as_str() {
-                "component" => StyleOrigin::Component,
-                "classes" => StyleOrigin::Classes,
-                "inline" => StyleOrigin::Inline,
-                "imperative" => StyleOrigin::Imperative,
-                "animation" => StyleOrigin::Animation,
-                _ => return Err(type_error(ctx, "unknown style origin")),
-            };
-            let id = node_id(ctx, args, 0)?;
-            return (apply(host, ctx, Mutation::SourceCreate { id, origin })? as f64).into_js(ctx);
-        }
-        "removeStyleSource" => {
-            let source = StyleSourceId::from_raw(handle(ctx, args, 0)?);
-            apply(host, ctx, Mutation::SourceRemove(source))?;
-        }
-        "onFrame" | "onLayout" | "onScrollState" | "onScrollThreshold" | "onDriver"
-        | "onBackGesture" | "onMemoryPressure" | "onRectChanges" => {
+        "onFrame" | "onLayout" | "onBackGesture" => {
             let key = match name {
                 "onFrame" => "frame",
                 "onLayout" => "layout",
-                "onRectChanges" => "rectChanges",
-                "onMemoryPressure" => "memoryPressure",
-                "onDriver" => "driver",
-                "onScrollThreshold" => "scrollThreshold",
-                "onBackGesture" => "backGesture",
-                _ => "scroll",
+                _ => "backGesture",
             };
-            if matches!(key, "frame" | "layout" | "rectChanges")
-                && args.first().is_none_or(Value::is_undefined)
-            {
-                let mut refs = host.refs.borrow_mut();
-                refs.hooks.remove(key);
-                if key == "layout" {
-                    refs.layout_watch = None;
-                }
-                return Ok(undefined());
-            }
             let callback = saved_function(ctx, args, 0)?;
-            let layout_watch = if key == "layout" {
-                Option::<Vec<f64>>::from_js(ctx, value(ctx, args, 1))?
-                    .map(|nodes| {
-                        let nodes = nodes
-                            .into_iter()
-                            .map(|raw| Ok((NodeId::from_raw(decode_handle(ctx, raw)?), None)))
-                            .collect::<rquickjs::Result<_>>()?;
-                        Ok::<_, rquickjs::Error>(LayoutWatch {
-                            viewport: None,
-                            nodes,
-                        })
-                    })
-                    .transpose()?
-            } else {
-                None
-            };
-            let mut refs = host.refs.borrow_mut();
-            if key == "layout" {
-                refs.layout_watch = layout_watch;
-            }
-            refs.hooks.insert(key, callback);
+            host.refs.borrow_mut().hooks.insert(key, callback);
         }
         "requestFrame" => {
             host.wants_frame.set(true);
@@ -872,86 +403,34 @@ fn native<'js>(
                 .ok_or_else(|| type_error(ctx, "setBackEnabled(enabled)"))?;
             host.back_enabled.set(Some(enabled));
         }
-        "setSemanticsHidden" => {
-            let id = handle(ctx, args, 0)?;
-            let hidden = args
-                .get(1)
-                .and_then(Value::as_bool)
-                .ok_or_else(|| type_error(ctx, "setSemanticsHidden(node, hidden)"))?;
-            host.inner()
-                .tree
-                .borrow_mut()
-                .set_semantics_hidden(NodeId::from_raw(id), hidden)
-                .map_err(|_| type_error(ctx, "setSemanticsHidden requires a live node"))?;
-        }
-        "onBack" | "onSettings" | "onWindowMetrics" | "onFocusChange" => {
+        "onBack" => {
             let callback = saved_function(ctx, args, 0)?;
             let id = host
                 .runtime
                 .allocate_timer_id()
                 .ok_or_else(|| rquickjs::Exception::throw_range(ctx, "callback IDs exhausted"))?;
             let mut refs = host.refs.borrow_mut();
-            if name == "onBack" && !refs.hooks.contains_key("backGesture") {
+            if !refs.hooks.contains_key("backGesture") {
                 host.back_enabled.set(Some(true));
             }
-            let callbacks = match name {
-                "onBack" => &mut refs.backs,
-                "onSettings" => &mut refs.settings,
-                "onFocusChange" => &mut refs.focus_changes,
-                _ => &mut refs.window_metrics,
-            };
-            callbacks.push((id, callback));
+            refs.backs.push((id, callback));
             return (id as f64).into_js(ctx);
         }
-        "offBack" | "offSettings" | "offWindowMetrics" | "offFocusChange" => {
+        "offBack" => {
             let id = num(ctx, args, 0)? as u64;
             let mut refs = host.refs.borrow_mut();
-            let callbacks = match name {
-                "offBack" => &mut refs.backs,
-                "offSettings" => &mut refs.settings,
-                "offFocusChange" => &mut refs.focus_changes,
-                _ => &mut refs.window_metrics,
-            };
-            callbacks.retain(|(i, _)| *i != id);
-            if name == "offBack" && callbacks.is_empty() && !refs.hooks.contains_key("backGesture")
-            {
+            refs.backs.retain(|(i, _)| *i != id);
+            if refs.backs.is_empty() && !refs.hooks.contains_key("backGesture") {
                 host.back_enabled.set(Some(false));
             }
-        }
-        "onMotionEnd" => {
-            if args.len() < 3 || !args[1].is_string() {
-                return Err(type_error(ctx, "onMotionEnd(id, prop, function)"));
-            }
-            let node = handle(ctx, args, 0)?;
-            let prop = string(ctx, args, 1)?;
-            let callback = saved_function(ctx, args, 2)?;
-            let id = host
-                .runtime
-                .allocate_timer_id()
-                .ok_or_else(|| rquickjs::Exception::throw_range(ctx, "callback IDs exhausted"))?;
-            host.refs
-                .borrow_mut()
-                .motions
-                .push((id, node, prop, callback));
-            return (id as f64).into_js(ctx);
-        }
-        "offMotionEnd" => {
-            let id = optional_num(ctx, args, 0)? as u64;
-            host.refs
-                .borrow_mut()
-                .motions
-                .retain(|(i, _, _, _)| *i != id);
-        }
-        "activate" => {
-            let id = node_id(ctx, args, 0)?;
-            host.route_event(id, 0, None, None, [0.0; 2])
-                .map_err(|e| type_error(ctx, &e))?;
         }
         "bindKeymap" => {
             let node = node_id(ctx, args, 0)?;
             let mut bindings = HashMap::new();
-            for item in Array::from_js(ctx, value(ctx, args, 1))?.iter::<Object>() {
-                let item = item?;
+            let list = Array::from_js(ctx, value(ctx, args, 1))?;
+            let len = array_len(ctx, &list, 4096, "keymap exceeds renderer limits")?;
+            for index in 0..len {
+                let item: Object = list.get(index)?;
                 let key: String = item.get("key")?;
                 bindings.insert(key.to_ascii_lowercase(), item.get::<_, String>("action")?);
             }
@@ -975,72 +454,6 @@ fn native<'js>(
             let id = handle(ctx, args, 0)?;
             host.refs.borrow_mut().keymaps.retain(|map| map.id != id);
         }
-        "onShortcut" => {
-            let spec = string(ctx, args, 0)?.to_ascii_lowercase();
-            if spec.is_empty() {
-                return Err(type_error(ctx, "onShortcut(spec, function)"));
-            }
-            let callback = saved_function(ctx, args, 1)?;
-            let mut refs = host.refs.borrow_mut();
-            if let Some((_, f)) = refs.shortcuts.iter_mut().find(|(s, _)| *s == spec) {
-                *f = callback;
-            } else {
-                refs.shortcuts.push((spec, callback));
-            }
-        }
-        "setListenerErrorPolicy" => match string(ctx, args, 0)?.as_str() {
-            "freeze" => host.freeze.set(true),
-            "report" => host.freeze.set(false),
-            _ => return Err(type_error(ctx, "setListenerErrorPolicy(policy)")),
-        },
-        "log" => {
-            if args.len() < 2 {
-                return Ok(undefined());
-            }
-            let level = string(ctx, args, 0)?;
-            let message = string(ctx, args, 1)?;
-            (host.inner().log)(
-                match level.as_str() {
-                    "error" => 3,
-                    "warn" => 2,
-                    "debug" => 4,
-                    _ => 1,
-                },
-                &message,
-            );
-        }
-        "settings" => return settings(host, ctx),
-        "windowMetrics" => return window_metrics(host, ctx),
-        "penSample" => {
-            let Some(event) = host.inner().last_pen.get() else {
-                return Ok(Value::new_null(ctx.clone()));
-            };
-            let Some(pen) = event.pen else {
-                return Ok(Value::new_null(ctx.clone()));
-            };
-            let sample = Object::new(ctx.clone())?;
-            sample.set("id", event.pointer.0.to_string())?;
-            sample.set("x", event.x)?;
-            sample.set("y", event.y)?;
-            sample.set("time", event.time_ms)?;
-            sample.set("force", pen.force)?;
-            sample.set("radius", pen.radius)?;
-            sample.set("altitude", pen.altitude)?;
-            sample.set("azimuth", pen.azimuth)?;
-            sample.set(
-                "phase",
-                match event.phase {
-                    crate::input::Phase::Down => "down",
-                    crate::input::Phase::Move => "move",
-                    crate::input::Phase::Up => "up",
-                    crate::input::Phase::Cancel => "cancel",
-                    crate::input::Phase::Wheel | crate::input::Phase::Zoom => "move",
-                },
-            )?;
-            return Ok(sample.into_value());
-        }
-        "listDriver" => return drivers::list(host, ctx, args),
-        "scrollController" => return drivers::scroll(host, ctx),
         "debugMemory" => {
             use rquickjs::qjs;
             let mut usage = std::mem::MaybeUninit::<qjs::JSMemoryUsage>::uninit();
@@ -1121,30 +534,7 @@ fn native<'js>(
                 None => Ok(Value::new_null(ctx.clone())),
             };
         }
-        "debugSetSource" => {
-            let id = node_id(ctx, args, 0)?;
-            let path = string(ctx, args, 1)?;
-            let line = u32::from_js(ctx, value(ctx, args, 2))?;
-            let column = u32::from_js(ctx, value(ctx, args, 3))?;
-            let component = string(ctx, args, 4)?;
-            if path.len() > 4096 || component.len() > 1024 || line == 0 || column == 0 {
-                return Err(type_error(ctx, "invalid source location"));
-            }
-            host.inner()
-                .tree
-                .borrow_mut()
-                .set_debug_source(
-                    id,
-                    crate::tree::SourceLocation {
-                        path,
-                        line,
-                        column,
-                        component,
-                    },
-                )
-                .map_err(|_| type_error(ctx, "invalid source node"))?;
-        }
-        "debugSetScan" | "debugSetPointerTrace" | "debugSetOwned" => {
+        "debugSetPointerTrace" | "debugSetOwned" => {
             let a = boolean(ctx, args, 0)?;
             let b = boolean(ctx, args, 1)?;
             let id = if name == "debugSetOwned" {
@@ -1155,7 +545,6 @@ fn native<'js>(
             super::super::vm_entry!((), {
                 let mut tree = host.inner().tree.borrow_mut();
                 match name {
-                    "debugSetScan" => tree.set_debug_scan(a),
                     "debugSetPointerTrace" => tree.set_pointer_trace(a, b),
                     _ => tree.set_debug_owned(NodeId::from_raw(id), b),
                 }
@@ -1232,6 +621,8 @@ pub(super) fn window_metrics<'js>(host: &Host, ctx: &Ctx<'js>) -> rquickjs::Resu
         (metrics.height * metrics.device_pixel_ratio).round(),
     )?;
     snapshot.set("devicePixelRatio", metrics.device_pixel_ratio)?;
+    snapshot.set("scale", metrics.device_pixel_ratio)?;
+    snapshot.set("safeAreaInsets", window_insets(ctx, metrics.padding)?)?;
     if let Some(animation) = metrics.keyboard_animation {
         let value = Object::new(ctx.clone())?;
         value.set("durationMs", animation.duration_ms)?;
@@ -1282,6 +673,8 @@ pub(super) fn window_metrics<'js>(host: &Host, ctx: &Ctx<'js>) -> rquickjs::Resu
         value.set("y", rect.y)?;
         value.set("width", rect.w)?;
         value.set("height", rect.h)?;
+        value.set("w", rect.w)?;
+        value.set("h", rect.h)?;
         snapshot.set("keyboardOcclusion", value)?;
     }
     for (name, value) in [
@@ -1312,30 +705,21 @@ pub(super) fn settings<'js>(host: &Host, ctx: &Ctx<'js>) -> rquickjs::Result<Val
     object.set("highContrast", settings.high_contrast)?;
     Ok(object.into_value())
 }
-fn bytes_of<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> rquickjs::Result<Option<Vec<u8>>> {
-    if let Some(buffer) = javascript::runtime::extension::array_buffer(value)? {
-        // SAFETY: copy the borrowed buffer before any JavaScript can detach or resize it.
-        return unsafe { buffer.as_bytes() }
-            .map(|b| Some(b.to_vec()))
-            .ok_or_else(|| type_error(ctx, "detached buffer"));
-    }
-    let view = host_from_ctx(ctx)?.api(ctx, false, "_bytesView", vec![value.clone()])?;
-    let Some(array) = view.as_object().and_then(|o| o.as_typed_array::<u8>()) else {
-        return Ok(None);
-    };
-    // SAFETY: the intrinsic returned a Uint8Array view; no JS runs while its bytes are copied.
-    unsafe { array.as_bytes() }
-        .map(|b| Some(b.to_vec()))
-        .ok_or_else(|| type_error(ctx, "detached buffer"))
-}
-pub(super) fn read_bytes<'js>(
+pub(super) fn read_bytes_bounded<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
+    max_bytes: usize,
+    limit_error: &str,
 ) -> rquickjs::Result<Option<Vec<u8>>> {
     if value.is_null() || value.is_undefined() {
         return Ok(None);
     }
-    bytes_of(ctx, value)?
-        .map(Some)
-        .ok_or_else(|| type_error(ctx, "expected bytes"))
+    javascript::runtime::extension::copy_buffer_or_typed_array_bounded(
+        ctx,
+        value,
+        max_bytes,
+        limit_error,
+    )?
+    .map(Some)
+    .ok_or_else(|| type_error(ctx, "expected bytes"))
 }

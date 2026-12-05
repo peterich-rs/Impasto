@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use engine::{
     input::PointerEvent,
     js::JsSession,
-    semantics::{SemanticsAction, SemanticsNode, SemanticsRole},
+    semantics::{SemanticsAction, SemanticsFlags, SemanticsNode, SemanticsRole},
     session::{FrameTime, Metrics, ModuleConfig, ModuleRegistry, Session},
     text::MonoShaper,
 };
@@ -71,15 +71,18 @@ fn gallery_patch_preserves_the_tab_scroll_and_focused_field() -> Result<()> {
     );
 
     activate(session, &mut clock, "搜索")?;
-    let field = node(session, |node| node.role == SemanticsRole::SearchField)
-        .context("opening search did not mount its field")?;
+    let field = node(session, |node| {
+        node.role == SemanticsRole::SearchField && node.label == "搜索"
+    })
+    .context("opening search did not mount its field")?;
     session.semantics_action(SemanticsAction::Focus(field.id));
     session.semantics_action(SemanticsAction::SetText {
         id: field.id,
         text: "700".into(),
     });
     advance(session, &mut clock)?;
-    let edited = node(session, |node| node.id == field.id)?;
+    let edited = node(session, |node| node.id == field.id)
+        .context("typing in Search replaced the focused field")?;
     ensure!(
         edited.value.as_deref() == Some("700"),
         "input did not reach the field: {edited:?}"
@@ -96,7 +99,19 @@ fn gallery_patch_preserves_the_tab_scroll_and_focused_field() -> Result<()> {
     linker.set_changes(Some(vec![file]));
     let after = linker.bundle(options())?.code;
     let patch = match bundler::delta(&before, &after) {
-        bundler::DeltaOutcome::Patch { code, .. } => code,
+        bundler::DeltaOutcome::Patch {
+            code,
+            updated_components,
+            ..
+        } => {
+            ensure!(
+                updated_components
+                    .iter()
+                    .any(|component| component == "HitRow"),
+                "patch did not update the search row: {updated_components:?}"
+            );
+            code
+        }
         bundler::DeltaOutcome::FullReload { reason } => {
             anyhow::bail!("Gallery edit generated a full reload ({reason})")
         }
@@ -108,10 +123,12 @@ fn gallery_patch_preserves_the_tab_scroll_and_focused_field() -> Result<()> {
         "patch was ignored"
     );
     advance(session, &mut clock)?;
-    node(session, |node| node.label == "00700 更新")?;
+    node(session, |node| node.label == "00700 更新")
+        .context("the patched search result text did not render")?;
     let retained = node(session, |node| node.id == field.id)?;
     assert_eq!(retained.value, edited.value);
     assert_eq!(retained.caret, edited.caret);
+    assert!(retained.flags.contains(SemanticsFlags::FOCUSED));
 
     activate(session, &mut clock, "返回")?;
     let restored = node(session, |node| node.id == scroll.id)

@@ -861,7 +861,10 @@ impl Compiler<'_> {
             instances.push(instance);
         }
         let stroke = stroke_width.is_finite() && stroke_width > 0.0;
-        let fill = color[3] > 0 || gradient.is_some();
+        let packed_gradient = gradient
+            .as_ref()
+            .and_then(|gradient| pack_gradient(gradient, x, y, w, h, 255));
+        let fill = color[3] > 0 || packed_gradient.is_some();
         let kind = match (fill, stroke) {
             (true, true) => RECT_FILL_STROKE,
             (false, true) => RECT_STROKE,
@@ -873,12 +876,12 @@ impl Compiler<'_> {
                 return Ok(());
             }
         };
-        let (flags, gradient_a, gradient_b, stops, inline) = match gradient {
-            Some(gradient) => {
-                let Some(packed) = pack_gradient(gradient, x, y, w, h, 255) else {
-                    return Ok(());
-                };
-                let inline = packed.inline_pair();
+        let base_color = linear_premultiplied(*color, 255).unwrap_or([0.0; 4]);
+        let (flags, gradient_a, gradient_b, gradient_radii, stops, inline) = match packed_gradient {
+            Some(packed) => {
+                let inline = packed
+                    .inline_pair()
+                    .filter(|[start, end]| color[3] == 0 || (start[3] == 1.0 && end[3] == 1.0));
                 (
                     RECT_GRADIENT,
                     packed.a,
@@ -892,24 +895,23 @@ impl Compiler<'_> {
                         },
                         1.0,
                     ],
+                    packed.radial_radii,
                     inline.is_none().then_some(packed.stops),
                     inline,
                 )
             }
-            None => (0, [0.0; 4], [0.0, 0.0, 0.0, 1.0], None, None),
+            None => (0, [0.0; 4], [0.0, 0.0, 0.0, 1.0], [0.0; 2], None, None),
         };
-        let fill_color = match gradient {
-            Some(gradient) => gradient_solid(gradient).unwrap_or([0.0; 4]),
-            None => linear_premultiplied(*color, 255).unwrap_or([0.0; 4]),
-        };
+        let fill_color = inline.map_or(base_color, |[start, _]| start);
         let opaque_fill = stops.as_ref().map_or(
             fill_color[3] == 1.0 && inline.is_none_or(|[_, end]| end[3] == 1.0),
             |stops| {
-                stops
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .all(|[color, _]| color[3] == 1.0)
+                base_color[3] == 1.0
+                    || stops
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .all(|[color, _]| color[3] == 1.0)
             },
         );
         if opaque_fill {
@@ -939,7 +941,10 @@ impl Compiler<'_> {
             stroke_color,
             gradient_a,
             gradient_b,
-            shadow: inline.map_or([0.0; 4], |[_, end]| end),
+            shadow: inline.map_or(
+                [gradient_radii[0], gradient_radii[1], 0.0, 0.0],
+                |[_, end]| end,
+            ),
         };
         self.push_rects(
             instances.into_iter().chain([fill]),
@@ -1427,17 +1432,6 @@ fn material_shadow(
         gradient_b: [0.0, 0.0, 0.0, 1.0],
         shadow: [0.0, elevation * 0.25, 0.0, sigma],
     })
-}
-
-fn gradient_solid(gradient: &Gradient) -> Option<[f32; 4]> {
-    let stops = match gradient {
-        Gradient::Linear { stops, .. }
-        | Gradient::Radial { stops, .. }
-        | Gradient::Sweep { stops, .. } => stops,
-    };
-    stops
-        .first()
-        .map(|stop| crate::color::gradient_stop(stop, 255))
 }
 
 fn scale_color(color: [f32; 4], opacity: f32) -> [f32; 4] {

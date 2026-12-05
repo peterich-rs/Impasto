@@ -1,4 +1,4 @@
-import type { CanvasRenderingContext2D } from "@impasto/solid-renderer";
+import { type CanvasRenderingContext2D } from "impasto";
 import { fmtPrice } from "../../format.ts";
 import { marketOpen, minute, type MinuteBar, type Period } from "../../engine/analytics.ts";
 import type { Bar } from "../../engine/types.ts";

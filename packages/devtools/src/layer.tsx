@@ -1,20 +1,12 @@
-import { View as HostView, Stack as HostStack } from "@impasto/solid-renderer/host";
+import { View, Stack, computed, signal, effect, cleanup, debug, onBack, type Node, Scroll, Text, windowMetrics } from "impasto";
+import { Button, Row, useTheme } from "./ui.tsx";
 /**
  * Devtools top layer: floating button, error banner, and the panel shell.
- * Everything renders with the ordinary solid-ui controls; no second UI stack.
  */
-import { createMemo, createSignal, createTrackedEffect, For, onCleanup, Show } from "solid-js";
-import {
-  callVoid,
-  scene,
-  registerTopLayer,
-  type NodeHandle,
-} from "@impasto/solid-renderer";
-import { Button, Row, ScrollArea, Text, View, useTheme } from "@impasto/solid-ui";
-import { DismissableLayer, FocusTrap, Tabs } from "@impasto/solid-ui/primitives";
+
 import { HighlightLayer } from "./highlight.tsx";
 import { bannerError, highlights, store, traceRecording, unseenErrors } from "./store.ts";
-import { devtoolPages, type DevtoolPage } from "./registry.ts";
+import { devtoolPages } from "./registry.ts";
 const BUTTON_SIZE = 56;
 const BUTTON_MARGIN = 12;
 type ButtonSpot = {
@@ -28,7 +20,7 @@ function viewport(): {
   let width = 360;
   let height = 640;
   try {
-    const metrics = scene.metrics();
+    const metrics = windowMetrics();
     if (metrics && metrics.width > 0 && metrics.height > 0) {
       width = metrics.width;
       height = metrics.height;
@@ -64,22 +56,20 @@ function snapSpot(spot: ButtonSpot): ButtonSpot {
 }
 function DevtoolsButton(props: { open(): void }) {
   const theme = useTheme();
-  const [spot, setSpot] = createSignal<ButtonSpot>(
+  const spot = signal<ButtonSpot>(
     clampSpot({
       x: 1e6,
       y: 1e6,
     }),
   );
-  const [hidden, setHidden] = createSignal(false);
+  const hidden = signal(false);
   return (
-    <Show when={!hidden()}>
-      <HostStack
-        style={{
-          translateX: spot().x,
-          translateY: spot().y,
-        }}
+    <If when={!hidden()}>
+      <Stack
+        class="absolute"
+        style={{ left: spot().x, top: spot().y }}
       >
-        <HostView
+        <View
           style={{
             backgroundColor: theme().color.primary,
             borderRadius: BUTTON_SIZE / 2,
@@ -90,19 +80,20 @@ function DevtoolsButton(props: { open(): void }) {
           }}
           onClick={() => props.open()}
           recognizers={{
+            tap: true,
             drag: "free",
             longPress: true,
           }}
           onDragBy={(dx: number, dy: number) =>
-            setSpot((prev) =>
+            spot.update((prev) =>
               clampSpot({
                 x: prev.x + dx,
                 y: prev.y + dy,
               }),
             )
           }
-          onDragEnd={() => setSpot((prev) => snapSpot(prev))}
-          onLongPress={() => setHidden(true)}
+          onDragEnd={() => spot.update((prev) => snapSpot(prev))}
+          onLongPress={() => hidden.set(true)}
         >
           <Text
             style={{
@@ -112,21 +103,19 @@ function DevtoolsButton(props: { open(): void }) {
           >
             ◈
           </Text>
-        </HostView>
-        <Show when={unseenErrors() > 0}>
-          <HostStack
-            style={{
-              translateX: BUTTON_SIZE - 18,
-              translateY: -2,
-            }}
+        </View>
+        <If when={unseenErrors() > 0}>
+          <Stack
+            class="absolute"
+            style={{ left: BUTTON_SIZE - 18, top: -2 }}
           >
-            <HostView
+            <View
               style={{
                 backgroundColor: theme().color.danger,
                 borderRadius: 9,
               }}
             >
-              <HostView
+              <View
                 style={{
                   alignItems: "center",
                   justifyContent: "center",
@@ -142,38 +131,38 @@ function DevtoolsButton(props: { open(): void }) {
                 >
                   {unseenErrors() > 9 ? "9+" : String(unseenErrors())}
                 </Text>
-              </HostView>
-            </HostView>
-          </HostStack>
-        </Show>
-      </HostStack>
-    </Show>
+              </View>
+            </View>
+          </Stack>
+        </If>
+      </Stack>
+    </If>
   );
 }
 function ErrorBanner(props: { open(): void }) {
-  const [message, setMessage] = createSignal<string | null>(null);
-  const latest = createMemo(bannerError);
-  createTrackedEffect(() => {
+  const message = signal<string | null>(null);
+  const latest = computed(bannerError);
+  effect(() => {
     const error = latest();
-    setMessage(error ? error.message.split("\n")[0] ?? error.message : null);
+    message.set(error ? error.message.split("\n")[0] ?? error.message : null);
     if (!error) return;
-    const timer = setTimeout(() => setMessage(null), 5000);
-    onCleanup(() => clearTimeout(timer));
+    const timer = setTimeout(() => message.set(null), 5000);
+    cleanup(() => clearTimeout(timer));
   });
   return (
-    <Show when={message() !== null}>
-      <HostView
+    <If when={message() !== null}>
+      <View
         onClick={() => {
-          setMessage(null);
+          message.set(null);
           props.open();
         }}
       >
-        <HostView
+        <View
           style={{
             backgroundColor: "#c0392b",
           }}
         >
-          <HostView
+          <View
             style={{
               width: "100%",
               flex: 1,
@@ -189,104 +178,69 @@ function ErrorBanner(props: { open(): void }) {
               style={{
                 fontSize: 12,
                 color: "#ffffff",
-                maxLines: 1,
-                ellipsis: "…",
+                numberOfLines: 1,
+                textOverflow: "ellipsis",
               }}
             >
               {message()}
             </Text>
-          </HostView>
-        </HostView>
-      </HostView>
-    </Show>
+          </View>
+        </View>
+      </View>
+    </If>
   );
 }
 function Panel(props: { close(): void; page: () => string; selectPage(page: string): void }) {
   const theme = useTheme();
-  const page = () => props.page();
-  const pages = devtoolPages();
-  const current = () => pages.find((entry) => entry.id === page()) ?? pages[0];
-  return (
-    <FocusTrap style={{ width: "100%", height: "100%", pointerEvents: "box-none" }}>
-      <DismissableLayer modal onDismiss={props.close} style={{
-        padding: 16, backgroundColor: theme().color.scrim,
-      }}>
-        <Tabs.Root value={page()} onValueChange={props.selectPage}
-          style={{
-            flex: 1, minWidth: 0, minHeight: 0, pointerEvents: "opaque",
-            backgroundColor: theme().color.background, borderRadius: 12, padding: 8, gap: 8,
-          }}>
-          <Row style={{ gap: 4, alignItems: "flex-start", flexShrink: 0 }}>
-            <Tabs.List style={{ gap: 4, flex: 1, minWidth: 0, flexWrap: "wrap" }}>
-              <For each={pages}>
-                {(entry: DevtoolPage) => (
-                  <Tabs.Trigger value={entry.id} accessibilityLabel={entry.title} style={{
-                    padding: 6, borderRadius: 6, backgroundColor: theme().color.surface,
-                    _selected: { backgroundColor: theme().color.primary },
-                  }}>
-                    <Text style={{ fontSize: 11,
-                      color: page() === entry.id ? theme().color.onPrimary : theme().color.text }}>
-                      {entry.title}
-                    </Text>
-                  </Tabs.Trigger>
-                )}
-              </For>
-            </Tabs.List>
-            <Button variant="ghost" size="xs" label="×" accessibilityLabel="关闭调试面板"
-              onClick={props.close} style={{ flexShrink: 0 }} />
-          </Row>
-          <Show when={current()} keyed>
-            {(entry) => entry.id === "errors" || entry.id === "inspector" || entry.id === "performance"
-              ? <View style={{ flex: 1, minHeight: 0 }}>{entry.render()}</View>
-              : <ScrollArea style={{ flex: 1, minHeight: 0 }}>{entry.render()}</ScrollArea>}
-          </Show>
-        </Tabs.Root>
-      </DismissableLayer>
-    </FocusTrap>
-  );
+  const current = () => {
+    const pages = devtoolPages();
+    const page = pages.find(entry => entry.id === props.page()) ?? pages[0];
+    return page ? [page] : [];
+  };
+  cleanup(onBack(() => { props.close(); return true; }));
+  return <View class="absolute inset-0 p-4" style={{ backgroundColor: theme().color.scrim }}>
+    <View class="min-h-0 min-w-0 flex-1 gap-2 rounded-xl p-2" style={{ backgroundColor: theme().color.background }}>
+      <Row class="shrink-0 items-start gap-1">
+        <Row class="min-w-0 flex-1 flex-wrap gap-1" role="tablist" focusGroup={{ orientation: "horizontal", loop: true }}>
+          <Each of={devtoolPages()} key={entry => entry.id}>{entry =>
+            <View class="rounded-md p-1.5" role="tab" focusable accessibilityLabel={entry().title}
+              state={{ selected: props.page() === entry().id }}
+              style={{ backgroundColor: theme().color.surface }} selectedStyle={{ backgroundColor: theme().color.primary }}
+              onClick={() => props.selectPage(entry().id)}>
+              <Text style={{ fontSize: 11, color: props.page() === entry().id ? theme().color.onPrimary : theme().color.text }}>
+                {entry().title}
+              </Text>
+            </View>
+          }</Each>
+        </Row>
+        <Button variant="ghost" label="×" accessibilityLabel="关闭调试面板" onClick={props.close} />
+      </Row>
+      <Each of={current()} key={entry => entry.id}>{entry =>
+        entry().id === "errors" || entry().id === "inspector" || entry().id === "performance"
+          ? <View class="min-h-0 flex-1">{entry().render()}</View>
+          : <Scroll class="min-h-0 flex-1">{entry().render()}</Scroll>
+      }</Each>
+    </View>
+  </View>;
 }
 
-/** The whole devtools layer: button + banner + panel, mounted on top. */
-export function DevtoolsLayer(props: { launcher?: boolean } = {}): NodeHandle {
+export function DevtoolsLayer(props: { launcher?: boolean } = {}): Node {
   store.attach();
-  const [page, setPage] = createSignal("console");
-  const root = (
-    <HostStack
-      ref={(node) => {
-        if (node === null) return;
-        scene.setComponentStyle(node, {
-          gridTemplateColumns: "minmax(0, 1fr)",
-          gridTemplateRows: "minmax(0, 1fr)",
-        });
-      }}
-      style={{
-        width: "100%",
-        height: "100%",
-        flex: 1,
-        flexShrink: 1,
-        minWidth: 0,
-        minHeight: 0,
-      }}
-    >
-      <Show when={!traceRecording() && !store.pageOpen()}>
-        <ErrorBanner open={() => store.open()} />
-      </Show>
-      <Show when={!traceRecording() && props.launcher !== false && !store.pageOpen()}>
-        <DevtoolsButton open={() => store.open()} />
-      </Show>
-      <Show when={!traceRecording() && store.pageOpen()}>
-        <Panel close={() => { store.close(); setPage("console"); }} page={page} selectPage={setPage} />
-      </Show>
-      <Show when={!traceRecording()}>
-        <HighlightLayer boxes={highlights()} />
-      </Show>
-    </HostStack>
-  );
-  markDevtoolsRoot(root);
+  const page = signal("console");
+  const root = Stack({ class: "absolute inset-0", pointerEvents: "box-none", children: <>
+    <If when={!traceRecording() && !store.pageOpen()}>
+      <ErrorBanner open={() => store.open()} />
+    </If>
+    <If when={!traceRecording() && props.launcher !== false && !store.pageOpen()}>
+      <DevtoolsButton open={() => store.open()} />
+    </If>
+    <If when={!traceRecording() && store.pageOpen()}>
+      <Panel close={() => { store.close(); page.set("console"); }} page={page} selectPage={page.set} />
+    </If>
+    <If when={!traceRecording()}>
+      <HighlightLayer boxes={highlights()} />
+    </If>
+  </> });
+  debug.setDebugOwned(root, true);
   return root;
-}
-
-/** Marks the devtools subtree so probes skip it. */
-export function markDevtoolsRoot(id: number): void {
-  callVoid("debugSetOwned", [id, true]);
 }

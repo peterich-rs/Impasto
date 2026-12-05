@@ -62,8 +62,8 @@ enum Command {
         /// Platform projects to generate for a plugin.
         #[arg(long, value_delimiter = ',', requires = "plugin")]
         platforms: Vec<String>,
-        #[arg(long, value_enum, conflicts_with = "plugin")]
-        template: Option<create::TemplateKind>,
+        #[arg(long, value_parser = ["blank"], conflicts_with = "plugin")]
+        template: Option<String>,
     },
     /// Add an application-local Rust crate.
     InitRust,
@@ -281,15 +281,11 @@ fn main() -> ExitCode {
             with_rust,
             plugin,
             platforms,
-            template,
+            template: _,
         } => finish(if plugin {
             create::plugin(&name, &platforms)
         } else {
-            create::create(
-                &name,
-                with_rust,
-                template.unwrap_or(create::TemplateKind::Tabs),
-            )
+            create::create(&name, with_rust)
         }),
         Command::InitRust => finish(create::init_rust()),
         Command::Run {

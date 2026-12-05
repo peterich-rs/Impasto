@@ -6,19 +6,19 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use rquickjs::function::Args;
-use rquickjs::{Ctx, Function, IntoJs, JsLifetime, Object, Persistent, Value};
+use rquickjs::{Array, Ctx, Function, IntoJs, Object, Persistent, Value};
 
-use javascript::runtime::extension::exception_text;
+use javascript::runtime::extension::{exception_text, reactive};
 
-use super::{Inner, bootstrap, reactive};
+use super::Inner;
 use crate::js::{Error, compiler};
 
 mod bindings;
 pub(super) mod canvas;
+mod dom;
 mod drivers;
 mod modules;
-mod renderer;
-mod scroll_rules;
+mod protocol;
 mod turns;
 pub(super) use canvas::{
     CanvasSession, CanvasStats, begin_shutdown, deliver_errors, finish_shutdown, paint,
@@ -26,9 +26,6 @@ pub(super) use canvas::{
 pub(crate) use modules::{compile_declarations, prepare_compile};
 
 type Saved = Persistent<Value<'static>>;
-
-#[derive(JsLifetime)]
-struct HostRef(Weak<Host>);
 
 struct Keymap {
     id: u64,
@@ -39,20 +36,15 @@ struct Keymap {
 
 #[derive(Default)]
 struct References {
-    scene: Option<Saved>,
-    reactive: Option<Saved>,
+    bind: Option<Persistent<Function<'static>>>,
+    string: Option<Persistent<Function<'static>>>,
     routed_counts: [usize; 32],
     callbacks: HashMap<(u64, i32), Saved>,
+    scroll_thresholds: HashMap<u32, Saved>,
+    node_layout: HashMap<crate::NodeId, Saved>,
     hooks: HashMap<&'static str, Saved>,
-    layout_watch: Option<LayoutWatch>,
     backs: Vec<(u64, Saved)>,
     keymaps: Vec<Keymap>,
-    shortcuts: Vec<(String, Saved)>,
-    settings: Vec<(u64, Saved)>,
-    focus_changes: Vec<(u64, Saved)>,
-    window_metrics: Vec<(u64, Saved)>,
-    motions: Vec<(u64, u64, String, Saved)>,
-    timing_end: Vec<(crate::scene::CompositorTrackId, Saved)>,
     images: HashMap<crate::NodeId, (crate::session::ImageObservation, Saved)>,
     prefetches: HashMap<Arc<str>, Vec<(u64, Saved)>>,
     cache_clears: Vec<(crate::session::ImageCacheScope, Saved)>,
@@ -66,20 +58,17 @@ pub(in crate::js::player) struct Host {
     inner: Rc<Inner>,
     weak: Weak<Host>,
     refs: RefCell<References>,
+    roots: RefCell<Vec<reactive::Owner>>,
+    dom: dom::Dom,
     raf: RefCell<Vec<Timer>>,
     paused: Cell<bool>,
     wants_frame: Cell<bool>,
+    halted: Cell<bool>,
     back_enabled: Cell<Option<bool>>,
-    freeze: Cell<bool>,
-    reactive_failed: Cell<bool>,
     closing: Cell<bool>,
 }
 
 impl Host {
-    pub(super) fn discard_if_unattached(&self, id: crate::tree::NodeId) {
-        self.inner().tree.borrow_mut().discard_if_unattached(id);
-    }
-
     pub(super) fn resources_snapshot(&self) -> javascript::runtime::JsResourcesSnapshot {
         use javascript::runtime::{TimerKind, TimerSnapshot};
         let now = self.runtime.clock_ms();
@@ -106,6 +95,89 @@ impl Host {
     fn with_current<R>(&self, ctx: &Ctx<'_>, body: impl FnOnce() -> R) -> R {
         self.runtime.extension().with_current(ctx, body)
     }
+
+    fn bind_value<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        function: Function<'js>,
+        value: Value<'js>,
+    ) -> rquickjs::Result<Function<'js>> {
+        // A bound JS receiver is visible to QuickJS's cycle collector.
+        let bind = self
+            .refs
+            .borrow()
+            .bind
+            .clone()
+            .ok_or_else(|| type_error(ctx, "missing Function.prototype.bind"))?;
+        bind.restore(ctx)?
+            .call((rquickjs::function::This(function), value))
+    }
+
+    #[cfg(all(test, feature = "gallery-tests"))]
+    pub(super) fn reactive_slots(&self) -> usize {
+        self.with(|ctx| reactive::slots(&ctx).map_or(0, |(live, _)| live))
+    }
+
+    pub(super) fn has_paints(&self) -> bool {
+        !self.is_halted() && self.with(|ctx| reactive::has_paints(&ctx).unwrap_or(false))
+    }
+
+    pub(super) fn has_deferred(&self) -> bool {
+        !self.is_halted() && self.with(|ctx| reactive::has_deferred(&ctx).unwrap_or(false))
+    }
+
+    pub(super) fn notify_native_edit(&self, id: crate::NodeId, text: &str) {
+        if let Err(error) = self.dispatch_input(id.to_raw(), 16, Some(text), None) {
+            (self.inner().log)(3, &error);
+        }
+    }
+
+    pub(super) fn input_config(&self, id: crate::NodeId) -> Option<(bool, bool)> {
+        self.with_turn(|ctx| self.finish(&ctx, "input", protocol::input_config(self, &ctx, id)))
+            .ok()
+            .flatten()
+    }
+
+    pub(in crate::js::player) fn is_halted(&self) -> bool {
+        self.halted.get()
+    }
+
+    pub(in crate::js::player) fn check_exhausted(&self) -> Result<(), String> {
+        const MESSAGE: &str = "out of memory";
+        if self.is_halted() {
+            return Err(MESSAGE.to_owned());
+        }
+        let extension = self.runtime.extension();
+        if !extension.exhausted() {
+            return Ok(());
+        }
+
+        self.halted.set(true);
+        self.wants_frame.set(false);
+        if !extension.diagnostic().message.contains(MESSAGE) {
+            extension.record_error(MESSAGE.to_owned(), String::new());
+        }
+        let mut faults = self.inner.faults.borrow_mut();
+        if !faults.iter().any(|fault| fault.message.contains(MESSAGE)) {
+            faults.push(crate::session::ScriptFault {
+                source: "runtime",
+                message: MESSAGE.to_owned(),
+                stack: String::new(),
+            });
+        }
+        Err(MESSAGE.to_owned())
+    }
+
+    fn with_turn<R>(
+        &self,
+        body: impl for<'js> FnOnce(Ctx<'js>) -> Result<R, String>,
+    ) -> Result<R, String> {
+        self.check_exhausted()?;
+        let result = self.with(body);
+        self.check_exhausted()?;
+        result
+    }
+
     pub(super) fn with<R>(&self, body: impl for<'js> FnOnce(Ctx<'js>) -> R) -> R {
         self.runtime.extension().with(body)
     }
@@ -116,14 +188,8 @@ impl Host {
     fn retarget(&self, kind: &'static str, id: u64) {
         self.runtime.extension().retarget(kind, id);
     }
-    pub(super) fn is_closing(&self) -> bool {
-        self.closing.get()
-    }
     pub(super) fn past_deadline(&self) -> bool {
         self.runtime.extension().past_deadline()
-    }
-    fn stash_value<'js>(&self, ctx: &Ctx<'js>, value: Value<'js>) {
-        self.runtime.extension().stash_value(ctx, value);
     }
     fn stash(&self, ctx: &Ctx<'_>, error: rquickjs::Error) {
         self.runtime.extension().stash(ctx, error);
@@ -158,12 +224,18 @@ impl Host {
         (self.inner.log)(3, &self.record_fault(source, None));
     }
 
-    fn finish<T>(
+    pub(super) fn finish<T>(
         &self,
         ctx: &Ctx<'_>,
         source: &'static str,
         result: rquickjs::Result<T>,
     ) -> Result<T, String> {
+        if let Err(message) = self.check_exhausted() {
+            if ctx.has_exception() {
+                drop(ctx.catch());
+            }
+            return Err(message);
+        }
         result.map_err(|error| self.stash_fault(ctx, source, error))
     }
 
@@ -178,65 +250,17 @@ impl Host {
         saved: &Saved,
         values: Vec<Value<'js>>,
     ) -> rquickjs::Result<Value<'js>> {
+        if self.is_halted() || self.runtime.extension().exhausted() {
+            return Err(rquickjs::Error::Allocation);
+        }
         let func = Function::from_value(saved.clone().restore(ctx)?)?;
         let mut args = Args::new(ctx.clone(), values.len());
         args.push_args(values)?;
-        func.call_arg(args)
-    }
-    fn api<'js>(
-        &self,
-        ctx: &Ctx<'js>,
-        reactive: bool,
-        name: &str,
-        args: Vec<Value<'js>>,
-    ) -> rquickjs::Result<Value<'js>> {
-        let saved = {
-            let refs = self.refs.borrow();
-            if reactive {
-                refs.reactive.clone()
-            } else {
-                refs.scene.clone()
-            }
-        };
-        let api = Object::from_value(
-            saved
-                .ok_or_else(|| type_error(ctx, "API is not installed"))?
-                .restore(ctx)?,
-        )?;
-        let func: Function = api.get(name)?;
-        let mut values = Args::new(ctx.clone(), args.len());
-        values.push_args(args)?;
-        func.call_arg(values)
-    }
-    pub(super) fn same_saved(&self, a: &Saved, b: &Saved) -> bool {
-        self.with(|ctx| {
-            let (Ok(a), Ok(b)) = (a.clone().restore(&ctx), b.clone().restore(&ctx)) else {
-                return false;
-            };
-            strict_equal(&ctx, &a, &b)
-        })
-    }
-    pub(super) fn reactive_error(&self, ctx: &Ctx<'_>, owner: u64) {
-        let error = ctx.catch();
-        let handled = self
-            .api(
-                ctx,
-                true,
-                "handleError",
-                vec![error.clone(), Value::new_float(ctx.clone(), owner as f64)],
-            )
-            .and_then(|value| rquickjs::Coerced::<bool>::from_js(ctx, value))
-            .map(|v| v.0)
-            .unwrap_or(false);
-        if !handled {
-            // Preserve the computation error when its error handler throws.
-            if ctx.has_exception() {
-                drop(ctx.catch());
-            }
-            self.stash_value(ctx, error);
-            self.report("reactive");
-            self.reactive_failed.set(true);
+        let value = func.call_arg(args)?;
+        if self.runtime.extension().exhausted() {
+            return Err(rquickjs::Error::Allocation);
         }
+        Ok(value)
     }
     fn listener_result(
         &self,
@@ -244,9 +268,11 @@ impl Host {
         result: rquickjs::Result<Value<'_>>,
         source: &'static str,
     ) -> Result<(), String> {
+        if self.runtime.extension().exhausted() {
+            return self.finish(ctx, source, result).map(|_| ());
+        }
         match result {
             Ok(_) => Ok(()),
-            Err(error) if self.freeze.get() => Err(self.stash_fault(ctx, source, error)),
             Err(error) => {
                 self.stash(ctx, error);
                 self.report("listener");
@@ -261,55 +287,61 @@ impl Host {
         let source = format!(
             "((value) => {{ if (typeof value === 'string') return value.slice(0, 32768);              try {{ const json = JSON.stringify(value, null, 2); if (json !== undefined) return json.slice(0, 32768); }} catch {{}}              return String(value).slice(0, 32768); }})(({expression}\n))"
         );
-        self.with(|ctx| {
+        self.with_turn(|ctx| {
             let mut options = rquickjs::context::EvalOptions::default();
             options.filename = Some("<devtools console>".to_owned());
-            match ctx.eval_with_options::<String, _>(source, options) {
-                Ok(value) => Ok(value),
-                Err(error) => Err(self.stash_fault(&ctx, "console", error)),
-            }
+            self.finish(
+                &ctx,
+                "console",
+                ctx.eval_with_options::<String, _>(source, options),
+            )
         })
     }
 
     fn eval(&self, source: &[u8], name: &str, module: bool) -> Result<(), Error> {
+        self.check_exhausted().map_err(Error::Script)?;
         let _budget = self.budget("eval", 0);
-        let promise = self.with(|ctx| {
-            let result = if module {
-                rquickjs::Module::evaluate(ctx.clone(), name, source)
-                    .map(|p| Some(Persistent::save(&ctx, p)))
-            } else {
-                let mut options = rquickjs::context::EvalOptions::default();
-                options.filename = Some(name.to_owned());
-                ctx.eval_with_options::<(), _>(source, options)
-                    .map(|()| None)
-            };
-            result.map_err(|error| {
-                self.stash(&ctx, error);
-                self.script_error()
+        let promise = self
+            .with_turn(|ctx| {
+                let result = if module {
+                    rquickjs::Module::evaluate(ctx.clone(), name, source)
+                        .map(|p| Some(Persistent::save(&ctx, p)))
+                } else {
+                    let mut options = rquickjs::context::EvalOptions::default();
+                    options.filename = Some(name.to_owned());
+                    ctx.eval_with_options::<(), _>(source, options)
+                        .map(|()| None)
+                };
+                self.finish(&ctx, "eval", result)
             })
-        })?;
+            .map_err(Error::Script)?;
         self.drain()?;
         if let Some(promise) = promise {
-            self.with(|ctx| {
-                let promise = promise.restore(&ctx).map_err(|_| Error::Runtime)?;
-                if let Some(Err(error)) = promise.result::<()>() {
-                    self.stash(&ctx, error);
-                    return Err(self.script_error());
-                }
-                Ok(())
-            })?;
+            self.with_turn(|ctx| {
+                let result = promise
+                    .restore(&ctx)
+                    .and_then(|promise| promise.result::<()>().unwrap_or(Ok(())));
+                self.finish(&ctx, "eval", result)
+            })
+            .map_err(Error::Script)?;
         }
-        Ok(())
+        self.check_exhausted().map_err(Error::Script)
     }
     fn script_error(&self) -> Error {
         let diagnostic = self.runtime.extension().diagnostic();
         Error::Script(super::display_fault(&diagnostic.message, &diagnostic.stack))
     }
     pub(super) fn drain(&self) -> Result<(), Error> {
+        self.check_exhausted().map_err(Error::Script)?;
         let _budget = self.budget("jobs", 0);
         if let Err(stop) = self.runtime.checkpoint(|ctx| {
-            self.stash(ctx, rquickjs::Error::Exception);
+            if self.runtime.extension().exhausted() {
+                drop(ctx.catch());
+            } else {
+                self.stash(ctx, rquickjs::Error::Exception);
+            }
         }) {
+            self.check_exhausted().map_err(Error::Script)?;
             if stop == javascript::runtime::extension::JobStop::Limit {
                 self.runtime
                     .extension()
@@ -319,6 +351,9 @@ impl Host {
         }
         self.with(|ctx| {
             for reason in self.runtime.extension().take_rejections() {
+                if self.runtime.extension().exhausted() {
+                    break;
+                }
                 if let Ok(reason) = reason.restore(&ctx) {
                     let (message, stack) = exception_text(&ctx, reason);
                     let message = format!(
@@ -343,20 +378,29 @@ impl Host {
                 }
             }
         });
-        Ok(())
+        self.check_exhausted().map_err(Error::Script)
     }
 }
 
-fn strict_equal<'js>(ctx: &Ctx<'js>, a: &Value<'js>, b: &Value<'js>) -> bool {
-    // SAFETY: both values belong to the live context and are borrowed for this call.
-    // The native === does not run JavaScript, so an expired budget cannot turn
-    // an unchanged value into a change during the reactive flush.
-    unsafe { rquickjs::qjs::JS_IsStrictEqual(ctx.as_raw().as_ptr(), a.as_raw(), b.as_raw()) }
-}
-
-use rquickjs::FromJs;
 fn type_error(ctx: &Ctx<'_>, message: &str) -> rquickjs::Error {
     rquickjs::Exception::throw_type(ctx, message)
+}
+
+pub(super) fn array_len(
+    ctx: &Ctx<'_>,
+    array: &Array<'_>,
+    limit: usize,
+    message: &str,
+) -> rquickjs::Result<usize> {
+    let length: f64 = array.as_object().get("length")?;
+    if !length.is_finite() || length < 0.0 || length > limit as f64 {
+        return Err(rquickjs::Exception::throw_range(ctx, message));
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "bounds verified against [0, limit] before casting"
+    )]
+    Ok(length as usize)
 }
 /// Source text, or bytecode the caller has already promised came from `compile`.
 pub(in crate::js::player) enum ProgramKind<'a> {
@@ -400,7 +444,7 @@ impl JsVm {
             return Ok(false);
         };
         let _budget = self.host.budget("source patch", 0);
-        let applied = self.host.with(|ctx| {
+        let applied = self.host.with_turn(|ctx| {
             let hot = ctx.globals().get::<_, Option<Object>>("__impasto_hot");
             let result = hot.and_then(|hot| {
                 let Some(hot) = hot else {
@@ -410,7 +454,7 @@ impl JsVm {
                 let state = ctx.json_parse(state)?;
                 update.call((rquickjs::function::This(hot), state))
             });
-            result.map_err(|error| self.host.stash_fault(&ctx, "source patch", error))
+            self.host.finish(&ctx, "source patch", result)
         })?;
         if !applied {
             return Err("development patch does not match the running module graph".to_owned());
@@ -470,12 +514,13 @@ impl JsVm {
             inner,
             weak: Weak::clone(weak),
             refs: RefCell::new(References::default()),
+            roots: RefCell::default(),
+            dom: dom::Dom::default(),
             raf: RefCell::new(Vec::new()),
             paused: Cell::new(false),
             wants_frame: Cell::new(false),
+            halted: Cell::new(false),
             back_enabled: Cell::new(None),
-            freeze: Cell::new(false),
-            reactive_failed: Cell::new(false),
             closing: Cell::new(false),
         });
         host.runtime
@@ -492,16 +537,22 @@ impl JsVm {
         })
     }
 
-    pub(super) fn install(&self, scene: &str) -> Result<(), Error> {
+    pub(super) fn install(&self) -> Result<(), Error> {
         self.host.with(|ctx| {
-            ctx.store_userdata(HostRef(self.host.downgrade()))
+            #[expect(
+                unsafe_code,
+                reason = "bind the thread-owned Host to its QuickJS context"
+            )]
+            // SAFETY: self.host owns the Host on this thread. prepare_shutdown clears
+            // the slot before self.host drops, and readers only take shared access.
+            unsafe { reactive::set_host_slot::<Host>(&ctx, Rc::as_ptr(&self.host).cast_mut()) }
                 .map_err(|_| Error::Runtime)?;
+            dom::install(&self.host, &ctx).map_err(|_| Error::Runtime)?;
             bindings::install(&self.host, &ctx).map_err(|error| {
                 self.host.stash(&ctx, error);
                 self.host.script_error()
             })
         })?;
-        self.host.eval(scene.as_bytes(), "scene.js", false)?;
         let profile = javascript::standard::StandardProfile;
         {
             let _budget = self.host.budget("eval", 0);
@@ -513,19 +564,6 @@ impl JsVm {
             })?;
             self.host.drain()?;
         }
-        self.host.eval(
-            bootstrap::REACTIVE_BOOT.as_bytes(),
-            "reactive-boot.js",
-            true,
-        )?;
-        self.host
-            .with(|ctx| -> rquickjs::Result<()> {
-                let reactive: Value = ctx.globals().get("__reactive")?;
-                self.host.refs.borrow_mut().reactive = Some(Persistent::save(&ctx, reactive));
-                ctx.globals().remove("__reactive")?;
-                Ok(())
-            })
-            .map_err(|_| Error::Runtime)?;
         self.host.runtime.finish_installation();
         Ok(())
     }
@@ -534,21 +572,20 @@ impl JsVm {
         match program {
             ProgramKind::Trusted(bytecode) => {
                 let _budget = self.host.budget("eval", 0);
-                let promise = self
-                    .host
-                    .runtime
-                    .load_trusted(bytecode)
-                    .map_err(compiler::map_bytecode)?;
+                self.host.check_exhausted().map_err(Error::Script)?;
+                let promise = self.host.runtime.load_trusted(bytecode);
+                self.host.check_exhausted().map_err(Error::Script)?;
+                let promise = promise.map_err(compiler::map_bytecode)?;
                 self.host.drain()?;
                 if let Some(promise) = promise {
-                    self.host.with(|ctx| {
-                        let promise = promise.restore(&ctx).map_err(|_| Error::Runtime)?;
-                        if let Some(Err(error)) = promise.result::<()>() {
-                            self.host.stash(&ctx, error);
-                            return Err(self.host.script_error());
-                        }
-                        Ok(())
-                    })?;
+                    self.host
+                        .with_turn(|ctx| {
+                            let result = promise
+                                .restore(&ctx)
+                                .and_then(|promise| promise.result::<()>().unwrap_or(Ok(())));
+                            self.host.finish(&ctx, "eval", result)
+                        })
+                        .map_err(Error::Script)?;
                 }
             }
             ProgramKind::Source(source) => {
@@ -560,10 +597,15 @@ impl JsVm {
         self.host.drain()
     }
     pub(super) fn drain_local_io(&self) {
-        self.host.runtime.drain_local_io(|_error| {});
+        if self.host.check_exhausted().is_ok() {
+            self.host.runtime.drain_local_io(|_error| {});
+        }
     }
 
     pub(super) fn deliver_event(&self, event: crate::session::IoEvent) {
+        if self.host.check_exhausted().is_err() {
+            return;
+        }
         if let crate::session::IoEvent::Host(event) = event {
             self.emit_host_event(event);
             return;
@@ -572,6 +614,9 @@ impl JsVm {
     }
 
     pub(super) fn deliver_routed(&self, delivery: crate::session::Delivery) {
+        if self.host.check_exhausted().is_err() {
+            return;
+        }
         if delivery.runtime == self.host.runtime.key()
             && let crate::session::IoEvent::Host(event) = delivery.event
         {
@@ -582,11 +627,14 @@ impl JsVm {
     }
 
     pub(super) fn emit_host_event(&self, event: javascript::host::HostEvent) {
+        if self.host.check_exhausted().is_err() {
+            return;
+        }
         let _ = self.host.runtime.emit_host_event(event, |ctx, _error| {
             if ctx.has_exception() {
                 drop(ctx.catch());
             }
-            true
+            !self.host.runtime.extension().exhausted()
         });
     }
 
@@ -594,17 +642,28 @@ impl JsVm {
         if self.host.closing.get() {
             return;
         }
-        self.host.runtime.begin_shutdown();
         self.host.closing.set(true);
         // Close leases before owner cleanup so recorders can refund against a live budget.
         begin_shutdown(self.host.inner());
         self.host.with(|ctx| {
             let _budget = self.host.budget("reactive", 0);
-            reactive::release_all(self.host.inner());
+            *self.host.inner().drivers.borrow_mut() = crate::tree::list::DriverSet::new();
+            let roots = self.host.roots.take();
+            for root in roots {
+                let _ = reactive::dispose_owner(&ctx, root);
+                if ctx.has_exception() {
+                    drop(ctx.catch());
+                }
+            }
+            if ctx.has_exception() {
+                drop(ctx.catch());
+            }
+            self.host.runtime.begin_shutdown();
             finish_shutdown(&self.host);
+            self.host.dom.clear();
             self.host.raf.borrow_mut().clear();
             *self.host.refs.borrow_mut() = References::default();
-            let _ = ctx.remove_userdata::<HostRef>();
+            let _ = reactive::clear_host_slot(&ctx);
         });
     }
 }
@@ -617,14 +676,15 @@ impl Drop for JsVm {
 }
 
 fn host_from_ctx(ctx: &Ctx<'_>) -> rquickjs::Result<Rc<Host>> {
-    ctx.userdata::<HostRef>()
-        .and_then(|host| host.0.upgrade())
+    let pointer = reactive::host_slot::<Host>(ctx);
+    if pointer.is_null() {
+        return Err(type_error(ctx, "session is closed"));
+    }
+    // SAFETY: the slot is set from JsVm's Rc on its owning thread and cleared before that Rc drops.
+    let host = unsafe { &*pointer };
+    host.weak
+        .upgrade()
         .ok_or_else(|| type_error(ctx, "session is closed"))
-}
-
-struct LayoutWatch {
-    viewport: Option<(f32, f32)>,
-    nodes: Vec<(crate::tree::NodeId, Option<crate::Rect>)>,
 }
 
 pub(in crate::js::player) fn execution_limits(
@@ -643,7 +703,7 @@ pub(in crate::js::player) fn execution_limits(
         ScriptExecution::PlatformUi => RuntimeLimits {
             heap_bytes: 128 << 20,
             eval_budget_ms: 500,
-            callback_budget_ms: 32,
+            callback_budget_ms: 128,
             ..Default::default()
         },
         ScriptExecution::HeadlessTest => RuntimeLimits {
@@ -660,39 +720,4 @@ pub(in crate::js::player) fn execution_limits(
         limits.eval_budget_ms = 5_000;
     }
     limits
-}
-
-#[cfg(test)]
-#[allow(clippy::expect_used, reason = "UI bootstrap failure assertions")]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn failed_scene_bootstrap_releases_native_and_timer_roots() {
-        let vm = JsVm::new(
-            Rc::new(Inner::new(
-                crate::text::MonoShaper::default(),
-                Box::new(|_, _| {}),
-                crate::session::ModuleConfig::disconnected(),
-            )),
-            None,
-            false,
-        )
-        .expect("allocate extension owner");
-        let weak = vm.host.runtime.downgrade();
-        let result =
-            vm.install("setTimeout(() => {}, 60000); throw new Error('scene bootstrap failed');");
-        assert!(
-            matches!(result, Err(Error::Script(message)) if message.contains("scene bootstrap failed"))
-        );
-        assert!(weak.is_open());
-        assert_eq!(vm.host.runtime.counts().timers, 1);
-        assert!(vm.host.refs.borrow().scene.is_some());
-
-        vm.prepare_shutdown();
-        vm.prepare_shutdown();
-        assert!(vm.host.refs.borrow().scene.is_none());
-        drop(vm);
-        assert!(!weak.is_open());
-    }
 }

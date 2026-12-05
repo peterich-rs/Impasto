@@ -1,1997 +1,1522 @@
-//! JSX lowering for Impasto's scene and reactive runtime.
+//! Impasto's JSX compiler: lowers JSX to calls of the native renderer
+//! (`impasto:rt`, `crates/engine/src/js/player/vm/dom.rs`).
+//!
+//! **Tags** are PascalCase and name bindings by the usual scoping: every
+//! tag is imported or local, except `<If when else>` and `<Each of key>`,
+//! globals no binding of their name shadows. A tag naming one of the
+//! [`PRIMITIVES`] imported from its module (`import { View as V } from
+//! "impasto"` too) compiles to what it is: a host element made in place, the
+//! renderer's list, control flow; the import is then unused and goes.
+//! Every other tag is a component call. Lowercase tags are errors naming
+//! the import to write (TypeScript checks a lowercase tag against one
+//! global type per name, so generic and local components would lose their
+//! types). Props keep their camelCase names.
+//!
+//! **Host elements** become one function that makes the element, its props
+//! and its host children, and returns it. Static values are set once
+//! (`prop`, `append`); values that change are functions the renderer
+//! follows natively (`bindProp`, `insert`). An expression changes when it
+//! calls something or reads a member (outside nested functions), as in
+//! Solid. Event handlers are set once when they are a function or a name,
+//! else followed. Consecutive dynamic children share one `insert`, placed
+//! before the next static child.
+//!
+//! **Components** are called (untracked) with a props object: static props
+//! are values, the others getters (`get title() { return … }`), children
+//! the `children` getter; spreads keep getters (`merge`).
+//!
+//! The code is generated as JS text with holes, parsed, and the app's own
+//! expressions are moved into the holes: they keep their spans (the source
+//! map points at them), generated nodes take their JSX element's.
 
-use std::{
-    cell::Cell,
-    collections::{HashMap, HashSet},
-    fmt::Write as _,
-};
+use std::{cell::Cell, collections::HashMap};
 
 use oxc::{
-    allocator::{Allocator, CloneIn, TakeIn},
+    allocator::{Allocator, TakeIn},
     ast::{
         ast::{
-            ArrayExpressionElement, Expression, ImportDeclarationSpecifier, JSXAttributeItem,
-            JSXAttributeName, JSXAttributeValue, JSXChild, JSXElement, JSXElementName,
-            JSXExpression, JSXMemberExpression, JSXMemberExpressionObject, ObjectPropertyKind,
-            Program, PropertyKind, Statement,
+            Expression, ImportDeclarationSpecifier, JSXAttributeItem, JSXAttributeName,
+            JSXAttributeValue, JSXChild, JSXElement, JSXElementName, JSXExpression, JSXFragment,
+            JSXMemberExpression, JSXMemberExpressionObject, ModuleExportName, ObjectPropertyKind,
+            Program, Statement,
         },
         builder::AstBuilder,
     },
     ast_visit::{Visit, VisitMut, walk_mut},
     diagnostics::OxcDiagnostic,
     parser::Parser,
-    semantic::{Scoping, Semantic},
+    semantic::Scoping,
     span::{GetSpan, SourceType, Span},
     syntax::scope::{ScopeFlags, ScopeId},
 };
 
-use crate::pools::PoolModules;
-
-const RENDERER: &str = "@impasto/solid-renderer";
-const UI: &str = "@impasto/solid-ui";
-const HOST: &str = "@impasto/solid-renderer/host";
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Primitive {
+/// What the tag of a primitive compiles to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Compiled {
+    /// The host element of this core tag, made in place.
     Host(&'static str),
-    Box(&'static str),
-    Text,
-    Image,
+    /// The renderer's list (`impasto:rt`'s `list`).
+    List,
 }
 
-impl Primitive {
-    fn imported(module: &str, name: &str) -> Option<Self> {
-        Some(match (module, name) {
-            ("@impasto/solid-renderer/host", "View") => Self::Host("view"),
-            ("@impasto/solid-renderer/host", "Stack") => Self::Host("stack"),
-            ("@impasto/solid-renderer/host", "Scroll") => Self::Host("scroll"),
-            ("@impasto/solid-renderer/host", "Text") => Self::Host("text"),
-            (UI, "View") => Self::Box("view"),
-            (UI, "Row") => Self::Box("row"),
-            (UI, "Column") => Self::Box("column"),
-            (UI, "Grid") => Self::Box("grid"),
-            (UI, "Stack") => Self::Box("stack"),
-            (UI, "RepaintBoundary") => Self::Box("repaint"),
-            (UI | RENDERER, "Text") => Self::Text,
-            (UI | RENDERER | HOST, "Image") => Self::Image,
-            _ => return None,
-        })
-    }
+/// Primitives compiled in place, identified by their native imports.
+pub(crate) const PRIMITIVES: &[(&str, &str, Compiled)] = &[
+    ("impasto", "View", Compiled::Host("view")),
+    ("impasto", "Stack", Compiled::Host("stack")),
+    ("impasto", "Text", Compiled::Host("text")),
+    ("impasto", "Scroll", Compiled::Host("scroll")),
+    ("impasto", "Image", Compiled::Host("image")),
+    ("impasto", "Overlay", Compiled::Host("overlay")),
+    ("impasto", "Input", Compiled::Host("input")),
+    ("impasto", "Canvas", Compiled::Host("canvas")),
+    ("impasto", "ShaderEffect", Compiled::Host("shadereffect")),
+    ("impasto", "PlatformView", Compiled::Host("platformview")),
+    ("impasto", "List", Compiled::List),
+];
 
-    fn tag(self) -> &'static str {
-        match self {
-            Self::Host(tag) | Self::Box(tag) => tag,
-            Self::Text => "text",
-            Self::Image => "image",
+/// The control flow tags, global unless a binding of the name shadows them.
+const GLOBALS: &[&str] = &["If", "Each"];
+
+/// The renderer's functions compiled code calls (imported as `_$<name>`).
+const HELPERS: &[&str] = &[
+    "list",
+    "element",
+    "text",
+    "append",
+    "insert",
+    "prop",
+    "bindProp",
+    "spread",
+    "component",
+    "cond",
+    "each",
+    "merge",
+    "setup",
+    "metaUrl",
+    "ref",
+];
+
+/// Prefix of generated names; apps do not use it.
+const HOLE: &str = "__impasto_h";
+
+fn export_name(n: &ModuleExportName<'_>) -> String {
+    match n {
+        ModuleExportName::IdentifierName(n) => n.name.to_string(),
+        ModuleExportName::IdentifierReference(n) => n.name.to_string(),
+        ModuleExportName::StringLiteral(n) => n.value.to_string(),
+    }
+}
+
+/// The primitives `program` imports: local name -> what its tag compiles to.
+pub(crate) fn imported_primitives(program: &Program<'_>) -> HashMap<String, Compiled> {
+    let mut out = HashMap::new();
+    for statement in &program.body {
+        let Statement::ImportDeclaration(i) = statement else {
+            continue;
+        };
+        let module = i.source.value.as_str();
+        for spec in i.specifiers.iter().flatten() {
+            let ImportDeclarationSpecifier::ImportSpecifier(s) = spec else {
+                continue;
+            };
+            let imported = export_name(&s.imported);
+            if let Some(&(.., compiled)) = PRIMITIVES
+                .iter()
+                .find(|(m, e, _)| *m == module && *e == imported)
+            {
+                out.insert(s.local.name.to_string(), compiled);
+            }
         }
     }
+    out
 }
 
-pub(crate) fn lower<'a>(
+/// Compiles the JSX of `program` (TypeScript already removed; `scoping`
+/// its scopes). `prologue` is JS run first (the entry's setup). Errors come
+/// back rendered with a code frame of `source`.
+pub(crate) fn transform<'a>(
     allocator: &'a Allocator,
     program: &mut Program<'a>,
     scoping: &Scoping,
     source: &str,
-    constants: &crate::styles::Constants,
-    pools: Option<&mut PoolModules>,
-    options: LoweringOptions<'_>,
-) -> Result<(), OxcDiagnostic> {
-    let LoweringOptions { hot, debug_source } = options;
+    prologue: Option<&str>,
+    meta_path: Option<&str>,
+) -> Result<(), String> {
     let mut compiler = Compiler {
+        meta_path,
         allocator,
         scoping,
-        constants,
         scopes: Vec::new(),
-        primitives: HashMap::new(),
-        lists: HashSet::new(),
-        virtual_lists: HashSet::new(),
-        namespace: "__impasto_jsx".to_owned(),
-        used: false,
-        styles: Vec::new(),
-        used_styles: HashSet::new(),
-        used_patches: false,
-        classes: Vec::new(),
-        used_classes: HashSet::new(),
-        used_class_list: false,
-        templates: Vec::new(),
-        error: None,
-        linked: pools.is_some(),
-        hot,
-        debug_source,
-        source,
-        line_starts: debug_source.map_or_else(Vec::new, |_| {
-            std::iter::once(0)
-                .chain(source.match_indices('\n').map(|(i, _)| i + 1))
-                .collect()
-        }),
+        errors: Vec::new(),
+        used: [false; HELPERS.len()],
+        vars: Cell::new(0),
+        primitives: imported_primitives(program),
     };
-    while source.contains(&compiler.namespace) {
-        compiler.namespace.push('_');
-    }
-    for statement in &program.body {
-        let Statement::ImportDeclaration(import) = statement else {
-            continue;
-        };
-        if import.import_kind.is_type() {
-            continue;
-        }
-        for specifier in import.specifiers.iter().flatten() {
-            let ImportDeclarationSpecifier::ImportSpecifier(specifier) = specifier else {
-                continue;
-            };
-            if matches!(
-                import.source.value.as_str(),
-                "solid-js" | "@impasto/reactive"
-            ) && !specifier.import_kind.is_type()
-                && specifier.imported.name() == "For"
-                && let Some(symbol) = specifier.local.symbol_id.get()
-            {
-                compiler.lists.insert(symbol);
-            }
-            if import.source.value == "@impasto/solid-ui"
-                && specifier.imported.name() == "VirtualList"
-                && let Some(symbol) = specifier.local.symbol_id.get()
-            {
-                compiler.virtual_lists.insert(symbol);
-            }
-            if !specifier.import_kind.is_type()
-                && let Some(primitive) = Primitive::imported(
-                    import.source.value.as_str(),
-                    specifier.imported.name().as_str(),
-                )
-                && let Some(symbol) = specifier.local.symbol_id.get()
-            {
-                compiler.primitives.insert(symbol, primitive);
-            }
-        }
-    }
     compiler.visit_program(program);
-    if let Some(error) = compiler.error {
-        return Err(error);
+    if let Some(err) = compiler.errors.into_iter().next() {
+        return Err(err.render_with_source_code(source.to_owned()));
     }
-    if compiler.used {
-        let namespace = &compiler.namespace;
-        let mut head = format!("import * as {namespace} from '{RENDERER}';");
-        if !compiler.used_styles.is_empty() {
-            let _ = write!(
-                head,
-                "import {{ applyStaticStyle as {namespace}_applyStaticStyle }} from 'scene';"
-            );
-        }
-        if compiler.used_patches {
-            let _ = write!(
-                head,
-                "import {{ patchInlineStyle as {namespace}_patchInlineStyle }} from 'scene';"
-            );
-        }
-        if !compiler.used_classes.is_empty() {
-            let _ = write!(
-                head,
-                "import {{ applyStaticClass as {namespace}_applyStaticClass }} from 'scene';"
-            );
-        }
-        if compiler.used_class_list {
-            let _ = write!(
-                head,
-                "import {{ applyStaticClassList as {namespace}_applyStaticClassList }} from 'scene';"
-            );
-        }
-        if !compiler.templates.is_empty() {
-            let _ = write!(
-                head,
-                "import {{ instantiateTemplate as {namespace}_instantiateTemplate }} from 'scene';"
-            );
-        }
-        if let Some(pools) = pools {
-            compiler.linked_pools(&mut head, pools)?;
-        } else {
-            compiler.local_pools(&mut head);
-        }
-        let text = allocator.alloc_str(&head);
-        let parsed = Parser::new(allocator, text, SourceType::mjs()).parse();
-        if let Some(error) = parsed.diagnostics.into_iter().next() {
-            return Err(OxcDiagnostic::error(format!(
-                "could not emit Impasto renderer imports: {error}"
-            )));
-        }
-        let mut declarations = parsed.program.body;
-        let mut splice = Splice {
-            arguments: Vec::new(),
-            span: Span::default(),
-        };
-        for declaration in &mut declarations {
-            splice.visit_statement(declaration);
-        }
-        declarations.extend(program.body.take_in(&AstBuilder::new(allocator)));
-        program.body = declarations;
+    let mut head = String::new();
+    if let Some(prologue) = prologue {
+        compiler.used[helper("setup")] = true;
+        head.push_str(prologue);
     }
+    let imports: Vec<String> = HELPERS
+        .iter()
+        .zip(compiler.used)
+        .filter(|(_, used)| *used)
+        .map(|(name, _)| format!("{name} as _${name}"))
+        .collect();
+    if imports.is_empty() {
+        return Ok(());
+    }
+    let text = format!(
+        "import {{ {} }} from \"impasto:rt\";\n{head}",
+        imports.join(", ")
+    );
+    let text = allocator.alloc_str(&text);
+    let parsed = Parser::new(allocator, text, SourceType::mjs()).parse();
+    if let Some(err) = parsed.diagnostics.into_iter().next() {
+        return Err(format!("impasto compiler: {err}"));
+    }
+    let mut body = parsed.program.body;
+    let mut splice = Splice {
+        holes: Vec::new(),
+        span: Span::default(),
+    };
+    for statement in body.iter_mut() {
+        splice.visit_statement(statement);
+    }
+    let rest = program.body.take_in(&AstBuilder::new(allocator));
+    body.extend(rest);
+    program.body = body;
     Ok(())
+}
+
+fn helper(name: &str) -> usize {
+    match HELPERS.iter().position(|h| *h == name) {
+        Some(index) => index,
+        None => unreachable!("unknown JSX helper {name}"),
+    }
+}
+
+/// `web-view` -> `WebView`: a lowercase tag as the PascalCase name it
+/// likely meant.
+fn pascal(tag: &str) -> String {
+    tag.split(['-', '_'])
+        .map(|part| {
+            let mut chars = part.chars();
+            chars.next().map_or_else(String::new, |c| {
+                c.to_ascii_uppercase().to_string() + chars.as_str()
+            })
+        })
+        .collect()
+}
+
+/// The edit distance of `a` and `b`, ignoring case.
+fn distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let b: Vec<char> = b.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let next = (prev + usize::from(ca != cb))
+                .min(row[j] + 1)
+                .min(row[j + 1] + 1);
+            prev = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[b.len()]
+}
+
+/// A JS string literal.
+fn quote(s: &str) -> String {
+    serde_json::Value::String(s.to_owned()).to_string()
+}
+
+/// An object key: bare when it is an identifier, quoted otherwise.
+fn key(name: &str) -> String {
+    let ident = !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    if ident { name.to_owned() } else { quote(name) }
+}
+
+/// JSX text as React and Solid render it (Babel's algorithm): lines
+/// trimmed except at the text's ends, whitespace-only lines dropped, the
+/// rest joined with a space; entities decoded. One line keeps its spaces
+/// (`{a} {b}`).
+fn clean_text(raw: &str) -> Option<String> {
+    let lines: Vec<&str> = raw.split(['\n', '\r']).collect();
+    let last_non_empty = lines
+        .iter()
+        .rposition(|l| l.contains(|c| c != ' ' && c != '\t'))
+        .unwrap_or(0);
+    let mut out = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        let line = line.replace('\t', " ");
+        let mut t: &str = &line;
+        if i != 0 {
+            t = t.trim_start();
+        }
+        if i != lines.len() - 1 {
+            t = t.trim_end();
+        }
+        if t.is_empty() {
+            continue;
+        }
+        out.push_str(t);
+        if i != last_non_empty {
+            out.push(' ');
+        }
+    }
+    (!out.is_empty()).then(|| decode_entities(&out))
+}
+
+fn decode_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        // Search the bytes rather than slice the text: byte 12 may fall
+        // inside a character (`& 中文测试`). `;` is ASCII, so its index is a
+        // character boundary, which the slices below rely on.
+        let Some(end) = rest.bytes().take(12).position(|b| b == b';') else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let entity = &rest[1..end];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some('\u{a0}'),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether cleaned JSX text is only spacing: what is left of whitespace
+/// written on one line between children (`<Text>a</Text> <Text>b</Text>`).
+fn is_spacing(text: &str) -> bool {
+    text.trim().is_empty()
+}
+
+/// How many values `children` give (text that is not only whitespace,
+/// elements, fragments and expressions).
+fn child_count(children: &[JSXChild<'_>]) -> usize {
+    children
+        .iter()
+        .filter(|c| match c {
+            JSXChild::Text(t) => clean_text(&t.value).is_some(),
+            JSXChild::ExpressionContainer(c) => {
+                !matches!(c.expression, JSXExpression::EmptyExpression(_))
+            }
+            JSXChild::Element(_) | JSXChild::Fragment(_) | JSXChild::Spread(_) => true,
+        })
+        .count()
+}
+
+/// `e` without parentheses and TypeScript's assertions (`el!`, `el as
+/// T`), which leave what it names (a ref's target) as it is.
+fn without_wrappers(e: Expression<'_>) -> Expression<'_> {
+    match e {
+        Expression::ParenthesizedExpression(p) => without_wrappers(p.unbox().expression),
+        Expression::TSNonNullExpression(t) => without_wrappers(t.unbox().expression),
+        Expression::TSAsExpression(t) => without_wrappers(t.unbox().expression),
+        Expression::TSSatisfiesExpression(t) => without_wrappers(t.unbox().expression),
+        Expression::TSTypeAssertion(t) => without_wrappers(t.unbox().expression),
+        e => e,
+    }
+}
+
+/// The part of `span` (`raw`'s, the source text) without the whitespace
+/// around it: what a label points at.
+fn trimmed_span(span: Span, raw: &str) -> Span {
+    if span.size() as usize != raw.len() {
+        return span;
+    }
+    let lead = u32::try_from(raw.len() - raw.trim_start().len()).unwrap_or(u32::MAX);
+    let trail = u32::try_from(raw.len() - raw.trim_end().len()).unwrap_or(u32::MAX);
+    Span::new(span.start + lead, span.end - trail)
+}
+
+/// Whether an expression's value may change: it calls something or reads a
+/// member, outside nested functions.
+fn is_dynamic(e: &Expression<'_>) -> bool {
+    #[derive(Default)]
+    struct Find(bool);
+    impl<'a> Visit<'a> for Find {
+        fn visit_call_expression(&mut self, _: &oxc::ast::ast::CallExpression<'a>) {
+            self.0 = true;
+        }
+        fn visit_new_expression(&mut self, _: &oxc::ast::ast::NewExpression<'a>) {
+            self.0 = true;
+        }
+        fn visit_static_member_expression(
+            &mut self,
+            _: &oxc::ast::ast::StaticMemberExpression<'a>,
+        ) {
+            self.0 = true;
+        }
+        fn visit_computed_member_expression(
+            &mut self,
+            _: &oxc::ast::ast::ComputedMemberExpression<'a>,
+        ) {
+            self.0 = true;
+        }
+        fn visit_private_field_expression(
+            &mut self,
+            _: &oxc::ast::ast::PrivateFieldExpression<'a>,
+        ) {
+            self.0 = true;
+        }
+        fn visit_tagged_template_expression(
+            &mut self,
+            _: &oxc::ast::ast::TaggedTemplateExpression<'a>,
+        ) {
+            self.0 = true;
+        }
+        fn visit_function(&mut self, _: &oxc::ast::ast::Function<'a>, _: ScopeFlags) {}
+        fn visit_arrow_function_expression(
+            &mut self,
+            _: &oxc::ast::ast::ArrowFunctionExpression<'a>,
+        ) {
+        }
+    }
+    let mut f = Find::default();
+    f.visit_expression(e);
+    f.0
+}
+
+fn is_function(e: &Expression<'_>) -> bool {
+    matches!(
+        e.without_parentheses(),
+        Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+    )
+}
+
+/// `onPress`, `onChange`: an event handler prop.
+fn is_event(name: &str) -> bool {
+    name.len() > 2 && name.starts_with("on") && name.as_bytes()[2].is_ascii_uppercase()
+}
+
+/// What a tag names.
+enum Tag {
+    /// A host element, made in place (the core's tag).
+    Host(&'static str),
+    /// A component: the JS expression naming it.
+    Component(String),
+    If,
+    Each,
+}
+
+/// The holes of one generated snippet.
+struct Gen<'a> {
+    holes: Vec<Expression<'a>>,
+}
+
+impl<'a> Gen<'a> {
+    fn hole(&mut self, e: Expression<'a>) -> String {
+        self.holes.push(e);
+        format!("{HOLE}{}", self.holes.len() - 1)
+    }
+}
+
+/// How a child's value is written.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// Read once (in a getter, which is read again): expressions as they
+    /// are.
+    Getter,
+    /// Kept: expressions that change become functions.
+    Value,
 }
 
 struct Compiler<'a, 's> {
     allocator: &'a Allocator,
     scoping: &'s Scoping,
-    constants: &'s crate::styles::Constants,
     scopes: Vec<ScopeId>,
-    primitives: HashMap<oxc::syntax::symbol::SymbolId, Primitive>,
-    lists: HashSet<oxc::syntax::symbol::SymbolId>,
-    virtual_lists: HashSet<oxc::syntax::symbol::SymbolId>,
-    namespace: String,
-    used: bool,
-    styles: Vec<String>,
-    used_styles: HashSet<usize>,
-    used_patches: bool,
-    classes: Vec<String>,
-    used_classes: HashSet<usize>,
-    used_class_list: bool,
-    templates: Vec<String>,
-    error: Option<OxcDiagnostic>,
-    linked: bool,
-    hot: bool,
-    debug_source: Option<DebugSource<'s>>,
-    source: &'s str,
-    line_starts: Vec<usize>,
+    errors: Vec<OxcDiagnostic>,
+    used: [bool; HELPERS.len()],
+    vars: Cell<usize>,
+    /// The primitives the module imports, by local name.
+    primitives: HashMap<String, Compiled>,
+    /// The module's path in the app: `import.meta.url` becomes its URL.
+    meta_path: Option<&'s str>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct DebugSource<'a> {
-    pub file: &'a str,
-    pub components: &'a HashMap<Span, String>,
-}
-
-pub(crate) struct LoweringOptions<'a> {
-    pub hot: bool,
-    pub debug_source: Option<DebugSource<'a>>,
-}
-
-pub(crate) fn component_names(semantic: &Semantic<'_>) -> HashMap<Span, String> {
-    use oxc::{ast::AstKind, ast::ast::BindingPattern};
-
-    let nodes = semantic.nodes();
-    nodes
-        .iter()
-        .filter_map(|node| {
-            if !matches!(node.kind(), AstKind::JSXElement(_)) {
-                return None;
-            }
-            let name = nodes
-                .ancestor_kinds(node.id())
-                .filter_map(|kind| match kind {
-                    AstKind::Function(function) => {
-                        function.id.as_ref().map(|name| name.name.as_str())
-                    }
-                    AstKind::VariableDeclarator(declaration) => {
-                        let BindingPattern::BindingIdentifier(id) = &declaration.id else {
-                            return None;
-                        };
-                        Some(id.name.as_str())
-                    }
-                    _ => None,
-                })
-                .find(|name| name.as_bytes().first().is_some_and(u8::is_ascii_uppercase))?;
-            Some((node.span(), name.to_owned()))
-        })
-        .collect()
-}
-
-#[derive(Default)]
-struct Template {
-    rows: Vec<serde_json::Value>,
-    bindings: String,
-    refs: String,
-    next_range: usize,
-}
-
-enum TemplateChild {
-    Value(String),
-    List { props: String, component: String },
-}
-
-impl TemplateChild {
-    fn value(self, rt: &str) -> String {
-        match self {
-            Self::Value(value) => value,
-            Self::List { props, component } => {
-                format!("{rt}.createComponent({component}, {props})")
-            }
-        }
-    }
-}
-
-impl Template {
-    fn range(
-        &mut self,
-        rt: &str,
-        parent: usize,
-        pending: &mut Vec<TemplateChild>,
-        anchor: usize,
-        ranges: &mut String,
-    ) {
-        if pending.is_empty() {
-            return;
-        }
-        let range = self.next_range;
-        self.next_range += 1;
-        let marker = if anchor == 0 {
-            "0".to_owned()
-        } else {
-            format!("{rt}_nodes[{anchor}]")
-        };
-        let mut children = std::mem::take(pending);
-        if let [TemplateChild::List { props, .. }] = children.as_slice() {
-            let _ = write!(self.bindings, "const {rt}_range{range} = {props};");
-            let _ = write!(
-                ranges,
-                "{rt}.insertKeyedList({rt}_nodes[{parent}], {rt}_range{range}, {marker});"
-            );
-            return;
-        }
-        let value = if children.len() == 1 {
-            children
-                .pop()
-                .map_or_else(String::new, |child| child.value(rt))
-        } else {
-            let values = children
-                .into_iter()
-                .map(|child| child.value(rt))
-                .collect::<Vec<_>>();
-            format!("[{}]", values.join(", "))
-        };
-        let _ = write!(self.bindings, "const {rt}_range{range} = {value};");
-        let _ = write!(
-            ranges,
-            "{rt}.insert({rt}_nodes[{parent}], {rt}_range{range}, {marker});"
-        );
-    }
-}
-
-struct Code<'a> {
-    arguments: Vec<Expression<'a>>,
-}
-
-impl<'a> Code<'a> {
-    fn expression(&mut self, expression: Expression<'a>) -> String {
-        let index = self.arguments.len();
-        self.arguments.push(expression);
-        format!("__jsx_argument_{index}")
-    }
-}
-
-enum Attribute {
-    Prop {
-        name: String,
-        value: String,
-        dynamic: bool,
-    },
-    Spread(String),
-    StaticStyle {
-        index: Option<usize>,
-        patches: Vec<StylePatch>,
-        guards: Vec<String>,
-    },
-    StaticClass(usize),
-    ClassChoice {
-        selection: String,
-        indices: Vec<usize>,
-    },
-    ClassList {
-        entries: Vec<(usize, String)>,
-        dynamic: bool,
-    },
-}
-
-struct StylePatch {
-    selector: String,
-    scalar: bool,
-    value: String,
-    dynamic: bool,
+/// Whether `e` is `import.meta.url`.
+fn is_import_meta_url(e: &Expression<'_>) -> bool {
+    let Expression::StaticMemberExpression(m) = e else {
+        return false;
+    };
+    m.property.name == "url" && matches!(&m.object, Expression::ImportMeta(_))
 }
 
 impl<'a> VisitMut<'a> for Compiler<'a, '_> {
-    fn enter_scope(&mut self, _: ScopeFlags, id: &Cell<Option<ScopeId>>) {
-        self.scopes.push(
-            id.get()
-                .or_else(|| self.scopes.last().copied())
-                .unwrap_or(self.scoping.root_scope_id()),
-        );
+    fn enter_scope(&mut self, _flags: ScopeFlags, scope_id: &Cell<Option<ScopeId>>) {
+        match scope_id.get().or_else(|| self.scopes.last().copied()) {
+            Some(id) => self.scopes.push(id),
+            None => self.scopes.push(self.scoping.root_scope_id()),
+        }
     }
 
     fn leave_scope(&mut self) {
         self.scopes.pop();
     }
 
-    fn visit_expression(&mut self, expression: &mut Expression<'a>) {
-        if !matches!(
-            expression,
-            Expression::JSXElement(_) | Expression::JSXFragment(_)
-        ) {
-            walk_mut::walk_expression(self, expression);
-            return;
-        }
-        let span = expression.span();
-        self.used = true;
-        let builder = AstBuilder::new(self.allocator);
-        let mut code = Code {
-            arguments: Vec::new(),
-        };
-        let generated = match expression.take_in(&builder) {
-            Expression::JSXElement(element) => self.element(element.unbox(), &mut code),
-            Expression::JSXFragment(fragment) => format!(
-                "[{}]",
-                self.children(fragment.unbox().children, &mut code, true)
-                    .join(", ")
-            ),
-            _ => return,
-        };
-        let generated = self.allocator.alloc_str(&generated);
-        match Parser::new(self.allocator, generated, SourceType::mjs()).parse_expression() {
-            Ok(mut output) => {
-                Splice {
-                    arguments: code.arguments.into_iter().map(Some).collect(),
-                    span,
-                }
-                .visit_expression(&mut output);
-                *expression = output;
-            }
-            Err(errors) => {
-                self.fail(span, format!("could not generate JSX: {errors:?}"));
-            }
+    fn visit_expression(&mut self, e: &mut Expression<'a>) {
+        if let Some(path) = self.meta_path
+            && is_import_meta_url(e)
+        {
+            // The module's own URL, which the runtime knows: the bundle
+            // shares one `import.meta`.
+            let call = format!("{}({})", self.use_helper("metaUrl"), quote(path));
+            *e = self.parse(&call, Vec::new(), e.span());
+        } else if matches!(e, Expression::JSXElement(_) | Expression::JSXFragment(_)) {
+            let span = e.span();
+            let jsx = e.take_in(&AstBuilder::new(self.allocator));
+            let mut g = Gen { holes: Vec::new() };
+            let text = match jsx {
+                Expression::JSXElement(el) => self.element(el.unbox(), &mut g),
+                Expression::JSXFragment(f) => self.fragment(f.unbox(), &mut g),
+                _ => unreachable!(),
+            };
+            *e = self.parse(&text, g.holes, span);
+        } else {
+            walk_mut::walk_expression(self, e);
         }
     }
 }
 
 impl<'a> Compiler<'a, '_> {
-    fn source_location(&self, output: &mut String, node: &str, span: Span) {
-        let Some(debug) = self.debug_source else {
-            return;
-        };
-        let offset = span.start as usize;
-        let line = self.line_starts.partition_point(|start| *start <= offset);
-        let Some(start) = line
-            .checked_sub(1)
-            .and_then(|line| self.line_starts.get(line))
-        else {
-            return;
-        };
-        let Some(prefix) = self.source.get(*start..offset) else {
-            return;
-        };
-        let column = prefix.encode_utf16().count() + 1;
-        let component = debug.components.get(&span).map_or("", String::as_str);
-        let _ = write!(
-            output,
-            "{}.scene.debugSetSource({node}, {}, {line}, {column}, {});",
-            self.namespace,
-            quote(debug.file),
-            quote(component)
-        );
+    fn error(&mut self, message: impl Into<String>, span: Span) {
+        self.errors
+            .push(OxcDiagnostic::error(message.into()).with_label(span));
     }
 
-    fn local_pools(&self, code: &mut String) {
-        let ns = &self.namespace;
-        for (kind, define, entries, used) in [
-            (
-                "style",
-                "defineStyle",
-                &self.styles,
-                Some(&self.used_styles),
-            ),
-            (
-                "class",
-                "defineClass",
-                &self.classes,
-                Some(&self.used_classes),
-            ),
-            ("template", "defineTemplate", &self.templates, None),
-        ] {
-            if entries.is_empty() || used.is_some_and(HashSet::is_empty) {
-                continue;
+    fn use_helper(&mut self, name: &str) -> String {
+        self.used[helper(name)] = true;
+        format!("_${name}")
+    }
+
+    fn var(&self) -> String {
+        let n = self.vars.get();
+        self.vars.set(n + 1);
+        format!("{HOLE}v{n}")
+    }
+
+    /// Whether `name` names a binding here that code may assign: not a
+    /// `const`, an import or an undeclared global.
+    fn assignable(&self, name: &str) -> bool {
+        let scope = self
+            .scopes
+            .last()
+            .copied()
+            .unwrap_or_else(|| self.scoping.root_scope_id());
+        self.scoping
+            .find_binding(scope, name.into())
+            .is_some_and(|symbol| {
+                let flags = self.scoping.symbol_flags(symbol);
+                !flags.is_const_variable() && !flags.is_import()
+            })
+    }
+
+    /// The binding `name` names here, if any: (whether it is the module's
+    /// own top-level binding).
+    fn binding(&self, name: &str) -> Option<bool> {
+        let scope = self
+            .scopes
+            .last()
+            .copied()
+            .unwrap_or_else(|| self.scoping.root_scope_id());
+        let symbol = self.scoping.find_binding(scope, name.into())?;
+        Some(self.scoping.symbol_scope_id(symbol) == self.scoping.root_scope_id())
+    }
+
+    fn tag(&mut self, name: &JSXElementName<'a>) -> Option<Tag> {
+        match name {
+            JSXElementName::Identifier(id) => {
+                let tag = id.name.as_str();
+                let hint = self.hint(tag);
+                self.error(
+                    format!("lowercase tag <{tag}>: tags are PascalCase components{hint}"),
+                    id.span,
+                );
+                None
             }
-            let _ = write!(code, "import {{ {define} as {ns}_{define} }} from 'scene';");
-            let values = entries
-                .iter()
-                .enumerate()
-                .map(|(index, entry)| {
-                    if used.is_some_and(|used| !used.contains(&index)) {
-                        return "undefined".to_owned();
-                    }
-                    let entry = if kind == "template" {
-                        entry.clone()
-                    } else {
-                        quote(entry)
-                    };
-                    if self.hot {
-                        let _ = write!(code, "let {ns}_{kind}{index};");
-                        format!("() => {ns}_{kind}{index} ??= {ns}_{define}({entry})")
-                    } else {
-                        format!("{ns}_{define}({entry})")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            let _ = write!(code, "const {ns}_{kind}s = [{values}];");
-        }
-    }
-
-    fn linked_pools(
-        &self,
-        code: &mut String,
-        pools: &mut PoolModules,
-    ) -> Result<(), OxcDiagnostic> {
-        let ns = &self.namespace;
-        for (kind, define, entries, used) in [
-            (
-                "style",
-                "defineStyle",
-                &self.styles,
-                Some(&self.used_styles),
-            ),
-            (
-                "class",
-                "defineClass",
-                &self.classes,
-                Some(&self.used_classes),
-            ),
-            ("template", "defineTemplate", &self.templates, None),
-        ] {
-            for (index, entry) in entries.iter().enumerate() {
-                if used.is_some_and(|used| !used.contains(&index)) {
-                    continue;
+            JSXElementName::IdentifierReference(r) => {
+                let name = r.name.as_str();
+                match self.binding(name) {
+                    Some(true) => Some(match self.primitives.get(name) {
+                        Some(Compiled::Host(core)) => Tag::Host(core),
+                        Some(Compiled::List) => Tag::Component(self.use_helper("list")),
+                        None => Tag::Component(name.to_owned()),
+                    }),
+                    Some(false) => Some(Tag::Component(name.to_owned())),
+                    None => match name {
+                        "If" => Some(Tag::If),
+                        "Each" => Some(Tag::Each),
+                        _ => {
+                            let hint = match self.module_of(name) {
+                                Some(module) => {
+                                    format!(": add `import {{ {name} }} from \"{module}\"`")
+                                }
+                                None => String::new(),
+                            };
+                            self.error(format!("<{name}> names nothing in scope{hint}"), r.span);
+                            None
+                        }
+                    },
                 }
-                let module = if kind == "template" {
-                    pools.template(entry)?
-                } else {
-                    pools.scalar(kind, define, entry)?
-                };
-                let _ = write!(code, "import {ns}_{kind}{index} from {};", quote(&module));
             }
-        }
-        Ok(())
-    }
-
-    fn pool_ref(&self, kind: &str, index: usize) -> String {
-        let rt = &self.namespace;
-        if self.linked && kind != "class" {
-            format!("{rt}_{kind}{index}")
-        } else if self.linked {
-            format!("{rt}_{kind}{index}()")
-        } else if self.hot {
-            format!("{rt}_{kind}s[{index}]()")
-        } else {
-            format!("{rt}_{kind}s[{index}]")
-        }
-    }
-
-    fn class_index(&mut self, span: Span, text: &str) -> Option<usize> {
-        match engine::style::encode_static_class(text) {
-            Ok(encoded) => Some(intern(&mut self.classes, encoded)),
-            Err(error) => {
-                self.fail(span, error);
+            JSXElementName::MemberExpression(m) => Some(Tag::Component(member(m))),
+            JSXElementName::NamespacedName(n) => {
+                self.error("namespaced tags are not supported", n.span);
+                None
+            }
+            JSXElementName::ThisExpression(t) => {
+                self.error("`this` is not a component", t.span);
                 None
             }
         }
     }
 
-    fn static_class(&mut self, span: Span, text: &str, can_pool: bool) -> Option<Attribute> {
-        if can_pool {
-            self.class_index(span, text).map(Attribute::StaticClass)
-        } else {
-            if let Err(error) = engine::style::parse_class(text) {
-                self.fail(span, error.to_string());
-            }
-            None
-        }
-    }
-
-    fn class_choice(
-        &mut self,
-        expression: &Expression<'a>,
-        code: &mut Code<'a>,
-    ) -> Option<Attribute> {
-        let mut indices = Vec::new();
-        let selection = self.class_branch(expression, code, &mut indices)?;
-        Some(Attribute::ClassChoice { selection, indices })
-    }
-
-    fn class_branch(
-        &mut self,
-        expression: &Expression<'a>,
-        code: &mut Code<'a>,
-        indices: &mut Vec<usize>,
-    ) -> Option<String> {
-        if let Some(serde_json::Value::String(text)) = crate::styles::literal(expression) {
-            let index = self.class_index(expression.span(), &text)?;
-            indices.push(index);
-            return Some(self.pool_ref("class", index));
-        }
-        let Expression::ConditionalExpression(choice) = expression.get_inner_expression() else {
-            return None;
-        };
-        let yes = self.class_branch(&choice.consequent, code, indices)?;
-        let no = self.class_branch(&choice.alternate, code, indices)?;
-        let test = code.expression(choice.test.clone_in(self.allocator));
-        Some(format!("(({test}) ? {yes} : {no})"))
-    }
-
-    fn class_list(
-        &mut self,
-        expression: &Expression<'a>,
-        code: &mut Code<'a>,
-    ) -> Option<Attribute> {
-        let Expression::ObjectExpression(object) = expression.get_inner_expression() else {
-            return None;
-        };
-        let fields = object
-            .properties
-            .iter()
-            .map(plain_property)
-            .collect::<Option<Vec<_>>>()?;
-        let mut names = HashSet::new();
-        if !fields.iter().all(|(name, _)| names.insert(name.as_ref())) {
-            return None;
-        }
-        let mut entries = Vec::new();
-        let mut dynamic = false;
-        for (name, expression) in fields {
-            if matches!(
-                crate::styles::literal(expression),
-                Some(serde_json::Value::Bool(false))
-            ) {
-                continue;
-            }
-            let index = self.class_index(expression.span(), &name)?;
-            dynamic |= is_dynamic(expression);
-            let test = code.expression(expression.clone_in(self.allocator));
-            entries.push((index, test));
-        }
-        Some(Attribute::ClassList { entries, dynamic })
-    }
-
-    fn fail(&mut self, span: Span, message: impl Into<String>) {
-        self.error
-            .get_or_insert_with(|| OxcDiagnostic::error(message.into()).with_label(span));
-    }
-
-    fn child_expression(
-        &mut self,
-        expression: JSXExpression<'a>,
-    ) -> Option<(Expression<'a>, bool)> {
-        if matches!(expression, JSXExpression::EmptyExpression(_)) {
-            return None;
-        }
-        let mut expression = expression.into_expression();
-        let dynamic = is_dynamic(&expression)
-            || matches!(
-                &expression, Expression::Identifier(id) if id.reference_id.get()
-                    .and_then(|reference| self.scoping.get_reference(reference).symbol_id())
-                    .is_some_and(|symbol| self.scoping.symbol_is_mutated(symbol))
+    /// What a lowercase `tag` likely meant: the closest of the globals,
+    /// the bindings in scope, Impasto's primitives.
+    fn hint(&self, tag: &str) -> String {
+        let wanted = pascal(tag);
+        let mut names: Vec<&str> = GLOBALS.to_vec();
+        let mut scope = self.scopes.last().copied();
+        while let Some(id) = scope {
+            names.extend(
+                self.scoping
+                    .get_bindings(id)
+                    .keys()
+                    .map(|n| n.as_str())
+                    .filter(|n| n.starts_with(|c: char| c.is_ascii_uppercase())),
             );
-        self.visit_expression(&mut expression);
-        Some((expression, dynamic))
+            scope = self.scoping.scope_parent_id(id);
+        }
+        names.extend(PRIMITIVES.iter().map(|(_, export, _)| *export));
+        let best = names
+            .iter()
+            .find(|n| n.eq_ignore_ascii_case(&wanted))
+            .or_else(|| names.iter().find(|n| n.starts_with(wanted.as_str())))
+            .or_else(|| {
+                names
+                    .iter()
+                    .map(|n| (distance(n, &wanted), n))
+                    .filter(|(d, n)| *d <= 2.max(n.len() / 4))
+                    .min_by_key(|(d, _)| *d)
+                    .map(|(_, n)| n)
+            });
+        match best {
+            Some(name) => format!(": write <{name}>{}", self.import_hint(name)),
+            None => ": write the component's name (`<View>`, imported from \"impasto\")".to_owned(),
+        }
     }
 
+    /// `` and `import { View } from "impasto"` `` for a name not in scope that
+    /// Impasto exports; nothing for one in scope or a global.
+    fn import_hint(&self, name: &str) -> String {
+        if self.binding(name).is_some() {
+            return String::new();
+        }
+        if GLOBALS.contains(&name) {
+            return " (a global: no import)".to_owned();
+        }
+        match self.module_of(name) {
+            Some(module) => format!(" and `import {{ {name} }} from \"{module}\"`"),
+            None => String::new(),
+        }
+    }
+
+    /// The module that exports primitive `name`.
+    fn module_of(&self, name: &str) -> Option<&str> {
+        PRIMITIVES
+            .iter()
+            .find(|(_, export, _)| *export == name)
+            .map(|(module, ..)| *module)
+    }
+
+    /// Parses generated code and moves the holes in.
+    fn parse(&mut self, text: &str, holes: Vec<Expression<'a>>, span: Span) -> Expression<'a> {
+        let text = self.allocator.alloc_str(text);
+        match Parser::new(self.allocator, text, SourceType::mjs()).parse_expression() {
+            Ok(mut e) => {
+                let mut splice = Splice {
+                    holes: holes.into_iter().map(Some).collect(),
+                    span,
+                };
+                splice.visit_expression(&mut e);
+                e
+            }
+            Err(errors) => {
+                let detail = errors
+                    .into_iter()
+                    .next()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default();
+                self.error(
+                    format!("impasto compiler: generated invalid code ({detail}): {text}"),
+                    span,
+                );
+                Expression::new_null_literal(span, &AstBuilder::new(self.allocator))
+            }
+        }
+    }
+
+    /// An element as an expression.
+    fn element(&mut self, el: JSXElement<'a>, g: &mut Gen<'a>) -> String {
+        match self.tag(&el.opening_element.name) {
+            Some(Tag::Host(core)) => {
+                let mut body = String::new();
+                let v = self.host(el, core, g, &mut body);
+                format!("(() => {{ {body}return {v}; }})()")
+            }
+            Some(Tag::Component(callee)) => self.component(el, &callee, g),
+            Some(Tag::If) => self.if_(el, g),
+            Some(Tag::Each) => self.each(el, g),
+            None => "undefined".to_owned(),
+        }
+    }
+
+    /// A fragment: the array of its children.
+    fn fragment(&mut self, f: JSXFragment<'a>, g: &mut Gen<'a>) -> String {
+        let values = self.children(f.children, g, Mode::Value);
+        format!("[{}]", values.join(", "))
+    }
+
+    /// An attribute's or child's expression, its own JSX compiled first.
+    fn expression(&mut self, e: JSXExpression<'a>) -> Option<Expression<'a>> {
+        if matches!(e, JSXExpression::EmptyExpression(_)) {
+            return None;
+        }
+        let mut e = e.into_expression();
+        self.visit_expression(&mut e);
+        Some(e)
+    }
+
+    /// A host element: its statements go to `body`; returns its variable.
+    fn host(
+        &mut self,
+        el: JSXElement<'a>,
+        core: &str,
+        g: &mut Gen<'a>,
+        body: &mut String,
+    ) -> String {
+        let v = self.var();
+        let element = self.use_helper("element");
+        body.push_str(&format!("const {v} = {element}({});", quote(core)));
+        let has_children = el.children.iter().any(|c| match c {
+            JSXChild::Text(t) => clean_text(&t.value).is_some(),
+            JSXChild::ExpressionContainer(c) => {
+                !matches!(c.expression, JSXExpression::EmptyExpression(_))
+            }
+            _ => true,
+        });
+        let opening = el.opening_element.unbox();
+        let has_spread = opening
+            .attributes
+            .iter()
+            .any(|attr| matches!(attr, JSXAttributeItem::SpreadAttribute(_)));
+        if has_spread {
+            enum HostPart {
+                Explicit(Vec<String>),
+                StaticSpread(String),
+                DynamicSpread(String),
+            }
+            let mut parts: Vec<HostPart> = Vec::new();
+            let mut explicit: Vec<String> = Vec::new();
+            let mut any_dynamic_spread = false;
+            let flush = |parts: &mut Vec<HostPart>, explicit: &mut Vec<String>| {
+                if !explicit.is_empty() {
+                    parts.push(HostPart::Explicit(std::mem::take(explicit)));
+                }
+            };
+            for attr in opening.attributes {
+                match attr {
+                    JSXAttributeItem::Attribute(a) => {
+                        let a = a.unbox();
+                        let Some(name) = self.attr_name(&a.name) else {
+                            continue;
+                        };
+                        if name == "children" && has_children {
+                            continue;
+                        }
+                        let k = key(&name);
+                        match a.value {
+                            None => explicit.push(format!("{k}: true")),
+                            Some(JSXAttributeValue::StringLiteral(s)) => {
+                                explicit.push(format!("{k}: {}", quote(&s.value)));
+                            }
+                            Some(JSXAttributeValue::ExpressionContainer(c)) => {
+                                if let Some(mut e) = self.expression(c.unbox().expression) {
+                                    if name == "ref" {
+                                        let param = self.var();
+                                        match self.ref_target(e, &param, g) {
+                                            Ok(statement) => {
+                                                explicit.push(format!(
+                                                    "ref({param}) {{ {statement} }}"
+                                                ));
+                                                continue;
+                                            }
+                                            Err(other) => e = other,
+                                        }
+                                    }
+                                    let dynamic = name == "children"
+                                        || if is_event(&name) {
+                                            !is_function(&e)
+                                                && !matches!(
+                                                    e.without_parentheses(),
+                                                    Expression::Identifier(_)
+                                                )
+                                        } else {
+                                            is_dynamic(&e)
+                                        };
+                                    let hole = g.hole(e);
+                                    explicit.push(if dynamic {
+                                        format!("get {k}() {{ return {hole}; }}")
+                                    } else {
+                                        format!("{k}: {hole}")
+                                    });
+                                }
+                            }
+                            Some(JSXAttributeValue::Element(child)) => {
+                                let value = self.element(child.unbox(), g);
+                                if name == "children" {
+                                    explicit.push(format!("get children() {{ return {value}; }}"));
+                                } else {
+                                    explicit.push(format!("{k}: {value}"));
+                                }
+                            }
+                            Some(JSXAttributeValue::Fragment(f)) => {
+                                let value = self.fragment(f.unbox(), g);
+                                if name == "children" {
+                                    explicit.push(format!("get children() {{ return {value}; }}"));
+                                } else {
+                                    explicit.push(format!("{k}: {value}"));
+                                }
+                            }
+                        }
+                    }
+                    JSXAttributeItem::SpreadAttribute(s) => {
+                        flush(&mut parts, &mut explicit);
+                        let mut e = s.unbox().argument;
+                        self.visit_expression(&mut e);
+                        let static_object = matches!(
+                            e.get_inner_expression(),
+                            Expression::ObjectExpression(object)
+                                if object.properties.iter().all(|property| matches!(property, ObjectPropertyKind::ObjectProperty(_)))
+                        ) && !is_dynamic(&e);
+                        let hole = g.hole(e);
+                        if static_object {
+                            parts.push(HostPart::StaticSpread(hole));
+                        } else {
+                            any_dynamic_spread = true;
+                            parts.push(HostPart::DynamicSpread(hole));
+                        }
+                    }
+                }
+            }
+            flush(&mut parts, &mut explicit);
+            let spread = self.use_helper("spread");
+            if parts.len() <= 1 {
+                match parts.into_iter().next() {
+                    Some(HostPart::DynamicSpread(only)) => {
+                        body.push_str(&format!("{spread}({v}, () => ({only}), {has_children});"));
+                    }
+                    Some(HostPart::StaticSpread(only)) => {
+                        body.push_str(&format!("{spread}({v}, {only}, {has_children});"));
+                    }
+                    Some(HostPart::Explicit(entries)) => {
+                        let obj = format!("{{ {} }}", entries.join(", "));
+                        body.push_str(&format!("{spread}({v}, {obj}, {has_children});"));
+                    }
+                    None => {}
+                }
+            } else {
+                let mut refs = Vec::with_capacity(parts.len());
+                for part in parts {
+                    match part {
+                        HostPart::Explicit(entries) => {
+                            let obj = self.var();
+                            body.push_str(&format!("const {obj} = {{ {} }};", entries.join(", ")));
+                            refs.push(obj);
+                        }
+                        HostPart::StaticSpread(expr) => {
+                            let obj = self.var();
+                            body.push_str(&format!("const {obj} = ({expr});"));
+                            refs.push(obj);
+                        }
+                        HostPart::DynamicSpread(expr) => refs.push(expr),
+                    }
+                }
+                let list = format!("[{}]", refs.join(", "));
+                if any_dynamic_spread {
+                    body.push_str(&format!(
+                        "{spread}({v}, () => {list}, {has_children}, true);"
+                    ));
+                } else {
+                    body.push_str(&format!("{spread}({v}, {list}, {has_children}, true);"));
+                }
+            }
+        } else {
+            for attr in opening.attributes {
+                match attr {
+                    JSXAttributeItem::Attribute(a) => {
+                        let a = a.unbox();
+                        let Some(name) = self.attr_name(&a.name) else {
+                            continue;
+                        };
+                        if name == "children" && has_children {
+                            continue;
+                        }
+                        match a.value {
+                            None => body.push_str(&self.prop(&v, &name, "true")),
+                            Some(JSXAttributeValue::StringLiteral(s)) => {
+                                body.push_str(&self.prop(&v, &name, &quote(&s.value)));
+                            }
+                            Some(JSXAttributeValue::ExpressionContainer(c)) => {
+                                if let Some(e) = self.expression(c.unbox().expression) {
+                                    self.host_attr(&v, &name, e, g, body);
+                                }
+                            }
+                            Some(JSXAttributeValue::Element(child)) => {
+                                let value = self.element(child.unbox(), g);
+                                body.push_str(&self.prop(&v, &name, &value));
+                            }
+                            Some(JSXAttributeValue::Fragment(f)) => {
+                                let value = self.fragment(f.unbox(), g);
+                                body.push_str(&self.prop(&v, &name, &value));
+                            }
+                        }
+                    }
+                    JSXAttributeItem::SpreadAttribute(_) => unreachable!(),
+                }
+            }
+        }
+        let shows_text = core == "text";
+        if !shows_text {
+            self.check_unshown_text(core, &el.children);
+        }
+        self.host_children(&v, el.children, shows_text, g, body);
+        v
+    }
+
+    /// Text written in a host element other than `<Text>` (`<View>Hi</View>`,
+    /// `<View>{"Hi"}</View>`) is never shown: an error saying where it goes.
+    fn check_unshown_text(&mut self, core: &str, children: &[JSXChild<'a>]) {
+        let element = PRIMITIVES
+            .iter()
+            .find(|(.., c)| matches!(c, Compiled::Host(t) if *t == core))
+            .map_or(core, |(_, name, _)| name);
+        for child in children {
+            let (text, span) = match child {
+                JSXChild::Text(t) => match clean_text(&t.value) {
+                    Some(text) if !is_spacing(&text) => (text, trimmed_span(t.span, &t.value)),
+                    _ => continue,
+                },
+                JSXChild::ExpressionContainer(c) => match &c.expression {
+                    JSXExpression::StringLiteral(s) => (s.value.to_string(), s.span),
+                    JSXExpression::NumericLiteral(n) => (n.raw_str().to_string(), n.span),
+                    JSXExpression::TemplateLiteral(t) if t.expressions.is_empty() => (
+                        t.quasis
+                            .iter()
+                            .filter_map(|q| q.value.cooked.as_deref())
+                            .collect(),
+                        t.span,
+                    ),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let text = text.trim();
+            let shown: String = text.chars().take(24).collect();
+            let more = if shown.len() < text.len() { "…" } else { "" };
+            self.error(
+                format!(
+                    "text in <{element}> is not shown: text shows in a <Text> (`<Text>{shown}{more}</Text>`)"
+                ),
+                span,
+            );
+        }
+    }
+
+    fn attr_name(&mut self, name: &JSXAttributeName<'a>) -> Option<String> {
+        match name {
+            JSXAttributeName::Identifier(id) => Some(id.name.to_string()),
+            JSXAttributeName::NamespacedName(n) => {
+                self.error("namespaced props are not supported", n.span);
+                None
+            }
+        }
+    }
+
+    fn prop(&mut self, v: &str, name: &str, value: &str) -> String {
+        let prop = self.use_helper("prop");
+        format!("{prop}({v}, {}, {value});", quote(name))
+    }
+
+    /// The statement giving `node` (a generated name) to `ref={e}`: a
+    /// signal is set to it and a function called with it (`impasto:rt`'s
+    /// `ref`), else a variable or a field is assigned it. A binding that
+    /// cannot be assigned (a `const`, an import) must hold a signal or a
+    /// function, which `ref` checks with its name. Other expressions come
+    /// back, to be a prop (a function or a signal there works as well).
+    fn ref_target(
+        &mut self,
+        e: Expression<'a>,
+        node: &str,
+        g: &mut Gen<'a>,
+    ) -> Result<String, Expression<'a>> {
+        match without_wrappers(e) {
+            Expression::Identifier(id) => {
+                let ref_ = self.use_helper("ref");
+                let name = id.name.to_string();
+                Ok(if self.assignable(&name) {
+                    format!("{ref_}({name}, {node}) || ({name} = {node});")
+                } else {
+                    format!("{ref_}({name}, {node}, {});", quote(&name))
+                })
+            }
+            Expression::StaticMemberExpression(m) => {
+                let m = m.unbox();
+                let key = quote(&m.property.name);
+                let object = g.hole(m.object);
+                Ok(self.ref_field(&object, &key, node))
+            }
+            Expression::ComputedMemberExpression(m) => {
+                let m = m.unbox();
+                let object = g.hole(m.object);
+                let key = g.hole(m.expression);
+                Ok(self.ref_field(&object, &key, node))
+            }
+            e => Err(e),
+        }
+    }
+
+    /// `ref={object[key]}`: each evaluated once.
+    fn ref_field(&mut self, object: &str, key: &str, node: &str) -> String {
+        let ref_ = self.use_helper("ref");
+        format!(
+            "(({HOLE}o, {HOLE}k) => {ref_}({HOLE}o[{HOLE}k], {node}) || ({HOLE}o[{HOLE}k] = {node}))({object}, {key});"
+        )
+    }
+
+    fn host_attr(
+        &mut self,
+        v: &str,
+        name: &str,
+        e: Expression<'a>,
+        g: &mut Gen<'a>,
+        body: &mut String,
+    ) {
+        if name == "ref" {
+            match self.ref_target(e, v, g) {
+                Ok(statement) => body.push_str(&statement),
+                Err(e) => {
+                    let hole = g.hole(e);
+                    body.push_str(&self.prop(v, name, &hole));
+                }
+            }
+            return;
+        }
+        let dynamic = if is_event(name) {
+            !is_function(&e) && !matches!(e.without_parentheses(), Expression::Identifier(_))
+        } else {
+            is_dynamic(&e)
+        };
+        let hole = g.hole(e);
+        if dynamic {
+            let bind = self.use_helper("bindProp");
+            body.push_str(&format!("{bind}({v}, {}, () => {hole});", quote(name)));
+        } else {
+            body.push_str(&self.prop(v, name, &hole));
+        }
+    }
+
+    /// A host element's children: static ones made and appended in order,
+    /// runs of dynamic ones inserted before the next static one. Spacing
+    /// between children (`<Text>a</Text> <Text>b</Text>`) is kept only where
+    /// text shows: elsewhere it would be a node that shows nothing.
+    fn host_children(
+        &mut self,
+        v: &str,
+        children: oxc::allocator::Vec<'a, JSXChild<'a>>,
+        shows_text: bool,
+        g: &mut Gen<'a>,
+        body: &mut String,
+    ) {
+        enum Item {
+            Static(String),
+            Dynamic(String),
+        }
+        let mut items = Vec::new();
+        for child in children {
+            match child {
+                JSXChild::Text(t) => {
+                    if let Some(text) = clean_text(&t.value)
+                        && (shows_text || !is_spacing(&text))
+                    {
+                        let tv = self.var();
+                        let make = self.use_helper("text");
+                        body.push_str(&format!("const {tv} = {make}({});", quote(&text)));
+                        items.push(Item::Static(tv));
+                    }
+                }
+                JSXChild::Element(el) => {
+                    let el = el.unbox();
+                    match self.tag(&el.opening_element.name) {
+                        Some(Tag::Host(core)) => {
+                            let cv = self.host(el, core, g, body);
+                            items.push(Item::Static(cv));
+                        }
+                        Some(Tag::Component(callee)) => {
+                            items.push(Item::Dynamic(self.component(el, &callee, g)));
+                        }
+                        Some(Tag::If) => items.push(Item::Dynamic(self.if_(el, g))),
+                        Some(Tag::Each) => items.push(Item::Dynamic(self.each(el, g))),
+                        None => {}
+                    }
+                }
+                JSXChild::Fragment(f) => {
+                    items.push(Item::Dynamic(self.fragment(f.unbox(), g)));
+                }
+                JSXChild::ExpressionContainer(c) => {
+                    if let Some(e) = self.expression(c.unbox().expression) {
+                        items.push(Item::Dynamic(self.value(e, g, Mode::Value)));
+                    }
+                }
+                JSXChild::Spread(s) => {
+                    self.error("spread children are not supported", s.span);
+                }
+            }
+        }
+        let append = items
+            .iter()
+            .any(|i| matches!(i, Item::Static(_)))
+            .then(|| self.use_helper("append"));
+        for item in &items {
+            if let (Item::Static(cv), Some(append)) = (item, &append) {
+                body.push_str(&format!("{append}({v}, {cv});"));
+            }
+        }
+        let mut run: Vec<&str> = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            match item {
+                Item::Dynamic(value) => {
+                    run.push(value);
+                    let next_static = items[i + 1..].iter().find_map(|n| match n {
+                        Item::Static(cv) => Some(cv.as_str()),
+                        Item::Dynamic(_) => None,
+                    });
+                    let run_ends = !matches!(items.get(i + 1), Some(Item::Dynamic(_)));
+                    if run_ends {
+                        let value = match run.as_slice() {
+                            [one] => (*one).to_owned(),
+                            many => format!("[{}]", many.join(", ")),
+                        };
+                        let insert = self.use_helper("insert");
+                        match next_static {
+                            Some(marker) => {
+                                body.push_str(&format!("{insert}({v}, {value}, {marker});"))
+                            }
+                            None => body.push_str(&format!("{insert}({v}, {value});")),
+                        }
+                        run.clear();
+                    }
+                }
+                Item::Static(_) => {}
+            }
+        }
+    }
+
+    /// An expression as a child value: a function when it changes and the
+    /// value is kept (`Mode::Value`).
+    fn value(&mut self, e: Expression<'a>, g: &mut Gen<'a>, mode: Mode) -> String {
+        let dynamic = mode == Mode::Value && is_dynamic(&e) && !is_function(&e);
+        let hole = g.hole(e);
+        if dynamic {
+            format!("() => {hole}")
+        } else {
+            hole
+        }
+    }
+
+    /// Children as values (text, elements, expressions), in order.
     fn children(
         &mut self,
         children: oxc::allocator::Vec<'a, JSXChild<'a>>,
-        code: &mut Code<'a>,
-        lazy: bool,
+        g: &mut Gen<'a>,
+        mode: Mode,
     ) -> Vec<String> {
-        children
-            .into_iter()
-            .filter_map(|child| self.child(child, code, lazy))
-            .collect()
-    }
-
-    fn child(&mut self, child: JSXChild<'a>, code: &mut Code<'a>, lazy: bool) -> Option<String> {
-        Some(match child {
-            JSXChild::Text(text) => quote(&clean_text(&text.value)?),
-            JSXChild::Element(child) => self.element(child.unbox(), code),
-            JSXChild::Fragment(fragment) => format!(
-                "[{}]",
-                self.children(fragment.unbox().children, code, lazy)
-                    .join(", ")
-            ),
-            JSXChild::ExpressionContainer(child) => {
-                let (expression, dynamic) = self.child_expression(child.unbox().expression)?;
-                let value = code.expression(expression);
-                if dynamic && lazy {
-                    format!("{}.memo(() => ({value}))", self.namespace)
-                } else {
-                    value
-                }
-            }
-            JSXChild::Spread(child) => {
-                self.fail(child.span, "spread children are unsupported");
-                return None;
-            }
-        })
-    }
-
-    fn attributes(
-        &mut self,
-        opening: oxc::allocator::Vec<'a, JSXAttributeItem<'a>>,
-        code: &mut Code<'a>,
-        host: Option<Primitive>,
-        virtual_list: bool,
-    ) -> Vec<Attribute> {
-        let can_pool = host.is_some()
-            && !opening
-                .iter()
-                .any(|attr| matches!(attr, JSXAttributeItem::SpreadAttribute(_)))
-            && opening
-                .iter()
-                .filter(|attr| {
-                    matches!(attr, JSXAttributeItem::Attribute(attr)
-                if matches!(&attr.name, JSXAttributeName::Identifier(id) if id.name == "style"))
-                })
-                .take(2)
-                .count()
-                < 2;
-        opening
-            .into_iter()
-            .filter_map(|attribute| {
-                let attribute = match attribute {
-                    JSXAttributeItem::Attribute(attribute) => attribute.unbox(),
-                    JSXAttributeItem::SpreadAttribute(spread) => {
-                        let mut expression = spread.unbox().argument;
-                        self.visit_expression(&mut expression);
-                        return Some(Attribute::Spread(code.expression(expression)));
-                    }
-                };
-                let span = attribute.span;
-                let name = match attribute.name {
-                    JSXAttributeName::Identifier(id) => id.name.to_string(),
-                    JSXAttributeName::NamespacedName(name) => {
-                        self.fail(name.span, "namespaced JSX props are unsupported");
-                        return None;
-                    }
-                };
-                let (value, dynamic) = match attribute.value {
-                    None => ("true".to_owned(), false),
-                    Some(JSXAttributeValue::StringLiteral(string)) => {
-                        if host.is_some()
-                            && name == "class"
-                            && let Some(class) = self.static_class(span, &string.value, can_pool)
-                        {
-                            return Some(class);
-                        }
-                        (quote(&string.value), false)
-                    }
-                    Some(JSXAttributeValue::ExpressionContainer(container)) => {
-                        let (expression, dynamic) =
-                            self.child_expression(container.unbox().expression)?;
-                        if host.is_some()
-                            && name == "class"
-                            && let Some(serde_json::Value::String(text)) =
-                                crate::styles::literal(&expression)
-                            && let Some(class) = self.static_class(span, &text, can_pool)
-                        {
-                            return Some(class);
-                        }
-                        if can_pool
-                            && name == "class"
-                            && let Some(class) = self.class_choice(&expression, code)
-                        {
-                            return Some(class);
-                        }
-                        if can_pool
-                            && name == "classList"
-                            && !matches!(host, Some(Primitive::Host(_)))
-                            && let Some(class_list) = self.class_list(&expression, code)
-                        {
-                            return Some(class_list);
-                        }
-                        if virtual_list
-                            && name == "contentProps"
-                            && let Some(value) = crate::styles::literal(&expression)
-                            && let Some(style) = value.get("style")
-                            && let Err(error) = crate::styles::validate_surface(
-                                style,
-                                engine::style::StyleSurface::ListContent,
-                            )
-                        {
-                            self.fail(expression.span(), error);
-                        }
-                        let mut guards = Vec::new();
-                        if can_pool
-                            && name == "style"
-                            && let Some((literal, patches)) =
-                                static_style(&expression, self.constants, &mut guards)
-                        {
-                            let style = crate::styles::style_value(&literal);
-                            match self
-                                .constants
-                                .validate_tokens(&literal)
-                                .and_then(|()| {
-                                    engine::style::codec::from_value(&style)
-                                        .map_err(|error| error.to_string())
-                                })
-                                .and_then(|style| {
-                                    (!style.is_empty())
-                                        .then(|| engine::style::static_pool::encode_style(&style))
-                                        .transpose()
-                                }) {
-                                Ok(encoded) => {
-                                    let index =
-                                        encoded.map(|encoded| intern(&mut self.styles, encoded));
-                                    let patches = patches
-                                        .into_iter()
-                                        .map(|patch| patch.lower(self.allocator, code))
-                                        .collect();
-                                    return Some(Attribute::StaticStyle {
-                                        index,
-                                        patches,
-                                        guards,
-                                    });
-                                }
-                                Err(error) => self.fail(expression.span(), error),
-                            }
-                        }
-                        (code.expression(expression), dynamic)
-                    }
-                    Some(JSXAttributeValue::Element(element)) => {
-                        (self.element(element.unbox(), code), true)
-                    }
-                    Some(JSXAttributeValue::Fragment(fragment)) => (
-                        format!(
-                            "[{}]",
-                            self.children(fragment.unbox().children, code, true)
-                                .join(", ")
-                        ),
-                        true,
-                    ),
-                };
-                Some(Attribute::Prop {
-                    name,
-                    value,
-                    dynamic,
-                })
-            })
-            .collect()
-    }
-
-    fn template_host(&self, element: &JSXElement<'_>) -> Option<Primitive> {
-        let opening = &element.opening_element;
-        let JSXElementName::IdentifierReference(id) = &opening.name else {
-            return None;
-        };
-        let scope = self
-            .scopes
-            .last()
-            .copied()
-            .unwrap_or(self.scoping.root_scope_id());
-        let primitive = *self
-            .primitives
-            .get(&self.scoping.find_binding(scope, id.name)?)?;
-
-        // Rich text and props from a spread keep their component's runtime contract.
-        let mut names = HashSet::new();
-        for attribute in &opening.attributes {
-            let JSXAttributeItem::Attribute(attribute) = attribute else {
-                return None;
-            };
-            let JSXAttributeName::Identifier(name) = &attribute.name else {
-                return None;
-            };
-            let name = name.name.as_str();
-            if name == "children" || !names.insert(name) {
-                return None;
-            }
-            let supported = match primitive {
-                Primitive::Host(_) => true,
-                Primitive::Text => matches!(name, "style" | "class" | "classList" | "ref"),
-                Primitive::Box(_) => name == "ref" || is_box_prop(name),
-                Primitive::Image => matches!(
-                    name,
-                    "style"
-                        | "class"
-                        | "classList"
-                        | "ref"
-                        | "source"
-                        | "intrinsicSize"
-                        | "alt"
-                        | "required"
-                ),
-            };
-            if !supported {
-                return None;
-            }
-        }
-        if primitive == Primitive::Text
-            && element.children.iter().any(|child| match child {
-                JSXChild::Text(_) => false,
-                JSXChild::ExpressionContainer(child) => child
-                    .expression
-                    .as_expression()
-                    .is_some_and(|expression| !text_expression(expression)),
-                _ => true,
-            })
-        {
-            return None;
-        }
-        if primitive == Primitive::Image && !element.children.is_empty() {
-            return None;
-        }
-        Some(primitive)
-    }
-
-    fn direct_list<'b>(&self, list: &'b JSXElement<'_>) -> Option<&'b str> {
-        let JSXElementName::IdentifierReference(name) = &list.opening_element.name else {
-            return None;
-        };
-        let scope = self
-            .scopes
-            .last()
-            .copied()
-            .unwrap_or(self.scoping.root_scope_id());
-        (self
-            .scoping
-            .find_binding(scope, name.name)
-            .is_some_and(|binding| self.lists.contains(&binding))
-            && list
-                .opening_element
-                .attributes
-                .iter()
-                .all(|attr| matches!(attr, JSXAttributeItem::Attribute(_)))
-            && matches!(list.children.as_slice(), [JSXChild::ExpressionContainer(child)]
-                if matches!(child.expression.as_expression(), Some(
-                    Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)))))
-        .then_some(name.name.as_str())
-    }
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "validated dimensions are stored in scene points"
-    )]
-    fn static_image(
-        &self,
-        element: &JSXElement<'_>,
-    ) -> Option<(engine::scene::template::TemplateImage, Vec<String>)> {
-        use serde_json::Value;
-
-        let mut source = Value::Null;
-        let mut intrinsic = Value::Null;
-        let mut required = false;
-        let mut alt = None;
-        let mut guards = Vec::new();
-        for attr in &element.opening_element.attributes {
-            let JSXAttributeItem::Attribute(attr) = attr else {
-                return None;
-            };
-            let JSXAttributeName::Identifier(name) = &attr.name else {
-                return None;
-            };
-            let name = name.name.as_str();
-            if !matches!(name, "source" | "intrinsicSize" | "required" | "alt") {
-                continue;
-            }
-            let value = match &attr.value {
-                None => Value::Bool(true),
-                Some(JSXAttributeValue::StringLiteral(value)) => {
-                    Value::String(value.value.to_string())
-                }
-                Some(JSXAttributeValue::ExpressionContainer(value)) => self
-                    .constants
-                    .literal(value.expression.as_expression()?, &mut guards)?,
-                _ => return None,
-            };
-            match name {
-                "source" => source = value,
-                "intrinsicSize" => intrinsic = value,
-                "required" => required = value.as_bool()?,
-                "alt" if !value.is_null() => alt = Some(value.as_str()?.to_owned()),
-                _ => {}
-            }
-        }
-        let uri = match &source {
-            Value::Null => "",
-            Value::String(uri) => uri,
-            Value::Object(asset) => asset.get("uri")?.as_str()?,
-            _ => return None,
-        };
-        let dimension = |name| {
-            let number = intrinsic.get(name).or_else(|| source.get(name))?.as_f64()?;
-            (number >= 0. && number <= f64::from(f32::MAX)).then(|| (number as f32).to_bits())
-        };
-        let intrinsic_size_bits = if intrinsic.is_null() && !source.is_object() {
-            None
-        } else {
-            Some((dimension("width")?, dimension("height")?))
-        };
-        Some((
-            engine::scene::template::TemplateImage {
-                uri: uri.to_owned(),
-                intrinsic_size_bits,
-                required,
-                alt,
-            },
-            guards,
-        ))
-    }
-
-    fn template_text(
-        &mut self,
-        children: oxc::allocator::Vec<'a, JSXChild<'a>>,
-        template: &mut Template,
-        node: &str,
-        code: &mut Code<'a>,
-    ) -> String {
-        let mut text = String::new();
-        let mut parts = Vec::new();
+        let mut values = Vec::new();
         for child in children {
             match child {
-                JSXChild::Text(value) => {
-                    text.push_str(&clean_text(&value.value).unwrap_or_default())
-                }
-                JSXChild::ExpressionContainer(child) => {
-                    let Some((expression, _)) = self.child_expression(child.unbox().expression)
-                    else {
-                        continue;
-                    };
-                    if let Some(value) = crate::styles::literal(&expression) {
-                        match value {
-                            serde_json::Value::String(value) => {
-                                text.push_str(&value);
-                                continue;
-                            }
-                            serde_json::Value::Bool(_) | serde_json::Value::Null => continue,
-                            _ => {}
-                        }
+                JSXChild::Text(t) => {
+                    if let Some(text) = clean_text(&t.value) {
+                        values.push(quote(&text));
                     }
-                    if !text.is_empty() {
-                        parts.push(quote(&text));
-                        text.clear();
-                    }
-                    parts.push(format!("({})", code.expression(expression)));
                 }
-                _ => {}
+                JSXChild::Element(el) => values.push(self.element(el.unbox(), g)),
+                JSXChild::Fragment(f) => values.push(self.fragment(f.unbox(), g)),
+                JSXChild::ExpressionContainer(c) => {
+                    if let Some(e) = self.expression(c.unbox().expression) {
+                        values.push(self.value(e, g, mode));
+                    }
+                }
+                JSXChild::Spread(s) => self.error("spread children are not supported", s.span),
             }
         }
-        if parts.is_empty() {
-            return text;
-        }
-        if !text.is_empty() {
-            parts.push(quote(&text));
-        }
-        let rt = &self.namespace;
-        let _ = write!(
-            template.bindings,
-            "{rt}.bindTextChildren({node}, () => [{}]);",
-            parts.join(", "),
-        );
-        String::new()
+        values
     }
 
-    fn template_node(
-        &mut self,
-        element: JSXElement<'a>,
-        primitive: Primitive,
-        parent: usize,
-        template: &mut Template,
-        code: &mut Code<'a>,
-    ) {
-        use serde_json::json;
-
-        let index = template.rows.len();
-        template.rows.push(serde_json::Value::Null);
-        let node = format!("{}_nodes[{index}]", self.namespace);
-        self.source_location(&mut template.bindings, &node, element.span);
-        let mut style = None;
-        let mut class = None;
-        let mut node_ref = None;
-        let mut semantics = [None, None, None];
-        let mut image_props = [None, None, None, None];
-        let image = if primitive == Primitive::Image {
-            self.static_image(&element).map(|(image, guards)| {
-                const_guards(&mut template.bindings, guards);
-                image
-            })
-        } else {
-            None
-        };
-        let tag = primitive.tag();
-        for attribute in self.attributes(
-            element.opening_element.unbox().attributes,
-            code,
-            Some(primitive),
-            false,
-        ) {
-            match attribute {
-                Attribute::StaticStyle {
-                    index,
-                    patches,
-                    guards,
-                } => {
-                    style = index;
-                    const_guards(&mut template.bindings, guards);
-                    self.style_patches(&mut template.bindings, &node, patches);
-                }
-                Attribute::StaticClass(index) => class = Some(index),
-                Attribute::Prop { name, value, .. } if name == "ref" => node_ref = Some(value),
-                Attribute::Prop { name, value, .. }
-                    if primitive == Primitive::Image
-                        && let Some(index) = ["source", "intrinsicSize", "alt", "required"]
-                            .iter()
-                            .position(|prop| *prop == name) =>
-                {
-                    image_props[index] = Some(value);
-                }
-                Attribute::Prop {
-                    name,
-                    value,
-                    dynamic,
-                } if matches!(primitive, Primitive::Box(_))
-                    && let Some(index) = semantics_index(&name) =>
-                {
-                    semantics[index] = Some((value, dynamic));
-                }
-                Attribute::Prop {
-                    name,
-                    value,
-                    dynamic,
-                } if name == "focusable" && matches!(primitive, Primitive::Box(_)) => {
-                    let rt = &self.namespace;
-                    if dynamic {
-                        let _ = write!(
-                            template.bindings,
-                            "{rt}.effect(() => ({value}), next => {{ if (next !== undefined) {rt}.scene.setFocusable({node}, next); }});"
-                        );
-                    } else {
-                        let _ = write!(
-                            template.bindings,
-                            "{rt}.scene.setFocusable({node}, ({value}));"
-                        );
+    /// A component call with its props object.
+    fn component(&mut self, el: JSXElement<'a>, callee: &str, g: &mut Gen<'a>) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        let mut props: Vec<String> = Vec::new();
+        let opening = el.opening_element.unbox();
+        for attr in opening.attributes {
+            match attr {
+                JSXAttributeItem::Attribute(a) => {
+                    let a = a.unbox();
+                    let Some(name) = self.attr_name(&a.name) else {
+                        continue;
+                    };
+                    let k = key(&name);
+                    match a.value {
+                        None => props.push(format!("{k}: true")),
+                        Some(JSXAttributeValue::StringLiteral(s)) => {
+                            props.push(format!("{k}: {}", quote(&s.value)));
+                        }
+                        Some(JSXAttributeValue::ExpressionContainer(c)) => {
+                            if let Some(mut e) = self.expression(c.unbox().expression) {
+                                // The ref takes what the component gives.
+                                if name == "ref" {
+                                    match self.ref_target(e, &format!("{HOLE}r"), g) {
+                                        Ok(statement) => {
+                                            props.push(format!("ref({HOLE}r) {{ {statement} }}"));
+                                            continue;
+                                        }
+                                        Err(other) => e = other,
+                                    }
+                                }
+                                let dynamic = is_dynamic(&e);
+                                let hole = g.hole(e);
+                                props.push(if dynamic {
+                                    format!("get {k}() {{ return {hole}; }}")
+                                } else {
+                                    format!("{k}: {hole}")
+                                });
+                            }
+                        }
+                        Some(JSXAttributeValue::Element(child)) => {
+                            let value = self.element(child.unbox(), g);
+                            props.push(format!("get {k}() {{ return {value}; }}"));
+                        }
+                        Some(JSXAttributeValue::Fragment(f)) => {
+                            let value = self.fragment(f.unbox(), g);
+                            props.push(format!("get {k}() {{ return {value}; }}"));
+                        }
                     }
                 }
-                attribute => self.host_property(&mut template.bindings, &node, attribute, false),
-            }
-        }
-        if semantics.iter().any(Option::is_some) {
-            self.template_semantics(&node, semantics, &mut template.bindings);
-        }
-        if primitive == Primitive::Image && image.is_none() {
-            let [source, size, alt, required] =
-                image_props.map(|value| value.unwrap_or_else(|| "undefined".to_owned()));
-            let rt = &self.namespace;
-            let _ = write!(
-                template.bindings,
-                "{rt}.bindImageSource({node}, () => [({source}), ({size}), ({alt})], ({required}));"
-            );
-        }
-        let mut children = Some(element.children);
-        let text = match primitive {
-            Primitive::Text => children
-                .take()
-                .map(|children| self.template_text(children, template, &node, code)),
-            Primitive::Host("text") => Some(String::new()),
-            _ => None,
-        };
-        template.rows[index] = json!([
-            tag,
-            parent,
-            text,
-            style.map(|index| &self.styles[index]),
-            class.map(|index| &self.classes[index]),
-            image,
-        ]);
-
-        // Evaluate child expressions in order, then install their ranges. Each run
-        // of expressions uses the next template node as its insertion marker.
-        let mut pending = Vec::new();
-        let mut ranges = String::new();
-        for child in children.into_iter().flatten() {
-            if let JSXChild::Element(ref element) = child
-                && let Some(component) = self.direct_list(element).map(str::to_owned)
-                && let JSXChild::Element(child) = child
-            {
-                let child = child.unbox();
-                let mut attrs =
-                    self.attributes(child.opening_element.unbox().attributes, code, None, false);
-                let Some(value) = self.children(child.children, code, false).pop() else {
-                    continue;
-                };
-                attrs.push(Attribute::Prop {
-                    name: "children".to_owned(),
-                    value,
-                    dynamic: false,
-                });
-                let props = property_groups(attrs).join(", ");
-                pending.push(TemplateChild::List { props, component });
-                continue;
-            }
-            let tag = match &child {
-                JSXChild::Element(child) if template.rows.len() < 256 => self.template_host(child),
-                _ => None,
-            };
-            match child {
-                JSXChild::Element(child) if let Some(tag) = tag => {
-                    template.range(
-                        &self.namespace,
-                        index,
-                        &mut pending,
-                        template.rows.len(),
-                        &mut ranges,
-                    );
-                    self.template_node(child.unbox(), tag, index, template, code);
+                JSXAttributeItem::SpreadAttribute(s) => {
+                    let mut e = s.unbox().argument;
+                    self.visit_expression(&mut e);
+                    if !props.is_empty() {
+                        parts.push(format!("{{ {} }}", props.join(", ")));
+                        props.clear();
+                    }
+                    parts.push(g.hole(e));
                 }
-                JSXChild::Text(text) => {
-                    if let Some(text) = clean_text(&text.value) {
-                        if template.rows.len() < 256 {
-                            template.range(
-                                &self.namespace,
-                                index,
-                                &mut pending,
-                                template.rows.len(),
-                                &mut ranges,
-                            );
-                            template.rows.push(json!(["text", index, text]));
-                        } else {
-                            pending.push(TemplateChild::Value(quote(&text)));
+            }
+        }
+        // A lone child is read through the getter alone; among siblings an
+        // expression that changes is a function of its own, which the insert
+        // of the children runs alone (`impasto:rt`'s `insert`): reading it in
+        // the getter would make the getter, and every sibling it makes,
+        // run again.
+        let mode = if child_count(&el.children) > 1 {
+            Mode::Value
+        } else {
+            Mode::Getter
+        };
+        let values = self.children(el.children, g, mode);
+        if !values.is_empty() {
+            let value = match values.as_slice() {
+                [one] => one.clone(),
+                many => format!("[{}]", many.join(", ")),
+            };
+            props.push(format!("get children() {{ return {value}; }}"));
+        }
+        if !props.is_empty() || parts.is_empty() {
+            parts.push(format!("{{ {} }}", props.join(", ")));
+        }
+        let props = if let [one] = parts.as_slice() {
+            one.clone()
+        } else {
+            let merge = self.use_helper("merge");
+            format!("{merge}({})", parts.join(", "))
+        };
+        let component = self.use_helper("component");
+        format!("{component}({callee}, {props})")
+    }
+
+    /// The attributes of a control flow element, by name (each once).
+    fn flow_attrs(
+        &mut self,
+        el_name: &str,
+        attrs: oxc::allocator::Vec<'a, JSXAttributeItem<'a>>,
+        allowed: &[&str],
+        g: &mut Gen<'a>,
+    ) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for attr in attrs {
+            match attr {
+                JSXAttributeItem::Attribute(a) => {
+                    let a = a.unbox();
+                    let Some(name) = self.attr_name(&a.name) else {
+                        continue;
+                    };
+                    if !allowed.contains(&name.as_str()) {
+                        self.error(
+                            format!(
+                                "<{el_name}> takes {}, not `{name}`",
+                                allowed
+                                    .iter()
+                                    .map(|a| format!("`{a}`"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                            a.span,
+                        );
+                        continue;
+                    }
+                    let value = match a.value {
+                        None => "true".to_owned(),
+                        Some(JSXAttributeValue::StringLiteral(s)) => quote(&s.value),
+                        Some(JSXAttributeValue::ExpressionContainer(c)) => {
+                            let c = c.unbox();
+                            // `<If>`'s `else` is a branch, kept as a child
+                            // expression is: `else={label()}` follows `label`
+                            // (an element is made once, as before).
+                            let kept = name == "else"
+                                && !matches!(
+                                    c.expression,
+                                    JSXExpression::JSXElement(_) | JSXExpression::JSXFragment(_)
+                                );
+                            match self.expression(c.expression) {
+                                Some(e) if kept => self.value(e, g, Mode::Value),
+                                Some(e) => g.hole(e),
+                                None => continue,
+                            }
                         }
+                        Some(JSXAttributeValue::Element(child)) => self.element(child.unbox(), g),
+                        Some(JSXAttributeValue::Fragment(f)) => self.fragment(f.unbox(), g),
+                    };
+                    out.push((name, value));
+                }
+                JSXAttributeItem::SpreadAttribute(s) => {
+                    self.error(format!("<{el_name}> takes no spread props"), s.span);
+                }
+            }
+        }
+        out
+    }
+
+    /// `<If when={c} else={…}>…</If>`.
+    fn if_(&mut self, el: JSXElement<'a>, g: &mut Gen<'a>) -> String {
+        let span = el.span;
+        let opening = el.opening_element.unbox();
+        let attrs = self.flow_attrs("If", opening.attributes, &["when", "else"], g);
+        let get = |name: &str| {
+            attrs
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+        };
+        let Some(when) = get("when") else {
+            self.error("<If> needs `when`", span);
+            return "undefined".to_owned();
+        };
+        let cond = self.use_helper("cond");
+        // `{(user) => …}`: the child is called with an accessor of `when`'s
+        // value, truthy while the branch shows (Solid's `<Show>`); `when`
+        // is read through it, once per read. Once `when` turns falsy the
+        // branch is disposed, but its `cleanup()`s and its children's prop
+        // getters can still read the accessor: it keeps the branch's last
+        // truthy value (the `NonNullable<T>` it is typed as). Each branch
+        // made keeps its own, so a closed branch holds nothing.
+        if lone_function_child(&el.children) {
+            let mut render = String::new();
+            for child in el.children {
+                if let JSXChild::ExpressionContainer(c) = child
+                    && let Some(e) = self.expression(c.unbox().expression)
+                {
+                    render = g.hole(e);
+                }
+            }
+            let then = format!(
+                "() => {{ let {HOLE}l; return ({render})(() => {{ const {HOLE}x = {HOLE}w(); \
+                 return {HOLE}x ? ({HOLE}l = {HOLE}x) : {HOLE}l; }}); }}"
+            );
+            let branches = match get("else") {
+                Some(otherwise) => format!("{then}, () => {otherwise}"),
+                None => then,
+            };
+            return format!("(({HOLE}w) => {cond}({HOLE}w, {branches}))(() => {when})");
+        }
+        let values = self.children(el.children, g, Mode::Value);
+        let then = match values.as_slice() {
+            [] => "undefined".to_owned(),
+            [one] => one.clone(),
+            many => format!("[{}]", many.join(", ")),
+        };
+        match get("else") {
+            Some(otherwise) => {
+                format!("{cond}(() => {when}, () => {then}, () => {otherwise})")
+            }
+            None => format!("{cond}(() => {when}, () => {then})"),
+        }
+    }
+
+    /// `<Each of={items} key={(item) => item.id}>{(item, index) => …}</Each>`.
+    fn each(&mut self, el: JSXElement<'a>, g: &mut Gen<'a>) -> String {
+        let span = el.span;
+        let opening = el.opening_element.unbox();
+        let attrs = self.flow_attrs("Each", opening.attributes, &["of", "key"], g);
+        let get = |name: &str| {
+            attrs
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+        };
+        let Some(of) = get("of") else {
+            self.error("<Each> needs `of`", span);
+            return "undefined".to_owned();
+        };
+        let mut render = None;
+        for child in el.children {
+            match child {
+                blank if is_blank_child(&blank) => {}
+                JSXChild::ExpressionContainer(c) if render.is_none() => {
+                    if let Some(e) = self.expression(c.unbox().expression) {
+                        render = Some(g.hole(e));
                     }
                 }
                 other => {
-                    pending.extend(self.child(other, code, true).map(TemplateChild::Value));
-                }
-            }
-        }
-        template.range(&self.namespace, index, &mut pending, 0, &mut ranges);
-        template.bindings.push_str(&ranges);
-        if let Some(value) = node_ref {
-            let rt = &self.namespace;
-            if matches!(primitive, Primitive::Host(_)) {
-                let _ = write!(template.refs, "{rt}.ref(() => ({value}), {node});");
-            } else {
-                let _ = write!(template.refs, "{rt}.bindNodeRef({node}, () => ({value}));");
-            }
-        }
-    }
-
-    fn template_semantics(
-        &self,
-        node: &str,
-        semantics: [Option<(String, bool)>; 3],
-        code: &mut String,
-    ) {
-        let dynamic = semantics.iter().flatten().any(|(_, dynamic)| *dynamic);
-        let [role, label, hint] = semantics.map(|value| {
-            value.map_or_else(|| "undefined".to_owned(), |(value, _)| format!("({value})"))
-        });
-        let rt = &self.namespace;
-        if dynamic {
-            let _ = write!(
-                code,
-                "{rt}.bindBoxSemantics({node}, () => [{role}, {label}, {hint}]);"
-            );
-        } else {
-            let _ = write!(
-                code,
-                "{rt}.setBoxSemantics({node}, {role}, {label}, {hint});"
-            );
-        }
-    }
-
-    fn element(&mut self, element: JSXElement<'a>, code: &mut Code<'a>) -> String {
-        self.used = true;
-        if let Some(tag) = self.template_host(&element)
-            && (!matches!(tag, Primitive::Host(_))
-                || element.opening_element.attributes.iter().any(|attribute| {
-                    matches!(attribute, JSXAttributeItem::Attribute(attribute)
-                        if matches!(&attribute.name, JSXAttributeName::Identifier(name) if name.name == "ref"))
-                })
-                || element.children.iter().any(|child| match child {
-                    JSXChild::Element(child) => self.template_host(child).is_some() || self.direct_list(child).is_some(),
-                    JSXChild::Text(text) => clean_text(&text.value).is_some(),
-                    _ => false,
-                }))
-        {
-            let mut template = Template::default();
-            self.template_node(element, tag, 0, &mut template, code);
-            let index = intern(
-                &mut self.templates,
-                serde_json::Value::Array(template.rows).to_string(),
-            );
-            let rt = &self.namespace;
-            let template_ref = self.pool_ref("template", index);
-            if template.bindings.is_empty() && template.refs.is_empty() {
-                return format!("{rt}_instantiateTemplate({template_ref})");
-            }
-            let Template { bindings, refs, .. } = template;
-            return format!("{rt}.bindTemplate({template_ref}, {rt}_nodes => {{ {bindings}{refs} }})");
-        }
-        let span = element.span;
-        let opening = element.opening_element.unbox();
-        let (name, host, virtual_list) = match &opening.name {
-            JSXElementName::Identifier(id) => {
-                let tag = id.name.as_str();
-                let replacement = match tag {
-                    "view" => "View",
-                    "stack" => "Stack",
-                    "scroll" => "Scroll",
-                    "image" => "Image",
-                    _ => "a PascalCase component",
-                };
-                self.fail(
-                    id.span,
-                    format!(
-                        "<{tag}> is not an Impasto component. Import {replacement} explicitly."
-                    ),
-                );
-                return "undefined".to_owned();
-            }
-            JSXElementName::IdentifierReference(id) => {
-                let scope = self
-                    .scopes
-                    .last()
-                    .copied()
-                    .unwrap_or(self.scoping.root_scope_id());
-                let symbol = self.scoping.find_binding(scope, id.name);
-                (
-                    id.name.to_string(),
-                    symbol.and_then(|symbol| match self.primitives.get(&symbol)? {
-                        Primitive::Host(tag) => Some(*tag),
-                        _ => None,
-                    }),
-                    symbol.is_some_and(|symbol| self.virtual_lists.contains(&symbol)),
-                )
-            }
-            JSXElementName::MemberExpression(member) => (member_name(member), None, false),
-            other => {
-                self.fail(other.span(), "expected an Impasto JSX component");
-                return "undefined".to_owned();
-            }
-        };
-        let attributes = self.attributes(
-            opening.attributes,
-            code,
-            host.map(Primitive::Host),
-            virtual_list,
-        );
-        let multiple = element
-            .children
-            .iter()
-            .filter(|child| match child {
-                JSXChild::Text(text) => clean_text(&text.value).is_some(),
-                JSXChild::ExpressionContainer(child) => {
-                    !matches!(child.expression, JSXExpression::EmptyExpression(_))
-                }
-                _ => true,
-            })
-            .take(2)
-            .count()
-            > 1;
-        let children = self.children(element.children, code, host.is_some() || multiple);
-        let children = match children.as_slice() {
-            [] => None,
-            [one] => Some(one.clone()),
-            _ => Some(format!("[{}]", children.join(", "))),
-        };
-        if let Some(tag) = host {
-            return self.host(tag, attributes, children, span);
-        }
-        let mut attributes = attributes;
-        if let Some(value) = children {
-            attributes.push(Attribute::Prop {
-                name: "children".to_owned(),
-                value,
-                dynamic: true,
-            });
-        }
-        let parts = property_groups(attributes);
-        let runtime = &self.namespace;
-        let props = match parts.as_slice() {
-            [] => "{}".to_owned(),
-            [one] => one.clone(),
-            _ => format!("{runtime}.mergeProps({})", parts.join(", ")),
-        };
-        if self.hot {
-            format!("globalThis.__impasto_hot.render({runtime}.createComponent, {name}, {props})")
-        } else {
-            format!("{runtime}.createComponent({name}, {props})")
-        }
-    }
-
-    fn host(
-        &mut self,
-        tag: &str,
-        attributes: Vec<Attribute>,
-        children: Option<String>,
-        span: Span,
-    ) -> String {
-        let rt = self.namespace.clone();
-        let node = format!("{rt}_node");
-        let mut code = format!(
-            "(() => {{ const {node} = {rt}.createElement({});",
-            quote(tag)
-        );
-        self.source_location(&mut code, &node, span);
-        let has_spread = attributes
-            .iter()
-            .any(|attribute| matches!(attribute, Attribute::Spread(_)));
-        if has_spread {
-            let mut spread_properties = Vec::new();
-            for attribute in attributes {
-                if let Attribute::Prop { name, value, .. } = &attribute
-                    && name == "ref"
-                {
-                    let _ = write!(code, "{rt}.ref(() => ({value}), {node});");
-                } else {
-                    spread_properties.push(attribute);
-                }
-            }
-            let parts = property_groups(spread_properties);
-            let parts = parts.join(", ");
-            let skip = children.is_some();
-            let _ = write!(code, "{rt}.spread({node}, [{parts}], {skip});");
-        } else {
-            for attribute in attributes {
-                self.host_property(&mut code, &node, attribute, children.is_some());
-            }
-        }
-        if let Some(children) = children {
-            let _ = write!(code, "{rt}.insert({node}, ({children}));");
-        }
-        let _ = write!(code, "return {node}; }})()");
-        code
-    }
-
-    fn style_patches(&mut self, code: &mut String, node: &str, patches: Vec<StylePatch>) {
-        let rt = &self.namespace;
-        for StylePatch {
-            selector,
-            scalar,
-            value,
-            dynamic,
-        } in patches
-        {
-            if scalar {
-                if dynamic {
-                    let _ = write!(
-                        code,
-                        "{rt}.bindScalarStyle({node}, {selector}, () => ({value}));"
+                    self.error(
+                        "<Each> takes one child: a function rendering an item, `{(item, index) => …}`",
+                        other.span(),
                     );
-                } else {
-                    let _ = write!(
-                        code,
-                        "{rt}.patchScalarStyle({node}, {selector}, ({value}));"
-                    );
+                    return "undefined".to_owned();
                 }
-            } else if dynamic {
-                let _ = write!(
-                    code,
-                    "{rt}.bindInlineStyle({node}, {selector}, () => ({value}));"
-                );
-            } else {
-                self.used_patches = true;
-                let _ = write!(
-                    code,
-                    "{rt}_patchInlineStyle({node}, {selector}, ({value}));"
-                );
             }
         }
-    }
-
-    fn host_property(
-        &mut self,
-        code: &mut String,
-        node: &str,
-        attribute: Attribute,
-        has_children: bool,
-    ) {
-        let rt = &self.namespace;
-        let (name, value, dynamic) = match attribute {
-            Attribute::Prop {
-                name,
-                value,
-                dynamic,
-            } => (name, value, dynamic),
-            Attribute::StaticStyle {
-                index,
-                patches,
-                guards,
-            } => {
-                const_guards(code, guards);
-                if let Some(index) = index {
-                    self.used_styles.insert(index);
-                    let style = self.pool_ref("style", index);
-                    let _ = write!(code, "{rt}_applyStaticStyle({node}, {style});");
-                }
-                self.style_patches(code, node, patches);
-                return;
-            }
-            Attribute::StaticClass(index) => {
-                self.used_classes.insert(index);
-                let class = self.pool_ref("class", index);
-                let _ = write!(code, "{rt}_applyStaticClass({node}, {class});");
-                return;
-            }
-            Attribute::ClassChoice { selection, indices } => {
-                self.used_classes.extend(indices);
-                let _ = write!(code, "{rt}.bindStaticClass({node}, () => {selection});");
-                return;
-            }
-            Attribute::ClassList { entries, dynamic } => {
-                if entries.is_empty() {
-                    return;
-                }
-                let mut values = Vec::new();
-                for (index, test) in entries {
-                    self.used_classes.insert(index);
-                    let class = self.pool_ref("class", index);
-                    values.push(format!("({test}) ? {class} : undefined"));
-                }
-                let values = values.join(", ");
-                if dynamic {
-                    let _ = write!(code, "{rt}.bindStaticClassList({node}, () => [{values}]);");
-                } else {
-                    self.used_class_list = true;
-                    let _ = write!(code, "{rt}_applyStaticClassList({node}, [{values}]);");
-                }
-                return;
-            }
-            Attribute::Spread(_) => return,
+        let Some(render) = render else {
+            self.error(
+                "<Each> takes one child: a function rendering an item, `{(item, index) => …}`",
+                span,
+            );
+            return "undefined".to_owned();
         };
-        let key = quote(&name);
-        match name.as_str() {
-            "children" if !has_children => {
-                let _ = write!(code, "{rt}.insert({node}, () => ({value}));");
-            }
-            "children" => {}
-            "ref" => {
-                let _ = write!(code, "{rt}.ref(() => ({value}), {node});");
-            }
-            _ if dynamic => {
-                let _ = write!(code, "{rt}.bindProp({node}, {key}, () => ({value}));");
-            }
-            _ => {
-                let _ = write!(code, "{rt}.setProp({node}, {key}, ({value}));");
-            }
+        let each = self.use_helper("each");
+        match get("key") {
+            Some(key) => format!("{each}(() => {of}, {render}, {key})"),
+            None => format!("{each}(() => {of}, {render})"),
         }
     }
 }
 
-fn const_guards(code: &mut String, guards: Vec<String>) {
-    for name in guards {
-        // Preserve the original lexical read, including its temporal dead zone.
-        let _ = write!(code, "void {name};");
+/// Whether `children` are one function written in place, whitespace and
+/// `{/* comments */}` aside (`<If>`'s `{(value) => …}`).
+fn lone_function_child(children: &[JSXChild<'_>]) -> bool {
+    let mut meaningful = children.iter().filter(|c| !is_blank_child(c));
+    match (meaningful.next(), meaningful.next()) {
+        (Some(JSXChild::ExpressionContainer(c)), None) => matches!(
+            c.expression,
+            JSXExpression::ArrowFunctionExpression(_) | JSXExpression::FunctionExpression(_)
+        ),
+        _ => false,
     }
 }
 
-pub(super) fn style_primitive(semantic: &Semantic<'_>, scope: ScopeId, name: &str) -> bool {
-    use oxc::ast::AstKind;
-
-    let scoping = semantic.scoping();
-    let nodes = semantic.nodes();
-    let Some(symbol) = scoping.find_binding(scope, name.into()) else {
-        return false;
-    };
-    let declaration = scoping.symbol_declaration(symbol);
-    matches!(nodes.kind(declaration), AstKind::ImportSpecifier(specifier)
-        if matches!(nodes.parent_kind(declaration), AstKind::ImportDeclaration(import)
-            if Primitive::imported(import.source.value.as_str(), specifier.imported.name().as_str()).is_some()))
-}
-
-fn semantics_index(name: &str) -> Option<usize> {
-    match name {
-        "role" => Some(0),
-        "accessibilityLabel" => Some(1),
-        "accessibilityHint" => Some(2),
-        _ => None,
+/// Whitespace text or an empty `{/* comment */}`: children that render
+/// nothing, as TypeScript ignores them.
+fn is_blank_child(child: &JSXChild<'_>) -> bool {
+    match child {
+        JSXChild::Text(t) => clean_text(&t.value).is_none(),
+        JSXChild::ExpressionContainer(c) => {
+            matches!(c.expression, JSXExpression::EmptyExpression(_))
+        }
+        _ => false,
     }
 }
 
-fn is_box_prop(name: &str) -> bool {
-    matches!(
-        name,
-        "style"
-            | "class"
-            | "classList"
-            | "focusable"
-            | "recognizers"
-            | "hitSlop"
-            | "dragClaim"
-            | "onClick"
-            | "onPress"
-            | "onRelease"
-            | "onFocus"
-            | "onBlur"
-            | "onKey"
-            | "onText"
-            | "onTextReplaced"
-            | "onLink"
-            | "onComposing"
-            | "onDragBegin"
-            | "onDragBy"
-            | "onDragEnd"
-            | "focusGroup"
-            | "pointerEvents"
-            | "state"
-            | "group"
-            | "onPointerDown"
-            | "onPointerDownCapture"
-            | "onPointerMove"
-            | "onPointerMoveCapture"
-            | "onPointerUp"
-            | "onPointerUpCapture"
-            | "onPointerCancel"
-            | "onPointerCancelCapture"
-            | "onPointerEnter"
-            | "onPointerLeave"
-            | "onClickCapture"
-            | "onSecondaryClickCapture"
-            | "onKeyDown"
-            | "onKeyDownCapture"
-            | "onKeyUpCapture"
-            | "onHover"
-            | "onLeave"
-            | "onSecondaryClick"
-            | "onZoom"
-            | "onLongPress"
-            | "onDoubleTap"
-            | "onSwipe"
-            | "onRotate"
-            | "onWheel"
-    ) || semantics_index(name).is_some()
-}
-
-fn text_expression(expression: &Expression<'_>) -> bool {
-    struct ContainsJsx(bool);
-    impl<'a> Visit<'a> for ContainsJsx {
-        fn visit_expression(&mut self, expression: &Expression<'a>) {
-            if matches!(
-                expression,
-                Expression::JSXElement(_) | Expression::JSXFragment(_)
-            ) {
-                self.0 = true;
-            } else if !self.0 {
-                oxc::ast_visit::walk::walk_expression(self, expression);
-            }
-        }
-    }
-    let mut jsx = ContainsJsx(false);
-    jsx.visit_expression(expression);
-    !jsx.0
-}
-
-fn property_groups(attributes: Vec<Attribute>) -> Vec<String> {
-    let mut groups = Vec::new();
-    let mut properties = Vec::new();
-    for attribute in attributes {
-        match attribute {
-            Attribute::StaticStyle { .. }
-            | Attribute::StaticClass(_)
-            | Attribute::ClassChoice { .. }
-            | Attribute::ClassList { .. } => {}
-            Attribute::Spread(source) => {
-                if !properties.is_empty() {
-                    groups.push(format!("{{{}}}", properties.join(", ")));
-                    properties.clear();
-                }
-                groups.push(format!("({source})"));
-            }
-            Attribute::Prop {
-                name,
-                value,
-                dynamic,
-            } => {
-                let key = quote(&name);
-                let property = if dynamic {
-                    format!("get {key}() {{ return ({value}); }}")
-                } else {
-                    format!("[{key}]: ({value})")
-                };
-                properties.push(property);
-            }
-        }
-    }
-    if !properties.is_empty() {
-        groups.push(format!("{{{}}}", properties.join(", ")));
-    }
-    groups
-}
-
-fn plain_property<'b, 'a>(
-    field: &'b ObjectPropertyKind<'a>,
-) -> Option<(std::borrow::Cow<'a, str>, &'b Expression<'a>)> {
-    let ObjectPropertyKind::ObjectProperty(property) = field else {
-        return None;
-    };
-    if property.computed || property.method || property.kind != PropertyKind::Init {
-        return None;
-    }
-    let name = property.key.static_name()?;
-    (name != "__proto__").then_some((name, &property.value))
-}
-
-type StyleFields<'b, 'a> = (serde_json::Value, Vec<StylePatchSyntax<'b, 'a>>);
-
-type FragmentFields<'b, 'a> = Vec<(String, FieldValue<'b, 'a>)>;
-
-enum StylePatchSyntax<'b, 'a> {
-    Property(String, &'b Expression<'a>),
-    Fragment(Vec<FragmentFields<'b, 'a>>),
-}
-
-#[derive(Clone)]
-enum FieldValue<'b, 'a> {
-    Static(serde_json::Value),
-    Dynamic(&'b Expression<'a>),
-}
-
-impl<'a> StylePatchSyntax<'_, 'a> {
-    fn lower(self, allocator: &'a Allocator, code: &mut Code<'a>) -> StylePatch {
-        match self {
-            Self::Property(key, expression) => {
-                let op = engine::style::codec::ScalarStyleOp::parse(&key);
-                StylePatch {
-                    selector: op.map_or_else(|| quote(&key), |op| op.code().to_string()),
-                    scalar: op.is_some(),
-                    value: code.expression(expression.clone_in(allocator)),
-                    dynamic: is_dynamic(expression),
-                }
-            }
-            Self::Fragment(fragments) => {
-                let mut dynamic = false;
-                let mut keys = Vec::new();
-                let mut values = Vec::new();
-                for fields in fragments {
-                    let mut properties = Vec::new();
-                    for (name, value) in fields {
-                        let name = quote(&name);
-                        let value = match value {
-                            FieldValue::Static(value) => value.to_string(),
-                            FieldValue::Dynamic(expression) => {
-                                dynamic |= is_dynamic(expression);
-                                code.expression(expression.clone_in(allocator))
-                            }
-                        };
-                        properties.push(format!("{name}: ({value})"));
-                        keys.push(name);
-                    }
-                    values.push(format!("{{{}}}", properties.join(", ")));
-                }
-                StylePatch {
-                    selector: format!("[{}]", keys.join(", ")),
-                    scalar: false,
-                    value: format!("[{}]", values.join(", ")),
-                    dynamic,
-                }
-            }
-        }
-    }
-}
-
-fn static_style<'b, 'a>(
-    expression: &'b Expression<'a>,
-    constants: &crate::styles::Constants,
-    guards: &mut Vec<String>,
-) -> Option<StyleFields<'b, 'a>> {
-    use engine::style::codec::{self, Value};
-
-    if let Some(value) = constants.literal(expression, guards) {
-        return Some((value, Vec::new()));
-    }
-    let mut fragments = Vec::new();
-    style_fragments(expression, constants, guards, &mut fragments)?;
-    let mut base = Vec::new();
-    let mut fields = Vec::new();
-    let mut owners = HashMap::<_, Vec<usize>>::new();
-    for (fragment, properties) in fragments.into_iter().enumerate() {
-        let mut values = serde_json::Map::new();
-        for (name, value) in properties {
-            if let FieldValue::Static(value) = &value {
-                values.insert(name.clone(), value.clone());
-            }
-            let declarations = codec::declarations(&name, &Value::Null).ok()?;
-            let keys = declarations
-                .iter()
-                .map(engine::style::Declaration::key)
-                .collect::<Vec<_>>();
-            for key in &keys {
-                owners.entry(*key).or_default().push(fields.len());
-            }
-            fields.push((fragment, name, value, keys));
-        }
-        if !values.is_empty() {
-            base.push(serde_json::Value::Object(values));
-        }
-    }
-
-    let mut patches = Vec::new();
-    let mut seen = HashSet::new();
-    for (index, (_, name, value, _)) in fields.iter().enumerate() {
-        let FieldValue::Dynamic(expression) = value else {
-            continue;
-        };
-        if !seen.insert(index) {
-            continue;
-        }
-
-        // Shorthands and aliases may own the same longhands. Evaluate each
-        // connected group with the original codec precedence and order.
-        let mut pending = vec![index];
-        let mut group = Vec::new();
-        while let Some(index) = pending.pop() {
-            group.push(index);
-            for key in &fields[index].3 {
-                pending.extend(
-                    owners
-                        .get(key)
-                        .into_iter()
-                        .flatten()
-                        .copied()
-                        .filter(|index| seen.insert(*index)),
-                );
-            }
-        }
-        if group.len() == 1 {
-            patches.push(StylePatchSyntax::Property(name.clone(), expression));
-        } else {
-            group.sort_unstable();
-            let mut fragments = std::collections::BTreeMap::<_, Vec<_>>::new();
-            for index in group {
-                let (fragment, key, value, _) = &fields[index];
-                fragments
-                    .entry(*fragment)
-                    .or_default()
-                    .push((key.clone(), value.clone()));
-            }
-            patches.push(StylePatchSyntax::Fragment(
-                fragments.into_values().collect(),
-            ));
-        }
-    }
-    Some((serde_json::Value::Array(base), patches))
-}
-
-fn style_fragments<'b, 'a>(
-    expression: &'b Expression<'a>,
-    constants: &crate::styles::Constants,
-    guards: &mut Vec<String>,
-    fragments: &mut Vec<FragmentFields<'b, 'a>>,
-) -> Option<()> {
-    match expression.get_inner_expression() {
-        Expression::ArrayExpression(array) => {
-            for element in &array.elements {
-                if matches!(
-                    element,
-                    ArrayExpressionElement::SpreadElement(_) | ArrayExpressionElement::Elision(_)
-                ) {
-                    return None;
-                }
-                style_fragments(element.to_expression(), constants, guards, fragments)?;
-            }
-        }
-        Expression::ObjectExpression(object) => {
-            let mut names = HashSet::new();
-            let mut fields = Vec::new();
-            for property in &object.properties {
-                let (name, expression) = plain_property(property)?;
-                if !names.insert(name.clone()) {
-                    return None;
-                }
-                let value = constants
-                    .literal(expression, guards)
-                    .or_else(|| constants.theme_token(&name, expression))
-                    .map_or(FieldValue::Dynamic(expression), FieldValue::Static);
-                fields.push((name.into_owned(), value));
-            }
-            fragments.push(fields);
-        }
-        _ => {
-            fn add_static<'b, 'a>(
-                value: serde_json::Value,
-                fragments: &mut Vec<FragmentFields<'b, 'a>>,
-            ) -> Option<()> {
-                match value {
-                    serde_json::Value::Object(fields) => fragments.push(
-                        fields
-                            .into_iter()
-                            .map(|(name, value)| (name, FieldValue::Static(value)))
-                            .collect(),
-                    ),
-                    serde_json::Value::Array(values) => {
-                        for value in values {
-                            add_static(value, fragments)?;
-                        }
-                    }
-                    serde_json::Value::Null | serde_json::Value::Bool(false) => {}
-                    _ => return None,
-                }
-                Some(())
-            }
-            add_static(constants.literal(expression, guards)?, fragments)?;
-        }
-    }
-    Some(())
-}
-
-fn member_name(member: &JSXMemberExpression<'_>) -> String {
-    let object = match &member.object {
-        JSXMemberExpressionObject::IdentifierReference(reference) => reference.name.to_string(),
-        JSXMemberExpressionObject::MemberExpression(inner) => member_name(inner),
+fn member(m: &JSXMemberExpression<'_>) -> String {
+    let object = match &m.object {
+        JSXMemberExpressionObject::IdentifierReference(r) => r.name.to_string(),
+        JSXMemberExpressionObject::MemberExpression(inner) => member(inner),
         JSXMemberExpressionObject::ThisExpression(_) => "this".to_owned(),
     };
-    format!("{object}.{}", member.property.name)
+    format!("{object}.{}", m.property.name)
 }
 
-fn is_dynamic(expression: &Expression<'_>) -> bool {
-    #[derive(Default)]
-    struct Reads(bool);
-
-    impl<'a> Visit<'a> for Reads {
-        fn visit_expression(&mut self, expression: &Expression<'a>) {
-            match expression {
-                Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {}
-                Expression::CallExpression(_)
-                | Expression::NewExpression(_)
-                | Expression::ChainExpression(_)
-                | Expression::StaticMemberExpression(_)
-                | Expression::ComputedMemberExpression(_)
-                | Expression::PrivateFieldExpression(_)
-                | Expression::TaggedTemplateExpression(_)
-                | Expression::JSXElement(_)
-                | Expression::JSXFragment(_) => self.0 = true,
-                _ => oxc::ast_visit::walk::walk_expression(self, expression),
-            }
-        }
-    }
-    let mut reads = Reads::default();
-    reads.visit_expression(expression);
-    reads.0
-}
-
-fn quote(value: &str) -> String {
-    serde_json::Value::String(value.to_owned()).to_string()
-}
-
-fn intern(pool: &mut Vec<String>, value: String) -> usize {
-    if let Some(index) = pool.iter().position(|entry| entry == &value) {
-        return index;
-    }
-    let index = pool.len();
-    pool.push(value);
-    index
-}
-
-fn clean_text(raw: &str) -> Option<String> {
-    let raw = raw.replace('\t', " ");
-    let lines: Vec<_> = raw.split(['\r', '\n']).collect();
-    let text = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(index, line)| {
-            let line = if index == 0 { line } else { line.trim_start() };
-            let line = if index + 1 == lines.len() {
-                line
-            } else {
-                line.trim_end()
-            };
-            (!line.is_empty()).then_some(line)
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    (!text.is_empty()).then_some(text)
-}
-
+/// Moves the holes into generated code and gives generated nodes `span`.
 struct Splice<'a> {
-    arguments: Vec<Option<Expression<'a>>>,
+    holes: Vec<Option<Expression<'a>>>,
     span: Span,
 }
 
 impl<'a> VisitMut<'a> for Splice<'a> {
-    fn visit_expression(&mut self, expression: &mut Expression<'a>) {
-        if let Expression::Identifier(id) = expression
-            && let Some(index) = id
+    fn visit_expression(&mut self, e: &mut Expression<'a>) {
+        if let Expression::Identifier(id) = e
+            && let Some(i) = id
                 .name
-                .strip_prefix("__jsx_argument_")
-                .and_then(|value| value.parse::<usize>().ok())
-            && let Some(value) = self.arguments.get_mut(index).and_then(Option::take)
+                .as_str()
+                .strip_prefix(HOLE)
+                .and_then(|n| n.parse::<usize>().ok())
+            && let Some(hole) = self.holes.get_mut(i).and_then(Option::take)
         {
-            *expression = value;
-        } else {
-            walk_mut::walk_expression(self, expression);
+            *e = hole;
+            return;
         }
+        walk_mut::walk_expression(self, e);
     }
 
     fn visit_span(&mut self, span: &mut Span) {

@@ -901,7 +901,6 @@ permissions = ["android.permission.ACCESS_COARSE_LOCATION"]
             rendered_modules: Default::default(),
             entry_native_use: Default::default(),
             entry_imports: Vec::new(),
-            pool_consumers: Default::default(),
             code: String::new(),
             warnings: Vec::new(),
             source_map: None,

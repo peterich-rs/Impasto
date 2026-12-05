@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -145,9 +145,20 @@ fn structured_clone<'js>(
             }
             let array: Object = native.get("array")?;
             let from: Function = native.get("arrayFrom")?;
-            let list: Array = from.call((This(array), list))?;
-            for item in list.iter::<Value>() {
-                let item = item?;
+            let count = Rc::new(Cell::new(0usize));
+            let seen = Rc::clone(&count);
+            let guard = Function::new(ctx.clone(), move |ctx: Ctx<'js>, item: Value<'js>| {
+                let next = seen.get() + 1;
+                if next > 100_000 {
+                    return Err(clone_error(&ctx, "Structured clone size limit exceeded"));
+                }
+                seen.set(next);
+                Ok(item)
+            })?;
+            // Array.from stops advancing and closes the iterator once `guard` throws.
+            let list: Array = from.call((This(array), list, guard))?;
+            for index in 0..count.get() {
+                let item: Value = list.get(index)?;
                 if buffer::array_buffer(&item).ok().flatten().is_none() || !transfer.insert(item) {
                     return Err(clone_error(
                         &ctx,
@@ -209,7 +220,8 @@ impl<'js> CloneState<'_, 'js> {
             let output = if id == array {
                 let array = input.as_array().ok_or(rquickjs::Error::Unknown)?;
                 let cloned = Array::new(self.ctx.clone())?.into_object();
-                cloned.set("length", array.len())?;
+                let length: Value = array.as_object().get("length")?;
+                cloned.set("length", length)?;
                 cloned
             } else {
                 Object::new(self.ctx.clone())?
@@ -249,9 +261,12 @@ impl<'js> CloneState<'_, 'js> {
         {
             let max: Function = self.native.get("maxByteLength")?;
             let max: usize = max.call((This(buffer.as_value().clone()),))?;
-            let options = Object::new(self.ctx.clone())?;
+            let options = Object::new_proto(self.ctx.clone(), None)?;
             options.set("maxByteLength", max)?;
-            let len = buffer.len();
+            let len = buffer
+                .as_raw()
+                .ok_or_else(|| clone_error(self.ctx, "Detached buffer"))?
+                .len();
             let dest: ArrayBuffer = self
                 .native
                 .get::<_, Constructor>("ArrayBuffer")?
@@ -262,8 +277,10 @@ impl<'js> CloneState<'_, 'js> {
             let target = dest
                 .as_raw()
                 .ok_or_else(|| clone_error(self.ctx, "Detached buffer"))?;
-            // SAFETY: the native pointers refer to distinct rooted buffers of
-            // identical length. No JS runs while the pointers are used.
+            if source.len() < len || target.len() < len {
+                return Err(clone_error(self.ctx, "Detached buffer"));
+            }
+            // SAFETY: both slices are checked against `len` and no JS runs while copying.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     source.as_ptr().cast::<u8>(),

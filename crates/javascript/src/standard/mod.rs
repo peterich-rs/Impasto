@@ -10,7 +10,7 @@ use crate::runtime::quickjs::{Saved, Timer};
 use crate::runtime::scheduler::Scheduler;
 
 mod encoding;
-mod events;
+pub(crate) mod events;
 pub(crate) mod native_stream;
 mod primitives;
 mod profile;

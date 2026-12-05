@@ -128,8 +128,6 @@ pub struct Bundle {
     pub entry_imports: Vec<String>,
     /// Rendered source bytes by input module in the entry.
     pub rendered_modules: BTreeMap<String, usize>,
-    /// Source modules that originally imported each compiled pool entry.
-    pub pool_consumers: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// One secondary output of a split build.
@@ -197,7 +195,6 @@ pub fn validate_package_imports(path: &Path, declared: &BTreeSet<String>) -> Res
 
 fn undeclared_package(specifier: &str, declared: &BTreeSet<String>) -> bool {
     (specifier.starts_with("@impasto/") || specifier.starts_with("@plugins/"))
-        && specifier != crate::i18n::MODULE
         && !declared
             .iter()
             .any(|package| package_match(specifier, package))
@@ -252,8 +249,6 @@ impl WatchLinker {
 
 type NativeExports = BTreeMap<String, BTreeSet<String>>;
 type HotMetadata = BTreeMap<String, crate::hot::ComponentModule>;
-type FoldedInputs = BTreeMap<PathBuf, BTreeSet<PathBuf>>;
-type ModulePools = BTreeMap<String, BTreeSet<String>>;
 
 struct Linker {
     graph: Bundler,
@@ -266,23 +261,6 @@ struct Linker {
     modules: BTreeSet<PathBuf>,
     scanned: Arc<Mutex<BTreeSet<PathBuf>>>,
     root: PathBuf,
-    config: Arc<Mutex<LinkedConfig>>,
-    config_consumers: Arc<Mutex<BTreeMap<PathBuf, ConfigUse>>>,
-    folded: Arc<Mutex<FoldedInputs>>,
-    module_pools: Arc<Mutex<ModulePools>>,
-}
-
-#[derive(Debug)]
-struct LinkedConfig {
-    locales: Arc<crate::i18n::Locales>,
-    locales_source: String,
-    theme: Arc<crate::ThemeTokens>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ConfigUse {
-    locales: bool,
-    theme: bool,
 }
 
 fn resolve_tsconfig(root: &Path) -> TsConfig {
@@ -324,13 +302,6 @@ impl Linker {
             );
         }
         let tsconfig = resolve_tsconfig(&root);
-        let locales = crate::i18n::Locales::load(&root)?;
-        let linked_config = Arc::new(Mutex::new(LinkedConfig {
-            locales_source: locales.source()?,
-            locales: Arc::new(locales),
-            theme: Arc::new(crate::ThemeTokens::load(&root)?),
-        }));
-        let config_consumers = Arc::new(Mutex::new(BTreeMap::new()));
         let scanned = Arc::new(Mutex::new(BTreeSet::new()));
         let assets = root.join(
             options
@@ -390,27 +361,18 @@ impl Linker {
         let warnings = Arc::new(Mutex::new(BTreeMap::new()));
         let hot_metadata = Arc::new(Mutex::new(BTreeMap::new()));
         let hot_externals = Arc::new(Mutex::new(BTreeSet::new()));
-        let folded = Arc::new(Mutex::new(FoldedInputs::new()));
-        let module_pools = Arc::new(Mutex::new(ModulePools::new()));
         let graph = Bundler::with_plugins(
             config,
             vec![Pluginable::new_shared(ImpastoPlugin {
                 packages,
                 assets,
                 root: root.clone(),
-                framework: options.framework.canonicalize()?,
                 manifest: options.plugins.clone(),
                 declared_packages: options.declared_packages.clone(),
                 externals: options.externals.clone(),
                 virtual_modules: options.virtual_modules.clone(),
                 scanned: Arc::clone(&scanned),
-                config: Arc::clone(&linked_config),
-                config_consumers: Arc::clone(&config_consumers),
-                release: options.release,
-                folded: Arc::clone(&folded),
-                module_pools: Arc::clone(&module_pools),
                 cache: if options.hot { None } else { cache },
-                pools: Mutex::default(),
                 warnings: Arc::clone(&warnings),
                 hot: options.hot,
                 hot_metadata: Arc::clone(&hot_metadata),
@@ -429,81 +391,17 @@ impl Linker {
             modules: BTreeSet::new(),
             scanned,
             root,
-            config: linked_config,
-            config_consumers,
-            folded,
-            module_pools,
         })
     }
 
     fn changed_modules(&self, changed: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-        let locale_root = self.root.join("locales");
-        let theme_file = self.root.join("src/theme.ts");
-        let locales_changed = changed.iter().any(|path| path.starts_with(&locale_root));
-        let theme_changed = changed.contains(&theme_file);
-        let mut changed = changed
-            .into_iter()
-            .filter(|path| !path.starts_with(&locale_root))
-            .collect::<BTreeSet<_>>();
-
-        let folded = self
-            .folded
-            .lock()
-            .map_err(|_| anyhow::anyhow!("folded inputs unavailable"))?;
-        if changed.iter().any(|path| {
-            path != &theme_file
-                && (!path.is_file()
-                    || (!self.modules.contains(path)
-                        && !folded.values().any(|inputs| inputs.contains(path))))
-        }) || (changed.contains(&theme_file)
-            && self.modules.contains(&theme_file)
-            && !theme_file.is_file())
+        if changed
+            .iter()
+            .any(|path| !path.is_file() || !self.modules.contains(path))
         {
             bail!("the set of source modules changed");
         }
-
-        let mut all = folded
-            .iter()
-            .filter_map(|(importer, sources)| {
-                (!sources.is_disjoint(&changed)).then_some(importer.clone())
-            })
-            .collect::<BTreeSet<_>>();
-        if !self.modules.contains(&theme_file) {
-            changed.remove(&theme_file);
-        }
-        all.extend(
-            changed
-                .into_iter()
-                .filter(|path| self.modules.contains(path)),
-        );
-        drop(folded);
-        if locales_changed || theme_changed {
-            let mut config = self
-                .config
-                .lock()
-                .map_err(|_| anyhow::anyhow!("link configuration unavailable"))?;
-            if locales_changed {
-                let locales = crate::i18n::Locales::load(&self.root)?;
-                config.locales_source = locales.source()?;
-                config.locales = Arc::new(locales);
-                let virtual_module = PathBuf::from(format!("\0{}", crate::i18n::MODULE));
-                if self.modules.contains(&virtual_module) {
-                    all.insert(virtual_module);
-                }
-            }
-            if theme_changed {
-                config.theme = Arc::new(crate::ThemeTokens::load(&self.root)?);
-            }
-            let consumers = self
-                .config_consumers
-                .lock()
-                .map_err(|_| anyhow::anyhow!("configuration consumers unavailable"))?;
-            all.extend(consumers.iter().filter_map(|(path, usage)| {
-                ((locales_changed && usage.locales) || (theme_changed && usage.theme))
-                    .then_some(path.clone())
-            }));
-        }
-        Ok(all.into_iter().collect())
+        Ok(changed)
     }
 
     async fn link(&mut self, changed: Option<Vec<PathBuf>>) -> Result<Bundle> {
@@ -553,26 +451,10 @@ impl Linker {
         );
         let mut inputs = self.modules.clone();
         inputs.extend(
-            self.config
-                .lock()
-                .map_err(|_| anyhow::anyhow!("link configuration unavailable"))?
-                .locales
-                .inputs
-                .iter()
-                .cloned(),
-        );
-        inputs.extend(
-            [self.root.join("src/theme.ts"), self.root.join("app.toml")]
+            [self.root.join("app.toml")]
                 .into_iter()
                 .filter(|path| path.is_file()),
         );
-        {
-            let folded = self
-                .folded
-                .lock()
-                .map_err(|_| anyhow::anyhow!("folded inputs unavailable"))?;
-            inputs.extend(folded.values().flatten().cloned());
-        }
         let warnings = self
             .warnings
             .lock()
@@ -620,7 +502,6 @@ impl Linker {
                 entry_native_use: BTreeMap::new(),
                 entry_imports: Vec::new(),
                 rendered_modules: BTreeMap::new(),
-                pool_consumers: BTreeMap::new(),
                 native_use: externals
                     .iter()
                     .filter(|name| self.native_exports.contains_key(*name))
@@ -673,22 +554,6 @@ impl Linker {
             }
         }
         let entry = entry.context("application did not produce an entry module")?;
-        let mut pool_consumers = ModulePools::new();
-        for (source, pools) in self
-            .module_pools
-            .lock()
-            .map_err(|_| anyhow::anyhow!("pool consumers unavailable"))?
-            .iter()
-        {
-            if self.modules.contains(Path::new(source)) {
-                for pool in pools {
-                    pool_consumers
-                        .entry(pool.clone())
-                        .or_default()
-                        .insert(source.clone());
-                }
-            }
-        }
         Ok(Bundle {
             code: entry.code,
             warnings,
@@ -699,19 +564,12 @@ impl Linker {
             entry_native_use: entry.native_use,
             entry_imports: entry.imports,
             rendered_modules: entry.rendered_modules,
-            pool_consumers,
         })
     }
 }
 
-type CachedTransform = Arc<OnceLock<Result<Arc<LinkedTransform>, String>>>;
+type CachedTransform = Arc<OnceLock<Result<Arc<crate::CompiledModule>, String>>>;
 type TransformKey = (String, SourceType, String);
-
-#[derive(Debug)]
-struct LinkedTransform {
-    output: crate::CompiledModule,
-    pools: crate::pools::PoolModules,
-}
 
 /// Framework transforms shared by the independent entries in one test run.
 #[derive(Clone, Debug, Default)]
@@ -725,7 +583,7 @@ impl ModuleCache {
         id: &str,
         source: &str,
         source_type: SourceType,
-    ) -> Result<Arc<LinkedTransform>> {
+    ) -> Result<Arc<crate::CompiledModule>> {
         const MAX_ENTRIES: usize = 512;
         let slot = {
             let mut entries = self
@@ -743,11 +601,11 @@ impl ModuleCache {
         };
         if let Some(slot) = slot {
             return slot
-                .get_or_init(|| linked_transform(id, source, source_type, None).map(Arc::new))
+                .get_or_init(|| linked_transform(id, source, source_type).map(Arc::new))
                 .clone()
                 .map_err(anyhow::Error::msg);
         }
-        linked_transform(id, source, source_type, None)
+        linked_transform(id, source, source_type)
             .map(Arc::new)
             .map_err(anyhow::Error::msg)
     }
@@ -757,18 +615,8 @@ fn linked_transform(
     id: &str,
     source: &str,
     source_type: SourceType,
-    link: Option<crate::LinkContext<'_>>,
-) -> Result<LinkedTransform, String> {
-    let mut pools = crate::pools::PoolModules::default();
-    let (output, _) = crate::compile_inner(
-        Path::new(id),
-        source,
-        source_type,
-        false,
-        Some(&mut pools),
-        link,
-    )?;
-    Ok(LinkedTransform { output, pools })
+) -> Result<crate::CompiledModule, String> {
+    crate::compile_inner(Path::new(id), source, source_type, false, None).map(|(output, _)| output)
 }
 
 #[derive(Debug)]
@@ -776,19 +624,12 @@ struct ImpastoPlugin {
     packages: PathBuf,
     assets: PathBuf,
     root: PathBuf,
-    framework: PathBuf,
     manifest: Option<PluginManifest>,
     declared_packages: Option<BTreeSet<String>>,
     externals: BTreeSet<String>,
     virtual_modules: BTreeMap<String, String>,
     scanned: Arc<Mutex<BTreeSet<PathBuf>>>,
-    config: Arc<Mutex<LinkedConfig>>,
-    config_consumers: Arc<Mutex<BTreeMap<PathBuf, ConfigUse>>>,
-    release: bool,
-    folded: Arc<Mutex<FoldedInputs>>,
-    module_pools: Arc<Mutex<ModulePools>>,
     cache: Option<ModuleCache>,
-    pools: Mutex<crate::pools::PoolModules>,
     warnings: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
     hot: bool,
     hot_metadata: Arc<Mutex<HotMetadata>>,
@@ -822,13 +663,17 @@ impl Plugin for ImpastoPlugin {
         args: &HookResolveIdArgs<'_>,
     ) -> HookResolveIdReturn {
         let specifier = args.specifier;
-        if specifier.starts_with(crate::pools::PREFIX)
-            || specifier == crate::i18n::MODULE
-            || self.virtual_modules.contains_key(specifier)
-        {
+        if crate::imports::removed_package(specifier) {
+            bail!(
+                "{}{}",
+                location(args),
+                crate::imports::removed_message(specifier)
+            );
+        }
+        if self.virtual_modules.contains_key(specifier) {
             return Ok(Some(HookResolveIdOutput::from_id(format!("\0{specifier}"))));
         }
-        if matches!(specifier, "scene" | "reactive") || self.externals.contains(specifier) {
+        if impasto_api::exports(specifier).is_some() || self.externals.contains(specifier) {
             return self.external(specifier);
         }
         if let Some(declared) = &self.declared_packages
@@ -869,22 +714,35 @@ impl Plugin for ImpastoPlugin {
                 );
             }
         }
-        if specifier == "solid-js" {
-            return Ok(Some(HookResolveIdOutput::from_id(
-                self.packages
-                    .join("reactive/src/index.ts")
-                    .to_string_lossy()
-                    .into_owned(),
-            )));
-        }
-        if is_node_builtin(specifier)
-            || specifier.starts_with("solid-js/")
-            || specifier.starts_with("@solidjs/")
-        {
+        if is_node_builtin(specifier) {
             bail!(
                 "{}Module \"{specifier}\" is unavailable in Impasto's QuickJS runtime",
                 location(args)
             );
+        }
+        if let Some(path) = specifier.strip_prefix("@app/") {
+            let relative = Path::new(path);
+            if path.is_empty()
+                || relative
+                    .components()
+                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
+            {
+                bail!("{}Invalid application import {specifier:?}", location(args));
+            }
+            let base = self.root.join("src").join(relative);
+            let candidate = [
+                base.clone(),
+                base.with_extension("tsx"),
+                base.with_extension("ts"),
+                base.with_extension("js"),
+                base.join("index.tsx"),
+                base.join("index.ts"),
+                base.join("index.js"),
+            ]
+            .into_iter()
+            .find(|path| path.is_file());
+            return Ok(candidate
+                .map(|path| HookResolveIdOutput::from_id(path.to_string_lossy().into_owned())));
         }
         let Some(path) = specifier.strip_prefix("@impasto/") else {
             return Ok(None);
@@ -932,20 +790,6 @@ impl Plugin for ImpastoPlugin {
                 .map_err(|_| anyhow::anyhow!("scanned inputs unavailable"))?
                 .insert(path.to_owned());
         }
-        if let Some(id) = args.id.strip_prefix('\0')
-            && id.starts_with(crate::pools::PREFIX)
-        {
-            let pools = self
-                .pools
-                .lock()
-                .map_err(|_| anyhow::anyhow!("scene pool unavailable"))?;
-            let source = pools.get(id).context("unknown scene pool module")?;
-            return Ok(Some(HookLoadOutput {
-                code: source.to_owned().into(),
-                module_type: Some(ModuleType::Js),
-                ..Default::default()
-            }));
-        }
         if let Some(code) = crate::assets::module(&self.assets, Path::new(args.id))? {
             return Ok(Some(HookLoadOutput {
                 code: code.into(),
@@ -967,19 +811,6 @@ impl Plugin for ImpastoPlugin {
                 ..Default::default()
             }));
         }
-        if args.id.strip_prefix('\0') == Some(crate::i18n::MODULE) {
-            let source = self
-                .config
-                .lock()
-                .map_err(|_| anyhow::anyhow!("link configuration unavailable"))?
-                .locales_source
-                .clone();
-            return Ok(Some(HookLoadOutput {
-                code: source.into(),
-                module_type: Some(ModuleType::Js),
-                ..Default::default()
-            }));
-        }
         Ok(args
             .id
             .strip_prefix('\0')
@@ -996,80 +827,28 @@ impl Plugin for ImpastoPlugin {
         _: SharedTransformPluginContext,
         args: &HookTransformArgs<'_>,
     ) -> HookTransformReturn {
+        let meta_path = Path::new(args.id)
+            .strip_prefix(&self.root)
+            .ok()
+            .and_then(Path::to_str);
         let source_type = match args.module_type {
             ModuleType::Tsx => SourceType::tsx(),
             ModuleType::Jsx => SourceType::jsx(),
-            ModuleType::Ts
-                if Path::new(args.id).starts_with(&self.root)
-                    && !Path::new(args.id).starts_with(&self.packages)
-                    && !Path::new(args.id).starts_with(self.root.join("node_modules"))
-                    || args.code.contains("@impasto/i18n")
-                    || args.code.contains(crate::i18n::MODULE)
-                    || args.code.contains("createShaderProgram")
-                    || (args.code.contains("await")
-                        && (args.code.contains("onCleanup")
-                            || args.code.contains("createRenderEffect"))) =>
+            ModuleType::Ts => SourceType::ts(),
+            ModuleType::Js
+                if args.code.contains("impasto")
+                    || args.code.contains("solid-js")
+                    || args.code.contains("@solidjs/")
+                    || (self.hot && meta_path.is_some() && args.code.contains("import.meta")) =>
             {
-                SourceType::ts()
+                SourceType::mjs()
             }
-            ModuleType::Js if args.code.contains("@impasto/i18n") => SourceType::mjs(),
             _ => return Ok(None),
         };
-        let mut dependencies = BTreeSet::new();
-        let package_entry = |name: &str| {
-            if let Some(manifest) = &self.manifest {
-                if let Some(entry) = manifest.entries.get(name) {
-                    return entry.canonicalize().ok();
-                }
-                if manifest
-                    .disabled_entries
-                    .iter()
-                    .any(|package| package_match(name, package))
-                {
-                    return None;
-                }
-            }
-            crate::styles::builtin_export(name, &self.packages)
-        };
-        let (locales, theme) = {
-            let config = self
-                .config
-                .lock()
-                .map_err(|_| anyhow::anyhow!("link configuration unavailable"))?;
-            (Arc::clone(&config.locales), Arc::clone(&config.theme))
-        };
-        self.config_consumers
-            .lock()
-            .map_err(|_| anyhow::anyhow!("configuration consumers unavailable"))?
-            .insert(
-                PathBuf::from(args.id),
-                ConfigUse {
-                    locales: args.code.contains("@impasto/i18n")
-                        || args.code.contains(crate::i18n::MODULE),
-                    theme: source_type.is_jsx() && Path::new(args.id).starts_with(&self.root),
-                },
-            );
-        let link = crate::LinkContext {
-            assets: &self.assets,
-            root: &self.root,
-            framework: &self.framework,
-            locales: &locales,
-            theme: &theme,
-            package_entry: &package_entry,
-            release: self.release,
-            dependencies: &mut dependencies,
-        };
         let (code, warnings, map) = if self.hot {
-            let (mut output, metadata) = crate::compile_inner(
-                Path::new(args.id),
-                args.code,
-                source_type,
-                true,
-                None,
-                Some(link),
-            )
-            .map_err(anyhow::Error::msg)?;
-            metadata.instrument(args.id, &mut output.code, &mut output.map);
+            let (output, metadata) =
+                crate::compile_inner(Path::new(args.id), args.code, source_type, true, meta_path)
+                    .map_err(anyhow::Error::msg)?;
             self.hot_metadata
                 .lock()
                 .map_err(|_| anyhow::anyhow!("component metadata unavailable"))?
@@ -1078,41 +857,31 @@ impl Plugin for ImpastoPlugin {
         } else {
             let compiled = if let Some(cache) = &self.cache
                 && Path::new(args.id).starts_with(&self.packages)
-                && !args.code.contains("@impasto/i18n")
             {
                 cache.transform(args.id, args.code, source_type)?
             } else {
                 Arc::new(
-                    linked_transform(args.id, args.code, source_type, Some(link))
-                        .map_err(anyhow::Error::msg)?,
+                    crate::compile_inner(
+                        Path::new(args.id),
+                        args.code,
+                        source_type,
+                        false,
+                        meta_path,
+                    )
+                    .map_err(anyhow::Error::msg)?
+                    .0,
                 )
             };
-            self.pools
-                .lock()
-                .map_err(|_| anyhow::anyhow!("scene pool unavailable"))?
-                .extend(&compiled.pools)
-                .map_err(anyhow::Error::msg)?;
-            self.module_pools
-                .lock()
-                .map_err(|_| anyhow::anyhow!("pool consumers unavailable"))?
-                .insert(
-                    args.id.to_owned(),
-                    compiled.pools.ids().map(str::to_owned).collect(),
-                );
             (
-                compiled.output.code.clone(),
-                compiled.output.warnings.clone(),
-                compiled.output.map.clone().into(),
+                compiled.code.clone(),
+                compiled.warnings.clone(),
+                compiled.map.clone().into(),
             )
         };
         self.warnings
             .lock()
             .map_err(|_| anyhow::anyhow!("compiler diagnostics unavailable"))?
             .insert(args.id.to_owned(), warnings);
-        self.folded
-            .lock()
-            .map_err(|_| anyhow::anyhow!("folded inputs unavailable"))?
-            .insert(PathBuf::from(args.id), dependencies);
         Ok(Some(HookTransformOutput {
             code: Some(code),
             map,

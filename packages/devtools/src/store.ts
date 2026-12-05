@@ -1,9 +1,10 @@
+import { signal, cleanup } from "impasto";
 /**
- * Devtools state: Solid signals over the `@impasto/devtools` module.
+ * Devtools state: Impasto signals over the `@impasto/devtools` module.
  * Pulls are cursor-based (each channel tracks the last `seq` it saw) and
  * gated on the hub revision. Frame samples are pulled on demand.
  */
-import { createSignal, onCleanup } from "solid-js";
+
 import { appendCapped } from "./cursor.ts";
 import type { HighlightBox } from "./highlight.tsx";
 import * as raw from "@impasto/devtools/native";
@@ -18,16 +19,16 @@ export type {
   PhaseSample,
 } from "@impasto/devtools/native";
 
-export const [logs, setLogs] = createSignal<LogLine[]>([]);
-export const [errors, setErrors] = createSignal<DiagError[]>([]);
-export const [network, setNetwork] = createSignal<NetEntry[]>([]);
-export const [frameSnapshot, setFrameSnapshot] = createSignal<FramePage>();
-export const [frames, setFrames] = createSignal<FrameSample[]>([]);
-export const [traceRecording, setTraceRecording] = createSignal(false);
-export const [traceResult, setTraceResult] = createSignal<string | null>(null);
-export const [unseenErrors, setUnseenErrors] = createSignal(0);
-export const [pageOpen, setPageOpen] = createSignal(false);
-export const [highlights, setHighlights] = createSignal<HighlightBox[]>([]);
+export const logs = signal<LogLine[]>([]);
+export const errors = signal<DiagError[]>([]);
+export const network = signal<NetEntry[]>([]);
+export const frameSnapshot = signal<FramePage | undefined>(undefined);
+export const frames = signal<FrameSample[]>([]);
+export const traceRecording = signal(false);
+export const traceResult = signal<string | null>(null);
+export const unseenErrors = signal(0);
+export const pageOpen = signal(false);
+export const highlights = signal<HighlightBox[]>([]);
 type Channel = "logs" | "errors" | "network";
 const cursors: Record<Channel, number> = {
   logs: 0,
@@ -55,19 +56,19 @@ function pull(force = false): void {
   const errorLines = raw.errors(cursors.errors).entries;
   if (errorLines.length > 0) {
     cursors.errors = errorLines[errorLines.length - 1].seq;
-    setErrors((prev) => tailOf(prev, errorLines));
-    setUnseenErrors((n) => n + errorLines.length);
+    errors.update((prev) => tailOf(prev, errorLines));
+    unseenErrors.update((n) => n + errorLines.length);
   }
   if (!pageOpen()) return;
   const logLines = raw.logs(cursors.logs).entries;
   if (logLines.length > 0) {
     cursors.logs = logLines[logLines.length - 1].seq;
-    setLogs((prev) => tailOf(prev, logLines));
+    logs.update((prev) => tailOf(prev, logLines));
   }
   const netPage = raw.network(cursors.network);
   cursors.network = netPage.revision;
   if (netPage.entries.length > 0) {
-    setNetwork((prev) => {
+    network.update((prev) => {
       const rows = new Map(prev.map((entry) => [entry.seq, entry]));
       for (const entry of netPage.entries) rows.set(entry.seq, entry);
       return Array.from(rows.values()).slice(-150);
@@ -89,25 +90,25 @@ export function bannerError(): DiagError | null {
 export const store = {
   pageOpen,
   open(): void {
-    setPageOpen(true);
+    pageOpen.set(true);
     pull(true);
   },
   close(): void {
-    setPageOpen(false);
-    setHighlights([]);
+    pageOpen.set(false);
+    highlights.set([]);
   },
   clear(): void {
     raw.clear();
-    setLogs([]);
-    setErrors([]);
-    setUnseenErrors(0);
+    logs.set([]);
+    errors.set([]);
+    unseenErrors.set(0);
   },
   sampleFrames(): void {
     const page = raw.frames();
-    setFrameSnapshot(page);
+    frameSnapshot.set(page);
     if (page.revision !== framesRevision) {
       framesRevision = page.revision;
-      setFrames(page.entries.slice(-120));
+      frames.set(page.entries.slice(-120));
     }
   },
   gpuTiming(frame: number): GpuFrameTiming | null {
@@ -115,17 +116,17 @@ export const store = {
   },
   async recordTrace(): Promise<void> {
     if (traceRecording()) return;
-    setTraceResult(null);
+    traceResult.set(null);
     try {
       const recording = raw.startTrace();
-      setTraceRecording(true);
+      traceRecording.set(true);
       await new Promise<void>((resolve) => setTimeout(resolve, 5000));
       const path = await raw.finishTrace(recording);
-      setTraceResult(path);
+      traceResult.set(path);
     } catch (error) {
-      setTraceResult(`导出失败 · ${String(error)}`);
+      traceResult.set(`导出失败 · ${String(error)}`);
     } finally {
-      setTraceRecording(false);
+      traceRecording.set(false);
     }
   },
   /** True when the scene registered the devtools module. */
@@ -145,7 +146,7 @@ export const store = {
     const timer = setInterval(() => {
       if (!traceRecording()) pull();
     }, 200);
-    onCleanup(() => {
+    cleanup(() => {
       clearInterval(timer);
       attached = false;
     });

@@ -1,0 +1,8 @@
+version = 2
+roots = ["@impasto/http"]
+
+[graph]
+"@impasto/file-system" = []
+"@impasto/http" = ["@impasto/file-system"]
+
+[packages]

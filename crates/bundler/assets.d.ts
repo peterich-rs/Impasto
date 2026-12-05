@@ -6,19 +6,19 @@ declare module "*.wgsl" {
 }
 
 declare module "*.png" {
-  const source: import("@impasto/solid-renderer").ImageAsset;
+  const source: import("impasto").ImageAsset;
   export default source;
 }
 declare module "*.jpg" {
-  const source: import("@impasto/solid-renderer").ImageAsset;
+  const source: import("impasto").ImageAsset;
   export default source;
 }
 declare module "*.jpeg" {
-  const source: import("@impasto/solid-renderer").ImageAsset;
+  const source: import("impasto").ImageAsset;
   export default source;
 }
 declare module "*.webp" {
-  const source: import("@impasto/solid-renderer").ImageAsset;
+  const source: import("impasto").ImageAsset;
   export default source;
 }
 declare module "*.ttf" {
@@ -30,6 +30,6 @@ declare module "*.otf" {
   export default font;
 }
 declare module "*.svg" {
-  const icon: import("@impasto/solid-renderer").VectorAsset;
+  const icon: import("impasto").VectorAsset;
   export default icon;
 }

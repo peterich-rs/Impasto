@@ -19,14 +19,12 @@ pub(super) fn check_shaders(program: &Program<'_>, scoping: &Scoping) -> Result<
         let Statement::ImportDeclaration(import) = statement else {
             continue;
         };
-        if import.source.value != "@impasto/solid-ui"
-            && !import.source.value.ends_with("/ShaderEffect.tsx")
-        {
+        if import.source.value != "impasto" {
             continue;
         }
         for import in import.specifiers.iter().flatten() {
             if let ImportDeclarationSpecifier::ImportSpecifier(specifier) = import
-                && specifier.imported.name() == "createShaderProgram"
+                && specifier.imported.name() == "registerShaderProgram"
                 && let Some(symbol) = specifier.local.symbol_id.get()
             {
                 functions.insert(symbol);
@@ -60,14 +58,12 @@ impl<'a> Visit<'a> for ShaderCheck<'_> {
                 .get_reference(reference)
                 .symbol_id()
                 .is_some_and(|symbol| self.functions.contains(&symbol))
-            && let Some(argument) = call.arguments.first()
+            && let Some(argument) = call.arguments.get(1)
             && !matches!(argument, Argument::SpreadElement(_))
-            && let Some(serde_json::Value::String(source)) =
-                crate::styles::literal(argument.to_expression())
-            && let Err(error) = shader::validate_portability(
-                &source,
-                engine::scene::shader::MAX_SHADER_SOURCE_BYTES,
-            )
+            && let Expression::StringLiteral(source) =
+                argument.to_expression().get_inner_expression()
+            && let Err(error) =
+                shader::validate_portability(&source.value, impasto_api::MAX_SHADER_SOURCE_BYTES)
         {
             self.error = Some(OxcDiagnostic::error(error).with_label(argument.span()));
             return;

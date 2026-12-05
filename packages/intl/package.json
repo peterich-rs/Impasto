@@ -7,8 +7,5 @@
     ".": "./src/index.ts",
     "./testing": "./src/testing.ts",
     "./native": "./src/native.stub.ts"
-  },
-  "dependencies": {
-    "@impasto/i18n": "workspace:*"
   }
 }

@@ -316,7 +316,7 @@ fn recorded_repaints_are_coalesced_and_generations_do_not_share_stats() -> Resul
 
 #[test]
 fn desktop_cursor_follows_hit_ancestry_and_deduplicates_updates() -> Result<(), Error> {
-    use crate::style::{CursorStyle, Declaration, Property, Style};
+    use style::{Cursor, StylePatch, StyleValue::Str};
 
     let mut tree = tree();
     let root = tree.column(0.0)?;
@@ -324,23 +324,18 @@ fn desktop_cursor_follows_hit_ancestry_and_deduplicates_updates() -> Result<(), 
     tree.add_child(root, label)?;
     tree.set_inline_style(
         root,
-        Style::fragment(vec![Declaration::set(Property::Cursor(
-            CursorStyle::ColResize,
-        ))])?,
+        Some(StylePatch::parse([("cursor", Str("col-resize"))])?),
     )?;
     tree.layout()?;
     tree.pointer(pointer(2.0, 2.0, crate::input::Phase::Move));
-    assert_eq!(tree.take_cursor(), Some(CursorStyle::ColResize));
+    assert_eq!(tree.take_cursor(), Some(Cursor::ColResize));
     assert_eq!(tree.take_cursor(), None);
 
-    tree.set_inline_style(
-        label,
-        Style::fragment(vec![Declaration::set(Property::Cursor(CursorStyle::Text))])?,
-    )?;
+    tree.set_inline_style(label, Some(StylePatch::parse([("cursor", Str("text"))])?))?;
     tree.flush_styles()?;
     assert!(!tree.needs_layout());
-    assert_eq!(tree.take_cursor(), Some(CursorStyle::Text));
+    assert_eq!(tree.take_cursor(), Some(Cursor::Text));
     tree.pointer(pointer(-1.0, -1.0, crate::input::Phase::Move));
-    assert_eq!(tree.take_cursor(), Some(CursorStyle::Default));
+    assert_eq!(tree.take_cursor(), Some(Cursor::Default));
     Ok(())
 }

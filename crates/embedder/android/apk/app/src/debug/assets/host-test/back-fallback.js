@@ -1,5 +1,5 @@
-import * as scene from "scene";
+import { Text, mount, onBackGesture, setBackEnabled } from "impasto";
 
-scene.createElement("text", { value: "Back fallback", style: { fontSize: 18, color: "#ffffff" } });
-scene.onBackGesture((phase) => phase !== "commit");
-scene.setBackEnabled(true);
+mount(() => Text({ value: "Back fallback", style: { fontSize: 18, color: "#ffffff" } }));
+onBackGesture(phase => phase !== "commit");
+setBackEnabled(true);

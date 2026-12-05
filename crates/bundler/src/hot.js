@@ -97,8 +97,9 @@ function start(state, natives) {
       }
       const existing = pending?.components.get(key);
       if (existing) return existing.proxy;
-      const [read, write] = createSignal(implementation);
-      const proxy = (...args) => untrack(read)(...args);
+      const read = signal(implementation);
+      const write = read.set;
+      const proxy = (...args) => untracked(read)(...args);
       const record = { signature, proxy, read, write };
       if (pending) pending.components.set(key, record);
       else components.set(key, record);
@@ -108,13 +109,13 @@ function start(state, natives) {
     render(createComponent, component, props) {
       const record = records.get(component);
       if (!record) return createComponent(component, props);
-      return createMemo(() => createComponent(record.read(), props));
+      return computed(() => createComponent(record.read(), props));
     },
     patch(patch) {
       if (patch.from !== state.version) return false;
       const factories = { ...state.factories, ...patch.factories };
       for (const id of patch.removed ?? []) delete factories[id];
-      const next = { ...state, factories, version: patch.to };
+      const next = { ...state, factories };
       const staged = {
         next,
         replay: new Map(Object.entries(patch.replay ?? {})),
@@ -144,10 +145,21 @@ function start(state, natives) {
         if (!staged.modules.has(id) && modules.has(id)) remember(factories[id]);
       }
       state = next;
+      try {
+        batch(() => {
+          for (const [record, change] of staged.signals) {
+            record.write(change.implementation);
+          }
+        });
+      } catch (error) {
+        // Poison incremental retries because module entries and partial signal writes have diverged.
+        state.version = -1;
+        throw error;
+      }
       for (const [record, change] of staged.signals) {
         record.signature = change.signature;
-        record.write(() => change.implementation);
       }
+      state.version = patch.to;
       return true;
     },
 

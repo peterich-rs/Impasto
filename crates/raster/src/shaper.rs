@@ -17,7 +17,7 @@ use engine::text::{
     Affinity, CanvasMetrics, CanvasTextLayout, Caret, InlineAlign, InlineBoxKey, MetricsKey,
     ParagraphMetrics, Shaper, SpanMetrics, TextSize,
 };
-use parley::style::{FontFamily, FontFamilyName, FontStyle, FontWeight};
+use parley::style::{FontFamily, FontFamilyName, FontStyle, FontWeight, GenericFamily};
 use parley::{
     Alignment, AlignmentOptions, BaseDirection, FontContext, Layout, LayoutContext, LineHeight,
     StyleProperty, TextWrapMode,
@@ -441,17 +441,17 @@ fn font_families(family: &str) -> FontFamily<'_> {
     static DEFAULT: [FontFamilyName<'static>; 3] = [
         FontFamilyName::Named(Cow::Borrowed("Sans")),
         FontFamilyName::Named(Cow::Borrowed("SansCJK")),
-        FontFamilyName::Generic(parley::style::GenericFamily::SansSerif),
+        FontFamilyName::Generic(GenericFamily::SansSerif),
     ];
-    if family == "Sans" {
-        FontFamily::List(Cow::Borrowed(&DEFAULT))
-    } else {
-        FontFamily::List(Cow::Owned(vec![
-            FontFamilyName::named(family),
-            DEFAULT[1].clone(),
-            DEFAULT[2].clone(),
-        ]))
+    let family = family.trim();
+    if family.is_empty() || family == "Sans" {
+        return FontFamily::List(Cow::Borrowed(&DEFAULT));
     }
+    let mut families = FontFamilyName::parse_css_list(family)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_else(|_| vec![FontFamilyName::named(family)]);
+    families.extend_from_slice(&DEFAULT[1..]);
+    FontFamily::List(Cow::Owned(families))
 }
 
 fn width_constraint(max_width: f32) -> Option<f32> {
@@ -861,10 +861,58 @@ impl Shaper for ParleyShaper {
 
 #[cfg(test)]
 mod tests {
-    use super::ParleyShaper;
+    use super::{ParleyShaper, font_families};
     use engine::scene::TextStyle;
     use engine::text::{MetricsKey, Shaper};
+    use parley::style::{FontFamily, FontFamilyName, GenericFamily};
     use std::sync::Arc;
+
+    #[test]
+    fn css_font_stack_keeps_named_and_generic_fallbacks_in_order() {
+        use FontFamilyName::Generic;
+        use GenericFamily::{Monospace, SansSerif, UiMonospace};
+
+        let FontFamily::List(families) = font_families("ui-monospace, SFMono-Regular, monospace")
+        else {
+            panic!("expected the parsed font stack and Impasto defaults");
+        };
+        assert_eq!(
+            families.as_ref(),
+            [
+                Generic(UiMonospace),
+                FontFamilyName::named("SFMono-Regular"),
+                Generic(Monospace),
+                FontFamilyName::named("SansCJK"),
+                Generic(SansSerif),
+            ]
+        );
+    }
+
+    #[test]
+    fn css_font_stack_parses_quotes_and_case_insensitive_keywords() {
+        use GenericFamily as G;
+
+        let FontFamily::List(families) = font_families(
+            r#" "ACME, Inc", 'SF Mono', 'monospace', SANS-SERIF, SERIF, SYSTEM-UI, ui-sans-serif, ui-serif, cursive, fantasy, emoji, math "#,
+        ) else {
+            panic!("expected the parsed font stack and Impasto defaults");
+        };
+        let requested = [
+            FontFamilyName::named("ACME, Inc"),
+            FontFamilyName::named("SF Mono"),
+            FontFamilyName::named("monospace"),
+            FontFamilyName::Generic(G::SansSerif),
+            FontFamilyName::Generic(G::Serif),
+            FontFamilyName::Generic(G::SystemUi),
+            FontFamilyName::Generic(G::UiSansSerif),
+            FontFamilyName::Generic(G::UiSerif),
+            FontFamilyName::Generic(G::Cursive),
+            FontFamilyName::Generic(G::Fantasy),
+            FontFamilyName::Generic(G::Emoji),
+            FontFamilyName::Generic(G::Math),
+        ];
+        assert!(families.starts_with(&requested), "{families:?}");
+    }
 
     #[test]
     fn canvas_text_reuses_frozen_glyphs_and_separates_size_and_direction() {

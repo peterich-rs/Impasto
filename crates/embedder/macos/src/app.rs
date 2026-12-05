@@ -1295,19 +1295,31 @@ impl Services for MacServices {
         }));
     }
 
-    fn set_cursor(&self, cursor: engine::style::CursorStyle) {
-        use engine::style::CursorStyle;
+    fn set_cursor(&self, cursor: engine::style::Cursor) {
+        use engine::style::Cursor;
 
         on_main(Box::new(move || {
             let cursor = match cursor {
-                CursorStyle::Auto | CursorStyle::Default => NSCursor::arrowCursor(),
-                CursorStyle::Pointer => NSCursor::pointingHandCursor(),
-                CursorStyle::Text => NSCursor::IBeamCursor(),
-                CursorStyle::Grab | CursorStyle::Move => NSCursor::openHandCursor(),
-                CursorStyle::Grabbing => NSCursor::closedHandCursor(),
-                CursorStyle::NotAllowed => NSCursor::operationNotAllowedCursor(),
-                CursorStyle::Crosshair => NSCursor::crosshairCursor(),
-                CursorStyle::ColResize => {
+                Cursor::None => {
+                    NSCursor::setHiddenUntilMouseMoves(true);
+                    return;
+                }
+                Cursor::Auto
+                | Cursor::Default
+                | Cursor::Wait
+                | Cursor::Progress
+                | Cursor::Help
+                | Cursor::ZoomIn
+                | Cursor::ZoomOut
+                | Cursor::NwseResize
+                | Cursor::NeswResize => NSCursor::arrowCursor(),
+                Cursor::Pointer => NSCursor::pointingHandCursor(),
+                Cursor::Text => NSCursor::IBeamCursor(),
+                Cursor::Grab | Cursor::Move => NSCursor::openHandCursor(),
+                Cursor::Grabbing => NSCursor::closedHandCursor(),
+                Cursor::NotAllowed => NSCursor::operationNotAllowedCursor(),
+                Cursor::Crosshair => NSCursor::crosshairCursor(),
+                Cursor::ColResize => {
                     if available!(macos = 15.0) {
                         NSCursor::columnResizeCursor()
                     } else {
@@ -1315,7 +1327,7 @@ impl Services for MacServices {
                         NSCursor::resizeLeftRightCursor()
                     }
                 }
-                CursorStyle::RowResize => {
+                Cursor::RowResize => {
                     if available!(macos = 15.0) {
                         NSCursor::rowResizeCursor()
                     } else {

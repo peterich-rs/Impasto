@@ -1,14 +1,12 @@
-import { createSignal, onCleanup } from "solid-js";
-import { boot } from "@impasto/solid-renderer";
-import { Text, View } from "@impasto/solid-ui";
+import { signal, cleanup, mount, Text, View, windowMetrics } from "impasto";
 import { openStore, type OrderStore } from "@app/order";
 
 function Orders() {
-  const [status, setStatus] = createSignal("Opening orders…");
+  const status = signal("Opening orders…");
   const abort = new AbortController();
   let store: OrderStore | undefined;
 
-  onCleanup(() => {
+  cleanup(() => {
     abort.abort();
     store?.close();
   });
@@ -29,7 +27,7 @@ function Orders() {
         const { value, done } = await reader.read();
         if (!done && !abort.signal.aborted) {
           const message = `${orders.length} order · ${value.id} · ${value.totalCents}¢`;
-          setStatus(message);
+          status.set(message);
           console.info(`native-order: ${message}`);
         }
       } finally {
@@ -45,16 +43,16 @@ function Orders() {
     }
   })().catch((error: unknown) => {
     if (!abort.signal.aborted) {
-      setStatus(String(error));
+      status.set(String(error));
       console.error(`native-order: ${String(error)}`);
     }
   });
 
   return (
-    <View style={{ flex: 1, paddingTop: 64, paddingLeft: 24, backgroundColor: "#ffffff" }}>
+    <View class="bg-white pl-6 pt-16" style={{ width: windowMetrics().width, height: windowMetrics().height }}>
       <Text style={{ color: "#161616", fontSize: 22 }}>{status()}</Text>
     </View>
   );
 }
 
-boot(Orders);
+mount(Orders);

@@ -456,10 +456,7 @@ fn version(version: &str) -> Result<Vec<u32>> {
 
 pub(super) fn validate_specifier(specifier: &str) -> Result<()> {
     if !impasto::abi::valid_specifier(specifier)
-        || matches!(
-            specifier,
-            "scene" | "reactive" | "#reactive" | "settings" | "solid-js" | "app.js"
-        )
+        || matches!(specifier, "impasto" | "impasto:rt" | "app.js")
     {
         bail!("插件模块使用了保留或无效的 specifier {specifier:?}");
     }

@@ -1,5 +1,4 @@
-import { Show } from "solid-js";
-import { Column, Row } from "@impasto/solid-ui";
+import { Column, Row } from "../components/ui.tsx";
 import type { Row as FrameRow } from "@app/devtools-core";
 import { Label, Tool } from "../components/ui";
 import type { NavigationIntent } from "../state/navigation";
@@ -27,17 +26,17 @@ export function FrameBlock(props: {
     props.navigate({ kind: "view", nodeId, highlight: true, fromFrameId: props.frameId });
   return <Column style={{ gap: 4 }}>
     <Label>{`Blocked · ${labels[props.row.name] ?? props.row.name}`}</Label>
-    <Show when={props.row.detail}>{detail => <Label subtle lines={2}>{detail()}</Label>}</Show>
+    <If when={props.row.detail}>{detail => <Label subtle lines={2}>{detail()}</Label>}</If>
     <Row style={{ gap: 4, flexWrap: "wrap" }}>
-      <Show when={props.row.nodeId}>{node =>
+      <If when={props.row.nodeId}>{node =>
         <Tool label="Blocking view" icon="chevron" onClick={() => view(node())} />
-      }</Show>
-      <Show when={props.row.secondaryNodeId}>{node =>
+      }</If>
+      <If when={props.row.secondaryNodeId}>{node =>
         <Tool label="Related motion" icon="chevron" onClick={() => view(node())} />
-      }</Show>
-      <Show when={props.row.name === "global_frame_hook"}>
+      }</If>
+      <If when={props.row.name === "global_frame_hook"}>
         <Tool label="JS & reactive" icon="chevron" onClick={props.showScript} />
-      </Show>
+      </If>
     </Row>
   </Column>;
 }

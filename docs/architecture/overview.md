@@ -5,7 +5,7 @@ Impasto separates JavaScript execution, UI tree management, GPU rasterization, a
 ## Data Flow
 
 ```text
-Solid 2.0 TSX (packages/*, app src/)
+Impasto TSX (app src/)
    │  Oxc TSX lowering + Rolldown linking (crates/bundler)
    ▼
 ESM / IQJS Bytecode (crates/javascript, QuickJS)
@@ -32,7 +32,10 @@ Embedder (crates/embedder/{common,macos,ios,android})
 | `embedder` | `crates/embedder/{common,macos,ios,android,bundled}` | Platform windows, native surfaces, vsync, input, IME, accessibility, and plugin registration |
 | `impasto`, `impasto-macros` | `crates/{impasto,impasto-macros}` | Public SDK and `#[impasto::module]` / `#[impasto::export]` macros for native modules and plugins |
 | `dev-protocol`, `devtools-*` | `crates/{dev-protocol,devtools-protocol,devtools-symbols}` | Live-reload session protocol, DevTools telemetry RPC protocol, and symbolication sidecars |
-| `packages/*` | `packages/*` | Solid 2.0 renderer, `@impasto/reactive` bridge, `@impasto/solid-ui`, `@impasto/solid-router`, `@impasto/devtools`, and platform capability plugins |
+| `style`, `reactive` | `crates/{style,reactive}` | Tailwind v4 and inline style resolution, theme tokens, and signal graph scheduling |
+| `packages/*` | `packages/*` | In-app DevTools and platform capability plugins |
+
+Application code imports `impasto` for reactive APIs and native views. Compiled JSX calls `impasto:rt` to create nodes, update properties, and reconcile children. The engine supplies both modules to QuickJS.
 
 ## Dependency Isolation Boundaries
 

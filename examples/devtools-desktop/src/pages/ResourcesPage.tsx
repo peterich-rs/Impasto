@@ -1,5 +1,5 @@
-import { For, Show, createMemo, createSignal, createTrackedEffect } from "solid-js";
-import { Column, Row } from "@impasto/solid-ui";
+import { computed, signal, effect } from "impasto";
+import { Column, Row } from "../components/ui.tsx";
 import { pickFiles } from "@impasto/file-system";
 import * as core from "@app/devtools-core";
 import { Bar, Divider, Empty, KeyValues, Label, Pane, Section, Tabs, Tool, bytes } from "../components/ui";
@@ -18,61 +18,61 @@ const tracks: readonly Track[] = [
 
 export function ResourcesPage() {
   const ws = useWorkspace();
-  const [tab, setTab] = createSignal("trends");
-  const [path, setPath] = createSignal<string[]>([]);
-  const [metric, setMetric] = createSignal("bytecode");
-  const [hit, setHit] = createSignal<core.Hit>();
-  const [tooltip, setTooltip] = createSignal("");
-  const [assets, setAssets] = createSignal(false);
-  const bundle = createMemo(() => ws.tick()?.bundleLoaded ?? false);
+  const tab = signal("trends");
+  const path = signal<string[]>([]);
+  const metric = signal("bytecode");
+  const hit = signal<core.Hit | undefined>(undefined);
+  const tooltip = signal("");
+  const assets = signal(false);
+  const bundle = computed(() => ws.tick()?.bundleLoaded ?? false);
   const artifact = ws.artifact;
-  const [comparison, setComparison] = createSignal<{ a: string; b: string; rows: core.Row[] }>();
-  const [comparing, setComparing] = createSignal(false);
+  const comparison = signal<{ a: string; b: string; rows: core.Row[] } | undefined>(undefined);
+  const comparing = signal(false);
   async function compare() {
-    setComparing(true);
+    comparing.set(true);
     try {
       const [baseline, candidate] = await pickFiles({ multiple: true, accept: [".impasto-session", ".zip"] });
       if (!baseline) return;
       if (!candidate) { ws.setNotice("Select a baseline and candidate recording"); return; }
       const rows = await core.compareRecordings(baseline.relativePath, candidate.relativePath);
-      setComparison({ a: baseline.name, b: candidate.name, rows });
-    } finally { setComparing(false); }
+      comparison.set({ a: baseline.name, b: candidate.name, rows });
+    } finally { comparing.set(false); }
   }
-  createTrackedEffect(() => {
+  effect(() => {
     const intent = ws.intent();
-    if (intent.kind === "resources") setTab(intent.subTab ?? "trends");
+    if (intent.kind === "resources") tab.set(intent.subTab ?? "trends");
   });
-  createTrackedEffect(() => {
+  effect(() => {
     artifact()?.name;
-    setPath([]);
-    setHit(undefined);
+    path.set([]);
+    hit.set(undefined);
   });
   return <PageLayout title="Resources & Bundle" actions={<Tool label="Open artifact" icon="open" onClick={() => void ws.openArtifact()} />}
     inspectorTitle={tab() === "bundle" ? "Bundle inspector" : "Resources inspector"}
-    inspector={<Show when={tab() === "bundle" && bundle()} fallback={<Pane>
+    inspector={<If when={tab() === "bundle" && bundle()} else={<Pane>
       <Section title="Latest frame"><KeyValues fields={(ws.frame(), core.resourceDetail())} empty="Connect to capture resource metrics" /></Section>
-      <Show when={artifact()}>{file => <><Divider /><Section title="Loaded artifact" detail={bytes(file().bytes)}>
+      <If when={artifact()}>{file => <><Divider /><Section title="Loaded artifact" detail={bytes(file().bytes)}>
         <Label lines={3}>{file().name}</Label><Label subtle>{file().kind}</Label>
-        <Show when={file().packets != null}><Label mono subtle>{file().packets} packets</Label></Show>
-      </Section></>}</Show>
+        <If when={file().packets != null}><Label mono subtle>{file().packets} packets</Label></If>
+      </Section></>}</If>
     </Pane>}>
       <Column style={{ flex: 1, minHeight: 0 }}>
-        <Show when={hit()}>{item => <><Section title={item().name} detail={item().detail}>
+        <If when={hit()}>{item => <><Section title={item().name} detail={item().detail}>
           <KeyValues fields={item().fields} />
-        </Section><Divider /></>}</Show>
+        </Section><Divider /></>}</If>
         <Bar><Tabs items={[{ id: "modules", label: "Top modules" }, { id: "assets", label: "External assets" }]}
-          selected={assets() ? "assets" : "modules"} select={id => setAssets(id === "assets")} /></Bar>
+          selected={assets() ? "assets" : "modules"} select={id => assets.set(id === "assets")} /></Bar>
         <Divider />
         <SliceTable reset={String(assets())} query={(offset, limit) => {
           ws.resource(); return core.queryBundleRows(assets(), offset, limit);
         }} render={row => <TableRow row={row()} />}
           empty={assets() ? "No external assets in the report" : "No modules in the report"} />
       </Column>
-    </Show>}>
-    <Bar><Tabs items={tabs} selected={tab()} select={setTab} /></Bar>
+    </If>}>
+    <Bar><Tabs items={tabs} selected={tab()} select={tab.set} /></Bar>
     <Divider />
-    <Show when={tab() === "trends"} fallback={
-      <Show when={tab() === "bundle"} fallback={<Pane>
+    <If when={tab() === "trends"} else={
+      <If when={tab() === "bundle"} else={<Pane>
         <Section title="Session recording">
           <Label subtle lines={3}>Export the retained telemetry for offline inspection. ZIP can include a staged Perfetto capture.</Label>
           <Row style={{ gap: 4, flexWrap: "wrap" }}>
@@ -84,55 +84,55 @@ export function ResourcesPage() {
         <Divider />
         <Section title="Compare offline sessions">
           <Tool label="Choose two recordings" disabled={comparing()} onClick={() => void ws.run(compare)} />
-          <Show when={comparison()}>{result => <>
+          <If when={comparison()}>{result => <>
             <Label mono lines={3}>{`A · ${result().a}   B · ${result().b}`}</Label>
             <KeyValues fields={result().rows.map(row => ({ name: row.name, value: row.detail, depth: 0 }))} />
-          </>}</Show>
+          </>}</If>
         </Section>
         <Divider />
         <Section title="Artifacts">
-          <Show when={artifact()} fallback={<Label subtle>Open a bundle report, symbols, or a Perfetto trace from disk</Label>}>
+          <If when={artifact()} else={<Label subtle>Open a bundle report, symbols, or a Perfetto trace from disk</Label>}>
             {file => <>
               <Label>{file().name}</Label>
               <Label subtle>{file().kind} · {bytes(file().bytes)}</Label>
-              <Show when={file().kind === "Perfetto trace"}>
+              <If when={file().kind === "Perfetto trace"}>
                 <Tool label="Open in Perfetto" icon="open" onClick={() => void ws.run(() => core.openInPerfetto("0"))} />
-              </Show>
+              </If>
             </>}
-          </Show>
+          </If>
           <Tool label="Open artifact" icon="open" onClick={() => void ws.openArtifact()} />
         </Section>
       </Pane>}>
-        <Show when={bundle()} fallback={<Empty title="Open a bundle size report"
+        <If when={bundle()} else={<Empty title="Open a bundle size report"
           hint="Generate bundle-size.json with impasto build bundle --analyze-size."
           action={<Tool label="Open bundle report" icon="open" onClick={() => void ws.openArtifact()} />} />}>
           <Pane>
             <Section title="Bundle size" detail={metric() === "bytecode" ? "Apportioned bytecode" : "Rendered JavaScript"}>
               <KeyValues fields={(ws.resource(), core.bundleSummary())} />
               <Tabs items={[{ id: "bytecode", label: "Apportioned bytecode" }, { id: "rendered", label: "Rendered JS" }]}
-                selected={metric()} select={value => { setMetric(value); setHit(undefined); }} />
+                selected={metric()} select={value => { metric.set(value); hit.set(undefined); }} />
               <Row style={{ gap: 4, flexWrap: "wrap" }}>
-                <Tool label="All chunks" active={path().length === 0} onClick={() => { setPath([]); setHit(undefined); }} />
-                <For each={path()}>{(name, index) => <Tool label={name} icon="chevron" active={index() === path().length - 1}
-                  onClick={() => { setPath(path().slice(0, index() + 1)); setHit(undefined); }} />}</For>
+                <Tool label="All chunks" active={path().length === 0} onClick={() => { path.set([]); hit.set(undefined); }} />
+                <Each of={path()}>{(name, index) => <Tool label={name()} icon="chevron" active={index() === path().length - 1}
+                  onClick={() => { path.set(path().slice(0, index() + 1)); hit.set(undefined); }} />}</Each>
               </Row>
               <InteractiveCanvas label="Squarified bundle treemap" height={380} interactive tip={tooltip()}
                 project={(width, height) => { ws.resource(); return core.projectBundleTreemap(width, height, path(), metric()); }}
                 onHover={point => {
                   const found = core.hitTestBundleTreemap(point.x, point.y, point.width, point.height, path(), metric());
-                  setTooltip(found ? `${found.id} · ${found.detail}` : "");
+                  tooltip.set(found ? `${found.id} · ${found.detail}` : "");
                 }}
                 onClick={point => {
                   const found = core.hitTestBundleTreemap(point.x, point.y, point.width, point.height, path(), metric());
                   if (!found) return;
-                  setHit(found);
+                  hit.set(found);
                   ws.showInspector(true);
-                  if (found.path.length) setPath(found.path);
-                }} onReset={() => { setPath([]); setHit(undefined); }} />
+                  if (found.path.length) path.set(found.path);
+                }} onReset={() => { path.set([]); hit.set(undefined); }} />
             </Section>
           </Pane>
-        </Show>
-      </Show>
+        </If>
+      </If>
     }>
       <Pane><Section title="Resource trends">
         <Tracks tracks={tracks} height={100} reset={ws.generation()} onRange={ws.framesInTime}
@@ -142,6 +142,6 @@ export function ResourcesPage() {
             return core.projectResourceTrack(track, width, height, window?.[0] ?? 0, window?.[1] ?? 0) ?? undefined;
           }} />
       </Section></Pane>
-    </Show>
+    </If>
   </PageLayout>;
 }

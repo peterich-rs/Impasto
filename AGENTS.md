@@ -11,7 +11,8 @@ Impasto is a cross-platform UI framework. The table below maps responsibilities 
 | `engine` | `crates/engine` | UI tree mutations, styles, dirty tracking, frame phases, hit testing, gestures, measurement, Taffy layout, and display-list recording into `LayerTree`. |
 | `raster` | `crates/raster` | Parley text shaping and wgpu rendering, consuming `LayerTree` and presenting to surfaces. The UI queue owns the shaping context, the Raster queue rasterizes shaped glyphs, and both share the window's font library. |
 | `javascript` | `crates/javascript` | Standalone JavaScript runtime, IQJS bytecode compiler, Web standard API subset, and pure-`std` host exchange contracts. |
-| App layer | `packages/*` | Solid 2.0 universal renderer, `@impasto/reactive` bridge, UI components, router, platform capability wrappers, and in-app DevTools. |
+| Styles and reactivity | `crates/style`, `crates/reactive` | Tailwind v4 parsing, computed styles and tokens, and the dependency graph for signals, effects, and owner scopes. |
+| App layer | `packages/*` | Platform capability wrappers and in-app DevTools. |
 | Examples | `examples/*` | Standalone framework examples and platform acceptance applications. |
 
 ### Core Boundaries & Data Flow
@@ -19,7 +20,7 @@ Impasto is a cross-platform UI framework. The table below maps responsibilities 
 - **Runtime vs. host separation**: `crates/javascript` provides a standalone runtime by default; with default features disabled, only pure-`std` `javascript::host` remains. The runtime includes only language and core Web primitives (`console`, timers, `performance`, `events`, `encoding`, `url`, `streams`) with no networking implementation. `engine::js` integrates the runtime behind the optional `js` feature, applying tree mutations and forwarding UI events to scripts. `embedder` owns windows, rendering resources, and telemetry.
 - **Native extensions & host primitives**: official packages, third-party plugins, and app-local Rust bind to JavaScript via `#[impasto::module]` and export macros. Packages use `PluginContext` primitives for scheduling, sandboxed directories, window events, platform handles, native composition, and typed extensions. Capabilities such as networking, permissions, and clipboard live in `packages/*`.
 - **Threading & frame pipeline**: platform threads enqueue owned data (input, lifecycle, viewport, vsync) onto `TaskRunner` queues. The UI queue advances scripts, the reactive graph, layout, and recording synchronously via `engine::session::Session`, producing immutable `engine::scene::LayerTree` snapshots. The Raster queue consumes `LayerTree` and implements `engine::text::Shaper`. Thread affinity is abstracted behind switchable `TaskRunner`s. Raster runs on its own thread; UI/JS cold-starts in the background and migrates to the platform main thread after committing the first frame. All cross-thread messages use owned data.
-- **TSX compilation & reactivity**: [Bundler](crates/bundler) lowers explicitly imported JSX components via Oxc and resolves `solid-js` to `@impasto/reactive` via Rolldown, keeping `scene`, `reactive`, and native plugin modules external. Compiler and test-driver crates run on the development host only.
+- **TSX compilation & reactivity**: [Bundler](crates/bundler) lowers JSX via Oxc and links application code via Rolldown. It leaves the native modules `impasto`, `impasto:rt`, and plugin bindings external. Compiler and test-driver crates run on the development host only.
 
 ### Applications & Plugins
 
@@ -65,7 +66,7 @@ Do not edit generated outputs by hand; modify the source of truth and re-run the
 
 | Generated Output | Source of Truth | Generate & Verify |
 |---|---|---|
-| `packages/solid-renderer/src/style.gen.ts`, [`docs/style-utilities.gen.md`](docs/style-utilities.gen.md) | `crates/engine/src/style/` | `just gen` / `just style-check` |
+| `.impasto/types/impasto/` | `crates/engine/src/js/declarations.rs`, `crates/impasto-api`, and `crates/style` | `impasto sync`, `just declarations-check`, `just typecheck` |
 | `.impasto/types/`, `.impasto/plugins-manifest.<platform>.json` | `rust/` and plugin `#[impasto::module]` metadata | `impasto sync --platform <platform>`, `impasto analyze --platform <platform>`, `cargo test -p cli` |
 | JS standard library declarations & runtime contract | `crates/javascript/src/standard/` | `just standard-check` |
 
@@ -75,19 +76,19 @@ Do not edit generated outputs by hand; modify the source of truth and re-run the
 
 Full recipes live in [`justfile`](justfile) and CI gates in [`.github/workflows/check.yml`](.github/workflows/check.yml). Run checks matching your change scope:
 
-- **Default gate**: `just check` (`fmt-check`, `style-check`, `boundaries`, `clippy`, `test`, `solid`, `standard-check`)
+- **Default gate**: `just check` (`fmt-check`, `declarations-check`, `boundaries`, `clippy`, `test`, `solid`, `standard-check`, `typecheck`)
 - **CI items not covered by `just check`**: `embedder-macos` and `devtools-desktop` on macOS (`just clippy` mirrors Linux CI by excluding `embedder-macos`)
 - **Raster backend**: on a Metal or Vulkan/GLES host, run `cargo test --locked -p raster` or `just raster-golden`
 - **macOS host & DevTools**: `cargo clippy --locked -p embedder-macos --all-targets -- -D warnings`, `cargo test --locked -p embedder-macos`, `just devtools-desktop`; verify UI/rendering changes visually with `just host` (or `IMPASTO_DUMP=/tmp/frame.png`)
 - **iOS host**: `just ios-build-check` builds the simulator app; verify first frame locally with `just ios-sim-test --debug --udid <UDID>` (see [iOS README](crates/embedder/ios/README.md))
 - **Android host**: `just android-build-check` builds, lints, and validates the APK; run instrumentation tests on a device/emulator with `just android-device-test`
-- **JS / Solid packages**: `just solid`, `just solid-app`
+- **JS / framework packages**: `just solid`, `just solid-app`
 
-CI executes logic tests, QuickJS tests, and headless `raster` / `workflow_studio` rendering tests; mobile jobs build and validate artifacts only. Device/simulator test runs are for local platform verification and tuning.
+CI executes logic tests, QuickJS tests, and headless raster rendering tests; mobile jobs build and validate artifacts only. Device/simulator test runs are for local platform verification and tuning.
 
 ## Working Conventions
 
 - Document scope and prerequisites so readers can understand each doc standalone. Keep docs aligned with implementation changes and replace outdated content directly—do not retain redundant docs for historical designs or one-off investigations.
-- Use `/rust-best-practice` when writing Rust, `/unslop` when designing widgets or Gallery views (and verify visually on the target host), and `/git-commit` when tidying commits.
+- Use `/rust-best-practice` when writing Rust, verify widget and Gallery views visually on the target host, and use `/git-commit` when tidying commits.
 - Prefer well-licensed published dependencies. Keep product code outside `third_party/`, and keep local dependencies and build artifacts local.
 - Check all callers and generated/test dependencies before deleting code, and run affected checks after edits.

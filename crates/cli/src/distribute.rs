@@ -3,6 +3,8 @@ use std::{env, fs, path::Path, process::Command};
 
 use anyhow::{Context, Result, bail};
 
+const SOURCE_DIRS: [&str; 3] = ["crates", "packages", "examples/devtools-desktop"];
+
 pub(crate) fn write(output: &Path) -> Result<()> {
     let framework = crate::toolchain::framework()?;
     let cwd = env::current_dir()?;
@@ -14,7 +16,7 @@ pub(crate) fn write(output: &Path) -> Result<()> {
     let parent = parent.canonicalize()?;
     let output = parent.join(output.file_name().context("invalid distribution path")?);
     if framework.starts_with(&output)
-        || ["crates", "packages", "examples/devtools-desktop"]
+        || SOURCE_DIRS
             .iter()
             .any(|directory| output.starts_with(framework.join(directory)))
     {
@@ -47,7 +49,7 @@ pub(crate) fn write(output: &Path) -> Result<()> {
         "local.properties",
         "xcuserdata",
     ];
-    for directory in ["packages", "crates", "examples/devtools-desktop"] {
+    for directory in SOURCE_DIRS {
         copy_sources(
             &framework,
             &framework.join(directory),

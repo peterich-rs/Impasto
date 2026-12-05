@@ -17,7 +17,7 @@ pub struct ScrollConfig {
     pub factor: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DriverId {
     pub index: u32,
     pub generation: u32,
@@ -190,6 +190,15 @@ impl DriverSet {
             return false;
         };
         controller.bind(viewport, content, tree);
+        self.dirty = true;
+        true
+    }
+
+    pub fn scroll_unbind(&mut self, id: DriverId) -> bool {
+        let Some(controller) = get_mut(&mut self.scrolls, id) else {
+            return false;
+        };
+        controller.unbind();
         self.dirty = true;
         true
     }

@@ -1,5 +1,5 @@
-import { View } from "@impasto/solid-ui";
-import { SplitPane } from "@impasto/solid-ui/primitives";
+import { View } from "impasto";
+import { SplitPane } from "./ui.tsx";
 import { useTokens } from "../theme/tokens";
 
 export function SplitHandle(props: { vertical?: boolean; resize: (delta: number) => void }) {
@@ -11,6 +11,6 @@ export function SplitHandle(props: { vertical?: boolean; resize: (delta: number)
     style={{ width: props.vertical ? 5 : "100%", height: props.vertical ? "100%" : 5,
       alignItems: "center", justifyContent: "center" }}>
     <View style={{ width: props.vertical ? 1 : "100%", height: props.vertical ? "100%" : 1,
-      backgroundColor: c().border, _groupHover: {backgroundColor: c().accent}, _groupActive: {backgroundColor: c().accent} }} />
+      backgroundColor: c().border }} />
   </SplitPane.Handle>;
 }

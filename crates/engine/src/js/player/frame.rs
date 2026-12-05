@@ -18,7 +18,6 @@ pub(super) struct FrameMarks {
     /// Scene setter calls since the last reset.
     pub(super) sets: Cell<u32>,
     pub(super) trace_enabled: Cell<bool>,
-    pub(super) callback_active: Cell<bool>,
     pub(super) callbacks: Cell<u32>,
     pub(super) callback_time: Cell<Duration>,
     pub(super) mutation_calls: Cell<u32>,
@@ -76,7 +75,6 @@ impl Default for FrameMarks {
             gestures: Cell::new(0),
             sets: Cell::new(0),
             trace_enabled: Cell::new(false),
-            callback_active: Cell::new(false),
             callbacks: Cell::new(0),
             callback_time: Cell::new(Duration::ZERO),
             mutation_calls: Cell::new(0),

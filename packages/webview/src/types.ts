@@ -1,4 +1,4 @@
-import type { StyleProps } from "@impasto/solid-renderer";
+import type { ViewProps } from "impasto";
 
 export type NavigationRequest = { url: string; isRedirect?: boolean };
 export type NavigationRule = {
@@ -61,7 +61,7 @@ export interface WebViewController {
   listen(fn: (event: WebViewEvent) => void): () => void;
   close(): void;
 }
-export interface WebViewProps extends WebViewOptions, StyleProps {
+export interface WebViewProps extends WebViewOptions, ViewProps {
   controller?: WebViewController;
   source?: WebViewSource;
   onLoadStart?: (event: { url: string }) => void;

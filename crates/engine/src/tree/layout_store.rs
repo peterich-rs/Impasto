@@ -1,6 +1,7 @@
 //! Storage and dispatch for Taffy's layout algorithms.
 
 use crate::text::InlineBoxKey;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -8,13 +9,14 @@ use std::sync::Arc;
 use taffy::prelude::*;
 use taffy::style::{BoxSizing, Direction, Overflow};
 use taffy::{
-    AxisStaticEdge, AxisStaticPosition, BlockContext, Cache, CacheTree, DetailedGridInfo,
-    DetailedLayoutInfo, Layout, LayoutBlockContainer, LayoutContainingBlock,
+    AxisStaticEdge, AxisStaticPosition, BlockContext, Cache, CacheTree, CalcHandle,
+    DetailedGridInfo, DetailedLayoutInfo, Layout, LayoutBlockContainer, LayoutContainingBlock,
     LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree,
     MaybeResolve, OofCandidate, OofCandidates, OofPositioningArea, Point, RequestedAxis,
-    ResolveOrZero, RoundTree, RunMode, SizingMode, TaffyError, TraversePartialTree, TraverseTree,
-    compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_layout,
-    compute_hidden_layout, compute_oof_layout, compute_root_layout, round_layout,
+    ResolveOrZero, RoundTree, RunMode, ScrollableOverflow, SizingMode, TaffyError,
+    TraversePartialTree, TraverseTree, compute_block_layout, compute_cached_layout,
+    compute_flexbox_layout, compute_grid_layout, compute_hidden_layout, compute_oof_layout,
+    compute_root_layout, round_layout,
 };
 
 use super::layout::RootLayoutTrigger;
@@ -105,8 +107,8 @@ pub(super) struct LayoutStore {
     pending: HashSet<NodeId>,
     root_dirty: Option<RootLayoutTrigger>,
     rounded_changes: HashSet<NodeId>,
-    cache_hits: u32,
-    cache_misses: u32,
+    cache_hits: Cell<u32>,
+    cache_misses: Cell<u32>,
 }
 
 impl LayoutStore {
@@ -621,6 +623,8 @@ impl LayoutStore {
                 &[],
             );
             if input.run_mode == RunMode::PerformLayout
+                && current.scrollable_overflow_rect.is_reversed()
+                    == previous.scrollable_overflow_rect.is_reversed()
                 && overflow_inside_box(&current)
                 && overflow_inside_box(previous)
             {
@@ -752,7 +756,7 @@ impl LayoutStore {
         let original = if definite == Size::NONE {
             None
         } else {
-            let calc = |_: *const (), _: f32| 0.0;
+            let calc = |_: CalcHandle, _: f32| 0.0;
             let parent_width = available.into_options().width;
             let node = self.at_mut(id);
             let original = Rc::clone(&node.style);
@@ -811,10 +815,7 @@ impl LayoutStore {
     }
 
     pub(super) fn take_cache_counts(&mut self) -> (u32, u32) {
-        (
-            std::mem::take(&mut self.cache_hits),
-            std::mem::take(&mut self.cache_misses),
-        )
+        (self.cache_hits.take(), self.cache_misses.take())
     }
 
     pub(super) fn forget_parent_input(&mut self, id: NodeId) {
@@ -863,7 +864,7 @@ fn reads_parent(style: &Style) -> Size<bool> {
 }
 
 fn overflow_inside_box(output: &LayoutOutput) -> bool {
-    let rect = output.scrollable_overflow_rect;
+    let rect = output.scrollable_overflow_rect.rect();
     rect.left >= 0.0
         && rect.top >= 0.0
         && rect.right <= output.size.width
@@ -1128,17 +1129,17 @@ where
 }
 
 impl<M> CacheTree for View<'_, M> {
-    fn cache_get(&mut self, id: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
+    fn cache_get(&self, id: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
         let key =
             self.store
                 .normalize_cache_key(id, *input, self.in_block || self.root == Some(id));
-        let result = self.store.at_mut(id).cache.get(&key);
+        let result = self.store.at(id).cache.get(&key);
         let count = if result.is_some() {
-            &mut self.store.cache_hits
+            &self.store.cache_hits
         } else {
-            &mut self.store.cache_misses
+            &self.store.cache_misses
         };
-        *count = count.saturating_add(1);
+        count.set(count.get().saturating_add(1));
         result
     }
 
@@ -1375,7 +1376,10 @@ where
         0.0
     };
     let rtl = style.direction == Direction::Rtl;
-    let calc = |_: *const (), _: f32| 0.0;
+    let is_scroll_container =
+        style.overflow.x.is_scroll_container() || style.overflow.y.is_scroll_container();
+    let reverse_x = is_scroll_container && rtl;
+    let calc = |_: CalcHandle, _: f32| 0.0;
     let padding = style.padding.resolve_or_zero(input.parent_size.width, calc);
     let border = style.border.resolve_or_zero(input.parent_size.width, calc);
     let padding_border = Size {
@@ -1461,7 +1465,8 @@ where
     let origin_x = padding.left + border.left;
     let origin_y = padding.top + border.top;
     let mut col_heights = vec![0.0f32; cols];
-    let mut max_child_right = 0.0f32;
+    let mut min_child_left = border.left;
+    let mut max_child_right = origin_x + content_w;
 
     for (order_idx, child, position) in children {
         if position.is_out_of_flow() {
@@ -1574,6 +1579,7 @@ where
         };
 
         col_heights[col] = best_y + gap_before + m_top + child_out.size.height + m_bottom;
+        min_child_left = min_child_left.min(x);
         max_child_right = max_child_right.max(x + child_out.size.width);
 
         if input.run_mode == RunMode::PerformLayout {
@@ -1609,13 +1615,15 @@ where
                 .map(|v| clamp_opt(v + box_adj.height, min_h, max_h))
         })
         .unwrap_or_else(|| clamp_opt(content_h + padding_border.height, min_h, max_h));
+    let client_width = (container_w - border.left - border.right).max(0.0);
+    let overflow_right = (max_child_right - border.left).max(0.0);
 
     LayoutOutput {
         oof_candidates,
         oof_positioning_area: (input.run_mode == RunMode::PerformLayout).then_some(
             OofPositioningArea {
                 size: Size {
-                    width: (container_w - border.left - border.right).max(0.0),
+                    width: client_width,
                     height: (container_h - border.top - border.bottom).max(0.0),
                 },
                 offset: Point {
@@ -1628,12 +1636,26 @@ where
             width: container_w,
             height: container_h,
         },
-        scrollable_overflow_rect: Rect {
-            left: 0.0,
-            right: max_child_right.max(content_w + origin_x),
-            top: 0.0,
-            bottom: content_h + origin_y + padding.bottom + border.bottom,
-        },
+        scrollable_overflow_rect: ScrollableOverflow::new(
+            Rect {
+                left: if is_scroll_container && !reverse_x {
+                    0.0
+                } else {
+                    min_child_left - border.left
+                },
+                right: if reverse_x {
+                    overflow_right.min(client_width)
+                } else {
+                    overflow_right
+                },
+                top: 0.0,
+                bottom: (content_h + padding.top + padding.bottom).max(0.0),
+            },
+            Point {
+                x: reverse_x,
+                y: false,
+            },
+        ),
         ..LayoutOutput::DEFAULT
     }
 }

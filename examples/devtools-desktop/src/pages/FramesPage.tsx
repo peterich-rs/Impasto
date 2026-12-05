@@ -1,5 +1,5 @@
-import { For, Show, createMemo, createSignal, createTrackedEffect, untrack } from "solid-js";
-import { Column, Row, View } from "@impasto/solid-ui";
+import { computed, signal, effect, untracked, View } from "impasto";
+import { Column, Row } from "../components/ui.tsx";
 import * as core from "@app/devtools-core";
 import { panWindow, zoomWindow, type TimeWindow } from "../charts/viewport";
 import { InteractiveCanvas } from "../charts/InteractiveCanvas";
@@ -19,34 +19,34 @@ const paintPaths = ["", "fast_layer_patch", "picture_patch", "full_picture_rebui
 
 export function FramesPage() {
   const ws = useWorkspace();
-  const [focus, select] = createSignal<string>();
-  const [range, setRange] = createSignal<[string, string]>();
-  const [pitch, setPitch] = createSignal(6);
-  const [stripWidth, setStripWidth] = createSignal(0);
-  const [skip, setSkip] = createSignal(0);
-  const [timeline, setTimeline] = createSignal<[number, number]>([0, 0]);
-  const [tip, setTip] = createSignal("");
-  const [timelineTip, setTimelineTip] = createSignal("");
-  const [timelineView, setTimelineView] = createSignal<TimeWindow>([0, 0]);
-  const [timelineFit, setTimelineFit] = createSignal(0);
-  const [panStrip, setPanStrip] = createSignal(false);
-  const [spaceHeld, setSpaceHeld] = createSignal(false);
+  const focus = signal<string | undefined>(undefined);
+  const range = signal<[string, string] | undefined>(undefined);
+  const pitch = signal(6);
+  const stripWidth = signal(0);
+  const skip = signal(0);
+  const timeline = signal<[number, number]>([0, 0]);
+  const tip = signal("");
+  const timelineTip = signal("");
+  const timelineView = signal<TimeWindow>([0, 0]);
+  const timelineFit = signal(0);
+  const panStrip = signal(false);
+  const spaceHeld = signal(false);
   const [jank, setJank] = ws.preference("frames.problemType", "any");
-  const [baseline, setBaseline] = createSignal<string>();
-  const [fieldSearch, setFieldSearch] = createSignal("");
-  const [hideZero, setHideZero] = createSignal(false);
-  const [groups, setGroups] = createSignal<string[]>(["Budget & Cadence"]);
-  const [span, setSpan] = createSignal<core.Hit>();
-  const [mode, setMode] = createSignal("timeline");
-  const [repaintPath, setRepaintPath] = createSignal("");
-  const [repaintSort, setRepaintSort] = createSignal("");
-  const [repaintMessage, setRepaintMessage] = createSignal("");
+  const baseline = signal<string | undefined>(undefined);
+  const fieldSearch = signal("");
+  const hideZero = signal(false);
+  const groups = signal<string[]>(["Budget & Cadence"]);
+  const span = signal<core.Hit | undefined>(undefined);
+  const mode = signal("timeline");
+  const repaintPath = signal("");
+  const repaintSort = signal("");
+  const repaintMessage = signal("");
   let stripDelta = 0;
   let timelineDragged = false;
-  const capture = createMemo(() => ws.tick()?.latestCapture ?? undefined);
-  const count = createMemo(() => ws.tick()?.frameCount ?? 0);
-  const frame = createMemo(() => focus() ?? ws.tick()?.latestFrame ?? undefined);
-  const frameRevision = createMemo(() => {
+  const capture = computed(() => ws.tick()?.latestCapture ?? undefined);
+  const count = computed(() => ws.tick()?.frameCount ?? 0);
+  const frame = computed(() => focus() ?? ws.tick()?.latestFrame ?? undefined);
+  const frameRevision = computed(() => {
     ws.frame(); ws.generation();
     const id = frame();
     return id ? core.frameRevision(id) : undefined;
@@ -54,79 +54,79 @@ export function FramesPage() {
 
   function choose(id: string | null | undefined) {
     if (!id) return;
-    select(id);
+    focus.set(id);
     const index = core.locateFrame(id);
     const columns = Math.max(1, Math.floor(stripWidth() / pitch()));
     const start = Math.max(0, count() - columns - skip());
     if (index != null && stripWidth() > 0 && (index < start || index >= start + columns)) {
-      setSkip(Math.max(0, Math.min(count() - columns, count() - index - Math.ceil(columns / 2))));
+      skip.set(Math.max(0, Math.min(count() - columns, count() - index - Math.ceil(columns / 2))));
     }
     ws.setCopyScope("frame");
-    setRange(undefined);
-    setSpan(undefined);
-    setTimeline([0, 0]);
-    setTimelineView([0, 0]);
-    setTimelineFit(0);
-    setTimelineTip("");
+    range.set(undefined);
+    span.set(undefined);
+    timeline.set([0, 0]);
+    timelineView.set([0, 0]);
+    timelineFit.set(0);
+    timelineTip.set("");
     ws.showInspector(true);
   }
-  createTrackedEffect(() => {
+  effect(() => {
     const intent = ws.intent();
-    if (intent.kind === "frame" && intent.frameId) untrack(() => { choose(intent.frameId); if (intent.range) setRange(intent.range); });
+    if (intent.kind === "frame" && intent.frameId) untracked(() => { choose(intent.frameId); if (intent.range) range.set(intent.range); });
   });
   let previousStep = ws.frameStep();
-  createTrackedEffect(() => {
+  effect(() => {
     const delta = ws.frameStep() - previousStep;
     previousStep = ws.frameStep();
-    if (delta) untrack(() => choose(core.stepFrame(frame() ?? null, delta)));
+    if (delta) untracked(() => choose(core.stepFrame(frame() ?? null, delta)));
   });
   let generation = ws.generation();
-  createTrackedEffect(() => {
+  effect(() => {
     if (generation === ws.generation()) return;
     generation = ws.generation();
-    select(undefined);
-    setRange(undefined);
-    setSpan(undefined);
-    setSkip(0);
-    setTimeline([0, 0]);
+    focus.set(undefined);
+    range.set(undefined);
+    span.set(undefined);
+    skip.set(0);
+    timeline.set([0, 0]);
   });
-  createTrackedEffect(() => {
+  effect(() => {
     const id = frame();
     const latest = capture();
     if (id && latest && ws.live() && core.captureContains(id)) void ws.run(() => core.loadFrameSpans(latest, id));
   });
-  createTrackedEffect(() => {
+  effect(() => {
     const frameId = frame();
     if (ws.frameTab() !== "repaints" || !frameId || !ws.live()) return;
     let active = true;
-    setRepaintMessage("");
+    repaintMessage.set("");
     void core.loadFrameRepaints(frameId).catch(() => {
-      if (active) setRepaintMessage("No retained repaints for this frame. Select a newer frame while tracking is active.");
+      if (active) repaintMessage.set("No retained repaints for this frame. Select a newer frame while tracking is active.");
     });
     return () => { active = false; };
   });
-  createTrackedEffect(() => { if (capture()) setMode("capture"); });
-  const detail = createMemo(() => {
+  effect(() => { if (capture()) mode.set("capture"); });
+  const detail = computed(() => {
     frameRevision();
     const id = frame();
     return id ? core.getFrameDetail(id) : [];
   });
-  const context = createMemo(() => {
+  const context = computed(() => {
     frameRevision(); ws.resource();
     const id = frame();
     return id ? core.frameContext(id) : [];
   });
-  const compare = createMemo(() => {
+  const compare = computed(() => {
     ws.frame();
     const ids = range();
     return ids ? core.compareFrameRange(...ids) : undefined;
   });
-  const capturedSpans = createMemo(() => {
+  const capturedSpans = computed(() => {
     frameRevision();
     const id = frame();
     return id ? core.frameSpanCapture(id) : undefined;
   });
-  const omittedSpans = createMemo(() => {
+  const omittedSpans = computed(() => {
     frameRevision();
     const id = frame();
     return id ? core.omittedSpans(id) : 0;
@@ -140,16 +140,16 @@ export function FramesPage() {
     const steps = Math.trunc(stripDelta);
     if (!steps) return;
     stripDelta -= steps;
-    setSkip(value => Math.max(0, Math.min(count() - viewport(width).columns, value + steps)));
+    skip.update(value => Math.max(0, Math.min(count() - viewport(width).columns, value + steps)));
   }
   function zoomFrames(scale: number, x: number, width: number) {
     const before = viewport(width);
     const fraction = Math.max(0, Math.min(1, x / Math.max(1, width)));
     const anchor = before.start + before.columns * fraction;
-    setPitch(value => Math.max(0.5, Math.min(32, value * scale)));
+    pitch.update(value => Math.max(0.5, Math.min(32, value * scale)));
     const after = viewport(width);
     const start = Math.max(0, Math.min(count() - after.columns, Math.round(anchor - after.columns * fraction)));
-    setSkip(Math.max(0, count() - after.columns - start));
+    skip.set(Math.max(0, count() - after.columns - start));
     stripDelta = 0;
   }
   function timelineWindow(): TimeWindow {
@@ -158,11 +158,11 @@ export function FramesPage() {
     const projected = timelineView();
     return projected[1] > projected[0] ? projected : [0, 16.67];
   }
-  function moveTimeline(fraction: number) { setTimeline(panWindow(timelineWindow(), fraction)); }
-  function zoomTimeline(scale: number, fraction = 0.5) { setTimeline(zoomWindow(timelineWindow(), scale, fraction)); }
+  function moveTimeline(fraction: number) { timeline.set(panWindow(timelineWindow(), fraction)); }
+  function zoomTimeline(scale: number, fraction = 0.5) { timeline.set(zoomWindow(timelineWindow(), scale, fraction)); }
   function jumpJank(direction: number) { choose(core.stepProblemFrame(frame() ?? null, direction, jank())); }
-  const frameFields = createMemo(() => balanceFields(detail(), fieldSearch(), hideZero()));
-  const diff = createMemo(() => {
+  const frameFields = computed(() => balanceFields(detail(), fieldSearch(), hideZero()));
+  const diff = computed(() => {
     const a = baseline();
     const b = frame();
     frameRevision();
@@ -178,66 +178,66 @@ export function FramesPage() {
   const inspector = <Column style={{ flex: 1, minHeight: 0 }}>
     <Bar><Tabs items={inspectorTabs} selected={ws.frameTab()} select={ws.setFrameTab} /></Bar>
     <Divider />
-    <Show when={compare()} fallback={
-      <Show when={frame()} fallback={<Empty title="No frames retained" hint="Connect to a target and interact with its window to generate frames." />}>
+    <If when={compare()} else={
+      <If when={frame()} else={<Empty title="No frames retained" hint="Connect to a target and interact with its window to generate frames." />}>
         {id => <>
-          <Show when={ws.frameTab() === "repaints"} fallback={<Pane>
-            <Show when={ws.frameTab() === "js"} fallback={<>
-              <Show when={span()}>{bar => <><Section title={bar().name} detail={bar().detail}>
+          <If when={ws.frameTab() === "repaints"} else={<Pane>
+            <If when={ws.frameTab() === "js"} else={<>
+              <If when={span()}>{bar => <><Section title={bar().name} detail={bar().detail}>
                 <KeyValues fields={bar().fields} />
-              </Section><Divider /></>}</Show>
+              </Section><Divider /></>}</If>
               <Section title={`Frame #${id()}`}>
                 <Row style={{ gap: 8, flexWrap: "wrap" }}>
-                  <For each={[["UI", "ui ms"], ["Raster", "raster ms"], ["End-to-end", "e2e ms"], ["Budget", "budget ms"]]}>{([label, field]) => {
-                    const value = () => detail().find(item => item.name === field)?.value;
-                    return <Show when={value()}><Column style={{ gap: 2, minWidth: 53 }}>
-                      <Label subtle size={10}>{label}</Label><Label mono weight={600}>{`${Number(value()).toFixed(2)} ms`}</Label>
-                    </Column></Show>;
-                  }}</For>
+                  <Each of={[["UI", "ui ms"], ["Raster", "raster ms"], ["End-to-end", "e2e ms"], ["Budget", "budget ms"]]}>{(item) => {
+                    const value = () => detail().find(field => field.name === item()[1])?.value;
+                    return <If when={value()}><Column style={{ gap: 2, minWidth: 53 }}>
+                      <Label subtle size={10}>{item()[0]}</Label><Label mono weight={600}>{`${Number(value()).toFixed(2)} ms`}</Label>
+                    </Column></If>;
+                  }}</Each>
                 </Row>
-                <For each={context().filter(row => row.kind === "block")} keyed={row => row.id}>{row =>
+                <Each of={context().filter(row => row.kind === "block")} key={row => row.id}>{row =>
                   <FrameBlock row={row()} frameId={id()} navigate={ws.nav.go} showScript={() => ws.setFrameTab("js")} />
-                }</For>
+                }</Each>
                 <Row style={{ gap: 4, flexWrap: "wrap" }}>
-                  <Tool label={baseline() === id() ? "Clear A" : "Pin as A"} onClick={() => setBaseline(baseline() === id() ? undefined : id())} />
-                  <Tool label={hideZero() ? "Show zeros" : "Hide zeros"} onClick={() => setHideZero(!hideZero())} />
+                  <Tool label={baseline() === id() ? "Clear A" : "Pin as A"} onClick={() => baseline.set(baseline() === id() ? undefined : id())} />
+                  <Tool label={hideZero() ? "Show zeros" : "Hide zeros"} onClick={() => hideZero.set(!hideZero())} />
                   <Tool label="Copy frame JSON" onClick={() => ws.copy(core.frameJson(id()))} />
                 </Row>
-                <Search value={fieldSearch()} change={setFieldSearch} placeholder="Filter frame fields" />
-                <Show when={baseline() && diff().length}>
+                <Search value={fieldSearch()} change={fieldSearch.set} placeholder="Filter frame fields" />
+                <If when={baseline() && diff().length}>
                   <Section title={`A #${baseline()} → B #${id()}`}><KeyValues fields={diff()} /></Section>
-                </Show>
-                <For each={Object.keys(frameFields())}>{name => <>
-                  <Tool label={`${groups().includes(name) ? "−" : "+"} ${name}`} onClick={() => setGroups(open => open.includes(name) ? open.filter(group => group !== name) : [...open, name])} />
-                  <Show when={groups().includes(name) || fieldSearch().length > 0}>
-                    <KeyValues fields={frameFields()[name] ?? []} />
-                  </Show>
-                </>}</For>
+                </If>
+                <Each of={Object.keys(frameFields())}>{name => <>
+                  <Tool label={`${groups().includes(name()) ? "−" : "+"} ${name()}`} onClick={() => groups.update(open => open.includes(name()) ? open.filter(group => group !== name()) : [...open, name()])} />
+                  <If when={groups().includes(name()) || fieldSearch().length > 0}>
+                    <KeyValues fields={frameFields()[name()] ?? []} />
+                  </If>
+                </>}</Each>
               </Section>
             </>}>
               <Section title={`Frame #${id()} · JS & reactive`}>
                 <Tool label="Open in flamegraph" icon="chevron" onClick={() => ws.nav.go({ kind: "js", subTab: "flamegraph", frameId: id() })} />
                 <KeyValues fields={detail().filter(field => /updates|sets|nodes created|ffi |style resolves|callback ms|canvas |script ms/.test(field.name))} />
-                <For each={context().filter(row => row.kind === "stack")} keyed={row => row.id}>{row => <Readable mono size={11}>{row().detail}</Readable>}</For>
+                <Each of={context().filter(row => row.kind === "stack")} key={row => row.id}>{row => <Readable mono size={11}>{row().detail}</Readable>}</Each>
               </Section>
-            </Show>
+            </If>
           </Pane>}>
             <Section title={`Repaints in #${id()}`}>
               <KeyValues fields={(ws.repaint(), core.frameRepaintSummary(id()))} empty={repaintMessage() || "Waiting for repaint data"} />
               <Row style={{ gap: 4, flexWrap: "wrap" }}>
-                <Tool label={repaintPath() || "All paths"} onClick={() => setRepaintPath(paintPaths[(paintPaths.indexOf(repaintPath()) + 1) % paintPaths.length])} />
-                <Tool label={repaintSort() ? "By commands" : "Frame order"} onClick={() => setRepaintSort(repaintSort() ? "" : "commands")} />
+                <Tool label={repaintPath() || "All paths"} onClick={() => repaintPath.set(paintPaths[(paintPaths.indexOf(repaintPath()) + 1) % paintPaths.length])} />
+                <Tool label={repaintSort() ? "By commands" : "Frame order"} onClick={() => repaintSort.set(repaintSort() ? "" : "commands")} />
               </Row>
             </Section>
             <SliceTable query={(offset, limit) => {
               ws.repaint(); return core.queryFrameRepaints(id(), repaintPath(), repaintSort(), offset, limit);
             }} render={row => <TableRow row={row()} onClick={() => ws.nav.go({ kind: "view", nodeId: row().id,
               highlight: true, fromFrameId: id() })} />} />
-          </Show>
+          </If>
         </>}
-      </Show>
-    }>{range => <Pane>
-      <Section title="Range comparison" detail={`${range().selected.count} selected`}>
+      </If>
+    }>{comparison => <Pane>
+      <Section title="Range comparison" detail={`${comparison().selected.count} selected`}>
         <KeyValues fields={([
           ["Hitch (ms/s)", (stats) => stats.hitchMsPerSec.toFixed(1)],
           ["Dropped", (stats) => String(stats.droppedFrames)],
@@ -247,12 +247,12 @@ export function FramesPage() {
           ["P95 E2E", (stats) => ms(stats.p95E2eMs)],
           ["UI / Raster / GPU over", (stats) => `${stats.uiJankCount} / ${stats.rasterJankCount} / ${stats.gpuJankCount}`],
         ] satisfies [string, (stats: core.FrameStats) => string][]).map(([name, format]) => ({
-          name, value: `${format(range().selected)} / ${format(range().all)}`, depth: 0,
+          name, value: `${format(comparison().selected)} / ${format(comparison().all)}`, depth: 0,
         }))} />
         <Label subtle>Selected / retained frames</Label>
-        <Tool label="Clear selection" onClick={() => setRange(undefined)} />
+        <Tool label="Clear selection" onClick={() => range.set(undefined)} />
       </Section>
-    </Pane>}</Show>
+    </Pane>}</If>
   </Column>;
   ws.bindCopy("frame", () => frame() ? core.frameJson(frame()!) : undefined);
   function frameActions(id: string, phase?: core.Hit) {
@@ -276,13 +276,13 @@ export function FramesPage() {
         onClick={() => ws.setRecordDetail(ws.recordDetail() === "stages" ? "detailed" : "stages")} />
     </>}>
     <Section title="Frame strip" detail={`${count()} retained`}>
-      <InteractiveCanvas label="Frame strip" height={110} interactive tip={tip()} onSize={size => setStripWidth(size.width)}
+      <InteractiveCanvas label="Frame strip" height={110} interactive tip={tip()} onSize={size => stripWidth.set(size.width)}
         project={(width, height) => {
           ws.frame();
           const view = viewport(width);
           return core.projectFrameStrip(width, height, view.start, view.columns, frame(), range()?.[0], range()?.[1], jank() === "any" ? null : jank());
         }}
-        onHover={point => setTip(hit(point.x, point.width)?.detail ?? "")}
+        onHover={point => tip.set(hit(point.x, point.width)?.detail ?? "")}
         onContext={(point, scenePoint) => {
           const selected = hit(point.x, point.width);
           if (selected) ws.showMenu(frameActions(selected.id), scenePoint);
@@ -294,7 +294,7 @@ export function FramesPage() {
           const target = hit(Math.max(0, Math.min(point.width - 0.001, point.x)), point.width)?.id;
           if (origin && target && (ranged || origin !== target)) {
             ranged = true;
-            setRange([origin, target]);
+            range.set([origin, target]);
             ws.showInspector(true);
           }
         }}
@@ -306,35 +306,35 @@ export function FramesPage() {
         onZoom={(scale, point) => zoomFrames(scale, point.x, point.width)}
         onKey={key => {
           if (key === "Left" || key === "Right") choose(core.stepFrame(frame() ?? null, key === "Left" ? -1 : 1));
-          if (key === "Escape") setRange(undefined);
-          if (key === " " || key === "Space") setSpaceHeld(true);
+          if (key === "Escape") range.set(undefined);
+          if (key === " " || key === "Space") spaceHeld.set(true);
           if (key.toLowerCase() === "j") jumpJank(-1);
           if (key.toLowerCase() === "k") jumpJank(1);
-        }} onKeyUp={key => { if (key === " " || key === "Space") setSpaceHeld(false); }}
-        onBlur={() => setSpaceHeld(false)} />
+        }} onKeyUp={key => { if (key === " " || key === "Space") spaceHeld.set(false); }}
+        onBlur={() => spaceHeld.set(false)} />
       <Legend entries={frameLegend} />
     </Section>
     <Divider />
     <Bar>
-      <Tabs items={pageTabs} selected={mode()} select={setMode} />
+      <Tabs items={pageTabs} selected={mode()} select={mode.set} />
       <Spacer />
-      <Tool label="Follow latest" disabled={!focus() && skip() === 0} onClick={() => { select(undefined); setSkip(0); setRange(undefined); }} />
-      <Tool label="Pan frames" active={panStrip()} onClick={() => setPanStrip(!panStrip())} />
-      <Tool label="−" onClick={() => setPitch(value => Math.max(0.5, value / 1.25))} />
-      <Tool label="+" onClick={() => setPitch(value => Math.min(32, value * 1.25))} />
+      <Tool label="Follow latest" disabled={!focus() && skip() === 0} onClick={() => { focus.set(undefined); skip.set(0); range.set(undefined); }} />
+      <Tool label="Pan frames" active={panStrip()} onClick={() => panStrip.set(!panStrip())} />
+      <Tool label="−" onClick={() => pitch.update(value => Math.max(0.5, value / 1.25))} />
+      <Tool label="+" onClick={() => pitch.update(value => Math.min(32, value * 1.25))} />
     </Bar>
     <Divider />
-    <Show when={mode() === "capture"} fallback={
-      <Show when={frame()} fallback={<Empty title="Frame timeline" />}>
+    <If when={mode() === "capture"} else={
+      <If when={frame()} else={<Empty title="Frame timeline" />}>
         {id => <Column style={{ flex: 1, minHeight: 0, padding: 12, gap: 8 }}>
           <Row style={{ gap: 6, alignItems: "center", flexWrap: "wrap" }}>
             <Label size={13}>Frame #{id()}</Label>
             <Spacer />
             <Label mono subtle>{capturedSpans() ? `Exact trace spans · Capture #${capturedSpans()}` : "Estimated from counters"}</Label>
-            <Show when={omittedSpans()}><Label subtle>{omittedSpans()} spans omitted</Label></Show>
-            <Show when={!capturedSpans() && ws.live() && !ws.capture()}>
+            <If when={omittedSpans()}><Label subtle>{omittedSpans()} spans omitted</Label></If>
+            <If when={!capturedSpans() && ws.live() && !ws.capture()}>
               <Tool label="Record exact spans" onClick={() => { ws.setRecordDetail("detailed"); void ws.run(ws.record); }} />
-            </Show>
+            </If>
           </Row>
           <Row style={{ gap: 4, alignItems: "center" }}>
             <Label mono subtle>{`${timelineView()[0].toFixed(2)} – ${timelineView()[1].toFixed(2)} ms${timelineFit() && timelineView()[1] > timelineView()[0]
@@ -342,16 +342,16 @@ export function FramesPage() {
             <Spacer />
             <Tool label="−" onClick={() => zoomTimeline(0.8)} />
             <Tool label="+" onClick={() => zoomTimeline(1.25)} />
-            <Tool label="Fit" onClick={() => setTimeline([0, 0])} />
+            <Tool label="Fit" onClick={() => timeline.set([0, 0])} />
           </Row>
           <InteractiveCanvas label="Five-lane frame timeline" interactive tip={timelineTip()}
-            onViewport={(start, end) => { setTimelineView([start, end]); if (timeline()[0] === timeline()[1]) setTimelineFit(end - start); }}
+            onViewport={(start, end) => { timelineView.set([start, end]); if (timeline()[0] === timeline()[1]) timelineFit.set(end - start); }}
             project={(w, h) => { frameRevision(); return core.projectFrameGantt(id(), w, h, ...timeline()); }}
             onHover={point => {
               const hit = core.hitTestFrameGantt(id(), point.x, point.y, point.width, point.height, ...timeline());
-              setTimelineTip(hit ? `${hit.name} · ${hit.detail}` : "");
+              timelineTip.set(hit ? `${hit.name} · ${hit.detail}` : "");
             }}
-            onLeave={() => setTimelineTip("")}
+            onLeave={() => timelineTip.set("")}
             onContext={(point, scenePoint) => {
               const selected = core.hitTestFrameGantt(id(), point.x, point.y, point.width, point.height, ...timeline());
               if (selected) ws.showMenu(frameActions(id(), selected), scenePoint);
@@ -359,7 +359,7 @@ export function FramesPage() {
             onPress={() => { timelineDragged = false; }}
             onClick={point => {
               if (timelineDragged) return;
-              setSpan(core.hitTestFrameGantt(id(), point.x, point.y, point.width, point.height, ...timeline()) ?? undefined);
+              span.set(core.hitTestFrameGantt(id(), point.x, point.y, point.width, point.height, ...timeline()) ?? undefined);
               ws.setFrameTab("breakdown");
               ws.showInspector(true);
             }}
@@ -372,13 +372,13 @@ export function FramesPage() {
                 case "s": zoomTimeline(0.8); break;
                 case "a": moveTimeline(-0.15); break;
                 case "d": moveTimeline(0.15); break;
-                case "0": setTimeline([0, 0]); break;
+                case "0": timeline.set([0, 0]); break;
               }
             }}
-            onReset={() => setTimeline([0, 0])} />
+            onReset={() => timeline.set([0, 0])} />
         </Column>}
-      </Show>}>
-      <Show when={capture()} fallback={<Empty title="No completed capture" hint="Record a trace to inspect recorded spans and export a Perfetto file." />}>
+      </If>}>
+      <If when={capture()} else={<Empty title="No completed capture" hint="Record a trace to inspect recorded spans and export a Perfetto file." />}>
         {id => <Column style={{ flex: 1, minHeight: 0 }}>
           <Section title={`Capture #${id()}`}>
             <Row style={{ gap: 6 }}>
@@ -387,10 +387,10 @@ export function FramesPage() {
             </Row>
             <KeyValues fields={core.captureDetail()} />
           </Section>
-          <SliceTable query={core.captureSummary} render={row => <TableRow row={row()} onClick={() => { choose(row().id); setMode("timeline"); }} />} />
+          <SliceTable query={core.captureSummary} render={row => <TableRow row={row()} onClick={() => { choose(row().id); mode.set("timeline"); }} />} />
         </Column>}
-      </Show>
-    </Show>
+      </If>
+    </If>
   </PageLayout>;
 }
 

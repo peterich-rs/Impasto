@@ -186,7 +186,8 @@ fn read_pair<'js>(ctx: &Ctx<'js>, entry: Value<'js>) -> Result<Pair> {
     }
     let convert = Function::new(ctx.clone(), |ctx: Ctx<'js>, value| usv_string(&ctx, value))?;
     let values = map_iterable(ctx, entry, convert)?;
-    if values.len() != 2 {
+    let length: f64 = values.as_object().get("length")?;
+    if length != 2.0 {
         return Err(Exception::throw_type(ctx, "Expected a name and value"));
     }
     Ok((values.get(0)?, values.get(1)?))

@@ -7,9 +7,5 @@
     ".": "./src/index.tsx",
     "./testing": "./src/testing.ts",
     "./native": "./src/native.stub.ts"
-  },
-  "dependencies": {
-    "@impasto/solid-ui": "workspace:*",
-    "@impasto/solid-renderer": "workspace:*"
   }
 }

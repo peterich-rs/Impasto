@@ -68,15 +68,60 @@ pub(crate) fn is_source(value: &Value<'_>) -> bool {
     }
 }
 
+/// Obtain a fixed byte view of the supplied buffer or view using cached intrinsics.
+pub fn fixed_byte_view<'js>(ctx: &Ctx<'js>, input: Value<'js>) -> Result<TypedArray<'js, u8>> {
+    view(ctx, input)
+}
+
 /// Obtain a byte view of exactly the supplied buffer range.
 pub(crate) fn view<'js>(ctx: &Ctx<'js>, input: Value<'js>) -> Result<TypedArray<'js, u8>> {
-    if let Some(buffer) = array_buffer(&input)? {
-        return TypedArray::from_arraybuffer(buffer);
-    }
-    let (buffer, offset, length) = view_parts(ctx, input)?;
+    let (buffer, offset, length) = if let Some(buffer) = array_buffer(&input)? {
+        let length = buffer
+            .as_raw()
+            .ok_or_else(|| Exception::throw_type(ctx, "detached buffer"))?
+            .len();
+        (buffer, 0, length)
+    } else {
+        view_parts(ctx, input)?
+    };
     intrinsics(ctx)?
         .get::<_, Constructor>("bytes")?
         .construct((buffer, offset, length))
+}
+
+/// Copy bytes from an `ArrayBuffer` or `TypedArray` using cached intrinsics.
+pub fn copy_buffer_or_typed_array<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+) -> Result<Option<Vec<u8>>> {
+    copy_buffer_or_typed_array_bounded(ctx, value, usize::MAX, "")
+}
+
+/// Copy up to `max_bytes` from an `ArrayBuffer` or `TypedArray` using one fixed view.
+pub fn copy_buffer_or_typed_array_bounded<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    max_bytes: usize,
+    limit_error: &str,
+) -> Result<Option<Vec<u8>>> {
+    let bounded = |bytes: Option<&[u8]>| {
+        let bytes = bytes.ok_or_else(|| Exception::throw_type(ctx, "detached buffer"))?;
+        if bytes.len() > max_bytes {
+            return Err(Exception::throw_type(ctx, limit_error));
+        }
+        Ok(Some(bytes.to_vec()))
+    };
+    if let Some(buffer) = array_buffer(value)? {
+        // SAFETY: `buffer` is a live, non-detached ArrayBuffer; no JS runs while inspecting or copying bytes.
+        return bounded(unsafe { buffer.as_bytes() });
+    }
+    if !is_typed_array(value) {
+        return Ok(None);
+    }
+    let view = view(ctx, value.clone())?;
+    // SAFETY: `view` is a freshly constructed fixed-range Uint8Array over the current native span;
+    // no JS runs while inspecting or copying bytes.
+    bounded(unsafe { view.as_bytes() })
 }
 
 pub(crate) fn view_parts<'js>(

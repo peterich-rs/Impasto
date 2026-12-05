@@ -1,9 +1,9 @@
 //! Post-layout geometry, input policies and observer contracts.
 use super::*;
-use crate::style::{Declaration, PointerEvents, Property, Style};
 use crate::tree::{
     AnchorAlign, AnchorBoundary, AnchorConstraint, BoundsLink, BoundsLinkMode, Constraint, Side,
 };
+use style::{PointerEvents, StylePatch, StyleValue::Str};
 
 #[test]
 fn sibling_hit_policies_control_the_box_and_its_children() -> Result<(), crate::Error> {
@@ -17,14 +17,14 @@ fn sibling_hit_policies_control_the_box_and_its_children() -> Result<(), crate::
     tree.add_child(root, under)?;
     tree.add_child(root, over)?;
     tree.add_child(over, child)?;
-    for (policy, corner, middle) in [
-        (PointerEvents::None, under, under),
-        (PointerEvents::BoxNone, child, under),
-        (PointerEvents::BoxOnly, over, over),
-        (PointerEvents::Opaque, child, over),
+    for (policy, value, corner, middle) in [
+        (PointerEvents::None, "none", under, under),
+        (PointerEvents::BoxNone, "box-none", child, under),
+        (PointerEvents::BoxOnly, "box-only", over, over),
+        (PointerEvents::Opaque, "opaque", child, over),
     ] {
-        let style = Style::fragment(vec![Declaration::Set(Property::PointerEvents(policy))])?;
-        tree.set_style(over, style)?;
+        let patch = StylePatch::parse([("pointerEvents", Str(value))])?;
+        tree.set_inline_style(over, Some(patch))?;
         tree.layout()?;
         let mut path = crate::input::HitPath::default();
         for (x, expected) in [(4., corner), (70., middle)] {
@@ -156,9 +156,9 @@ fn named_groups_cross_other_groups_but_stop_at_a_matching_name() -> Result<(), c
     tree.add_child(inner, label)?;
     tree.set_group(outer, Some("tool".into()))?;
     tree.set_group(middle, Some("row".into()))?;
-    tree.set_class(label, "bg-[#112233] group-selected/tool:bg-[#336699]")?;
+    tree.set_class_str(label, "bg-[#112233] group-selected/tool:bg-[#336699]")?;
     tree.layout()?;
-    tree.set_component_state(outer, NodeState::SELECTED)?;
+    tree.set_node_state(outer, NodeState::SELECTED)?;
     tree.flush_styles()?;
     assert_eq!(tree.color(label)?, Some([51, 102, 153, 255]));
     tree.set_group(inner, Some("tool".into()))?;
@@ -179,13 +179,7 @@ fn pager_indicator_uses_local_geometry_across_scaled_and_wrapped_tabs() -> Resul
     tree.set_axis_size(pager, AxisSize::Points(100.), AxisSize::Points(30.))?;
     tree.set_size(list, 100., 60.)?;
     tree.set_wrap(list, true)?;
-    tree.set_style(
-        list,
-        Style::fragment(vec![
-            Declaration::Set(Property::ScaleX(2.)),
-            Declaration::Set(Property::ScaleY(2.)),
-        ])?,
-    )?;
+    tree.set_inline_style(list, Some(StylePatch::parse([("scale", Str("2"))])?))?;
     tree.add_child(root, list)?;
     tree.add_child(root, pager)?;
     let first = tree.sized(60., 24.)?;
@@ -246,16 +240,11 @@ fn reparenting_recomputes_queries_with_unchanged_container_sizes() -> Result<(),
     let narrow = tree.sized(120., 40.)?;
     let label = tree.sized(20., 20.)?;
     for node in [wide, narrow] {
-        tree.set_style(
-            node,
-            Style::fragment(vec![Declaration::Set(Property::ContainerType(
-                crate::style::ContainerType::InlineSize,
-            ))])?,
-        )?;
+        tree.set_inline_style(node, inline_size_container()?)?;
         tree.add_child(root, node)?;
     }
     tree.add_child(wide, label)?;
-    tree.set_class(label, "bg-[#112233] @md:bg-[#336699]")?;
+    tree.set_class_str(label, "bg-[#112233] @md:bg-[#336699]")?;
     tree.set_viewport(0., 0., 1000., 100.)?;
     tree.layout()?;
     assert_eq!(tree.color(label)?, Some([51, 102, 153, 255]));
@@ -266,10 +255,11 @@ fn reparenting_recomputes_queries_with_unchanged_container_sizes() -> Result<(),
     Ok(())
 }
 
-fn inline_size_container() -> Result<Style, crate::Error> {
-    Ok(Style::fragment(vec![Declaration::Set(
-        Property::ContainerType(crate::style::ContainerType::InlineSize),
-    )])?)
+fn inline_size_container() -> Result<Option<StylePatch>, crate::Error> {
+    Ok(Some(StylePatch::parse([(
+        "containerType",
+        Str("inline-size"),
+    )])?))
 }
 
 #[test]
@@ -278,15 +268,12 @@ fn scoped_container_queries_only_invalidate_consumers_crossing_a_breakpoint()
     let mut tree = Tree::new(MonoShaper::default());
     let container = tree.column(0.)?;
     tree.set_size(container, 600., 80.)?;
-    tree.set_style(container, inline_size_container()?)?;
+    tree.set_inline_style(container, inline_size_container()?)?;
     let narrow = tree.sized(10., 10.)?;
     let wide = tree.sized(10., 10.)?;
     for (id, threshold) in [(narrow, 500.), (wide, 700.)] {
         tree.add_child(container, id)?;
-        tree.set_class(id, "bg-[#112233] @md:bg-[#336699]")?;
-        let mut env = tree.style_environment().clone();
-        env.breakpoints[1] = threshold;
-        tree.set_node_style_environment(id, Some(env))?;
+        tree.set_class_str(id, &format!("bg-[#112233] @[{threshold}px]:bg-[#336699]"))?;
     }
     tree.layout()?;
     assert_eq!(tree.color(narrow)?, Some([51, 102, 153, 255]));
@@ -295,9 +282,7 @@ fn scoped_container_queries_only_invalidate_consumers_crossing_a_breakpoint()
     tree.set_size(container, 605., 80.)?;
     tree.layout()?;
     assert_eq!(tree.take_style_resolves(), 0);
-    let mut env = tree.style_environment().clone();
-    env.breakpoints[1] = 595.;
-    tree.set_node_style_environment(wide, Some(env))?;
+    tree.set_class_str(wide, "bg-[#112233] @[595px]:bg-[#336699]")?;
     tree.layout()?;
     assert_eq!(tree.color(wide)?, Some([51, 102, 153, 255]));
     tree.set_size(container, 580., 80.)?;
@@ -317,13 +302,13 @@ fn nested_container_queries_settle_in_one_layout_call() -> Result<(), crate::Err
     tree.add_child(root, outer)?;
     tree.add_child(outer, inner)?;
     tree.add_child(inner, leaf)?;
-    tree.set_style(root, inline_size_container()?)?;
-    tree.set_class(root, "w-[900px]")?;
-    tree.set_style(outer, inline_size_container()?)?;
-    tree.set_class(outer, "w-[400px] @md:w-[850px]")?;
-    tree.set_style(inner, inline_size_container()?)?;
-    tree.set_class(inner, "w-[400px] @md:w-[800px]")?;
-    tree.set_class(leaf, "bg-[#112233] @md:bg-[#336699]")?;
+    tree.set_inline_style(root, inline_size_container()?)?;
+    tree.set_class_str(root, "w-[900px]")?;
+    tree.set_inline_style(outer, inline_size_container()?)?;
+    tree.set_class_str(outer, "w-[400px] @md:w-[850px]")?;
+    tree.set_inline_style(inner, inline_size_container()?)?;
+    tree.set_class_str(inner, "w-[400px] @md:w-[800px]")?;
+    tree.set_class_str(leaf, "bg-[#112233] @md:bg-[#336699]")?;
     tree.layout()?;
     assert_eq!(tree.rect(inner)?.w, 800.);
     assert_eq!(tree.color(leaf)?, Some([51, 102, 153, 255]));
@@ -369,8 +354,8 @@ fn anchor_match_width_commits_wrapped_padded_panel_and_positioned_child() -> Res
     let panel = tree.column(0.)?;
     let text = tree.text("one two three four five six seven", 10., [0, 0, 0, 255])?;
     let badge = tree.sized(8., 6.)?;
-    tree.set_class(panel, "absolute p-[10%]")?;
-    tree.set_class(badge, "absolute right-0 bottom-0")?;
+    tree.set_class_str(panel, "absolute p-[10%]")?;
+    tree.set_class_str(badge, "absolute right-0 bottom-0")?;
     tree.add_child(root, trigger)?;
     tree.add_child(root, panel)?;
     tree.add_child(panel, text)?;
@@ -496,14 +481,12 @@ fn content_box_anchor_match_width_accounts_for_padding_and_border() -> Result<()
     let panel = tree.column(0.)?;
     let text = tree.text("one two three four", 10., [0, 0, 0, 255])?;
     let badge = tree.sized(8., 6.)?;
-    tree.set_class(panel, "absolute p-[10%] border-[2px]")?;
-    tree.set_style(
+    tree.set_class_str(panel, "absolute p-[10%] border-[2px]")?;
+    tree.set_inline_style(
         panel,
-        Style::fragment(vec![Declaration::Set(Property::BoxSizing(
-            crate::style::BoxSizingMode::ContentBox,
-        ))])?,
+        Some(StylePatch::parse([("boxSizing", Str("content-box"))])?),
     )?;
-    tree.set_class(badge, "absolute right-0 bottom-0")?;
+    tree.set_class_str(badge, "absolute right-0 bottom-0")?;
     tree.add_child(root, trigger)?;
     tree.add_child(root, panel)?;
     tree.add_child(panel, text)?;
@@ -550,20 +533,20 @@ fn deep_container_queries_converge_and_oscillating_queries_terminate() -> Result
     let mut tree = Tree::new(MonoShaper::default());
     tree.set_viewport(0., 0., 1200., 200.)?;
     let root = tree.column(0.)?;
-    tree.set_style(root, inline_size_container()?)?;
-    tree.set_class(root, "w-[900px]")?;
+    tree.set_inline_style(root, inline_size_container()?)?;
+    tree.set_class_str(root, "w-[900px]")?;
     let mut parent = root;
     let mut nodes = Vec::new();
     for _ in 0..7 {
         let child = tree.column(0.)?;
-        tree.set_style(child, inline_size_container()?)?;
-        tree.set_class(child, "w-[400px] @md:w-[880px]")?;
+        tree.set_inline_style(child, inline_size_container()?)?;
+        tree.set_class_str(child, "w-[400px] @md:w-[880px]")?;
         tree.add_child(parent, child)?;
         nodes.push(child);
         parent = child;
     }
     let leaf = tree.sized(10., 10.)?;
-    tree.set_class(leaf, "bg-[#112233] @md:bg-[#336699]")?;
+    tree.set_class_str(leaf, "bg-[#112233] @md:bg-[#336699]")?;
     tree.add_child(parent, leaf)?;
     tree.layout()?;
     for &node in &nodes {
@@ -577,10 +560,10 @@ fn deep_container_queries_converge_and_oscillating_queries_terminate() -> Result
     osc.set_viewport(0., 0., 1200., 200.)?;
     let box_a = osc.column(0.)?;
     let trigger = osc.column(0.)?;
-    osc.set_style(box_a, inline_size_container()?)?;
+    osc.set_inline_style(box_a, inline_size_container()?)?;
     osc.add_child(box_a, trigger)?;
     // When box_a is narrow (< md), trigger is 800px widening box_a; when box_a >= md, trigger shrinks to 400px!
-    osc.set_class(trigger, "w-[800px] @md:w-[400px]")?;
+    osc.set_class_str(trigger, "w-[800px] @md:w-[400px]")?;
     osc.layout()?;
     assert!(osc.rect(box_a)?.w >= 0.);
     Ok(())

@@ -391,7 +391,7 @@ pub trait Session {
         None
     }
     /// Takes a changed pointer cursor after processing input and style updates.
-    fn take_cursor(&mut self) -> Option<crate::style::CursorStyle> {
+    fn take_cursor(&mut self) -> Option<style::Cursor> {
         None
     }
 

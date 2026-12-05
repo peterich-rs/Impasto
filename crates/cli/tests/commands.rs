@@ -241,7 +241,7 @@ FLAVOR_VALUE = "'production'"
         .expect("manifest");
         fs::write(
             sandbox.0.join("src/main.tsx"),
-            "import { Text } from '@impasto/solid-ui'; console.log(Text);",
+            "import { createAudioPlayer } from '@impasto/audio'; console.log(createAudioPlayer);",
         )
         .expect("entry");
         let result = sandbox.cli(&["pack", "src/main.tsx", "out.js"]);
@@ -323,7 +323,6 @@ FLAVOR_VALUE = "'production'"
                 "android",
                 "app.toml",
                 "assets",
-                "impasto.lock",
                 "ios",
                 "macos",
                 "src",
@@ -332,7 +331,7 @@ FLAVOR_VALUE = "'production'"
             ]
         );
         success(sandbox.cli(&["analyze"]));
-        fs::write(sandbox.0.join("src/probe.test.ts"),"import {createSignal,batch} from 'solid-js'; const [get,set]=createSignal(1); batch(()=>set(2)); if(get()!==2)throw new Error('signal');").expect("test source");
+        fs::write(sandbox.0.join("src/probe.test.ts"),"import {signal,batch} from 'impasto'; const value=signal(1); batch(()=>value.set(2)); if(value()!==2)throw new Error('signal');").expect("test source");
         success(sandbox.cli(&["build", "bundle", "--debug"]));
         assert!(sandbox.0.join("build/app.js").is_file());
         let native = sandbox.cli(&["test"]);
@@ -415,6 +414,46 @@ with zipfile.ZipFile(sys.argv[1]) as apk:
     }
 
     #[test]
+    fn android_host_scripts_load_in_the_native_runtime() {
+        let sandbox = Sandbox::new();
+        fs::write(
+            sandbox.0.join("app.toml"),
+            "name = 'host-script-fixture'\nversion = '1.0.0'\ntargets = ['android']\n",
+        )
+        .expect("manifest");
+        fs::create_dir(sandbox.0.join("src")).expect("src");
+        fs::write(sandbox.0.join("src/main.tsx"), "export {};").expect("entry");
+        let framework = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fixtures = framework.join("crates/embedder/android/apk/app/src/debug/assets/host-test");
+        for fixture in [
+            "autofill.js",
+            "back-fallback.js",
+            "canvas-path.js",
+            "composited-webview.js",
+            "composited-webview-matrix.js",
+            "editor.js",
+            "ime-resize.js",
+            "platform-views.js",
+            "restoration.js",
+            "window-state.js",
+        ]
+        .map(|name| fixtures.join(name))
+        .into_iter()
+        .chain([framework.join("crates/testing/fixtures/frame-replay.js")])
+        {
+            let result = sandbox.cli(&["test", fixture.to_str().expect("fixture path")]);
+            assert!(
+                result.status.success(),
+                "{}: {}\n{}",
+                fixture.display(),
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr),
+            );
+            print!("{}", String::from_utf8_lossy(&result.stdout));
+        }
+    }
+
+    #[test]
     fn native_ui_test_runs_real_pointer_hit_testing_and_layout() {
         let mut sandbox = Sandbox::new();
         success(sandbox.cli(&["create", "counter"]));
@@ -423,16 +462,14 @@ with zipfile.ZipFile(sys.argv[1]) as apk:
             sandbox.0.join("src/counter.test.tsx"),
             r#"
 import { test, expect, screen, fire, trace } from "impasto:test";
-import { Button, Text } from "@impasto/solid-ui";
-import { View } from "@impasto/solid-renderer/host";
-import { createSignal } from "solid-js";
+import { signal, Text, View } from "impasto";
 
 function Counter() {
-    const [count, setCount] = createSignal(0);
+    const count = signal(0);
     return <View style={{ padding: 12 }}>
-        <Button accessibilityLabel="increment" onClick={() => setCount(count() + 1)}>
+        <View role="button" accessibilityLabel="increment" onClick={() => count.update(value => value + 1)}>
             <Text>Increment</Text>
-        </Button>
+        </View>
         <Text>{`Count ${count()}`}</Text>
     </View>;
 }
@@ -440,7 +477,7 @@ function Counter() {
 test("click re-renders text", async () => {
     await screen.mount(() => <Counter />);
     const button = await screen.byLabel("increment");
-    expect(screen.rect(button).w).toBeGreaterThan(5);
+    expect(screen.rect(button)?.width).toBeGreaterThan(5);
     const stats = await trace(() => fire.click(button));
     expect(stats.pointers).toBe(2);
     expect(await screen.byText("Count 1")).toBeVisible();
@@ -463,20 +500,18 @@ import { AppState } from "@impasto/app-state";
 import { AsyncStorage } from "@impasto/async-storage";
 import { Clipboard, hasHtml, read, write } from "@impasto/clipboard";
 import { getStatus } from "@impasto/connectivity";
-import { store } from "@impasto/devtools";
 import { FileSystem } from "@impasto/file-system";
 import { isSupported } from "@impasto/haptics";
 import { Linking } from "@impasto/linking";
 import { Permission } from "@impasto/permissions";
 import { shareText } from "@impasto/share";
-import { boot } from "@impasto/solid-renderer";
-import { View } from "@impasto/solid-ui";
+import { mount, View } from "impasto";
 import { getDeviceInfo } from "@impasto/system-info";
 
-boot(() => <View />);
+mount(() => <View />);
 Clipboard.setString("copied");
 const copied: string = Clipboard.getString();
-if (copied !== "copied" || AppState.currentState !== "active" || !store.available()) {
+if (copied !== "copied" || AppState.currentState !== "active") {
   throw new Error("sync capability exports");
 }
 for (const plugin of [Clipboard, AsyncStorage, FileSystem]) {
@@ -541,7 +576,6 @@ void check().catch(error => console.error(error));
             "async-storage",
             "clipboard",
             "connectivity",
-            "devtools",
             "file-system",
             "haptics",
             "linking",

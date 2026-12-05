@@ -60,15 +60,17 @@ fn gradient_color(
     reduced_color_precision: bool,
     p: vec2<f32>, kind: u32, first: u32, count: u32, geometry: vec4<f32>, radii: vec2<f32>,
 ) -> vec4<f32> {
+    let repeating = (kind & 8u) != 0u;
+    let base_kind = kind & 7u;
     var t = 0.0;
-    if (kind == 1u) {
+    if (base_kind == 1u) {
         let center = geometry.xy;
-        let radius = geometry.z;
-        t = length(p - center) / max(radius, 1e-6);
-    } else if (kind == 3u) {
+        let extent = max(geometry.zw, vec2<f32>(1e-6));
+        t = length((p - center) / extent);
+    } else if (base_kind == 3u) {
         let conical = conical_position(p, geometry, radii);
         return sample_gradient(reduced_color_precision, conical.x, first, count) * conical.y;
-    } else if (kind == 2u) {
+    } else if (base_kind == 2u) {
         let center = geometry.xy;
         let start = geometry.z;
         let end = geometry.w;
@@ -77,6 +79,10 @@ fn gradient_color(
         t = wrapped / max(end - start, 1e-6);
     } else {
         t = linear_gradient_position(p, geometry);
+    }
+    if (repeating) {
+        let u = (t - radii.x) / max(radii.y, 1e-6);
+        t = u - floor(u);
     }
     return sample_gradient(reduced_color_precision, t, first, count);
 }

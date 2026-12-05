@@ -1,5 +1,5 @@
-import { For, Show, createMemo, createSignal } from "solid-js";
-import { Column, RepaintBoundary, Row, View } from "@impasto/solid-ui";
+import { computed, signal, View } from "impasto";
+import { Column, RepaintBoundary, Row } from "../components/ui.tsx";
 import * as core from "@app/devtools-core";
 import { PageLayout } from "../shell/PageLayout";
 import { Bar, Divider, Empty, KeyValues, Label, Pane, Section, Tabs, Tool, bytes, ms } from "../components/ui";
@@ -20,10 +20,10 @@ export function OverviewPage() {
   const ws = useWorkspace();
   const c = useTokens();
   const [window, setWindow] = ws.preference("overview.window", "30");
-  const [selected, select] = createSignal("");
-  const audits = createMemo(() => { ws.audit(); return core.getLiveAudits(); });
+  const selected = signal("");
+  const audits = computed(() => { ws.audit(); return core.getLiveAudits(); });
   const finding = () => audits().find(finding => finding.id === selected());
-  const evidence = createMemo(() => {
+  const evidence = computed(() => {
     const issue = finding();
     if (!issue) return [];
     if (issue.page === "frame") ws.frame();
@@ -34,7 +34,7 @@ export function OverviewPage() {
   });
   const session = ws.session;
   const stats = () => ws.tick()?.stats;
-  const hitchNote = createMemo(() => {
+  const hitchNote = computed(() => {
     const sample = stats();
     if (!sample?.count) return ws.cadenceLabel();
     if (sample.droppedFrames) {
@@ -47,7 +47,7 @@ export function OverviewPage() {
     const hz = session()?.refreshRate ?? (sample.budgetMs > 0 ? 1000 / sample.budgetMs : 0);
     return `${sample.onTimePct.toFixed(1).replace(/\.0$/, "")}% on-time · ${ws.cadenceLabel()}${hz ? ` · ${Math.round(hz)} Hz` : ""}`;
   });
-  const frameNote = createMemo(() => {
+  const frameNote = computed(() => {
     const sample = stats();
     if (!sample?.count) return "—";
     const budget = sample.budgetMs > 0 ? `${ms(sample.budgetMs)} budget · ` : "";
@@ -57,22 +57,22 @@ export function OverviewPage() {
   const metrics = [
     { title: "Hitch", value: ws.hitchLabel, note: hitchNote,
       tone: () => { const tone = ws.hitchTone(); return tone ? c()[tone] : undefined; } },
-    { title: "Frame P95", value: createMemo(() => stats()?.count ? ms(stats()?.p95Ms) : "—"),
+    { title: "Frame P95", value: computed(() => stats()?.count ? ms(stats()?.p95Ms) : "—"),
       note: frameNote },
-    { title: "Compositor only", value: createMemo(() => stats()?.count ? `${stats()!.compositorPct.toFixed(0)}%` : "—"),
+    { title: "Compositor only", value: computed(() => stats()?.count ? `${stats()!.compositorPct.toFixed(0)}%` : "—"),
       note: () => "Fast-path frames" },
-    { title: "JS heap", value: createMemo(() => ws.tick()?.jsHeapBytes ? bytes(ws.tick()!.jsHeapBytes) : "—"),
+    { title: "JS heap", value: computed(() => ws.tick()?.jsHeapBytes ? bytes(ws.tick()!.jsHeapBytes) : "—"),
       note: () => "Memory used" },
-    { title: "Network", value: createMemo(() => String(ws.tick()?.networkCount ?? 0)),
-      note: createMemo(() => `${ws.tick()?.activeNetCount ?? 0} active`) },
-    { title: "Issues", value: createMemo(() => String((ws.tick()?.errorCount ?? 0) + audits().length)),
-      note: createMemo(() => `${audits().length} active audits`) },
+    { title: "Network", value: computed(() => String(ws.tick()?.networkCount ?? 0)),
+      note: computed(() => `${ws.tick()?.activeNetCount ?? 0} active`) },
+    { title: "Issues", value: computed(() => String((ws.tick()?.errorCount ?? 0) + audits().length)),
+      note: computed(() => `${audits().length} active audits`) },
   ];
-  const frameEnd = createMemo(() => { ws.frame(); ws.generation(); return core.overviewWindowEnd(0); });
-  const heapEnd = createMemo(() => { ws.runtime(); ws.generation(); return core.overviewWindowEnd(2); });
-  const networkEnd = createMemo(() => { ws.networkRecords(); ws.generation(); return core.overviewWindowEnd(3); });
+  const frameEnd = computed(() => { ws.frame(); ws.generation(); return core.overviewWindowEnd(0); });
+  const heapEnd = computed(() => { ws.runtime(); ws.generation(); return core.overviewWindowEnd(2); });
+  const networkEnd = computed(() => { ws.networkRecords(); ws.generation(); return core.overviewWindowEnd(3); });
   // Every track shares the same time axis. Move it in one-second steps.
-  const end = createMemo(() => Math.ceil(Math.max(frameEnd(), heapEnd(), networkEnd()) / 1000) * 1000);
+  const end = computed(() => Math.ceil(Math.max(frameEnd(), heapEnd(), networkEnd()) / 1000) * 1000);
   function inspect(issue: core.Finding) {
     if (issue.page === "frame") ws.nav.go({ kind: "frame", frameId: issue.selection, tab: "breakdown" });
     if (issue.page === "view") ws.nav.go({ kind: "view", nodeId: issue.selection || undefined,
@@ -82,7 +82,7 @@ export function OverviewPage() {
     if (issue.page === "js") ws.nav.go({ kind: "js", subTab: "resources" });
   }
   ws.bindCopy("overview", () => { const issue = finding(); return issue ? JSON.stringify({ ...issue, evidence: evidence() }, null, 2) : undefined; });
-  const environment = createMemo(() => {
+  const environment = computed(() => {
     const target = session();
     if (!target) return [];
     return [
@@ -96,44 +96,44 @@ export function OverviewPage() {
   return <PageLayout title="Overview" actions={<Tabs items={windows} selected={window()} select={setWindow} />}
     inspectorTitle={finding() ? "Audit evidence" : "Session"}
     inspector={<Pane>
-      <Show when={finding()} fallback={<>
+      <If when={finding()} else={<>
         <Section title="Target environment"><KeyValues fields={environment()} empty="Select a target to inspect its environment" /></Section>
-        <Show when={ws.capabilities().length > 0}>
+        <If when={ws.capabilities().length > 0}>
           <Divider />
           <Section title="Agent capabilities">
-            <For each={ws.capabilities()}>{value => <Label size={11} mono subtle>{value.replace(/_/g, " ")}</Label>}</For>
+            <Each of={ws.capabilities()}>{value => <Label size={11} mono subtle>{value().replace(/_/g, " ")}</Label>}</Each>
           </Section>
-        </Show>
+        </If>
       </>}>{issue => <Section title={issue().title}>
         <Label mono tone={c().warn}>{issue().metric}</Label>
         <Label lines={5} subtle>{issue().summary}</Label>
-        <For each={evidence()} keyed={row => row.id}>{row =>
+        <Each of={evidence()} key={row => row.id}>{row =>
           <Column style={{ gap: 3, paddingTop: 5, paddingBottom: 5 }}>
             <Label lines={2}>{row().name}</Label>
             <Label mono subtle>{row().detail}</Label>
           </Column>
-        }</For>
+        }</Each>
         <Tool label="Inspect evidence" icon="chevron" onClick={() => inspect(issue())} />
-      </Section>}</Show>
+      </Section>}</If>
     </Pane>}>
     <Pane>
-      <Show when={session()} fallback={<Empty title="Waiting for a target"
+      <If when={session()} else={<Empty title="Waiting for a target"
         hint="Launch an Impasto app with DevTools enabled, or open a recording to inspect a previous session."
         action={<Tool label="Open recording" icon="open" onClick={() => { void ws.openArtifact(); }} />} />}>
         <RepaintBoundary>
           <Row style={{ backgroundColor: c().panel, minHeight: 76, flexWrap: "wrap" }}>
-            <For each={metrics}>{(metric, i) => <>
-              <Show when={i() > 0}><Divider vertical /></Show>
+            <Each of={metrics}>{(metric, i) => <>
+              <If when={i() > 0}><Divider vertical /></If>
               <Column style={{ flex: 1, minWidth: 85, gap: 4, padding: 11 }}>
-                <Label size={11} subtle>{metric.title}</Label>
-                <Label size={20} weight={600} mono tone={metric.tone?.()}>{metric.value()}</Label>
-                <Label size={10} lines={3} subtle tone={metric.title === "Frame P95" && (stats()?.jankCount ?? 0) > 0 ? c().warn : undefined}>{metric.note()}</Label>
+                <Label size={11} subtle>{metric().title}</Label>
+                <Label size={20} weight={600} mono tone={metric().tone?.()}>{metric().value()}</Label>
+                <Label size={10} lines={3} subtle tone={metric().title === "Frame P95" && (stats()?.jankCount ?? 0) > 0 ? c().warn : undefined}>{metric().note()}</Label>
               </Column>
-            </>}</For>
+            </>}</Each>
           </Row>
         </RepaintBoundary>
         <Divider />
-      </Show>
+      </If>
       <Section title="Activity" detail={`Last ${window()} seconds`}>
         <Tracks tracks={tracks} overview reset={`${ws.generation()}|${window()}`} onRange={ws.framesInTime} projectTrack={(index, w, h, range) => {
           ws.generation();
@@ -151,19 +151,19 @@ export function OverviewPage() {
       </Section>
       <Divider />
       <Section title="Live audits" detail={String(audits().length)}>
-        <Show when={audits().length} fallback={<Label subtle>{session() ? "No issues in the retained telemetry" : "Audits appear as telemetry arrives"}</Label>}>
-          <For each={audits()} keyed={issue => issue.id}>{issue => <View style={{ backgroundColor: selected() === issue().id ? c().selected : c().panel, borderRadius: 4 }}>
+        <If when={audits().length} else={<Label subtle>{session() ? "No issues in the retained telemetry" : "Audits appear as telemetry arrives"}</Label>}>
+          <Each of={audits()} key={issue => issue.id}>{issue => <View style={{ backgroundColor: selected() === issue().id ? c().selected : c().panel, borderRadius: 4 }}>
             <Bar><Icon name="warning" color={issue().severity === "critical" ? c().danger : issue().severity === "warning" ? c().warn : c().info} />
               <Column style={{ flex: 1, minWidth: 0 }}>
                 <Label weight={600}>{issue().title}</Label>
                 <Label subtle>{issue().summary}</Label>
               </Column>
               <Label mono size={11} subtle>{issue().metric}</Label>
-              <Tool label="Evidence" onClick={() => { select(issue().id); ws.showInspector(true); }} />
+              <Tool label="Evidence" onClick={() => { selected.set(issue().id); ws.showInspector(true); }} />
               <Tool label="Inspect" icon="chevron" onClick={() => inspect(issue())} />
             </Bar>
-          </View>}</For>
-        </Show>
+          </View>}</Each>
+        </If>
       </Section>
     </Pane>
   </PageLayout>;

@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/engine",
+    "crates/impasto-api",
     "crates/style",
     "crates/dev-protocol",
     "crates/devtools-protocol",
@@ -60,10 +61,13 @@ rolldown_common = "=1.2.13"
 thiserror = "2"
 impasto = { path = "crates/impasto" }
 engine = { path = "crates/engine" }
+impasto-api = { path = "crates/impasto-api" }
+style = { path = "crates/style" }
 devtools-protocol = { path = "crates/devtools-protocol" }
 devtools-symbols = { path = "crates/devtools-symbols" }
 raster = { path = "crates/raster" }
 javascript = { path = "crates/javascript", default-features = false }
+reactive = { path = "crates/reactive" }
 embedder = { path = "crates/embedder/common" }
 rquickjs = { package = "quickjs-jit", version = "=0.14.2", default-features = false, features = ["std", "loader", "macro", "bindgen"] }
 

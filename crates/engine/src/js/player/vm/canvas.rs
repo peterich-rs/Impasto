@@ -19,14 +19,13 @@ use crate::canvas::{
     Budget, CanvasError, CanvasErrorCode, CanvasSize, Deadline, FillRule, Gradient, LineCap,
     LineJoin, PaintEnv, Path2D, Recorder, TextAlign, TextBaseline, TextDirection,
 };
-use crate::reactive::Id;
 use crate::scene::{CanvasComposite, CanvasOp};
 use crate::tree::NodeId;
 
 use super::super::frame::elapsed_ms;
 use super::super::mutation;
-use super::super::reactive::{Cleanup, JsEval, Value as GraphValue};
 use super::{Host, Inner, exception_text, host_from_ctx, type_error};
+use javascript::runtime::extension::reactive;
 
 const PATH_NEW: usize = 256;
 const PATH_STEP: usize = 64;
@@ -66,8 +65,8 @@ struct Snap {
 struct Binding {
     generation: u32,
     node: u64,
-    paint: u64,
-    revision: u64,
+    owner: Option<reactive::Owner>,
+    revision: Option<Persistent<Value<'static>>>,
     alive: bool,
     pending: bool,
     geometry_epoch: Option<(u64, bool)>,
@@ -117,7 +116,7 @@ struct PendingError {
 struct Bump {
     index: u32,
     generation: u32,
-    revision: u64,
+    revision: Persistent<Value<'static>>,
     serial: f64,
 }
 
@@ -392,16 +391,6 @@ fn read_snap(inner: &Inner, tree: &crate::tree::Tree, binding: &Binding) -> Snap
     snap
 }
 
-fn dispose_id(inner: &Inner, raw: u64) {
-    if raw == 0 {
-        return;
-    }
-    let id = Id::from_raw(raw);
-    if inner.graph.is_live(id) {
-        inner.graph.dispose(JsEval, id);
-    }
-}
-
 fn push_error(session: &mut CanvasSession, error: PendingError) {
     if session.pending_errors.len() < MAX_PENDING {
         session.pending_errors.push(error);
@@ -510,63 +499,41 @@ fn clear_picture(host: &Host, node: u64) {
 
 fn release_binding(host: &Host, index: u32, generation: u32) {
     let inner = host.inner();
-    let taken = {
+    let (node, owner, callbacks) = {
         let mut session = inner.canvas.borrow_mut();
         let Some(binding) = binding_at_mut(&mut session, index, generation) else {
             return;
         };
-        if !binding.alive
-            && binding.paint == 0
-            && binding.revision == 0
-            && binding.draw.is_none()
-            && binding.on_error.is_none()
-        {
+        if !binding.alive {
             return;
         }
         binding.alive = false;
         binding.pending = false;
-        let node = binding.node;
-        let paint = binding.paint;
-        let revision = binding.revision;
-        binding.paint = 0;
-        binding.revision = 0;
-        binding.node = 0;
-        let draw = binding.draw.take();
-        let on_error = binding.on_error.take();
-        if !session.free.contains(&index) {
-            session.free.push(index);
-        }
-        (node, paint, revision, draw, on_error)
+        let node = std::mem::take(&mut binding.node);
+        let owner = binding.owner.take();
+        let callbacks = [
+            binding.revision.take(),
+            binding.draw.take(),
+            binding.on_error.take(),
+        ];
+        session.free.push(index);
+        (node, owner, callbacks)
     };
-    drop(taken.3);
-    drop(taken.4);
-    dispose_id(inner, taken.1);
-    dispose_id(inner, taken.2);
-    clear_picture(host, taken.0);
+    drop(callbacks);
+    if let Some(owner) = owner {
+        host.with(|ctx| {
+            if let Err(error) = reactive::dispose_owner(&ctx, owner)
+                && error.is_exception()
+            {
+                drop(ctx.catch());
+            }
+        });
+    }
+    clear_picture(host, node);
 }
 
 fn abandon_slot(inner: &Inner, index: u32) {
-    let taken = {
-        let mut session = inner.canvas.borrow_mut();
-        let Some(binding) = session.bindings.get_mut(binding_index(index)) else {
-            return;
-        };
-        binding.alive = false;
-        let paint = binding.paint;
-        let revision = binding.revision;
-        binding.paint = 0;
-        binding.revision = 0;
-        let draw = binding.draw.take();
-        let on_error = binding.on_error.take();
-        if !session.free.contains(&index) {
-            session.free.push(index);
-        }
-        (paint, revision, draw, on_error)
-    };
-    drop(taken.2);
-    drop(taken.3);
-    dispose_id(inner, taken.0);
-    dispose_id(inner, taken.1);
+    inner.canvas.borrow_mut().free.push(index);
 }
 
 struct SlotGuard<'a> {
@@ -598,8 +565,8 @@ fn allocate_slot(
             let on_error = binding.on_error.take();
             binding.generation = binding.generation.wrapping_add(1).max(1);
             binding.node = node;
-            binding.paint = 0;
-            binding.revision = 0;
+            binding.owner = None;
+            binding.revision = None;
             binding.alive = false;
             binding.pending = false;
             binding.geometry_epoch = None;
@@ -613,8 +580,8 @@ fn allocate_slot(
             session.bindings.push(Binding {
                 generation: 1,
                 node,
-                paint: 0,
-                revision: 0,
+                owner: None,
+                revision: None,
                 alive: false,
                 pending: false,
                 geometry_epoch: None,
@@ -641,9 +608,9 @@ fn plan_sync(host: &Host) -> Vec<Bump> {
     let epoch = (tree.canvas_geometry_epoch(), tree.motion_active());
     let mut planned = Vec::new();
     for (index, binding) in session.bindings.iter_mut().enumerate() {
-        if !binding.alive || binding.revision == 0 {
+        let Some(revision) = binding.revision.clone().filter(|_| binding.alive) else {
             continue;
-        }
+        };
         let first = binding.geometry_epoch.is_none();
         let before = binding.snap;
         let snap = read_snap(host.inner(), &tree, binding);
@@ -665,7 +632,7 @@ fn plan_sync(host: &Host) -> Vec<Bump> {
         planned.push(Bump {
             index,
             generation: binding.generation,
-            revision: binding.revision,
+            revision,
             serial: binding.serial + 1.0,
         });
     }
@@ -678,11 +645,10 @@ fn sync_revisions(host: &Host, ctx: &Ctx<'_>) {
         let Ok(value) = bump.serial.into_js(ctx) else {
             continue;
         };
-        let saved = GraphValue::save(ctx, host, value);
-        let _ = host
-            .inner()
-            .graph
-            .set(JsEval, Id::from_raw(bump.revision), saved);
+        let Ok(revision) = bump.revision.restore(ctx) else {
+            continue;
+        };
+        let _ = reactive::write(ctx, &revision, &value);
         let mut session = host.inner().canvas.borrow_mut();
         if let Some(binding) = binding_at_mut(&mut session, bump.index, bump.generation)
             && binding.alive
@@ -829,10 +795,13 @@ fn paint_binding(host: &Host, ctx: &Ctx<'_>, index: u32, generation: u32) {
         if !binding.alive {
             return;
         }
-        binding.revision
+        binding.revision.clone()
     };
-    if revision != 0 {
-        let _ = host.inner().graph.get(JsEval, Id::from_raw(revision));
+    if let Some(revision) = revision
+        .and_then(|v| v.restore(ctx).ok())
+        .and_then(Value::into_function)
+    {
+        let _ = reactive::read(ctx, &revision);
     }
     if host.inner().canvas.borrow().stop {
         let mut session = host.inner().canvas.borrow_mut();
@@ -889,7 +858,7 @@ fn paint_binding(host: &Host, ctx: &Ctx<'_>, index: u32, generation: u32) {
         });
         epoch
     };
-    let _ = host.inner().graph.take_paint_blocked();
+    let _ = reactive::take_paint_blocked(ctx);
     host.retarget("canvas", node);
     let started = std::time::Instant::now();
     host.inner().canvas.borrow_mut().stats.callbacks += 1;
@@ -913,7 +882,8 @@ fn paint_binding(host: &Host, ctx: &Ctx<'_>, index: u32, generation: u32) {
     })();
     drop(draw_trace);
     note_record(host, elapsed_ms(started));
-    let blocked = host.inner().canvas.borrow().blocked || host.inner().graph.take_paint_blocked();
+    let blocked =
+        host.inner().canvas.borrow().blocked || reactive::take_paint_blocked(ctx).unwrap_or(false);
     let stop = host.inner().canvas.borrow().stop;
     match called {
         Ok(value) if is_thenable(&value) => {
@@ -930,7 +900,9 @@ fn paint_binding(host: &Host, ctx: &Ctx<'_>, index: u32, generation: u32) {
         }
         Ok(_) if blocked || stop => {
             drop(take_active(host));
-            if stop {
+            if blocked {
+                queue_canvas(host, index, generation, &side_effect_error());
+            } else {
                 queue_parts(
                     host,
                     index,
@@ -986,13 +958,10 @@ pub(in crate::js::player) fn paint(host: &Host) -> CanvasStats {
         session.stats = CanvasStats::default();
         session.blocked = false;
     }
-    let _ = host.inner().graph.take_paint_blocked();
     host.with(|ctx| {
+        let _ = reactive::take_paint_blocked(&ctx);
         sync_revisions(host, &ctx);
-        host.inner().graph.run_paints(JsEval);
-        if host.inner().graph.take_cycle_exceeded() {
-            let error =
-                rquickjs::Exception::throw_range(&ctx, "reactive flush exceeded execution limit");
+        if let Err(error) = reactive::run_paints(&ctx) {
             host.stash(&ctx, error);
             host.report("canvas");
         }
@@ -1024,34 +993,30 @@ pub(in crate::js::player) fn begin_shutdown(inner: &Inner) {
 /// Drop saved callbacks and clear pictures that no owner cleanup released.
 pub(in crate::js::player) fn finish_shutdown(host: &Host) {
     let inner = host.inner();
-    let (parked, nodes, saved) = {
+    let (parked, bindings) = {
         let mut session = inner.canvas.borrow_mut();
         let parked = std::mem::take(&mut session.parked);
         session.pending_errors.clear();
-        let mut nodes = Vec::new();
-        let mut saved = Vec::new();
-        for binding in &mut session.bindings {
-            if binding.alive {
-                nodes.push(binding.node);
-            }
-            binding.alive = false;
-            binding.paint = 0;
-            binding.revision = 0;
-            binding.node = 0;
-            if let Some(draw) = binding.draw.take() {
-                saved.push(draw);
-            }
-            if let Some(on_error) = binding.on_error.take() {
-                saved.push(on_error);
-            }
-        }
-        session.free.clear();
-        (parked, nodes, saved)
+        let bindings = session
+            .bindings
+            .iter()
+            .enumerate()
+            .filter_map(|(index, binding)| {
+                binding
+                    .alive
+                    .then(|| {
+                        u32::try_from(index)
+                            .ok()
+                            .map(|index| (index, binding.generation))
+                    })
+                    .flatten()
+            })
+            .collect::<Vec<_>>();
+        (parked, bindings)
     };
     drop(parked);
-    drop(saved);
-    for node in nodes {
-        clear_picture(host, node);
+    for (index, generation) in bindings {
+        release_binding(host, index, generation);
     }
 }
 
@@ -1200,7 +1165,7 @@ pub(super) fn side_effect(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
 }
 
 pub(super) fn check_side_effect(host: &Host, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
-    if !host.inner().graph.is_painting() {
+    if !reactive::is_painting(ctx)? {
         return Ok(());
     }
     host.inner().canvas.borrow_mut().blocked = true;
@@ -1223,7 +1188,7 @@ pub(super) fn install_exports<'js>(ctx: &Ctx<'js>, core: &Object<'js>) -> rquick
     core.set("bindCanvas", function)
 }
 
-fn bind_canvas<'js>(
+pub(super) fn bind_canvas<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
     args: &[Value<'js>],
@@ -1238,7 +1203,7 @@ fn bind_canvas<'js>(
             ),
         ));
     }
-    if host.inner().graph.is_painting() {
+    if reactive::is_painting(ctx)? {
         host.inner().canvas.borrow_mut().blocked = true;
         return Err(raise(ctx, &side_effect_error()));
     }
@@ -1284,37 +1249,26 @@ fn bind_canvas<'js>(
             Ok(())
         },
     )?;
-    let cleanup_fn = Function::new(
-        ctx.clone(),
-        move |ctx: Ctx<'_>, _: Rest<Value<'_>>| -> rquickjs::Result<()> {
-            let host = host_from_ctx(&ctx)?;
-            host.with_current(&ctx, || release_binding(&host, index, generation));
-            Ok(())
-        },
-    )?;
     let draw_saved = Persistent::save(ctx, draw);
     let error_saved = on_error.map(|value| Persistent::save(ctx, value));
-    let zero = 0.0_f64.into_js(ctx)?;
-    let revision = host
-        .inner()
-        .graph
-        .create_signal(GraphValue::save(ctx, host, zero));
-    let paint =
-        host.inner()
-            .graph
-            .create_paint_effect(GraphValue::save(ctx, host, paint_fn.into_value()));
-    host.inner()
-        .graph
-        .on_cleanup(Cleanup::Script(GraphValue::save(
-            ctx,
-            host,
-            cleanup_fn.into_value(),
-        )));
+    let revision = reactive::signal(ctx, &0.0_f64.into_js(ctx)?)?;
+    let parent = reactive::owner_handle(ctx)?;
+    let (owner, result) = reactive::with_root(ctx, || reactive::paint_effect(ctx, &paint_fn))?;
+    result?;
+    if let (Some(owner), Some(parent)) = (owner, parent) {
+        let cleanup = Function::new(ctx.clone(), move |ctx: Ctx<'_>| {
+            let host = host_from_ctx(&ctx)?;
+            host.with_current(&ctx, || release_binding(&host, index, generation));
+            Ok::<_, rquickjs::Error>(())
+        })?;
+        reactive::with_owner(ctx, parent, || reactive::on_cleanup(ctx, &cleanup))??;
+        reactive::dispose_with(ctx, owner, parent)?;
+    }
     {
         let mut session = host.inner().canvas.borrow_mut();
         let binding = &mut session.bindings[binding_index(index)];
-        binding.revision = revision.to_raw();
-        binding.paint = paint.to_raw();
+        binding.revision = Some(Persistent::save(ctx, revision));
+        binding.owner = owner;
         binding.draw = Some(draw_saved);
         binding.on_error = error_saved;
     }
@@ -1384,24 +1338,63 @@ impl DrawContext {
         outcome.map_err(|error| raise(ctx, &error))
     }
 
-    fn batch(
+    fn batch<'js>(
         &self,
-        ctx: &Ctx<'_>,
-        array: &TypedArray<'_, f64>,
+        ctx: &Ctx<'js>,
+        array: &TypedArray<'js, f64>,
         api: &'static str,
         edit: impl FnOnce(&mut Recorder<'_>, &[f64]) -> Result<(), CanvasError>,
     ) -> rquickjs::Result<()> {
+        self.view(ctx, |_| ())?;
+        let view =
+            match javascript::runtime::extension::fixed_byte_view(ctx, array.as_value().clone()) {
+                Ok(view) => view,
+                Err(error) => {
+                    if error.is_exception() {
+                        let exception = ctx.catch();
+                        if javascript::runtime::extension::is_uncatchable_error(&exception) {
+                            return Err(ctx.throw(exception));
+                        }
+                    }
+                    return Err(raise(
+                        ctx,
+                        &CanvasError::argument(api, "detached coordinate buffer"),
+                    ));
+                }
+            };
         self.edit(ctx, |active| {
-            let raw = array
+            let raw = view
                 .as_raw()
                 .ok_or_else(|| CanvasError::argument(api, "detached coordinate buffer"))?;
-            #[allow(unsafe_code, reason = "synchronous read from a native Float64Array")]
-            // SAFETY: QuickJS provides the typed and aligned memory for `array`.
-            // The draw recorder is pure Rust and does not call back into QuickJS.
-            let values = unsafe {
-                std::slice::from_raw_parts(raw.cast::<f64>().as_ptr(), raw.len() / size_of::<f64>())
-            };
-            edit(&mut active.recorder, values)
+            let count = raw.len() / size_of::<f64>();
+            if count == 0 {
+                return edit(&mut active.recorder, &[]);
+            }
+            let aligned_ptr = raw.cast::<f64>().as_ptr();
+            if aligned_ptr.is_aligned() {
+                #[allow(
+                    unsafe_code,
+                    reason = "synchronous read from an aligned native Float64Array view"
+                )]
+                // SAFETY: `view` is a fixed-range byte view over a live non-shared buffer,
+                // `aligned_ptr` is aligned for `f64`, and no JS runs while `edit` borrows it.
+                let values = unsafe { std::slice::from_raw_parts(aligned_ptr, count) };
+                return edit(&mut active.recorder, values);
+            }
+            #[allow(
+                unsafe_code,
+                reason = "synchronous byte copy from an unaligned Float64Array view"
+            )]
+            // SAFETY: `view` is a live byte view and no JS runs while decoding coordinates.
+            let bytes = unsafe { view.as_bytes() }
+                .ok_or_else(|| CanvasError::argument(api, "detached coordinate buffer"))?;
+            let (chunks, _) = bytes.as_chunks::<{ size_of::<f64>() }>();
+            let values = chunks
+                .iter()
+                .copied()
+                .map(f64::from_ne_bytes)
+                .collect::<Vec<_>>();
+            edit(&mut active.recorder, &values)
         })
     }
 
@@ -2694,7 +2687,7 @@ impl Controller {
             return Ok(());
         }
         let host = host_from_ctx(&ctx)?;
-        if host.inner().graph.is_painting() {
+        if reactive::is_painting(&ctx)? {
             host.inner().canvas.borrow_mut().blocked = true;
             return Err(raise(&ctx, &side_effect_error()));
         }
@@ -2779,7 +2772,7 @@ impl Controller {
             return Ok(());
         }
         let host = host_from_ctx(&ctx)?;
-        if host.inner().graph.is_painting() {
+        if reactive::is_painting(&ctx)? {
             host.inner().canvas.borrow_mut().blocked = true;
             return Err(raise(&ctx, &side_effect_error()));
         }

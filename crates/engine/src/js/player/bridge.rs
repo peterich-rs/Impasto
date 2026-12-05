@@ -4,25 +4,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::motion::Spring;
-use crate::session::{ImeState, utf16_len};
-use crate::tree::{FocusDirection, NodeId, Rect};
+use crate::tree::NodeId;
 
 use super::{Host, Inner, dispatch_gestures};
 
-pub(super) fn focus_step(host: &Host, direction: FocusDirection) -> bool {
-    let gestures = host.inner().tree.borrow_mut().focus_step(direction);
-    dispatch_gestures(host, gestures).is_ok()
-}
-
 pub(super) fn focus_node(host: &Host, node: NodeId) -> bool {
     let Ok(gestures) = host.inner().tree.borrow_mut().focus(node) else {
-        return false;
-    };
-    dispatch_gestures(host, gestures).is_ok()
-}
-
-pub(super) fn push_focus_scope(host: &Host, node: NodeId) -> bool {
-    let Ok(gestures) = host.inner().tree.borrow_mut().push_focus_scope(node) else {
         return false;
     };
     dispatch_gestures(host, gestures).is_ok()
@@ -173,99 +160,8 @@ pub(super) fn startup_font(name: &str) -> bool {
     name == "Sans" || name == "SansCJK"
 }
 
-pub(super) fn set_ime_text(inner: &Inner, text: &str) {
-    let mut ime = inner.ime.borrow_mut();
-    let mut state = ImeState::at_end(text);
-    state.client = ime.state.client;
-    state.ack = ime.state.ack;
-    state.node = ime.state.node;
-    state.autofill = ime.state.autofill;
-    ime.state = state;
-    ime.dirty = true;
-}
-
 pub(super) fn hide_ime(inner: &Inner) {
     let mut ime = inner.ime.borrow_mut();
     ime.shown = false;
     ime.dirty = true;
-}
-
-pub(super) fn set_ime_state(
-    inner: &Inner,
-    text: &str,
-    (start, end): (u32, u32),
-    (comp_start, comp_end): (i32, i32),
-    caret: Rect,
-) -> bool {
-    let mut ime = inner.ime.borrow_mut();
-    let text_len = utf16_len(text);
-    let selection = start.min(end)..start.max(end);
-    if selection.end > text_len {
-        return false;
-    }
-    let composing = if let Ok(start) = u32::try_from(comp_start) {
-        let Ok(end) = u32::try_from(comp_end) else {
-            return false;
-        };
-        if start > end || end > text_len {
-            return false;
-        }
-        Some(start..end)
-    } else {
-        None
-    };
-    ime.shown = true;
-    ime.dirty = true;
-    ime.state = ImeState {
-        text: text.to_owned(),
-        selection,
-        composing,
-        caret,
-        client: ime.state.client,
-        ack: ime.state.ack,
-        node: ime.state.node,
-        autofill: ime.state.autofill,
-        action: ime.state.action,
-        keyboard: ime.state.keyboard,
-        options: ime.state.options,
-    };
-    true
-}
-
-pub(super) fn tri_state(value: i32) -> Option<bool> {
-    match value {
-        0 => Some(false),
-        1 => Some(true),
-        _ => None,
-    }
-}
-
-pub(super) fn role_of(role: i32) -> Option<crate::semantics::SemanticsRole> {
-    Some(match role {
-        1 => crate::semantics::SemanticsRole::Button,
-        2 => crate::semantics::SemanticsRole::Text,
-        3 => crate::semantics::SemanticsRole::Image,
-        4 => crate::semantics::SemanticsRole::Scroll,
-        5 => crate::semantics::SemanticsRole::Switch,
-        6 => crate::semantics::SemanticsRole::TextField,
-        7 => crate::semantics::SemanticsRole::SearchField,
-        8 => crate::semantics::SemanticsRole::TextArea,
-        9 => crate::semantics::SemanticsRole::TabList,
-        10 => crate::semantics::SemanticsRole::Tab,
-        11 => crate::semantics::SemanticsRole::TabPanel,
-        12 => crate::semantics::SemanticsRole::CheckBox,
-        13 => crate::semantics::SemanticsRole::Radio,
-        14 => crate::semantics::SemanticsRole::RadioGroup,
-        15 => crate::semantics::SemanticsRole::Slider,
-        16 => crate::semantics::SemanticsRole::ListBox,
-        17 => crate::semantics::SemanticsRole::Option,
-        18 => crate::semantics::SemanticsRole::Tree,
-        19 => crate::semantics::SemanticsRole::TreeItem,
-        20 => crate::semantics::SemanticsRole::Table,
-        21 => crate::semantics::SemanticsRole::ComboBox,
-        22 => crate::semantics::SemanticsRole::Menu,
-        23 => crate::semantics::SemanticsRole::MenuItem,
-        24 => crate::semantics::SemanticsRole::Separator,
-        _ => return None,
-    })
 }

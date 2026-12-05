@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use engine::scene::shader::{MAX_SHADER_SOURCE_BYTES, MAX_SHADER_UNIFORM_BYTES};
+use impasto_api::{MAX_SHADER_SOURCE_BYTES, MAX_SHADER_UNIFORM_BYTES};
 use serde_json::json;
 use shader::UniformField;
 

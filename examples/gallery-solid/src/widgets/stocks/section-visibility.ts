@@ -1,8 +1,5 @@
-import { createSignal, onCleanup } from "solid-js";
-import { onLayout, scene, type NodeHandle } from "@impasto/solid-renderer";
-import { createScrollController, useScrollThreshold } from "@impasto/solid-ui";
+import { signal, cleanup, effect, onLayout, type Node, createScrollController } from "impasto";
 
-// Refresh a section slightly before it enters the viewport.
 const margin = 48;
 
 export function trackStockSections() {
@@ -10,34 +7,31 @@ export function trackStockSections() {
   return {
     controller,
     section() {
-      let node: NodeHandle | null = null;
-      const [bounds, setBounds] = createSignal<{ enter: number; exit: number } | null>(null);
-      onCleanup(onLayout(() => {
+      let node: Node | null = null;
+      const bounds = signal<{ enter: number; exit: number } | null>(null);
+      const entered = signal(true);
+      const exited = signal(false);
+      cleanup(onLayout(() => {
         const viewport = controller.node();
-        if (node === null || viewport === 0) return;
-        const view = scene.rect(viewport);
-        const box = scene.rect(node);
-        const top = box.y - view.y;
-        const enter = Math.max(0, top - view.h - margin);
-        const exit = top + box.h + margin;
-        setBounds((previous) =>
+        if (!node || !viewport) return;
+        const view = viewport.sceneRect();
+        const box = node.sceneRect();
+        if (!view || !box) return;
+        const top = Math.round(box.y - view.y + controller.offset().y);
+        const enter = Math.max(0, top - view.height - margin);
+        const exit = top + Math.round(box.height) + margin;
+        bounds.update(previous =>
           previous?.enter === enter && previous.exit === exit ? previous : { enter, exit });
       }));
-      const entered = useScrollThreshold(controller, {
-        get enabled() { return bounds() !== null; },
-        get value() { return bounds()?.enter ?? 0; },
-      });
-      const exited = useScrollThreshold(controller, {
-        from: "start",
-        get enabled() { return bounds() !== null; },
-        get value() { return bounds()?.exit ?? 0; },
+      effect(() => {
+        const next = bounds();
+        if (!next) return;
+        cleanup(controller.onThreshold({ value: next.enter }, entered.set));
+        cleanup(controller.onThreshold({ value: next.exit }, exited.set));
       });
       return {
         visible: () => bounds() === null || (entered() && !exited()),
-        ref(next: NodeHandle | null) {
-          node = next;
-          setBounds(null);
-        },
+        ref(next: Node) { node = next; bounds.set(null); },
       };
     },
   };

@@ -496,13 +496,13 @@ fn hiding_and_removing_a_scroller_end_its_locked_drag() -> Result<(), crate::Err
         })
     };
     assert!(drag(&mut tree, 1, 0.0).contains(&Gesture::DragBegin(scroll)));
-    tree.set_class(scroll, "hidden")?;
+    tree.set_class_str(scroll, "hidden")?;
     tree.layout()?;
     assert_eq!(
         tree.take_style_gestures(),
         vec![Gesture::DragEnd(scroll, 0.0, 0.0)]
     );
-    tree.set_class(scroll, "")?;
+    tree.set_class_str(scroll, "")?;
     tree.layout()?;
     assert!(drag(&mut tree, 2, 40.0).contains(&Gesture::DragBegin(scroll)));
     assert_eq!(
@@ -521,7 +521,7 @@ fn a_locked_scroll_does_not_resolve_hover_or_active_styles() -> Result<(), crate
     tree.set_fill(root)?;
     let scroll = tree.scroll()?;
     let region = tree.pointer_region()?;
-    tree.set_class(region, "hover:bg-[#ff0000] active:bg-[#0000ff]")?;
+    tree.set_class_str(region, "hover:bg-[#ff0000] active:bg-[#0000ff]")?;
     let content = tree.sized(100.0, 400.0)?;
     tree.add_child(region, content)?;
     tree.add_child(scroll, region)?;

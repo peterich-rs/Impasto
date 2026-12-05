@@ -239,7 +239,7 @@ impl RuntimeBuilder {
             instance,
             generation: self.generation,
         };
-        let mut runtime = Runtime {
+        let runtime = Runtime {
             state: Box::new(State {
                 vm,
                 key,
@@ -274,8 +274,7 @@ impl RuntimeBuilder {
                 )),
             }),
         };
-        // SAFETY: state is boxed and outlives all registered JavaScript functions.
-        unsafe { Vm::arm(&mut runtime.state.vm) };
+        runtime.state.vm.arm();
         let state = &runtime.state;
         let _budget = state.vm.budget("eval");
         state.vm.with(|ctx| {

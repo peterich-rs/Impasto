@@ -317,14 +317,15 @@ impl Brush {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PackedGradient {
     pub kind: u32,
-    /// Linear: start xy, end xy. Radial: center xy, radius, start radius.
-    /// Sweep: center xy, start angle, end angle.
+    /// Linear: start xy, end xy. Radial: center xy, rx, ry.
+    /// Conical: start xy, end xy. Sweep: center xy, start angle, end angle.
     pub a: [f32; 4],
     pub radial_radii: [f32; 2],
     /// Stop pairs: premultiplied color, `(offset, 0, 0, 0)`.
     pub stops: Vec<[f32; 4]>,
 }
 
+pub const GRADIENT_REPEATING: u32 = 8;
 pub const INLINE_LINEAR_GRADIENT: u32 = 4;
 
 impl PackedGradient {
@@ -339,7 +340,7 @@ impl PackedGradient {
 
     pub fn geometry_at(&self, [x, y]: [f32; 2]) -> [f32; 4] {
         let [left, top, right, bottom] = self.a;
-        if matches!(self.kind, 0 | 3) {
+        if matches!(self.kind & 7, 0 | 3) {
             [left + x, top + y, right + x, bottom + y]
         } else {
             [left + x, top + y, right, bottom]
@@ -367,7 +368,7 @@ pub fn pack_gradient(
     h: f32,
     alpha: u8,
 ) -> Option<PackedGradient> {
-    let (kind, a, stops) = match gradient {
+    let (kind, a, radial_radii, stops) = match gradient {
         Gradient::Linear { start, end, stops } => (
             0,
             [
@@ -376,17 +377,35 @@ pub fn pack_gradient(
                 x + end[0] * w,
                 y + end[1] * h,
             ],
+            [0.0; 2],
             stops,
         ),
         Gradient::Radial {
             center,
-            radius,
+            radii,
+            repeat,
             stops,
-        } => (
-            1,
-            [x + center[0] * w, y + center[1] * h, radius * w.min(h), 0.0],
-            stops,
-        ),
+        } => {
+            let (kind, repeat_params) = match repeat {
+                Some([first, period])
+                    if first.is_finite() && period.is_finite() && *period > 0.0 =>
+                {
+                    (1 | GRADIENT_REPEATING, [*first, *period])
+                }
+                _ => (1, [0.0; 2]),
+            };
+            (
+                kind,
+                [
+                    x + center[0] * w,
+                    y + center[1] * h,
+                    radii[0] * w,
+                    radii[1] * h,
+                ],
+                repeat_params,
+                stops,
+            )
+        }
         Gradient::Sweep {
             center,
             start_angle_rad,
@@ -400,13 +419,14 @@ pub fn pack_gradient(
                 *start_angle_rad,
                 *end_angle_rad,
             ],
+            [0.0; 2],
             stops,
         ),
     };
     Some(PackedGradient::new(
         kind,
         a,
-        [0.0; 2],
+        radial_radii,
         pack_stops(stops, alpha)?,
     ))
 }

@@ -1,7 +1,6 @@
-import { For, Show, createMemo, createSignal, onCleanup } from "solid-js";
-import { onLayout, scene } from "@impasto/solid-renderer";
-import { Canvas, Column, Pressable, Role, Row, View, VirtualList, createVirtualListController } from "@impasto/solid-ui";
-import { usePageActive, type Router } from "@impasto/solid-router";
+import { computed, signal, cleanup, onLayout, Canvas, View, windowMetrics, createScrollController, List } from "impasto";
+import { Column, Pressable, Role, Row } from "../ui/index.tsx";
+import { usePageActive, type Router } from "../ui/router.tsx";
 import { fmtPrice, fmtSigned } from "../format.ts";
 import { loc } from "../copy.ts";
 import { marketOpen, minute, sectorOf, sectors } from "../engine/analytics.ts";
@@ -14,24 +13,7 @@ import { dot, stroke } from "../widgets/stocks/chart.tsx";
 import { Action, change, ClockButton, clock, code, colors, filling, Label, PriceTag, Rule, sectorLabel, Segments, sign, tone } from "../widgets/stocks/ui.tsx";
 import { Glyph, Icon } from "../widgets/stocks/icons.tsx";
 
-type StockView = typeof import("./stock.tsx").StockView;
-
-function InlineStock(props: Parameters<StockView>[0]) {
-  const [view, setView] = createSignal<StockView>();
-  const [fault, setFault] = createSignal<{ error: unknown }>();
-  let mounted = true;
-  onCleanup(() => { mounted = false; });
-  void import("./stock.tsx").then(
-    ({ StockView }) => { if (mounted) setView(() => StockView); },
-    error => { if (mounted) setFault({ error }); },
-  );
-  return () => {
-    const failed = fault();
-    if (failed) throw failed.error;
-    const StockView = view();
-    return StockView ? <StockView {...props} /> : 0;
-  };
-}
+import { StockView } from "./stock.tsx";
 
 const filters = ["all", "gainers", "losers", "active"] as const;
 type Filter = typeof filters[number];
@@ -64,12 +46,12 @@ function marketSummary(engine: QuoteEngine, instruments: readonly Instrument[]) 
 }
 
 function BoardHeader(props: { time: number; summary: ReturnType<typeof marketSummary>; count: number; router: Router; selected: Filter; onSelect: (value: Filter) => void; onSearch: () => void }) {
-  const [expanded, setExpanded] = createSignal(false);
+  const expanded = signal(false);
   const scale = () => Math.max(0.5, ...props.summary.groups.map((value) => Math.abs(value ?? 0))) * 1.1;
   const width = (value: number) => `${value * 100 / Math.max(1, props.count)}%` as const;
   return <Column style={{ gap: 8, padding: 12, flexShrink: 0 }}>
     <Row style={{ gap: 8, alignItems: "center" }}>
-      <Pressable role={Role.Button} onClick={() => setExpanded((value) => !value)}
+      <Pressable role={Role.Button} onClick={() => expanded.update((value) => !value)}
         accessibilityLabel={loc("展开综合指数", "Toggle composite breadth")}
         style={{ flex: 1, minWidth: 0, minHeight: 34, gap: 7, alignItems: "center", flexDirection: "row" }}>
         <Label size={12} color={colors.dim}>{loc("综合指数", "Composite")}</Label>
@@ -80,7 +62,7 @@ function BoardHeader(props: { time: number; summary: ReturnType<typeof marketSum
       <Label size={11} color={colors.faint}>{clock(props.time)}</Label>
       <ClockButton />
     </Row>
-    <Show when={expanded()}>
+    <If when={expanded()}>
       <Column style={{ gap: 8, paddingBottom: 6 }}>
         <Row style={{ height: 6, borderRadius: 3, overflow: "hidden" }}>
           <View style={{ height: 6, width: width(props.summary.up), backgroundColor: tone(1) }} />
@@ -92,11 +74,11 @@ function BoardHeader(props: { time: number; summary: ReturnType<typeof marketSum
           <Label size={12} color={colors.faint}>{loc(`${props.summary.flat} 平 · ${props.count} 只`, `${props.summary.flat} flat · ${props.count} issues`)}</Label>
           <Label size={12} color={tone(-1)}>{loc(`${props.summary.down} 下跌`, `${props.summary.down} down`)}</Label>
         </Row>
-        <For each={sectors}>{(sector, index) => {
+        <Each of={sectors}>{(sector, index) => {
           const value = () => props.summary.groups[index()];
           const bar = (positive: boolean) => `${value() !== undefined && (value()! > 0) === positive ? Math.abs(value()!) * 100 / scale() : 0}%` as const;
           return <Row style={{ height: 18, gap: 8, alignItems: "center" }}>
-            <Label size={12} color={colors.dim} style={{ width: 80 }}>{sectorLabel(sector)}</Label>
+            <Label size={12} color={colors.dim} style={{ width: 80 }}>{sectorLabel(sector())}</Label>
             <Row style={{ flex: 1, gap: 1, alignItems: "center" }}>
               <View style={{ flex: 1, alignItems: "end" }}><View style={{ width: bar(false), height: 7, borderRadius: 2, backgroundColor: tone(-1) }} /></View>
               <View style={{ width: 1, height: 13, backgroundColor: colors.line }} />
@@ -104,9 +86,9 @@ function BoardHeader(props: { time: number; summary: ReturnType<typeof marketSum
             </Row>
             <Label size={12} color={tone(value() ?? 0)} style={{ width: 54, textAlign: "right" }}>{value() === undefined ? "—" : `${sign(value()!)}%`}</Label>
           </Row>;
-        }}</For>
+        }}</Each>
       </Column>
-    </Show>
+    </If>
     <Row style={{ gap: 5, alignItems: "center", justifyContent: "space-between" }}>
       <Segments options={filters} selected={props.selected} label={filterLabel} onSelect={props.onSelect}
         count={(filter) => filter === "all" ? props.count : filter === "gainers" ? props.summary.up : filter === "losers" ? props.summary.down : undefined} />
@@ -161,25 +143,22 @@ function Spark(props: { prices: readonly number[]; color: string }) {
  * identity, spark, price badge. Lower band: change and percent on one line.
  */
 function StockRow(props: { instrument: Instrument; engine: QuoteEngine; revision: number; selected: boolean; onClick: () => void; saved?: boolean; onSave?: () => void }) {
-  const quote = createMemo<Pick<Quote, "last" | "prevClose">>((previous) => {
+  const quote = computed<Pick<Quote, "last" | "prevClose">>(() => {
     props.revision;
     const { last, prevClose } = props.engine.quote(props.instrument.symbol);
-    return previous?.last === last && previous.prevClose === prevClose
-      ? previous : { last, prevClose };
-  });
-  const prices = createMemo((previous?: readonly number[]) => {
+    return { last, prevClose };
+  }, { equals: (a, b) => a.last === b.last && a.prevClose === b.prevClose });
+  const prices = computed(() => {
     props.revision;
-    const next = downsampleTicks(props.engine.ring(props.instrument.symbol), 24);
-    return previous?.length === next.length && next.every((price, index) => price === previous[index])
-      ? previous : next;
-  });
-  const percent = createMemo(() => change(quote()));
-  const color = createMemo(() => tone(percent()));
+    return downsampleTicks(props.engine.ring(props.instrument.symbol), 24);
+  }, { equals: sameItems });
+  const percent = computed(() => change(quote()));
+  const color = computed(() => tone(percent()));
   return <Column style={{ height: 72, gap: 0 }}>
     <Pressable role={Role.Button} onClick={props.onClick} accessibilityLabel={`${code(props.instrument.symbol)} ${props.instrument.name}`}
       style={{ flex: 1, minHeight: 0, paddingLeft: 14, paddingRight: 14, paddingTop: 10, flexDirection: "column", gap: 4,
         backgroundColor: props.selected ? colors.raised : colors.bg }}>
-      <Show when={props.selected}><View style={{ position: "absolute", left: 0, top: 12, bottom: 12, width: 3, borderRadius: 2, backgroundColor: colors.lime }} /></Show>
+      <If when={props.selected}><View style={{ position: "absolute", left: 0, top: 12, bottom: 12, width: 3, borderRadius: 2, backgroundColor: colors.lime }} /></If>
       <Row style={{ flex: 1, minHeight: 0, minWidth: 0, gap: 8, alignItems: "center" }}>
         <Column style={{ flex: 1, minWidth: 96, gap: 3 }}>
           <Row style={{ gap: 6, alignItems: "baseline", minWidth: 0 }}>
@@ -191,8 +170,8 @@ function StockRow(props: { instrument: Instrument; engine: QuoteEngine; revision
             <Label size={12} color={color()}>{`${sign(percent())}%`}</Label>
           </Row>
         </Column>
-        <Show when={props.onSave}><Glyph name={props.saved ? "starFilled" : "star"} title={props.saved ? loc("移出自选", "Remove from watchlist") : loc("加入自选", "Add to watchlist")}
-          onClick={props.onSave!} size={18} color={props.saved ? colors.amber : colors.faint} compact style={{ backgroundColor: "#00000000" }} /></Show>
+        <If when={props.onSave}><Glyph name={props.saved ? "starFilled" : "star"} title={props.saved ? loc("移出自选", "Remove from watchlist") : loc("加入自选", "Add to watchlist")}
+          onClick={props.onSave!} size={18} color={props.saved ? colors.amber : colors.faint} compact style={{ backgroundColor: "#00000000" }} /></If>
         <Spark prices={prices()} color={color()} />
         <PriceTag value={fmtPrice(quote().last)} change={percent()} />
       </Row>
@@ -216,7 +195,7 @@ export function WatchlistPage(props: BoardProps) {
   const bySymbol = new Map(engine.instruments()
     .filter((instrument) => !instrument.index)
     .map((instrument) => [instrument.symbol, instrument]));
-  const instruments = createMemo(() => watchlistSig().flatMap((symbol) => {
+  const instruments = computed(() => watchlistSig().flatMap((symbol) => {
     const instrument = bySymbol.get(symbol);
     return instrument ? [instrument] : [];
   }));
@@ -225,17 +204,17 @@ export function WatchlistPage(props: BoardProps) {
 
 function QuoteBoard(props: BoardProps & { engine: QuoteEngine; instruments: () => readonly Instrument[]; scrollKey: string; savable?: boolean }) {
   const instruments = () => props.instruments();
-  const [width, setWidth] = createSignal(scene.metrics().width);
-  onCleanup(onLayout(() => setWidth(scene.metrics().width)));
-  const [filter, setFilter] = createSignal<Filter>("all");
-  const [selected, setSelected] = createSignal<string | null>(null);
-  const controller = createVirtualListController();
+  const width = signal(windowMetrics().width);
+  cleanup(onLayout(() => width.set(windowMetrics().width)));
+  const filter = signal<Filter>("all");
+  const selected = signal<string | null>(null);
+  const controller = createScrollController();
   const wide = () => width() >= 800;
   const split = () => width() >= 1240;
   const revision = useMarketPulse(usePageActive());
-  const time = createMemo(() => { revision(); return engineTime(props.engine); });
-  const summary = createMemo(() => { revision(); return marketSummary(props.engine, instruments()); });
-  const items = createMemo<readonly Instrument[]>((previous) => {
+  const time = computed(() => { revision(); return engineTime(props.engine); });
+  const summary = computed(() => { revision(); return marketSummary(props.engine, instruments()); });
+  const items = computed<readonly Instrument[]>(() => {
     const source = instruments();
     const choice = filter();
     if (choice === "all") return source;
@@ -245,44 +224,43 @@ function QuoteBoard(props: BoardProps & { engine: QuoteEngine; instruments: () =
     const ranked = choice === "active" ? [...source].sort((a, b) => turnover(b) - turnover(a)).slice(0, 10)
       : source.filter((instrument) => choice === "gainers" ? percent(instrument) > 0 : percent(instrument) < 0)
         .sort((a, b) => choice === "gainers" ? percent(b) - percent(a) : percent(a) - percent(b));
-    return previous && previous.length === ranked.length && ranked.every((item, index) => item === previous[index]) ? previous : ranked;
-  });
-  const current = () => (selected() ?? instruments()[0]?.symbol ?? "") as string;
+    return ranked;
+  }, { equals: sameItems });
+  const current = () => selected() ?? instruments()[0]?.symbol ?? "";
   return <Row style={[filling, { backgroundColor: colors.bg }]}>
     <Column style={[filling, wide() ? { flex: 0, width: "28%", minWidth: 280, maxWidth: 380 } : { width: "100%" }]}>
       <BoardHeader time={time()} summary={summary()} count={instruments().length} router={props.router} selected={filter()}
         onSearch={() => void props.router.push("/search")}
-        onSelect={(value) => { if (filter() !== value) { setFilter(value); controller.scroll.scrollTo(0, 0); } }} />
+        onSelect={(value) => { if (filter() !== value) { filter.set(value); controller.scrollTo(0, 0); } }} />
       <Rule />
-      <VirtualList items={items()} itemKey={(instrument) => instrument.symbol} controller={controller} estimatedItemSize={72} overscan={8}
-        restoreKey={props.scrollKey}
-        style={filling} empty={() => <Column style={{ gap: 12, padding: 24, alignItems: "center" }}>
+      <List items={items()} key={(instrument) => instrument.symbol} controller={controller} estimatedItemHeight={72} overscan={8}
+        style={filling} empty={ <Column style={{ gap: 12, padding: 24, alignItems: "center" }}>
           <Label color={colors.dim} style={{ textAlign: "center" }}>{props.empty}</Label>
-          <Show when={props.onEmpty}><Action label={props.emptyAction ?? loc("去搜索", "Search")} onClick={props.onEmpty!} primary /></Show>
+          <If when={props.onEmpty}><Action label={props.emptyAction ?? loc("去搜索", "Search")} onClick={props.onEmpty!} primary /></If>
         </Column>}
-        recycle={{
-          typeOf: () => "stock",
-          poolSize: 16,
-          render: (instrument) => {
+        renderItem={(instrument) => {
             return <StockRow instrument={instrument()} engine={props.engine} revision={revision()}
               selected={wide() && current() === instrument().symbol}
               saved={props.savable && inWatchlist(instrument().symbol)}
               onSave={props.savable ? () => toggleWatch(instrument().symbol) : undefined}
               onClick={() => {
                 const symbol = instrument().symbol;
-                setSelected(symbol);
+                selected.set(symbol);
                 if (!wide()) void props.router.push(`/stock/${symbol}`);
               }} />;
-          },
         }} />
       {/* The route capsule floats over this strip; keep the last row clear of it. */}
-      <Show when={!wide()}><View style={{ height: 96, flexShrink: 0 }} /></Show>
+      <If when={!wide()}><View style={{ height: 96, flexShrink: 0 }} /></If>
     </Column>
-    <Show when={wide()}>
+    <If when={wide()}>
       <Rule vertical />
-      <InlineStock engine={props.engine} symbol={current()} wide split={split()} />
-    </Show>
+      <StockView engine={props.engine} symbol={current()} wide split={split()} />
+    </If>
   </Row>;
+}
+
+function sameItems<T>(a: readonly T[], b: readonly T[]): boolean {
+  return a.length === b.length && a.every((item, index) => item === b[index]);
 }
 
 function engineTime(engine: QuoteEngine): number {

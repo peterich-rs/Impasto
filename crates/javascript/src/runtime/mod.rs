@@ -42,8 +42,14 @@ pub use scheduler::{DrivePolicy, RuntimeLimits};
 /// QuickJS capabilities available to trusted native extensions.
 pub mod extension {
     pub use super::quickjs::binder::{ModuleBindings, declare_host_module};
-    pub use super::quickjs::buffer::array_buffer;
-    pub use super::quickjs::{Budget, JobStop, Timer, exception_text, poll_timer};
+    pub use super::quickjs::buffer::{
+        array_buffer, copy_buffer_or_typed_array, copy_buffer_or_typed_array_bounded,
+        fixed_byte_view,
+    };
+    pub use super::quickjs::reactive_api as reactive;
+    pub use super::quickjs::{
+        Budget, JobStop, Timer, exception_text, is_uncatchable_error, poll_timer,
+    };
     pub use crate::compiler::bytecode::is_module;
     pub use crate::standard::install_web;
 }
@@ -332,7 +338,8 @@ impl Runtime {
             let mut options = rquickjs::context::EvalOptions::default();
             options.filename = Some(name.to_owned());
             ctx.eval_with_options::<(), _>(source, options)
-                .map_err(|error| state.script_error(&ctx, error))
+                .map_err(|error| state.script_error(&ctx, error))?;
+            state.check_heap()
         })
     }
 
@@ -349,12 +356,9 @@ impl Runtime {
         }
         let _budget = self.state.vm.budget("eval");
         let entry = TrustedBytecode::from_compiled(compiled);
-        self.state.vm.with(|ctx| {
-            entry
-                .load(&ctx)
-                .map(|_| ())
-                .map_err(|error| JsError::new(ErrorKind::Script, error.to_string()))
-        })
+        self.load_trusted(entry)
+            .map(|_| ())
+            .map_err(|error| JsError::new(ErrorKind::Script, error.to_string()))
     }
 
     pub fn start_module(&mut self, name: &str) -> Result<ModuleTicket, JsError> {
@@ -380,6 +384,7 @@ impl Runtime {
                 diagnostic.module = Some(name.to_owned());
                 diagnostic
             })?;
+            state.check_heap()?;
             Ok(Persistent::save(&ctx, promise.into_value()))
         })?;
         Ok(self.track_module(id, saved, name))
@@ -423,8 +428,16 @@ impl Runtime {
     {
         use crate::compiler::BytecodeError;
 
+        let check_heap = || {
+            self.state
+                .check_heap()
+                .map_err(|error| BytecodeError::Script(error.message))
+        };
+        check_heap()?;
         let Some(archive) = bytecode.archive()? else {
-            return self.state.vm.with(|ctx| bytecode.load(&ctx));
+            let result = self.state.vm.with(|ctx| bytecode.load(&ctx));
+            check_heap()?;
+            return result;
         };
         let entry = self.state.modules.register_archive(archive)?;
         self.state.vm.with(|ctx| {
@@ -436,6 +449,7 @@ impl Runtime {
             let (_, promise) = module.and_then(rquickjs::Module::eval).map_err(|error| {
                 BytecodeError::Script(self.state.script_error(&ctx, error).to_string())
             })?;
+            check_heap()?;
             Ok(Some(Persistent::save(&ctx, promise)))
         })
     }
@@ -629,14 +643,15 @@ impl Runtime {
                 .borrow_mut()
                 .retain(|timer| timer.active);
             result?;
-            if monotonic_ms() > state.vm.deadline.get() {
+            state.check_heap()?;
+            if state.vm.past_deadline() {
                 break;
             }
         }
         Ok(ran)
     }
 
-    pub fn checkpoint(&self, failed: impl FnMut(&Ctx<'_>)) -> Result<JobReport, JobStop> {
+    pub fn checkpoint(&self, mut failed: impl FnMut(&Ctx<'_>)) -> Result<JobReport, JobStop> {
         if self.state.vm.is_active() {
             return Err(JobStop::Failed);
         }
@@ -644,7 +659,26 @@ impl Runtime {
         let Some(runtime) = self.state.vm.runtime() else {
             return Err(JobStop::Failed);
         };
-        let report = run_job_batch(runtime, self.state.limits.job_batch, failed)?;
+        let report = run_job_batch(
+            runtime,
+            self.state.limits.job_batch,
+            || self.state.vm.exhausted(),
+            &mut failed,
+        );
+        if self.state.vm.exhausted() {
+            self.state
+                .vm
+                .error
+                .replace(("out of memory".to_owned(), String::new()));
+            if report.is_ok() {
+                self.state.vm.with(|ctx| {
+                    let _ = Exception::throw_internal(&ctx, "out of memory");
+                    failed(&ctx);
+                });
+            }
+            return Err(JobStop::Failed);
+        }
+        let report = report?;
         if report.pending {
             self.state.vm.note_job_limit();
             if self.state.drive_policy == DrivePolicy::LegacyStrict {
@@ -823,7 +857,7 @@ impl Runtime {
                 }
                 return Err(diagnostic);
             }
-            Ok(())
+            state.check_heap()
         })
     }
 
@@ -901,9 +935,11 @@ impl Runtime {
             .map(|(_, _, callback)| callback.clone())
             .collect();
         let _budget = state.vm.budget("listener");
-        Ok(state
+        let count = state
             .vm
-            .with(|ctx| binder::deliver_event(&ctx, callbacks, &event, on_error)))
+            .with(|ctx| binder::deliver_event(&ctx, callbacks, &event, on_error));
+        state.check_heap()?;
+        Ok(count)
     }
 
     pub fn install_standard_bindings(
@@ -1018,7 +1054,9 @@ impl BoundRuntime {
 
 impl ModuleRuntime for BoundRuntime {
     fn enter<'a>(&'a self, ctx: &Ctx<'_>) -> Option<quickjs::Active<'a>> {
-        self.state().map(|state| state.vm.enter(ctx))
+        // SAFETY: the binder keeps this guard within the native callback that locked the runtime.
+        self.state()
+            .map(|state| unsafe { state.vm.enter_callback(ctx) })
     }
 
     fn before(&self, ctx: &Ctx<'_>, removing_listener: bool) -> rquickjs::Result<()> {
@@ -1144,13 +1182,29 @@ impl State {
 
     fn ensure_open(&self) -> Result<(), JsError> {
         if self.is_open() {
-            Ok(())
+            self.check_heap()
         } else {
             Err(JsError::new(ErrorKind::Closed, "runtime is closed"))
         }
     }
 
+    fn check_heap(&self) -> Result<(), JsError> {
+        if self.vm.exhausted() {
+            let mut error = JsError::new(ErrorKind::Script, "out of memory");
+            error.phase = self.vm.entry.get().0;
+            Err(error)
+        } else {
+            Ok(())
+        }
+    }
+
     fn script_error(&self, ctx: &Ctx<'_>, error: rquickjs::Error) -> JsError {
+        if let Err(exhausted) = self.check_heap() {
+            if error.is_exception() {
+                drop(ctx.catch());
+            }
+            return exhausted;
+        }
         let (message, stack) = if error.is_exception() {
             quickjs::exception_text(ctx, ctx.catch())
         } else {
@@ -1297,15 +1351,36 @@ impl State {
 
 /// Milliseconds from a monotonic clock. Tests must not freeze this with a manual clock.
 pub fn monotonic_ms() -> i64 {
+    #[cfg(unix)]
+    return clock_ms(libc::CLOCK_MONOTONIC);
+    #[cfg(not(unix))]
+    {
+        static EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+        i64::try_from(EPOCH.elapsed().as_millis()).unwrap_or(i64::MAX)
+    }
+}
+
+/// CPU milliseconds used by the current thread, with a monotonic fallback on non-Unix hosts.
+pub fn thread_cpu_ms() -> i64 {
+    #[cfg(unix)]
+    return clock_ms(libc::CLOCK_THREAD_CPUTIME_ID);
+    #[cfg(not(unix))]
+    monotonic_ms()
+}
+
+#[cfg(unix)]
+#[expect(unsafe_code, reason = "reads a POSIX clock via clock_gettime")]
+#[allow(clippy::useless_conversion, reason = "timespec fields can be 32-bit")]
+fn clock_ms(clock: libc::clockid_t) -> i64 {
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     // SAFETY: `clock_gettime` writes the local timespec and keeps no pointer.
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0 {
+    if unsafe { libc::clock_gettime(clock, &mut time) } != 0 {
         return 0;
     }
-    time.tv_sec
+    i64::from(time.tv_sec)
         .saturating_mul(1000)
-        .saturating_add(time.tv_nsec / 1_000_000)
+        .saturating_add(i64::from(time.tv_nsec) / 1_000_000)
 }

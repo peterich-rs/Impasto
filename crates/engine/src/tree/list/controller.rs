@@ -70,6 +70,15 @@ impl ScrollController {
         self.refresh_boxes(tree);
     }
 
+    pub fn unbind(&mut self) {
+        self.viewport = None;
+        self.content = None;
+        self.limits_x = 0.0;
+        self.limits_y = 0.0;
+        self.off_x = 0.0;
+        self.off_y = 0.0;
+    }
+
     pub fn configure(
         &mut self,
         content_min: f32,

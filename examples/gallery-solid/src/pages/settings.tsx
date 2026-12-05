@@ -1,6 +1,5 @@
-import { createSignal, Show } from "solid-js";
-import { Column, Dialog, Row, ScrollArea, View, useToast } from "@impasto/solid-ui";
-import type { NodeHandle } from "@impasto/solid-renderer";
+import { signal, Scroll, View, type Node } from "impasto";
+import { Column, Dialog, Row, useToast } from "../ui/index.tsx";
 import { store as devtools } from "@impasto/devtools";
 import { loc } from "../copy.ts";
 import { settingsSig, updateSettings, type Updown } from "../state/settings.ts";
@@ -11,17 +10,18 @@ const updowns: readonly Updown[] = ["cn", "intl"];
 const locales: readonly ("zh" | "en")[] = ["zh", "en"];
 const speeds: readonly number[] = [1, 60, 240];
 
-export function SettingsPage(props: { router: { push(path: string): unknown } }): NodeHandle {
+export function SettingsPage(props: { router: { push(path: string): unknown } }) {
   const account = accountRef();
   const toast = useToast();
-  const [confirmReset, setConfirmReset] = createSignal(false);
+  const confirmReset = signal(false);
   const updownLabel = (value: Updown) => value === "cn" ? loc("红涨绿跌", "Red up") : loc("绿涨红跌", "Green up");
   const speedLabel = (scale: number) => scale === 1 ? loc("实时", "Realtime") : `${scale}×`;
   return <Column style={[filling, { backgroundColor: colors.bg }]}>
-    <ScrollArea style={filling}>
+    <Scroll style={filling}>
+    <Column style={{ width: "100%", flexShrink: 0 }}>
     <Section title={loc("设置", "Settings")} style={{ paddingTop: 8, paddingBottom: 8 }} action={
-      <Show when={devtools.available()}><Glyph name="more" title={loc("调试", "Devtools")} onClick={() => devtools.open()} size={18} color={colors.dim}
-        compact style={{ backgroundColor: "#00000000" }} /></Show>
+      <If when={devtools.available()}><Glyph name="more" title={loc("调试", "Devtools")} onClick={() => devtools.open()} size={18} color={colors.dim}
+        compact style={{ backgroundColor: "#00000000" }} /></If>
     } />
     <Rule />
     <Section title={loc("涨跌配色", "Up/down colors")} note={loc("示例 上涨 · 下跌", "sample up · down")}>
@@ -32,6 +32,11 @@ export function SettingsPage(props: { router: { push(path: string): unknown } })
       </Row>
     </Section>
     <Rule />
+    <Section title={loc("外观", "Appearance")}>
+      <Segments options={["dark", "light"] as const} selected={settingsSig().brightness}
+        label={value => value === "dark" ? loc("深色", "Dark") : loc("浅色", "Light")}
+        onSelect={brightness => updateSettings({ brightness })} />
+    </Section>
     <Section title={loc("语言", "Language")}>
       <Segments options={locales} selected={settingsSig().locale} label={(value) => value === "zh" ? "中文" : "English"} onSelect={(value) => updateSettings({ locale: value })} />
     </Section>
@@ -47,8 +52,8 @@ export function SettingsPage(props: { router: { push(path: string): unknown } })
     <Rule />
     <Section title={loc("模拟账户", "Paper account")}>
       <Column style={{ gap: 8 }}>
-        <Action label={loc("重置模拟账户", "Reset paper account")} onClick={() => setConfirmReset(true)} />
-        <Label size={11} color={colors.faint} style={{ maxLines: 2 }}>{loc("只清空资金、持仓和委托，自选与设置保留", "Clears cash, positions, and orders only")}</Label>
+        <Action label={loc("重置模拟账户", "Reset paper account")} onClick={() => confirmReset.set(true)} />
+        <Label size={11} color={colors.faint} style={{ numberOfLines: 2 }}>{loc("只清空资金、持仓和委托，自选与设置保留", "Clears cash, positions, and orders only")}</Label>
       </Column>
     </Section>
     <Rule />
@@ -57,13 +62,14 @@ export function SettingsPage(props: { router: { push(path: string): unknown } })
     </Section>
     {/* Clears the floating route capsule. */}
     <View style={{ height: 84, flexShrink: 0 }} />
-    </ScrollArea>
-    <Dialog open={confirmReset()} onClose={() => setConfirmReset(false)} title={loc("重置账户", "Reset account")}>
+    </Column>
+    </Scroll>
+    <Dialog open={confirmReset()} onClose={() => confirmReset.set(false)} title={loc("重置账户", "Reset account")}>
       <Column style={{ gap: 12 }}>
-        <Label size={14} style={{ maxLines: 3 }}>{loc("确认清空模拟账户？自选和设置不会改动。", "Reset the paper account? Watchlist and settings stay.")}</Label>
+        <Label size={14} style={{ numberOfLines: 3 }}>{loc("确认清空模拟账户？自选和设置不会改动。", "Reset the paper account? Watchlist and settings stay.")}</Label>
         <Row style={{ gap: 8 }}>
-          <Action label={loc("取消", "Cancel")} onClick={() => setConfirmReset(false)} style={{ flex: 1 }} />
-          <Action label={loc("确认重置", "Reset")} primary onClick={() => { account.reset(); setConfirmReset(false); toast.show({ text: loc("账户已重置", "Account reset") }); }} style={{ flex: 1 }} />
+          <Action label={loc("取消", "Cancel")} onClick={() => confirmReset.set(false)} style={{ flex: 1 }} />
+          <Action label={loc("确认重置", "Reset")} primary onClick={() => { account.reset(); confirmReset.set(false); toast.show({ text: loc("账户已重置", "Account reset") }); }} style={{ flex: 1 }} />
         </Row>
       </Column>
     </Dialog>

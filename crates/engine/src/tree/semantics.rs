@@ -212,9 +212,18 @@ impl Tree {
         } else if !disabled && hint.is_some_and(|hint| hint.editable == Some(true)) {
             flags.0 |= SemanticsFlags::EDITABLE;
         }
+        let editor = node.text().and_then(|text| text.editor.as_ref());
+        let selection = (!password)
+            .then(|| {
+                hint.and_then(|hint| hint.selection).or_else(|| {
+                    let selection = &editor?.value().selection;
+                    Some((selection.base, selection.extent))
+                })
+            })
+            .flatten();
         if flags.contains(SemanticsFlags::EDITABLE) {
             actions.0 |= SemanticsActions::SET_TEXT;
-            if !password && hint.is_some_and(|hint| hint.selection.is_some()) {
+            if selection.is_some() {
                 actions.0 |= SemanticsActions::SET_SELECTION;
             }
         }
@@ -234,10 +243,13 @@ impl Tree {
             pointer: pointer && !autofill_only,
             role,
             hint_label: hint.and_then(|hint| hint.label.as_deref()),
-            value: hint
-                .filter(|_| !password)
-                .and_then(|hint| hint.value.as_deref()),
-            selection: hint.filter(|_| !password).and_then(|hint| hint.selection),
+            value: (!password)
+                .then(|| {
+                    hint.and_then(|hint| hint.value.as_deref())
+                        .or_else(|| editor.map(|editor| editor.value().text.as_str()))
+                })
+                .flatten(),
+            selection,
             description: hint.and_then(|hint| hint.description.as_deref()),
             autofill,
             live,
@@ -344,18 +356,8 @@ impl Tree {
         } else {
             self.autofill_nodes.remove(&id)
         };
-        self.set_state_bit(
-            id,
-            super::NodeState::DISABLED,
-            disabled,
-            crate::style::DepMask::DISABLED,
-        );
-        self.set_state_bit(
-            id,
-            super::NodeState::CHECKED,
-            checked,
-            crate::style::DepMask::CHECKED,
-        );
+        self.set_state_bit(id, super::NodeState::DISABLED, disabled);
+        self.set_state_bit(id, super::NodeState::CHECKED, checked);
         if structural || (autofill_membership && self.autofill_enabled) {
             self.mark_semantics_chain(id);
         } else {
@@ -767,7 +769,12 @@ impl Tree {
                 .description
                 .filter(|_| !autofill_only)
                 .map(str::to_owned),
-            autofill: snapshot.autofill.cloned(),
+            autofill: snapshot
+                .autofill
+                .map(|field| crate::semantics::AutofillField {
+                    hint: field.hint,
+                    value: self.editor_text(id).unwrap_or_else(|| field.value.clone()),
+                }),
             live: snapshot.live,
             scroll_content: snapshot.scroll_content,
         })

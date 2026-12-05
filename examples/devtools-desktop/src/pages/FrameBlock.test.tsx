@@ -1,5 +1,6 @@
+import { Column } from "../components/ui.tsx";
 import { assert, fire, screen, test } from "impasto:test";
-import { Column } from "@impasto/solid-ui";
+
 import type { NavigationIntent } from "../state/navigation";
 import { FrameBlock } from "./FrameBlock";
 

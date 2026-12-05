@@ -466,7 +466,7 @@ fn incremental_inline_and_positioned_geometry_matches_a_forced_root_pass()
     tree.set_viewport(0., 0., 180., 160.)?;
     tree.set_size(first, 130., 60.)?;
     tree.set_size(second, 100., 60.)?;
-    tree.set_class(first, "overflow-hidden")?;
+    tree.set_class_str(first, "overflow-hidden")?;
     tree.add_child(root, first)?;
     tree.add_child(root, second)?;
     let paragraph = tree.text("a \u{fffc} b", 10., [0, 0, 0, 255])?;
@@ -483,18 +483,18 @@ fn incremental_inline_and_positioned_geometry_matches_a_forced_root_pass()
         }],
     )?;
     let fixed = tree.sized(12., 10.)?;
-    tree.set_class(fixed, "absolute left-[70px] top-[20px]")?;
+    tree.set_class_str(fixed, "absolute left-[70px] top-[20px]")?;
     tree.add_child(first, fixed)?;
     tree.layout()?;
     for step in 0..4 {
         match step {
             0 => tree.set_size(inline, 47., 15.)?,
-            1 => tree.set_class(fixed, "hidden absolute left-[90px] top-[30px]")?,
+            1 => tree.set_class_str(fixed, "hidden absolute left-[90px] top-[30px]")?,
             2 => {
                 tree.add_child(second, fixed)?;
-                tree.set_class(fixed, "absolute left-[90px] top-[30px]")?;
+                tree.set_class_str(fixed, "absolute left-[90px] top-[30px]")?;
             }
-            _ => tree.set_class(fixed, "absolute left-[30px] top-[10px]")?,
+            _ => tree.set_class_str(fixed, "absolute left-[30px] top-[10px]")?,
         }
         tree.layout()?;
         let snapshot =

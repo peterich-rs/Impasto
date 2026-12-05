@@ -1,9 +1,8 @@
-import { View as HostView } from "@impasto/solid-renderer/host";
+import { View, signal, Text, debug } from "impasto";
+import { useTheme } from "../ui.tsx";
 /** Layout page: overflow list with parent/child highlight. */
-import { createSignal, For, Show } from "solid-js";
-import { Text, useTheme } from "@impasto/solid-ui";
-import { scene } from "@impasto/solid-renderer";
-import { setHighlights } from "../store.ts";
+
+import { highlights } from "../store.ts";
 type LayoutIssueLine = {
   parent: number;
   axis: string;
@@ -27,14 +26,14 @@ function parseIssues(text: string | null): LayoutIssueLine[] {
 }
 export function LayoutPage() {
   const theme = useTheme();
-  const [issues, setIssues] = createSignal<LayoutIssueLine[]>([]);
-  const [selected, setSelected] = createSignal<LayoutIssueLine | null>(null);
-  const [note, setNote] = createSignal("");
+  const issues = signal<LayoutIssueLine[]>([]);
+  const selected = signal<LayoutIssueLine | null>(null);
+  const note = signal("");
   const refresh = () => {
-    setIssues(parseIssues(scene.debugLayoutIssues?.() ?? null));
+    issues.set(parseIssues(debug.layoutIssues?.() ?? null));
   };
   const focus = (issue: LayoutIssueLine) => {
-    setSelected(issue);
+    selected.set(issue);
     const boxes: {
       x: number;
       y: number;
@@ -48,7 +47,7 @@ export function LayoutPage() {
       ["子", issue.worstChild, "#ffcc00"],
     ] as [string, number, string][]) {
       try {
-        const rect = scene.rect(raw);
+        const rect = debug.sceneRect(raw);
         if (rect) {
           boxes.push({
             x: rect.x,
@@ -65,11 +64,11 @@ export function LayoutPage() {
         /* retired node: skip its box */
       }
     }
-    setHighlights(boxes);
-    setNote(notes.join("  "));
+    highlights.set(boxes);
+    note.set(notes.join("  "));
   };
   return (
-    <HostView
+    <View
       style={{
         width: "100%",
         height: "100%",
@@ -79,20 +78,20 @@ export function LayoutPage() {
         minHeight: 0,
       }}
     >
-      <HostView
+      <View
         style={{
           flexDirection: "row",
           gap: 8,
         }}
       >
-        <HostView onClick={refresh} focusable>
-          <HostView
+        <View onClick={refresh} focusable>
+          <View
             style={{
               backgroundColor: theme().color.primary,
               borderRadius: 6,
             }}
           >
-            <HostView
+            <View
               style={{
                 padding: 6,
               }}
@@ -105,9 +104,9 @@ export function LayoutPage() {
               >
                 刷新
               </Text>
-            </HostView>
-          </HostView>
-        </HostView>
+            </View>
+          </View>
+        </View>
         <Text
           style={{
             fontSize: 11,
@@ -116,26 +115,26 @@ export function LayoutPage() {
         >
           {issues().length} 处溢出
         </Text>
-      </HostView>
-      <HostView
+      </View>
+      <View
         style={{
           gap: 2,
           flex: 1,
         }}
       >
-        <For each={issues()}>
+        <Each of={issues()}>
           {(issue) => (
-            <HostView onClick={() => focus(issue)}>
-              <HostView
+            <View onClick={() => focus(issue())}>
+              <View
                 style={{
                   backgroundColor:
-                    selected() === issue
+                    selected() === issue()
                       ? theme().color.primary
                       : theme().color.surface,
                   borderRadius: 4,
                 }}
               >
-                <HostView
+                <View
                   style={{
                     padding: 4,
                   }}
@@ -146,17 +145,17 @@ export function LayoutPage() {
                       color: theme().color.text,
                     }}
                   >
-                    {issue.axis === "horizontal" ? "row" : "column"} 溢出{" "}
-                    {issue.excess.toFixed(1)}pt（内容 {issue.used.toFixed(0)} /
-                    容器 {issue.parentSize.toFixed(0)}）
+                    {issue().axis === "horizontal" ? "row" : "column"} 溢出{" "}
+                    {issue().excess.toFixed(1)}pt（内容 {issue().used.toFixed(0)} /
+                    容器 {issue().parentSize.toFixed(0)}）
                   </Text>
-                </HostView>
-              </HostView>
-            </HostView>
+                </View>
+              </View>
+            </View>
           )}
-        </For>
-      </HostView>
-      <Show when={note() !== ""}>
+        </Each>
+      </View>
+      <If when={note() !== ""}>
         <Text
           style={{
             fontSize: 9,
@@ -165,7 +164,7 @@ export function LayoutPage() {
         >
           {note()}
         </Text>
-      </Show>
+      </If>
       <Text
         style={{
           fontSize: 9,
@@ -174,6 +173,6 @@ export function LayoutPage() {
       >
         Scroll 内容、Visible 文本、Clip 子树的溢出按设计跳过。
       </Text>
-    </HostView>
+    </View>
   );
 }

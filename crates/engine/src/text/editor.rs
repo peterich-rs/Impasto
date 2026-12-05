@@ -92,6 +92,8 @@ pub enum Edit {
     SelectAll,
     /// Replace the value and clear undo. Used when a control loads a fresh buffer.
     Load(String),
+    /// Replace the platform editing buffer, including its composing span.
+    SetValue(TextEditingValue),
     /// Programmatic replace. `record_undo` pushes the previous value; it does not clear the stack.
     Replace {
         text: String,
@@ -363,6 +365,16 @@ impl TextEditor {
                 self.redo.clear();
                 self.value = TextEditingValue::at_end(text);
                 self.clipboard = None;
+                self.column_x = None;
+            }
+            Edit::SetValue(mut value) => {
+                let limit = utf16_len(&value.text);
+                value.selection.base = value.selection.base.min(limit);
+                value.selection.extent = value.selection.extent.min(limit);
+                value.composing = value
+                    .composing
+                    .filter(|range| range.start <= range.end && range.end <= limit);
+                self.value = value;
                 self.column_x = None;
             }
             Edit::Replace { text, record_undo } => {

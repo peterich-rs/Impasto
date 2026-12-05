@@ -1,4 +1,4 @@
-import { createSignal, createTrackedEffect, onCleanup, untrack } from "solid-js";
+import { signal, effect, cleanup, untracked } from "impasto";
 import { QuoteEngine } from "../engine/engine.ts";
 import { settingsSig } from "./settings.ts";
 const PUBLICATION_MS = 200;
@@ -12,8 +12,8 @@ const PUBLICATION_MS = 200;
  */
 let engine: QuoteEngine | null = null;
 let refs = 0;
-const [running, setRunning] = createSignal(true);
-const [pulse, setPulse] = createSignal(0);
+const running = signal(true);
+const pulse = signal(0);
 let timer: ReturnType<typeof setInterval> | undefined;
 let lastTick: number | undefined;
 export const marketRunning = running;
@@ -21,33 +21,33 @@ export const marketPulse = pulse;
 
 /** Delivers new publications while the consumer is active, without replaying missed ticks. */
 export function useMarketPulse(active: () => boolean): () => number {
-  const [revision, setRevision] = createSignal(untrack(marketPulse));
-  createTrackedEffect(() => {
+  const revision = signal(untracked(marketPulse));
+  effect(() => {
     const next = marketPulse();
-    if (untrack(active)) setRevision(next);
+    if (untracked(active)) revision.set(next);
   });
   return revision;
 }
 
 export function toggleMarket(): void {
-  setPulse((value) => value + 1);
-  setRunning((value) => !value);
+  pulse.update((value) => value + 1);
+  running.update((value) => !value);
   syncMarketTimer();
 }
 
 function tickMarket(): void {
-  if (refs === 0 || !untrack(running) || engine === null) return;
+  if (refs === 0 || !untracked(running) || engine === null) return;
   const now = performance.now();
   const elapsed = lastTick === undefined ? PUBLICATION_MS : now - lastTick;
   lastTick = now;
-  engine.setTimeScale(untrack(() => settingsSig().timeScale));
+  engine.setTimeScale(untracked(() => settingsSig().timeScale));
   // Skip catch-up bursts when the app wakes late.
   engine.step(Math.min(PUBLICATION_MS + 100, elapsed));
-  setPulse((value) => value + 1);
+  pulse.update((value) => value + 1);
 }
 
 function syncMarketTimer(): void {
-  if (refs > 0 && untrack(running)) {
+  if (refs > 0 && untracked(running)) {
     // The scheduler keeps the next publication if this tick is interrupted.
     timer ??= setInterval(tickMarket, PUBLICATION_MS);
   } else {
@@ -64,7 +64,7 @@ export type QuotesApi = {
 export function wireQuotes(): QuotesApi {
   if (engine === null) {
     engine = new QuoteEngine({
-      timeScale: untrack(() => settingsSig().timeScale),
+      timeScale: untracked(() => settingsSig().timeScale),
       warmupMinutes: 50,
       dayMs: 6.5 * 3_600_000,
     });
@@ -79,7 +79,7 @@ export function useQuotes(): QuotesApi {
   const api = wireQuotes();
   refs++;
   syncMarketTimer();
-  onCleanup(() => {
+  cleanup(() => {
     refs--;
     syncMarketTimer();
   });

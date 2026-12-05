@@ -4,6 +4,3 @@ min_impasto_version = "0.1.0"
 
 [rust]
 path = "rust"
-
-[dependencies]
-"@impasto/i18n" = "builtin"

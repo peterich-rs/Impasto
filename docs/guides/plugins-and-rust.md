@@ -2,6 +2,9 @@
 
 Impasto applications start from `src/main.tsx` (or `src/main.<platform>.tsx` when a platform-specific entry exists). Applications can expose private native modules under `@app/*` from a local `rust/` crate, and share reusable capabilities through packages declared in `app.toml` under `[dependencies]`.
 
+
+Use `impasto` for app UI and reactive state. Declare plugins in `app.toml` when you need platform capabilities or app-local Rust exports.
+
 ## Application vs. Plugin Structure
 
 Run `impasto create demo --with-rust` (or `impasto init-rust` inside an existing app) to add an application Rust crate. Run `impasto create my-plugin --plugin --platforms ios,android` to scaffold a standalone plugin with Rust bindings and runnable headless tests.

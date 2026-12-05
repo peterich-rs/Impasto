@@ -124,18 +124,17 @@ fn decorated_records_its_corner_radius() -> Result<(), crate::Error> {
 
 #[test]
 fn transparent_image_demands_decode_until_paint_culled() -> Result<(), crate::Error> {
-    use crate::style::{Declaration, Property, SizeValue, Style};
+    use style::{StylePatch, StyleValue::Number};
     let mut tree = Tree::new(MonoShaper::default());
     let root = tree.sized(100.0, 100.0)?;
     let image = tree.image("asset:fade", 10.0, 12.0)?;
     tree.add_child(root, image)?;
-    let mut style = Style::new();
-    style.push_fragment(vec![
-        Declaration::set(Property::Width(SizeValue::points(10.0))),
-        Declaration::set(Property::Height(SizeValue::points(12.0))),
-        Declaration::set(Property::Opacity(0.0)),
+    let patch = StylePatch::parse([
+        ("width", Number(10.0)),
+        ("height", Number(12.0)),
+        ("opacity", Number(0.0)),
     ])?;
-    tree.set_inline_style(image, style)?;
+    tree.set_inline_style(image, Some(patch))?;
     tree.layout()?;
     assert!(
         !tree
@@ -715,11 +714,8 @@ fn widened_layer_button_shifts_and_repaints_adjacent_sibling() -> Result<(), cra
     tree.layout()?;
 
     // Promote tool1 to its own retained layer via a rect color update (like hover).
-    let mut patch = crate::style::Patch::new();
-    patch.set(crate::style::Property::BackgroundColor(
-        crate::style::PaintColor::rgba([40, 50, 60, 255]),
-    ))?;
-    tree.patch_style(tool1, patch)?;
+    let patch = style::StylePatch::parse([("backgroundColor", style::StyleValue::Str("#28323c"))])?;
+    tree.set_inline_style(tool1, Some(patch))?;
     let before = tree.record()?;
     let copy_x_before = before
         .commands
@@ -784,11 +780,8 @@ fn paint_slot_child_run_updates_origin_when_ancestor_moves() -> Result<(), crate
     tree.clear_paint();
 
     // Promote button into retained paint_nodes (uses_paint_slot(button) == true).
-    let mut patch = crate::style::Patch::new();
-    patch.set(crate::style::Property::BackgroundColor(
-        crate::style::PaintColor::rgba([40, 60, 110, 255]),
-    ))?;
-    tree.patch_style(button, patch)?;
+    let patch = style::StylePatch::parse([("backgroundColor", style::StyleValue::Str("#283c6e"))])?;
+    tree.set_inline_style(button, Some(patch))?;
     tree.record_layers()?;
     let _ = tree.take_scene_delta();
     tree.clear_paint();

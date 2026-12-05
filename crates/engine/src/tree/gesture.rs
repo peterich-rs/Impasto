@@ -4,9 +4,9 @@
 
 use std::collections::HashMap;
 
+use super::NodeState;
 use super::node::Kind;
 use super::{FocusDirection, Gesture, NodeId, Tree};
-use crate::style::{DepMask, NodeState};
 use crate::{
     Error,
     input::{
@@ -513,7 +513,7 @@ impl Tree {
             };
             let set = node.recognizers();
             if node.pointer_events != super::PointerEvents::BoxNone
-                && (node.accepts_press() || self.has_pointer_style(id, DepMask::ACTIVE))
+                && (node.accepts_press() || self.has_pointer_style(id, NodeState::ACTIVE))
             {
                 enter(Recognizer::Tap);
             }
@@ -2067,7 +2067,7 @@ impl Tree {
                     .pressed
                     .is_some_and(|pressed| self.contains(node, pressed))
             });
-            self.set_state_bit(node, NodeState::ACTIVE, active, DepMask::ACTIVE);
+            self.set_state_bit(node, NodeState::ACTIVE, active);
             current = self.get(node).and_then(|n| n.parent);
         }
     }
@@ -2075,7 +2075,7 @@ impl Tree {
     fn truncate_hover(&mut self, keep: usize, gestures: &mut Vec<Gesture>) {
         while self.arena.hover_path.entries().len() > keep {
             if let Some(id) = self.arena.hover_path.leaf() {
-                self.set_state_bit(id, NodeState::HOVERED, false, DepMask::HOVER);
+                self.set_state_bit(id, NodeState::HOVERED, false);
                 gestures.push(Gesture::Leave(id));
             }
             self.arena.hover_path.pop();
@@ -2179,7 +2179,7 @@ impl Tree {
         let mut gestures = Vec::new();
         self.truncate_hover(common, &mut gestures);
         for entry in &path.entries()[common..] {
-            self.set_state_bit(entry.id, NodeState::HOVERED, true, DepMask::HOVER);
+            self.set_state_bit(entry.id, NodeState::HOVERED, true);
             gestures.push(Gesture::Hover(entry.id));
         }
         self.cursor_hit = std::mem::replace(&mut self.arena.hover_path, path);
@@ -2216,26 +2216,21 @@ impl Tree {
                     .is_some_and(|text| text.editor.is_some())
             });
         if let Some(id) = next {
-            self.set_state_bit(
-                id,
-                NodeState::FOCUS_VISIBLE,
-                visible,
-                DepMask::FOCUS_VISIBLE,
-            );
+            self.set_state_bit(id, NodeState::FOCUS_VISIBLE, visible);
         }
         if self.focused == next {
             return Vec::new();
         }
         let mut gestures = Vec::new();
         if let Some(old) = self.focused.take() {
-            self.set_state_bit(old, NodeState::FOCUSED, false, DepMask::FOCUS);
-            self.set_state_bit(old, NodeState::FOCUS_VISIBLE, false, DepMask::FOCUS_VISIBLE);
+            self.set_state_bit(old, NodeState::FOCUSED, false);
+            self.set_state_bit(old, NodeState::FOCUS_VISIBLE, false);
             let mut current = Some(old);
             while let Some(node) = current {
                 if next.is_some_and(|id| self.contains(node, id)) {
                     break;
                 }
-                self.set_state_bit(node, NodeState::FOCUS_WITHIN, false, DepMask::FOCUS_WITHIN);
+                self.set_state_bit(node, NodeState::FOCUS_WITHIN, false);
                 current = self.get(node).and_then(|n| n.parent);
             }
             self.mark_semantics_text(old);
@@ -2249,7 +2244,7 @@ impl Tree {
             {
                 group.last = Some(id);
             }
-            self.set_state_bit(id, NodeState::FOCUSED, true, DepMask::FOCUS);
+            self.set_state_bit(id, NodeState::FOCUSED, true);
             let mut current = Some(id);
             while let Some(node) = current {
                 if self
@@ -2258,7 +2253,7 @@ impl Tree {
                 {
                     break;
                 }
-                self.set_state_bit(node, NodeState::FOCUS_WITHIN, true, DepMask::FOCUS_WITHIN);
+                self.set_state_bit(node, NodeState::FOCUS_WITHIN, true);
                 current = self.get(node).and_then(|n| n.parent);
             }
             self.mark_semantics_text(id);

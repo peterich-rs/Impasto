@@ -35,7 +35,7 @@ Impasto currently targets macOS 13+ (Metal), iOS 15+ (UIKit / Metal), and Androi
 - **Artifacts**: supports debug/release APK (`impasto build apk`), Android App Bundle (`impasto build appbundle`), and AAR + companion plugin AARs for embedding in existing Android apps (`impasto build aar`).
 - **Signing**: release APKs/AABs read `IMPASTO_ANDROID_KEYSTORE`, `IMPASTO_ANDROID_STORE_PASSWORD`, `IMPASTO_ANDROID_KEY_ALIAS`, and `IMPASTO_ANDROID_KEY_PASSWORD` when set, otherwise producing unsigned artifacts.
 - **Verification & 16 KB page-size check**: validate ABI coverage, ELF `LOAD` alignment, and uncompressed JNI zip alignment with `tools/check-android-package.py`.
-- **Reference acceptance app**: see [FieldNotes Acceptance App](../../examples/android-acceptance/README.md) for deep links, task restoration, scoped permissions, 16 KB page-size checks, and native `Fragment` embedding.
+- Run `just android-device-test` for the Android host acceptance cases. The Gallery provides a complete Android Runner example.
 - **Repository verification**:
   ```sh
   just android

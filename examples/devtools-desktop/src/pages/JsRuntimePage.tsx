@@ -1,5 +1,5 @@
-import { For, Show, createMemo, createSignal, createTrackedEffect, untrack } from "solid-js";
-import { Column, Row, View } from "@impasto/solid-ui";
+import { computed, signal, effect, untracked, View } from "impasto";
+import { Column, Row } from "../components/ui.tsx";
 import * as core from "@app/devtools-core";
 import { InteractiveCanvas, type PlotSize } from "../charts/InteractiveCanvas";
 import { zoomWindow, panWindow, type TimeWindow } from "../charts/viewport";
@@ -31,90 +31,90 @@ function ProfileTable(props: {
 
 export function JsRuntimePage() {
   const ws = useWorkspace();
-  const gcHistory = createMemo(() => { ws.runtime(); ws.generation(); return core.queryGcHistory(); });
+  const gcHistory = computed(() => { ws.runtime(); ws.generation(); return core.queryGcHistory(); });
   const c = useTokens();
-  const [tab, setTab] = createSignal("flamegraph");
-  const [mode, setMode] = createSignal("flame");
+  const tab = signal("flamegraph");
+  const mode = signal("flame");
   const [query, setQuery] = ws.preference("runtime.search", "");
-  const [frame, setFrame] = createSignal<string>();
-  const [interval, setIntervalUs] = createSignal(1000);
-  const [crumbs, setCrumbs] = createSignal<{ id: number; label: string }[]>([]);
+  const frame = signal<string | undefined>(undefined);
+  const interval = signal(1000);
+  const crumbs = signal<{ id: number; label: string }[]>([]);
   const zoom = () => crumbs().at(-1)?.id ?? 0;
-  const [window, setWindow] = createSignal<TimeWindow>([0, 1]);
-  const [heapWindow, setHeapWindow] = createSignal<TimeWindow>();
-  const [heapBounds, setHeapBounds] = createSignal<TimeWindow>([0, 0]);
-  const [heapTip, setHeapTip] = createSignal("");
-  const [heapHover, setHeapHover] = createSignal<number>();
-  const [memoryA, setMemoryA] = createSignal<number[]>([]);
-  const [memoryB, setMemoryB] = createSignal<number[]>([]);
-  const [snapshots, setSnapshots] = createSignal<{ id: number; values: number[] }[]>([]);
+  const window = signal<TimeWindow>([0, 1]);
+  const heapWindow = signal<TimeWindow | undefined>(undefined);
+  const heapBounds = signal<TimeWindow>([0, 0]);
+  const heapTip = signal("");
+  const heapHover = signal<number | undefined>(undefined);
+  const memoryA = signal<number[]>([]);
+  const memoryB = signal<number[]>([]);
+  const snapshots = signal<{ id: number; values: number[] }[]>([]);
   let sequence = 0;
-  function resetZoom() { setCrumbs([]); setWindow([0, 1]); }
+  function resetZoom() { crumbs.set([]); window.set([0, 1]); }
   function setView(range: TimeWindow) {
     const span = Math.min(1, range[1] - range[0]);
     const start = Math.max(0, Math.min(1 - span, range[0]));
-    setWindow([start, start + span]);
+    window.set([start, start + span]);
   }
   let dragging = false;
-  const [size, setSize] = createSignal<PlotSize>({ width: 0, height: 0 });
-  const [plot, setPlot] = createSignal<core.ProjectedCanvas>();
-  const [hit, setHit] = createSignal<core.Hit>();
-  const [tip, setTip] = createSignal("");
-  const [gc, setGc] = createSignal<core.DetailField[]>();
+  const size = signal<PlotSize>({ width: 0, height: 0 });
+  const plot = signal<core.ProjectedCanvas | undefined>(undefined);
+  const hit = signal<core.Hit | undefined>(undefined);
+  const tip = signal("");
+  const gc = signal<core.DetailField[] | undefined>(undefined);
   let picked = 0;
   let menuRequest = 0;
-  createTrackedEffect(() => {
+  effect(() => {
     const intent = ws.intent();
     if (intent.kind !== "js") return;
-    setTab(intent.subTab ?? "flamegraph");
-    setFrame(intent.frameId);
+    tab.set(intent.subTab ?? "flamegraph");
+    frame.set(intent.frameId);
     if (intent.search != null) setQuery(intent.search);
     resetZoom();
   });
-  createTrackedEffect(() => {
+  effect(() => {
     ws.generation();
-    setHeapWindow(undefined); setMemoryA([]); setMemoryB([]); setSnapshots([]); setHit(undefined); resetZoom();
-    if (ws.live()) untrack(() => { void ws.run(core.refreshJsRuntime); });
+    heapWindow.set(undefined); memoryA.set([]); memoryB.set([]); snapshots.set([]); hit.set(undefined); resetZoom();
+    if (ws.live()) untracked(() => { void ws.run(core.refreshJsRuntime); });
   });
-  const capture = createMemo(() => ws.tick()?.latestCapture);
-  createTrackedEffect(() => {
+  const capture = computed(() => ws.tick()?.latestCapture);
+  effect(() => {
     const id = frame();
     const trace = capture();
     if (id && trace && ws.live() && core.captureContains(id)) void ws.run(() => core.loadFrameSpans(trace, id));
   });
-  createTrackedEffect(() => {
+  effect(() => {
     if (tab() !== "flamegraph" || mode() !== "flame" || !size().width) return;
     ws.resource();
     if (frame()) ws.frame();
     const request = { ...size(), frame: frame() ?? null, zoom: zoom(), query: query(), window: window() };
     let active = true;
     const timer = setTimeout(() => void core.projectFlamegraph(request.width, request.height, request.frame, request.zoom, request.query, ...request.window)
-      .then(value => { if (active) setPlot(value); }, error => { if (active) ws.setNotice(String(error)); }), 20);
+      .then(value => { if (active) plot.set(value); }, error => { if (active) ws.setNotice(String(error)); }), 20);
     return () => { active = false; clearTimeout(timer); };
   });
 
   async function sampling(next: boolean, period = interval()) {
     await core.setJsSampler(next, period, 32, 160);
     ws.setSampling(next);
-    setIntervalUs(period);
+    interval.set(period);
   }
 
   const hitAt = (point: PlotSize & { x: number; y: number }) =>
     core.hitTestFlamegraph(point.x, point.y, point.width, point.height, frame() ?? null, zoom(), query(), ...window());
   function selectFunction(value: core.Hit) {
-    setHit(value);
+    hit.set(value);
     const id = Number(value.id);
     if (id !== zoom()) {
-      setCrumbs(old => [...old, { id, label: value.name }]);
+      crumbs.update(old => [...old, { id, label: value.name }]);
       const generation = ws.generation();
       void ws.run(async () => {
         const path = await core.profileBreadcrumbs(frame() ?? null, id);
         if (ws.generation() === generation && zoom() === id && path.length) {
-          setCrumbs(path.map(crumb => ({ id: Number(crumb.id), label: crumb.name })));
+          crumbs.set(path.map(crumb => ({ id: Number(crumb.id), label: crumb.name })));
         }
       });
     }
-    setWindow([0, 1]);
+    window.set([0, 1]);
     ws.showInspector(true);
     ws.setCopyScope("js");
   }
@@ -123,7 +123,7 @@ export function JsRuntimePage() {
     const generation = ws.generation();
     void hitAt(point).then(value => {
       if (generation !== ws.generation() || (request !== picked && !select)) return;
-      if (!select) { setTip(value ? `${value.name} · ${value.detail}` : ""); return; }
+      if (!select) { tip.set(value ? `${value.name} · ${value.detail}` : ""); return; }
       if (value) selectFunction(value);
     }, error => ws.setNotice(String(error)));
   }
@@ -141,80 +141,80 @@ export function JsRuntimePage() {
     const values = core.heapSample(time ?? null);
     if (!values.length) { ws.setNotice("No heap sample is retained"); return; }
     const snapshot = { id: ++sequence, values };
-    setSnapshots(old => [...old.slice(-15), snapshot]);
+    snapshots.update(old => [...old.slice(-15), snapshot]);
     set(values);
   }
   ws.bindCopy("js", () => hit()?.path.join("\n") || hit()?.name);
-  const heapDetail = createMemo(() => { ws.runtime(); return core.jsMemoryDetail(); });
+  const heapDetail = computed(() => { ws.runtime(); return core.jsMemoryDetail(); });
   const currentMemory = (name: string) => Number(heapDetail().find(field => field.name === name)?.value) || 0;
   return <PageLayout title="JS Runtime" inspectorTitle="Runtime inspector"
     actions={<>
       <Tool label={ws.sampling() ? "Stop sampling" : "Start sampling"} active={ws.sampling()} disabled={!ws.live()} onClick={() => void ws.run(() => sampling(!ws.sampling()))} />
       <Tool label={`${interval()} µs`} disabled={!ws.live()} onClick={() => {
         const next = interval() === 500 ? 1000 : interval() === 1000 ? 2000 : 500;
-        if (ws.sampling()) void ws.run(() => sampling(true, next)); else setIntervalUs(next);
+        if (ws.sampling()) void ws.run(() => sampling(true, next)); else interval.set(next);
       }} />
-      <Tool label="Run GC" disabled={!ws.live()} onClick={() => void ws.run(async () => { setGc(await core.runJsGc()); ws.showInspector(true); })} />
+      <Tool label="Run GC" disabled={!ws.live()} onClick={() => void ws.run(async () => { gc.set(await core.runJsGc()); ws.showInspector(true); })} />
       <Tool label={ws.tick()?.symbolsLoaded ? "Symbols loaded" : "Load symbols"} icon="open" onClick={() => void ws.openArtifact()} />
     </>}
     inspector={<Pane>
-      <Show when={hit()}>{selected => <><Section title="Selected function">
+      <If when={hit()}>{selected => <><Section title="Selected function">
         <SourceLink text={selected().name} />
         <Label subtle mono>{selected().detail}</Label>
         <KeyValues fields={selected().fields} />
-      </Section><Divider /></>}</Show>
-      <Show when={gc()}>{selected => <><Section title="GC comparison">
-        <KeyValues fields={selected()} /><Tool label="Close comparison" onClick={() => setGc(undefined)} />
-      </Section><Divider /></>}</Show>
+      </Section><Divider /></>}</If>
+      <If when={gc()}>{selected => <><Section title="GC comparison">
+        <KeyValues fields={selected()} /><Tool label="Close comparison" onClick={() => gc.set(undefined)} />
+      </Section><Divider /></>}</If>
       <Section title="Heap detail"><KeyValues fields={heapDetail()} empty="Waiting for runtime samples" /></Section>
     </Pane>}>
     <Section title="Heap usage" detail={`${bytes(currentMemory("memory used size"))} used · ${bytes(currentMemory("malloc size"))} allocated`}>
       <InteractiveCanvas label="Heap allocation categories" height={128}
-        interactive tip={heapTip()} onViewport={(start, end) => setHeapBounds([start, end])}
+        interactive tip={heapTip()} onViewport={(start, end) => heapBounds.set([start, end])}
         project={(width, height) => { ws.runtime(); return core.projectJsMemoryChart(width, height, ...(heapWindow() ?? [0, 0] as TimeWindow)); }}
-        onZoom={(scale, point) => { if (heapBounds()[1] > heapBounds()[0]) setHeapWindow(zoomWindow(heapBounds(), scale, point.x / point.width, 10, 600_000)); }}
-        onWheel={(dx, dy, size) => { if (Math.abs(dx) > Math.abs(dy)) setHeapWindow(panWindow(heapBounds(), dx / size.width)); }}
+        onZoom={(scale, point) => { if (heapBounds()[1] > heapBounds()[0]) heapWindow.set(zoomWindow(heapBounds(), scale, point.x / point.width, 10, 600_000)); }}
+        onWheel={(dx, dy, size) => { if (Math.abs(dx) > Math.abs(dy)) heapWindow.set(panWindow(heapBounds(), dx / size.width)); }}
         onHover={point => {
           const [start, end] = heapBounds();
           if (end <= start) return;
           const time = start + (end - start) * point.x / point.width;
-          setHeapHover(time);
+          heapHover.set(time);
           const amounts = core.heapSample(time);
           const total = amounts.reduce((sum, value) => sum + value, 0);
-          setHeapTip(amounts.map((value, index) => `${heap[index][0]} ${bytes(value)} (${(100 * value / Math.max(1, total)).toFixed(1)}%)`).join("\n"));
+          heapTip.set(amounts.map((value, index) => `${heap[index][0]} ${bytes(value)} (${(100 * value / Math.max(1, total)).toFixed(1)}%)`).join("\n"));
         }}
-        onLeave={() => { setHeapHover(undefined); setHeapTip(""); }} onReset={() => setHeapWindow(undefined)} />
+        onLeave={() => { heapHover.set(undefined); heapTip.set(""); }} onReset={() => heapWindow.set(undefined)} />
       <Legend entries={heap} />
     </Section>
     <Divider />
-    <Bar><Tabs items={tabs} selected={tab()} select={setTab} /></Bar>
+    <Bar><Tabs items={tabs} selected={tab()} select={tab.set} /></Bar>
     <Divider />
-    <Show when={tab() === "flamegraph"} fallback={
-      <Show when={tab() === "console"} fallback={
-        <Show when={tab() === "resources"} fallback={<Pane>
+    <If when={tab() === "flamegraph"} else={
+      <If when={tab() === "console"} else={
+        <If when={tab() === "resources"} else={<Pane>
           <Section title="Heap snapshot comparison">
-            <Bar><Tool label="Capture A" onClick={() => void ws.run(() => captureMemory(setMemoryA))} />
-              <Tool label="Capture B" onClick={() => void ws.run(() => captureMemory(setMemoryB))} /></Bar>
-            <Show when={memoryA().length || memoryB().length} fallback={<Label subtle>Capture two samples to compare the seven heap categories.</Label>}>
-              <For each={heap}>{([name], index) => <Row style={{ justifyContent: "space-between", gap: 8 }}>
-                <Label>{name}</Label><Label mono>{memoryA().length ? bytes(memoryA()[index()]) : "—"}</Label>
+            <Bar><Tool label="Capture A" onClick={() => void ws.run(() => captureMemory(memoryA.set))} />
+              <Tool label="Capture B" onClick={() => void ws.run(() => captureMemory(memoryB.set))} /></Bar>
+            <If when={memoryA().length || memoryB().length} else={<Label subtle>Capture two samples to compare the seven heap categories.</Label>}>
+              <Each of={heap}>{(item, index) => <Row style={{ justifyContent: "space-between", gap: 8 }}>
+                <Label>{item()[0]}</Label><Label mono>{memoryA().length ? bytes(memoryA()[index()]) : "—"}</Label>
                 <Label mono>{memoryB().length ? bytes(memoryB()[index()]) : "—"}</Label>
                 <Label mono>{memoryA().length && memoryB().length ? `${memoryB()[index()] - memoryA()[index()] >= 0 ? "+" : "−"}${bytes(Math.abs(memoryB()[index()] - memoryA()[index()]))}` : "—"}</Label>
-              </Row>}</For>
-            </Show>
-            <For each={snapshots()} keyed={snapshot => snapshot.id}>{snapshot => <Row style={{ gap: 6, alignItems: "center" }}>
+              </Row>}</Each>
+            </If>
+            <Each of={snapshots()} key={snapshot => snapshot.id}>{snapshot => <Row style={{ gap: 6, alignItems: "center" }}>
               <Label mono>{`Snapshot #${snapshot().id}`}</Label><Spacer />
-              <Tool label="Use as A" active={memoryA() === snapshot().values} onClick={() => setMemoryA(snapshot().values)} />
-              <Tool label="Use as B" active={memoryB() === snapshot().values} onClick={() => setMemoryB(snapshot().values)} />
-            </Row>}</For>
+              <Tool label="Use as A" active={memoryA() === snapshot().values} onClick={() => memoryA.set(snapshot().values)} />
+              <Tool label="Use as B" active={memoryB() === snapshot().values} onClick={() => memoryB.set(snapshot().values)} />
+            </Row>}</Each>
           </Section>
           <Divider />
           <Section title="GC history">
-            <Show when={gcHistory().length > 0} fallback={<Label subtle>No GC measurements retained</Label>}>
-              <For each={gcHistory()} keyed={row => row.id}>{row => <Tool label={`${row().name} · ${row().detail}`} onClick={() => {
-                setGc(core.gcDetail(Number(row().id))); ws.showInspector(true);
-              }} />}</For>
-            </Show>
+            <If when={gcHistory().length > 0} else={<Label subtle>No GC measurements retained</Label>}>
+              <Each of={gcHistory()} key={row => row.id}>{row => <Tool label={`${row().name} · ${row().detail}`} onClick={() => {
+                gc.set(core.gcDetail(Number(row().id))); ws.showInspector(true);
+              }} />}</Each>
+            </If>
           </Section>
         </Pane>}>
           <Column style={{ flex: 1, minHeight: 0 }}>
@@ -226,32 +226,32 @@ export function JsRuntimePage() {
             <SliceTable query={(offset, limit) => { ws.resource(); return core.queryTimers(offset, limit); }}
               render={row => <TableRow row={row()} />} />
           </Column>
-        </Show>
-      }><ConsoleDrawer full /></Show>
+        </If>
+      }><ConsoleDrawer full /></If>
     }>
       <Bar>
-        <Tabs items={modes} selected={mode()} select={setMode} />
+        <Tabs items={modes} selected={mode()} select={mode.set} />
         <Search value={query()} change={setQuery} placeholder="Find a function" controller={ws.bindSearch} width={160} />
-        <Show when={query()}>
+        <If when={query()}>
           <Tool label="Previous match" onClick={() => void ws.run(() => findFunction(-1))} />
           <Tool label="Next match" onClick={() => void ws.run(() => findFunction(1))} />
-        </Show>
-        <Show when={frame()}><Tool label={`Frame #${frame()} ×`} onClick={() => { setFrame(undefined); resetZoom(); }} active /></Show>
+        </If>
+        <If when={frame()}><Tool label={`Frame #${frame()} ×`} onClick={() => { frame.set(undefined); resetZoom(); }} active /></If>
         <Spacer />
-        <Show when={zoom() !== 0}><Tool label="Reset zoom" onClick={() => resetZoom()} /></Show>
+        <If when={zoom() !== 0}><Tool label="Reset zoom" onClick={() => resetZoom()} /></If>
       </Bar>
-      <Show when={mode() === "flame"} fallback={<ProfileTable mode={mode()} search={query()} frame={frame() ?? null} selected={hit()?.name} pick={row => {
-        setHit({ id: row.id, name: row.name, detail: row.detail, fields: [], path: [] });
+      <If when={mode() === "flame"} else={<ProfileTable mode={mode()} search={query()} frame={frame() ?? null} selected={hit()?.name} pick={row => {
+        hit.set({ id: row.id, name: row.name, detail: row.detail, fields: [], path: [] });
         ws.showInspector(true);
       }} />}>
         <Pane>
           <Bar><Tool label="All stacks" onClick={resetZoom} />
-            <For each={crumbs()}>{(crumb, index) => <Tool label={crumb.label.slice(0, 40)} icon="chevron" onClick={() => {
-              setCrumbs(crumbs().slice(0, index() + 1)); setWindow([0, 1]);
-            }} />}</For>
+            <Each of={crumbs()}>{(crumb, index) => <Tool label={crumb().label.slice(0, 40)} icon="chevron" onClick={() => {
+              crumbs.set(crumbs().slice(0, index() + 1)); window.set([0, 1]);
+            }} />}</Each>
           </Bar>
-          <InteractiveCanvas label="JavaScript CPU flamegraph" height={Math.max(260, plot()?.maxY ?? 0)} project={plot} onSize={setSize} tip={tip()}
-            onHover={point => { if (plot()?.rectBuckets.length) inspect(point, false); }} onLeave={() => { picked++; setTip(""); }}
+          <InteractiveCanvas label="JavaScript CPU flamegraph" height={Math.max(260, plot()?.maxY ?? 0)} project={plot} onSize={size.set} tip={tip()}
+            onHover={point => { if (plot()?.rectBuckets.length) inspect(point, false); }} onLeave={() => { picked++; tip.set(""); }}
             interactive onPress={() => { dragging = false; }}
             onZoom={(scale, point) => setView(zoomWindow(window(), scale, point.x / point.width, 0.002, 1))}
             onDrag={(point, dx) => { dragging = true; setView(panWindow(window(), -dx / point.width)); }}
@@ -268,12 +268,12 @@ export function JsRuntimePage() {
               ], scenePoint);
             })}
             onClick={point => { if (!dragging) inspect(point, true); }} onReset={resetZoom} />
-          <Show when={!plot()?.rectBuckets.length}>
+          <If when={!plot()?.rectBuckets.length}>
             <Empty title="No samples in this window" hint="Start sampling and interact with the target, or select a frame captured with detailed JS sampling." />
-          </Show>
+          </If>
         </Pane>
-      </Show>
+      </If>
       <View style={{ height: 1, backgroundColor: c().border }} />
-    </Show>
+    </If>
   </PageLayout>;
 }
