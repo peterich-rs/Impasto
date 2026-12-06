@@ -25,7 +25,7 @@ fn lowers_hosts_and_control_flow_without_primitive_imports() {
         r#"
         import { View as V, Input, List, signal } from "impasto";
         const active = signal(true);
-        export const render = () => <V class="p-4" style={{ opacity: active() ? 1 : 0 }}>
+        export const render = () => <V class="p-4" style={{ opacity: active() ? 1 : 0 }} testID="root">
           <If when={active()}><Input /></If>
           <Each of={[1,2]}>{n => <V>{n()}</V>}</Each>
           <List items={[]} renderItem={() => <V/>} />
@@ -44,6 +44,39 @@ fn lowers_hosts_and_control_flow_without_primitive_imports() {
     assert!(output.code.contains(r#"import { signal } from "impasto";"#));
     assert!(output.code.contains("__impasto_h"));
     assert!(!output.map.to_json_string().is_empty());
+}
+
+#[test]
+fn keeps_host_props_in_order_when_fusing_and_batching() {
+    let output = compile_module(
+        Path::new("view.tsx"),
+        r#"
+        import { View } from "impasto";
+        export const render = () => <View
+            role="button" focusable={false}
+            class={first()} style={second()} class="p-4"
+            ref={assign} testID={third()} testID={fourth()}
+        />;
+        export const spread = () => <View role="button" {...props()} class="p-4" />;
+        export const children = () => <View children="ignored"><View /></View>;
+        "#,
+    )
+    .expect("compile ordered props");
+    let mut remaining = output.code.as_str();
+    for statement in [
+        r#"_$element("view", "role", "button", "focusable", false)"#,
+        r#"_$bindProp(__impasto_hv0, "class", () => first(), "style", () => second())"#,
+        r#"_$prop(__impasto_hv0, "class", "p-4")"#,
+        "_$ref(assign, __impasto_hv0",
+        r#"_$bindProp(__impasto_hv0, "testID", () => third(), "testID", () => fourth())"#,
+        r#"_$element("view")"#,
+        "_$spread(",
+    ] {
+        (_, remaining) = remaining
+            .split_once(statement)
+            .unwrap_or_else(|| panic!("missing or out-of-order {statement}: {}", output.code));
+    }
+    assert!(!output.code.contains("ignored"), "{}", output.code);
 }
 
 #[test]
