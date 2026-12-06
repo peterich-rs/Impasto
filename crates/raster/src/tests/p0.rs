@@ -2412,3 +2412,59 @@ fn wide_glyph_survives_horizontal_clip() {
         );
     }
 }
+
+#[test]
+fn synthetic_bold_italic_survives_edge_clip() {
+    let fonts = FontLibrary::new();
+    let mut shaper = ParleyShaper::new(fonts.clone());
+    assert!(shaper.register("Sans", ROBOTO));
+    let style = TextStyle {
+        weight: 700,
+        slant: engine::scene::FontSlant::Italic,
+        ..TextStyle::default()
+    };
+    let key = metrics_key(Arc::from("V"), Arc::new(style), &[], 120.0, 240.0);
+    let text = Command::Text {
+        x: 20.0,
+        y: 20.0,
+        shaped: shaper.metrics(&key).shaped.clone(),
+        color: [0, 0, 255, 255],
+        span_paints: Arc::from([]),
+    };
+    let Some(mut unclipped_raster) = headless(fonts.clone()) else {
+        return;
+    };
+    let size = PixelSize::new(240, 180);
+    let unclipped = capture(&mut unclipped_raster, 1, vec![text.clone()], size);
+    let mut rightmost: Option<(usize, usize, [u8; 4])> = None;
+    for y in 0..180usize {
+        for x in 0..240usize {
+            let px = pixel(&unclipped, 240, x, y);
+            if px[3] > 0 && px[2] > 0 && rightmost.is_none_or(|(best_x, _, _)| x > best_x) {
+                rightmost = Some((x, y, px));
+            }
+        }
+    }
+    let (max_x, row_y, expected_px) = rightmost.expect("rendered bold-italic glyph ink");
+    let clip_x = f32::from(u16::try_from(max_x).expect("x fits u16")) - 1.0;
+
+    let Some(mut cold_raster) = headless(fonts) else {
+        return;
+    };
+    let clipped = capture(
+        &mut cold_raster,
+        1,
+        vec![
+            rounded([clip_x, 0.0, 20.0, 180.0], 0.0),
+            rect([clip_x + 5.0, 179.0, 1.0, 1.0], [255, 0, 0, 255]),
+            text,
+            Command::Pop,
+        ],
+        size,
+    );
+    assert_eq!(
+        pixel(&clipped, 240, max_x, row_y),
+        expected_px,
+        "rightmost synthetic bold-italic ink at ({max_x}, {row_y}) must survive clip"
+    );
+}

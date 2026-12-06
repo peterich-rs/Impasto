@@ -116,11 +116,12 @@ impl FaceInkExtent {
         if size <= 0.0 {
             return crate::compiler::PictureBounds::Empty;
         }
-        let bold = if embolden { size / 24.0 + 0.5 } else { 0.5 };
+        let bold = if embolden { size * 0.35 + 1.0 } else { 0.5 };
+        let height = (self.bottom - self.top).max(0.0) * size + 2.0 * bold;
         let skew_pad = skew.map_or(0.0, |deg| {
             let tan = deg.to_radians().tan();
             if tan.is_finite() {
-                tan.abs() * (self.bottom - self.top).max(0.0) * size
+                tan.abs() * height
             } else {
                 f32::INFINITY
             }
