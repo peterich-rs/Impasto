@@ -15,8 +15,8 @@ mod root_reads;
 mod runtime_effect;
 
 use crate::profiler::Capture;
-use rustc_hash::FxHashMap;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use engine::scene::{LayerId, LayerTree, PictureId};
@@ -74,7 +74,7 @@ pub(crate) struct Compositor {
     image_groups: FxHashMap<(Vec<wgpu::TextureView>, bool), wgpu::BindGroup>,
     composites: FxHashMap<(wgpu::TextureView, wgpu::TextureView), wgpu::BindGroup>,
     masks: FxHashMap<MaskKey, CachedMask>,
-    mask_views: rustc_hash::FxHashSet<Attachment>,
+    mask_views: FxHashSet<Attachment>,
     masks_pending_submission: bool,
     masks_full: bool,
     offscreen_live_bytes: u64,
@@ -147,13 +147,15 @@ pub struct RenderStats {
 pub(crate) struct Scene<'a> {
     pub tree: &'a LayerTree,
     pub sibling_tails: &'a [LayerId],
-    pub sampled_layers: &'a HashMap<LayerId, engine::scene::Layer>,
-    pub pictures: &'a HashMap<PictureId, Arc<CompiledPicture>>,
+    pub sampled_layers: &'a FxHashMap<LayerId, engine::scene::Layer>,
+    pub pictures: &'a FxHashMap<PictureId, Arc<CompiledPicture>>,
     pub fonts: &'a FontLibrary,
     pub textures: &'a TextureStore,
     pub shader_uniforms: &'a crate::runtime_effect::ShaderUniformOverrides,
     pub scale: f32,
     pub slice: Option<&'a HashSet<LayerId>>,
+    pub may_read_root: bool,
+    pub allows_partial_redraw: bool,
 }
 
 impl<'a> Scene<'a> {
@@ -353,7 +355,7 @@ impl Compositor {
             image_groups: FxHashMap::default(),
             composites: FxHashMap::default(),
             masks: FxHashMap::default(),
-            mask_views: rustc_hash::FxHashSet::default(),
+            mask_views: FxHashSet::default(),
             masks_pending_submission: false,
             masks_full: false,
             offscreen_live_bytes: 0,
@@ -483,8 +485,6 @@ impl Compositor {
         self.has_submitted = true;
         self.masks_pending_submission = false;
         self.arena.submitted(gpu, index);
-        // Drive StagingBelt recall callbacks even without strict frame validation.
-        let _ = gpu.device.poll(wgpu::PollType::Poll);
         if !self.warm_formats.is_empty() {
             // On native drivers pipeline creation may serialize across threads.
             // Start background effects when the first frame is already queued.
@@ -1281,8 +1281,8 @@ impl Frame<'_> {
 #[derive(Default)]
 struct AttachmentPool {
     images: Vec<Image>,
-    views: rustc_hash::FxHashSet<wgpu::TextureView>,
-    leased: rustc_hash::FxHashSet<wgpu::TextureView>,
+    views: FxHashSet<wgpu::TextureView>,
+    leased: FxHashSet<wgpu::TextureView>,
     evicted: bool,
     bytes: u64,
     mask_bytes: u64,

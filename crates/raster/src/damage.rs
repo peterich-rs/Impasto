@@ -1,6 +1,7 @@
 //! Conservative frame-to-frame damage in physical pixels.
 
-use std::collections::HashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use engine::scene::{BlendMode, LayerKind, LayerTree, PictureId, image::EXTERNAL_TEXTURE_PREFIX};
 
@@ -354,11 +355,12 @@ fn changed_bounds<'picture>(
     scale: f32,
 ) -> PictureBounds {
     let mut bounds = PictureBounds::Empty;
-    let mut ancestors = Vec::new();
-    let mut pending = Vec::new();
-    let mut visited = std::collections::HashSet::new();
+    let mut ancestors = SmallVec::<[_; 8]>::new();
+    let mut pending = SmallVec::<[_; 8]>::new();
+    let mut visited = FxHashSet::default();
+    let may_overlap = layers.len() > 1;
     for &id in layers {
-        if visited.contains(&id) {
+        if may_overlap && visited.contains(&id) {
             continue;
         }
         let Some(layer) = tree.layers.get(id.0 as usize) else {
@@ -378,7 +380,7 @@ fn changed_bounds<'picture>(
             });
         pending.push((id, state));
         while let Some((id, state)) = pending.pop() {
-            if !visited.insert(id) {
+            if may_overlap && !visited.insert(id) {
                 continue;
             }
             let layer = &tree.layers[id.0 as usize];
@@ -422,7 +424,8 @@ pub(crate) fn between(
     }
     let before = SceneDamage::collect(old, |_| false);
     let after = SceneDamage::collect(new, |_| false);
-    let mut previous = HashMap::with_capacity(before.drawings.len());
+    let mut previous =
+        FxHashMap::with_capacity_and_hasher(before.drawings.len(), Default::default());
     for (index, draw) in before.drawings.iter().enumerate() {
         if previous.insert(draw.picture, index).is_some() {
             // The public scene format permits instancing the same PictureId.
@@ -504,8 +507,9 @@ pub(crate) fn sample(
     };
     let before = SceneDamage::collect(frame, tracked);
     let previous = before.affected_bounds(frame);
-    frame.sampled_layers =
-        engine::scene::compositor_layer_samples(&frame.tree.layers, &tracks, samples)?;
+    let sampled = engine::scene::compositor_layer_samples(&frame.tree.layers, &tracks, samples)?;
+    frame.sampled_layers.clear();
+    frame.sampled_layers.extend(sampled);
     tracing::trace!(target: "impasto::compositor", covered_layers = frame.sampled_layers.len(),
         tracks = tracks.len(), "sampled layer values");
     let after = SceneDamage::collect(frame, tracked);

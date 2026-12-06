@@ -337,10 +337,18 @@ impl FrameRing {
         prelude: &mut Option<wgpu::CommandEncoder>,
         uploads: impl Iterator<Item = BufferUpload<'a>>,
     ) -> Result<(), Status> {
-        let slots = self.slots.len();
-        let ready = (0..slots)
-            .map(|offset| (self.next + offset) % slots)
-            .find(|&index| !self.slots[index].busy.load(Ordering::Acquire));
+        let ready_slot = || {
+            let slots = self.slots.len();
+            (0..slots)
+                .map(|offset| (self.next + offset) % slots)
+                .find(|&index| !self.slots[index].busy.load(Ordering::Acquire))
+        };
+        let ready = ready_slot().or_else(|| {
+            // Queue submissions drive recalls. Poll explicitly if every slot
+            // is still awaiting its completion callback before we spill.
+            let _ = gpu.device.poll(wgpu::PollType::Poll);
+            ready_slot()
+        });
         if let Some(index) = ready {
             let slot = &mut self.slots[index];
             let mut any = false;
@@ -369,7 +377,7 @@ impl FrameRing {
                 slot.belt
                     .finish_and_recall_on_submit(upload_encoder(gpu, prelude));
                 self.submitted = Some(index);
-                self.next = (index + 1) % slots;
+                self.next = (index + 1) % self.slots.len();
             }
         } else {
             // A saturated queue can still present without waiting for a slot.

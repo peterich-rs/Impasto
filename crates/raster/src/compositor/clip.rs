@@ -224,7 +224,7 @@ impl Frame<'_> {
         }
     }
 
-    fn target_area(&self, target: &Image) -> [u32; 4] {
+    pub(super) fn target_area(&self, target: &Image) -> [u32; 4] {
         if target.view == self.root
             && let Some(damage) = self.root_damage
         {

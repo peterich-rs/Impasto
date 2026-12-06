@@ -1,6 +1,6 @@
 //! Working target selection, color conversion, and late surface acquisition.
 
-use engine::scene::{LayerId, LayerKind};
+use engine::scene::LayerId;
 
 use super::layers::{opaque_tail, scene_reads_root};
 use super::{
@@ -97,7 +97,7 @@ impl OutputPlan {
         let linear = space == wgpu::SurfaceColorSpace::ExtendedSrgbLinear;
         let direct_candidate =
             !straight_alpha && (linear && format == working || !p3 && format.is_srgb());
-        let reads_root = scene_reads_root(scene, Some(visible_root));
+        let reads_root = scene.may_read_root && scene_reads_root(scene, Some(visible_root));
         let direct = direct_candidate && !reads_root;
         let conversion = (!direct).then_some(if p3 {
             FullPass::DisplayP3
@@ -184,26 +184,8 @@ impl Compositor {
         let (mut visible_root, mut occluded) = opaque_tail(&scene, full);
         let plan = OutputPlan::select(&scene, output_format, visible_root, working);
         let direct = plan.conversion.is_none();
-        let root_damage = partial_damage.filter(|_| {
-            direct
-                && scene.slice.is_none()
-                && scene.tree.layers.iter().all(|layer| {
-                    !matches!(
-                        layer.kind,
-                        LayerKind::Blur { .. }
-                            | LayerKind::BackdropBlur { .. }
-                            | LayerKind::BackdropMaterial { .. }
-                            | LayerKind::PlatformView { .. }
-                            | LayerKind::Blend { .. }
-                            | LayerKind::ColorFilter { .. }
-                            | LayerKind::Opacity { .. }
-                    )
-                })
-                && scene
-                    .pictures
-                    .values()
-                    .all(|picture| picture.groups.is_empty() && !picture.has_shader_effect)
-        });
+        let root_damage = partial_damage
+            .filter(|_| direct && scene.slice.is_none() && scene.allows_partial_redraw);
         if let Some(rect) = root_damage {
             (visible_root, occluded) = opaque_tail(&scene, rect);
         }
