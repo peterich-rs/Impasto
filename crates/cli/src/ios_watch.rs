@@ -78,7 +78,7 @@ impl Target for RunDevice {
             Self::Simulator(_) => {
                 let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
                 let std::net::SocketAddr::V4(address) = listener.local_addr()? else {
-                    bail!("无效的模拟器调试地址");
+                    bail!("Invalid simulator debug address");
                 };
                 launch.address = Some(address);
                 Delivery::Socket(dev::Channel::start(
@@ -111,7 +111,7 @@ impl Target for RunDevice {
                             let device = crate::usbmuxd::devices()?
                                 .into_iter()
                                 .find(|device| crate::usbmuxd::matches(device, &usb_id))
-                                .context("iOS USB 设备未连接")?;
+                                .context("The iOS device is disconnected from USB")?;
                             match crate::usbmuxd::connect(device.id, current_port) {
                                 Ok(stream) => {
                                     attempts = 0;
@@ -153,7 +153,7 @@ impl Target for RunDevice {
                     return Ok(running(artifact, Delivery::Socket(channel)));
                 }
 
-                eprintln!("impasto: iOS 使用 devicectl 文件调试通道");
+                eprintln!("impasto: Using the devicectl file debug channel for iOS");
                 launch.files = true;
                 Delivery::Files(Box::new(files))
             }
@@ -240,7 +240,7 @@ impl Files {
         copy.arg("--source")
             .arg(local)
             .args(["--destination", &self.remote(remote)]);
-        toolchain::run(copy, "发送 iOS 文件调试请求")
+        toolchain::run(copy, "Send the iOS file debug request")
     }
 
     fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
@@ -276,6 +276,9 @@ impl FileDelivery for Files {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        bail!("iOS 设备未确认调试请求 {}", frame.seq)
+        bail!(
+            "The iOS device did not acknowledge debug request {}",
+            frame.seq
+        )
     }
 }

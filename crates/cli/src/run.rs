@@ -73,7 +73,7 @@ pub fn run(options: RunOptions, flavor: Option<&str>) -> Result<()> {
         #[cfg(unix)]
         return dev::run(&Macos, app, &settings, options.devtools);
         #[cfg(not(unix))]
-        anyhow::bail!("macOS 开发会话需要 Unix 系统");
+        anyhow::bail!("macOS development sessions require Unix");
     }
     let application = build::macos(&app, &settings)?;
     let mut command = macos_command(&app, &application.path, options.trace)?;
@@ -195,7 +195,7 @@ impl Android {
         let package = app.android_id();
         let mut install = self.command();
         install.args(["install", "-r"]).arg(&artifact.path);
-        toolchain::run(install, "安装 APK")?;
+        toolchain::run(install, "Install APK")?;
         let resolved = self
             .command()
             .args([
@@ -223,7 +223,7 @@ impl Android {
                         .split_once('/')
                         .is_some_and(|(name, class)| name == package && !class.is_empty())
             })
-            .with_context(|| format!("找不到 {package} 的 Android 启动入口"))?;
+            .with_context(|| format!("Could not find the Android launcher entry for {package}"))?;
         if options.debug {
             android_watch::configure_session(&self.serial, &package, token, options.verbose)?;
         }
@@ -237,7 +237,7 @@ impl Android {
         }
         let mut start = self.command();
         start.args(["shell", "am", "start", "-S", "-n", activity]);
-        toolchain::run(start, "启动 Android 应用")?;
+        toolchain::run(start, "Launch the Android application")?;
         if let Some(config) = config {
             let id = crate::devtools::register_device(
                 devtools_protocol::DeviceKind::Android,
@@ -272,7 +272,7 @@ impl Target for Android {
         let serial = self.serial.clone();
         let package = app.android_id();
         let channel = if android_watch::uses_file_transport() {
-            eprintln!("impasto: 自定义 ADB 服务器使用文件调试通道");
+            eprintln!("impasto: Using the file debug channel with a custom ADB server");
             Delivery::Files(Box::new(android_watch::Files::new(serial, package, token)))
         } else {
             let app_id = package.clone();

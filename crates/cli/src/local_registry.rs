@@ -40,7 +40,10 @@ pub(crate) fn configure(
             _ => Path::new(&name_key[..2]).join(&name_key[2..4]),
         };
         let file = index.join(dir).join(name_key);
-        fs::create_dir_all(file.parent().context("索引文件缺少目录")?)?;
+        fs::create_dir_all(
+            file.parent()
+                .context("The index file has no parent directory")?,
+        )?;
         write(&file, &(entry(path, framework, &url)?.to_string() + "\n"))?;
         entries.insert(file);
 
@@ -73,7 +76,7 @@ pub(crate) fn configure(
             ],
         )?;
     } else if !status.success() {
-        bail!("检查本地 Cargo 索引失败 ({status})");
+        bail!("Checking the local Cargo index failed ({status})");
     }
 
     let registry = format!("[registries.impasto]\nindex = {url:?}\n");
@@ -102,7 +105,7 @@ pub(crate) fn configure(
 fn file_url(path: &Path) -> Result<String> {
     Url::from_file_path(path)
         .map(|url| url.to_string())
-        .map_err(|()| anyhow::anyhow!("无法转换本地索引路径 {}", path.display()))
+        .map_err(|()| anyhow::anyhow!("Could not convert local index path {}", path.display()))
 }
 
 fn remove_stale(dir: &Path, entries: &BTreeSet<PathBuf>) -> Result<()> {
@@ -133,10 +136,10 @@ fn git(index: &Path, args: &[&str]) -> Result<()> {
     let output = git_command(index)
         .args(args)
         .output()
-        .context("启动 git 以生成 Cargo 索引")?;
+        .context("Start git to generate the Cargo index")?;
     if !output.status.success() {
         bail!(
-            "生成本地 Cargo 索引失败 {}",
+            "Generating the local Cargo index failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -145,7 +148,7 @@ fn git(index: &Path, args: &[&str]) -> Result<()> {
 
 fn manifest(path: &Path) -> Result<Table> {
     let path = path.join("Cargo.toml");
-    toml::from_str(&fs::read_to_string(&path)?).with_context(|| format!("解析 {}", path.display()))
+    toml::from_str(&fs::read_to_string(&path)?).with_context(|| format!("Parse {}", path.display()))
 }
 
 pub(crate) fn package_version(path: &Path) -> Result<String> {
@@ -154,17 +157,19 @@ pub(crate) fn package_version(path: &Path) -> Result<String> {
         .get("package")
         .and_then(|pkg| pkg.get("version"))
         .and_then(toml::Value::as_str)
-        .with_context(|| format!("{} 缺少 Cargo 包版本", path.display()))?
+        .with_context(|| format!("{} is missing a Cargo package version", path.display()))?
         .to_owned())
 }
 
 fn entry(path: &Path, framework: &Path, index: &str) -> Result<Value> {
     let config = manifest(path)?;
-    let package = config.get("package").context("缺少 Cargo package 表")?;
+    let package = config
+        .get("package")
+        .context("Missing Cargo package table")?;
     let name = package
         .get("name")
         .and_then(toml::Value::as_str)
-        .context("缺少 Cargo 包名")?;
+        .context("Missing Cargo package name")?;
     let version = package_version(path)?;
     let workspace = manifest(framework)?;
     let inherited = workspace
@@ -261,7 +266,7 @@ pub(crate) fn check_registry_dependencies(
                         .unwrap_or(alias);
                     if !known.contains_key(name) {
                         bail!(
-                            "{} 依赖 Rust crate {name}，请将对应 npm 插件加入 package.json 的 dependencies",
+                            "{} depends on Rust crate {name}. Add the corresponding plugin to package.json dependencies",
                             root.display()
                         );
                     }

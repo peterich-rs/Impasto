@@ -13,6 +13,7 @@ import signal
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -72,10 +73,10 @@ def tree_pids(root_pid: int) -> list[int]:
     return sorted(seen)
 
 
-def sample_tree(root_pid: int) -> tuple[float, float]:
+def sample_tree(root_pid: int) -> tuple[float | None, float]:
     pids = tree_pids(root_pid)
     if not pids:
-        return 0.0, 0.0
+        return None, 0.0
     if sys.platform.startswith("linux") and Path("/proc").is_dir():
         rss_kb = 0
         for pid in pids:
@@ -87,7 +88,7 @@ def sample_tree(root_pid: int) -> tuple[float, float]:
                         break
             except Exception:
                 continue
-        return 0.0, round(rss_kb / 1024.0, 2)
+        return None, round(rss_kb / 1024.0, 2)
 
     pid_arg = ",".join(str(pid) for pid in pids)
     out = subprocess.check_output(["ps", "-p", pid_arg, "-o", "rss=,%cpu="], text=True)
@@ -127,23 +128,38 @@ def cmd_startup(args: argparse.Namespace) -> int:
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
+            start_new_session=True,
         )
         assert proc.stdout is not None
         first_frame_ms: int | None = None
-        deadline = t0 + args.timeout
-        status = "ok"
+        timed_out = threading.Event()
+
+        def stop_on_timeout() -> None:
+            timed_out.set()
+            try:
+                # Descendants can keep the pipe open after the direct child exits.
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        watchdog = threading.Timer(max(0.0, t0 + args.timeout - time.monotonic()), stop_on_timeout)
+        watchdog.start()
         try:
-            for raw in proc.stdout:
-                if match := STARTUP_RE.search(raw):
-                    first_frame_ms = int(match.group(1))
-                    break
-                if time.monotonic() > deadline:
-                    status = "timeout"
-                    break
-            if first_frame_ms is None and status == "ok":
-                status = "missing_first_frame"
+            with proc.stdout:
+                for raw in proc.stdout:
+                    if timed_out.is_set():
+                        break
+                    if match := STARTUP_RE.search(raw):
+                        first_frame_ms = int(match.group(1))
+                        break
         finally:
+            watchdog.cancel()
+            watchdog.join()
             terminate_process(proc)
+        if first_frame_ms is not None:
+            status = "ok"
+        else:
+            status = "timeout" if timed_out.is_set() else "missing_first_frame"
         samples.append(
             {
                 "run": run_idx + 1,
@@ -196,7 +212,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                     status = f"exited:{proc.returncode}"
                     break
                 cpu, rss_mb = sample_tree(proc.pid)
-                cpus.append(cpu)
+                if cpu is not None:
+                    cpus.append(cpu)
                 rss_values.append(rss_mb)
                 time.sleep(1.0)
         finally:

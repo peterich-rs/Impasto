@@ -45,22 +45,22 @@ pub fn build(app: &App, options: BuildOptions, target: BuildTarget<'_>) -> Resul
         size_request,
     } = target;
     if size_request.enabled() && target != "bundle" {
-        bail!("--analyze-size 仅适用于 build bundle");
+        bail!("--analyze-size applies only to build bundle");
     }
     if platform.is_some() && target != "bundle" {
-        bail!("--platform 仅适用于 build bundle");
+        bail!("--platform applies only to build bundle");
     }
     if ios_simulator && target != "ios" {
-        bail!("--ios-simulator 仅适用于 build ios");
+        bail!("--ios-simulator applies only to build ios");
     }
     if export_options.is_some() && target != "ipa" {
-        bail!("--export-options 仅适用于 build ipa");
+        bail!("--export-options applies only to build ipa");
     }
     if installed_manifest.is_some() && target != "bundle" {
-        bail!("--installed-manifest 仅适用于 build bundle");
+        bail!("--installed-manifest applies only to build bundle");
     }
     if options.debug && matches!(target, "ios-archive" | "ipa" | "ios-xcframework") {
-        bail!("{target} 仅提供 release 产物");
+        bail!("{target} supports release builds only");
     }
     match target {
         "bundle" => {
@@ -86,7 +86,7 @@ pub fn build(app: &App, options: BuildOptions, target: BuildTarget<'_>) -> Resul
             if let Some(installed) = installed_manifest {
                 native
                     .as_ref()
-                    .context("缺少当前目标的原生契约")?
+                    .context("Missing native contract for the current target")?
                     .validate_update(&fs::read(installed)?, &linked)?;
             }
             let contract = native
@@ -141,7 +141,7 @@ pub fn build(app: &App, options: BuildOptions, target: BuildTarget<'_>) -> Resul
             println!("{}", archive.display());
         }
         "ipa" => {
-            let export = export_options.context("build ipa 需要 --export-options <plist>")?;
+            let export = export_options.context("build ipa requires --export-options <plist>")?;
             let ipa = crate::ios::export_ipa(app, &options, export)?;
             println!("{}", ipa.display());
         }
@@ -150,7 +150,7 @@ pub fn build(app: &App, options: BuildOptions, target: BuildTarget<'_>) -> Resul
             println!("{}", sdk.display());
         }
         _ => bail!(
-            "未知构建目标 {target}，可选 bundle、apk、appbundle、aar、macos、ios、ios-archive、ipa、ios-xcframework"
+            "Unknown build target {target}. Choose bundle, apk, appbundle, aar, macos, ios, ios-archive, ipa, or ios-xcframework"
         ),
     }
     Ok(())
@@ -161,7 +161,9 @@ pub(crate) fn bundle_update(
     target: &str,
     installed: Option<&[u8]>,
 ) -> Result<String> {
-    let installed = installed.context("缺少已安装壳的原生契约，请重新构建并安装应用")?;
+    let installed = installed.context(
+        "The installed shell is missing its native contract. Rebuild and reinstall the app",
+    )?;
     let native = plugins::watch_manifest(app, target, options.verbose)?;
     let linked = link_source(
         app,
@@ -370,13 +372,13 @@ pub(crate) fn pack_defines(
     for define in overrides {
         let (key, expression) = define
             .split_once('=')
-            .context("--define 需要 KEY=JS_EXPR")?;
+            .context("--define expects KEY=JS_EXPR")?;
         crate::app::validate_define(key, expression)?;
         if defines
             .insert(key.to_owned(), expression.to_owned())
             .is_some()
         {
-            bail!("重复的 --define {}", key);
+            bail!("Duplicate --define key {}", key);
         }
     }
     Ok(defines)
@@ -395,9 +397,12 @@ pub(crate) fn pack(
         .is_file()
         .then(|| App::load_flavor(&cwd, flavor))
         .transpose()?;
-    anyhow::ensure!(flavor.is_none() || app.is_some(), "--flavor 需要 app.toml");
+    anyhow::ensure!(
+        flavor.is_none() || app.is_some(),
+        "--flavor requires app.toml"
+    );
     let linked = link_source_mode(&cwd, app.as_ref(), &entry, options, None, false)?;
-    if let Some(parent) = output.parent() {
+    if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     fs::write(output, linked.code)?;
@@ -458,7 +463,7 @@ fn android(
     let gradle = if let Some(home) = std::env::var_os("GRADLE_HOME") {
         let executable = PathBuf::from(home).join("bin/gradle");
         if !executable.is_file() {
-            bail!("GRADLE_HOME 缺少 {}", executable.display());
+            bail!("Missing {} in GRADLE_HOME", executable.display());
         }
         executable
     } else {
@@ -505,7 +510,7 @@ fn android(
             command.arg(format!(":{module}:assemble{mode}"));
         }
     }
-    toolchain::run(command, "构建 Android 应用")?;
+    toolchain::run(command, "Build Android application")?;
     let profile = mode.to_lowercase();
     let output = gradle_output;
     let artifacts = app.build_dir().join("android");
@@ -527,7 +532,7 @@ fn android(
         )?,
     };
     if !artifact.is_file() {
-        bail!("Gradle 没有生成 {}", artifact.display());
+        bail!("Gradle did not produce {}", artifact.display());
     }
     println!("{}", artifact.display());
     Ok(PlatformArtifact {
@@ -544,7 +549,11 @@ fn gradle_property(name: &str, path: &Path) -> std::ffi::OsString {
 
 fn publish_android(source: &Path, directory: &Path) -> Result<PathBuf> {
     fs::create_dir_all(directory)?;
-    let output = directory.join(source.file_name().context("Gradle 产物缺少文件名")?);
+    let output = directory.join(
+        source
+            .file_name()
+            .context("The Gradle artifact has no file name")?,
+    );
     let mut stage = tempfile::NamedTempFile::new_in(directory)?;
     std::io::copy(&mut fs::File::open(source)?, stage.as_file_mut())?;
     stage.persist(&output)?;
@@ -576,7 +585,7 @@ fn package_aar(
     let mut zip = Command::new("zip");
     zip.current_dir(stage.path())
         .args(["-q", "-r", "app.aar", "assets", "jni"]);
-    toolchain::run(zip, "打包 Android 宿主 AAR")?;
+    toolchain::run(zip, "Package the Android host AAR")?;
     fs::create_dir_all(directory)?;
     let mut companions = std::collections::BTreeSet::new();
     for module in modules {
@@ -584,7 +593,7 @@ fn package_aar(
         let source = gradle.join(module).join("outputs/aar").join(&filename);
         let companion = format!("plugin-{filename}");
         fs::copy(&source, stage.path().join(&companion))
-            .with_context(|| format!("读取插件 AAR {}", source.display()))?;
+            .with_context(|| format!("Read plugin AAR {}", source.display()))?;
         companions.insert(companion);
     }
     for filename in &companions {
@@ -621,10 +630,10 @@ fn gradle_apk(directory: &Path) -> Result<PathBuf> {
     let metadata = directory.join("output-metadata.json");
     let outputs: Metadata = serde_json::from_slice(&fs::read(&metadata)?)?;
     let [output] = outputs.elements.as_slice() else {
-        bail!("Gradle 应生成一个 APK，见 {}", metadata.display());
+        bail!("Gradle must produce one APK. See {}", metadata.display());
     };
     if output.file.file_name() != Some(output.file.as_os_str()) {
-        bail!("Gradle APK 文件名无效，见 {}", metadata.display());
+        bail!("Invalid Gradle APK file name. See {}", metadata.display());
     }
     Ok(directory.join(&output.file))
 }
@@ -638,7 +647,7 @@ pub(crate) fn escape_xml(value: &str) -> String {
 pub fn macos(app: &App, options: &BuildOptions) -> Result<PlatformArtifact> {
     app.require("macos")?;
     if !cfg!(target_os = "macos") {
-        bail!("macos 构建需要 macOS");
+        bail!("Building for macos requires macOS");
     }
     let framework = toolchain::framework()?;
     crate::create::scaffold(app)?;
@@ -655,7 +664,7 @@ pub fn macos(app: &App, options: &BuildOptions) -> Result<PlatformArtifact> {
     let (target, architecture) = match std::env::consts::ARCH {
         "aarch64" => ("aarch64-apple-darwin", "arm64"),
         "x86_64" => ("x86_64-apple-darwin", "x86_64"),
-        arch => bail!("macOS 不支持主机架构 {arch}"),
+        arch => bail!("Unsupported macOS host architecture {arch}"),
     };
     let flags = crate::ios::build_rust(
         &native.workspace,
@@ -729,9 +738,9 @@ pub fn macos(app: &App, options: &BuildOptions) -> Result<PlatformArtifact> {
         command.arg("-quiet");
     }
     command.arg("build");
-    toolchain::run(command, "构建 macOS 应用")?;
+    toolchain::run(command, "Build macOS application")?;
     if !application.join("Contents/MacOS/impasto").is_file() {
-        bail!("没有生成完整的 macOS 应用 {}", application.display());
+        bail!("Incomplete macOS app at {}", application.display());
     }
     crate::branding::verify_bundle_id(
         app,
@@ -770,9 +779,9 @@ fn window_plist_entries(
 pub(crate) fn darwin_settings(library: &Path, resources: &Path, flags: &str) -> Result<String> {
     let xcconfig_path = |path: &Path| -> Result<String> {
         // xcconfig parses consecutive slashes as a comment outside a variable expansion.
-        let path = path.to_str().context("Xcode 构建路径需要 UTF-8")?;
+        let path = path.to_str().context("Xcode build paths must be UTF-8")?;
         if path.contains(['\n', '\r', '"']) {
-            bail!("Xcode 构建路径包含不支持的字符 {path:?}");
+            bail!("Xcode build path contains unsupported characters: {path:?}");
         }
         Ok(path.to_owned())
     };
@@ -791,12 +800,14 @@ pub(crate) fn stage_assets(
     platform: &str,
     trace: bool,
 ) -> Result<()> {
-    let directory = resources.parent().context("缺少应用资源目录")?;
+    let directory = resources
+        .parent()
+        .context("Missing app resources directory")?;
     fs::create_dir_all(directory)?;
     let staging = tempfile::tempdir_in(directory)?;
     let stage = staging.path().join("resources");
     fs::create_dir_all(&stage)?;
-    let script = bundle.file_name().context("缺少应用脚本名")?;
+    let script = bundle.file_name().context("Missing app script name")?;
     fs::copy(bundle, stage.join(script))?;
     if let Some(manifest) = bundle
         .parent()
@@ -825,14 +836,14 @@ pub(crate) fn stage_assets(
         let assets = app
             .assets()
             .canonicalize()
-            .with_context(|| format!("读取应用 assets 目录 {}", app.assets().display()))?;
+            .with_context(|| format!("Read app assets directory {}", app.assets().display()))?;
         anyhow::ensure!(
             !stage.canonicalize()?.starts_with(&assets),
-            "应用 assets 目录不能包含构建资源目录。{}",
+            "The app assets directory cannot contain the build resources directory: {}",
             assets.display()
         );
-        copy_tree(&assets, &stage.join(asset_directory), &[])
-            .with_context(|| format!("复制应用 assets 目录 {}", assets.display()))?;
+        copy_tree(&assets, &stage.join(asset_directory), &[".DS_Store"])
+            .with_context(|| format!("Copy app assets directory {}", assets.display()))?;
     }
     for notice in ["LICENSE", "NOTICE"] {
         fs::copy(framework.join(notice), stage.join(notice))?;
@@ -857,7 +868,7 @@ pub(crate) fn stage_assets(
     }
     if let Err(error) = fs::rename(stage, resources) {
         if previous.exists() {
-            fs::rename(previous, resources).context("恢复上一版应用资源")?;
+            fs::rename(previous, resources).context("Restore previous app resources")?;
         }
         return Err(error.into());
     }
@@ -865,18 +876,42 @@ pub(crate) fn stage_assets(
 }
 
 pub fn copy_tree(from: &Path, to: &Path, skip: &[&str]) -> Result<()> {
+    let root = from
+        .canonicalize()
+        .with_context(|| format!("Resolve {}", from.display()))?;
+    copy_tree_inside(&root, &root, to, skip)
+}
+
+fn copy_tree_inside(root: &Path, from: &Path, to: &Path, skip: &[&str]) -> Result<()> {
     fs::create_dir_all(to)?;
-    for entry in fs::read_dir(from).with_context(|| format!("读取 {}", from.display()))? {
+    for entry in fs::read_dir(from).with_context(|| format!("Read {}", from.display()))? {
         let entry = entry?;
         if skip.iter().any(|name| entry.file_name() == *name) {
             continue;
         }
+        let path = entry.path();
         let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_tree(&entry.path(), &target, skip)?;
-        } else {
-            fs::copy(entry.path(), target)?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_tree_inside(root, &path, &target, skip)?;
+            continue;
         }
+        let source = if kind.is_symlink() {
+            let link = fs::read_link(&path)?;
+            let resolved = path
+                .canonicalize()
+                .with_context(|| format!("Resolve {}", path.display()))?;
+            anyhow::ensure!(
+                !link.is_absolute() && resolved.starts_with(root),
+                "Source link must stay inside {}: {}",
+                root.display(),
+                path.display()
+            );
+            resolved
+        } else {
+            path
+        };
+        fs::copy(&source, target).with_context(|| format!("Copy {}", source.display()))?;
     }
     Ok(())
 }

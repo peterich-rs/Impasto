@@ -21,17 +21,22 @@ just check
 
 `just check` runs formatting (`fmt-check`), native declaration verification (`declarations-check`), crate dependency boundary verification (`boundaries`), `clippy` (excluding `embedder-macos`), workspace tests, headless framework tests, framework TypeScript analysis, and JavaScript standard library contract tests.
 
-Platform and GPU checks not included in `just check`:
+Run headless example checks on Linux or macOS.
+
+```sh
+just solid-app gallery-tests showcase-test bench-test devtools-desktop
+```
+
+Run these platform and GPU checks on a supported host.
 
 ```sh
 # Raster GPU tests (requires Metal or Vulkan/GLES)
 cargo test --locked -p raster
 just raster-golden
 
-# macOS host & DevTools desktop workbench (macOS only)
+# macOS host (macOS only)
 cargo clippy --locked -p embedder-macos --all-targets -- -D warnings
 cargo test --locked -p embedder-macos
-just devtools-desktop
 
 # iOS simulator build (macOS only)
 just ios-build-check

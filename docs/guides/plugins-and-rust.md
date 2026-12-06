@@ -9,7 +9,7 @@ Use `impasto` for app UI and reactive state. Declare plugins in `app.toml` when 
 
 Run `impasto create demo --with-rust` (or `impasto init-rust` inside an existing app) to add an application Rust crate. Run `impasto create my-plugin --plugin --platforms ios,android` to scaffold a standalone plugin with Rust bindings and runnable headless tests.
 
-Reference layout (see [`packages/camera`](../../packages/camera) for a complete Android + iOS implementation):
+The camera plugin has Android, iOS, and macOS projects. See [`packages/camera`](../../packages/camera).
 
 ```text
 packages/camera/
@@ -25,17 +25,19 @@ packages/camera/
 │   ├── build.gradle.kts
 │   ├── consumer-rules.pro
 │   └── src/main/
-├── ios/
-│   ├── Package.swift
-│   └── Sources/ImpastoCamera/
-└── macos/                  # Swift Package when macOS is supported
+└── apple/
+    ├── Sources/ImpastoCamera/
+    ├── ios/
+    │   └── Package.swift
+    └── macos/
+        └── Package.swift
 ```
 
 ### `plugin.toml`
 
 ```toml
 [plugin]
-platforms = ["ios", "android"]
+platforms = ["ios", "macos", "android"]
 min_impasto_version = "0.1.0"
 
 [rust]
@@ -46,15 +48,22 @@ path = "android"
 package = "dev.impasto.plugins.camera"
 plugin_class = "CameraPlugin"
 
-[android.permissions]
-"android.permission.CAMERA" = ["@impasto/camera/native#openCamera"]
-
 [ios]
-path = "ios"
+path = "apple/ios"
 package = "ImpastoCamera"
 module = "ImpastoCamera"
 plugin_class = "CameraPlugin"
 usage_description_keys = ["NSCameraUsageDescription"]
+
+[macos]
+path = "apple/macos"
+package = "ImpastoCamera"
+module = "ImpastoCamera"
+plugin_class = "CameraPlugin"
+usage_description_keys = ["NSCameraUsageDescription"]
+
+[android.permissions]
+"android.permission.CAMERA" = ["@impasto/camera/native#openCamera"]
 ```
 
 - `package.json`'s `exports` points to the public TypeScript entrypoint, which imports the native ESM specifier (e.g., `@impasto/camera/native`) exposed by Rust.

@@ -78,10 +78,12 @@ impl<'a> Resolver<'a> {
         let lock_path = root.join("impasto.lock");
         let locked = match fs::read_to_string(&lock_path) {
             Ok(text) => match toml::from_str::<LockFile>(&text)
-                .with_context(|| format!("解析 {}", lock_path.display()))?
+                .with_context(|| format!("Parse {}", lock_path.display()))?
             {
                 LockFile::Current(lock) if lock.version == 2 => lock.packages,
-                LockFile::Current(lock) => bail!("不支持 impasto.lock 版本 {}", lock.version),
+                LockFile::Current(lock) => {
+                    bail!("Unsupported impasto.lock version {}", lock.version)
+                }
                 LockFile::Legacy(locked) => locked,
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
@@ -91,7 +93,7 @@ impl<'a> Resolver<'a> {
             !matches!(entry.revision.len(), 40 | 64)
                 || !entry.revision.bytes().all(|byte| byte.is_ascii_hexdigit())
         }) {
-            bail!("impasto.lock 包含无效的 Git revision");
+            bail!("impasto.lock contains an invalid Git revision");
         }
         Ok(Self {
             root,
@@ -118,22 +120,22 @@ impl<'a> Resolver<'a> {
             dependencies: BTreeMap<String, Source>,
         }
         let manifest: Manifest = toml::from_str(&fs::read_to_string(&path)?)
-            .with_context(|| format!("解析 {}", path.display()))?;
+            .with_context(|| format!("Parse {}", path.display()))?;
         let mut resolved = BTreeMap::new();
         for (name, mut source) in manifest.dependencies {
             if !crate::plugins::valid_package_name(&name) {
-                bail!("无效的 Impasto 包名 {name:?}");
+                bail!("Invalid Impasto package name {name:?}");
             }
             if let Source::Local(local) = &mut source {
                 let location = owner.join(&local.path);
                 local.path = location.canonicalize().with_context(|| {
-                    format!("无法解析依赖 {name} 的路径 {}", location.display())
+                    format!("Resolve path for dependency {name}: {}", location.display())
                 })?;
             }
             if let Some((previous, path, previous_owner)) = self.sources.get(&name) {
                 if previous != &source {
                     bail!(
-                        "依赖 {name} 的来源冲突：{} 声明 {previous:?}，{} 声明 {source:?}",
+                        "Conflicting sources for dependency {name}. {} declares {previous:?} and {} declares {source:?}",
                         previous_owner.display(),
                         owner.display()
                     );
@@ -143,7 +145,7 @@ impl<'a> Resolver<'a> {
             }
             let location = match &source {
                 Source::Builtin(kind) if kind == "builtin" => builtin(self.framework, &name)?,
-                Source::Builtin(kind) => bail!("依赖 {name} 的来源 {kind:?} 无效"),
+                Source::Builtin(kind) => bail!("Invalid source {kind:?} for dependency {name}"),
                 Source::Local(location) => location.path.clone(),
                 Source::Git(git) => {
                     let refresh = self
@@ -154,7 +156,7 @@ impl<'a> Resolver<'a> {
                         .get(&name)
                         .filter(|entry| entry.git == git.git && entry.tag == git.tag);
                     let (location, revision) = checkout(git, previous, refresh)
-                        .with_context(|| format!("解析依赖 {name}"))?;
+                        .with_context(|| format!("Resolve dependency {name}"))?;
                     self.next_lock.insert(
                         name.clone(),
                         LockedGit {
@@ -169,7 +171,7 @@ impl<'a> Resolver<'a> {
             }
             .canonicalize()?;
             if !location.join("package.json").is_file() {
-                bail!("依赖 {name} 缺少 package.json 源码入口描述");
+                bail!("Dependency {name} is missing package.json entry metadata");
             }
             self.sources
                 .insert(name.clone(), (source, location.clone(), owner.to_owned()));
@@ -195,7 +197,7 @@ impl<'a> Resolver<'a> {
                             .chain([name.as_str()])
                             .collect::<Vec<_>>()
                             .join(" -> ");
-                        bail!("Impasto 依赖环路 {chain}");
+                        bail!("Impasto dependency cycle: {chain}");
                     }
                     if done.insert(child) {
                         stack.push((name, child));
@@ -216,7 +218,7 @@ impl<'a> Resolver<'a> {
         if let Some(Some(package)) = self.refresh
             && !self.next_lock.contains_key(package)
         {
-            bail!("{package} 不是当前依赖图中的 Git 包");
+            bail!("{package} is not a Git package in the current dependency graph");
         }
         for (name, locked) in &mut self.next_lock {
             if let Some((_, location, _)) = self.sources.get(name)
@@ -267,16 +269,16 @@ impl<'a> Resolver<'a> {
 pub(crate) fn builtin(framework: &Path, name: &str) -> Result<PathBuf> {
     let folder = name
         .strip_prefix("@impasto/")
-        .context("内置包使用 @impasto/ 前缀")?;
+        .context("Builtin package names must start with @impasto/")?;
     let root = framework.join("packages").join(folder);
     if !root.join("package.json").is_file() {
-        bail!("未知内置包 {name}");
+        bail!("Unknown builtin package {name}");
     }
     Ok(root)
 }
 
 fn checkout(git: &Git, locked: Option<&LockedGit>, refresh: bool) -> Result<(PathBuf, String)> {
-    let url = url::Url::parse(&git.git).context("Git 依赖需要 HTTPS URL")?;
+    let url = url::Url::parse(&git.git).context("Git dependencies require an HTTPS URL")?;
     if url.scheme() != "https"
         || url.host_str().is_none()
         || !url.username().is_empty()
@@ -284,7 +286,7 @@ fn checkout(git: &Git, locked: Option<&LockedGit>, refresh: bool) -> Result<(Pat
         || git.tag.is_empty()
         || git.tag.starts_with('-')
     {
-        bail!("Git 依赖需要无凭据的 HTTPS URL 和有效标签");
+        bail!("Git dependencies require an HTTPS URL without credentials and a valid tag");
     }
     let home = std::env::var_os("IMPASTO_CACHE")
         .map(PathBuf::from)
@@ -293,7 +295,7 @@ fn checkout(git: &Git, locked: Option<&LockedGit>, refresh: bool) -> Result<(Pat
                 .or_else(|| std::env::var_os("USERPROFILE"))
                 .map(|home| PathBuf::from(home).join(".impasto"))
         })
-        .context("无法定位 Git 包缓存，请设置 IMPASTO_CACHE")?;
+        .context("Could not locate the Git package cache. Set IMPASTO_CACHE")?;
     let packages = home.join("packages");
     fs::create_dir_all(&packages)?;
     let key = URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{}\0{}", git.git, git.tag)));
@@ -321,16 +323,16 @@ fn checkout(git: &Git, locked: Option<&LockedGit>, refresh: bool) -> Result<(Pat
             &git.git,
         ])
         .arg(partial.path());
-    crate::toolchain::run(clone, "获取 Git 包")?;
+    crate::toolchain::run(clone, "Fetch Git package")?;
     let (revision, tag) = git_revision(partial.path(), &git.tag)?;
     if revision != tag || (!refresh && locked.is_some_and(|lock| revision != lock.revision)) {
-        bail!("Git 标签 {} 与 impasto.lock 不一致", git.tag);
+        bail!("Git tag {} does not match impasto.lock", git.tag);
     }
     let directory = by_revision(&revision);
     if let Err(error) = fs::rename(partial.path(), &directory) {
         let (existing, _) = git_revision(&directory, &git.tag).context(error)?;
         if existing != revision {
-            bail!("Git 缓存发生并发版本冲突");
+            bail!("Concurrent Git cache update resolved a different revision");
         }
     }
     Ok((directory, revision))
@@ -350,7 +352,7 @@ fn git_revision(root: &Path, tag: &str) -> Result<(String, String)> {
         ])
         .output()?;
     if !output.status.success() || !tagged.status.success() {
-        bail!("无法读取 Git 标签 {tag}");
+        bail!("Read Git tag {tag}");
     }
     Ok((
         String::from_utf8(output.stdout)?.trim().to_owned(),

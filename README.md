@@ -105,7 +105,7 @@ Embedder (macOS / iOS / Android) ◀─ wgpu + Parley (crates/raster) ◀─ Eng
 | `crates/cli`, `crates/bundler`, `crates/testing` | Host CLI driver, Oxc/Rolldown compiler, and headless test runner |
 | `crates/dev-protocol`, `crates/devtools-*` | Live-reload session protocol, DevTools RPC protocol, and symbolication sidecars |
 | `packages/` | `@impasto/devtools` and platform capability plugins |
-| `examples/` | `gallery-solid`, `devtools-desktop`, `native-order`, `native-camera`, `media-webview-acceptance` |
+| `examples/` | `showcase`, `bench`, `gallery-solid`, `devtools-desktop`, `native-order`, `native-camera`, `media-webview-acceptance` |
 
 ## Documentation
 

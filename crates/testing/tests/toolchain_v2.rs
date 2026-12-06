@@ -193,3 +193,34 @@ fn filtered_tests_and_virtual_clock_run_without_wall_clock_waits() {
     .unwrap();
     assert_eq!(report.passed, 1);
 }
+
+#[test]
+fn rotate_caps_the_number_of_pointer_moves() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let entry = root.join("test.tsx");
+    fs::write(
+        &entry,
+        r#"
+        import { View } from "impasto";
+        import { assert, fire, screen, test, trace } from "impasto:test";
+        test("rotate steps", async () => {
+          await screen.mount(() => <View class="w-32 h-32" accessibilityLabel="dial" />);
+          const dial = await screen.byLabel("dial");
+          const counts = await trace(() => fire.rotate(dial, Math.PI, 601));
+          assert.equal(counts.pointers, 1204);
+        });
+        "#,
+    )
+    .unwrap();
+    let mut options = bundler::BundleOptions {
+        root: root.to_owned(),
+        entry,
+        framework: framework(),
+        ..Default::default()
+    };
+    testing::install(&mut options);
+    let bundle = bundler::bundle(options).unwrap();
+    let report = testing::run(&bundle.code, "test.js", Vec::new(), None).unwrap();
+    assert_eq!(report.passed, 1);
+}

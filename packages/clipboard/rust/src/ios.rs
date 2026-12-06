@@ -44,7 +44,7 @@ fn on_main<T: Send + 'static>(
         .ok()
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "UIKit pasteboard selectors are called on the main thread"
 )]
@@ -54,7 +54,7 @@ fn general_pasteboard(_main: MainThreadMarker) -> Option<Retained<AnyObject>> {
     unsafe { objc2::msg_send![class, generalPasteboard] }
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "UIKit pasteboard selectors are called on the main thread"
 )]
@@ -72,7 +72,7 @@ fn read(main: MainThreadMarker) -> String {
     text.map_or_else(String::new, |text| text.to_string())
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "UIKit pasteboard selectors are called on the main thread"
 )]

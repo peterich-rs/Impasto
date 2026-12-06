@@ -77,12 +77,12 @@ Do not edit generated outputs by hand; modify the source of truth and re-run the
 Full recipes live in [`justfile`](justfile) and CI gates in [`.github/workflows/check.yml`](.github/workflows/check.yml). Run checks matching your change scope:
 
 - **Default gate**: `just check` (`fmt-check`, `declarations-check`, `boundaries`, `clippy`, `test`, `solid`, `standard-check`, `typecheck`)
-- **CI items not covered by `just check`**: `embedder-macos` and `devtools-desktop` on macOS (`just clippy` mirrors Linux CI by excluding `embedder-macos`)
+- **Separate CI checks**: Run `just solid-app`, `just gallery-tests`, `just showcase-test`, `just bench-test`, and `just devtools-desktop` for the example apps. Run the macOS host checks on macOS.
 - **Raster backend**: on a Metal or Vulkan/GLES host, run `cargo test --locked -p raster` or `just raster-golden`
-- **macOS host & DevTools**: `cargo clippy --locked -p embedder-macos --all-targets -- -D warnings`, `cargo test --locked -p embedder-macos`, `just devtools-desktop`; verify UI/rendering changes visually with `just host` (or `IMPASTO_DUMP=/tmp/frame.png`)
+- **macOS host.** Run `cargo clippy --locked -p embedder-macos --all-targets -- -D warnings` and `cargo test --locked -p embedder-macos`. Verify rendering changes with `just host` or capture a frame with `IMPASTO_DUMP=/tmp/frame.png`.
 - **iOS host**: `just ios-build-check` builds the simulator app; verify first frame locally with `just ios-sim-test --debug --udid <UDID>` (see [iOS README](crates/embedder/ios/README.md))
 - **Android host**: `just android-build-check` builds, lints, and validates the APK; run instrumentation tests on a device/emulator with `just android-device-test`
-- **JS / framework packages**: `just solid`, `just solid-app`
+- **JS and framework packages.** Run `just solid`.
 
 CI executes logic tests, QuickJS tests, and headless raster rendering tests; mobile jobs build and validate artifacts only. Device/simulator test runs are for local platform verification and tuning.
 

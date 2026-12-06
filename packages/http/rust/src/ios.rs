@@ -174,7 +174,7 @@ define_class!(
             challenge: &NSURLAuthenticationChallenge,
             completion: &Challenge,
         ) {
-            self.challenge(challenge, completion);
+            autoreleasepool(|_| self.challenge(challenge, completion));
         }
 
         #[unsafe(method(URLSession:task:didSendBodyData:totalBytesSent:totalBytesExpectedToSend:))]

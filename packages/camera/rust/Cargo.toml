@@ -1,9 +1,9 @@
 [package]
 name = "impasto-camera"
 version = "0.1.0"
-edition = "2024"
-license = "Apache-2.0"
-publish = false
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
 
 [dependencies]
 impasto.workspace = true

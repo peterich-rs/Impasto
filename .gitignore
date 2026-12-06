@@ -16,6 +16,7 @@ third_party/quickjs/
 cmake-build-*/
 compile_commands.json
 .vscode/
+.openidea/
 .impasto/
 .build/
 .swiftpm/

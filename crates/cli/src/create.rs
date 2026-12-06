@@ -12,7 +12,7 @@ pub fn create(name: &str, with_rust: bool) -> Result<()> {
     validate_name(name)?;
     let root = Path::new(name);
     if root.exists() {
-        bail!("{} 已存在", root.display());
+        bail!("{} already exists", root.display());
     }
     fs::create_dir(root)?;
     fs::create_dir(root.join("src"))?;
@@ -54,7 +54,7 @@ pub fn init_rust() -> Result<()> {
 pub(crate) fn rust_crate(app: &App) -> Result<()> {
     let rust = app.root.join("rust");
     if rust.exists() {
-        bail!("{} 已存在", rust.display());
+        bail!("{} already exists", rust.display());
     }
     fs::create_dir_all(rust.join("src"))?;
     fs::write(
@@ -110,7 +110,7 @@ fn android(app: &App, framework: &Path) -> Result<()> {
         "app/build.gradle.kts",
     ] {
         let target = root.join(name);
-        fs::create_dir_all(target.parent().context("缺少 Android 目录")?)?;
+        fs::create_dir_all(target.parent().context("Missing Android directory")?)?;
         fs::copy(template.join(name), target)?;
     }
     let build = root.join("build.gradle.kts");
@@ -244,7 +244,7 @@ fn darwin(app: &App, platform: &str, framework: &Path) -> Result<()> {
 
 fn write_new(path: &Path, content: &str) -> Result<()> {
     if !path.exists() {
-        fs::create_dir_all(path.parent().context("缺少模板目标目录")?)?;
+        fs::create_dir_all(path.parent().context("Missing template output directory")?)?;
         fs::write(path, content)?;
     }
     Ok(())
@@ -254,7 +254,7 @@ pub(crate) fn plugin(name: &str, platforms: &[String]) -> Result<()> {
     validate_name(name)?;
     let root = Path::new(name);
     if root.exists() {
-        bail!("{} 已存在", root.display());
+        bail!("{} already exists", root.display());
     }
     let defaults = ["ios", "android", "macos"].map(str::to_owned);
     let platforms = if platforms.is_empty() {
@@ -271,7 +271,7 @@ pub(crate) fn plugin(name: &str, platforms: &[String]) -> Result<()> {
             .iter()
             .any(|name| !matches!(*name, "ios" | "android" | "macos"))
     {
-        bail!("--platforms 需要使用不重复的 ios、android 或 macos");
+        bail!("--platforms expects unique values from ios, android, and macos");
     }
     let framework = toolchain::framework()?;
     fs::create_dir(root)?;

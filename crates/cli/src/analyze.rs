@@ -37,7 +37,10 @@ pub(crate) fn standard(tsc: Option<&Path>) -> Result<()> {
             "--strict", "--noEmit", "--target", "es2022", "--lib", "es2022",
         ])
         .args([declarations, fixture]);
-    toolchain::run(command, "JavaScript 标准库 TypeScript 检查")
+    toolchain::run(
+        command,
+        "Check JavaScript standard library TypeScript types",
+    )
 }
 
 /// Type-checks all public framework exports and the framework's consumer fixtures.
@@ -64,19 +67,19 @@ pub fn framework(tsc: Option<&Path>) -> Result<()> {
             continue;
         }
         let manifest: PackageExports = serde_json::from_slice(&fs::read(&manifest)?)
-            .with_context(|| format!("读取 {}", manifest.display()))?;
+            .with_context(|| format!("Read {}", manifest.display()))?;
         for (subpath, entry) in manifest.exports {
             let suffix = if subpath == "." {
                 ""
             } else {
                 subpath
                     .strip_prefix('.')
-                    .context("无效的 package exports 子路径")?
+                    .context("Invalid subpath in package exports")?
             };
             let name = format!("{}{suffix}", manifest.name);
             anyhow::ensure!(
                 exports.insert(name.clone(), root.join(entry)).is_none(),
-                "重复导出 {name}"
+                "Duplicate export {name}"
             );
         }
     }
@@ -88,7 +91,11 @@ pub fn framework(tsc: Option<&Path>) -> Result<()> {
     let mut files = vec![entry.clone()];
     files.extend(sync::builtin_type_files(&types, &framework));
     for (name, path) in exports {
-        anyhow::ensure!(path.is_file(), "导出 {name} 缺少文件 {}", path.display());
+        anyhow::ensure!(
+            path.is_file(),
+            "Export {name} refers to missing file {}",
+            path.display()
+        );
         if native.contains_key(&name) {
             // The native declaration describes the application ABI. Check the fallback source too.
             files.push(path);
@@ -120,7 +127,7 @@ pub fn framework(tsc: Option<&Path>) -> Result<()> {
     )?;
     let mut command = Command::new(crate::typescript::ensure(tsc)?);
     command.arg("--project").arg(config).arg("--noEmit");
-    toolchain::run(command, "框架 TypeScript 检查")
+    toolchain::run(command, "Check framework TypeScript types")
 }
 
 #[derive(serde::Deserialize)]
@@ -139,7 +146,7 @@ pub fn analyze(
     let root = std::env::current_dir()?;
     let plugin = !root.join("app.toml").is_file() && root.join("plugin.toml").is_file();
     let app = if plugin {
-        anyhow::ensure!(flavor.is_none(), "--flavor 只适用于应用");
+        anyhow::ensure!(flavor.is_none(), "--flavor applies only to applications");
         App::for_plugin(root)?
     } else {
         App::current_flavor(flavor)?
@@ -150,7 +157,7 @@ pub fn analyze(
         vec![
             platform
                 .or_else(|| app.targets.first().map(String::as_str))
-                .context("没有分析目标")?,
+                .context("No analysis target")?,
         ]
     };
     let tsc = crate::typescript::ensure(tsc)?;
@@ -168,8 +175,11 @@ pub fn analyze(
         let package: serde_json::Value =
             serde_json::from_slice(&fs::read(app.root.join("package.json"))?)?;
         Some(
-            app.root
-                .join(package["exports"]["."].as_str().context("插件缺少主导出")?),
+            app.root.join(
+                package["exports"]["."]
+                    .as_str()
+                    .context("Plugin has no main export")?,
+            ),
         )
     } else {
         None
@@ -213,7 +223,7 @@ pub fn analyze(
                     .arg("--config")
                     .arg(native.workspace.join("Cargo.toml"));
             }
-            if let Err(error) = toolchain::run(cargo, "Rust 检查") {
+            if let Err(error) = toolchain::run(cargo, "Check Rust code") {
                 errors.push(format!("Rust: {error:#}"));
             }
             checked_rust = true;
@@ -224,7 +234,7 @@ pub fn analyze(
             .arg("--project")
             .arg(&config)
             .arg("--noEmit");
-        if let Err(error) = toolchain::run(command, "TypeScript 检查") {
+        if let Err(error) = toolchain::run(command, "Check TypeScript types") {
             errors.push(format!("{target}: {error:#}"));
         }
         match bundler::bundle_with_cache(
@@ -257,7 +267,7 @@ pub fn analyze(
                     eprintln!("{target}: {warning}");
                 }
                 if deny_warnings && !warnings.is_empty() {
-                    errors.push(format!("{target}: {} 条编译警告", warnings.len()));
+                    errors.push(format!("{target}: {} compiler warnings", warnings.len()));
                 }
             }
             Err(error) => errors.push(format!("{target}: {error:#}")),

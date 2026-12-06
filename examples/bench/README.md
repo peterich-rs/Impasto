@@ -16,20 +16,21 @@ Run headless tests:
 just bench-test
 ```
 
-## Rust Engine, Reactive & Style Microbenchmarks
+## Rust engine, reactive, and style microbenchmarks
 
-Run all release microbenchmarks:
+Run all release microbenchmarks.
 
 ```sh
 just bench-rust
-cargo test --release --locked -p engine --lib bench_list_rebuild_offsets -- --ignored --nocapture
 ```
 
-Included ignored tests:
-- `engine` (`tests/bench.rs`, `--features js`): `bench_components`, `bench_positional_mount`, `bench_calls`, `bench_list_scroll`, `bench_gc_animation`.
-- `engine` (`lib`): `bench_list_rebuild_offsets`.
-- `reactive`: `bench_reactive_updates`.
-- `style`: `bench_tailwind_class_mount`, `bench_gradient_parse`.
+The recipe runs these ignored Rust tests.
+
+- `engine` integration tests with `--features js`. `bench_components`, `bench_cold_start_bytecode`, `bench_positional_mount`, `bench_calls`, `bench_list_scroll`, `bench_list_scroll_8px`, `bench_gc_animation`, and `bench_dom_counts`.
+- `engine` library test. `bench_list_rebuild_offsets`.
+- `reactive` library test. `bench_reactive_updates`.
+- `style` integration tests. `bench_tailwind_class_mount` and `bench_gradient_parse`.
+- `style` library test. `bench_gradient_oklab`.
 
 ## End-to-End Jank Gate (`examples/bench/jank/jank.py`)
 
@@ -41,16 +42,18 @@ just bench-jank --runs 3 --write
 just bench-jank --runs 3
 ```
 
-## Cross-Build Comparison & Process Sampling (`tools/`)
+## Cross-build comparison and process sampling
 
-Compare two compiled `engine` `bench` test binaries across alternating rounds:
+Compare two compiled `engine` `bench` test binaries across alternating rounds.
 
 ```sh
 python3 tools/engine-bench-compare.py run BASE_BIN HEAD_BIN --rounds 5 --json /tmp/bench.json
 python3 tools/engine-bench-compare.py table /tmp/bench.json --threshold 10
 ```
 
-Sample process-tree startup latency, idle CPU/RSS, and binary/asset sizes:
+Use `tools/bench-compare.py` to compare CPU encode times for full and partial replay on a single GPU.
+
+Sample process-tree startup latency, idle CPU and RSS, and binary or asset sizes.
 
 ```sh
 python3 tools/bench.py startup --runs 5 --out /tmp/startup -- target/release/macos --js ...

@@ -107,26 +107,50 @@ fn warns_about_owner_dependent_calls_after_await() {
     let output = compile_module(
         Path::new("view.ts"),
         r#"
-        import { cleanup, effect } from "impasto";
+        import { cleanup, computed, effect, resource } from "impasto";
         export const run = async () => {
             cleanup(() => {});
             await ready();
             effect(() => {});
+            computed(() => 1);
+            resource(async () => 1);
         };
     "#,
     )
     .expect("compile async callback");
-    assert_eq!(output.warnings.len(), 1, "{:?}", output.warnings);
-    let warning = &output.warnings[0];
-    assert!(
-        warning.contains("the reactive owner is unavailable after await"),
-        "{warning}"
-    );
-    assert!(
-        warning.contains("Register cleanup or effects") && warning.contains("before awaiting"),
-        "{warning}"
-    );
-    assert!(!warning.contains("restore the owner"), "{warning}");
+    assert_eq!(output.warnings.len(), 3, "{:?}", output.warnings);
+    for warning in output.warnings {
+        assert!(
+            warning.contains("the reactive owner is unavailable after await")
+                && warning.contains("before awaiting"),
+            "{warning}"
+        );
+    }
+}
+
+#[cfg(feature = "wgsl")]
+#[test]
+fn validates_static_wgsl_template_literals() {
+    let path = Path::new("shader.ts");
+    let import = r#"import { registerShaderProgram as register } from "impasto";"#;
+    let wgsl =
+        r"fn effect_main(uv: vec2<f32>, size: vec2<f32>) -> vec4<f32> {\nreturn vec4<f32>(1.0); }";
+    compile_module(path, &format!("{import} register('valid', `{wgsl}`);"))
+        .expect("cooked WGSL template compiles");
+
+    for source in [
+        format!("{import} register('invalid', `fn no_effect() {{}}`);"),
+        format!("{import} const shader = `fn no_effect() {{}}`; register('invalid', shader);"),
+    ] {
+        let error = compile_module(path, &source).expect_err("missing shader entry");
+        assert!(error.contains("missing effect_main"), "{error}");
+    }
+
+    compile_module(
+        path,
+        &format!("{import} function run(source: string) {{ register('dynamic', `${{source}}`); }}"),
+    )
+    .expect("interpolated shaders are checked at runtime");
 }
 
 #[test]

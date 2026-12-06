@@ -48,6 +48,72 @@ mod tests {
     }
 
     #[test]
+    fn pack_accepts_an_output_in_the_working_directory() {
+        let sandbox = Sandbox::new();
+        fs::write(
+            sandbox.0.join("main.ts"),
+            "export const result = 'pack-fixture';",
+        )
+        .expect("entry");
+        success(sandbox.cli(&["pack", "main.ts", "out.js"]));
+        let output = fs::read_to_string(sandbox.0.join("out.js")).expect("packed output");
+        assert!(
+            output.contains("pack-fixture") && output.contains("result"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn removed_app_tables_provide_migration_errors() {
+        let sandbox = Sandbox::new();
+        fs::create_dir(sandbox.0.join("src")).expect("src");
+        fs::write(sandbox.0.join("src/main.tsx"), "export {};").expect("entry");
+        for (table, migration) in [("theme", "setTheme"), ("i18n", "Load translations")] {
+            fs::write(
+                sandbox.0.join("app.toml"),
+                format!("name = 'legacy'\nversion = '1.0.0'\ntargets = ['macos']\n[{table}]\n"),
+            )
+            .expect("manifest");
+            let output = sandbox.cli(&["pack", "src/main.tsx", "out.js"]);
+            assert!(!output.status.success(), "[{table}] was accepted");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                error.contains(&format!("[{table}] was removed")) && error.contains(migration),
+                "{error}"
+            );
+            assert!(!sandbox.0.join("out.js").exists());
+        }
+    }
+
+    #[test]
+    fn standalone_devtools_resolves_clipboard() {
+        let sandbox = Sandbox::new();
+        fs::create_dir(sandbox.0.join("src")).expect("src");
+        fs::write(
+            sandbox.0.join("src/main.tsx"),
+            "export { installDevtools } from '@impasto/devtools';",
+        )
+        .expect("entry");
+        fs::write(
+            sandbox.0.join("app.toml"),
+            "name = 'devtools-fixture'\nversion = '1.0.0'\ntargets = ['macos']\n[dependencies]\n'@impasto/devtools' = 'builtin'\n",
+        )
+        .expect("manifest");
+        success(sandbox.cli(&["pack", "src/main.tsx", "out.js"]));
+        let bundle = fs::read_to_string(sandbox.0.join("out.js")).expect("bundle");
+        assert!(bundle.contains("@impasto/clipboard/native"), "{bundle}");
+        let lock = fs::read_to_string(sandbox.0.join("impasto.lock")).expect("lockfile");
+        let lock = lock.parse::<toml::Table>().expect("lockfile syntax");
+        assert_eq!(
+            lock["graph"]["@impasto/devtools"]
+                .as_array()
+                .expect("dependencies")[0]
+                .as_str(),
+            Some("@impasto/clipboard")
+        );
+    }
+
+    #[test]
     fn concurrent_flavor_sync_uses_separate_native_inputs() {
         let sandbox = Sandbox::new();
         fs::create_dir(sandbox.0.join("src")).expect("src");
@@ -208,7 +274,7 @@ FLAVOR_VALUE = "'production'"
             "build/flavors/dev/plugins-manifest.json",
         ]);
         assert!(!wrong_flavor.status.success());
-        assert!(String::from_utf8_lossy(&wrong_flavor.stderr).contains("构建风味"));
+        assert!(String::from_utf8_lossy(&wrong_flavor.stderr).contains("flavor"));
         assert!(
             !sandbox
                 .cli(&["build", "bundle", "--flavor", "unknown"])
@@ -302,7 +368,7 @@ FLAVOR_VALUE = "'production'"
     #[test]
     fn external_app_builds_checks_and_runs_without_a_window() {
         let mut sandbox = Sandbox::new();
-        success(sandbox.cli(&["create", "sample", "--template", "blank"]));
+        success(sandbox.cli(&["create", "sample"]));
         sandbox.0.push("sample");
         let mut names = fs::read_dir(&sandbox.0)
             .expect("app")
@@ -356,7 +422,7 @@ FLAVOR_VALUE = "'production'"
         let reason = if cfg!(target_os = "macos") {
             "ios.development_team"
         } else {
-            "macOS 与 Xcode"
+            "requires macOS and Xcode"
         };
         assert!(String::from_utf8_lossy(&ios.stderr).contains(reason));
         success(sandbox.cli(&["clean"]));

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Run engine microbenchmarks across two test binaries and compare results.
 
-    tools/bench-compare.py run BASE_BIN HEAD_BIN [--rounds N] [--benches b1,b2] [--json OUT]
-    tools/bench-compare.py table RESULT.json [--threshold PCT]
+    tools/engine-bench-compare.py run BASE_BIN HEAD_BIN [--rounds N] [--benches b1,b2] [--json OUT]
+    tools/engine-bench-compare.py table RESULT.json [--threshold PCT]
+
+Use tools/bench-compare.py to compare CPU encode times for full and partial GPU replay.
 """
 
 from __future__ import annotations

@@ -68,7 +68,17 @@ jobs:
         id: logic-tests
         run: cargo test --locked --workspace --exclude embedder-macos --exclude raster
       - name: QuickJS framework and Gallery tests
-        run: just solid solid-app
+        run: just solid solid-app gallery-tests
+      - name: Showcase and benchmark examples
+        run: just showcase-test bench-test
+      - name: Native Order example
+        run: |
+          app="examples/native-order"
+          cargo run --locked -p cli -- --project "$app" test
+          config="$app/.impasto/cargo"
+          export CARGO_TARGET_DIR="$PWD/target/native-order"
+          cargo clippy --manifest-path "$app/rust/Cargo.toml" --config "$config/.cargo/config.toml" --config "$config/Cargo.toml" --all-targets -- -D warnings
+          cargo test --manifest-path "$app/rust/Cargo.toml" --config "$config/.cargo/config.toml" --config "$config/Cargo.toml"
       - name: DevTools desktop app
         run: just devtools-desktop
       - name: Headless GPU tests (software Vulkan)

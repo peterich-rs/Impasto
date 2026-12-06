@@ -16,7 +16,7 @@ pub fn clean_in(root: &Path) -> Result<()> {
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_symlink() => fs::remove_file(&path)?,
             Ok(meta) if meta.is_dir() => {
-                fs::remove_dir_all(&path).with_context(|| format!("删除 {}", path.display()))?
+                fs::remove_dir_all(&path).with_context(|| format!("Remove {}", path.display()))?
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

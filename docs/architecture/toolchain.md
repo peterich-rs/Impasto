@@ -4,9 +4,9 @@ Impasto builds, analyzes, hot-reloads, and tests TSX applications with a native 
 
 ## Compilation Pipeline
 
-- **Lowering & linking**: [Oxc](https://oxc.rs) lowers explicitly imported PascalCase JSX components into Impasto rendering instructions, and [Rolldown](https://rolldown.rs) links application code and SDK framework sources in memory. Pure JS dependencies resolve normally; the linker flags Node.js built-ins unsupported by QuickJS and browser globals remaining after linking with source locations.
+- Oxc lowers imported PascalCase JSX components into Impasto rendering instructions. Rolldown links application and package TypeScript and JavaScript modules in memory. The engine provides `impasto` and `impasto:rt` as native modules. The linker reports unsupported Node.js built-ins and unresolved browser globals with source locations.
 - **JSX runtime.** Oxc lowers host components to node operations in `impasto:rt`. Impasto compiles `<If>` and `<Each>` into owner-scoped branches and rows. The Rust style engine resolves Tailwind v4 classes and inline declarations.
-- **Compiler diagnostics**: warns when components read reactive accessors synchronously in unsafe ways or register owner-scoped effects/cleanups after `await` in async functions.
+- The compiler warns when a component reads a reactive value once during setup. It also warns about calls to `cleanup`, `effect`, `computed`, and `resource` after `await`. It checks static WGSL strings passed to `registerShaderProgram` for backend portability.
 - **Bytecode & chunk splitting**: release builds compile to QuickJS `app.bin` bytecode and an `app.sym` symbol sidecar. Static-literal dynamic `import()` calls (such as lazy routes) split into on-demand bytecode chunks inside `app.bin`. Passing `--analyze-size` writes `bundle-size.json` with chunk sizes, per-module bytecode attribution, and asset sizes.
 - **Type checking**: `impasto analyze` runs a pinned native TypeScript 7 compiler (auto-downloaded and SHA-512 verified on first use, or overridden via `--tsc` / `IMPASTO_TSC`).
 - **Wasm single-file compiler**: `bundler` also builds to `wasm32-unknown-unknown` (`--no-default-features --features wasm`) exposing `compile_tsx` for browser/DevTools playgrounds.

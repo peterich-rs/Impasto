@@ -105,7 +105,7 @@ Embedder (macOS / iOS / Android) ◀─ wgpu + Parley (crates/raster) ◀─ Eng
 | `crates/cli`, `crates/bundler`, `crates/testing` | CLI 驱动、Oxc/Rolldown 编译链与无头测试运行器 |
 | `crates/dev-protocol`, `crates/devtools-*` | 热更新协议、DevTools RPC 协议与符号还原侧车 |
 | `packages/` | `@impasto/devtools` 及平台能力包 |
-| `examples/` | `gallery-solid`, `devtools-desktop`, `native-order`, `native-camera`, `media-webview-acceptance` |
+| `examples/` | `showcase`, `bench`, `gallery-solid`, `devtools-desktop`, `native-order`, `native-camera`, `media-webview-acceptance` |
 
 ## 文档导航
 

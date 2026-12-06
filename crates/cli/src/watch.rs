@@ -65,9 +65,7 @@ impl Scope {
     pub(crate) fn app(app: &App, extra: &[PathBuf]) -> Self {
         let mut scope = Self::new(
             &app.root,
-            &[
-                "src", "assets", "locales", "rust", "android", "ios", "macos",
-            ],
+            &["src", "assets", "rust", "android", "ios", "macos"],
             CONFIG,
         );
         scope.trees.insert(app.assets().to_owned());
@@ -199,7 +197,8 @@ impl ProjectWatch {
                                 batch.paths.extend(event.paths);
                             }
                             Err(error) => {
-                                let _ = events.send(Event::Warning(format!("文件监听: {error}")));
+                                let _ =
+                                    events.send(Event::Warning(format!("File watcher: {error}")));
                                 batch.rescan = true;
                             }
                             Ok(_) => {}
@@ -273,7 +272,7 @@ impl ProjectWatch {
             if !self.watched.contains_key(&path) {
                 self.watcher
                     .watch(&path, mode)
-                    .with_context(|| format!("监听 {}", path.display()))?;
+                    .with_context(|| format!("Watch {}", path.display()))?;
                 self.watched.insert(path, mode);
             }
         }
@@ -436,7 +435,7 @@ pub(crate) fn classify(app: &App, path: &Path) -> Tier {
     }
     if let Ok(relative) = path.strip_prefix(&app.root) {
         match relative.iter().next().and_then(|name| name.to_str()) {
-            Some("src" | "locales") => return Tier::ScriptAndConfig,
+            Some("src") => return Tier::ScriptAndConfig,
             Some("rust") => return Tier::NativeRust,
             Some("android" | "ios" | "macos") => return Tier::ShellOrManifest,
             Some(name) if CONFIG.contains(&name) => return Tier::ShellOrManifest,

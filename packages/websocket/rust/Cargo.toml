@@ -19,7 +19,7 @@ tokio-tungstenite = { version = "0.26", default-features = false, features = ["c
 block2 = "0.6.2"
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
-    "std", "block2", "NSArray", "NSData", "NSDate", "NSError", "NSString", "NSURL", "NSURLRequest", "NSURLSession",
+    "std", "block2", "NSArray", "NSData", "NSDate", "NSError", "NSOperation", "NSString", "NSURL", "NSURLRequest", "NSURLSession",
 ] }
 
 [target.'cfg(target_os = "ios")'.dev-dependencies]

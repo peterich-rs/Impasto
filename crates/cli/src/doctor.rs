@@ -7,7 +7,7 @@ pub(crate) fn run() {
     check(
         "Rust",
         output("rustc", &["--version"]),
-        "从 https://rustup.rs 安装 Rust",
+        "Install Rust from https://rustup.rs",
     );
     let targets = output("rustup", &["target", "list", "--installed"]).unwrap_or_default();
     let mut expected = vec!["aarch64-linux-android", "x86_64-linux-android"];
@@ -22,13 +22,13 @@ pub(crate) fn run() {
         check(
             target,
             installed,
-            &format!("运行 rustup target add {target}"),
+            &format!("Run rustup target add {target}"),
         );
     }
     check(
         "adb",
         output("adb", &["version"]),
-        "安装 Android SDK Platform-Tools 并加入 PATH",
+        "Install Android SDK Platform-Tools and add them to PATH",
     );
     let sdk = std::env::var_os("ANDROID_HOME")
         .or_else(|| std::env::var_os("ANDROID_SDK_ROOT"))
@@ -38,7 +38,7 @@ pub(crate) fn run() {
     check(
         "Android SDK",
         sdk.as_ref().map(|path| path.display().to_string()),
-        "设置 ANDROID_HOME",
+        "Set ANDROID_HOME",
     );
     let ndk = sdk.as_ref().and_then(|path| {
         let path = path.join("ndk");
@@ -51,7 +51,7 @@ pub(crate) fn run() {
     check(
         "Android NDK",
         ndk,
-        "在 Android Studio SDK Manager 安装 NDK (Side by side)",
+        "Install NDK (Side by side) in Android Studio SDK Manager",
     );
     let connected = crate::devices::android().ok().map(|devices| {
         let ready = devices
@@ -60,7 +60,11 @@ pub(crate) fn run() {
             .count();
         format!("{ready} ready / {} detected", devices.len())
     });
-    check("Android devices", connected, "连接设备并授权 USB 调试");
+    check(
+        "Android devices",
+        connected,
+        "Connect a device and authorize USB debugging",
+    );
 
     #[cfg(target_os = "macos")]
     apple();
@@ -80,7 +84,7 @@ fn apple() {
     check(
         "Xcode",
         output("xcodebuild", &["-version"]),
-        "安装 Xcode 并用 xcode-select 选择它",
+        "Install Xcode and select it with xcode-select",
     );
     let simulator = crate::ios::simulators()
         .ok()
@@ -89,7 +93,7 @@ fn apple() {
     check(
         "iOS Simulator",
         simulator,
-        "在 Xcode Settings > Components 安装运行时并创建模拟器",
+        "Install a runtime in Xcode Settings > Components and create a simulator",
     );
     let signing = output("security", &["find-identity", "-v", "-p", "codesigning"])
         .filter(|identities| identities.contains("Apple Development"));
@@ -104,14 +108,14 @@ fn apple() {
     check(
         "Apple signing",
         signing,
-        "在 Xcode 添加 Apple Development 证书并配置 app.toml 中的 ios.development_team",
+        "Add an Apple Development certificate in Xcode and set ios.development_team in app.toml",
     );
     check(
         "usbmuxd",
         crate::usbmuxd::devices()
             .ok()
             .map(|devices| format!("{} USB devices", devices.len())),
-        "插入已信任的 iPhone 并确认 /var/run/usbmuxd 可访问",
+        "Connect a trusted iPhone and check access to /var/run/usbmuxd",
     );
 }
 

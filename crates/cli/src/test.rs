@@ -40,7 +40,7 @@ pub fn test(
         update: options.update,
     });
     if options.gpu && !cfg!(feature = "headless-gpu") {
-        bail!("impasto test --gpu 需要启用 headless-gpu 特性");
+        bail!("impasto test --gpu requires the headless-gpu feature");
     }
     if let Some(bundle) = bundle.as_ref() {
         if bundle
@@ -48,7 +48,7 @@ pub fn test(
             .is_some_and(|extension| extension == "bin")
         {
             if options.watch || options.filter.is_some() {
-                bail!("--watch 与 --filter 需要测试源码");
+                bail!("--watch and --filter require test sources");
             }
             return run_bytecode(bundle);
         }
@@ -57,7 +57,7 @@ pub fn test(
             .is_some_and(|extension| extension == "js")
         {
             if options.watch {
-                bail!("--watch 需要测试源码入口");
+                bail!("--watch requires a test entry");
             }
             let code = fs::read_to_string(bundle)?;
             let sandbox = tempfile::tempdir()?;
@@ -139,9 +139,9 @@ fn run_project(
         let mut scope = crate::watch::Scope::new(
             root,
             if app.is_some() {
-                &["src", "tests", "locales"]
+                &["src", "tests"]
             } else {
-                &["src", "tests", "assets", "locales", "packages"]
+                &["src", "tests", "assets", "packages"]
             },
             &["tsconfig.json", "app.toml"],
         );
@@ -197,10 +197,8 @@ fn run_project(
                 continue;
             }
             let rescan_all = changed.iter().any(|path| {
-                path.starts_with(root.join("locales"))
-                    || path.file_name().is_some_and(|name| {
-                        matches!(name.to_str(), Some("app.toml" | "tsconfig.json"))
-                    })
+                path.file_name()
+                    .is_some_and(|name| matches!(name.to_str(), Some("app.toml" | "tsconfig.json")))
             });
             let all = entries(root, app, single.as_deref())?;
             inputs.retain(|entry, _| all.contains(entry));
@@ -249,10 +247,12 @@ fn run_sources(batch: &TestBatch<'_>, entries: &[PathBuf], inputs: &mut Inputs) 
         changes,
     } = *batch;
     let trace = options.trace;
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |parallel| parallel.get())
-        .min(4)
-        .min(entries.len());
+    let workers = if snapshots.is_some() {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |parallel| parallel.get().min(4))
+    }
+    .min(entries.len());
     let next = AtomicUsize::new(0);
     let results = std::thread::scope(|scope| {
         let workers = (0..workers)
@@ -293,12 +293,19 @@ fn run_sources(batch: &TestBatch<'_>, entries: &[PathBuf], inputs: &mut Inputs) 
                                 .externals
                                 .insert("impasto:test/fixtures".to_owned());
                             let linked = if let Some(linkers) = linkers {
-                                let mut linkers = linkers
+                                let mut linker = linkers
                                     .lock()
-                                    .map_err(|_| anyhow::anyhow!("test linker unavailable"))?;
-                                let linker = linkers.entry(entry.clone()).or_default();
+                                    .map_err(|_| anyhow::anyhow!("test linkers unavailable"))?
+                                    .remove(&entry)
+                                    .unwrap_or_default();
                                 linker.set_changes(Some(changes.to_vec()));
-                                linker.bundle_with_cache(link_options, Some(compiler_cache))?
+                                let result =
+                                    linker.bundle_with_cache(link_options, Some(compiler_cache));
+                                linkers
+                                    .lock()
+                                    .map_err(|_| anyhow::anyhow!("test linkers unavailable"))?
+                                    .insert(entry.clone(), linker);
+                                result?
                             } else {
                                 bundler::bundle_with_cache(link_options, Some(compiler_cache))?
                             };
@@ -342,8 +349,9 @@ fn run_sources(batch: &TestBatch<'_>, entries: &[PathBuf], inputs: &mut Inputs) 
                                 if let Some(filter) = &options.filter {
                                     command.env("IMPASTO_TEST_FILTER", filter);
                                 }
-                                let output =
-                                    command.output().context("运行应用 Rust 无头测试宿主")?;
+                                let output = command.output().context(
+                                    "Run the headless test host for the app's Rust code",
+                                )?;
                                 if !output.status.success() {
                                     bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
                                 }
@@ -395,7 +403,7 @@ fn run_sources(batch: &TestBatch<'_>, entries: &[PathBuf], inputs: &mut Inputs) 
     if !failures.is_empty() {
         bail!("{}", failures.join("\n"));
     }
-    println!("{} 个无头测试入口通过", entries.len());
+    println!("{} headless test entries passed", entries.len());
     Ok(())
 }
 

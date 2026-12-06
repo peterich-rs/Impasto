@@ -25,7 +25,7 @@ impl Platform {
                     entry.insert(rule.clone());
                 }
                 Entry::Occupied(entry) if entry.get() != rule => {
-                    bail!("Android 权限 {permission} 的声明属性冲突");
+                    bail!("Conflicting declarations for Android permission {permission}");
                 }
                 Entry::Occupied(_) => {}
             }
@@ -81,7 +81,7 @@ impl Platform {
                         })
                         .with_context(|| {
                             format!(
-                                "{owner}: {permission} 引用了未声明的原生导出 {}#{}",
+                                "{owner}: {permission} refers to undeclared native export {}#{}",
                                 method.specifier, method.export
                             )
                         })?;
@@ -111,7 +111,7 @@ impl Platform {
             if !config.background_modes.is_empty()
                 && (target != "ios" || config.background_modes.iter().any(|mode| !identifier(mode)))
             {
-                bail!("无效的 iOS 后台模式 {feature}");
+                bail!("Invalid iOS background mode {feature}");
             }
             background_modes.extend(config.background_modes.iter().cloned());
             project
@@ -121,14 +121,17 @@ impl Platform {
                 .required_entitlements
                 .extend(config.required_entitlements.clone());
             if target != "android" {
-                let product = config.product.as_ref().context("Swift 特性缺少 product")?;
+                let product = config
+                    .product
+                    .as_ref()
+                    .context("Swift feature is missing its product")?;
                 let module = config.module.as_ref().unwrap_or(product);
                 let registrar = config
                     .registrar
                     .as_ref()
-                    .context("Swift 特性缺少 registrar")?;
+                    .context("Swift feature is missing its registrar")?;
                 if !valid_package_name(product) || !identifier(module) || !identifier(registrar) {
-                    bail!("无效的 Swift 特性 {feature}");
+                    bail!("Invalid Swift feature {feature}");
                 }
                 swift_features.insert(
                     (product.to_owned(), module.to_owned(), registrar.to_owned()),
@@ -142,7 +145,7 @@ impl Platform {
         }
         for (permission, rule) in project.permission_rules {
             if target != "android" || !valid_permission(&permission) {
-                bail!("无效的 Android 权限 {permission}");
+                bail!("Invalid Android permission {permission}");
             }
             if rule.max_sdk == Some(0)
                 || rule
@@ -154,7 +157,7 @@ impl Platform {
                     .iter()
                     .any(|flag| flag != "neverForLocation")
             {
-                bail!("无效的 Android 权限属性 {permission}");
+                bail!("Invalid attributes for Android permission {permission}");
             }
             if rule
                 .feature
@@ -163,7 +166,7 @@ impl Platform {
                 .chain(rule.max_sdk_by_feature.keys())
                 .any(|name| !project.features.contains_key(name))
             {
-                bail!("Android 权限 {permission} 引用未知特性");
+                bail!("Android permission {permission} refers to an unknown feature");
             }
             let selected = rule
                 .feature
@@ -205,13 +208,13 @@ impl Platform {
         }
         for (permission, methods) in project.permissions {
             if target != "android" || !valid_permission(&permission) {
-                bail!("无效的 Android 权限 {permission}");
+                bail!("Invalid Android permission {permission}");
             }
             let methods = methods
                 .into_iter()
                 .map(|method| {
                     let (specifier, export) = method.rsplit_once('#').with_context(|| {
-                        format!("{permission} 的方法需要使用 module#export 格式")
+                        format!("Methods for {permission} must use module#export format")
                     })?;
                     Ok(PermissionMethod {
                         specifier: specifier.into(),
@@ -236,19 +239,21 @@ impl Platform {
                 || project.plugin_class.is_some()
                 || project.prepare.is_some()
             {
-                bail!("平台插件的注册信息需要 path");
+                bail!("Platform plugin registration requires a path");
             }
             return Ok(());
         };
         let path = under(root, &path)?;
-        let package = project.package.context("平台插件需要声明 package")?;
+        let package = project
+            .package
+            .context("Platform plugins must declare a package")?;
         let plugin_class = project.plugin_class;
         if project
             .prepare
             .as_deref()
             .is_some_and(|method| target != "ios" || !identifier(method))
         {
-            bail!("无效的 iOS 启动方法");
+            bail!("Invalid iOS launch method");
         }
         let module = project.module.unwrap_or_else(|| package.clone());
         if plugin_class
@@ -258,7 +263,7 @@ impl Platform {
             || (target == "android" && !package.split('.').all(identifier))
             || (target != "android" && (!identifier(&module) || !valid_package_name(&package)))
         {
-            bail!("平台插件包、模块或注册类名称无效");
+            bail!("Invalid platform plugin package, module, or registrar name");
         }
         let required = if target == "android" {
             "build.gradle.kts"
@@ -266,10 +271,10 @@ impl Platform {
             "Package.swift"
         };
         if !path.join(required).is_file() {
-            bail!("缺少 {}", path.join(required).display());
+            bail!("Missing {}", path.join(required).display());
         }
         if self.projects.iter().any(|item| item.package == package) {
-            bail!("重复的平台插件包 {package}");
+            bail!("Duplicate platform plugin package {package}");
         }
         let gradle_module = cargo_name.replace('-', "_");
         if target == "android"
@@ -278,7 +283,7 @@ impl Platform {
                 .iter()
                 .any(|project| project.gradle_module == gradle_module)
         {
-            bail!("重复的 Gradle 模块 {gradle_module}");
+            bail!("Duplicate Gradle module {gradle_module}");
         }
         self.projects.push(NativeProject {
             path,
@@ -331,7 +336,7 @@ impl PlatformProject {
                     }
                     continue;
                 }
-                _ => bail!("未知平台 {target}"),
+                _ => bail!("Unknown platform {target}"),
             };
             if feature.default
                 || (!feature.usage_description_keys.is_empty()

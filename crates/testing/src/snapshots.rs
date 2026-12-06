@@ -24,7 +24,7 @@ impl Snapshots {
         }
     }
 
-    pub(super) fn compare(&mut self, name: &Path) -> Result<()> {
+    pub(super) fn compare(&mut self, name: &Path, scale: f32, size: PixelSize) -> Result<()> {
         let name = name
             .to_str()
             .filter(|name| {
@@ -45,8 +45,7 @@ impl Snapshots {
             )?);
         }
         let raster = self.raster.as_mut().context("no headless raster device")?;
-        raster.submit_shared_layers(Arc::clone(layers), 2., |_| None)?;
-        let size = PixelSize::new(720, 1280);
+        raster.submit_shared_layers(Arc::clone(layers), scale, |_| None)?;
         let rgba = raster.render_rgba(size)?;
         let expected = self.options.root.join(format!("{name}.png"));
         if self.options.update {

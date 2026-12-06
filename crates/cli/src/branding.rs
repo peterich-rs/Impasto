@@ -36,7 +36,7 @@ impl Branding {
                     && icon
                         .components()
                         .all(|part| matches!(part, Component::Normal(_) | Component::CurDir)),
-                "branding.icon 需要应用目录内的 PNG 相对路径"
+                "branding.icon must be a relative path to a PNG inside the application directory"
             );
         }
         for color in [
@@ -83,8 +83,11 @@ impl Branding {
         let path = root.join(relative);
         let source = path
             .canonicalize()
-            .with_context(|| format!("读取图标 {}", path.display()))?;
-        ensure!(source.starts_with(root), "branding.icon 超出应用目录");
+            .with_context(|| format!("Read icon {}", path.display()))?;
+        ensure!(
+            source.starts_with(root),
+            "branding.icon must resolve within the application directory"
+        );
         let mut reader = ImageReader::with_format(
             std::io::BufReader::new(fs::File::open(&source)?),
             ImageFormat::Png,
@@ -95,10 +98,10 @@ impl Branding {
         reader.limits(limits);
         let icon = reader
             .decode()
-            .with_context(|| format!("解码图标 {}", path.display()))?;
+            .with_context(|| format!("Decode icon {}", path.display()))?;
         ensure!(
             icon.width() == icon.height() && icon.width() >= 1024,
-            "branding.icon 需要 1024–4096 像素的正方形 PNG"
+            "branding.icon must be a square PNG from 1024 to 4096 pixels wide"
         );
         Ok(Some(icon.into_rgba8()))
     }
@@ -114,13 +117,13 @@ fn parse_color(color: &str) -> Result<Rgba<u8>> {
         .filter(|hex| hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
     let rgb = digits
         .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-        .with_context(|| format!("品牌颜色 {color:?} 需要 #RRGGBB 格式"))?;
+        .with_context(|| format!("Brand color {color:?} must use #RRGGBB format"))?;
     let [_, red, green, blue] = rgb.to_be_bytes();
     Ok(Rgba([red, green, blue, 255]))
 }
 
 fn png(path: &Path, image: &RgbaImage) -> Result<()> {
-    fs::create_dir_all(path.parent().context("缺少图标输出目录")?)?;
+    fs::create_dir_all(path.parent().context("Missing icon output directory")?)?;
     image.save_with_format(path, ImageFormat::Png)?;
     Ok(())
 }
@@ -220,7 +223,7 @@ pub(crate) fn android(app: &App, directory: &Path) -> Result<()> {
     }
     if let Err(error) = fs::rename(resources, &output) {
         if previous.exists() {
-            fs::rename(previous, &output).context("恢复上一版 Android 品牌资源")?;
+            fs::rename(previous, &output).context("Restore previous Android branding assets")?;
         }
         return Err(error.into());
     }
@@ -286,13 +289,17 @@ pub(crate) fn ios(app: &App, sdk: &str, resources: &Path) -> Result<Dictionary> 
     let project = fs::read_to_string(app.root.join("ios/Runner.xcodeproj/project.pbxproj"))?;
     ensure!(
         !project.contains(".xcassets"),
-        "branding 与 Runner 的 asset catalog 共用 Assets.car，请在原生 catalog 中配置 iOS 品牌"
+        "The iOS Runner and generated branding share Assets.car. Configure the branding in the Runner asset catalog"
     );
     ensure!(
         !app.branding.has_launch_color() || app.ios.launch_storyboard.is_none(),
-        "branding.launch_background 与 ios.launch_storyboard 冲突"
+        "branding.launch_background conflicts with ios.launch_storyboard"
     );
-    let temp = tempfile::tempdir_in(resources.parent().context("缺少 iOS 资源目录")?)?;
+    let temp = tempfile::tempdir_in(
+        resources
+            .parent()
+            .context("Missing iOS resources directory")?,
+    )?;
     let catalog = temp.path().join("ImpastoBrand.xcassets");
     let info = json!({"author": "impasto", "version": 1});
     catalog_entry(&catalog, "", json!({"info": info}))?;
@@ -346,7 +353,7 @@ pub(crate) fn ios(app: &App, sdk: &str, resources: &Path) -> Result<Dictionary> 
         .arg("--output-partial-info-plist")
         .arg(&partial)
         .arg(&catalog);
-    toolchain::run(actool, "编译 iOS 品牌资产")?;
+    toolchain::run(actool, "Compile iOS branding assets")?;
     if partial.is_file() {
         let assets: Dictionary = plist::from_file(&partial)?;
         plist.extend(assets);
@@ -357,7 +364,11 @@ pub(crate) fn ios(app: &App, sdk: &str, resources: &Path) -> Result<Dictionary> 
 pub(crate) fn macos(app: &App, resources: &Path) -> Result<Dictionary> {
     let mut plist = Dictionary::new();
     if let Some(icon) = app.branding.load_icon(&app.root)? {
-        let temp = tempfile::tempdir_in(resources.parent().context("缺少 macOS 资源目录")?)?;
+        let temp = tempfile::tempdir_in(
+            resources
+                .parent()
+                .context("Missing macOS resources directory")?,
+        )?;
         let iconset = temp.path().join("ImpastoBrand.iconset");
         for size in [16, 32, 128, 256, 512] {
             for scale in [1, 2] {
@@ -373,7 +384,7 @@ pub(crate) fn macos(app: &App, resources: &Path) -> Result<Dictionary> {
             .args(["-c", "icns", "-o"])
             .arg(resources.join(MAC_ICON))
             .arg(iconset);
-        toolchain::run(iconutil, "编译 macOS 应用图标")?;
+        toolchain::run(iconutil, "Compile macOS app icons")?;
         plist.insert("CFBundleIconFile".into(), Value::String(MAC_ICON.into()));
     }
     Ok(plist)
@@ -396,16 +407,16 @@ pub(crate) fn write_info(
         return Ok(None);
     }
     let mut info: Dictionary =
-        plist::from_file(source).with_context(|| format!("读取 {}", source.display()))?;
+        plist::from_file(source).with_context(|| format!("Read {}", source.display()))?;
     if branding.contains_key("UILaunchScreen") {
         ensure!(
             !info.contains_key("UILaunchScreens"),
-            "branding.launch_background 与 UILaunchScreens 冲突"
+            "branding.launch_background conflicts with UILaunchScreens"
         );
         if let Some(storyboard) = info.remove("UILaunchStoryboardName")
             && storyboard.as_string() != Some("LaunchScreen")
         {
-            bail!("branding.launch_background 与 UILaunchStoryboardName 冲突");
+            bail!("branding.launch_background conflicts with UILaunchStoryboardName");
         }
     }
     for (key, value) in branding {
@@ -415,12 +426,15 @@ pub(crate) fn write_info(
         ) && !key.starts_with("ImpastoWindow")
             && info.get(&key).is_some_and(|current| current != &value)
         {
-            bail!("原生 Info.plist 与生成的 {key} 冲突");
+            bail!("Native Info.plist conflicts with generated key {key}");
         }
         info.insert(key, value);
     }
-    let temp =
-        tempfile::NamedTempFile::new_in(output.parent().context("缺少 Info.plist 输出目录")?)?;
+    let temp = tempfile::NamedTempFile::new_in(
+        output
+            .parent()
+            .context("Missing Info.plist output directory")?,
+    )?;
     plist::to_writer_xml(temp.as_file(), &info)?;
     temp.persist(output)?;
     Ok(Some(output.to_path_buf()))
@@ -473,7 +487,7 @@ pub(crate) fn verify_bundle_id(app: &App, source: &Path, expected: &str) -> Resu
         let actual = info.get("CFBundleIdentifier").and_then(Value::as_string);
         ensure!(
             actual == Some(expected),
-            "原生 CFBundleIdentifier {actual:?} 与 flavor 的 {expected:?} 冲突"
+            "Native CFBundleIdentifier {actual:?} conflicts with flavor bundle ID {expected:?}"
         );
     }
     Ok(())

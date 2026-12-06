@@ -19,7 +19,8 @@ pub fn framework() -> Result<PathBuf> {
     {
         return Ok(root);
     }
-    crate::framework_root().context("安装包缺少 framework；请重新生成 CLI 发布包")
+    crate::framework_root()
+        .context("The CLI installation is missing the framework. Rebuild the CLI distribution")
 }
 pub fn target_dir(default: &Path) -> Result<PathBuf> {
     match std::env::var_os("CARGO_TARGET_DIR") {
@@ -43,22 +44,27 @@ pub fn run(mut command: Command, action: &str) -> Result<()> {
     if BUILD_DIAGNOSTICS.get() {
         return run_with_diagnostics(command, action);
     }
-    let status = command
-        .status()
-        .with_context(|| format!("{action}: 启动 {}", command.get_program().to_string_lossy()))?;
+    let status = command.status().with_context(|| {
+        format!(
+            "{action}: Start {}",
+            command.get_program().to_string_lossy()
+        )
+    })?;
     if !status.success() {
-        bail!("{action} 失败 ({status})");
+        bail!("{action} failed ({status})");
     }
     Ok(())
 }
 
 fn run_with_diagnostics(mut command: Command, action: &str) -> Result<()> {
     const LIMIT: usize = 24 * 1024;
-    let mut child = command
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("{action}: 启动 {}", command.get_program().to_string_lossy()))?;
-    let mut stderr = child.stderr.take().context("读取构建诊断")?;
+    let mut child = command.stderr(Stdio::piped()).spawn().with_context(|| {
+        format!(
+            "{action}: Start {}",
+            command.get_program().to_string_lossy()
+        )
+    })?;
+    let mut stderr = child.stderr.take().context("Read build diagnostics")?;
     let mut tail = Vec::new();
     let mut chunk = [0; 4096];
     loop {
@@ -74,7 +80,7 @@ fn run_with_diagnostics(mut command: Command, action: &str) -> Result<()> {
     let status = child.wait()?;
     if !status.success() {
         bail!(
-            "{action} 失败 ({status})\n{}",
+            "{action} failed ({status})\n{}",
             String::from_utf8_lossy(&tail).trim()
         );
     }

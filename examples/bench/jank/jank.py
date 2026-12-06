@@ -26,7 +26,6 @@ HERE = Path(__file__).resolve().parent
 BENCH_ROOT = HERE.parent
 REPO = BENCH_ROOT.parent.parent
 BASELINE = HERE / "baseline.json"
-STALL = BENCH_ROOT / "src/jank-stall.ts"
 JANK_ENTRY = BENCH_ROOT / "src/jank.tsx"
 DEFAULT_ASSETS = REPO / "crates/embedder/macos/assets"
 
@@ -90,8 +89,11 @@ def terminate_process(proc: subprocess.Popen[str]) -> None:
         proc.wait(timeout=3.0)
 
 
-def pack_bundle(impasto_bin: Path, bundle_path: Path, verbose: bool) -> None:
-    cmd = [str(impasto_bin), "pack", str(JANK_ENTRY), str(bundle_path)]
+def pack_bundle(impasto_bin: Path, bundle_path: Path, stall_ms: int, verbose: bool) -> None:
+    cmd = [
+        str(impasto_bin), "pack", str(JANK_ENTRY), str(bundle_path),
+        "--define", f"__IMPASTO_JANK_STALL_MS__={stall_ms}",
+    ]
     if verbose:
         print("$", " ".join(cmd), file=sys.stderr)
     subprocess.run(cmd, cwd=REPO, check=True)
@@ -198,6 +200,8 @@ def summarize(runs: list[dict], budget_ms: float) -> dict:
         if not seconds:
             continue
         hz = statistics.median(s["hz"] for s in seconds)
+        if hz <= 0:
+            continue
         out[name] = {
             "hz": hz,
             "refresh_ms": round(1000.0 / hz, 2),
@@ -268,17 +272,10 @@ def main() -> int:
     host_bin = resolve_binary(args.host, "macos")
     impasto_bin = resolve_binary(args.impasto, "impasto")
 
-    original = STALL.read_text(encoding="utf-8")
-    if args.stall:
-        STALL.write_text(re.sub(r"STALL_MS = \d+", f"STALL_MS = {args.stall}", original), encoding="utf-8")
-
-    try:
-        with tempfile.TemporaryDirectory(prefix="impasto-jank-") as tmpdir:
-            bundle = Path(tmpdir) / "jank.js"
-            pack_bundle(impasto_bin, bundle, args.verbose)
-            runs = [run_once(host_bin, bundle, args.verbose) for _ in range(args.runs)]
-    finally:
-        STALL.write_text(original, encoding="utf-8")
+    with tempfile.TemporaryDirectory(prefix="impasto-jank-") as tmpdir:
+        bundle = Path(tmpdir) / "jank.js"
+        pack_bundle(impasto_bin, bundle, args.stall, args.verbose)
+        runs = [run_once(host_bin, bundle, args.verbose) for _ in range(args.runs)]
 
     now = summarize(runs, args.budget_ms)
     print(json.dumps(now, indent=2))

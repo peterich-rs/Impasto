@@ -24,7 +24,7 @@ pub(crate) fn archive(app: &App, options: &BuildOptions) -> Result<PathBuf> {
     let archive = output.join("Impasto.xcarchive");
     let mut command = prepared.xcodebuild();
     command.arg("-archivePath").arg(&archive).arg("archive");
-    toolchain::run(command, "归档 iOS 应用")?;
+    toolchain::run(command, "Archive the iOS application")?;
     let application = archive.join("Products/Applications/Impasto.app");
     crate::branding::verify_bundle_id(
         app,
@@ -38,11 +38,11 @@ pub(crate) fn archive(app: &App, options: &BuildOptions) -> Result<PathBuf> {
     let dsym = archive.join("dSYMs/Impasto.app.dSYM");
     let uuids = mach_uuids(&binary)?;
     if mach_uuids(&dsym)? != uuids {
-        bail!("iOS 归档和 dSYM 的 Mach-O UUID 不一致");
+        bail!("The iOS archive and dSYM have different Mach-O UUIDs");
     }
     let map = prepared.path.join("bundle/app.js.map");
     fs::copy(&map, output.join("app.js.map"))
-        .with_context(|| format!("复制 iOS JavaScript 源映射 {}", map.display()))?;
+        .with_context(|| format!("Copy iOS JavaScript source map {}", map.display()))?;
     let plist = plist_json(&application.join("Info.plist"))?;
     fs::write(
         output.join("build.json"),
@@ -64,19 +64,23 @@ pub(crate) fn export_ipa(
     options: &BuildOptions,
     export_options: &Path,
 ) -> Result<PathBuf> {
-    let export_options = export_options.canonicalize().context("读取 iOS 导出配置")?;
+    let export_options = export_options
+        .canonicalize()
+        .context("Read the iOS export options")?;
     let settings = plist_json(&export_options)?;
     if !settings.is_object()
         || settings
             .get("destination")
             .is_some_and(|value| value.as_str() != Some("export"))
     {
-        bail!("IPA 导出配置必须是本地导出的 plist 字典，destination 可设为 export");
+        bail!(
+            "IPA export options must be a plist dictionary for a local export. You can set destination to export"
+        );
     }
     let archive = archive(app, options)?;
     let destination = archive
         .parent()
-        .context("iOS 归档缺少父目录")?
+        .context("The iOS archive has no parent directory")?
         .join("export");
     let mut command = Command::new("xcodebuild");
     command
@@ -87,22 +91,22 @@ pub(crate) fn export_ipa(
         .arg(export_options)
         .arg("-exportPath")
         .arg(&destination);
-    toolchain::run(command, "导出 iOS IPA")?;
+    toolchain::run(command, "Export iOS IPA")?;
     let mut ipas = fs::read_dir(&destination)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<std::io::Result<Vec<_>>>()?;
     ipas.retain(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "ipa"));
     if ipas.len() != 1 {
         bail!(
-            "导出目录 {} 应包含一份 IPA，实际有 {}",
+            "Expected one IPA in {}, found {}",
             destination.display(),
             ipas.len()
         );
     }
-    let ipa = ipas.pop().context("未生成 IPA")?;
+    let ipa = ipas.pop().context("No IPA was generated")?;
     let contents = require_output(
         Command::new("unzip").arg("-Z1").arg(&ipa).output()?,
-        "读取 IPA 包内容",
+        "Read the IPA contents",
     )?;
     for file in [
         "Impasto",
@@ -115,7 +119,7 @@ pub(crate) fn export_ipa(
             .lines()
             .any(|line| line == format!("Payload/Impasto.app/{file}"))
         {
-            bail!("IPA 缺少已签名的 iOS 应用内容 {file}");
+            bail!("The IPA is missing signed app content {file}");
         }
     }
     Ok(ipa)
@@ -126,8 +130,8 @@ fn mach_uuids(path: &Path) -> Result<Vec<String>> {
         .args(["dwarfdump", "--uuid"])
         .arg(path)
         .output()
-        .context("启动 dwarfdump")?;
-    let output = require_output(command, "读取 Mach-O UUID")?;
+        .context("Start dwarfdump")?;
+    let output = require_output(command, "Read Mach-O UUID")?;
     let mut uuids = output
         .lines()
         .filter_map(|line| line.strip_prefix("UUID: "))
@@ -135,21 +139,24 @@ fn mach_uuids(path: &Path) -> Result<Vec<String>> {
         .map(str::to_ascii_uppercase)
         .collect::<Vec<_>>();
     if uuids.is_empty() {
-        bail!("{} 缺少 Mach-O UUID", path.display());
+        bail!("{} is missing its Mach-O UUID", path.display());
     }
     uuids.sort();
     Ok(uuids)
 }
 
 pub(super) fn session_id() -> Result<String> {
-    let output = require_output(Command::new("uuidgen").output()?, "生成 iOS 构建标识")?;
+    let output = require_output(
+        Command::new("uuidgen").output()?,
+        "Generate the iOS build ID",
+    )?;
     let id = output.trim();
     if id.len() != 36
         || !id
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'A'..=b'F' | b'a'..=b'f' | b'-'))
     {
-        bail!("uuidgen 返回无效的 iOS 会话标识");
+        bail!("uuidgen returned an invalid iOS session ID");
     }
     Ok(id.to_ascii_lowercase())
 }
@@ -282,7 +289,7 @@ pub(crate) fn xcframework(app: &App, options: &BuildOptions) -> Result<PathBuf> 
         .arg(&simulator)
         .arg("-output")
         .arg(&result);
-    toolchain::run(command, "组装 ImpastoHost.xcframework")?;
+    toolchain::run(command, "Assemble ImpastoHost.xcframework")?;
     verify_xcframework(&result)?;
     write_integration(app, &staging, &native, &flags)?;
     Ok(result)
@@ -370,14 +377,14 @@ fn build_framework(
             .args(&sources.swift)
             .arg("-o")
             .arg(&swift_archive);
-        toolchain::run(command, "链接 Swift iOS SDK")?;
+        toolchain::run(command, "Link the Swift iOS SDK")?;
         let mut combine = Command::new("xcrun");
         combine
             .args(["libtool", "-static", "-o"])
             .arg(&binary)
             .arg(&swift_archive)
             .arg(&library);
-        toolchain::run(combine, "合并 Swift 与 Rust 静态库")?;
+        toolchain::run(combine, "Merge the Swift and Rust static libraries")?;
         flags.insert(linker);
         binaries.push(binary);
     }
@@ -391,7 +398,7 @@ fn build_framework(
             .args(&binaries)
             .arg("-output")
             .arg(&binary);
-        toolchain::run(command, "合并 iOS 模拟器架构")?;
+        toolchain::run(command, "Merge iOS simulator architectures")?;
     }
     Ok((bundle, flags))
 }
@@ -456,7 +463,7 @@ let package = Package(
         let class = project
             .plugin_class
             .as_deref()
-            .context("缺少 Swift 插件注册类")?;
+            .context("Missing Swift plugin registrar class")?;
         writeln!(
             calls,
             "        {}.{class}.register(with: host)",
@@ -526,7 +533,7 @@ fn verify_xcframework(framework: &Path) -> Result<()> {
     let plist = plist_json(&framework.join("Info.plist"))?;
     let libraries = plist["AvailableLibraries"]
         .as_array()
-        .context("XCFramework 缺少 AvailableLibraries")?;
+        .context("The XCFramework is missing AvailableLibraries")?;
     for (variant, architectures) in [
         (None, &["arm64"][..]),
         (Some("simulator"), &["arm64", "x86_64"][..]),
@@ -537,23 +544,23 @@ fn verify_xcframework(framework: &Path) -> Result<()> {
                 value["SupportedPlatform"] == "ios"
                     && value["SupportedPlatformVariant"].as_str() == variant
             })
-            .context("XCFramework 缺少所需 iOS 平台切片")?;
+            .context("The XCFramework is missing a required iOS platform slice")?;
         let actual = slice["SupportedArchitectures"]
             .as_array()
-            .context("XCFramework 缺少架构列表")?;
+            .context("The XCFramework is missing its architecture list")?;
         if actual.len() != architectures.len()
             || !architectures
                 .iter()
                 .all(|arch| actual.contains(&json!(arch)))
         {
-            bail!("XCFramework 切片架构不完整 {actual:?}");
+            bail!("The XCFramework slice has incomplete architectures: {actual:?}");
         }
         let id = slice["LibraryIdentifier"]
             .as_str()
-            .context("XCFramework 缺少切片标识")?;
+            .context("The XCFramework is missing a slice ID")?;
         let bundle = framework.join(id).join("ImpastoHost.framework");
         if !bundle.join(FRAMEWORK).is_file() || !bundle.join("Headers/impasto_ios.h").is_file() {
-            bail!("XCFramework 切片 {id} 缺少二进制或公开头文件");
+            bail!("XCFramework slice {id} is missing its binary or public headers");
         }
         let modules = bundle.join("Modules/ImpastoHost.swiftmodule");
         for arch in architectures {
@@ -562,7 +569,7 @@ fn verify_xcframework(framework: &Path) -> Result<()> {
                 .join(format!("{arch}-apple-ios{suffix}.swiftinterface"))
                 .is_file()
             {
-                bail!("XCFramework 切片 {id} 缺少 {arch} Swift 模块接口");
+                bail!("XCFramework slice {id} is missing the {arch} Swift module interface");
             }
         }
     }

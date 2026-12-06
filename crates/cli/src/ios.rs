@@ -62,9 +62,9 @@ impl IosConfig {
 
     pub(crate) fn validate(&self) -> Result<()> {
         crate::app::validate_entitlements("ios", &self.entitlements)?;
-        validate_bundle_id(self.bundle_id.as_deref()).context("验证 ios.bundle_id")?;
+        validate_bundle_id(self.bundle_id.as_deref()).context("Validate ios.bundle_id")?;
         if self.build_number == Some(0) {
-            bail!("ios.build_number 必须大于零");
+            bail!("ios.build_number must be greater than zero");
         }
         if let Some(team) = &self.development_team
             && (team.len() != 10
@@ -72,10 +72,10 @@ impl IosConfig {
                     .bytes()
                     .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()))
         {
-            bail!("ios.development_team 需要 10 位大写字母或数字");
+            bail!("ios.development_team must contain 10 uppercase letters or digits");
         }
         if self.signing_certificate.is_some() && self.provisioning_profile.is_none() {
-            bail!("ios.signing_certificate 需要同时配置 ios.provisioning_profile");
+            bail!("ios.signing_certificate requires ios.provisioning_profile");
         }
         for (key, value) in [
             ("provisioning_profile", &self.provisioning_profile),
@@ -88,7 +88,7 @@ impl IosConfig {
                         .chars()
                         .any(|ch| ch.is_control() || matches!(ch, '$' | '"' | '\\')))
             {
-                bail!("ios.{key} 包含无效的 Xcode 配置值");
+                bail!("ios.{key} contains an invalid Xcode setting");
             }
         }
         for scheme in &self.url_schemes {
@@ -97,12 +97,12 @@ impl IosConfig {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
             {
-                bail!("ios.url_schemes 需要合法的 URL scheme");
+                bail!("ios.url_schemes requires valid URL schemes");
             }
         }
         for domain in &self.associated_domains {
             if !associated_domain(domain) {
-                bail!("ios.associated_domains 包含无效条目 {domain}");
+                bail!("ios.associated_domains contains an invalid entry: {domain}");
             }
         }
         for (key, text) in &self.usage_descriptions {
@@ -114,7 +114,9 @@ impl IosConfig {
                     .chars()
                     .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'))
             {
-                bail!("ios.usage_descriptions 中的 {key} 需要有效的 UsageDescription 键和非空说明");
+                bail!(
+                    "ios.usage_descriptions entry {key} requires a valid UsageDescription key and a nonempty description"
+                );
             }
         }
         if self
@@ -127,7 +129,7 @@ impl IosConfig {
                 .windows(2)
                 .any(|pair| pair[0] == pair[1])
         {
-            bail!("ios.device_families 可包含每个编号一次，1 代表 iPhone，2 代表 iPad");
+            bail!("ios.device_families accepts 1 for iPhone and 2 for iPad, each at most once");
         }
         for (path, suffix, field) in [
             (&self.privacy_manifest, "xcprivacy", "privacy_manifest"),
@@ -136,7 +138,7 @@ impl IosConfig {
             if let Some(path) = path
                 && path.extension() != Some(suffix.as_ref())
             {
-                bail!("ios.{field} 需要 .{suffix} 文件");
+                bail!("ios.{field} requires a .{suffix} file");
             }
         }
         Ok(())
@@ -153,7 +155,7 @@ pub(crate) fn validate_bundle_id(id: Option<&str>) -> Result<()> {
                         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
             }))
     {
-        bail!("bundle_id 需要以点分隔，只能包含 ASCII 字母、数字和连字符");
+        bail!("bundle_id must be dot-separated and use only ASCII letters, digits, and hyphens");
     }
     Ok(())
 }
@@ -201,7 +203,9 @@ impl IosPlatform {
             (Self::Device, _) => Ok(("aarch64-apple-ios", "arm64")),
             (Self::Simulator, "aarch64") => Ok(("aarch64-apple-ios-sim", "arm64")),
             (Self::Simulator, "x86_64") => Ok(("x86_64-apple-ios", "x86_64")),
-            (Self::Simulator, arch) => bail!("iOS 模拟器构建不支持主机架构 {arch}"),
+            (Self::Simulator, arch) => {
+                bail!("iOS simulator builds do not support host architecture {arch}")
+            }
         }
     }
 }
@@ -209,7 +213,7 @@ impl IosPlatform {
 fn require_platform(app: &App) -> Result<()> {
     app.require("ios")?;
     if !cfg!(target_os = "macos") {
-        bail!("iOS 构建和运行需要 macOS 与 Xcode");
+        bail!("Building and running iOS apps requires macOS and Xcode");
     }
     Ok(())
 }
@@ -232,7 +236,7 @@ fn build_artifact(
     crate::branding::clean_product(&application)?;
     let mut command = prepared.xcodebuild();
     command.arg("build");
-    toolchain::run(command, "构建 iOS 应用")?;
+    toolchain::run(command, "Build iOS application")?;
     verify_application(&application, !options.debug)?;
     crate::branding::verify_bundle_id(app, &application.join("Info.plist"), &bundle_id(app))?;
     if platform == IosPlatform::Device {
@@ -296,7 +300,9 @@ fn prepare_application(
 ) -> Result<PreparedApplication> {
     require_platform(app)?;
     if platform == IosPlatform::Device && app.ios.development_team.is_none() {
-        bail!("构建 iOS 真机应用需配置 app.toml 的 ios.development_team；模拟器用 --ios-simulator");
+        bail!(
+            "Set ios.development_team in app.toml to build for an iOS device. Use --ios-simulator to build for a simulator"
+        );
     }
     let framework = toolchain::framework()?;
     crate::create::scaffold(app)?;
@@ -395,7 +401,7 @@ fn prepare_application(
             .cloned()
             .unwrap_or_default();
         if configured.is_some_and(|value| !value.is_array()) {
-            bail!("UIBackgroundModes 必须是字符串数组");
+            bail!("UIBackgroundModes must be an array of strings");
         }
         for mode in background_modes {
             if !modes
@@ -413,7 +419,7 @@ fn prepare_application(
                     .map(|mode| {
                         mode.as_str()
                             .map(|mode| plist::Value::String(mode.to_owned()))
-                            .context("UIBackgroundModes 必须是字符串数组")
+                            .context("UIBackgroundModes must be an array of strings")
                     })
                     .collect::<Result<_>>()?,
             ),
@@ -452,7 +458,7 @@ pub(crate) fn lock_directory(path: &Path) -> Result<fs::File> {
         .read(true)
         .write(true)
         .open(path.join(".build.lock"))?;
-    lock.lock().context("锁定 iOS 工程产物")?;
+    lock.lock().context("Lock iOS build artifacts")?;
     Ok(lock)
 }
 
@@ -468,10 +474,10 @@ fn verify_application(application: &Path, release: bool) -> Result<()> {
     .iter()
     .any(|name| !application.join(name).is_file())
     {
-        bail!("没有生成完整的 iOS 应用 {}", application.display());
+        bail!("Incomplete iOS app at {}", application.display());
     }
     if release && application.join("app.js").exists() {
-        bail!("iOS Release 应用包含调试脚本");
+        bail!("The iOS release app contains a debug script");
     }
     Ok(())
 }
@@ -479,7 +485,7 @@ fn verify_application(application: &Path, release: bool) -> Result<()> {
 fn verify_signature(application: &Path) -> Result<()> {
     let mut command = Command::new("codesign");
     command.args(["--verify", "--strict"]).arg(application);
-    toolchain::run(command, "校验 iOS 应用签名")
+    toolchain::run(command, "Verify the iOS app signature")
 }
 
 pub(crate) fn build_rust(
@@ -522,10 +528,13 @@ pub(crate) fn build_rust(
         ]);
     }
     command.args(["--", "--print", "native-static-libs"]);
-    let output = command.output().context("启动 iOS 宿主的 Cargo 构建")?;
+    let output = command.output().context("Start the iOS host Cargo build")?;
     let diagnostics = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
-        bail!("构建 iOS Rust 宿主失败 ({})\n{diagnostics}", output.status);
+        bail!(
+            "Building the iOS Rust host failed ({})\n{diagnostics}",
+            output.status
+        );
     }
     if options.verbose {
         eprint!("{diagnostics}");
@@ -538,11 +547,11 @@ pub(crate) fn build_rust(
             line.split_once("native-static-libs:")
                 .map(|(_, flags)| flags.trim())
         })
-        .context("Cargo 未报告 iOS 静态宿主所需的系统链接参数")?;
+        .context("Cargo did not report the system linker flags required by the static iOS host")?;
     if !flags.bytes().all(|byte| {
         byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'-' | b'_' | b'+' | b'.')
     }) {
-        bail!("Cargo 返回的 iOS 静态链接参数格式无效");
+        bail!("Cargo returned invalid iOS static linker flags");
     }
     // This is diagnostic output from our Cargo invocation. Xcode accepts the
     // space-separated -l flags and -framework NAME pairs reported by rustc.
@@ -576,7 +585,10 @@ pub(crate) fn verify_runner_privacy(
                 .as_str()
                 .is_some_and(|value| !value.trim().is_empty())
             {
-                bail!("{} 缺少插件所需的用途说明 {key}", plist.display());
+                bail!(
+                    "{} is missing usage description {key}, which a plugin requires",
+                    plist.display()
+                );
             }
         }
     }
@@ -591,7 +603,10 @@ pub(crate) fn verify_runner_entitlements(
         let document = plist_json(plist)?;
         for key in keys {
             if document[key].as_bool() != Some(true) {
-                bail!("{} 缺少插件所需的 entitlement {key}", plist.display());
+                bail!(
+                    "{} is missing entitlement {key}, which a plugin requires",
+                    plist.display()
+                );
             }
         }
     }
@@ -603,8 +618,8 @@ fn plist_json(path: &Path) -> Result<Value> {
         .args(["-convert", "json", "-o", "-", "--"])
         .arg(path)
         .output()?;
-    let data = require_output(output, &format!("读取 {}", path.display()))?;
-    serde_json::from_str(&data).with_context(|| format!("解析 {}", path.display()))
+    let data = require_output(output, &format!("Read {}", path.display()))?;
+    serde_json::from_str(&data).with_context(|| format!("Parse {}", path.display()))
 }
 
 pub(crate) fn write_privacy_manifest(
@@ -620,7 +635,7 @@ pub(crate) fn write_privacy_manifest(
     let mut manifest = plist_json(custom)?;
     let manifest = manifest
         .as_object_mut()
-        .context("iOS 隐私清单需要 plist 字典")?;
+        .context("The iOS privacy manifest must be a plist dictionary")?;
     for key in ["NSPrivacyTracking", "NSPrivacyCollectedDataTypes"] {
         manifest.entry(key).or_insert_with(|| base[key].clone());
     }
@@ -628,12 +643,12 @@ pub(crate) fn write_privacy_manifest(
         .entry("NSPrivacyAccessedAPITypes")
         .or_insert_with(|| json!([]))
         .as_array_mut()
-        .context("NSPrivacyAccessedAPITypes 需要数组")?;
+        .context("NSPrivacyAccessedAPITypes must be an array")?;
     let category_key = "NSPrivacyAccessedAPIType";
     let reason_key = "NSPrivacyAccessedAPITypeReasons";
     for required in base["NSPrivacyAccessedAPITypes"]
         .as_array()
-        .context("内置 iOS 隐私清单不完整")?
+        .context("The builtin iOS privacy manifest is incomplete")?
     {
         if let Some(entry) = entries
             .iter_mut()
@@ -642,10 +657,12 @@ pub(crate) fn write_privacy_manifest(
             let reasons = entry
                 .get_mut(reason_key)
                 .and_then(Value::as_array_mut)
-                .context("iOS 隐私清单缺少 NSPrivacyAccessedAPITypeReasons 数组")?;
+                .context(
+                    "The iOS privacy manifest is missing the NSPrivacyAccessedAPITypeReasons array",
+                )?;
             for reason in required[reason_key]
                 .as_array()
-                .context("内置 iOS 隐私清单不完整")?
+                .context("The builtin iOS privacy manifest is incomplete")?
             {
                 if !reasons.contains(reason) {
                     reasons.push(reason.clone());
@@ -663,7 +680,7 @@ pub(crate) fn write_privacy_manifest(
         .arg(output)
         .arg("--")
         .arg(&path);
-    let result = toolchain::run(convert, "生成 iOS 隐私清单");
+    let result = toolchain::run(convert, "Generate the iOS privacy manifest");
     let cleanup = fs::remove_file(path);
     result?;
     cleanup?;
@@ -709,23 +726,23 @@ fn configured_url_types(source: &Path, schemes: &[String]) -> Result<Option<Vec<
     let document: plist::Dictionary = plist::from_file(source)?;
     let mut types = match document.get("CFBundleURLTypes") {
         Some(P::Array(existing)) => existing.clone(),
-        Some(_) => bail!("CFBundleURLTypes 必须是字典数组"),
+        Some(_) => bail!("CFBundleURLTypes must be an array of dictionaries"),
         None => Vec::new(),
     };
     let mut existing = std::collections::BTreeSet::new();
     for entry in &types {
         let entry = entry
             .as_dictionary()
-            .context("CFBundleURLTypes 必须是字典数组")?;
+            .context("CFBundleURLTypes must be an array of dictionaries")?;
         if let Some(schemes) = entry.get("CFBundleURLSchemes") {
             let schemes = schemes
                 .as_array()
-                .context("CFBundleURLSchemes 必须是字符串数组")?;
+                .context("CFBundleURLSchemes must be an array of strings")?;
             for scheme in schemes {
                 existing.insert(
                     scheme
                         .as_string()
-                        .context("CFBundleURLSchemes 必须是字符串数组")?
+                        .context("CFBundleURLSchemes must be an array of strings")?
                         .to_ascii_lowercase(),
                 );
             }
@@ -787,9 +804,9 @@ pub(crate) fn simulators() -> Result<Vec<Simulator>> {
     let output = Command::new("xcrun")
         .args(["simctl", "list", "devices", "available", "--json"])
         .output()
-        .context("启动 simctl")?;
+        .context("Start simctl")?;
     let list: SimulatorList =
-        serde_json::from_str(&require_output(output, "读取可用 iOS 模拟器")?)?;
+        serde_json::from_str(&require_output(output, "List available iOS simulators")?)?;
     Ok(list
         .devices
         .into_iter()
@@ -822,12 +839,12 @@ pub(crate) fn physical_devices() -> Result<Vec<PhysicalDevice>> {
         ])
         .arg(&path)
         .output()
-        .context("启动 devicectl")?;
-    require_output(output, "枚举 iOS 真机")?;
+        .context("Start devicectl")?;
+    require_output(output, "List iOS devices")?;
     let data: Value = serde_json::from_slice(&fs::read(path)?)?;
     let devices = data["result"]["devices"]
         .as_array()
-        .context("devicectl 设备列表不存在")?;
+        .context("Missing devicectl device list")?;
     Ok(devices
         .iter()
         .filter_map(|device| {
@@ -863,7 +880,7 @@ fn choose_device(requested: Option<&str>) -> Result<RunDevice> {
                 .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
             || id.starts_with('-'))
     {
-        bail!("请使用 -d ios:<UDID> 选择有效的 iOS 设备");
+        bail!("Use -d ios:<UDID> to select an available iOS device");
     }
     let mut simulators = simulators()?.into_iter();
     if let Some(id) = requested {
@@ -873,21 +890,21 @@ fn choose_device(requested: Option<&str>) -> Result<RunDevice> {
         let probe = Command::new("xcrun")
             .args(["devicectl", "device", "info", "details", "--device", id])
             .output()
-            .context("启动 devicectl")?;
-        require_output(probe, "确认 iOS 真机可用")?;
+            .context("Start devicectl")?;
+        require_output(probe, "Check iOS device availability")?;
         return Ok(RunDevice::Physical(id.to_owned()));
     }
     let devices: Vec<_> = simulators.collect();
     let mut booted = devices.iter().filter(|device| device.state == "Booted");
     let preferred = booted.next().map(|device| device.udid.as_str());
     if booted.next().is_some() {
-        bail!("有多个运行中的 iOS 模拟器，请使用 -d ios:<UDID> 指定目标");
+        bail!("Multiple iOS simulators are running. Select one with -d ios:<UDID>");
     }
     let preferred = preferred.map(str::to_owned);
     let selected = devices
         .into_iter()
         .find(|device| preferred.as_ref().is_none_or(|id| *id == device.udid))
-        .context("找不到 iOS 模拟器；在 Xcode 安装 iOS 运行时，或用 -d ios:<UDID> 选择真机")?;
+        .context("No iOS simulator found. Install an iOS runtime in Xcode or select a device with -d ios:<UDID>")?;
     Ok(RunDevice::Simulator(selected))
 }
 
@@ -903,7 +920,7 @@ impl RunDevice {
         if let Self::Simulator(device) = self {
             let mut command = Command::new("xcrun");
             command.args(["simctl", "bootstatus", &device.udid, "-b"]);
-            toolchain::run(command, "等待 iOS 模拟器启动")?;
+            toolchain::run(command, "Wait for the iOS simulator to boot")?;
         }
         Ok(())
     }
@@ -971,12 +988,15 @@ impl RunDevice {
             }
         }
         install.arg(application);
-        toolchain::run(install, "安装 iOS 应用")?;
+        toolchain::run(install, "Install the iOS application")?;
         let needs_output = attach && matches!(self, Self::Simulator(_));
         let output = if needs_output {
-            Some(require_output(launch.output()?, "启动 iOS 应用")?)
+            Some(require_output(
+                launch.output()?,
+                "Launch the iOS application",
+            )?)
         } else {
-            toolchain::run(launch, "启动 iOS 应用")?;
+            toolchain::run(launch, "Launch the iOS application")?;
             None
         };
         let target = match self {
@@ -1073,10 +1093,10 @@ pub(crate) fn run(
 fn require_output(output: Output, action: &str) -> Result<String> {
     if !output.status.success() {
         bail!(
-            "{action}失败 ({})\n{}",
+            "{action} failed ({})\n{}",
             output.status,
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    String::from_utf8(output.stdout).with_context(|| format!("{action}返回了无效的 UTF-8"))
+    String::from_utf8(output.stdout).with_context(|| format!("{action} returned invalid UTF-8"))
 }

@@ -48,10 +48,11 @@ def check_raster_architecture(raster_deps):
             raise SystemExit(f"{path.relative_to(ROOT)} reintroduces static thread placement: {match[0]}")
 
 
-def dependencies(package, *features):
+def dependencies(package, *features, default_features=False):
+    flags = [] if default_features else ["--no-default-features"]
     output = subprocess.check_output(
         [
-            "cargo", "tree", "--locked", "-p", package, "--no-default-features", *features,
+            "cargo", "tree", "--locked", "-p", package, *flags, *features,
             "--target", "all", "--edges", "normal,build", "--prefix", "none", "--format", "{p}",
         ],
         cwd=ROOT,
@@ -123,7 +124,7 @@ def main():
             raise SystemExit(f"{manifest.relative_to(ROOT)} is missing from the workspace")
         name = crates[manifest]
         if forbidden := {
-            dep for dep in dependencies(name)
+            dep for dep in dependencies(name, default_features=True)
             if dep in UI_CRATES or dep.startswith(("embedder-", "rquickjs", "quickjs-jit", *RASTER_PREFIXES))
         }:
             raise SystemExit(f"{name} reaches VM, renderer or host crates: {sorted(forbidden)}")
@@ -132,7 +133,7 @@ def main():
     runtime_crates = UI_CRATES | {"impasto-api", "javascript", "reactive", "style", "impasto", "impasto-macros"}
     for package in sorted(set(crates.values())):
         if package in runtime_crates or package.startswith(("embedder-", "impasto-")):
-            if forbidden := dependencies(package) & toolchain_crates:
+            if forbidden := dependencies(package, default_features=True) & toolchain_crates:
                 raise SystemExit(f"{package} reaches host-only tools: {sorted(forbidden)}")
 
     for module in ("host", "compiler", "runtime", "standard"):

@@ -9,7 +9,7 @@ roots = [
 [graph]
 "@impasto/async-storage" = []
 "@impasto/clipboard" = []
-"@impasto/devtools" = []
+"@impasto/devtools" = ["@impasto/clipboard"]
 "@impasto/linking" = []
 
 [packages]

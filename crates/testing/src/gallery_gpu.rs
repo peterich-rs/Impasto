@@ -139,6 +139,54 @@ mod gpu_tests {
     use raster::{FontLibrary, ParleyShaper, PixelSize, RasterOptions, Rasterizer, Status};
 
     #[test]
+    fn snapshot_png_uses_the_current_viewport() -> Result<()> {
+        use std::{fs, io::BufReader, path::Path};
+
+        let sandbox = tempfile::tempdir()?;
+        let entry = sandbox.path().join("snapshot.tsx");
+        fs::write(
+            &entry,
+            r#"
+            import { View } from "impasto";
+            import { screen, test } from "impasto:test";
+            test("snapshot viewport", async () => {
+                await screen.mount(() => <View class="w-8 h-8 bg-red-500" />);
+                await screen.viewport(57, 93, 1.5);
+                await screen.snapshot("resized");
+            });
+            "#,
+        )?;
+        let mut options = bundler::BundleOptions {
+            root: sandbox.path().to_owned(),
+            entry,
+            framework: Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            ..Default::default()
+        };
+        crate::install(&mut options);
+        let bundle = bundler::bundle(options)?;
+        let snapshots = crate::SnapshotOptions {
+            root: sandbox.path().to_owned(),
+            update: true,
+        };
+        let report = crate::run(&bundle.code, "snapshot.js", Vec::new(), Some(snapshots));
+        let report = match report {
+            Err(error)
+                if std::env::var_os("IMPASTO_TEST_GPU").is_none()
+                    && format!("{error:#}").contains("no graphics device:") =>
+            {
+                eprintln!("{error:#}");
+                return Ok(());
+            }
+            result => result?,
+        };
+        assert_eq!(report.passed, 1);
+        let file = fs::File::open(sandbox.path().join("resized.png"))?;
+        let png = png::Decoder::new(BufReader::new(file)).read_info()?;
+        assert_eq!((png.info().width, png.info().height), (86, 140));
+        Ok(())
+    }
+
+    #[test]
     fn gallery_renders_headless_gpu() -> Result<()> {
         let fonts = FontLibrary::new();
         let mut shaper = ParleyShaper::new(fonts.clone());

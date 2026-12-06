@@ -19,10 +19,9 @@ use oxc::{
 };
 
 const DESTRUCTURE: &str = "destructuring component props reads reactive getters once; read each property from props where it is used";
-const EAGER_PROP: &str = "this component reads a prop only once; read it inside JSX, a memo, or a reactive control-flow accessor";
-const EAGER_SIGNAL: &str = "this component reads an accessor only once; move the call inside JSX, a memo, or a reactive control-flow accessor";
-const LOST_OWNER: &str =
-    "the reactive owner is unavailable after await. Register cleanup or effects before awaiting";
+const EAGER_PROP: &str = "this component reads a prop only once; read it inside JSX, computed, or a reactive control-flow accessor";
+const EAGER_SIGNAL: &str = "this component reads an accessor only once; move the call inside JSX, computed, or a reactive control-flow accessor";
+const LOST_OWNER: &str = "the reactive owner is unavailable after await. Call cleanup, effect, computed, or resource before awaiting";
 
 pub(super) fn check(program: &Program<'_>, semantic: &Semantic<'_>) -> Vec<OxcDiagnostic> {
     let imports = reactive_imports(program);
@@ -40,13 +39,8 @@ pub(super) fn check(program: &Program<'_>, semantic: &Semantic<'_>) -> Vec<OxcDi
         let Some(name) = callee(scoping, call).and_then(|symbol| imports.get(&symbol)) else {
             continue;
         };
-        let binding = match (&variable.id, *name) {
-            (binding @ BindingPattern::BindingIdentifier(_), "signal" | "computed") => {
-                Some(binding)
-            }
-            _ => None,
-        };
-        if let Some(BindingPattern::BindingIdentifier(id)) = binding
+        if matches!(*name, "signal" | "computed" | "resource")
+            && let BindingPattern::BindingIdentifier(id) = &variable.id
             && let Some(symbol) = id.symbol_id.get()
         {
             signals.insert(symbol);
@@ -314,7 +308,7 @@ impl<'a> Visit<'a> for OwnerCalls<'_> {
                 if self.suspended
                     && matches!(
                         callee(self.scoping, call).and_then(|symbol| self.imports.get(&symbol)),
-                        Some(&("cleanup" | "effect"))
+                        Some(&("cleanup" | "effect" | "computed" | "resource"))
                     )
                 {
                     self.warnings

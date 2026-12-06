@@ -29,6 +29,7 @@ use rolldown::{
 };
 use rolldown_common::{CodeSplittingMode, Output, ScanMode, TsConfig};
 use serde::Deserialize;
+use tokio::runtime::{Builder, Runtime};
 
 /// Linker input for an application and the native modules supplied by its host.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -154,13 +155,11 @@ pub fn bundle(options: BundleOptions) -> Result<Bundle> {
 /// # Errors
 /// Reports the same resolution and compilation errors as [bundle].
 pub fn bundle_with_cache(options: BundleOptions, cache: Option<&ModuleCache>) -> Result<Bundle> {
-    tokio::runtime::Builder::new_current_thread()
-        .build()?
-        .block_on(async {
-            Linker::new(&options, false, cache.cloned())?
-                .link(None)
-                .await
-        })
+    Builder::new_current_thread().build()?.block_on(async {
+        Linker::new(&options, false, cache.cloned())?
+            .link(None)
+            .await
+    })
 }
 
 /// Checks direct package imports in a source file, including type-only imports.
@@ -185,7 +184,7 @@ pub fn validate_package_imports(path: &Path, declared: &BTreeSet<String>) -> Res
     missing.sort_unstable();
     if !missing.is_empty() {
         bail!(
-            "{}: 请先在 app.toml 的 [dependencies] 声明 {}",
+            "{}: Declare {} in [dependencies] in app.toml",
             path.display(),
             missing.join(", ")
         );
@@ -204,6 +203,7 @@ fn undeclared_package(specifier: &str, declared: &BTreeSet<String>) -> bool {
 #[derive(Default)]
 pub struct WatchLinker {
     current: Option<(BundleOptions, Linker)>,
+    runtime: Option<Runtime>,
     changes: Option<Vec<PathBuf>>,
 }
 
@@ -229,16 +229,21 @@ impl WatchLinker {
         cache: Option<&ModuleCache>,
     ) -> Result<Bundle> {
         let changed = self.changes.take();
-        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let runtime = match self.runtime {
+            Some(ref mut runtime) => runtime,
+            None => self.runtime.insert(Builder::new_current_thread().build()?),
+        };
         if let Some((previous, mut linker)) = self.current.take()
             && previous == options
             && let Some(changed) = changed
             && !changed.is_empty()
             && let Ok(changed) = linker.changed_modules(changed)
-            && let Ok(bundle) = runtime.block_on(linker.link(Some(changed)))
         {
-            self.current = Some((options, linker));
-            return Ok(bundle);
+            let result = runtime.block_on(linker.link(Some(changed)));
+            if result.is_ok() {
+                self.current = Some((options, linker));
+            }
+            return result;
         }
         let mut linker = runtime.block_on(async { Linker::new(&options, true, cache.cloned()) })?;
         let bundle = runtime.block_on(linker.link(None))?;
@@ -685,7 +690,7 @@ impl Plugin for ImpastoPlugin {
             && undeclared_package(specifier, declared)
         {
             bail!(
-                "{}请先在 app.toml 的 [dependencies] 声明 {specifier:?}",
+                "{}Declare {specifier:?} in [dependencies] in app.toml",
                 location(args)
             );
         }

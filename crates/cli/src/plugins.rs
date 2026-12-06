@@ -224,7 +224,9 @@ impl Manifest {
             || installed.script_abi != SCRIPT_ABI
             || installed.build_identity != self.build_identity
         {
-            bail!("已安装壳的原生契约版本、平台或构建风味不匹配，请重新构建并安装应用");
+            bail!(
+                "The installed shell uses a different native contract version, platform, or flavor. Rebuild and reinstall the app"
+            );
         }
         let roots = self
             .modules
@@ -240,7 +242,9 @@ impl Manifest {
             .difference(&installed.android_permissions)
             .next()
         {
-            bail!("已安装壳缺少 Android 权限 {permission}，请重新构建并安装应用");
+            bail!(
+                "The installed shell is missing Android permission {permission}. Rebuild and reinstall the app"
+            );
         }
         for (specifier, exports) in &linked.native_use {
             let current = self
@@ -252,7 +256,9 @@ impl Manifest {
                 .iter()
                 .find(|item| &item.specifier == specifier);
             let (Some(current), Some(prior)) = (current, prior) else {
-                bail!("已安装壳缺少原生模块 {specifier}，请重新构建并安装应用");
+                bail!(
+                    "The installed shell is missing native module {specifier}. Rebuild and reinstall the app"
+                );
             };
             let required = exports.as_ref().map_or_else(
                 || current.exports.iter().collect::<Vec<_>>(),
@@ -261,7 +267,9 @@ impl Manifest {
             for name in required {
                 let signature = current.export_abi.get(name);
                 if signature.is_none() || signature != prior.export_abi.get(name) {
-                    bail!("原生接口 {specifier}::{name} 与已安装壳不兼容，请重新构建并安装应用");
+                    bail!(
+                        "Native interface {specifier}::{name} is incompatible with the installed shell. Rebuild and reinstall the app"
+                    );
                 }
             }
         }
@@ -428,7 +436,7 @@ impl NativeBuild {
             .get_mut("workspace")
             .and_then(|table| table.get_mut("members"))
             .and_then(toml::Value::as_array_mut)
-            .context("生成的 Cargo 工作区缺少 members")?;
+            .context("The generated Cargo workspace is missing members")?;
         let member = toml::Value::String(name.clone());
         if !members.contains(&member) {
             members.push(member);
@@ -441,7 +449,10 @@ impl NativeBuild {
             .args(["build", "--quiet", "-p", &name])
             .arg("--target-dir")
             .arg(&target);
-        toolchain::run(command, "构建应用 Rust 无头测试宿主")?;
+        toolchain::run(
+            command,
+            "Build the headless test host for the app's Rust code",
+        )?;
         Ok(Some(target.join("debug").join(if cfg!(windows) {
             format!("{name}.exe")
         } else {
@@ -539,20 +550,28 @@ pub fn standalone<'a>(app: &'a App, target: Option<&'a str>) -> Result<Option<&'
     match app.targets.as_slice() {
         _ if !configured(app) => Ok(None),
         [target] => Ok(Some(target)),
-        _ => bail!("应用包含 Rust 插件，需要 --platform macos、ios 或 android"),
+        _ => bail!("The app contains Rust plugins. Pass --platform macos, ios, or android"),
     }
 }
 
 fn under(root: &Path, relative: &Path) -> Result<PathBuf> {
     if relative.is_absolute() {
-        bail!("插件资源必须相对插件目录: {}", relative.display());
+        bail!(
+            "Plugin resources need a path relative to the plugin directory: {}",
+            relative.display()
+        );
     }
-    let path = root
-        .join(relative)
-        .canonicalize()
-        .with_context(|| format!("插件资源不存在: {}", root.join(relative).display()))?;
+    let path = root.join(relative).canonicalize().with_context(|| {
+        format!(
+            "Plugin resource does not exist: {}",
+            root.join(relative).display()
+        )
+    })?;
     if !path.starts_with(root) {
-        bail!("插件资源超出插件目录: {}", relative.display());
+        bail!(
+            "Plugin resource resolves outside the plugin directory: {}",
+            relative.display()
+        );
     }
     Ok(path)
 }
@@ -560,18 +579,18 @@ fn under(root: &Path, relative: &Path) -> Result<PathBuf> {
 pub(crate) fn cargo_package(root: &Path) -> Result<(PathBuf, String)> {
     let manifest = root.join("Cargo.toml");
     let cfg: toml::Value = toml::from_str(
-        &fs::read_to_string(&manifest).with_context(|| format!("读取 {}", manifest.display()))?,
+        &fs::read_to_string(&manifest).with_context(|| format!("Read {}", manifest.display()))?,
     )?;
     let name = cfg
         .get("package")
         .and_then(|package| package.get("name"))
         .and_then(toml::Value::as_str)
-        .with_context(|| format!("{} 需要一个 Cargo 包", manifest.display()))?;
+        .with_context(|| format!("{} must contain a Cargo package", manifest.display()))?;
     if !name
         .bytes()
         .all(|item| item.is_ascii_alphanumeric() || matches!(item, b'_' | b'-'))
     {
-        bail!("Cargo 包名无效: {name}");
+        bail!("Invalid Cargo package name: {name}");
     }
     Ok((root.to_owned(), name.to_owned()))
 }
@@ -588,21 +607,30 @@ struct Resolved {
 }
 
 pub(crate) fn path_literal(path: &Path) -> Result<String> {
-    let path = path.to_str().context("Cargo 路径需要 UTF-8")?;
+    let path = path.to_str().context("Cargo paths must be UTF-8")?;
     Ok(toml::Value::String(path.to_owned()).to_string())
 }
 
 pub(crate) fn write(path: &Path, content: &str) -> Result<()> {
-    if fs::read_to_string(path)
-        .as_deref()
-        .is_ok_and(|old| old == content)
-    {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if fs::symlink_metadata(path).is_ok_and(|metadata| {
+        #[cfg(unix)]
+        if metadata.permissions().mode() & 0o7777 != 0o644 {
+            return false;
+        }
+        metadata.is_file() && fs::read_to_string(path).is_ok_and(|old| old == content)
+    }) {
         return Ok(());
     }
     use std::io::Write as _;
-    let parent = path.parent().context("缺少生成文件目录")?;
+    let parent = path.parent().context("Missing generated file directory")?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(content.as_bytes())?;
+    #[cfg(unix)]
+    temp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o644))?;
     temp.persist(path)?;
     Ok(())
 }
@@ -655,6 +683,23 @@ pub(crate) fn watch_manifest(app: &App, target: &str, verbose: bool) -> Result<M
         return Ok(manifest);
     }
     Ok(prepare(app, target, verbose)?.data)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn generated_files_are_readable_after_write_and_resync() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("impasto.lock");
+    write(&path, "version = 2\n")?;
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o7777, 0o644);
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    write(&path, "version = 2\n")?;
+    assert_eq!(fs::read_to_string(&path)?, "version = 2\n");
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o7777, 0o644);
+    Ok(())
 }
 
 #[cfg(test)]

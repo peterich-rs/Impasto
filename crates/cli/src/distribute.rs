@@ -36,6 +36,8 @@ pub(crate) fn write(output: &Path) -> Result<()> {
     let destination = root.join("impasto-tools/framework");
     fs::create_dir_all(&destination)?;
     let skip = [
+        ".DS_Store",
+        ".cargo",
         "node_modules",
         "target",
         "build",
@@ -92,14 +94,14 @@ fn package_compiler(framework: &Path, output: &Path, staging: &Path) -> Result<(
         .args(["--print", "target-libdir", "--target", TARGET])
         .output()?;
     if !status.status.success() {
-        bail!("无法查询 {TARGET} Rust 工具链");
+        bail!("Could not inspect the Rust toolchain for {TARGET}");
     }
     if !Path::new(std::str::from_utf8(&status.stdout)?.trim()).is_dir() {
         let mut install = Command::new("rustup");
         install
             .current_dir(framework)
             .args(["target", "add", TARGET]);
-        crate::toolchain::run(install, "安装 SDK 使用的 Wasm Rust 目标")?;
+        crate::toolchain::run(install, "Install the SDK's Rust Wasm target")?;
     }
     let target_dir = crate::toolchain::target_dir(&framework.join("target"))?;
     let mut cargo = Command::new("cargo");
@@ -122,7 +124,7 @@ fn package_compiler(framework: &Path, output: &Path, staging: &Path) -> Result<(
             "--target-dir",
         ])
         .arg(&target_dir);
-    crate::toolchain::run(cargo, "构建 DevTools Wasm 编译器")?;
+    crate::toolchain::run(cargo, "Build the DevTools Wasm compiler")?;
 
     let lock: toml::Value = toml::from_str(&fs::read_to_string(framework.join("Cargo.lock"))?)?;
     let version = lock
@@ -133,7 +135,7 @@ fn package_compiler(framework: &Path, output: &Path, staging: &Path) -> Result<(
         .find(|package| package.get("name").and_then(toml::Value::as_str) == Some("wasm-bindgen"))
         .and_then(|package| package.get("version"))
         .and_then(toml::Value::as_str)
-        .context("Cargo.lock 缺少 wasm-bindgen 版本")?;
+        .context("Cargo.lock is missing the wasm-bindgen version")?;
     let available = Command::new("wasm-bindgen")
         .arg("--version")
         .output()
@@ -152,7 +154,7 @@ fn package_compiler(framework: &Path, output: &Path, staging: &Path) -> Result<(
             .args(["install", "--locked", "--version", version, "--root"])
             .arg(&root)
             .arg("wasm-bindgen-cli");
-        crate::toolchain::run(install, "安装 SDK 使用的 wasm-bindgen")?;
+        crate::toolchain::run(install, "Install the SDK's wasm-bindgen")?;
         Command::new(root.join("bin").join(if cfg!(windows) {
             "wasm-bindgen.exe"
         } else {
@@ -171,7 +173,7 @@ fn package_compiler(framework: &Path, output: &Path, staging: &Path) -> Result<(
         ])
         .arg(output)
         .arg(target_dir.join(TARGET).join("release/bundler.wasm"));
-    crate::toolchain::run(bindgen, "生成 DevTools 浏览器绑定")
+    crate::toolchain::run(bindgen, "Generate DevTools browser bindings")
 }
 
 fn copy_sources(framework: &Path, source: &Path, destination: &Path, skip: &[&str]) -> Result<()> {

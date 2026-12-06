@@ -62,8 +62,6 @@ enum Command {
         /// Platform projects to generate for a plugin.
         #[arg(long, value_delimiter = ',', requires = "plugin")]
         platforms: Vec<String>,
-        #[arg(long, value_parser = ["blank"], conflicts_with = "plugin")]
-        template: Option<String>,
     },
     /// Add an application-local Rust crate.
     InitRust,
@@ -264,14 +262,14 @@ fn main() -> ExitCode {
         )
     {
         return finish(Err(anyhow::anyhow!(
-            "--flavor 适用于 run、build、pack、sync 和 analyze"
+            "--flavor applies to run, build, pack, sync, and analyze"
         )));
     }
     if let Some(project) = cli.project
         && let Err(error) = std::env::set_current_dir(&project)
     {
         return finish(Err(anyhow::anyhow!(
-            "无法进入 {}: {error}",
+            "Could not enter {}: {error}",
             project.display()
         )));
     }
@@ -281,7 +279,6 @@ fn main() -> ExitCode {
             with_rust,
             plugin,
             platforms,
-            template: _,
         } => finish(if plugin {
             create::plugin(&name, &platforms)
         } else {

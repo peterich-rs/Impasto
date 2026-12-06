@@ -28,7 +28,7 @@ pub(crate) fn android_has_generated_manifest(app: &App, inputs: &Platform) -> bo
 pub fn run(platform: Option<&str>, flavor: Option<&str>) -> Result<()> {
     let root = std::env::current_dir()?;
     if !root.join("app.toml").is_file() && root.join("plugin.toml").is_file() {
-        anyhow::ensure!(flavor.is_none(), "--flavor 只适用于应用");
+        anyhow::ensure!(flavor.is_none(), "--flavor applies only to applications");
         return sync(&App::for_plugin(root)?, platform);
     }
     let app = App::current_flavor(flavor)?;
@@ -262,7 +262,7 @@ pub(crate) fn platform(app: &App, target: &str, framework: &Path, inputs: &Platf
     match target {
         "android" => android(app, framework, inputs),
         "ios" | "macos" => darwin(app, target, framework, inputs),
-        _ => anyhow::bail!("未知平台 {target}"),
+        _ => anyhow::bail!("Unknown platform {target}"),
     }
 }
 
@@ -278,7 +278,7 @@ fn android(app: &App, framework: &Path, inputs: &Platform) -> Result<()> {
             anyhow::ensure!(
                 fs::read_to_string(&gradle)?.contains("impastoLaunchTheme")
                     && fs::read_to_string(&manifest)?.contains("${impastoLaunchTheme}"),
-                "Android 壳需要在 app/build.gradle.kts 声明 impastoLaunchTheme placeholder，并在主 Activity 的 android:theme 引用"
+                "Declare the impastoLaunchTheme placeholder in app/build.gradle.kts and reference it in the main activity's android:theme"
             );
         }
     }
@@ -350,7 +350,10 @@ android {
     let props = [
         (
             "framework",
-            framework.to_str().context("SDK 路径需要 UTF-8")?.to_owned(),
+            framework
+                .to_str()
+                .context("SDK paths must be UTF-8")?
+                .to_owned(),
         ),
         ("plugin.modules", modules.join(",")),
         ("applicationId", app.android_id()),
@@ -506,7 +509,7 @@ fn darwin(app: &App, target: &str, framework: &Path, inputs: &Platform) -> Resul
         .join("crates/embedder")
         .join(target)
         .join("ImpastoHost");
-    let host_path = swift_string(host.to_str().context("SwiftPM 宿主路径需要 UTF-8")?);
+    let host_path = swift_string(host.to_str().context("SwiftPM host paths must be UTF-8")?);
     let mut packages = format!("        .package(path: {host_path}),\n");
     let mut products = String::from(
         "                .product(name: \"ImpastoHost\", package: \"ImpastoHost\"),\n",
@@ -517,7 +520,11 @@ fn darwin(app: &App, target: &str, framework: &Path, inputs: &Platform) -> Resul
     for plugin in &inputs.projects {
         let alias = aliases.join(&plugin.package);
         symlink(&plugin.path, &alias)?;
-        let path = swift_string(alias.to_str().context("SwiftPM 插件路径需要 UTF-8")?);
+        let path = swift_string(
+            alias
+                .to_str()
+                .context("SwiftPM plugin paths must be UTF-8")?,
+        );
         let identity = swift_string(&plugin.package);
         let product = swift_string(&plugin.package);
         writeln!(packages, "        .package(path: {path}),")?;
@@ -529,7 +536,7 @@ fn darwin(app: &App, target: &str, framework: &Path, inputs: &Platform) -> Resul
         let class = plugin
             .plugin_class
             .as_deref()
-            .context("缺少 Swift 插件注册类")?;
+            .context("Missing Swift plugin registrar class")?;
         if let Some(prepare) = &plugin.prepare {
             writeln!(startup, "        {}.{class}.{prepare}()", plugin.module)?;
         }
