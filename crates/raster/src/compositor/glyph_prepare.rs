@@ -3,12 +3,13 @@
 use std::ops::{ControlFlow, Range};
 
 use std::{
-    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use engine::scene::{LayerId, LayerKind, LayerTree, PictureId};
+use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::{SmallVec, smallvec};
 
 use super::{Compositor, GlyphTransform, layers::covers_viewport};
 use crate::atlas::GlyphKey;
@@ -17,13 +18,14 @@ use crate::gpu::Gpu;
 
 const VISIT_LIMIT: usize = 4096;
 const VISIBLE_MASK_SCAN_LIMIT: usize = 4096;
+const DEADLINE_INTERVAL: usize = 64;
 pub(super) const PREPARE_BUDGET: Duration = Duration::from_millis(2);
 pub(super) const COLD_MASK_BUDGET: Duration = Duration::from_millis(5);
 
 pub(crate) struct GlyphScene<'scene> {
     pub tree: &'scene LayerTree,
     pub sibling_tails: &'scene [LayerId],
-    pub pictures: &'scene HashMap<PictureId, Arc<CompiledPicture>>,
+    pub pictures: &'scene FxHashMap<PictureId, Arc<CompiledPicture>>,
     pub fonts: &'scene crate::FontLibrary,
     pub scale: f32,
     pub notify: Option<&'scene Arc<dyn Fn() + Send + Sync>>,
@@ -32,7 +34,7 @@ pub(crate) struct GlyphScene<'scene> {
 
 pub(crate) enum GlyphChanges<'a> {
     All,
-    Rebuilt(&'a HashSet<PictureId>),
+    Rebuilt(&'a FxHashSet<PictureId>),
     Layers(&'a [LayerId]),
 }
 
@@ -70,7 +72,7 @@ impl Visibility {
     }
 
     fn for_layer(self, layers: &LayerTree, id: LayerId) -> Option<Self> {
-        let mut ancestors = Vec::new();
+        let mut ancestors = SmallVec::<[_; 8]>::new();
         let mut parent = layers.layers.get(id.0 as usize)?.parent;
         while let Some(id) = parent {
             if ancestors.len() == 128 {
@@ -163,7 +165,7 @@ impl Compositor {
 
 struct VisibleLayers<'tree> {
     tree: &'tree LayerTree,
-    remaining: Vec<(LayerId, Visibility, bool)>,
+    remaining: SmallVec<[(LayerId, Visibility, bool); 16]>,
     visits: Range<usize>,
     deadline: Instant,
 }
@@ -177,12 +179,15 @@ impl<'tree> VisibleLayers<'tree> {
         deadline: Instant,
     ) -> Self {
         let remaining = match changes {
-            GlyphChanges::All | GlyphChanges::Rebuilt(_) => vec![(start, root, true)],
+            GlyphChanges::All | GlyphChanges::Rebuilt(_) => smallvec![(start, root, true)],
             GlyphChanges::Layers(layers) => layers
                 .iter()
                 .take(VISIT_LIMIT)
-                .take_while(|_| Instant::now() < deadline)
-                .filter_map(|&id| {
+                .enumerate()
+                .take_while(|(index, _)| {
+                    !index.is_multiple_of(DEADLINE_INTERVAL) || Instant::now() < deadline
+                })
+                .filter_map(|(_, &id)| {
                     root.for_layer(tree, id)
                         .map(|visibility| (id, visibility, false))
                 })
@@ -201,11 +206,11 @@ impl Iterator for VisibleLayers<'_> {
     type Item = (PictureId, Visibility);
 
     fn next(&mut self) -> Option<Self::Item> {
-        for _ in self.visits.by_ref() {
+        for visit in self.visits.by_ref() {
             let Some((id, visible, siblings)) = self.remaining.pop() else {
                 break;
             };
-            if Instant::now() >= self.deadline {
+            if visit.is_multiple_of(DEADLINE_INTERVAL) && Instant::now() >= self.deadline {
                 break;
             }
             if visible.bounds == PictureBounds::Empty {
@@ -239,8 +244,9 @@ struct PrepareContext<'a, 'scene> {
 
 #[derive(Default)]
 struct GlyphJobs {
-    keys: HashSet<GlyphKey>,
+    keys: FxHashSet<GlyphKey>,
     masks: Vec<GlyphKey>,
+    scopes_checked: usize,
     glyphs_checked: usize,
 }
 
@@ -291,7 +297,9 @@ impl GlyphJobs {
                 continue;
             }
             for scope in scopes {
-                if Instant::now() >= deadline {
+                let checked = self.scopes_checked;
+                self.scopes_checked += 1;
+                if checked.is_multiple_of(DEADLINE_INTERVAL) && Instant::now() >= deadline {
                     return ControlFlow::Break(());
                 }
                 let mut blur = visible.blur;
@@ -339,8 +347,16 @@ impl GlyphJobs {
         clip: GlyphScope,
     ) -> ControlFlow<()> {
         for draw in &scope.draws {
-            if let Draw::Glyphs(glyphs) = draw {
-                self.collect_glyphs(compositor, context, glyphs, &clip)?;
+            if let Draw::Glyphs(run) = draw {
+                if clip.transform.matrix[..4] == IDENTITY[..4]
+                    && matches!(clip.bounds, PictureBounds::Rect(rect)
+                        if run.bounds.transform(clip.transform.matrix)
+                            .expand(clip.fringe + 1.0 / context.scene.scale)
+                            .clip(rect) == PictureBounds::Empty)
+                {
+                    continue;
+                }
+                self.collect_glyphs(compositor, context, &run.glyphs, &clip)?;
             }
         }
         ControlFlow::Continue(())
@@ -362,7 +378,9 @@ impl GlyphJobs {
         let mut translated = transform;
         for glyph in glyphs {
             self.glyphs_checked = self.glyphs_checked.wrapping_add(1);
-            if self.glyphs_checked.is_multiple_of(64) && Instant::now() >= context.deadline {
+            if self.glyphs_checked.is_multiple_of(DEADLINE_INTERVAL)
+                && Instant::now() >= context.deadline
+            {
                 return ControlFlow::Break(());
             }
             if glyph.offset != last_offset {

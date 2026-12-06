@@ -493,7 +493,7 @@ impl Compiler<'_> {
                 append_glyphs(&mut glyphs, run, x, y, &paint);
             }
             if !glyphs.is_empty() {
-                self.push_draw(Draw::Glyphs(glyphs));
+                self.push_draw(Draw::Glyphs(super::GlyphRun::new(glyphs)));
             }
             if transformed {
                 self.pop();

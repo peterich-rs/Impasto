@@ -152,7 +152,7 @@ impl Tree {
         self.emit_children(id, out, abs, ancestor_scroll, clip);
     }
 
-    fn emit_children(
+    pub(super) fn emit_children(
         &mut self,
         id: NodeId,
         out: &mut FlatList<'_>,
@@ -306,9 +306,8 @@ impl Tree {
                 .command([at.0, at.1, w, h], radius, corners),
             );
         }
-        if self.uses_paint_slot(id)
-            && let Some(node) = self.get(id)
-        {
+        let uses_paint_slot = self.uses_paint_slot(id);
+        if uses_paint_slot && let Some(node) = self.get(id) {
             let slot = rect_slot(node, [abs.0, abs.1, w, h]);
             let layer = self.note_layer(id, crate::scene::LayerKind::Paint(slot));
             self.retained_layers.paint.insert(id, layer);
@@ -382,18 +381,42 @@ impl Tree {
             && (fresh || self.subtree_flat(id))
         {
             if !fresh {
-                self.fill_children(id, abs);
+                let commands = self.record_children(id, abs);
+                self.store_picture(id, commands, abs);
             } else if let Some(picture) = self.pictures.get(&id).cloned() {
                 self.adopt_picture(picture);
             }
             let dx = abs.0 - next_scroll.0;
             let dy = abs.1 - next_scroll.1;
             self.blit(id, out, dx, dy, child_clip);
+            self.close_run();
         } else {
             self.pictures.remove(&id);
+            let picture = self.layers.pictures.len();
+            let layer = self.layers.layers.len();
+            let segment = self.run.scope.map_or(0, |scope| scope.segment);
             self.emit_children(id, out, abs, next_scroll, child_clip);
+            self.close_run();
+            // A standalone paint slot can replace a single flat child run
+            // while preserving the run's picture ID and paint order.
+            if uses_paint_slot
+                && self.platform_views.is_empty()
+                && !hosts_rows
+                && self.subtree_flat(id)
+                && self.layers.pictures.len() == picture + 1
+                && self.layers.layers.len() == layer + 1
+            {
+                self.remember_owner(
+                    id,
+                    super::OwnerCommands::Run {
+                        origin: abs,
+                        segment,
+                    },
+                    picture,
+                    layer,
+                );
+            }
         }
-        self.close_run();
         if saved.owner != id {
             self.leave_owner(id);
             self.run.scope = Some(saved);

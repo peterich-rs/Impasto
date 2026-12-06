@@ -13,6 +13,19 @@ impl Tree {
     }
 
     pub(in crate::tree) fn invalidate_layer_delta(&mut self) {
+        // queue_text_measure enqueues the text before invalidating layout. Its
+        // probe can reuse the previous boxes. A dirtied boundary invalidates
+        // again after draining changed_text, forcing a full record.
+        if !self.retained_layers.invalid
+            && self.retained_layers.text_layout == TextLayout::None
+            && self.needs_layout()
+            && self.pending_layout_cause == super::super::layout::LayoutCause::Text
+            && let [text] = self.changed_text.as_slice()
+            && self.list_cell_ancestor(*text).is_none()
+        {
+            self.retained_layers.text_layout = TextLayout::AwaitingPicture;
+            return;
+        }
         self.retained_layers.invalidate();
     }
 
@@ -155,8 +168,16 @@ impl Tree {
     }
 
     pub(in crate::tree) fn queue_picture_patch(&mut self, owner: NodeId) -> bool {
-        if !self.can_patch_scene() || !self.retained_layers.owners.contains_key(&owner) {
+        if !self.can_patch_retained_values()
+            || !self.scroll_bindings.is_empty()
+            || (self.needs_layout()
+                && self.retained_layers.text_layout != TextLayout::AwaitingPicture)
+            || !self.retained_layers.owners.contains_key(&owner)
+        {
             return false;
+        }
+        if self.retained_layers.text_layout == TextLayout::AwaitingPicture {
+            self.retained_layers.text_layout = TextLayout::PictureQueued;
         }
         self.retained_layers.picture_patches.insert(owner);
         self.layer_epoch = self.layer_epoch.wrapping_add(1);
@@ -177,13 +198,24 @@ impl Tree {
         if !self.can_patch_scene() {
             return false;
         }
-        let Some(owner) = self.retained_layers.owners.get_mut(&cell) else {
+        let Some(OwnerCommands::Local {
+            parent_abs,
+            offset_layer,
+        }) = self
+            .retained_layers
+            .owners
+            .get(&cell)
+            .map(|owner| owner.commands)
+        else {
             return false;
         };
-        owner.origin = (owner.parent_abs.0 + x, owner.parent_abs.1 + y);
-        let layer = owner.offset_layer;
-        let (x, y) = owner.origin;
-        self.queue_layer_value(layer, crate::scene::LayerKind::Offset { x, y });
+        self.queue_layer_value(
+            offset_layer,
+            crate::scene::LayerKind::Offset {
+                x: parent_abs.0 + x,
+                y: parent_abs.1 + y,
+            },
+        );
         true
     }
 
@@ -218,8 +250,13 @@ impl Tree {
     }
 
     fn can_patch_retained_geometry(&self) -> bool {
+        !self.needs_layout()
+            && self.retained_layers.text_layout != TextLayout::AwaitingPicture
+            && self.can_patch_retained_values()
+    }
+
+    fn can_patch_retained_values(&self) -> bool {
         !self.retained_layers.invalid
-            && !self.needs_layout()
             && self.motions.is_empty()
             && self.layers.tracks.is_empty()
             && self.platform_views.is_empty()
@@ -252,29 +289,64 @@ impl Tree {
         }
         self.picture_writes = 0;
         self.layer_record_visits = 0;
+        self.retained_layers.text_layout = TextLayout::None;
         let mut updated = Vec::new();
         let mut changed_layers = Vec::with_capacity(
             self.retained_layers.pending.len() + self.retained_layers.picture_patches.len(),
         );
         let mut owners = std::mem::take(&mut self.retained_layers.picture_patches);
-        for node in owners.drain() {
+        let mut replacements = Vec::new();
+        for &node in &owners {
             let owner = self.retained_layers.owners[&node];
-            let commands = self.record_owner(node);
-            self.clear_repaint(node);
+            let mut commands = match owner.commands {
+                OwnerCommands::Local { .. } => self.record_owner(node),
+                OwnerCommands::Run { origin, segment } => {
+                    self.run.scope = Some(super::RunScope {
+                        owner: node,
+                        base: origin,
+                        mirror: origin,
+                        segment,
+                    });
+                    self.emit_children(node, &mut super::FlatList(None), origin, (0.0, 0.0), None);
+                    self.run.scope = None;
+                    if let Some(tracker) = self.debug.repaint.as_mut() {
+                        tracker.run_members.clear();
+                    }
+                    let first = self
+                        .run
+                        .first
+                        .take()
+                        .map(crate::tree::picture_id::self_picture_id);
+                    if first != Some(self.layers.pictures[owner.picture].id) {
+                        self.run.commands.clear();
+                        self.retained_layers.picture_patches = owners;
+                        return false;
+                    }
+                    std::mem::take(&mut self.run.commands)
+                }
+            };
             let prior = &self.layers.pictures[owner.picture];
-            if prior.commands().as_ref() == commands.as_slice() {
-                continue;
+            if prior.commands().as_ref() != commands.as_slice() {
+                let picture = Arc::new(crate::scene::Picture::new(
+                    prior.id,
+                    self.layer_epoch,
+                    prior.origin,
+                    commands.drain(..).collect(),
+                ));
+                replacements.push((node, owner, picture));
             }
-            self.picture_writes = self.picture_writes.saturating_add(commands.len());
-            let picture = Arc::new(crate::scene::Picture::new(
-                prior.id,
-                self.layer_epoch,
-                prior.origin,
-                Arc::from(commands),
-            ));
+            commands.clear();
+            self.run.commands = commands;
+        }
+        for node in owners.drain() {
+            self.clear_repaint(node);
+        }
+        self.retained_layers.picture_patches = owners;
+        for (node, owner, picture) in replacements {
+            self.picture_writes = self.picture_writes.saturating_add(picture.commands().len());
             updated.push(crate::scene::PictureUpdate {
                 index: owner.picture,
-                id: prior.id,
+                id: picture.id,
             });
             self.commit_picture_repaint(
                 node,
@@ -283,10 +355,16 @@ impl Tree {
                 picture.commands().len(),
             );
             self.layers.pictures[owner.picture] = Arc::clone(&picture);
-            self.pictures.insert(node, picture);
+            match owner.commands {
+                OwnerCommands::Local { .. } => {
+                    self.pictures.insert(node, picture);
+                }
+                OwnerCommands::Run { segment, .. } => {
+                    self.runs.entry(node).or_default()[segment] = picture;
+                }
+            }
             changed_layers.push(owner.layer);
         }
-        self.retained_layers.picture_patches = owners;
         let mut pending = std::mem::take(&mut self.retained_layers.pending);
         for (id, kind) in pending.drain() {
             let layer = &mut self.layers.layers[id.0 as usize];
@@ -334,20 +412,40 @@ pub(in crate::tree) struct RetainedLayers {
     pub(super) spare: RecordedScene,
     pub(super) owners: FxHashMap<NodeId, RecordedOwner>,
     picture_patches: FxHashSet<NodeId>,
+    text_layout: TextLayout,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum TextLayout {
+    #[default]
+    None,
+    AwaitingPicture,
+    PictureQueued,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct RecordedOwner {
-    pub(super) origin: (f32, f32),
-    pub(super) parent_abs: (f32, f32),
-    pub(super) offset_layer: crate::scene::LayerId,
+    pub(super) commands: OwnerCommands,
     pub(super) picture: usize,
     pub(super) layer: crate::scene::LayerId,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum OwnerCommands {
+    Local {
+        parent_abs: (f32, f32),
+        offset_layer: crate::scene::LayerId,
+    },
+    Run {
+        origin: (f32, f32),
+        segment: usize,
+    },
 }
 
 impl RetainedLayers {
     fn invalidate(&mut self) {
         self.invalid = true;
+        self.text_layout = TextLayout::None;
         self.pending.clear();
         self.picture_patches.clear();
     }
@@ -649,5 +747,56 @@ mod retained_tests {
         let delta = tree.take_scene_delta().expect("topology delta");
         assert_eq!(delta.changes, SceneChanges::Topology);
         Ok(())
+    }
+
+    #[test]
+    fn same_size_text_replaces_only_its_standalone_picture() -> Result<(), crate::Error> {
+        let mut tree = Tree::new(MonoShaper::new());
+        tree.set_viewport(0.0, 0.0, 200.0, 80.0)?;
+        let root = tree.column(0.0)?;
+        let card = tree.decorated([10, 20, 30, 255], 4.0)?;
+        let title = tree.text("One", 14.0, [255; 4])?;
+        tree.add_child(card, title)?;
+        tree.add_child(root, card)?;
+        for _ in 0..20 {
+            let sibling = tree.text("Sibling", 14.0, [255; 4])?;
+            tree.add_child(root, sibling)?;
+        }
+        tree.layout()?;
+        tree.record_layers()?;
+        tree.set_color(card, [30, 20, 10, 255])?;
+        tree.record_layers()?;
+        let before = tree.layer_tree();
+        let title_bounds = tree.rect(title)?;
+
+        tree.set_text(title, "Two")?;
+        tree.layout()?;
+        tree.record_layers()?;
+        let Some(delta) = tree.take_scene_delta() else {
+            panic!("same-size text produced no scene change");
+        };
+        let SceneChanges::Pictures(pictures) = delta.changes else {
+            panic!("same-size text must replace its picture");
+        };
+        assert_eq!(pictures.len(), 1);
+        assert_eq!(delta.base_epoch, before.epoch);
+        assert_eq!(tree.layer_record_visits(), 1);
+        assert_eq!(tree.rect(title)?, title_bounds);
+        tree.assert_full_scene_matches()?;
+
+        tree.set_text(title, "Six")?;
+        let inserted = tree.sized(24.0, 24.0)?;
+        tree.add_child(root, inserted)?;
+        tree.layout()?;
+        tree.record_layers()?;
+        assert!(tree.layer_record_visits() > 1);
+        tree.assert_full_scene_matches()?;
+
+        tree.set_text(title, "Text that wraps onto the next line")?;
+        tree.layout()?;
+        tree.record_layers()?;
+        assert_ne!(tree.rect(title)?, title_bounds);
+        assert!(tree.layer_record_visits() > 1);
+        tree.assert_full_scene_matches()
     }
 }

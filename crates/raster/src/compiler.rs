@@ -236,7 +236,7 @@ pub enum Draw {
     Fill([f32; 4]),
     /// Glyph quads. Atlas pages are resolved when the frame is encoded, so
     /// a cache hit never re-rasterizes.
-    Glyphs(Vec<GlyphDraw>),
+    Glyphs(GlyphRun),
     Images {
         source: Arc<str>,
         instances: Vec<ImageInstance>,
@@ -259,6 +259,7 @@ pub enum Draw {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RectRun {
     pub rects: Vec<RectInstance>,
+    pub bounds: PictureBounds,
     pub draws: u32,
     pub stops: Option<Arc<[[f32; 4]]>>,
     pub blend: BlendKey,
@@ -270,11 +271,15 @@ pub struct RectRun {
 
 impl RectRun {
     fn prepare(&mut self) -> Result<(), Status> {
-        use std::collections::{HashMap, hash_map::Entry};
-        let mut indices = HashMap::<[u32; size_of::<batch::PaintExtra>() / 4], u32>::new();
+        use rustc_hash::FxHashMap;
+        use std::collections::hash_map::Entry;
+        let mut indices = None;
         self.vertices.reserve(self.rects.len());
         for rect in &self.rects {
             let index = if let Some(paint) = rect.extra(0.0) {
+                let indices = indices.get_or_insert_with(
+                    FxHashMap::<[u32; size_of::<batch::PaintExtra>() / 4], u32>::default,
+                );
                 match indices.entry(bytemuck::cast(paint)) {
                     Entry::Occupied(entry) => *entry.get(),
                     Entry::Vacant(entry) => {
@@ -323,13 +328,9 @@ impl Draw {
         use PictureBounds as B;
         let rect = B::rect;
         match self {
-            Self::Rects(run) => run.rects.iter().fold(B::Empty, |bounds, draw| {
-                bounds.union(rect(draw.rect).expand(1.0))
-            }),
+            Self::Rects(run) => run.bounds,
             Self::Fill(_) => B::Unbounded,
-            Self::Glyphs(glyphs) => glyphs
-                .iter()
-                .fold(B::Empty, |bounds, glyph| bounds.union(glyph.bounds())),
+            Self::Glyphs(run) => run.bounds,
             Self::Images { instances, .. } => instances
                 .iter()
                 .fold(B::Empty, |bounds, image| bounds.union(rect(image.rect))),
@@ -337,6 +338,21 @@ impl Draw {
             Self::Strokes { bounds, .. } => *bounds,
             Self::ShaderEffect { bounds, .. } => rect(*bounds),
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlyphRun {
+    pub glyphs: Vec<GlyphDraw>,
+    pub bounds: PictureBounds,
+}
+
+impl GlyphRun {
+    fn new(glyphs: Vec<GlyphDraw>) -> Self {
+        let bounds = glyphs.iter().fold(PictureBounds::Empty, |bounds, glyph| {
+            bounds.union(glyph.bounds())
+        });
+        Self { glyphs, bounds }
     }
 }
 
@@ -517,8 +533,9 @@ impl Compiler<'_> {
             scope.bounds = scope.bounds.union(draw.bounds());
             scope.has_rects |= matches!(draw, Draw::Rects(..));
             match (scope.draws.last_mut(), draw) {
-                (Some(Draw::Glyphs(previous)), Draw::Glyphs(mut glyphs)) => {
-                    previous.append(&mut glyphs);
+                (Some(Draw::Glyphs(previous)), Draw::Glyphs(mut run)) => {
+                    previous.bounds = previous.bounds.union(run.bounds);
+                    previous.glyphs.append(&mut run.glyphs);
                 }
                 (
                     Some(Draw::Strokes {
@@ -556,14 +573,19 @@ impl Compiler<'_> {
             && let Some(Draw::Rects(run)) = scope.draws.last_mut()
         {
             for rect in rects {
-                scope.bounds = scope
-                    .bounds
-                    .union(PictureBounds::rect(rect.rect).expand(1.0));
+                let bounds = PictureBounds::rect(rect.rect).expand(1.0);
+                scope.bounds = scope.bounds.union(bounds);
+                run.bounds = run.bounds.union(bounds);
                 run.rects.push(rect);
             }
         } else {
+            let rects: Vec<_> = rects.into_iter().collect();
+            let bounds = rects.iter().fold(PictureBounds::Empty, |bounds, rect| {
+                bounds.union(PictureBounds::rect(rect.rect).expand(1.0))
+            });
             self.push_draw(Draw::Rects(RectRun {
-                rects: rects.into_iter().collect(),
+                rects,
+                bounds,
                 draws: 0,
                 stops,
                 blend,
@@ -1066,7 +1088,7 @@ impl Compiler<'_> {
             for glyph in &mut glyphs {
                 glyph.offset = self.folded_offset;
             }
-            self.push_draw(Draw::Glyphs(glyphs));
+            self.push_draw(Draw::Glyphs(GlyphRun::new(glyphs)));
         }
         Ok(())
     }

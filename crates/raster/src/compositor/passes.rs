@@ -60,7 +60,7 @@ pub(super) fn union_pixels(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
 
 #[derive(Default)]
 pub(super) struct PassInputs {
-    reads: std::collections::HashSet<Attachment>,
+    reads: rustc_hash::FxHashSet<Attachment>,
     retired: Vec<Image>,
 }
 

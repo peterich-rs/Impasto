@@ -215,7 +215,7 @@ impl Frame<'_> {
                         }
                     }
                     Draw::Glyphs(glyphs) => {
-                        self.glyphs(target, transform, &coverage, glyphs, group.opacity)?;
+                        self.glyphs(target, transform, &coverage, &glyphs.glyphs, group.opacity)?;
                     }
                     _ => return Err(Status::BadScene),
                 }
@@ -267,7 +267,7 @@ fn can_fold_opacity(scopes: &[Scope], expected_groups: usize, origin: Affine, sc
                     blend: BlendKey::SrcOver,
                     ..
                 } => instances.iter().all(|instance| add(instance.rect, 0.0)),
-                Draw::Glyphs(glyphs) => glyphs.iter().all(|glyph| {
+                Draw::Glyphs(run) => run.glyphs.iter().all(|glyph| {
                     let pad = glyph.size * 2.0 + 1.0;
                     glyph.gradient.is_none()
                         && add(

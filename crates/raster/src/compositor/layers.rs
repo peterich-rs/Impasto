@@ -609,13 +609,12 @@ pub(super) fn opaque_tail(scene: &Scene<'_>, visible_rect: [u32; 4]) -> (LayerId
     if scene.slice.is_some() {
         return (root, 0);
     }
-    let mut tail = root;
-    let mut hidden = 0u32;
-    while let Some(next) = scene.layer(tail).and_then(|layer| layer.next) {
-        tail = next;
-        hidden += 1;
-    }
-    if hidden == 0 {
+    let tail = scene
+        .sibling_tails
+        .get(root.0 as usize)
+        .copied()
+        .unwrap_or(root);
+    if tail == root {
         return (root, 0);
     }
     let covered = scene.layer(tail).is_some_and(|layer| {
@@ -629,7 +628,16 @@ pub(super) fn opaque_tail(scene: &Scene<'_>, visible_rect: [u32; 4]) -> (LayerId
             )
         })
     });
-    if covered { (tail, hidden) } else { (root, 0) }
+    if !covered {
+        return (root, 0);
+    }
+    let mut hidden = 0;
+    let mut sibling = root;
+    while let Some(next) = scene.layer(sibling).and_then(|layer| layer.next) {
+        sibling = next;
+        hidden += 1;
+    }
+    (tail, hidden)
 }
 
 pub(super) fn covers_viewport(picture: &compiler::CompiledPicture, viewport: [f32; 2]) -> bool {
