@@ -126,7 +126,6 @@ impl Frame<'_> {
         run: &GlyphRun,
         draws: &mut Draws<'_>,
     ) -> Result<(), Status> {
-        let visible = self.local_scissor(target, transform, clip);
         let next = std::iter::from_fn(|| {
             let Draw::Glyphs(glyphs) = draws.as_slice().first()? else {
                 return None;
@@ -134,10 +133,7 @@ impl Frame<'_> {
             draws.next();
             Some(glyphs)
         });
-        let glyphs = std::iter::once(run)
-            .chain(next)
-            .filter(|run| visible.is_none_or(|clip| run.bounds.clip(clip) != PictureBounds::Empty))
-            .flat_map(|run| &run.glyphs);
+        let glyphs = std::iter::once(run).chain(next).flat_map(|run| &run.glyphs);
         self.glyphs(target, transform, clip, glyphs, 1.0)
     }
 

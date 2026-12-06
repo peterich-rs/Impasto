@@ -2145,3 +2145,268 @@ fn translucent_gradients_preserve_base_fill_across_zero_and_positive_radius() {
         "expected preserved white base fill to contribute green channel: {linear_mid:?}"
     );
 }
+
+fn wide_glyph_ttf() -> Vec<u8> {
+    fn be16(buf: &mut Vec<u8>, v: u16) {
+        buf.extend_from_slice(&v.to_be_bytes());
+    }
+    fn be16i(buf: &mut Vec<u8>, v: i16) {
+        buf.extend_from_slice(&v.to_be_bytes());
+    }
+    fn be32(buf: &mut Vec<u8>, v: u32) {
+        buf.extend_from_slice(&v.to_be_bytes());
+    }
+    fn table_checksum(bytes: &[u8]) -> u32 {
+        let mut sum = 0u32;
+        for chunk in bytes.chunks(4) {
+            let mut word = [0u8; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            sum = sum.wrapping_add(u32::from_be_bytes(word));
+        }
+        sum
+    }
+
+    let mut head = Vec::with_capacity(54);
+    be32(&mut head, 0x0001_0000);
+    be32(&mut head, 0x0001_0000);
+    be32(&mut head, 0);
+    be32(&mut head, 0x5F0F_3CF5);
+    be16(&mut head, 0x000B);
+    be16(&mut head, 1000);
+    head.extend_from_slice(&[0u8; 16]);
+    be16i(&mut head, 0);
+    be16i(&mut head, 0);
+    be16i(&mut head, 3500);
+    be16i(&mut head, 800);
+    be16(&mut head, 0);
+    be16(&mut head, 8);
+    be16i(&mut head, 2);
+    be16i(&mut head, 0);
+    be16i(&mut head, 0);
+
+    let mut hhea = Vec::with_capacity(36);
+    be32(&mut hhea, 0x0001_0000);
+    be16i(&mut hhea, 800);
+    be16i(&mut hhea, -200);
+    be16i(&mut hhea, 0);
+    be16(&mut hhea, 3500);
+    be16i(&mut hhea, 0);
+    be16i(&mut hhea, 0);
+    be16i(&mut hhea, 3500);
+    be16i(&mut hhea, 1);
+    be16i(&mut hhea, 0);
+    be16i(&mut hhea, 0);
+    hhea.extend_from_slice(&[0u8; 10]);
+    be16(&mut hhea, 2);
+
+    let mut maxp = Vec::with_capacity(32);
+    be32(&mut maxp, 0x0001_0000);
+    be16(&mut maxp, 2);
+    be16(&mut maxp, 4);
+    be16(&mut maxp, 1);
+    maxp.extend_from_slice(&[0u8; 18]);
+    be16(&mut maxp, 1);
+    maxp.extend_from_slice(&[0u8; 4]);
+
+    let mut os2 = Vec::with_capacity(96);
+    be16(&mut os2, 4);
+    be16i(&mut os2, 1000);
+    be16(&mut os2, 400);
+    be16(&mut os2, 5);
+    os2.extend_from_slice(&[0u8; 26]);
+    be32(&mut os2, 1);
+    os2.extend_from_slice(&[0u8; 12]);
+    os2.extend_from_slice(b"IMPA");
+    be16(&mut os2, 0x0040);
+    be16(&mut os2, 0x0041);
+    be16(&mut os2, 0x0041);
+    be16i(&mut os2, 800);
+    be16i(&mut os2, -200);
+    be16i(&mut os2, 0);
+    be16(&mut os2, 800);
+    be16(&mut os2, 200);
+    be32(&mut os2, 1);
+    be32(&mut os2, 0);
+    be16i(&mut os2, 500);
+    be16i(&mut os2, 700);
+    be16(&mut os2, 0);
+    be16(&mut os2, 0x0020);
+    be16(&mut os2, 0);
+
+    let mut hmtx = Vec::with_capacity(8);
+    be16(&mut hmtx, 500);
+    be16i(&mut hmtx, 0);
+    be16(&mut hmtx, 3500);
+    be16i(&mut hmtx, 0);
+
+    let mut cmap = Vec::with_capacity(44);
+    be16(&mut cmap, 0);
+    be16(&mut cmap, 1);
+    be16(&mut cmap, 3);
+    be16(&mut cmap, 1);
+    be32(&mut cmap, 12);
+    be16(&mut cmap, 4);
+    be16(&mut cmap, 32);
+    be16(&mut cmap, 0);
+    be16(&mut cmap, 4);
+    be16(&mut cmap, 4);
+    be16(&mut cmap, 1);
+    be16(&mut cmap, 0);
+    be16(&mut cmap, 0x0041);
+    be16(&mut cmap, 0xFFFF);
+    be16(&mut cmap, 0);
+    be16(&mut cmap, 0x0041);
+    be16(&mut cmap, 0xFFFF);
+    be16i(&mut cmap, 1 - 0x0041);
+    be16i(&mut cmap, 1);
+    be16(&mut cmap, 0);
+    be16(&mut cmap, 0);
+
+    let mut glyf = Vec::with_capacity(34);
+    be16i(&mut glyf, 1);
+    be16i(&mut glyf, 0);
+    be16i(&mut glyf, 0);
+    be16i(&mut glyf, 3500);
+    be16i(&mut glyf, 800);
+    be16(&mut glyf, 3);
+    be16(&mut glyf, 0);
+    glyf.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+    for dx in [0i16, 0, 3500, 0] {
+        be16i(&mut glyf, dx);
+    }
+    for dy in [0i16, 800, 0, -800] {
+        be16i(&mut glyf, dy);
+    }
+
+    let mut loca = Vec::with_capacity(6);
+    be16(&mut loca, 0);
+    be16(&mut loca, 0);
+    be16(
+        &mut loca,
+        u16::try_from(glyf.len() / 2).expect("glyf length fits short loca"),
+    );
+
+    let mut name_strings = Vec::new();
+    let entries = [(1u16, "Sans"), (2, "Regular"), (4, "Sans"), (6, "Sans")];
+    let mut name = Vec::new();
+    be16(&mut name, 0);
+    be16(
+        &mut name,
+        u16::try_from(entries.len()).expect("name entries fit u16"),
+    );
+    be16(
+        &mut name,
+        u16::try_from(6 + entries.len() * 12).expect("name storage offset fits u16"),
+    );
+    for &(name_id, text) in &entries {
+        let offset = u16::try_from(name_strings.len()).expect("name offset fits u16");
+        for unit in text.encode_utf16() {
+            be16(&mut name_strings, unit);
+        }
+        let len = u16::try_from(name_strings.len()).expect("name end fits u16") - offset;
+        be16(&mut name, 3);
+        be16(&mut name, 1);
+        be16(&mut name, 0x0409);
+        be16(&mut name, name_id);
+        be16(&mut name, len);
+        be16(&mut name, offset);
+    }
+    name.extend_from_slice(&name_strings);
+
+    let mut post = vec![0u8; 32];
+    post[1] = 3;
+
+    let tables: [(&[u8; 4], Vec<u8>); 10] = [
+        (b"OS/2", os2),
+        (b"cmap", cmap),
+        (b"glyf", glyf),
+        (b"head", head),
+        (b"hhea", hhea),
+        (b"hmtx", hmtx),
+        (b"loca", loca),
+        (b"maxp", maxp),
+        (b"name", name),
+        (b"post", post),
+    ];
+
+    let table_count = u16::try_from(tables.len()).expect("table count fits u16");
+    let header_len = 12 + tables.len() * 16;
+    let mut out = vec![0u8; header_len];
+    out[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    out[4..6].copy_from_slice(&table_count.to_be_bytes());
+    out[6..8].copy_from_slice(&128u16.to_be_bytes());
+    out[8..10].copy_from_slice(&3u16.to_be_bytes());
+    out[10..12].copy_from_slice(&(table_count * 16 - 128).to_be_bytes());
+
+    let mut head_offset = 0usize;
+    for (index, (tag, data)) in tables.iter().enumerate() {
+        let offset = out.len();
+        if *tag == b"head" {
+            head_offset = offset;
+        }
+        out.extend_from_slice(data);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+        let record = 12 + index * 16;
+        out[record..record + 4].copy_from_slice(*tag);
+        out[record + 4..record + 8].copy_from_slice(&table_checksum(data).to_be_bytes());
+        out[record + 8..record + 12].copy_from_slice(
+            &u32::try_from(offset)
+                .expect("table offset fits u32")
+                .to_be_bytes(),
+        );
+        out[record + 12..record + 16].copy_from_slice(
+            &u32::try_from(data.len())
+                .expect("table length fits u32")
+                .to_be_bytes(),
+        );
+    }
+    let adjustment = 0xB1B0_AFBAu32.wrapping_sub(table_checksum(&out));
+    out[head_offset + 8..head_offset + 12].copy_from_slice(&adjustment.to_be_bytes());
+    out
+}
+
+#[test]
+fn wide_glyph_survives_horizontal_clip() {
+    let fonts = FontLibrary::new();
+    let mut shaper = ParleyShaper::new(fonts.clone());
+    assert!(shaper.register("Sans", &wide_glyph_ttf()));
+    let key = metrics_key(
+        Arc::from("A"),
+        Arc::new(TextStyle::default()),
+        &[],
+        20.0,
+        100.0,
+    );
+    let text = Command::Text {
+        x: 0.0,
+        y: 0.0,
+        shaped: shaper.metrics(&key).shaped.clone(),
+        color: [0, 0, 255, 255],
+        span_paints: Arc::from([]),
+    };
+    let Some(mut raster) = headless(fonts) else {
+        return;
+    };
+    let size = PixelSize::new(100, 40);
+    let marker = rect([58.0, 0.0, 1.0, 1.0], [255, 0, 0, 255]);
+    let unclipped = capture(&mut raster, 1, vec![marker.clone(), text.clone()], size);
+    let clipped = capture(
+        &mut raster,
+        2,
+        vec![
+            rounded([50.0, 0.0, 20.0, 40.0], 0.0),
+            marker,
+            text,
+            Command::Pop,
+        ],
+        size,
+    );
+    assert_eq!(pixel(&unclipped, 100, 55, 12), [0, 0, 255, 255]);
+    assert_eq!(
+        pixel(&clipped, 100, 55, 12),
+        [0, 0, 255, 255],
+        "wide glyph ink inside clip must survive"
+    );
+}

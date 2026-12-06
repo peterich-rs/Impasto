@@ -98,12 +98,14 @@ fn public_type(name: &str) -> &'static str {
 fn runtime_type(name: &str) -> &'static str {
     match name {
         "list" => "typeof import(\"impasto\").List",
-        "element" => "(tag: string) => T.Node",
+        "element" => "(tag: string, ...props: unknown[]) => T.Node",
         "text" => "(value: unknown) => T.Node",
-        "append" => "(parent: T.Node, child: T.Node) => T.Node",
+        "append" => "(parent: T.Node, child: T.Node, ...children: T.Node[]) => T.Node",
         "insert" => "(parent: T.Node, child: T.Child, before?: T.Node) => void",
         "prop" => "(node: T.Node, key: string, value: unknown) => void",
-        "bindProp" => "(node: T.Node, key: string, read: () => unknown) => void",
+        "bindProp" => {
+            "(node: T.Node, key: string, read: () => unknown, ...bindings: (string | (() => unknown))[]) => void"
+        }
         "spread" => {
             "(node: T.Node, props: object | (() => object), skipChildren?: boolean, multiple?: boolean) => void"
         }

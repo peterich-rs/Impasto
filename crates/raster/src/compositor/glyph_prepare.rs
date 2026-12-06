@@ -348,14 +348,6 @@ impl GlyphJobs {
     ) -> ControlFlow<()> {
         for draw in &scope.draws {
             if let Draw::Glyphs(run) = draw {
-                if clip.transform.matrix[..4] == IDENTITY[..4]
-                    && matches!(clip.bounds, PictureBounds::Rect(rect)
-                        if run.bounds.transform(clip.transform.matrix)
-                            .expand(clip.fringe + 1.0 / context.scene.scale)
-                            .clip(rect) == PictureBounds::Empty)
-                {
-                    continue;
-                }
                 self.collect_glyphs(compositor, context, &run.glyphs, &clip)?;
             }
         }

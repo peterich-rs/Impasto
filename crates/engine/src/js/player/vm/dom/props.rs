@@ -79,14 +79,41 @@ pub(super) unsafe extern "C" fn bind(
                     Ok(())
                 }
             };
-            bind_one(frame.arg(1), frame.arg(2))?;
-            for &[key, getter] in frame.args().get(3..).unwrap_or_default().as_chunks::<2>().0 {
-                if host.should_abort() {
-                    return Err(
-                        context.local(|ctx| host.runtime.extension().throw_interrupted(ctx))
-                    );
+            if frame.args().len() <= 3 {
+                bind_one(frame.arg(1), frame.arg(2))?;
+            } else {
+                let pairs = frame.args()[1..].as_chunks::<2>().0;
+                for (index, &[key, getter]) in pairs.iter().enumerate() {
+                    if index > 0 && host.should_abort() {
+                        return Err(
+                            context.local(|ctx| host.runtime.extension().throw_interrupted(ctx))
+                        );
+                    }
+                    let name = name_atom(context, key)?;
+                    let shadowed = host.dom.prop_id(name.raw()) != Some(PropId::Children)
+                        && qjs::JS_IsString(key)
+                        && pairs[index + 1..].iter().any(|&[later_key, _]| {
+                            qjs::JS_IsString(later_key) && context.equal(key, later_key)
+                        });
+                    if shadowed {
+                        frame
+                            .renderer
+                            .untracked(|| context.call(getter, qjs::JS_UNDEFINED, &mut []))?;
+                        continue;
+                    }
+                    if host.dom.prop_id(name.raw()) == Some(PropId::Children) {
+                        insert_raw(
+                            host,
+                            context,
+                            &frame.renderer,
+                            parent,
+                            getter,
+                            qjs::JS_UNDEFINED,
+                        )?;
+                    } else {
+                        context.owned(frame.renderer.bind(parent, name.raw(), getter, bound))?;
+                    }
                 }
-                bind_one(key, getter)?;
             }
             Ok(qjs::JS_UNDEFINED)
         })
@@ -350,6 +377,64 @@ mod tests {
         assert!(!snapshot.contains("tracked"), "{snapshot}");
         app.test_eval(r#"if (fresh.rect().w === 100) throw Error("stale style");"#)
             .unwrap();
+        assert!(app.take_script_error().is_none());
+    }
+
+    #[test]
+    fn batched_duplicate_reactive_attr_keeps_last_writer_and_eval_order() {
+        let mut app = JsSession::open(
+            r#"
+                import { mount, signal } from "impasto";
+                import { element, bindProp } from "impasto:rt";
+                const first = signal("first");
+                const last = signal("last");
+                const order = [];
+                globalThis.evalOrder = () => order.join(",");
+                globalThis.updateFirst = value => first.set(value);
+                globalThis.updateLast = value => last.set(value);
+                mount(() => {
+                    const node = element("view");
+                    bindProp(
+                        node,
+                        "testID",
+                        () => {
+                            order.push("first");
+                            return first();
+                        },
+                        "testID",
+                        () => {
+                            order.push("last");
+                            return last();
+                        },
+                    );
+                    return node;
+                });
+            "#,
+            "batched-dup-attr.js",
+            MonoShaper::default(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+        app.metrics(&Metrics::new(180.0, 180.0, 1.0));
+        let _ = app.frame(FrameTime::at(0.0));
+        app.test_eval(r#"if (evalOrder() !== "first,last") throw Error(evalOrder());"#)
+            .unwrap();
+        assert!(
+            app.inspector_snapshot()
+                .unwrap()
+                .contains(r#""testID":"last""#)
+        );
+
+        app.test_eval(r#"updateFirst("earlier")"#).unwrap();
+        let _ = app.frame(FrameTime::at(16.0));
+        let snapshot = app.inspector_snapshot().unwrap();
+        assert!(snapshot.contains(r#""testID":"last""#), "{snapshot}");
+        assert!(!snapshot.contains("earlier"), "{snapshot}");
+
+        app.test_eval(r#"updateLast("updated")"#).unwrap();
+        let _ = app.frame(FrameTime::at(32.0));
+        let snapshot = app.inspector_snapshot().unwrap();
+        assert!(snapshot.contains(r#""testID":"updated""#), "{snapshot}");
         assert!(app.take_script_error().is_none());
     }
 }

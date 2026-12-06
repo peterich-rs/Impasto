@@ -1163,6 +1163,19 @@ fn declarations_match_native_exports() {
             .collect();
         declared.sort_unstable();
         assert_eq!(declared, names);
+        if index == 1 {
+            assert!(
+                declarations.contains(
+                    "export const element: (tag: string, ...props: unknown[]) => T.Node;"
+                )
+            );
+            assert!(declarations.contains(
+                "export const append: (parent: T.Node, child: T.Node, ...children: T.Node[]) => T.Node;"
+            ));
+            assert!(declarations.contains(
+                "export const bindProp: (node: T.Node, key: string, read: () => unknown, ...bindings: (string | (() => unknown))[]) => void;"
+            ));
+        }
         writeln!(script, "import * as m{index} from {module:?}; if(Object.keys(m{index}).sort().join(',') !== {:?}) throw Error({module:?});", names.join(",")).expect("write test");
     }
     let code = tsx(&script);

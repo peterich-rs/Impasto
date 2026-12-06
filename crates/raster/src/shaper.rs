@@ -157,9 +157,20 @@ impl FrozenAscii {
     }
 }
 
-fn estimate_shape_bytes(text: &str, spans: &[SpanMetrics]) -> usize {
+fn style_bytes(style: &TextStyle) -> usize {
+    style
+        .family
+        .as_ref()
+        .map_or(0, String::capacity)
+        .saturating_add(style.ellipsis.as_ref().map_or(0, String::capacity))
+}
+
+fn estimate_shape_bytes(text: &str, style: &TextStyle, spans: &[SpanMetrics]) -> usize {
     // Parley layouts also retain runs, clusters and font handles.
-    512 + text.len() * 96 + spans.len() * 192
+    512usize
+        .saturating_add(text.len().saturating_mul(96))
+        .saturating_add(spans.len().saturating_mul(192))
+        .saturating_add(style_bytes(style))
 }
 
 /// Parley shaper owned by the UI queue.
@@ -356,6 +367,10 @@ impl ParleyShaper {
         self.note_text_size(key.text.len());
         self.stats.note_shape(true);
         self.stats.note_freeze(false);
+        let bytes = 512usize
+            .saturating_add(key.text.len().saturating_mul(16))
+            .saturating_add(metrics.lines.len().saturating_mul(192))
+            .saturating_add(style_bytes(&key.style));
         let evicted = self.frozen_ascii.insert(
             hash,
             FrozenAscii {
@@ -366,8 +381,7 @@ impl ParleyShaper {
                 width: key.max_width,
                 metrics: Arc::clone(&metrics),
             },
-            // Per-byte glyph storage and per-line boxes, runs, and decorations.
-            512 + key.text.len() * 16 + metrics.lines.len() * 192,
+            bytes,
         );
         self.stats.evicted = self.stats.evicted.saturating_add(evicted);
         Some(metrics)
@@ -391,7 +405,7 @@ impl ParleyShaper {
             let evicted = self.shapes.insert(
                 id.clone(),
                 Arc::clone(&shaped),
-                estimate_shape_bytes(&id.text, &id.spans),
+                estimate_shape_bytes(&id.text, &id.style, &id.spans),
             );
             self.stats.evicted = self.stats.evicted.saturating_add(evicted);
         }
@@ -922,7 +936,7 @@ impl Shaper for ParleyShaper {
         self.cache_frozen(
             cache_key,
             &metrics,
-            estimate_shape_bytes(&key.text, &key.spans) * 2,
+            estimate_shape_bytes(&key.text, &key.style, &key.spans).saturating_mul(2),
         );
         metrics
     }

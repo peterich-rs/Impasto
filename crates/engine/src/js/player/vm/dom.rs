@@ -276,7 +276,7 @@ unsafe extern "C" fn rt_element(
             let node = frame
                 .context
                 .owned(create_element(frame.host, frame.context, tag)?)?;
-            for &[name, value] in frame.args()[1..].as_chunks::<2>().0 {
+            for &[name, value] in frame.args().get(1..).unwrap_or_default().as_chunks::<2>().0 {
                 if frame.host.should_abort() {
                     return Err(frame
                         .context

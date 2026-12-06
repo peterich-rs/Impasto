@@ -1,6 +1,5 @@
 //! Measures and emits simple Latin runs in the bundled Roboto face.
 
-use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
 use engine::scene::{
@@ -19,10 +18,13 @@ use roboto::{ASCII_START, ELLIPSIS, FI, GLYPHS, Roboto};
 
 pub(super) const CALIBRATION_TEXT: &str = "Ag fi";
 
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct FaceKey {
     revision: u64,
     size: u32,
-    style: Arc<TextStyle>,
+    family: Option<Box<str>>,
+    weight: u16,
+    slant: engine::scene::FontSlant,
 }
 
 impl FaceKey {
@@ -30,38 +32,18 @@ impl FaceKey {
         Self {
             revision,
             size: key.font_size,
-            style: Arc::clone(&key.style),
+            family: key.style.family.as_deref().map(Box::from),
+            weight: key.style.weight,
+            slant: key.style.slant,
         }
     }
 
     pub(super) fn matches(&self, revision: u64, key: &MetricsKey) -> bool {
         self.revision == revision
             && self.size == key.font_size
-            && (Arc::ptr_eq(&self.style, &key.style) || same_face_style(&self.style, &key.style))
-    }
-}
-
-fn same_face_style(left: &TextStyle, right: &TextStyle) -> bool {
-    left.family == right.family && left.weight == right.weight && left.slant == right.slant
-}
-
-impl PartialEq for FaceKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.revision == other.revision
-            && self.size == other.size
-            && same_face_style(&self.style, &other.style)
-    }
-}
-
-impl Eq for FaceKey {}
-
-impl Hash for FaceKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.revision.hash(state);
-        self.size.hash(state);
-        self.style.family.hash(state);
-        self.style.weight.hash(state);
-        self.style.slant.hash(state);
+            && self.weight == key.style.weight
+            && self.slant == key.style.slant
+            && self.family.as_deref() == key.style.family.as_deref()
     }
 }
 
@@ -255,7 +237,6 @@ impl<'a> AsciiText<'a> {
     /// A subset of UAX #14 where the opportunities depend only on the two
     /// bytes at a boundary. Other ASCII can still use the unwrapped path.
     fn simple_wrap(self) -> bool {
-        // Use spaces as boundary sentinels for the first and last bytes.
         let before = std::iter::once(b' ').chain(self.bytes.iter().copied());
         let after = self
             .bytes
@@ -1049,5 +1030,28 @@ mod tests {
             fast.unregister_dev_font("Sans");
             assert!(fast.ascii_face(&key).is_none());
         }
+    }
+
+    #[test]
+    fn frozen_ascii_budget_counts_retained_style_strings() {
+        let (mut fast, _) = shapers();
+        let mut weak = Vec::new();
+        for index in 0..5 {
+            let style = Arc::new(TextStyle {
+                ellipsis: Some(format!("{index}{}", "x".repeat(1024 * 1024))),
+                ..TextStyle::default()
+            });
+            weak.push(Arc::downgrade(&style));
+            let key = metrics_key(Arc::from("A"), style, &[], 16.0, 100.0);
+            fast.metrics(&key);
+        }
+        let retained_bytes: usize = weak
+            .iter()
+            .filter_map(|entry| entry.upgrade())
+            .filter_map(|style| style.ellipsis.as_ref().map(String::capacity))
+            .sum();
+        assert!(retained_bytes <= super::super::ASCII_FROZEN_BYTES);
+        fast.frozen_ascii.clear();
+        assert!(weak.iter().all(|entry| entry.upgrade().is_none()));
     }
 }
