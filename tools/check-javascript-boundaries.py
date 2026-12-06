@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
-"""Check that the host contracts and standalone runtime build independently."""
+"""Check that host contracts, runtime boundaries, lint policies, and repo hygiene hold."""
 
 import json
 import re
 import subprocess
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "crates/javascript/src"
 UI_CRATES = {"engine", "raster", "embedder"}
 RASTER_PREFIXES = ("wgpu", "naga", "parley", "fontique", "swash", "lyon", "etagere")
 UI_IMPORT = re.compile(
     r"\b(?:(?:crate|super)::(?:ui|js|session)|embedder_\w+|" + "|".join(sorted(UI_CRATES)) + r")::"
 )
-
 
 # Surface configuration is one diagnostics group with separate inputs.
 RASTER_SWITCHES = {
@@ -27,33 +26,235 @@ RASTER_SWITCHES = {
 }
 RASTER_ENV = re.compile(r"""["'](IMPASTO_[A-Z0-9_]+)["']""")
 DISTANCE_FIELD_CRATES = {"fdsm", "msdfgen", "msdfgen-sys", "msdfgen-rs"}
-STATIC_TOPOLOGY = re.compile(r"\b(?:ThreadTopology|IMPASTO_THREAD_TOPOLOGY|impastoThreadTopology)\b|app\.thread_topology")
+STATIC_TOPOLOGY = re.compile(
+    r"\b(?:ThreadTopology|IMPASTO_THREAD_TOPOLOGY|impastoThreadTopology)\b|app\.thread_topology"
+)
+NETWORKING_CRATES = {
+    "reqwest",
+    "hyper",
+    "ureq",
+    "tungstenite",
+    "tokio-tungstenite",
+    "h2",
+    "rustls",
+    "openwire",
+}
+RASTER_FORBIDDEN_PATH = re.compile(
+    r"\b(?:RenderBundle|create_render_bundle_encoder|execute_bundles|DUAL_SOURCE_BLENDING)\b"
+    r"|BlendFactor::(?:OneMinus)?Src1(?:Alpha)?\b"
+)
+DENY_WARNINGS = re.compile(r"#!\[deny\(warnings\)\]")
+ABS_PATH_DEP = re.compile(r'path\s*=\s*"(?:/|[A-Za-z]:[/\\])')
+FENCED_CODE = re.compile(r"```.*?```|~~~.*?~~~", re.S)
+INLINE_CODE = re.compile(r"`[^`\n]+`")
+MD_LINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 
 
-def check_raster_architecture(raster_deps):
+def check_javascript_no_networking(runtime_deps: set[str]) -> None:
+    """Ensure crates/javascript runtime stays free of networking and TLS implementations."""
+    if forbidden := NETWORKING_CRATES & runtime_deps:
+        raise SystemExit(
+            f"javascript runtime pulls networking/TLS crates (move capability to packages/*): {sorted(forbidden)}"
+        )
+
+
+def check_raster_single_path(root: Path) -> None:
+    """Enforce one primary raster path (no RenderBundle caches or dual-source LCD blending)."""
+    raster_src = root / "crates/raster/src"
+    if not raster_src.exists():
+        return
+    for path in sorted(raster_src.rglob("*.rs")):
+        if path.name == "tests.rs" or "tests" in path.parts:
+            continue
+        if match := RASTER_FORBIDDEN_PATH.search(path.read_text()):
+            raise SystemExit(
+                f"{path.relative_to(root)} introduces competing raster path '{match[0]}'; "
+                "use sequential instanced batching and Swash bitmap glyph atlases"
+            )
+
+
+def check_raster_architecture(raster_deps: set[str], root: Path = ROOT) -> None:
+    """Check raster dependency, env-switch, single-path, and dynamic-threading invariants."""
     if forbidden := DISTANCE_FIELD_CRATES & raster_deps:
         raise SystemExit(f"raster reaches runtime distance-field generation: {sorted(forbidden)}")
 
-    for path in (ROOT / "crates/raster/src").rglob("*.rs"):
+    for path in sorted((root / "crates/raster/src").rglob("*.rs")):
         if path.name == "tests.rs" or "tests" in path.parts:
             continue
         if forbidden := set(RASTER_ENV.findall(path.read_text())) - RASTER_SWITCHES:
-            raise SystemExit(f"{path.relative_to(ROOT)} adds raster environment switches: {sorted(forbidden)}")
+            raise SystemExit(
+                f"{path.relative_to(root)} adds raster environment switches: {sorted(forbidden)}"
+            )
 
-    android_projects = (ROOT / "examples").glob("*/android/app/build.gradle.kts")
-    for path in [*(ROOT / "crates/embedder").rglob("*.rs"),
-                 *(ROOT / "crates/embedder").rglob("*.gradle.kts"),
-                 *android_projects]:
+    check_raster_single_path(root)
+
+    android_projects = (root / "examples").glob("*/android/app/build.gradle.kts")
+    for path in [
+        *(root / "crates/embedder").rglob("*.rs"),
+        *(root / "crates/embedder").rglob("*.gradle.kts"),
+        *android_projects,
+    ]:
         if match := STATIC_TOPOLOGY.search(path.read_text()):
-            raise SystemExit(f"{path.relative_to(ROOT)} reintroduces static thread placement: {match[0]}")
+            raise SystemExit(f"{path.relative_to(root)} reintroduces static thread placement: {match[0]}")
+
+
+def check_workspace_lints_and_no_deny_warnings(
+    root: Path,
+    manifest_paths: list[Path],
+    rs_files: list[Path],
+) -> None:
+    """Require workspace lint inheritance on manifests and ban #![deny(warnings)] in source."""
+    for manifest_path in manifest_paths:
+        data = tomllib.loads(manifest_path.read_text())
+        lints = data.get("lints")
+        if not isinstance(lints, dict) or lints.get("workspace") is not True:
+            rel = manifest_path.relative_to(root) if manifest_path.is_relative_to(root) else manifest_path
+            raise SystemExit(f"{rel} must inherit workspace lints via `[lints] workspace = true`")
+
+    for rs_path in rs_files:
+        if DENY_WARNINGS.search(rs_path.read_text()):
+            rel = rs_path.relative_to(root) if rs_path.is_relative_to(root) else rs_path
+            raise SystemExit(
+                f"{rel} contains #![deny(warnings)]; enforce warnings in CI with `-D warnings` instead"
+            )
+
+
+def _iter_dep_tables(manifest_data: dict):
+    for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+        if isinstance(manifest_data.get(key), dict):
+            yield manifest_data[key]
+    targets = manifest_data.get("target")
+    if isinstance(targets, dict):
+        for target_cfg in targets.values():
+            if isinstance(target_cfg, dict):
+                for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+                    if isinstance(target_cfg.get(key), dict):
+                        yield target_cfg[key]
+
+
+def check_plugin_conventions(root: Path, workspace_crates: dict[Path, str]) -> None:
+    """Enforce impasto-<name> crate naming and registry = 'impasto' for cross-plugin deps."""
+    for manifest in sorted((root / "packages").glob("*/rust/Cargo.toml")):
+        if manifest not in workspace_crates:
+            raise SystemExit(f"{manifest.relative_to(root)} is missing from the workspace")
+        plugin_dir = manifest.parents[1].name
+        expected_name = f"impasto-{plugin_dir}"
+        data = tomllib.loads(manifest.read_text())
+        actual_name = data.get("package", {}).get("name")
+        if actual_name != expected_name:
+            raise SystemExit(
+                f"{manifest.relative_to(root)} crate name '{actual_name}' must be '{expected_name}'"
+            )
+        for table in _iter_dep_tables(data):
+            for dep_name, dep_spec in table.items():
+                if not dep_name.startswith("impasto-"):
+                    continue
+                if not isinstance(dep_spec, dict) or dep_spec.get("registry") != "impasto":
+                    raise SystemExit(
+                        f"{manifest.relative_to(root)} dependency '{dep_name}' must use "
+                        '`registry = "impasto"`'
+                    )
+
+
+def check_repo_hygiene(root: Path, tracked_files: list[str]) -> None:
+    """Reject tracked third_party/, generated .impasto/ artifacts, and absolute path deps."""
+    for rel_str in tracked_files:
+        parts = Path(rel_str).parts
+        if parts and parts[0] == "third_party":
+            raise SystemExit(f"third_party/ must remain untracked: {rel_str}")
+        if ".impasto" in parts:
+            raise SystemExit(f"generated .impasto/ output must remain untracked: {rel_str}")
+        if Path(rel_str).name == "Cargo.toml":
+            cargo_path = root / rel_str
+            for lineno, line in enumerate(cargo_path.read_text().splitlines(), 1):
+                code = line.split("#", 1)[0]
+                if ABS_PATH_DEP.search(code):
+                    raise SystemExit(
+                        f"{rel_str}:{lineno} contains an absolute local path dependency; use relative or registry paths"
+                    )
+
+
+def check_vsync_token_api(root: Path) -> None:
+    """Ensure trait Vsync exposes only token-validated cancellation (no untokened fn cancel)."""
+    lib_rs = root / "crates/embedder/common/src/lib.rs"
+    text = lib_rs.read_text()
+    marker = "pub trait Vsync"
+    start = text.find(marker)
+    if start == -1:
+        raise SystemExit("crates/embedder/common/src/lib.rs missing `pub trait Vsync`")
+    brace_start = text.find("{", start)
+    depth = 0
+    end = brace_start
+    for idx in range(brace_start, len(text)):
+        ch = text[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end = idx + 1
+                break
+    trait_block = text[start:end]
+    for match in re.finditer(r"fn\s+(cancel\w*)\s*\(([^)]*)\)", trait_block):
+        fn_name, params = match.group(1), match.group(2)
+        if fn_name == "cancel" or "FrameToken" not in params:
+            raise SystemExit(
+                f"trait Vsync in crates/embedder/common/src/lib.rs adds untokened `{fn_name}`; "
+                "require `FrameToken` (e.g. `cancel_if_token(token: FrameToken)`)"
+            )
+
+
+def _should_check_markdown(rel_path: str) -> bool:
+    if not rel_path.endswith(".md"):
+        return False
+    if not rel_path.startswith(".agents/"):
+        return True
+    return rel_path.startswith((".agents/skills/verify-", ".agents/skills/poteto-help/"))
+
+
+def check_markdown_links(root: Path, tracked_files: list[str]) -> None:
+    """Verify relative markdown links resolve to existing files in repo docs and kept skills."""
+    for rel_str in tracked_files:
+        if not _should_check_markdown(rel_str):
+            continue
+        md_path = root / rel_str
+        text = FENCED_CODE.sub("", md_path.read_text(errors="ignore"))
+        text = INLINE_CODE.sub("", text)
+        for match in MD_LINK.finditer(text):
+            raw = match.group(1).strip()
+            if raw.startswith("<") and ">" in raw:
+                raw = raw[1 : raw.index(">")].strip()
+            else:
+                raw = raw.split()[0]
+            if raw.startswith(("http://", "https://", "mailto:", "#")) or not raw:
+                continue
+            target_part = raw.split("#", 1)[0]
+            if not target_part:
+                continue
+            resolved = (md_path.parent / target_part).resolve()
+            if not resolved.exists():
+                raise SystemExit(f"{rel_str} has broken relative markdown link: {raw}")
 
 
 def dependencies(package, *features, default_features=False):
     flags = [] if default_features else ["--no-default-features"]
     output = subprocess.check_output(
         [
-            "cargo", "tree", "--locked", "-p", package, *flags, *features,
-            "--target", "all", "--edges", "normal,build", "--prefix", "none", "--format", "{p}",
+            "cargo",
+            "tree",
+            "--locked",
+            "-p",
+            package,
+            *flags,
+            *features,
+            "--target",
+            "all",
+            "--edges",
+            "normal,build",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
         ],
         cwd=ROOT,
         text=True,
@@ -74,13 +275,15 @@ def main():
         name for name in runtime_deps if name in UI_CRATES or name.startswith(("embedder-", *RASTER_PREFIXES))
     }:
         raise SystemExit(f"standalone JavaScript runtime reaches UI crates: {sorted(forbidden)}")
+    check_javascript_no_networking(runtime_deps)
 
     if unexpected := dependencies("reactive") - {"rustc-hash"}:
         raise SystemExit(f"reactive reaches dependencies beyond rustc-hash: {sorted(unexpected)}")
 
     style_deps = dependencies("style")
     if forbidden := {
-        name for name in style_deps
+        name
+        for name in style_deps
         if name in UI_CRATES | {"shader", "kurbo", "raw-window-handle"}
         or name.startswith(
             ("embedder", "rquickjs", "quickjs-jit", "skia", "vello", "metal", *RASTER_PREFIXES)
@@ -90,16 +293,16 @@ def main():
 
     engine_deps = dependencies("engine")
     raster_deps = dependencies("raster")
-    check_raster_architecture(raster_deps)
+    check_raster_architecture(raster_deps, ROOT)
     for package, package_deps in (("engine", engine_deps), ("raster", raster_deps)):
         if forbidden := {
-            name for name in package_deps
-            if name.startswith(("rquickjs", "quickjs-jit"))
+            name for name in package_deps if name.startswith(("rquickjs", "quickjs-jit"))
         }:
             raise SystemExit(f"{package} reaches the JavaScript VM: {sorted(forbidden)}")
 
     if forbidden := {
-        name for name in engine_deps
+        name
+        for name in engine_deps
         if name in {"khronos-egl", "libloading", "jni"}
         or name.startswith(("ndk", "objc", "embedder", "windows", "android", *RASTER_PREFIXES))
         or name == "raster"
@@ -108,40 +311,74 @@ def main():
 
     sdk_deps = dependencies("impasto")
     if forbidden := {
-        name for name in sdk_deps if name in UI_CRATES
+        name
+        for name in sdk_deps
+        if name in UI_CRATES
         or name.startswith(("embedder-", "rquickjs", "quickjs-jit", "tokio", *RASTER_PREFIXES))
     }:
         raise SystemExit(f"Impasto plugin SDK reaches its host implementation: {sorted(forbidden)}")
 
-    metadata = subprocess.check_output(
+    metadata_raw = subprocess.check_output(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
         cwd=ROOT,
         text=True,
     )
-    crates = {Path(p["manifest_path"]): p["name"] for p in json.loads(metadata)["packages"]}
+    packages_meta = json.loads(metadata_raw)["packages"]
+    crates = {Path(p["manifest_path"]).resolve(): p["name"] for p in packages_meta}
     for manifest in sorted((ROOT / "packages").glob("*/rust/Cargo.toml")):
-        if manifest not in crates:
+        resolved_manifest = manifest.resolve()
+        if resolved_manifest not in crates:
             raise SystemExit(f"{manifest.relative_to(ROOT)} is missing from the workspace")
-        name = crates[manifest]
+        name = crates[resolved_manifest]
         if forbidden := {
-            dep for dep in dependencies(name, default_features=True)
+            dep
+            for dep in dependencies(name, default_features=True)
             if dep in UI_CRATES or dep.startswith(("embedder-", "rquickjs", "quickjs-jit", *RASTER_PREFIXES))
         }:
             raise SystemExit(f"{name} reaches VM, renderer or host crates: {sorted(forbidden)}")
+    check_plugin_conventions(ROOT, crates)
 
     toolchain_crates = {"bundler", "testing"}
-    runtime_crates = UI_CRATES | {"impasto-api", "javascript", "reactive", "style", "impasto", "impasto-macros"}
+    runtime_crates = UI_CRATES | {
+        "impasto-api",
+        "javascript",
+        "reactive",
+        "style",
+        "impasto",
+        "impasto-macros",
+    }
     for package in sorted(set(crates.values())):
         if package in runtime_crates or package.startswith(("embedder-", "impasto-")):
             if forbidden := dependencies(package, default_features=True) & toolchain_crates:
                 raise SystemExit(f"{package} reaches host-only tools: {sorted(forbidden)}")
 
+    source = ROOT / "crates/javascript/src"
     for module in ("host", "compiler", "runtime", "standard"):
-        for path in (SOURCE / module).rglob("*.rs"):
+        for path in (source / module).rglob("*.rs"):
             if match := UI_IMPORT.search(path.read_text()):
                 raise SystemExit(f"{path.relative_to(ROOT)} contains {match[0]}")
 
-    print("Impasto API, JavaScript host, standalone runtime, reactive, style, engine, raster, embedder, and plugin dependency boundaries passed.")
+    tracked_files = [
+        f
+        for f in subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0")
+        if f
+    ]
+    rs_files = [
+        ROOT / f
+        for f in tracked_files
+        if f.endswith(".rs") and f.startswith(("crates/", "packages/", "examples/"))
+    ]
+    check_workspace_lints_and_no_deny_warnings(
+        ROOT, [Path(p["manifest_path"]).resolve() for p in packages_meta], rs_files
+    )
+    check_repo_hygiene(ROOT, tracked_files)
+    check_vsync_token_api(ROOT)
+    check_markdown_links(ROOT, tracked_files)
+
+    print(
+        "Impasto API, JavaScript host, standalone runtime, reactive, style, engine, raster, "
+        "embedder, plugin boundaries, workspace lints, Vsync token API, and doc links passed."
+    )
 
 
 if __name__ == "__main__":

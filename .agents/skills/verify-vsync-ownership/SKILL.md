@@ -57,13 +57,13 @@ Also check for new callers or moved functions touching `FrameScheduler`, `Compos
 
 ## How to run
 
-Run TLC against [VsyncOwnership.tla](model/VsyncOwnership.tla) and [VsyncOwnership.cfg](model/VsyncOwnership.cfg):
+Run TLC against [VsyncOwnership.tla](../../../tools/vsync-ownership/VsyncOwnership.tla) and [VsyncOwnership.cfg](../../../tools/vsync-ownership/VsyncOwnership.cfg):
 
 ```sh
-.agents/skills/verify-vsync-ownership/scripts/check.sh
+just vsync-check
 ```
 
-[check.sh](scripts/check.sh) resolves a working Java 11+ binary (without failing on broken shims), caches and SHA-256-verifies `tla2tools.jar` `v1.7.4` (`936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`), and runs TLC in a temporary `metadir` so no `states/` directory stays in the tree.
+[check.sh](../../../tools/vsync-ownership/check.sh) resolves a working Java 11+ binary (without failing on broken shims), caches and SHA-256-verifies `tla2tools.jar` `v1.7.4` (`936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`), and runs TLC in a temporary `metadir` so no `states/` directory stays in the tree.
 
 Read every TLC result with the pstack `/statechart` skill so any invariant violation is surfaced as its shortest path in plain words (and passing runs can be summarized or inspected cleanly).
 
@@ -71,10 +71,10 @@ Read every TLC result with the pstack `/statechart` skill so any invariant viola
 
 When TLC fails:
 
-1. Walk every state transition in the counterexample against the current Rust code using the line/function comments in [VsyncOwnership.tla](model/VsyncOwnership.tla).
+1. Walk every state transition in the counterexample against the current Rust code using the line/function comments in [VsyncOwnership.tla](../../../tools/vsync-ownership/VsyncOwnership.tla).
 2. **Real bug**: Every step in the trace can occur in the Rust implementation. Report the counterexample in the code's words (function names, threads, lock/atomic ordering) and fix the Rust code (or report the finding if read-only). **Never** weaken an invariant or add an unrealistic guard to silence a real bug.
-3. **Model drift**: An action in the trace is impossible in the current Rust code because a guard, lock scope, command path, or atomic step intentionally changed. Update [VsyncOwnership.tla](model/VsyncOwnership.tla) to describe the new code faithfully, re-run [check.sh](scripts/check.sh) to confirm it passes, AND temporarily break the new guard in a scratch variant to prove the check still fails on a real violation before reverting the scratch break.
-4. **Update `sync_commit`**: Advance `sync_commit` in this file to the verified commit SHA **only after** confirming that [VsyncOwnership.tla](model/VsyncOwnership.tla) accurately models every covered file at that commit and [check.sh](scripts/check.sh) passes cleanly.
+3. **Model drift**: An action in the trace is impossible in the current Rust code because a guard, lock scope, command path, or atomic step intentionally changed. Update [VsyncOwnership.tla](../../../tools/vsync-ownership/VsyncOwnership.tla) to describe the new code faithfully, re-run [check.sh](../../../tools/vsync-ownership/check.sh) to confirm it passes, AND temporarily break the new guard in a scratch variant to prove the check still fails on a real violation before reverting the scratch break.
+4. **Update `sync_commit`**: Advance `sync_commit` in this file to the verified commit SHA **only after** confirming that [VsyncOwnership.tla](../../../tools/vsync-ownership/VsyncOwnership.tla) accurately models every covered file at that commit and [check.sh](../../../tools/vsync-ownership/check.sh) passes cleanly.
 
 ## Scope, bounds & exclusions
 

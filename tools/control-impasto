@@ -44,7 +44,7 @@ def repo_root() -> Path:
     override = os.environ.get("IMPASTO_REPO_ROOT")
     if override:
         return Path(override).resolve()
-    return Path(__file__).resolve().parents[4]
+    return Path(__file__).resolve().parents[1]
 
 
 def default_run_id() -> str:

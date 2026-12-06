@@ -2,8 +2,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DEFAULT_SPEC="${SCRIPT_DIR}/../model/VsyncOwnership.tla"
-DEFAULT_CFG="${SCRIPT_DIR}/../model/VsyncOwnership.cfg"
+DEFAULT_SPEC="${SCRIPT_DIR}/VsyncOwnership.tla"
+DEFAULT_CFG="${SCRIPT_DIR}/VsyncOwnership.cfg"
 
 SPEC="${1:-$DEFAULT_SPEC}"
 CFG="${2:-$DEFAULT_CFG}"

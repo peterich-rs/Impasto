@@ -4,7 +4,7 @@ This directory is the maintained source for verifying user-facing behavior of Im
 
 ## Baseline preconditions
 
-- Build up-to-date `target/debug/impasto`, `target/debug/macos`, and example bundles with `.agents/skills/verify-impasto/scripts/control-impasto build --app gallery`.
+- Build up-to-date `target/debug/impasto`, `target/debug/macos`, and example bundles with `tools/control-impasto build --app gallery`.
 - Export a unique `RUN_ID="verify-$(date +%s)-$$"` and `EVIDENCE="/tmp/impasto-verify-evidence/$RUN_ID"`.
 - For live-host features (`launch`, `capture`, `trace`), ensure the macOS main display is awake and unlocked (`CGDisplayIsAsleep == 0`, `CGDisplayIsActive == 1`; `control-impasto doctor --cli-only` reports `display`), launch via `control-impasto launch --run-id "$RUN_ID"` (which isolates `IMPASTO_DEVTOOLS_DISCOVERY_DIR` inside `/tmp/impasto-verify-run-$RUN_ID/devtools`), and verify health with `control-impasto doctor --run-id "$RUN_ID"`.
 - For CLI-only features, verify prerequisites with `control-impasto doctor --cli-only` and create disposable workspaces under `/tmp/impasto-verify-run-$RUN_ID/work` (never inside the Impasto repo checkout).
@@ -15,8 +15,8 @@ This directory is the maintained source for verifying user-facing behavior of Im
 - Treat every command and quoted parameter as literal.
 - Prefer stable semantic handles (`impasto://<route>` URLs, JSON-RPC method names, `screen.byRole` / `screen.nodes` labels, and `view.snapshot` node text) over screen coordinates.
 - When `view.probe` requires a coordinate for hit-testing proof, derive a coordinate inside an element's `x, y, w, h` bounds from `view.snapshot` rather than guessing blindly.
-- Run DevTools and host operations through `.agents/skills/verify-impasto/scripts/control-impasto`.
-- Run CLI operations through `.agents/skills/verify-impasto/scripts/control-impasto cli -- ...`.
+- Run DevTools and host operations through `tools/control-impasto`.
+- Run CLI operations through `tools/control-impasto cli -- ...`.
 - Run `control-impasto cleanup --run-id "$RUN_ID"` at the end of every run (and after failed attempts). Cleanup removes `/tmp/impasto-verify-run-$RUN_ID/` and leaves `/tmp/impasto-verify-evidence/$RUN_ID/` intact.
 
 ## Proof and skip reporting

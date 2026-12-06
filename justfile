@@ -21,6 +21,10 @@ declarations-check:
 
 boundaries:
     python3 "{{root}}/tools/check-javascript-boundaries.py"
+    python3 "{{root}}/tools/test-repo-invariants.py"
+
+vsync-check:
+    "{{root}}/tools/vsync-ownership/check.sh"
 
 standard-check:
     cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p javascript --test standard_contract

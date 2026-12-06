@@ -12,8 +12,8 @@ Read [`features/README.md`](features/README.md) before driving the app, then fol
 ## Surfaces
 
 - **Primary (macOS desktop host + DevTools v2 + `impasto` CLI):**
-  - Native desktop window host [`target/debug/macos`](../../../../crates/embedder/macos/src/lib.rs) running packed TSX/JS apps (`examples/gallery-solid`) over Metal and AppKit, exposing DevTools v2 JSON-RPC + binary `IMDT` streams and one-shot `IMPASTO_INSPECT` captures (`frame.png` + `frame.json`).
-  - Developer CLI [`target/debug/impasto`](../../../../crates/cli/src/main.rs) covering toolchain diagnostics (`doctor`, `devices`), project scaffolding (`create`, `sync`, `analyze`, `clean`), bundling & symbolication (`pack`, `build bundle`, `symbolicate`), and real QuickJS + Solid 2.0 + Taffy + Parley interactive/GPU tests (`impasto test`, `impasto test --gpu`; note `--gpu` requires building `cli` with `--features headless-gpu`, whereas `control-impasto build` builds default Cargo features matching `justfile`).
+  - Native desktop window host [`target/debug/macos`](../../../crates/embedder/macos/src/lib.rs) running packed TSX/JS apps (`examples/gallery-solid`) over Metal and AppKit, exposing DevTools v2 JSON-RPC + binary `IMDT` streams and one-shot `IMPASTO_INSPECT` captures (`frame.png` + `frame.json`).
+  - Developer CLI [`target/debug/impasto`](../../../crates/cli/src/main.rs) covering toolchain diagnostics (`doctor`, `devices`), project scaffolding (`create`, `sync`, `analyze`, `clean`), bundling & symbolication (`pack`, `build bundle`, `symbolicate`), and real QuickJS + Solid 2.0 + Taffy + Parley interactive/GPU tests (`impasto test`, `impasto test --gpu`; note `--gpu` requires building `cli` with `--features headless-gpu`, whereas `control-impasto build` builds default Cargo features matching `justfile`).
 - **Accessibility / synthetic mouse note:** Do **not** depend on macOS System Events / UI scripting to synthesize OS clicks when `AXIsProcessTrusted()` is `false` on headless or non-TCC-authorized agent runners. Real interactive UI journeys (clicks, drags, text input, route pushes/pops, keyboard/IME actions) run deterministically through `impasto test` (`impasto:test` runtime), while real AppKit/Metal rendering, deep links (`--url impasto://...`), live DevTools RPCs, and `.pftrace` captures run directly on `target/debug/macos`.
 - **Secondary surfaces (not driven by `control-impasto`):**
   - Out-of-process DevTools desktop client: `just devtools-desktop` or `impasto devtools`.
@@ -31,13 +31,13 @@ export RUN_ID="verify-$(date +%s)-$$"
 1. **Build binaries and pack example bundles (once per code change):**
 
 ```sh
-.agents/skills/verify-impasto/scripts/control-impasto build --app gallery
+tools/control-impasto build --app gallery
 ```
 
 2. **Start a live isolated macOS host instance:**
 
 ```sh
-.agents/skills/verify-impasto/scripts/control-impasto launch --run-id "$RUN_ID" --app gallery
+tools/control-impasto launch --run-id "$RUN_ID" --app gallery
 ```
 
 `launch` requires an awake, unlocked macOS display (`CGDisplayIsAsleep == 0`, `CGDisplayIsActive == 1`) because `embedder-macos` drives rendering via AppKit `CADisplayLink`, which does not tick while the screen is asleep or locked. `launch` (and `capture`) run a fast CoreGraphics preflight and fail immediately instead of hanging if the display is asleep or inactive. CLI and headless QuickJS journeys (`doctor --cli-only`, `app-scaffold-and-check`, `release-bundle-and-symbolicate`, `impasto test`) run without an awake display.
@@ -66,7 +66,7 @@ If `launch` fails or times out, it terminates the spawned PID and cleans up `/tm
 Run this read-only health check before driving a live host, and immediately after any unexpected failure:
 
 ```sh
-.agents/skills/verify-impasto/scripts/control-impasto doctor --run-id "$RUN_ID"
+tools/control-impasto doctor --run-id "$RUN_ID"
 ```
 
 What it verifies (exits `0` only if every check passes):
@@ -79,33 +79,33 @@ What it verifies (exits `0` only if every check passes):
 For CLI-only verification without a live window host:
 
 ```sh
-.agents/skills/verify-impasto/scripts/control-impasto doctor --cli-only
+tools/control-impasto doctor --cli-only
 ```
 
 ## Drive
 
-All driving uses `.agents/skills/verify-impasto/scripts/control-impasto` and stable handles (route URLs `impasto://<route>`, DevTools v2 RPC method names, scene text/roles, and CLI subcommands):
+All driving uses `tools/control-impasto` and stable handles (route URLs `impasto://<route>`, DevTools v2 RPC method names, scene text/roles, and CLI subcommands):
 
 - **Scene & view tree inspection (live host):**
   ```sh
-  .agents/skills/verify-impasto/scripts/control-impasto snapshot --run-id "$RUN_ID" --out "/tmp/impasto-verify-evidence/$RUN_ID/<feature>/snapshot.json"
-  .agents/skills/verify-impasto/scripts/control-impasto rpc --run-id "$RUN_ID" view.layout_issues --out "/tmp/impasto-verify-evidence/$RUN_ID/<feature>/layout-issues.json"
-  .agents/skills/verify-impasto/scripts/control-impasto rpc --run-id "$RUN_ID" view.probe '{"x":200,"y":120}' --out "/tmp/impasto-verify-evidence/$RUN_ID/<feature>/probe.json"
-  .agents/skills/verify-impasto/scripts/control-impasto rpc --run-id "$RUN_ID" frame.layer_tree --out "/tmp/impasto-verify-evidence/$RUN_ID/<feature>/layer-tree.json"
+  tools/control-impasto snapshot --run-id "$RUN_ID" --out "/tmp/impasto-verify-evidence/$RUN_ID/<feature>/snapshot.json"
+  tools/control-impasto rpc --run-id "$RUN_ID" view.layout_issues --out "/tmp/impasto-verify-evidence/$RUN_ID/<feature>/layout-issues.json"
+  tools/control-impasto rpc --run-id "$RUN_ID" view.probe '{"x":200,"y":120}' --out "/tmp/impasto-verify-evidence/$RUN_ID/<feature>/probe.json"
+  tools/control-impasto rpc --run-id "$RUN_ID" frame.layer_tree --out "/tmp/impasto-verify-evidence/$RUN_ID/<feature>/layer-tree.json"
   ```
 - **Perfetto `.pftrace` & JS runtime telemetry (live host):**
   ```sh
-  .agents/skills/verify-impasto/scripts/control-impasto trace --run-id "$RUN_ID" --duration-ms 1500 --detail stages --out "/tmp/impasto-verify-evidence/$RUN_ID/<feature>/trace.pftrace"
-  .agents/skills/verify-impasto/scripts/control-impasto rpc --run-id "$RUN_ID" js.memory_detail --out "/tmp/impasto-verify-evidence/$RUN_ID/<feature>/js-memory.json"
+  tools/control-impasto trace --run-id "$RUN_ID" --duration-ms 1500 --detail stages --out "/tmp/impasto-verify-evidence/$RUN_ID/<feature>/trace.pftrace"
+  tools/control-impasto rpc --run-id "$RUN_ID" js.memory_detail --out "/tmp/impasto-verify-evidence/$RUN_ID/<feature>/js-memory.json"
   ```
 - **One-shot Metal visual + timing capture:**
   ```sh
-  .agents/skills/verify-impasto/scripts/control-impasto capture --app gallery --width 430 --height 932 --out "/tmp/impasto-verify-evidence/$RUN_ID/<feature>/capture"
+  tools/control-impasto capture --app gallery --width 430 --height 932 --out "/tmp/impasto-verify-evidence/$RUN_ID/<feature>/capture"
   ```
   Deep-link variant (note the two slashes after `impasto:`): `--url "impasto://stock/00700.HK"`.
 - **Interactive Solid/QuickJS test suite & CLI commands:**
   ```sh
-  .agents/skills/verify-impasto/scripts/control-impasto cli --log "/tmp/impasto-verify-evidence/$RUN_ID/<feature>/cli.log" -- --project examples/gallery-solid test tests/quotes.interactions.test.ts
+  tools/control-impasto cli --log "/tmp/impasto-verify-evidence/$RUN_ID/<feature>/cli.log" -- --project examples/gallery-solid test tests/quotes.interactions.test.ts
   ```
 
 ## Evidence
@@ -123,7 +123,7 @@ Proof standards:
 Always run cleanup after finishing — and after every failed iteration — so no `macos` process or scratch directory is stranded:
 
 ```sh
-.agents/skills/verify-impasto/scripts/control-impasto cleanup --run-id "$RUN_ID"
+tools/control-impasto cleanup --run-id "$RUN_ID"
 ```
 
 Cleanup:
@@ -133,19 +133,19 @@ Cleanup:
 
 ## Helpers
 
-[`.agents/skills/verify-impasto/scripts/control-impasto`](scripts/control-impasto) is an executable Python 3 standard-library CLI (`chmod +x`):
+[`tools/control-impasto`](../../../tools/control-impasto) is an executable Python 3 standard-library CLI (`chmod +x`):
 
 | Subcommand | Invocation |
 |---|---|
-| `build` | `.agents/skills/verify-impasto/scripts/control-impasto build --app gallery` |
-| `launch` | `.agents/skills/verify-impasto/scripts/control-impasto launch --run-id "$RUN_ID" [--app gallery] [--url URL] [--width W] [--height H] [--script PATH] [--assets DIR] [--title TITLE] [--eval] [--timeout SECS]` |
-| `doctor` | `.agents/skills/verify-impasto/scripts/control-impasto doctor [--run-id "$RUN_ID" \| --cli-only]` |
-| `rpc` | `.agents/skills/verify-impasto/scripts/control-impasto rpc --run-id "$RUN_ID" <method> ['{"key":"val"}'] [--out PATH] [--raw]` |
-| `snapshot` | `.agents/skills/verify-impasto/scripts/control-impasto snapshot --run-id "$RUN_ID" [--max-nodes N] [--out PATH]` |
-| `trace` | `.agents/skills/verify-impasto/scripts/control-impasto trace --run-id "$RUN_ID" [--duration-ms 1500] [--detail stages\|detailed] [--no-gpu] --out PATH` |
-| `capture` | `.agents/skills/verify-impasto/scripts/control-impasto capture [--app gallery] [--url URL] [--width W] [--height H] [--script PATH] [--assets DIR] [--title TITLE] [--timeout SECS] --out DIR` |
-| `cli` | `.agents/skills/verify-impasto/scripts/control-impasto cli [--cwd DIR] [--log PATH] -- <impasto args...>` |
-| `cleanup` | `.agents/skills/verify-impasto/scripts/control-impasto cleanup --run-id "$RUN_ID"` |
+| `build` | `tools/control-impasto build --app gallery` |
+| `launch` | `tools/control-impasto launch --run-id "$RUN_ID" [--app gallery] [--url URL] [--width W] [--height H] [--script PATH] [--assets DIR] [--title TITLE] [--eval] [--timeout SECS]` |
+| `doctor` | `tools/control-impasto doctor [--run-id "$RUN_ID" \| --cli-only]` |
+| `rpc` | `tools/control-impasto rpc --run-id "$RUN_ID" <method> ['{"key":"val"}'] [--out PATH] [--raw]` |
+| `snapshot` | `tools/control-impasto snapshot --run-id "$RUN_ID" [--max-nodes N] [--out PATH]` |
+| `trace` | `tools/control-impasto trace --run-id "$RUN_ID" [--duration-ms 1500] [--detail stages\|detailed] [--no-gpu] --out PATH` |
+| `capture` | `tools/control-impasto capture [--app gallery] [--url URL] [--width W] [--height H] [--script PATH] [--assets DIR] [--title TITLE] [--timeout SECS] --out DIR` |
+| `cli` | `tools/control-impasto cli [--cwd DIR] [--log PATH] -- <impasto args...>` |
+| `cleanup` | `tools/control-impasto cleanup --run-id "$RUN_ID"` |
 
 ## Maintenance
 
