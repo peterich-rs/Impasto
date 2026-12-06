@@ -134,7 +134,7 @@ impl MetalSurface {
                     return;
                 }
                 let visible = Arc::clone(&visible);
-                let events = events.clone();
+                let events = std::sync::Weak::clone(&events);
                 let gate = Arc::clone(&gate);
                 let handler =
                     RcBlock::new(move |drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {

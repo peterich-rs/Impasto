@@ -1022,11 +1022,17 @@ fn standalone_user_timing_installs_without_dom_exception() {
         rquickjs::Context::custom::<rquickjs::context::intrinsic::Eval>(&runtime).expect("context");
     context.with(|ctx| {
         javascript::standard::install_performance(&ctx, || 42.0).expect("install performance");
+        ctx.eval::<(), _>(
+            "globalThis.DOMException = function() { throw new Error('tampered DOMException called'); };",
+        )
+        .expect("trap globalThis.DOMException");
         let start: f64 = ctx
             .eval("performance.mark('start').startTime")
             .expect("mark");
-        assert_eq!(start, 42.0);
-        let missing: Result<f64, _> = ctx.eval("performance.measure('m', 'missing')");
-        assert!(missing.is_err());
+        assert!((start - 42.0).abs() < f64::EPSILON);
+        let error_name: String = ctx
+            .eval("try { performance.measure('m', 'missing'); '' } catch (e) { String(e.name) }")
+            .expect("measure throws TypeError");
+        assert_eq!(error_name, "TypeError");
     });
 }

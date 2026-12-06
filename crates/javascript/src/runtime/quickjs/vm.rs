@@ -213,7 +213,8 @@ impl Vm {
         if stop == Some(AcquireStop::Runtime) {
             return Err("runtime did not start");
         }
-        let (allocator, exhausted, runtime_raw) = HeapAllocator::new(limits.heap_bytes);
+        let (allocator, exhausted, suppress_exhausted, runtime_raw) =
+            HeapAllocator::new(limits.heap_bytes);
         let runtime = Runtime::new_with_alloc(allocator).map_err(|_| "runtime did not start")?;
         #[cfg(test)]
         let runtime_probe = AcquireProbe::new(0);
@@ -227,7 +228,14 @@ impl Vm {
         #[cfg(test)]
         let context_probe = AcquireProbe::new(1);
         let sampler = sampling
-            .map(|enabled| Sampler::new(&runtime, enabled, Arc::clone(&exhausted)))
+            .map(|enabled| {
+                Sampler::new(
+                    &runtime,
+                    enabled,
+                    Arc::clone(&exhausted),
+                    Arc::clone(&suppress_exhausted),
+                )
+            })
             .transpose()
             .map_err(|_| "sampling context did not start")?;
         let execution = Rc::new(Execution::new(exhausted));

@@ -19,6 +19,7 @@ pub(super) struct Sampler {
     // Application Error.prepareStackTrace and stackTraceLimit must never run here.
     context: Context,
     exhausted: Arc<AtomicBool>,
+    suppress_exhausted: Arc<AtomicBool>,
     enabled: Box<dyn Fn() -> bool>,
     forced: AtomicBool,
     interval_us: AtomicU64,
@@ -33,11 +34,13 @@ impl Sampler {
         runtime: &Runtime,
         enabled: Box<dyn Fn() -> bool>,
         exhausted: Arc<AtomicBool>,
+        suppress_exhausted: Arc<AtomicBool>,
     ) -> rquickjs::Result<Self> {
         let config = SamplerConfig::default();
         Ok(Self {
             context: Context::full(runtime)?,
             exhausted,
+            suppress_exhausted,
             enabled,
             forced: AtomicBool::new(config.enabled),
             interval_us: AtomicU64::new(config.interval_us),
@@ -98,7 +101,7 @@ impl Sampler {
         reason = "Stack inspection must use the owner thread's already locked QuickJS runtime"
     )]
     fn capture(&self, depth: usize) -> Option<String> {
-        let _sample = SampleAllocations::begin(&self.exhausted)?;
+        let _sample = SampleAllocations::begin(&self.exhausted, &self.suppress_exhausted)?;
         let ctx = self.context.as_raw().as_ptr();
         // SAFETY: the interrupt runs with this live runtime locked by its owner.
         // The private context is never evaluated by the application. Its original
@@ -142,20 +145,27 @@ impl Sampler {
     }
 }
 
-struct SampleAllocations<'a>(&'a AtomicBool);
+struct SampleAllocations<'a> {
+    suppress_exhausted: &'a AtomicBool,
+    prev: bool,
+}
 
 impl<'a> SampleAllocations<'a> {
-    fn begin(exhausted: &'a AtomicBool) -> Option<Self> {
+    fn begin(exhausted: &AtomicBool, suppress_exhausted: &'a AtomicBool) -> Option<Self> {
         if exhausted.load(Ordering::Relaxed) {
             return None;
         }
-        Some(Self(exhausted))
+        let prev = suppress_exhausted.swap(true, Ordering::Relaxed);
+        Some(Self {
+            suppress_exhausted,
+            prev,
+        })
     }
 }
 
 impl Drop for SampleAllocations<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Relaxed);
+        self.suppress_exhausted.store(self.prev, Ordering::Relaxed);
     }
 }
 
@@ -166,15 +176,18 @@ mod tests {
     #[test]
     fn sample_failure_does_not_halt_application_and_preserves_previous_exhaustion() {
         let exhausted = AtomicBool::new(true);
-        assert!(SampleAllocations::begin(&exhausted).is_none());
+        let suppress = AtomicBool::new(false);
+        assert!(SampleAllocations::begin(&exhausted, &suppress).is_none());
         assert!(exhausted.load(Ordering::Relaxed));
+        assert!(!suppress.load(Ordering::Relaxed));
 
         exhausted.store(false, Ordering::Relaxed);
         {
-            let sample = SampleAllocations::begin(&exhausted);
+            let sample = SampleAllocations::begin(&exhausted, &suppress);
             assert!(sample.is_some());
-            exhausted.store(true, Ordering::Relaxed);
+            assert!(suppress.load(Ordering::Relaxed));
         }
+        assert!(!suppress.load(Ordering::Relaxed));
         assert!(!exhausted.load(Ordering::Relaxed));
     }
 }

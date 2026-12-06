@@ -1156,25 +1156,50 @@ fn configure(kind: &mut GradientKind, arg: &str) -> bool {
     }
 }
 
+fn assign_gradient_edge(
+    x: &mut Option<f32>,
+    y: &mut Option<f32>,
+    edge: &str,
+    offset: Option<f32>,
+) -> Option<()> {
+    let (slot, axis) = match edge {
+        "left" => (x, offset.unwrap_or(0.0)),
+        "right" => (x, 1.0 - offset.unwrap_or(0.0)),
+        "top" => (y, offset.unwrap_or(0.0)),
+        "bottom" => (y, 1.0 - offset.unwrap_or(0.0)),
+        "center" if offset.is_none() => {
+            let slot = if x.is_none() {
+                x
+            } else if y.is_none() {
+                y
+            } else {
+                return None;
+            };
+            (slot, 0.5)
+        }
+        _ => return None,
+    };
+    slot.replace(axis).is_none().then_some(())
+}
+
 fn gradient_position(words: &[&str]) -> Option<(f32, f32)> {
     match words {
         [_] | [_, _] => position(words),
+        [a, b, c] => {
+            let (mut x, mut y) = (None, None);
+            let ((edge1, off1), edge2) = match (amount(b), amount(c)) {
+                (Some(o1), None) => ((*a, Some(o1)), *c),
+                (None, Some(o2)) => ((*b, Some(o2)), *a),
+                _ => return None,
+            };
+            assign_gradient_edge(&mut x, &mut y, edge1, off1)?;
+            assign_gradient_edge(&mut x, &mut y, edge2, None)?;
+            Some((x?, y?))
+        }
         [e1, o1, e2, o2] => {
-            let mut x = None;
-            let mut y = None;
-            for (edge, offset) in [(*e1, *o1), (*e2, *o2)] {
-                let offset = amount(offset)?;
-                let (slot, axis) = match edge {
-                    "left" => (&mut x, offset),
-                    "right" => (&mut x, 1.0 - offset),
-                    "top" => (&mut y, offset),
-                    "bottom" => (&mut y, 1.0 - offset),
-                    _ => return None,
-                };
-                if slot.replace(axis).is_some() {
-                    return None;
-                }
-            }
+            let (mut x, mut y) = (None, None);
+            assign_gradient_edge(&mut x, &mut y, e1, Some(amount(o1)?))?;
+            assign_gradient_edge(&mut x, &mut y, e2, Some(amount(o2)?))?;
             Some((x?, y?))
         }
         _ => None,
@@ -1863,6 +1888,28 @@ mod regression_tests {
             Some(&right_bottom.kind),
         );
         assert!(gradient("radial-gradient(circle at left 10% right 20%, red, blue)").is_none());
+        let left_top = gradient("radial-gradient(circle at left 25% top, red, blue)").unwrap();
+        assert_eq!(left_top.kind, expected_pos.kind);
+        let center_bottom = gradient("radial-gradient(circle at 50% 90%, red, blue)").unwrap();
+        assert_eq!(
+            gradient("radial-gradient(circle at center bottom 10%, red, blue)")
+                .as_ref()
+                .map(|g| &g.kind),
+            Some(&center_bottom.kind),
+        );
+        let top_right = gradient("radial-gradient(circle at 80% 0%, red, blue)").unwrap();
+        assert_eq!(
+            gradient("radial-gradient(circle at top right 20%, red, blue)")
+                .as_ref()
+                .map(|g| &g.kind),
+            Some(&top_right.kind),
+        );
+        for invalid in [
+            "radial-gradient(circle at left 25% right, red, blue)",
+            "radial-gradient(circle at center 25% top, red, blue)",
+        ] {
+            assert!(gradient(invalid).is_none(), "{invalid}");
+        }
         assert!(gradient("conic-gradient(from 90deg at 20% 40%, red, blue)").is_some());
     }
 

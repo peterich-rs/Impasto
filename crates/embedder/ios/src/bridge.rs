@@ -972,10 +972,9 @@ pub unsafe extern "C" fn impasto_ios_texture_geometry(
 ) {
     let work = |host: &ImpastoIOSHost| {
         // SAFETY: Swift borrows the name for this call.
+        let source = unsafe { string(name) };
         if let (Some(source), Some(transform)) = (
-            (unsafe { string(name) })
-                .as_deref()
-                .and_then(external_source),
+            source.as_deref().and_then(external_source),
             impasto::SurfaceTransform::from_bits(bits),
         ) {
             host.link.post(Command::ExternalTextureGeometry {

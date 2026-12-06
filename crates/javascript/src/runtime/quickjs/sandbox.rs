@@ -67,15 +67,24 @@ pub(crate) struct HeapAllocator {
     check_gc_threshold: bool,
     last_clamped: usize,
     exhausted: Arc<AtomicBool>,
+    suppress_exhausted: Arc<AtomicBool>,
     rt: Arc<AtomicPtr<qjs::JSRuntime>>,
     #[cfg(target_arch = "wasm32")]
     inner: rquickjs::allocator::RustAllocator,
 }
 
 impl HeapAllocator {
-    /// An allocator of at most `limit` bytes (0: no limit), its exhaustion flag, and runtime slot.
-    pub(crate) fn new(limit: usize) -> (Self, Arc<AtomicBool>, Arc<AtomicPtr<qjs::JSRuntime>>) {
+    /// An allocator of at most `limit` bytes (0: no limit), its exhaustion flags, and runtime slot.
+    pub(crate) fn new(
+        limit: usize,
+    ) -> (
+        Self,
+        Arc<AtomicBool>,
+        Arc<AtomicBool>,
+        Arc<AtomicPtr<qjs::JSRuntime>>,
+    ) {
         let exhausted = Arc::new(AtomicBool::new(false));
+        let suppress_exhausted = Arc::new(AtomicBool::new(false));
         let rt = Arc::new(AtomicPtr::new(ptr::null_mut()));
         let allocator = Self {
             used: 0,
@@ -84,11 +93,18 @@ impl HeapAllocator {
             check_gc_threshold: false,
             last_clamped: initial_gc_threshold(limit),
             exhausted: Arc::clone(&exhausted),
+            suppress_exhausted: Arc::clone(&suppress_exhausted),
             rt: Arc::clone(&rt),
             #[cfg(target_arch = "wasm32")]
             inner: rquickjs::allocator::RustAllocator,
         };
-        (allocator, exhausted, rt)
+        (allocator, exhausted, suppress_exhausted, rt)
+    }
+
+    fn record_exhausted(&self) {
+        if !self.suppress_exhausted.load(Ordering::Relaxed) {
+            self.exhausted.store(true, Ordering::Relaxed);
+        }
     }
 
     #[expect(
@@ -121,7 +137,7 @@ impl HeapAllocator {
     fn fits(&self, size: usize) -> bool {
         let fits = size == 0 || self.limit == 0 || self.used.saturating_add(size) <= self.limit;
         if !fits {
-            self.exhausted.store(true, Ordering::Relaxed);
+            self.record_exhausted();
         }
         fits
     }
@@ -131,7 +147,7 @@ impl HeapAllocator {
     fn counted(&mut self, ptr: *mut u8, size: usize) -> *mut u8 {
         if ptr.is_null() {
             if size > 0 {
-                self.exhausted.store(true, Ordering::Relaxed);
+                self.record_exhausted();
             }
         } else {
             // SAFETY: an allocation of this allocator.
@@ -213,7 +229,7 @@ unsafe impl Allocator for HeapAllocator {
     )]
     fn calloc(&mut self, count: usize, size: usize) -> *mut u8 {
         let Some(total) = count.checked_mul(size) else {
-            self.exhausted.store(true, Ordering::Relaxed);
+            self.record_exhausted();
             return ptr::null_mut();
         };
         if !self.fits(total) {
@@ -308,10 +324,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_allocations_do_not_mark_heap_exhausted() {
-        let (mut allocator, exhausted, _) = HeapAllocator::new(1024);
+    fn empty_allocations_and_suppressed_samples_do_not_mark_heap_exhausted() {
+        let (mut allocator, exhausted, suppress, _) = HeapAllocator::new(1024);
         assert!(allocator.counted(ptr::null_mut(), 0).is_null());
         assert!(!exhausted.load(Ordering::Relaxed));
+        suppress.store(true, Ordering::Relaxed);
+        assert!(allocator.counted(ptr::null_mut(), 2048).is_null());
+        assert!(!exhausted.load(Ordering::Relaxed));
+        suppress.store(false, Ordering::Relaxed);
         assert!(allocator.counted(ptr::null_mut(), 1).is_null());
         assert!(exhausted.load(Ordering::Relaxed));
     }
