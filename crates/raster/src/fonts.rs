@@ -106,6 +106,15 @@ impl FontLibrary {
         self.lock().faces.contains_key(id)
     }
 
+    /// Whether the selected face belongs to the paragraph's requested family.
+    pub(crate) fn is_registered_face(&self, data: &parley::FontData, family: &str) -> bool {
+        let address = BlobAddress::new(&data.data);
+        self.lock()
+            .families
+            .iter()
+            .any(|(name, blob)| name == family && BlobAddress::new(blob) == address)
+    }
+
     /// Identity of a face Fontique selected, adopting it when it is not a
     /// registered face. Returns a strong ID the caller keeps in a shaped run.
     pub fn resolve(&self, data: &parley::FontData) -> Arc<FontFaceId> {

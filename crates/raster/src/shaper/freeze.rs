@@ -1,12 +1,13 @@
 //! Converts the visible Parley layout into owned scene data.
 
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{ops::Range, sync::Arc};
 
 use engine::scene::{
     DecorationLine, PositionedGlyph, ShapedParagraph, ShapedRun, TextOverflow, TextStyle,
 };
 use engine::text::{SpanMetrics, TextLine, TextSize};
 use parley::Layout;
+use rustc_hash::FxHashMap;
 
 use super::SpanBrush;
 use crate::fonts::FontLibrary;
@@ -21,7 +22,7 @@ pub(super) fn inline_placements(
     if boxes.is_empty() {
         return Arc::from([]);
     }
-    let placed: HashMap<_, _> = layout
+    let placed: FxHashMap<_, _> = layout
         .lines()
         .flat_map(|line| line.items())
         .filter_map(|item| match item {
@@ -103,21 +104,18 @@ pub(super) fn read_lines(
 }
 
 pub(super) fn size_of(
-    layout: &Layout<SpanBrush>,
-    lines: &[TextLine],
+    widest: f32,
+    height: f32,
+    line_count: usize,
     max_width: f32,
     style: &TextStyle,
 ) -> TextSize {
-    let widest = layout.width();
     let width = match style.overflow {
         TextOverflow::Visible => widest,
-        _ if lines.len() == 1 && widest > max_width => widest,
+        _ if line_count == 1 && widest > max_width => widest,
         _ => widest.min(max_width),
     };
-    TextSize {
-        width,
-        height: layout.height(),
-    }
+    TextSize { width, height }
 }
 
 /// Freezes glyphs, runs, and decoration bars into scene data.
@@ -128,7 +126,8 @@ pub(super) fn freeze_paragraph(
 ) -> Option<Arc<ShapedParagraph>> {
     let mut runs: Vec<ShapedRun> = Vec::new();
     let mut decorations: Vec<DecorationLine> = Vec::new();
-    let mut faces: HashMap<(*const u8, u32), Arc<engine::scene::FontFaceId>> = HashMap::new();
+    let mut faces: FxHashMap<(*const u8, u32), Arc<engine::scene::FontFaceId>> =
+        FxHashMap::default();
     for index in 0..layout.len() {
         let line = layout.get(index)?;
         let metrics = line.metrics();
@@ -240,6 +239,9 @@ fn line_span_extents(
     spans: &[SpanMetrics],
     line_text: &Range<usize>,
 ) -> Vec<(f32, f32)> {
+    if spans.is_empty() {
+        return Vec::new();
+    }
     let mut extents = vec![(f32::INFINITY, f32::NEG_INFINITY); spans.len()];
     let mut offsets = Vec::with_capacity(spans.len());
     let mut offset = 0usize;
@@ -269,7 +271,7 @@ fn line_span_extents(
     extents
 }
 
-fn decoration_line(
+pub(super) fn decoration_line(
     x: f32,
     width: f32,
     baseline: f32,

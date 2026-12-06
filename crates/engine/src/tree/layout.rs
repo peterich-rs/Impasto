@@ -1856,7 +1856,6 @@ impl Tree {
             let Some(taffy) = node.taffy else {
                 continue;
             };
-            let mut final_metrics = None;
             let reuse = if let Some(text) = node.text()
                 && self.laid_out
                 && text.inline_anchors.is_empty()
@@ -1908,19 +1907,6 @@ impl Tree {
                                     needs_baseline,
                                     inline,
                                 );
-                                if !intrinsic && limit.to_bits() == width.to_bits() {
-                                    final_metrics = env
-                                        .provisional
-                                        .get(&(id.index as usize))
-                                        .filter(|(measured_width, metrics)| {
-                                            measured_width.to_bits() == width.to_bits()
-                                                || (text.style.align
-                                                    == crate::scene::TextAlign::Left
-                                                    && metrics.size.width + 0.5 < *measured_width
-                                                    && metrics.size.width <= width + 0.5)
-                                        })
-                                        .map(|(_, metrics)| Arc::clone(metrics));
-                                }
                                 if let Some(started) = measure_started {
                                     trace.measure_time += started.elapsed();
                                 }
@@ -1945,20 +1931,11 @@ impl Tree {
             };
             if reuse {
                 self.same_text_layouts = self.same_text_layouts.saturating_add(1);
-                if let Some(metrics) = final_metrics
-                    && self
-                        .get(id)
-                        .and_then(|node| node.text())
-                        .is_some_and(|text| !text.display_text().is_empty())
+                // The previous width is still committed once every probe agrees.
+                if self.sync_metrics_one(id)
+                    && let Ok(node) = self.node_mut(id)
                 {
-                    let key = self.text_key(id)?;
-                    if let Ok(node) = self.node_mut(id) {
-                        if let Some(text) = node.text_mut() {
-                            text.metrics = Some(metrics);
-                            text.cached = Some(key);
-                        }
-                        node.layout_flags.remove(LayoutFlags::TEXT_DIRTY);
-                    }
+                    node.layout_flags.remove(LayoutFlags::TEXT_DIRTY);
                 }
             } else {
                 self.taffy.mark_dirty(taffy)?;
@@ -2788,8 +2765,8 @@ struct MeasureEnv<'a> {
     text_scale: f32,
     text_reused: &'a Cell<u32>,
     text_shaped: &'a Cell<u32>,
-    /// Measurements already shaped in this Taffy pass, keyed by node index.
-    provisional: FxHashMap<usize, (f32, Arc<crate::text::ParagraphMetrics>)>,
+    /// Width, size, and first baseline already measured in this Taffy pass.
+    provisional: FxHashMap<usize, (f32, TextSize, f32)>,
 }
 
 fn leaf_output(
@@ -2851,26 +2828,20 @@ fn measure_leaf(
                 max_width,
             );
             key.inline_boxes = Arc::from(inline);
-            let metrics = env.shaper.metrics(&key);
-            baseline = needs_baseline.then(|| metrics.first_baseline());
-            let width = if available.width == AvailableSpace::MinContent {
-                env.shaper.intrinsic_width(&key)
+            let (size, first_baseline) = if available.width == AvailableSpace::MinContent {
+                let (width, mut size, first_baseline) = env.shaper.measure_min_content(&key);
+                size.width = width;
+                (size, first_baseline)
             } else {
-                max_width
+                env.shaper.measure_size(&key)
             };
+            baseline = needs_baseline.then_some(first_baseline);
             text.max_width.set(max_width);
             measured.push(NodeId {
                 index: crate::cast::u32_from_usize(index),
                 generation: slot.generation,
             });
-            TextSize {
-                width: if available.width == AvailableSpace::MinContent {
-                    width
-                } else {
-                    metrics.size.width
-                },
-                height: metrics.size.height,
-            }
+            size
         } else if matches!(available.width, AvailableSpace::MinContent) {
             let font_size = text.font_size * env.text_scale;
             let key = crate::text::metrics_key(
@@ -2880,28 +2851,21 @@ fn measure_leaf(
                 font_size,
                 SINGLE_LINE_MAX,
             );
-            if let Some((_, metrics)) = env
+            if let Some(&(_, size, first_baseline)) = env
                 .provisional
                 .get(&index)
-                .filter(|(measured_width, metrics)| metrics.size.width + 0.5 < *measured_width)
+                .filter(|(measured_width, size, _)| size.width + 0.5 < *measured_width)
             {
                 let width = env.shaper.intrinsic_width(&key);
-                baseline = needs_baseline.then(|| metrics.first_baseline());
-                TextSize {
-                    width,
-                    height: metrics.size.height,
-                }
+                baseline = needs_baseline.then_some(first_baseline);
+                TextSize { width, ..size }
             } else {
-                let (width, metrics) = env.shaper.min_content_metrics(&key);
-                baseline = needs_baseline.then(|| metrics.first_baseline());
-                let size = TextSize {
-                    width,
-                    height: metrics.size.height,
-                };
+                let (width, size, first_baseline) = env.shaper.measure_min_content(&key);
+                baseline = needs_baseline.then_some(first_baseline);
                 env.provisional
                     .entry(index)
-                    .or_insert((SINGLE_LINE_MAX, metrics));
-                size
+                    .or_insert((SINGLE_LINE_MAX, size, first_baseline));
+                TextSize { width, ..size }
             }
         } else {
             let max_width = line_limit(available.width);
@@ -2919,11 +2883,10 @@ fn measure_leaf(
                 }
                 baseline = needs_baseline.then(|| metrics.first_baseline());
                 metrics.size
-            } else if let Some((_, metrics)) =
-                env.provisional.get(&index).filter(|(width, metrics)| {
+            } else if let Some(&(_, size, first_baseline)) =
+                env.provisional.get(&index).filter(|(width, size, _)| {
                     *width == max_width
-                        || (metrics.size.width + 0.5 < *width
-                            && metrics.size.width <= max_width + 0.5)
+                        || (size.width + 0.5 < *width && size.width <= max_width + 0.5)
                 })
             {
                 env.text_reused.set(env.text_reused.get().saturating_add(1));
@@ -2933,8 +2896,8 @@ fn measure_leaf(
                         generation: slot.generation,
                     });
                 }
-                baseline = needs_baseline.then(|| metrics.first_baseline());
-                metrics.size
+                baseline = needs_baseline.then_some(first_baseline);
+                size
             } else {
                 let previous = text.max_width.get();
                 text.max_width.set(max_width);
@@ -2952,10 +2915,10 @@ fn measure_leaf(
                     max_width,
                 );
                 env.text_shaped.set(env.text_shaped.get().saturating_add(1));
-                let metrics = env.shaper.metrics(&key);
-                baseline = needs_baseline.then(|| metrics.first_baseline());
-                let size = metrics.size;
-                env.provisional.insert(index, (max_width, metrics));
+                let (size, first_baseline) = env.shaper.measure_size(&key);
+                baseline = needs_baseline.then_some(first_baseline);
+                env.provisional
+                    .insert(index, (max_width, size, first_baseline));
                 size
             }
         }

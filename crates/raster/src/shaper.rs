@@ -10,7 +10,8 @@
 //! source prefix stays visible, then shapes that prefix with the same span
 //! styles. Line boxes, carets, and glyphs all come from the visible layout.
 
-use std::sync::Arc;
+use std::cell::OnceCell;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use engine::scene::{TextAlign, TextOverflow, TextStyle};
 use engine::text::{
@@ -23,12 +24,16 @@ use parley::{
     StyleProperty, TextWrapMode,
 };
 
+use rustc_hash::FxHashMap;
+
 use crate::cache::BudgetCache;
 use crate::fonts::{FontLibrary, ShapeStats};
 use crate::text_index::Utf8ToUtf16;
 
+mod fast_ascii;
 mod freeze;
 
+use fast_ascii::{AsciiFaceCache, AsciiParagraph, FaceKey};
 use freeze::{freeze_paragraph, read_lines, size_of};
 
 /// Brush: the logical span whose paint colors a run. `None` is the default.
@@ -36,7 +41,6 @@ type SpanBrush = Option<u32>;
 
 const SHAPE_CAP: usize = 2048;
 const SHAPE_BYTES: usize = 12 * 1024 * 1024;
-const FROZEN_CAP: usize = 4096;
 const FROZEN_BYTES: usize = 16 * 1024 * 1024;
 const CANVAS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CACHEABLE_TEXT: usize = 4096;
@@ -62,20 +66,68 @@ struct ShapeId {
     inline_boxes: Arc<[InlineBoxKey]>,
 }
 
-/// Shaped but unbroken text, plus its intrinsic widths.
+/// Width-independent shaping and the most recent line break.
 struct ShapedText {
     layout: Layout<SpanBrush>,
-    widths: parley::ContentWidths,
+    broken: Option<BrokenText>,
+    intrinsic_width: Option<f32>,
 }
 
-/// One broken layout at one width, with its frozen result.
-struct Frozen {
-    metrics: Arc<ParagraphMetrics>,
-    /// The visible layout, kept for caret and word queries at this width.
-    layout: Layout<SpanBrush>,
-    /// Visible text, so byte offsets map to UTF-16 units of the source.
-    map: Utf8ToUtf16,
-    source_end: u32,
+struct BrokenText {
+    width: u32,
+    truncated: Option<TruncatedText>,
+    map: OnceCell<Utf8ToUtf16>,
+}
+
+struct TruncatedText {
+    layout: Option<Layout<SpanBrush>>,
+    visible: Arc<str>,
+    spans: Arc<[SpanMetrics]>,
+    source_end: usize,
+}
+
+struct VisibleText<'a> {
+    layout: &'a Layout<SpanBrush>,
+    visible: &'a str,
+    spans: &'a [SpanMetrics],
+    source_end: usize,
+    map: &'a OnceCell<Utf8ToUtf16>,
+}
+
+impl VisibleText<'_> {
+    fn source_map(&self) -> (&Utf8ToUtf16, u32) {
+        let map = self.map.get_or_init(|| Utf8ToUtf16::new(self.visible));
+        (map, map.unit_at(self.source_end))
+    }
+}
+
+impl ShapedText {
+    fn intrinsic_width(shaped: &Mutex<Self>, text: &str) -> f32 {
+        let mut shaped = shaped.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(width) = shaped.intrinsic_width {
+            return width;
+        }
+        let width = if text
+            .chars()
+            .any(|ch| matches!(ch as u32, 0x0590..=0x08ff | 0xfb1d..=0xfeff))
+        {
+            // Parley's intrinsic-width calculation does not handle mixed bidi runs.
+            shaped.layout.break_all_lines(Some(0.0));
+            shaped.broken = None;
+            shaped.layout.width()
+        } else {
+            shaped.layout.calculate_content_widths().min
+        };
+        shaped.intrinsic_width = Some(width);
+        width
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct MarkKey {
+    revision: u64,
+    style: Arc<TextStyle>,
+    font_size: u32,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -94,8 +146,12 @@ pub struct ParleyShaper {
     library: FontLibrary,
     layout: LayoutContext<SpanBrush>,
     fonts: FontContext,
-    shapes: BudgetCache<ShapeId, Arc<ShapedText>>,
-    frozen_shapes: BudgetCache<FrozenKey, Arc<Frozen>>,
+    shapes: BudgetCache<ShapeId, Arc<Mutex<ShapedText>>>,
+    frozen_shapes: BudgetCache<FrozenKey, Arc<ParagraphMetrics>>,
+    mark_widths: FxHashMap<MarkKey, f32>,
+    ascii_faces: FxHashMap<FaceKey, Option<Arc<AsciiFaceCache>>>,
+    #[cfg(test)]
+    force_parley: bool,
     canvas_shapes: BudgetCache<CanvasShapeKey, CanvasTextLayout>,
     stats: ShapeStats,
 }
@@ -116,7 +172,11 @@ impl ParleyShaper {
             layout: LayoutContext::new(),
             fonts: FontContext::new(),
             shapes: BudgetCache::new(SHAPE_CAP, SHAPE_BYTES),
-            frozen_shapes: BudgetCache::new(FROZEN_CAP, FROZEN_BYTES),
+            frozen_shapes: BudgetCache::new(SHAPE_CAP, FROZEN_BYTES),
+            mark_widths: FxHashMap::default(),
+            ascii_faces: FxHashMap::default(),
+            #[cfg(test)]
+            force_parley: false,
             canvas_shapes: BudgetCache::new(CANVAS_SHAPE_CAP, CANVAS_BYTES),
             stats: ShapeStats::default(),
         }
@@ -138,6 +198,8 @@ impl ParleyShaper {
         self.shapes.clear();
         self.frozen_shapes.clear();
         self.canvas_shapes.clear();
+        self.mark_widths.clear();
+        self.ascii_faces.clear();
     }
 
     /// Registers a face under `family`. Returns `false` when the bytes are
@@ -145,6 +207,8 @@ impl ParleyShaper {
     pub fn register_shared(&mut self, family: &str, bytes: Arc<[u8]>) -> bool {
         match self.library.register(&mut self.fonts, bytes, family) {
             Ok(_) => {
+                self.mark_widths.clear();
+                self.ascii_faces.clear();
                 let invalidated =
                     self.shapes.clear() + self.frozen_shapes.clear() + self.canvas_shapes.clear();
                 self.stats.registration_invalidated = self
@@ -164,16 +228,60 @@ impl ParleyShaper {
         self.register_shared(family, Arc::from(bytes))
     }
 
+    fn ascii_face(&mut self, key: &MetricsKey) -> Option<Arc<AsciiFaceCache>> {
+        #[cfg(test)]
+        if self.force_parley {
+            return None;
+        }
+        if !fast_ascii::eligible(key) {
+            return None;
+        }
+        let face_key = FaceKey::new(self.library.revision(), key);
+        if let Some(face) = self.ascii_faces.get(&face_key) {
+            return face.as_ref().map(Arc::clone);
+        }
+        let family = key.style.family.as_deref().unwrap_or("Sans").trim();
+        let family = if family.is_empty() { "Sans" } else { family };
+        let mut parsed = FontFamilyName::parse_css_list(family);
+        if !matches!(parsed.next(), Some(Ok(FontFamilyName::Named(name))) if name == family)
+            || parsed.next().is_some()
+        {
+            return None;
+        }
+        let style = TextStyle {
+            family: key.style.family.clone(),
+            weight: key.style.weight,
+            slant: key.style.slant,
+            ..TextStyle::default()
+        };
+        let mut probe = self.shape("Ag ", &style, &[], &[], f32::from_bits(key.font_size));
+        probe.break_all_lines(None);
+        let face = AsciiFaceCache::calibrate(&probe, &self.library, family);
+        if face.is_some() {
+            self.stats.note_shape(false);
+        }
+        if self.ascii_faces.len() == 64 {
+            self.ascii_faces.clear();
+        }
+        self.ascii_faces
+            .insert(face_key, face.as_ref().map(Arc::clone));
+        face
+    }
+
     /// Retrieves or builds the width-independent layout.
-    fn shaped(&mut self, id: &ShapeId) -> (Arc<ShapedText>, bool) {
+    fn shaped(&mut self, id: &ShapeId) -> (Arc<Mutex<ShapedText>>, bool) {
         if let Some(shaped) = self.shapes.get(id) {
             return (Arc::clone(shaped), true);
         }
         self.note_text_size(id.text.len());
         let font_size = f32::from_bits(id.font_size);
-        let (layout, widths) =
-            self.shape(&id.text, &id.style, &id.spans, &id.inline_boxes, font_size);
-        let shaped = Arc::new(ShapedText { layout, widths });
+        let mut layout = self.shape(&id.text, &id.style, &id.spans, &id.inline_boxes, font_size);
+        set_alignment(&mut layout, &id.style);
+        let shaped = Arc::new(Mutex::new(ShapedText {
+            layout,
+            broken: None,
+            intrinsic_width: None,
+        }));
         if id.text.len() <= MAX_CACHEABLE_TEXT {
             let evicted = self.shapes.insert(
                 id.clone(),
@@ -204,7 +312,7 @@ impl ParleyShaper {
         spans: &[SpanMetrics],
         inline_boxes: &[InlineBoxKey],
         font_size: f32,
-    ) -> (Layout<SpanBrush>, parley::ContentWidths) {
+    ) -> Layout<SpanBrush> {
         let family = style.family.as_deref().unwrap_or("Sans");
         // Layout units are scene points. The font size is a style property;
         // the raster applies the device pixel ratio when it scales glyphs.
@@ -298,105 +406,133 @@ impl ParleyShaper {
                 },
             });
         }
-        let layout = builder.build(text);
-        let mut widths = layout.calculate_content_widths();
-        if text
-            .chars()
-            .any(|ch| matches!(ch as u32, 0x0590..=0x08ff | 0xfb1d..=0xfeff))
-        {
-            let mut probe = layout.clone();
-            probe.break_all_lines(Some(0.0));
-            widths.min = probe.width();
-            probe.break_all_lines(None);
-            widths.max = probe.width();
-        }
-        (layout, widths)
+        builder.build(text)
     }
 
-    /// Lines and frozen glyphs at the requested width.
-    fn frozen(
+    fn with_broken<R>(
         &mut self,
         key: &MetricsKey,
-        shape: ShapeId,
-        shaped: Arc<ShapedText>,
-    ) -> (Arc<Frozen>, bool) {
-        let max_width = f32::from_bits(key.max_width);
-        let cache_key = FrozenKey {
-            shape,
-            width: key.max_width,
+        shaped: &Mutex<ShapedText>,
+        read: impl FnOnce(VisibleText<'_>) -> R,
+    ) -> R {
+        let mut shaped = shaped.lock().unwrap_or_else(PoisonError::into_inner);
+        let ShapedText { layout, broken, .. } = &mut *shaped;
+        let broken = match broken {
+            Some(broken) if broken.width == key.max_width => broken,
+            slot => slot.insert(self.break_text(layout, key)),
         };
-        if let Some(frozen) = self.frozen_shapes.get(&cache_key) {
-            return (Arc::clone(frozen), true);
-        }
-        let font_size = f32::from_bits(key.font_size);
-        let mut layout = match Arc::try_unwrap(shaped) {
-            Ok(shaped) => shaped.layout,
-            Err(shared) => shared.layout.clone(),
-        };
-        let constraint = width_constraint(max_width);
-        layout.set_alignment(
-            physical_alignment(key.style.align),
-            AlignmentOptions {
-                align_when_overflowing: true,
-                last_line_alignment: None,
+        let map = &broken.map;
+        let visible = match &broken.truncated {
+            Some(narrowed) => VisibleText {
+                layout: narrowed.layout.as_ref().unwrap_or(layout),
+                visible: &narrowed.visible,
+                spans: &narrowed.spans,
+                source_end: narrowed.source_end,
+                map,
             },
-        );
+            None => VisibleText {
+                layout,
+                visible: &key.text,
+                spans: &key.spans,
+                source_end: key.text.len(),
+                map,
+            },
+        };
+        read(visible)
+    }
+
+    fn break_text(&mut self, layout: &mut Layout<SpanBrush>, key: &MetricsKey) -> BrokenText {
+        let max_width = f32::from_bits(key.max_width);
+        let constraint = width_constraint(max_width);
         layout.break_all_lines(constraint);
-        let (visible, spans, source_end) = visible_prefix(
-            &layout,
-            key,
-            max_width,
-            font_size,
+        let truncated = visible_prefix(layout, key, max_width, |mark| {
+            self.cached_mark_width(key, mark)
+        })
+        .map(|(visible, spans, source_end)| {
+            let visible_layout = if visible == key.text {
+                None
+            } else {
+                let kept = key
+                    .inline_boxes
+                    .partition_point(|item| item.byte_index < source_end);
+                let mut visible_layout = self.shape(
+                    &visible,
+                    &key.style,
+                    &spans,
+                    &key.inline_boxes[..kept],
+                    f32::from_bits(key.font_size),
+                );
+                self.stats.built = self.stats.built.saturating_add(1);
+                set_alignment(&mut visible_layout, &key.style);
+                visible_layout.break_all_lines(constraint);
+                Some(visible_layout)
+            };
+            TruncatedText {
+                layout: visible_layout,
+                visible,
+                spans,
+                source_end,
+            }
+        });
+        BrokenText {
+            width: key.max_width,
+            truncated,
+            map: OnceCell::new(),
+        }
+    }
+
+    fn cached_mark_width(&mut self, key: &MetricsKey, mark: &str) -> f32 {
+        let mark_key = MarkKey {
+            revision: self.library.revision(),
+            style: Arc::clone(&key.style),
+            font_size: key.font_size,
+        };
+        if let Some(width) = self.mark_widths.get(&mark_key) {
+            return *width;
+        }
+        let width = mark_width(
+            mark,
+            &key.style,
+            f32::from_bits(key.font_size),
             &mut self.layout,
             &mut self.fonts,
         );
-        if visible != key.text {
-            let kept = key
-                .inline_boxes
-                .partition_point(|item| item.byte_index < source_end);
-            (layout, _) = self.shape(
-                &visible,
-                &key.style,
-                &spans,
-                &key.inline_boxes[..kept],
-                font_size,
-            );
-            self.stats.built = self.stats.built.saturating_add(1);
-            layout.set_alignment(
-                physical_alignment(key.style.align),
-                AlignmentOptions {
-                    align_when_overflowing: true,
-                    last_line_alignment: None,
-                },
-            );
-            layout.break_all_lines(constraint);
+        if self.mark_widths.len() == 256 {
+            self.mark_widths.clear();
         }
-        let map = Utf8ToUtf16::new(&visible);
-        let source_end = map.unit_at(source_end);
-        let lines = read_lines(&layout, &visible, &map, source_end);
-        let shaped = freeze_paragraph(&layout, &self.library, &spans);
-        let size = size_of(&layout, &lines, max_width, &key.style);
-        let baseline = lines.first().map_or(0.0, |line| line.baseline);
-        let mut metrics = match shaped {
-            Some(shaped) => ParagraphMetrics::shaped(size, Arc::from(lines), baseline, shaped),
-            None => ParagraphMetrics::with_baseline(size, Arc::from(lines), baseline),
-        };
-        metrics.inline_placements = freeze::inline_placements(&layout, &key.inline_boxes);
-        let frozen = Arc::new(Frozen {
-            metrics: Arc::new(metrics),
-            layout,
-            map,
-            source_end,
-        });
-        if key.text.len() <= MAX_CACHEABLE_TEXT {
-            let evicted = self.frozen_shapes.insert(
-                cache_key,
-                Arc::clone(&frozen),
-                estimate_shape_bytes(&visible, &spans) * 2,
-            );
+        self.mark_widths.insert(mark_key, width);
+        width
+    }
+
+    /// Lines and frozen glyphs at the requested width.
+    fn freeze_slow(
+        &mut self,
+        key: &MetricsKey,
+        shaped: &Mutex<ShapedText>,
+    ) -> Arc<ParagraphMetrics> {
+        let library = self.library.clone();
+        self.with_broken(key, shaped, |visible| {
+            let layout = visible.layout;
+            let (map, source_end) = visible.source_map();
+            let lines = read_lines(layout, visible.visible, map, source_end);
+            let glyphs = freeze_paragraph(layout, &library, visible.spans);
+            let (size, baseline) = measured_geometry(layout, key);
+            let mut metrics = match glyphs {
+                Some(glyphs) => ParagraphMetrics::shaped(size, Arc::from(lines), baseline, glyphs),
+                None => ParagraphMetrics::with_baseline(size, Arc::from(lines), baseline),
+            };
+            if !key.inline_boxes.is_empty() {
+                metrics.inline_placements = freeze::inline_placements(layout, &key.inline_boxes);
+            }
+            Arc::new(metrics)
+        })
+    }
+
+    fn cache_frozen(&mut self, key: FrozenKey, metrics: &Arc<ParagraphMetrics>, bytes: usize) {
+        if key.shape.text.len() <= MAX_CACHEABLE_TEXT {
+            let evicted = self.frozen_shapes.insert(key, Arc::clone(metrics), bytes);
             self.stats.evicted = self.stats.evicted.saturating_add(evicted);
         }
-        (frozen, false)
     }
 
     /// The broken layout for caret and word queries.
@@ -405,10 +541,11 @@ impl ParleyShaper {
         key: &MetricsKey,
         read: impl FnOnce(&Layout<SpanBrush>, &Utf8ToUtf16, u32) -> R,
     ) -> Option<R> {
-        let id = shape_id(&self.library, key);
-        let (shaped, _) = self.shaped(&id);
-        let (frozen, _) = self.frozen(key, id, shaped);
-        Some(read(&frozen.layout, &frozen.map, frozen.source_end))
+        let (shaped, _) = self.shaped(&shape_id(&self.library, key));
+        Some(self.with_broken(key, &shaped, |visible| {
+            let (map, source_end) = visible.source_map();
+            read(visible.layout, map, source_end)
+        }))
     }
 }
 
@@ -426,6 +563,28 @@ fn shape_id(library: &FontLibrary, key: &MetricsKey) -> ShapeId {
 /// Byte offset where span `index` starts in the concatenated text.
 fn span_start(spans: &[SpanMetrics], index: usize) -> usize {
     spans[..index].iter().map(|span| span.utf8.len()).sum()
+}
+
+fn measured_geometry(layout: &Layout<SpanBrush>, key: &MetricsKey) -> (TextSize, f32) {
+    let max_width = f32::from_bits(key.max_width);
+    let size = size_of(
+        layout.width(),
+        layout.height(),
+        layout.len(),
+        max_width,
+        &key.style,
+    );
+    (size, layout.first_baseline().unwrap_or(0.0))
+}
+
+fn set_alignment(layout: &mut Layout<SpanBrush>, style: &TextStyle) {
+    layout.set_alignment(
+        physical_alignment(style.align),
+        AlignmentOptions {
+            align_when_overflowing: true,
+            last_line_alignment: None,
+        },
+    );
 }
 
 fn physical_alignment(align: TextAlign) -> Alignment {
@@ -463,31 +622,26 @@ fn visible_prefix(
     lines: &Layout<SpanBrush>,
     key: &MetricsKey,
     max_width: f32,
-    font_size: f32,
-    lcx: &mut LayoutContext<SpanBrush>,
-    fcx: &mut FontContext,
-) -> (Arc<str>, Arc<[SpanMetrics]>, usize) {
+    measure_mark: impl FnOnce(&str) -> f32,
+) -> Option<(Arc<str>, Arc<[SpanMetrics]>, usize)> {
     let text = &key.text;
     let spans = &key.spans;
     let style = &key.style;
-    let full = || (Arc::clone(text), Arc::clone(spans), text.len());
     if style.overflow == TextOverflow::Visible || text.is_empty() {
-        return full();
+        return None;
     }
     let limit = style.max_lines.filter(|&max| max > 0).unwrap_or(u32::MAX) as usize;
     let index = limit.min(lines.len()).saturating_sub(1);
-    let Some(last) = lines.get(index) else {
-        return full();
-    };
+    let last = lines.get(index)?;
     let mark = style.ellipsis_str();
     if lines.len() <= limit && (mark.is_none() || last.metrics().advance <= max_width) {
-        return full();
+        return None;
     }
 
     let line_start = last.text_range().start;
     let mut end = last.text_range().end;
     if let Some(mark) = mark {
-        let available = max_width - mark_width(mark, style, font_size, lcx, fcx);
+        let available = max_width - measure_mark(mark);
         let mut advance = last.metrics().advance;
         // Parley supplies clusters in visual order; cut at a source boundary
         // so RTL tails, ligatures and emoji sequences stay intact.
@@ -511,7 +665,7 @@ fn visible_prefix(
             end = byte.max(line_start);
         }
     }
-    narrow(text, spans, end, mark)
+    Some(narrow(text, spans, end, mark))
 }
 
 fn narrow(
@@ -573,15 +727,20 @@ fn mark_width(
     layout.width()
 }
 
+fn collapsed(key: &MetricsKey) -> bool {
+    let width = f32::from_bits(key.max_width);
+    key.text.is_empty() || !width.is_finite() || width <= 0.0
+}
+
+fn empty_size(style: &TextStyle, font_size: f32) -> TextSize {
+    TextSize {
+        width: 0.0,
+        height: engine::text::resolved_line_height(style, font_size, font_size),
+    }
+}
+
 fn empty_metrics(style: &TextStyle, font_size: f32) -> ParagraphMetrics {
-    ParagraphMetrics::with_baseline(
-        TextSize {
-            width: 0.0,
-            height: engine::text::resolved_line_height(style, font_size, font_size),
-        },
-        Arc::from([]),
-        0.0,
-    )
+    ParagraphMetrics::with_baseline(empty_size(style, font_size), Arc::from([]), 0.0)
 }
 
 fn empty_caret(font_size: f32, affinity: Affinity) -> Caret {
@@ -630,44 +789,96 @@ impl Shaper for ParleyShaper {
     }
 
     fn metrics(&mut self, key: &MetricsKey) -> Arc<ParagraphMetrics> {
-        let font_size = f32::from_bits(key.font_size);
-        if key.text.is_empty() {
-            return Arc::new(empty_metrics(&key.style, font_size));
+        if collapsed(key) {
+            return Arc::new(empty_metrics(&key.style, f32::from_bits(key.font_size)));
         }
-        let max_width = f32::from_bits(key.max_width);
-        if !max_width.is_finite() || max_width <= 0.0 {
-            // A collapsed box has no line to draw but keeps a font box.
-            return Arc::new(ParagraphMetrics::with_baseline(
-                TextSize {
-                    width: 0.0,
-                    height: engine::text::resolved_line_height(&key.style, font_size, font_size),
-                },
-                Arc::from([]),
-                0.0,
-            ));
+        let cache_key = FrozenKey {
+            shape: shape_id(&self.library, key),
+            width: key.max_width,
+        };
+        if let Some(metrics) = self.frozen_shapes.get(&cache_key) {
+            self.stats.note_shape(true);
+            self.stats.note_freeze(true);
+            return Arc::clone(metrics);
+        }
+        self.stats.note_freeze(false);
+        let metrics = if let Some(face) = self.ascii_face(key)
+            && let Some(paragraph) = AsciiParagraph::new(key, &face)
+        {
+            self.note_text_size(key.text.len());
+            self.stats.note_shape(true);
+            paragraph.metrics()
+        } else {
+            let (shaped, hit) = self.shaped(&cache_key.shape);
+            self.stats.note_shape(hit);
+            self.freeze_slow(key, &shaped)
+        };
+        self.cache_frozen(
+            cache_key,
+            &metrics,
+            estimate_shape_bytes(&key.text, &key.spans) * 2,
+        );
+        metrics
+    }
+
+    fn measure_size(&mut self, key: &MetricsKey) -> (TextSize, f32) {
+        if collapsed(key) {
+            return (empty_size(&key.style, f32::from_bits(key.font_size)), 0.0);
+        }
+        if let Some(face) = self.ascii_face(key)
+            && let Some(paragraph) = AsciiParagraph::new(key, &face)
+        {
+            self.stats.note_shape(true);
+            return paragraph.measure();
         }
         let id = shape_id(&self.library, key);
         let (shaped, hit) = self.shaped(&id);
         self.stats.note_shape(hit);
-        let (frozen, hit) = self.frozen(key, id, shaped);
-        self.stats.note_freeze(hit);
-        Arc::clone(&frozen.metrics)
+        self.with_broken(key, &shaped, |visible| {
+            measured_geometry(visible.layout, key)
+        })
     }
 
     fn intrinsic_width(&mut self, key: &MetricsKey) -> f32 {
+        if let Some(face) = self.ascii_face(key)
+            && let Some(width) = AsciiParagraph::min_width(key, &face)
+        {
+            self.stats.note_shape(true);
+            return width;
+        }
         let (shaped, hit) = self.shaped(&shape_id(&self.library, key));
         self.stats.note_shape(hit);
-        shaped.widths.min
+        ShapedText::intrinsic_width(&shaped, &key.text)
+    }
+
+    fn measure_min_content(&mut self, key: &MetricsKey) -> (f32, TextSize, f32) {
+        if !collapsed(key)
+            && let Some(face) = self.ascii_face(key)
+            && let Some(width) = AsciiParagraph::min_width(key, &face)
+            && let Some(paragraph) = AsciiParagraph::new(key, &face)
+        {
+            self.stats.note_shape(true);
+            let (size, baseline) = paragraph.measure();
+            return (width, size, baseline);
+        }
+        let (shaped, hit) = self.shaped(&shape_id(&self.library, key));
+        self.stats.note_shape(hit);
+        let width = ShapedText::intrinsic_width(&shaped, &key.text);
+        let (size, baseline) = self.with_broken(key, &shaped, |visible| {
+            measured_geometry(visible.layout, key)
+        });
+        (width, size, baseline)
     }
 
     fn min_content_metrics(&mut self, key: &MetricsKey) -> (f32, Arc<ParagraphMetrics>) {
-        let id = shape_id(&self.library, key);
-        let (shaped, hit) = self.shaped(&id);
-        self.stats.note_shape(hit);
-        let min_width = shaped.widths.min;
-        let (frozen, hit) = self.frozen(key, id, shaped);
-        self.stats.note_freeze(hit);
-        (min_width, Arc::clone(&frozen.metrics))
+        let width = self.intrinsic_width(key);
+        if !collapsed(key) {
+            return (width, self.metrics(key));
+        }
+        // The existing intrinsic API also reports Parley's font box for empty
+        // or collapsed paragraphs. The ordinary paint API can skip that work.
+        let (shaped, _) = self.shaped(&shape_id(&self.library, key));
+        (width, self.freeze_slow(key, &shaped))
     }
 
     fn touch(&mut self, _key: &MetricsKey) {}
@@ -824,7 +1035,7 @@ impl Shaper for ParleyShaper {
         // Canvas text is one unbreakable line. An empty string still reports
         // the font box, measured on a space, and no glyphs.
         let probe = if text.is_empty() { " " } else { text };
-        let (mut layout, _) = self.shape(probe, style, &[], &[], font_size);
+        let mut layout = self.shape(probe, style, &[], &[], font_size);
         layout.break_all_lines(None);
         let line = layout.get(0)?;
         let metrics = line.metrics();
