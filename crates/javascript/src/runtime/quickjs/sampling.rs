@@ -98,7 +98,6 @@ impl Sampler {
         reason = "Stack inspection must use the owner thread's already locked QuickJS runtime"
     )]
     fn capture(&self, depth: usize) -> Option<String> {
-        // No application JS runs during capture. Ignore allocation failures from its own work.
         let _sample = SampleAllocations::begin(&self.exhausted)?;
         let ctx = self.context.as_raw().as_ptr();
         // SAFETY: the interrupt runs with this live runtime locked by its owner.

@@ -332,7 +332,6 @@ pub(super) fn create<'js>(
     let footer = extra(host, ctx, &content, &props, "footer", axis)?.map(|(node, _)| node);
     let (empty, empty_signal) = extra(host, ctx, &content, &props, "empty", axis)?
         .map_or((None, None), |(node, signal)| (Some(node), signal));
-    // Keep the pin beside the viewport so scrolling only moves the list content.
     let stack = node::create(host, ctx, Tag::View, String::new())?;
     let style = Object::new_proto(ctx.clone(), None)?;
     style.set("flexGrow", 1)?;
@@ -716,7 +715,6 @@ pub(in crate::js::player::vm) fn bind_lists<'js>(
                 })
                 .and_then(|result| result);
             let exception = context.exception();
-            // A lazy child's effect can fail after the cell root returns.
             for staged in staged {
                 let node = staged.cell.node;
                 if result.is_ok()

@@ -330,19 +330,33 @@ fn hsl(args: &str) -> Option<Color> {
 /// channels.
 fn oklab(args: &str, polar: bool) -> Option<Color> {
     let (c, alpha) = channels(args)?;
-    let l = match c[0].strip_suffix('%') {
-        Some(p) => number(p)? / 100.0,
-        None => number(c[0])?,
+    let l = if c[0] == "none" {
+        0.0
+    } else if let Some(p) = c[0].strip_suffix('%') {
+        number(p)? / 100.0
+    } else {
+        number(c[0])?
     };
     let (a, b) = if polar {
-        let chroma = match c[1].strip_suffix('%') {
-            Some(p) => number(p)? / 100.0 * 0.4,
-            None => number(c[1])?,
+        let chroma = if c[1] == "none" {
+            0.0
+        } else if let Some(p) = c[1].strip_suffix('%') {
+            number(p)? / 100.0 * 0.4
+        } else {
+            number(c[1])?
         };
-        let h = angle(c[2]).or_else(|| number(c[2]))?.to_radians();
+        let h = if c[2] == "none" {
+            0.0
+        } else {
+            angle(c[2]).or_else(|| number(c[2]))?
+        }
+        .to_radians();
         (chroma * h.cos(), chroma * h.sin())
     } else {
         let axis = |s: &str| -> Option<f32> {
+            if s == "none" {
+                return Some(0.0);
+            }
             match s.strip_suffix('%') {
                 Some(p) => number(p).map(|p| p / 100.0 * 0.4),
                 None => number(s),
@@ -943,7 +957,6 @@ struct GradientSpan {
 }
 
 impl GradientSpan {
-    /// Emits the samples between the two `(position, color)` pairs, in order.
     fn subdivide(
         &self,
         lo: (f32, Color),
@@ -1144,7 +1157,28 @@ fn configure(kind: &mut GradientKind, arg: &str) -> bool {
 }
 
 fn gradient_position(words: &[&str]) -> Option<(f32, f32)> {
-    (1..=2).contains(&words.len()).then(|| position(words))?
+    match words {
+        [_] | [_, _] => position(words),
+        [e1, o1, e2, o2] => {
+            let mut x = None;
+            let mut y = None;
+            for (edge, offset) in [(*e1, *o1), (*e2, *o2)] {
+                let offset = amount(offset)?;
+                let (slot, axis) = match edge {
+                    "left" => (&mut x, offset),
+                    "right" => (&mut x, 1.0 - offset),
+                    "top" => (&mut y, offset),
+                    "bottom" => (&mut y, 1.0 - offset),
+                    _ => return None,
+                };
+                if slot.replace(axis).is_some() {
+                    return None;
+                }
+            }
+            Some((x?, y?))
+        }
+        _ => None,
+    }
 }
 
 /// A position (`center`, `top left`, `25% 75%`) as fractions of the box.
@@ -1814,6 +1848,21 @@ mod regression_tests {
         }
         assert!(gradient("linear-gradient(90deg in\u{2003}srgb, red, blue)").is_some());
         assert!(gradient("radial-gradient(circle at top left, red, blue)").is_some());
+        let expected_pos = gradient("radial-gradient(circle at 25% 0%, red, blue)").unwrap();
+        assert_eq!(
+            gradient("radial-gradient(circle at left 25% top 0%, red, blue)")
+                .as_ref()
+                .map(|g| &g.kind),
+            Some(&expected_pos.kind),
+        );
+        let right_bottom = gradient("radial-gradient(circle at 75% 90%, red, blue)").unwrap();
+        assert_eq!(
+            gradient("radial-gradient(circle at right 25% bottom 10%, red, blue)")
+                .as_ref()
+                .map(|g| &g.kind),
+            Some(&right_bottom.kind),
+        );
+        assert!(gradient("radial-gradient(circle at left 10% right 20%, red, blue)").is_none());
         assert!(gradient("conic-gradient(from 90deg at 20% 40%, red, blue)").is_some());
     }
 
@@ -1832,6 +1881,7 @@ mod regression_tests {
     fn oklch_and_drop_shadow_reject_unsupported_tokens() {
         assert!(color("oklch(50% 0.2 invalid)").is_none());
         assert!(color("oklch(50% 0.2 25deg)").is_some());
+        assert_eq!(color("oklch(50% 0 none)"), color("oklch(50% 0 0)"));
         assert!(filters("drop-shadow(inset 1px 2px)").is_none());
         assert!(filters("drop-shadow(1px 2px 3px 0px blue)").is_none());
         assert!(filters("drop-shadow(1px 2px 3px blue)").is_some());

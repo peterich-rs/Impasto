@@ -94,7 +94,6 @@ pub(super) fn note_frame_activity(runtime: &mut UiHost, now: Instant, animating:
 }
 
 pub(super) fn note_input_activity(runtime: &mut UiHost, now: Instant) {
-    // An earlier timer can recheck the quiet deadline when it fires.
     runtime.idle_gc.last_activity = Some(now);
 }
 

@@ -142,8 +142,11 @@ pub(crate) fn install_user_timing<'js>(
     state.set("now", now)?;
     let globals = ctx.globals();
     let intrinsics = Object::new_proto(ctx.clone(), None)?;
-    for name in ["String", "Number", "TypeError", "DOMException"] {
+    for name in ["String", "Number", "TypeError"] {
         intrinsics.set(name, globals.get::<_, Function>(name)?)?;
+    }
+    if let Ok(dom_exception) = globals.get::<_, Function>("DOMException") {
+        intrinsics.set("DOMException", dom_exception)?;
     }
     let object: Object = globals.get("Object")?;
     intrinsics.set("freeze", object.get::<_, Function>("freeze")?)?;

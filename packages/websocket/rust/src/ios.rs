@@ -26,7 +26,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_MESSAGE_BYTES: isize = 256 << 10;
-// One callback each for send, receive, and ping, plus open, close, and completion.
 const EVENT_CAPACITY: usize = 6;
 
 pub(super) struct WebSocket;

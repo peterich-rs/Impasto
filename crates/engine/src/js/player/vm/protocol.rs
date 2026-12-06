@@ -515,19 +515,6 @@ fn apply_inline_style<'js>(
     node: &Value<'js>,
     id: NodeId,
 ) -> rquickjs::Result<()> {
-    let [pointer, fit, tint] = [
-        StyleKey::PointerEvents,
-        StyleKey::ObjectFit,
-        StyleKey::TintColor,
-    ]
-    .map(|key| node::rare_prop(host, ctx, node, key.name()).map(|value| (key, value)));
-    let extras = [pointer?, fit?, tint?];
-    node::set_flag(
-        host,
-        node,
-        NodeFlags::HAS_STYLE_EXTRAS,
-        extras.iter().any(|(_, extra)| !extra.is_undefined()),
-    );
     let style_val = node::style_value(host, ctx, node);
     let mut output = StylePatch::default();
     let mut budget = 65_536;
@@ -541,6 +528,19 @@ fn apply_inline_style<'js>(
             &mut budget,
         )?;
     }
+    let [pointer, fit, tint] = [
+        StyleKey::PointerEvents,
+        StyleKey::ObjectFit,
+        StyleKey::TintColor,
+    ]
+    .map(|key| node::rare_prop(host, ctx, node, key.name()).map(|value| (key, value)));
+    let extras = [pointer?, fit?, tint?];
+    node::set_flag(
+        host,
+        node,
+        NodeFlags::HAS_STYLE_EXTRAS,
+        extras.iter().any(|(_, extra)| !extra.is_undefined()),
+    );
     for (key, extra) in extras {
         if !extra.is_undefined() {
             set_style_decl(

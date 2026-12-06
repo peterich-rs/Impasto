@@ -1014,3 +1014,19 @@ fn timers_coerce_numeric_strings_and_use_zero_for_nonfinite_delays() {
         )
         .expect("timer order and clearing");
 }
+
+#[test]
+fn standalone_user_timing_installs_without_dom_exception() {
+    let runtime = rquickjs::Runtime::new().expect("runtime");
+    let context =
+        rquickjs::Context::custom::<rquickjs::context::intrinsic::Eval>(&runtime).expect("context");
+    context.with(|ctx| {
+        javascript::standard::install_performance(&ctx, || 42.0).expect("install performance");
+        let start: f64 = ctx
+            .eval("performance.mark('start').startTime")
+            .expect("mark");
+        assert_eq!(start, 42.0);
+        let missing: Result<f64, _> = ctx.eval("performance.measure('m', 'missing')");
+        assert!(missing.is_err());
+    });
+}

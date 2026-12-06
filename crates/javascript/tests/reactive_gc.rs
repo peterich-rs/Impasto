@@ -363,9 +363,9 @@ fn flush_untrack_and_equality() {
                 N.renderEffect(() => log.push(`d ${d()}`));
             });
             N.flush(() => { a.set(1); a.set(2); b.set(5); });
-            N.flush(() => b.set(6));          // untracked: nothing
-            N.flush(() => c.set(c()));        // equals: false: runs again
-            N.flush(() => d.set(3));          // same parity: nothing
+            N.flush(() => b.set(6));
+            N.flush(() => c.set(c()));
+            N.flush(() => d.set(3));
             N.flush(() => d.set(4));
             return log;
         "#),
@@ -392,11 +392,11 @@ fn owners_clean_up_and_dispose_what_they_own() {
                 return dispose;
             });
             N.flush(() => n.set(1));
-            N.flush(() => show.set(false));   // disposes the inner effect
-            N.flush(() => n.set(2));          // nothing runs
+            N.flush(() => show.set(false));
+            N.flush(() => n.set(2));
             N.flush(() => show.set(true));
             dispose();
-            N.flush(() => n.set(3));          // disposed: nothing
+            N.flush(() => n.set(3));
             return log;
         "#),
         // Cleanups read the signal when they run.

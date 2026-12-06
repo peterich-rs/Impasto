@@ -1427,7 +1427,6 @@ fn show_range_raw(
     for (_, value) in previous {
         let _owned = context.owned(value)?;
     }
-    // Blur handlers may reconcile this same range. They need the new edges.
     finish_fence(host, context, fence)
 }
 

@@ -556,8 +556,6 @@ impl Gpu {
         if self.is_lost() {
             return Err(Status::DeviceLost);
         }
-        // wgpu's std feature keeps error scopes per thread. Frame encoding
-        // can wait for warmers to finish their own validation scopes.
         let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let internal = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);

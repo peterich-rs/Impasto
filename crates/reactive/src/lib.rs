@@ -276,7 +276,6 @@ pub struct Graph<H: Host> {
     /// Computations to run in this round (`None`: not
     /// in a round).
     updates: Option<Vec<u32>>,
-    /// Effects waiting until the end of the round.
     effects: Option<Vec<u32>>,
     /// Queued memo updates waiting for the next [`flush`].
     pending_updates: Vec<(u32, u32)>,
@@ -884,7 +883,6 @@ impl<H: Host> Graph<H> {
         held
     }
 
-    /// Marks downstream observers pending.
     fn mark_downstream(&mut self, id: u32) {
         let mut stack = Vec::new();
         let (mut source, mut index) = (id, 0);
@@ -1110,10 +1108,6 @@ fn end_updates<H: Host>(h: H, init: bool, wait: bool) {
     }
 }
 
-/// Runs effects in a new round, whose
-/// end runs the effects that round queued, and so on: here that recursion
-/// is a loop (the same order), so an effect that keeps changing what it
-/// reads ends in the runaway error, not in a stack overflow.
 fn complete_updates<H: Host>(h: H, init: bool, wait: bool) {
     if !wait && !init {
         let graph = g(h);
@@ -1214,8 +1208,7 @@ fn count_run<H: Host>(h: H) -> bool {
     false
 }
 
-/// Runs user effects after render effects.
-fn run_effects<H: Host>(h: H, effects: &[u32]) {
+fn defer_remaining_effects<H: Host>(graph: &mut Graph<H>, effects: &[u32], user: bool, idx: usize) {
     let defer = |graph: &mut Graph<H>, e: u32| {
         if let Some(n) = graph.nodes.get(e as usize)
             && n.kind != Kind::Free
@@ -1224,38 +1217,67 @@ fn run_effects<H: Host>(h: H, effects: &[u32]) {
             graph.pending_effects.push((e, n.generation));
         }
     };
+    if !user {
+        for &earlier in &effects[..idx] {
+            if graph
+                .nodes
+                .get(earlier as usize)
+                .is_some_and(|n| n.kind == Kind::UserEffect)
+            {
+                defer(graph, earlier);
+            }
+        }
+        for &remaining in &effects[idx..] {
+            defer(graph, remaining);
+        }
+    } else {
+        for &remaining in &effects[idx..] {
+            if graph
+                .nodes
+                .get(remaining as usize)
+                .is_some_and(|n| n.kind == Kind::UserEffect)
+            {
+                defer(graph, remaining);
+            }
+        }
+    }
+}
+
+struct EffectsGuard<'a, H: Host> {
+    host: H,
+    effects: &'a [u32],
+    user: bool,
+    next_idx: usize,
+    complete: bool,
+}
+
+impl<H: Host> Drop for EffectsGuard<'_, H> {
+    fn drop(&mut self) {
+        if !self.complete {
+            defer_remaining_effects(g(self.host), self.effects, self.user, self.next_idx);
+        }
+    }
+}
+
+fn run_effects<H: Host>(h: H, effects: &[u32]) {
+    let mut guard = EffectsGuard {
+        host: h,
+        effects,
+        user: false,
+        next_idx: 0,
+        complete: false,
+    };
     let mut has_user = false;
     for user in [false, true] {
         if user && !has_user {
             break;
         }
+        guard.user = user;
+        guard.next_idx = 0;
         for (idx, &e) in effects.iter().enumerate() {
             if h.should_abort() {
-                let graph = g(h);
-                if !user {
-                    for &earlier in &effects[..idx] {
-                        if graph
-                            .nodes
-                            .get(earlier as usize)
-                            .is_some_and(|n| n.kind == Kind::UserEffect)
-                        {
-                            defer(graph, earlier);
-                        }
-                    }
-                    for &remaining in &effects[idx..] {
-                        defer(graph, remaining);
-                    }
-                } else {
-                    for &remaining in &effects[idx..] {
-                        if graph
-                            .nodes
-                            .get(remaining as usize)
-                            .is_some_and(|n| n.kind == Kind::UserEffect)
-                        {
-                            defer(graph, remaining);
-                        }
-                    }
-                }
+                defer_remaining_effects(g(h), effects, user, idx);
+                guard.complete = true;
                 return;
             }
             let kind = g(h).nodes[e as usize].kind;
@@ -1264,12 +1286,15 @@ fn run_effects<H: Host>(h: H, effects: &[u32]) {
             }
             if (kind == Kind::UserEffect) == user {
                 if !count_run(h) {
+                    guard.complete = true;
                     return;
                 }
+                guard.next_idx = idx + 1;
                 run_top(h, e);
             }
         }
     }
+    guard.complete = true;
 }
 
 /// Reports whether `root` directly or transitively depends on `target` through computation sources.
@@ -1301,7 +1326,6 @@ fn paint_depends_on<H: Host>(graph: &Graph<H>, root: u32, target: u32) -> bool {
     false
 }
 
-/// Updates the node after its stale owners.
 fn run_top<H: Host>(h: H, id: u32) {
     let graph = g(h);
     let node = &graph.nodes[id as usize];
@@ -1402,7 +1426,6 @@ fn run_top<H: Host>(h: H, id: u32) {
     }
 }
 
-/// Brings the stale memos `id` reads up to date.
 fn look_upstream<H: Host>(h: H, id: u32, ignore: u32) {
     let graph = g(h);
     graph.nodes[id as usize].state = CLEAN;
@@ -1462,7 +1485,6 @@ pub fn update_computation<H: Host>(h: H, id: u32) {
     run_computation(h, id, exec);
 }
 
-/// Runs a computation and commits its result if the run is still current.
 fn run_computation<H: Host>(h: H, id: u32, time: u64) {
     let (func, prev, generation) = {
         let n = &g(h).nodes[id as usize];
@@ -1710,7 +1732,6 @@ impl Cleaning {
     }
 }
 
-/// Unlinks a node's sources, disposes its companions and children, and runs its cleanups.
 fn clean_node<H: Host>(h: H, id: u32) {
     clean_tree(h, id, false);
 }
@@ -1721,8 +1742,6 @@ fn clean_tree<H: Host>(h: H, id: u32, disposing: bool) {
     loop {
         let graph = g(h);
         let id = frame.id;
-        // Companions are a detached snapshot. They still need disposing if one
-        // of their cleanups removes the original owner.
         if let Some((child, generation)) = frame.companions.pop() {
             if !graph.left(child, generation) && !graph.disposed(child) {
                 parents.push(frame);

@@ -1471,3 +1471,25 @@ fn repeated_nonconsecutive_reads_share_one_dependency_edge() {
     set(left, 3);
     assert_eq!(get(node), 8);
 }
+
+#[test]
+fn sibling_effect_survives_effect_panic() {
+    let source = signal(0);
+    let observed = Rc::new(Cell::new(0));
+    with_root(Test, || {
+        user_effect(move || {
+            if get(source) == 1 {
+                panic!("first effect failed");
+            }
+        });
+        let observed = Rc::clone(&observed);
+        user_effect(move || observed.set(get(source)));
+    });
+    set(source, 1);
+    assert!(std::panic::catch_unwind(|| flush(Test)).is_err());
+    flush(Test);
+    assert_eq!(observed.get(), 1);
+    set(source, 2);
+    flush(Test);
+    assert_eq!(observed.get(), 2);
+}

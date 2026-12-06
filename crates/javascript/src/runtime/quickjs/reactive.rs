@@ -918,7 +918,6 @@ fn make_memo(
     }
 }
 
-/// Resolves an optional JavaScript owner token to a current graph owner.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "the low 32 bits hold the node ID"
@@ -1026,7 +1025,6 @@ fn root_disposer(cx: *mut JsContext, id: u32, generation: u32) -> JsValue {
     unsafe { qjs::JS_NewCFunctionData(cx, Some(dispose_root), 0, 0, 2, data.as_mut_ptr()) }
 }
 
-/// Encodes the full slot ID and generation in a JavaScript BigInt.
 #[expect(
     unsafe_code,
     reason = "The context is live and ownership of the new value passes to the caller"

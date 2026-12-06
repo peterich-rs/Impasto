@@ -677,7 +677,6 @@ mod tests {
             let mut runtime = super::super::tests::runtime_with_pending_idle_gc();
             runtime.active_surface = active_surface;
             runtime.session = None;
-            // Simulate pending UI work to verify the abort never finishes the UI scheduler.
             let ui_token = runtime.scheduler.request().unwrap();
             assert!(runtime.scheduler.accept(ui_token));
             assert!(runtime.scheduler.request().is_none());

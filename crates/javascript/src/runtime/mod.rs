@@ -165,7 +165,6 @@ pub(crate) struct State {
     transport_clock: Option<TransportClock>,
     key: RuntimeKey,
     phase: Cell<Phase>,
-    // Public liveness handles can outlive an owner-thread handoff.
     closed: Arc<AtomicBool>,
     limits: RuntimeLimits,
     drive_policy: DrivePolicy,

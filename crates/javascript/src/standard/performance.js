@@ -12,7 +12,10 @@
             const item = timeline[i];
             if (item.entry.entryType === "mark" && item.entry.name === name) return item;
         }
-        throw new DOMException("The performance mark does not exist", "SyntaxError");
+        const DomError = DOMException ?? globalThis.DOMException;
+        throw DomError
+            ? new DomError("The performance mark does not exist", "SyntaxError")
+            : new TypeError("The performance mark does not exist");
     };
     const add = (name, entryType, start, end, detail) => {
         const entry = freeze({

@@ -65,7 +65,6 @@ struct Inner {
     pub(super) settings_frame: Cell<bool>,
     /// Copy or Cut text waiting for the platform clipboard.
     pub(super) clipboard: RefCell<Option<String>>,
-    /// Registered modules and their delivery hooks.
     pub(super) config: ModuleConfig,
     pub(super) paused: Cell<bool>,
     pub(super) fonts: RefCell<FontBook>,

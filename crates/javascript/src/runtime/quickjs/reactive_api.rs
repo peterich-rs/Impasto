@@ -211,7 +211,6 @@ impl RawRenderer<'_> {
         self.finish_unit(qjs::JS_UNDEFINED)
     }
 
-    #[allow(unsafe_code, reason = "releases the owned result of a reactive round")]
     fn finish_unit(&self, value: qjs::JSValue) -> Result<()> {
         self.release_result(reactive::finish(self.cx, value))
     }
