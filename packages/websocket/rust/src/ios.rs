@@ -764,4 +764,101 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn session_send_followed_by_close_delivers_message_and_emits_close() -> Result<(), String> {
+        use crate::NativeWebSocketEvent;
+        use crate::socket::{READY_CLOSED, SocketSession, SocketSlotTracker};
+        use impasto::CancelToken;
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| error.to_string())?;
+        let address = listener.local_addr().map_err(|error| error.to_string())?;
+        let server = thread::spawn(move || -> Result<(), String> {
+            let started = Instant::now();
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && started.elapsed() < Duration::from_secs(3) =>
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => return Err(error.to_string()),
+                }
+            };
+            stream
+                .set_nonblocking(false)
+                .map_err(|error| error.to_string())?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .map_err(|error| error.to_string())?;
+            let mut socket = tungstenite::accept(stream).map_err(|error| error.to_string())?;
+            let first = socket.read().map_err(|error| error.to_string())?;
+            assert_eq!(first.to_text().map_err(|error| error.to_string())?, "last");
+            let second = socket.read().map_err(|error| error.to_string())?;
+            let tungstenite::Message::Close(Some(frame)) = second else {
+                return Err(format!("expected close frame after send, got {second:?}"));
+            };
+            assert_eq!(u16::from(frame.code), 4001);
+            assert_eq!(frame.reason.as_str(), "bye");
+            Ok(())
+        });
+
+        let tracker = SocketSlotTracker::default();
+        let session = SocketSession::open(
+            format!("ws://{address}"),
+            Vec::new(),
+            WebSocketSettings::default(),
+            &tracker,
+            Some(Arc::new(WebSocket)),
+            None,
+        )?;
+        let (tx, rx) = mpsc::channel();
+        let client_session = Arc::clone(&session);
+        let client = thread::spawn(move || -> Result<Vec<NativeWebSocketEvent>, String> {
+            let mut events = Vec::new();
+            while let Ok(event) = rx.recv() {
+                let is_open = matches!(event, NativeWebSocketEvent::Open { .. });
+                events.push(event);
+                if is_open {
+                    client_session.send_text("last".to_owned())?;
+                    client_session.close(Some(4001), "bye".to_owned())?;
+                }
+            }
+            Ok(events)
+        });
+
+        let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+        let stream_res = runtime.block_on(session.start_stream_for_test(tx, CancelToken::new()));
+        let events = client
+            .join()
+            .map_err(|_| "WebSocket client helper panicked".to_owned())??;
+        let server_res = server
+            .join()
+            .map_err(|_| "WebSocket fixture panicked".to_owned())?;
+        stream_res?;
+        server_res?;
+        assert_eq!(session.ready_state(), READY_CLOSED);
+        assert_eq!(tracker.active_count(), 0);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    NativeWebSocketEvent::Open { protocol },
+                    NativeWebSocketEvent::Close {
+                        code: 4001,
+                        reason,
+                        clean: false,
+                    }
+                ] if protocol.is_empty() && reason == "bye"
+            ),
+            "unexpected session events: {events:?}"
+        );
+        Ok(())
+    }
 }

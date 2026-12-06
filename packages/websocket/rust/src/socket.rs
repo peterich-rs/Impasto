@@ -328,21 +328,24 @@ impl SocketSession {
             return Ok(());
         }
 
-        let queued = self
-            .tx
-            .try_send(QueuedCommand {
-                len: 0,
-                command: WebSocketCommand::Close {
-                    code,
-                    reason: reason.clone(),
-                },
-            })
-            .is_ok();
-        *self.pending_close.lock().unwrap_or_else(|p| p.into_inner()) = Some(CloseRequest {
-            code,
-            reason,
-            queued,
-        });
+        {
+            let mut pending = self.pending_close.lock().unwrap_or_else(|p| p.into_inner());
+            let queued = self
+                .tx
+                .try_send(QueuedCommand {
+                    len: 0,
+                    command: WebSocketCommand::Close {
+                        code,
+                        reason: reason.clone(),
+                    },
+                })
+                .is_ok();
+            *pending = Some(CloseRequest {
+                code,
+                reason,
+                queued,
+            });
+        }
         self.close_notify.notify_waiters();
         Ok(())
     }
@@ -968,7 +971,6 @@ async fn run_blocking_transport<S: BlockingEventSink>(
     let emit_sink_cancel = shared.sink_cancel.clone();
 
     let join = handle.spawn_blocking(move || {
-        let mut opened = false;
         let mut emitted_close = false;
         let outcome = {
             let mut record_sent = |text, bytes: &[u8]| {
@@ -992,8 +994,6 @@ async fn run_blocking_transport<S: BlockingEventSink>(
                         }
                         match &event {
                             WebSocketEvent::Open { protocol } => {
-                                *shared.protocol.lock().unwrap_or_else(|p| p.into_inner()) =
-                                    protocol.clone();
                                 if shared
                                     .ready_state
                                     .compare_exchange(
@@ -1006,7 +1006,8 @@ async fn run_blocking_transport<S: BlockingEventSink>(
                                 {
                                     return true;
                                 }
-                                opened = true;
+                                *shared.protocol.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    protocol.clone();
                             }
                             WebSocketEvent::Close { .. } => {
                                 emitted_close = true;
@@ -1042,7 +1043,7 @@ async fn run_blocking_transport<S: BlockingEventSink>(
                     let ev = WebSocketEvent::Close {
                         code: code.unwrap_or(1000),
                         reason,
-                        clean: opened,
+                        clean: false,
                     };
                     shared.record_event(devtools.as_deref(), &url, &ev);
                     let _ = sink.send_blocking_event(encode_event(ev));
@@ -1400,6 +1401,7 @@ mod tests {
             closer.await.expect("closer task");
         });
         assert_eq!(session.ready_state(), READY_CLOSED);
+        assert_eq!(session.protocol(), "");
         let events: Vec<_> = rx.try_iter().collect();
         assert!(
             matches!(
@@ -1464,6 +1466,86 @@ mod tests {
                     reason,
                     clean: false,
                 }] if reason == "before stream"
+            ),
+            "unexpected events: {events:?}"
+        );
+    }
+
+    #[test]
+    fn blocking_transport_local_close_after_open_emits_close_without_false_clean() {
+        struct LocalCloseTransport;
+
+        impl WebSocketTransport for LocalCloseTransport {
+            fn run(
+                &self,
+                _url: &str,
+                _protocols: &[String],
+                _settings: &WebSocketSettings,
+                commands: std_mpsc::Receiver<WebSocketCommand>,
+                _active: &dyn Fn() -> bool,
+                events: TransportEvents<'_>,
+            ) -> Result<(), String> {
+                assert!((events.emit)(WebSocketEvent::Open {
+                    protocol: "chat".to_owned(),
+                }));
+                match commands.recv_timeout(Duration::from_secs(2)) {
+                    Ok(WebSocketCommand::Close { code, reason }) => {
+                        assert_eq!(code, Some(4001));
+                        assert_eq!(reason, "bye");
+                        Ok(())
+                    }
+                    other => Err(format!("expected Close command, got {other:?}")),
+                }
+            }
+        }
+
+        let tracker = SocketSlotTracker::default();
+        let session = SocketSession::open(
+            "ws://127.0.0.1:9/chat".to_owned(),
+            Vec::new(),
+            WebSocketSettings::default(),
+            &tracker,
+            Some(Arc::new(LocalCloseTransport)),
+            None,
+        )
+        .expect("open session");
+        let (tx, rx) = std_mpsc::channel();
+        let client_session = Arc::clone(&session);
+        let client = std::thread::spawn(move || {
+            let mut events = Vec::new();
+            while let Ok(event) = rx.recv() {
+                let is_open = matches!(event, NativeWebSocketEvent::Open { .. });
+                events.push(event);
+                if is_open {
+                    client_session
+                        .close(Some(4001), "bye".to_owned())
+                        .expect("close open session");
+                }
+            }
+            events
+        });
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            session
+                .start_stream_for_test(tx, CancelToken::new())
+                .await
+                .expect("stream completes");
+        });
+        let events = client.join().expect("client thread");
+        assert_eq!(session.protocol(), "chat");
+        assert_eq!(session.ready_state(), READY_CLOSED);
+        assert_eq!(tracker.active_count(), 0);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    NativeWebSocketEvent::Open { protocol },
+                    NativeWebSocketEvent::Close {
+                        code: 4001,
+                        reason,
+                        clean: false,
+                    }
+                ] if protocol == "chat" && reason == "bye"
             ),
             "unexpected events: {events:?}"
         );
