@@ -6,7 +6,8 @@ use swash::{FontRef, tag_from_bytes};
 
 pub(super) const ASCII_START: u8 = b' ';
 pub(super) const ELLIPSIS: u8 = 0x7f;
-pub(super) const GLYPHS: usize = (ELLIPSIS - ASCII_START + 1) as usize;
+pub(super) const FI: u8 = ELLIPSIS + 1;
+pub(super) const GLYPHS: usize = (FI - ASCII_START + 1) as usize;
 
 const ROBOTO: &[u8] = include_bytes!("../../../../embedder/android/assets/fonts/Sans.ttf");
 
@@ -34,6 +35,7 @@ impl Roboto {
                 .ok()
                 .map_or('…', |index| match index + ASCII_START {
                     ELLIPSIS => '…',
+                    FI => 'ﬁ',
                     ascii => char::from(ascii),
                 });
             charmap.map(ch)

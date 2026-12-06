@@ -11,6 +11,7 @@
 //! styles. Line boxes, carets, and glyphs all come from the visible layout.
 
 use std::cell::OnceCell;
+use std::hash::BuildHasher;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use engine::scene::{TextAlign, TextOverflow, TextStyle};
@@ -24,7 +25,7 @@ use parley::{
     StyleProperty, TextWrapMode,
 };
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::cache::BudgetCache;
 use crate::fonts::{FontLibrary, ShapeStats};
@@ -42,6 +43,7 @@ type SpanBrush = Option<u32>;
 const SHAPE_CAP: usize = 2048;
 const SHAPE_BYTES: usize = 12 * 1024 * 1024;
 const FROZEN_BYTES: usize = 16 * 1024 * 1024;
+const ASCII_FROZEN_BYTES: usize = 2 * 1024 * 1024;
 const CANVAS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CACHEABLE_TEXT: usize = 4096;
 const CANVAS_SHAPE_CAP: usize = 1024;
@@ -136,6 +138,25 @@ struct FrozenKey {
     width: u32,
 }
 
+struct FrozenAscii {
+    revision: u64,
+    text: Arc<str>,
+    style: Arc<TextStyle>,
+    font_size: u32,
+    width: u32,
+    metrics: Arc<ParagraphMetrics>,
+}
+
+impl FrozenAscii {
+    fn matches(&self, revision: u64, key: &MetricsKey) -> bool {
+        self.revision == revision
+            && self.width == key.max_width
+            && self.font_size == key.font_size
+            && (Arc::ptr_eq(&self.style, &key.style) || self.style == key.style)
+            && (Arc::ptr_eq(&self.text, &key.text) || self.text == key.text)
+    }
+}
+
 fn estimate_shape_bytes(text: &str, spans: &[SpanMetrics]) -> usize {
     // Parley layouts also retain runs, clusters and font handles.
     512 + text.len() * 96 + spans.len() * 192
@@ -148,8 +169,10 @@ pub struct ParleyShaper {
     fonts: FontContext,
     shapes: BudgetCache<ShapeId, Arc<Mutex<ShapedText>>>,
     frozen_shapes: BudgetCache<FrozenKey, Arc<ParagraphMetrics>>,
+    frozen_ascii: BudgetCache<u64, FrozenAscii>,
     mark_widths: FxHashMap<MarkKey, f32>,
     ascii_faces: FxHashMap<FaceKey, Option<Arc<AsciiFaceCache>>>,
+    last_ascii_face: Option<(FaceKey, Option<Arc<AsciiFaceCache>>)>,
     #[cfg(test)]
     force_parley: bool,
     canvas_shapes: BudgetCache<CanvasShapeKey, CanvasTextLayout>,
@@ -173,8 +196,10 @@ impl ParleyShaper {
             fonts: FontContext::new(),
             shapes: BudgetCache::new(SHAPE_CAP, SHAPE_BYTES),
             frozen_shapes: BudgetCache::new(SHAPE_CAP, FROZEN_BYTES),
+            frozen_ascii: BudgetCache::new(SHAPE_CAP, ASCII_FROZEN_BYTES),
             mark_widths: FxHashMap::default(),
             ascii_faces: FxHashMap::default(),
+            last_ascii_face: None,
             #[cfg(test)]
             force_parley: false,
             canvas_shapes: BudgetCache::new(CANVAS_SHAPE_CAP, CANVAS_BYTES),
@@ -197,9 +222,11 @@ impl ParleyShaper {
     pub fn trim(&mut self) {
         self.shapes.clear();
         self.frozen_shapes.clear();
+        self.frozen_ascii.clear();
         self.canvas_shapes.clear();
         self.mark_widths.clear();
         self.ascii_faces.clear();
+        self.last_ascii_face = None;
     }
 
     /// Registers a face under `family`. Returns `false` when the bytes are
@@ -209,8 +236,11 @@ impl ParleyShaper {
             Ok(_) => {
                 self.mark_widths.clear();
                 self.ascii_faces.clear();
-                let invalidated =
-                    self.shapes.clear() + self.frozen_shapes.clear() + self.canvas_shapes.clear();
+                self.last_ascii_face = None;
+                let invalidated = self.shapes.clear()
+                    + self.frozen_shapes.clear()
+                    + self.frozen_ascii.clear()
+                    + self.canvas_shapes.clear();
                 self.stats.registration_invalidated = self
                     .stats
                     .registration_invalidated
@@ -236,10 +266,29 @@ impl ParleyShaper {
         if !fast_ascii::eligible(key) {
             return None;
         }
-        let face_key = FaceKey::new(self.library.revision(), key);
-        if let Some(face) = self.ascii_faces.get(&face_key) {
-            return face.as_ref().map(Arc::clone);
+        let revision = self.library.revision();
+        if let Some((last, face)) = &self.last_ascii_face
+            && last.matches(revision, key)
+        {
+            return face.clone();
         }
+        let face_key = FaceKey::new(revision, key);
+        let face = if let Some(face) = self.ascii_faces.get(&face_key) {
+            face.clone()
+        } else {
+            let face = self.calibrate_ascii_face(key);
+            if self.ascii_faces.len() == 64 {
+                self.ascii_faces.clear();
+            }
+            self.ascii_faces
+                .insert(FaceKey::new(revision, key), face.clone());
+            face
+        };
+        self.last_ascii_face = Some((face_key, face.clone()));
+        face
+    }
+
+    fn calibrate_ascii_face(&mut self, key: &MetricsKey) -> Option<Arc<AsciiFaceCache>> {
         let family = key.style.family.as_deref().unwrap_or("Sans").trim();
         let family = if family.is_empty() { "Sans" } else { family };
         let mut parsed = FontFamilyName::parse_css_list(family);
@@ -248,24 +297,80 @@ impl ParleyShaper {
         {
             return None;
         }
-        let style = TextStyle {
-            family: key.style.family.clone(),
-            weight: key.style.weight,
-            slant: key.style.slant,
-            ..TextStyle::default()
+        let candidate = {
+            let mut query = self.fonts.collection.query(&mut self.fonts.source_cache);
+            query.set_families([fontique::QueryFamily::Named(family)]);
+            query.set_attributes(fontique::Attributes {
+                weight: font_weight(&key.style),
+                style: font_style(&key.style),
+                ..fontique::Attributes::default()
+            });
+            query.first_available_font()?
         };
-        let mut probe = self.shape("Ag ", &style, &[], &[], f32::from_bits(key.font_size));
-        probe.break_all_lines(None);
-        let face = AsciiFaceCache::calibrate(&probe, &self.library, family);
-        if face.is_some() {
-            self.stats.note_shape(false);
+        let data = parley::FontData {
+            data: candidate.blob,
+            index: candidate.index,
+        };
+        if !self.library.is_registered_face(&data, family) {
+            return None;
         }
-        if self.ascii_faces.len() == 64 {
-            self.ascii_faces.clear();
+        let face = AsciiFaceCache::new(
+            &data,
+            self.library.resolve(&data),
+            candidate.synthesis,
+            f32::from_bits(key.font_size),
+            |size| {
+                let style = TextStyle {
+                    family: key.style.family.clone(),
+                    weight: key.style.weight,
+                    slant: key.style.slant,
+                    ..TextStyle::default()
+                };
+                let mut probe = self.shape(fast_ascii::CALIBRATION_TEXT, &style, &[], &[], size);
+                probe.break_all_lines(None);
+                probe
+            },
+        )?;
+        self.stats.note_shape(false);
+        Some(face)
+    }
+
+    fn ascii_metrics(&mut self, key: &MetricsKey) -> Option<Arc<ParagraphMetrics>> {
+        let revision = self.library.revision();
+        let face = self.ascii_face(key)?;
+        let hash = FxBuildHasher.hash_one((
+            revision,
+            &key.text,
+            &key.style,
+            key.font_size,
+            key.max_width,
+        ));
+        if let Some(entry) = self.frozen_ascii.get(&hash)
+            && entry.matches(revision, key)
+        {
+            self.stats.note_shape(true);
+            self.stats.note_freeze(true);
+            return Some(Arc::clone(&entry.metrics));
         }
-        self.ascii_faces
-            .insert(face_key, face.as_ref().map(Arc::clone));
-        face
+        let metrics = AsciiParagraph::new(key, &face)?.metrics();
+        self.note_text_size(key.text.len());
+        self.stats.note_shape(true);
+        self.stats.note_freeze(false);
+        let evicted = self.frozen_ascii.insert(
+            hash,
+            FrozenAscii {
+                revision,
+                text: Arc::clone(&key.text),
+                style: Arc::clone(&key.style),
+                font_size: key.font_size,
+                width: key.max_width,
+                metrics: Arc::clone(&metrics),
+            },
+            // Per-byte glyph storage and per-line boxes, runs, and decorations.
+            512 + key.text.len() * 16 + metrics.lines.len() * 192,
+        );
+        self.stats.evicted = self.stats.evicted.saturating_add(evicted);
+        Some(metrics)
     }
 
     /// Retrieves or builds the width-independent layout.
@@ -326,13 +431,8 @@ impl ParleyShaper {
         });
         builder.push_default(StyleProperty::FontFamily(font_families(family)));
         builder.push_default(StyleProperty::FontSize(font_size));
-        builder.push_default(StyleProperty::FontWeight(FontWeight::new(f32::from(
-            style.weight,
-        ))));
-        builder.push_default(StyleProperty::FontStyle(match style.slant {
-            engine::scene::FontSlant::Normal => FontStyle::Normal,
-            engine::scene::FontSlant::Italic => FontStyle::Italic,
-        }));
+        builder.push_default(StyleProperty::FontWeight(font_weight(style)));
+        builder.push_default(StyleProperty::FontStyle(font_style(style)));
         builder.push_default(StyleProperty::LineHeight(
             if style.height.is_finite() && style.height > 0.0 {
                 LineHeight::FontSizeRelative(style.height)
@@ -557,6 +657,17 @@ fn shape_id(library: &FontLibrary, key: &MetricsKey) -> ShapeId {
         spans: Arc::clone(&key.spans),
         font_size: key.font_size,
         inline_boxes: Arc::clone(&key.inline_boxes),
+    }
+}
+
+fn font_weight(style: &TextStyle) -> FontWeight {
+    FontWeight::new(f32::from(style.weight))
+}
+
+fn font_style(style: &TextStyle) -> FontStyle {
+    match style.slant {
+        engine::scene::FontSlant::Normal => FontStyle::Normal,
+        engine::scene::FontSlant::Italic => FontStyle::Italic,
     }
 }
 
@@ -792,6 +903,9 @@ impl Shaper for ParleyShaper {
         if collapsed(key) {
             return Arc::new(empty_metrics(&key.style, f32::from_bits(key.font_size)));
         }
+        if let Some(metrics) = self.ascii_metrics(key) {
+            return metrics;
+        }
         let cache_key = FrozenKey {
             shape: shape_id(&self.library, key),
             width: key.max_width,
@@ -802,17 +916,9 @@ impl Shaper for ParleyShaper {
             return Arc::clone(metrics);
         }
         self.stats.note_freeze(false);
-        let metrics = if let Some(face) = self.ascii_face(key)
-            && let Some(paragraph) = AsciiParagraph::new(key, &face)
-        {
-            self.note_text_size(key.text.len());
-            self.stats.note_shape(true);
-            paragraph.metrics()
-        } else {
-            let (shaped, hit) = self.shaped(&cache_key.shape);
-            self.stats.note_shape(hit);
-            self.freeze_slow(key, &shaped)
-        };
+        let (shaped, hit) = self.shaped(&cache_key.shape);
+        self.stats.note_shape(hit);
+        let metrics = self.freeze_slow(key, &shaped);
         self.cache_frozen(
             cache_key,
             &metrics,
@@ -1153,6 +1259,8 @@ mod tests {
         let wide = key("Hot label", 14.0, 150.0, TextStyle::default());
         let first = shaper.metrics(&narrow);
         let second = shaper.metrics(&wide);
+        let ligature = key("office", 14.0, 150.0, TextStyle::default());
+        let fallback = shaper.metrics(&ligature);
         for index in 0..=super::SHAPE_CAP {
             shaper.metrics(&key(
                 &format!("Cold label {index}"),
@@ -1163,6 +1271,7 @@ mod tests {
             assert!(Arc::ptr_eq(&first, &shaper.metrics(&narrow)));
             assert!(Arc::ptr_eq(&second, &shaper.metrics(&wide)));
         }
+        assert!(Arc::ptr_eq(&fallback, &shaper.metrics(&ligature)));
         let stats = shaper.take_shape_stats();
         assert!(stats.evicted > 0);
         assert!(stats.paint_hit > stats.paint_miss);
