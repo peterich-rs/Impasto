@@ -846,6 +846,7 @@ fn repeating_an_invalid_list_estimate_does_not_request_more_frames() -> Result<(
     Ok(())
 }
 
+#[cfg(feature = "js")]
 #[test]
 fn overlapping_cells_paint_and_hit_in_logical_order_after_range_removal() -> Result<(), crate::Error>
 {

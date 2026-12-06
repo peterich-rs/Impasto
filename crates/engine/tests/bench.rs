@@ -898,3 +898,160 @@ fn bench_dom_counts() {
         }
     }
 }
+
+#[test]
+#[ignore]
+fn bench_layout_core() {
+    use engine::text::SINGLE_LINE_MAX;
+    use engine::tree::Tree;
+
+    fn build_flex_1000(
+        tick: usize,
+    ) -> (
+        Tree,
+        engine::NodeId,
+        engine::NodeId,
+        engine::NodeId,
+        Vec<engine::NodeId>,
+    ) {
+        let mut tree = Tree::new(MonoShaper::default());
+        tree.set_viewport(0.0, 0.0, 1280.0, 800.0)
+            .expect("viewport");
+        let root = tree.column(6.0).expect("root");
+        let mut sample_leaf = root;
+        let mut sample_badge = root;
+        let mut row_nodes = Vec::with_capacity(200);
+        for index in 0..200 {
+            let row = tree.row(8.0).expect("row");
+            tree.set_class_str(row, "px-3 py-2 bg-[#1e293b]")
+                .expect("row class");
+            let icon = tree.sized(24.0, 24.0).expect("icon");
+            let body = tree.column(2.0).expect("body");
+            tree.set_grow(body, 1.0).expect("grow");
+            let title = tree
+                .text(
+                    format!("Card Item #{index} · {tick}"),
+                    14.0,
+                    [255, 255, 255, 255],
+                )
+                .expect("title");
+            let subtitle = tree
+                .text(
+                    format!("Metrics payload status={}", index % 7),
+                    12.0,
+                    [160, 174, 192, 255],
+                )
+                .expect("subtitle");
+            let badge = tree.sized(56.0, 22.0).expect("badge");
+            tree.add_child(body, title).expect("title child");
+            tree.add_child(body, subtitle).expect("subtitle child");
+            tree.add_child(row, icon).expect("icon child");
+            tree.add_child(row, body).expect("body child");
+            tree.add_child(row, badge).expect("badge child");
+            tree.add_child(root, row).expect("row child");
+            row_nodes.push(row);
+            if index == 100 {
+                sample_leaf = title;
+                sample_badge = badge;
+            }
+        }
+        black_box(SINGLE_LINE_MAX);
+        (tree, root, sample_leaf, sample_badge, row_nodes)
+    }
+
+    let rounds = 9_usize;
+    let mut build_samples = Vec::with_capacity(rounds);
+    let mut cold_layout_samples = Vec::with_capacity(rounds);
+    for round in 0..rounds {
+        let build_started = Instant::now();
+        let (mut tree, _root, sample_leaf, _, _) = build_flex_1000(round);
+        let build_elapsed = build_started.elapsed();
+
+        let layout_started = Instant::now();
+        tree.flush_styles().expect("flush");
+        tree.layout().expect("layout");
+        let layout_elapsed = layout_started.elapsed();
+
+        let rect = tree.rect(sample_leaf).expect("sample rect");
+        assert!(rect.w > 0.0 && rect.h > 0.0 && rect.y > 0.0);
+        if round > 0 {
+            build_samples.push(build_elapsed);
+            cold_layout_samples.push(layout_elapsed);
+        }
+    }
+
+    let (mut tree, _root, sample_leaf, sample_badge, rows) = build_flex_1000(0);
+    tree.flush_styles().expect("flush");
+    tree.layout().expect("layout");
+
+    let mut incr_1node_samples = Vec::with_capacity(rounds);
+    for round in 0..rounds {
+        tree.set_text(
+            sample_leaf,
+            format!("Updated Item #100 · value={}", 1000 + round),
+        )
+        .expect("set_text");
+        let started = Instant::now();
+        tree.flush_styles().expect("flush");
+        tree.layout().expect("layout");
+        let elapsed = started.elapsed();
+        let rect = tree.rect(sample_leaf).expect("sample rect");
+        assert!(rect.w > 0.0 && rect.h > 0.0);
+        if round > 0 {
+            incr_1node_samples.push(elapsed);
+        }
+    }
+
+    let mut incr_resize_1node_samples = Vec::with_capacity(rounds);
+    for round in 0..rounds {
+        let h = if round % 2 == 0 { 22.0 } else { 34.0 };
+        tree.set_size(sample_badge, 56.0, h).expect("set_size");
+        let started = Instant::now();
+        tree.flush_styles().expect("flush");
+        tree.layout().expect("layout");
+        let elapsed = started.elapsed();
+        let rect = tree.rect(rows[199]).expect("last row rect");
+        assert!(rect.w > 0.0 && rect.y > 0.0);
+        if round > 0 {
+            incr_resize_1node_samples.push(elapsed);
+        }
+    }
+
+    let mut incr_200_styles_samples = Vec::with_capacity(rounds);
+    for round in 0..rounds {
+        let cls = if round % 2 == 0 {
+            "px-4 py-3 bg-[#0f172a]"
+        } else {
+            "px-3 py-2 bg-[#1e293b]"
+        };
+        let started = Instant::now();
+        for &row in &rows {
+            tree.set_class_str(row, cls).expect("set_class_str");
+        }
+        tree.flush_styles().expect("flush");
+        tree.layout().expect("layout");
+        let elapsed = started.elapsed();
+        let rect = tree.rect(rows[199]).expect("last row rect");
+        assert!(rect.w > 0.0 && rect.y > 0.0);
+        if round > 0 {
+            incr_200_styles_samples.push(elapsed);
+        }
+    }
+
+    for (label, mut samples) in [
+        ("build_1000_flex", build_samples),
+        ("layout_cold_1000_flex", cold_layout_samples),
+        ("layout_incr_1node_1000", incr_1node_samples),
+        ("layout_incr_resize_1node_1000", incr_resize_1node_samples),
+        ("layout_incr_200_styles", incr_200_styles_samples),
+    ] {
+        samples.sort_unstable();
+        let min_ns = samples[0].as_nanos();
+        let med_ns = samples[samples.len() / 2].as_nanos();
+        let max_ns = samples[samples.len() - 1].as_nanos();
+        println!(
+            "IMPASTO_BENCH_JSON {{\"suite\":\"layout\",\"case\":\"{label}\",\"rounds\":{},\"min_ns\":{min_ns},\"median_ns\":{med_ns},\"max_ns\":{max_ns}}}",
+            samples.len()
+        );
+    }
+}

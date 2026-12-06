@@ -89,10 +89,12 @@ bench-test:
 
 bench-rust:
     cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p engine --features js --test bench -- --ignored --nocapture --test-threads=1
-    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p engine --lib bench_list_rebuild_offsets -- --ignored --nocapture
+    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p engine --features js --lib bench_list_rebuild_offsets -- --ignored --nocapture
     cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p reactive bench_reactive_updates -- --ignored --nocapture
     cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p style --test bench -- --ignored --nocapture
     cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p style --lib bench_gradient_oklab -- --ignored --nocapture
+    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p javascript --test bench -- --ignored --nocapture --test-threads=1
+    IMPASTO_TEST_GPU=1 cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p raster --test bench -- --ignored --nocapture --test-threads=1
 
 [positional-arguments]
 bench-jank *args:

@@ -33,5 +33,9 @@ required-features = ["runtime"]
 name = "reactive_gc"
 required-features = ["runtime"]
 
+[[test]]
+name = "bench"
+required-features = ["runtime"]
+
 [lints]
 workspace = true
