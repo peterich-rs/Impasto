@@ -77,6 +77,7 @@ impl Rasterizer {
         let mut context = CompileContext {
             gpu: &device.gpu,
             device_generation: device.generation,
+            fonts: &self.fonts,
             textures: &mut textures,
             resolve: &mut resolve,
             point_scale,
@@ -379,13 +380,14 @@ impl Rasterizer {
             {
                 return Ok(None);
             }
-            let compiled = compiler::prepare(picture, before.scale, pool, &mut |source| {
-                device
-                    .textures
-                    .get(source)
-                    .map_or(crate::textures::Load::Failed, crate::GpuImage::load)
-            })?
-            .install(&device.gpu, device.generation, true)?;
+            let compiled =
+                compiler::prepare(picture, &self.fonts, before.scale, pool, &mut |source| {
+                    device
+                        .textures
+                        .get(source)
+                        .map_or(crate::textures::Load::Failed, crate::GpuImage::load)
+                })?
+                .install(&device.gpu, device.generation, true)?;
             if let Some(mesh) = compiled
                 .mesh_buffer
                 .get()
@@ -512,6 +514,7 @@ fn prepare_pictures(
                     });
                 (!cached).then_some((picture.as_ref(), scale))
             }),
+            context.fonts,
             |source| context.textures.get(source).map(crate::GpuImage::load),
         )
     } else {

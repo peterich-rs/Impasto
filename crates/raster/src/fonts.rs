@@ -13,12 +13,136 @@ use parley::FontContext;
 use crate::status::Status;
 use engine::scene::FontFaceId;
 
+/// Conservative per-em glyph ink bounds in y-down scene space relative to the baseline origin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FaceInkExtent {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl FaceInkExtent {
+    pub(crate) fn from_font(bytes: &[u8], index: u32) -> Option<Self> {
+        let index = usize::try_from(index).ok()?;
+        let font = swash::FontRef::from_index(bytes, index)?;
+        if font.table(swash::tag_from_bytes(b"fvar")).is_some()
+            || font.table(swash::tag_from_bytes(b"COLR")).is_some()
+            || font.color_strikes().next().is_some()
+            || font.alpha_strikes().next().is_some()
+        {
+            return None;
+        }
+        let head = font.table(swash::tag_from_bytes(b"head"))?;
+        if head.len() < 54 {
+            return None;
+        }
+        let upem = u16::from_be_bytes([head[18], head[19]]);
+        if upem == 0 {
+            return None;
+        }
+        let mut x_min = i16::from_be_bytes([head[36], head[37]]);
+        let mut y_min = i16::from_be_bytes([head[38], head[39]]);
+        let mut x_max = i16::from_be_bytes([head[40], head[41]]);
+        let mut y_max = i16::from_be_bytes([head[42], head[43]]);
+        let loca_fmt = i16::from_be_bytes([head[50], head[51]]);
+
+        let glyf = font.table(swash::tag_from_bytes(b"glyf"))?;
+        let loca = font.table(swash::tag_from_bytes(b"loca"))?;
+        let mut union_glyph = |start: usize, end: usize| -> Option<()> {
+            if end < start || end > glyf.len() {
+                return None;
+            }
+            if end == start {
+                return Some(());
+            }
+            if end - start < 10 {
+                return None;
+            }
+            let record = &glyf[start..end];
+            x_min = x_min.min(i16::from_be_bytes([record[2], record[3]]));
+            y_min = y_min.min(i16::from_be_bytes([record[4], record[5]]));
+            x_max = x_max.max(i16::from_be_bytes([record[6], record[7]]));
+            y_max = y_max.max(i16::from_be_bytes([record[8], record[9]]));
+            Some(())
+        };
+        match loca_fmt {
+            0 => {
+                if loca.len() < 4 || !loca.len().is_multiple_of(2) {
+                    return None;
+                }
+                for pair in loca.windows(4).step_by(2) {
+                    let start = usize::from(u16::from_be_bytes([pair[0], pair[1]])) * 2;
+                    let end = usize::from(u16::from_be_bytes([pair[2], pair[3]])) * 2;
+                    union_glyph(start, end)?;
+                }
+            }
+            1 => {
+                if loca.len() < 8 || !loca.len().is_multiple_of(4) {
+                    return None;
+                }
+                for pair in loca.windows(8).step_by(4) {
+                    let start =
+                        usize::try_from(u32::from_be_bytes([pair[0], pair[1], pair[2], pair[3]]))
+                            .ok()?;
+                    let end =
+                        usize::try_from(u32::from_be_bytes([pair[4], pair[5], pair[6], pair[7]]))
+                            .ok()?;
+                    union_glyph(start, end)?;
+                }
+            }
+            _ => return None,
+        }
+        let inv = 1.0 / f32::from(upem);
+        Some(Self {
+            left: (f32::from(x_min) * inv).min(0.0),
+            top: (-f32::from(y_max) * inv).min(0.0),
+            right: (f32::from(x_max) * inv).max(0.0),
+            bottom: (-f32::from(y_min) * inv).max(0.0),
+        })
+    }
+
+    pub(crate) fn expand_glyph(
+        self,
+        x: f32,
+        y: f32,
+        size: f32,
+        embolden: bool,
+        skew: Option<f32>,
+    ) -> crate::compiler::PictureBounds {
+        if !size.is_finite() {
+            return crate::compiler::PictureBounds::Unbounded;
+        }
+        if size <= 0.0 {
+            return crate::compiler::PictureBounds::Empty;
+        }
+        let bold = if embolden { size / 24.0 + 0.5 } else { 0.5 };
+        let skew_pad = skew.map_or(0.0, |deg| {
+            let tan = deg.to_radians().tan();
+            if tan.is_finite() {
+                tan.abs() * (self.bottom - self.top).max(0.0) * size
+            } else {
+                f32::INFINITY
+            }
+        });
+        let pad_x = bold + skew_pad + 1.5;
+        let pad_y = bold + 1.5;
+        crate::compiler::PictureBounds::rect([
+            x + self.left * size - pad_x,
+            y + self.top * size - pad_y,
+            (self.right - self.left) * size + 2.0 * pad_x,
+            (self.bottom - self.top) * size + 2.0 * pad_y,
+        ])
+    }
+}
+
 /// One face file the library keeps readable.
 struct Face {
     /// Holds the mapped or copied file. Fontique hands out `Blob` handles
     /// for the same data; keeping one alive keeps the address stable.
     bytes: Blob<u8>,
     index: u32,
+    ink: Option<Option<FaceInkExtent>>,
     /// Set while a scene, a compiled picture, or a pending frame still
     /// names this face.
     live: Weak<FontFaceId>,
@@ -99,6 +223,22 @@ impl FontLibrary {
         let library = self.lock();
         let face = library.faces.get(id)?;
         Some((face.bytes.clone(), face.index))
+    }
+
+    pub(crate) fn face_ink_extent(&self, id: &FontFaceId) -> Option<FaceInkExtent> {
+        let (bytes, index) = {
+            let library = self.lock();
+            let face = library.faces.get(id)?;
+            if let Some(cached) = face.ink {
+                return cached;
+            }
+            (face.bytes.clone(), face.index)
+        };
+        let computed = FaceInkExtent::from_font(bytes.data(), index);
+        if let Some(face) = self.lock().faces.get_mut(id) {
+            face.ink = Some(computed);
+        }
+        computed
     }
 
     /// True while the library still holds bytes for `id`.
@@ -253,6 +393,7 @@ impl Library {
             Face {
                 bytes,
                 index,
+                ink: None,
                 live: Arc::downgrade(&id),
                 retained: family.map(|_| Arc::clone(&id)),
                 family: family.map(str::to_owned),
@@ -431,5 +572,23 @@ mod tests {
             .map(|id| library.with_face(id, |_, index| index).expect("face"))
             .collect();
         assert!(indexes.windows(2).any(|pair| pair[0] != pair[1]));
+    }
+
+    #[test]
+    fn face_ink_extent_reads_bundled_roboto_bounds() {
+        let library = FontLibrary::new();
+        let mut context = FontContext::new();
+        let ids = library
+            .register(&mut context, Arc::from(crate::tests::ROBOTO), "Sans")
+            .expect("Roboto registers");
+        let extent = library
+            .face_ink_extent(&ids[0])
+            .expect("bundled Roboto is static TrueType");
+        assert!(
+            extent.right > 2.0,
+            "expected Roboto right > 2.0, got {extent:?}"
+        );
+        assert!(extent.left < 0.0 && extent.top < 0.0 && extent.bottom > 0.0);
+        assert_eq!(library.face_ink_extent(&ids[0]), Some(extent));
     }
 }

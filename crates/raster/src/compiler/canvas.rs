@@ -490,7 +490,8 @@ impl Compiler<'_> {
                 } else {
                     (text.x, text.y)
                 };
-                append_glyphs(&mut glyphs, run, x, y, &paint);
+                let ink_extent = self.face_ink_extent(&run.face, &run.normalized_coords);
+                append_glyphs(&mut glyphs, run, x, y, &paint, ink_extent);
             }
             if !glyphs.is_empty() {
                 self.push_draw(Draw::Glyphs(super::GlyphRun::new(glyphs)));

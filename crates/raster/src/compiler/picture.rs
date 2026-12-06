@@ -25,6 +25,7 @@ pub(super) fn next_geometry_id() -> u64 {
 pub struct CompileContext<'a, 'store, 'pixels> {
     pub gpu: &'a Gpu,
     pub device_generation: u64,
+    pub fonts: &'a crate::FontLibrary,
     pub resolve: &'a mut dyn FnMut(&str) -> Option<crate::ImagePixels<'pixels>>,
     pub textures: &'a mut crate::textures::TextureTransaction<'store>,
     pub point_scale: f32,
@@ -37,9 +38,13 @@ pub fn compile(
     context: &mut CompileContext<'_, '_, '_>,
     pool: Option<&rayon::ThreadPool>,
 ) -> Result<CompiledPicture, Status> {
-    let prepared = prepare(picture, context.point_scale, pool, &mut |source| {
-        context.textures.load(context.gpu, source, context.resolve)
-    })?;
+    let prepared = prepare(
+        picture,
+        context.fonts,
+        context.point_scale,
+        pool,
+        &mut |source| context.textures.load(context.gpu, source, context.resolve),
+    )?;
     prepared.install(context.gpu, context.device_generation, context.stream_mesh)
 }
 
@@ -85,12 +90,15 @@ impl PreparedPicture {
 
 pub fn prepare(
     picture: &Picture,
+    fonts: &crate::FontLibrary,
     point_scale: f32,
     pool: Option<&rayon::ThreadPool>,
     load: &mut dyn FnMut(&Arc<str>) -> Load,
 ) -> Result<PreparedPicture, Status> {
     let origin = picture.origin;
     let mut compiler = Compiler {
+        fonts,
+        face_extents: rustc_hash::FxHashMap::default(),
         load,
         pool,
         point_scale,

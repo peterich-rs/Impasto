@@ -2146,7 +2146,7 @@ fn translucent_gradients_preserve_base_fill_across_zero_and_positive_radius() {
     );
 }
 
-fn wide_glyph_ttf() -> Vec<u8> {
+fn wide_glyph_ttf(head_xmax: i16) -> Vec<u8> {
     fn be16(buf: &mut Vec<u8>, v: u16) {
         buf.extend_from_slice(&v.to_be_bytes());
     }
@@ -2176,7 +2176,7 @@ fn wide_glyph_ttf() -> Vec<u8> {
     head.extend_from_slice(&[0u8; 16]);
     be16i(&mut head, 0);
     be16i(&mut head, 0);
-    be16i(&mut head, 3500);
+    be16i(&mut head, head_xmax);
     be16i(&mut head, 800);
     be16(&mut head, 0);
     be16(&mut head, 8);
@@ -2369,44 +2369,46 @@ fn wide_glyph_ttf() -> Vec<u8> {
 
 #[test]
 fn wide_glyph_survives_horizontal_clip() {
-    let fonts = FontLibrary::new();
-    let mut shaper = ParleyShaper::new(fonts.clone());
-    assert!(shaper.register("Sans", &wide_glyph_ttf()));
-    let key = metrics_key(
-        Arc::from("A"),
-        Arc::new(TextStyle::default()),
-        &[],
-        20.0,
-        100.0,
-    );
-    let text = Command::Text {
-        x: 0.0,
-        y: 0.0,
-        shaped: shaper.metrics(&key).shaped.clone(),
-        color: [0, 0, 255, 255],
-        span_paints: Arc::from([]),
-    };
-    let Some(mut raster) = headless(fonts) else {
-        return;
-    };
     let size = PixelSize::new(100, 40);
     let marker = rect([58.0, 0.0, 1.0, 1.0], [255, 0, 0, 255]);
-    let unclipped = capture(&mut raster, 1, vec![marker.clone(), text.clone()], size);
-    let clipped = capture(
-        &mut raster,
-        2,
-        vec![
-            rounded([50.0, 0.0, 20.0, 40.0], 0.0),
-            marker,
-            text,
-            Command::Pop,
-        ],
-        size,
-    );
-    assert_eq!(pixel(&unclipped, 100, 55, 12), [0, 0, 255, 255]);
-    assert_eq!(
-        pixel(&clipped, 100, 55, 12),
-        [0, 0, 255, 255],
-        "wide glyph ink inside clip must survive"
-    );
+    for head_xmax in [3500, 1000] {
+        let fonts = FontLibrary::new();
+        let mut shaper = ParleyShaper::new(fonts.clone());
+        assert!(shaper.register("Sans", &wide_glyph_ttf(head_xmax)));
+        let key = metrics_key(
+            Arc::from("A"),
+            Arc::new(TextStyle::default()),
+            &[],
+            20.0,
+            100.0,
+        );
+        let text = Command::Text {
+            x: 0.0,
+            y: 0.0,
+            shaped: shaper.metrics(&key).shaped.clone(),
+            color: [0, 0, 255, 255],
+            span_paints: Arc::from([]),
+        };
+        let Some(mut raster) = headless(fonts) else {
+            return;
+        };
+        let clipped = capture(
+            &mut raster,
+            1,
+            vec![
+                rounded([50.0, 0.0, 20.0, 40.0], 0.0),
+                marker.clone(),
+                text.clone(),
+                Command::Pop,
+            ],
+            size,
+        );
+        let unclipped = capture(&mut raster, 2, vec![marker.clone(), text], size);
+        assert_eq!(pixel(&unclipped, 100, 55, 12), [0, 0, 255, 255]);
+        assert_eq!(
+            pixel(&clipped, 100, 55, 12),
+            [0, 0, 255, 255],
+            "wide glyph ink inside clip must survive (head_xmax={head_xmax})"
+        );
+    }
 }

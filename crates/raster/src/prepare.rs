@@ -63,6 +63,7 @@ fn segment_count(ops: &[CanvasOp]) -> usize {
 /// creation stay on the raster queue in the original picture order.
 pub(crate) fn pictures<'a>(
     pending: impl Iterator<Item = (&'a Picture, f32)>,
+    fonts: &crate::FontLibrary,
     dimensions: impl Fn(&str) -> Option<Load>,
 ) -> (
     Option<&'static ThreadPool>,
@@ -115,12 +116,13 @@ pub(crate) fn pictures<'a>(
         eligible
             .into_par_iter()
             .map(|(picture, scale, sources)| {
-                let prepared = compiler::prepare(picture, scale, Some(pool), &mut |source| {
-                    sources
-                        .iter()
-                        .find(|(known, _)| known == source)
-                        .map_or(Load::Failed, |(_, dimensions)| *dimensions)
-                });
+                let prepared =
+                    compiler::prepare(picture, fonts, scale, Some(pool), &mut |source| {
+                        sources
+                            .iter()
+                            .find(|(known, _)| known == source)
+                            .map_or(Load::Failed, |(_, dimensions)| *dimensions)
+                    });
                 (picture.id, prepared)
             })
             .collect()

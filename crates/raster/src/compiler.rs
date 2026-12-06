@@ -376,6 +376,7 @@ pub struct GlyphDraw {
     pub gradient: Option<Arc<PackedGradient>>,
     /// Span box for gradient coordinates, in scene points.
     pub decoration: Option<[f32; 4]>,
+    pub(crate) ink_extent: Option<crate::fonts::FaceInkExtent>,
 }
 
 impl GlyphDraw {
@@ -385,14 +386,12 @@ impl GlyphDraw {
     }
 
     pub(crate) fn local_bounds(&self) -> PictureBounds {
-        // Include the font box, overhang, synthetic paint and subpixel placement.
-        let pad = self.size * 2.0 + 1.0;
-        PictureBounds::rect(self.decoration.unwrap_or([
-            self.x - pad,
-            self.y - pad,
-            2.0 * pad,
-            2.0 * pad,
-        ]))
+        if let Some(rect) = self.decoration {
+            return PictureBounds::rect(rect);
+        }
+        self.ink_extent.map_or(PictureBounds::Unbounded, |extent| {
+            extent.expand_glyph(self.x, self.y, self.size, self.embolden, self.skew)
+        })
     }
 }
 
@@ -488,6 +487,9 @@ fn group_output(content: PictureBounds, group: Group, origin: Affine) -> Picture
 }
 
 struct Compiler<'a> {
+    fonts: &'a crate::FontLibrary,
+    face_extents:
+        rustc_hash::FxHashMap<engine::scene::FontFaceId, Option<crate::fonts::FaceInkExtent>>,
     load: &'a mut dyn FnMut(&Arc<str>) -> Load,
     pool: Option<&'a rayon::ThreadPool>,
     point_scale: f32,
@@ -515,6 +517,20 @@ impl Compiler<'_> {
     fn current_mut(&mut self) -> &mut ScopeState {
         let count = self.stack.len().saturating_sub(1);
         &mut self.stack[count]
+    }
+
+    pub(super) fn face_ink_extent(
+        &mut self,
+        face: &engine::scene::FontFaceId,
+        coords: &[i16],
+    ) -> Option<crate::fonts::FaceInkExtent> {
+        if !coords.is_empty() {
+            return None;
+        }
+        *self
+            .face_extents
+            .entry(*face)
+            .or_insert_with(|| self.fonts.face_ink_extent(face))
     }
 
     fn push_draw(&mut self, draw: Draw) {
@@ -1054,7 +1070,8 @@ impl Compiler<'_> {
             else {
                 continue;
             };
-            append_glyphs(&mut glyphs, run, x, y, &paint);
+            let ink_extent = self.face_ink_extent(&run.face, &run.normalized_coords);
+            append_glyphs(&mut glyphs, run, x, y, &paint, ink_extent);
         }
         for line in &shaped.decorations {
             let Some(paint) =
@@ -1082,6 +1099,7 @@ impl Compiler<'_> {
                 color: pack_glyph_color(paint.solid),
                 gradient: paint.gradient,
                 decoration: Some(rect),
+                ink_extent: None,
             });
         }
         if !glyphs.is_empty() {
@@ -1319,7 +1337,14 @@ pub(crate) fn pack_glyph_color(color: [f32; 4]) -> [u16; 4] {
     color.map(|component| half::f16::from_f32(component).to_bits())
 }
 
-fn append_glyphs(out: &mut Vec<GlyphDraw>, run: &ShapedRun, x: f32, y: f32, paint: &RunPaint) {
+fn append_glyphs(
+    out: &mut Vec<GlyphDraw>,
+    run: &ShapedRun,
+    x: f32,
+    y: f32,
+    paint: &RunPaint,
+    ink_extent: Option<crate::fonts::FaceInkExtent>,
+) {
     let coords =
         (!run.normalized_coords.is_empty()).then(|| Arc::from(run.normalized_coords.as_ref()));
     let color = pack_glyph_color(paint.solid);
@@ -1337,6 +1362,7 @@ fn append_glyphs(out: &mut Vec<GlyphDraw>, run: &ShapedRun, x: f32, y: f32, pain
         color,
         gradient: paint.gradient.clone(),
         decoration: None,
+        ink_extent,
     }));
 }
 
