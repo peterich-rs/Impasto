@@ -65,7 +65,7 @@ impl<'a> Visit<'a> for ShaderCheck<'_> {
             && let Err(error) =
                 shader::validate_portability(&source.value, impasto_api::MAX_SHADER_SOURCE_BYTES)
         {
-            self.error = Some(OxcDiagnostic::error(error).with_label(argument.span()));
+            self.error = Some(OxcDiagnostic::error(error.to_string()).with_label(argument.span()));
             return;
         }
         walk::walk_call_expression(self, call);

@@ -7,9 +7,9 @@ use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::PathBuf;
 
-const VIEW: &str = include_str!("src/pipelines/view.wgsl");
-const CLIP: &str = include_str!("src/pipelines/clip.wgsl");
-const COLOR: &str = include_str!("src/pipelines/color_precision.wgsl");
+const VIEW: &str = include_str!("../shader/wgsl/view.wgsl");
+const CLIP: &str = include_str!("../shader/wgsl/clip.wgsl");
+const COLOR: &str = include_str!("../shader/wgsl/color_precision.wgsl");
 const GRADIENT: &str = include_str!("src/pipelines/gradient.wgsl");
 const TEXT: &str = include_str!("src/pipelines/text.wgsl");
 const IMAGE: &str = include_str!("src/pipelines/image.wgsl");
@@ -17,6 +17,7 @@ const BLUR: &str = include_str!("src/pipelines/blur.wgsl");
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=src/pipelines");
+    println!("cargo:rerun-if-changed=../shader/wgsl");
     let output = env::var_os("OUT_DIR").ok_or_else(|| io::Error::other("missing OUT_DIR"))?;
     let output = PathBuf::from(output);
     let target = native::Target::detect();
@@ -84,6 +85,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         declarations,
         "pub(crate) const SHADER_ABI_HASH: u64 = {};",
         hash.finish()
+    )?;
+    let mut pipeline_hash = std::hash::DefaultHasher::new();
+    for path in ["src/pipelines/descriptor.rs", "src/pipelines/mod.rs"] {
+        println!("cargo:rerun-if-changed={path}");
+        fs::read_to_string(path)?.hash(&mut pipeline_hash);
+    }
+    writeln!(
+        declarations,
+        "pub(crate) const PIPELINE_ABI_HASH: u64 = {};",
+        pipeline_hash.finish()
     )?;
     fs::write(output.join("pipeline_sources.rs"), declarations)?;
     Ok(())

@@ -514,17 +514,16 @@ impl SubmittedFrame {
             lease,
         } = self;
         let raw = &frame.input.device;
-        // SAFETY: the frame owns the live fence and all GPU resources. Wait
-        // off the raster thread before dropping them and returning the lease.
-        unsafe {
-            loop {
-                match raw.wait_for_fences(&[fence], true, u64::MAX) {
-                    Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => break,
-                    Err(_) => std::thread::yield_now(),
-                }
-            }
-            raw.destroy_fence(fence, None);
+        if matches!(
+            super::wait_for_transfer(raw, fence),
+            Err(super::TransferError::InFlight)
+        ) {
+            // The frame retains the imported image, command pool and destination device.
+            std::mem::forget((frame, lease));
+            return;
         }
+        // SAFETY: the transfer has completed or the device is lost.
+        unsafe { raw.destroy_fence(fence, None) };
         drop(frame);
         lease();
     }

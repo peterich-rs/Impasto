@@ -14,38 +14,64 @@ const ANIMATING_CAP: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub(super) struct IdleGc {
     dirty_since: Option<Instant>,
+    last_activity: Option<Instant>,
     last_gc: Option<Instant>,
-    was_animating: bool,
-    pending: Option<(u64, bool, TaskHandle)>,
+    animating: bool,
+    cooldown_until: Option<Instant>,
+    pending: Option<Timer>,
     next_ticket: u64,
 }
 
+struct Timer {
+    ticket: u64,
+    earliest_fire: Instant,
+    handle: TaskHandle,
+}
+
 impl IdleGc {
-    pub(super) fn next_delay(&self, now: Instant, animating: bool) -> Option<Duration> {
-        let dirty_since = self.dirty_since?;
-        let mut target = if animating {
-            dirty_since + ANIMATING_CAP
-        } else if self.was_animating {
-            now + POST_ANIMATION_DELAY
+    fn set_animating(&mut self, now: Instant, animating: bool) {
+        if self.animating && !animating {
+            self.cooldown_until = Some(now + POST_ANIMATION_DELAY);
+        }
+        self.animating = animating;
+    }
+
+    fn cap(&self) -> Option<Instant> {
+        let since = self.dirty_since?;
+        let wait = if self.animating {
+            ANIMATING_CAP
         } else {
-            (now + QUIET_DELAY).min(dirty_since + IDLE_CAP)
+            IDLE_CAP
+        };
+        Some(since + wait)
+    }
+
+    fn deadline(&self, now: Instant) -> Option<Instant> {
+        let cap = self.cap()?;
+        let mut when = if self.animating {
+            cap
+        } else {
+            let quiet = self.last_activity.unwrap_or(now) + QUIET_DELAY;
+            let quiet = quiet.min(cap);
+            self.cooldown_until
+                .map_or(quiet, |cooldown| quiet.max(cooldown))
         };
         if let Some(last) = self.last_gc {
-            target = target.max(last + MIN_INTERVAL);
+            when = when.max(last + MIN_INTERVAL);
         }
-        Some(target.saturating_duration_since(now))
+        Some(when)
     }
 
     pub(super) fn note_gc_ran(&mut self, now: Instant) {
         self.cancel();
         self.dirty_since = None;
-        self.was_animating = false;
+        self.cooldown_until = None;
         self.last_gc = Some(now);
     }
 
     pub(super) fn cancel(&mut self) {
-        if let Some((_, _, handle)) = self.pending.take() {
-            handle.cancel();
+        if let Some(timer) = self.pending.take() {
+            timer.handle.cancel();
         }
     }
 }
@@ -55,99 +81,101 @@ pub(super) fn note_frame_activity(runtime: &mut UiHost, now: Instant, animating:
         .session
         .as_ref()
         .is_some_and(|session| session.idle_gc_needed());
+    let gc = &mut runtime.idle_gc;
+    gc.set_animating(now, animating);
     if !needed {
-        runtime.idle_gc.cancel();
-        runtime.idle_gc.dirty_since = None;
-        runtime.idle_gc.was_animating = animating;
+        gc.cancel();
+        gc.dirty_since = None;
         return;
     }
-    if runtime.idle_gc.dirty_since.is_none() {
-        runtime.idle_gc.dirty_since = Some(now);
-    }
-    if animating {
-        runtime.idle_gc.was_animating = true;
-        // Avoid cancelling and re-arming delayed timers on every 120 Hz animation frame.
-        if matches!(runtime.idle_gc.pending, Some((_, true, _))) {
-            return;
-        }
-        if let Some(delay) = runtime.idle_gc.next_delay(now, true) {
-            schedule_delay(runtime, delay.max(MIN_INTERVAL), true);
-        }
-    } else {
-        let Some(delay) = runtime.idle_gc.next_delay(now, false) else {
-            return;
-        };
-        runtime.idle_gc.was_animating = false;
-        schedule_delay(runtime, delay, false);
-    }
+    gc.dirty_since.get_or_insert(now);
+    gc.last_activity = Some(now);
+    resume(runtime, now);
 }
 
 pub(super) fn note_input_activity(runtime: &mut UiHost, now: Instant) {
-    if matches!(runtime.idle_gc.pending, Some((_, false, _)))
-        && let Some(delay) = runtime.idle_gc.next_delay(now, false)
+    // An earlier timer can recheck the quiet deadline when it fires.
+    runtime.idle_gc.last_activity = Some(now);
+}
+
+pub(super) fn resume(runtime: &mut UiHost, now: Instant) {
+    if !runtime.input.is_paused()
+        && let Some(when) = runtime.idle_gc.deadline(now)
     {
-        schedule_delay(runtime, delay, false);
+        schedule(runtime, now, when);
     }
 }
 
-fn schedule_delay(runtime: &mut UiHost, delay: Duration, for_animating: bool) {
-    runtime.idle_gc.cancel();
-    let ticket = runtime.idle_gc.next_ticket.wrapping_add(1);
-    runtime.idle_gc.next_ticket = ticket;
+fn schedule(runtime: &mut UiHost, now: Instant, when: Instant) {
+    let gc = &mut runtime.idle_gc;
+    if gc
+        .pending
+        .as_ref()
+        .is_some_and(|timer| timer.earliest_fire <= when)
+    {
+        return;
+    }
+    gc.cancel();
+    gc.next_ticket = gc.next_ticket.wrapping_add(1);
+    let ticket = gc.next_ticket;
     let inbox = Arc::downgrade(&runtime.inbox);
     let handle = runtime.wake.runner.post_delayed(
-        delay,
+        when.saturating_duration_since(now),
         Box::new(move || {
             if let Some(inbox) = inbox.upgrade() {
                 inbox.complete(Box::new(move |runtime| {
-                    on_timer(runtime, ticket);
+                    on_timer(runtime, ticket, Instant::now());
                     Ok(false)
                 }));
             }
         }),
     );
-    runtime.idle_gc.pending = Some((ticket, for_animating, handle));
+    gc.pending = Some(Timer {
+        ticket,
+        earliest_fire: when,
+        handle,
+    });
 }
 
-fn on_timer(runtime: &mut UiHost, ticket: u64) {
-    let Some((pending_ticket, _, _)) = runtime.idle_gc.pending else {
-        return;
-    };
-    if pending_ticket != ticket {
+fn on_timer(runtime: &mut UiHost, ticket: u64, now: Instant) {
+    let gc = &mut runtime.idle_gc;
+    if gc
+        .pending
+        .as_ref()
+        .is_none_or(|timer| timer.ticket != ticket)
+    {
         return;
     }
-    runtime.idle_gc.pending = None;
+    gc.pending = None;
     if runtime.input.is_paused() {
         return;
     }
-    let animating = runtime.compositor_generation.is_some();
-    let busy = runtime.interaction.is_some()
-        || runtime.input.has_pointer_activity()
-        || runtime.scheduler.token_armed()
-        || animating;
     let needed = runtime
         .session
         .as_ref()
         .is_some_and(|session| session.idle_gc_needed());
     if !needed {
-        runtime.idle_gc.dirty_since = None;
-        runtime.idle_gc.was_animating = busy && animating;
+        gc.dirty_since = None;
         return;
     }
-    if busy {
-        let delay = runtime
-            .idle_gc
-            .next_delay(Instant::now(), animating)
-            .unwrap_or(Duration::ZERO)
-            .max(if animating { MIN_INTERVAL } else { QUIET_DELAY });
-        runtime.idle_gc.was_animating = animating;
-        schedule_delay(runtime, delay, animating);
+    let Some(when) = gc.deadline(now) else {
+        return;
+    };
+    if now < when {
+        schedule(runtime, now, when);
+        return;
+    }
+    let busy = runtime.interaction.is_some()
+        || runtime.input.has_pointer_activity()
+        || runtime.scheduler.token_armed();
+    if busy && let Some(cap) = gc.cap().filter(|cap| now < *cap) {
+        schedule(runtime, now, (now + QUIET_DELAY).min(cap));
         return;
     }
     if let Some(session) = runtime.session.as_mut() {
         session_call(|| session.run_idle_gc());
     }
-    runtime.idle_gc.note_gc_ran(Instant::now());
+    gc.note_gc_ran(now);
 }
 
 #[cfg(test)]
@@ -155,70 +183,79 @@ mod tests {
     use super::*;
     use crate::ManualTaskRunner;
 
-    #[test]
-    fn expired_animation_cap_retries_idle_gc_at_a_bounded_rate() {
+    fn runtime() -> (UiHost, Arc<ManualTaskRunner>) {
         let mut runtime = super::super::tests::runtime_with_pending_idle_gc();
         let runner = Arc::new(ManualTaskRunner::default());
         runtime.wake.runner = Arc::<ManualTaskRunner>::clone(&runner);
-        runtime.compositor_generation = Some(1);
-        let now = Instant::now();
-        runtime.idle_gc.dirty_since = Some(now - Duration::from_secs(31));
-        note_frame_activity(&mut runtime, now, true);
-
-        runner.advance(MIN_INTERVAL);
-        assert!(runner.run_next(), "idle GC timer should fire");
-        let Some(crate::queue::Work::Completions(mut completions)) = runtime.inbox.take_work(8)
-        else {
-            panic!("expected an idle GC completion");
-        };
-        assert_eq!(completions.len(), 1);
-        assert!(!completions.pop().unwrap()(&mut runtime).unwrap());
-        assert!(runtime.inbox.take_work(8).is_none());
-
-        runner.advance(MIN_INTERVAL - Duration::from_millis(1));
-        assert!(
-            !runner.run_next(),
-            "retry fired before the minimum interval"
-        );
-        runner.advance(Duration::from_millis(1));
-        assert!(runner.run_next(), "idle GC should retry after the interval");
+        (runtime, runner)
     }
 
     #[test]
-    fn delay_policies_respect_quiet_post_animation_min_interval_and_caps() {
-        let t0 = Instant::now();
-        let mut gc = IdleGc::default();
-        assert_eq!(gc.next_delay(t0, false), None);
+    fn input_after_animation_respects_cooldown() {
+        let (mut runtime, _) = runtime();
+        let start = Instant::now();
+        note_frame_activity(&mut runtime, start, true);
+        let stop = start + Duration::from_secs(6);
+        note_frame_activity(&mut runtime, stop, false);
+        let ticket = runtime.idle_gc.pending.as_ref().unwrap().ticket;
+        note_input_activity(&mut runtime, stop + Duration::from_millis(8));
+        on_timer(&mut runtime, ticket, stop + QUIET_DELAY);
+        assert!(runtime.idle_gc.dirty_since.is_some());
+        let timer = runtime.idle_gc.pending.as_ref().unwrap();
+        assert_eq!(timer.earliest_fire, stop + POST_ANIMATION_DELAY);
+        let ticket = timer.ticket;
+        on_timer(&mut runtime, ticket, stop + POST_ANIMATION_DELAY);
+        assert!(runtime.idle_gc.dirty_since.is_none());
+    }
 
-        // Quiet idle debounce is 300ms when not capped.
-        gc.dirty_since = Some(t0);
-        assert_eq!(gc.next_delay(t0, false), Some(QUIET_DELAY));
-
-        // Continuous input caps out at 5s total wait since first structural mutation.
-        let t_late = t0 + Duration::from_millis(4_900);
+    #[test]
+    fn pointer_moves_keep_one_timer_while_extending_quiet_time() {
+        let (mut runtime, runner) = runtime();
+        let start = Instant::now();
+        note_frame_activity(&mut runtime, start, false);
+        let ticket = runtime.idle_gc.pending.as_ref().unwrap().ticket;
+        for sample in 1..=30 {
+            note_input_activity(&mut runtime, start + Duration::from_millis(sample * 8));
+        }
+        runner.advance(QUIET_DELAY);
+        assert!(runner.run_next(), "the original timer should still fire");
+        assert!(!runner.run_next());
+        on_timer(&mut runtime, ticket, start + QUIET_DELAY);
         assert_eq!(
-            gc.next_delay(t_late, false),
-            Some(Duration::from_millis(100))
+            runtime.idle_gc.pending.as_ref().unwrap().earliest_fire,
+            start + Duration::from_millis(240) + QUIET_DELAY
         );
+    }
 
-        // Animating uses the 30s cap and stopping a >5s animation waits 1500ms, never 0ms.
-        gc.dirty_since = Some(t0);
-        gc.was_animating = true;
-        assert_eq!(gc.next_delay(t0, true), Some(ANIMATING_CAP));
-        let t_stop = t0 + Duration::from_secs(6);
-        assert_eq!(gc.next_delay(t_stop, false), Some(POST_ANIMATION_DELAY));
+    #[test]
+    fn a_paused_timer_can_be_rearmed_on_resume() {
+        let (mut runtime, _) = runtime();
+        let start = Instant::now();
+        note_frame_activity(&mut runtime, start, false);
+        let ticket = runtime.idle_gc.pending.as_ref().unwrap().ticket;
+        runtime.input.pause();
+        on_timer(&mut runtime, ticket, start + QUIET_DELAY);
+        assert!(runtime.idle_gc.pending.is_none());
+        assert!(runtime.idle_gc.dirty_since.is_some());
+        runtime.input.resume();
+        let resumed = start + Duration::from_secs(1);
+        resume(&mut runtime, resumed);
+        let ticket = runtime.idle_gc.pending.as_ref().unwrap().ticket;
+        on_timer(&mut runtime, ticket, resumed);
+        assert!(runtime.idle_gc.dirty_since.is_none());
+    }
 
-        // Reset after GC clears dirty_since/was_animating and enforces MIN_INTERVAL.
-        gc.note_gc_ran(t_stop);
-        assert_eq!(gc.dirty_since, None);
-        assert!(!gc.was_animating);
-        assert_eq!(gc.next_delay(t_stop, false), None);
-
-        let t_next = t_stop + Duration::from_millis(200);
-        gc.dirty_since = Some(t_next);
-        assert_eq!(
-            gc.next_delay(t_next, false),
-            Some(Duration::from_millis(800))
-        );
+    #[test]
+    fn animation_cap_collects_once_even_while_busy() {
+        let (mut runtime, _) = runtime();
+        let start = Instant::now();
+        note_frame_activity(&mut runtime, start, true);
+        runtime.interaction = Some(1);
+        let timer = runtime.idle_gc.pending.as_ref().unwrap();
+        assert_eq!(timer.earliest_fire, start + ANIMATING_CAP);
+        let ticket = timer.ticket;
+        on_timer(&mut runtime, ticket, start + ANIMATING_CAP);
+        assert!(runtime.idle_gc.dirty_since.is_none());
+        assert!(runtime.idle_gc.pending.is_none());
     }
 }

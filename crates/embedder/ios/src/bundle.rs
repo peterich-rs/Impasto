@@ -121,7 +121,7 @@ fn load_program(root: &Path) -> Result<Program, BootError> {
             match fs::symlink_metadata(&source) {
                 Ok(_) => {
                     return Err(BootError::Platform(
-                        "应用包同时包含 app.js 和 app.bin".into(),
+                        "application bundle contains both app.js and app.bin".into(),
                     ));
                 }
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -136,7 +136,7 @@ fn load_program(root: &Path) -> Result<Program, BootError> {
                 .map_err(|error| read_error(&bundle, error))?;
             if !path.starts_with(bundle) {
                 return Err(BootError::Platform(
-                    "app.bin 必须位于已安装的应用包中".into(),
+                    "app.bin must be in the installed application bundle".into(),
                 ));
             }
             fs::read(&path)
@@ -151,7 +151,7 @@ fn load_program(root: &Path) -> Result<Program, BootError> {
 }
 
 fn read_error(path: &Path, error: std::io::Error) -> BootError {
-    BootError::Platform(format!("读取 {} 失败。{error}", path.display()))
+    BootError::Platform(format!("failed to read {}: {error}", path.display()))
 }
 
 fn enabled_modules(root: &Path) -> Result<Vec<String>, BootError> {
@@ -181,8 +181,12 @@ pub(crate) fn sandbox_directory(directory: NSSearchPathDirectory) -> Result<Stri
             None,
             true,
         )
-        .map_err(|error| BootError::Platform(format!("准备应用存储目录失败。{error}")))?;
-    url.path()
-        .map(|path| path.to_string())
-        .ok_or_else(|| BootError::Platform("应用存储目录没有本地路径".into()))
+        .map_err(|error| {
+            BootError::Platform(format!(
+                "failed to prepare application storage directory: {error}"
+            ))
+        })?;
+    url.path().map(|path| path.to_string()).ok_or_else(|| {
+        BootError::Platform("application storage directory has no local path".into())
+    })
 }

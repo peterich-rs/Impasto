@@ -80,7 +80,6 @@ pub(crate) struct Compositor {
     offscreen_live_bytes: u64,
     frame_active: bool,
     trim_pending: bool,
-    specialize_paint: bool,
     blur_groups: FxHashMap<(wgpu::TextureView, wgpu::TextureView, wgpu::Buffer), wgpu::BindGroup>,
     transient: bool,
 }
@@ -313,11 +312,10 @@ impl Compositor {
             extent([1, 1]),
         );
         let mut pipelines = PipelineCache::new(gpu);
-        let specialize_paint = true;
         let mut warm_formats = Vec::new();
         if std::env::var("IMPASTO_PREWARM").as_deref() != Ok("0") {
             let format = surface_format.unwrap_or(wgpu::TextureFormat::Rgba8UnormSrgb);
-            pipelines.prewarm(gpu, format, specialize_paint, surface_format.is_some())?;
+            pipelines.prewarm(gpu, format, surface_format.is_some())?;
             warm_formats.push(format);
         }
         let linear = pipelines::linear_sampler(gpu);
@@ -361,7 +359,6 @@ impl Compositor {
             offscreen_live_bytes: 0,
             frame_active: false,
             trim_pending: false,
-            specialize_paint,
             blur_groups: FxHashMap::default(),
             transient: gpu.adapter.get_info().transient_saves_memory == Some(true),
         })
@@ -371,10 +368,7 @@ impl Compositor {
         if std::env::var("IMPASTO_PREWARM").as_deref() == Ok("0") {
             return;
         }
-        if let Err(error) = self
-            .pipelines
-            .prewarm(gpu, format, self.specialize_paint, true)
-        {
+        if let Err(error) = self.pipelines.prewarm(gpu, format, true) {
             tracing::debug!(target: "impasto::startup", ?error, "surface pipeline prewarm failed");
             return;
         }
@@ -1119,9 +1113,7 @@ impl Frame<'_> {
         self.compositor.render_stats.bind_groups_created += u32::from(created);
         self.read_mask(target, clip);
         let mask = self.mask_group(clip);
-        let kind = if self.compositor.specialize_paint
-            && glyphs.iter().all(|glyph| glyph.flags_and_layer & 7 == 0)
-        {
+        let kind = if glyphs.iter().all(|glyph| glyph.flags_and_layer & 7 == 0) {
             PipelineKind::TextMask
         } else if clip.count == 0 && clip.mask.is_none() {
             PipelineKind::TextUnclipped

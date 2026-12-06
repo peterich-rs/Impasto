@@ -286,17 +286,15 @@ impl LegacyLink {
         let Some(raw) = NonNull::new(raw) else {
             anyhow::bail!("CVDisplayLink was not created");
         };
+        // SAFETY: raw is the +1 reference from a successful create.
+        let link = unsafe { CFRetained::from_raw(raw) };
         let callback = Box::into_raw(Box::new(Callback {
             post: Mutex::new(None),
             token: Mutex::new(None),
         }));
-        // SAFETY: `raw` is the link just created, and `callback` lives until Drop stops the link.
+        // SAFETY: callback lives until Drop stops the link.
         let set = unsafe {
-            CVDisplayLink::set_output_callback(
-                raw.as_ref(),
-                Some(on_frame),
-                callback.cast::<c_void>(),
-            )
+            CVDisplayLink::set_output_callback(&link, Some(on_frame), callback.cast::<c_void>())
         };
         if set != kCVReturnSuccess {
             // SAFETY: the callback was not installed, so CoreVideo does not hold this box.
@@ -304,8 +302,7 @@ impl LegacyLink {
             anyhow::bail!("CVDisplayLink callback was not set: {set}");
         }
         Ok(Self {
-            // SAFETY: `raw` is the +1 reference from a successful create and is not aliased.
-            link: unsafe { CFRetained::from_raw(raw) },
+            link,
             callback,
             control: Mutex::default(),
         })
@@ -381,34 +378,39 @@ unsafe extern "C-unwind" fn on_frame(
     _flags_out: NonNull<u64>,
     context: *mut c_void,
 ) -> i32 {
-    // SAFETY: `context` is the Callback box installed as the display-link output callback.
-    let callback = unsafe { &*context.cast::<Callback>() };
-    let token = callback
-        .token
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .take();
-    let Some(token) = token else {
-        return kCVReturnSuccess;
-    };
-    let frequency = CVGetHostClockFrequency();
-    // SAFETY: CoreVideo passes live timestamps for this callback invocation.
-    let now = unsafe { _now.as_ref() };
-    // SAFETY: `output` is the frame timestamp CoreVideo passes beside `_now`.
-    let shown = unsafe { output.as_ref() };
-    let time = FrameTime {
-        vsync_ms: host_ms(now, frequency),
-        target_ms: host_ms(shown, frequency),
-        interval_ms: refresh_ms(shown),
-        mono_ms: 0.0,
-    };
-    if let Some(post) = callback
-        .post
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone()
-    {
-        post(token, time);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `context` is the Callback box installed as the display-link output callback.
+        let callback = unsafe { &*context.cast::<Callback>() };
+        let token = callback
+            .token
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        let Some(token) = token else {
+            return;
+        };
+        let frequency = CVGetHostClockFrequency();
+        // SAFETY: CoreVideo passes live timestamps for this callback invocation.
+        let now = unsafe { _now.as_ref() };
+        // SAFETY: `output` is the frame timestamp CoreVideo passes beside `_now`.
+        let shown = unsafe { output.as_ref() };
+        let time = FrameTime {
+            vsync_ms: host_ms(now, frequency),
+            target_ms: host_ms(shown, frequency),
+            interval_ms: refresh_ms(shown),
+            mono_ms: 0.0,
+        };
+        let post = callback
+            .post
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(post) = post {
+            post(token, time);
+        }
+    }));
+    if result.is_err() {
+        tracing::error!(target: "impasto::shell", "CVDisplayLink callback panicked");
     }
     kCVReturnSuccess
 }

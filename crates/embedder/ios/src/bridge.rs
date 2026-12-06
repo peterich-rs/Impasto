@@ -399,7 +399,13 @@ impl ImpastoIOSHost {
 
 /// Used only by synchronous C entry points. A borrowed host never escapes the
 /// call. UIKit serializes all calls and close consumes the only foreign handle.
-fn with_host<T: Default>(host: *mut ImpastoIOSHost, work: impl FnOnce(&ImpastoIOSHost) -> T) -> T {
+///
+/// # Safety
+/// A non-null handle must refer to a live host for the duration of the call.
+unsafe fn with_host<T: Default>(
+    host: *mut ImpastoIOSHost,
+    work: impl FnOnce(&ImpastoIOSHost) -> T,
+) -> T {
     if MainThreadMarker::new().is_none() {
         return T::default();
     }
@@ -465,6 +471,7 @@ pub unsafe extern "C" fn impasto_ios_start_restored(
     event: Option<EventFn>,
     release: Option<ReleaseFn>,
 ) -> *mut ImpastoIOSHost {
+    let _ = embedder::mono_ns();
     let events = Arc::new(Events {
         context: context.expose_provenance(),
         send: event,
@@ -477,7 +484,9 @@ pub unsafe extern "C" fn impasto_ios_start_restored(
     let (root, url, saved) =
         unsafe { (string(bundle_root), string(initial_url), string(restored)) };
     let Some(root) = root.filter(|root| !root.is_empty()) else {
-        events.failed(&BootError::Platform("缺少应用资源目录".into()));
+        events.failed(&BootError::Platform(
+            "missing application resource directory".into(),
+        ));
         return ptr::null_mut();
     };
     // SAFETY: native host owns the optional group through this synchronous call.
@@ -519,7 +528,7 @@ pub unsafe extern "C" fn impasto_ios_attach(
     right: f32,
     bottom: f32,
 ) -> u64 {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         if host.gate.active.load(Ordering::Acquire) != 0 {
             return 0;
         }
@@ -551,7 +560,9 @@ pub unsafe extern "C" fn impasto_ios_attach(
         host.viewport.replace(Some(metrics));
         host.link.post(Command::SurfaceReady(target));
         id.0
-    })
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) }
 }
 
 #[unsafe(no_mangle)]
@@ -566,7 +577,7 @@ pub unsafe extern "C" fn impasto_ios_resize(
     right: f32,
     bottom: f32,
 ) {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         if host.current_surface(surface)
             && let Some(mut metrics) = metrics(
                 width,
@@ -588,12 +599,14 @@ pub unsafe extern "C" fn impasto_ios_resize(
             }
             host.update_viewport(surface, metrics);
         }
-    });
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn impasto_ios_detach(host: *mut ImpastoIOSHost, surface: u64) {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         if host.current_surface(surface) {
             host.gate.active.store(0, Ordering::Release);
             host.viewport.replace(None);
@@ -601,7 +614,9 @@ pub unsafe extern "C" fn impasto_ios_detach(host: *mut ImpastoIOSHost, surface: 
             host.compositor.reset(0);
             host.link.begin_destroy(SurfaceId(surface));
         }
-    });
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
 }
 
 #[unsafe(no_mangle)]
@@ -609,7 +624,7 @@ pub unsafe extern "C" fn impasto_ios_surface_dropped(
     host: *mut ImpastoIOSHost,
     surface: u64,
 ) -> bool {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         let id = SurfaceId(surface);
         let mut layers = host
             .layers
@@ -623,7 +638,9 @@ pub unsafe extern "C" fn impasto_ios_surface_dropped(
             return true;
         }
         false
-    })
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) }
 }
 
 #[unsafe(no_mangle)]
@@ -633,7 +650,8 @@ pub unsafe extern "C" fn impasto_ios_frame(
     timestamp_seconds: f64,
     target_seconds: f64,
 ) {
-    let clock = with_host(host, |host| Some(Arc::clone(&host.clock)));
+    // SAFETY: the foreign caller supplies a live host or null.
+    let clock = unsafe { with_host(host, |host| Some(Arc::clone(&host.clock))) };
     if let Some(clock) = clock {
         clock.frame(FrameToken(token), timestamp_seconds, target_seconds);
     }
@@ -641,7 +659,7 @@ pub unsafe extern "C" fn impasto_ios_frame(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn impasto_ios_lifecycle(host: *mut ImpastoIOSHost, state: u32) {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         let lifecycle = match state {
             0 => Lifecycle::Detached,
             1 => Lifecycle::Resumed,
@@ -655,32 +673,39 @@ pub unsafe extern "C" fn impasto_ios_lifecycle(host: *mut ImpastoIOSHost, state:
             Ordering::Release,
         );
         host.link.post(Command::Lifecycle(lifecycle));
-    });
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn impasto_ios_focus(host: *mut ImpastoIOSHost, focused: bool) {
-    with_host(host, |host| host.link.post(Command::WindowFocus(focused)));
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, |host| host.link.post(Command::WindowFocus(focused))) };
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn impasto_ios_invalidate(host: *mut ImpastoIOSHost) {
-    with_host(host, |host| host.link.post(Command::Invalidate));
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, |host| host.link.post(Command::Invalidate)) };
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn impasto_ios_memory_warning(host: *mut ImpastoIOSHost) {
-    with_host(host, |host| host.link.post(Command::MemoryWarning));
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, |host| host.link.post(Command::MemoryWarning)) };
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn impasto_ios_open_url(host: *mut ImpastoIOSHost, url: *const c_char) {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         // SAFETY: url is valid for the duration of this C call.
         if let Some(url) = unsafe { string(url) } {
             host.link.post(Command::LaunchUrl(url));
         }
-    });
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
 }
 
 #[unsafe(no_mangle)]
@@ -693,7 +718,7 @@ pub unsafe extern "C" fn impasto_ios_settings(
     bold_text: bool,
     high_contrast: bool,
 ) {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         // SAFETY: locale is valid for the duration of this C call.
         let locale = unsafe { string(locale) }.unwrap_or_default();
         let text_scale = if text_scale.is_finite() && text_scale > 0.0 {
@@ -713,18 +738,22 @@ pub unsafe extern "C" fn impasto_ios_settings(
             bold_text,
             high_contrast,
         }));
-    });
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn impasto_ios_display(host: *mut ImpastoIOSHost, display_id: i32, hz: f32) {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         host.link.post(Command::WindowDisplay(WindowDisplay {
             display_id: (display_id >= 0).then_some(display_id),
             refresh_rate: (hz.is_finite() && hz > 0.0).then_some(hz),
             features: Vec::new(),
         }));
-    });
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
 }
 
 #[unsafe(no_mangle)]
@@ -743,7 +772,7 @@ pub unsafe extern "C" fn impasto_ios_pointer(
     dy: f32,
     zoom: f32,
 ) {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         let Some(kind) = [
             PointerKind::Touch,
             PointerKind::Mouse,
@@ -796,7 +825,9 @@ pub unsafe extern "C" fn impasto_ios_pointer(
             zoom,
             pen: None,
         }));
-    });
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
 }
 
 #[unsafe(no_mangle)]
@@ -818,7 +849,7 @@ pub unsafe extern "C" fn impasto_ios_restoration_copy(
     buffer: *mut u8,
     capacity: usize,
 ) -> usize {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         let Some(state) = host.restoration.saved_state() else {
             return 0;
         };
@@ -827,7 +858,9 @@ pub unsafe extern "C" fn impasto_ios_restoration_copy(
             unsafe { ptr::copy_nonoverlapping(state.as_ptr(), buffer, state.len()) };
         }
         state.len()
-    })
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) }
 }
 
 #[unsafe(no_mangle)]
@@ -835,7 +868,8 @@ pub unsafe extern "C" fn impasto_ios_service_pending(
     host: *mut ImpastoIOSHost,
     request: u64,
 ) -> bool {
-    with_host(host, |host| host.platform.contains(request))
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, |host| host.platform.contains(request)) }
 }
 
 #[unsafe(no_mangle)]
@@ -845,7 +879,7 @@ pub unsafe extern "C" fn impasto_ios_service_result(
     status: u32,
     payload: *const c_char,
 ) -> bool {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         // SAFETY: payload is borrowed from Swift for this call only.
         let payload = unsafe { string(payload) };
         let result = if status == 0 {
@@ -854,7 +888,9 @@ pub unsafe extern "C" fn impasto_ios_service_result(
             Err(payload.unwrap_or_else(|| "iOS platform request failed".into()))
         };
         host.platform.complete(request, result)
-    })
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) }
 }
 
 #[unsafe(no_mangle)]
@@ -863,13 +899,15 @@ pub unsafe extern "C" fn impasto_ios_service_event(
     topic: *const c_char,
     payload: *const c_char,
 ) -> bool {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         // SAFETY: Swift borrows both NUL-terminated strings for the duration of this call.
         let (Some(topic), Some(payload)) = (unsafe { (string(topic), string(payload)) }) else {
             return false;
         };
         host.native_events.emit(&topic, &payload)
-    })
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) }
 }
 
 struct TextureOwner {
@@ -900,7 +938,7 @@ pub unsafe extern "C" fn impasto_ios_texture_publish(
 ) -> bool {
     // SAFETY: Swift transfers a retained, immutable Core Video frame on every call.
     let frame = unsafe { frame.into_import() };
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         // SAFETY: Swift borrows the name for this call.
         let Some(source) = (unsafe { string(name) })
             .as_deref()
@@ -920,7 +958,9 @@ pub unsafe extern "C" fn impasto_ios_texture_publish(
             frame: Some(import),
         });
         true
-    })
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) }
 }
 
 #[unsafe(no_mangle)]
@@ -930,7 +970,7 @@ pub unsafe extern "C" fn impasto_ios_texture_geometry(
     bits: u32,
     aspect: f32,
 ) {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         // SAFETY: Swift borrows the name for this call.
         if let (Some(source), Some(transform)) = (
             (unsafe { string(name) })
@@ -946,14 +986,20 @@ pub unsafe extern "C" fn impasto_ios_texture_geometry(
                 },
             });
         }
-    });
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
 }
 
+/// Reports a rejected external texture.
+///
+/// # Safety
+/// The handle must be null or a live host owned by the calling UIKit thread.
 #[unsafe(no_mangle)]
-pub extern "C" fn impasto_ios_texture_rejected(host: *mut ImpastoIOSHost) {
-    with_host(host, |host| {
-        host.link.post(Command::ExternalTextureRejected)
-    });
+pub unsafe extern "C" fn impasto_ios_texture_rejected(host: *mut ImpastoIOSHost) {
+    let work = |host: &ImpastoIOSHost| host.link.post(Command::ExternalTextureRejected);
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
 }
 
 #[unsafe(no_mangle)]
@@ -970,7 +1016,7 @@ pub unsafe extern "C" fn impasto_ios_texture_frame(
         value: context.expose_provenance(),
         release,
     });
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         // SAFETY: name is borrowed for this C call.
         let Some(source) = (unsafe { string(name) })
             .as_deref()
@@ -1002,7 +1048,9 @@ pub unsafe extern "C" fn impasto_ios_texture_frame(
             })),
         });
         true
-    })
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) }
 }
 
 #[unsafe(no_mangle)]
@@ -1010,7 +1058,7 @@ pub unsafe extern "C" fn impasto_ios_texture_unregister(
     host: *mut ImpastoIOSHost,
     name: *const c_char,
 ) {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         // SAFETY: name is borrowed for this synchronous call.
         if let Some(source) = (unsafe { string(name) })
             .as_deref()
@@ -1021,7 +1069,9 @@ pub unsafe extern "C" fn impasto_ios_texture_unregister(
                 frame: None,
             });
         }
-    });
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
 }
 
 #[cfg(debug_assertions)]
@@ -1150,10 +1200,13 @@ impl DevelopmentConfig {
 }
 
 /// Submits a request noticed by the Swift file watcher on a Wi-Fi development session.
+///
+/// # Safety
+/// The handle must be null or a live host owned by the calling UIKit thread.
 #[cfg(debug_assertions)]
 #[unsafe(no_mangle)]
-pub extern "C" fn impasto_ios_development_file(host: *mut ImpastoIOSHost, revision: u64) {
-    with_host(host, |host| {
+pub unsafe extern "C" fn impasto_ios_development_file(host: *mut ImpastoIOSHost, revision: u64) {
+    let work = |host: &ImpastoIOSHost| {
         if let Some(development) = &host.development
             && development.files
         {
@@ -1163,5 +1216,7 @@ pub extern "C" fn impasto_ios_development_file(host: *mut ImpastoIOSHost, revisi
                 revision,
             );
         }
-    });
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
 }

@@ -16,6 +16,7 @@ use super::{issue_list, schedule_gpu_poll, write_inspect};
 use crate::diagnostics::telemetry::{FrameTrigger, ScheduleTiming, mono_ns, mono_ns_at};
 use crate::error::BootError;
 use crate::input::FrameInput;
+use crate::timing::FrameListener;
 
 pub(super) fn on_frame(
     runtime: &mut UiHost,
@@ -47,7 +48,7 @@ pub(super) fn on_frame(
     }
     if runtime.active_surface.is_none() {
         note_admission_failure(runtime, schedule, time.interval_ms, "no_surface");
-        return Ok(end_frame(runtime, false, false));
+        return Ok(abort_prepared_frame(runtime, prefetch_generation));
     }
     runtime.frame_number = next_frame_number();
     let capture_frame = schedule.and_then(|schedule| {
@@ -112,7 +113,7 @@ pub(super) fn on_frame(
         &mut schedule,
     )
     else {
-        return Ok(end_frame(runtime, false, false));
+        return Ok(abort_prepared_frame(runtime, prefetch_generation));
     };
     if !prefetches.is_empty() || !prefetch_cancels.is_empty() {
         let scale = runtime.point_scale;
@@ -213,6 +214,15 @@ pub(super) fn on_frame(
         refresh_inspector(runtime);
     }
     result
+}
+
+fn abort_prepared_frame(runtime: &mut UiHost, generation: Option<u64>) -> bool {
+    if let Some(generation) = generation {
+        compositor_animation::defer_window(runtime, generation);
+        refresh_wake(runtime);
+        return false;
+    }
+    end_frame(runtime, false, false)
 }
 
 fn note_prefetch(submission: &FrameSubmission) {
@@ -440,6 +450,9 @@ fn finish_raster_frame(
 ) -> Result<bool, BootError> {
     let waiting = split && runtime.frames.complete();
     let completion = completion?;
+    if let (Some(fps), Some(timing)) = (&runtime.fps, &completion.output.timing) {
+        super::lock(fps).on_frame(timing, &completion.submission.phases);
+    }
     let activated = split
         && completion.image_results.is_empty()
         && compositor_animation::activate(runtime, &completion);
@@ -489,7 +502,7 @@ fn finish_raster_frame(
         }
     }
     if output.stop {
-        runtime.services.borrow().request_exit();
+        runtime.services.request_exit();
         return Ok(end_frame(runtime, false, true));
     }
     if submission.revision != runtime.revision
@@ -527,7 +540,7 @@ fn finish_raster_frame(
                             || (*id != surface && !views.is_empty())
                     });
             if changed {
-                runtime.services.borrow().platform_views(surface, &views);
+                runtime.services.platform_views(surface, &views);
                 runtime.published_views = Some((surface, views));
             }
         }
@@ -571,7 +584,8 @@ fn frame_schedule(
     from_vsync: bool,
 ) -> Option<ScheduleTiming> {
     let inspect = runtime.inspect.is_some() || runtime.inspect_dir.is_some();
-    (counters || inspect).then(|| {
+    let has_frame_listeners = !runtime.listeners.is_empty() || runtime.fps.is_some();
+    (counters || inspect || has_frame_listeners).then(|| {
         let ui_start_ns = mono_ns_at(frame_started);
         // FrameTime::mono_ms was stamped when the callback posted to the
         // inbox. Use that runner's elapsed time so custom epochs also work.
@@ -758,7 +772,7 @@ fn run_session(
                 hub.note_js_samples(runtime.frame_number, session.take_js_stack_samples());
             }
             if let Some(cursor) = session.take_cursor() {
-                runtime.services.borrow().set_cursor(cursor);
+                runtime.services.set_cursor(cursor);
             }
             again = output.again;
             leave = output.exit;
@@ -897,7 +911,7 @@ fn run_session(
         }
     }
     if leave {
-        runtime.services.borrow().request_exit();
+        runtime.services.request_exit();
     }
     Some(SessionFrame {
         again,
@@ -954,17 +968,17 @@ fn apply_session_updates(runtime: &mut UiHost, output: &mut FrameOutput) -> bool
             "setString",
             &[engine::session::PluginValue::Str(text.clone())],
         )
-        && !runtime.services.borrow().set_clipboard(&text)
+        && !runtime.services.set_clipboard(&text)
     {
         tracing::error!(target: "impasto::shell", "{message}");
     }
     if let Some(update) = output.ime.take() {
-        crate::ime::publish_update(&update, &runtime.services);
+        runtime.services.apply_ime(&update);
     }
     if let Some(patch) = output.semantics.take() {
         let started = Instant::now();
         let _trace = tracing::debug_span!(target: "impasto::frame", "accessibility").entered();
-        let services = runtime.services.borrow();
+        let services = &*runtime.services;
         let projection = runtime
             .semantics
             .get_or_insert_with(|| crate::semantics::Projection::new(patch.root));
@@ -1041,5 +1055,23 @@ pub(super) fn complete_cache_clear(runtime: &mut UiHost, id: u64, memory: bool, 
             session_call(|| session.image_cache_cleared(scope));
             arm(runtime);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fps_listener_alone_enables_ui_schedule_timing() {
+        let mut runtime = super::super::tests::runtime_with_pending_idle_gc();
+        assert!(runtime.telemetry.is_none());
+        assert!(runtime.listeners.is_empty());
+        runtime.fps = Some(Arc::new(std::sync::Mutex::new(
+            crate::timing::FpsReporter::new(),
+        )));
+        let schedule =
+            frame_schedule(&runtime, FrameTime::at(16.0), Instant::now(), false, false).unwrap();
+        assert_eq!(schedule.trigger, FrameTrigger::Wake);
     }
 }

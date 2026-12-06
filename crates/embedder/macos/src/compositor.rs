@@ -29,6 +29,14 @@ impl Drop for Layer {
     }
 }
 impl Layer {
+    /// # Safety
+    /// The caller must keep the layer live until the retain completes.
+    pub(super) unsafe fn retain(layer: *mut CAMetalLayer) -> Option<Self> {
+        // SAFETY: the caller guarantees a live CAMetalLayer.
+        unsafe { Retained::retain(layer) }
+            .map(|layer| Self(Retained::into_raw(layer).expose_provenance()))
+    }
+
     pub(super) fn ptr(&self) -> *mut CAMetalLayer {
         with_exposed_provenance_mut(self.0)
     }
@@ -234,8 +242,7 @@ unsafe extern "C" fn impasto_macos_compositor_layers(
         .iter()
         .map(|p| {
             // SAFETY: each pointer names a live CAMetalLayer retained by the Swift registry.
-            unsafe { Retained::retain(p.cast::<CAMetalLayer>()) }
-                .map(|layer| Arc::new(Layer(Retained::into_raw(layer).expose_provenance())))
+            unsafe { Layer::retain(p.cast::<CAMetalLayer>()) }.map(Arc::new)
         })
         .collect::<Option<Vec<_>>>();
     let Some(layers) = retained else {

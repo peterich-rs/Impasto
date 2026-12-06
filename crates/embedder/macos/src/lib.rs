@@ -1,25 +1,33 @@
 //! macOS host. `--js <script>` loads source or trusted `.bin` output from `impasto build`.
 //! `--url` is the Linking launch URL, written before the script evaluates.
 
-#![allow(
+#[expect(
     unsafe_code,
-    reason = "AppKit and Metal are called through objc2 from this crate"
+    reason = "AppKit accessibility elements and Objective-C selectors"
 )]
-
 mod a11y;
-mod app;
-#[allow(
-    dead_code,
-    reason = "image bytes are read when the host resolves an asset"
+#[expect(
+    unsafe_code,
+    reason = "AppKit delegates, view selectors and platform handles"
 )]
+mod app;
 mod assets;
+#[expect(
+    unsafe_code,
+    reason = "Core Animation transactions and native compositor callbacks"
+)]
 mod compositor;
+#[expect(unsafe_code, reason = "AppKit menu selectors")]
 mod menu;
+#[expect(unsafe_code, reason = "native plugin callbacks and borrowed C strings")]
 mod native;
+#[expect(unsafe_code, reason = "Core Graphics and ImageIO buffers")]
 mod pixels;
 mod pointer;
+#[expect(unsafe_code, reason = "Core Animation layer and drawable leases")]
 mod surface;
 mod text_client;
+#[expect(unsafe_code, reason = "AppKit and CoreVideo display link callbacks")]
 mod vsync;
 mod window;
 

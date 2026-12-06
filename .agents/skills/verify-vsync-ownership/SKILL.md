@@ -15,6 +15,7 @@ Each invariant states one promise and the user harm prevented when it breaks:
 - **`NoOrphanedUiToken`**: Whenever `FrameScheduler` considers a UI token armed, that exact token is still pending on the platform clock, in-flight in the vsync router, or queued in `Inbox`; breaking this leaves UI waiting indefinitely for a vsync callback that can never arrive, freezing input and UI updates until pause/resume.
 - **`NoOrphanedCompositorToken`**: Whenever `CompositorMode` expects a Raster token, that exact token is still pending on the platform clock, in-flight in the router, queued on Raster, or actively rendering; breaking this halts compositor-driven scrolling or animations mid-flight without handing ownership back to UI.
 - **`CompositorOwnershipConsistent`**: Whenever `CompositorMode` expects a token, `UiHost.compositor_generation` matches `CompositorMode.active.generation`, and once `CompositorMode` clears `expected` on handoff, a `CommitCompositorState` command for that generation sits in `Inbox`; breaking this leaves UI thinking Raster owns vsync after Raster stopped, permanently blocking UI rendering.
+- **`NoOrphanedPrefetch`**: A list window stays in `Preparing` only while its UI turn can publish or clear it. An early return clears the window while Raster retains vsync.
 - **`NoDeadlock`**: Except when the finite token budget is exhausted in an idle drained state (`BoundReached`), the protocol never reaches a state where no thread or vsync step can proceed; breaking this catches cross-thread stalls across surface retirement, pause/resume, and compositor handoff.
 
 ## Coverage record & sync commit
@@ -82,6 +83,6 @@ When TLC fails:
 - **Not covered**:
   - Single-threaded `RasterPort::Local` rendering and `FrameScheduler::prepare_next`.
   - Platform-specific Objective-C/Kotlin/Swift display-link internals below the Rust `Vsync` trait (`CADisplayLink`, `Choreographer`, iOS `DisplayLink`).
-  - `Command::PrefetchCompositorWindow` / `ListWindow` prefetch window states.
+  - Image-readiness retries and races between installing a ready list window and starting a replacement window. Preparation is bounded to one turn per Raster token.
   - `SwitchableTaskRunner` UI/Platform boot-thread handoff (`MigratedUi`).
   - Wall-clock timing, frame jitter, `WakeTimer` deadlines, and `FrameCadence` refresh-rate hints.

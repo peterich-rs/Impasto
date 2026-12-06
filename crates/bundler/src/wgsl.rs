@@ -14,11 +14,11 @@ use shader::UniformField;
 
 fn fields(source: &str) -> Result<Vec<UniformField>> {
     shader::uniform_fields(source, MAX_SHADER_SOURCE_BYTES, MAX_SHADER_UNIFORM_BYTES)
-        .map_err(anyhow::Error::msg)
+        .map_err(anyhow::Error::from)
 }
 
 pub(crate) fn module(source: &str) -> Result<String> {
-    shader::validate_portability(source, MAX_SHADER_SOURCE_BYTES).map_err(anyhow::Error::msg)?;
+    shader::validate_portability(source, MAX_SHADER_SOURCE_BYTES)?;
     let fields = fields(source)?;
     let entries = fields
         .iter()

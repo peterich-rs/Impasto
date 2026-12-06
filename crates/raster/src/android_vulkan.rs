@@ -168,7 +168,11 @@ impl Retired {
                 lease,
             } => {
                 // The Vulkan image is unused by wgpu when its HAL callback runs.
-                let _ = allocation.transfer(gate, false);
+                if let Err(TransferError::InFlight) = allocation.transfer(gate, false) {
+                    // The GPU may still access this image and its producer lease.
+                    std::mem::forget((allocation, device, lease));
+                    return;
+                }
                 drop(allocation);
                 lease();
                 drop(device);
@@ -270,17 +274,42 @@ impl ImageAllocation {
         }
     }
 
-    fn transfer(&self, gate: &Mutex<()>, acquire: bool) -> Result<(), vk::Result> {
-        let command = self.begin_commands()?;
+    fn transfer(&self, gate: &Mutex<()>, acquire: bool) -> Result<(), TransferError> {
+        let command = self.begin_commands().map_err(TransferError::Vulkan)?;
         self.record_transfer(command, acquire);
-        let fence = self.submit(command, gate)?;
-        // SAFETY: the fence belongs to this transfer. Once it signals, the
-        // command is complete; a device loss also terminates its execution.
-        unsafe {
-            let result = self.device.wait_for_fences(&[fence], true, u64::MAX);
-            self.device.destroy_fence(fence, None);
-            self.device.free_command_buffers(self.pool, &[command]);
-            result
+        let fence = self.submit(command, gate).map_err(TransferError::Vulkan)?;
+        let outcome = wait_for_transfer(&self.device, fence);
+        if !matches!(outcome, Err(TransferError::InFlight)) {
+            // SAFETY: the transfer has completed or the device is lost.
+            unsafe {
+                self.device.destroy_fence(fence, None);
+                self.device.free_command_buffers(self.pool, &[command]);
+            }
+        }
+        outcome
+    }
+}
+
+enum TransferError {
+    Vulkan(vk::Result),
+    InFlight,
+}
+
+fn wait_for_transfer(device: &ash::Device, fence: vk::Fence) -> Result<(), TransferError> {
+    // SAFETY: the submitting caller retains this fence and its resources until we return.
+    let wait = || unsafe { device.wait_for_fences(&[fence], true, u64::MAX) };
+    match wait().or_else(|error| {
+        if error == vk::Result::ERROR_DEVICE_LOST {
+            Err(error)
+        } else {
+            wait()
+        }
+    }) {
+        Ok(()) => Ok(()),
+        Err(error @ vk::Result::ERROR_DEVICE_LOST) => Err(TransferError::Vulkan(error)),
+        Err(error) => {
+            tracing::error!(target: "impasto::gpu", ?error, "Vulkan transfer did not retire");
+            Err(TransferError::InFlight)
         }
     }
 }
@@ -464,9 +493,17 @@ unsafe fn import(
         converted.upload.external_gpu_convert = 1;
         return Some(converted);
     };
-    allocation.transfer(&external.gate, true)
-        .inspect_err(|error| tracing::debug!(target: "impasto::gpu", ?error, "Vulkan HardwareBuffer acquire failed"))
-        .ok()?;
+    match allocation.transfer(&external.gate, true) {
+        Ok(()) => {}
+        Err(TransferError::Vulkan(error)) => {
+            tracing::debug!(target: "impasto::gpu", ?error, "Vulkan HardwareBuffer acquire failed");
+            return None;
+        }
+        Err(TransferError::InFlight) => {
+            std::mem::forget((allocation, gpu.device.clone(), lease));
+            return None;
+        }
+    }
     let descriptor = wgpu::TextureDescriptor {
         label: Some("impasto Android hardware buffer"),
         size: crate::compositor::extent([size.width, size.height]),

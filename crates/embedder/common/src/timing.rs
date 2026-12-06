@@ -329,7 +329,7 @@ impl FpsReporter {
             .max(1);
         let count_f = f64::from(count);
         let elapsed_secs = elapsed.as_secs_f64().max(0.001);
-        let fps = round_u32(count_f / elapsed_secs);
+        let fps = round_u32(self.gaps_ms.len() as f64 / elapsed_secs);
         let hz = if self.interval_ms > 0.0 {
             round_u32(1000.0 / self.interval_ms).max(1)
         } else {
@@ -853,7 +853,7 @@ mod tests {
                 assert_eq!(summary, None);
             } else {
                 let line = summary.expect("summary at 1s");
-                assert!(line.starts_with("fps 5/120 frame "), "{line}");
+                assert!(line.starts_with("fps 4/120 frame "), "{line}");
                 assert!(line.contains("over 20% "), "{line}");
                 assert!(line.contains("draws 10.0"), "{line}");
             }

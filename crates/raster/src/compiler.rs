@@ -13,7 +13,7 @@ mod picture;
 pub use path::mesh_bounds;
 pub use picture::{CompileContext, PreparedPicture, compile, prepare};
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use engine::scene::{
     BlendMode, BoxShadow, CanvasComposite, Command, ContentMode, EdgeBorders, Gradient, Shadow,
@@ -29,6 +29,9 @@ use crate::color::linear_premultiplied;
 use crate::pipelines::BlendKey;
 use crate::status::Status;
 use crate::textures::Load;
+
+static DECORATION_FACE: LazyLock<Arc<engine::scene::FontFaceId>> =
+    LazyLock::new(|| Arc::new(engine::scene::FontFaceId(u64::MAX)));
 
 /// Column-major 3x3 affine in scene points: `[a, b, c, d, e, f]` as
 /// `x' = a*x + c*y + e`, `y' = b*x + d*y + f`.
@@ -1046,7 +1049,7 @@ impl Compiler<'_> {
             glyphs.push(GlyphDraw {
                 atlas_slot: Default::default(),
                 offset: [0.0; 2],
-                face: Arc::new(engine::scene::FontFaceId(u64::MAX)),
+                face: Arc::clone(&DECORATION_FACE),
                 glyph: 0,
                 x: rect[0],
                 y: rect[1],

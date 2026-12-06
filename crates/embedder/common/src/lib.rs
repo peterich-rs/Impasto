@@ -13,7 +13,6 @@ mod error;
 mod exec;
 mod host;
 mod images;
-mod ime;
 mod input;
 mod log_sub;
 mod platform_views;

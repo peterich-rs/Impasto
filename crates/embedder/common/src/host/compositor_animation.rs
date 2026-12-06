@@ -20,6 +20,7 @@ use crate::error::BootError;
 use crate::queue::Inbox;
 use crate::scheduler::Gpu;
 use crate::task_runner::RunnerSlot;
+use crate::timing::{FpsReporter, FrameListener};
 
 // Keep callback tokens positive in platforms that transport them as signed longs.
 const RASTER_TOKEN: u64 = 1 << 62;
@@ -58,6 +59,7 @@ struct Plan {
     scale: f32,
     topology: &'static str,
     vsync: Option<Arc<dyn crate::Vsync>>,
+    fps: Option<Arc<Mutex<FpsReporter>>>,
     telemetry: Option<Arc<crate::diagnostics::TelemetryHub>>,
     hub: Option<Arc<crate::diagnostics::DiagnosticsHub>>,
 }
@@ -266,10 +268,13 @@ impl CompositorMode {
         graphics.needs_present = true;
         let completion = raster_frame(graphics, submission, true, || {})?;
         let output = completion.output;
-        if let Some(timing) = output.timing
-            && timing.schedule.topology.is_some()
-        {
-            span.record("missed_vsync", timing.schedule.missed_vsync);
+        if let Some(timing) = output.timing {
+            if timing.schedule.topology.is_some() {
+                span.record("missed_vsync", timing.schedule.missed_vsync);
+            }
+            if let Some(fps) = &plan.fps {
+                lock(fps).on_frame(&timing, &completion.submission.phases);
+            }
         }
         let mut rate = FrameRateHint::Display;
         if let Some(run) = lock(&self.active).as_mut()
@@ -290,7 +295,7 @@ impl CompositorMode {
         if output.stop {
             self.cancel_callback(token);
             inbox.complete(Box::new(|runtime| {
-                runtime.services.borrow().request_exit();
+                runtime.services.request_exit();
                 Ok(end_frame(runtime, false, true))
             }));
         } else if output.shown {
@@ -422,6 +427,7 @@ impl CompositorMode {
         ) {
             if let Some(run) = lock(&self.active).as_mut()
                 && run.generation == generation
+                && matches!(run.window, ListWindow::Idle)
             {
                 run.window = ListWindow::Ready(submission);
             }
@@ -438,6 +444,7 @@ impl CompositorMode {
             requirements: submission.requirements,
             topology: old_plan.topology,
             vsync: old_plan.vsync.clone(),
+            fps: old_plan.fps.clone(),
             telemetry: old_plan.telemetry.clone(),
             hub: old_plan.hub.clone(),
         });
@@ -495,7 +502,7 @@ impl Plan {
     ) -> FrameSubmission {
         let telemetry = self.telemetry.clone().filter(|hub| hub.collects_frames());
         let posted_ns = mono_ns_at(frame_started);
-        let schedule = telemetry.as_ref().map(|_| ScheduleTiming {
+        let schedule = (telemetry.is_some() || self.fps.is_some()).then(|| ScheduleTiming {
             trigger: FrameTrigger::Compositor,
             vsync_ns: Some(posted_ns),
             target_present_ns: target_present_ns(posted_ns, time),
@@ -592,6 +599,7 @@ pub(super) fn activate(runtime: &mut UiHost, completion: &RasterCompletion) -> b
             scale: submission.scale,
             topology: runtime.queue_placement,
             vsync: Some(Arc::clone(&runtime.vsync)),
+            fps: runtime.fps.clone(),
             telemetry: runtime.telemetry.clone(),
             hub: runtime.hub.clone(),
         },
@@ -635,7 +643,7 @@ pub(super) fn stop(runtime: &mut UiHost, announced: Option<Arc<CompositorSnapsho
     if let Some(snapshot) = snapshot
         && let Some(session) = runtime.session.as_mut()
     {
-        session.commit_compositor_state(&snapshot);
+        super::session_call(|| session.commit_compositor_state(&snapshot));
     }
     true
 }
@@ -657,9 +665,55 @@ mod tests {
             scale: 1.0,
             topology: "platform-ui",
             vsync: None,
+            fps: None,
             telemetry: None,
             hub: None,
         }
+    }
+
+    #[test]
+    fn aborted_prefetch_releases_only_the_list_window() {
+        for active_surface in [None, Some(crate::SurfaceId::fresh())] {
+            let mut runtime = super::super::tests::runtime_with_pending_idle_gc();
+            runtime.active_surface = active_surface;
+            runtime.session = None;
+            // Simulate pending UI work to verify the abort never finishes the UI scheduler.
+            let ui_token = runtime.scheduler.request().unwrap();
+            assert!(runtime.scheduler.accept(ui_token));
+            assert!(runtime.scheduler.request().is_none());
+            let mode = Arc::clone(&runtime.compositor_mode);
+            let raster_token = mode.begin(plan(), active_surface);
+            runtime.compositor_generation = Some(raster_token.0);
+            assert!(mode.prepare_content(raster_token.0));
+
+            assert!(
+                !super::super::on_frame(
+                    &mut runtime,
+                    engine::session::FrameTime::at(16.0),
+                    false,
+                    Some(raster_token.0),
+                    &Arc::new(super::super::Acks::new()),
+                )
+                .unwrap()
+            );
+            assert!(mode.expects(raster_token));
+            assert!(mode.prepare_content(raster_token.0));
+            assert!(!runtime.scheduler.token_armed());
+        }
+    }
+
+    #[test]
+    fn compositor_fps_reporting_has_timing_without_telemetry() {
+        let plan = Plan {
+            fps: Some(Arc::new(std::sync::Mutex::new(
+                crate::timing::FpsReporter::new(),
+            ))),
+            ..plan()
+        };
+        let now = std::time::Instant::now();
+        let submission = plan.submission(engine::session::FrameTime::at(16.0), now, now);
+        assert!(submission.telemetry.is_none());
+        assert!(submission.schedule.unwrap().compositor_only);
     }
 
     #[test]

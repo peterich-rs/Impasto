@@ -762,47 +762,32 @@ impl TelemetryHub {
 
     /// Returns the current logs revision and entries newer than the supplied cursor.
     pub fn logs_since(&self, since: u64) -> (u64, Vec<LogEntry>) {
-        let ring = self.logs.lock().unwrap_or_else(|error| error.into_inner());
+        let ring = lock(&self.logs);
         (ring.revision(), ring.tail(since).cloned().collect())
     }
 
     /// Returns the current errors revision and entries newer than the supplied cursor.
     pub fn errors_since(&self, since: u64) -> (u64, Vec<DiagError>) {
-        let ring = self
-            .errors
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let ring = lock(&self.errors);
         (ring.revision(), ring.tail(since).cloned().collect())
     }
 
     /// Returns the current network revision and entries newer than the supplied cursor.
     pub fn network_since(&self, since: u64) -> (u64, Vec<NetEntry>) {
-        let ring = self
-            .network
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let ring = lock(&self.network);
         (ring.revision(), ring.tail(since).cloned().collect())
     }
 
     /// Returns the current frames revision and entries newer than the supplied cursor.
     pub fn frames_since(&self, since: u64) -> (u64, Vec<FrameSample>) {
-        let ring = self
-            .frames
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let ring = lock(&self.frames);
         (ring.revision(), ring.tail(since).cloned().collect())
     }
 
     /// Clears the session's recorded logs and script errors.
     pub fn clear_logs(&self) {
-        self.logs
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clear();
-        self.errors
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clear();
+        lock(&self.logs).clear();
+        lock(&self.errors).clear();
         self.bump();
     }
 

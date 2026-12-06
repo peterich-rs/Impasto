@@ -181,7 +181,7 @@ fn apply(runtime: &mut UiHost, result: OpenOutcome, acks: &Arc<Acks>) -> Result<
             if let Some(old) = replaced {
                 acks.signal(old);
             }
-            runtime.services.borrow().surface_attached(id);
+            runtime.services.surface_attached(id);
             runtime.active_surface = Some(id);
             runtime.try_surface = false;
             runtime.raster_dirty = true;

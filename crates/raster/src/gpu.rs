@@ -556,6 +556,8 @@ impl Gpu {
         if self.is_lost() {
             return Err(Status::DeviceLost);
         }
+        // wgpu's std feature keeps error scopes per thread. Frame encoding
+        // can wait for warmers to finish their own validation scopes.
         let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let internal = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -585,6 +587,36 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_validation_scopes_are_isolated_across_threads() {
+        let Some(raster) = crate::tests::headless(crate::FontLibrary::new()) else {
+            return;
+        };
+        let gpu = &raster.device.as_ref().unwrap().gpu;
+        let (entered, wait) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let timeout = std::time::Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                gpu.validation(|| {
+                    entered.send(()).unwrap();
+                    released.recv_timeout(timeout).unwrap();
+                    let _invalid = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: None,
+                        size: 4,
+                        usage: wgpu::BufferUsages::empty(),
+                        mapped_at_creation: false,
+                    });
+                    Ok(())
+                })
+            });
+            wait.recv_timeout(timeout).unwrap();
+            assert!(gpu.validation(|| Ok(())).is_ok());
+            release.send(()).unwrap();
+            assert!(matches!(worker.join().unwrap(), Err(Status::PresentFailed)));
+        });
+    }
 
     #[test]
     fn android_gles_strips_debug_and_validation_unless_explicit() {

@@ -85,7 +85,7 @@ fn session(runtime: &mut UiHost, command: Command) -> Result<bool, BootError> {
                 let mut handled = true;
                 session_call(|| handled = session.back_gesture(event));
                 if !handled {
-                    runtime.services.borrow().unhandled_back();
+                    runtime.services.unhandled_back();
                 }
                 arm(runtime);
             }
@@ -176,6 +176,7 @@ fn lifecycle(runtime: &mut UiHost, state: engine::session::Lifecycle) {
                 service.pause_animations();
             }
             flush_gpu(runtime, "trim");
+            runtime.idle_gc.cancel();
             runtime.input.pause()
         }
         (engine::session::Lifecycle::Resumed, _) | (engine::session::Lifecycle::Inactive, true) => {
@@ -216,7 +217,9 @@ fn lifecycle(runtime: &mut UiHost, state: engine::session::Lifecycle) {
             // A stuck armed token cannot be replaced by `arm`. Drop it so resume
             // can post a fresh vsync even if the surface never went away.
             runtime.cancel_vsync();
-            runtime.input.resume()
+            let arm = runtime.input.resume();
+            super::idle_gc::resume(runtime, std::time::Instant::now());
+            arm
         }
         (engine::session::Lifecycle::Inactive, false)
         | (engine::session::Lifecycle::Detached, _) => false,

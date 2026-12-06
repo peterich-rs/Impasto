@@ -10,6 +10,7 @@ const RGBA_8888: i32 = 1;
 
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> i32;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
 
@@ -53,9 +54,8 @@ fn image_fns() -> Option<&'static ImageFns> {
         // re-export it from `libandroid.so`. A missing symbol means this device
         // has no decoder, and decode then fails closed.
         unsafe {
-            let library = decoder_library()?;
+            let (library, create) = decoder_library()?;
             let symbol = |name: &std::ffi::CStr| dlsym(library, name.as_ptr());
-            let create = symbol(c"AImageDecoder_createFromBuffer");
             let header = symbol(c"AImageDecoder_getHeaderInfo");
             let width = symbol(c"AImageDecoderHeaderInfo_getWidth");
             let height = symbol(c"AImageDecoderHeaderInfo_getHeight");
@@ -65,8 +65,7 @@ fn image_fns() -> Option<&'static ImageFns> {
             let stride = symbol(c"AImageDecoder_getMinimumStride");
             let decode = symbol(c"AImageDecoder_decodeImage");
             let delete = symbol(c"AImageDecoder_delete");
-            if create.is_null()
-                || header.is_null()
+            if header.is_null()
                 || width.is_null()
                 || height.is_null()
                 || set_format.is_null()
@@ -74,6 +73,7 @@ fn image_fns() -> Option<&'static ImageFns> {
                 || decode.is_null()
                 || delete.is_null()
             {
+                dlclose(library);
                 return None;
             }
             Some(ImageFns {
@@ -101,7 +101,7 @@ fn image_fns() -> Option<&'static ImageFns> {
     .as_ref()
 }
 
-fn decoder_library() -> Option<*mut c_void> {
+fn decoder_library() -> Option<(*mut c_void, *mut c_void)> {
     for name in [c"libjnigraphics.so", c"libandroid.so"] {
         // SAFETY: `name` is a static C string. A null handle means that library
         // is not in this process namespace; the next name is tried.
@@ -112,8 +112,10 @@ fn decoder_library() -> Option<*mut c_void> {
         // SAFETY: `library` was checked non-null from `dlopen`, and the symbol name is a static NUL-terminated C string.
         let create = unsafe { dlsym(library, c"AImageDecoder_createFromBuffer".as_ptr()) };
         if !create.is_null() {
-            return Some(library);
+            return Some((library, create));
         }
+        // SAFETY: this handle was opened above and no symbols escape.
+        unsafe { dlclose(library) };
     }
     None
 }

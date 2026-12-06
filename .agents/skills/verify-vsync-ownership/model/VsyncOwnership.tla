@@ -33,6 +33,7 @@ VARIABLES
     compExpected,      \* CompositorMode::expected
     compNext,          \* CompositorMode::next
     compActiveGen,     \* CompositorMode::active.generation
+    prefetch,          \* ListWindow and its requested UI turn
 
     \* Raster thread state (compositor_animation.rs:202-307, surface.rs)
     rasterPc,          \* "idle" or "rendering" inside CompositorMode::frame
@@ -51,7 +52,7 @@ VARIABLES
     rasterUiFrames,    \* 0..2: raster_frame closures queued on Raster runner
     rasterCompQueue    \* SUBSET RasterToks: CompositorMode::frame closures queued on Raster runner
 
-vars == <<
+coreVars == <<
     vsyncPending, vsyncInFlight,
     schedNext, schedArmed, schedInFlight, schedPending,
     uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
@@ -61,6 +62,8 @@ vars == <<
     inboxCompletions, inboxRetire, inboxOpen,
     rasterUiFrames, rasterCompQueue
 >>
+
+vars == << coreVars, prefetch >>
 
 TypeOK ==
     /\ vsyncPending \in AllToks
@@ -76,6 +79,8 @@ TypeOK ==
     /\ compExpected \in ({NONE} \cup RasterToks)
     /\ compNext \in 0..MaxRasterTok
     /\ compActiveGen \in ({NONE} \cup RasterToks)
+    /\ prefetch \in [window: {"idle", "preparing", "ready"}, pending: BOOLEAN,
+                      lastToken: ({NONE} \cup RasterToks)]
     /\ rasterPc \in {"idle", "rendering"}
     /\ rasterTok \in ({NONE} \cup RasterToks)
     /\ rasterGen \in ({NONE} \cup RasterToks)
@@ -89,6 +94,8 @@ TypeOK ==
     /\ inboxOpen \in BOOLEAN
     /\ rasterUiFrames \in 0..2
     /\ rasterCompQueue \subseteq RasterToks
+
+EmptyPrefetch == [window |-> "idle", pending |-> FALSE, lastToken |-> NONE]
 
 Init ==
     /\ vsyncPending = NONE
@@ -104,6 +111,7 @@ Init ==
     /\ compExpected = NONE
     /\ compNext = 0
     /\ compActiveGen = NONE
+    /\ prefetch = EmptyPrefetch
     /\ rasterPc = "idle"
     /\ rasterTok = NONE
     /\ rasterGen = NONE
@@ -773,9 +781,9 @@ BoundReached ==
     /\ rasterUiFrames = 0
     /\ rasterCompQueue = {}
     /\ InboxEmpty(inboxFrames, inboxCommits, inboxWakes, inboxInterrupt, inboxCompletions, inboxRetire, inboxOpen)
-    /\ UNCHANGED vars
+    /\ UNCHANGED coreVars
 
-Next ==
+CoreNext ==
     \/ PlatformTickPop
     \/ PlatformRouteUiToken
     \/ PlatformRouteRasterToken
@@ -798,6 +806,46 @@ Next ==
     \/ RasterCompositorHandoff
     \/ UiHandleCommitCompositorState
     \/ BoundReached
+
+\* A timer deadline or a Raster request claims the idle window. Model one
+\* preparation per callback token to keep these extra turns bounded.
+UiPrepareContent ==
+    /\ compExpected /= NONE
+    /\ uiCompGen = compActiveGen
+    /\ ~uiPaused
+    /\ prefetch.window = "idle"
+    /\ prefetch.lastToken /= compExpected
+    /\ prefetch' = [window |-> "preparing", pending |-> TRUE, lastToken |-> compExpected]
+    /\ UNCHANGED coreVars
+
+\* on_frame can find no active surface or no frame output from run_session.
+\* Neither path finishes the scheduler's frame or changes the platform token.
+UiAbortPrefetch ==
+    /\ prefetch.pending
+    /\ prefetch' = [prefetch EXCEPT !.window = "idle", !.pending = FALSE]
+    /\ UNCHANGED coreVars
+
+UiPublishPrefetch ==
+    /\ prefetch.pending
+    /\ uiSurfaceOpen
+    /\ prefetch' = [prefetch EXCEPT !.window = "ready", !.pending = FALSE]
+    /\ UNCHANGED coreVars
+
+RasterInstallPrefetch ==
+    /\ prefetch.window = "ready"
+    /\ rasterPc = "rendering"
+    /\ rasterGen = compActiveGen
+    /\ prefetch' = [prefetch EXCEPT !.window = "idle"]
+    /\ UNCHANGED coreVars
+
+Next ==
+    \/ /\ CoreNext
+       /\ prefetch' = IF compExpected' = NONE \/ compActiveGen' /= compActiveGen
+                      THEN EmptyPrefetch ELSE prefetch
+    \/ UiPrepareContent
+    \/ UiAbortPrefetch
+    \/ UiPublishPrefetch
+    \/ RasterInstallPrefetch
 
 Spec == Init /\ [][Next]_vars
 
@@ -830,5 +878,9 @@ NoOrphanedCompositorToken ==
 CompositorOwnershipConsistent ==
     /\ (compExpected /= NONE => uiCompGen /= NONE /\ uiCompGen = compActiveGen)
     /\ (uiCompGen /= NONE /\ compExpected = NONE => uiCompGen \in inboxCommits)
+
+\* A window in Preparing has a live UI turn that can publish or clear it.
+NoOrphanedPrefetch ==
+    (prefetch.window = "preparing") = prefetch.pending
 
 ====

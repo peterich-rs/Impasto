@@ -155,10 +155,10 @@ impl Compositor {
         .to_string();
         let serial = frame.serial;
         state.frame = Some(frame);
-        drop(state);
         tracing::event!(name: "uikit_publish", target: "impasto::render", tracing::Level::DEBUG,
             trace_event = true, surface, serial);
         events.send(Event::ComposedFrame, surface, Some(&message));
+        drop(state);
         Ok(())
     }
 }
@@ -170,7 +170,7 @@ pub unsafe extern "C" fn impasto_ios_compositor_layers(
     layers: *const *const c_void,
     count: usize,
 ) -> bool {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         if !host.current_surface(surface) || count == 0 || count > MAX_OVERLAYS || layers.is_null()
         {
             return false;
@@ -197,7 +197,9 @@ pub unsafe extern "C" fn impasto_ios_compositor_layers(
         drop(state);
         host.link.post(Command::Invalidate);
         true
-    })
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) }
 }
 
 #[unsafe(no_mangle)]
@@ -207,7 +209,7 @@ pub unsafe extern "C" fn impasto_ios_compositor_finish(
     serial: u64,
     submitted: bool,
 ) {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         let mut state = host.compositor.lock();
         if state.surface != surface
             || state
@@ -229,7 +231,7 @@ pub unsafe extern "C" fn impasto_ios_compositor_finish(
         drop(state);
         let ack_us = u64::try_from(frame.published_at.elapsed().as_micros()).unwrap_or(u64::MAX);
         tracing::event!(name: "uikit_ack", target: "impasto::platform", tracing::Level::DEBUG,
-            trace_event = true, surface, serial, ack_us, submitted);
+        trace_event = true, surface, serial, ack_us, submitted);
         drop(frame);
         if first {
             host.clock.events.send(Event::FrameSubmitted, surface, None);
@@ -237,5 +239,7 @@ pub unsafe extern "C" fn impasto_ios_compositor_finish(
         if !submitted {
             host.link.post(Command::Invalidate);
         }
-    });
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
 }

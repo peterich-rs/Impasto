@@ -350,7 +350,7 @@ impl Frame<'_> {
             return self.rect_batch(target, clip, view, paint, &run.vertices, run.blend);
         };
         self.read_mask(target, clip);
-        let solid = self.compositor.specialize_paint && run.solid_only;
+        let solid = run.solid_only;
         let kind = self.rect_pipeline(target, clip, &[], run.blend, solid);
         let extra = if solid {
             Extra::None
@@ -455,10 +455,9 @@ impl Frame<'_> {
     ) -> Result<(), Status> {
         self.track_rects(target, clip, view, vertices);
         for run in batch::rect_pipeline_runs(vertices) {
-            let solid = self.compositor.specialize_paint
-                && run
-                    .iter()
-                    .all(|rect| rect.shape[2] == 0.0 && rect.paint == u32::MAX);
+            let solid = run
+                .iter()
+                .all(|rect| rect.shape[2] == 0.0 && rect.paint == u32::MAX);
             let kind = if batch::is_shadow(&run[0]) {
                 shadow_pipeline(run)
             } else {

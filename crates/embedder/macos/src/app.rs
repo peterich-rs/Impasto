@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+use dispatch2::{DispatchQueue, DispatchTime};
 use embedder::{
     Boot, BootError, Command, Launch as EmbedderLaunch, Link, NativePtr, Poster, Services,
     SessionError, SurfaceTarget,
@@ -352,7 +353,7 @@ define_class!(
             }
             let caret = self.ivars().marked.borrow().caret;
             if caret.w > 0.0 && caret.h > 0.0 {
-                self.scene_rect_to_screen(caret)
+                crate::a11y::scene_rect_to_screen(self, caret)
             } else {
                 self.screen_bounds()
             }
@@ -661,19 +662,6 @@ impl ContentView {
         self.post_edits(events);
     }
 
-    fn scene_rect_to_screen(&self, rect: engine::Rect) -> NSRect {
-        let height = self.bounds().size.height;
-        let local = NSRect::new(
-            NSPoint::new(rect.x as f64, height - rect.y as f64 - rect.h as f64),
-            CGSize::new(rect.w as f64, rect.h as f64),
-        );
-        let in_window = self.convertRect_toView(local, None);
-        match self.window() {
-            Some(window) => window.convertRectToScreen(in_window),
-            None => in_window,
-        }
-    }
-
     fn screen_bounds(&self) -> NSRect {
         let bounds = self.bounds();
         let in_window = self.convertRect_toView(bounds, None);
@@ -684,12 +672,9 @@ impl ContentView {
     }
 
     fn apply_semantics(&self, nodes: &[embedder::ProjectedNode]) {
-        self.ivars().a11y.apply(
-            self.mtm(),
-            &self.ivars().poster,
-            self as *const ContentView as *const NSView,
-            nodes,
-        );
+        self.ivars()
+            .a11y
+            .apply(self.mtm(), &self.ivars().poster, self, nodes);
     }
 
     fn apply_ime_update(&self, update: &engine::session::ImeUpdate) {
@@ -778,6 +763,7 @@ impl AppExit {
 struct HostState {
     exit: Arc<AppExit>,
     window: Retained<NSWindow>,
+    ime_view: Arc<AtomicPtr<c_void>>,
     layer: Retained<CAMetalLayer>,
     surface: Cell<Option<embedder::SurfaceId>>,
     vsync: Arc<DisplayLink>,
@@ -966,8 +952,12 @@ impl Host {
         }
         let state = self.ivars();
         if !state.detached.replace(true) {
-            let native = state.native.borrow_mut().take();
-            drop(native);
+            state
+                .ime_view
+                .store(std::ptr::null_mut(), Ordering::Release);
+            if let Some(native) = state.native.borrow_mut().as_mut() {
+                native.close_channels();
+            }
             state
                 .link
                 .post(Command::Lifecycle(engine::session::Lifecycle::Detached));
@@ -978,11 +968,11 @@ impl Host {
     fn finish_detach(&self) {
         self.begin_detach();
         let state = self.ivars();
-        if !state.exit.host_exited.load(Ordering::Acquire)
-            && let Err(error) = state.link.shutdown_and_join()
-        {
+        if let Err(error) = state.link.shutdown_and_join() {
             state.exit.record_error(error);
         }
+        let native = state.native.borrow_mut().take();
+        drop(native);
     }
 
     fn new(mtm: MainThreadMarker, state: HostState) -> Retained<Self> {
@@ -1283,14 +1273,15 @@ impl Services for MacServices {
     }
 
     fn semantics(&self, nodes: &[embedder::ProjectedNode]) {
-        let view = self.ime_view.load(Ordering::Acquire) as usize;
-        if view == 0 {
-            return;
-        }
+        let view = Arc::clone(&self.ime_view);
         let nodes = nodes.to_vec();
         on_main(Box::new(move || {
-            // SAFETY: the address is the content view stored on the main thread, and this closure runs there too.
-            let view = unsafe { &*(view as *const ContentView) };
+            // SAFETY: the main thread clears the address before dropping the view.
+            let Some(view) =
+                (unsafe { view.load(Ordering::Acquire).cast::<ContentView>().as_ref() })
+            else {
+                return;
+            };
             view.apply_semantics(&nodes);
         }));
     }
@@ -1372,14 +1363,15 @@ impl Services for MacServices {
     }
 
     fn apply_ime(&self, update: &engine::session::ImeUpdate) {
-        let view = self.ime_view.load(Ordering::Acquire) as usize;
-        if view == 0 {
-            return;
-        }
+        let view = Arc::clone(&self.ime_view);
         let update = update.clone();
         on_main(Box::new(move || {
-            // SAFETY: the address is the content view stored on the main thread, and this closure runs there too.
-            let view = unsafe { &*(view as *const ContentView) };
+            // SAFETY: the main thread clears the address before dropping the view.
+            let Some(view) =
+                (unsafe { view.load(Ordering::Acquire).cast::<ContentView>().as_ref() })
+            else {
+                return;
+            };
             view.apply_ime_update(&update);
         }));
     }
@@ -1460,7 +1452,7 @@ pub fn run(
         development_config().map_err(|error| RunError::Window(error.into()))?
     };
     let devtools_source_map = load_source_map(&name);
-    let inspect_dir = std::env::var_os("IMPASTO_INSPECT").map(PathBuf::from);
+    let inspect_dir = inspect.clone();
     let diagnostics = modules
         .as_ref()
         .is_none_or(|enabled| enabled.iter().any(|name| name == "devtools"));
@@ -1566,12 +1558,20 @@ pub fn run(
     let _ = shutdown_slot.set(Arc::downgrade(&link));
 
     #[cfg(debug_assertions)]
-    let _development = development
+    let _development = match development
         .map(|(dev, id, socket)| {
             embedder::dev_channel::Server::connect_unix(dev, link.poster(), id, socket)
         })
         .transpose()
-        .map_err(|error| RunError::Window(error.into()))?;
+    {
+        Ok(development) => development,
+        Err(error) => {
+            let mut native = native;
+            native.close_channels();
+            let _ = link.shutdown_and_join();
+            return Err(RunError::Window(error.into()));
+        }
+    };
 
     let app = NSApplication::sharedApplication(mtm);
     let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
@@ -1637,6 +1637,7 @@ pub fn run(
         HostState {
             exit: Arc::clone(&exit),
             window,
+            ime_view,
             layer,
             surface: Cell::new(None),
             vsync,
@@ -1665,6 +1666,9 @@ pub fn run(
     exit.loop_state
         .store(LoopState::Finished as u8, Ordering::Release);
     accessibility.unwatch();
+    unwatch_appearance(&host);
+    host.ivars().window.setDelegate(None);
+    app.setDelegate(None);
     host.finish_detach();
     if let Some(error) = exit
         .error
@@ -1738,6 +1742,16 @@ fn watch_appearance(host: &Host) {
                 Some(objc2_app_kit::NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification),
                 None,
             );
+    }
+}
+
+fn unwatch_appearance(host: &Host) {
+    // SAFETY: host is the observer registered by watch_appearance and is still live.
+    unsafe {
+        NSDistributedNotificationCenter::defaultCenter().removeObserver(host);
+        NSWorkspace::sharedWorkspace()
+            .notificationCenter()
+            .removeObserver(host);
     }
 }
 
@@ -2166,22 +2180,9 @@ fn read_pasteboard() -> String {
 }
 
 fn pasteboard_string(kind: &str) -> String {
-    let Some(class) = objc2::runtime::AnyClass::get(c"NSPasteboard") else {
-        return String::new();
-    };
-    // SAFETY: `NSPasteboard` was looked up; `generalPasteboard` returns the process pasteboard.
-    let pasteboard: *mut AnyObject = unsafe { msg_send![class, generalPasteboard] };
-    if pasteboard.is_null() {
-        return String::new();
-    }
-    let kind = NSString::from_str(kind);
-    // SAFETY: `pasteboard` is non-null and `kind` is the UTI string for this read.
-    let value: *mut AnyObject = unsafe { msg_send![pasteboard, stringForType: &*kind] };
-    if value.is_null() {
-        return String::new();
-    }
-    // SAFETY: `value` is the non-null NSString returned for this pasteboard type.
-    unsafe { &*value.cast::<NSString>() }.to_string()
+    NSPasteboard::generalPasteboard()
+        .stringForType(&NSString::from_str(kind))
+        .map_or_else(String::new, |value| value.to_string())
 }
 
 fn write_pasteboard(text: &str) -> bool {
@@ -2229,23 +2230,13 @@ fn wake_main(exit: &Arc<AppExit>) {
     }));
 }
 
-pub(crate) fn dispatch_main(work: Box<dyn FnOnce() + Send>) {
-    let context = Box::into_raw(Box::new(work));
-    // SAFETY: `_dispatch_main_q` is the main queue, and `context` is the boxed closure the callback frees.
-    unsafe {
-        let queue = std::ptr::addr_of!(_dispatch_main_q).cast_mut().cast();
-        dispatch_async_f(queue, context.cast(), run_on_main);
-    }
+pub(crate) fn dispatch_main(work: embedder::Task) {
+    DispatchQueue::main().exec_async(work);
 }
 
 fn dispatch_main_after(delay: Duration, work: embedder::Task) {
-    let nanos = i64::try_from(delay.as_nanos()).unwrap_or(i64::MAX);
-    let context = Box::into_raw(Box::new(work));
-    // SAFETY: Dispatch owns the boxed closure until its main-queue callback.
-    unsafe {
-        let queue = std::ptr::addr_of!(_dispatch_main_q).cast_mut().cast();
-        dispatch_after_f(dispatch_time(0, nanos), queue, context.cast(), run_on_main);
-    }
+    let when = DispatchTime::try_from(delay).unwrap_or(DispatchTime::FOREVER);
+    let _ = DispatchQueue::main().after(when, work);
 }
 
 pub(crate) fn on_main(work: embedder::Task) {
@@ -2254,29 +2245,4 @@ pub(crate) fn on_main(work: embedder::Task) {
     } else {
         dispatch_main(work);
     }
-}
-
-// SAFETY: `dispatch_async_f` calls this once with the pointer passed as `context`.
-unsafe extern "C" fn run_on_main(context: *mut c_void) {
-    // SAFETY: `context` is the boxed closure from `dispatch_main`, and this call takes it once.
-    let work = unsafe { Box::from_raw(context.cast::<Box<dyn FnOnce() + Send>>()) };
-    work();
-}
-
-// SAFETY: these are the libdispatch symbols used to hop to the main queue.
-unsafe extern "C" {
-    static _dispatch_main_q: u8;
-    fn dispatch_time(when: u64, delta: i64) -> u64;
-    fn dispatch_after_f(
-        when: u64,
-        queue: *mut c_void,
-        context: *mut c_void,
-        work: unsafe extern "C" fn(*mut c_void),
-    );
-    fn dispatch_async_f(
-        queue: *mut c_void,
-        context: *mut c_void,
-        // SAFETY: the callback is `run_on_main`, which frees `context` exactly once.
-        work: unsafe extern "C" fn(*mut c_void),
-    );
 }

@@ -414,8 +414,10 @@ impl Loader {
         request: ImageRequest,
         wait_prefetch_slot: bool,
     ) {
-        let _prefetch_permit = if wait_prefetch_slot && !lock(&job.state).promoted {
+        let _prefetch_permit = if wait_prefetch_slot {
             let promoted = job.promote.notified();
+            tokio::pin!(promoted);
+            promoted.as_mut().enable();
             if lock(&job.state).promoted {
                 None
             } else {
@@ -425,7 +427,7 @@ impl Loader {
                         self.finish_job(&key, &job, JobOutcome::Cancelled);
                         return;
                     }
-                    () = promoted => None,
+                    () = &mut promoted => None,
                     permit = Arc::clone(&self.prefetch_slots).acquire_owned() => {
                         match permit {
                             Ok(permit) => Some(permit),
@@ -582,6 +584,7 @@ impl Loader {
             let source = Arc::clone(&key.source);
             let cancel_blocking = Arc::clone(&cancel);
             let now_target = tokio::time::Instant::now();
+            let upload = Arc::clone(&self.upload);
             let step = tokio::task::spawn_blocking(move || {
                 let first = active_stream.next_frame();
                 let mut current = match first {
@@ -603,7 +606,21 @@ impl Loader {
                         Ok(None) | Err(_) => break,
                     }
                 }
-                (active_stream, Ok(Some(current)), total_delay)
+                let mut handle = images::ImageHandle {
+                    source,
+                    generation: 0,
+                    size: current.size,
+                    original_size: current.original_size,
+                    animated: true,
+                    pixels: current.pixels,
+                    geometry,
+                    gpu: None,
+                };
+                let factory = lock(&upload).clone();
+                if !cancel_blocking.is_cancelled() {
+                    images::attach_upload(&mut handle, factory.as_ref());
+                }
+                (active_stream, Ok(Some(handle)), total_delay)
             })
             .await;
             let Ok((returned_stream, result, advanced)) = step else {
@@ -614,25 +631,7 @@ impl Loader {
                 break;
             }
             match result {
-                Ok(Some(frame)) => {
-                    let mut handle = images::ImageHandle {
-                        source: Arc::clone(&source),
-                        generation: 0,
-                        size: frame.size,
-                        original_size: frame.original_size,
-                        animated: true,
-                        pixels: frame.pixels,
-                        geometry,
-                        gpu: None,
-                    };
-                    if let Some(factory) = lock(&self.upload).clone() {
-                        let current = lock(&self.upload)
-                            .as_ref()
-                            .map(raster::TextureFactory::device_generation);
-                        if current == Some(factory.device_generation()) && !cancel.is_cancelled() {
-                            images::attach_upload(&mut handle, Some(&factory));
-                        }
-                    }
+                Ok(Some(handle)) => {
                     let Some(inbox) = self.inbox.upgrade() else {
                         break;
                     };
@@ -1046,6 +1045,8 @@ fn decode_animated_frame0(
 async fn wait_job_outcome(job: &SharedJob) -> JobOutcome {
     loop {
         let notified = job.done.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if let Some(outcome) = lock(&job.state).outcome.clone() {
             return outcome;
         }
@@ -1128,6 +1129,39 @@ mod tests {
             assert!(!timeout.timed_out(), "blocking worker starved");
             Err(ImageError::Missing)
         }
+    }
+
+    #[tokio::test]
+    async fn shared_outcome_wakes_all_waiting_decodes() {
+        use std::future::Future as _;
+        let job = SharedJob {
+            cancel: impasto::CancelToken::new(),
+            state: Mutex::new(JobState {
+                visible: 2,
+                prefetch: 0,
+                prefetch_gen: 0,
+                promoted: true,
+                outcome: None,
+            }),
+            done: tokio::sync::Notify::new(),
+            promote: tokio::sync::Notify::new(),
+        };
+        let mut first = std::pin::pin!(wait_job_outcome(&job));
+        let mut second = std::pin::pin!(wait_job_outcome(&job));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(first.as_mut().poll(&mut context).is_pending());
+        assert!(second.as_mut().poll(&mut context).is_pending());
+
+        lock(&job.state).outcome = Some(JobOutcome::Missing);
+        job.done.notify_waiters();
+        let (first, second) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(first, second)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(first, JobOutcome::Missing));
+        assert!(matches!(second, JobOutcome::Missing));
+        assert!(matches!(wait_job_outcome(&job).await, JobOutcome::Missing));
     }
 
     #[tokio::test]

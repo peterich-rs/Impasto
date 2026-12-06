@@ -2,6 +2,7 @@
 
 use super::prefix::PrefixHeights;
 
+#[cfg(any(test, feature = "js"))]
 pub const REFRESH_THRESHOLD: f32 = 64.0;
 pub const MIN_THUMB: f32 = 24.0;
 pub const FLING_VIEW_FACTOR: f32 = 3.0;

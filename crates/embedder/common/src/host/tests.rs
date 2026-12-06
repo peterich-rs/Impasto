@@ -128,6 +128,10 @@ struct MockSession {
 }
 
 impl engine::session::Session for MockSession {
+    fn prepare_platform_handoff(&mut self) -> bool {
+        true
+    }
+
     fn idle_gc_needed(&self) -> bool {
         self.log.borrow().idle_gc_needed
     }
@@ -232,7 +236,7 @@ impl TestHarness {
             revision: 0,
             frames: FramePipeline::default(),
             inbox: Arc::new(Inbox::new()),
-            services: Rc::new(RefCell::new(Box::new(NullServices))),
+            services: Box::new(NullServices),
             session: Some(Box::new(MockSession {
                 log: Rc::clone(&log),
             })),
@@ -283,6 +287,7 @@ impl TestHarness {
             present_retry_at: None,
             raster_dirty: true,
             listeners: Vec::new(),
+            fps: None,
             inspect: None,
             hub: None,
             inspect_dir: None,
@@ -862,6 +867,67 @@ fn closing_during_preparation_reports_cancelled_once() {
         ready.recv_timeout(timeout),
         Err(mpsc::RecvTimeoutError::Disconnected)
     ));
+}
+
+#[test]
+fn platform_shutdown_joins_ui_boot_and_raster_with_or_without_pending_handoff() {
+    use super::{PlatformHandoff, Shell, new_link};
+    use crate::task_runner::{RunnerSlot, SwitchableTaskRunner, TaskRunner, ThreadTaskRunner};
+    use std::time::Duration;
+
+    for pending in [false, true] {
+        let (link, startup, guard) = new_link(Box::new(|_| {}));
+        let boot = ThreadTaskRunner::start("test-ui-boot").unwrap();
+        let raster = ThreadTaskRunner::start("test-raster").unwrap();
+        let platform = Arc::new(crate::ManualTaskRunner::default());
+        let ui = Arc::new(SwitchableTaskRunner::new(
+            Arc::clone(&boot) as Arc<dyn TaskRunner>
+        ));
+        let slot = Arc::new(RunnerSlot::new(Arc::clone(&raster) as Arc<dyn TaskRunner>));
+        let shell = Arc::new(Shell {
+            inbox: Arc::clone(&link.inbox),
+            acks: Arc::clone(&link.acks),
+            ui: RunnerSlot::new(Arc::clone(&ui) as Arc<dyn TaskRunner>),
+            remote_raster: Mutex::new(Some(Arc::clone(&slot))),
+            handoff: Some(PlatformHandoff {
+                ui,
+                platform: Arc::clone(&platform) as Arc<dyn TaskRunner>,
+                pending: Mutex::default(),
+            }),
+            owned_threads: Some((Arc::clone(&boot), Arc::clone(&raster))),
+            cancelled: startup.cancelled,
+            queued: Default::default(),
+            draining: Default::default(),
+            exit: Mutex::new(Some((guard, Box::new(|_| {})))),
+        });
+        *lock(&link.shell) = Some(Arc::clone(&shell));
+        let (ready, installed) = mpsc::channel();
+        let shell = Arc::clone(&shell);
+        assert!(boot.post(Box::new(move || {
+            let mut runtime = TestHarness::new().runtime;
+            runtime.graphics = RasterPort::Remote(slot);
+            runtime.inbox = Arc::clone(&shell.inbox);
+            runtime.queue_placement = "ui-boot";
+            runtime.handoff_ready = pending;
+            shell.ui.install(runtime);
+            if pending {
+                assert!(shell.migrate());
+            }
+            let weak = Arc::downgrade(&shell);
+            shell.inbox.bind(Arc::new(move || {
+                if let Some(shell) = weak.upgrade() {
+                    shell.schedule();
+                }
+            }));
+            ready.send(()).unwrap();
+        })));
+        installed.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        assert!(link.shutdown_and_join().is_ok());
+        assert!(!boot.post(Box::new(|| {})));
+        assert!(!raster.post(Box::new(|| {})));
+        while platform.run_next() {}
+    }
 }
 
 #[test]
