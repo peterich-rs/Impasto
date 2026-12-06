@@ -193,6 +193,8 @@ struct Node<H: Host> {
     /// Last run of this memo failed; orthogonal to `state` so upstream
     /// invalidation still propagates through it while direct reads retry.
     failed: bool,
+    /// A root or native handle can outlive the run that obtained its owner.
+    owner_exported: bool,
     /// Monotonic run token of the latest started execution of this node.
     last_run: u64,
 }
@@ -218,6 +220,7 @@ impl<H: Host> Node<H> {
             disposed: false,
             disposing: false,
             failed: false,
+            owner_exported: false,
             last_run: 0,
         }
     }
@@ -444,7 +447,7 @@ impl<H: Host> Graph<H> {
     /// A new root owner under the current owner (context passes through
     /// it; the current owner does not own it).
     pub fn root(&mut self) -> u32 {
-        let current = self.owner;
+        let current = self.export_owner();
         let id = self.alloc(Kind::Root);
         let context = self.context_of(current);
         let n = &mut self.nodes[id as usize];
@@ -604,6 +607,15 @@ impl<H: Host> Graph<H> {
     /// The current owner.
     pub fn owner(&self) -> u32 {
         self.owner
+    }
+
+    /// Keeps the current owner live when a native caller retains its identity.
+    pub fn export_owner(&mut self) -> u32 {
+        let owner = self.owner;
+        if is_node(owner) {
+            self.nodes[owner as usize].owner_exported = true;
+        }
+        owner
     }
 
     /// Sets the current owner; returns the previous one.
@@ -1808,11 +1820,46 @@ pub fn rollback_computation<H: Host>(h: H, id: u32) {
     let graph = g(h);
     let owner = graph.owner_of(id);
     if is_node(owner) {
-        graph.nodes[owner as usize]
-            .owned
-            .retain(|&child| child != id);
+        let owned = &mut graph.nodes[owner as usize].owned;
+        if owned.last() == Some(&id) {
+            owned.pop();
+        } else {
+            owned.retain(|&child| child != id);
+        }
     }
     dispose(h, id);
+}
+
+/// Runs a render binding once, retaining its computation only when it has
+/// dependencies or owns state that has to survive until disposal.
+pub fn render_binding<H: Host>(h: H, func: H::Func) {
+    let graph = g(h);
+    if graph.owner == DISPOSED {
+        h.free_func(func);
+        return;
+    }
+    let id = graph.computation(Kind::Effect, func, H::empty());
+    let generation = graph.generation(id);
+    update_computation(h, id);
+
+    let graph = g(h);
+    if graph.left(id, generation) {
+        return;
+    }
+    let node = &graph.nodes[id as usize];
+    if !node.sources.is_empty() || node.state != CLEAN {
+        return;
+    }
+    if node.owned.is_empty()
+        && node.cleanups.is_empty()
+        && !node.owner_exported
+        && !node.handle
+        && !graph.companions.contains_key(&id)
+    {
+        rollback_computation(h, id);
+    } else if let Some(func) = graph.nodes[id as usize].func.take() {
+        h.free_func(func);
+    }
 }
 
 /// Makes a memo of `func` under the current owner and runs it at once

@@ -254,6 +254,9 @@ impl Host {
     pub(super) fn past_deadline(&self) -> bool {
         self.runtime.extension().past_deadline()
     }
+    pub(super) fn should_abort(&self) -> bool {
+        self.runtime.extension().should_abort()
+    }
     fn stash(&self, ctx: &Ctx<'_>, error: rquickjs::Error) {
         self.runtime.extension().stash(ctx, error);
     }

@@ -7,6 +7,8 @@ publish.workspace = true
 [features]
 default = ["runtime"]
 runtime = ["dep:getrandom", "dep:libc", "dep:reactive", "dep:rquickjs", "dep:rustc-hash", "dep:url"]
+# The desktop backend enables QuickJS's jit-abi through its core dependency.
+jit = ["runtime", "dep:quickjs-jit-runtime"]
 
 [dependencies]
 getrandom = { version = "0.3.4", features = ["std"], optional = true }
@@ -15,6 +17,9 @@ reactive = { workspace = true, optional = true }
 rustc-hash = { version = "2", optional = true }
 rquickjs = { workspace = true, optional = true }
 url = { version = "=2.5.8", optional = true }
+
+[target.'cfg(all(target_endian = "little", any(target_os = "macos", target_os = "linux", target_os = "windows"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+quickjs-jit-runtime = { workspace = true, optional = true }
 
 [[bin]]
 name = "js-headless"

@@ -4,54 +4,11 @@ use std::ffi::c_int;
 use std::ptr;
 use std::sync::Arc;
 
-use rquickjs::{Error, Result, qjs};
+use rquickjs::{Result, qjs};
 
 use crate::tree::ops::Op;
 
 use super::{Host, PropId, bindings, insert_raw, node, protocol, raw, reactive};
-
-const ROUTE_OFFSET: c_int = 256;
-const _: () = assert!(PropId::ALL_CSTR.len() <= ROUTE_OFFSET as usize);
-const DYNAMIC_NAME: c_int = -1;
-
-#[expect(
-    unsafe_code,
-    reason = "frees the atom retained by a native binding holder"
-)]
-unsafe extern "C" fn finalize_binding(rt: *mut qjs::JSRuntime, object: qjs::JSValue) {
-    // SAFETY: this finalizer runs only for classes whose opaque box owns a JSAtom.
-    unsafe {
-        let atom: *mut qjs::JSAtom = qjs::JS_GetOpaque(object, qjs::JS_GetClassID(object)).cast();
-        if !atom.is_null() {
-            qjs::JS_FreeAtomRT(rt, *Box::from_raw(atom));
-        }
-    }
-}
-
-#[expect(
-    unsafe_code,
-    reason = "installs the atom holder class on the primary context"
-)]
-pub(super) fn install(host: &Host, context: raw::Context<'_>) -> Result<()> {
-    // SAFETY: installation holds the runtime lock and these callbacks have static lifetimes.
-    unsafe {
-        let runtime = qjs::JS_GetRuntime(context.cx);
-        let mut class = 0;
-        qjs::JS_NewClassID(runtime, &mut class);
-        let definition = qjs::JSClassDef {
-            class_name: c"PropBinding".as_ptr(),
-            finalizer: Some(finalize_binding),
-            gc_mark: None,
-            call: None,
-            exotic: ptr::null_mut(),
-        };
-        if qjs::JS_NewClass(runtime, class, &definition) < 0 {
-            return Err(Error::Allocation);
-        }
-        host.dom.prop_binding_class.set(class);
-    }
-    Ok(())
-}
 
 #[expect(
     unsafe_code,
@@ -108,80 +65,36 @@ pub(super) unsafe extern "C" fn bind(
             let parent = frame.arg(0);
             let getter = frame.arg(2);
             let name = name_atom(context, frame.arg(1))?;
-            let callback = match host.dom.prop_id(name.raw()) {
-                Some(PropId::Children) => {
-                    insert_raw(
-                        host,
-                        context,
-                        &frame.renderer,
-                        parent,
-                        getter,
-                        qjs::JS_UNDEFINED,
-                    )?;
-                    return Ok(qjs::JS_UNDEFINED);
-                }
-                Some(prop) => context.function(bound, prop as c_int, &mut [parent, getter])?,
-                None => {
-                    if let Some(kind) = host.dom.route_kind(name.raw()) {
-                        context.function(bound, ROUTE_OFFSET + kind, &mut [parent, getter])?
-                    } else {
-                        let class = host.dom.prop_binding_class.get();
-                        let capture = context.owned(qjs::JS_NewObjectClass(cx, class))?;
-                        if qjs::JS_SetPrototype(cx, capture.raw(), qjs::JS_NULL) < 0 {
-                            return Err(Error::Exception);
-                        }
-                        let atom = Box::into_raw(Box::new(name.take()));
-                        if qjs::JS_SetOpaque(capture.raw(), atom.cast()) < 0 {
-                            qjs::JS_FreeAtom(cx, *Box::from_raw(atom));
-                            return Err(Error::Allocation);
-                        }
-                        context.function(
-                            bound,
-                            DYNAMIC_NAME,
-                            &mut [parent, getter, capture.raw()],
-                        )?
-                    }
-                }
-            };
-            Ok(frame.renderer.render_effect(callback.raw()))
+            if host.dom.prop_id(name.raw()) == Some(PropId::Children) {
+                insert_raw(
+                    host,
+                    context,
+                    &frame.renderer,
+                    parent,
+                    getter,
+                    qjs::JS_UNDEFINED,
+                )?;
+                return Ok(qjs::JS_UNDEFINED);
+            }
+            Ok(frame.renderer.bind(parent, name.raw(), getter, bound))
         })
     }
 }
 
-#[expect(
-    unsafe_code,
-    reason = "uses the native binding callable and rooted captures"
-)]
-unsafe extern "C" fn bound(
+#[expect(unsafe_code, reason = "uses a graph binding's rooted inputs")]
+unsafe fn bound(
     cx: *mut qjs::JSContext,
-    _this: qjs::JSValue,
-    _argc: c_int,
-    _argv: *mut qjs::JSValue,
-    magic: c_int,
-    captures: *mut qjs::JSValue,
+    target: qjs::JSValue,
+    name: qjs::JSAtom,
+    getter: qjs::JSValue,
 ) -> qjs::JSValue {
-    // SAFETY: QuickJS roots the node and getter in the first two slots. Only
-    // the dynamic binding has a third slot, and we check its registered class.
+    // SAFETY: the binding roots all three inputs on the locked context.
     unsafe {
         raw::enter(cx, 0, ptr::null_mut(), |frame| {
-            let host = frame.host;
-            let context = frame.context;
-            let parent = *captures;
-            let value = context.call(*captures.add(1), qjs::JS_UNDEFINED, &mut [])?;
-            frame.renderer.untracked(|| {
-                if magic == DYNAMIC_NAME {
-                    let holder = *captures.add(2);
-                    let pointer: *const qjs::JSAtom =
-                        qjs::JS_GetOpaque(holder, host.dom.prop_binding_class.get()).cast();
-                    let name = pointer.as_ref().copied().ok_or(Error::Unknown)?;
-                    set_atom(host, context, parent, name, value.raw())
-                } else if magic >= ROUTE_OFFSET {
-                    set_route(host, context, parent, magic - ROUTE_OFFSET, value.raw())
-                } else {
-                    let prop = PropId::from_i32(magic).ok_or(Error::Unknown)?;
-                    protocol::set_prop_raw(host, context, parent, prop, value.raw())
-                }
-            })?;
+            let value = frame.context.call(getter, qjs::JS_UNDEFINED, &mut [])?;
+            frame
+                .renderer
+                .untracked(|| set_atom(frame.host, frame.context, target, name, value.raw()))?;
             Ok(qjs::JS_UNDEFINED)
         })
     }

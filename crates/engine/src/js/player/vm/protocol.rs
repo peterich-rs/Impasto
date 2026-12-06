@@ -422,7 +422,7 @@ fn patch_into(
     if depth > 64 || *budget == 0 {
         return Err(limit());
     }
-    if host.past_deadline() {
+    if host.should_abort() {
         return Err(raw.local(|ctx| host.runtime.extension().throw_interrupted(ctx)));
     }
     *budget -= 1;
@@ -438,7 +438,7 @@ fn patch_into(
         let names = raw.properties(value, qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_ENUM_ONLY)?;
         for atom in names.atoms() {
             *budget = budget.checked_sub(1).ok_or_else(limit)?;
-            if host.past_deadline() {
+            if host.should_abort() {
                 return Err(raw.local(|ctx| host.runtime.extension().throw_interrupted(ctx)));
             }
             let decl = raw.get(value, atom)?;
@@ -644,7 +644,7 @@ pub(super) fn set_prop_raw(
                 Arc::from("")
             // SAFETY: the frame roots the value while the string tag is inspected.
             } else if unsafe { qjs::JS_IsString(value) } {
-                raw.with_string(value, |class| Arc::from(class))?
+                host.dom.class_string(raw, value)?
             } else {
                 return Err(raw.type_error("expected a class string"));
             };

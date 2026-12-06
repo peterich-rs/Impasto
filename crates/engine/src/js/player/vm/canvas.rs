@@ -1057,7 +1057,7 @@ pub(in crate::js::player) fn deliver_errors(host: &Host) -> Vec<String> {
             let Some((node, callback)) = looked else {
                 continue;
             };
-            if host.past_deadline() {
+            if host.should_abort() {
                 deferred.push(error);
                 deferred.extend(rest);
                 host.wants_frame.set(true);
@@ -1122,7 +1122,7 @@ fn invoke_error(
             let _ = object.set("api", api.as_str());
         }
         let result = function.call::<_, Value<'_>>((object,));
-        if host.past_deadline() {
+        if host.should_abort() {
             if ctx.has_exception() {
                 drop(ctx.catch());
             }

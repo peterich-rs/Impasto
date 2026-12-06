@@ -741,7 +741,6 @@ impl<'a> Compiler<'a, '_> {
     ) -> String {
         let v = self.var();
         let element = self.use_helper("element");
-        body.push_str(&format!("const {v} = {element}({});", quote(core)));
         let has_children = el.children.iter().any(|c| match c {
             JSXChild::Text(t) => clean_text(&t.value).is_some(),
             JSXChild::ExpressionContainer(c) => {
@@ -754,6 +753,37 @@ impl<'a> Compiler<'a, '_> {
             .attributes
             .iter()
             .any(|attr| matches!(attr, JSXAttributeItem::SpreadAttribute(_)));
+        let mut arguments = quote(core);
+        let mut fused = 0;
+        if !has_spread {
+            let tag_end = arguments.len();
+            for attr in opening.attributes.iter().take(8) {
+                let JSXAttributeItem::Attribute(attr) = attr else {
+                    break;
+                };
+                let JSXAttributeName::Identifier(name) = &attr.name else {
+                    break;
+                };
+                if name.name == "children" {
+                    break;
+                }
+                let value = match &attr.value {
+                    None => "true".to_owned(),
+                    Some(JSXAttributeValue::StringLiteral(value)) => quote(&value.value),
+                    _ => break,
+                };
+                arguments.push_str(", ");
+                arguments.push_str(&quote(&name.name));
+                arguments.push_str(", ");
+                arguments.push_str(&value);
+                fused += 1;
+            }
+            if fused != opening.attributes.len() {
+                arguments.truncate(tag_end);
+                fused = 0;
+            }
+        }
+        body.push_str(&format!("const {v} = {element}({arguments});"));
         if has_spread {
             enum HostPart {
                 Explicit(Vec<String>),
@@ -896,7 +926,7 @@ impl<'a> Compiler<'a, '_> {
                 }
             }
         } else {
-            for attr in opening.attributes {
+            for attr in opening.attributes.into_iter().skip(fused) {
                 match attr {
                     JSXAttributeItem::Attribute(a) => {
                         let a = a.unbox();
@@ -1127,13 +1157,17 @@ impl<'a> Compiler<'a, '_> {
                 }
             }
         }
-        let append = items
+        let static_children: Vec<_> = items
             .iter()
-            .any(|i| matches!(i, Item::Static(_)))
-            .then(|| self.use_helper("append"));
-        for item in &items {
-            if let (Item::Static(cv), Some(append)) = (item, &append) {
-                body.push_str(&format!("{append}({v}, {cv});"));
+            .filter_map(|item| match item {
+                Item::Static(child) => Some(child.as_str()),
+                Item::Dynamic(_) => None,
+            })
+            .collect();
+        if !static_children.is_empty() {
+            let append = self.use_helper("append");
+            for children in static_children.chunks(64) {
+                body.push_str(&format!("{append}({v}, {});", children.join(", ")));
             }
         }
         let mut run: Vec<&str> = Vec::new();

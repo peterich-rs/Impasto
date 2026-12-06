@@ -393,7 +393,7 @@ fn update(frame: &raw::Frame<'_>, pointer: NonNull<EachRowsData>) -> Result<qjs:
     let result = renderer
         .flush_with(|| {
             for index in 0..length {
-                if frame.host.past_deadline() {
+                if frame.host.should_abort() {
                     return Err(
                         context.local(|ctx| frame.host.runtime.extension().throw_interrupted(ctx))
                     );

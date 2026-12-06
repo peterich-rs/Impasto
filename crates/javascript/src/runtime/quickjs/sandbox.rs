@@ -264,7 +264,6 @@ unsafe impl Allocator for HeapAllocator {
         }
         if self.limit > 0 {
             self.check_gc_threshold = true;
-            self.next_clamp_bytes = self.next_clamp_bytes.min(gc_threshold_ceiling(self.limit));
         }
     }
 

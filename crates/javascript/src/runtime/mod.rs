@@ -50,7 +50,7 @@ pub mod extension {
     };
     pub use super::quickjs::reactive_api as reactive;
     pub use super::quickjs::{
-        Budget, JobStop, Timer, exception_text, is_uncatchable_error, poll_timer,
+        Budget, JitEntries, JobStop, Timer, exception_text, is_uncatchable_error, poll_timer,
     };
     pub use crate::compiler::bytecode::is_module;
     pub use crate::standard::install_web;

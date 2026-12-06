@@ -27,12 +27,33 @@ use std::{
 use ::reactive::{self as r, Equals, Kind, UNOWNED};
 use rquickjs::{Ctx, Object, Value, qjs};
 
+use super::reactive_api::ApplyBinding;
 use super::{opaque, resource};
 
 type JsValue = qjs::JSValue;
 type JsContext = qjs::JSContext;
 
 const UNDEFINED: JsValue = qjs::JS_UNDEFINED;
+
+pub(crate) struct Binding {
+    target: JsValue,
+    getter: JsValue,
+    name: qjs::JSAtom,
+    apply: ApplyBinding,
+}
+
+pub(crate) enum JsFunc {
+    Script(JsValue),
+    // Live effects are graph-owned roots. These references are independent
+    // QuickJS roots, with no JS wrapper whose edges need a class mark hook.
+    Binding(Binding),
+}
+
+impl From<JsValue> for JsFunc {
+    fn from(value: JsValue) -> Self {
+        Self::Script(value)
+    }
+}
 
 /// The graph's host: QuickJS values, functions as computations, equality
 /// functions and cleanups, reached through the context's state.
@@ -99,7 +120,7 @@ impl Drop for JsFrame {
 // generic graph and the natives here take only short borrows of it.
 unsafe impl r::Host for JsHost {
     type Value = JsValue;
-    type Func = JsValue;
+    type Func = JsFunc;
     type Equals = JsValue;
     type Cleanup = JsValue;
     type Context = JsFrame;
@@ -138,13 +159,32 @@ unsafe impl r::Host for JsHost {
     }
 
     #[inline]
-    fn dup_func(self, f: &JsValue) -> JsValue {
-        self.dup(f)
+    #[expect(unsafe_code, reason = "the binding holds a live atom on this context")]
+    fn dup_func(self, f: &JsFunc) -> JsFunc {
+        match f {
+            JsFunc::Script(script) => JsFunc::Script(self.dup(script)),
+            JsFunc::Binding(binding) => JsFunc::Binding(Binding {
+                target: self.dup(&binding.target),
+                getter: self.dup(&binding.getter),
+                // SAFETY: the binding holds a live atom on this context.
+                name: unsafe { qjs::JS_DupAtom(self.0, binding.name) },
+                apply: binding.apply,
+            }),
+        }
     }
 
     #[inline]
-    fn free_func(self, f: JsValue) {
-        self.free(f)
+    #[expect(unsafe_code, reason = "the binding owns its atom reference")]
+    fn free_func(self, f: JsFunc) {
+        match f {
+            JsFunc::Script(script) => self.free(script),
+            JsFunc::Binding(binding) => {
+                // SAFETY: the binding owns its atom reference on this context.
+                unsafe { qjs::JS_FreeAtom(self.0, binding.name) };
+                self.free(binding.target);
+                self.free(binding.getter);
+            }
+        }
     }
 
     fn dup_equals(self, e: &JsValue) -> JsValue {
@@ -168,7 +208,7 @@ unsafe impl r::Host for JsHost {
         unsafe_code,
         reason = "the graph is borrowed only before and after the call"
     )]
-    fn call(self, f: &JsValue, prev: JsValue) -> Option<JsValue> {
+    fn call(self, f: &JsFunc, prev: JsValue) -> Option<JsValue> {
         let cx = self.0;
         if self.should_abort() {
             self.free(prev);
@@ -180,7 +220,14 @@ unsafe impl r::Host for JsHost {
         // SAFETY: the graph is borrowed only before and after the call.
         let result = unsafe {
             graph(cx).data.running += 1;
-            let result = qjs::JS_Call(cx, *f, UNDEFINED, 1, args.as_mut_ptr());
+            let result = match f {
+                JsFunc::Script(script) => {
+                    qjs::JS_Call(cx, *script, UNDEFINED, 1, args.as_mut_ptr())
+                }
+                JsFunc::Binding(binding) => {
+                    (binding.apply)(cx, binding.target, binding.name, binding.getter)
+                }
+            };
             graph(cx).data.running -= 1;
             qjs::JS_FreeValue(cx, prev);
             result
@@ -817,8 +864,18 @@ fn release_held(held: r::Held<JsHost>, rt: *mut qjs::JSRuntime) {
     } = held;
     // SAFETY: all values belong to this runtime and have left the graph.
     unsafe {
-        for value in std::iter::once(value).chain(func).chain(equals) {
+        for value in std::iter::once(value).chain(equals) {
             qjs::JS_FreeValueRT(rt, value);
+        }
+        if let Some(func) = func {
+            match func {
+                JsFunc::Script(script) => qjs::JS_FreeValueRT(rt, script),
+                JsFunc::Binding(binding) => {
+                    qjs::JS_FreeAtomRT(rt, binding.name);
+                    qjs::JS_FreeValueRT(rt, binding.target);
+                    qjs::JS_FreeValueRT(rt, binding.getter);
+                }
+            }
         }
     }
     drop(context);
@@ -890,7 +947,7 @@ fn make_memo(
         };
         let g = graph(cx);
         let gone = g.owner() == r::DISPOSED;
-        let id = g.computation(Kind::Memo, func, value);
+        let id = g.computation(Kind::Memo, func.into(), value);
         g.set_equals(id, equals);
         let obj = match attach(cx, obj, id) {
             Ok(obj) => obj,
@@ -1132,12 +1189,14 @@ unsafe extern "C" fn owner(
     _argc: c_int,
     _argv: *mut JsValue,
 ) -> JsValue {
-    let (id, generation) = owner_handle(cx);
-    if id == r::NONE {
-        UNDEFINED
-    } else {
-        owner_token(cx, id, generation)
+    // SAFETY: the caller owns this context and the graph is borrowed only while copying the owner.
+    let graph = unsafe { graph(cx) };
+    let id = graph.export_owner();
+    if !graph.is_live_owner(id) {
+        return UNDEFINED;
     }
+    let generation = graph.generation(id);
+    owner_token(cx, id, generation)
 }
 
 /// `withOwner(owner, fn)`.
@@ -1683,7 +1742,7 @@ pub(crate) unsafe extern "C" fn effect(
         if qjs::JS_IsException(run) {
             return run;
         }
-        r::effect(JsHost(cx), Kind::UserEffect, run, UNDEFINED);
+        r::effect(JsHost(cx), Kind::UserEffect, run.into(), UNDEFINED);
         finish(cx, UNDEFINED)
     }
 }
@@ -1753,7 +1812,7 @@ fn run_render_effect(cx: *mut JsContext, run: JsValue) -> (u32, u32) {
     // SAFETY: the graph is installed and we end its borrow before executing JS.
     let g = unsafe { graph(cx) };
     let gone = g.owner() == r::DISPOSED;
-    let id = g.computation(Kind::Effect, run, UNDEFINED);
+    let id = g.computation(Kind::Effect, run.into(), UNDEFINED);
     let generation = g.generation(id);
     if gone {
         r::dispose(JsHost(cx), id);
@@ -1761,6 +1820,30 @@ fn run_render_effect(cx: *mut JsContext, run: JsValue) -> (u32, u32) {
         r::update_computation(JsHost(cx), id);
     }
     (id, generation)
+}
+
+#[expect(
+    unsafe_code,
+    reason = "the renderer supplies three live borrowed inputs"
+)]
+pub(crate) fn bind(
+    cx: *mut JsContext,
+    target: JsValue,
+    name: qjs::JSAtom,
+    getter: JsValue,
+    apply: ApplyBinding,
+) {
+    // SAFETY: the renderer supplies a live context, two borrowed values, and
+    // a borrowed atom. The graph takes ownership of independent references.
+    let func = unsafe {
+        JsFunc::Binding(Binding {
+            target: qjs::JS_DupValue(cx, target),
+            getter: qjs::JS_DupValue(cx, getter),
+            name: qjs::JS_DupAtom(cx, name),
+            apply,
+        })
+    };
+    r::render_binding(JsHost(cx), func);
 }
 
 /// A new signal object holding `value` (borrowed).
