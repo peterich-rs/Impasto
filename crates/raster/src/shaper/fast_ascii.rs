@@ -1,20 +1,23 @@
-//! Measures and emits one-glyph-per-byte runs in the bundled Roboto face.
+//! Measures and emits simple Latin runs in the bundled Roboto face.
 
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use engine::scene::{
     FontFaceId, PositionedGlyph, ShapedParagraph, ShapedRun, TextAlign, TextOverflow, TextStyle,
 };
 use engine::text::{MetricsKey, ParagraphMetrics, TextLine, TextSize};
-use parley::{Layout, PositionedLayoutItem};
+use parley::layout::FontMetrics;
+use parley::{FontData, Layout, PositionedLayoutItem};
+use smallvec::SmallVec;
 
 use super::freeze::{decoration_line, size_of};
 use super::{SpanBrush, width_constraint};
-use crate::fonts::FontLibrary;
 
 mod roboto;
-use roboto::{ASCII_START, ELLIPSIS, GLYPHS, Roboto};
+use roboto::{ASCII_START, ELLIPSIS, FI, GLYPHS, Roboto};
+
+pub(super) const CALIBRATION_TEXT: &str = "Ag fi";
 
 pub(super) struct FaceKey {
     revision: u64,
@@ -30,15 +33,23 @@ impl FaceKey {
             style: Arc::clone(&key.style),
         }
     }
+
+    pub(super) fn matches(&self, revision: u64, key: &MetricsKey) -> bool {
+        self.revision == revision
+            && self.size == key.font_size
+            && (Arc::ptr_eq(&self.style, &key.style) || same_face_style(&self.style, &key.style))
+    }
+}
+
+fn same_face_style(left: &TextStyle, right: &TextStyle) -> bool {
+    left.family == right.family && left.weight == right.weight && left.slant == right.slant
 }
 
 impl PartialEq for FaceKey {
     fn eq(&self, other: &Self) -> bool {
         self.revision == other.revision
             && self.size == other.size
-            && self.style.family == other.style.family
-            && self.style.weight == other.style.weight
-            && self.style.slant == other.style.slant
+            && same_face_style(&self.style, &other.style)
     }
 }
 
@@ -60,70 +71,96 @@ pub(super) struct AsciiFaceCache {
     scale: f32,
     advances: [f32; GLYPHS],
     font_size: f32,
-    font: parley::layout::FontMetrics,
-    line_height: f32,
-    baseline: f32,
+    font: FontMetrics,
     embolden: bool,
     skew_degrees: Option<f32>,
 }
 
 impl AsciiFaceCache {
-    pub(super) fn calibrate(
-        probe: &Layout<SpanBrush>,
-        library: &FontLibrary,
-        family: &str,
+    pub(super) fn new(
+        data: &FontData,
+        face: Arc<FontFaceId>,
+        synthesis: fontique::Synthesis,
+        font_size: f32,
+        probe: impl FnOnce(f32) -> Layout<SpanBrush>,
     ) -> Option<Arc<Self>> {
+        let roboto = Roboto::for_face(data)?;
+        if !synthesis.variation_settings().is_empty() {
+            return None;
+        }
+        // The static face's metrics are linear in the requested size. Share
+        // the design-unit calibration without sharing a library's face ID.
+        static CALIBRATION: OnceLock<FontMetrics> = OnceLock::new();
+        let design = if let Some(design) = CALIBRATION.get() {
+            design
+        } else {
+            let metrics = Self::calibrate(roboto, &probe(roboto.units_per_em))?;
+            CALIBRATION.get_or_init(|| metrics)
+        };
+        let scale = font_size / roboto.units_per_em;
+        Some(Arc::new(Self {
+            roboto,
+            face,
+            scale,
+            advances: roboto.advances.map(|width| width * scale),
+            font_size,
+            font: FontMetrics {
+                ascent: design.ascent * scale,
+                descent: design.descent * scale,
+                leading: design.leading * scale,
+                underline_offset: design.underline_offset * scale,
+                underline_size: design.underline_size * scale,
+                strikethrough_offset: design.strikethrough_offset * scale,
+                strikethrough_size: design.strikethrough_size * scale,
+                cap_height: design.cap_height.map(|height| height * scale),
+                x_height: design.x_height.map(|height| height * scale),
+            },
+            embolden: synthesis.embolden(),
+            skew_degrees: synthesis.skew(),
+        }))
+    }
+
+    fn calibrate(roboto: &Roboto, probe: &Layout<SpanBrush>) -> Option<FontMetrics> {
         let line = probe.get(0)?;
         let mut items = line.items();
         let PositionedLayoutItem::GlyphRun(glyphs) = items.next()? else {
             return None;
         };
         let run = glyphs.run();
-        let data = run.font();
-        let roboto = Roboto::for_face(data)?;
         if items.next().is_some()
             || !run.normalized_coords().is_empty()
-            || !library.is_registered_face(data, family)
+            || Roboto::for_face(run.font()).is_none()
         {
             return None;
         }
-        let font_size = run.font_size();
-        let scale = font_size / roboto.units_per_em;
-        let synthesis = run.synthesis();
-        let cache = Self {
-            roboto,
-            face: library.resolve(data),
-            scale,
-            advances: roboto.advances.map(|width| width * scale),
-            font_size,
-            font: *run.font_metrics(),
-            line_height: line.metrics().line_height,
-            baseline: line.metrics().baseline,
-            embolden: synthesis.embolden(),
-            skew_degrees: synthesis.skew(),
-        };
-        let text = AsciiText::new(b"Ag ");
         let mut shaped = glyphs.glyphs();
-        for index in 0..text.len() {
+        let text = AsciiText::new(CALIBRATION_TEXT.as_bytes());
+        let mut index = 0;
+        while let Some((byte, bytes)) = text.glyph(index) {
+            let left = glyph_index(byte);
+            index += bytes;
+            let kerning = text
+                .glyph(index)
+                .map_or(0, |(right, _)| roboto.kerning[left][glyph_index(right)]);
             let glyph = shaped.next()?;
-            if glyph.id != u32::from(cache.glyph_id(text.byte(index)?))
-                || glyph.advance.to_bits() != cache.advance(text, index).to_bits()
+            if glyph.id != u32::from(roboto.glyph_ids[left])
+                || glyph.advance.to_bits() != (roboto.advances[left] + f32::from(kerning)).to_bits()
                 || glyph.x != 0.0
                 || glyph.y != 0.0
             {
                 return None;
             }
         }
-        shaped.next().is_none().then(|| Arc::new(cache))
+        shaped.next().is_none().then(|| *run.font_metrics())
     }
 
     fn glyph_id(&self, byte: u8) -> u16 {
         self.roboto.glyph_ids[glyph_index(byte)]
     }
 
-    fn advance(&self, text: AsciiText<'_>, index: usize) -> f32 {
-        let left = glyph_index(text.byte(index).unwrap_or(b' '));
-        if let Some(right) = text.byte(index + 1) {
+    fn advance(&self, byte: u8, next: Option<(u8, usize)>) -> f32 {
+        let left = glyph_index(byte);
+        if let Some((right, _)) = next {
             let kerning = self.roboto.kerning[left][glyph_index(right)];
             if kerning != 0 {
                 return (self.roboto.advances[left] + f32::from(kerning)) * self.scale;
@@ -132,15 +169,31 @@ impl AsciiFaceCache {
         self.advances[left]
     }
 
+    fn cluster_advance(&self, text: AsciiText<'_>, index: usize) -> f32 {
+        // Parley's truncation subtracts the source clusters, including each
+        // half of the advance in a two-character ligature.
+        let start =
+            if text.bytes.get(index) == Some(&b'i') && index > 0 && text.bytes[index - 1] == b'f' {
+                index - 1
+            } else {
+                index
+            };
+        let Some((glyph, bytes)) = text.glyph(start) else {
+            return 0.0;
+        };
+        let advance = self.advance(glyph, text.glyph(start + bytes));
+        if bytes == 2 { advance * 0.5 } else { advance }
+    }
+
     fn vertical_metrics(&self, style: &TextStyle) -> (f32, f32) {
-        if style.height.is_finite() && style.height > 0.0 {
-            let requested = self.font_size * style.height;
-            let half_leading = (requested - (self.font.ascent + self.font.descent)) * 0.5;
-            let baseline = self.font.ascent + half_leading;
-            (baseline + (requested - baseline), baseline)
+        let font_height = self.font.ascent + self.font.descent;
+        let requested = if style.height.is_finite() && style.height > 0.0 {
+            self.font_size * style.height
         } else {
-            (self.line_height, self.baseline)
-        }
+            font_height + self.font.leading
+        };
+        let baseline = self.font.ascent + (requested - font_height) * 0.5;
+        (baseline + (requested - baseline), baseline)
     }
 }
 
@@ -161,8 +214,8 @@ pub(super) fn eligible(key: &MetricsKey) -> bool {
         && key.spans.is_empty()
         && key.inline_boxes.is_empty()
         && text.iter().all(|byte| (ASCII_START..ELLIPSIS).contains(byte))
-        // The bundled face's default ASCII GSUB substitutions start with one of these pairs.
-        && !text.windows(2).any(|pair| matches!(pair, b"ff" | b"fi" | b"fl"))
+        // These pairs can start substitutions beyond the supported fi ligature.
+        && !text.windows(2).any(|pair| matches!(pair, b"ff" | b"fl"))
 }
 
 #[derive(Clone, Copy)]
@@ -186,6 +239,15 @@ impl<'a> AsciiText<'a> {
             .or_else(|| (self.ellipsis && index == self.bytes.len()).then_some(ELLIPSIS))
     }
 
+    fn glyph(self, index: usize) -> Option<(u8, usize)> {
+        let byte = self.byte(index)?;
+        if byte == b'f' && self.bytes.get(index + 1) == Some(&b'i') {
+            Some((FI, 2))
+        } else {
+            Some((byte, 1))
+        }
+    }
+
     fn len(self) -> usize {
         self.bytes.len() + usize::from(self.ellipsis)
     }
@@ -193,36 +255,45 @@ impl<'a> AsciiText<'a> {
     /// A subset of UAX #14 where the opportunities depend only on the two
     /// bytes at a boundary. Other ASCII can still use the unwrapped path.
     fn simple_wrap(self) -> bool {
-        self.bytes.iter().enumerate().all(|(index, &byte)| {
-            byte.is_ascii_alphanumeric()
-                || byte == b' '
-                || (byte == b'#'
-                    && (index == 0 || self.bytes[index - 1] == b' ')
-                    && self.bytes.get(index + 1).is_some_and(u8::is_ascii_digit))
-                || (byte == b'('
-                    && (index == 0 || self.bytes[index - 1] == b' ')
-                    && self
-                        .bytes
-                        .get(index + 1)
-                        .is_some_and(u8::is_ascii_alphanumeric))
-                || (byte == b')'
-                    && index > 0
-                    && self.bytes[index - 1].is_ascii_alphanumeric()
-                    && self.bytes.get(index + 1).is_none_or(|&next| next == b' '))
-                || (byte == b'-'
-                    && index > 0
-                    && self.bytes[index - 1].is_ascii_alphabetic()
-                    && self
-                        .bytes
-                        .get(index + 1)
-                        .is_some_and(u8::is_ascii_alphabetic))
-        })
+        // Use spaces as boundary sentinels for the first and last bytes.
+        let before = std::iter::once(b' ').chain(self.bytes.iter().copied());
+        let after = self
+            .bytes
+            .iter()
+            .copied()
+            .skip(1)
+            .chain(std::iter::once(b' '));
+        before
+            .zip(self.bytes)
+            .zip(after)
+            .all(|((left, &byte), right)| match byte {
+                b'#' | b'$' => left == b' ' && right.is_ascii_digit(),
+                b'(' | b'[' => left == b' ' && right.is_ascii_alphanumeric(),
+                b')' | b']' => {
+                    left.is_ascii_alphanumeric()
+                        && matches!(right, b' ' | b':' | b',' | b'.' | b';' | b'!' | b'?')
+                }
+                b':' | b',' | b'.' | b';' | b'!' | b'?' => {
+                    ((left.is_ascii_alphanumeric() || matches!(left, b')' | b']' | b'%'))
+                        && right == b' ')
+                        || (matches!(byte, b',' | b'.')
+                            && left.is_ascii_digit()
+                            && right.is_ascii_digit())
+                }
+                b'%' => {
+                    left.is_ascii_digit()
+                        && matches!(right, b' ' | b':' | b',' | b'.' | b';' | b'!' | b'?')
+                }
+                b'-' | b'/' => left.is_ascii_alphabetic() && right.is_ascii_alphabetic(),
+                _ => byte.is_ascii_alphanumeric() || byte == b' ',
+            })
     }
 
     fn boundary_before(self, index: usize, byte: u8) -> bool {
         index > 0
             && ((self.bytes[index - 1] == b' ' && byte != b' ' && byte != ELLIPSIS)
-                || (self.bytes[index - 1] == b'-' && byte.is_ascii_alphabetic()))
+                || (matches!(self.bytes[index - 1], b'-' | b'/')
+                    && (byte.is_ascii_alphabetic() || byte == FI)))
     }
 
     fn prefix(self, end: usize, ellipsis: bool) -> Self {
@@ -265,7 +336,7 @@ impl Lines<'_> {
                 if self.text.byte(index) != Some(b' ') {
                     break;
                 }
-                hanging += self.face.advance(self.text, index);
+                hanging += self.face.advance(b' ', self.text.glyph(index + 1));
             }
             if !wrapped {
                 hanging = hanging.min((advance - self.constraint).max(0.0));
@@ -291,12 +362,14 @@ impl Iterator for Lines<'_> {
         }
         let mut advance = 0.0;
         let mut opportunity = None;
-        for index in start..end {
-            let byte = self.text.byte(index)?;
+        let mut index = start;
+        let mut glyph = self.text.glyph(start);
+        while let Some((byte, bytes)) = glyph {
             if self.wrap && advance != 0.0 && self.text.boundary_before(index, byte) {
                 opportunity = Some((index, advance));
             }
-            let next = advance + self.face.advance(self.text, index);
+            glyph = self.text.glyph(index + bytes);
+            let next = advance + self.face.advance(byte, glyph);
             if byte != b' '
                 && next > self.constraint
                 && let Some((end, advance)) = opportunity
@@ -305,6 +378,7 @@ impl Iterator for Lines<'_> {
                 return Some(self.line(start, end, advance, true));
             }
             advance = next;
+            index += bytes;
         }
         self.next = end;
         Some(self.line(start, end, advance, false))
@@ -387,7 +461,7 @@ impl<'a> AsciiParagraph<'a> {
             let mut advance = last.advance;
             while end > last.start && advance > available {
                 end -= 1;
-                advance -= self.face.advance(self.text, end);
+                advance -= self.face.cluster_advance(self.text, end);
             }
         }
         self.text = self.text.prefix(end, mark.is_some());
@@ -402,18 +476,22 @@ impl<'a> AsciiParagraph<'a> {
         let mut widest = 0.0_f32;
         let mut advance = 0.0;
         let mut spaces = 0.0;
-        for (index, &byte) in text.bytes.iter().enumerate() {
+        let mut index = 0;
+        let mut glyph = text.glyph(0);
+        while let Some((byte, bytes)) = glyph {
             if key.style.soft_wrap && text.boundary_before(index, byte) {
                 widest = widest.max(advance - spaces);
                 advance = 0.0;
             }
-            let width = face.advance(text, index);
+            glyph = text.glyph(index + bytes);
+            let width = face.advance(byte, glyph);
             advance += width;
             spaces = if key.style.soft_wrap && byte == b' ' {
                 spaces + width
             } else {
                 0.0
             };
+            index += bytes;
         }
         Some(widest.max(advance - spaces))
     }
@@ -430,13 +508,55 @@ impl<'a> AsciiParagraph<'a> {
         )
     }
 
+    fn position_glyphs(
+        &self,
+        start: usize,
+        end: usize,
+        x: f32,
+        baseline: f32,
+    ) -> (Box<[PositionedGlyph]>, f32) {
+        let mut glyphs = Vec::with_capacity(end - start);
+        let mut pen = x;
+        let mut offset = start;
+        let mut glyph = self.text.glyph(offset);
+        while offset < end
+            && let Some((byte, bytes)) = glyph
+        {
+            glyphs.push(PositionedGlyph {
+                id: self.face.glyph_id(byte),
+                x: pen,
+                y: baseline,
+            });
+            offset += bytes;
+            glyph = self.text.glyph(offset);
+            pen += self.face.advance(byte, glyph);
+        }
+        (glyphs.into_boxed_slice(), pen)
+    }
+
     pub(super) fn metrics(&self) -> Arc<ParagraphMetrics> {
         let (line_height, first_baseline) = self.face.vertical_metrics(self.style);
         let mut widest = 0.0_f32;
-        let mut lines = Vec::with_capacity(1);
+        let mut lines = SmallVec::<[TextLine; 1]>::new();
         let mut runs = Vec::with_capacity(1);
         let mut decorations = Vec::new();
-        for (index, line) in self.lines().enumerate() {
+        let mut breaks = self.lines();
+        let single_pass = !self.wrap && self.style.align == TextAlign::Left;
+        loop {
+            let index = lines.len();
+            let (line, glyphs) = if single_pass {
+                if index != 0 {
+                    break;
+                }
+                let end = self.text.len();
+                let (glyphs, advance) = self.position_glyphs(0, end, 0.0, first_baseline);
+                (breaks.line(0, end, advance, false), Some(glyphs))
+            } else {
+                let Some(line) = breaks.next() else {
+                    break;
+                };
+                (line, None)
+            };
             widest = widest.max(line.width());
             let constraint = if self.constraint == f32::MAX {
                 line.width()
@@ -464,19 +584,8 @@ impl<'a> AsciiParagraph<'a> {
                 hard_break: false,
                 baseline,
             });
-            let mut pen = x;
-            let glyphs = (line.start..line.end)
-                .map(|index| {
-                    let byte = self.text.bytes.get(index).copied().unwrap_or(ELLIPSIS);
-                    let glyph = PositionedGlyph {
-                        id: self.face.glyph_id(byte),
-                        x: pen,
-                        y: baseline,
-                    };
-                    pen += self.face.advance(self.text, index);
-                    glyph
-                })
-                .collect();
+            let glyphs =
+                glyphs.unwrap_or_else(|| self.position_glyphs(line.start, line.end, x, baseline).0);
             let font = &self.face.font;
             let span_bounds = [
                 x,
@@ -523,7 +632,7 @@ impl<'a> AsciiParagraph<'a> {
         let size = size_of(widest, height, lines.len(), self.max_width, self.style);
         Arc::new(ParagraphMetrics::shaped(
             size,
-            lines.into(),
+            Arc::from(lines.as_slice()),
             first_baseline,
             Arc::new(ShapedParagraph {
                 size: [widest, height],
@@ -549,7 +658,7 @@ fn line_top(count: usize, line_height: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ParleyShaper;
+    use crate::{FontLibrary, ParleyShaper};
     use engine::text::{Affinity, SINGLE_LINE_MAX, Shaper, metrics_key};
 
     fn shapers() -> (ParleyShaper, ParleyShaper) {
@@ -635,7 +744,7 @@ mod tests {
                     17.3,
                     SINGLE_LINE_MAX,
                 );
-                if matches!(text.as_str(), "ff" | "fi" | "fl") {
+                if matches!(text.as_str(), "ff" | "fl") {
                     assert!(fast.ascii_face(&key).is_none(), "{text:?}");
                 } else {
                     assert!(fast.ascii_face(&key).is_some(), "{text:?}");
@@ -657,6 +766,10 @@ mod tests {
             "very-very-long words",
             "Action Button #123",
             "Card Title #123 (round 4)",
+            "Price: $1,234.56; tax 12%.",
+            "Alert [item]: Ready, set! Go?",
+            "first-pass/final report",
+            "Notification #1: deployment finished cleanly across 12 cluster nodes with zero regressions",
         ] {
             for align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
                 for overflow in [
@@ -664,7 +777,7 @@ mod tests {
                     TextOverflow::Clip,
                     TextOverflow::Ellipsis,
                 ] {
-                    for width in [1.0, 17.125, 28.0, 60.0, SINGLE_LINE_MAX] {
+                    for width in [1.0, 17.125, 28.0, 60.0, 180.0, SINGLE_LINE_MAX] {
                         for soft_wrap in [true, false] {
                             let style = Arc::new(TextStyle {
                                 max_lines: Some(2),
@@ -708,7 +821,6 @@ mod tests {
     fn fallback_preserves_ligatures_control_characters_and_other_scripts() {
         let (mut fast, mut slow) = shapers();
         for text in [
-            "fi",
             "fl",
             "ffi",
             "ffl",
@@ -732,6 +844,144 @@ mod tests {
             close(baseline, expected.first_baseline(), text);
             assert_metrics(&fast.metrics(&key), &expected, text);
         }
+    }
+
+    #[test]
+    fn fi_kerning_and_partial_ellipsis_match_parley() {
+        let (mut fast, mut slow) = shapers();
+        let style = Arc::new(TextStyle {
+            max_lines: Some(1),
+            overflow: TextOverflow::Ellipsis,
+            soft_wrap: false,
+            ..TextStyle::default()
+        });
+        for text in ["fi", "VfiY", "fi fi", "fi, fi.", "A fi-fix", "fixed"] {
+            for quarter_points in 1_u16..=320 {
+                let width = f32::from(quarter_points) * 0.25;
+                let key = metrics_key(Arc::from(text), Arc::clone(&style), &[], 17.3, width);
+                let face = fast.ascii_face(&key).expect("bundled face");
+                let ascii = AsciiParagraph::new(&key, &face).expect("ASCII paragraph");
+                assert_metrics(
+                    &ascii.metrics(),
+                    &slow.metrics(&key),
+                    &format!("{text} at width {width}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn calibration_scales_and_keeps_library_face_ids_local() {
+        let (mut fast, mut slow) = shapers();
+        let original = metrics_key(
+            Arc::from("Price: $100"),
+            Arc::new(TextStyle::default()),
+            &[],
+            16.0,
+            127.0,
+        );
+        assert_eq!(
+            *fast.ascii_face(&original).expect("original face").face,
+            FontFaceId(0)
+        );
+        assert!(fast.register("Sans", crate::tests::ROBOTO));
+        assert!(slow.register("Sans", crate::tests::ROBOTO));
+        for font_size in [0.01, 13.3, 16.0, 39.7, 512.0] {
+            for (weight, slant) in [
+                (400, engine::scene::FontSlant::Normal),
+                (700, engine::scene::FontSlant::Italic),
+            ] {
+                let style = Arc::new(TextStyle {
+                    weight,
+                    slant,
+                    underline: true,
+                    ..TextStyle::default()
+                });
+                let key = metrics_key(Arc::from("VfiY: $100"), style, &[], font_size, 127.0);
+                let face = fast.ascii_face(&key).expect("bundled face");
+                let actual = fast.metrics(&key);
+                assert_metrics(&actual, &slow.metrics(&key), "size and synthesis");
+                assert_eq!(*face.face, FontFaceId(1));
+                assert!(fast.library().has_face(&face.face));
+            }
+        }
+        let mut custom = crate::tests::ROBOTO.to_vec();
+        custom.push(0);
+        assert!(fast.register("Sans", &custom));
+        assert!(slow.register("Sans", &custom));
+        let key = metrics_key(
+            Arc::from("Price: $100"),
+            Arc::new(TextStyle::default()),
+            &[],
+            16.0,
+            127.0,
+        );
+        assert!(fast.ascii_face(&key).is_none());
+        assert_metrics(&fast.metrics(&key), &slow.metrics(&key), "custom font");
+    }
+
+    #[test]
+    fn wrapped_ascii_matches_parley_pixels() {
+        use engine::scene::{Command, Layer, LayerId, LayerKind, LayerTree, Picture, PictureId};
+
+        let (mut fast, mut slow) = shapers();
+        let Some(mut raster) = crate::tests::headless(fast.library()) else {
+            return;
+        };
+        let key = metrics_key(
+            Arc::from(
+                "Notification #19: deployment finished cleanly across 12 cluster nodes with zero regressions",
+            ),
+            Arc::new(TextStyle {
+                max_lines: Some(2),
+                overflow: TextOverflow::Ellipsis,
+                align: TextAlign::Center,
+                underline: true,
+                ..TextStyle::default()
+            }),
+            &[],
+            14.0,
+            180.0,
+        );
+        let face = fast.ascii_face(&key).expect("bundled face");
+        assert!(AsciiParagraph::new(&key, &face).is_some());
+        let actual = fast.metrics(&key);
+        let expected = slow.metrics(&key);
+        assert_metrics(&actual, &expected, &key.text);
+
+        let picture = PictureId(1);
+        let mut scene = LayerTree {
+            layers: vec![Layer {
+                kind: LayerKind::Picture { picture },
+                parent: None,
+                first_child: None,
+                next: None,
+            }],
+            root: LayerId(0),
+            ..LayerTree::empty()
+        };
+        let mut render = |metrics: &ParagraphMetrics, generation| {
+            scene.pictures = vec![Arc::new(Picture::new(
+                picture,
+                generation,
+                (0.0, 0.0),
+                Arc::from([Command::Text {
+                    x: 3.25,
+                    y: 4.0,
+                    shaped: metrics.shaped.clone(),
+                    color: [255; 4],
+                    span_paints: Arc::from([]),
+                }]),
+            ))];
+            scene.epoch = generation;
+            raster.submit_layers(&scene, 1.25, |_| None).expect("scene");
+            raster
+                .render_rgba(crate::PixelSize::new(240, 60))
+                .expect("readback")
+        };
+        let pixels = render(&actual, 1);
+        assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
+        assert!(pixels == render(&expected, 2), "wrapped text pixels differ");
     }
 
     #[test]
