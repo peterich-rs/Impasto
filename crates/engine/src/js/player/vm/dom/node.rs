@@ -54,6 +54,8 @@ bitflags::bitflags! {
         const HAS_STYLE_EXTRAS = 1 << 6;
         const HAS_CLASS_LIST = 1 << 7;
         const HAS_INLINE_OBJECT = 1 << 8;
+        const STYLE_WRITTEN = 1 << 9;
+        const TEST_ID_WRITTEN = 1 << 10;
     }
 }
 
@@ -777,7 +779,11 @@ pub(in crate::js::player::vm) fn set_style_raw(
     if let Some((pointer, _, _)) = data_raw(host, node) {
         // SAFETY: both inputs are rooted on this context and releasing the old
         // value happens after the field borrow ends.
-        let old = unsafe { std::mem::replace(&mut (*pointer).style, context.dup(value)) };
+        let old = unsafe {
+            let data = &mut *pointer;
+            data.flags.insert(NodeFlags::STYLE_WRITTEN);
+            std::mem::replace(&mut data.style, context.dup(value))
+        };
         let _owned = context.owned(old);
     }
 }
@@ -1156,6 +1162,9 @@ pub(in crate::js::player::vm) fn set_rare_prop_raw(
             .map_or(qjs::JS_UNDEFINED, |rare| rare.props)
     };
     let props = if context.is_nullish(existing) {
+        if context.equal(value, qjs::JS_UNDEFINED) {
+            return Ok(());
+        }
         let object = context.null_object()?;
         // SAFETY: the node still roots its opaque data, and the new object becomes a traced edge.
         let displaced = unsafe {

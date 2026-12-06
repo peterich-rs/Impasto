@@ -8,7 +8,7 @@ use rquickjs::{Result, qjs};
 
 use crate::tree::ops::Op;
 
-use super::{Host, PropId, bindings, insert_raw, node, protocol, raw, reactive};
+use super::{Host, PropId, bindings, insert_raw, node, node::NodeFlags, protocol, raw, reactive};
 
 #[expect(
     unsafe_code,
@@ -63,20 +63,32 @@ pub(super) unsafe extern "C" fn bind(
             let context = frame.context;
             let host = frame.host;
             let parent = frame.arg(0);
-            let getter = frame.arg(2);
-            let name = name_atom(context, frame.arg(1))?;
-            if host.dom.prop_id(name.raw()) == Some(PropId::Children) {
-                insert_raw(
-                    host,
-                    context,
-                    &frame.renderer,
-                    parent,
-                    getter,
-                    qjs::JS_UNDEFINED,
-                )?;
-                return Ok(qjs::JS_UNDEFINED);
+            let bind_one = |key, getter| {
+                let name = name_atom(context, key)?;
+                if host.dom.prop_id(name.raw()) == Some(PropId::Children) {
+                    insert_raw(
+                        host,
+                        context,
+                        &frame.renderer,
+                        parent,
+                        getter,
+                        qjs::JS_UNDEFINED,
+                    )
+                } else {
+                    context.owned(frame.renderer.bind(parent, name.raw(), getter, bound))?;
+                    Ok(())
+                }
+            };
+            bind_one(frame.arg(1), frame.arg(2))?;
+            for &[key, getter] in frame.args().get(3..).unwrap_or_default().as_chunks::<2>().0 {
+                if host.should_abort() {
+                    return Err(
+                        context.local(|ctx| host.runtime.extension().throw_interrupted(ctx))
+                    );
+                }
+                bind_one(key, getter)?;
             }
-            Ok(frame.renderer.bind(parent, name.raw(), getter, bound))
+            Ok(qjs::JS_UNDEFINED)
         })
     }
 }
@@ -92,12 +104,36 @@ unsafe fn bound(
     unsafe {
         raw::enter(cx, 0, ptr::null_mut(), |frame| {
             let value = frame.context.call(getter, qjs::JS_UNDEFINED, &mut [])?;
+            if frame.context.equal(value.raw(), qjs::JS_UNDEFINED)
+                && unset_binding_prop(frame.host, frame.context, target, name)?
+            {
+                return Ok(qjs::JS_UNDEFINED);
+            }
             frame
                 .renderer
                 .untracked(|| set_atom(frame.host, frame.context, target, name, value.raw()))?;
             Ok(qjs::JS_UNDEFINED)
         })
     }
+}
+
+fn unset_binding_prop(
+    host: &Host,
+    context: raw::Context<'_>,
+    target: qjs::JSValue,
+    name: qjs::JSAtom,
+) -> Result<bool> {
+    let written = match host.dom.prop_id(name) {
+        Some(PropId::Style) => NodeFlags::STYLE_WRITTEN | NodeFlags::HAS_STYLE_EXTRAS,
+        Some(PropId::TestId) => NodeFlags::TEST_ID_WRITTEN,
+        _ => return Ok(false),
+    };
+    // The getter has run. It may have authored the prop itself through a ref.
+    // Untouched slots have their creation defaults even if the binding tracks.
+    Ok(
+        node::flags_raw(host, target).is_some_and(|flags| !flags.intersects(written))
+            && node::lookup_tag(host, node::raw_id(host, context, target)?).is_some(),
+    )
 }
 
 #[expect(unsafe_code, reason = "checks the live prop name tag before coercion")]
@@ -119,6 +155,9 @@ pub(super) fn set_atom(
     value: qjs::JSValue,
 ) -> Result<()> {
     if let Some(prop) = host.dom.prop_id(atom) {
+        if prop == PropId::TestId {
+            node::set_flag_raw(host, parent, NodeFlags::TEST_ID_WRITTEN, true);
+        }
         return protocol::set_prop_raw(host, context, parent, prop, value);
     }
     if let Some(kind) = host.dom.route_kind(atom) {
@@ -226,4 +265,91 @@ pub(super) fn apply_ref(
         context.call(write.raw(), reference, &mut [value])?;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::js::JsSession;
+    use crate::session::{FrameTime, Metrics, Session};
+    use crate::text::MonoShaper;
+
+    #[test]
+    fn batched_bindings_keep_order_and_stop_at_a_throw() {
+        JsSession::open(
+            r#"
+                import { bindProp, element } from "impasto:rt";
+                const node = element("view");
+                const log = [];
+                const error = new Error("getter failed");
+                try {
+                    bindProp(node,
+                        "testID", () => { log.push("first"); return "first"; },
+                        "testID", () => { log.push("second"); throw error; },
+                        "testID", () => { log.push("third"); return "third"; },
+                    );
+                    throw new Error("binding did not throw");
+                } catch (caught) {
+                    if (caught !== error) throw caught;
+                }
+                if (log.join(",") !== "first,second") throw new Error(log.join(","));
+            "#,
+            "bindings.js",
+            MonoShaper::default(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn undefined_bindings_can_reset_props_and_track_later_values() {
+        let mut app = JsSession::open(
+            r#"
+                import { mount, signal } from "impasto";
+                import { bindProp, element, prop } from "impasto:rt";
+                const tick = signal(false);
+                globalThis.step = value => tick.set(value);
+                mount(() => {
+                    const root = element("view");
+                    const node = element("view");
+                    prop(node, "testID", "stale");
+                    prop(node, "style", { width: 80 });
+                    bindProp(node,
+                        "testID", () => undefined,
+                        "style", () => undefined,
+                    );
+                    globalThis.node = node;
+                    globalThis.fresh = element("view");
+                    bindProp(fresh, "style", () => tick() ? { width: 100 } : undefined);
+                    bindProp(fresh, "testID", () => tick() ? "tracked" : undefined);
+                    bindProp(root, "testID", () => "root", "children", () => [node, fresh]);
+                    return root;
+                });
+            "#,
+            "undefined-bindings.js",
+            MonoShaper::default(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+        app.metrics(&Metrics::new(320.0, 180.0, 1.0));
+        let _ = app.frame(FrameTime::at(0.0));
+        let snapshot = app.inspector_snapshot().unwrap();
+        assert!(!snapshot.contains("stale"), "{snapshot}");
+        app.test_eval(r#"if (node.rect().w === 80) throw Error("stale style");"#)
+            .unwrap();
+
+        app.test_eval("step(true)").unwrap();
+        let _ = app.frame(FrameTime::at(16.0));
+        let snapshot = app.inspector_snapshot().unwrap();
+        assert!(snapshot.contains(r#""testID":"tracked""#), "{snapshot}");
+        app.test_eval(r#"if (fresh.rect().w !== 100) throw Error("missing style");"#)
+            .unwrap();
+
+        app.test_eval("step(false)").unwrap();
+        let _ = app.frame(FrameTime::at(32.0));
+        let snapshot = app.inspector_snapshot().unwrap();
+        assert!(!snapshot.contains("tracked"), "{snapshot}");
+        app.test_eval(r#"if (fresh.rect().w === 100) throw Error("stale style");"#)
+            .unwrap();
+        assert!(app.take_script_error().is_none());
+    }
 }

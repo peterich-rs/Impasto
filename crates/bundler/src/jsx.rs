@@ -32,7 +32,7 @@
 use std::{cell::Cell, collections::HashMap};
 
 use oxc::{
-    allocator::{Allocator, TakeIn},
+    allocator::{Allocator, CloneIn, TakeIn},
     ast::{
         ast::{
             Expression, ImportDeclarationSpecifier, JSXAttributeItem, JSXAttributeName,
@@ -98,6 +98,8 @@ const HELPERS: &[&str] = &[
 
 /// Prefix of generated names; apps do not use it.
 const HOLE: &str = "__impasto_h";
+
+const HOST_PROP_BATCH: usize = 8;
 
 fn export_name(n: &ModuleExportName<'_>) -> String {
     match n {
@@ -443,6 +445,11 @@ enum Tag {
     Each,
 }
 
+enum HostAttr {
+    Binding(String),
+    Statement(String),
+}
+
 /// The holes of one generated snippet.
 struct Gen<'a> {
     holes: Vec<Expression<'a>>,
@@ -756,20 +763,36 @@ impl<'a> Compiler<'a, '_> {
         let mut arguments = quote(core);
         let mut fused = 0;
         if !has_spread {
-            let tag_end = arguments.len();
-            for attr in opening.attributes.iter().take(8) {
+            // Keep the prefix in order. The first nonliteral can execute JS
+            // and observe property writes, so all later props stay in place.
+            for attr in opening.attributes.iter().take(HOST_PROP_BATCH) {
                 let JSXAttributeItem::Attribute(attr) = attr else {
                     break;
                 };
                 let JSXAttributeName::Identifier(name) = &attr.name else {
                     break;
                 };
-                if name.name == "children" {
+                if matches!(name.name.as_str(), "children" | "ref") || is_event(&name.name) {
                     break;
                 }
                 let value = match &attr.value {
                     None => "true".to_owned(),
                     Some(JSXAttributeValue::StringLiteral(value)) => quote(&value.value),
+                    Some(JSXAttributeValue::ExpressionContainer(container)) => {
+                        let Some(expression) = container.expression.as_expression() else {
+                            break;
+                        };
+                        let expression = expression.get_inner_expression();
+                        match expression {
+                            Expression::StringLiteral(_)
+                            | Expression::BooleanLiteral(_)
+                            | Expression::NumericLiteral(_)
+                            | Expression::NullLiteral(_) => {
+                                g.hole(expression.clone_in(self.allocator))
+                            }
+                            _ => break,
+                        }
+                    }
                     _ => break,
                 };
                 arguments.push_str(", ");
@@ -777,10 +800,6 @@ impl<'a> Compiler<'a, '_> {
                 arguments.push_str(", ");
                 arguments.push_str(&value);
                 fused += 1;
-            }
-            if fused != opening.attributes.len() {
-                arguments.truncate(tag_end);
-                fused = 0;
             }
         }
         body.push_str(&format!("const {v} = {element}({arguments});"));
@@ -926,6 +945,7 @@ impl<'a> Compiler<'a, '_> {
                 }
             }
         } else {
+            let mut bindings = Vec::new();
             for attr in opening.attributes.into_iter().skip(fused) {
                 match attr {
                     JSXAttributeItem::Attribute(a) => {
@@ -936,29 +956,42 @@ impl<'a> Compiler<'a, '_> {
                         if name == "children" && has_children {
                             continue;
                         }
-                        match a.value {
-                            None => body.push_str(&self.prop(&v, &name, "true")),
+                        let statement = match a.value {
+                            None => self.prop(&v, &name, "true"),
                             Some(JSXAttributeValue::StringLiteral(s)) => {
-                                body.push_str(&self.prop(&v, &name, &quote(&s.value)));
+                                self.prop(&v, &name, &quote(&s.value))
                             }
                             Some(JSXAttributeValue::ExpressionContainer(c)) => {
-                                if let Some(e) = self.expression(c.unbox().expression) {
-                                    self.host_attr(&v, &name, e, g, body);
+                                let Some(e) = self.expression(c.unbox().expression) else {
+                                    continue;
+                                };
+                                match self.host_attr(&v, &name, e, g) {
+                                    HostAttr::Binding(getter) => {
+                                        bindings.push(format!("{}, {getter}", quote(&name)));
+                                        if bindings.len() == HOST_PROP_BATCH {
+                                            self.flush_host_bindings(&v, &mut bindings, body);
+                                        }
+                                        continue;
+                                    }
+                                    HostAttr::Statement(statement) => statement,
                                 }
                             }
                             Some(JSXAttributeValue::Element(child)) => {
                                 let value = self.element(child.unbox(), g);
-                                body.push_str(&self.prop(&v, &name, &value));
+                                self.prop(&v, &name, &value)
                             }
                             Some(JSXAttributeValue::Fragment(f)) => {
                                 let value = self.fragment(f.unbox(), g);
-                                body.push_str(&self.prop(&v, &name, &value));
+                                self.prop(&v, &name, &value)
                             }
-                        }
+                        };
+                        self.flush_host_bindings(&v, &mut bindings, body);
+                        body.push_str(&statement);
                     }
                     JSXAttributeItem::SpreadAttribute(_) => unreachable!(),
                 }
             }
+            self.flush_host_bindings(&v, &mut bindings, body);
         }
         let shows_text = core == "text";
         if !shows_text {
@@ -1068,23 +1101,15 @@ impl<'a> Compiler<'a, '_> {
         )
     }
 
-    fn host_attr(
-        &mut self,
-        v: &str,
-        name: &str,
-        e: Expression<'a>,
-        g: &mut Gen<'a>,
-        body: &mut String,
-    ) {
+    fn host_attr(&mut self, v: &str, name: &str, e: Expression<'a>, g: &mut Gen<'a>) -> HostAttr {
         if name == "ref" {
-            match self.ref_target(e, v, g) {
-                Ok(statement) => body.push_str(&statement),
+            return HostAttr::Statement(match self.ref_target(e, v, g) {
+                Ok(statement) => statement,
                 Err(e) => {
                     let hole = g.hole(e);
-                    body.push_str(&self.prop(v, name, &hole));
+                    self.prop(v, name, &hole)
                 }
-            }
-            return;
+            });
         }
         let dynamic = if is_event(name) {
             !is_function(&e) && !matches!(e.without_parentheses(), Expression::Identifier(_))
@@ -1093,10 +1118,17 @@ impl<'a> Compiler<'a, '_> {
         };
         let hole = g.hole(e);
         if dynamic {
-            let bind = self.use_helper("bindProp");
-            body.push_str(&format!("{bind}({v}, {}, () => {hole});", quote(name)));
+            HostAttr::Binding(format!("() => {hole}"))
         } else {
-            body.push_str(&self.prop(v, name, &hole));
+            HostAttr::Statement(self.prop(v, name, &hole))
+        }
+    }
+
+    fn flush_host_bindings(&mut self, v: &str, bindings: &mut Vec<String>, body: &mut String) {
+        if !bindings.is_empty() {
+            let bind = self.use_helper("bindProp");
+            body.push_str(&format!("{bind}({v}, {});", bindings.join(", ")));
+            bindings.clear();
         }
     }
 
