@@ -43,6 +43,8 @@ macro_rules! vm_entry {
 pub(super) use vm::{compile_declarations, prepare_compile};
 pub(super) use vm_entry;
 
+const MAX_SETTLE_PASSES: usize = 4;
+
 type SharedConsoleLog = Rc<dyn Fn(u8, &str)>;
 
 fn drain_fonts(inner: &Inner, tree: &mut Tree) {
@@ -61,10 +63,9 @@ struct Inner {
     pub(super) window_metrics: Cell<Metrics>,
     pub(super) window_display: RefCell<crate::session::WindowDisplay>,
     pub(super) settings_frame: Cell<bool>,
-    /// Bytes from the latest `text_edit`. Stable until the next edit.
     /// Copy or Cut text waiting for the platform clipboard.
     pub(super) clipboard: RefCell<Option<String>>,
-    /// Selection rectangles from the latest query, as packed `x,y,w,h` floats.
+    /// Registered modules and their delivery hooks.
     pub(super) config: ModuleConfig,
     pub(super) paused: Cell<bool>,
     pub(super) fonts: RefCell<FontBook>,
@@ -82,9 +83,8 @@ struct Inner {
     #[cfg(debug_assertions)]
     pub(super) dev_fonts: RefCell<std::collections::HashMap<String, String>>,
     pub(super) faults: RefCell<Vec<crate::session::ScriptFault>>,
-    /// Paint bindings drop before the budget so a recorder can refund into it.
     pub(super) canvas: RefCell<CanvasSession>,
-    pub(super) canvas_budget: RefCell<crate::canvas::Budget>,
+    pub(super) canvas_budget: Rc<crate::canvas::Budget>,
 }
 
 fn class_environment(settings: &PlatformSettings, dark: bool) -> ClassEnvironment {
@@ -150,7 +150,7 @@ impl Inner {
             dev_fonts: RefCell::default(),
             faults: RefCell::new(Vec::new()),
             canvas: RefCell::new(CanvasSession::new()),
-            canvas_budget: RefCell::new(crate::canvas::Budget::session()),
+            canvas_budget: Rc::new(crate::canvas::Budget::session()),
         }
     }
 }
@@ -407,8 +407,39 @@ impl JsSession {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_replay_batches(&self) -> usize {
-        self.vm.host.replay_batches.get()
+    pub(crate) fn test_install_gc_binding(&self) -> rquickjs::Result<()> {
+        self.vm.host.with(|ctx| {
+            let gc = rquickjs::Function::new(ctx.clone(), |ctx: rquickjs::Ctx<'_>| ctx.run_gc())?;
+            ctx.globals().set("collectGarbage", gc)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_install_deadline_probes(&self) -> rquickjs::Result<Rc<Cell<bool>>> {
+        let reached_probe = Rc::new(Cell::new(false));
+        let probe = Rc::clone(&reached_probe);
+        let host = Rc::downgrade(&self.vm.host);
+        self.vm.host.with(|ctx| {
+            let expire = rquickjs::Function::new(ctx.clone(), move || {
+                let host = host.upgrade().ok_or(rquickjs::Error::Unknown)?;
+                let extension = host.runtime.extension();
+                let limit = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while !extension.past_deadline() {
+                    if std::time::Instant::now() >= limit {
+                        return Err(rquickjs::Error::Unknown);
+                    }
+                    std::hint::spin_loop();
+                }
+                Ok(0)
+            })?;
+            let after = rquickjs::Function::new(ctx.clone(), move || {
+                probe.set(true);
+                64
+            })?;
+            ctx.globals().set("expireNativeDeadline", expire)?;
+            ctx.globals().set("afterNativeDeadline", after)?;
+            Ok(reached_probe)
+        })
     }
 
     #[cfg(test)]
@@ -468,7 +499,6 @@ impl JsSession {
         style_flush_ms: &mut f64,
         span: &'static str,
     ) -> Result<bool, String> {
-        const MAX_SETTLE_PASSES: usize = 4;
         let vm_host = Rc::clone(&self.vm.host);
         let host = &*vm_host;
         let inner = host.inner();
@@ -1895,7 +1925,7 @@ impl Session for JsSession {
             self.vm.record_stack_samples();
             let trace = crate::session::FrameTrace {
                 nodes_created: inner.marks.nodes_created.take(),
-                ffi_batches: inner.marks.ffi_batches.take(),
+                ffi_batches: 0,
                 ffi_calls: inner.marks.ffi_calls.take(),
                 mutation_ms: inner.marks.mutation_time.get().as_secs_f64() * 1000.0,
                 sync_layout_ms: inner.marks.sync_layout_ms.get(),
@@ -1979,11 +2009,9 @@ impl Session for JsSession {
                     "text_probes"
                 );
             }
-            if inner.marks.callbacks.get() != 0 || inner.marks.mutation_calls.get() != 0 {
+            if inner.marks.mutation_calls.get() != 0 {
                 tracing::debug!(
                     target: "impasto::script",
-                    callbacks = inner.marks.callbacks.get(),
-                    callback_us = inner.marks.callback_time.get().as_micros() as u64,
                     mutations = inner.marks.mutation_calls.get(),
                     equal = inner.marks.mutation_equal.get(),
                     mutation_us = inner.marks.mutation_time.get().as_micros() as u64,
@@ -1997,7 +2025,6 @@ impl Session for JsSession {
                     script_us = ((script_ms + layout_cb_ms) * 1000.0).round() as u64,
                     updates = trace.updates,
                     sets = trace.sets,
-                    callbacks = inner.marks.callbacks.get(),
                     text_writes = inner.marks.text_writes.get(),
                     text_probe_us = probes.check_time.as_micros() as u64,
                     text_measure_us = probes.measure_time.as_micros() as u64,

@@ -66,6 +66,10 @@ pub(in crate::js::player::vm) fn populate_public<'js>(
     Ok(())
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the native call frame lends the context and its arguments"
+)]
 unsafe extern "C" fn mount_entry(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -96,6 +100,10 @@ const PRIMITIVES: &[(&str, Tag)] = &[
     ("PlatformView", Tag::PlatformView),
 ];
 
+#[expect(
+    unsafe_code,
+    reason = "QuickJS lends its frame and props while the native component runs"
+)]
 unsafe extern "C" fn primitive(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -142,6 +150,10 @@ unsafe extern "C" fn primitive(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "QuickJS lends the active context and argument array"
+)]
 unsafe extern "C" fn focused(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -163,6 +175,10 @@ unsafe extern "C" fn focused(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "QuickJS lends the active context and argument array"
+)]
 unsafe extern "C" fn dismiss_keyboard(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -178,6 +194,10 @@ unsafe extern "C" fn dismiss_keyboard(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "QuickJS lends the active context and all group arguments"
+)]
 unsafe extern "C" fn split(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -229,6 +249,10 @@ const SPLIT_FACTORY: &str = r#"(source, groups) => {
               return result;
             }"#;
 
+#[expect(
+    unsafe_code,
+    reason = "the primary context and arguments remain live through mount and cleanup registration"
+)]
 fn call<'js>(
     host: &Host,
     ctx: &Ctx<'js>,

@@ -1,7 +1,5 @@
 //! QuickJS-owned nodes and the host operations used by compiled JSX.
 
-#![allow(unsafe_code, reason = "QuickJS class registration and GC callbacks")]
-
 mod flow;
 pub(super) mod list;
 pub(super) mod node;
@@ -44,6 +42,10 @@ struct ChildRangeData {
     revision: u64,
 }
 
+#[expect(
+    unsafe_code,
+    reason = "reads opaque slot against our registered `child_range_class` ID"
+)]
 fn child_range_ptr(host: &Host, value: qjs::JSValue) -> Option<*mut ChildRangeData> {
     // SAFETY: reads opaque slot against our registered `child_range_class` ID.
     let ptr: *mut ChildRangeData =
@@ -51,6 +53,10 @@ fn child_range_ptr(host: &Host, value: qjs::JSValue) -> Option<*mut ChildRangeDa
     (!ptr.is_null()).then_some(ptr)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "finalizer only runs for instances carrying our `ChildRangeData` box"
+)]
 unsafe extern "C" fn child_range_finalize(rt: *mut qjs::JSRuntime, value: qjs::JSValue) {
     // SAFETY: finalizer only runs for instances carrying our `ChildRangeData` box.
     let ptr: *mut ChildRangeData =
@@ -75,6 +81,10 @@ unsafe extern "C" fn child_range_finalize(rt: *mut qjs::JSRuntime, value: qjs::J
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "mark callback only runs for instances carrying our `ChildRangeData` box"
+)]
 unsafe extern "C" fn child_range_mark(
     rt: *mut qjs::JSRuntime,
     value: qjs::JSValue,
@@ -98,6 +108,10 @@ unsafe extern "C" fn child_range_mark(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "registers a per-runtime QuickJS class on the owning thread"
+)]
 pub(super) fn register_child_range_class(ctx: &Ctx<'_>) -> rquickjs::Result<qjs::JSClassID> {
     let mut class = 0;
     let raw = ctx.as_raw().as_ptr();
@@ -119,6 +133,10 @@ pub(super) fn register_child_range_class(ctx: &Ctx<'_>) -> rquickjs::Result<qjs:
     Ok(class)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "`bound` always passes a 2-element data array `[callback, data]`"
+)]
 unsafe extern "C" fn bound_trampoline(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -131,6 +149,10 @@ unsafe extern "C" fn bound_trampoline(
     unsafe { qjs::JS_Call(cx, *func_data, *func_data.add(1), argc, argv) }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "`data` points to `len` valid JSValues on the current context"
+)]
 pub(super) fn new_cfunc_data<'js>(
     ctx: &Ctx<'js>,
     f: unsafe extern "C" fn(
@@ -159,6 +181,10 @@ pub(super) fn new_cfunc_data<'js>(
     Ok(unsafe { Value::from_raw(ctx.clone(), raw) })
 }
 
+#[expect(
+    unsafe_code,
+    reason = "registers a static NUL-terminated C function on `cx`"
+)]
 fn new_cfunc<'js>(
     ctx: &Ctx<'js>,
     f: unsafe extern "C" fn(
@@ -231,6 +257,10 @@ pub(super) fn bound<'js>(
     Function::from_value(val)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "QuickJS lends this context and argument array for the callback"
+)]
 unsafe extern "C" fn rt_element(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -262,6 +292,10 @@ fn create_element(
     node::create_raw(host, context, tag, String::new())
 }
 
+#[expect(
+    unsafe_code,
+    reason = "QuickJS lends this context and argument array for the callback"
+)]
 unsafe extern "C" fn rt_text(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -277,6 +311,10 @@ unsafe extern "C" fn rt_text(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "QuickJS lends this context and argument array for the callback"
+)]
 unsafe extern "C" fn rt_append(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -410,7 +448,7 @@ fn queue_range(
     previous: &[crate::NodeId],
     next: &[crate::NodeId],
     before: Option<crate::NodeId>,
-) -> rquickjs::Result<()> {
+) -> rquickjs::Result<bool> {
     let plan = host
         .dom
         .mirror
@@ -418,7 +456,7 @@ fn queue_range(
         .plan_range(parent, previous, next, before)
         .map_err(|_| context.type_error("invalid scene mutation"))?;
     match plan {
-        RangePlan::AlreadyHere => Ok(()),
+        RangePlan::AlreadyHere => Ok(false),
         RangePlan::Fallback { removed } => {
             let mut fence = false;
             let result = (|| {
@@ -432,8 +470,10 @@ fn queue_range(
                 }
                 Ok(())
             })();
-            finish_fence(host, context, fence)?;
-            result
+            if result.is_err() {
+                finish_fence(host, context, fence)?;
+            }
+            result.map(|()| fence)
         }
         RangePlan::Replace {
             desired,
@@ -466,7 +506,7 @@ fn queue_range(
                 next: next.to_vec(),
                 before,
             })));
-            finish_fence(host, context, fence)
+            Ok(fence)
         }
     }
 }
@@ -496,6 +536,10 @@ fn append_one(
     Ok(())
 }
 
+#[expect(
+    unsafe_code,
+    reason = "QuickJS lends this context and argument array for the callback"
+)]
 unsafe extern "C" fn rt_insert(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -518,6 +562,10 @@ unsafe extern "C" fn rt_insert(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "QuickJS lends this context and argument array for the callback"
+)]
 unsafe extern "C" fn rt_component(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -565,6 +613,10 @@ fn invoke_component(frame: &raw::Frame<'_>) -> rquickjs::Result<qjs::JSValue> {
     })
 }
 
+#[expect(
+    unsafe_code,
+    reason = "QuickJS lends this context and argument array for the callback"
+)]
 unsafe extern "C" fn hot_invoke(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -575,6 +627,10 @@ unsafe extern "C" fn hot_invoke(
     unsafe { raw::enter(cx, argc, argv, |frame| invoke_component(&frame)) }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "QuickJS lends this context and argument array for the callback"
+)]
 unsafe extern "C" fn rt_cond(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -585,6 +641,10 @@ unsafe extern "C" fn rt_cond(
     unsafe { raw::enter(cx, argc, argv, |frame| flow::cond(&frame)) }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "QuickJS lends this context and argument array for the callback"
+)]
 unsafe extern "C" fn rt_each(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -595,6 +655,10 @@ unsafe extern "C" fn rt_each(
     unsafe { raw::enter(cx, argc, argv, |frame| flow::each(&frame)) }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "QuickJS lends this context and argument array for the callback"
+)]
 unsafe extern "C" fn rt_list(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -612,6 +676,10 @@ unsafe extern "C" fn rt_list(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the native call frame lends the context and all source values"
+)]
 unsafe extern "C" fn rt_merge(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -626,6 +694,10 @@ unsafe extern "C" fn rt_merge(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the native call frame lends the context and its arguments"
+)]
 unsafe extern "C" fn rt_setup(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -644,6 +716,10 @@ unsafe extern "C" fn rt_setup(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the native call frame lends the context and the path value"
+)]
 unsafe extern "C" fn rt_meta_url(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -689,6 +765,10 @@ pub(super) fn populate_runtime<'js>(ctx: &Ctx<'js>, api: &Object<'js>) -> rquick
     Ok(())
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the native call frame lends the context and its arguments"
+)]
 unsafe extern "C" fn rt_font(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -712,6 +792,10 @@ unsafe extern "C" fn rt_font(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the native call frame lends the context and its arguments"
+)]
 unsafe extern "C" fn rt_vector(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -735,6 +819,10 @@ unsafe extern "C" fn rt_vector(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the native call frame lends the context and its arguments"
+)]
 unsafe extern "C" fn rt_compile_hot_factory(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -758,6 +846,10 @@ unsafe extern "C" fn rt_compile_hot_factory(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the current context and both values are kept live by this caller"
+)]
 pub(super) fn set_ref<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
@@ -860,7 +952,7 @@ fn mount_range(
     Ok(dispose.take())
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "unmounts a rooted range through a native disposer"
 )]
@@ -915,6 +1007,10 @@ unsafe extern "C" fn unmount(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the wrapper keeps the live context and the three arguments rooted"
+)]
 pub(super) fn insert<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
@@ -989,6 +1085,10 @@ fn child_range_raw<'frame>(
     new_range(host, context, parent, parent_id, marker, marker_id)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "installs the class-owned range and retains its parent and marker"
+)]
 fn new_range<'frame>(
     host: &Host,
     context: raw::Context<'frame>,
@@ -998,7 +1098,7 @@ fn new_range<'frame>(
     marker_id: Option<crate::NodeId>,
 ) -> rquickjs::Result<raw::Owned<'frame>> {
     let cx = context.cx;
-    // SAFETY: the class is registered on this locked context. The holder
+    // SAFETY: installs the class-owned range and retains its parent and marker
     // acquires a reference to its parent and marker when its box is installed.
     unsafe {
         let object = context.owned(qjs::JS_NewObjectClass(cx, host.dom.child_range_class.get()))?;
@@ -1024,6 +1124,10 @@ fn new_range<'frame>(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "QuickJS roots [range, source] throughout the callback"
+)]
 unsafe extern "C" fn insert_effect_trampoline(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -1037,7 +1141,16 @@ unsafe extern "C" fn insert_effect_trampoline(
         raw::enter(cx, 0, ptr::null_mut(), |frame| {
             let context = frame.context;
             let range = *data;
+            let owner = frame.renderer.owner_handle();
+            let range_revision =
+                child_range_ptr(frame.host, range).map(|pointer| (*pointer).revision);
             let value = context.call(*data.add(1), qjs::JS_UNDEFINED, &mut [])?;
+            if owner.is_some_and(|owner| !frame.renderer.is_owner_live(owner))
+                || range_revision
+                    != child_range_ptr(frame.host, range).map(|pointer| (*pointer).revision)
+            {
+                return Ok(qjs::JS_UNDEFINED);
+            }
             if (qjs::JS_IsString(value.raw()) || qjs::JS_IsNumber(value.raw()))
                 && let Some(pointer) = child_range_ptr(frame.host, range)
             {
@@ -1067,6 +1180,10 @@ unsafe extern "C" fn insert_effect_trampoline(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the native function roots [range, normalized children] throughout the call"
+)]
 unsafe extern "C" fn show_range_trampoline(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -1091,6 +1208,10 @@ unsafe extern "C" fn show_range_trampoline(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "data[0] is the live source owned by this native function"
+)]
 unsafe extern "C" fn item_memo_trampoline(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -1136,7 +1257,11 @@ fn insert_source_raw(
             insert_effect_trampoline,
         );
     }
+    let owner = renderer.owner_handle();
     let (source, dynamic) = normalize(host, context, renderer, source, &mut remaining, depth)?;
+    if owner.is_some_and(|owner| !renderer.is_owner_live(owner)) {
+        return Ok(());
+    }
     if dynamic {
         render_range(
             context,
@@ -1151,6 +1276,10 @@ fn insert_source_raw(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "run is a newly allocated callable rooted for initialization"
+)]
 fn render_range(
     context: raw::Context<'_>,
     renderer: &reactive::RawRenderer<'_>,
@@ -1172,6 +1301,10 @@ fn render_range(
 
 const CHILD_LIMIT: &std::ffi::CStr = c"JSX children exceed renderer limits";
 
+#[expect(
+    unsafe_code,
+    reason = "the context is live and the error message is a static C string"
+)]
 fn check_child(
     host: &Host,
     context: raw::Context<'_>,
@@ -1190,6 +1323,10 @@ fn check_child(
     Ok(())
 }
 
+#[expect(
+    unsafe_code,
+    reason = "run is rooted and belongs to the renderer context"
+)]
 fn normalize<'frame>(
     host: &Host,
     context: raw::Context<'frame>,
@@ -1231,6 +1368,10 @@ fn normalize<'frame>(
     Ok((items, dynamic))
 }
 
+#[expect(
+    unsafe_code,
+    reason = "reads and replaces opaque child-range edges on the locked context"
+)]
 fn show_range_raw(
     host: &Host,
     context: raw::Context<'_>,
@@ -1243,7 +1384,7 @@ fn show_range_raw(
         context.throw_type(c"expected a ChildRange");
         return Err(rquickjs::Error::Exception);
     };
-    // SAFETY: range roots the opaque data. Duplicate only the values that must
+    // SAFETY: reads and replaces opaque child-range edges on the locked context
     // survive user getters and callbacks during materialization and commit.
     let (parent, marker, revision, old) = unsafe {
         let data = &mut *pointer;
@@ -1257,18 +1398,18 @@ fn show_range_raw(
         }
         (data.parent_id, data.marker_id, data.revision, old)
     };
+    let owner = renderer.owner_handle();
     let next = materialize_range(host, context, source, &old, depth)?;
     // SAFETY: the range is rooted, and this check holds no borrow across invocation.
-    if unsafe { (*pointer).revision } != revision {
+    if unsafe { (*pointer).revision } != revision
+        || owner.is_some_and(|owner| !renderer.is_owner_live(owner))
+    {
         return Ok(());
     }
     let old_ids = old.iter().map(|(id, _)| *id).collect::<Vec<_>>();
     let next_ids = next.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-    renderer.untracked(|| reconcile_raw(host, context, parent, &old_ids, &next_ids, marker))?;
-    // SAFETY: the range is still rooted, but a listener may have triggered a newer edit.
-    if unsafe { (*pointer).revision } != revision {
-        return Ok(());
-    }
+    let fence = renderer
+        .untracked(|| queue_reconcile_raw(host, context, parent, &old_ids, &next_ids, marker))?;
     let single_literal = match next_ids.as_slice() {
         [id] if marker.is_none() && node::single_literal(host, parent) == Some(*id) => Some(*id),
         _ => None,
@@ -1286,7 +1427,8 @@ fn show_range_raw(
     for (_, value) in previous {
         let _owned = context.owned(value)?;
     }
-    Ok(())
+    // Blur handlers may reconcile this same range. They need the new edges.
+    finish_fence(host, context, fence)
 }
 
 type Child<'frame> = (crate::NodeId, raw::Owned<'frame>);
@@ -1312,6 +1454,10 @@ fn materialize_range<'frame>(
     Ok(next)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the value lives on the frame's context for all tag tests and calls"
+)]
 fn materialize<'frame>(
     host: &Host,
     context: raw::Context<'frame>,
@@ -1384,6 +1530,7 @@ fn materialize<'frame>(
     Ok(())
 }
 
+#[expect(unsafe_code, reason = "the value is live on the frame context")]
 fn optional_node(
     host: &Host,
     context: raw::Context<'_>,
@@ -1522,6 +1669,18 @@ fn reconcile_raw(
     next: &[crate::NodeId],
     before: Option<crate::NodeId>,
 ) -> rquickjs::Result<()> {
+    let fence = queue_reconcile_raw(host, context, parent, old, next, before)?;
+    finish_fence(host, context, fence)
+}
+
+fn queue_reconcile_raw(
+    host: &Host,
+    context: raw::Context<'_>,
+    parent: crate::NodeId,
+    old: &[crate::NodeId],
+    next: &[crate::NodeId],
+    before: Option<crate::NodeId>,
+) -> rquickjs::Result<bool> {
     let overlay = host.dom.overlay_id.get();
     let is_overlay = |id| node::lookup_tag(host, id) == Some(Tag::Overlay);
     if let Some(overlay) = overlay
@@ -1537,10 +1696,11 @@ fn reconcile_raw(
             .copied()
             .partition::<Vec<_>, _>(|&id| is_overlay(id));
         let marker = before.filter(|&id| node::parent(host, id) == Some(parent));
-        reconcile_ids(host, context, parent, &old, &next, marker)?;
-        return reconcile_ids(host, context, overlay, &old_overlay, &next_overlay, None);
+        let fence = queue_reconcile_ids(host, context, parent, &old, &next, marker)?;
+        return queue_reconcile_ids(host, context, overlay, &old_overlay, &next_overlay, None)
+            .map(|overlay_fence| fence || overlay_fence);
     }
-    reconcile_ids(host, context, parent, old, next, before)
+    queue_reconcile_ids(host, context, parent, old, next, before)
 }
 
 pub(super) fn reconcile_nodes<'js>(
@@ -1560,29 +1720,25 @@ pub(super) fn reconcile_nodes<'js>(
         .iter()
         .map(|value| id(host, ctx, value))
         .collect::<rquickjs::Result<Vec<_>>>()?;
-    reconcile_ids(
-        host,
-        raw::Context::from_ctx(ctx),
-        parent,
-        &old,
-        &next,
-        before,
-    )
+    let context = raw::Context::from_ctx(ctx);
+    let fence = queue_reconcile_ids(host, context, parent, &old, &next, before)?;
+    finish_fence(host, context, fence)
 }
 
-fn reconcile_ids(
+fn queue_reconcile_ids(
     host: &Host,
     context: raw::Context<'_>,
     parent: crate::NodeId,
     old: &[crate::NodeId],
     next: &[crate::NodeId],
     before: Option<crate::NodeId>,
-) -> rquickjs::Result<()> {
+) -> rquickjs::Result<bool> {
     let already_attached = old == next
         && before.is_none()
         && next
             .iter()
             .all(|&child| node::parent(host, child) == Some(parent));
+    let mut fence = false;
     if !already_attached {
         let mut moved_text_parents = FxHashSet::default();
         for old in next.iter().filter_map(|&child| node::parent(host, child)) {
@@ -1606,7 +1762,7 @@ fn reconcile_ids(
                 .collect::<Vec<_>>();
             (removed, added)
         };
-        queue_range(host, context, parent, old, next, before)?;
+        fence = queue_range(host, context, parent, old, next, before)?;
         for old in moved_text_parents {
             refresh_text_parent(host, old);
         }
@@ -1618,7 +1774,7 @@ fn reconcile_ids(
         }
     }
     refresh_text_parent(host, parent);
-    Ok(())
+    Ok(fence)
 }
 
 fn refresh_text_parent(host: &Host, parent: crate::NodeId) {

@@ -1,9 +1,8 @@
 use super::driver::{ListDriver, PIN_SLOT};
 use super::prefix::PrefixHeights;
 use super::window::{
-    FLING_VIEW_FACTOR, REFRESH_THRESHOLD, drag_origin, estimate_height, near_end, pull_delta,
-    stabilize_window, sticky_translate, thumb_length, thumb_offset, window_range,
-    window_range_for_offset,
+    FLING_VIEW_FACTOR, REFRESH_THRESHOLD, estimate_height, near_end, pull_delta, stabilize_window,
+    sticky_translate, thumb_length, thumb_offset, window_range_for_offset,
 };
 use super::{
     DriverId, DriverSet, ListAlign, ListAxis, ListConfigError, ListDiff, ListLayout, ListNodes,
@@ -51,16 +50,13 @@ fn fenwick_matches_the_naive_prefix() {
 }
 
 #[test]
-fn window_thumb_and_pull_match_the_old_module() {
+fn list_window_overscans_and_prefetches_in_the_fling_direction() {
     let mut prefix = PrefixHeights::default();
     prefix.rebuild(&[10.0, 30.0]);
-    let view = window_range(&prefix, 0.0, 10.0, 4);
-    assert_eq!(view.start, 0);
-    assert!(view.end <= 2);
+    let view = window_range_for_offset(&prefix, 0.0, 10.0, 4, None);
+    assert_eq!((view.start, view.end), (0, 2));
     let held = window_range_for_offset(&prefix, 0.0, 10.0, 0, None);
-    let plain = window_range(&prefix, 0.0, 10.0, 0);
-    assert_eq!(held.start, plain.start);
-    assert_eq!(held.end, plain.end);
+    assert_eq!((held.start, held.end), (0, 1));
     let flung = window_range_for_offset(&prefix, 0.0, 10.0, 0, Some(40.0));
     assert!(flung.end > held.end);
 
@@ -90,7 +86,7 @@ fn window_thumb_and_pull_match_the_old_module() {
     );
     assert_eq!(shifted.start, plain.start + 5);
 
-    let past = window_range(&prefix, 100.0, 10.0, 4);
+    let past = window_range_for_offset(&prefix, 100.0, 10.0, 4, None);
     assert_eq!(past.start, 2);
     assert_eq!(past.end, 2);
     assert!(close(past.top, 40.0));
@@ -106,9 +102,6 @@ fn window_thumb_and_pull_match_the_old_module() {
     assert!(close(pull_delta(0.0, -12.0, 0.0), 12.0));
     assert!(close(pull_delta(8.0, -4.0, 0.0), 0.0));
     assert!(close(pull_delta(0.0, 4.0, 4.0), 0.0));
-    let pulled = drag_origin(0.0, 0.0, 0.0, -22.0, 0.55);
-    assert!(close(pulled.1, -40.0));
-    assert_eq!(drag_origin(3.0, 4.0, 9.0, 9.0, 0.0), (3.0, 4.0));
     assert!(close(REFRESH_THRESHOLD, 64.0));
     assert!(close(thumb_length(100.0, 400.0), 25.0));
     assert!(close(thumb_offset(100.0, 400.0, 300.0), 75.0));
@@ -145,7 +138,7 @@ fn fractional_fenwick_boundaries_survive_linear_build_and_point_updates() {
     }
     prefix.add(2, -0.375);
     assert_eq!(prefix.total(), 18.625);
-    assert_eq!(window_range(&prefix, 5.75, 6.75, 0).end, 3);
+    assert_eq!(window_range_for_offset(&prefix, 5.75, 6.75, 0, None).end, 3);
 }
 
 const DRIVER: DriverId = DriverId {
@@ -259,8 +252,7 @@ impl Pool {
 }
 
 #[test]
-fn list_slots_recycle_without_root_layout_or_reordering_retained_layers() -> Result<(), crate::Error>
-{
+fn list_slots_recycle_without_root_layout_or_reallocating_cells() -> Result<(), crate::Error> {
     let mut tree = Tree::new(MonoShaper::default());
     let (view, content) = viewport(&mut tree, 120., 80., crate::motion::ScrollAxis::Vertical)?;
     let mut drivers = DriverSet::new();
@@ -279,7 +271,6 @@ fn list_slots_recycle_without_root_layout_or_reordering_retained_layers() -> Res
             .is_empty()
     );
     let mut pool = Pool::new(content, ListAxis::Vertical);
-    let mut previous = Vec::new();
     for step in 0..50_u16 {
         tree.set_scroll_offset(view, 0., f32::from(step) * 40.)?;
         for _ in 0..4 {
@@ -297,21 +288,7 @@ fn list_slots_recycle_without_root_layout_or_reordering_retained_layers() -> Res
         assert!(!tree.needs_layout());
         assert_eq!(tree.take_layout_trace().root_layouts, u32::from(step == 0));
         tree.record_layers()?;
-        let picture_ids: Vec<_> = tree
-            .layer_tree()
-            .pictures
-            .iter()
-            .map(|picture| picture.id)
-            .collect();
-        let old_indices: Vec<_> = picture_ids
-            .iter()
-            .filter_map(|id| previous.iter().position(|previous| previous == id))
-            .collect();
-        assert!(
-            old_indices.windows(2).all(|pair| pair[0] < pair[1]),
-            "recycled layers changed order"
-        );
-        previous = picture_ids;
+        assert!(tree.layer_tree().pictures.len() <= 18);
         tree.clear_paint();
     }
     assert!(tree.child_count(content)? <= 18);
@@ -384,7 +361,7 @@ fn steady_scroll_recycles_flat_list_pictures_and_offsets() -> Result<(), crate::
     let mut pool = Pool::new(content, ListAxis::Vertical);
 
     let mut saw_scroll_only = false;
-    let mut saw_recycle = false;
+    let mut saw_reorder = false;
     for offset in [0., 200., 208., 320., 440.] {
         let base = tree.layer_tree().epoch;
         tree.set_scroll_offset(view, 0., offset)?;
@@ -410,16 +387,21 @@ fn steady_scroll_recycles_flat_list_pictures_and_offsets() -> Result<(), crate::
                     );
                     assert!(delta.inserted_or_changed.len() >= 3);
                     assert_eq!(tree.layer_record_visits() as usize, 2 * updates.len());
-                    saw_recycle = true;
                     tree.assert_full_scene_matches()?;
                 }
-                SceneChanges::Topology => {}
+                SceneChanges::Topology => {
+                    saw_reorder |= offset > 0.;
+                    tree.assert_full_scene_matches()?;
+                }
             }
         }
         tree.clear_paint();
     }
     assert!(saw_scroll_only, "expected a retained scroll-only frame");
-    assert!(saw_recycle, "expected a retained row-recycle frame");
+    assert!(
+        saw_reorder,
+        "expected a recycled window to change layer order"
+    );
     Ok(())
 }
 
@@ -809,5 +791,122 @@ fn reordered_equal_z_index_cells_rebuild_layers_and_debug_probe() -> Result<(), 
     ];
     assert_eq!(after_pair, [before_pair[1], before_pair[0]]);
     assert!(tree.debug_probe_chain(10., 10.).contains(&cell_a));
+    Ok(())
+}
+
+#[test]
+fn a_tick_places_columns_using_the_current_viewport_width() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 100., 80., crate::motion::ScrollAxis::Vertical)?;
+    let mut driver = ListDriver::new(0, 20.);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        ..ListNodes::default()
+    });
+    driver
+        .configure_layout(ListLayout {
+            columns: std::num::NonZeroU16::new(2).unwrap(),
+            ..ListLayout::default()
+        })
+        .unwrap();
+    driver.apply_diff(&mut tree, initial(2));
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    let second = pool.cells[&1].0;
+    assert_eq!(tree.rect(second)?.x, 50.);
+
+    tree.set_size(view, 180., 80.)?;
+    tree.layout()?;
+    driver.configure(20., 1, false);
+    driver.tick(&mut tree, DRIVER);
+    assert_eq!(tree.rect(second)?.x, 90.);
+    Ok(())
+}
+
+#[test]
+fn repeating_an_invalid_list_estimate_does_not_request_more_frames() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 100., 20., crate::motion::ScrollAxis::Vertical)?;
+    let mut driver = ListDriver::new(0, f32::NAN);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        ..ListNodes::default()
+    });
+    driver.apply_diff(&mut tree, initial(40));
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    pool.settle(&mut tree, &mut driver, |_| 1.)?;
+    assert_eq!(tree.rect(content)?.h, 40.);
+    assert!(!driver.wants_frame(&tree));
+    driver.configure(f32::NAN, 0, false);
+    assert!(!driver.wants_frame(&tree));
+    driver.configure(2., 0, false);
+    assert!(driver.wants_frame(&tree));
+    Ok(())
+}
+
+#[test]
+fn overlapping_cells_paint_and_hit_in_logical_order_after_range_removal() -> Result<(), crate::Error>
+{
+    use crate::scene::Command;
+
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 100., 60., crate::motion::ScrollAxis::Vertical)?;
+    let red = [255, 0, 0, 255];
+    let blue = [0, 0, 255, 255];
+    let mut cells = Vec::new();
+    for color in [red, blue] {
+        let cell = tree.create_list_cell(ListAxis::Vertical)?;
+        let marker = tree.decorated(color, 0.)?;
+        tree.set_size(marker, 100., 25.)?;
+        tree.set_pointer_target(marker)?;
+        tree.add_child(cell, marker)?;
+        tree.add_child(content, cell)?;
+        tree.set_cell_spare(cell, false);
+        tree.layout_list_cell(cell, ListAxis::Vertical, 100.)?;
+        tree.set_cell_origin(cell, 0., 10.);
+        cells.push((cell, marker));
+    }
+    let [(back, red_marker), (front, blue_marker)] = cells.as_slice() else {
+        panic!("expected two cells");
+    };
+    tree.set_list_container_extent(content, 100., 100.);
+    tree.layout()?;
+    tree.set_list_child_order(content, vec![*back, *front]);
+    let paint_colors = |tree: &mut Tree| -> Result<Vec<_>, crate::Error> {
+        let colors = tree.record()?.commands.into_iter().filter_map(|command| {
+            if let Command::Rect { color, .. } = command
+                && matches!(color, [255, 0, 0, 255] | [0, 0, 255, 255])
+            {
+                return Some(color);
+            }
+            None
+        });
+        Ok(colors.collect())
+    };
+    let mut hit = crate::input::HitPath::default();
+    assert_eq!(paint_colors(&mut tree)?, [red, blue]);
+    tree.hit_path(5., 20., &mut hit);
+    assert_eq!(hit.leaf(), Some(*blue_marker));
+
+    tree.set_list_child_order(content, vec![*front, *back]);
+    assert_eq!(paint_colors(&mut tree)?, [blue, red]);
+    tree.hit_path(5., 20., &mut hit);
+    assert_eq!(hit.leaf(), Some(*red_marker));
+    tree.clear_paint();
+    tree.set_scroll_offset(view, 0., 8.)?;
+    tree.record_layers()?;
+    assert_eq!(
+        tree.take_scene_delta().expect("scroll patch").changes,
+        SceneChanges::LayerValues
+    );
+    tree.assert_full_scene_matches()?;
+
+    tree.reconcile_range(content, &[*back, *front], &[*front], None)?;
+    tree.layout()?;
+    assert_eq!(paint_colors(&mut tree)?, [blue]);
+    tree.hit_path(5., 12., &mut hit);
+    assert_eq!(hit.leaf(), Some(*blue_marker));
     Ok(())
 }

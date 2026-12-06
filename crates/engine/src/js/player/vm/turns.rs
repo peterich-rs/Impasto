@@ -52,7 +52,7 @@ fn dispatch_kind(kind: i32) -> &'static str {
         .unwrap_or("tap")
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "borrows the event's private GC-traced flags from function data"
 )]
@@ -137,6 +137,10 @@ impl Host {
         Ok(false)
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "the event and getter are live and the descriptor takes one owned getter"
+    )]
     pub(in crate::js::player) fn route_event(
         &self,
         target: crate::tree::NodeId,

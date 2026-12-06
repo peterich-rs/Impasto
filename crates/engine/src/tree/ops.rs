@@ -162,6 +162,7 @@ pub(crate) enum Op {
         shifts: Rc<RefCell<Vec<(u32, i32)>>>,
     },
     ListSetSticky(DriverId, Vec<u32>),
+    ListSetPin(DriverId, NodeId),
     ListSetPull(NodeId, bool),
     ListConfigure {
         id: DriverId,
@@ -174,12 +175,6 @@ pub(crate) enum Op {
         index: u32,
     },
     ListRelease(DriverId),
-    ScrollCreate(DriverId),
-    ScrollBind {
-        id: DriverId,
-        node: Option<NodeId>,
-    },
-    ScrollRelease(DriverId),
     StopAnimation(CompositorTrackId),
     SetClass {
         id: NodeId,
@@ -560,6 +555,7 @@ impl Tree {
                 self.configure_list_pull(viewport, enabled)?;
             }
             Op::ListSetSticky(id, sticky) => self.drivers.set_list_sticky(id, sticky),
+            Op::ListSetPin(id, pin) => self.drivers.set_list_pin(id, pin),
             Op::ListNoteCellBound {
                 id,
                 slot,
@@ -568,19 +564,6 @@ impl Tree {
             } => self.drivers.note_cell_bound(id, slot, node, index),
             Op::ListRelease(id) => {
                 self.drivers.list_release(id);
-            }
-            Op::ScrollCreate(id) => self.drivers.scroll_install(id),
-            Op::ScrollBind { id, node } => {
-                if let Some(node) = node {
-                    self.with_drivers(|drivers, tree| {
-                        drivers.scroll_bind(id, Some(node), None, tree)
-                    });
-                } else {
-                    self.drivers.scroll_unbind(id);
-                }
-            }
-            Op::ScrollRelease(id) => {
-                self.drivers.scroll_release(id);
             }
             Op::StopAnimation(track) => self.cancel_motion(track),
             Op::SetClass { id, class } => self.set_class_str(id, &class)?,

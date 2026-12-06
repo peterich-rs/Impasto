@@ -273,15 +273,9 @@ impl Tree {
 
     pub(super) fn set_list_child_order(&mut self, parent: NodeId, order: Vec<NodeId>) {
         if self.list_child_order.get(&parent) != Some(&order) {
-            let z_ordered = self.has_nonzero_child_z_index(parent)
-                || order
-                    .iter()
-                    .any(|&child| self.get(child).is_some_and(|node| node.z_index != 0));
             self.list_child_order.insert(parent, order);
             self.mark_semantics_chain(parent);
-            if z_ordered {
-                self.paint_layer_value();
-            }
+            self.repaint_ancestors(parent);
         }
     }
 
@@ -785,6 +779,9 @@ impl Tree {
         for child in removed {
             gestures.extend(self.discontinue_interaction(child));
             self.detach_links(child)?;
+            if let Some(order) = self.list_child_order.get_mut(&parent) {
+                order.retain(|&entry| entry != child);
+            }
             self.node_mut(child)?
                 .layout_flags
                 .remove(LayoutFlags::INLINE_HIDDEN);

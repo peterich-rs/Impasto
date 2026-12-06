@@ -409,7 +409,7 @@ export interface VectorAsset { width: number; height: number; draw(ctx: CanvasRe
 export interface ShaderProps extends ViewProps { shader?: number | string; uniforms?: Uint8Array; textures?: readonly string[] }
 export interface PlatformViewProps extends ViewProps { kind: string; clipPath?: string }
 export interface OverlayProps extends ViewProps { anchor?: Node | null; placement?: string; onPressOutside?: (event: { sceneX: number; sceneY: number }) => void; onCancel?: () => void }
-export interface ListProps<V> extends ScrollProps { items: readonly V[]; key?: (item: V, index: number) => string | number; renderItem: (item: Accessor<V>, index: Accessor<number>) => Child; estimatedItemHeight?: number; overscan?: number; horizontal?: boolean; columns?: number; gap?: number; stickyIndices?: readonly number[]; controller?: ScrollController; header?: Child; footer?: Child; empty?: Child }
+export interface ListProps<V> extends ScrollProps { items: readonly V[]; key?: (item: V, index: number) => string | number | bigint; renderItem: (item: Accessor<V>, index: Accessor<number>) => Child; estimatedItemHeight?: number; overscan?: number; horizontal?: boolean; columns?: number; gap?: number; stickyIndices?: readonly number[]; controller?: ScrollController; header?: Child; footer?: Child; empty?: Child; onEndReached?: () => void; onRefresh?: () => void; refreshing?: boolean; rtl?: boolean }
 export type ColorScheme = "light" | "dark";
 export type Theme = Record<string, string | number | { light: string; dark: string }>;
 export interface DisplayFeature { x: number; y: number; width: number; height: number; type: "fold" | "hinge" | "cutout"; posture: "flat" | "halfOpened" | null; separating: boolean }

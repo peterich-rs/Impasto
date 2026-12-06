@@ -19,12 +19,14 @@ struct SlotCell {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum KeyId {
     Atom(qjs::JSAtom),
+    BigInt(qjs::JSAtom),
     Number(u64),
     Value(i32, u64),
 }
 
 enum ItemKey {
     Atom(raw::AtomEdge),
+    BigInt(raw::AtomEdge),
     Number(u64),
     Value(KeyId, raw::Edge),
 }
@@ -33,6 +35,7 @@ impl ItemKey {
     fn id(&self) -> KeyId {
         match self {
             Self::Atom(atom) => KeyId::Atom(atom.raw()),
+            Self::BigInt(atom) => KeyId::BigInt(atom.raw()),
             Self::Number(bits) => KeyId::Number(*bits),
             Self::Value(id, _) => *id,
         }
@@ -45,6 +48,7 @@ pub(super) struct ListData {
     releases: Weak<RefCell<Vec<DriverId>>>,
     props: raw::Edge,
     content: raw::Edge,
+    stack: crate::NodeId,
     pin: Option<raw::Edge>,
     pinned_cell: Option<SlotCell>,
     items_signal: raw::Edge,
@@ -78,28 +82,51 @@ impl ListData {
         }
     }
 
-    fn bind_existing(
-        &mut self,
-        host: &Host,
-        ctx: &Ctx<'_>,
-        slot: u32,
-        index: i32,
-    ) -> rquickjs::Result<Option<(crate::NodeId, raw::Edge)>> {
-        let cell = if slot == PIN_SLOT {
-            self.pinned_cell.as_mut()
+    fn cell(&self, slot: u32) -> Option<&SlotCell> {
+        if slot == PIN_SLOT {
+            self.pinned_cell.as_ref()
         } else {
-            self.cells.get_mut(slot as usize).and_then(Option::as_mut)
-        };
-        let Some(cell) = cell else {
+            self.cells.get(slot as usize)?.as_ref()
+        }
+    }
+
+    fn cell_slot_mut(&mut self, slot: u32) -> &mut Option<SlotCell> {
+        if slot == PIN_SLOT {
+            &mut self.pinned_cell
+        } else {
+            let slot = slot as usize;
+            if self.cells.len() <= slot {
+                self.cells.resize_with(slot + 1, || None);
+            }
+            &mut self.cells[slot]
+        }
+    }
+}
+
+fn bind_existing(
+    list: &RefCell<ListData>,
+    host: &Host,
+    ctx: &Ctx<'_>,
+    slot: u32,
+    index: i32,
+) -> rquickjs::Result<Option<(crate::NodeId, raw::Edge)>> {
+    let (node, signal, was_attached) = {
+        let list = list.borrow();
+        let Some(cell) = list.cell(slot) else {
             return Ok(None);
         };
-        let attached = index >= 0;
-        if cell.attached != attached {
-            drivers::set_attached(host, ctx, &[cell.node], attached)?;
+        (cell.node, cell.index.clone(), cell.attached)
+    };
+    let attached = index >= 0;
+    if was_attached != attached {
+        drivers::set_attached(host, ctx, &[node], attached)?;
+        if let Some(cell) = list.borrow_mut().cell_slot_mut(slot).as_mut()
+            && cell.node == node
+        {
             cell.attached = attached;
         }
-        Ok(Some((cell.node, cell.index.clone())))
     }
+    Ok(Some((node, signal)))
 }
 
 impl Drop for ListData {
@@ -231,18 +258,6 @@ pub(super) fn create<'js>(
     let content_id = id(host, ctx, &content)?;
     host.enqueue(Op::SetListContent(content_id));
     let axis = read_layout(&props)?.axis;
-    let pin = if props.contains_key("stickyIndices")? {
-        let pin = node::create(host, ctx, Tag::View, String::new())?;
-        let style = Object::new_proto(ctx.clone(), None)?;
-        style.set("position", "absolute")?;
-        style.set("top", 0)?;
-        style.set("left", 0)?;
-        style.set("pointerEvents", "box-none")?;
-        protocol::set_prop(host, ctx, &pin, "style", style.into_value())?;
-        Some(pin)
-    } else {
-        None
-    };
     let scroll_props = bound(
         host,
         ctx,
@@ -317,13 +332,27 @@ pub(super) fn create<'js>(
     let footer = extra(host, ctx, &content, &props, "footer", axis)?.map(|(node, _)| node);
     let (empty, empty_signal) = extra(host, ctx, &content, &props, "empty", axis)?
         .map_or((None, None), |(node, signal)| (Some(node), signal));
+    // Keep the pin beside the viewport so scrolling only moves the list content.
+    let stack = node::create(host, ctx, Tag::View, String::new())?;
+    let style = Object::new_proto(ctx.clone(), None)?;
+    style.set("flexGrow", 1)?;
+    style.set("flexShrink", 1)?;
+    style.set("overflow", "hidden")?;
+    protocol::set_prop(host, ctx, &stack, "style", style.into_value())?;
+    insert(
+        host,
+        ctx,
+        stack.clone(),
+        viewport.clone(),
+        undefined.clone(),
+    )?;
+    let stack_id = id(host, ctx, &stack)?;
     let node_ids = ListNodes {
         viewport: Some(viewport_id),
         content: Some(content_id),
         header,
         footer,
         empty,
-        pin: pin.as_ref().map(|pin| id(host, ctx, pin)).transpose()?,
         ..ListNodes::default()
     };
     let items_signal = reactive::signal(ctx, &undefined)?;
@@ -347,7 +376,8 @@ pub(super) fn create<'js>(
                 releases: Rc::downgrade(&host.dom.list_releases),
                 props: raw::Edge::new(props.as_value()),
                 content: raw::Edge::new(&content),
-                pin: pin.as_ref().map(raw::Edge::new),
+                stack: stack_id,
+                pin: None,
                 pinned_cell: None,
                 items_signal: raw::Edge::new(&items_signal),
                 items_value: raw::Edge::new(&undefined),
@@ -368,23 +398,6 @@ pub(super) fn create<'js>(
         reactive::on_cleanup(ctx, &cleanup)?;
         let run = bound(host, ctx, viewport.clone(), update)?;
         reactive::render_effect(ctx, &run)?;
-        let Some(pin) = pin else {
-            return Ok(viewport);
-        };
-        // The pin sits beside the viewport so scrolling only moves the list content.
-        let stack = node::create(host, ctx, Tag::View, String::new())?;
-        let style = Object::new_proto(ctx.clone(), None)?;
-        style.set("flexGrow", 1)?;
-        style.set("flexShrink", 1)?;
-        style.set("overflow", "hidden")?;
-        protocol::set_prop(host, ctx, &stack, "style", style.into_value())?;
-        insert(
-            host,
-            ctx,
-            stack.clone(),
-            vec![viewport, pin].into_js(ctx)?,
-            undefined,
-        )?;
         Ok(stack)
     })();
     if result.is_err() {
@@ -394,9 +407,41 @@ pub(super) fn create<'js>(
     result
 }
 
+fn ensure_pin(host: &Host, ctx: &Ctx<'_>, list: &RefCell<ListData>) -> rquickjs::Result<()> {
+    let (driver, stack) = {
+        let list = list.borrow();
+        if list.pin.is_some() {
+            return Ok(());
+        }
+        (list.id, list.stack)
+    };
+    let pin = node::create(host, ctx, Tag::View, String::new())?;
+    let style = Object::new_proto(ctx.clone(), None)?;
+    style.set("position", "absolute")?;
+    style.set("top", 0)?;
+    style.set("left", 0)?;
+    style.set("pointerEvents", "box-none")?;
+    protocol::set_prop(host, ctx, &pin, "style", style.into_value())?;
+    let pin_id = id(host, ctx, &pin)?;
+    insert_node(host, raw::Context::from_ctx(ctx), stack, pin_id, None)?;
+    let displaced = list.borrow_mut().pin.replace(raw::Edge::new(&pin));
+    drop(displaced);
+    host.enqueue(Op::ListSetPin(driver, pin_id));
+    Ok(())
+}
+
+#[expect(
+    unsafe_code,
+    reason = "value stays rooted while reading its tag and payload"
+)]
 fn item_key(context: raw::Context<'_>, value: &Value<'_>) -> rquickjs::Result<ItemKey> {
     // SAFETY: value stays rooted while reading its tag and payload.
-    let tag = unsafe { qjs::JS_VALUE_GET_NORM_TAG(value.as_raw()) };
+    let tag = unsafe {
+        if qjs::JS_IsBigInt(value.as_raw()) {
+            return Ok(ItemKey::BigInt(context.atom(value.as_raw())?.into_edge()));
+        }
+        qjs::JS_VALUE_GET_NORM_TAG(value.as_raw())
+    };
     Ok(match tag {
         qjs::JS_TAG_STRING => ItemKey::Atom(context.atom(value.as_raw())?.into_edge()),
         qjs::JS_TAG_INT | qjs::JS_TAG_FLOAT64 => {
@@ -517,6 +562,9 @@ fn update<'js>(
         let mut seen = FxHashSet::default();
         reactive::untracked(&ctx, || -> rquickjs::Result<()> {
             for index in 0..len {
+                if index.is_multiple_of(64) && host.past_deadline() {
+                    return Err(host.runtime.extension().throw_interrupted(&ctx));
+                }
                 let item: Value = items.get(index)?;
                 let value = if let Some(key) = &key {
                     key.call((item, index))?
@@ -526,7 +574,8 @@ fn update<'js>(
                 let entry = item_key(context, &value)?;
                 if key.is_some() {
                     if matches!(entry, ItemKey::Value(..)) {
-                        return Err(context.type_error("<List> key must return a string or number"));
+                        return Err(context
+                            .type_error("<List> key must return a string, number, or bigint"));
                     }
                     if !seen.insert(entry.id()) {
                         return Err(context.type_error("duplicate <List> key"));
@@ -536,6 +585,9 @@ fn update<'js>(
             }
             Ok(())
         })??;
+    }
+    if !sticky.is_empty() {
+        ensure_pin(&host, &ctx, list)?;
     }
     let empty = keys.is_empty();
     let (driver, diff, layout_changed, previous_keys) = {
@@ -573,7 +625,7 @@ fn update<'js>(
             host.commit_pending()
                 .map_err(|error| context.type_error(&error.to_string()))?;
             for (slot, index) in shifts.take() {
-                let existing = list.borrow_mut().bind_existing(&host, &ctx, slot, index)?;
+                let existing = bind_existing(list, &host, &ctx, slot, index)?;
                 if let Some((_, signal)) = existing {
                     reactive::write(
                         &ctx,
@@ -584,16 +636,19 @@ fn update<'js>(
             }
         }
         let items = items.map_or_else(|| Value::new_undefined(ctx.clone()), Array::into_value);
-        let (signal, generation, empty_signal) = {
+        let items = raw::Edge::new(&items);
+        let (signal, generation, empty_signal, previous_items) = {
             let mut list = list.borrow_mut();
-            list.items_value = raw::Edge::new(&items);
+            let previous_items = std::mem::replace(&mut list.items_value, items);
             list.items_gen = list.items_gen.wrapping_add(1);
             (
                 list.items_signal.clone(),
                 list.items_gen,
                 list.empty_signal.clone(),
+                previous_items,
             )
         };
+        drop(previous_items);
         reactive::write(
             &ctx,
             &signal.value(&ctx),
@@ -612,43 +667,83 @@ fn update<'js>(
     ().into_js(&ctx)
 }
 
-pub(in crate::js::player::vm) fn bind_lists(
+#[expect(
+    unsafe_code,
+    reason = "this turn keeps the primary context locked throughout the batch"
+)]
+pub(in crate::js::player::vm) fn bind_lists<'js>(
     host: &Host,
-    ctx: &Ctx<'_>,
+    ctx: &Ctx<'js>,
     batches: &[ListBindBatch],
 ) -> rquickjs::Result<()> {
     let context = raw::Context::from_ctx(ctx);
     // SAFETY: this turn keeps the primary context locked throughout the batch.
     unsafe {
         reactive::with_raw_renderer(context.cx, |renderer| {
-            renderer.flush_with(|| {
-                for batch in batches {
-                    let Some(viewport) = host.dom.lists.borrow().get(batch.id) else {
-                        continue;
-                    };
-                    let viewport = lookup(host, ctx, viewport)?;
-                    let Some(list) = node::list(host, &viewport) else {
-                        continue;
-                    };
-                    for (slot, index) in batch
-                        .binds
-                        .iter()
-                        .copied()
-                        .chain(batch.pin_index.map(|index| (PIN_SLOT, index)))
-                    {
-                        bind_cell(host, ctx, &renderer, &viewport, list, slot, index)?;
-                    }
-                    if batch.end_reached {
-                        let props = list.borrow().props.clone();
-                        let callback: Option<Function> =
-                            Object::from_value(props.value(ctx))?.get("onEndReached")?;
-                        if let Some(callback) = callback {
-                            callback.call::<_, ()>(())?;
+            let mut staged = Vec::new();
+            let result = renderer
+                .flush_with(|| {
+                    for batch in batches {
+                        let Some(viewport) = host.dom.lists.borrow().get(batch.id) else {
+                            continue;
+                        };
+                        let viewport = lookup(host, ctx, viewport)?;
+                        let Some(list) = node::list(host, &viewport) else {
+                            continue;
+                        };
+                        for (slot, index) in batch
+                            .binds
+                            .iter()
+                            .copied()
+                            .chain(batch.pin_index.map(|index| (PIN_SLOT, index)))
+                        {
+                            if let Some(cell) =
+                                bind_cell(host, ctx, &renderer, &viewport, list, slot, index)?
+                            {
+                                staged.push(cell);
+                            }
+                        }
+                        if batch.end_reached {
+                            let props = list.borrow().props.clone();
+                            let callback: Option<Function> =
+                                Object::from_value(props.value(ctx))?.get("onEndReached")?;
+                            if let Some(callback) = callback {
+                                callback.call::<_, ()>(())?;
+                            }
                         }
                     }
+                    Ok(())
+                })
+                .and_then(|result| result);
+            let exception = context.exception();
+            // A lazy child's effect can fail after the cell root returns.
+            for staged in staged {
+                let node = staged.cell.node;
+                if result.is_ok()
+                    && renderer.is_owner_live(staged.root)
+                    && let Some(list) = node::list(host, &staged.viewport)
+                    && list.borrow().cell(staged.slot).is_none()
+                {
+                    let displaced = list
+                        .borrow_mut()
+                        .cell_slot_mut(staged.slot)
+                        .replace(staged.cell);
+                    drop(displaced);
+                    note_cell_bound(host, staged.driver, staged.slot, node, staged.index);
+                } else {
+                    rollback_cell(
+                        host,
+                        ctx,
+                        &renderer,
+                        Some(staged.root),
+                        Some((staged.parent, node)),
+                    );
                 }
-                Ok(())
-            })?
+            }
+            if let Some(exception) = exception {
+                context.restore_exception(exception);
+            }
+            result
         })
     }
     .ok_or(rquickjs::Error::Unknown)?
@@ -673,134 +768,176 @@ pub(in crate::js::player::vm) fn events(
     Ok(())
 }
 
-fn bind_cell(
+struct StagedCell<'js> {
+    viewport: Value<'js>,
+    driver: DriverId,
+    root: reactive::Owner,
+    parent: crate::NodeId,
+    cell: SlotCell,
+    slot: u32,
+    index: i32,
+}
+
+fn rollback_cell(
     host: &Host,
     ctx: &Ctx<'_>,
     renderer: &reactive::RawRenderer<'_>,
-    viewport: &Value<'_>,
+    root: Option<reactive::Owner>,
+    attached_cell: Option<(crate::NodeId, crate::NodeId)>,
+) {
+    let context = raw::Context::from_ctx(ctx);
+    let exception = context.exception();
+    if let Some((parent, child)) = attached_cell {
+        if drivers::set_attached(host, ctx, &[child], false).is_err() {
+            drop(context.exception());
+        }
+        if detach_node(host, context, parent, child).is_err() {
+            drop(context.exception());
+        }
+    }
+    if let Some(root) = root
+        && renderer.is_owner_live(root)
+        && renderer.dispose_owner(root).is_err()
+    {
+        drop(context.exception());
+    }
+    if let Some(exception) = exception {
+        context.restore_exception(exception);
+    }
+}
+
+fn note_cell_bound(host: &Host, id: DriverId, slot: u32, node: crate::NodeId, index: i32) {
+    if let Ok(index) = u32::try_from(index) {
+        host.enqueue(Op::ListNoteCellBound {
+            id,
+            slot,
+            node,
+            index,
+        });
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "the signal and integer are live in this renderer frame"
+)]
+fn bind_cell<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    renderer: &reactive::RawRenderer<'_>,
+    viewport: &Value<'js>,
     list: &RefCell<ListData>,
     slot: u32,
     index: i32,
-) -> rquickjs::Result<()> {
+) -> rquickjs::Result<Option<StagedCell<'js>>> {
     let context = raw::Context::from_ctx(ctx);
     let (driver, owner) = {
         let list = list.borrow();
         (list.id, list.owner)
     };
     if !renderer.is_owner_live(owner) {
-        return Ok(());
+        return Ok(None);
     }
     let index_value = qjs::JS_NewFloat64(f64::from(index));
-    let existing = list.borrow_mut().bind_existing(host, ctx, slot, index)?;
-    let node = if let Some((node, signal)) = existing {
+    let existing = bind_existing(list, host, ctx, slot, index)?;
+    if let Some((node, signal)) = existing {
         // SAFETY: the signal and integer are live in this renderer frame.
         unsafe { renderer.write(signal.raw(), index_value)? };
-        node
-    } else if index >= 0 {
-        let (props, parent, axis) = {
-            let list = list.borrow();
-            let parent = if slot == PIN_SLOT {
-                list.pin.as_ref()
-            } else {
-                Some(&list.content)
-            };
-            let Some(parent) = parent else { return Ok(()) };
-            (
-                list.props.clone(),
-                parent.clone(),
-                list.last_layout.unwrap_or_default().axis,
-            )
+        note_cell_bound(host, driver, slot, node, index);
+        return Ok(None);
+    }
+    if index < 0 {
+        return Ok(None);
+    }
+    let (props, parent, axis) = {
+        let list = list.borrow();
+        let parent = if slot == PIN_SLOT {
+            list.pin.as_ref()
+        } else {
+            Some(&list.content)
         };
-        let render = context.get(props.raw(), host.dom.fixed_atom("renderItem"))?;
-        if !context.is_function(render.raw()) {
-            return Err(context.type_error("expected a <List> renderItem function"));
-        }
-        let mut created = None;
-        let result = renderer
-            .with_root_under(owner, || {
-                let root = renderer
-                    .owner_handle()
-                    .ok_or_else(|| context.type_error("list cell has no owner"))?;
-                created = Some(root);
-                renderer.dispose_with(root, owner)?;
-                // SAFETY: the integer is live in this renderer frame.
-                let signal = context.owned(unsafe { renderer.signal(index_value) })?;
-                let compute =
-                    context.function(read_item, 0, &mut [signal.raw(), viewport.as_raw()])?;
-                // SAFETY: compute is a rooted callable in the renderer context.
-                let memo = context.owned(unsafe { renderer.memo(compute.raw(), false) })?;
-                let cell = context.owned(node::create_list_cell(host, context, axis)?)?;
-                let child = context.call(
-                    render.raw(),
-                    qjs::JS_UNDEFINED,
-                    &mut [memo.raw(), signal.raw()],
-                )?;
-                if !renderer.is_owner_live(root) {
-                    return Err(
-                        context.type_error("list cell owner was disposed during renderItem")
-                    );
-                }
-                insert_raw(
-                    host,
-                    context,
-                    renderer,
-                    cell.raw(),
-                    child.raw(),
-                    qjs::JS_UNDEFINED,
-                )?;
-                let node = node::raw_id(host, context, cell.raw())?;
-                let parent = node::raw_id(host, context, parent.raw())?;
-                insert_node(host, context, parent, node, None)?;
-                drivers::set_attached(host, ctx, &[node], true)?;
-                Ok(SlotCell {
+        let Some(parent) = parent else {
+            return Ok(None);
+        };
+        (
+            list.props.clone(),
+            parent.clone(),
+            list.last_layout.unwrap_or_default().axis,
+        )
+    };
+    let render = context.get(props.raw(), host.dom.fixed_atom("renderItem"))?;
+    if !context.is_function(render.raw()) {
+        return Err(context.type_error("expected a <List> renderItem function"));
+    }
+    let vacant = || list.borrow().cell(slot).is_none();
+    if !renderer.is_owner_live(owner) || !vacant() {
+        return Ok(None);
+    }
+    let mut created = None;
+    let mut attached_cell = None;
+    let result = renderer
+        .with_root_under(owner, || {
+            let root = renderer
+                .owner_handle()
+                .ok_or_else(|| context.type_error("list cell has no owner"))?;
+            created = Some(root);
+            renderer.dispose_with(root, owner)?;
+            // SAFETY: the integer is live in this renderer frame.
+            let signal = context.owned(unsafe { renderer.signal(index_value) })?;
+            let compute = context.function(read_item, 0, &mut [signal.raw(), viewport.as_raw()])?;
+            // SAFETY: compute is a rooted callable in the renderer context.
+            let memo = context.owned(unsafe { renderer.memo(compute.raw(), false) })?;
+            let cell = context.owned(node::create_list_cell(host, context, axis)?)?;
+            let child = context.call(
+                render.raw(),
+                qjs::JS_UNDEFINED,
+                &mut [memo.raw(), signal.raw()],
+            )?;
+            if !renderer.is_owner_live(root) || !vacant() {
+                return Ok(None);
+            }
+            insert_raw(
+                host,
+                context,
+                renderer,
+                cell.raw(),
+                child.raw(),
+                qjs::JS_UNDEFINED,
+            )?;
+            if !renderer.is_owner_live(root) || !vacant() {
+                return Ok(None);
+            }
+            let node = node::raw_id(host, context, cell.raw())?;
+            let parent = node::raw_id(host, context, parent.raw())?;
+            insert_node(host, context, parent, node, None)?;
+            attached_cell = Some((parent, node));
+            drivers::set_attached(host, ctx, &[node], true)?;
+            Ok(Some(StagedCell {
+                viewport: viewport.clone(),
+                driver,
+                root,
+                parent,
+                cell: SlotCell {
                     index: signal.into_edge(),
                     node,
                     attached: true,
-                })
-            })
-            .and_then(|(_, result)| result);
-        let cell = match result {
-            Ok(cell) => cell,
-            Err(error) => {
-                let exception = context.exception();
-                if let Some(root) = created
-                    && renderer.is_owner_live(root)
-                    && renderer.dispose_owner(root).is_err()
-                {
-                    drop(context.exception());
-                }
-                if let Some(exception) = exception {
-                    context.restore_exception(exception);
-                }
-                return Err(error);
-            }
-        };
-        let node = cell.node;
-        let mut list = list.borrow_mut();
-        if slot == PIN_SLOT {
-            list.pinned_cell = Some(cell);
-        } else {
-            let slot = slot as usize;
-            if list.cells.len() <= slot {
-                list.cells.resize_with(slot + 1, || None);
-            }
-            list.cells[slot] = Some(cell);
-        }
-        node
-    } else {
-        return Ok(());
-    };
-    if let Ok(index) = u32::try_from(index) {
-        host.enqueue(Op::ListNoteCellBound {
-            id: driver,
-            slot,
-            node,
-            index,
-        });
+                },
+                slot,
+                index,
+            }))
+        })
+        .and_then(|(_, result)| result);
+    if matches!(result, Ok(Some(_))) {
+        return result;
     }
-    Ok(())
+    rollback_cell(host, ctx, renderer, created, attached_cell);
+    result
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the memo owns two captures and lends its arguments for this call"
+)]
 unsafe extern "C" fn read_item(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,

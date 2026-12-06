@@ -282,20 +282,20 @@ pub(crate) enum RecOp {
 }
 
 /// Owned recording. Dropping it refunds the temporary budget charge.
-pub struct Recording<'a> {
+pub struct Recording {
     pub(crate) ops: Vec<RecOp>,
     pub(crate) pixel_ratio: f64,
-    pub(crate) budget: &'a Budget,
+    pub(crate) budget: Rc<Budget>,
     charged: usize,
 }
 
-impl Drop for Recording<'_> {
+impl Drop for Recording {
     fn drop(&mut self) {
         self.budget.refund(self.charged);
     }
 }
 
-impl Recording<'_> {
+impl Recording {
     pub(crate) fn release_charge(&mut self) {
         let charged = self.charged;
         self.charged = 0;
@@ -304,7 +304,7 @@ impl Recording<'_> {
 }
 
 /// Records one draw. The path survives `save` / `restore`.
-pub struct Recorder<'a> {
+pub struct Recorder {
     path: BezPath,
     /// A single primitive stays valid until a new path segment is recorded.
     fill_primitive: Option<(usize, Rect, f64)>,
@@ -314,18 +314,18 @@ pub struct Recorder<'a> {
     segments: usize,
     size: CanvasSize,
     env: PaintEnv,
-    budget: &'a Budget,
+    budget: Rc<Budget>,
     charged: usize,
 }
 
-impl Drop for Recorder<'_> {
+impl Drop for Recorder {
     fn drop(&mut self) {
         self.budget.refund(self.charged);
     }
 }
 
-impl<'a> Recorder<'a> {
-    pub fn new(size: CanvasSize, env: PaintEnv, budget: &'a Budget) -> Self {
+impl Recorder {
+    pub fn new(size: CanvasSize, env: PaintEnv, budget: Rc<Budget>) -> Self {
         Self {
             path: BezPath::new(),
             fill_primitive: None,
@@ -352,7 +352,7 @@ impl<'a> Recorder<'a> {
         self.size.height
     }
 
-    pub fn finish(mut self) -> Recording<'a> {
+    pub fn finish(mut self) -> Recording {
         self.take_recording()
     }
 
@@ -381,7 +381,7 @@ impl<'a> Recorder<'a> {
         self.env = env;
     }
 
-    fn take_recording(&mut self) -> Recording<'a> {
+    fn take_recording(&mut self) -> Recording {
         let leftover = self.stack.len();
         for _ in 0..leftover {
             self.ops.push(RecOp::Restore);
@@ -392,7 +392,7 @@ impl<'a> Recorder<'a> {
         Recording {
             ops: std::mem::take(&mut self.ops),
             pixel_ratio: self.env.pixel_ratio,
-            budget: self.budget,
+            budget: Rc::clone(&self.budget),
             charged,
         }
     }

@@ -184,7 +184,7 @@ impl ListDriver {
             axis: ListAxis::Vertical,
             layout: ListLayout::default(),
             overscan: overscan.max(0) as usize,
-            estimate,
+            estimate: estimate_height(estimate),
             scale: 1.0,
             blocked: false,
             nodes: ListNodes::default(),
@@ -221,6 +221,7 @@ impl ListDriver {
         self.force |= self.overscan != overscan || self.blocked != blocked;
         self.overscan = overscan;
         self.blocked = blocked;
+        let estimate = estimate_height(estimate);
         if self.estimate != estimate {
             self.estimate = estimate;
             self.rebuild_prefix();
@@ -252,10 +253,21 @@ impl ListDriver {
         Ok(())
     }
 
-    pub fn set_sticky(&mut self, mut sticky: Vec<u32>) {
+    #[cfg(feature = "js")]
+    pub(super) fn set_pin(&mut self, pin: NodeId) {
+        self.nodes.pin = Some(pin);
+        self.force = true;
+    }
+
+    pub fn set_sticky(&mut self, mut sticky: Vec<u32>) -> bool {
         sticky.sort_unstable();
         sticky.dedup();
+        if self.sticky == sticky {
+            return false;
+        }
         self.sticky = sticky;
+        self.force = true;
+        true
     }
 
     pub fn apply_diff(&mut self, tree: &mut Tree, diff: ListDiff) -> Vec<(u32, i32)> {
@@ -608,7 +620,7 @@ impl ListDriver {
             pin_index: None,
             end_reached: false,
         };
-        let Some((viewport, main, _, offset)) = self.sample(tree) else {
+        let Some((viewport, main, cross, offset)) = self.sample(tree) else {
             return batch;
         };
         let prediction = tree.list_scroll_prediction(viewport, self.axis == ListAxis::Horizontal);
@@ -723,9 +735,9 @@ impl ListDriver {
             batch.end_reached = true;
         }
         if replace_window || !batch.binds.is_empty() || batch.pin_index.is_some() {
-            self.place_cells(tree, offset, main, self.placed_w.max(0.0));
+            self.place_cells(tree, offset, main, cross);
         } else if delta != 0.0 {
-            self.place_chrome(tree, offset, main, self.placed_w.max(0.0));
+            self.place_chrome(tree, offset, main, cross);
         }
         batch
     }
@@ -748,7 +760,7 @@ impl ListDriver {
     }
 
     fn rebuild_prefix(&mut self) {
-        let estimate = estimate_height(self.estimate) * self.scale;
+        let estimate = self.estimate * self.scale;
         let heights: Vec<_> = self
             .sizes
             .iter()

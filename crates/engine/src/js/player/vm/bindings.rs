@@ -1,6 +1,6 @@
 //! JavaScript argument decoding and scene admission.
 use super::*;
-use crate::tree::ops::{FocusNotice, Op};
+use crate::tree::ops::Op;
 
 mod scene;
 
@@ -189,12 +189,6 @@ fn bind<'js>(
 }
 
 pub(super) fn install<'js>(host: &Host, ctx: &Ctx<'js>) -> rquickjs::Result<()> {
-    let globals = ctx.globals();
-    let string = globals.get::<_, Function>("String")?;
-    {
-        let mut refs = host.refs.borrow_mut();
-        refs.string = Some(Persistent::save(ctx, string));
-    }
     let weak = host.downgrade();
     host.runtime.install_standard_bindings(ctx, move || {
         if let Some(host) = weak.upgrade() {
@@ -322,6 +316,10 @@ pub(super) fn has_route(host: &Host, id: u64, kind: i32) -> bool {
     clippy::cast_possible_truncation,
     reason = "JavaScript f64 values convert to the existing fixed-width callback record and f32 geometry"
 )]
+#[expect(
+    unsafe_code,
+    reason = "the current context holds the runtime lock. QuickJS initializes"
+)]
 fn native<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
@@ -331,18 +329,10 @@ fn native<'js>(
     let undefined = || Value::new_undefined(ctx.clone());
     let minimum = match name {
         "offBack" | "observeScrollOffset" => 1,
-        _ if GESTURES.iter().any(|(n, _)| *n == name) => 2,
         _ => 0,
     };
     if args.len() < minimum {
         return Err(type_error(ctx, name));
-    }
-    if let Some((_, kind)) = GESTURES.iter().find(|(n, _)| *n == name) {
-        let id = node_id(ctx, args, 0)?;
-        let value = value(ctx, args, 1);
-        let node = dom::lookup(host, ctx, id)?;
-        set_route(host, ctx, &node, id, *kind, &value)?;
-        return Ok(undefined());
     }
     match name {
         "prefetchImage" => {
@@ -376,24 +366,6 @@ fn native<'js>(
             host.refs.borrow_mut().cache_clears.push((scope, callback));
             host.inner().cache_clears.borrow_mut().push(scope);
             host.wants_frame.set(true);
-        }
-        "setRepaintBoundary" => {
-            let id = node_id(ctx, args, 0)?;
-            let enabled = boolean(ctx, args, 1)?;
-            live_node(host, ctx, id)?;
-            host.enqueue(Op::RepaintBoundary { id, enabled });
-        }
-        "setFocusable" => {
-            let id = node_id(ctx, args, 0)?;
-            let enabled = boolean(ctx, args, 1)?;
-            live_node(host, ctx, id)?;
-            dom::set_focusable(
-                host,
-                dom::raw::Context::from_ctx(ctx),
-                id,
-                enabled,
-                FocusNotice::Dispatch,
-            )?;
         }
         "setDragClaim" => {
             let id = node_id(ctx, args, 0)?;

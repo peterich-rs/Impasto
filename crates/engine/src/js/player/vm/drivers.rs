@@ -8,17 +8,14 @@ use rquickjs::{FromJs, qjs};
 use super::dom::{node, raw};
 use super::*;
 use crate::tree::NodeId;
-use crate::tree::list::DriverId;
 use crate::tree::ops::{Op, Reply, SyncOp};
 
 struct ScrollControllerData {
     node: Cell<Option<NodeId>>,
     binding: Cell<Option<NodeId>>,
-    releases: Weak<RefCell<Vec<DriverId>>>,
-    id: DriverId,
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "consumes ScrollController state from its native class"
 )]
@@ -27,22 +24,19 @@ unsafe extern "C" fn finalize(_runtime: *mut qjs::JSRuntime, value: qjs::JSValue
     unsafe {
         let pointer: *mut ScrollControllerData =
             qjs::JS_GetOpaque(value, qjs::JS_GetClassID(value)).cast();
-        if let Some(pointer) = NonNull::new(pointer) {
-            let controller = Box::from_raw(pointer.as_ptr());
-            if let Some(releases) = controller.releases.upgrade() {
-                releases.borrow_mut().push(controller.id);
-            }
+        if !pointer.is_null() {
+            drop(Box::from_raw(pointer));
         }
     }
 }
 
-#[allow(unsafe_code, reason = "reads class-checked ScrollController instances")]
+#[expect(unsafe_code, reason = "reads class-checked ScrollController instances")]
 fn controller(host: &Host, value: qjs::JSValue) -> Option<NonNull<ScrollControllerData>> {
     // SAFETY: value is rooted by the caller and the class ID comes from its context.
     NonNull::new(unsafe { qjs::JS_GetOpaque(value, host.dom.scroll_class.get()).cast() })
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "installs the runtime-local controller class and prototype"
 )]
@@ -79,7 +73,7 @@ pub(super) fn install(host: &Host, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     Ok(())
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "creates the native controller object and transfers its state"
 )]
@@ -88,27 +82,22 @@ pub(super) fn scroll<'js>(host: &Host, ctx: &Ctx<'js>) -> rquickjs::Result<Value
     // SAFETY: the class was installed on the live, locked context.
     let object = context
         .owned(unsafe { qjs::JS_NewObjectClass(context.cx, host.dom.scroll_class.get()) })?;
-    let id = host.driver_ids.reserve_scroll();
     let controller = Box::new(ScrollControllerData {
         node: Cell::new(None),
         binding: Cell::new(None),
-        releases: Rc::downgrade(&host.dom.scroll_releases),
-        id,
     });
     let pointer = Box::into_raw(controller);
     // SAFETY: on success the object owns the box and releases it in the class finalizer.
     if unsafe { qjs::JS_SetOpaque(object.raw(), pointer.cast()) } < 0 {
         // SAFETY: the failed install leaves the box owned by this function.
         drop(unsafe { Box::from_raw(pointer) });
-        host.driver_ids.cancel_scroll(id);
         return Err(rquickjs::Error::Allocation);
     }
-    host.enqueue(Op::ScrollCreate(id));
     // SAFETY: the object reference is owned on this context.
     Ok(unsafe { Value::from_raw(ctx.clone(), object.take()) })
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "borrows the controller receiver on the native call frame"
 )]
@@ -246,7 +235,7 @@ fn on_threshold<'js>(
     Ok(dispose)
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "reads and updates class-checked controller state on the VM thread"
 )]
@@ -271,10 +260,10 @@ pub(super) fn bind_node<'js>(
             return Ok(());
         }
         if let Some(old_data) = controller(host, old.as_raw()) {
-            // SAFETY: old is rooted until its binding and driver have been updated.
+            // SAFETY: old is rooted until its node and binding have been cleared.
             let old_data = unsafe { old_data.as_ref() };
             old_data.binding.set(None);
-            attach_controller(host, old_data, None);
+            old_data.node.set(None);
         }
     }
     if let Some(next) = next {
@@ -286,7 +275,7 @@ pub(super) fn bind_node<'js>(
             host.dom.scroll_controllers.borrow_mut().remove(&previous);
             node::set_scroll_controller(host, context, previous, qjs::JS_UNDEFINED);
         }
-        attach_controller(host, next, Some(node));
+        next.node.set(Some(node));
         host.dom.scroll_controllers.borrow_mut().insert(node);
         node::set_scroll_controller(host, context, node, value.as_raw());
     } else {
@@ -294,16 +283,6 @@ pub(super) fn bind_node<'js>(
         node::set_scroll_controller(host, context, node, qjs::JS_UNDEFINED);
     }
     Ok(())
-}
-
-fn attach_controller(host: &Host, controller: &ScrollControllerData, node: Option<NodeId>) {
-    if controller.node.replace(node) == node {
-        return;
-    }
-    host.enqueue(Op::ScrollBind {
-        id: controller.id,
-        node,
-    });
 }
 
 pub(super) fn set_attached(
@@ -335,13 +314,13 @@ pub(super) fn set_attached(
         if let Some(value) = node::scroll_controller(host, ctx, node)
             && let Some(controller) = controller(host, value.as_raw())
         {
-            #[allow(
+            #[expect(
                 unsafe_code,
                 reason = "the local value roots the class data during attachment"
             )]
-            // SAFETY: the controller is rooted by value and attach_controller does not call JS.
+            // SAFETY: the controller is rooted by value while its node is updated.
             unsafe {
-                attach_controller(host, controller.as_ref(), attached.then_some(node))
+                controller.as_ref().node.set(attached.then_some(node))
             };
         }
     }
@@ -354,15 +333,15 @@ pub(super) fn forget_node(host: &Host, node: NodeId) {
             if let Some(value) = node::scroll_controller(host, &ctx, node)
                 && let Some(controller) = controller(host, value.as_raw())
             {
-                #[allow(
+                #[expect(
                     unsafe_code,
                     reason = "the local value roots the class data during retirement"
                 )]
-                // SAFETY: the controller is rooted by value until the driver binding is cleared.
+                // SAFETY: the controller is rooted by value until the binding is cleared.
                 unsafe {
                     let controller = controller.as_ref();
                     controller.binding.set(None);
-                    attach_controller(host, controller, None);
+                    controller.node.set(None);
                 }
                 node::set_scroll_controller(
                     host,

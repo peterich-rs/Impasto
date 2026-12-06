@@ -14,7 +14,8 @@ struct SpreadData {
     source: qjs::JSValue,
     snapshot: qjs::JSValue,
     range: qjs::JSValue,
-    children_source: qjs::JSValue,
+    children_source: Option<qjs::JSValue>,
+    revision: u64,
     enclosing: Option<reactive::Owner>,
     children_owner: Option<reactive::Owner>,
     skip_children: bool,
@@ -28,12 +29,12 @@ impl SpreadData {
             self.source,
             self.snapshot,
             self.range,
-            self.children_source,
+            self.children_source.unwrap_or(qjs::JS_UNDEFINED),
         ]
     }
 }
 
-#[allow(unsafe_code, reason = "releases the class-owned spread state")]
+#[expect(unsafe_code, reason = "releases the class-owned spread state")]
 unsafe extern "C" fn finalize(rt: *mut qjs::JSRuntime, value: qjs::JSValue) {
     // SAFETY: this class owns a SpreadData box, which is taken once by the finalizer.
     unsafe {
@@ -47,7 +48,7 @@ unsafe extern "C" fn finalize(rt: *mut qjs::JSRuntime, value: qjs::JSValue) {
     }
 }
 
-#[allow(unsafe_code, reason = "traces the class-owned spread edges")]
+#[expect(unsafe_code, reason = "traces the class-owned spread edges")]
 unsafe extern "C" fn mark(rt: *mut qjs::JSRuntime, value: qjs::JSValue, mark: qjs::JS_MarkFunc) {
     // SAFETY: class registration guarantees the type, and the collector keeps it live.
     unsafe {
@@ -60,7 +61,7 @@ unsafe extern "C" fn mark(rt: *mut qjs::JSRuntime, value: qjs::JSValue, mark: qj
     }
 }
 
-#[allow(unsafe_code, reason = "registers the runtime-local SpreadData class")]
+#[expect(unsafe_code, reason = "registers the runtime-local SpreadData class")]
 pub(super) fn install(host: &Host, context: raw::Context<'_>) -> Result<()> {
     // SAFETY: the context is live and locked during installation.
     unsafe {
@@ -82,7 +83,7 @@ pub(super) fn install(host: &Host, context: raw::Context<'_>) -> Result<()> {
     Ok(())
 }
 
-#[allow(unsafe_code, reason = "borrows the raw JSX spread call frame")]
+#[expect(unsafe_code, reason = "borrows the raw JSX spread call frame")]
 pub(super) unsafe extern "C" fn entry(
     cx: *mut qjs::JSContext,
     _this: qjs::JSValue,
@@ -102,7 +103,7 @@ pub(super) unsafe extern "C" fn entry(
     }
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "installation adapters hand borrowed values to the raw spread"
 )]
@@ -129,7 +130,7 @@ pub(super) fn wrapped<'js>(
     }
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "creates and roots the spread holder and raw effect"
 )]
@@ -168,7 +169,8 @@ pub(super) fn create(
             source: ctx.dup(source),
             snapshot: snapshot.take(),
             range: qjs::JS_UNDEFINED,
-            children_source: qjs::JS_UNDEFINED,
+            children_source: Some(qjs::JS_UNDEFINED),
+            revision: 0,
             enclosing: renderer.owner_handle(),
             children_owner: None,
             skip_children,
@@ -186,7 +188,7 @@ pub(super) fn create(
     }
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "uses a class-checked spread holder rooted in function data"
 )]
@@ -210,17 +212,18 @@ unsafe extern "C" fn effect(
     }
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "reads spread slots and enumerates live objects on the frame context"
 )]
-fn run(frame: &raw::Frame<'_>, pointer: NonNull<SpreadData>) -> Result<()> {
+fn run(frame: &raw::Frame<'_>, mut pointer: NonNull<SpreadData>) -> Result<()> {
     let context = frame.context;
     let host = frame.host;
     let renderer = &frame.renderer;
-    // SAFETY: the holder roots these immutable edges for the duration of the callback.
-    let (parent, source, snapshot, enclosing, skip, multi) = unsafe {
-        let data = pointer.as_ref();
+    // SAFETY: the holder roots these immutable edges throughout the callback.
+    let (parent, source, snapshot, enclosing, skip, multi, revision) = unsafe {
+        let data = pointer.as_mut();
+        data.revision = data.revision.wrapping_add(1);
         (
             data.parent,
             data.source,
@@ -228,13 +231,21 @@ fn run(frame: &raw::Frame<'_>, pointer: NonNull<SpreadData>) -> Result<()> {
             data.enclosing,
             data.skip_children,
             data.multi,
+            data.revision,
         )
+    };
+    let current = || {
+        // SAFETY: the call frame roots the holder across re-entry.
+        unsafe { pointer.as_ref().revision == revision }
     };
     let source = if context.is_function(source) {
         context.call(source, qjs::JS_UNDEFINED, &mut [])?
     } else {
         context.owned(context.dup(source))?
     };
+    if !current() {
+        return Ok(());
+    }
     let mut sources = Vec::new();
     // SAFETY: source and indexed values stay rooted as long as their guards live.
     unsafe {
@@ -246,11 +257,17 @@ fn run(frame: &raw::Frame<'_>, pointer: NonNull<SpreadData>) -> Result<()> {
                     1024,
                     c"JSX spreads exceed renderer limits",
                 )?;
+                if !current() {
+                    return Ok(());
+                }
                 sources
                     .try_reserve(length as usize)
                     .map_err(|_| Error::Allocation)?;
                 for index in 0..length {
                     let value = context.index(source.raw(), index)?;
+                    if !current() {
+                        return Ok(());
+                    }
                     if qjs::JS_IsObject(value.raw()) {
                         sources.push(value);
                     }
@@ -267,6 +284,9 @@ fn run(frame: &raw::Frame<'_>, pointer: NonNull<SpreadData>) -> Result<()> {
     let mut winners = FxHashMap::default();
     for source in &sources {
         let properties = properties(context, source.raw())?;
+        if !current() {
+            return Ok(());
+        }
         for atom in properties.atoms() {
             check_deadline(frame)?;
             if atom == children {
@@ -290,9 +310,15 @@ fn run(frame: &raw::Frame<'_>, pointer: NonNull<SpreadData>) -> Result<()> {
     for atom in order {
         check_deadline(frame)?;
         let value = context.get(winners[&atom], atom)?;
+        if !current() {
+            return Ok(());
+        }
         let previous = context.get(snapshot, atom)?;
         if !context.equal(value.raw(), previous.raw()) || !context.has(snapshot, atom)? {
             set(atom, value.raw())?;
+            if !current() {
+                return Ok(());
+            }
             context.define(snapshot, atom, value.raw())?;
         }
     }
@@ -300,11 +326,14 @@ fn run(frame: &raw::Frame<'_>, pointer: NonNull<SpreadData>) -> Result<()> {
         check_deadline(frame)?;
         if !winners.contains_key(&atom) {
             set(atom, qjs::JS_UNDEFINED)?;
+            if !current() {
+                return Ok(());
+            }
             context.delete(snapshot, atom)?;
         }
     }
     if !skip {
-        update_children(frame, pointer, parent, children_source)?;
+        update_children(frame, pointer, revision, parent, children_source)?;
     }
     Ok(())
 }
@@ -322,36 +351,51 @@ fn check_deadline(frame: &raw::Frame<'_>) -> Result<()> {
     Ok(())
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "replaces independent child owners and owned slots on the rooted spread"
 )]
 fn update_children(
     frame: &raw::Frame<'_>,
-    mut pointer: NonNull<SpreadData>,
+    pointer: NonNull<SpreadData>,
+    revision: u64,
     parent: qjs::JSValue,
     next: qjs::JSValue,
 ) -> Result<()> {
     let context = frame.context;
     let renderer = &frame.renderer;
     let host = frame.host;
-    // SAFETY: the C function captures the holder. Copy the fields before calling JS.
-    let (previous, range, enclosing) = unsafe {
-        let data = pointer.as_ref();
-        (data.children_source, data.range, data.enclosing)
+    let current = || {
+        // SAFETY: the holder is rooted in the callback's captures.
+        unsafe { pointer.as_ref().revision == revision }
     };
-    if context.equal(previous, next) {
-        return Ok(());
-    }
-    let range = context.owned(context.dup(range))?;
-    // SAFETY: the holder is uniquely accessed for this field replacement.
-    let old_owner = unsafe { pointer.as_mut().children_owner.take() };
+    // SAFETY: the holder is live. Equality does not call JS, and the fields
+    // moved out here are released after the mutable borrow ends.
+    let (previous, range, enclosing, old_owner) = unsafe {
+        let data = &mut *pointer.as_ptr();
+        if data
+            .children_source
+            .is_some_and(|previous| context.equal(previous, next))
+        {
+            return Ok(());
+        }
+        (
+            data.children_source.take(),
+            context.owned(context.dup(data.range))?,
+            data.enclosing,
+            data.children_owner.take(),
+        )
+    };
+    let _previous = previous.map(|value| context.owned(value)).transpose()?;
     let mut created = None;
     let result = (|| {
         if let Some(owner) = old_owner
             && renderer.is_owner_live(owner)
         {
             renderer.dispose_owner(owner)?;
+        }
+        if !current() {
+            return Ok(());
         }
         // SAFETY: next and range are rooted for this call.
         if unsafe { qjs::JS_IsUndefined(next) } {
@@ -360,8 +404,14 @@ fn update_children(
         // SAFETY: range is an owned guard on the frame context.
         let range = if unsafe { qjs::JS_IsUndefined(range.raw()) } {
             let range = child_range_raw(host, context, parent, qjs::JS_UNDEFINED)?;
-            // SAFETY: the slot was empty and owns a new reference.
-            unsafe { pointer.as_mut().range = context.dup(range.raw()) };
+            if !current() {
+                return Ok(());
+            }
+            // SAFETY: publish the new owned edge, then release the old one outside the borrow.
+            let displaced = unsafe {
+                std::mem::replace(&mut (*pointer.as_ptr()).range, context.dup(range.raw()))
+            };
+            drop(context.owned(displaced)?);
             range
         } else {
             range
@@ -372,6 +422,12 @@ fn update_children(
             if let Some(enclosing) = enclosing {
                 renderer.dispose_with(owner, enclosing)?;
             }
+            if !current() || !renderer.is_owner_live(owner) {
+                return Ok(());
+            }
+            // SAFETY: the current revision owns this root. Publish it before the
+            // initial child getter so a nested update can dispose it.
+            unsafe { (*pointer.as_ptr()).children_owner = Some(owner) };
             let read = context.function(read_children, 0, &mut [next])?;
             insert_source_raw(host, context, renderer, range.raw(), read.raw(), 0)
         };
@@ -381,43 +437,37 @@ fn update_children(
             renderer.with_root(start)?.1
         }
     })();
-    if let Err(error) = result {
-        let exception = context.exception();
-        // SAFETY: the data is still live and the taken value is released outside its borrow.
-        let (previous, range) = unsafe {
-            let data = pointer.as_mut();
-            (
-                std::mem::replace(&mut data.children_source, qjs::JS_UNDEFINED),
-                data.range,
-            )
-        };
-        let _previous = context.owned(previous)?;
-        let range = context.owned(context.dup(range))?;
-        if let Some(owner) = created
-            && renderer.is_owner_live(owner)
-            && renderer.dispose_owner(owner).is_err()
-        {
-            drop(context.exception());
-        }
+    if result.is_ok() && current() && created.is_none_or(|owner| renderer.is_owner_live(owner)) {
+        // SAFETY: the current transition took the previous edge and now records the source.
+        unsafe { (*pointer.as_ptr()).children_source = Some(context.dup(next)) };
+        return Ok(());
+    }
+
+    let exception = context.exception();
+    if current() {
+        // SAFETY: only this revision can own the published root here.
+        unsafe { (*pointer.as_ptr()).children_owner = None };
+    }
+    if let Some(owner) = created
+        && renderer.is_owner_live(owner)
+        && renderer.dispose_owner(owner).is_err()
+    {
+        drop(context.exception());
+    }
+    if current() {
+        // SAFETY: duplicate the current range before clear_range can run user code.
+        let range = context.owned(context.dup(unsafe { pointer.as_ref().range }))?;
         if clear_range(frame, range.raw()).is_err() {
             drop(context.exception());
         }
-        if let Some(exception) = exception {
-            context.restore_exception(exception);
-        }
-        return Err(error);
     }
-    // SAFETY: publish the new child snapshot before releasing the displaced edge.
-    let previous = unsafe {
-        let data = pointer.as_mut();
-        data.children_owner = created;
-        std::mem::replace(&mut data.children_source, context.dup(next))
-    };
-    let _previous = context.owned(previous)?;
-    Ok(())
+    if let Some(exception) = exception {
+        context.restore_exception(exception);
+    }
+    result
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "checks the empty child range sentinel on the frame context"
 )]
@@ -436,7 +486,7 @@ fn clear_range(frame: &raw::Frame<'_>, range: qjs::JSValue) -> Result<()> {
     )
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "reads a pre-interned children property from rooted function data"
 )]

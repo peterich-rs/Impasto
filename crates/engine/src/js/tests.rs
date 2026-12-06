@@ -2355,7 +2355,7 @@ fn idle_gc_needed_tracks_structural_mutations_not_text_updates() {
 mod regressions;
 
 #[test]
-fn scene_writes_replay_once_per_phase_and_at_sync_reads() {
+fn scene_writes_are_visible_at_sync_reads_and_after_turn_exit() {
     let source = tsx(r#"
         import { View, Text, mount } from "impasto";
         import { append, prop } from "impasto:rt";
@@ -2388,13 +2388,11 @@ fn scene_writes_replay_once_per_phase_and_at_sync_reads() {
     )
     .expect("mount plain scene");
     app.metrics(&metrics());
-    assert_eq!(app.test_replay_batches(), 1);
-    app.test_eval("writes()").expect("read three scene batches");
-    assert_eq!(app.test_replay_batches(), 4);
+    app.test_eval("writes()").expect("read buffered geometry");
+    let inspector = app.inspector_snapshot().expect("published scene");
+    assert!(inspector.contains(r#""testID":"committed at exit""#));
     assert!(app.test_eval("fail()").unwrap_err().contains("recoverable"));
-    assert_eq!(app.test_replay_batches(), 5);
     app.test_eval("afterError()").expect("read accepted prefix");
-    assert_eq!(app.test_replay_batches(), 5);
     app.test_verify_topology();
 }
 
@@ -2542,7 +2540,7 @@ fn list_prefetch_publishes_the_recycled_window_in_one_turn() {
 }
 
 #[test]
-fn list_end_reached_fires_once_after_refreshing_clears() {
+fn list_end_reached_without_overscan_fires_once_after_refreshing_clears() {
     let source = tsx(r#"
         import { List, Text, createScrollController, mount, signal } from "impasto";
         const controller = createScrollController();
@@ -2550,7 +2548,7 @@ fn list_end_reached_fires_once_after_refreshing_clears() {
         let reached = 0;
         mount(() => <List style={{ height: 80, width: 160 }}
             items={Array.from({length: 60}, (_, i) => i)}
-            estimatedItemHeight={20} overscan={1} controller={controller}
+            estimatedItemHeight={20} overscan={0} controller={controller}
             refreshing={refreshing()} onEndReached={() => reached++}
             renderItem={item => <Text style={{ height: 20 }}>Row {item()}</Text>}
         />);
@@ -2569,7 +2567,8 @@ fn list_end_reached_fires_once_after_refreshing_clears() {
     .expect("mount list");
     app.metrics(&metrics());
     pump_first(&mut app);
-    app.test_eval("bottom()").expect("scroll to the end");
+    app.test_eval("verify(0); bottom()")
+        .expect("scroll to the end");
     app.frame(session::FrameTime::at(16.0));
     app.test_eval("verify(0); ready()")
         .expect("blocked during refresh");

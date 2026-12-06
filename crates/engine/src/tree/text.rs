@@ -894,7 +894,7 @@ impl Tree {
     /// when the frame has not laid out.
     pub fn prepare_canvas(
         &mut self,
-        recording: crate::canvas::Recording<'_>,
+        recording: crate::canvas::Recording,
         deadline: &crate::canvas::Deadline,
     ) -> Result<crate::scene::CanvasList, crate::canvas::CanvasError> {
         self.open_measure();
@@ -904,7 +904,7 @@ impl Tree {
     #[cfg(feature = "js")]
     pub(crate) fn prepare_reusable_canvas(
         &mut self,
-        recorder: &mut crate::canvas::Recorder<'_>,
+        recorder: &mut crate::canvas::Recorder,
         deadline: &crate::canvas::Deadline,
     ) -> Result<crate::scene::CanvasList, crate::canvas::CanvasError> {
         self.open_measure();

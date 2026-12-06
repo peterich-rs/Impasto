@@ -1,3 +1,4 @@
+use std::rc::Rc;
 use std::time::Duration;
 
 use crate::scene::{CanvasBrush, CanvasIsolation, CanvasOp, PathVerb};
@@ -17,18 +18,18 @@ fn ok<T>(result: Result<T, CanvasError>) -> T {
     }
 }
 
-fn new_recorder(budget: &Budget) -> Recorder<'_> {
+fn new_recorder(budget: &Rc<Budget>) -> Recorder {
     Recorder::new(
         CanvasSize {
             width: 120.0,
             height: 80.0,
         },
         PaintEnv::default(),
-        budget,
+        Rc::clone(budget),
     )
 }
 
-fn finish(recorder: Recorder<'_>, shaper: &mut MonoShaper) -> crate::scene::CanvasList {
+fn finish(recorder: Recorder, shaper: &mut MonoShaper) -> crate::scene::CanvasList {
     ok(prepare(
         recorder.finish(),
         shaper,
@@ -38,7 +39,7 @@ fn finish(recorder: Recorder<'_>, shaper: &mut MonoShaper) -> crate::scene::Canv
 
 #[test]
 fn defaults_are_black_butt_and_source_over() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let recorder = new_recorder(&budget);
     assert_eq!(recorder.fill_color(), Some([0, 0, 0, 255]));
     assert!((recorder.line_width() - 1.0).abs() < f64::EPSILON);
@@ -51,7 +52,7 @@ fn defaults_are_black_butt_and_source_over() {
 
 #[test]
 fn invalid_assignments_keep_the_previous_value() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     recorder.set_fill_style("#fff");
     recorder.set_fill_style("currentColor");
@@ -73,7 +74,7 @@ fn invalid_assignments_keep_the_previous_value() {
 
 #[test]
 fn dash_repeats_odd_lengths_and_rejects_negatives() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     ok(recorder.set_line_dash(&[4.0, 2.0, 1.0]));
     assert_eq!(recorder.line_dash(), &[4.0, 2.0, 1.0, 4.0, 2.0, 1.0]);
@@ -85,7 +86,7 @@ fn dash_repeats_odd_lengths_and_rejects_negatives() {
 
 #[test]
 fn simple_canvas_primitives_keep_their_geometry_and_paint_order() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     recorder.translate(2.0, 4.0);
     ok(recorder.fill_rects(&[6.0, 3.0, -4.0, 2.0, 4.0, 6.0, 2.0, 3.0]));
@@ -126,7 +127,7 @@ fn simple_canvas_primitives_keep_their_geometry_and_paint_order() {
 
 #[test]
 fn translate_is_baked_once() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     recorder.translate(10.0, 4.0);
     ok(recorder.move_to(0.0, 0.0));
@@ -146,7 +147,7 @@ fn translate_is_baked_once() {
 
 #[test]
 fn fill_does_not_change_the_path_stroke_sees() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     ok(recorder.move_to(0.0, 0.0));
     ok(recorder.line_to(10.0, 0.0));
@@ -177,7 +178,7 @@ fn fill_does_not_change_the_path_stroke_sees() {
 
 #[test]
 fn begin_path_clears_and_save_does_not() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     ok(recorder.move_to(0.0, 0.0));
     ok(recorder.save());
@@ -205,7 +206,7 @@ fn begin_path_clears_and_save_does_not() {
 
 #[test]
 fn empty_restore_is_a_noop_and_finish_balances_saves() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     recorder.restore();
     ok(recorder.save());
@@ -217,7 +218,7 @@ fn empty_restore_is_a_noop_and_finish_balances_saves() {
 
 #[test]
 fn non_finite_draws_emit_nothing_and_negative_radius_errors() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     ok(recorder.move_to(f64::NAN, 0.0));
     ok(recorder.fill_rect(0.0, 0.0, f64::INFINITY, 4.0));
@@ -240,7 +241,7 @@ fn non_finite_draws_emit_nothing_and_negative_radius_errors() {
 
 #[test]
 fn singular_matrix_keeps_fill_geometry_and_skips_stroke() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     recorder.set_transform(0.0, 0.0, 0.0, 0.0, 3.0, 4.0);
     ok(recorder.rect(0.0, 0.0, 10.0, 10.0));
@@ -253,7 +254,7 @@ fn singular_matrix_keeps_fill_geometry_and_skips_stroke() {
 
 #[test]
 fn clear_and_destination_blends_isolate() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     ok(recorder.fill_rect(0.0, 0.0, 4.0, 4.0));
     let list = finish(recorder, &mut MonoShaper::new());
@@ -278,7 +279,7 @@ fn clear_and_destination_blends_isolate() {
 
 #[test]
 fn degenerate_linear_gradient_emits_nothing() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     let mut gradient = ok(super::Gradient::linear(1.0, 1.0, 1.0, 1.0));
     ok(gradient.add_color_stop(0.0, "#000"));
@@ -291,7 +292,7 @@ fn degenerate_linear_gradient_emits_nothing() {
 
 #[test]
 fn gradient_stops_are_sorted_and_transformed() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     recorder.translate(5.0, 0.0);
     let mut gradient = ok(super::Gradient::linear(0.0, 0.0, 10.0, 0.0));
@@ -328,7 +329,7 @@ fn negative_radius_on_a_reusable_path_names_the_api() {
 
 #[test]
 fn arc_to_rounds_a_right_angle() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     ok(recorder.move_to(0.0, 0.0));
     ok(recorder.arc_to(100.0, 0.0, 100.0, 100.0, 10.0));
@@ -340,7 +341,7 @@ fn arc_to_rounds_a_right_angle() {
 
 #[test]
 fn measure_text_is_uncompressed_and_empty_keeps_the_font_box() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     recorder.set_font("20px Sans");
     let mut shaper = MonoShaper::new();
@@ -362,7 +363,7 @@ fn measure_text_is_uncompressed_and_empty_keeps_the_font_box() {
 
 #[test]
 fn point_query_uses_the_current_transform_once() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     recorder.scale(2.0, 2.0);
     ok(recorder.rect(0.0, 0.0, 10.0, 10.0));
@@ -372,7 +373,7 @@ fn point_query_uses_the_current_transform_once() {
 
 #[test]
 fn dropped_list_refunds_the_session_budget() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     ok(recorder.fill_rect(0.0, 0.0, 4.0, 4.0));
     let list = finish(recorder, &mut MonoShaper::new());
@@ -383,7 +384,7 @@ fn dropped_list_refunds_the_session_budget() {
 
 #[test]
 fn image_negative_destination_does_not_flip() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     ok(recorder.draw_image("asset:mark", None, 10.0, 8.0, Some(-4.0), Some(6.0)));
     let list = finish(recorder, &mut MonoShaper::new());
@@ -402,7 +403,7 @@ fn image_negative_destination_does_not_flip() {
 
 #[test]
 fn empty_subpath_establishes_its_own_start() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     ok(recorder.close_path());
     ok(recorder.fill(FillRule::NonZero));
@@ -441,7 +442,7 @@ fn empty_subpath_establishes_its_own_start() {
 
 #[test]
 fn quadratic_and_cubic_strokes_keep_the_analytic_polyline_path() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     ok(recorder.move_to(2.0, 18.0));
     ok(recorder.quad_to(14.0, 0.0, 27.0, 16.0));
@@ -467,7 +468,7 @@ fn quadratic_and_cubic_strokes_keep_the_analytic_polyline_path() {
 
 #[test]
 fn gradient_added_after_assignment_affects_the_next_draw() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     let mut gradient = ok(super::Gradient::linear(0.0, 0.0, 10.0, 0.0));
     recorder.set_fill_gradient(&gradient);
@@ -491,7 +492,7 @@ fn gradient_added_after_assignment_affects_the_next_draw() {
 
 #[test]
 fn empty_clip_stays_in_the_list() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     ok(recorder.save());
     ok(recorder.clip(FillRule::NonZero));
@@ -509,7 +510,7 @@ fn empty_clip_stays_in_the_list() {
 
 #[test]
 fn dash_length_is_capped_before_the_copy() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     ok(recorder.set_line_dash(&[4.0, 2.0]));
     let too_long = vec![1.0; MAX_DASH + 1];
@@ -536,7 +537,7 @@ fn dash_length_is_capped_before_the_copy() {
 
 #[test]
 fn tiny_dash_is_rejected_before_stroke_expansion() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let mut recorder = new_recorder(&budget);
     ok(recorder.set_line_dash(&[1.0e-6, 1.0e-6]));
     ok(recorder.move_to(0.0, 0.0));
@@ -566,7 +567,7 @@ fn tiny_dash_is_rejected_before_stroke_expansion() {
 
 #[test]
 fn svg_assets_keep_canonical_fill_and_stroke_under_canvas_transforms() {
-    let budget = Budget::session();
+    let budget = Rc::new(Budget::session());
     let path = Path2D::from_svg("M 1 2 L 18 2 L 18 15 Z");
     let mut recorder = new_recorder(&budget);
     ok(recorder.fill_path(&path, FillRule::EvenOdd));

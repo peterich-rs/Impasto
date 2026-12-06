@@ -16,8 +16,8 @@ use rquickjs::{
 };
 
 use crate::canvas::{
-    Budget, CanvasError, CanvasErrorCode, CanvasSize, Deadline, FillRule, Gradient, LineCap,
-    LineJoin, PaintEnv, Path2D, Recorder, TextAlign, TextBaseline, TextDirection,
+    CanvasError, CanvasErrorCode, CanvasSize, Deadline, FillRule, Gradient, LineCap, LineJoin,
+    PaintEnv, Path2D, Recorder, TextAlign, TextBaseline, TextDirection,
 };
 use crate::scene::{CanvasComposite, CanvasOp};
 use crate::tree::NodeId;
@@ -100,7 +100,7 @@ struct ActiveDraw {
     epoch: u64,
     node: u64,
     deadline: Deadline,
-    recorder: Recorder<'static>,
+    recorder: Recorder,
     labels: Labels,
     stack: Vec<Labels>,
 }
@@ -124,7 +124,7 @@ pub(in crate::js::player) struct CanvasSession {
     bindings: Vec<Binding>,
     free: Vec<u32>,
     active: Option<ActiveDraw>,
-    recorder: Option<Recorder<'static>>,
+    recorder: Option<Recorder>,
     epoch: u64,
     stop: bool,
     retried: bool,
@@ -179,19 +179,6 @@ impl PaintLabel {
             Self::Authored(value) => value.restore(ctx),
         }
     }
-}
-
-fn session_budget(inner: &Inner) -> &'static Budget {
-    let pointer = {
-        let budget = inner.canvas_budget.borrow();
-        std::ptr::from_ref(&*budget)
-    };
-    // SAFETY: `canvas_budget` is a field of `Inner`. The session keeps Inner in an
-    // Rc allocation and never moves it. The RefCell is never replaced. Recorders live in
-    // `canvas`, which is declared before `canvas_budget` and therefore drops
-    // first. Callers use only `&Budget`. Nothing calls `borrow_mut` on
-    // `canvas_budget` while a recorder exists.
-    unsafe { &*pointer }
 }
 
 fn code_name(code: CanvasErrorCode) -> &'static str {
@@ -681,7 +668,7 @@ fn finish_turn(host: &Host) -> CanvasStats {
     if request && !host.paused.get() && !host.inner().paused.get() {
         host.wants_frame.set(true);
     }
-    let _ = host.inner().canvas_budget.borrow().used();
+    let _ = host.inner().canvas_budget.used();
     stats
 }
 
@@ -841,7 +828,7 @@ fn paint_binding(host: &Host, ctx: &Ctx<'_>, index: u32, generation: u32) {
             recorder.reset(size, env);
             recorder
         } else {
-            Recorder::new(size, env, session_budget(host.inner()))
+            Recorder::new(size, env, Rc::clone(&host.inner().canvas_budget))
         };
         session.active = Some(ActiveDraw {
             index,
@@ -1350,7 +1337,7 @@ impl DrawContext {
         ctx: &Ctx<'js>,
         array: &TypedArray<'js, f64>,
         api: &'static str,
-        edit: impl FnOnce(&mut Recorder<'_>, &[f64]) -> Result<(), CanvasError>,
+        edit: impl FnOnce(&mut Recorder, &[f64]) -> Result<(), CanvasError>,
     ) -> rquickjs::Result<()> {
         self.view(ctx, |_| ())?;
         let view =
@@ -1379,7 +1366,7 @@ impl DrawContext {
             }
             let aligned_ptr = raw.cast::<f64>().as_ptr();
             if aligned_ptr.is_aligned() {
-                #[allow(
+                #[expect(
                     unsafe_code,
                     reason = "synchronous read from an aligned native Float64Array view"
                 )]
@@ -1388,7 +1375,7 @@ impl DrawContext {
                 let values = unsafe { std::slice::from_raw_parts(aligned_ptr, count) };
                 return edit(&mut active.recorder, values);
             }
-            #[allow(
+            #[expect(
                 unsafe_code,
                 reason = "synchronous byte copy from an unaligned Float64Array view"
             )]
@@ -2280,7 +2267,7 @@ fn spawn_gradient<'js>(
     gradient: Gradient,
 ) -> rquickjs::Result<Class<'js, JsGradient>> {
     let host = host_from_ctx(ctx)?;
-    let budget = session_budget(host.inner());
+    let budget = &host.inner().canvas_budget;
     budget
         .reserve(GRADIENT_NEW)
         .map_err(|error| raise(ctx, &error))?;
@@ -2453,7 +2440,7 @@ impl Drop for JsPath {
         if charged != 0
             && let Some(inner) = self.inner.upgrade()
         {
-            session_budget(&inner).refund(charged);
+            inner.canvas_budget.refund(charged);
         }
     }
 }
@@ -2465,7 +2452,7 @@ impl JsPath {
         body: impl FnOnce(&mut Path2D) -> Result<(), CanvasError>,
     ) -> rquickjs::Result<()> {
         let host = host_from_ctx(ctx)?;
-        let budget = session_budget(host.inner());
+        let budget = &host.inner().canvas_budget;
         budget
             .reserve(PATH_STEP)
             .map_err(|error| raise(ctx, &error))?;
@@ -2492,7 +2479,7 @@ impl JsPath {
     #[qjs(constructor)]
     fn new(ctx: Ctx<'_>, source: Opt<Value<'_>>) -> rquickjs::Result<Self> {
         let host = host_from_ctx(&ctx)?;
-        let budget = session_budget(host.inner());
+        let budget = &host.inner().canvas_budget;
         budget
             .reserve(PATH_NEW)
             .map_err(|error| raise(&ctx, &error))?;
@@ -2635,7 +2622,7 @@ impl Drop for JsGradient {
         if charged != 0
             && let Some(inner) = self.inner.upgrade()
         {
-            session_budget(&inner).refund(charged);
+            inner.canvas_budget.refund(charged);
         }
     }
 }
@@ -2656,7 +2643,7 @@ impl JsGradient {
             )
         })?;
         let host = host_from_ctx(&ctx)?;
-        let budget = session_budget(host.inner());
+        let budget = &host.inner().canvas_budget;
         budget
             .reserve(STOP_STEP)
             .map_err(|error| raise(&ctx, &error))?;

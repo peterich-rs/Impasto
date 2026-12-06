@@ -5,7 +5,6 @@ use std::time::Duration;
 
 pub(super) struct FrameMarks {
     pub(super) nodes_created: Cell<u32>,
-    pub(super) ffi_batches: Cell<u32>,
     pub(super) ffi_calls: Cell<u32>,
     pub(super) pointers: Cell<u32>,
     pub(super) keys: Cell<u32>,
@@ -18,8 +17,6 @@ pub(super) struct FrameMarks {
     /// Scene setter calls since the last reset.
     pub(super) sets: Cell<u32>,
     pub(super) trace_enabled: Cell<bool>,
-    pub(super) callbacks: Cell<u32>,
-    pub(super) callback_time: Cell<Duration>,
     pub(super) mutation_calls: Cell<u32>,
     pub(super) mutation_equal: Cell<u32>,
     pub(super) text_writes: Cell<u32>,
@@ -32,7 +29,6 @@ pub(super) struct FrameMarks {
 impl FrameMarks {
     pub(super) fn reset(&self) {
         self.nodes_created.set(0);
-        self.ffi_batches.set(0);
         self.ffi_calls.set(0);
         self.pointers.set(0);
         self.keys.set(0);
@@ -47,8 +43,6 @@ impl FrameMarks {
     }
 
     pub(super) fn reset_trace(&self) {
-        self.callbacks.set(0);
-        self.callback_time.set(Duration::ZERO);
         self.mutation_calls.set(0);
         self.mutation_equal.set(0);
         self.text_writes.set(0);
@@ -63,7 +57,6 @@ impl Default for FrameMarks {
     fn default() -> Self {
         Self {
             nodes_created: Cell::new(0),
-            ffi_batches: Cell::new(0),
             ffi_calls: Cell::new(0),
             pointers: Cell::new(0),
             keys: Cell::new(0),
@@ -75,8 +68,6 @@ impl Default for FrameMarks {
             gestures: Cell::new(0),
             sets: Cell::new(0),
             trace_enabled: Cell::new(false),
-            callbacks: Cell::new(0),
-            callback_time: Cell::new(Duration::ZERO),
             mutation_calls: Cell::new(0),
             mutation_equal: Cell::new(0),
             text_writes: Cell::new(0),

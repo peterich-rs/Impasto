@@ -100,40 +100,22 @@ impl Tree {
         } else {
             at.clip
         };
-        let first = node.first_child;
-        let ordered = self.ordered_children(id, false);
+        let child_at = RecordAt {
+            parent: (abs_x, abs_y),
+            offset: child_offset,
+            space: at.space,
+            clip: child_clip,
+            descend: true,
+        };
         let mut visits = 1;
-        if let Some(list) = ordered {
-            for current in list {
-                visits += self.record_node(
-                    current,
-                    commands,
-                    RecordAt {
-                        parent: (abs_x, abs_y),
-                        offset: child_offset,
-                        space: at.space,
-                        clip: child_clip,
-                        descend: true,
-                    },
-                );
+        if let Some(children) = self.ordered_children(id, false) {
+            for child in children {
+                visits += self.record_node(child, commands, child_at);
             }
         } else {
-            let mut child = first;
-            while let Some(current) = child {
-                let next = self.get(current).and_then(|node| node.next);
-                visits += self.record_node(
-                    current,
-                    commands,
-                    RecordAt {
-                        parent: (abs_x, abs_y),
-                        offset: child_offset,
-                        space: at.space,
-                        clip: child_clip,
-                        descend: true,
-                    },
-                );
-                child = next;
-            }
+            self.for_each_logical_child_mut(id, |tree, child| {
+                visits += tree.record_node(child, commands, child_at);
+            });
         }
         frame.pop_content(commands);
         frame.pop_outer(commands);

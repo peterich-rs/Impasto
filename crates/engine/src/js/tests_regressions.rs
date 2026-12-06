@@ -2276,3 +2276,345 @@ fn list_reads_empty_getter_only_while_empty() {
     app.test_eval("checkReads(1)")
         .expect("skip the empty getter with a row");
 }
+
+#[test]
+fn spread_ref_and_child_cleanup_can_queue_new_sources() {
+    let mut app = launch(
+        r#"
+        import { Text, View, cleanup, flush, mount, signal } from "impasto";
+        import { spread } from "impasto:rt";
+        const source = signal({});
+        const seen = [];
+        const target = View({});
+        const row = label => () => {
+            cleanup(() => {
+                seen.push(label);
+                if (label === "first") flush(() => source.set({children: row("latest")}));
+            });
+            return <Text>{label}</Text>;
+        };
+        mount(() => target);
+        globalThis.start = () => {
+            source.set({
+                ref: () => flush(() => source.set({children: row("first")})),
+                children: row("stale ref")
+            });
+            spread(target, source);
+        };
+        globalThis.replace = () => flush(() => source.set({children: row("stale cleanup")}));
+        globalThis.clear = () => flush(() => source.set({}));
+        globalThis.checkCleanups = () => {
+            if (seen.join(",") !== "first,stale cleanup,latest") throw Error(seen.join(","));
+        };
+        "#,
+    );
+    pump_first(&mut app);
+    app.test_eval("start()")
+        .expect("spread ref changed the source");
+    assert_eq!(texts(&app.frame(FrameTime::at(16.))), ["first"]);
+    app.test_eval("replace()")
+        .expect("cleanup replaced the pending source");
+    assert_eq!(texts(&app.frame(FrameTime::at(32.))), ["latest"]);
+    app.test_eval("clear(); checkCleanups()")
+        .expect("each child owner was cleaned up exactly once");
+    app.test_collect_garbage()
+        .expect("collect the old spread sources");
+    app.test_verify_topology();
+    assert!(app.take_faults().is_empty());
+}
+
+#[test]
+fn each_superseded_during_render_yields_to_the_newer_rows() {
+    let mut app = launch(
+        r#"
+        import { Text, cleanup, flush, mount, signal, untracked } from "impasto";
+        import { each } from "impasto:rt";
+        const items = signal([0]);
+        const log = [];
+        let rows;
+        mount(() => {
+            rows = each(items, item => {
+                const value = item();
+                cleanup(() => log.push(value));
+                if (value === 1) {
+                    items.set([2]);
+                    untracked(rows);
+                }
+                return <Text>{value}</Text>;
+            });
+            return rows;
+        });
+        globalThis.replace = () => {
+            flush(() => items.set([1]));
+            if (log.filter(value => value === 1).length !== 1)
+                throw Error("staged row did not clean up exactly once: " + log);
+        };
+        "#,
+    );
+    assert_eq!(texts(&pump_first(&mut app)), ["0"]);
+    app.test_eval("replace()")
+        .expect("superseded render yields cleanly");
+    assert_eq!(texts(&app.frame(FrameTime::at(16.))), ["2"]);
+    assert!(app.take_faults().is_empty());
+}
+
+#[test]
+fn bigint_keys_keep_the_same_rows_distinct_from_strings() {
+    let mut app = launch(
+        r#"
+        import { View, List, Text, mount, signal, untracked } from "impasto";
+        const big = "100000000000000000000000000000000001";
+        const items = signal([1n, "1", BigInt(big)].map(key => ({key})));
+        const eachRows = new Map(), listRows = new Map();
+        const render = (rows, name) => (item, index) => {
+            rows.set(untracked(() => item().key), { item, index });
+            return <Text style={{height: 20}}>{name + ":" + String(item().key)}</Text>;
+        };
+        mount(() => <View>
+            <Each of={items()} key={item => item.key}>{render(eachRows, "each")}</Each>
+            <List style={{width: 160, height: 80}} estimatedItemHeight={20}
+                items={items()} key={item => item.key} renderItem={render(listRows, "list")}/>
+        </View>);
+        let original;
+        globalThis.reorder = () => {
+            const keys = [BigInt(big), "1", 1n];
+            original = [eachRows, listRows].map(rows => keys.map(key => rows.get(key)));
+            items.set(keys.map(key => ({key})));
+        };
+        globalThis.verify = () => {
+            for (const [j, rows] of [eachRows, listRows].entries()) {
+                items().forEach((item, i) => {
+                    const row = original[j][i];
+                    if (!row || rows.get(item.key) !== row || row.item() !== item || row.index() !== i)
+                        throw Error("lost keyed row " + j + ":" + i);
+                });
+            }
+        };
+        "#,
+    );
+    assert_eq!(texts(&pump_first(&mut app)).len(), 6);
+    app.test_eval("reorder()")
+        .expect("replace and reorder keyed items");
+    app.frame(FrameTime::at(16.));
+    app.test_eval("verify()")
+        .expect("both keyed lists preserved their row identity");
+    assert!(app.take_faults().is_empty());
+}
+
+#[test]
+fn sticky_list_indices_can_be_enabled_and_replaced_after_mount() {
+    let mut app = launch(
+        r#"
+        import { List, Text, createScrollController, mount, signal } from "impasto";
+        const sticky = signal(undefined);
+        const controller = createScrollController();
+        const props = new Proxy({
+            items: Array.from({length: 20}, (_, i) => i),
+            controller,
+            overscan: 0,
+            style: {height: 60, width: 120},
+            estimatedItemHeight: 20,
+            renderItem: item => <Text style={{height: 20}}>{"row:" + item()}</Text>
+        }, {
+            get(target, name) {
+                return name === "stickyIndices" ? sticky() : Reflect.get(target, name);
+            }
+        });
+        mount(() => List(props));
+        globalThis.jump = () => controller.scrollTo(0, 100);
+        globalThis.pin = index => sticky.set(index === null ? undefined : [index]);
+        "#,
+    );
+    pump_first(&mut app);
+    app.test_eval("jump()").expect("scroll past both headers");
+    let before = texts(&app.frame(FrameTime::at(16.)));
+    assert!(!before.iter().any(|text| text == "row:0" || text == "row:2"));
+    app.test_eval("pin(0)").expect("enable sticky headers");
+    assert!(
+        texts(&app.frame(FrameTime::at(32.)))
+            .iter()
+            .any(|text| text == "row:0")
+    );
+    app.test_eval("pin(2)")
+        .expect("replace sticky headers without scrolling");
+    let after = texts(&app.frame(FrameTime::at(48.)));
+    assert!(after.iter().any(|text| text == "row:2"));
+    assert!(!after.iter().any(|text| text == "row:0"));
+    app.test_eval("pin(null)").expect("remove sticky headers");
+    assert!(
+        !texts(&app.frame(FrameTime::at(64.)))
+            .iter()
+            .any(|text| text == "row:2")
+    );
+}
+
+#[test]
+fn list_updates_and_recycles_cells_while_js_collects() {
+    let mut app = launch(
+        r#"
+        import { List, Scroll, Text, createScrollController, mount, signal } from "impasto";
+        const items = signal(Array.from({length: 40}, (_, i) => ({id: i, text: "old:" + i})));
+        const main = createScrollController();
+        mount(() => <List items={items()} key={item => {
+            if (item.id % 8 === 0) globalThis.collectGarbage?.();
+            return item.id;
+        }} controller={main} style={{height: 80, width: 120}}
+            estimatedItemHeight={20} overscan={0} stickyIndices={[0]}
+            renderItem={item => {
+                globalThis.collectGarbage?.();
+                const scroll = createScrollController();
+                return <Scroll axis="horizontal" scrollController={scroll} style={{height: 20}}>
+                    <Text>{() => {
+                        globalThis.collectGarbage?.();
+                        return item().text;
+                    }}</Text>
+                </Scroll>;
+            }}/>);
+        globalThis.update = () => {
+            items.set(Array.from({length: 35}, (_, i) => ({id: i + 5, text: "new:" + (i + 5)})));
+            main.scrollTo(0, 220);
+        };
+        "#,
+    );
+    app.test_install_gc_binding()
+        .expect("install QuickJS collection hook");
+    assert!(
+        texts(&pump_first(&mut app))
+            .iter()
+            .any(|text| text == "old:0")
+    );
+    app.test_eval("update()")
+        .expect("recycle rows after replacing the item array");
+    let output = texts(&app.frame(FrameTime::at(16.)));
+    assert!(output.iter().any(|text| text == "new:5"));
+    assert!(output.iter().any(|text| text == "new:16"));
+    assert!(!output.iter().any(|text| text.starts_with("old:")));
+    app.test_collect_garbage().unwrap();
+    app.test_verify_topology();
+    assert!(app.take_faults().is_empty());
+}
+
+#[test]
+fn list_key_extraction_stops_at_the_native_deadline() {
+    let mut app = launch(
+        r#"
+        import { List, Text, mount, signal } from "impasto";
+        const items = signal([0]);
+        mount(() => <List items={items()} style={{height: 60, width: 120}}
+            renderItem={item => <Text>{item()}</Text>}/>);
+        globalThis.replace = () => {
+            const next = Array.from({length: 80}, (_, i) => i);
+            Object.defineProperty(next, 0, { get: globalThis.expireNativeDeadline });
+            Object.defineProperty(next, 64, { get: globalThis.afterNativeDeadline });
+            items.set(next);
+        };
+        "#,
+    );
+    let reached_probe = app.test_install_deadline_probes().unwrap();
+    assert_eq!(texts(&pump_first(&mut app)), ["0"]);
+    app.test_eval("replace()").expect("queue list update");
+    app.frame(FrameTime::at(16.));
+    assert!(!reached_probe.get(), "list read past the expired deadline");
+    assert!(
+        app.take_faults()
+            .iter()
+            .any(|fault| fault.message.contains("interrupted"))
+    );
+}
+
+#[test]
+fn list_render_failure_disposes_the_staged_cell_and_can_retry() {
+    let mut app = launch(
+        r#"
+        import { List, Text, cleanup, mount } from "impasto";
+        let failure = "render";
+        let cleaned = 0;
+        mount(() => <List items={[1]} style={{height: 60, width: 120}}
+            renderItem={() => {
+                cleanup(() => cleaned++);
+                if (failure === "render") throw Error("renderItem failed");
+                if (failure === "children") return () => { throw Error("list child failed"); };
+                return <Text>recovered</Text>;
+            }}/>);
+        globalThis.retry = (count, next) => {
+            if (cleaned !== count) throw Error("staged cell cleanup count " + cleaned);
+            failure = next;
+        };
+        "#,
+    );
+    assert!(texts(&pump_first(&mut app)).is_empty());
+    assert!(
+        app.take_faults()
+            .iter()
+            .any(|fault| fault.message.contains("renderItem failed"))
+    );
+    app.test_eval("retry(1, 'children')")
+        .expect("observe cleanup after renderItem threw");
+    assert!(texts(&app.frame(FrameTime::at(16.))).is_empty());
+    assert!(
+        app.take_faults()
+            .iter()
+            .any(|fault| fault.message.contains("list child failed"))
+    );
+    app.test_eval("retry(2, null)")
+        .expect("observe cleanup after inserting the lazy child");
+    assert_eq!(texts(&app.frame(FrameTime::at(32.))), ["recovered"]);
+    app.test_verify_topology();
+    assert!(app.take_faults().is_empty());
+}
+
+#[test]
+fn sync_geometry_applies_styles_written_by_a_style_triggered_blur() {
+    let mut app = launch(
+        r#"
+        import { Input, View, focused, mount } from "impasto";
+        import { prop } from "impasto:rt";
+        const sibling = View({style: {width: 18, height: 15}});
+        const input = Input({onBlur: () => prop(sibling, "style", {width: 91, height: 15})});
+        mount(() => <View>{input}{sibling}</View>);
+        globalThis.checkGeometry = () => {
+            input.focus();
+            if (focused() !== input) throw Error("input did not focus");
+            prop(input, "style", {display: "none"});
+            const width = sibling.rect().width;
+            if (width !== 91 || focused() !== null) throw Error("stale geometry: " + width);
+        };
+        "#,
+    );
+    pump_first(&mut app);
+    app.test_eval("checkGeometry()")
+        .expect("read the layout after blur");
+    assert!(app.take_faults().is_empty());
+}
+
+#[test]
+fn inline_pointer_style_takes_over_when_the_last_extra_is_cleared() {
+    let mut app = launch(
+        r#"
+        import { View, mount } from "impasto";
+        import { prop } from "impasto:rt";
+        let taps = 0;
+        const target = <View style={{width: 80, height: 40}}
+            pointerEvents="none" onClick={() => taps++}/>;
+        mount(() => target);
+        globalThis.clear = () => {
+            prop(target, "pointerEvents", undefined);
+            prop(target, "style", {width: 33, height: 20, pointerEvents: "auto"});
+            if (target.rect().width !== 33) throw Error("style did not apply");
+        };
+        globalThis.verifyTaps = expected => {
+            if (taps !== expected) throw Error("taps: " + taps);
+        };
+        "#,
+    );
+    pump_first(&mut app);
+    let tap = |app: &mut JsSession, time| {
+        app.pointer(PointerEvent::new(Phase::Down, 10., 10., time));
+        app.pointer(PointerEvent::new(Phase::Up, 10., 10., time + 4.));
+    };
+    tap(&mut app, 10.);
+    app.test_eval("verifyTaps(0); clear()").unwrap();
+    tap(&mut app, 30.);
+    app.test_eval("verifyTaps(1)").unwrap();
+    assert!(app.take_faults().is_empty());
+}

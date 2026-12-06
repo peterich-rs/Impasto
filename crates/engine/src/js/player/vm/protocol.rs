@@ -366,6 +366,10 @@ impl PropId {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "value is borrowed on this context. The accessors inspect its tag"
+)]
 fn set_style_decl(
     raw: dom::raw::Context<'_>,
     output: &mut StylePatch,
@@ -401,6 +405,10 @@ fn set_style_decl(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "all tag tests inspect a live value borrowed from the current frame"
+)]
 fn patch_into(
     host: &Host,
     raw: dom::raw::Context<'_>,
@@ -507,6 +515,19 @@ fn apply_inline_style<'js>(
     node: &Value<'js>,
     id: NodeId,
 ) -> rquickjs::Result<()> {
+    let [pointer, fit, tint] = [
+        StyleKey::PointerEvents,
+        StyleKey::ObjectFit,
+        StyleKey::TintColor,
+    ]
+    .map(|key| node::rare_prop(host, ctx, node, key.name()).map(|value| (key, value)));
+    let extras = [pointer?, fit?, tint?];
+    node::set_flag(
+        host,
+        node,
+        NodeFlags::HAS_STYLE_EXTRAS,
+        extras.iter().any(|(_, extra)| !extra.is_undefined()),
+    );
     let style_val = node::style_value(host, ctx, node);
     let mut output = StylePatch::default();
     let mut budget = 65_536;
@@ -520,12 +541,7 @@ fn apply_inline_style<'js>(
             &mut budget,
         )?;
     }
-    for key in [
-        StyleKey::PointerEvents,
-        StyleKey::ObjectFit,
-        StyleKey::TintColor,
-    ] {
-        let extra = node::rare_prop(host, ctx, node, key.name())?;
+    for (key, extra) in extras {
         if !extra.is_undefined() {
             set_style_decl(
                 dom::raw::Context::from_ctx(ctx),
@@ -558,6 +574,10 @@ pub(super) fn set_prop_id<'js>(
     )
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the frame roots the value while the string tag is inspected"
+)]
 pub(super) fn set_prop_raw(
     host: &Host,
     raw: dom::raw::Context<'_>,
@@ -764,7 +784,6 @@ fn set_prop_value<'js>(
         | PropId::TestId
         | PropId::RepaintBoundary => unreachable!(),
         PropId::PointerEvents | PropId::ObjectFit | PropId::TintColor => {
-            node::set_flag(host, node, NodeFlags::HAS_STYLE_EXTRAS, true);
             node::set_rare_prop(host, ctx, node, prop_id.as_str(), value)?;
             apply_inline_style(host, ctx, node, id)?;
         }

@@ -165,11 +165,9 @@ impl Tree {
                 self.emit_node(child, out, abs, scroll, clip);
             }
         } else {
-            let mut child = self.get(id).and_then(|node| node.first_child);
-            while let Some(current) = child {
-                child = self.get(current).and_then(|node| node.next);
-                self.emit_node(current, out, abs, scroll, clip);
-            }
+            self.for_each_logical_child_mut(id, |tree, child| {
+                tree.emit_node(child, out, abs, scroll, clip);
+            });
         }
     }
 

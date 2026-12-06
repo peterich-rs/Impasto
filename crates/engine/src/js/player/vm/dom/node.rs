@@ -200,6 +200,10 @@ impl AtomCatalog {
         result.map(|()| catalog)
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "name lives through the call and this context owns the new reference"
+    )]
     fn intern(&mut self, ctx: &Ctx<'_>, name: &[u8]) -> rquickjs::Result<qjs::JSAtom> {
         // SAFETY: name lives through the call and this context owns the new reference.
         let atom = unsafe {
@@ -216,6 +220,10 @@ impl AtomCatalog {
         Ok(atom)
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "all entries own one atom reference from this live context"
+    )]
     fn release(&mut self, ctx: &Ctx<'_>) {
         for atom in self.owned.drain(..) {
             // SAFETY: all entries own one atom reference from this live context.
@@ -241,7 +249,6 @@ pub(in crate::js::player::vm) struct Dom {
     pub(in crate::js::player::vm) list_releases: Rc<RefCell<Vec<crate::tree::list::DriverId>>>,
     pub(in crate::js::player::vm) scroll_class: Cell<qjs::JSClassID>,
     pub(in crate::js::player::vm) scroll_controllers: RefCell<FxHashSet<crate::NodeId>>,
-    pub(in crate::js::player::vm) scroll_releases: Rc<RefCell<Vec<crate::tree::list::DriverId>>>,
     index: Rc<RefCell<NodeIndex>>,
     pub(in crate::js::player::vm) mirror: RefCell<topology::Mirror>,
     pub(super) hot_invoke: RefCell<Option<Saved>>,
@@ -351,11 +358,19 @@ impl Dom {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "any class opaque is inspected through a live borrowed JSValue"
+)]
 fn pointer(value: qjs::JSValue) -> *mut NodeData {
     // SAFETY: any class opaque is inspected through a live borrowed JSValue.
     unsafe { qjs::JS_GetOpaque(value, qjs::JS_GetClassID(value)).cast() }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "only this finalizer takes ownership of the opaque returned by Box::into_raw"
+)]
 unsafe extern "C" fn finalize(rt: *mut qjs::JSRuntime, value: qjs::JSValue) {
     let data = pointer(value);
     if !data.is_null() {
@@ -395,6 +410,10 @@ unsafe extern "C" fn finalize(rt: *mut qjs::JSRuntime, value: qjs::JSValue) {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "QuickJS invokes mark for its live Node instance on the owning thread"
+)]
 unsafe extern "C" fn mark(rt: *mut qjs::JSRuntime, value: qjs::JSValue, mark: qjs::JS_MarkFunc) {
     let data = pointer(value);
     if !data.is_null() {
@@ -432,6 +451,10 @@ unsafe extern "C" fn mark(rt: *mut qjs::JSRuntime, value: qjs::JSValue, mark: qj
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "registration uses only the live context and its runtime on the VM thread"
+)]
 pub(super) fn install<'js>(host: &Host, ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     *host.dom.tokens.borrow_mut() = style::theme_vars::tokens_of(None).unwrap_or_default();
     let prototype = Object::new_proto(ctx.clone(), None)?;
@@ -473,6 +496,10 @@ fn data(host: &Host, value: &Value<'_>) -> Option<(*mut NodeData, crate::NodeId,
     data_raw(host, value.as_raw())
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the class ID is registered in the same VM and value keeps the object alive"
+)]
 fn data_raw(host: &Host, value: qjs::JSValue) -> Option<(*mut NodeData, crate::NodeId, Tag)> {
     // SAFETY: the class ID is registered in the same VM and value keeps the object alive.
     let pointer: *mut NodeData = unsafe { qjs::JS_GetOpaque(value, host.dom.class.get()).cast() };
@@ -520,6 +547,10 @@ pub(in crate::js::player::vm) fn tag_raw(host: &Host, value: qjs::JSValue) -> Op
     data_raw(host, value).map(|(_, _, tag)| tag)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "lookup_raw returns an owned reference on this context, or JS_NULL"
+)]
 pub(in crate::js::player::vm) fn lookup<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
@@ -530,6 +561,10 @@ pub(in crate::js::player::vm) fn lookup<'js>(
     Ok(unsafe { Value::from_raw(ctx.clone(), raw) })
 }
 
+#[expect(
+    unsafe_code,
+    reason = "finalization clears the matching slot before releasing any of its edges"
+)]
 pub(in crate::js::player::vm) fn lookup_raw(
     host: &Host,
     context: raw::Context<'_>,
@@ -561,6 +596,10 @@ pub(super) fn single_literal(host: &Host, id: crate::NodeId) -> Option<crate::No
     .then_some(child)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "ptr points to live NodeData while the caller roots node"
+)]
 pub(in crate::js::player::vm) fn flags_raw(host: &Host, node: qjs::JSValue) -> Option<NodeFlags> {
     data_raw(host, node).map(|(ptr, _, _)| {
         // SAFETY: ptr points to live NodeData while the caller roots node.
@@ -577,6 +616,10 @@ pub(in crate::js::player::vm) fn set_flag(
     set_flag_raw(host, node.as_raw(), flag, enabled);
 }
 
+#[expect(
+    unsafe_code,
+    reason = "single-threaded VM access; no JS executes while mutating `flags`"
+)]
 pub(in crate::js::player::vm) fn set_flag_raw(
     host: &Host,
     node: qjs::JSValue,
@@ -589,6 +632,10 @@ pub(in crate::js::player::vm) fn set_flag_raw(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "no JS runs while reserving space in the live weak slot"
+)]
 pub(super) fn reserve_child(host: &Host, parent: crate::NodeId) -> rquickjs::Result<()> {
     let Some(mut pointer) = host.dom.index.borrow().get(parent) else {
         return Ok(());
@@ -597,6 +644,10 @@ pub(super) fn reserve_child(host: &Host, parent: crate::NodeId) -> rquickjs::Res
     unsafe { pointer.as_mut().children.try_reserve(1) }.map_err(|_| rquickjs::Error::Allocation)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "all pointers come from live slots and the topology excludes cycles"
+)]
 pub(super) fn retain_insert(
     host: &Host,
     context: raw::Context<'_>,
@@ -632,6 +683,10 @@ pub(super) fn retain_insert(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the weak slot remains valid while no QuickJS code runs"
+)]
 pub(super) fn retain_detach(
     host: &Host,
     context: raw::Context<'_>,
@@ -657,6 +712,10 @@ fn unlink(node: &mut NodeData, child: crate::NodeId) -> Option<qjs::JSValue> {
     Some(node.children.remove(position).1)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the validated children cannot alias their parent, and dup"
+)]
 pub(super) fn retain_range(
     host: &Host,
     context: raw::Context<'_>,
@@ -685,6 +744,10 @@ pub(super) fn retain_range(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "both inputs are rooted on this context and releasing the old"
+)]
 pub(in crate::js::player::vm) fn set_style_raw(
     host: &Host,
     context: raw::Context<'_>,
@@ -699,6 +762,7 @@ pub(in crate::js::player::vm) fn set_style_raw(
     }
 }
 
+#[expect(unsafe_code, reason = "`(*ptr).style` belongs to `ctx`")]
 pub(in crate::js::player::vm) fn style_value<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
@@ -716,6 +780,10 @@ pub(in crate::js::player::vm) fn style_value<'js>(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "both inputs are rooted on this context. Release after replacing the edge"
+)]
 pub(in crate::js::player::vm) fn set_class_raw(
     host: &Host,
     context: raw::Context<'_>,
@@ -729,6 +797,7 @@ pub(in crate::js::player::vm) fn set_class_raw(
     }
 }
 
+#[expect(unsafe_code, reason = "`(*ptr).class` belongs to `ctx`")]
 pub(in crate::js::player::vm) fn class_value<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
@@ -746,6 +815,10 @@ pub(in crate::js::player::vm) fn class_value<'js>(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "single-threaded access; `prev` is freed after mutable borrow ends"
+)]
 pub(in crate::js::player::vm) fn swap_class_list<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
@@ -768,6 +841,7 @@ pub(in crate::js::player::vm) fn swap_class_list<'js>(
     unsafe { qjs::JS_FreeValue(cx, prev) };
 }
 
+#[expect(unsafe_code, reason = "`ptr` is valid while `node` is live")]
 pub(in crate::js::player::vm) fn class_list_value<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
@@ -786,6 +860,10 @@ pub(in crate::js::player::vm) fn class_list_value<'js>(
     unsafe { Value::from_raw(ctx.clone(), qjs::JS_DupValue(ctx.as_raw().as_ptr(), raw)) }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "node is rooted. Storage is installed once at construction"
+)]
 pub(super) fn set_list(host: &Host, node: &Value<'_>, list: list::ListData) {
     if let Some((ptr, _, _)) = data(host, node) {
         // SAFETY: node is rooted. Storage is installed once at construction.
@@ -797,6 +875,10 @@ pub(super) fn set_list(host: &Host, node: &Value<'_>, list: list::ListData) {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the borrowed viewport roots its list allocation, whose address"
+)]
 pub(super) fn list<'node>(
     host: &Host,
     node: &'node Value<'_>,
@@ -807,6 +889,10 @@ pub(super) fn list<'node>(
     unsafe { (*ptr).rare.as_ref()?.list.as_deref() }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the current weak slot stays live until the controller is duplicated"
+)]
 pub(in crate::js::player::vm) fn scroll_controller<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
@@ -819,6 +905,10 @@ pub(in crate::js::player::vm) fn scroll_controller<'js>(
     (!unsafe { qjs::JS_IsUndefined(value) }).then(|| raw::Context::from_ctx(ctx).wrap(ctx, value))
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the live slot has exclusive access here, with no reentrant operation"
+)]
 pub(in crate::js::player::vm) fn set_scroll_controller(
     host: &Host,
     context: raw::Context<'_>,
@@ -839,6 +929,10 @@ pub(in crate::js::player::vm) fn set_scroll_controller(
     let _owned = context.owned(old);
 }
 
+#[expect(
+    unsafe_code,
+    reason = "moves ownership of `rare.canvas` out into `Value::from_raw`"
+)]
 pub(in crate::js::player::vm) fn take_canvas<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
@@ -857,6 +951,10 @@ pub(in crate::js::player::vm) fn take_canvas<'js>(
     unsafe { Value::from_raw(ctx.clone(), raw) }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "single-threaded access; `prev` is freed after borrow ends"
+)]
 pub(in crate::js::player::vm) fn set_canvas<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
@@ -905,6 +1003,10 @@ pub(in crate::js::player::vm) fn replace_handler<'js>(
     );
 }
 
+#[expect(
+    unsafe_code,
+    reason = "ptr belongs to the rooted node. Mutation ends before dropping"
+)]
 pub(in crate::js::player::vm) fn replace_handler_raw(
     host: &Host,
     context: raw::Context<'_>,
@@ -948,6 +1050,10 @@ fn handler_value(data: &NodeData, key: HandlerId) -> Option<qjs::JSValue> {
         .find_map(|&(id, value)| (id == key).then_some(value))
 }
 
+#[expect(
+    unsafe_code,
+    reason = "wraps a live node from the indexed slot and duplicates its reference"
+)]
 pub(in crate::js::player::vm) fn handler<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
@@ -955,12 +1061,16 @@ pub(in crate::js::player::vm) fn handler<'js>(
     key: HandlerId,
 ) -> Option<Value<'js>> {
     let index = host.dom.index.borrow();
-    // SAFETY: current slot points to a live node. Wrapping duplicates the
+    // SAFETY: wraps a live node from the indexed slot and duplicates its reference
     // callable before anything can reenter JS or release node references.
     let value = handler_value(unsafe { index.get(id)?.as_ref() }, key)?;
     Some(raw::Context::from_ctx(ctx).wrap(ctx, value))
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the borrowed node roots its callable until the duplicate is made"
+)]
 pub(in crate::js::player::vm) fn get_handler<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
@@ -974,6 +1084,10 @@ pub(in crate::js::player::vm) fn get_handler<'js>(
     Function::from_value(raw::Context::from_ctx(ctx).wrap(ctx, value)).ok()
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the borrowed node keeps its opaque storage live"
+)]
 pub(in crate::js::player::vm) fn has_handler(host: &Host, node: &Value<'_>, key: &str) -> bool {
     let Some(key) = PropId::parse(key) else {
         return false;
@@ -1001,6 +1115,10 @@ pub(in crate::js::player::vm) fn set_rare_prop<'js>(
     set_rare_prop_raw(host, context, node.as_raw(), atom.raw(), value.as_raw())
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the caller roots the node, and the field borrow ends before an allocation"
+)]
 pub(in crate::js::player::vm) fn set_rare_prop_raw(
     host: &Host,
     context: raw::Context<'_>,
@@ -1032,6 +1150,10 @@ pub(in crate::js::player::vm) fn set_rare_prop_raw(
     context.define(props.raw(), atom, value)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "reads pointer field without holding borrow across QuickJS calls"
+)]
 pub(in crate::js::player::vm) fn rare_prop<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
@@ -1057,6 +1179,10 @@ pub(in crate::js::player::vm) fn rare_prop<'js>(
     props_obj.get(key)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "object owns a reference and the field is read without calling JavaScript"
+)]
 pub(in crate::js::player::vm) fn queue_inline_object(
     host: &Host,
     context: raw::Context<'_>,
@@ -1101,12 +1227,20 @@ pub(in crate::js::player::vm) fn queue_inline_object(
     Ok(())
 }
 
+#[expect(
+    unsafe_code,
+    reason = "`ptr` is valid; string is cloned out before returning"
+)]
 pub(in crate::js::player::vm) fn input_last_text(host: &Host, node: &Value<'_>) -> Option<String> {
     let (ptr, _, _) = data(host, node)?;
     // SAFETY: `ptr` is valid; string is cloned out before returning.
     unsafe { (*ptr).rare.as_ref()?.input_last_text.clone() }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "single-threaded access; mutates `RareNodeData::input_last_text`"
+)]
 pub(in crate::js::player::vm) fn set_input_last_text(host: &Host, node: &Value<'_>, text: String) {
     if let Some((ptr, _, _)) = data(host, node) {
         // SAFETY: single-threaded access; mutates `RareNodeData::input_last_text`.
@@ -1127,6 +1261,10 @@ pub(in crate::js::player::vm) fn with_semantics<R>(
     with_semantics_raw(host, node.as_raw(), f)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "`ptr` is live; caller only reads flags and semantics strings"
+)]
 pub(in crate::js::player::vm) fn with_semantics_raw<R>(
     host: &Host,
     node: qjs::JSValue,
@@ -1150,6 +1288,10 @@ pub(in crate::js::player::vm) fn with_semantics_mut(
     with_semantics_raw_mut(host, node.as_raw(), f);
 }
 
+#[expect(
+    unsafe_code,
+    reason = "single-threaded access; no QuickJS calls occur inside `f`"
+)]
 pub(in crate::js::player::vm) fn with_semantics_raw_mut(
     host: &Host,
     node: qjs::JSValue,
@@ -1164,6 +1306,7 @@ pub(in crate::js::player::vm) fn with_semantics_raw_mut(
     }
 }
 
+#[expect(unsafe_code, reason = "create_raw returns an owned Node on ctx")]
 pub(super) fn create<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
@@ -1218,6 +1361,10 @@ pub(super) fn create_list_cell(
     create_raw_node(host, context, Tag::View, CreateKind::ListCell(axis))
 }
 
+#[expect(
+    unsafe_code,
+    reason = "this context is locked and the Node class was installed before entry"
+)]
 fn create_raw_node(
     host: &Host,
     context: raw::Context<'_>,
@@ -1285,7 +1432,7 @@ const NODE_METHODS: &[(&str, usize)] = &[
     ("copyTextRange", 2),
 ];
 
-#[allow(unsafe_code, reason = "uses the borrowed native Node method frame")]
+#[expect(unsafe_code, reason = "uses the borrowed native Node method frame")]
 unsafe extern "C" fn node_method(
     cx: *mut qjs::JSContext,
     this: qjs::JSValue,
@@ -1483,6 +1630,10 @@ pub(in crate::js::player::vm) fn number<'js>(ctx: &Ctx<'js>, id: crate::NodeId) 
     Value::new_float(ctx.clone(), id.to_raw() as f64)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the ID selects a live weak slot and no JS runs while updating it"
+)]
 pub(in crate::js::player::vm) fn update_input_baseline(
     host: &Host,
     id: crate::NodeId,
@@ -1498,6 +1649,10 @@ pub(in crate::js::player::vm) fn update_input_baseline(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "allocate a fresh JS object on the live context for the copied descriptors"
+)]
 pub(super) fn copy_props(
     context: raw::Context<'_>,
     sources: &[qjs::JSValue],
@@ -1511,73 +1666,53 @@ pub(super) fn copy_props(
             continue;
         }
 
-        let mut entries = ptr::null_mut();
-        let mut length = 0;
-        // SAFETY: QuickJS allocates and initializes the property table of this live object.
-        let status = unsafe {
-            qjs::JS_GetOwnPropertyNames(
-                raw,
-                &mut entries,
-                &mut length,
-                source,
-                (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_SYMBOL_MASK | qjs::JS_GPN_ENUM_ONLY) as i32,
-            )
-        };
-        if status < 0 {
-            return Err(rquickjs::Error::Exception);
-        }
-        let status = (|| {
-            for index in 0..length as usize {
-                // SAFETY: the index is inside the property table allocated by QuickJS.
-                let atom = unsafe { (*entries.add(index)).atom };
-                let mut descriptor = std::mem::MaybeUninit::uninit();
-                // SAFETY: QuickJS initializes the descriptor on success and transfers the three values.
-                let result =
-                    unsafe { qjs::JS_GetOwnProperty(raw, descriptor.as_mut_ptr(), source, atom) };
-                if result < 0 {
-                    return Err(rquickjs::Error::Exception);
-                }
-                if result == 0 {
-                    continue;
-                }
-                // SAFETY: JS_GetOwnProperty returned success.
-                let descriptor = unsafe { descriptor.assume_init() };
-                let mut flags = qjs::JS_PROP_HAS_CONFIGURABLE
-                    | qjs::JS_PROP_CONFIGURABLE
-                    | qjs::JS_PROP_HAS_ENUMERABLE
-                    | qjs::JS_PROP_ENUMERABLE
-                    | qjs::JS_PROP_THROW;
-                if descriptor.flags & qjs::JS_PROP_GETSET as i32 != 0 {
-                    flags |= qjs::JS_PROP_HAS_GET | qjs::JS_PROP_HAS_SET;
-                } else {
-                    flags |=
-                        qjs::JS_PROP_HAS_VALUE | qjs::JS_PROP_HAS_WRITABLE | qjs::JS_PROP_WRITABLE;
-                }
-                // SAFETY: define borrows the descriptor values. They are freed here on either result.
-                let status = unsafe {
-                    let status = qjs::JS_DefineProperty(
-                        raw,
-                        out.raw(),
-                        atom,
-                        descriptor.value,
-                        descriptor.getter,
-                        descriptor.setter,
-                        flags as i32,
-                    );
-                    for value in [descriptor.value, descriptor.getter, descriptor.setter] {
-                        qjs::JS_FreeValue(raw, value);
-                    }
-                    status
-                };
-                if status < 0 {
-                    return Err(rquickjs::Error::Exception);
-                }
+        let properties = context.properties(
+            source,
+            qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_SYMBOL_MASK | qjs::JS_GPN_ENUM_ONLY,
+        )?;
+        for atom in properties.atoms() {
+            let mut descriptor = std::mem::MaybeUninit::uninit();
+            // SAFETY: QuickJS initializes the descriptor on success and transfers the three values.
+            let result =
+                unsafe { qjs::JS_GetOwnProperty(raw, descriptor.as_mut_ptr(), source, atom) };
+            if result < 0 {
+                return Err(rquickjs::Error::Exception);
             }
-            Ok(())
-        })();
-        // SAFETY: this frees the property table and its atoms on success or error.
-        unsafe { qjs::JS_FreePropertyEnum(raw, entries, length) };
-        status?;
+            if result == 0 {
+                continue;
+            }
+            // SAFETY: JS_GetOwnProperty returned success.
+            let descriptor = unsafe { descriptor.assume_init() };
+            let mut flags = qjs::JS_PROP_HAS_CONFIGURABLE
+                | qjs::JS_PROP_CONFIGURABLE
+                | qjs::JS_PROP_HAS_ENUMERABLE
+                | qjs::JS_PROP_ENUMERABLE
+                | qjs::JS_PROP_THROW;
+            if descriptor.flags & qjs::JS_PROP_GETSET as i32 != 0 {
+                flags |= qjs::JS_PROP_HAS_GET | qjs::JS_PROP_HAS_SET;
+            } else {
+                flags |= qjs::JS_PROP_HAS_VALUE | qjs::JS_PROP_HAS_WRITABLE | qjs::JS_PROP_WRITABLE;
+            }
+            // SAFETY: define borrows the descriptor values. They are freed here on either result.
+            let status = unsafe {
+                let status = qjs::JS_DefineProperty(
+                    raw,
+                    out.raw(),
+                    atom,
+                    descriptor.value,
+                    descriptor.getter,
+                    descriptor.setter,
+                    flags as i32,
+                );
+                for value in [descriptor.value, descriptor.getter, descriptor.setter] {
+                    qjs::JS_FreeValue(raw, value);
+                }
+                status
+            };
+            if status < 0 {
+                return Err(rquickjs::Error::Exception);
+            }
+        }
     }
     Ok(out.take())
 }

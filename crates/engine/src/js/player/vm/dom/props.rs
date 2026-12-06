@@ -11,9 +11,10 @@ use crate::tree::ops::Op;
 use super::{Host, PropId, bindings, insert_raw, node, protocol, raw, reactive};
 
 const ROUTE_OFFSET: c_int = 256;
+const _: () = assert!(PropId::ALL_CSTR.len() <= ROUTE_OFFSET as usize);
 const DYNAMIC_NAME: c_int = -1;
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "frees the atom retained by a native binding holder"
 )]
@@ -27,7 +28,7 @@ unsafe extern "C" fn finalize_binding(rt: *mut qjs::JSRuntime, object: qjs::JSVa
     }
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "installs the atom holder class on the primary context"
 )]
@@ -52,7 +53,7 @@ pub(super) fn install(host: &Host, context: raw::Context<'_>) -> Result<()> {
     Ok(())
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "handles borrows supplied by QuickJS's property call"
 )]
@@ -89,7 +90,7 @@ pub(super) unsafe extern "C" fn set(
     }
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "registers a native reactive binding from borrowed QuickJS inputs"
 )]
@@ -147,7 +148,7 @@ pub(super) unsafe extern "C" fn bind(
     }
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "uses the native binding callable and rooted captures"
 )]
@@ -186,7 +187,7 @@ unsafe extern "C" fn bound(
     }
 }
 
-#[allow(unsafe_code, reason = "checks the live prop name tag before coercion")]
+#[expect(unsafe_code, reason = "checks the live prop name tag before coercion")]
 fn name_atom(context: raw::Context<'_>, value: qjs::JSValue) -> Result<raw::OwnedAtom<'_>> {
     // SAFETY: the caller roots the name throughout conversion.
     if unsafe { qjs::JS_IsString(value) } {
@@ -233,7 +234,7 @@ pub(super) fn set_atom(
     }
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "inspects the boolean tag without coercing data-* values"
 )]
@@ -253,7 +254,7 @@ fn set_route(
     bindings::set_route_raw(host, context, parent, id, kind, value)
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "borrows the reference target and value from QuickJS"
 )]

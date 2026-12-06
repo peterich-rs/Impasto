@@ -1,4 +1,4 @@
-//! Window, thumb, and pull arithmetic. Same inputs as the old list-window module.
+//! Window, thumb, and pull arithmetic.
 
 use super::prefix::PrefixHeights;
 
@@ -39,27 +39,6 @@ pub fn sticky_translate(next_start: Option<f32>, offset: f32, header_height: f32
     (-offset + (next_start - header_height)).min(0.0)
 }
 
-/// Finger position, including distance already past the edge.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "window arithmetic covered by list tests")
-)]
-pub fn drag_origin(
-    offset_x: f32,
-    offset_y: f32,
-    overscroll_x: f32,
-    overscroll_y: f32,
-    factor: f32,
-) -> (f32, f32) {
-    if factor <= 0.0 {
-        return (offset_x, offset_y);
-    }
-    (
-        offset_x + overscroll_x / factor,
-        offset_y + overscroll_y / factor,
-    )
-}
-
 /// Only the top edge adds `next_y - raw_y`.
 pub fn pull_delta(live_y: f32, raw_y: f32, next_y: f32) -> f32 {
     if live_y <= 0.0 && raw_y < 0.0 {
@@ -69,9 +48,9 @@ pub fn pull_delta(live_y: f32, raw_y: f32, next_y: f32) -> f32 {
     }
 }
 
-/// Window tail is within `overscan` of `length`.
+/// Window tail is within overscan of the end, or reaches it with no overscan.
 pub fn near_end(end: usize, length: usize, overscan: usize) -> bool {
-    length.saturating_sub(end) < overscan
+    length.saturating_sub(end) < overscan.max(1)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -137,20 +116,6 @@ fn window_range_f64(
     start = start.saturating_sub(overscan);
     end = (end + overscan).min(count);
     window_bounds(prefix, start, end)
-}
-
-/// Visible slice plus overscan. `end` is exclusive.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "window arithmetic covered by list tests")
-)]
-pub fn window_range(
-    prefix: &PrefixHeights,
-    offset: f32,
-    view_height: f32,
-    overscan: usize,
-) -> WindowRange {
-    window_range_f64(prefix, f64::from(offset), f64::from(view_height), overscan)
 }
 
 /// Expand immediately. Shrink only after the viewport has moved past `overscan` rows.

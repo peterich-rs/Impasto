@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 
 use super::{Host, MAX_VALUES, raw, reactive};
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "conditional captures and values belong to the native frame"
 )]
@@ -34,7 +34,7 @@ unsafe extern "C" fn cond_truth(
     }
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "conditional captures and values belong to the native frame"
 )]
@@ -68,7 +68,7 @@ unsafe extern "C" fn cond_branch(
     }
 }
 
-#[allow(unsafe_code, reason = "uses the raw memo API on frame-owned callables")]
+#[expect(unsafe_code, reason = "uses the raw memo API on frame-owned callables")]
 pub(super) fn cond(frame: &raw::Frame<'_>) -> Result<qjs::JSValue> {
     let context = frame.context;
     let when = frame.arg(0);
@@ -91,6 +91,7 @@ pub(super) fn cond(frame: &raw::Frame<'_>) -> Result<qjs::JSValue> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Key {
     String(qjs::JSAtom),
+    BigInt(qjs::JSAtom),
     Number(u64),
     Identity(i32, u64),
 }
@@ -109,7 +110,7 @@ struct EachRowsData {
     rows: Vec<Row>,
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "takes ownership of Each state from its QuickJS class"
 )]
@@ -127,7 +128,7 @@ unsafe extern "C" fn finalize(rt: *mut qjs::JSRuntime, value: qjs::JSValue) {
                 for value in [row.identity, row.values[0], row.values[1], row.values[2]] {
                     qjs::JS_FreeValueRT(rt, value);
                 }
-                if let Key::String(atom) = row.key {
+                if let Key::String(atom) | Key::BigInt(atom) = row.key {
                     qjs::JS_FreeAtomRT(rt, atom);
                 }
             }
@@ -135,7 +136,7 @@ unsafe extern "C" fn finalize(rt: *mut qjs::JSRuntime, value: qjs::JSValue) {
     }
 }
 
-#[allow(unsafe_code, reason = "traces the QuickJS edges owned by Each state")]
+#[expect(unsafe_code, reason = "traces the QuickJS edges owned by Each state")]
 unsafe extern "C" fn mark(rt: *mut qjs::JSRuntime, value: qjs::JSValue, mark: qjs::JS_MarkFunc) {
     // SAFETY: this is the EachRows class's mark callback and the opaque data
     // remains live while the runtime visits its owned edges.
@@ -155,7 +156,7 @@ unsafe extern "C" fn mark(rt: *mut qjs::JSRuntime, value: qjs::JSValue, mark: qj
     }
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "registers the runtime-local EachRows opaque class"
 )]
@@ -180,7 +181,7 @@ pub(super) fn install(host: &Host, context: raw::Context<'_>) -> Result<()> {
     Ok(())
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "creates native Each state and links a raw memo to it"
 )]
@@ -223,7 +224,7 @@ pub(super) fn each(frame: &raw::Frame<'_>) -> Result<qjs::JSValue> {
     }
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "resolves the class-checked Each holder from the native callback"
 )]
@@ -259,9 +260,11 @@ struct StagedRow<'frame> {
 
 impl StagedRow<'_> {
     fn publish(self) -> Row {
-        let key = self.atom.map_or(self.key, |atom| Key::String(atom.take()));
+        if let Some(atom) = self.atom {
+            atom.take();
+        }
         Row {
-            key,
+            key: self.key,
             identity: self.identity.map_or(qjs::JS_UNDEFINED, raw::Owned::take),
             owner: self.owner,
             values: self.values.map(raw::Owned::take),
@@ -269,7 +272,7 @@ impl StagedRow<'_> {
     }
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "stages keys with the tag and ownership of the source value"
 )]
@@ -282,7 +285,13 @@ fn row_key<'frame>(
     Option<raw::Owned<'frame>>,
 )> {
     // SAFETY: the value remains live while inspecting the tag and payload.
-    let tag = unsafe { qjs::JS_VALUE_GET_NORM_TAG(value.raw()) };
+    let tag = unsafe {
+        if qjs::JS_IsBigInt(value.raw()) {
+            let atom = context.atom(value.raw())?;
+            return Ok((Key::BigInt(atom.raw()), Some(atom), None));
+        }
+        qjs::JS_VALUE_GET_NORM_TAG(value.raw())
+    };
     match tag {
         qjs::JS_TAG_STRING => {
             let atom = context.atom(value.raw())?;
@@ -313,17 +322,17 @@ fn row_key<'frame>(
     }
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "uses a rooted Each holder and the borrowed reactive frame"
 )]
-fn update(frame: &raw::Frame<'_>, mut pointer: NonNull<EachRowsData>) -> Result<qjs::JSValue> {
+fn update(frame: &raw::Frame<'_>, pointer: NonNull<EachRowsData>) -> Result<qjs::JSValue> {
     let context = frame.context;
     let renderer = &frame.renderer;
     // SAFETY: the C function roots the class instance. End the data borrow
     // before any call that can execute JS, allocate in QuickJS, or drop a value.
     let (owner, [read, render, key_fn], revision, mut available) = unsafe {
-        let state = pointer.as_mut();
+        let state = &mut *pointer.as_ptr();
         state.revision = state.revision.wrapping_add(1);
         let mut available = FxHashMap::<_, VecDeque<_>>::default();
         available
@@ -334,19 +343,21 @@ fn update(frame: &raw::Frame<'_>, mut pointer: NonNull<EachRowsData>) -> Result<
         }
         (state.owner, state.callbacks, state.revision, available)
     };
-    let is_current = || {
+    let current = || {
         // SAFETY: the holder remains captured and this check only reads its revision.
-        (unsafe { pointer.as_ref().revision == revision }) && renderer.is_owner_live(owner)
+        unsafe { pointer.as_ref().revision == revision }
     };
     let ensure_current = || {
-        if is_current() {
-            Ok(())
+        if renderer.is_owner_live(owner) {
+            Ok(current())
         } else {
-            context.throw_type(c"<Each> update was disposed or superseded");
-            Err(Error::Exception)
+            Err(context.type_error("<Each> owner was disposed during update"))
         }
     };
     let items = context.call(read, qjs::JS_UNDEFINED, &mut [])?;
+    if !ensure_current()? {
+        return Ok(qjs::JS_UNDEFINED);
+    }
     // SAFETY: items remains owned throughout this update.
     let length = unsafe {
         if qjs::JS_IsUndefined(items.raw()) || qjs::JS_IsNull(items.raw()) {
@@ -388,6 +399,9 @@ fn update(frame: &raw::Frame<'_>, mut pointer: NonNull<EachRowsData>) -> Result<
                     );
                 }
                 let item = context.index(items.raw(), index)?;
+                if !ensure_current()? {
+                    return Ok(());
+                }
                 let index_value = qjs::JS_MKVAL(qjs::JS_TAG_INT, index as i32);
                 let key_value = if context.is_function(key_fn) {
                     renderer.untracked(|| {
@@ -397,7 +411,9 @@ fn update(frame: &raw::Frame<'_>, mut pointer: NonNull<EachRowsData>) -> Result<
                     context.owned(context.dup(item.raw()))?
                 };
                 let (key, atom, identity) = row_key(context, key_value)?;
-                ensure_current()?;
+                if !ensure_current()? {
+                    return Ok(());
+                }
                 let (row_owner, values) =
                     if let Some(previous) = available.get_mut(&key).and_then(VecDeque::pop_front) {
                         // SAFETY: the revision test guarantees the row index still belongs to the same state.
@@ -432,6 +448,9 @@ fn update(frame: &raw::Frame<'_>, mut pointer: NonNull<EachRowsData>) -> Result<
                         })?;
                         row?
                     };
+                if !ensure_current()? {
+                    return Ok(());
+                }
                 // SAFETY: the fresh array consumes a duplicate of the rooted view reference.
                 let status = unsafe {
                     qjs::JS_DefinePropertyValueUint32(
@@ -453,8 +472,10 @@ fn update(frame: &raw::Frame<'_>, mut pointer: NonNull<EachRowsData>) -> Result<
                     values,
                 });
             }
-            ensure_current()?;
             for (index, item, position) in writes {
+                if !ensure_current()? {
+                    return Ok(());
+                }
                 let [item_signal, index_signal, _] = &next[index].values;
                 // SAFETY: the staged signal and values stay rooted across both writes.
                 unsafe {
@@ -466,22 +487,25 @@ fn update(frame: &raw::Frame<'_>, mut pointer: NonNull<EachRowsData>) -> Result<
         })
         .and_then(|result| result)
         .and_then(|()| ensure_current());
-    if let Err(error) = result {
+    if !matches!(result, Ok(true)) {
         let exception = context.exception();
         for owner in created {
             if renderer.is_owner_live(owner) && renderer.dispose_owner(owner).is_err() {
                 drop(context.exception());
             }
         }
+        if !current() && renderer.is_owner_live(owner) {
+            return Ok(qjs::JS_UNDEFINED);
+        }
         if let Some(exception) = exception {
             context.restore_exception(exception);
         }
-        return Err(error);
+        return result.map(|_| qjs::JS_UNDEFINED);
     }
     published.extend(next.into_iter().map(StagedRow::publish));
     // SAFETY: same revision and live owner as at the start. Publish before
     // calling cleanup or releasing old values.
-    let previous = unsafe { std::mem::replace(&mut pointer.as_mut().rows, published) };
+    let previous = unsafe { std::mem::replace(&mut (*pointer.as_ptr()).rows, published) };
     let mut removed = available.into_values().flatten().collect::<Vec<_>>();
     removed.sort_unstable();
     let mut error = None;
@@ -505,10 +529,13 @@ fn update(frame: &raw::Frame<'_>, mut pointer: NonNull<EachRowsData>) -> Result<
             for value in row.values {
                 qjs::JS_FreeValue(context.cx, value);
             }
-            if let Key::String(atom) = row.key {
+            if let Key::String(atom) | Key::BigInt(atom) = row.key {
                 qjs::JS_FreeAtomRT(runtime, atom);
             }
         }
+    }
+    if !current() && renderer.is_owner_live(owner) {
+        return Ok(qjs::JS_UNDEFINED);
     }
     if let Some(exception) = pending {
         context.restore_exception(exception);

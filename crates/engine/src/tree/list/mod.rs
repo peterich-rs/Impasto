@@ -2,7 +2,6 @@
 //!
 //! The VM supplies index diffs and binds the slots requested by the driver.
 
-mod controller;
 mod driver;
 mod prefix;
 mod set;
@@ -13,7 +12,7 @@ pub(crate) use driver::PIN_SLOT;
 pub use driver::{ListAlign, ListAxis, ListConfigError, ListDiff, ListLayout, ListNodes};
 #[cfg(feature = "js")]
 pub(crate) use set::DriverIds;
-pub use set::{DriverEvent, DriverId, DriverSet, ListBindBatch, ScrollConfig};
+pub use set::{DriverEvent, DriverId, DriverSet, ListBindBatch};
 #[cfg(feature = "js")]
 pub(super) use window::REFRESH_THRESHOLD;
 pub(crate) use window::pull_delta;

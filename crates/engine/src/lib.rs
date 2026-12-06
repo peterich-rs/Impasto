@@ -15,10 +15,6 @@ pub mod session;
 pub use style;
 
 #[cfg(feature = "js")]
-#[allow(
-    unsafe_code,
-    reason = "JS extensions install native bindings into QuickJS"
-)]
 pub mod js;
 pub mod text;
 pub mod tree;

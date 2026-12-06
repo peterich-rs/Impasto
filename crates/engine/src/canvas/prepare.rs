@@ -17,7 +17,7 @@ use super::text::flatten_text;
 use super::{CURVE_PIXELS, CanvasError, MAX_OPS, MAX_RECORD_BYTES, MAX_SEGMENTS, narrow};
 
 pub fn prepare(
-    mut recording: Recording<'_>,
+    mut recording: Recording,
     shaper: &mut dyn crate::text::Shaper,
     deadline: &Deadline,
 ) -> Result<CanvasList, CanvasError> {
@@ -25,19 +25,18 @@ pub fn prepare(
 }
 
 pub(super) fn prepare_recording(
-    recording: &mut Recording<'_>,
+    recording: &mut Recording,
     shaper: &mut dyn crate::text::Shaper,
     deadline: &Deadline,
 ) -> Result<CanvasList, CanvasError> {
     let list = build(recording, shaper, deadline)?;
-    let budget = recording.budget;
     recording.release_charge();
-    budget.track(&list)?;
+    recording.budget.track(&list)?;
     Ok(list)
 }
 
 fn build(
-    recording: &Recording<'_>,
+    recording: &Recording,
     shaper: &mut dyn crate::text::Shaper,
     deadline: &Deadline,
 ) -> Result<CanvasList, CanvasError> {

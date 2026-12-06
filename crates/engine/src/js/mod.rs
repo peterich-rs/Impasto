@@ -89,6 +89,10 @@ pub fn open_compiled(
 /// such as `impasto build`. The envelope checks the pin, the mode tag, and that
 /// the payload is non-empty. It does not prove the payload is valid bytecode.
 /// Untrusted bytes may cause undefined behavior in `Module::load` and `JS_ReadObject`.
+#[expect(
+    unsafe_code,
+    reason = "the caller guarantees these bytes came from this toolchain's `compile`"
+)]
 pub unsafe fn open_trusted_bytecode(
     bytes: &[u8],
     name: &str,

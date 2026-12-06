@@ -27,8 +27,6 @@ impl Host {
                 let mut tree = inner.tree.borrow_mut();
                 let batch = tree.apply_ops(&mut ops);
                 self.interaction.set(tree.interaction_targets());
-                #[cfg(test)]
-                self.replay_batches.set(self.replay_batches.get() + 1);
                 let add = |cell: &std::cell::Cell<u32>, n| cell.set(cell.get().saturating_add(n));
                 add(&marks.nodes_created, batch.created);
                 add(&marks.sets, batch.sets);
@@ -114,23 +112,34 @@ pub(super) fn commit_geometry(host: &Host) -> bool {
     }
     let inner = host.inner();
     let marks = &inner.marks;
-    let notices = {
-        let mut tree = inner.tree.borrow_mut();
-        let mut flush_ms = 0.;
-        let result = super::frame::measure(&mut flush_ms, || {
-            let _trace = tracing::trace_span!(target: "impasto::layout", "sync_styles").entered();
-            tree.flush_styles()
-        });
-        marks
-            .sync_layout_ms
-            .set(marks.sync_layout_ms.get() + flush_ms);
-        if result.is_err() {
+    let mut styles_settled = false;
+    for _ in 0..super::MAX_SETTLE_PASSES {
+        let notices = {
+            let mut tree = inner.tree.borrow_mut();
+            let mut flush_ms = 0.;
+            let result = super::frame::measure(&mut flush_ms, || {
+                let _trace =
+                    tracing::trace_span!(target: "impasto::layout", "sync_styles").entered();
+                tree.flush_styles()
+            });
+            marks
+                .sync_layout_ms
+                .set(marks.sync_layout_ms.get() + flush_ms);
+            if result.is_err() {
+                return false;
+            }
+            host.interaction.set(tree.interaction_targets());
+            tree.take_style_gestures()
+        };
+        if notices.is_empty() {
+            styles_settled = true;
+            break;
+        }
+        if dispatch_gestures(host, notices).is_err() || host.commit_pending().is_err() {
             return false;
         }
-        host.interaction.set(tree.interaction_targets());
-        tree.take_style_gestures()
-    };
-    if dispatch_gestures(host, notices).is_err() || host.commit_pending().is_err() {
+    }
+    if !styles_settled {
         return false;
     }
     let mut tree = inner.tree.borrow_mut();

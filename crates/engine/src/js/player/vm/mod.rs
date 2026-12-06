@@ -35,7 +35,6 @@ struct Keymap {
 
 #[derive(Default)]
 struct References {
-    string: Option<Persistent<Function<'static>>>,
     routed_counts: [usize; 32],
     routes: HashMap<u64, u128>,
     scroll_thresholds: HashMap<u32, crate::NodeId>,
@@ -58,8 +57,6 @@ pub(in crate::js::player) struct Host {
     driver_ids: Rc<crate::tree::list::DriverIds>,
     pub(super) ops: RefCell<Vec<crate::tree::ops::Op>>,
     pub(super) interaction: Cell<crate::tree::ops::InteractionTargets>,
-    #[cfg(test)]
-    pub(super) replay_batches: Cell<usize>,
     scene_fault: RefCell<Option<String>>,
     turn_depth: Cell<u32>,
     weak: Weak<Host>,
@@ -76,11 +73,7 @@ pub(in crate::js::player) struct Host {
 
 impl Host {
     pub(super) fn take_node_releases(&self) -> Vec<crate::NodeId> {
-        let scrolls = self.dom.scroll_releases.take();
         let lists = self.dom.list_releases.take();
-        for id in scrolls {
-            self.enqueue(crate::tree::ops::Op::ScrollRelease(id));
-        }
         for id in lists {
             self.dom.forget_list(id);
             self.enqueue(crate::tree::ops::Op::ListRelease(id));
@@ -332,6 +325,10 @@ impl Host {
         }
         Ok(value)
     }
+    #[expect(
+        unsafe_code,
+        reason = "the result transfers its owned reference on this context"
+    )]
     fn call_node_listener<'js>(
         &self,
         ctx: &Ctx<'js>,
@@ -618,8 +615,6 @@ impl JsVm {
             driver_ids,
             ops: RefCell::default(),
             interaction: Cell::default(),
-            #[cfg(test)]
-            replay_batches: Cell::new(0),
             scene_fault: RefCell::default(),
             turn_depth: Cell::new(0),
             weak: Weak::clone(weak),
@@ -803,6 +798,10 @@ impl Drop for JsVm {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the slot is set from JsVm's Rc on its owning thread and cleared before that Rc drops"
+)]
 fn host_from_ctx(ctx: &Ctx<'_>) -> rquickjs::Result<Rc<Host>> {
     let pointer = reactive::host_slot::<Host>(ctx);
     if pointer.is_null() {
