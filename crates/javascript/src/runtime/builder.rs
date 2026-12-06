@@ -1,5 +1,6 @@
 //! Construction and partial installation of an owner-thread Runtime.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::host::{ImmediateExec, MethodExec};
@@ -11,9 +12,9 @@ use crate::runtime::resources::Wake;
 use crate::standard::{EntropySource, StandardProfile, SystemEntropy};
 
 use super::{
-    Arc, Cell, CreditPool, Ctx, DrivePolicy, ErrorKind, HashMap, Inbox, JsError, Log,
-    ModuleBindings, ModuleTable, Phase, Rc, RefCell, Resources, Runtime, RuntimeKey, RuntimeLimits,
-    Scheduler, State, VecDeque, Vm,
+    Arc, Cell, CreditPool, Ctx, DrivePolicy, ErrorKind, Inbox, JsError, Log, ModuleBindings,
+    ModuleTable, Phase, Rc, RefCell, Resources, Runtime, RuntimeKey, RuntimeLimits, Scheduler,
+    State, VecDeque, Vm,
 };
 
 pub struct RuntimeBuilder {
@@ -250,7 +251,7 @@ impl RuntimeBuilder {
                 life: RefCell::new(Some(Rc::new(()))),
                 drive_policy: self.policy,
                 modules: Rc::new(modules),
-                tickets: RefCell::new(HashMap::new()),
+                tickets: RefCell::new(rustc_hash::FxHashMap::default()),
                 listeners: RefCell::new(Vec::new()),
                 ticket_peak: Cell::new(0),
                 listener_peak: Cell::new(0),

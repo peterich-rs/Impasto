@@ -759,16 +759,14 @@ fn settle(
             return exception;
         }
     };
-    reactive::batch_with(cx, || {
-        match outcome {
-            Ok(value) => {
-                write(cx, obj, |d| d.value, value);
-                write(cx, obj, |d| d.error, UNDEFINED);
-            }
-            Err(error) => write(cx, obj, |d| d.error, error),
+    match outcome {
+        Ok(value) => {
+            write(cx, obj, |d| d.value, value);
+            write(cx, obj, |d| d.error, UNDEFINED);
         }
-        write(cx, obj, |d| d.state, name);
-    });
+        Err(error) => write(cx, obj, |d| d.error, error),
+    }
+    write(cx, obj, |d| d.state, name);
     UNDEFINED
 }
 
@@ -876,12 +874,10 @@ unsafe extern "C" fn mutate(
         Ok(name) => name,
         Err(exception) => return exception,
     };
-    reactive::batch_with(cx, || {
-        // SAFETY: The write takes ownership of a copy of the argument.
-        write(cx, obj, |d| d.value, unsafe { qjs::JS_DupValue(cx, value) });
-        write(cx, obj, |d| d.error, UNDEFINED);
-        write(cx, obj, |d| d.state, name);
-    });
+    // SAFETY: The write takes ownership of a copy of the argument.
+    write(cx, obj, |d| d.value, unsafe { qjs::JS_DupValue(cx, value) });
+    write(cx, obj, |d| d.error, UNDEFINED);
+    write(cx, obj, |d| d.state, name);
     // SAFETY: The return transfers a copy of the argument to QuickJS.
     reactive::finish_value(cx, unsafe { qjs::JS_DupValue(cx, value) })
 }

@@ -2484,9 +2484,13 @@ impl Tree {
         let Some(node) = self.get(id) else {
             return;
         };
-        if node
-            .layout_flags
-            .intersects(super::node::LayoutFlags::HIDDEN | super::node::LayoutFlags::INLINE_HIDDEN)
+        if node.layout_flags.intersects(
+            super::node::LayoutFlags::HIDDEN
+                | super::node::LayoutFlags::INLINE_HIDDEN
+                | super::node::LayoutFlags::LIST_SPARE,
+        ) || node
+            .paint_flags
+            .contains(super::node::PaintFlags::CULL_PAINT)
         {
             return;
         }
@@ -2502,12 +2506,7 @@ impl Tree {
         {
             return;
         }
-        let mut child = node.first_child;
-        while let Some(current) = child {
-            let next = self.get(current).and_then(|node| node.next);
-            self.collect_focusable(current, out);
-            child = next;
-        }
+        self.for_each_logical_child(id, |child| self.collect_focusable(child, out));
     }
 
     fn focus_order(&self, id: NodeId) -> Option<i32> {
@@ -2695,5 +2694,34 @@ fn phase_name(phase: Phase) -> &'static str {
         Phase::Cancel => "cancel",
         Phase::Wheel => "wheel",
         Phase::Zoom => "zoom",
+    }
+}
+
+#[cfg(feature = "js")]
+impl Tree {
+    pub(crate) fn interaction_targets(&self) -> super::ops::InteractionTargets {
+        let mut targets = super::ops::InteractionTargets::default();
+        targets.focus = self.focused;
+        for id in self
+            .arena
+            .hover_path
+            .entries()
+            .iter()
+            .map(|entry| entry.id)
+            .chain(self.arena.routes.values().flat_map(|route| {
+                [
+                    route.pressed,
+                    route
+                        .drag
+                        .as_ref()
+                        .and_then(|drag| drag.scroll.or(drag.hit)),
+                ]
+                .into_iter()
+                .flatten()
+            }))
+        {
+            targets.push(id);
+        }
+        targets
     }
 }

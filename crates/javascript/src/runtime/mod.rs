@@ -1,7 +1,7 @@
 //! Owner-thread execution and the runtime's owned host boundary.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -14,6 +14,7 @@ use crate::host::{
 };
 use rquickjs::promise::PromiseState;
 use rquickjs::{Ctx, Exception, Object, Persistent};
+use rustc_hash::FxHashMap;
 
 use crate::runtime::resources::{Inbox, Kind, Resource, Resources, failure, next_id};
 use modules::ModuleTable;
@@ -167,7 +168,7 @@ struct State {
     limits: RuntimeLimits,
     drive_policy: DrivePolicy,
     modules: Rc<ModuleTable>,
-    tickets: RefCell<HashMap<u64, TrackedModule>>,
+    tickets: RefCell<FxHashMap<u64, TrackedModule>>,
     listeners: RefCell<Vec<(String, String, Saved)>>,
     ticket_peak: Cell<usize>,
     listener_peak: Cell<usize>,
@@ -1054,9 +1055,16 @@ impl BoundRuntime {
 
 impl ModuleRuntime for BoundRuntime {
     fn enter<'a>(&'a self, ctx: &Ctx<'_>) -> Option<quickjs::Active<'a>> {
+        let state = self.state()?;
+        if state.vm.is_active() {
+            assert!(
+                state.vm.owns(ctx),
+                "native callback belongs to another runtime"
+            );
+            return None;
+        }
         // SAFETY: the binder keeps this guard within the native callback that locked the runtime.
-        self.state()
-            .map(|state| unsafe { state.vm.enter_callback(ctx) })
+        Some(unsafe { state.vm.enter_callback(ctx) })
     }
 
     fn before(&self, ctx: &Ctx<'_>, removing_listener: bool) -> rquickjs::Result<()> {

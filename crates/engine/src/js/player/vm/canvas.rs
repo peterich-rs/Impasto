@@ -23,8 +23,8 @@ use crate::scene::{CanvasComposite, CanvasOp};
 use crate::tree::NodeId;
 
 use super::super::frame::elapsed_ms;
-use super::super::mutation;
 use super::{Host, Inner, exception_text, host_from_ctx, type_error};
+use crate::tree::ops::Op;
 use javascript::runtime::extension::reactive;
 
 const PATH_NEW: usize = 256;
@@ -488,13 +488,10 @@ fn clear_picture(host: &Host, node: u64) {
     if node == 0 {
         return;
     }
-    let _ = mutation::mutate(
-        host,
-        mutation::Mutation::SetCanvas {
-            id: NodeId::from_raw(node),
-            list: None,
-        },
-    );
+    host.enqueue(Op::SetCanvas {
+        id: NodeId::from_raw(node),
+        list: None,
+    });
 }
 
 fn release_binding(host: &Host, index: u32, generation: u32) {
@@ -725,11 +722,11 @@ fn commit(host: &Host, index: u32, generation: u32) {
     match prepared {
         Ok(list) => {
             let (ops, segments) = tally(&list);
-            let mutation = mutation::Mutation::SetCanvas {
+            host.enqueue(Op::SetCanvas {
                 id: NodeId::from_raw(node),
                 list: Some(list),
-            };
-            match mutation::mutate(host, mutation) {
+            });
+            match host.commit_pending() {
                 Ok(_) => {
                     note_redraw(host, ops, segments);
                     let height = {
@@ -948,7 +945,11 @@ pub(in crate::js::player) fn compositor_observer(
 
 /// Run invalidated screen canvases. A paused or closed session does not paint.
 pub(in crate::js::player) fn paint(host: &Host) -> CanvasStats {
-    if host.paused.get() || host.inner().paused.get() || host.inner().canvas.borrow().closed {
+    if host.paused.get()
+        || host.inner().paused.get()
+        || host.inner().canvas.borrow().closed
+        || host.commit_pending().is_err()
+    {
         return CanvasStats::default();
     }
     let _turn = host.budget("canvas", 0);
@@ -958,6 +959,7 @@ pub(in crate::js::player) fn paint(host: &Host) -> CanvasStats {
         session.stats = CanvasStats::default();
         session.blocked = false;
     }
+    host.enter_script();
     host.with(|ctx| {
         let _ = reactive::take_paint_blocked(&ctx);
         sync_revisions(host, &ctx);
@@ -966,6 +968,7 @@ pub(in crate::js::player) fn paint(host: &Host) -> CanvasStats {
             host.report("canvas");
         }
     });
+    let _ = host.leave_script();
     finish_turn(host)
 }
 
@@ -1160,8 +1163,12 @@ fn invoke_error(
 }
 
 pub(super) fn side_effect(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    if !reactive::is_painting(ctx)? {
+        return Ok(());
+    }
     let host = host_from_ctx(ctx)?;
-    check_side_effect(&host, ctx)
+    host.inner().canvas.borrow_mut().blocked = true;
+    Err(raise(ctx, &side_effect_error()))
 }
 
 pub(super) fn check_side_effect(host: &Host, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
@@ -2753,6 +2760,7 @@ impl Controller {
         let Some(node) = node else {
             return Ok(Value::new_null(ctx.clone()));
         };
+        super::bindings::commit_read(&host, &ctx)?;
         let local = host.inner().tree.borrow().canvas_local(
             NodeId::from_raw(node),
             narrow_f32(x),

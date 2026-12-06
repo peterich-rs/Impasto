@@ -65,6 +65,35 @@ gallery-dist:
 host: gallery-dist
     cargo run --manifest-path "{{root}}/Cargo.toml" -p embedder-macos -- --title "Impasto Gallery" --js "{{root}}/examples/gallery-solid/dist/quotes.js" "{{logo}}"
 
+# Build and run the unified Impasto Showcase app and tests.
+showcase-dist:
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/showcase" pack src/main.tsx dist/showcase.js
+
+showcase: showcase-dist
+    cargo run --manifest-path "{{root}}/Cargo.toml" -p embedder-macos -- --title "Impasto Showcase" --width 1120 --height 760 --js "{{root}}/examples/showcase/dist/showcase.js" "{{root}}/examples/showcase/assets"
+
+showcase-test:
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/showcase" sync --platform macos
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/showcase" analyze --platform macos --deny-warnings
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/showcase" test
+
+# Unified benchmark suite and release microbenchmarks.
+bench-test:
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/bench" sync --platform macos
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/bench" analyze --platform macos --deny-warnings
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/bench" test
+
+bench-rust:
+    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p engine --features js --test bench -- --ignored --nocapture --test-threads=1
+    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p engine --lib bench_list_rebuild_offsets -- --ignored --nocapture
+    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p reactive bench_reactive_updates -- --ignored --nocapture
+    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p style --test bench -- --ignored --nocapture
+    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p style --lib bench_gradient_oklab -- --ignored --nocapture
+
+[positional-arguments]
+bench-jank *args:
+    python3 "{{root}}/examples/bench/jank/jank.py" "$@"
+
 # Check the standalone macOS DevTools client, navigation, and generated native bindings.
 devtools-desktop:
     #!/usr/bin/env bash

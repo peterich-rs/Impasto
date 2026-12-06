@@ -26,6 +26,33 @@ pub(in crate::js::player::vm) fn populate_public<'js>(
             api.set(name, debug(ctx)?)?;
             continue;
         }
+        if name == "mount" {
+            api.set(name, new_cfunc(ctx, mount_entry, c"mount", 1)?)?;
+            continue;
+        }
+        if let Some(index) = PRIMITIVES
+            .iter()
+            .position(|&(primitive, _)| primitive == name)
+        {
+            let context = raw::Context::from_ctx(ctx);
+            let index = c_int::try_from(index).map_err(|_| rquickjs::Error::Allocation)?;
+            let raw = context.function(primitive, index, &mut [])?;
+            let function = Function::from_value(context.wrap(ctx, raw.raw()))?;
+            function.set_name(name)?;
+            api.set(name, function)?;
+            continue;
+        }
+        let direct = match name {
+            "List" => Some(new_cfunc(ctx, rt_list, c"List", 1)?),
+            "focused" => Some(new_cfunc(ctx, focused, c"focused", 0)?),
+            "dismissKeyboard" => Some(new_cfunc(ctx, dismiss_keyboard, c"dismissKeyboard", 0)?),
+            "split" => Some(new_cfunc(ctx, split, c"split", 1)?),
+            _ => None,
+        };
+        if let Some(function) = direct {
+            api.set(name, function)?;
+            continue;
+        }
         let function = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
             let host = host_from_ctx(&ctx)?;
             host.with_current(&ctx, || {
@@ -39,43 +66,152 @@ pub(in crate::js::player::vm) fn populate_public<'js>(
     Ok(())
 }
 
-fn call<'js>(
-    host: &Host,
-    ctx: &Ctx<'js>,
-    name: &'static str,
-    args: &[Value<'js>],
-) -> rquickjs::Result<Value<'js>> {
-    let arg = |i| value(ctx, args, i);
-    let undefined = || Value::new_undefined(ctx.clone());
-    if name.as_bytes()[0].is_ascii_uppercase() && name != "List" {
-        let tag = Tag::parse(&name.to_ascii_lowercase())
-            .ok_or_else(|| type_error(ctx, "unknown host primitive"))?;
-        let node = create(host, ctx, tag, String::new())?;
-        if let Some(props) = arg(0).into_object() {
-            runtime(
-                host,
-                ctx,
-                "spread",
-                &[node.clone(), props.clone().into_value(), true.into_js(ctx)?],
-            )?;
-            if props.contains_key("children")? {
-                let read = bound(host, ctx, props, |ctx, This(props), _| {
-                    Object::from_js(&ctx, props)?.get("children")
-                })?;
-                insert(host, ctx, node.clone(), read.into_value(), undefined())?;
+unsafe extern "C" fn mount_entry(
+    cx: *mut qjs::JSContext,
+    _this: qjs::JSValue,
+    argc: c_int,
+    argv: *mut qjs::JSValue,
+) -> qjs::JSValue {
+    // SAFETY: the native call frame lends the context and its arguments.
+    unsafe {
+        raw::enter(cx, argc, argv, |frame| {
+            if !frame.context.is_function(frame.arg(0)) {
+                return Err(frame.context.type_error("mount requires a function"));
             }
-        }
-        return Ok(node);
+            mount_raw(frame.host, frame.context, &frame.renderer, frame.arg(0))
+        })
     }
-    match name {
-        "List" => list(host, ctx, arg(0)),
-        "mount" => mount(host, ctx, Function::from_value(arg(0))?),
-        "split" => {
-            let source = Object::from_js(ctx, arg(0))?;
-            let read = cached_function(
-                ctx,
-                &host.dom.split,
-                r#"(source, groups) => {
+}
+
+const PRIMITIVES: &[(&str, Tag)] = &[
+    ("View", Tag::View),
+    ("Stack", Tag::Stack),
+    ("Text", Tag::Text),
+    ("Scroll", Tag::Scroll),
+    ("Image", Tag::Image),
+    ("Overlay", Tag::Overlay),
+    ("Input", Tag::Input),
+    ("Canvas", Tag::Canvas),
+    ("ShaderEffect", Tag::ShaderEffect),
+    ("PlatformView", Tag::PlatformView),
+];
+
+unsafe extern "C" fn primitive(
+    cx: *mut qjs::JSContext,
+    _this: qjs::JSValue,
+    argc: c_int,
+    argv: *mut qjs::JSValue,
+    magic: c_int,
+    _captures: *mut qjs::JSValue,
+) -> qjs::JSValue {
+    // SAFETY: QuickJS lends its frame and props while the native component runs.
+    unsafe {
+        raw::enter(cx, argc, argv, |frame| {
+            let &(_, tag) = PRIMITIVES
+                .get(magic as usize)
+                .ok_or(rquickjs::Error::Unknown)?;
+            let context = frame.context;
+            let node = context.owned(create_element(frame.host, context, tag)?)?;
+            let props = frame.arg(0);
+            if qjs::JS_IsObject(props) {
+                let _spread = context.owned(spread::create(
+                    frame.host,
+                    context,
+                    &frame.renderer,
+                    [
+                        node.raw(),
+                        props,
+                        qjs::JS_MKVAL(qjs::JS_TAG_BOOL, 1),
+                        qjs::JS_UNDEFINED,
+                    ],
+                )?)?;
+                if context.has(props, frame.host.dom.fixed_atom("children"))? {
+                    let read = context.function(spread::read_children, 0, &mut [props])?;
+                    insert_raw(
+                        frame.host,
+                        context,
+                        &frame.renderer,
+                        node.raw(),
+                        read.raw(),
+                        qjs::JS_UNDEFINED,
+                    )?;
+                }
+            }
+            Ok(node.take())
+        })
+    }
+}
+
+unsafe extern "C" fn focused(
+    cx: *mut qjs::JSContext,
+    _this: qjs::JSValue,
+    argc: c_int,
+    argv: *mut qjs::JSValue,
+) -> qjs::JSValue {
+    // SAFETY: QuickJS lends the active context and argument array.
+    unsafe {
+        raw::enter_query(cx, argc, argv, |frame| {
+            frame
+                .host
+                .commit_pending()
+                .map_err(|e| frame.context.type_error(&e.to_string()))?;
+            let focused = frame.host.inner().tree.borrow().focused();
+            Ok(focused.map_or(qjs::JS_NULL, |id| {
+                node::lookup_raw(frame.host, frame.context, id)
+            }))
+        })
+    }
+}
+
+unsafe extern "C" fn dismiss_keyboard(
+    cx: *mut qjs::JSContext,
+    _this: qjs::JSValue,
+    argc: c_int,
+    argv: *mut qjs::JSValue,
+) -> qjs::JSValue {
+    // SAFETY: QuickJS lends the active context and argument array.
+    unsafe {
+        raw::enter(cx, argc, argv, |frame| {
+            bridge::hide_ime(frame.host.inner());
+            Ok(qjs::JS_UNDEFINED)
+        })
+    }
+}
+
+unsafe extern "C" fn split(
+    cx: *mut qjs::JSContext,
+    _this: qjs::JSValue,
+    argc: c_int,
+    argv: *mut qjs::JSValue,
+) -> qjs::JSValue {
+    // SAFETY: QuickJS lends the active context and all group arguments.
+    unsafe {
+        raw::enter(cx, argc, argv, |frame| {
+            let context = frame.context;
+            let source = frame.arg(0);
+            if !qjs::JS_IsObject(source) {
+                return Err(context.type_error("split expects a props object"));
+            }
+            let groups = context.array()?;
+            for (index, &group) in frame.args().iter().skip(1).enumerate() {
+                let index = u32::try_from(index).map_err(|_| rquickjs::Error::Allocation)?;
+                context.define_index(groups.raw(), index, group)?;
+            }
+            context.local(|ctx| {
+                let read = cached_function(ctx, &frame.host.dom.split, SPLIT_FACTORY)?;
+                context
+                    .call(
+                        read.as_raw(),
+                        qjs::JS_UNDEFINED,
+                        &mut [source, groups.raw()],
+                    )
+                    .map(raw::Owned::take)
+            })
+        })
+    }
+}
+
+const SPLIT_FACTORY: &str = r#"(source, groups) => {
               const result = groups.map(() => ({}));
               result.push({});
               const used = new Set();
@@ -91,21 +227,17 @@ fn call<'js>(
                 });
               }
               return result;
-            }"#,
-            )?;
-            read.call((source, args.iter().skip(1).cloned().collect::<Vec<_>>()))
-        }
-        "focused" => {
-            let focused = host.inner().tree.borrow().focused();
-            focused.map_or_else(
-                || Ok(Value::new_null(ctx.clone())),
-                |id| lookup(host, ctx, id),
-            )
-        }
-        "dismissKeyboard" => {
-            bridge::hide_ime(host.inner());
-            Ok(undefined())
-        }
+            }"#;
+
+fn call<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    name: &'static str,
+    args: &[Value<'js>],
+) -> rquickjs::Result<Value<'js>> {
+    let arg = |i| value(ctx, args, i);
+    let undefined = || Value::new_undefined(ctx.clone());
+    match name {
         "setTheme" => {
             let theme = Object::from_js(ctx, arg(0))?;
             let mut tokens = style::theme_vars::tokens_of(None)
@@ -132,7 +264,9 @@ fn call<'js>(
                     tokens.set_color(&key, AdaptiveColor::new(color("light")?, color("dark")?));
                 }
             }
-            host.inner().tree.borrow_mut().set_theme_tokens(&tokens);
+            host.enqueue(Op::SetTheme {
+                tokens: Arc::new(tokens.clone()),
+            });
             *host.dom.tokens.borrow_mut() = tokens;
             host.refresh_native_signals(ctx)?;
             Ok(undefined())
@@ -144,7 +278,7 @@ fn call<'js>(
                 _ => return Err(type_error(ctx, "expected light or dark")),
             };
             host.dom.dark.set(Some(dark));
-            host.inner().tree.borrow_mut().set_dark(dark);
+            host.enqueue(Op::SetDark { dark });
             host.refresh_native_signals(ctx)?;
             Ok(undefined())
         }
@@ -187,10 +321,7 @@ fn call<'js>(
         }
         "stopAnimation" => {
             let raw = bindings::handle(ctx, args, 0)?;
-            host.inner()
-                .tree
-                .borrow_mut()
-                .cancel_motion(crate::scene::CompositorTrackId(raw));
+            host.enqueue(Op::StopAnimation(crate::scene::CompositorTrackId(raw)));
             Ok(undefined())
         }
         "registerShaderProgram" => {
@@ -211,40 +342,30 @@ fn call<'js>(
                 .ok_or_else(|| type_error(ctx, "mount the UI before registering a top layer"))?
                 .restore(ctx)?;
             if let Some(layer) = arg(0).as_function().cloned() {
-                let range = child_range(ctx, host_root, Value::new_undefined(ctx.clone()))?;
-                let owner = Cell::new(None);
-                let result = reactive::with_root(ctx, || -> rquickjs::Result<()> {
-                    owner.set(reactive::owner_handle(ctx)?);
-                    let view: Value = reactive::untracked(ctx, || layer.call(()))??;
-                    insert_source(host, ctx, &range, view, 0)?;
-                    Ok(())
-                })
-                .and_then(|(_, result)| result);
-                let owner = owner
-                    .get()
-                    .ok_or_else(|| type_error(ctx, "top layer has no owner"))?;
-                if let Err(error) = result {
-                    return dispose_after_error(ctx, owner, error);
+                let context = raw::Context::from_ctx(ctx);
+                // SAFETY: the primary context and arguments remain live through mount and cleanup registration.
+                let dispose = unsafe {
+                    reactive::with_raw_renderer(context.cx, |renderer| {
+                        let dispose = context.owned(mount_range(
+                            host,
+                            context,
+                            &renderer,
+                            host_root.as_raw(),
+                            qjs::JS_UNDEFINED,
+                            layer.as_raw(),
+                        )?)?;
+                        if renderer.owner_handle().is_some() {
+                            renderer.on_cleanup(dispose.raw());
+                        }
+                        Ok::<_, rquickjs::Error>(Value::from_raw(ctx.clone(), dispose.take()))
+                    })
                 }
-                let dispose = dispose_root(host, ctx, range, owner)?;
-                host.roots.borrow_mut().push(owner);
-                if reactive::owner_handle(ctx)?.is_some() {
-                    reactive::on_cleanup(ctx, &dispose)?;
-                }
-                Ok(dispose.into_value())
+                .ok_or(rquickjs::Error::Unknown)??;
+                Ok(dispose)
             } else {
                 let id = id(host, ctx, &arg(0))?;
                 let node = lookup(host, ctx, id)?;
-                let next = Array::new(ctx.clone())?;
-                next.set(0, node)?;
-                reconcile(
-                    host,
-                    ctx,
-                    &host_root,
-                    &Array::new(ctx.clone())?,
-                    &next,
-                    None,
-                )?;
+                reconcile(host, ctx, &host_root, &[], &[node], None)?;
                 let dispose = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
                     let host = host_from_ctx(&ctx)?;
                     detach_overlay(&host, &ctx, id)
@@ -431,12 +552,10 @@ impl Host {
         ctx: &Ctx<'_>,
     ) -> rquickjs::Result<()> {
         let signals = self.dom.signals.borrow().clone();
-        reactive::batch(ctx, || {
-            for (name, saved) in signals {
-                reactive::write(ctx, &saved.restore(ctx)?, &read_signal(self, ctx, &name)?)?;
-            }
-            Ok::<_, rquickjs::Error>(())
-        })?
+        for (name, saved) in signals {
+            reactive::write(ctx, &saved.restore(ctx)?, &read_signal(self, ctx, &name)?)?;
+        }
+        Ok(())
     }
 }
 
@@ -466,6 +585,7 @@ fn debug<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
                     }
                     if name == "nodeDetail" {
                         let node = bindings::node_id(&ctx, &args, 0)?;
+                        commit_read(&host, &ctx)?;
                         let tree = host.inner().tree.borrow();
                         return tree.debug_inspector_node(node).into_js(&ctx);
                     }

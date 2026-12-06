@@ -152,10 +152,8 @@ impl Tree {
         };
         let sid = node.id;
         out.push(node);
-        let mut child = self.semantics_first_child(id, rect);
-        while let Some(id) = child {
-            child = self.get(id).and_then(|node| node.next);
-            self.walk_semantics(id, Some(sid), next, out);
+        if self.semantics_first_child(id, rect).is_some() {
+            self.for_each_logical_child(id, |id| self.walk_semantics(id, Some(sid), next, out));
         }
     }
 
@@ -294,11 +292,7 @@ impl Tree {
                 }
                 return;
             }
-            let mut child = node.first_child;
-            while let Some(id) = child {
-                append(tree, id, output);
-                child = tree.get(id).and_then(|node| node.next);
-            }
+            tree.for_each_logical_child(id, |id| append(tree, id, output));
         }
         let mut output = String::new();
         append(self, id, &mut output);
@@ -364,6 +358,29 @@ impl Tree {
             self.mark_semantics_text(id);
         }
         Ok(())
+    }
+
+    /// Updates `label` in place when semantics metadata is already attached.
+    /// Returns `Ok(true)` if updated in place, or `Ok(false)` if full initialization is needed.
+    #[cfg(feature = "js")]
+    pub(crate) fn update_semantics_label(
+        &mut self,
+        id: NodeId,
+        label: Option<String>,
+    ) -> Result<bool, crate::Error> {
+        let Some(hint) = self
+            .node_mut(id)?
+            .behavior
+            .as_mut()
+            .and_then(|behavior| behavior.semantics.as_mut())
+        else {
+            return Ok(false);
+        };
+        if hint.label != label {
+            hint.label = label;
+            self.mark_semantics_text(id);
+        }
+        Ok(true)
     }
 
     pub(super) fn mark_semantics_chain(&mut self, id: NodeId) {
@@ -635,10 +652,10 @@ impl Tree {
             self.write_semantics(next, ops);
         }
         order.push(sid);
-        let mut child = self.semantics_first_child(id, rect);
-        while let Some(id) = child {
-            child = self.get(id).and_then(|node| node.next);
-            self.collect_semantics(id, Some(sid), geometry, rebuild, order, ops);
+        if self.semantics_first_child(id, rect).is_some() {
+            self.for_each_logical_child_mut(id, |tree, id| {
+                tree.collect_semantics(id, Some(sid), geometry, rebuild, order, ops);
+            });
         }
     }
 
@@ -691,17 +708,17 @@ impl Tree {
         let Some(cached) = self.semantics_cache.get(&SemanticsId::from_node(id)) else {
             return true;
         };
-        let mut child = self.semantics_first_child(id, rect);
+        let child = self.semantics_first_child(id, rect);
         if child != self.semantics_first_child(id, cached.node.rect) {
             return true;
         }
-        while let Some(id) = child {
-            if self.semantics_membership_changed(id, next) {
-                return true;
-            }
-            child = self.get(id).and_then(|node| node.next);
+        let mut changed = false;
+        if child.is_some() {
+            self.for_each_logical_child(id, |id| {
+                changed |= !changed && self.semantics_membership_changed(id, next)
+            });
         }
-        false
+        changed
     }
 
     fn refresh_semantics_geometry(
@@ -715,10 +732,10 @@ impl Tree {
             && let Some(cached) = self.semantics_cache.get(&sid)
         {
             self.refresh_cached_geometry(id, sid, rect, cached.node.parent, ops);
-            let mut child = self.semantics_first_child(id, rect);
-            while let Some(id) = child {
-                child = self.get(id).and_then(|node| node.next);
-                self.refresh_semantics_geometry(id, next, ops);
+            if self.semantics_first_child(id, rect).is_some() {
+                self.for_each_logical_child_mut(id, |tree, id| {
+                    tree.refresh_semantics_geometry(id, next, ops)
+                });
             }
         }
     }

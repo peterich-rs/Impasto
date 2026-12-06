@@ -146,7 +146,7 @@ function start(state, natives) {
       }
       state = next;
       try {
-        batch(() => {
+        flush(() => {
           for (const [record, change] of staged.signals) {
             record.write(change.implementation);
           }

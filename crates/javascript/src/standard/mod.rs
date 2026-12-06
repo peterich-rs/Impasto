@@ -3,8 +3,12 @@
 //! Animation frames stay in the UI adapter. This module does not know about a
 //! session or a canvas.
 
-use rquickjs::function::Rest;
-use rquickjs::{Ctx, FromJs, Function, Object, Value};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use rquickjs::class::Trace;
+use rquickjs::function::{Args, Rest};
+use rquickjs::{Class, Ctx, FromJs, Function, JsLifetime, Object, Value};
 
 use crate::runtime::quickjs::{Saved, Timer};
 use crate::runtime::scheduler::Scheduler;
@@ -68,15 +72,24 @@ pub fn install_performance<'js>(
     install_user_timing(ctx, now, None)
 }
 
-pub(crate) fn install_user_timing<'js>(
+#[derive(Trace, JsLifetime)]
+#[rquickjs::class]
+struct PerformanceState {}
+
+fn ensure_performance<'js>(
     ctx: &Ctx<'js>,
-    now: impl Fn() -> f64 + 'static,
-    hook: Option<crate::runtime::UserTimingHook>,
-) -> rquickjs::Result<()> {
+    pending: &Rc<RefCell<Option<crate::runtime::UserTimingHook>>>,
+    epoch: Option<std::time::Instant>,
+) -> rquickjs::Result<Object<'js>> {
+    let state = Class::<PerformanceState>::prototype(ctx)?.ok_or(rquickjs::Error::Unknown)?;
+    if let Some(real) = state.get::<_, Option<Object>>("impl")? {
+        return Ok(real);
+    }
     let install: Function = ctx.eval(include_str!("performance.js"))?;
-    let now = Function::new(ctx.clone(), now)?;
+    let now: Function = state.get("now")?;
+    let hook = pending.borrow_mut().take();
     let (clock, notify) = if let Some(hook) = hook {
-        let epoch = std::time::Instant::now();
+        let epoch = epoch.unwrap_or_else(std::time::Instant::now);
         let clock = Function::new(ctx.clone(), move || epoch.elapsed().as_secs_f64() * 1_000.0)?;
         let notify = Function::new(
             ctx.clone(),
@@ -109,7 +122,48 @@ pub(crate) fn install_user_timing<'js>(
     } else {
         (None, None)
     };
-    let performance: Object = install.call((now, clock, notify))?;
+    let real: Object = install.call((now, clock, notify))?;
+    state.set("impl", real.clone())?;
+    Ok(real)
+}
+
+pub(crate) fn install_user_timing<'js>(
+    ctx: &Ctx<'js>,
+    now: impl Fn() -> f64 + 'static,
+    hook: Option<crate::runtime::UserTimingHook>,
+) -> rquickjs::Result<()> {
+    let now = Function::new(ctx.clone(), now)?;
+    let performance = Object::new(ctx.clone())?;
+    performance.set("now", now.clone())?;
+    let state = Class::<PerformanceState>::prototype(ctx)?.ok_or(rquickjs::Error::Unknown)?;
+    state.set_prototype(None)?;
+    state.set("now", now)?;
+    let epoch = hook.as_ref().map(|_| std::time::Instant::now());
+    let pending = Rc::new(RefCell::new(hook));
+    for method in [
+        "mark",
+        "measure",
+        "getEntries",
+        "getEntriesByName",
+        "getEntriesByType",
+        "clearMarks",
+        "clearMeasures",
+    ] {
+        let pending = Rc::clone(&pending);
+        let wrapper = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+                let real = ensure_performance(&ctx, &pending, epoch)?;
+                let func: Function = real.get(method)?;
+                let mut call_args = Args::new(ctx, args.0.len());
+                call_args.this(real)?;
+                call_args.push_args(args.0)?;
+                func.call_arg(call_args)
+            },
+        )?
+        .with_name(method)?;
+        performance.set(method, wrapper)?;
+    }
     ctx.globals().set("performance", performance)
 }
 

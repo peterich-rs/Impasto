@@ -1376,10 +1376,31 @@ fn tab_focus_ime_lookup_is_bounded() {
     app.input(session::InputEvent::Key(session::KeyPress::new(
         session::Key::Tab,
     )));
-    let error = app.take_script_error().expect("Tab reports a script fault");
+    assert_eq!(app.take_script_error(), None);
+    assert!(matches!(app.take_ime(), Some(session::ImeUpdate::Show(_))));
+
+    let bounded_source = tsx(r#"
+        import { Input, View, mount } from "impasto";
+        mount(() => <View><Input style={{ width: 120, height: 32 }} onFocus={() => { for (;;) {} }} /></View>);
+    "#);
+    let mut bounded_app = super::JsSession::open(
+        &bounded_source,
+        "focus-listener-budget.js",
+        crate::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount");
+    bounded_app.metrics(&metrics());
+    pump_first(&mut bounded_app);
+    bounded_app.input(session::InputEvent::Key(session::KeyPress::new(
+        session::Key::Tab,
+    )));
+    let faults = bounded_app.take_faults();
     assert!(
-        error.contains("interrupted") && error.contains("(focusChange)"),
-        "{error}"
+        faults
+            .iter()
+            .any(|fault| fault.source == "listener" && fault.message.contains("interrupted")),
+        "{faults:?}"
     );
 }
 
@@ -1417,7 +1438,7 @@ fn a_caught_oom_halts_the_ui_session() {
 #[test]
 fn collecting_gives_back_the_graph_slots_of_a_tree_that_is_gone() {
     let source = tsx(r#"
-        import { computed, View, Text, signal, mount } from "impasto";
+        import { computed, View, Text, flush, signal, mount } from "impasto";
         const show = signal(false);
         function Many() {
             const memos = [];
@@ -1425,8 +1446,8 @@ fn collecting_gives_back_the_graph_slots_of_a_tree_that_is_gone() {
             return <Text>{memos[0]()}</Text>;
         }
         mount(() => <View><If when={show()}><Many/></If></View>);
-        globalThis.show = () => show.set(true);
-        globalThis.hide = () => show.set(false);
+        globalThis.show = () => flush(() => show.set(true));
+        globalThis.hide = () => flush(() => show.set(false));
     "#);
     let mut app = super::JsSession::open(
         &source,
@@ -1790,7 +1811,7 @@ fn native_error_boundary_handles_render_failures_but_interrupts_escape() {
 #[test]
 fn collection_retires_a_detached_node_with_a_self_referencing_handler() {
     let source = tsx(r#"
-        import { View, Text, signal, mount, debug } from "impasto";
+        import { View, Text, flush, signal, mount, debug } from "impasto";
         const show = signal(true);
         function Cycle() {
             let self;
@@ -1799,7 +1820,7 @@ fn collection_retires_a_detached_node_with_a_self_referencing_handler() {
             </View>;
         }
         mount(() => <View><If when={show()}><Cycle /></If></View>);
-        globalThis.hide = () => show.set(false);
+        globalThis.hide = () => flush(() => show.set(false));
         globalThis.cycleVisible = () => debug.snapshot().includes("cycle-row");
     "#);
     let mut app = super::JsSession::open(
@@ -2148,13 +2169,14 @@ fn nested_text_inherits_and_overrides_tailwind_classes() {
     let source = tsx(r#"
         import { Text, View, mount, signal } from "impasto";
         const under = signal(true);
+        const word = signal("inh");
         mount(() => <View>
             <Text class="text-[#112233]">
-                <Text class="font-bold">inh</Text>
+                <Text class="font-bold">{word()}</Text>
                 <Text class="font-bold text-[#445566]" classList={{ underline: under() }}>bold</Text>
             </Text>
         </View>);
-        globalThis.setUnder = value => under.set(value);
+        globalThis.setUnder = value => { under.set(value); word.set("changed"); };
     "#);
     let mut app = super::JsSession::open(
         &source,
@@ -2181,6 +2203,8 @@ fn nested_text_inherits_and_overrides_tailwind_classes() {
     let spans = app.test_text_spans();
     assert_eq!(spans.len(), 2, "{spans:?}");
     assert!(!spans[1].underline, "{spans:?}");
+    assert_eq!(spans[0].utf8, "changed");
+    assert_eq!(spans[0].color, [0x11, 0x22, 0x33, 0xff]);
     assert!(app.take_faults().is_empty());
 }
 
@@ -2265,5 +2289,434 @@ fn canvas_spread_keeps_picture_across_unrelated_style_updates() {
     assert!(app.take_faults().is_empty());
 }
 
+#[test]
+fn idle_gc_needed_tracks_structural_mutations_not_text_updates() {
+    let source = tsx(r##"
+        import { Text, View, mount, signal } from "impasto";
+        const count = signal(0);
+        const show = signal(false);
+        mount(() => (
+            <View>
+                <Text>{`count ${count()}`}</Text>
+                <If when={show()}>
+                    <View />
+                </If>
+            </View>
+        ));
+        globalThis.inc = () => count.set(count() + 1);
+        globalThis.setShow = value => show.set(value);
+    "##);
+    let mut app = super::JsSession::open(
+        &source,
+        "idle-gc-dirty.js",
+        crate::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount idle gc test");
+    app.metrics(&metrics());
+    pump_first(&mut app);
+    assert!(
+        app.idle_gc_needed(),
+        "initial mount should mark structural change"
+    );
+
+    app.run_idle_gc();
+    assert!(!app.idle_gc_needed(), "run_idle_gc should clear dirty flag");
+
+    app.test_eval("inc()").expect("update text signal");
+    app.frame(session::FrameTime::at(32.0));
+    assert!(
+        !app.idle_gc_needed(),
+        "plain text signal update must not re-arm idle GC"
+    );
+
+    app.test_eval("setShow(true)").expect("mount dynamic child");
+    app.frame(session::FrameTime::at(48.0));
+    assert!(
+        app.idle_gc_needed(),
+        "mounting a dynamic child must mark idle GC needed"
+    );
+    app.run_idle_gc();
+    assert!(!app.idle_gc_needed());
+
+    app.test_eval("setShow(false)")
+        .expect("unmount dynamic child");
+    app.frame(session::FrameTime::at(64.0));
+    assert!(
+        app.idle_gc_needed(),
+        "unmounting a dynamic child must mark idle GC needed"
+    );
+    app.run_idle_gc();
+    assert!(!app.idle_gc_needed());
+    assert!(app.take_faults().is_empty());
+}
+
 #[path = "tests_regressions.rs"]
 mod regressions;
+
+#[test]
+fn scene_writes_replay_once_per_phase_and_at_sync_reads() {
+    let source = tsx(r#"
+        import { View, Text, mount } from "impasto";
+        import { append, prop } from "impasto:rt";
+        let root;
+        mount(() => <View ref={node => { root = node; }}>
+            <Text>mounted</Text><View style={{ width: 15, height: 20 }}/>
+        </View>);
+        globalThis.writes = () => {
+            const child = View({ style: { width: 20, height: 10 } });
+            append(root, child);
+            prop(child, "style", { width: 51, height: 13 });
+            if (child.rect().width !== 51) throw Error("geometry read missed the buffered style");
+            prop(child, "style", { width: 71, height: 19 });
+            if (child.rect().width !== 71) throw Error("second geometry read missed the buffered style");
+            prop(child, "testID", "committed at exit");
+        };
+        globalThis.fail = () => {
+            prop(root, "style", { width: 47 });
+            throw Error("recoverable");
+        };
+        globalThis.afterError = () => {
+            if (root.rect().width !== 47) throw Error("accepted write was lost with the exception");
+        };
+        "#);
+    let mut app = super::JsSession::open(
+        &source,
+        "batch.js",
+        crate::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount plain scene");
+    app.metrics(&metrics());
+    assert_eq!(app.test_replay_batches(), 1);
+    app.test_eval("writes()").expect("read three scene batches");
+    assert_eq!(app.test_replay_batches(), 4);
+    assert!(app.test_eval("fail()").unwrap_err().contains("recoverable"));
+    assert_eq!(app.test_replay_batches(), 5);
+    app.test_eval("afterError()").expect("read accepted prefix");
+    assert_eq!(app.test_replay_batches(), 5);
+    app.test_verify_topology();
+}
+
+#[test]
+fn list_synchronous_geometry_reads_relayout_only_the_mutated_cell() {
+    let source = tsx(r#"
+        import { List, Text, View, mount } from "impasto";
+        import { prop } from "impasto:rt";
+        let first;
+        let second;
+        mount(() => <List
+            style={{ width: 140, height: 90 }}
+            items={[0, 1]}
+            estimatedItemHeight={20}
+            renderItem={item => <View ref={node => {
+                if (item() === 0) first = node;
+                else second = node;
+            }} style={{ height: 20 }}><Text>{item()}</Text></View>}
+        />);
+        globalThis.resize = () => {
+            const before = second.sceneRect().y;
+            prop(first, "style", { height: 47 });
+            if (first.rect().height !== 47 || first.sceneRect().height !== 47)
+                throw Error("cell rect was stale");
+            if (second.sceneRect().y !== before + 27)
+                throw Error("second cell did not move with the changed height");
+        };
+    "#);
+    let mut app = super::JsSession::open(
+        &source,
+        "list-geometry.js",
+        crate::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount list");
+    app.metrics(&metrics());
+    pump_first(&mut app);
+    app.test_eval("resize()")
+        .expect("synchronous cell geometry");
+    assert!(app.take_faults().is_empty());
+}
+
+#[test]
+fn list_item_memos_preserve_identity_across_prepend_insert_and_reorder() {
+    let source = tsx(r#"
+        import { List, Text, effect, mount, signal } from "impasto";
+        const a = { id: "a" }, b = { id: "b" }, c = { id: "c" };
+        const items = signal([a, b, c]);
+        const cells = new Map();
+        mount(() => <List style={{ width: 150, height: 140 }}
+            items={items()} key={value => value.id} estimatedItemHeight={20}
+            renderItem={(item, index) => {
+                const current = { item, index, runs: 0 };
+                effect(() => { current.runs++; cells.set(item(), current); });
+                return <Text style={{ height: 20 }}>{item().id}</Text>;
+            }}
+        />);
+        globalThis.change = step => {
+            if (step === 0) {
+                globalThis.original = [a, b, c].map(value => [cells.get(value), cells.get(value).runs]);
+                items.set([{ id: "first" }, a, b, c]);
+            } else if (step === 1) {
+                items.set([items()[0], a, { id: "middle" }, b, c]);
+            } else {
+                items.set([c, a, items()[0], b, items()[2]]);
+            }
+        };
+        globalThis.verify = (x, y, z) => {
+            [a, b, c].forEach((value, i) => {
+                const [cell, runs] = original[i];
+                if (cells.get(value) !== cell || cell.runs !== runs || cell.item() !== value ||
+                    cell.index() !== [x, y, z][i])
+                    throw Error("slot or item identity changed for " + value.id);
+            });
+        };
+    "#);
+    let mut app = super::JsSession::open(
+        &source,
+        "list-identity.js",
+        crate::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount list");
+    app.metrics(&metrics());
+    pump_first(&mut app);
+    for (step, expected) in ["1, 2, 3", "1, 3, 4", "1, 3, 0"].into_iter().enumerate() {
+        app.test_eval(&format!("change({step})"))
+            .expect("update items");
+        app.frame(session::FrameTime::at(
+            f64::from(crate::cast::u32_from_usize(step + 2)) * 16.0,
+        ));
+        app.test_eval(&format!("verify({expected})"))
+            .expect("preserve cell and item identity");
+    }
+    assert!(app.take_faults().is_empty());
+}
+
+#[test]
+fn list_prefetch_publishes_the_recycled_window_in_one_turn() {
+    let source = tsx(r#"
+        import { List, Text, createScrollController, mount } from "impasto";
+        const controller = createScrollController();
+        mount(() => <List style={{ height: 80, width: 160 }}
+            items={Array.from({length: 1000}, (_, i) => i)}
+            estimatedItemHeight={20} overscan={2} controller={controller}
+            renderItem={item => <Text style={{ height: 20 }}>Row {item()}</Text>}
+        />);
+        globalThis.animate = () => controller.scrollTo(0, 1000, true);
+    "#);
+    let mut app = super::JsSession::open(
+        &source,
+        "list-prefetch.js",
+        crate::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount list");
+    app.metrics(&metrics());
+    pump_first(&mut app);
+    app.test_eval("animate()").expect("animate scroll");
+    let started = app.frame(session::FrameTime::at(16.0));
+    let started = started.layers.expect("initial scroll window");
+    let track = started
+        .tracks
+        .iter()
+        .find(|track| track.scroll_window.is_some())
+        .expect("list scroll track");
+    let old_window = track.scroll_window.expect("covered range");
+    let mut crossed = None;
+    for ms in 17..250 {
+        if track.needs_list_prefetch(f64::from(ms), 16.0) {
+            crossed = Some(f64::from(ms) + 16.0);
+            break;
+        }
+    }
+    let output =
+        app.prefetch_compositor_window(session::FrameTime::at(crossed.expect("prefetch edge")));
+    let layers = output.layers.expect("new scene in the first prefetch turn");
+    let next = layers
+        .tracks
+        .iter()
+        .find(|candidate| candidate.id == track.id)
+        .expect("same compositor track");
+    assert_ne!(next.scroll_window, Some(old_window));
+    assert_eq!(app.compositor_eligibility(&layers.tracks), Ok(()));
+}
+
+#[test]
+fn list_end_reached_fires_once_after_refreshing_clears() {
+    let source = tsx(r#"
+        import { List, Text, createScrollController, mount, signal } from "impasto";
+        const controller = createScrollController();
+        const refreshing = signal(true);
+        let reached = 0;
+        mount(() => <List style={{ height: 80, width: 160 }}
+            items={Array.from({length: 60}, (_, i) => i)}
+            estimatedItemHeight={20} overscan={1} controller={controller}
+            refreshing={refreshing()} onEndReached={() => reached++}
+            renderItem={item => <Text style={{ height: 20 }}>Row {item()}</Text>}
+        />);
+        globalThis.bottom = () => controller.scrollTo(0, 1e5);
+        globalThis.ready = () => refreshing.set(false);
+        globalThis.verify = expected => {
+            if (reached !== expected) throw Error("endReached calls: " + reached);
+        };
+    "#);
+    let mut app = super::JsSession::open(
+        &source,
+        "list-end.js",
+        crate::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount list");
+    app.metrics(&metrics());
+    pump_first(&mut app);
+    app.test_eval("bottom()").expect("scroll to the end");
+    app.frame(session::FrameTime::at(16.0));
+    app.test_eval("verify(0); ready()")
+        .expect("blocked during refresh");
+    app.frame(session::FrameTime::at(32.0));
+    app.frame(session::FrameTime::at(48.0));
+    app.test_eval("verify(1)").expect("one settled end event");
+    assert!(app.take_faults().is_empty());
+}
+
+#[test]
+fn auto_batched_signal_writes_flush_in_reactive_phase_not_dispatch_jobs() {
+    let source = tsx(r#"
+        import { Text, effect, mount, signal } from "impasto";
+        const a = signal(0);
+        const b = signal(0);
+        const log = [];
+        mount(() => {
+            effect(() => {
+                log.push(`effect:${a()},${b()}`);
+            });
+            return <Text>{`${a()},${b()}`}</Text>;
+        });
+        globalThis.scheduleMicrotaskWrites = () => {
+            Promise.resolve().then(() => {
+                log.push("microtask:start");
+                a.set(1);
+                a.set(2);
+                b.set(3);
+                log.push("microtask:end");
+            });
+        };
+        globalThis.verifyOrder = expected => {
+            if (log.join("|") !== expected) {
+                throw Error("unexpected order: " + log.join("|"));
+            }
+        };
+    "#);
+    let mut app = super::JsSession::open(
+        &source,
+        "reactive-phase.js",
+        crate::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount");
+    app.metrics(&metrics());
+    assert_eq!(texts(&pump_first(&mut app)), ["0,0"]);
+
+    app.test_eval("scheduleMicrotaskWrites()")
+        .expect("enqueue microtask writes");
+    let frame = app.frame(session::FrameTime::at(16.0));
+    let phases = frame.phases.as_ref().expect("frame phases");
+    assert!(phases.trace.updates >= 1, "expected reactive flush count");
+    assert_eq!(texts(&frame), ["2,3"]);
+    app.test_eval("verifyOrder('effect:0,0|microtask:start|microtask:end|effect:2,3')")
+        .expect("effects flush once in reactive phase after dispatch jobs");
+}
+
+#[test]
+fn pending_reactive_writes_request_frame_and_block_compositor_only() {
+    let source = tsx(r#"
+        import { Text, effect, mount, signal } from "impasto";
+        const count = signal(0);
+        const seen = [];
+        mount(() => {
+            effect(() => seen.push(count()));
+            return <Text>{String(count())}</Text>;
+        });
+        globalThis.bump = () => count.set(count() + 1);
+        globalThis.verify = expected => {
+            if (seen.join(",") !== expected) {
+                throw Error("unexpected effect runs: " + seen.join(","));
+            }
+        };
+    "#);
+    let mut app = super::JsSession::open(
+        &source,
+        "pending-reactive.js",
+        crate::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount");
+    app.metrics(&metrics());
+    assert_eq!(texts(&pump_first(&mut app)), ["0"]);
+    for step in 1..8 {
+        if !app.wants_frame() {
+            break;
+        }
+        app.frame(session::FrameTime::at(f64::from(step) * 16.0));
+    }
+    assert!(!app.wants_frame());
+    assert_eq!(app.compositor_eligibility(&[]), Ok(()));
+
+    app.test_eval("bump(); verify('0');")
+        .expect("write signal without flushing effects");
+    assert_eq!(
+        app.compositor_eligibility(&[]),
+        Err(crate::scene::CompositorBlockReason::PendingUiWork)
+    );
+    assert!(app.wants_frame());
+
+    let frame = app.frame(session::FrameTime::at(128.0));
+    let phases = frame.phases.as_ref().expect("frame phases");
+    assert_eq!(phases.trace.updates, 1);
+    assert_eq!(texts(&frame), ["1"]);
+    app.test_eval("verify('0,1')")
+        .expect("effect ran on host frame");
+}
+
+#[test]
+fn explicit_flush_runs_synchronously_and_returns_callback_value() {
+    let source = tsx(r#"
+        import { Text, computed, effect, flush, mount, signal } from "impasto";
+        const s = signal(1);
+        const doubled = computed(() => s() * 2);
+        const runs = [];
+        mount(() => {
+            effect(() => runs.push(s()));
+            return <Text>{String(s())}</Text>;
+        });
+        globalThis.check = () => {
+            s.set(4);
+            if (s() !== 4 || doubled() !== 8) {
+                throw Error(`stale lazy read: s=${s()} doubled=${doubled()}`);
+            }
+            if (runs.join(",") !== "1") {
+                throw Error(`effect ran before flush: ${runs.join(",")}`);
+            }
+            const empty = flush();
+            if (empty !== undefined || runs.join(",") !== "1,4") {
+                throw Error(`flush() mismatch: ${String(empty)} ${runs.join(",")}`);
+            }
+            const returned = flush(() => {
+                s.set(9);
+                return "ok";
+            });
+            if (returned !== "ok" || runs.join(",") !== "1,4,9") {
+                throw Error(`flush(fn) mismatch: ${String(returned)} ${runs.join(",")}`);
+            }
+        };
+    "#);
+    let app = super::JsSession::open(
+        &source,
+        "explicit-flush.js",
+        crate::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount");
+    app.test_eval("check()")
+        .expect("explicit flush runs synchronously");
+}

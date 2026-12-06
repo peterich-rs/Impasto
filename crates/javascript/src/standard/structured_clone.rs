@@ -25,8 +25,13 @@ fn class_id(value: &Value<'_>) -> u32 {
     unsafe { qjs::JS_GetClassID(value.as_raw()) }
 }
 
-pub(super) fn install<'js>(ctx: &Ctx<'js>, globals: &Object<'js>) -> Result<()> {
+fn ensure_intrinsics<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let holder = intrinsics(ctx)?;
+    if holder.contains_key("plain")? {
+        return Ok(holder);
+    }
+    holder.set_prototype(None)?;
+    let globals = ctx.globals();
     let object: Object = globals.get("Object")?;
     let descriptor: Function = object.get("getOwnPropertyDescriptor")?;
     let array: Object = globals.get("Array")?;
@@ -106,7 +111,11 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, globals: &Object<'js>) -> Result<()> 
     }
     holder.set("arrayClass", class_id(Array::new(ctx.clone())?.as_value()))?;
     holder.set("plain", class_id(Object::new(ctx.clone())?.as_value()))?;
+    Ok(holder)
+}
 
+pub(super) fn install<'js>(ctx: &Ctx<'js>, globals: &Object<'js>) -> Result<()> {
+    intrinsics(ctx)?.set_prototype(None)?;
     globals.set(
         "structuredClone",
         Function::new(ctx.clone(), structured_clone)?.with_name("structuredClone")?,
@@ -125,7 +134,7 @@ fn structured_clone<'js>(
     value: Value<'js>,
     Opt(options): Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
-    let native = intrinsics(&ctx)?;
+    let native = ensure_intrinsics(&ctx)?;
     let mut transfer = HashSet::new();
     if let Some(options) = options.filter(|value| !super::web::is_nullish(value)) {
         let options = options

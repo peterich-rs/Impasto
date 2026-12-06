@@ -119,6 +119,9 @@ impl Tree {
             let Some(node) = self.get(id) else {
                 return false;
             };
+            if node.hidden_from_paint() {
+                return true;
+            }
             path.push((id, node));
             current = node.parent;
         }
@@ -260,7 +263,7 @@ impl Tree {
     }
 
     fn hidden_image_demand(&self, id: NodeId) -> Option<crate::scene::HiddenImageDemand> {
-        use super::node::{LayoutFlags, PaintFlags};
+        use super::node::PaintFlags;
 
         let root = self.root?;
         let node = self.get(id)?;
@@ -272,11 +275,7 @@ impl Tree {
         let mut current = id;
         loop {
             let ancestor = self.get(current)?;
-            if ancestor
-                .layout_flags
-                .intersects(LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN)
-                || ancestor.paint_flags.contains(PaintFlags::CULL_PAINT)
-            {
+            if ancestor.hidden_from_paint() {
                 return None;
             }
             if current == root
@@ -1001,11 +1000,12 @@ impl Tree {
         // Scroll clips in scene space and only translates by the scroll offset.
         // `local_xy` is relative to that scroll, so using it parks the row above
         // the clip by whatever chrome sits over the list.
-        self.push_layer(id, crate::scene::LayerKind::Offset { x: abs.0, y: abs.1 });
+        let offset_layer =
+            self.push_layer(id, crate::scene::LayerKind::Offset { x: abs.0, y: abs.1 });
         let picture_index = self.layers.pictures.len();
         let layer_index = self.layers.layers.len();
         if !self.picture_fresh(id, (0.0, 0.0)) {
-            self.fill_owner(id, abs);
+            self.fill_owner(id);
         } else if let Some(picture) = self.pictures.get(&id).cloned() {
             self.adopt_picture(picture);
         }
@@ -1016,6 +1016,8 @@ impl Tree {
                     picture: picture_index,
                     layer: crate::scene::LayerId(crate::cast::u32_from_usize(layer_index)),
                     origin: abs,
+                    parent_abs,
+                    offset_layer,
                 },
             );
         }
@@ -1026,25 +1028,24 @@ impl Tree {
     }
 
     /// Row-local commands. The caller's `Offset` layer places the picture.
-    fn fill_owner(&mut self, id: NodeId, abs: (f32, f32)) {
-        let commands = self.record_owner(id, abs);
+    fn fill_owner(&mut self, id: NodeId) {
+        let commands = self.record_owner(id);
         // The offset layer places these commands in the scene.
         self.store_picture(id, commands, (0.0, 0.0));
     }
 
-    fn record_owner(&mut self, id: NodeId, abs: (f32, f32)) -> Vec<Command> {
+    fn record_owner(&mut self, id: NodeId) -> Vec<Command> {
         let Some((x, y)) = self.get(id).map(|node| (node.x, node.y)) else {
             return Vec::new();
         };
-        let parent = (abs.0 - x, abs.1 - y);
         let mut commands = Vec::new();
         let visits = self.record_node(
             id,
             &mut commands,
             RecordAt {
-                parent,
+                parent: (-x, -y),
                 offset: (0.0, 0.0),
-                space: abs,
+                space: (0.0, 0.0),
                 clip: None,
                 descend: true,
             },

@@ -14,6 +14,18 @@ const NATIVE_BYTES: usize = 16 * 1024 * 1024;
 #[derive(JsLifetime)]
 struct Platform {
     owned_bytes: Rc<Cell<usize>>,
+    native_streams: Cell<bool>,
+}
+
+pub(super) fn native_streams_installed(ctx: &Ctx<'_>) -> bool {
+    ctx.userdata::<Platform>()
+        .is_some_and(|state| state.native_streams.get())
+}
+
+pub(super) fn mark_native_streams_installed(ctx: &Ctx<'_>) {
+    if let Some(state) = ctx.userdata::<Platform>() {
+        state.native_streams.set(true);
+    }
 }
 
 pub(super) fn is_nullish(value: &Value<'_>) -> bool {
@@ -106,6 +118,7 @@ pub(crate) fn install_with_entropy(
     let globals = ctx.globals();
     ctx.store_userdata(Platform {
         owned_bytes: Rc::default(),
+        native_streams: Cell::new(false),
     })
     .map_err(|_| Exception::throw_internal(ctx, "standard installation is already borrowed"))?;
     let error: Object = globals.get("Error")?;
@@ -115,7 +128,6 @@ pub(crate) fn install_with_entropy(
     super::encoding::install(ctx, &globals)?;
     super::url::install(ctx, &globals)?;
     super::streams::install(ctx, &globals)?;
-    super::native_stream::install(ctx)?;
     install_console_timing(ctx)?;
     Ok(())
 }
@@ -126,10 +138,7 @@ fn install_console_timing<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         charge: Charge,
     }
     let console: Object = ctx.globals().get("console")?;
-    let timers = Rc::new(RefCell::new(Timers {
-        labels: HashMap::new(),
-        charge: Charge::new(ctx)?,
-    }));
+    let timers: Rc<RefCell<Option<Timers>>> = Rc::new(RefCell::new(None));
     for (method, end) in [("time", false), ("timeLog", false), ("timeEnd", true)] {
         let timers = Rc::clone(&timers);
         console.set(
@@ -144,32 +153,43 @@ fn install_console_timing<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
                         .unwrap_or_else(|| "default".into());
                     if method == "time" {
                         let now = performance_now(&ctx)?;
-                        let mut timers = timers.borrow_mut();
-                        if !timers.labels.contains_key(&label) {
-                            let bytes = timers
+                        let mut guard = timers.borrow_mut();
+                        let state = match guard.as_mut() {
+                            Some(state) => state,
+                            None => guard.insert(Timers {
+                                labels: HashMap::new(),
+                                charge: Charge::new(&ctx)?,
+                            }),
+                        };
+                        if !state.labels.contains_key(&label) {
+                            let bytes = state
                                 .charge
                                 .size()
                                 .saturating_add(label.len())
                                 .saturating_add(32);
-                            timers.charge.resize(&ctx, bytes)?;
+                            state.charge.resize(&ctx, bytes)?;
                         }
-                        timers.labels.insert(label, now);
+                        state.labels.insert(label, now);
                         return Ok(());
                     }
                     let started = {
-                        let mut timers = timers.borrow_mut();
-                        if end {
-                            let timer = timers.labels.remove(&label);
-                            if timer.is_some() {
-                                let bytes = timers
-                                    .charge
-                                    .size()
-                                    .saturating_sub(label.len().saturating_add(32));
-                                timers.charge.resize(&ctx, bytes)?;
+                        let mut guard = timers.borrow_mut();
+                        if let Some(state) = guard.as_mut() {
+                            if end {
+                                let timer = state.labels.remove(&label);
+                                if timer.is_some() {
+                                    let bytes = state
+                                        .charge
+                                        .size()
+                                        .saturating_sub(label.len().saturating_add(32));
+                                    state.charge.resize(&ctx, bytes)?;
+                                }
+                                timer
+                            } else {
+                                state.labels.get(&label).copied()
                             }
-                            timer
                         } else {
-                            timers.labels.get(&label).copied()
+                            None
                         }
                     };
                     let (level, message) = match started {

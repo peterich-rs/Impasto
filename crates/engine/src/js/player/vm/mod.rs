@@ -31,21 +31,19 @@ struct Keymap {
     id: u64,
     node: crate::tree::NodeId,
     bindings: HashMap<String, String>,
-    callback: Saved,
 }
 
 #[derive(Default)]
 struct References {
-    bind: Option<Persistent<Function<'static>>>,
     string: Option<Persistent<Function<'static>>>,
     routed_counts: [usize; 32],
-    callbacks: HashMap<(u64, i32), Saved>,
-    scroll_thresholds: HashMap<u32, Saved>,
-    node_layout: HashMap<crate::NodeId, Saved>,
+    routes: HashMap<u64, u128>,
+    scroll_thresholds: HashMap<u32, crate::NodeId>,
+    shader_ids: std::collections::HashSet<crate::scene::ShaderProgramId>,
     hooks: HashMap<&'static str, Saved>,
     backs: Vec<(u64, Saved)>,
     keymaps: Vec<Keymap>,
-    images: HashMap<crate::NodeId, (crate::session::ImageObservation, Saved)>,
+    images: HashMap<crate::NodeId, crate::session::ImageObservation>,
     prefetches: HashMap<Arc<str>, Vec<(u64, Saved)>>,
     cache_clears: Vec<(crate::session::ImageCacheScope, Saved)>,
 }
@@ -56,9 +54,17 @@ pub(in crate::js::player) struct Host {
     /// The shared VM. Animation frames and UI references stay on this host.
     pub(in crate::js::player) runtime: javascript::runtime::Runtime,
     inner: Rc<Inner>,
+    pub(super) ids: Rc<crate::tree::NodeIds>,
+    driver_ids: Rc<crate::tree::list::DriverIds>,
+    pub(super) ops: RefCell<Vec<crate::tree::ops::Op>>,
+    pub(super) interaction: Cell<crate::tree::ops::InteractionTargets>,
+    #[cfg(test)]
+    pub(super) replay_batches: Cell<usize>,
+    scene_fault: RefCell<Option<String>>,
+    turn_depth: Cell<u32>,
     weak: Weak<Host>,
     refs: RefCell<References>,
-    roots: RefCell<Vec<reactive::Owner>>,
+    roots: RefCell<Vec<(u64, reactive::Owner)>>,
     dom: dom::Dom,
     raf: RefCell<Vec<Timer>>,
     paused: Cell<bool>,
@@ -69,6 +75,19 @@ pub(in crate::js::player) struct Host {
 }
 
 impl Host {
+    pub(super) fn take_node_releases(&self) -> Vec<crate::NodeId> {
+        let scrolls = self.dom.scroll_releases.take();
+        let lists = self.dom.list_releases.take();
+        for id in scrolls {
+            self.enqueue(crate::tree::ops::Op::ScrollRelease(id));
+        }
+        for id in lists {
+            self.dom.forget_list(id);
+            self.enqueue(crate::tree::ops::Op::ListRelease(id));
+        }
+        self.dom.take_releases()
+    }
+
     pub(super) fn resources_snapshot(&self) -> javascript::runtime::JsResourcesSnapshot {
         use javascript::runtime::{TimerKind, TimerSnapshot};
         let now = self.runtime.clock_ms();
@@ -96,23 +115,6 @@ impl Host {
         self.runtime.extension().with_current(ctx, body)
     }
 
-    fn bind_value<'js>(
-        &self,
-        ctx: &Ctx<'js>,
-        function: Function<'js>,
-        value: Value<'js>,
-    ) -> rquickjs::Result<Function<'js>> {
-        // A bound JS receiver is visible to QuickJS's cycle collector.
-        let bind = self
-            .refs
-            .borrow()
-            .bind
-            .clone()
-            .ok_or_else(|| type_error(ctx, "missing Function.prototype.bind"))?;
-        bind.restore(ctx)?
-            .call((rquickjs::function::This(function), value))
-    }
-
     #[cfg(all(test, feature = "gallery-tests"))]
     pub(super) fn reactive_slots(&self) -> usize {
         self.with(|ctx| reactive::slots(&ctx).map_or(0, |(live, _)| live))
@@ -122,8 +124,19 @@ impl Host {
         !self.is_halted() && self.with(|ctx| reactive::has_paints(&ctx).unwrap_or(false))
     }
 
-    pub(super) fn has_deferred(&self) -> bool {
+    pub(in crate::js::player) fn has_deferred(&self) -> bool {
         !self.is_halted() && self.with(|ctx| reactive::has_deferred(&ctx).unwrap_or(false))
+    }
+
+    pub(in crate::js::player) fn has_pending_reactive(&self) -> bool {
+        !self.is_halted() && self.with(|ctx| reactive::has_pending(&ctx).unwrap_or(false))
+    }
+
+    pub(in crate::js::player) fn take_reactive_updates(&self) -> u32 {
+        if self.is_halted() {
+            return 0;
+        }
+        self.with(|ctx| reactive::take_flush_count(&ctx).unwrap_or(0))
     }
 
     pub(super) fn notify_native_edit(&self, id: crate::NodeId, text: &str) {
@@ -145,7 +158,11 @@ impl Host {
     pub(in crate::js::player) fn check_exhausted(&self) -> Result<(), String> {
         const MESSAGE: &str = "out of memory";
         if self.is_halted() {
-            return Err(MESSAGE.to_owned());
+            return Err(self
+                .scene_fault
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| MESSAGE.to_owned()));
         }
         let extension = self.runtime.extension();
         if !extension.exhausted() {
@@ -168,12 +185,65 @@ impl Host {
         Err(MESSAGE.to_owned())
     }
 
-    fn with_turn<R>(
+    pub(super) fn scene_fault(&self) -> Option<String> {
+        self.scene_fault.borrow().clone()
+    }
+
+    pub(super) fn halt_scene(&self, error: &crate::Error) {
+        let message = format!("scene replay failed: {error}");
+        self.scene_fault.replace(Some(message.clone()));
+        self.halted.set(true);
+        self.wants_frame.set(false);
+        self.inner
+            .faults
+            .borrow_mut()
+            .push(crate::session::ScriptFault {
+                source: "scene",
+                message,
+                stack: String::new(),
+            });
+    }
+
+    #[cfg(test)]
+    pub(super) fn verify_topology(&self) {
+        self.dom.mirror.borrow().verify(&self.inner.tree.borrow());
+    }
+
+    pub(super) fn mark_retired(&self, ids: &[crate::NodeId]) {
+        self.dom.mirror.borrow_mut().mark_retired(ids);
+    }
+
+    pub(super) fn update_input_baseline(&self, id: crate::NodeId, text: String) {
+        dom::node::update_input_baseline(self, id, text);
+    }
+
+    fn enter_script(&self) {
+        if self.turn_depth.get() == 0 {
+            self.interaction
+                .set(self.inner.tree.borrow().interaction_targets());
+        }
+        self.turn_depth.set(self.turn_depth.get() + 1);
+    }
+
+    fn leave_script(&self) -> Result<(), String> {
+        self.turn_depth.set(self.turn_depth.get() - 1);
+        if self.turn_depth.get() == 0
+            && let Err(error) = self.commit_pending()
+        {
+            self.check_exhausted()?;
+            return Err(error.to_string());
+        }
+        Ok(())
+    }
+
+    pub(super) fn with_turn<R>(
         &self,
         body: impl for<'js> FnOnce(Ctx<'js>) -> Result<R, String>,
     ) -> Result<R, String> {
         self.check_exhausted()?;
+        self.enter_script();
         let result = self.with(body);
+        self.leave_script()?;
         self.check_exhausted()?;
         result
     }
@@ -262,6 +332,29 @@ impl Host {
         }
         Ok(value)
     }
+    fn call_node_listener<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        callback: &Value<'js>,
+        args: Vec<Value<'js>>,
+    ) -> rquickjs::Result<Value<'js>> {
+        if self.is_halted() || self.runtime.extension().exhausted() {
+            return Err(rquickjs::Error::Allocation);
+        }
+        let context = dom::raw::Context::from_ctx(ctx);
+        let mut raw_args: Vec<_> = args.iter().map(Value::as_raw).collect();
+        let result = context.call(
+            callback.as_raw(),
+            rquickjs::qjs::JS_UNDEFINED,
+            &mut raw_args,
+        )?;
+        if self.runtime.extension().exhausted() {
+            return Err(rquickjs::Error::Allocation);
+        }
+        // SAFETY: the result transfers its owned reference on this context.
+        Ok(unsafe { Value::from_raw(ctx.clone(), result.take()) })
+    }
+
     fn listener_result(
         &self,
         ctx: &Ctx<'_>,
@@ -334,13 +427,16 @@ impl Host {
     pub(super) fn drain(&self) -> Result<(), Error> {
         self.check_exhausted().map_err(Error::Script)?;
         let _budget = self.budget("jobs", 0);
-        if let Err(stop) = self.runtime.checkpoint(|ctx| {
+        self.enter_script();
+        let checkpoint = self.runtime.checkpoint(|ctx| {
             if self.runtime.extension().exhausted() {
                 drop(ctx.catch());
             } else {
                 self.stash(ctx, rquickjs::Error::Exception);
             }
-        }) {
+        });
+        self.leave_script().map_err(Error::Script)?;
+        if let Err(stop) = checkpoint {
             self.check_exhausted().map_err(Error::Script)?;
             if stop == javascript::runtime::extension::JobStop::Limit {
                 self.runtime
@@ -349,6 +445,7 @@ impl Host {
             }
             return Err(self.script_error());
         }
+        self.enter_script();
         self.with(|ctx| {
             for reason in self.runtime.extension().take_rejections() {
                 if self.runtime.extension().exhausted() {
@@ -378,6 +475,7 @@ impl Host {
                 }
             }
         });
+        self.leave_script().map_err(Error::Script)?;
         self.check_exhausted().map_err(Error::Script)
     }
 }
@@ -509,9 +607,21 @@ impl JsVm {
         }
         builder = builder.limits(execution_limits(inner.config.script_execution, development));
         let runtime = builder.build_unstarted().map_err(|_| Error::Runtime)?;
+        let (ids, driver_ids) = {
+            let tree = inner.tree.borrow();
+            (tree.node_ids(), tree.drivers.ids())
+        };
         let host = Rc::new_cyclic(|weak| Host {
             runtime,
             inner,
+            ids,
+            driver_ids,
+            ops: RefCell::default(),
+            interaction: Cell::default(),
+            #[cfg(test)]
+            replay_batches: Cell::new(0),
+            scene_fault: RefCell::default(),
+            turn_depth: Cell::new(0),
             weak: Weak::clone(weak),
             refs: RefCell::new(References::default()),
             roots: RefCell::default(),
@@ -547,6 +657,8 @@ impl JsVm {
             // the slot before self.host drops, and readers only take shared access.
             unsafe { reactive::set_host_slot::<Host>(&ctx, Rc::as_ptr(&self.host).cast_mut()) }
                 .map_err(|_| Error::Runtime)?;
+            reactive::set_flush_mode(&ctx, reactive::FlushMode::HostScheduled)
+                .map_err(|_| Error::Runtime)?;
             dom::install(&self.host, &ctx).map_err(|_| Error::Runtime)?;
             bindings::install(&self.host, &ctx).map_err(|error| {
                 self.host.stash(&ctx, error);
@@ -573,7 +685,9 @@ impl JsVm {
             ProgramKind::Trusted(bytecode) => {
                 let _budget = self.host.budget("eval", 0);
                 self.host.check_exhausted().map_err(Error::Script)?;
+                self.host.enter_script();
                 let promise = self.host.runtime.load_trusted(bytecode);
+                self.host.leave_script().map_err(Error::Script)?;
                 self.host.check_exhausted().map_err(Error::Script)?;
                 let promise = promise.map_err(compiler::map_bytecode)?;
                 self.host.drain()?;
@@ -594,11 +708,20 @@ impl JsVm {
                 self.host.eval(source, name, module)?;
             }
         }
-        self.host.drain()
+        self.host.drain()?;
+        self.host.run_updates().map_err(Error::Script)?;
+        if self.host.jobs_pending() {
+            self.host.drain()?;
+            self.host.run_updates().map_err(Error::Script)?;
+        }
+        let _ = self.host.take_reactive_updates();
+        Ok(())
     }
     pub(super) fn drain_local_io(&self) {
         if self.host.check_exhausted().is_ok() {
+            self.host.enter_script();
             self.host.runtime.drain_local_io(|_error| {});
+            let _ = self.host.leave_script();
         }
     }
 
@@ -610,7 +733,9 @@ impl JsVm {
             self.emit_host_event(event);
             return;
         }
+        self.host.enter_script();
         let _ = self.host.runtime.deliver_event(event);
+        let _ = self.host.leave_script();
     }
 
     pub(super) fn deliver_routed(&self, delivery: crate::session::Delivery) {
@@ -623,19 +748,23 @@ impl JsVm {
             self.emit_host_event(event);
             return;
         }
+        self.host.enter_script();
         let _ = self.host.runtime.deliver_routed(delivery);
+        let _ = self.host.leave_script();
     }
 
     pub(super) fn emit_host_event(&self, event: javascript::host::HostEvent) {
         if self.host.check_exhausted().is_err() {
             return;
         }
+        self.host.enter_script();
         let _ = self.host.runtime.emit_host_event(event, |ctx, _error| {
             if ctx.has_exception() {
                 drop(ctx.catch());
             }
             !self.host.runtime.extension().exhausted()
         });
+        let _ = self.host.leave_script();
     }
 
     fn prepare_shutdown(&self) {
@@ -647,9 +776,8 @@ impl JsVm {
         begin_shutdown(self.host.inner());
         self.host.with(|ctx| {
             let _budget = self.host.budget("reactive", 0);
-            *self.host.inner().drivers.borrow_mut() = crate::tree::list::DriverSet::new();
             let roots = self.host.roots.take();
-            for root in roots {
+            for (_, root) in roots {
                 let _ = reactive::dispose_owner(&ctx, root);
                 if ctx.has_exception() {
                     drop(ctx.catch());
@@ -660,7 +788,7 @@ impl JsVm {
             }
             self.host.runtime.begin_shutdown();
             finish_shutdown(&self.host);
-            self.host.dom.clear();
+            self.host.dom.clear(&ctx);
             self.host.raf.borrow_mut().clear();
             *self.host.refs.borrow_mut() = References::default();
             let _ = reactive::clear_host_slot(&ctx);

@@ -1,10 +1,11 @@
 //! Taffy styles, measure, and the viewport.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use taffy::prelude::*;
 use taffy::style::{ExpandedDimension, ExpandedLengthPercentage, ExpandedLengthPercentageAuto};
@@ -92,7 +93,7 @@ impl Tree {
     }
 
     pub fn needs_paint(&self) -> bool {
-        self.needs_paint || !self.style_queue.is_empty()
+        self.needs_paint || !self.style_queue.is_empty() || !self.positional_parents.is_empty()
     }
 
     pub fn layout_passes(&self) -> u64 {
@@ -212,6 +213,7 @@ impl Tree {
     /// bit, so a canvas on the same node stays installed. The first transition
     /// dirties `id` and its parent owner so the parent run drops the old commands.
     /// A repeat call does not.
+    #[cfg(test)]
     pub(crate) fn set_picture_owner(&mut self, id: NodeId, on: bool) -> Result<(), Error> {
         self.set_picture_flag(id, PaintFlags::PICTURE_OWNER, on)
     }
@@ -671,6 +673,7 @@ impl Tree {
         }
         self.mark_semantics_chain(id);
         self.dirty_picture(id);
+        self.canvas_geometry_changed();
         self.mark_paint();
         Ok(())
     }
@@ -971,6 +974,15 @@ impl Tree {
         source: &str,
         intrinsic: Option<(f32, f32)>,
     ) -> Result<(), Error> {
+        self.set_shared_image(id, Arc::from(source), intrinsic)
+    }
+
+    pub(super) fn set_shared_image(
+        &mut self,
+        id: NodeId,
+        source: Arc<str>,
+        intrinsic: Option<(f32, f32)>,
+    ) -> Result<(), Error> {
         if let Some((width, height)) = intrinsic {
             let _ = finite_positive(width)?;
             let _ = finite_positive(height)?;
@@ -981,16 +993,16 @@ impl Tree {
                 return Err(Error::WrongKind);
             };
             let previous = Arc::clone(&image.source);
-            image.source = Arc::from(source);
+            image.source = Arc::clone(&source);
             if let Some((width, height)) = intrinsic {
                 image.width = width;
                 image.height = height;
             }
             previous
         };
-        if previous.as_ref() != source {
+        if previous != source {
             self.note_image(&previous, -1);
-            self.note_image(&Arc::from(source), 1);
+            self.note_image(&source, 1);
         }
         self.mark_repaint(id);
         self.touch_measure(id)
@@ -1523,7 +1535,7 @@ impl Tree {
     pub fn layout(&mut self) -> Result<(), Error> {
         self.layout_flow()?;
         const MAX_CONTAINER_PASSES: usize = 32;
-        let mut seen: HashSet<Vec<(u64, Option<u32>)>> = HashSet::new();
+        let mut seen: FxHashSet<Vec<(u64, Option<u32>)>> = FxHashSet::default();
         for _ in 0..MAX_CONTAINER_PASSES {
             if self.containers.is_empty() || !self.commit_container_sizes() {
                 return self.solve_post_layout_constraints();
@@ -1544,6 +1556,158 @@ impl Tree {
             self.flush_styles()?;
         }
         self.solve_post_layout_constraints()
+    }
+
+    pub(super) fn prepare_list_layout(&mut self) -> Result<(), Error> {
+        if !self.changed_text.is_empty() {
+            self.open_measure();
+            self.check_changed_text()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn layout_list_cell(
+        &mut self,
+        cell: NodeId,
+        axis: super::list::ListAxis,
+        cross: f32,
+    ) -> Result<(f32, f32), Error> {
+        let percent = Dimension::percent(1.0);
+        let size = match axis {
+            super::list::ListAxis::Vertical => Size {
+                width: percent,
+                height: Dimension::AUTO,
+            },
+            super::list::ListAxis::Horizontal => Size {
+                width: Dimension::AUTO,
+                height: percent,
+            },
+        };
+        if self.node(cell)?.style.size != size {
+            let mut style = self.node(cell)?.style.as_ref().clone();
+            style.size = size;
+            self.write_style(cell, style)?;
+        }
+        let node = self.node(cell)?;
+        let taffy = node.taffy.ok_or(Error::UnknownNode)?;
+        let origin = (node.x, node.y);
+        let available = match axis {
+            super::list::ListAxis::Vertical => Size {
+                width: AvailableSpace::Definite(cross),
+                height: AvailableSpace::MaxContent,
+            },
+            super::list::ListAxis::Horizontal => Size {
+                width: AvailableSpace::MaxContent,
+                height: AvailableSpace::Definite(cross),
+            },
+        };
+        self.open_measure();
+        let mut measured = Vec::new();
+        let mut env = MeasureEnv {
+            slots: &self.slots,
+            shaper: &mut *self.shaper,
+            text_scale: self.text_scale,
+            text_reused: &self.text_reused,
+            text_shaped: &self.text_shaped,
+            provisional: FxHashMap::default(),
+        };
+        if self.taffy.compute_cell_layout(
+            taffy,
+            available,
+            |input, context, style, baseline, inline| {
+                leaf_output(input, style, |known, available| {
+                    measure_leaf(
+                        &mut env,
+                        known,
+                        available,
+                        context,
+                        &mut measured,
+                        baseline,
+                        inline,
+                    )
+                })
+            },
+        ) {
+            for id in measured {
+                self.note_text(id);
+            }
+            self.place_boundary_at(cell, Some(origin))?;
+            self.sync_metrics();
+            self.semantics_geometry_changed(Some(cell));
+            self.canvas_geometry_changed();
+            if !self.queue_list_cell_picture_patch(cell) {
+                self.mark_paint();
+            }
+        }
+        let node = self.node(cell)?;
+        Ok((node.w, node.h))
+    }
+
+    pub(super) fn set_cell_origin(&mut self, cell: NodeId, x: f32, y: f32) {
+        let Some(node) = self.node_mut(cell).ok() else {
+            return;
+        };
+        if (node.x, node.y) != (x, y) {
+            (node.x, node.y) = (x, y);
+            let parent = node.parent;
+            self.layout_geometry_epoch = self.layout_geometry_epoch.wrapping_add(1);
+            self.semantics_geometry_changed(Some(cell));
+            if parent.is_some_and(|id| self.has_nonzero_child_z_index(id))
+                || !self.queue_list_cell_origin_patch(cell, x, y)
+            {
+                if let Some(parent) = parent {
+                    self.dirty_picture(parent);
+                }
+                self.paint_layer_value();
+            } else {
+                self.canvas_geometry_changed();
+            }
+        }
+    }
+
+    pub(super) fn set_cell_spare(&mut self, cell: NodeId, spare: bool) {
+        let Some(node) = self.node_mut(cell).ok() else {
+            return;
+        };
+        if node.layout_flags.contains(LayoutFlags::LIST_SPARE) != spare {
+            node.layout_flags.set(LayoutFlags::LIST_SPARE, spare);
+            if spare {
+                self.conceal_list_cell_interactions(cell);
+            }
+            self.mark_semantics_chain(cell);
+            self.paint_layer_value();
+        }
+    }
+
+    pub(super) fn conceal_list_cell_interactions(&mut self, cell: NodeId) {
+        let gestures = self.conceal(cell);
+        self.style_gestures.extend(gestures);
+    }
+
+    pub(super) fn has_dirty_cells(&self) -> bool {
+        self.taffy.has_dirty_roots()
+    }
+
+    pub(super) fn is_cell_dirty(&self, cell: NodeId) -> bool {
+        self.get(cell)
+            .and_then(|node| node.taffy)
+            .is_some_and(|id| self.taffy.is_cell_dirty(id))
+    }
+
+    pub(super) fn is_cell_ready(&self, cell: NodeId) -> bool {
+        self.get(cell).is_some_and(|node| {
+            !node.layout_flags.contains(LayoutFlags::LIST_SPARE) && !self.is_cell_dirty(cell)
+        })
+    }
+
+    pub(super) fn list_cell_ancestor(&self, mut id: NodeId) -> Option<NodeId> {
+        loop {
+            let node = self.get(id)?;
+            if node.layout_flags.contains(LayoutFlags::LIST_CELL) {
+                return Some(id);
+            }
+            id = node.parent?;
+        }
     }
 
     fn layout_flow(&mut self) -> Result<(), Error> {
@@ -1582,7 +1746,7 @@ impl Tree {
                 text_scale: self.text_scale,
                 text_reused: &self.text_reused,
                 text_shaped: &self.text_shaped,
-                provisional: HashMap::new(),
+                provisional: FxHashMap::default(),
             };
             let mut measure = |inputs,
                                context,
@@ -1663,7 +1827,9 @@ impl Tree {
         if !self.changed_text.contains(&id) {
             self.changed_text.push(id);
         }
-        self.mark_layout();
+        if self.list_cell_ancestor(id).is_none() {
+            self.mark_layout();
+        }
         self.mark_repaint(id);
     }
 
@@ -1674,6 +1840,8 @@ impl Tree {
         let started = self.trace_text_probes.then(Instant::now);
         let before = started.map(|_| self.shaper.measure_cache_counts());
         let mut measurements = Vec::new();
+        let mut provisional = FxHashMap::default();
+        let mut scratch_measured = Vec::new();
         for id in std::mem::take(&mut self.changed_text) {
             let Some(slot) = self
                 .slots
@@ -1688,19 +1856,21 @@ impl Tree {
             let Some(taffy) = node.taffy else {
                 continue;
             };
+            let mut final_metrics = None;
             let reuse = if let Some(text) = node.text()
                 && self.laid_out
                 && text.inline_anchors.is_empty()
                 && self.taffy.can_probe_text(taffy)
             {
                 let width = text.max_width.get();
+                provisional.clear();
                 let mut env = MeasureEnv {
                     slots: &self.slots,
                     shaper: &mut *self.shaper,
                     text_scale: self.text_scale,
                     text_reused: &self.text_reused,
                     text_shaped: &self.text_shaped,
-                    provisional: HashMap::new(),
+                    provisional: std::mem::take(&mut provisional),
                 };
                 measurements.clear();
                 let trace = &mut self.text_probes;
@@ -1709,7 +1879,8 @@ impl Tree {
                     |inputs, context, style, needs_baseline, inline| {
                         leaf_output(inputs, style, |known, available| {
                             let intrinsic = matches!(available.width, AvailableSpace::MinContent);
-                            let key = (line_limit(available.width).to_bits(), intrinsic);
+                            let limit = line_limit(available.width);
+                            let key = (limit.to_bits(), intrinsic);
                             if started.is_some() {
                                 trace.queries = trace.queries.saturating_add(1);
                                 if intrinsic {
@@ -1727,16 +1898,29 @@ impl Tree {
                                 *output
                             } else {
                                 let measure_started = started.map(|_| Instant::now());
-                                env.provisional.clear();
+                                scratch_measured.clear();
                                 let output = measure_leaf(
                                     &mut env,
                                     Size::NONE,
                                     available,
                                     context,
-                                    &mut Vec::new(),
+                                    &mut scratch_measured,
                                     needs_baseline,
                                     inline,
                                 );
+                                if !intrinsic && limit.to_bits() == width.to_bits() {
+                                    final_metrics = env
+                                        .provisional
+                                        .get(&(id.index as usize))
+                                        .filter(|(measured_width, metrics)| {
+                                            measured_width.to_bits() == width.to_bits()
+                                                || (text.style.align
+                                                    == crate::scene::TextAlign::Left
+                                                    && metrics.size.width + 0.5 < *measured_width
+                                                    && metrics.size.width <= width + 0.5)
+                                        })
+                                        .map(|(_, metrics)| Arc::clone(metrics));
+                                }
                                 if let Some(started) = measure_started {
                                     trace.measure_time += started.elapsed();
                                 }
@@ -1753,6 +1937,7 @@ impl Tree {
                         })
                     },
                 );
+                provisional = env.provisional;
                 text.max_width.set(width);
                 same
             } else {
@@ -1760,6 +1945,21 @@ impl Tree {
             };
             if reuse {
                 self.same_text_layouts = self.same_text_layouts.saturating_add(1);
+                if let Some(metrics) = final_metrics
+                    && self
+                        .get(id)
+                        .and_then(|node| node.text())
+                        .is_some_and(|text| !text.display_text().is_empty())
+                {
+                    let key = self.text_key(id)?;
+                    if let Ok(node) = self.node_mut(id) {
+                        if let Some(text) = node.text_mut() {
+                            text.metrics = Some(metrics);
+                            text.cached = Some(key);
+                        }
+                        node.layout_flags.remove(LayoutFlags::TEXT_DIRTY);
+                    }
+                }
             } else {
                 self.taffy.mark_dirty(taffy)?;
                 self.mark_layout_from(id);
@@ -1846,7 +2046,7 @@ impl Tree {
             text_scale: self.text_scale,
             text_reused: &self.text_reused,
             text_shaped: &self.text_shaped,
-            provisional: HashMap::new(),
+            provisional: FxHashMap::default(),
         };
         self.taffy.compute_panel_layout_with_measure(
             taffy_id,
@@ -1999,7 +2199,10 @@ impl Tree {
             let points = is_length(style.size.width) && is_length(style.size.height);
             node.layout_flags.set(
                 LayoutFlags::RELAYOUT_BOUNDARY,
-                kind == Kind::Scroll || is_root || points, // scroll, root, or a definite box
+                node.layout_flags.contains(LayoutFlags::LIST_CELL)
+                    || kind == Kind::Scroll
+                    || is_root
+                    || points,
             );
         }
         if let Some(taffy_id) = taffy_id {
@@ -2049,7 +2252,9 @@ impl Tree {
             node.layout_flags.insert(LayoutFlags::LAYOUT_DIRTY);
         }
         self.mark_boundary(id);
-        self.mark_layout();
+        if self.list_cell_ancestor(id).is_none() {
+            self.mark_layout();
+        }
         self.mark_repaint(id);
     }
 
@@ -2094,6 +2299,10 @@ impl Tree {
         while let Some(current) = child {
             let next = self.node(current)?.next;
             let flags = self.node(current)?.layout_flags;
+            if flags.contains(LayoutFlags::LIST_CELL) {
+                child = next;
+                continue;
+            }
             let changed = self
                 .node(current)?
                 .taffy
@@ -2193,6 +2402,17 @@ impl Tree {
                 content_h,
             )
         };
+        let (w, h, content_w, content_h) =
+            if scene_node.layout_flags.contains(LayoutFlags::LIST_CONTENT) {
+                (
+                    scene_node.w,
+                    scene_node.h,
+                    scene_node.content_w,
+                    scene_node.content_h,
+                )
+            } else {
+                (w, h, content_w, content_h)
+            };
         let node = self.node_mut(id)?;
         let resized_page = node
             .scroll_geom()
@@ -2569,7 +2789,7 @@ struct MeasureEnv<'a> {
     text_reused: &'a Cell<u32>,
     text_shaped: &'a Cell<u32>,
     /// Measurements already shaped in this Taffy pass, keyed by node index.
-    provisional: HashMap<usize, (f32, Arc<crate::text::ParagraphMetrics>)>,
+    provisional: FxHashMap<usize, (f32, Arc<crate::text::ParagraphMetrics>)>,
 }
 
 fn leaf_output(
@@ -2660,16 +2880,29 @@ fn measure_leaf(
                 font_size,
                 SINGLE_LINE_MAX,
             );
-            let (width, metrics) = env.shaper.min_content_metrics(&key);
-            baseline = needs_baseline.then(|| metrics.first_baseline());
-            let size = TextSize {
-                width,
-                height: metrics.size.height,
-            };
-            env.provisional
-                .entry(index)
-                .or_insert((SINGLE_LINE_MAX, metrics));
-            size
+            if let Some((_, metrics)) = env
+                .provisional
+                .get(&index)
+                .filter(|(measured_width, metrics)| metrics.size.width + 0.5 < *measured_width)
+            {
+                let width = env.shaper.intrinsic_width(&key);
+                baseline = needs_baseline.then(|| metrics.first_baseline());
+                TextSize {
+                    width,
+                    height: metrics.size.height,
+                }
+            } else {
+                let (width, metrics) = env.shaper.min_content_metrics(&key);
+                baseline = needs_baseline.then(|| metrics.first_baseline());
+                let size = TextSize {
+                    width,
+                    height: metrics.size.height,
+                };
+                env.provisional
+                    .entry(index)
+                    .or_insert((SINGLE_LINE_MAX, metrics));
+                size
+            }
         } else {
             let max_width = line_limit(available.width);
             let font_size = text.font_size * env.text_scale;
@@ -2950,8 +3183,9 @@ fn same_output_text_reuses_layout_until_width_or_baseline_changes() -> Result<()
     assert_eq!((trace.same_text_layouts, trace.root_layouts), (1, 0));
     assert!(trace.text_probes.repeated > 0, "{trace:?}");
     assert_eq!(trace.text_probes.intrinsic, 1, "{trace:?}");
+    assert!(trace.text_shaped <= 1, "{trace:?}");
     assert_eq!(
-        trace.text_shaped,
+        trace.text_shaped + trace.text_reused,
         trace.text_probes.queries - trace.text_probes.repeated - trace.text_probes.intrinsic,
         "{trace:?}",
     );
@@ -3003,6 +3237,43 @@ fn fixed_text_keeps_layout_when_new_ink_stays_inside_its_box() -> Result<(), Err
     tree.set_text(quote, "9\n9\n9")?;
     tree.layout()?;
     assert_eq!(tree.take_layout_trace().root_layouts, 1);
+    Ok(())
+}
+
+#[test]
+fn scroll_button_same_width_text_reuses_layout_and_skips_sync() -> Result<(), Error> {
+    let mut tree = Tree::new(crate::text::MonoShaper::default());
+    tree.set_viewport(0.0, 0.0, 800.0, 600.0)?;
+    let scroll = tree.scroll()?;
+    tree.set_grow(scroll, 1.0)?;
+    let column = tree.column(8.0)?;
+    tree.set_padding(column, 16.0)?;
+    let button = tree.row(0.0)?;
+    let label = tree.text("Row 0 · 0", 16.0, [255; 4])?;
+    tree.add_child(button, label)?;
+    tree.add_child(column, button)?;
+    tree.add_child(scroll, column)?;
+    tree.layout()?;
+    let before = tree.rect(label)?;
+    let _ = tree.take_layout_trace();
+    tree.prepare_sync_stats();
+
+    tree.set_text(label, "Row 0 · 1")?;
+    tree.layout()?;
+    let trace = tree.take_layout_trace();
+    assert_eq!(
+        (
+            trace.same_text_layouts,
+            trace.root_layouts,
+            trace.local_layouts
+        ),
+        (1, 0, 0),
+        "{trace:?}"
+    );
+    assert_eq!(tree.sync_stats(), (0, 0));
+    assert_eq!(tree.rect(label)?, before);
+    let texts = crate::text::test_support::texts(&tree.record()?);
+    assert_eq!(texts, ["Row 0 · 1"]);
     Ok(())
 }
 

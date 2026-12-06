@@ -30,6 +30,7 @@ use crate::{
 mod cache_cmds;
 mod compositor_animation;
 mod frame_cmds;
+mod idle_gc;
 mod image_loader;
 mod raster_host;
 use raster_host::{FrameSubmission, RasterCompletion, RasterHost, RasterPort, raster_frame};
@@ -978,6 +979,7 @@ pub(crate) struct UiHost {
     published_views: Option<(SurfaceId, Arc<[engine::tree::PlatformViewPlacement]>)>,
 
     wake: WakeTimer,
+    idle_gc: idle_gc::IdleGc,
     dump_list: bool,
     present_retry_at: Option<i64>,
     raster_dirty: bool,
@@ -1039,6 +1041,7 @@ impl UiHost {
 
 impl Drop for UiHost {
     fn drop(&mut self) {
+        self.idle_gc.cancel();
         self.compositor_mode.cancel(self.vsync.as_ref());
         self.cancel_vsync();
         self.session.take();
@@ -1453,6 +1456,7 @@ fn open_ui(
         platform_views: Arc::default(),
         published_views: None,
         wake: WakeTimer::new(runners.ui, Arc::clone(inbox)),
+        idle_gc: idle_gc::IdleGc::default(),
         dump_list: boot.dump_list,
         present_retry_at: None,
         raster_dirty: true,
@@ -1665,15 +1669,23 @@ fn on_command(runtime: &mut UiHost, command: Command, acks: &Arc<Acks>) -> Resul
         runtime.busy.leave();
         return on_command(runtime, Command::Wake, acks);
     }
-    if matches!(&command, Command::Input(_) | Command::BackGesture(_))
-        || matches!(&command, Command::Pointer(event)
+    if matches!(
+        &command,
+        Command::Input(_) | Command::BackGesture(_) | Command::PointerMoves { .. }
+    ) || matches!(&command, Command::Pointer(event)
             if matches!(event.phase, engine::input::Phase::Down | engine::input::Phase::Wheel | engine::input::Phase::Zoom))
     {
-        static NEXT_INTERACTION: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT_INTERACTION.fetch_add(1, Ordering::Relaxed);
-        runtime.interaction = Some(id);
-        tracing::event!(name: "interaction_received", target: "impasto::frame", tracing::Level::DEBUG,
-            trace_event = true, interaction = id, surface = runtime.active_surface.map(|surface| surface.0));
+        idle_gc::note_input_activity(runtime, Instant::now());
+        if matches!(&command, Command::Input(_) | Command::BackGesture(_))
+            || matches!(&command, Command::Pointer(event)
+                if matches!(event.phase, engine::input::Phase::Down | engine::input::Phase::Wheel | engine::input::Phase::Zoom))
+        {
+            static NEXT_INTERACTION: AtomicU64 = AtomicU64::new(1);
+            let id = NEXT_INTERACTION.fetch_add(1, Ordering::Relaxed);
+            runtime.interaction = Some(id);
+            tracing::event!(name: "interaction_received", target: "impasto::frame", tracing::Level::DEBUG,
+                trace_event = true, interaction = id, surface = runtime.active_surface.map(|surface| surface.0));
+        }
     }
     let wake_command = matches!(command, Command::Wake);
     let prefetch_image = match &command {
@@ -1837,6 +1849,7 @@ fn end_frame(runtime: &mut UiHost, again: bool, stop: bool) -> bool {
     if stop {
         runtime.cancel_vsync();
         runtime.wake.set(None);
+        runtime.idle_gc.cancel();
         return true;
     }
     refresh_wake(runtime);
@@ -1967,10 +1980,14 @@ fn ui_frame_rate(runtime: &mut UiHost) -> crate::FrameRateHint {
 }
 
 fn frame_listeners() -> Vec<Box<dyn crate::timing::FrameListener>> {
-    vec![
+    let mut listeners: Vec<Box<dyn crate::timing::FrameListener>> = vec![
         Box::new(crate::timing::BudgetEdge::default()),
         Box::new(crate::timing::WorkEdge::default()),
-    ]
+    ];
+    if let Some(fps) = crate::timing::FpsReporter::from_env() {
+        listeners.push(Box::new(fps));
+    }
+    listeners
 }
 
 fn schedule_gpu_poll(runtime: &mut UiHost) {

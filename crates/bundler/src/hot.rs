@@ -535,7 +535,7 @@ pub(crate) fn script(
 ) -> anyhow::Result<String> {
     use std::fmt::Write as _;
     let mut code = MARKER.to_owned();
-    code.push_str("import { batch, computed, signal, untracked } from 'impasto';\n");
+    code.push_str("import { flush, computed, signal, untracked } from 'impasto';\n");
     code.push_str("import { compileHotFactory } from 'impasto:rt';\n");
     let mut native = String::new();
     for (index, name) in externals.iter().enumerate() {

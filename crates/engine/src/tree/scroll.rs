@@ -1,7 +1,7 @@
 //! Scroll offset, overscroll, fling, and snap.
 
 use super::layout::{finite_number, nearest_offset, rubber_band};
-use super::node::Kind;
+use super::node::{Kind, LayoutFlags, Node, PaintFlags};
 use super::{Gesture, NodeId, Tree};
 use crate::Error;
 use crate::motion::Band;
@@ -34,12 +34,14 @@ impl Tree {
         (self.layout_geometry_epoch, self.scroll_geometry_epoch)
     }
 
-    fn mark_scroll_paint(&mut self) {
+    fn mark_scroll_paint(&mut self, id: NodeId) {
         self.scroll_geometry_epoch = self.scroll_geometry_epoch.wrapping_add(1);
         self.scroll_paint_updates = self.scroll_paint_updates.saturating_add(1);
         self.canvas_geometry_changed();
-        self.layer_epoch = self.layer_epoch.wrapping_add(1);
-        self.mark_paint();
+        if !self.queue_scroll_patch(id) {
+            self.layer_epoch = self.layer_epoch.wrapping_add(1);
+            self.mark_paint();
+        }
     }
 
     pub fn overscroll(&self, id: NodeId) -> Result<(f32, f32), Error> {
@@ -166,7 +168,7 @@ impl Tree {
             !same
         };
         if wrote {
-            self.mark_scroll_paint();
+            self.mark_scroll_paint(id);
             if self.publish_semantics() {
                 self.scroll_semantics.push(id);
             }
@@ -425,12 +427,89 @@ impl Tree {
             return Err(Error::WrongKind);
         };
         let min = min.max(0.0);
-        if geom.content_min != min {
-            geom.content_min = min;
+        if geom.content_min_y != min {
+            geom.content_min_y = min;
             self.scroll_geometry_epoch = self.scroll_geometry_epoch.wrapping_add(1);
             self.canvas_geometry_changed();
         }
         Ok(())
+    }
+
+    pub(super) fn set_list_content_extent(
+        &mut self,
+        viewport: NodeId,
+        content: NodeId,
+        w: f32,
+        h: f32,
+    ) {
+        if let Some(geom) = self.node_mut(viewport).ok().and_then(Node::scroll_mut)
+            && (geom.content_min_x, geom.content_min_y) != (w, h)
+        {
+            (geom.content_min_x, geom.content_min_y) = (w, h);
+            if self
+                .motions
+                .iter()
+                .any(|motion| motion.node == viewport && is_scroll_motion(motion.prop))
+            {
+                self.paint_layer_value();
+            }
+        }
+        self.set_list_container_extent(content, w, h);
+    }
+
+    pub(super) fn set_list_container_extent(&mut self, id: NodeId, w: f32, h: f32) {
+        let Some(node) = self.node_mut(id).ok() else {
+            return;
+        };
+        node.layout_flags.insert(LayoutFlags::LIST_CONTENT);
+        if (node.w, node.h) != (w, h) {
+            (node.w, node.h) = (w, h);
+            (node.content_w, node.content_h) = (w, h);
+            let sized_paint = !matches!(node.kind, Kind::View | Kind::Stack)
+                || node.paint_flags.contains(PaintFlags::CLIP)
+                || node.composites()
+                || node.canvas().is_some()
+                || node.paint.as_ref().is_some_and(|paint| {
+                    paint.fill.is_some()
+                        || !paint.borders.is_empty()
+                        || paint.gradient.is_some()
+                        || paint.shadow.is_some()
+                        || !paint.box_shadows.is_empty()
+                        || paint.outline_width > 0.0
+                });
+            self.layout_geometry_epoch = self.layout_geometry_epoch.wrapping_add(1);
+            self.scroll_geometry_epoch = self.scroll_geometry_epoch.wrapping_add(1);
+            self.semantics_geometry_changed(Some(id));
+            if sized_paint
+                || self.uses_paint_slot(id)
+                || self.shader_effects.contains_key(&id)
+                || self.platform_views.contains(&id)
+                || self.scroll_bindings.contains_key(&id)
+            {
+                self.dirty_picture(id);
+                self.paint_layer_value();
+            } else {
+                self.canvas_geometry_changed();
+            }
+        }
+    }
+
+    #[cfg(feature = "js")]
+    pub(super) fn configure_list_pull(
+        &mut self,
+        viewport: NodeId,
+        enabled: bool,
+    ) -> Result<(), Error> {
+        use crate::motion::PullMode;
+        self.set_scroll_pull(
+            viewport,
+            if enabled {
+                PullMode::Overscroll
+            } else {
+                PullMode::Off
+            },
+            super::list::REFRESH_THRESHOLD,
+        )
     }
 
     /// Refresh threshold. `Overscroll` commits at idle. `Edge` commits on drag end.
@@ -1002,7 +1081,7 @@ impl Tree {
                 geom.overscroll_y = value;
             }
         }
-        self.mark_scroll_paint();
+        self.mark_scroll_paint(id);
         // A coast that hits the wall starts an overscroll spring at x0 = 0
         // with leftover velocity. Stopping at |value| < 0.5 would kill that
         // spring on the first sample. `done` and the sign-cross in
@@ -1094,19 +1173,19 @@ impl Tree {
         let Ok(node) = self.node(id) else {
             return (0.0, 0.0);
         };
-        let height = node.h;
+        let (width, height) = (node.w, node.h);
         let taffy_id = node.taffy;
-        let content_min = node
+        let (min_x, min_y) = node
             .scroll_geom()
-            .map(|geom| geom.content_min)
-            .unwrap_or(0.0);
+            .map_or((0.0, 0.0), |geom| (geom.content_min_x, geom.content_min_y));
         let (scroll_x, scroll_y) = taffy_id
             .and_then(|taffy_id| self.taffy.layout(taffy_id).ok())
             .map(|layout| (layout.scroll_width(), layout.scroll_height()))
             .unwrap_or((0.0, 0.0));
         // `scroll_width` / `scroll_height` are already the maximum offsets.
-        let limit_y = scroll_y.max((content_min - height).max(0.0));
-        self.axis_of(id).filter(scroll_x, limit_y)
+        let limit_x = scroll_x.max((min_x - width).max(0.0));
+        let limit_y = scroll_y.max((min_y - height).max(0.0));
+        self.axis_of(id).filter(limit_x, limit_y)
     }
 
     pub(super) fn axis_of(&self, id: NodeId) -> crate::motion::ScrollAxis {
@@ -1634,6 +1713,6 @@ impl Tree {
         };
         geom.offset_x = nx;
         geom.offset_y = ny;
-        self.mark_scroll_paint();
+        self.mark_scroll_paint(id);
     }
 }

@@ -797,6 +797,129 @@ mod tests {
     }
 
     #[test]
+    fn recycled_list_window_publishes_without_a_second_ui_turn() -> Result<(), engine::Error> {
+        use engine::{
+            motion::{AnimProp, Easing, Tween},
+            session::FrameTime,
+            text::MonoShaper,
+            tree::{
+                Tree,
+                list::{DriverSet, ListAxis, ListDiff, ListNodes},
+            },
+        };
+        use std::time::Instant;
+
+        let mut tree = Tree::new(MonoShaper::default());
+        let scroll = tree.scroll()?;
+        let content = tree.column(0.0)?;
+        tree.set_size(scroll, 120.0, 80.0)?;
+        tree.add_child(scroll, content)?;
+        tree.layout()?;
+        let mut drivers = DriverSet::new();
+        let list = drivers.list_create(2, 20.0);
+        assert!(drivers.list_bind(
+            list,
+            ListNodes {
+                viewport: Some(scroll),
+                content: Some(content),
+                ..ListNodes::default()
+            },
+        ));
+        assert!(
+            drivers
+                .apply_list_diff(
+                    &mut tree,
+                    list,
+                    ListDiff::Splice {
+                        at: 0,
+                        removed: 0,
+                        added: 500,
+                        new_len: 500,
+                    }
+                )
+                .is_empty()
+        );
+        let mut cells = std::collections::HashMap::new();
+        let mut prepare_window = |tree: &mut Tree, drivers: &mut DriverSet| {
+            drivers.layout_and_measure_lists(tree)?;
+            for batch in drivers.tick_lists(tree) {
+                for (slot, index) in batch.binds {
+                    let Ok(index) = u32::try_from(index) else {
+                        continue;
+                    };
+                    let node = if let Some(&node) = cells.get(&slot) {
+                        node
+                    } else {
+                        let node = tree.create_list_cell(ListAxis::Vertical)?;
+                        let row = tree.sized(120.0, 20.0)?;
+                        tree.add_child(node, row)?;
+                        tree.add_child(content, node)?;
+                        cells.insert(slot, node);
+                        node
+                    };
+                    drivers.note_cell_bound(list, slot, node, index);
+                }
+            }
+            drivers.layout_and_measure_lists(tree)?;
+            drivers.refresh_compositor_windows(tree);
+            tree.record_layers()?;
+            tree.clear_paint();
+            let scene = tree.layer_tree();
+            assert_eq!(
+                tree.compositor_eligibility(&scene.tracks, |_| false),
+                Ok(())
+            );
+            Ok::<_, engine::Error>(Arc::new(scene))
+        };
+
+        drivers.layout_and_measure_lists(&mut tree)?;
+        tree.set_scroll_offset(scroll, 0.0, 8.0)?;
+        tree.animate(
+            scroll,
+            AnimProp::ScrollY,
+            Box::new(Tween {
+                from: 8.0,
+                to: 800.0,
+                duration_ms: 500.0,
+                easing: Easing::Linear,
+            }),
+        );
+        let old_scene = prepare_window(&mut tree, &mut drivers)?;
+        let old_bounds = old_scene.tracks[0]
+            .scroll_window
+            .expect("initial list bounds");
+        let mode = CompositorMode::default();
+        let token = mode.begin(
+            Plan {
+                tree: old_scene,
+                ..plan()
+            },
+            None,
+        );
+        super::lock(&mode.active).as_mut().unwrap().window = ListWindow::Preparing;
+
+        let time = FrameTime::at(90.0);
+        tree.tick_motions(time.target_ms);
+        let new_scene = prepare_window(&mut tree, &mut drivers)?;
+        assert_ne!(new_scene.tracks[0].scroll_window, Some(old_bounds));
+        let next = Plan {
+            tree: new_scene,
+            ..plan()
+        };
+        let now = Instant::now();
+        let mut submission = next.submission(time, now, now);
+        submission.compositor_epoch = Some(1);
+        submission.layers_changed = true;
+        assert!(mode.publish_window(token.0, 1, submission));
+        assert!(matches!(
+            super::lock(&mode.active).as_ref().unwrap().window,
+            ListWindow::Ready(_)
+        ));
+        assert!(mode.expects(token));
+        Ok(())
+    }
+
+    #[test]
     fn stale_and_cancelled_callbacks_cannot_rearm_raster() {
         let mode = CompositorMode::default();
         let first = mode.begin(plan(), None);

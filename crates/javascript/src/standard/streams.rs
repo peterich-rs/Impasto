@@ -89,7 +89,7 @@ impl ReadAnchor {
     }
 
     fn holder<'js>(self, ctx: &Ctx<'js>) -> Result<Object<'js>> {
-        read_anchors(ctx)?.get(self.key())
+        ensure_anchors(ctx)?.get(self.key())
     }
 }
 
@@ -99,6 +99,26 @@ struct ReadAnchors {}
 
 fn read_anchors<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     Class::<ReadAnchors>::prototype(ctx)?.ok_or(Error::Unknown)
+}
+
+fn ensure_anchors<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    let anchors = read_anchors(ctx)?;
+    if anchors.contains_key("script")? {
+        return Ok(anchors);
+    }
+    let globals = ctx.globals();
+    // A script read keeps its stream alive while the read promise is reachable.
+    // Native I/O can complete an awaited read even when QuickJS no longer roots
+    // the promise itself. Retain those reads until they settle or are canceled.
+    for (kind, constructor) in [(ReadAnchor::Script, "WeakMap"), (ReadAnchor::Native, "Map")] {
+        let holder = Object::new(ctx.clone())?;
+        let map: Object = globals.get::<_, Constructor>(constructor)?.construct(())?;
+        holder.set("set", map.get::<_, Function>("set")?)?;
+        holder.set("delete", map.get::<_, Function>("delete")?)?;
+        holder.set("map", map)?;
+        anchors.set(kind.key(), holder)?;
+    }
+    Ok(anchors)
 }
 
 #[derive(Trace, JsLifetime)]
@@ -629,22 +649,32 @@ fn exception_value<'js>(ctx: &Ctx<'js>, error: Error) -> Result<Value<'js>> {
 
 pub(super) fn install<'js>(ctx: &Ctx<'js>, globals: &Object<'js>) -> Result<()> {
     let anchors = read_anchors(ctx)?;
-    // A script read keeps its stream alive while the read promise is reachable.
-    // Native I/O can complete an awaited read even when QuickJS no longer roots
-    // the promise itself. Retain those reads until they settle or are canceled.
-    for (kind, constructor) in [(ReadAnchor::Script, "WeakMap"), (ReadAnchor::Native, "Map")] {
-        let holder = Object::new(ctx.clone())?;
-        let map: Object = globals.get::<_, Constructor>(constructor)?.construct(())?;
-        holder.set("set", map.get::<_, Function>("set")?)?;
-        holder.set("delete", map.get::<_, Function>("delete")?)?;
-        holder.set("map", map)?;
-        anchors.set(kind.key(), holder)?;
-    }
-    globals.set(
-        "ReadableStream",
-        constructor::<ReadableStream<'js>, _, _>(ctx, source::construct)?,
-    )?;
-    ctx.eval::<(), _>(include_str!("streams/tee.js"))?;
+    anchors.set_prototype(None)?;
+    let stream_ctor = constructor::<ReadableStream<'js>, _, _>(ctx, source::construct)?;
+    let stream_proto: Object = stream_ctor.get("prototype")?;
+    let get_reader: Function = stream_proto.get("getReader")?;
+    anchors.set("stream", stream_ctor.clone())?;
+    anchors.set("getReader", get_reader)?;
+    let tee = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, This(this): This<Value<'js>>| -> Result<Value<'js>> {
+            let anchors = read_anchors(&ctx)?;
+            let tee = if let Some(cached) = anchors.get::<_, Option<Function>>("tee")? {
+                cached
+            } else {
+                let factory: Function = ctx.eval(include_str!("streams/tee.js"))?;
+                let stream_ctor: Value = anchors.get("stream")?;
+                let get_reader: Value = anchors.get("getReader")?;
+                let compiled: Function = factory.call((stream_ctor, get_reader))?;
+                anchors.set("tee", compiled.clone())?;
+                compiled
+            };
+            tee.call((This(this),))
+        },
+    )?
+    .with_name("tee")?;
+    stream_proto.prop("tee", Property::from(tee).writable().configurable())?;
+    globals.set("ReadableStream", stream_ctor)?;
     globals.set(
         "ReadableStreamDefaultController",
         constructor::<source::Controller<'js>, _, _>(ctx, |ctx: Ctx<'js>| {

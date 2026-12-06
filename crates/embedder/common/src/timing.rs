@@ -1,5 +1,7 @@
 //! Per-frame durations. Recording them does not change the frame.
 
+use std::time::{Duration, Instant};
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameTiming {
     pub number: u64,
@@ -213,6 +215,204 @@ fn script_dominates(timing: &FrameTiming) -> bool {
         && script > timing.record_ms
         && script > timing.submit_ms
         && script > timing.present_ms
+}
+
+/// Emits startup first-frame timing and 1-second FPS summaries when
+/// `IMPASTO_FPS` is enabled (`!= ""` and `!= "0"`).
+pub struct FpsReporter {
+    started: Instant,
+    first_frame_logged: bool,
+    window_start: Instant,
+    last_present_ns: Option<u64>,
+    last_present_at: Option<Instant>,
+    frames_ms: Vec<f64>,
+    gaps_ms: Vec<f64>,
+    ui_ms_sum: f64,
+    raster_ms_sum: f64,
+    draws_sum: u64,
+    over_count: u32,
+    interval_ms: f64,
+}
+
+impl Default for FpsReporter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FpsReporter {
+    /// Creates a reporter starting its clock at construction time.
+    pub fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            first_frame_logged: false,
+            window_start: now,
+            last_present_ns: None,
+            last_present_at: None,
+            frames_ms: Vec::new(),
+            gaps_ms: Vec::new(),
+            ui_ms_sum: 0.0,
+            raster_ms_sum: 0.0,
+            draws_sum: 0,
+            over_count: 0,
+            interval_ms: 0.0,
+        }
+    }
+
+    /// Returns a reporter when `IMPASTO_FPS` is set to a truthy value.
+    pub fn from_env() -> Option<Self> {
+        std::env::var("IMPASTO_FPS")
+            .ok()
+            .filter(|value| !value.is_empty() && value != "0")
+            .map(|_| Self::new())
+    }
+
+    fn observe_at(&mut self, timing: &FrameTiming, now: Instant) -> (Option<u64>, Option<String>) {
+        if !timing.presented {
+            return (None, None);
+        }
+        let mut first_frame_ms = None;
+        if !self.first_frame_logged {
+            let ns_ms = crate::diagnostics::telemetry::mono_ns() / 1_000_000;
+            let startup_ms = if ns_ms > 0 {
+                ns_ms
+            } else {
+                u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+            };
+            self.first_frame_logged = true;
+            self.window_start = now;
+            first_frame_ms = Some(startup_ms);
+        }
+
+        let present_ns = timing.schedule.present_done_ns;
+        if present_ns > 0
+            && let Some(prev) = self.last_present_ns
+            && present_ns > prev
+        {
+            self.gaps_ms.push((present_ns - prev) as f64 / 1_000_000.0);
+        } else if let Some(prev_at) = self.last_present_at {
+            self.gaps_ms
+                .push(now.saturating_duration_since(prev_at).as_secs_f64() * 1_000.0);
+        }
+        if present_ns > 0 {
+            self.last_present_ns = Some(present_ns);
+        }
+        self.last_present_at = Some(now);
+
+        self.frames_ms.push(frame_work_ms(timing));
+        self.ui_ms_sum += timing.schedule.ui_ms();
+        self.raster_ms_sum += timing.schedule.raster_ms();
+        self.draws_sum += u64::from(timing.raster.render.draws);
+        if timing.over_budget() {
+            self.over_count = self.over_count.saturating_add(1);
+        }
+        if timing.interval_ms > 0.0 {
+            self.interval_ms = timing.interval_ms;
+        }
+
+        let elapsed = now.saturating_duration_since(self.window_start);
+        if elapsed < Duration::from_secs(1) || self.frames_ms.is_empty() {
+            return (first_frame_ms, None);
+        }
+
+        let summary = self.flush_summary(elapsed, now);
+        (first_frame_ms, Some(summary))
+    }
+
+    fn flush_summary(&mut self, elapsed: Duration, now: Instant) -> String {
+        self.frames_ms.sort_by(f64::total_cmp);
+        self.gaps_ms.sort_by(f64::total_cmp);
+
+        let count = u32::try_from(self.frames_ms.len())
+            .unwrap_or(u32::MAX)
+            .max(1);
+        let count_f = f64::from(count);
+        let elapsed_secs = elapsed.as_secs_f64().max(0.001);
+        let fps = round_u32(count_f / elapsed_secs);
+        let hz = if self.interval_ms > 0.0 {
+            round_u32(1000.0 / self.interval_ms).max(1)
+        } else {
+            60
+        };
+
+        let fp50 = percentile(&self.frames_ms, 0.50);
+        let fp95 = percentile(&self.frames_ms, 0.95);
+        let fmax = self.frames_ms.last().copied().unwrap_or(0.0);
+        let gp50 = percentile(&self.gaps_ms, 0.50);
+        let gp95 = percentile(&self.gaps_ms, 0.95);
+        let gmax = self.gaps_ms.last().copied().unwrap_or(0.0);
+        let over_pct = round_u32((f64::from(self.over_count) * 100.0) / count_f);
+        let ui_mean = self.ui_ms_sum / count_f;
+        let raster_mean = self.raster_ms_sum / count_f;
+        let draws_mean = (self.draws_sum as f64) / count_f;
+
+        self.frames_ms.clear();
+        self.gaps_ms.clear();
+        self.ui_ms_sum = 0.0;
+        self.raster_ms_sum = 0.0;
+        self.draws_sum = 0;
+        self.over_count = 0;
+        self.window_start = now;
+
+        format!(
+            "fps {fps}/{hz} frame {fp50:.2}/{fp95:.2}/{fmax:.2} gap {gp50:.2}/{gp95:.2}/{gmax:.2} over {over_pct}% ui {ui_mean:.2} raster {raster_mean:.2} draws {draws_mean:.1}"
+        )
+    }
+}
+
+impl FrameListener for FpsReporter {
+    fn on_frame(&mut self, timing: &FrameTiming, _phases: &engine::session::FramePhases) {
+        let (first_frame_ms, summary) = self.observe_at(timing, Instant::now());
+        if let Some(startup_ms) = first_frame_ms {
+            tracing::info!(target: "impasto::startup", "first_frame {startup_ms}");
+        }
+        if let Some(line) = summary {
+            tracing::info!(target: "impasto::fps", "{line}");
+        }
+    }
+}
+
+fn frame_work_ms(timing: &FrameTiming) -> f64 {
+    if timing.schedule.is_split_pipeline() {
+        let split_ms = timing.schedule.ui_ms().max(timing.schedule.raster_ms());
+        if split_ms > 0.0 {
+            split_ms
+        } else {
+            timing.work_ms
+        }
+    } else {
+        timing.work_ms
+    }
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let last = sorted.len() - 1;
+    let max_idx = f64::from(u32::try_from(last).unwrap_or(u32::MAX));
+    let scaled = (p.clamp(0.0, 1.0) * max_idx).round().clamp(0.0, max_idx);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "scaled is finite and clamped to 0..=last within u32::MAX"
+    )]
+    let index = (scaled as usize).min(last);
+    sorted[index]
+}
+
+fn round_u32(value: f64) -> u32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let clamped = value.round().clamp(0.0, f64::from(u32::MAX));
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped to non-negative u32 range before cast"
+    )]
+    {
+        clamped as u32
+    }
 }
 
 /// Edges for work that can stay under the vsync budget and still be wasteful.
@@ -597,5 +797,66 @@ mod tests {
             super::StreakStep::Leave { frames: 2 }
         );
         assert_eq!(streak.observe(false), super::StreakStep::Idle);
+    }
+
+    #[test]
+    fn percentile_handles_empty_single_and_sorted_slices() {
+        assert_eq!(super::percentile(&[], 0.95), 0.0);
+        assert_eq!(super::percentile(&[4.2], 0.95), 4.2);
+        let values: Vec<f64> = (1..=21).map(f64::from).collect();
+        assert_eq!(super::percentile(&values, 0.0), 1.0);
+        assert_eq!(super::percentile(&values, 0.50), 11.0);
+        assert_eq!(super::percentile(&values, 0.95), 20.0);
+        assert_eq!(super::percentile(&values, 1.0), 21.0);
+    }
+
+    #[test]
+    fn fps_reporter_emits_first_frame_once_and_flushes_window_summary() {
+        use std::time::Duration;
+
+        let mut reporter = super::FpsReporter::new();
+        let t0 = reporter.window_start;
+        let timing = FrameTiming {
+            presented: false,
+            interval_ms: 1000.0 / 120.0,
+            ..FrameTiming::default()
+        };
+        // Non-presented frames are ignored.
+        assert_eq!(reporter.observe_at(&timing, t0), (None, None));
+
+        for idx in 0..5u64 {
+            let mut sample = FrameTiming {
+                presented: true,
+                interval_ms: 1000.0 / 120.0,
+                ..FrameTiming::default()
+            };
+            let work_ns = if idx == 4 { 10_000_000 } else { 2_000_000 };
+            sample.schedule.ui_start_ns = 1_000_000 + idx * 10_000_000;
+            sample.schedule.ui_done_ns = sample.schedule.ui_start_ns + work_ns / 2;
+            sample.schedule.raster_start_ns = sample.schedule.ui_done_ns;
+            sample.schedule.present_done_ns = sample.schedule.raster_start_ns + work_ns;
+            sample.work_ms = work_ns as f64 / 1_000_000.0;
+            sample.raster.render.draws = 10;
+
+            let now = if idx == 4 {
+                t0 + Duration::from_millis(1_000)
+            } else {
+                t0 + Duration::from_millis(idx * 200)
+            };
+            let (first, summary) = reporter.observe_at(&sample, now);
+            if idx == 0 {
+                assert!(first.is_some());
+            } else {
+                assert_eq!(first, None);
+            }
+            if idx < 4 {
+                assert_eq!(summary, None);
+            } else {
+                let line = summary.expect("summary at 1s");
+                assert!(line.starts_with("fps 5/120 frame "), "{line}");
+                assert!(line.contains("over 20% "), "{line}");
+                assert!(line.contains("draws 10.0"), "{line}");
+            }
+        }
     }
 }

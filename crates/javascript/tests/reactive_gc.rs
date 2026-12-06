@@ -147,19 +147,19 @@ fn interrupt_escapes_error_boundary_and_aborts_memo_and_effect_drains() {
             .expect("setup buffered computations");
         let error = runtime
             .eval_script(
-                "try { N.batch(() => trigger.set(true)); } catch (_) { trace += 'caught'; }",
+                "try { N.flush(() => trigger.set(true)); } catch (_) { trace += 'caught'; }",
                 "interrupt.js",
             )
             .expect_err("uncatchable deadline");
         assert!(error.message.contains("interrupted"), "{error}");
         assert_eq!(eval::<String>(&runtime, "trace"), "");
         runtime
-            .eval_script("globalThis.spin = false; N.batch(() => {});", "recover.js")
+            .eval_script("globalThis.spin = false; N.flush();", "recover.js")
             .expect("recover stranded observers without re-writing trigger");
         assert_eq!(eval::<String>(&runtime, "trace"), "secondeffect");
         runtime
             .eval_script(
-                "N.batch(() => trigger.set(false)); N.batch(() => trigger.set(true));",
+                "N.flush(() => trigger.set(false)); N.flush(() => trigger.set(true));",
                 "rewatch.js",
             )
             .expect("subsequent writes continue notifying observers");
@@ -283,6 +283,7 @@ fn effect_return_registers_a_cleanup_and_context_reaches_children() {
                 context.Provider({ value: 3, children: () => log.push(context()) });
             });
             state.set(2);
+            N.flush();
             stop();
             return JSON.stringify(log);
         })()
@@ -310,8 +311,9 @@ fn memos_are_glitch_free_and_lazy_reads_are_current() {
             const log = [];
             R.createRoot(() => R.createRenderEffect(() => log.push(`${b()}/${c()}`)));
             setA(2);
-            // Read inside a batch: memos are current before it ends.
-            R.batch(() => { setA(3); log.push(`read ${b()}`); });
+            R.flush();
+            // Read inside an explicit flush: memos are current before it ends.
+            R.flush(() => { setA(3); log.push(`read ${b()}`); });
             return log;
         "#),
         r#"["2/2","4/3","read 6","6/4"]"#
@@ -331,7 +333,7 @@ fn a_memo_that_threw_once_still_tells_its_readers_of_changes() {
             const log = [];
             R.createRoot(() => R.createRenderEffect(() => log.push(m())));
             for (const v of [1, 2, 3]) {
-                try { setA(v); } catch (e) { log.push(e.message); }
+                try { R.flush(() => setA(v)); } catch (e) { log.push(e.message); }
             }
             return log;
         "#),
@@ -340,7 +342,7 @@ fn a_memo_that_threw_once_still_tells_its_readers_of_changes() {
 }
 
 #[test]
-fn batch_untrack_and_equality() {
+fn flush_untrack_and_equality() {
     assert_eq!(
         run(r#"
             const [a, setA] = R.createSignal(0);
@@ -353,11 +355,11 @@ fn batch_untrack_and_equality() {
                 R.createRenderEffect(() => { c(); log.push("c"); });
                 R.createRenderEffect(() => log.push(`d ${d()}`));
             });
-            R.batch(() => { setA(1); setA(2); setB(5); });
-            setB(6);          // untracked: nothing
-            setC(c());        // equals: false: runs again
-            setD(3);          // same parity: nothing
-            setD(4);
+            R.flush(() => { setA(1); setA(2); setB(5); });
+            R.flush(() => setB(6));          // untracked: nothing
+            R.flush(() => setC(c()));        // equals: false: runs again
+            R.flush(() => setD(3));          // same parity: nothing
+            R.flush(() => setD(4));
             return log;
         "#),
         r#"["ab 0 0","c","d 1","ab 2 5","c","d 4"]"#
@@ -382,12 +384,12 @@ fn owners_clean_up_and_dispose_what_they_own() {
                 });
                 return dispose;
             });
-            setN(1);
-            setShow(false);   // disposes the inner effect
-            setN(2);          // nothing runs
-            setShow(true);
+            R.flush(() => setN(1));
+            R.flush(() => setShow(false));   // disposes the inner effect
+            R.flush(() => setN(2));          // nothing runs
+            R.flush(() => setShow(true));
             dispose();
-            setN(3);          // disposed: nothing
+            R.flush(() => setN(3));          // disposed: nothing
             return log;
         "#),
         // Cleanups read the signal when they run.
@@ -431,8 +433,8 @@ fn a_throwing_effect_throws_from_the_write_and_the_graph_goes_on() {
                 R.createRenderEffect(() => { if (a() === 1) throw new Error("boom"); log.push(`ok ${a()}`); });
                 R.createRenderEffect(() => log.push(`other ${a()}`));
             });
-            try { setA(1); } catch (e) { log.push(`caught ${e.message}`); }
-            setA(2);
+            try { R.flush(() => setA(1)); } catch (e) { log.push(`caught ${e.message}`); }
+            R.flush(() => setA(2));
             return log;
         "#),
         r#"["ok 0","other 0","other 1","caught boom","ok 2","other 2"]"#
@@ -455,11 +457,11 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 const derived = R.createMemo(() => value() + 1);
                 R.createRenderEffect(() => log.push(`value ${derived()}`));
             });
-            try { setA(1); } catch (e) { log.push(`caught ${e.message}`); }
+            try { R.flush(() => setA(1)); } catch (e) { log.push(`caught ${e.message}`); }
             // A lazy read of the unchanged failing memo still throws;
             // it must not silently return its last successful value.
             try { value(); } catch (e) { log.push(`read ${e.message}`); }
-            setA(2);
+            R.flush(() => setA(2));
             return log;
         "#),
         r#"["value 1","caught memo boom","read memo boom","value 5"]"#
@@ -482,7 +484,7 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 });
                 m();
             });
-            try { setA(1); } catch (_) {}
+            try { R.flush(() => setA(1)); } catch (_) {}
             return [m(), m()];
         "#),
         "[1,1]"
@@ -505,9 +507,9 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 });
                 m();
             });
-            try { setX(1); } catch (_) {}
+            try { R.flush(() => setX(1)); } catch (_) {}
             const log = [];
-            R.batch(() => {
+            R.flush(() => {
                 setX(3);
                 log.push(m(), m());
             });
@@ -538,7 +540,7 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 });
                 m();
             });
-            try { setS(1); } catch (e) { log.push(e.message); }
+            try { R.flush(() => setS(1)); } catch (e) { log.push(e.message); }
             return log;
         "#),
         r#"["run","run","cleanup","boom"]"#
@@ -565,18 +567,19 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 R.createRenderEffect(() => log.push(`effect ${m()}`));
             });
             try {
-                R.batch(() => {
+                R.flush(() => {
                     setX(1);
                     log.push(`read ${m()}`);
                 });
             } catch (e) {
-                log.push(`batch ${e.message}`);
+                log.push(`flush ${e.message}`);
             }
-            // A subsequent explicit read retries and recovers.
+            // A subsequent explicit read retries and recovers; downstream effects flush on the next round.
             log.push(`retry ${m()}`);
+            R.flush();
             return log;
         "#),
-        r#"["run 0","effect 0","run 1","read 0","batch once","run 1","effect 1","retry 1"]"#
+        r#"["run 0","effect 0","run 1","read 0","flush once","run 1","retry 1","effect 1"]"#
     );
     // If a child cleanup during failure rollback writes a valid signal and
     // reads the memo to recover it, the outer failure must not mark it failed again.
@@ -601,7 +604,7 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 });
                 m();
             });
-            try { setS(1); } catch (_) {}
+            try { R.flush(() => setS(1)); } catch (_) {}
             return [log, m(), m()];
         "#),
         "[[2],2,2]"
@@ -627,7 +630,7 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 m();
             });
             const log = [];
-            try { setS(1); } catch (e) { log.push("set:" + e.message); }
+            try { R.flush(() => setS(1)); } catch (e) { log.push("set:" + e.message); }
             try { log.push("read:" + m()); } catch (e) { log.push("read:" + e.message); }
             return log;
         "#),
@@ -658,8 +661,8 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 });
                 m();
             });
-            try { setS(1); } catch (e) { log.push("set:" + e.message); }
-            setTick(1);
+            try { R.flush(() => setS(1)); } catch (e) { log.push("set:" + e.message); }
+            R.flush(() => setTick(1));
             log.push("val:" + m());
             return log;
         "#),
@@ -683,10 +686,10 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                     log.push(`${failed()}:${parity()}`);
                 });
             });
-            try { setB(1); } catch (e) { log.push(`caught ${e.message}`); }
+            try { R.flush(() => setB(1)); } catch (e) { log.push(`caught ${e.message}`); }
             // c: 0 -> 2 keeps parity 0, so the effect does not re-run and setC must not throw.
-            setC(2);
-            setB(2);
+            R.flush(() => setC(2));
+            R.flush(() => setB(2));
             return log;
         "#),
         r#"["0:0","caught boom","2:0"]"#
@@ -706,7 +709,7 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 m();
             });
             try {
-                R.batch(() => {
+                R.flush(() => {
                     setS(1);
                     try { m(); } catch (_) {}
                     setS(2);
@@ -732,9 +735,9 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 c = R.createMemo(() => b() + 10);
                 c();
             });
-            try { setX(1); } catch (_) {}
+            try { R.flush(() => setX(1)); } catch (_) {}
             let readInside;
-            R.batch(() => {
+            R.flush(() => {
                 setX(2);
                 readInside = c();
             });
@@ -813,7 +816,9 @@ fn resource_settles_a_promise_and_aborts_superseded_loads() {
             });
         });
         source.set(2);
-        if (!loads[0].signal.aborted || !result.loading()) throw Error("load state");
+        if (loads.length !== 1 || loads[0].signal.aborted) throw Error("deferred load state");
+        N.flush();
+        if (loads.length !== 2 || !loads[0].signal.aborted || !result.loading()) throw Error("load state");
         loads[0].resolve(10);
         loads[1].resolve(20);
     "#,
@@ -1037,7 +1042,7 @@ fn default_equality_matches_javascript_strict_equality() {
             });
             for (const value of [-0, NaN, NaN, 9007199254740993n, 9007199254740993n,
                                  9007199254740994n, symbol, symbol, Symbol("same")]) {
-                signal.set(value);
+                N.flush(() => signal.set(value));
             }
             dispose();
             return values;
@@ -1118,5 +1123,160 @@ fn create_root_propagates_errors_reading_or_converting_callback_length() {
             return log;
         "#),
         r#"["length getter","length conversion"]"#
+    );
+}
+
+#[test]
+fn microtask_mode_auto_batches_writes_into_one_checkpoint_job() {
+    let mut runtime = boot(RuntimeLimits::default());
+    runtime
+        .eval_script(
+            r#"
+            globalThis.log = [];
+            globalThis.a = N.signal(0);
+            globalThis.b = N.signal(0);
+            globalThis.doubled = N.computed(() => a() * 2);
+            R.createRoot(() => {
+                N.effect(() => {
+                    log.push(`run ${a()} ${b()} ${doubled()}`);
+                });
+            });
+            a.set(1);
+            a.set(2);
+            b.set(3);
+            if (doubled() !== 4) throw Error(`lazy memo read: ${doubled()}`);
+            "#,
+            "auto-batch.js",
+        )
+        .expect("enqueue microtask flush");
+    assert_eq!(
+        eval::<String>(&runtime, "JSON.stringify(log)"),
+        r#"["run 0 0 0"]"#
+    );
+    assert!(runtime.jobs_pending());
+    assert!(
+        runtime
+            .extension()
+            .with(|ctx| r::has_pending(&ctx))
+            .expect("has pending")
+    );
+    assert_eq!(
+        runtime
+            .extension()
+            .with(|ctx| r::take_flush_count(&ctx))
+            .expect("flush count before checkpoint"),
+        0
+    );
+
+    runtime
+        .checkpoint(|ctx| panic!("unexpected flush error: {:?}", ctx.catch()))
+        .expect("drain microtask flush");
+    assert_eq!(
+        eval::<String>(&runtime, "JSON.stringify(log)"),
+        r#"["run 0 0 0","run 2 3 4"]"#
+    );
+    assert!(!runtime.jobs_pending());
+    assert!(
+        !runtime
+            .extension()
+            .with(|ctx| r::has_pending(&ctx))
+            .expect("pending cleared")
+    );
+    assert_eq!(
+        runtime
+            .extension()
+            .with(|ctx| r::take_flush_count(&ctx))
+            .expect("flush count after checkpoint"),
+        1
+    );
+}
+
+#[test]
+fn host_scheduled_mode_defers_without_enqueueing_jobs() {
+    let mut runtime = boot(RuntimeLimits::default());
+    runtime
+        .extension()
+        .with(|ctx| r::set_flush_mode(&ctx, r::FlushMode::HostScheduled))
+        .expect("enable host-scheduled mode");
+    runtime
+        .eval_script(
+            r#"
+            globalThis.log = [];
+            globalThis.s = N.signal(0);
+            R.createRoot(() => {
+                N.effect(() => {
+                    log.push(s());
+                });
+            });
+            s.set(1);
+            s.set(2);
+            "#,
+            "host-scheduled.js",
+        )
+        .expect("write signals in host-scheduled mode");
+    assert!(!runtime.jobs_pending());
+    assert!(
+        runtime
+            .extension()
+            .with(|ctx| r::has_pending(&ctx))
+            .expect("has pending")
+    );
+    assert_eq!(eval::<String>(&runtime, "JSON.stringify(log)"), "[0]");
+
+    runtime
+        .checkpoint(|ctx| panic!("unexpected job error: {:?}", ctx.catch()))
+        .expect("checkpoint should not flush host-scheduled writes");
+    assert!(
+        runtime
+            .extension()
+            .with(|ctx| r::has_pending(&ctx))
+            .expect("still pending after checkpoint")
+    );
+    assert_eq!(eval::<String>(&runtime, "JSON.stringify(log)"), "[0]");
+
+    runtime
+        .extension()
+        .with(|ctx| r::flush(&ctx))
+        .expect("host flush");
+    assert_eq!(eval::<String>(&runtime, "JSON.stringify(log)"), "[0,2]");
+    assert!(
+        !runtime
+            .extension()
+            .with(|ctx| r::has_pending(&ctx))
+            .expect("pending cleared")
+    );
+    assert_eq!(
+        runtime
+            .extension()
+            .with(|ctx| r::take_flush_count(&ctx))
+            .expect("flush count"),
+        1
+    );
+}
+
+#[test]
+fn flush_js_accepts_no_args_or_callback_and_rejects_invalid_args() {
+    assert_eq!(
+        run(r#"
+            const log = [];
+            const s = N.signal(1);
+            R.createRoot(() => {
+                N.effect(() => log.push(s()));
+            });
+            s.set(2);
+            const emptyResult = N.flush();
+            const callbackResult = N.flush(() => {
+                s.set(3);
+                return 42;
+            });
+            let errorName = "";
+            try {
+                N.flush(123);
+            } catch (error) {
+                errorName = error.name;
+            }
+            return { log, emptyResult: String(emptyResult), callbackResult, errorName };
+        "#),
+        r#"{"log":[1,2,3],"emptyResult":"undefined","callbackResult":42,"errorName":"TypeError"}"#
     );
 }

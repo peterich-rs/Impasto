@@ -30,6 +30,8 @@ https://github.com/longbridge/nsh
 - CSS and Tailwind CSS v4 style engine (crates/style).
 - JSX compiler, class and import passes, and DOM runtime contract (crates/bundler
   and crates/engine).
+- Core benchmark workloads, comparison/jank harnesses, and showcase demos
+  (examples/bench, tools/engine-bench-compare.py, tools/bench.py, examples/showcase).
 
 The style engine also carries material from the following upstream projects.
 

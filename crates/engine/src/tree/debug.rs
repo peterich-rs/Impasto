@@ -561,6 +561,14 @@ impl Tree {
             }
             return true;
         }
+        if let Some(order) = self.list_child_order.get(&id) {
+            for &cid in order.iter().rev() {
+                if self.probe_walk(cid, x, y, chain) {
+                    return true;
+                }
+            }
+            return true;
+        }
         let mut child = node.last_child;
         while let Some(cid) = child {
             if self.probe_walk(cid, x, y, chain) {

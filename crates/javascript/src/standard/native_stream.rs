@@ -57,6 +57,7 @@ pub(crate) fn create<'js>(
         forget(&ctx, id)
     })?;
     let stream = streams::create(ctx, Some(cancel))?;
+    ensure_installed(ctx)?;
     let holder = holder(ctx)?;
     let weak: Object = holder
         .get::<_, Constructor>("weak")?
@@ -98,6 +99,9 @@ pub(crate) fn apply(
     event: StreamEvent,
     credit: Option<Credit>,
 ) -> Result<()> {
+    if !super::web::native_streams_installed(ctx) {
+        return Ok(());
+    }
     let Some(stream) = find(ctx, id)? else {
         return forget(ctx, id);
     };
@@ -134,15 +138,26 @@ pub(crate) fn apply(
     Ok(())
 }
 
-pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
+fn ensure_installed(ctx: &Ctx<'_>) -> Result<()> {
+    if super::web::native_streams_installed(ctx) {
+        return Ok(());
+    }
     let holder = holder(ctx)?;
-    let weak: Constructor = ctx.globals().get("WeakRef")?;
-    let prototype: Object = weak.get("prototype")?;
-    holder.set("deref", prototype.get::<_, Function>("deref")?)?;
-    holder.set("weak", weak)
+    holder.set_prototype(None)?;
+    if !holder.contains_key("weak")? {
+        let weak: Constructor = ctx.globals().get("WeakRef")?;
+        let prototype: Object = weak.get("prototype")?;
+        holder.set("deref", prototype.get::<_, Function>("deref")?)?;
+        holder.set("weak", weak)?;
+    }
+    super::web::mark_native_streams_installed(ctx);
+    Ok(())
 }
 
 pub(crate) fn close(ctx: &Ctx<'_>) -> Result<()> {
+    if !super::web::native_streams_installed(ctx) {
+        return Ok(());
+    }
     let ids = holder(ctx)?.keys::<String>().collect::<Result<Vec<_>>>()?;
     let reason = events::named_error(ctx, "AbortError", "Runtime closed")?;
     for id in ids
@@ -159,6 +174,9 @@ pub(crate) fn close(ctx: &Ctx<'_>) -> Result<()> {
 }
 
 pub(crate) fn reap(ctx: &Ctx<'_>, ids: Vec<u64>) {
+    if !super::web::native_streams_installed(ctx) {
+        return;
+    }
     for id in ids {
         let _ = forget(ctx, id);
     }

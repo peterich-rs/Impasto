@@ -19,9 +19,9 @@ impl Tree {
             return 0;
         };
         if node.paint_flags.contains(PaintFlags::CULL_PAINT)
-            || node
-                .layout_flags
-                .intersects(LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN)
+            || node.layout_flags.intersects(
+                LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN | LayoutFlags::LIST_SPARE,
+            )
             || node.alpha() == Some(0)
                 && !self
                     .motion_layers

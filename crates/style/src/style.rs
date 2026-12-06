@@ -1821,6 +1821,9 @@ macro_rules! style_keys {
         }
 
         impl StyleKey {
+            /// All supported keys in declaration order.
+            pub const ALL: &'static [Self] = &[$(Self::$key,)*];
+
             /// The key named `name` (React Native's camel case).
             pub fn parse(name: &str) -> Option<StyleKey> {
                 Some(match name {
@@ -2375,9 +2378,8 @@ impl StylePatch {
         declarations: impl IntoIterator<Item = (&'a str, StyleValue<'a>)>,
     ) -> Result<Self, StyleError> {
         let mut patch = Self::default();
-        let mut style = Style::default();
         for (key, value) in declarations {
-            patch.set(&mut style, key, value)?;
+            patch.set_decl(key, value)?;
         }
         Ok(patch)
     }
@@ -2402,23 +2404,63 @@ impl StylePatch {
     /// whatever their order: a shorthand set after its longhands is
     /// recorded before them, and they apply again; a `null` longhand is
     /// unset, so its shorthand shows.
+    /// Records property `key` onto this patch without constructing or mutating a full [`Style`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StyleError::UnknownProperty`] or [`StyleError::InvalidValue`] if the
+    /// property or value is invalid, or if the combined transform budget is exceeded.
+    pub fn set_decl(&mut self, key: &str, value: StyleValue<'_>) -> Result<(), StyleError> {
+        self.set_decl_key(
+            StyleKey::parse(key).ok_or(StyleError::UnknownProperty)?,
+            value,
+        )
+    }
+
+    /// Records a declaration whose key has already been resolved.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the value is invalid or exceeds the transform budget.
+    pub fn set_decl_key(&mut self, key: StyleKey, value: StyleValue<'_>) -> Result<(), StyleError> {
+        self.record(None, key, value)
+    }
+
     pub fn set(
         &mut self,
         style: &mut Style,
         key: &str,
         value: StyleValue<'_>,
     ) -> Result<(), StyleError> {
-        let key = StyleKey::parse(key).ok_or(StyleError::UnknownProperty)?;
+        self.record(
+            Some(style),
+            StyleKey::parse(key).ok_or(StyleError::UnknownProperty)?,
+            value,
+        )
+    }
+
+    fn record(
+        &mut self,
+        mut style: Option<&mut Style>,
+        key: StyleKey,
+        value: StyleValue<'_>,
+    ) -> Result<(), StyleError> {
         if matches!(value, StyleValue::Null) && self.has_shorthand_of(key) {
             return Ok(());
         }
         let parsed = key.parse_value(value)?;
-        style.apply_value(key, &parsed)?;
+        if let Some(style) = style.as_deref_mut() {
+            style.apply_value(key, &parsed)?;
+        } else if let PropertyValue::Transform(steps) = &parsed {
+            self.validate_transform_budget(key, steps.len())?;
+        }
         if key == StyleKey::Display && matches!(value, StyleValue::Str("flex")) {
             // A CSS flex container is a row unless a direction is set
             // (by a class or this style, before or after).
             let row = PropertyValue::FlexDirection(FlexDirection::Row);
-            if !self.sets(StyleKey::FlexDirection) {
+            if let Some(style) = style.as_deref_mut()
+                && !self.sets(StyleKey::FlexDirection)
+            {
                 let _ = style.apply_value(StyleKey::FlexDirection, &row);
             }
             self.decls
@@ -2430,10 +2472,11 @@ impl StylePatch {
         ) {
             // Its layers (`drop-shadow()`s) without a color are the text
             // color's: as a width's.
-            let colorless = match key {
-                StyleKey::BoxShadow => style.pending.current_shadows != 0,
-                StyleKey::Filter => style.pending.current_drop_shadows != 0,
-                _ => style.pending.current_text_shadow,
+            let colorless = match (key, style.as_deref()) {
+                (StyleKey::BoxShadow, Some(s)) => s.pending.current_shadows != 0,
+                (StyleKey::Filter, Some(s)) => s.pending.current_drop_shadows != 0,
+                (_, Some(s)) => s.pending.current_text_shadow,
+                (_, None) => has_colorless_layer(&parsed),
             };
             if colorless {
                 self.insert_current_color(key);
@@ -2463,12 +2506,38 @@ impl StylePatch {
         );
         let at = at.min(self.decls.len());
         self.decls.insert(at, decl);
-        for d in &self.decls[at + 1..] {
-            if let StyleDecl::Set(k, v) = d
-                && longhands.contains(k)
-            {
-                let _ = style.apply_value(*k, v);
+        if let Some(style) = style {
+            for d in &self.decls[at + 1..] {
+                if let StyleDecl::Set(k, v) = d
+                    && longhands.contains(k)
+                {
+                    let _ = style.apply_value(*k, v);
+                }
             }
+        }
+        Ok(())
+    }
+
+    fn validate_transform_budget(&self, key: StyleKey, steps: usize) -> Result<(), StyleError> {
+        let Some(target) = transform_slot(key) else {
+            return Ok(());
+        };
+        let mut counts = [0usize; 4];
+        for decl in &self.decls {
+            let StyleDecl::Set(k, v) = decl else {
+                continue;
+            };
+            if let Some(slot) = transform_slot(*k) {
+                counts[slot] = match v {
+                    PropertyValue::Transform(ops) => ops.len(),
+                    PropertyValue::Default => 0,
+                    _ => counts[slot],
+                };
+            }
+        }
+        counts[target] = steps;
+        if steps > usize::from(u8::MAX) || counts.iter().sum::<usize>() > crate::MAX_TRANSFORMS {
+            return Err(StyleError::InvalidValue);
         }
         Ok(())
     }
@@ -2505,7 +2574,29 @@ impl StylePatch {
             .iter()
             .any(|d| matches!(d, StyleDecl::Set(k, _) if *k == key))
     }
+}
 
+fn has_colorless_layer(value: &PropertyValue) -> bool {
+    match value {
+        PropertyValue::Deferred(_, probe) => has_colorless_layer(probe),
+        PropertyValue::Shadows(layers) => layers.iter().take(64).any(|(_, colored)| !colored),
+        PropertyValue::Filters(list) => list.iter().take(64).any(|(_, named)| !named),
+        PropertyValue::TextShadow(v) => v.is_some_and(|(_, colored)| !colored),
+        _ => false,
+    }
+}
+
+fn transform_slot(key: StyleKey) -> Option<usize> {
+    match key {
+        StyleKey::Translate => Some(0),
+        StyleKey::Rotate => Some(1),
+        StyleKey::Scale => Some(2),
+        StyleKey::Transform => Some(3),
+        _ => None,
+    }
+}
+
+impl StylePatch {
     /// Applies every declaration to `style`, in order.
     pub fn apply(&self, style: &mut Style) {
         for decl in &self.decls {
@@ -5252,6 +5343,53 @@ mod tests {
         assert_eq!(fits.fit(size(px(100.0), px(100.0))), fits);
         assert_eq!(fits.inset(px(4.0)), CornerRadii::all(px(6.0)));
         assert_eq!(fits.inset(px(40.0)), CornerRadii::all(px(0.0)));
+    }
+
+    #[test]
+    fn style_keys_round_trip() {
+        let mut seen = std::collections::HashSet::new();
+        assert_eq!(StyleKey::ALL.len(), STYLE_TYPES.len());
+        for (&key, declaration) in StyleKey::ALL.iter().zip(STYLE_TYPES) {
+            assert_eq!(key.name(), declaration.name);
+            assert_eq!(StyleKey::parse(declaration.name), Some(key));
+            assert!(seen.insert(key));
+        }
+    }
+
+    #[test]
+    fn set_decl_matches_set_with_style() {
+        let inputs = [
+            ("display", StyleValue::Str("flex")),
+            ("flexDirection", StyleValue::Str("column")),
+            ("marginTop", StyleValue::Number(4.0)),
+            ("margin", StyleValue::Number(12.0)),
+            ("marginBottom", StyleValue::Null),
+            ("borderBottomWidth", StyleValue::Number(1.0)),
+            ("borderBottomColor", StyleValue::Str("#eee")),
+            ("boxShadow", StyleValue::Str("0 1px 2px, 0 2px 4px red")),
+            ("textShadow", StyleValue::Str("0 1px 2px")),
+            (
+                "filter",
+                StyleValue::Str("drop-shadow(0 1px 2px) blur(2px)"),
+            ),
+            ("boxShadow", StyleValue::Str("0 1px 2px black")),
+            (
+                "backgroundImage",
+                StyleValue::Str("linear-gradient(red, blue)"),
+            ),
+            ("transform", StyleValue::Str("translateX(4px) scale(2)")),
+            ("rotate", StyleValue::Str("45deg")),
+        ];
+        let mut with_style = StylePatch::default();
+        let mut style = Style::default();
+        let mut without_style = StylePatch::default();
+        for (k, v) in inputs {
+            with_style.set(&mut style, k, v).unwrap();
+            without_style.set_decl(k, v).unwrap();
+        }
+        assert_eq!(with_style, without_style);
+        let too_many = "scale(1) ".repeat(crate::MAX_TRANSFORMS + 1);
+        assert!(StylePatch::parse([("transform", StyleValue::Str(&too_many))]).is_err());
     }
 
     #[test]

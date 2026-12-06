@@ -94,6 +94,7 @@ fn memory_warning(runtime: &mut UiHost) {
     runtime.shaper.borrow_mut().trim();
     if let Some(session) = runtime.session.as_mut() {
         super::session_call(|| session.memory_pressure());
+        runtime.idle_gc.note_gc_ran(std::time::Instant::now());
     }
     flush_gpu(runtime, "memory");
     runtime.raster_dirty = true;

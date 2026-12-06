@@ -706,7 +706,15 @@ pub(super) fn named_error<'js>(ctx: &Ctx<'js>, name: &str, message: &str) -> Res
                 | "SyntaxError"
         )
     {
-        let constructor: Constructor = error_intrinsics(ctx)?.get("DOMException")?;
+        let intrinsics = error_intrinsics(ctx)?;
+        let constructor: Constructor =
+            if let Some(cached) = intrinsics.get::<_, Option<Constructor>>("DOMException")? {
+                cached
+            } else {
+                let fresh: Constructor = ctx.globals().get("DOMException")?;
+                intrinsics.set("DOMException", fresh.clone())?;
+                fresh
+            };
         return constructor.construct((message, name));
     }
     let error = Exception::from_message(ctx.clone(), message)?.into_object();
@@ -765,7 +773,9 @@ pub(super) fn constructor<'js>(
 }
 
 pub(super) fn install<'js>(ctx: &Ctx<'js>, globals: &Object<'js>) -> Result<()> {
-    error_intrinsics(ctx)?.set(
+    let intrinsics = error_intrinsics(ctx)?;
+    intrinsics.set_prototype(None)?;
+    intrinsics.set(
         "DOMException",
         globals.get::<_, Constructor>("DOMException")?,
     )?;

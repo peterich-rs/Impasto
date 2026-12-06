@@ -3,10 +3,11 @@
 //! objects and natives over it.
 //!
 //! Reading a signal or a memo is a call of a native callable object (a few
-//! nanoseconds, cheaper than calling a JS function); writing one marks its
-//! dependants and runs the effects in Rust; only the user's closures run in
-//! the interpreter. The scheduling is Solid 1.9's (`reactive`),
-//! which the runtime and apps rely on.
+//! nanoseconds, cheaper than calling a JS function); writing one updates the
+//! signal's value, marks dependants dirty, and notifies the host once via
+//! [`FlushMode`] (`Microtask` or `HostScheduled`); `flush()` / `flush(fn)`
+//! drains updates and effects synchronously on demand. Only user closures run
+//! in the interpreter.
 //!
 //! Lifetimes: a signal lives as long as its JS object (the object's GC mark
 //! reports the value, so cycles through it are collected); memos and
@@ -46,9 +47,20 @@ pub(crate) struct JsHost(pub(crate) *mut JsContext);
 /// The graph JS runs on.
 pub(crate) type Graph = r::Graph<JsHost>;
 
+/// Controls how out-of-round reactive writes schedule their flush.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FlushMode {
+    /// Automatically enqueue a QuickJS microtask job via `JS_EnqueueJob`.
+    #[default]
+    Microtask,
+    /// Leave pending work queued until the host calls `reactive::flush`.
+    HostScheduled,
+}
+
 /// What the JS host keeps in the graph.
 pub(crate) struct JsData {
     classes: Classes,
+    flush_mode: FlushMode,
     /// The first exception of a round, thrown when the round ends.
     error: Option<JsValue>,
     /// The context key of error boundaries (`ErrorBoundary`): its value is
@@ -228,6 +240,27 @@ unsafe impl r::Host for JsHost {
         }
         take_exception(self.0);
     }
+
+    fn schedule_flush(self) {
+        let cx = self.0;
+        // SAFETY: short borrow of the installed graph on its owning thread.
+        let mode = unsafe { graph(cx) }.data.flush_mode;
+        if mode != FlushMode::Microtask || self.should_abort() {
+            return;
+        }
+        // SAFETY: `cx` is the live primary context on its owning thread.
+        if unsafe { qjs::JS_EnqueueJob(cx, Some(flush_job), 0, ptr::null_mut()) } < 0 {
+            take_exception(cx);
+        }
+    }
+}
+
+/// # Safety
+///
+/// QuickJS invokes this microtask job on the live primary context.
+unsafe extern "C" fn flush_job(cx: *mut JsContext, _argc: c_int, _argv: *mut JsValue) -> JsValue {
+    r::flush(JsHost(cx));
+    finish(cx, UNDEFINED)
 }
 
 /// The class ids of the graph's JS objects.
@@ -406,22 +439,24 @@ fn deliver_caught(cx: *mut JsContext) {
         if caught.is_empty() {
             return;
         }
-        for (boundary, error) in caught {
-            let mut items = [error];
-            // SAFETY: the array takes the error.
-            let wrapped = unsafe { qjs::JS_NewArrayFrom(cx, 1, items.as_mut_ptr()) };
-            // SAFETY: the array constructor consumes the error even on failure.
-            if unsafe { qjs::JS_IsException(wrapped) } {
-                take_exception(cx);
-            } else if should_abort(cx) {
-                // SAFETY: the array is owned here and is no longer needed.
-                unsafe { qjs::JS_FreeValue(cx, wrapped) };
-            } else {
-                set_signal(cx, boundary, wrapped);
+        r::flush_with(JsHost(cx), || {
+            for (boundary, error) in caught {
+                let mut items = [error];
+                // SAFETY: the array takes the error.
+                let wrapped = unsafe { qjs::JS_NewArrayFrom(cx, 1, items.as_mut_ptr()) };
+                // SAFETY: the array constructor consumes the error even on failure.
+                if unsafe { qjs::JS_IsException(wrapped) } {
+                    take_exception(cx);
+                } else if should_abort(cx) {
+                    // SAFETY: the array is owned here and is no longer needed.
+                    unsafe { qjs::JS_FreeValue(cx, wrapped) };
+                } else {
+                    set_signal(cx, boundary, wrapped);
+                }
+                // SAFETY: ours.
+                unsafe { qjs::JS_FreeValue(cx, boundary) };
             }
-            // SAFETY: ours.
-            unsafe { qjs::JS_FreeValue(cx, boundary) };
-        }
+        });
     }
 }
 
@@ -1057,21 +1092,32 @@ pub(crate) unsafe extern "C" fn untrack(
     })
 }
 
-/// `batch(fn)`.
+/// `flush()` or `flush(fn)`.
 ///
 /// # Safety
 ///
 /// QuickJS supplies the live context and its borrowed callback arguments.
-pub(crate) unsafe extern "C" fn batch(
+pub(crate) unsafe extern "C" fn flush(
     cx: *mut JsContext,
     _this: JsValue,
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: The callback argument is live. Keep a reference through the batch.
-    let func = unsafe { qjs::JS_DupValue(cx, arg(argc, argv, 0)) };
-    let r = r::batch(JsHost(cx), || call(cx, func, &mut []));
-    // SAFETY: This releases the duplicate kept through the batch.
+    let first = arg(argc, argv, 0);
+    // SAFETY: inline tag check on a borrowed QuickJS argument.
+    if argc == 0 || unsafe { qjs::JS_IsUndefined(first) } {
+        r::flush(JsHost(cx));
+        return finish(cx, UNDEFINED);
+    }
+    // SAFETY: `first` is a live borrowed argument in this callback frame.
+    if !unsafe { qjs::JS_IsFunction(cx, first) } {
+        // SAFETY: throwing on a live context with a static C string.
+        return unsafe { qjs::JS_ThrowTypeError(cx, c"flush expects a function".as_ptr()) };
+    }
+    // SAFETY: The callback argument is live. Keep a reference through the flush.
+    let func = unsafe { qjs::JS_DupValue(cx, first) };
+    let r = r::flush_with(JsHost(cx), || call(cx, func, &mut []));
+    // SAFETY: This releases the duplicate kept through the flush.
     unsafe { qjs::JS_FreeValue(cx, func) };
     finish(cx, r.unwrap_or(UNDEFINED))
 }
@@ -1285,6 +1331,7 @@ pub(super) unsafe fn new_graph(raw: *mut JsContext) -> rquickjs::Result<Graph> {
             }
             Ok(Graph::new(JsData {
                 classes,
+                flush_mode: FlushMode::Microtask,
                 error: None,
                 boundary_key,
                 caught: Vec::new(),
@@ -1338,7 +1385,7 @@ const SOLID_SHIMS: &[(&CStr, Native, c_int)] = &[
     (c"createEffect", create_user_effect, 2),
     (c"createRoot", create_root, 2),
     (c"untrack", untrack, 1),
-    (c"batch", batch, 1),
+    (c"flush", flush, 1),
     (c"onCleanup", on_cleanup, 1),
     (c"getOwner", get_owner, 0),
     (c"runWithOwner", run_with_owner, 2),
@@ -1351,7 +1398,7 @@ pub(super) const EXPORTS: &[(&CStr, Native, c_int)] = &[
     (c"signal", signal, 2),
     (c"computed", computed, 2),
     (c"effect", effect, 1),
-    (c"batch", batch, 1),
+    (c"flush", flush, 1),
     (c"untracked", untrack, 1),
     (c"cleanup", on_cleanup, 1),
     (c"resource", resource::resource, 2),
@@ -1809,9 +1856,20 @@ pub(crate) fn memo(cx: *mut JsContext, func: JsValue, equals_truthy: bool) -> Js
     make_memo(cx, func, UNDEFINED, equals)
 }
 
-/// Runs `f` as one batch: its writes apply together at the end.
-pub(crate) fn batch_with<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> R {
-    r::batch(JsHost(cx), f)
+/// Configures how out-of-round reactive writes schedule their flush.
+pub(crate) fn set_flush_mode(cx: *mut JsContext, mode: FlushMode) {
+    // SAFETY: short borrow of the installed graph on its owning thread.
+    unsafe { graph(cx) }.data.flush_mode = mode;
+}
+
+/// Drains pending memo updates and effects synchronously.
+pub(crate) fn flush_now(cx: *mut JsContext) {
+    r::flush(JsHost(cx));
+}
+
+/// Runs `f` with writes auto-batched, then drains pending updates and effects synchronously.
+pub(crate) fn flush_with<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> R {
+    r::flush_with(JsHost(cx), f)
 }
 
 /// Runs `f` with no listener (untracked).

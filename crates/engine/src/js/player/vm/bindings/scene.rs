@@ -1,14 +1,15 @@
 //! Named scene reads and operations. Argument coercion runs before borrowing the tree.
 
-use super::{boolean, decode_handle, num, read_bytes_bounded, value};
+use super::{boolean, commit_read, decode_handle, live_node, num, read_bytes_bounded, value};
 use crate::input::{
     DOUBLE_TAP_SLOP, DoubleTapConfig, DragAxis, PointerMask, RecognizerSet, SwipeConfig,
     SwipeDirection,
 };
-use crate::js::player::{bridge, mutation};
+use crate::js::player::{bridge, commit};
 use crate::scene::{
     MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, ShaderClock, ShaderEffect, ShaderProgramId,
 };
+use crate::tree::ops::{Op, Reply, SyncOp};
 use crate::{NodeId, Rect};
 use rquickjs::{
     Array, Coerced, Ctx, Exception, FromJs, Function, IntoJs, Object, TypedArray, Value,
@@ -36,33 +37,45 @@ pub(super) const NAMES: &[&str] = &[
     "setShaderEffect",
 ];
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "scene geometry crosses from JavaScript f64 to engine f32"
-)]
 pub(super) fn call<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
     name: &str,
     args: &[Value<'js>],
 ) -> rquickjs::Result<Value<'js>> {
+    scene_call(host, ctx, name, None, args)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "scene geometry crosses from JavaScript f64 to engine f32"
+)]
+pub(super) fn scene_call<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    name: &str,
+    receiver: Option<NodeId>,
+    args: &[Value<'js>],
+) -> rquickjs::Result<Value<'js>> {
     let inner = host.inner();
     let tree = &inner.tree;
-    let node = || scene_node(ctx, args, 0);
+    let node = || receiver.map_or_else(|| scene_node(ctx, args, 0), Ok);
+    let base = usize::from(receiver.is_none());
     let error = || Exception::throw_message(ctx, &format!("{name} failed"));
     let check = |ok: bool| if ok { Ok(()) } else { Err(error()) };
+    let sync = |op| host.execute_sync(op).map_err(|_| error());
     let numeric = |index| num(ctx, args, index).map(|n| n as f32);
 
     match name {
         "rect" => {
             let node = node()?;
-            check(mutation::flush_for_read(host))?;
+            check(commit::commit_geometry(host))?;
             let rect = tree.borrow().rect(node).map_err(|_| error())?;
             return Ok(rect_object(ctx, rect)?.into_value());
         }
         "sceneRect" => {
             let node = node()?;
-            check(mutation::flush_for_read(host))?;
+            check(commit::commit_geometry(host))?;
             let Ok(rect) = tree.borrow().scene_rect(node) else {
                 return Ok(Value::new_null(ctx.clone()));
             };
@@ -74,8 +87,9 @@ pub(super) fn call<'js>(
         }
         "selectionRects" => {
             let node = node()?;
-            let start = unit(ctx, args, 1)?;
-            let end = unit(ctx, args, 2)?;
+            let start = unit(ctx, args, base)?;
+            let end = unit(ctx, args, base + 1)?;
+            commit_read(host, ctx)?;
             let rects = tree
                 .borrow_mut()
                 .selection_rects(node, start, end)
@@ -86,22 +100,30 @@ pub(super) fn call<'js>(
             }
             return Ok(result.into_value());
         }
-        "focus" => check(bridge::focus_node(host, node()?))?,
-        "blur" => check(bridge::blur_node(host))?,
+        "focus" => {
+            sync(SyncOp::Focus(node()?))?;
+        }
+        "blur" => {
+            sync(SyncOp::Blur { only_if: receiver })?;
+        }
         "scrollTo" => {
             let node = node()?;
-            let (x, y) = (numeric(1)?, numeric(2)?);
-            let (stiffness, damping) = (numeric(3)?, numeric(4)?);
-            tree.borrow_mut()
-                .scroll_to(node, x, y, Some(stiffness.max(0.0)), Some(damping.max(0.0)))
-                .map_err(|_| error())?;
+            let (x, y) = (numeric(base)?, numeric(base + 1)?);
+            let (stiffness, damping) = (numeric(base + 2)?, numeric(base + 3)?);
+            sync(SyncOp::ScrollTo {
+                id: node,
+                target: [x, y],
+                stiffness: Some(stiffness.max(0.0)),
+                damping: Some(damping.max(0.0)),
+            })?;
         }
         "fling" => {
             let node = node()?;
-            let (vx, vy) = (numeric(1)?, numeric(2)?);
-            tree.borrow_mut()
-                .arm_fling(node, vx, vy)
-                .map_err(|_| error())?;
+            let (vx, vy) = (numeric(base)?, numeric(base + 1)?);
+            sync(SyncOp::Fling {
+                id: node,
+                velocity: [vx, vy],
+            })?;
         }
         "animate" => {
             let node = node()?;
@@ -113,11 +135,25 @@ pub(super) fn call<'js>(
             ];
             let retarget = boolean(ctx, args, 6)?;
             let prop = text_arg(ctx, args, 1)?;
-            let Some(track) = bridge::animate(host, node, &prop, values, retarget) else {
+            let prop = bridge::anim_prop(&prop).ok_or_else(error)?;
+            if !values.into_iter().all(f64::is_finite) {
+                return Err(error());
+            }
+            let [from, to, stiffness, damping] = values.map(|value| value as f32);
+            let Reply::Motion(track) = sync(SyncOp::Animate {
+                id: node,
+                prop,
+                from,
+                to,
+                stiffness,
+                damping,
+                retarget,
+            })?
+            else {
                 return Err(error());
             };
             host.wants_frame.set(true);
-            return (track as f64).into_js(ctx);
+            return (track.0 as f64).into_js(ctx);
         }
         "setAnchor" => {
             use crate::tree::{AnchorAlign, AnchorBoundary, AnchorConstraint, Constraint, Side};
@@ -181,10 +217,10 @@ pub(super) fn call<'js>(
                     match_width: obj.get::<_, Option<bool>>("matchWidth")?.unwrap_or(false),
                 }))
             };
-            let mut tree = tree.borrow_mut();
-            tree.set_bounds_pager(panel, None).map_err(|_| error())?;
-            tree.set_constraint(panel, constraint)
-                .map_err(|_| error())?;
+            sync(SyncOp::SetAnchor {
+                id: panel,
+                constraint,
+            })?;
         }
         "setHitSlop" => {
             let node = node()?;
@@ -197,9 +233,11 @@ pub(super) fn call<'js>(
             } else {
                 [Option::<f32>::from_js(ctx, value)?.unwrap_or_default(); 4]
             };
-            tree.borrow_mut()
-                .set_hit_slop(node, edges)
-                .map_err(|_| error())?;
+            live_node(host, ctx, node)?;
+            if edges.iter().any(|edge| !edge.is_finite() || *edge < 0.0) {
+                return Err(error());
+            }
+            host.enqueue(Op::SetHitSlop { id: node, edges });
         }
         "compositionCapabilities" => {
             let kind = optional_text(ctx, args, 0)?.unwrap_or_default();
@@ -221,9 +259,11 @@ pub(super) fn call<'js>(
             }
             let node = node()?;
             let set = recognizers(ctx, &value(ctx, args, 1))?;
-            tree.borrow_mut()
-                .set_recognizers(node, set)
-                .map_err(|_| Exception::throw_message(ctx, "setRecognizers"))?;
+            live_node(host, ctx, node)?;
+            host.enqueue(Op::SetRecognizers {
+                id: node,
+                set: Box::new(set),
+            });
         }
         "registerFontAsset" => {
             require_args(ctx, args, 2, "registerFontAsset(family, asset_uri)")?;
@@ -262,18 +302,34 @@ pub(super) fn call<'js>(
                 Some(true) => ShaderClock::Frame,
                 _ => ShaderClock::Static,
             };
-            let id = tree
-                .borrow_mut()
-                .register_shader_program(&source, clock)
-                .map_err(|error| type_error(ctx, &error.to_string()))?;
+            let Reply::Shader(id) = host
+                .execute_sync(SyncOp::RegisterShader { source, clock })
+                .map_err(|error| type_error(ctx, &error.to_string()))?
+            else {
+                return Err(error());
+            };
+            host.refs.borrow_mut().shader_ids.insert(id);
             return (id.0 as f64).into_js(ctx);
         }
         "setShaderEffect" => {
             let node = node()?;
             let effect = shader_effect(ctx, args)?;
-            tree.borrow_mut()
-                .set_shader_effect(node, effect)
-                .map_err(|error| type_error(ctx, &error.to_string()))?;
+            live_node(host, ctx, node)?;
+            if let Some(effect) = &effect {
+                effect
+                    .validate()
+                    .map_err(|error| type_error(ctx, &error.to_string()))?;
+                if !host.refs.borrow().shader_ids.contains(&effect.shader) {
+                    return Err(type_error(
+                        ctx,
+                        &crate::scene::ShaderError::UnknownProgram.to_string(),
+                    ));
+                }
+            }
+            host.enqueue(Op::SetShaderEffect {
+                id: node,
+                effect: effect.map(Box::new),
+            });
         }
         _ => return Err(type_error(ctx, "unknown scene operation")),
     }

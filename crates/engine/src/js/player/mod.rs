@@ -18,9 +18,9 @@ use crate::js::Error;
 mod driver;
 
 mod bridge;
+mod commit;
 mod frame;
 mod keys;
-mod mutation;
 mod nodes;
 mod vm;
 use bridge::*;
@@ -70,8 +70,8 @@ struct Inner {
     pub(super) fonts: RefCell<FontBook>,
     pub(super) prefetches: RefCell<Vec<String>>,
     pub(super) cache_clears: RefCell<Vec<crate::session::ImageCacheScope>>,
+    pub(super) nodes_changed_since_gc: Cell<bool>,
     pub(super) marks: FrameMarks,
-    pub(super) drivers: RefCell<crate::tree::list::DriverSet>,
     pub(super) driver_frame: Cell<bool>,
     last_pointer: Cell<Option<crate::input::PointerEvent>>,
     active_pointers:
@@ -139,8 +139,8 @@ impl Inner {
             fonts: RefCell::new(FontBook::new()),
             prefetches: RefCell::new(Vec::new()),
             cache_clears: RefCell::new(Vec::new()),
+            nodes_changed_since_gc: Cell::new(false),
             marks: FrameMarks::default(),
-            drivers: RefCell::new(crate::tree::list::DriverSet::new()),
             driver_frame: Cell::new(false),
             last_pointer: Cell::new(None),
             active_pointers: RefCell::default(),
@@ -390,11 +390,25 @@ impl JsSession {
 
     #[cfg(test)]
     pub(crate) fn test_eval(&self, script: &str) -> Result<(), String> {
-        self.vm.host.check_exhausted()?;
-        self.vm.host.with(|ctx| {
+        self.vm.host.with_turn(|ctx| {
             let result = ctx.eval::<(), _>(script);
             self.vm.host.finish(&ctx, "test", result)
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_verify_topology(&self) {
+        self.vm.host.verify_topology();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_motion_active(&self) -> bool {
+        self.inner.tree.borrow().motion_active()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_replay_batches(&self) -> usize {
+        self.vm.host.replay_batches.get()
     }
 
     #[cfg(test)]
@@ -406,7 +420,9 @@ impl JsSession {
 
     #[cfg(test)]
     pub(crate) fn test_collect_garbage(&mut self) -> Result<(), String> {
-        self.vm.host.with(|ctx| {
+        self.vm.host.commit_pending().map_err(|e| e.to_string())?;
+        self.inner.nodes_changed_since_gc.set(false);
+        self.vm.host.with_turn(|ctx| {
             let result = javascript::runtime::extension::reactive::collect_and_compact(&ctx);
             self.vm.host.finish(&ctx, "GC", result)
         })?;
@@ -424,7 +440,11 @@ impl JsSession {
         if self.script_halted() {
             return false;
         }
-        let focused = focus_node(&self.vm.host, node);
+        let focused = self
+            .vm
+            .host
+            .execute_sync(crate::tree::ops::SyncOp::Focus(node))
+            .is_ok();
         !self.script_halted() && focused
     }
 
@@ -454,6 +474,7 @@ impl JsSession {
         let inner = host.inner();
         let mut laid_out = false;
         for _ in 0..MAX_SETTLE_PASSES {
+            host.commit_pending().map_err(|e| e.to_string())?;
             let style_notices = {
                 let _trace =
                     tracing::debug_span!(target: "impasto::layout", "styles", stage = span)
@@ -477,17 +498,19 @@ impl JsSession {
             }
             let post_layout_notices = {
                 let mut tree = inner.tree.borrow_mut();
-                if !tree.needs_layout() {
-                    return Ok(laid_out);
+                if tree.needs_layout() {
+                    let _trace = tracing::debug_span!(
+                        target: "impasto::layout",
+                        "layout_settle",
+                        stage = span
+                    )
+                    .entered();
+                    tree.layout().map_err(|error| error.to_string())?;
+                    laid_out = true;
                 }
-                let _trace = tracing::debug_span!(
-                    target: "impasto::layout",
-                    "layout_settle",
-                    stage = span
-                )
-                .entered();
-                tree.layout().map_err(|error| error.to_string())?;
-                laid_out = true;
+                laid_out |= tree
+                    .layout_and_measure_lists()
+                    .map_err(|error| error.to_string())?;
                 tree.take_style_gestures()
             };
             if post_layout_notices.is_empty() {
@@ -518,6 +541,9 @@ impl JsSession {
             laid_out = true;
             let _ = tree.take_style_gestures();
         }
+        laid_out |= tree
+            .layout_and_measure_lists()
+            .map_err(|error| error.to_string())?;
         Ok(laid_out)
     }
 
@@ -658,7 +684,13 @@ impl Session for JsSession {
     }
 
     fn run_js_gc(&mut self) -> Option<crate::session::JsGcResult> {
-        self.vm.host.runtime.run_gc()
+        self.vm.host.commit_pending().ok()?;
+        let result = self.vm.host.runtime.run_gc();
+        if result.is_some() {
+            self.inner.nodes_changed_since_gc.set(false);
+            sweep_detached(&self.vm.host);
+        }
+        result
     }
 
     fn set_js_sampler_config(&mut self, config: crate::session::SamplerConfig) -> bool {
@@ -806,6 +838,9 @@ impl Session for JsSession {
                 false
             }
         };
+        if self.script_halted() {
+            return;
+        }
         let inner = &self.inner;
         inner.last_pointer.set(Some(event));
         {
@@ -1419,6 +1454,9 @@ impl Session for JsSession {
         let vm_host = Rc::clone(&self.vm.host);
         let host = &*vm_host;
         let inner = host.inner();
+        if let Err(error) = host.commit_pending() {
+            return self.hold_frame(error.to_string());
+        }
         let input_sync_layout_ms = inner.marks.sync_layout_ms.get();
         let mut io_ms = 0.0;
         let mut job_checkpoints_ms = [0.; 4];
@@ -1566,31 +1604,53 @@ impl Session for JsSession {
                 tracing::debug_span!(target: "impasto::layout", "list_driver").entered();
             let driver_started = std::time::Instant::now();
             let sync_before = inner.marks.sync_layout_ms.get();
+            const MAX_LIST_ROUNDS: usize = 4;
             let mut list_ops = 0_u32;
             let driver_events = driver::collect_driver_tick(inner);
             if !driver_events.is_empty() {
-                for event in driver_events {
-                    let _trace = matches!(event, crate::tree::list::DriverEvent::ListOp { .. })
-                        .then(|| {
-                            list_ops = list_ops.saturating_add(1);
-                            tracing::trace_span!(target: "impasto::layout", "list_op").entered()
-                        });
-                    if let Err(message) = host.driver(&event) {
-                        self.note_script_error(message);
-                    }
+                if let Err(message) = host.driver_batch(&driver_events) {
+                    self.note_script_error(message);
                 }
                 if let Err(message) = self.run_reactive() {
                     return self.hold_frame(message);
+                }
+                if let Err(message) =
+                    self.settle_styles_and_layout(&mut style_flush_ms, "layout_after_drivers")
+                {
+                    return self.hold_layout(message);
+                }
+            }
+            for _ in 0..MAX_LIST_ROUNDS {
+                let batches = inner
+                    .tree
+                    .borrow_mut()
+                    .with_drivers(|drivers, tree| drivers.tick_lists(tree));
+                if batches.is_empty() {
+                    break;
+                }
+                for batch in &batches {
+                    list_ops =
+                        list_ops.saturating_add(crate::cast::u32_from_usize(batch.binds.len()));
+                }
+                if let Err(message) = host.bind_lists(&batches) {
+                    inner.tree.borrow_mut().with_drivers(|drivers, tree| {
+                        drivers.hide_failed_list_binds(tree, &batches);
+                    });
+                    self.note_script_error(message);
+                    break;
+                }
+                if let Err(message) = self.run_reactive() {
+                    return self.hold_frame(message);
+                }
+                if let Err(message) =
+                    self.settle_styles_and_layout(&mut style_flush_ms, "layout_after_lists")
+                {
+                    return self.hold_layout(message);
                 }
             }
             let mut driver_ms =
                 elapsed_ms(driver_started) - (inner.marks.sync_layout_ms.get() - sync_before);
             drop(driver_trace);
-            if let Err(message) =
-                self.settle_styles_and_layout(&mut style_flush_ms, "layout_after_drivers")
-            {
-                return self.hold_layout(message);
-            }
             let layout_epoch = || {
                 let tree = inner.tree.borrow();
                 tree.has_layout().then(|| tree.layout_geometry_epoch())
@@ -1714,8 +1774,9 @@ impl Session for JsSession {
             self.layout_notified_epoch = layout_epoch();
             {
                 let mut tree = inner.tree.borrow_mut();
-                if tree.motion_active() {
-                    inner.drivers.borrow().refresh_compositor_windows(&mut tree);
+                inner.driver_frame.set(tree.drivers.wants_frame(&tree));
+                if tree.motion_active() || self.prefetching_list {
+                    tree.with_drivers(|drivers, tree| drivers.refresh_compositor_windows(tree));
                 }
             }
             let canvas_stats = if paused {
@@ -1724,6 +1785,9 @@ impl Session for JsSession {
                 let _trace = tracing::debug_span!(target: "impasto::canvas", "canvas").entered();
                 paint(host)
             };
+            if let Some(message) = host.scene_fault() {
+                return self.hold_frame(message);
+            }
             let mut tree = inner.tree.borrow_mut();
             tree.advance_overlay();
             let record_started = std::time::Instant::now();
@@ -1856,7 +1920,7 @@ impl Session for JsSession {
                 focus: inner.marks.focus.take(),
                 blur: inner.marks.blur.take(),
                 gestures: inner.marks.gestures.take(),
-                updates: 0,
+                updates: host.take_reactive_updates(),
                 sets: inner.marks.sets.take(),
                 canvas_record_ms: canvas_stats.record_ms,
                 canvas_prepare_ms: canvas_stats.prepare_ms,
@@ -2097,7 +2161,7 @@ impl Session for JsSession {
             });
         }
         tree.compositor_eligibility(tracks, |node| host.observes_scroll(node.to_raw()))?;
-        if self.ui_work_pending || inner.paused.get() {
+        if self.ui_work_pending || host.has_deferred() || inner.paused.get() {
             return Err(CompositorBlockReason::PendingUiWork);
         }
         Ok(())
@@ -2121,8 +2185,27 @@ impl Session for JsSession {
             self.note_script_error(error);
         }
         if !self.script_halted() {
+            let _ = self.run_js_gc();
+        }
+    }
+
+    fn idle_gc_needed(&self) -> bool {
+        !self.script_halted() && self.inner.nodes_changed_since_gc.get()
+    }
+
+    fn run_idle_gc(&mut self) {
+        if self.script_halted() || !self.inner.nodes_changed_since_gc.get() {
+            return;
+        }
+        if let Err(error) = self.vm.host.commit_pending() {
+            self.note_script_error(error.to_string());
+            return;
+        }
+        self.inner.nodes_changed_since_gc.set(false);
+        if let Err(error) = self.vm.host.run_idle_gc() {
+            self.note_script_error(error);
+        } else {
             sweep_detached(&self.vm.host);
-            let _ = self.vm.host.runtime.run_gc();
         }
     }
 

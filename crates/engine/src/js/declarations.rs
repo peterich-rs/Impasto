@@ -36,7 +36,8 @@ fn public_type(name: &str) -> &'static str {
         "signal" => "<V>(value: V, options?: T.ReactiveOptions<V>) => T.Signal<V>",
         "computed" => "<V>(compute: () => V, options?: T.ReactiveOptions<V>) => T.Accessor<V>",
         "effect" => "(effect: () => void | T.Dispose) => void",
-        "batch" | "untracked" => "<V>(run: () => V) => V",
+        "flush" => "T.Flush",
+        "untracked" => "<V>(run: () => V) => V",
         "cleanup" => "(dispose: T.Dispose) => void",
         "resource" => "T.CreateResource",
         "context" => "<V>(initial?: V) => T.Context<V>",
@@ -140,6 +141,10 @@ const TYPES: &str = r#"
 export type Accessor<V> = () => V;
 export type Dispose = () => void;
 export type BackGesturePhase = "start" | "progress" | "cancel" | "commit";
+export interface Flush {
+  (): void;
+  <V>(run: () => V): V;
+}
 export interface Signal<V> extends Accessor<V> {
   set(value: V): void;
   update(update: (previous: V) => V): void;

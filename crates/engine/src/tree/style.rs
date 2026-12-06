@@ -82,6 +82,7 @@ pub(super) struct NodeStyle {
     last_projected_size: Option<(f32, f32)>,
     resolved: Option<Rc<ResolvedClassStyle>>,
     inherited: InheritedText,
+    known_position: Option<u8>,
     motion: Vec<AnimProp>,
     queued: bool,
 }
@@ -298,12 +299,15 @@ impl Tree {
     }
 
     /// Resolves inherited and authored text declarations on one node before layout flush.
-    #[cfg(any(test, feature = "js"))]
+    #[cfg(feature = "js")]
     pub(crate) fn resolve_text_style(
         &mut self,
         id: NodeId,
         base: style::TextStyle,
     ) -> Result<style::TextStyle, Error> {
+        if !self.positional_parents.is_empty() {
+            self.flush_positions();
+        }
         let parent = self.node(id)?.parent;
         let parent_inherited = parent
             .and_then(|parent| self.style_nodes.get(&parent.index))
@@ -374,7 +378,9 @@ impl Tree {
 
     /// Resolves dirty nodes in ancestor order.
     pub fn flush_styles(&mut self) -> Result<(), Error> {
-        if self.style_queue.is_empty() || self.style_applying {
+        if (self.style_queue.is_empty() && self.positional_parents.is_empty())
+            || self.style_applying
+        {
             return Ok(());
         }
         self.style_applying = true;
@@ -387,7 +393,13 @@ impl Tree {
         let mut pending = Vec::new();
         // Resolving styles can queue descendants, but sibling links stay fixed during the flush.
         let mut sibling_indices = FxHashMap::default();
-        while !self.style_queue.is_empty() {
+        while !self.positional_parents.is_empty() || !self.style_queue.is_empty() {
+            if !self.positional_parents.is_empty() {
+                self.flush_positions();
+            }
+            if self.style_queue.is_empty() {
+                continue;
+            }
             std::mem::swap(&mut pending, &mut self.style_queue);
             pending.sort_by_cached_key(|&id| self.depth_of(id));
             for (index, &id) in pending.iter().enumerate() {
@@ -427,7 +439,11 @@ impl Tree {
         let mut cache = std::mem::take(&mut self.resolved_styles);
         let result = self.compute_style(id, inherited, rtl, position, &mut cache);
         self.resolved_styles = cache;
-        self.apply_resolved_style(id, result?, inherited)
+        self.apply_resolved_style(id, result?, inherited)?;
+        if let Some(slot) = self.style_nodes.get_mut(&id.index) {
+            slot.known_position = (slot.deps() & deps::POSITION != 0).then_some(position);
+        }
+        Ok(())
     }
 
     fn compute_style(
@@ -904,6 +920,9 @@ impl Tree {
         parent: NodeId,
         widths: Option<(Option<f32>, Option<f32>)>,
     ) {
+        if self.containers.is_empty() && widths.is_none() {
+            return;
+        }
         let mut child = self.get(parent).and_then(|n| n.first_child);
         while let Some(id) = child {
             child = self.get(id).and_then(|n| n.next);
@@ -950,21 +969,11 @@ impl Tree {
         } else {
             self.child_index(parent, id)?
         };
-        let mut bits = if index.is_multiple_of(2) {
-            position::ODD
-        } else {
-            position::EVEN
-        };
-        if node.prev.is_none() {
-            bits |= position::FIRST;
-        }
-        if node.next.is_none() {
-            bits |= position::LAST;
-        }
-        if node.prev.is_none() && node.next.is_none() {
-            bits |= position::ONLY;
-        }
-        Ok(bits)
+        Ok(position_bits(
+            index,
+            node.prev.is_none(),
+            node.next.is_none(),
+        ))
     }
 
     fn sibling_spacing(&self, id: NodeId) -> Option<&tailwind::Space> {
@@ -981,37 +990,67 @@ impl Tree {
             .as_ref()
     }
 
-    pub(super) fn invalidate_positional_children(&mut self, parent: NodeId) {
-        let spacing = self
-            .style_nodes
-            .get(&parent.index)
-            .and_then(|slot| slot.resolved.as_ref())
-            .and_then(|resolved| resolved.props.as_ref())
-            .is_some_and(|props| props.space.is_some());
-        let mut child = self.get(parent).and_then(|node| node.first_child);
-        while let Some(id) = child {
-            child = self.get(id).and_then(|node| node.next);
-            if spacing {
-                let _ = self.style_slot(id);
-            }
-            if spacing
-                || self
-                    .style_nodes
-                    .get(&id.index)
-                    .is_some_and(|slot| slot.deps() & deps::POSITION != 0)
-            {
-                self.enqueue_style(id);
+    pub(super) fn queue_positional_parent(&mut self, parent: NodeId) {
+        let Ok(node) = self.node_mut(parent) else {
+            return;
+        };
+        if !node.layout_flags.contains(LayoutFlags::POSITIONAL_DIRTY) {
+            node.layout_flags.insert(LayoutFlags::POSITIONAL_DIRTY);
+            self.positional_parents.push(parent);
+        }
+    }
+
+    fn flush_positions(&mut self) {
+        let parents = std::mem::take(&mut self.positional_parents);
+        for parent in parents {
+            let Ok(node) = self.node_mut(parent) else {
+                continue;
+            };
+            node.layout_flags.remove(LayoutFlags::POSITIONAL_DIRTY);
+            let mut child = node.first_child;
+            let spacing = self
+                .style_nodes
+                .get(&parent.index)
+                .and_then(|slot| slot.resolved.as_ref())
+                .and_then(|resolved| resolved.props.as_ref())
+                .is_some_and(|props| props.space.is_some());
+            let mut index = 0usize;
+            while let Some(id) = child {
+                let Some(child_node) = self.get(id) else {
+                    break;
+                };
+                let prev_none = child_node.prev.is_none();
+                let next = child_node.next;
+                let bits = position_bits(index, prev_none, next.is_none());
+                child = next;
+                index += 1;
+                if spacing {
+                    let _ = self.style_slot(id);
+                    self.enqueue_style(id);
+                } else if let Some(slot) = self.style_nodes.get(&id.index)
+                    && slot.deps() & deps::POSITION != 0
+                    && slot.known_position != Some(bits)
+                {
+                    self.enqueue_style(id);
+                }
             }
         }
     }
 
     pub(super) fn refresh_ancestor_style_deps(&mut self, id: NodeId) {
         let parent = self.get(id).and_then(|node| node.parent);
-        if parent
-            .and_then(|id| self.style_nodes.get(&id.index))
-            .is_some()
-            || self.style_nodes.contains_key(&id.index)
-        {
+        let parent_affects_child = parent.is_some_and(|parent| {
+            self.style_nodes.get(&parent.index).is_some_and(|slot| {
+                slot.inherited != InheritedText::default()
+                    || slot
+                        .resolved
+                        .as_ref()
+                        .and_then(|resolved| resolved.props.as_ref())
+                        .is_some_and(|props| props.space.is_some())
+                    || self.layout_direction_rtl(parent).unwrap_or(false)
+            })
+        });
+        if parent_affects_child || self.style_nodes.contains_key(&id.index) {
             let _ = self.style_slot(id);
             self.enqueue_style(id);
         }
@@ -1081,6 +1120,7 @@ impl Tree {
                 last_projected_size: None,
                 resolved: None,
                 inherited: InheritedText::default(),
+                known_position: None,
                 motion: Vec::new(),
                 queued: false,
             }))
@@ -1088,7 +1128,7 @@ impl Tree {
 
     #[cfg(feature = "js")]
     pub(crate) fn has_pending_styles(&self) -> bool {
-        !self.style_queue.is_empty()
+        !self.style_queue.is_empty() || !self.positional_parents.is_empty()
     }
 
     fn enqueue_style(&mut self, id: NodeId) {
@@ -1180,6 +1220,10 @@ impl Tree {
             && old_paint.borders.is_empty()
             && next.paint.borders.is_empty();
         let transform_changed = node.transform.as_deref().copied() != next.transform;
+        let paints_inside_owner = !topology_changed
+            && !transform_changed
+            && same_layer_effects
+            && old_paint.alpha == next.paint.alpha;
         let mut measure_changed = false;
         let mut text_changed = false;
         if let (Some(text), Some(initial)) = (node.text(), next.text.as_ref()) {
@@ -1232,6 +1276,14 @@ impl Tree {
         }
         if measure_changed {
             self.touch_measure(id)?;
+        }
+        if paints_inside_owner
+            && let Some(cell) = self.list_cell_ancestor(id)
+            && self.queue_list_cell_picture_patch(cell)
+        {
+            self.stage_repaint(id, super::RepaintReason::STYLE_PAINT);
+            self.dirty_picture(cell);
+            return Ok(());
         }
         if !topology_changed && !text_changed && !image_changed {
             let patched = if transform_changed {
@@ -1568,6 +1620,24 @@ fn alpha_bucket(alpha: u8) -> u8 {
     }
 }
 
+fn position_bits(index: usize, prev_none: bool, next_none: bool) -> u8 {
+    let mut bits = if index.is_multiple_of(2) {
+        position::ODD
+    } else {
+        position::EVEN
+    };
+    if prev_none {
+        bits |= position::FIRST;
+    }
+    if next_none {
+        bits |= position::LAST;
+    }
+    if prev_none && next_none {
+        bits |= position::ONLY;
+    }
+    bits
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1826,6 +1896,68 @@ mod tests {
             assert_eq!(tree.color(first)?, Some([0, 0, 0, 255]));
             assert_eq!(tree.color(second)?, Some([255, 255, 255, 255]));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn positional_single_inserts_scale_linearly() -> Result<(), Error> {
+        let mut tree = Tree::new(MonoShaper::default());
+        let root = tree.view()?;
+        let list = tree.view()?;
+        tree.add_child(root, list)?;
+        let count = 1000usize;
+        let mut children = Vec::with_capacity(count);
+        let classes = "odd:bg-black even:bg-white first:border-t-2 last:border-b-4";
+        for _ in 0..count {
+            let child = tree.sized(20.0, 20.0)?;
+            tree.add_child(list, child)?;
+            tree.set_class_str(child, classes)?;
+            children.push(child);
+        }
+        tree.flush_styles()?;
+        let initial_resolves = tree.take_style_resolves();
+        assert_eq!(
+            initial_resolves, 1000,
+            "expected one linear style resolve per mounted child, got {initial_resolves}"
+        );
+
+        let extra = tree.sized(20.0, 20.0)?;
+        tree.add_child(list, extra)?;
+        tree.set_class_str(extra, classes)?;
+        tree.flush_styles()?;
+        let resolves = tree.take_style_resolves();
+        assert_eq!(
+            resolves, 2,
+            "expected only previous-last and new-last resolves, got {resolves}"
+        );
+        assert_eq!(tree.color(children[0])?, Some([0, 0, 0, 255]));
+        assert_eq!(
+            tree.node(children[0])?.borders().widths,
+            [2.0, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(tree.color(children[1])?, Some([255, 255, 255, 255]));
+        assert_eq!(tree.node(children[1])?.borders().widths, [0.0; 4]);
+        assert_eq!(
+            tree.color(*children.last().unwrap())?,
+            Some([255, 255, 255, 255])
+        );
+        assert_eq!(
+            tree.node(*children.last().unwrap())?.borders().widths,
+            [0.0; 4]
+        );
+        assert_eq!(tree.color(extra)?, Some([0, 0, 0, 255]));
+        assert_eq!(tree.node(extra)?.borders().widths, [0.0, 0.0, 4.0, 0.0]);
+
+        // Verify space-* parents still apply spacing to inserted children.
+        let spaced = tree.column(0.0)?;
+        tree.add_child(root, spaced)?;
+        tree.set_class_str(spaced, "space-y-4")?;
+        let first = tree.sized(20.0, 20.0)?;
+        let second = tree.sized(20.0, 20.0)?;
+        tree.add_child(spaced, first)?;
+        tree.add_child(spaced, second)?;
+        tree.layout()?;
+        assert_eq!(tree.node(second)?.y, 36.0);
         Ok(())
     }
 }

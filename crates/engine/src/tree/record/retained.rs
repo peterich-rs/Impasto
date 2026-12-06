@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use super::{Node, NodeId, PaintFlags, Tree, rect_paint};
 
 impl Tree {
@@ -155,11 +157,64 @@ impl Tree {
         true
     }
 
+    pub(in crate::tree) fn queue_list_cell_picture_patch(&mut self, cell: NodeId) -> bool {
+        self.is_picture_owner(cell) && self.subtree_flat(cell) && self.queue_picture_patch(cell)
+    }
+
+    pub(in crate::tree) fn queue_list_cell_origin_patch(
+        &mut self,
+        cell: NodeId,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        if !self.can_patch_scene() {
+            return false;
+        }
+        let Some(owner) = self.retained_layers.owners.get_mut(&cell) else {
+            return false;
+        };
+        owner.origin = (owner.parent_abs.0 + x, owner.parent_abs.1 + y);
+        let layer = owner.offset_layer;
+        let (x, y) = owner.origin;
+        self.queue_layer_value(layer, crate::scene::LayerKind::Offset { x, y });
+        true
+    }
+
+    pub(in crate::tree) fn queue_scroll_patch(&mut self, id: NodeId) -> bool {
+        if !self.can_patch_retained_geometry()
+            || self.pictures.contains_key(&id)
+            || self.has_scroll_bindings_for(id)
+        {
+            return false;
+        }
+        let Some(&layer) = self.retained_layers.scrolls.get(&id) else {
+            return false;
+        };
+        let Some(node) = self.get(id) else {
+            return false;
+        };
+        let (x, y) = node.scroll_paint();
+        self.queue_layer_value(layer, crate::scene::LayerKind::Offset { x: -x, y: -y });
+        true
+    }
+
+    fn has_scroll_bindings_for(&self, id: NodeId) -> bool {
+        self.scroll_bindings.contains_key(&id)
+            || self
+                .scroll_bindings
+                .values()
+                .any(|rules| rules.values().any(|rule| rule.source.on_node(id)))
+    }
+
     fn can_patch_scene(&self) -> bool {
+        self.can_patch_retained_geometry() && self.scroll_bindings.is_empty()
+    }
+
+    fn can_patch_retained_geometry(&self) -> bool {
         !self.retained_layers.invalid
             && !self.needs_layout()
             && self.motions.is_empty()
-            && self.scroll_bindings.is_empty()
+            && self.layers.tracks.is_empty()
             && self.platform_views.is_empty()
     }
 
@@ -171,14 +226,18 @@ impl Tree {
         if !self.can_patch_scene() {
             return false;
         }
-        self.retained_layers.pending.insert(layer, value);
-        self.layer_epoch = self.layer_epoch.wrapping_add(1);
-        self.needs_paint = true;
+        self.queue_layer_value(layer, value);
         true
     }
 
+    fn queue_layer_value(&mut self, layer: crate::scene::LayerId, value: crate::scene::LayerKind) {
+        self.retained_layers.pending.insert(layer, value);
+        self.layer_epoch = self.layer_epoch.wrapping_add(1);
+        self.needs_paint = true;
+    }
+
     pub(super) fn apply_layer_patches(&mut self) -> bool {
-        if self.retained_layers.invalid
+        if !self.can_patch_retained_geometry()
             || (self.retained_layers.pending.is_empty()
                 && self.retained_layers.picture_patches.is_empty())
         {
@@ -193,7 +252,7 @@ impl Tree {
         let mut owners = std::mem::take(&mut self.retained_layers.picture_patches);
         for node in owners.drain() {
             let owner = self.retained_layers.owners[&node];
-            let commands = self.record_owner(node, owner.origin);
+            let commands = self.record_owner(node);
             self.clear_repaint(node);
             let prior = &self.layers.pictures[owner.picture];
             if prior.commands().as_ref() == commands.as_slice() {
@@ -235,6 +294,7 @@ impl Tree {
         }
         self.retained_layers.pending = pending;
         changed_layers.sort_unstable_by_key(|layer| layer.0);
+        changed_layers.dedup();
         let changed: Arc<[_]> = changed_layers.into();
         self.retained_layers.delta = Some(crate::scene::SceneDelta {
             base_epoch: self.layers.epoch,
@@ -255,22 +315,25 @@ impl Tree {
 #[derive(Default)]
 pub(in crate::tree) struct RetainedLayers {
     pub(super) invalid: bool,
-    paint_nodes: std::collections::HashSet<NodeId>,
-    pub(super) paint: std::collections::HashMap<NodeId, crate::scene::LayerId>,
-    pub(super) transforms: std::collections::HashMap<NodeId, (crate::scene::LayerId, [f32; 4])>,
-    pub(super) opacity: std::collections::HashMap<NodeId, crate::scene::LayerId>,
-    pub(super) clips: std::collections::HashMap<NodeId, (crate::scene::LayerId, [f32; 4])>,
-    pending: std::collections::HashMap<crate::scene::LayerId, crate::scene::LayerKind>,
+    paint_nodes: FxHashSet<NodeId>,
+    pub(super) paint: FxHashMap<NodeId, crate::scene::LayerId>,
+    pub(super) transforms: FxHashMap<NodeId, (crate::scene::LayerId, [f32; 4])>,
+    pub(super) opacity: FxHashMap<NodeId, crate::scene::LayerId>,
+    pub(super) clips: FxHashMap<NodeId, (crate::scene::LayerId, [f32; 4])>,
+    pub(super) scrolls: FxHashMap<NodeId, crate::scene::LayerId>,
+    pending: FxHashMap<crate::scene::LayerId, crate::scene::LayerKind>,
     pub(super) delta: Option<crate::scene::SceneDelta>,
     pub(super) keys: Vec<LayerKey>,
     pub(super) spare: RecordedScene,
-    pub(super) owners: std::collections::HashMap<NodeId, RecordedOwner>,
-    picture_patches: std::collections::HashSet<NodeId>,
+    pub(super) owners: FxHashMap<NodeId, RecordedOwner>,
+    picture_patches: FxHashSet<NodeId>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct RecordedOwner {
     pub(super) origin: (f32, f32),
+    pub(super) parent_abs: (f32, f32),
+    pub(super) offset_layer: crate::scene::LayerId,
     pub(super) picture: usize,
     pub(super) layer: crate::scene::LayerId,
 }
@@ -288,6 +351,7 @@ impl RetainedLayers {
         self.transforms.clear();
         self.opacity.clear();
         self.clips.clear();
+        self.scrolls.clear();
         self.owners.clear();
         self.delta = None;
     }
@@ -314,23 +378,22 @@ impl RecordedScene {
         keys: &[LayerKey],
     ) -> Option<crate::scene::SceneDelta> {
         use crate::scene::{Layer, LayerId};
-        use std::collections::HashMap;
 
         if self.layers.is_empty() {
             return None;
         }
-        let mut previous = HashMap::with_capacity(self.keys.len());
+        let mut previous = FxHashMap::with_capacity_and_hasher(self.keys.len(), Default::default());
         for (index, &key) in self.keys.iter().enumerate() {
             if previous.insert(key, index).is_some() {
                 return None;
             }
         }
-        let previous_pictures: HashMap<_, _> = self
+        let previous_pictures: FxHashMap<_, _> = self
             .pictures
             .drain(..)
             .map(|picture| (picture.id, picture))
             .collect();
-        let changed_pictures: std::collections::HashSet<_> = next
+        let changed_pictures: FxHashSet<_> = next
             .pictures
             .iter()
             .filter(|picture| {
@@ -433,9 +496,111 @@ pub(super) fn rect_slot(node: &Node, bounds: [f32; 4]) -> crate::scene::PaintSlo
 
 #[cfg(test)]
 mod retained_tests {
-    use crate::scene::SceneChanges;
+    use crate::motion::ScrollAxis;
+    use crate::scene::{LayerTree, SceneChanges, ScrollCurve, ScrollSource, ScrollTargetProp};
     use crate::text::MonoShaper;
     use crate::tree::Tree;
+
+    impl Tree {
+        pub(in crate::tree) fn assert_full_scene_matches(&mut self) -> Result<(), crate::Error> {
+            let mut patched = self.layer_tree();
+            self.invalidate_layer_delta();
+            self.pictures.clear();
+            self.record_layers()?;
+            let mut fresh = self.layer_tree();
+            let ignore_epochs = |tree: &mut LayerTree| {
+                tree.epoch = 0;
+                for picture in &mut tree.pictures {
+                    std::sync::Arc::make_mut(picture).generation = 0;
+                }
+            };
+            ignore_epochs(&mut fresh);
+            ignore_epochs(&mut patched);
+            assert_eq!(patched, fresh);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn scroll_offset_only_moves_layers_and_refreshes_hidden_image_demand()
+    -> Result<(), crate::Error> {
+        let mut tree = Tree::new(MonoShaper::new());
+        let viewport = tree.scroll_with(ScrollAxis::Vertical)?;
+        tree.set_viewport(0.0, 0.0, 80.0, 40.0)?;
+        tree.set_size(viewport, 80.0, 40.0)?;
+        let content = tree.column(0.0)?;
+        let layer = tree.opacity(128)?;
+        let spacer = tree.sized(80.0, 100.0)?;
+        let image = tree.image("hidden.png", 12.0, 12.0)?;
+        tree.set_class_str(image, "opacity-0")?;
+        tree.add_child(viewport, content)?;
+        tree.add_child(content, layer)?;
+        tree.add_child(layer, spacer)?;
+        tree.add_child(content, image)?;
+        tree.layout()?;
+        tree.record_layers()?;
+        let before = tree.layer_tree();
+        assert!(before.hidden_image_demands.is_empty());
+
+        tree.set_scroll_offset(viewport, 0.0, 80.0)?;
+        tree.record_layers()?;
+        let delta = tree.take_scene_delta().expect("scroll layer delta");
+        assert_eq!(delta.changes, SceneChanges::LayerValues);
+        assert_eq!(delta.inserted_or_changed.len(), 1);
+        assert_eq!(delta.base_epoch, before.epoch);
+        assert_eq!(tree.layer_record_visits(), 0);
+        assert_eq!(
+            tree.layer_tree().hidden_image_demands[0].source.as_ref(),
+            "hidden.png"
+        );
+        tree.assert_full_scene_matches()
+    }
+
+    #[test]
+    fn scroll_with_cached_content_or_a_scroll_binding_rebuilds_scene() -> Result<(), crate::Error> {
+        let mut tree = Tree::new(MonoShaper::new());
+        let viewport = tree.scroll_with(ScrollAxis::Vertical)?;
+        tree.set_viewport(0.0, 0.0, 80.0, 40.0)?;
+        tree.set_size(viewport, 80.0, 40.0)?;
+        let content = tree.sized(80.0, 100.0)?;
+        tree.set_class_str(content, "bg-blue-500")?;
+        tree.add_child(viewport, content)?;
+        tree.layout()?;
+        tree.record_layers()?;
+        tree.set_scroll_offset(viewport, 0.0, 10.0)?;
+        tree.record_layers()?;
+        assert!(tree.layer_record_visits() > 0);
+        tree.assert_full_scene_matches()?;
+
+        tree.add_scroll_binding(
+            viewport,
+            ScrollSource::Y,
+            content,
+            ScrollTargetProp::TranslateY,
+            ScrollCurve::Linear {
+                factor: -0.5,
+                offset: 0.0,
+                maximum: None,
+            },
+        )?;
+        tree.record_layers()?;
+        let before = tree.layer_tree();
+        tree.set_scroll_offset(viewport, 0.0, 20.0)?;
+        tree.record_layers()?;
+        assert!(tree.layer_record_visits() > 0);
+        let after = tree.layer_tree();
+        assert!(
+            before
+                .layers
+                .iter()
+                .zip(&after.layers)
+                .any(|(before, after)| {
+                    matches!(after.kind, crate::scene::LayerKind::Transform { .. })
+                        && before.kind != after.kind
+                })
+        );
+        tree.assert_full_scene_matches()
+    }
 
     #[test]
     fn changed_picture_owner_records_only_its_own_commands() -> Result<(), crate::Error> {

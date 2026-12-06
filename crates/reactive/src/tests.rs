@@ -28,6 +28,7 @@ thread_local! {
 struct TestData {
     runaway: bool,
     abort: bool,
+    scheduled: u32,
 }
 
 // SAFETY: one graph per thread; the module's borrows are short.
@@ -81,6 +82,10 @@ unsafe impl Host for Test {
     fn runaway(self) {
         // SAFETY: a short borrow.
         unsafe { self.graph() }.data.runaway = true;
+    }
+    fn schedule_flush(self) {
+        // SAFETY: a short borrow.
+        unsafe { self.graph() }.data.scheduled += 1;
     }
 }
 
@@ -150,7 +155,9 @@ fn a_diamond_runs_each_memo_once_per_write() {
     let log = Rc::clone(&seen);
     render_effect(move || log.borrow_mut().push(get(d)));
     set(a, 2);
+    flush(Test);
     set(a, 3);
+    flush(Test);
     assert_eq!(*seen.borrow(), [4, 7, 10]);
     assert_eq!(runs.get(), 3, "once at first, once per write");
 }
@@ -166,7 +173,7 @@ fn a_batch_runs_effects_once_at_its_end() {
         get(b);
         r.set(r.get() + 1);
     });
-    batch(Test, || {
+    flush_with(Test, || {
         set(a, 2);
         set(b, 2);
     });
@@ -184,10 +191,13 @@ fn equal_writes_and_equal_memos_stop_there() {
         r.set(r.get() + 1);
     });
     set(a, 1);
+    flush(Test);
     assert_eq!(runs.get(), 1, "an equal write notifies no one");
     set(a, 3);
+    flush(Test);
     assert_eq!(runs.get(), 1, "a memo that stays equal stops the change");
     set(a, 4);
+    flush(Test);
     assert_eq!(runs.get(), 2);
 }
 
@@ -199,8 +209,10 @@ fn user_effects_run_after_render_effects() {
     user_effect(move || o.borrow_mut().push(("user", get(a))));
     let o = Rc::clone(&order);
     render_effect(move || o.borrow_mut().push(("render", get(a))));
+    flush(Test);
     order.borrow_mut().clear();
     set(a, 1);
+    flush(Test);
     assert_eq!(*order.borrow(), [("render", 1), ("user", 1)]);
 }
 
@@ -217,10 +229,12 @@ fn cleanups_run_before_a_rerun_and_on_dispose() {
         });
     });
     set(a, 1);
+    flush(Test);
     assert_eq!(*log.borrow(), [0]);
     dispose_owner(Test, root);
     assert_eq!(*log.borrow(), [0, 1]);
     set(a, 2);
+    flush(Test);
     assert_eq!(*log.borrow(), [0, 1], "a disposed effect runs no more");
 }
 
@@ -261,6 +275,7 @@ fn a_root_disposed_with_another_owner_goes_before_what_that_owner_made() {
     assert!(graph().disposed(root));
     assert!(!graph().disposed(reused));
     set(t, 1);
+    flush(Test);
     assert_eq!(
         *reads.borrow(),
         [(0, false)],
@@ -285,9 +300,12 @@ fn an_owner_disposes_what_it_made_when_it_runs_again() {
         }
     });
     set(inner, 1);
+    flush(Test);
     assert_eq!(inner_runs.get(), 2);
     set(show, 0);
+    flush(Test);
     set(inner, 2);
+    flush(Test);
     assert_eq!(inner_runs.get(), 2, "the inner effect went with its run");
 }
 
@@ -320,11 +338,10 @@ fn stale_owners_run_before_a_child_queued_first() {
     seen.borrow_mut().clear();
     // The child is first in the effect queue, but both owners must run
     // before it. Their reruns dispose it and make its replacement once.
-    batch(Test, || {
-        set(inner, 1);
-        set(middle, 1);
-        set(outer, 1);
-    });
+    set(inner, 1);
+    set(middle, 1);
+    set(outer, 1);
+    flush(Test);
     assert_eq!(*seen.borrow(), [("outer", 1), ("middle", 1), ("inner", 1)]);
     assert_eq!(cleaned.get(), 1);
     check_links();
@@ -343,6 +360,7 @@ fn untracked_reads_make_no_edge() {
         r.set(r.get() + 1);
     });
     set(a, 1);
+    flush(Test);
     assert_eq!(runs.get(), 1);
 }
 
@@ -373,6 +391,7 @@ fn an_effect_that_keeps_writing_what_it_reads_runs_away() {
         let v = get(a);
         set(a, v + 1);
     });
+    flush(Test);
     assert!(graph().data.runaway);
 }
 
@@ -382,10 +401,11 @@ fn rounds_do_not_add_up_to_a_runaway() {
     render_effect(move || {
         get(a);
     });
-    // Each write is a round of its own: together they run the effect more
+    // Each flush is a round of its own: together they run the effect more
     // than `MAX_RUNS` times, none of them runs away.
     for v in 1..=MAX_RUNS as i64 + 10 {
         set(a, v);
+        flush(Test);
     }
     assert!(!graph().data.runaway);
 }
@@ -472,8 +492,10 @@ fn a_computation_disposed_while_it_runs_is_left_with_no_edges() {
         });
     });
     // Its slot is reused, and the first effect leaves `c`'s readers.
+    flush(Test);
     signal(0);
     set(c, 1);
+    flush(Test);
     check_links();
 }
 
@@ -515,6 +537,7 @@ fn a_memo_read_while_it_is_disposed_does_not_run_again() {
     });
     // The outer memo runs first and disposes the stale inner one.
     set(s, 1);
+    flush(Test);
     assert_eq!(runs.get(), 2, "once at first, once made again");
     check_links();
 }
@@ -535,8 +558,8 @@ fn an_owner_disposed_again_by_its_cleanups_is_freed_once() {
         });
     });
     root.set(id);
-    // Outside a round: the cleanup's write runs the effect above at once.
     dispose_owner(Test, id);
+    flush(Test);
     check_links();
 }
 
@@ -599,6 +622,7 @@ fn a_computation_disposed_in_a_nested_run_tracks_nothing_after() {
             0
         });
     });
+    flush(Test);
     check_links();
 }
 
@@ -668,6 +692,7 @@ fn a_root_whose_owner_went_does_not_loop_through_its_reused_slot() {
             "the slot's new node is under the root"
         );
         set(tick, 1);
+        flush(Test);
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
     });
     for _ in 0..50 {
@@ -698,9 +723,12 @@ fn a_memo_that_failed_once_still_tells_its_readers_of_changes() {
     let log = Rc::clone(&seen);
     render_effect(move || log.borrow_mut().push(get(m)));
     set(a, 1);
+    flush(Test);
     assert_eq!(get(m), 0, "a failed run keeps the last value");
     set(a, 2);
+    flush(Test);
     set(a, 3);
+    flush(Test);
     assert_eq!(*seen.borrow(), vec![0, 20, 30]);
 }
 
@@ -722,8 +750,11 @@ fn a_memo_that_failed_once_still_updates_the_memos_that_read_it() {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let log = Rc::clone(&seen);
     user_effect(move || log.borrow_mut().push(get(n)));
+    flush(Test);
     set(a, 1);
+    flush(Test);
     set(a, 2);
+    flush(Test);
     assert_eq!(*seen.borrow(), vec![100, 102]);
 }
 
@@ -753,7 +784,7 @@ fn bench_reactive_updates() {
         let mut value = 0i64;
         for _ in 0..256 {
             value += 1;
-            set(source, value);
+            flush_with(Test, || set(source, value));
         }
         let writes = (500_000 / observers).max(1000);
         let mut samples = [0u128; 7];
@@ -761,7 +792,7 @@ fn bench_reactive_updates() {
             let start = Instant::now();
             for _ in 0..writes {
                 value += 1;
-                set(source, black_box(value));
+                flush_with(Test, || set(source, black_box(value)));
             }
             *sample = start.elapsed().as_nanos() / writes as u128;
         }
@@ -962,17 +993,19 @@ fn aborted_updates_effects_and_paints_recover_on_next_turn() {
 
     // Abort mid-effect flush; second effect must stay deferred without preventing later updates.
     set(trigger, 1);
+    flush(Test);
     assert!(graph().has_deferred());
     assert_eq!(*log.borrow(), [("first", 1)]);
 
     // Recover on the next turn without disposing the root.
     graph().data.abort = false;
-    flush_deferred(Test);
+    flush(Test);
     assert!(!graph().has_deferred());
     assert_eq!(*log.borrow(), [("first", 1), ("second", 2)]);
 
     // Subsequent writes continue to notify all observers normally.
     set(trigger, 2);
+    flush(Test);
     assert_eq!(
         *log.borrow(),
         [("first", 1), ("second", 2), ("first", 2), ("second", 4)]
@@ -1032,20 +1065,23 @@ fn aborted_updates_effects_and_paints_recover_on_next_turn() {
     m1_log.borrow_mut().clear();
     m2_log.borrow_mut().clear();
     set(src, 1);
+    flush(Test);
     assert_eq!(*m1_log.borrow(), [1]);
     assert!(m2_log.borrow().is_empty());
     assert!(graph().has_deferred());
 
     graph().data.abort = false;
-    flush_deferred(Test);
+    flush(Test);
     assert!(!graph().has_deferred());
     assert_eq!(*m2_log.borrow(), [101]);
     set(src, 2);
+    flush(Test);
     assert_eq!(*m1_log.borrow(), [1, 2]);
     assert_eq!(*m2_log.borrow(), [101, 102]);
     dispose_owner(Test, r2);
 
     set(unrelated, 11);
+    flush(Test);
     dispose_owner(Test, root);
 }
 
@@ -1074,12 +1110,12 @@ fn cross_phase_update_child_under_dirty_paint_owner_defers_until_paint_disposes_
 
     set(paint_source, 1);
     set(update_source, 1);
-    flush_deferred(Test);
+    flush(Test);
     assert_eq!(child_runs.get(), 1);
     assert!(graph().has_deferred());
 
     run_paints(Test);
-    flush_deferred(Test);
+    flush(Test);
     assert_eq!(child_runs.get(), 1);
     assert!(!graph().has_deferred());
     assert!(!graph().has_paints());
@@ -1108,7 +1144,7 @@ fn cross_phase_paint_child_defers_while_update_owner_is_dirty_and_runs_if_owner_
     run_paints(Test);
     assert_eq!(paint_child_runs.get(), 1);
 
-    run_updates(Test, false, || {
+    flush_with(Test, || {
         set(update_source, 2);
         set(paint_source, 1);
         run_paints(Test);
@@ -1145,7 +1181,7 @@ fn deferred_update_child_resumes_after_unchanged_paint_dependency() {
     run_paints(Test);
     assert_eq!(child_runs.get(), 1);
 
-    run_updates(Test, false, || {
+    flush_with(Test, || {
         set(paint_source, 2);
         set(update_source, 1);
         run_paints(Test);
@@ -1156,7 +1192,7 @@ fn deferred_update_child_resumes_after_unchanged_paint_dependency() {
 
     run_paints(Test);
     assert_eq!(child_runs.get(), 1);
-    flush_deferred(Test);
+    flush(Test);
     assert_eq!(child_runs.get(), 2);
     assert!(!graph().has_deferred());
 }
@@ -1180,9 +1216,172 @@ fn paint_owned_upstream_memo_updates_and_redraws_the_paint() {
     assert!(!graph().has_paints());
 
     set(source, 2);
+    flush(Test);
     assert!(!graph().has_deferred());
     run_paints(Test);
     assert_eq!(painted.get(), 20);
     assert!(!graph().has_deferred());
     assert!(!graph().has_paints());
+}
+
+#[test]
+fn writes_auto_batch_and_schedule_flush_once() {
+    let a = signal(0);
+    let b = signal(0);
+    let runs = Rc::new(Cell::new(0));
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let r = Rc::clone(&runs);
+    let log = Rc::clone(&seen);
+    render_effect(move || {
+        r.set(r.get() + 1);
+        log.borrow_mut().push((get(a), get(b)));
+    });
+    assert_eq!(runs.get(), 1);
+    graph().data.scheduled = 0;
+
+    set(a, 1);
+    set(a, 2);
+    set(b, 3);
+    assert_eq!(graph().data.scheduled, 1);
+    assert_eq!(runs.get(), 1, "effects wait until flush");
+    assert!(graph().has_pending());
+
+    flush(Test);
+    assert_eq!(runs.get(), 2);
+    assert_eq!(*seen.borrow(), [(0, 0), (2, 3)]);
+    assert!(!graph().has_pending());
+
+    set(b, 4);
+    assert_eq!(graph().data.scheduled, 2);
+    flush(Test);
+    assert_eq!(runs.get(), 3);
+    assert_eq!(*seen.borrow(), [(0, 0), (2, 3), (2, 4)]);
+}
+
+#[test]
+fn lazy_memo_reads_reflect_writes_before_flush_without_running_effects() {
+    let a = signal(1);
+    let b = computed(move || get(a) + 1);
+    let c = computed(move || get(a) * 2);
+    let d_runs = Rc::new(Cell::new(0));
+    let d = {
+        let d_runs = Rc::clone(&d_runs);
+        computed(move || {
+            d_runs.set(d_runs.get() + 1);
+            get(b) + get(c)
+        })
+    };
+    let eff_runs = Rc::new(Cell::new(0));
+    let eff_seen = Rc::new(RefCell::new(Vec::new()));
+    let r = Rc::clone(&eff_runs);
+    let s = Rc::clone(&eff_seen);
+    render_effect(move || {
+        r.set(r.get() + 1);
+        s.borrow_mut().push(get(d));
+    });
+    assert_eq!((d_runs.get(), eff_runs.get()), (1, 1));
+
+    // Multi-hop PENDING chain (`a -> b/c -> d`) pulls latest without running effect.
+    set(a, 2);
+    assert_eq!(get(a), 2);
+    assert_eq!(get(d), 7);
+    assert_eq!(d_runs.get(), 2);
+    assert_eq!(eff_runs.get(), 1);
+
+    // Repeated write + lazy read before flush updates cleanly each time.
+    set(a, 3);
+    assert_eq!(get(d), 10);
+    assert_eq!(d_runs.get(), 3);
+    assert_eq!(eff_runs.get(), 1);
+
+    flush(Test);
+    assert_eq!(eff_runs.get(), 2);
+    assert_eq!(*eff_seen.borrow(), [4, 10]);
+}
+
+#[test]
+fn flush_with_runs_synchronously_without_scheduling_extra_flush() {
+    let a = signal(0);
+    let b = signal(0);
+    let runs = Rc::new(Cell::new(0));
+    let r = Rc::clone(&runs);
+    render_effect(move || {
+        let _ = (get(a), get(b));
+        r.set(r.get() + 1);
+    });
+    graph().data.scheduled = 0;
+
+    let result = flush_with(Test, || {
+        set(a, 1);
+        set(b, 2);
+        assert_eq!(runs.get(), 1);
+        42
+    });
+    assert_eq!(result, 42);
+    assert_eq!(runs.get(), 2);
+    assert_eq!(graph().data.scheduled, 0);
+    assert!(!graph().has_pending());
+}
+
+#[test]
+fn standalone_user_effect_defers_until_flush() {
+    let a = signal(1);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&seen);
+    graph().data.scheduled = 0;
+
+    user_effect(move || log.borrow_mut().push(get(a)));
+    assert!(seen.borrow().is_empty());
+    assert_eq!(graph().data.scheduled, 1);
+    assert!(graph().has_pending());
+
+    set(a, 2);
+    assert!(seen.borrow().is_empty());
+    assert_eq!(graph().data.scheduled, 1);
+
+    flush(Test);
+    assert_eq!(*seen.borrow(), [2]);
+    assert!(!graph().has_pending());
+}
+
+#[test]
+fn flush_count_tracks_only_non_empty_flushes() {
+    let a = signal(0);
+    let (owner, ()) = with_root(Test, || {
+        user_effect(move || {
+            get(a);
+        });
+    });
+    with_owner(Test, owner, || {
+        user_effect(move || {
+            get(a);
+        });
+    });
+    render_effect(move || {
+        get(a);
+    });
+    assert_eq!(graph().take_flush_count(), 0);
+
+    flush(Test);
+    flush_with(Test, || {});
+    assert_eq!(graph().take_flush_count(), 0);
+
+    set(a, 1);
+    set(a, 2);
+    assert_eq!(graph().take_flush_count(), 0);
+
+    flush(Test);
+    assert_eq!(graph().take_flush_count(), 1);
+    flush(Test);
+    assert_eq!(graph().take_flush_count(), 0);
+
+    set(a, 2);
+    flush(Test);
+    assert_eq!(graph().take_flush_count(), 0);
+
+    flush_with(Test, || {
+        set(a, 3);
+        set(a, 4);
+    });
+    assert_eq!(graph().take_flush_count(), 1);
 }

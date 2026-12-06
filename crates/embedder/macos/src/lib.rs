@@ -63,6 +63,7 @@ pub fn exit_status_with_callbacks(open_url: Option<OpenUrl>, callbacks: Option<C
 }
 
 fn launch(open_url: Option<OpenUrl>, callbacks: Option<Callbacks>) -> Result<(), app::RunError> {
+    let _ = embedder::mono_ns();
     let native = native::Host::new(open_url, callbacks);
     let loaded = load().map_err(app::RunError::Window)?;
     objc2::rc::autoreleasepool(|_| {

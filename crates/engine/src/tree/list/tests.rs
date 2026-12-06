@@ -1,12 +1,14 @@
-use super::diff::{ShownRow, diff_rows};
+use super::driver::{ListDriver, PIN_SLOT};
 use super::prefix::PrefixHeights;
 use super::window::{
     FLING_VIEW_FACTOR, REFRESH_THRESHOLD, drag_origin, estimate_height, near_end, pull_delta,
     stabilize_window, sticky_translate, thumb_length, thumb_offset, window_range,
     window_range_for_offset,
 };
-use super::{DriverSet, ListItem, ListNodes, ListOp};
-use crate::{text::MonoShaper, tree::Tree};
+use super::{
+    DriverId, DriverSet, ListAlign, ListAxis, ListConfigError, ListDiff, ListLayout, ListNodes,
+};
+use crate::{scene::SceneChanges, text::MonoShaper, tree::Tree};
 
 fn close(left: f32, right: f32) -> bool {
     (left - right).abs() < 1e-4
@@ -131,412 +133,6 @@ fn window_thumb_and_pull_match_the_old_module() {
 }
 
 #[test]
-fn diff_detaches_adopts_and_places_from_the_end() {
-    let first = rows(&[(0, "even"), (1, "odd"), (2, "even")]);
-    let ops = diff_rows(&[], &first, false);
-    assert!(
-        ops.iter()
-            .any(|op| matches!(op, ListOp::Adopt { key, .. } if key == "0"))
-    );
-    let place = ops.iter().find(|op| matches!(op, ListOp::Place { .. }));
-    assert!(matches!(place, Some(ListOp::Place { before, .. }) if before.is_empty()));
-
-    let slide = rows(&[(1, "odd"), (2, "even"), (3, "odd")]);
-    let ops = diff_rows(&first, &slide, false);
-    assert!(
-        ops.iter()
-            .any(|op| matches!(op, ListOp::Detach { key } if key == "0"))
-    );
-    assert!(
-        ops.iter()
-            .any(|op| matches!(op, ListOp::Adopt { key, .. } if key == "3"))
-    );
-    assert!(
-        !ops.iter()
-            .any(|op| matches!(op, ListOp::Detach { key } if key == "1"))
-    );
-
-    let retype = rows(&[(1, "even")]);
-    let stayed = rows(&[(1, "odd")]);
-    let ops = diff_rows(&stayed, &retype, false);
-    assert!(
-        ops.iter()
-            .any(|op| matches!(op, ListOp::Detach { key } if key == "1"))
-    );
-    assert!(
-        ops.iter()
-            .any(|op| matches!(op, ListOp::Adopt { ty, .. } if ty == "even"))
-    );
-
-    let again = diff_rows(&first, &first, false);
-    assert!(again.is_empty());
-    let forced = diff_rows(&first, &first, true);
-    assert_eq!(
-        forced
-            .iter()
-            .filter(|op| matches!(op, ListOp::Set { .. }))
-            .count(),
-        3
-    );
-    assert!(!forced.iter().any(|op| matches!(op, ListOp::Place { .. })));
-}
-
-fn rows(items: &[(u32, &str)]) -> Vec<ShownRow> {
-    items
-        .iter()
-        .map(|(index, ty)| ShownRow {
-            key: index.to_string(),
-            ty: (*ty).to_owned(),
-            index: *index,
-        })
-        .collect()
-}
-
-#[test]
-fn repeating_the_same_items_does_not_force_another_window() -> Result<(), crate::Error> {
-    let mut tree = Tree::new(MonoShaper::default());
-    let scroll = tree.scroll()?;
-    tree.set_max_size(scroll, 120.0, 80.0)?;
-    let content = tree.column(0.0)?;
-    tree.add_child(scroll, content)?;
-    tree.layout()?;
-    let mut drivers = DriverSet::new();
-    let id = drivers.list_create(1, 20.0);
-    assert!(drivers.list_bind(
-        id,
-        ListNodes {
-            viewport: Some(scroll),
-            content: Some(content),
-            ..ListNodes::default()
-        }
-    ));
-    let submit = |drivers: &mut DriverSet| {
-        assert!(drivers.list_begin(id));
-        assert!(drivers.list_item(
-            id,
-            ListItem {
-                key: "a".to_owned(),
-                ty: "row".to_owned(),
-                sticky: false,
-            }
-        ));
-        assert!(drivers.list_end(id));
-    };
-    submit(&mut drivers);
-    drivers.tick(&mut tree);
-    let _ = drivers.take_events();
-    submit(&mut drivers);
-    drivers.tick(&mut tree);
-    let again = drivers.take_events();
-    assert!(
-        again.iter().all(|event| !matches!(
-            event,
-            super::DriverEvent::ListOp {
-                op: ListOp::Adopt { .. } | ListOp::Set { .. } | ListOp::Detach { .. },
-                ..
-            }
-        )),
-        "same keys replayed the window: {again:?}"
-    );
-    Ok(())
-}
-
-#[test]
-fn driver_tick_mounts_a_window_and_measures_rows() -> Result<(), crate::Error> {
-    let mut tree = Tree::new(MonoShaper::default());
-    let scroll = tree.scroll()?;
-    tree.set_max_size(scroll, 120.0, 80.0)?;
-    let content = tree.column(0.0)?;
-    let top = tree.sized(1.0, 1.0)?;
-    let rows = tree.column(0.0)?;
-    let bottom = tree.sized(1.0, 1.0)?;
-    tree.add_child(scroll, content)?;
-    tree.add_child(content, top)?;
-    tree.add_child(content, rows)?;
-    tree.add_child(content, bottom)?;
-    tree.layout()?;
-
-    let mut drivers = DriverSet::new();
-    let id = drivers.list_create(2, 20.0);
-    assert!(drivers.list_bind(
-        id,
-        ListNodes {
-            viewport: Some(scroll),
-            content: Some(content),
-            top: Some(top),
-            bottom: Some(bottom),
-            rows: Some(rows),
-            ..ListNodes::default()
-        }
-    ));
-    assert!(drivers.list_begin(id));
-    for index in 0..12 {
-        assert!(drivers.list_item(
-            id,
-            ListItem {
-                key: index.to_string(),
-                ty: "row".to_owned(),
-                sticky: index == 0,
-            }
-        ));
-    }
-    assert!(drivers.list_end(id));
-    drivers.tick(&mut tree);
-    let events = drivers.take_events();
-    let adopts = events
-        .iter()
-        .filter(|event| {
-            matches!(
-                event,
-                super::DriverEvent::ListOp {
-                    op: ListOp::Adopt { .. },
-                    ..
-                }
-            )
-        })
-        .count();
-    assert!(adopts >= 2, "window should adopt rows, events {events:?}");
-    assert!(drivers.wants_frame());
-
-    let mut nodes = Vec::new();
-    for index in 0..adopts.min(6) {
-        let row = tree.sized(40.0, 20.0)?;
-        tree.add_child(rows, row)?;
-        assert!(drivers.list_note_row(id, &index.to_string(), Some(row)));
-        nodes.push(row);
-    }
-    tree.layout()?;
-    drivers.tick(&mut tree);
-    let _ = drivers.take_events();
-    let top_box = tree.rect(top)?;
-    assert!(top_box.h >= 0.0);
-    assert!(tree.rect(content)?.h >= 20.0);
-    let _ = nodes;
-    Ok(())
-}
-
-#[test]
-fn a_pinned_header_is_not_painted_and_keeps_its_height() -> Result<(), crate::Error> {
-    let mut tree = Tree::new(MonoShaper::default());
-    let scroll = tree.scroll()?;
-    tree.set_max_size(scroll, 120.0, 40.0)?;
-    let content = tree.column(0.0)?;
-    let top = tree.sized(1.0, 0.0)?;
-    let rows = tree.column(0.0)?;
-    let bottom = tree.sized(1.0, 0.0)?;
-    tree.add_child(scroll, content)?;
-    tree.add_child(content, top)?;
-    tree.add_child(content, rows)?;
-    tree.add_child(content, bottom)?;
-
-    let mut drivers = DriverSet::new();
-    let id = drivers.list_create(1, 20.0);
-    assert!(drivers.list_bind(
-        id,
-        ListNodes {
-            viewport: Some(scroll),
-            content: Some(content),
-            top: Some(top),
-            bottom: Some(bottom),
-            rows: Some(rows),
-            ..ListNodes::default()
-        }
-    ));
-    assert!(drivers.list_begin(id));
-    assert!(drivers.list_item(
-        id,
-        ListItem {
-            key: "h".to_owned(),
-            ty: "header".to_owned(),
-            sticky: true,
-        }
-    ));
-    for index in 0..6 {
-        assert!(drivers.list_item(
-            id,
-            ListItem {
-                key: index.to_string(),
-                ty: "row".to_owned(),
-                sticky: false,
-            }
-        ));
-    }
-    assert!(drivers.list_end(id));
-
-    let header = tree.column(0.0)?;
-    let label = tree.text("Group", 16.0, [0, 0, 0, 255])?;
-    tree.add_child(header, label)?;
-    tree.add_child(rows, header)?;
-    assert!(drivers.list_note_row(id, "h", Some(header)));
-    tree.layout()?;
-    let height = tree.rect(header)?.h;
-    assert!(
-        paints_group(&mut tree),
-        "the header paints before it sticks"
-    );
-    drivers.tick(&mut tree);
-    assert!(
-        (tree.rect(header)?.h - height).abs() < 0.5,
-        "cull changed the height from {height}"
-    );
-    assert!(
-        !paints_group(&mut tree),
-        "the in-window copy is hidden while the overlay shows it"
-    );
-    Ok(())
-}
-
-fn paints_group(tree: &mut Tree) -> bool {
-    let Ok(_) = tree.record() else {
-        return false;
-    };
-    tree.layer_tree().pictures.iter().any(|picture| {
-        picture.commands().iter().any(|command| {
-            matches!(command, crate::scene::Command::Text { shaped, .. }
-                if shaped.as_deref().is_some_and(|shaped| crate::text::test_support::mono_text(shaped) == "Group"))
-        })
-    })
-}
-
-#[test]
-fn list_keeps_the_visible_key_and_offset_across_reorder_and_removal() -> Result<(), crate::Error> {
-    let mut tree = Tree::new(MonoShaper::default());
-    let scroll = tree.scroll()?;
-    tree.set_size(scroll, 120.0, 40.0)?;
-    let content = tree.column(0.0)?;
-    tree.add_child(scroll, content)?;
-    tree.layout()?;
-    tree.set_content_min(scroll, 120.0)?;
-    let mut drivers = DriverSet::new();
-    let id = drivers.list_create(1, 20.0);
-    assert!(drivers.list_bind(
-        id,
-        ListNodes {
-            viewport: Some(scroll),
-            content: Some(content),
-            ..ListNodes::default()
-        }
-    ));
-    let submit = |drivers: &mut DriverSet, keys: &[&str]| {
-        assert!(drivers.list_begin(id));
-        for key in keys {
-            assert!(drivers.list_item(
-                id,
-                ListItem {
-                    key: (*key).to_owned(),
-                    ty: "row".to_owned(),
-                    sticky: false
-                }
-            ));
-        }
-        assert!(drivers.list_end(id));
-    };
-    submit(&mut drivers, &["a", "b", "c", "d", "e", "f"]);
-    tree.set_scroll_offset(scroll, 0.0, 24.0)?;
-    drivers.tick(&mut tree);
-    submit(&mut drivers, &["x", "a", "b", "b", "c", "d", "e", "f"]);
-    drivers.tick(&mut tree);
-    assert!(close(tree.scroll_offset(scroll)?.1, 44.0));
-    submit(&mut drivers, &["x", "a", "d", "e", "c", "f"]);
-    drivers.tick(&mut tree);
-    assert!(close(tree.scroll_offset(scroll)?.1, 80.0));
-    Ok(())
-}
-
-#[test]
-fn list_driver_supports_header_footer_rtl_anchor_and_bounded_scroll_to_index()
--> Result<(), crate::Error> {
-    use super::driver::{ListAlign, ListAxis, ListConfigError, ListDriver, ListLayout};
-    let mut driver = ListDriver::new(1, 20.0);
-    assert_eq!(
-        driver.configure_layout(ListLayout {
-            main_gap: -1.0,
-            ..ListLayout::default()
-        }),
-        Err(ListConfigError::InvalidGap)
-    );
-    assert_eq!(
-        driver.configure_layout(ListLayout {
-            footer_extent: f32::NAN,
-            ..ListLayout::default()
-        }),
-        Err(ListConfigError::InvalidExtent)
-    );
-
-    driver
-        .configure_layout(ListLayout {
-            axis: ListAxis::Horizontal,
-            columns: std::num::NonZeroU16::new(2).expect("non-zero"),
-            main_gap: 10.0,
-            cross_gap: 4.0,
-            rtl: true,
-            header_extent: 30.0,
-            footer_extent: 15.0,
-        })
-        .expect("valid layout");
-
-    driver.begin_items();
-    for i in 0..6 {
-        driver.push_item(ListItem {
-            key: format!("k{i}"),
-            ty: "cell".to_owned(),
-            sticky: false,
-        });
-    }
-    driver.end_items();
-
-    // 6 items across 2 columns = 3 rows * 20 + 2 gaps * 10 + 30 header + 15 footer = 125 total.
-    // Viewport 50 => max scroll = 75. Item 0 logical start = 30 => RTL physical = 75 - 30 = 45.
-    let offset0 = driver.offset_for_index(0, ListAlign::Start, 50.0);
-    assert_eq!(offset0, Some(45.0));
-
-    // Bounded scrollToIndex convergence refines when row measurements expand target offset.
-    let mut tree = Tree::new(MonoShaper::default());
-    let scroll = tree.scroll()?;
-    let content = tree.column(0.0)?;
-    let rows = tree.column(0.0)?;
-    tree.set_viewport(0.0, 0.0, 100.0, 60.0)?;
-    tree.set_size(scroll, 100.0, 60.0)?;
-    tree.add_child(scroll, content)?;
-    tree.add_child(content, rows)?;
-    tree.layout()?;
-
-    let mut conv = ListDriver::new(1, 20.0);
-    conv.bind(ListNodes {
-        viewport: Some(scroll),
-        content: Some(content),
-        rows: Some(rows),
-        ..ListNodes::default()
-    });
-    conv.begin_items();
-    let mut row_nodes = Vec::new();
-    for i in 0..10 {
-        conv.push_item(ListItem {
-            key: format!("r{i}"),
-            ty: "row".to_owned(),
-            sticky: false,
-        });
-        let r = tree.sized(100.0, if i == 5 { 50.0 } else { 20.0 })?;
-        tree.add_child(rows, r)?;
-        row_nodes.push(r);
-    }
-    conv.end_items();
-    tree.layout()?;
-    for (i, &r) in row_nodes.iter().enumerate() {
-        conv.note_row(&format!("r{i}"), Some(r));
-    }
-    let _ = conv.tick(&mut tree);
-    assert!(conv.scroll_to_index(&mut tree, scroll, 8, ListAlign::Start, false));
-    // Measure row 5 at 50 instead of estimate 20 => multiple bounded passes settle cleanly.
-    for _ in 0..6 {
-        let _ = conv.tick(&mut tree);
-    }
-    // Item 8 starts after 7*20 + 50 = 190 (total = 9*20 + 50 = 230; max scroll = 230 - 60 = 170).
-    assert!(close(tree.scroll_offset(scroll)?.1, 170.0));
-    Ok(())
-}
-
-#[test]
 fn fractional_fenwick_boundaries_survive_linear_build_and_point_updates() {
     let mut prefix = PrefixHeights::default();
     prefix.rebuild(&[2.5, 3.25, 7.125, 1.75, 4.375]);
@@ -552,187 +148,666 @@ fn fractional_fenwick_boundaries_survive_linear_build_and_point_updates() {
     assert_eq!(window_range(&prefix, 5.75, 6.75, 0).end, 3);
 }
 
+const DRIVER: DriverId = DriverId {
+    index: 0,
+    generation: 1,
+};
+
+fn initial(len: u32) -> ListDiff {
+    ListDiff::Splice {
+        at: 0,
+        removed: 0,
+        added: len,
+        new_len: len,
+    }
+}
+
+fn viewport(
+    tree: &mut Tree,
+    w: f32,
+    h: f32,
+    axis: crate::motion::ScrollAxis,
+) -> Result<(crate::NodeId, crate::NodeId), crate::Error> {
+    let view = tree.scroll_with(axis)?;
+    tree.set_size(view, w, h)?;
+    let content = tree.column(0.0)?;
+    tree.add_child(view, content)?;
+    tree.layout()?;
+    Ok((view, content))
+}
+
+struct Pool {
+    cells: std::collections::BTreeMap<u32, (crate::NodeId, crate::NodeId)>,
+    axis: ListAxis,
+    content: crate::NodeId,
+    pin: Option<crate::NodeId>,
+}
+
+impl Pool {
+    fn new(content: crate::NodeId, axis: ListAxis) -> Self {
+        Self {
+            cells: Default::default(),
+            axis,
+            content,
+            pin: None,
+        }
+    }
+
+    fn bind(
+        &mut self,
+        tree: &mut Tree,
+        binds: impl IntoIterator<Item = (u32, i32)>,
+        extent: impl Fn(u32) -> f32,
+    ) -> Result<Vec<(u32, crate::NodeId, u32)>, crate::Error> {
+        let mut bound = Vec::new();
+        for (slot, index) in binds {
+            let Ok(index) = u32::try_from(index) else {
+                continue;
+            };
+            let (cell, label) = match self.cells.get(&slot) {
+                Some(&cell) => cell,
+                None => {
+                    let parent = if slot == PIN_SLOT {
+                        self.pin.expect("pin container")
+                    } else {
+                        self.content
+                    };
+                    let cell = tree.create_list_cell(self.axis)?;
+                    let label = tree.text("", 12., [0, 0, 0, 255])?;
+                    tree.add_child(cell, label)?;
+                    tree.add_child(parent, cell)?;
+                    tree.set_focusable(label, true)?;
+                    self.cells.insert(slot, (cell, label));
+                    (cell, label)
+                }
+            };
+            tree.set_text(label, format!("Item:{index}"))?;
+            let (w, h) = self.axis.dimensions(extent(index), 5.0);
+            tree.set_axis_size(
+                label,
+                crate::tree::AxisSize::Points(w),
+                crate::tree::AxisSize::Points(h),
+            )?;
+            bound.push((slot, cell, index));
+        }
+        Ok(bound)
+    }
+
+    fn settle(
+        &mut self,
+        tree: &mut Tree,
+        driver: &mut ListDriver,
+        extent: impl Fn(u32) -> f32,
+    ) -> Result<(), crate::Error> {
+        for _ in 0..8 {
+            tree.prepare_list_layout()?;
+            driver.layout_and_measure(tree);
+            let batch = driver.tick(tree, DRIVER);
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let binds = batch
+                .binds
+                .into_iter()
+                .chain(batch.pin_index.map(|index| (PIN_SLOT, index)));
+            for (slot, cell, index) in self.bind(tree, binds, &extent)? {
+                driver.note_cell_bound(slot, cell, index);
+            }
+        }
+        panic!("test list did not settle");
+    }
+}
+
+#[test]
+fn list_slots_recycle_without_root_layout_or_reordering_retained_layers() -> Result<(), crate::Error>
+{
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 120., 80., crate::motion::ScrollAxis::Vertical)?;
+    let mut drivers = DriverSet::new();
+    let id = drivers.list_create(2, 20.);
+    assert!(drivers.list_bind(
+        id,
+        ListNodes {
+            viewport: Some(view),
+            content: Some(content),
+            ..ListNodes::default()
+        }
+    ));
+    assert!(
+        drivers
+            .apply_list_diff(&mut tree, id, initial(10_000))
+            .is_empty()
+    );
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    let mut previous = Vec::new();
+    for step in 0..50_u16 {
+        tree.set_scroll_offset(view, 0., f32::from(step) * 40.)?;
+        for _ in 0..4 {
+            drivers.layout_and_measure_lists(&mut tree)?;
+            let batches = drivers.tick_lists(&mut tree);
+            if batches.is_empty() {
+                break;
+            }
+            for batch in batches {
+                for (slot, node, index) in pool.bind(&mut tree, batch.binds, |_| 20.)? {
+                    drivers.note_cell_bound(id, slot, node, index);
+                }
+            }
+        }
+        assert!(!tree.needs_layout());
+        assert_eq!(tree.take_layout_trace().root_layouts, u32::from(step == 0));
+        tree.record_layers()?;
+        let picture_ids: Vec<_> = tree
+            .layer_tree()
+            .pictures
+            .iter()
+            .map(|picture| picture.id)
+            .collect();
+        let old_indices: Vec<_> = picture_ids
+            .iter()
+            .filter_map(|id| previous.iter().position(|previous| previous == id))
+            .collect();
+        assert!(
+            old_indices.windows(2).all(|pair| pair[0] < pair[1]),
+            "recycled layers changed order"
+        );
+        previous = picture_ids;
+        tree.clear_paint();
+    }
+    assert!(tree.child_count(content)? <= 18);
+    assert_eq!(tree.rect(content)?.h, 200_000.);
+    Ok(())
+}
+
+#[test]
+fn cell_origin_only_updates_layer_and_hit_geometry() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 100., 80., crate::motion::ScrollAxis::Vertical)?;
+    let mut driver = ListDriver::new(0, 20.);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        ..ListNodes::default()
+    });
+    driver.apply_diff(&mut tree, initial(3));
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    let (cell, label) = pool.cells[&2];
+    tree.record_layers()?;
+    tree.clear_paint();
+    tree.set_cell_origin(cell, 0., 60.);
+    tree.record_layers()?;
+    let delta = tree.take_scene_delta().expect("cell origin delta");
+    assert_eq!(delta.changes, SceneChanges::LayerValues);
+    assert_eq!(delta.inserted_or_changed.len(), 1);
+    assert_eq!(tree.layer_record_visits(), 0);
+    assert_eq!(tree.picture_writes, 0);
+    assert_eq!(tree.rect(label)?.y, 60.);
+    assert!(tree.canvas_local(label, 1., 61.).is_some());
+    tree.assert_full_scene_matches()?;
+    tree.set_class_str(label, "bg-blue-500")?;
+    tree.set_inline_style(
+        label,
+        Some(style::StylePatch::parse([("fontSize", style::StyleValue::Number(18.0))]).unwrap()),
+    )?;
+    tree.flush_styles()?;
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    tree.record_layers()?;
+    let delta = tree.take_scene_delta().expect("restyled cell delta");
+    let SceneChanges::Pictures(updates) = delta.changes else {
+        panic!("restyling a flat cell should update its picture");
+    };
+    assert_eq!(updates.len(), 1);
+    assert_eq!(tree.layer_record_visits(), 2);
+    tree.assert_full_scene_matches()?;
+    let bounds = tree.scene_rect(label)?;
+    tree.set_cell_spare(cell, true);
+    assert!(
+        tree.canvas_local(label, bounds.x + 1., bounds.y + 1.)
+            .is_none()
+    );
+    assert!(!tree.needs_layout());
+    Ok(())
+}
+
+#[test]
+fn steady_scroll_recycles_flat_list_pictures_and_offsets() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 120., 80., crate::motion::ScrollAxis::Vertical)?;
+    let mut driver = ListDriver::new(2, 20.);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        ..ListNodes::default()
+    });
+    driver.apply_diff(&mut tree, initial(1000));
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+
+    let mut saw_scroll_only = false;
+    let mut saw_recycle = false;
+    for offset in [0., 200., 208., 320., 440.] {
+        let base = tree.layer_tree().epoch;
+        tree.set_scroll_offset(view, 0., offset)?;
+        pool.settle(&mut tree, &mut driver, |_| 20.)?;
+        tree.record_layers()?;
+        if let Some(delta) = tree.take_scene_delta() {
+            match delta.changes {
+                SceneChanges::LayerValues => {
+                    assert_eq!(tree.layer_record_visits(), 0);
+                    assert_eq!(delta.base_epoch, base);
+                    assert_eq!(delta.inserted_or_changed.len(), 1);
+                    saw_scroll_only = true;
+                    tree.assert_full_scene_matches()?;
+                }
+                SceneChanges::Pictures(updates) => {
+                    assert_eq!(delta.base_epoch, base);
+                    assert_eq!(delta.removed_or_changed, delta.inserted_or_changed);
+                    assert!(
+                        delta
+                            .inserted_or_changed
+                            .windows(2)
+                            .all(|pair| pair[0].0 < pair[1].0)
+                    );
+                    assert!(delta.inserted_or_changed.len() >= 3);
+                    assert_eq!(tree.layer_record_visits() as usize, 2 * updates.len());
+                    saw_recycle = true;
+                    tree.assert_full_scene_matches()?;
+                }
+                SceneChanges::Topology => {}
+            }
+        }
+        tree.clear_paint();
+    }
+    assert!(saw_scroll_only, "expected a retained scroll-only frame");
+    assert!(saw_recycle, "expected a retained row-recycle frame");
+    Ok(())
+}
+
+#[test]
+fn semantics_and_tab_follow_item_order_while_focused_cells_stay_bound() -> Result<(), crate::Error>
+{
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 100., 60., crate::motion::ScrollAxis::Vertical)?;
+    let mut driver = ListDriver::new(1, 20.);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        ..ListNodes::default()
+    });
+    driver.apply_diff(&mut tree, initial(100));
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    let (_, first) = pool.cells[&0];
+    tree.focus(first)?;
+    tree.set_scroll_offset(view, 0., 315.)?;
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    assert_eq!(tree.focused(), Some(first));
+    let ordered = &tree.list_child_order[&content];
+    assert_eq!(ordered[0], pool.cells[&0].0);
+    let expected: Vec<_> = ordered
+        .iter()
+        .filter_map(|&cell| tree.first_child(cell).ok().flatten())
+        .collect();
+    tree.focus_step(crate::tree::FocusDirection::Next);
+    assert_eq!(tree.focused(), expected.get(1).copied());
+    tree.set_semantics_enabled(true);
+    let semantics = tree.semantics().expect("semantics tree");
+    let indices: Vec<u32> = semantics
+        .nodes
+        .iter()
+        .filter_map(|node| node.label.strip_prefix("Item:")?.parse().ok())
+        .collect();
+    assert!(indices.len() >= 3, "{indices:?}");
+    assert!(
+        indices.windows(2).all(|pair| pair[0] < pair[1]),
+        "{indices:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_pinned_header_is_not_painted_twice_and_keeps_its_height() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let root = tree.stack()?;
+    let (view, content) = viewport(&mut tree, 120., 80., crate::motion::ScrollAxis::Vertical)?;
+    let pin = tree.column(0.)?;
+    tree.add_child(root, view)?;
+    tree.add_child(root, pin)?;
+    tree.layout()?;
+    let mut driver = ListDriver::new(1, 20.);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        pin: Some(pin),
+        ..ListNodes::default()
+    });
+    driver.apply_diff(&mut tree, initial(7));
+    driver.set_sticky(vec![0, 4]);
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    pool.pin = Some(pin);
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    let pinned = pool.cells[&PIN_SLOT].0;
+    assert_eq!(tree.rect(pool.cells[&0].0)?.h, 20.);
+    assert!(
+        tree.get(pool.cells[&0].0)
+            .unwrap()
+            .paint_flags
+            .contains(super::super::node::PaintFlags::CULL_PAINT)
+    );
+    assert!(tree.is_cell_ready(pinned));
+    tree.set_size(view, 120., 40.)?;
+    tree.layout()?;
+    tree.set_scroll_offset(view, 0., 88.)?;
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    assert_eq!(pool.cells[&PIN_SLOT].0, pinned);
+    assert_eq!(tree.scroll_limits(view).1, 100.);
+    Ok(())
+}
+
+#[test]
+fn list_keeps_the_visible_index_and_offset_across_reorder_and_removal() -> Result<(), crate::Error>
+{
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 120., 40., crate::motion::ScrollAxis::Vertical)?;
+    let mut driver = ListDriver::new(1, 20.);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        ..ListNodes::default()
+    });
+    driver.apply_diff(&mut tree, initial(6));
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    tree.set_scroll_offset(view, 0., 24.)?;
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    let changes = driver.apply_diff(
+        &mut tree,
+        ListDiff::Splice {
+            at: 0,
+            removed: 0,
+            added: 1,
+            new_len: 7,
+        },
+    );
+    assert!(changes.iter().any(|&(_, index)| index == 2));
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    assert!(close(tree.scroll_offset(view)?.1, 44.));
+    driver.apply_diff(
+        &mut tree,
+        ListDiff::Map {
+            old_indices: vec![0, 1, 4, 5, 3, 6],
+        },
+    );
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    assert!(close(tree.scroll_offset(view)?.1, 80.));
+    Ok(())
+}
+
+#[test]
+fn horizontal_rtl_columns_and_extras_use_independent_cells() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 50., 80., crate::motion::ScrollAxis::Horizontal)?;
+    let mut driver = ListDriver::new(1, 20.);
+    assert_eq!(
+        driver.configure_layout(ListLayout {
+            main_gap: -1.,
+            ..ListLayout::default()
+        }),
+        Err(ListConfigError::InvalidGap)
+    );
+    assert_eq!(
+        driver.configure_layout(ListLayout {
+            footer_extent: f32::NAN,
+            ..ListLayout::default()
+        }),
+        Err(ListConfigError::InvalidExtent)
+    );
+    let header = tree.create_list_cell(ListAxis::Horizontal)?;
+    let footer = tree.create_list_cell(ListAxis::Horizontal)?;
+    for (cell, width) in [(header, 30.), (footer, 15.)] {
+        tree.add_child(content, cell)?;
+        let child = tree.sized(width, 10.)?;
+        tree.add_child(cell, child)?;
+    }
+    driver
+        .configure_layout(ListLayout {
+            axis: ListAxis::Horizontal,
+            columns: std::num::NonZeroU16::new(2).unwrap(),
+            main_gap: 10.,
+            cross_gap: 4.,
+            rtl: true,
+            ..ListLayout::default()
+        })
+        .unwrap();
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        header: Some(header),
+        footer: Some(footer),
+        ..ListNodes::default()
+    });
+    driver.apply_diff(&mut tree, initial(6));
+    let mut pool = Pool::new(content, ListAxis::Horizontal);
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    assert_eq!(tree.rect(header)?.x, 95.);
+    assert_eq!(tree.rect(footer)?.x, 0.);
+    assert_eq!(tree.scroll_limits(view), (75., 0.));
+    assert_eq!(driver.offset_for_index(0, ListAlign::Start, 50.), Some(45.));
+    assert!(driver.scroll_to_index(&mut tree, view, 0, ListAlign::Start, false));
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    assert_eq!(tree.scroll_offset(view)?.0, 45.);
+    assert!(
+        pool.cells
+            .values()
+            .all(|&(cell, _)| tree.rect(cell).unwrap().h == 38.)
+    );
+    Ok(())
+}
+
+#[test]
+fn scroll_to_index_converges_after_measuring_variable_rows() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 100., 60., crate::motion::ScrollAxis::Vertical)?;
+    let mut driver = ListDriver::new(2, 20.);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        ..ListNodes::default()
+    });
+    driver.apply_diff(&mut tree, initial(10));
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    let height = |index| if index == 5 { 50. } else { 20. };
+    pool.settle(&mut tree, &mut driver, height)?;
+    assert!(driver.scroll_to_index(&mut tree, view, 8, ListAlign::Start, false));
+    pool.settle(&mut tree, &mut driver, height)?;
+    assert_eq!(tree.scroll_offset(view)?.1, 170.);
+    Ok(())
+}
+
 #[test]
 fn estimate_only_update_changes_unmeasured_item_offsets() {
-    use super::driver::{ListAlign, ListDriver};
+    let mut tree = Tree::new(MonoShaper::default());
     let mut driver = ListDriver::new(0, 10.);
-    driver.begin_items();
-    for key in ["a", "b", "c"] {
-        driver.push_item(ListItem {
-            key: key.into(),
-            ty: "row".into(),
-            sticky: false,
-        });
-    }
-    driver.end_items();
+    driver.apply_diff(&mut tree, initial(3));
     assert_eq!(driver.offset_for_index(1, ListAlign::Start, 5.), Some(10.));
     driver.configure(25., 0, false);
     assert_eq!(driver.offset_for_index(1, ListAlign::Start, 5.), Some(25.));
 }
 
 #[test]
-fn multi_column_windows_and_sticky_offsets_use_row_maxima_and_gaps() -> Result<(), crate::Error> {
-    use super::driver::{ListAlign, ListDriver, ListLayout};
+fn multi_column_windows_use_row_maxima_and_gaps() -> Result<(), crate::Error> {
     let mut tree = Tree::new(MonoShaper::default());
-    let view = tree.scroll()?;
-    tree.set_size(view, 100., 25.)?;
-    let content = tree.column(0.)?;
-    let top = tree.sized(1., 0.)?;
-    let bottom = tree.sized(1., 0.)?;
-    let rows = tree.column(0.)?;
-    tree.add_child(view, content)?;
-    for id in [top, rows, bottom] {
-        tree.add_child(content, id)?;
-    }
+    let (view, content) = viewport(&mut tree, 100., 100., crate::motion::ScrollAxis::Vertical)?;
     let mut driver = ListDriver::new(0, 20.);
     driver
         .configure_layout(ListLayout {
             columns: std::num::NonZeroU16::new(2).unwrap(),
             main_gap: 5.,
+            cross_gap: 10.,
+            rtl: true,
             ..ListLayout::default()
         })
         .unwrap();
     driver.bind(ListNodes {
         viewport: Some(view),
         content: Some(content),
-        rows: Some(rows),
-        top: Some(top),
-        bottom: Some(bottom),
         ..ListNodes::default()
     });
-    driver.begin_items();
-    let mut nodes = Vec::new();
-    for (index, height) in [30., 10., 45., 25., 35., 15., 20.].into_iter().enumerate() {
-        let key = index.to_string();
-        let node = tree.sized(100., height)?;
-        tree.add_child(rows, node)?;
-        driver.push_item(ListItem {
-            key,
-            ty: "cell".into(),
-            sticky: index == 0 || index == 2,
-        });
-        nodes.push(node);
-    }
-    driver.end_items();
-    for (index, &node) in nodes.iter().enumerate() {
-        driver.note_row(&index.to_string(), Some(node));
-    }
-    tree.layout()?;
-    let (ops, chrome, _, _) = driver.tick(&mut tree);
-    assert!(
-        ops.iter()
-            .any(|op| matches!(op, ListOp::Adopt { index: 1, .. }))
-    );
-    assert!(
-        !ops.iter()
-            .any(|op| matches!(op, ListOp::Adopt { index: 2, .. }))
-    );
-    let chrome = chrome.unwrap();
-    assert_eq!(chrome.extent, 145.);
-    assert_eq!(chrome.pin_index, 0);
-    tree.layout()?;
-    // The visible row supplies 30 points. Its trailing gap belongs to the spacer.
-    assert_eq!(tree.rect(bottom)?.h, 115.);
+    driver.apply_diff(&mut tree, initial(7));
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    let heights = [30., 10., 45., 25., 35., 15., 20.];
+    pool.settle(&mut tree, &mut driver, |index| heights[index as usize])?;
     assert_eq!(driver.offset_for_index(4, ListAlign::Start, 25.), Some(85.));
-    tree.set_size(nodes[2], 100., 12.)?;
-    tree.layout()?;
-    let (_, chrome, _, _) = driver.tick(&mut tree);
-    assert_eq!(chrome.unwrap().extent, 125.);
+    assert_eq!(tree.rect(pool.cells[&0].0)?.x, 55.);
+    assert_eq!(tree.rect(pool.cells[&0].0)?.w, 45.);
+    assert_eq!(tree.rect(content)?.h, 145.);
+    tree.set_axis_size(
+        pool.cells[&2].1,
+        crate::tree::AxisSize::Points(5.),
+        crate::tree::AxisSize::Points(12.),
+    )?;
+    pool.settle(&mut tree, &mut driver, |index| heights[index as usize])?;
+    assert_eq!(tree.rect(content)?.h, 125.);
     assert_eq!(driver.offset_for_index(4, ListAlign::Start, 25.), Some(65.));
-    tree.set_scroll_offset(view, 0., 40.)?;
-    let (_, chrome, _, _) = driver.tick(&mut tree);
-    assert_eq!(chrome.unwrap().pin_index, 2);
-    driver
-        .configure_layout(ListLayout {
-            columns: std::num::NonZeroU16::new(3).unwrap(),
-            main_gap: 5.,
-            ..ListLayout::default()
-        })
-        .unwrap();
-    assert_eq!(driver.offset_for_index(3, ListAlign::Start, 25.), Some(35.));
     Ok(())
 }
 
 #[test]
 fn large_leading_offset_does_not_defeat_virtual_window_or_adoption() -> Result<(), crate::Error> {
-    use super::driver::ListDriver;
-
     let lead_height = 33_554_432.0f32;
-    let small_rows = 100_000usize;
-    let mut heights = Vec::with_capacity(small_rows + 1);
-    heights.push(lead_height);
-    heights.resize(small_rows + 1, 1.0);
-
-    let mut prefix = PrefixHeights::default();
-    prefix.rebuild(&heights);
-    let range = window_range(&prefix, lead_height, 16.0, 0);
-    assert_eq!(range.start, 1);
-    assert_eq!(range.end, 17);
-    assert!(close(range.top, lead_height));
-    assert!(close(range.bottom, (small_rows - 16) as f32));
-
     let mut tree = Tree::new(MonoShaper::default());
-    let view = tree.scroll()?;
-    tree.set_size(view, 100., 16.)?;
-    let content = tree.column(0.)?;
-    let top = tree.sized(1., 0.)?;
-    let bottom = tree.sized(1., 0.)?;
-    let rows = tree.column(0.)?;
-    tree.add_child(view, content)?;
-    for id in [top, rows, bottom] {
-        tree.add_child(content, id)?;
-    }
-    let mut driver = ListDriver::new(0, 1.0);
+    let (view, content) = viewport(&mut tree, 100., 16., crate::motion::ScrollAxis::Vertical)?;
+    let mut driver = ListDriver::new(0, 1.);
     driver.bind(ListNodes {
         viewport: Some(view),
         content: Some(content),
-        rows: Some(rows),
-        top: Some(top),
-        bottom: Some(bottom),
         ..ListNodes::default()
     });
-    driver.begin_items();
-    for index in 0..=small_rows {
-        driver.push_item(ListItem {
-            key: index.to_string(),
-            ty: "cell".into(),
-            sticky: false,
-        });
-    }
-    driver.end_items();
-
-    // Prime the list so row 0 exists, then measure row 0 at 33,554,432 pt.
-    tree.layout()?;
-    let (ops, _, _, _) = driver.tick(&mut tree);
-    assert!(
-        ops.iter()
-            .any(|op| matches!(op, ListOp::Adopt { index: 0, .. }))
-    );
-    let row0_node = tree.sized(100., lead_height)?;
-    tree.add_child(rows, row0_node)?;
-    driver.note_row("0", Some(row0_node));
-    tree.layout()?;
-    let _ = driver.tick(&mut tree);
-    tree.layout()?;
-
-    // Jump right past the huge first row into the 1pt tail rows.
+    driver.apply_diff(&mut tree, initial(100_001));
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    pool.settle(&mut tree, &mut driver, |index| {
+        if index == 0 { lead_height } else { 1. }
+    })?;
     tree.set_scroll_offset(view, 0., lead_height)?;
-    let (tail_ops, _, _, _) = driver.tick(&mut tree);
-    let adopted: Vec<u32> = tail_ops
+    let tail = driver.tick(&mut tree, DRIVER);
+    let adopted: Vec<_> = tail
+        .binds
         .iter()
-        .filter_map(|op| match op {
-            ListOp::Adopt { index, .. } => Some(*index),
-            _ => None,
-        })
+        .filter(|(_, index)| *index >= 0)
+        .map(|&(_, index)| index)
         .collect();
+    assert!(!adopted.is_empty() && adopted.len() <= 48, "{adopted:?}");
     assert!(
-        !adopted.is_empty() && adopted.len() <= 32,
-        "expected only a small visible slice to be adopted, got {} rows",
-        adopted.len()
+        adopted.iter().all(|index| (1..=48).contains(index)),
+        "{adopted:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn resize_and_text_scale_remeasure_visible_cells() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 120., 90., crate::motion::ScrollAxis::Vertical)?;
+    let mut driver = ListDriver::new(1, 20.);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        ..ListNodes::default()
+    });
+    driver.apply_diff(&mut tree, initial(1));
+    tree.prepare_list_layout()?;
+    driver.layout_and_measure(&mut tree);
+    let batch = driver.tick(&mut tree, DRIVER);
+    let (slot, _) = batch.binds[0];
+    let cell = tree.create_list_cell(ListAxis::Vertical)?;
+    tree.add_child(content, cell)?;
+    let label = tree.text(
+        "alpha bravo charlie delta echo foxtrot",
+        12.,
+        [0, 0, 0, 255],
+    )?;
+    tree.add_child(cell, label)?;
+    driver.note_cell_bound(slot, cell, 0);
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    let wide = tree.rect(cell)?;
+    assert_eq!(wide.w, 120.);
+
+    tree.set_size(view, 72., 90.)?;
+    tree.layout()?;
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    let narrow = tree.rect(cell)?;
+    assert_eq!(narrow.w, 72.);
+    assert!(narrow.h > wide.h, "{narrow:?} should wrap beyond {wide:?}");
+
+    tree.set_text_scale(1.6)?;
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    let scaled = tree.rect(cell)?;
     assert!(
-        adopted.iter().all(|&index| (1..=48).contains(&index)),
-        "expected adopted indices near viewport, got {adopted:?}"
+        scaled.h > narrow.h,
+        "{scaled:?} should grow beyond {narrow:?}"
     );
+    assert_eq!(scaled.w, narrow.w);
+    assert!(!tree.needs_layout());
+    Ok(())
+}
+
+#[test]
+fn reordered_equal_z_index_cells_rebuild_layers_and_debug_probe() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 120., 80., crate::motion::ScrollAxis::Vertical)?;
+    let cell_a = tree.create_list_cell(ListAxis::Vertical)?;
+    let cell_b = tree.create_list_cell(ListAxis::Vertical)?;
+    tree.add_child(content, cell_a)?;
+    tree.add_child(content, cell_b)?;
+    let z_one = style::StylePatch::parse([("zIndex", style::StyleValue::Number(1.0))])
+        .map_err(|_| crate::Error::BadNumber)?;
+    for (cell, label, color) in [
+        (cell_a, "red", [255, 0, 0, 255]),
+        (cell_b, "blue", [0, 0, 255, 255]),
+    ] {
+        tree.set_inline_style(cell, Some(z_one.clone()))?;
+        let child = tree.text(label, 14., color)?;
+        tree.set_axis_size(
+            child,
+            crate::tree::AxisSize::Points(120.),
+            crate::tree::AxisSize::Points(30.),
+        )?;
+        tree.add_child(cell, child)?;
+    }
+    tree.flush_styles()?;
+    tree.set_cell_spare(cell_a, false);
+    tree.set_cell_spare(cell_b, false);
+    tree.layout_list_cell(cell_a, ListAxis::Vertical, 120.)?;
+    tree.layout_list_cell(cell_b, ListAxis::Vertical, 120.)?;
+    tree.set_list_child_order(content, vec![cell_a, cell_b]);
+    tree.set_cell_origin(cell_a, 0., 0.);
+    tree.set_cell_origin(cell_b, 0., 0.);
+    tree.layout()?;
+    tree.set_list_content_extent(view, content, 120., 80.);
+    tree.record_layers()?;
+    let before = tree.layer_tree();
+    let before_pair = [
+        before.pictures[before.pictures.len() - 2].id,
+        before.pictures[before.pictures.len() - 1].id,
+    ];
+    assert!(tree.debug_probe_chain(10., 10.).contains(&cell_b));
+    tree.clear_paint();
+
+    // Reorder overlapping equal-z_index cells while updating origin.
+    tree.set_list_child_order(content, vec![cell_b, cell_a]);
+    tree.set_cell_origin(cell_b, 0., 5.);
+    tree.record_layers()?;
+    assert_eq!(
+        tree.take_scene_delta().map(|delta| delta.changes),
+        Some(SceneChanges::Topology)
+    );
+    let after = tree.layer_tree();
+    let after_pair = [
+        after.pictures[after.pictures.len() - 2].id,
+        after.pictures[after.pictures.len() - 1].id,
+    ];
+    assert_eq!(after_pair, [before_pair[1], before_pair[0]]);
+    assert!(tree.debug_probe_chain(10., 10.).contains(&cell_a));
     Ok(())
 }

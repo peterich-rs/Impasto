@@ -2,9 +2,10 @@
 
 use crate::text::InlineBoxKey;
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use taffy::prelude::*;
 use taffy::style::{BoxSizing, Direction, Overflow};
@@ -78,6 +79,8 @@ struct LayoutNode {
     unrounded: Layout,
     rounded: Layout,
     latest_layout: Option<LayoutInput>,
+    independent_root: bool,
+    last_available: Option<Size<AvailableSpace>>,
     queries: Queries,
 }
 
@@ -100,13 +103,14 @@ pub(super) struct LayoutStore {
     nodes: Vec<Option<LayoutNode>>,
     free: Vec<NodeId>,
     hoisted_count: u32,
-    inline: HashMap<NodeId, InlineChildren>,
-    inline_owner: HashMap<NodeId, NodeId>,
+    inline: FxHashMap<NodeId, InlineChildren>,
+    inline_owner: FxHashMap<NodeId, NodeId>,
     // Count in reverse depth order during replay so a boundary sees the
     // results of any changed boundaries inside it.
-    pending: HashSet<NodeId>,
+    pending: FxHashSet<NodeId>,
+    dirty_roots: FxHashSet<NodeId>,
     root_dirty: Option<RootLayoutTrigger>,
-    rounded_changes: HashSet<NodeId>,
+    rounded_changes: FxHashSet<NodeId>,
     cache_hits: Cell<u32>,
     cache_misses: Cell<u32>,
 }
@@ -173,6 +177,11 @@ impl LayoutStore {
 
     pub(super) fn layout(&self, id: NodeId) -> Result<&Layout> {
         Ok(&self.get(id)?.rounded)
+    }
+
+    #[cfg(all(test, feature = "js"))]
+    pub(super) fn test_owner(&self, id: NodeId) -> Option<super::NodeId> {
+        self.get(id).ok()?.owner
     }
 
     pub(super) fn hoisted_owner(&self, id: NodeId) -> Option<super::NodeId> {
@@ -274,7 +283,7 @@ impl LayoutStore {
         if self.hoisted_count == 0 {
             return;
         }
-        let mut subtree = HashSet::new();
+        let mut subtree = FxHashSet::default();
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
             if !subtree.insert(id) {
@@ -284,7 +293,7 @@ impl LayoutStore {
                 stack.extend_from_slice(&node.children);
             }
         }
-        let mut to_invalidate = HashSet::new();
+        let mut to_invalidate = FxHashSet::default();
         for &id in &subtree {
             let Some(containing) = self.get(id).ok().and_then(|node| node.containing) else {
                 continue;
@@ -391,6 +400,7 @@ impl LayoutStore {
             }
         }
         self.pending.remove(&id);
+        self.dirty_roots.remove(&id);
         self.rounded_changes.remove(&id);
         self.nodes[usize::from(id)] = None;
         self.free.push(id);
@@ -418,6 +428,9 @@ impl LayoutStore {
         self.pending.remove(&id);
         // Position, flex inputs, and inline dimensions are read by the owner.
         let parent = self.layout_parent(id);
+        if self.at(id).independent_root {
+            self.dirty_roots.insert(id);
+        }
         if let Some(parent) = parent {
             self.invalidate(parent, id, "style");
         }
@@ -443,14 +456,18 @@ impl LayoutStore {
     }
 
     fn clear_to_root(&mut self, mut id: NodeId, cause: &'static str) {
-        self.note_root(id, cause);
+        let origin = id;
         loop {
-            let node = self.at_mut(id);
-            node.cache.clear();
+            self.at_mut(id).cache.clear();
+            if self.at(id).independent_root {
+                self.dirty_roots.insert(id);
+                return;
+            }
             if let Some(parent) = self.layout_parent(id) {
                 id = parent;
             } else {
-                break;
+                self.note_root(origin, cause);
+                return;
             }
         }
     }
@@ -458,7 +475,12 @@ impl LayoutStore {
     fn invalidate(&mut self, mut id: NodeId, origin: NodeId, cause: &'static str) {
         loop {
             self.at_mut(id).cache.clear();
-            if self.can_relayout(id) && !self.in_inline_subtree(id) {
+            if self.at(id).independent_root {
+                self.dirty_roots.insert(id);
+                return;
+            }
+            if self.can_relayout(id) && !self.in_inline_subtree(id) && !self.in_independent_root(id)
+            {
                 self.pending.insert(id);
                 return;
             }
@@ -470,6 +492,57 @@ impl LayoutStore {
                 return;
             }
         }
+    }
+
+    pub(super) fn flow_child_count(&self, id: NodeId) -> usize {
+        self.at(id).children.len()
+    }
+
+    fn in_independent_root(&self, mut id: NodeId) -> bool {
+        while let Some(parent) = self.layout_parent(id) {
+            if self.at(parent).independent_root {
+                return true;
+            }
+            id = parent;
+        }
+        false
+    }
+
+    pub(super) fn set_independent_root(&mut self, id: NodeId) {
+        self.at_mut(id).independent_root = true;
+        self.dirty_roots.insert(id);
+    }
+
+    pub(super) fn has_dirty_roots(&self) -> bool {
+        !self.dirty_roots.is_empty()
+    }
+
+    pub(super) fn is_cell_dirty(&self, id: NodeId) -> bool {
+        self.dirty_roots.contains(&id)
+    }
+
+    fn take_dirty_cell(&mut self, id: NodeId) -> bool {
+        self.dirty_roots.remove(&id)
+    }
+
+    #[cfg(test)]
+    fn take_dirty_roots(&mut self) -> FxHashSet<NodeId> {
+        std::mem::take(&mut self.dirty_roots)
+    }
+
+    pub(super) fn compute_cell_layout(
+        &mut self,
+        id: NodeId,
+        available: Size<AvailableSpace>,
+        measure: impl FnMut(LayoutInput, Option<usize>, &Style, bool, &[InlineBoxKey]) -> LayoutOutput,
+    ) -> bool {
+        if !self.take_dirty_cell(id) && self.at(id).last_available == Some(available) {
+            return false;
+        }
+        self.rounded_changes.clear();
+        self.at_mut(id).last_available = Some(available);
+        self.compute_layout_with_measure(id, available, measure);
+        true
     }
 
     fn in_inline_subtree(&self, mut id: NodeId) -> bool {
@@ -662,6 +735,13 @@ impl LayoutStore {
                 continue;
             };
             let previous = std::mem::take(&mut node.queries);
+            let clips_overflow = {
+                let style = &self.at(id).style;
+                style.overflow.x.is_scroll_container()
+                    || style.overflow.y.is_scroll_container()
+                    || style.contain.contains_scrollable_overflow()
+            };
+            let expected_key = self.normalize_cache_key(id, layout_input, false);
             let needs_baseline = self.ancestor_baseline(id);
             let mut view = View {
                 store: self,
@@ -672,10 +752,15 @@ impl LayoutStore {
                 root: None,
             };
             let same = previous.entries.iter().all(|(input, output)| {
-                *input == layout_input
+                *input == expected_key
                     || same_output(*input, &view.compute_child_layout(id, *input), output)
             }) && previous.entries.iter().any(|(input, output)| {
-                *input == layout_input && view.compute_child_layout(id, layout_input) == *output
+                *input == expected_key
+                    && same_boundary_output(
+                        &view.compute_child_layout(id, layout_input),
+                        output,
+                        clips_overflow,
+                    )
             });
             if same {
                 let parent = view.store.rounding_parent(id);
@@ -806,6 +891,9 @@ impl LayoutStore {
             if !node.reads_parent.height {
                 input.parent_size.height = None;
             }
+            if node.measure && node.children.is_empty() {
+                input.available_space.height = AvailableSpace::MaxContent;
+            }
         }
         input
     }
@@ -878,6 +966,23 @@ fn same_output(input: LayoutInput, current: &LayoutOutput, previous: &LayoutOutp
     } else {
         current == previous
     }
+}
+
+fn same_boundary_output(
+    current: &LayoutOutput,
+    previous: &LayoutOutput,
+    clips_overflow: bool,
+) -> bool {
+    if !clips_overflow {
+        return current == previous;
+    }
+    current.size == previous.size
+        && current.baselines == previous.baselines
+        && current.top_margin == previous.top_margin
+        && current.bottom_margin == previous.bottom_margin
+        && current.margins_can_collapse_through == previous.margins_can_collapse_through
+        && current.oof_candidates == previous.oof_candidates
+        && current.oof_positioning_area == previous.oof_positioning_area
 }
 
 struct View<'a, M> {
@@ -1057,6 +1162,10 @@ where
         let display = node.style.display;
         let layout_spec = node.layout_spec;
         let track = block.is_none() && (self.store.at(id).measure || self.store.eligible(id));
+        let query_input = track.then(|| {
+            self.store
+                .normalize_cache_key(id, input, self.in_block || self.root == Some(id))
+        });
         let output = compute_cached_layout(self, id, input, |tree, id, input| {
             let mut output = match (display, tree.child_count(id), layout_spec) {
                 (Display::None, _, _) => {
@@ -1094,9 +1203,11 @@ where
         if input.run_mode == RunMode::PerformLayout && self.store.inline_owner.contains_key(&id) {
             self.store.at_mut(id).baseline = output.baselines.first;
         }
-        if track && display != Display::None {
+        if let Some(query_input) = query_input
+            && display != Display::None
+        {
             let node = self.store.at_mut(id);
-            node.queries.push(input, &output);
+            node.queries.push(query_input, &output);
             if input.run_mode == RunMode::PerformLayout {
                 node.latest_layout = Some(input);
             }
@@ -1663,6 +1774,28 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_cell_invalidations_do_not_dirty_the_main_root() -> Result<()> {
+        let mut store = LayoutStore::default();
+        let cell = store.new_node(Rc::new(Style::default()), owner(0), false);
+        let leaf = store.new_node(Rc::new(Style::default()), owner(1), false);
+        store.set_independent_root(cell);
+        store.set_children(cell, &[leaf])?;
+        assert_eq!(store.take_dirty_roots(), FxHashSet::from_iter([cell]));
+
+        store.mark_dirty(leaf)?;
+        assert!(store.root_dirty.is_none());
+        assert!(store.is_cell_dirty(cell));
+        store.take_dirty_roots();
+        store.clear_to_root(leaf, "test");
+        assert!(store.root_dirty.is_none());
+        assert!(store.is_cell_dirty(cell));
+
+        store.remove(cell)?;
+        assert!(!store.has_dirty_roots());
+        Ok(())
+    }
 
     fn owner(index: u32) -> super::super::NodeId {
         super::super::NodeId {

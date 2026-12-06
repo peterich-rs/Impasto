@@ -1,6 +1,10 @@
 //! UI callback turns and animation frames.
+use super::dom::{
+    node::{self, HandlerId},
+    raw,
+};
 use super::*;
-use rquickjs::FromJs;
+use rquickjs::{FromJs, qjs};
 
 fn number<'js>(ctx: &Ctx<'js>, number: impl Into<f64>) -> Value<'js> {
     Value::new_float(ctx.clone(), number.into())
@@ -48,6 +52,40 @@ fn dispatch_kind(kind: i32) -> &'static str {
         .unwrap_or("tap")
 }
 
+#[allow(
+    unsafe_code,
+    reason = "borrows the event's private GC-traced flags from function data"
+)]
+unsafe extern "C" fn event_flag(
+    cx: *mut qjs::JSContext,
+    _this: qjs::JSValue,
+    _argc: std::ffi::c_int,
+    _args: *mut qjs::JSValue,
+    magic: std::ffi::c_int,
+    captures: *mut qjs::JSValue,
+) -> qjs::JSValue {
+    // SAFETY: the three flag methods all own a single null-prototype object.
+    unsafe {
+        raw::enter(cx, 0, std::ptr::null_mut(), |frame| {
+            let context = frame.context;
+            let atom = frame
+                .host
+                .dom
+                .fixed_atom(if magic == 0 { "stopped" } else { "prevented" });
+            if magic == 2 {
+                let flag = context.get(*captures, atom)?;
+                Ok(qjs::JS_MKVAL(
+                    qjs::JS_TAG_BOOL,
+                    i32::from(context.to_bool(flag.raw())?),
+                ))
+            } else {
+                context.define(*captures, atom, qjs::JS_MKVAL(qjs::JS_TAG_BOOL, 1))?;
+                Ok(qjs::JS_UNDEFINED)
+            }
+        })
+    }
+}
+
 impl Host {
     pub(in crate::js::player) fn raw_pointer(
         &self,
@@ -55,6 +93,7 @@ impl Host {
     ) -> Result<bool, String> {
         use crate::input::Phase;
         self.check_exhausted()?;
+        self.commit_pending().map_err(|e| e.to_string())?;
         let kind: u8 = match event.phase {
             Phase::Down => 24,
             Phase::Move => 25,
@@ -108,64 +147,75 @@ impl Host {
     ) -> Result<bool, String> {
         use crate::input::{Button, Modifiers, PointerKind};
         self.check_exhausted()?;
+        self.commit_pending().map_err(|e| e.to_string())?;
         if self.refs.borrow().routed_counts[kind as usize] == 0 {
             return Ok(false);
         }
         let direct = matches!(kind, 3..=5 | 11 | 12 | 18 | 19);
-        let tree = self.inner().tree.borrow();
-        let refs = self.refs.borrow();
-        let mut capture = Vec::new();
-        let mut bubble = Vec::new();
-        let mut node = Some(target);
-        while let Some(id) = node {
-            let mut local = None;
-            let phases = [
-                (Some(kind + 32), true),
-                (Some(kind), false),
-                (bindings::pointer_alias(kind), false),
-            ];
-            for (phase, capturing) in phases {
-                let Some(callback) =
-                    phase.and_then(|phase| refs.callbacks.get(&(id.to_raw(), phase)))
-                else {
-                    continue;
-                };
-                let coords = *local.get_or_insert_with(|| {
-                    pointer
-                        .and_then(|p| tree.pointer_local(id, p.x, p.y))
-                        .unwrap_or_default()
-                });
-                let route = if capturing { &mut capture } else { &mut bubble };
-                route.push((id, coords, callback.clone()));
-            }
-            node = if direct {
-                None
-            } else {
-                tree.parent(id).ok().flatten()
-            };
-        }
-        drop(refs);
-        drop(tree);
-        if capture.is_empty() && bubble.is_empty() {
-            return Ok(false);
-        }
         let _budget = self.budget(dispatch_kind(kind), target.to_raw());
         self.with_turn(|ctx| {
+            let (capture, bubble) = {
+                let tree = self.inner().tree.borrow();
+                let mut capture = Vec::new();
+                let mut bubble = Vec::new();
+                let mut current = Some(target);
+                while let Some(id) = current {
+                    let mut local = None;
+                    let phases = [
+                        (Some(kind + 32), true),
+                        (Some(kind), false),
+                        (bindings::pointer_alias(kind), false),
+                    ];
+                    for (phase, capturing) in phases {
+                        let Some(callback) = phase.and_then(|phase| {
+                            node::handler(self, &ctx, id, HandlerId::Route(phase))
+                        }) else {
+                            continue;
+                        };
+                        let coords = *local.get_or_insert_with(|| {
+                            pointer
+                                .and_then(|p| tree.pointer_local(id, p.x, p.y))
+                                .unwrap_or_default()
+                        });
+                        let route = if capturing { &mut capture } else { &mut bubble };
+                        route.push((id, coords, callback));
+                    }
+                    current = if direct {
+                        None
+                    } else {
+                        tree.parent(id).ok().flatten()
+                    };
+                }
+                (capture, bubble)
+            };
+            if capture.is_empty() && bubble.is_empty() {
+                return Ok(false);
+            }
             let run = || -> rquickjs::Result<bool> {
                 let event = Object::new(ctx.clone())?;
-                let stop = Rc::new(Cell::new(false));
-                let prevent = Rc::new(Cell::new(false));
-                for (name, flag) in [
-                    ("stopPropagation", Rc::clone(&stop)),
-                    ("preventDefault", Rc::clone(&prevent)),
-                ] {
-                    event.set(name, Function::new(ctx.clone(), move || flag.set(true))?)?;
+                let context = raw::Context::from_ctx(&ctx);
+                let flags = context.null_object()?;
+                let stopped = self.dom.fixed_atom("stopped");
+                let prevented = self.dom.fixed_atom("prevented");
+                for (name, action) in [("stopPropagation", 0), ("preventDefault", 1)] {
+                    let method = context.function(event_flag, action, &mut [flags.raw()])?;
+                    event.set(name, context.wrap(&ctx, method.raw()))?;
                 }
-                let prevent_read = Rc::clone(&prevent);
-                event.prop(
-                    "defaultPrevented",
-                    rquickjs::object::Accessor::new_get(move || prevent_read.get()).enumerable(),
-                )?;
+                let getter = context.function(event_flag, 2, &mut [flags.raw()])?;
+                // SAFETY: the event and getter are live and the descriptor takes one owned getter.
+                let status = unsafe {
+                    qjs::JS_DefinePropertyGetSet(
+                        context.cx,
+                        event.as_raw(),
+                        self.dom.fixed_atom("defaultPrevented"),
+                        getter.take(),
+                        qjs::JS_UNDEFINED,
+                        qjs::JS_PROP_ENUMERABLE as i32,
+                    )
+                };
+                if status < 0 {
+                    return Err(rquickjs::Error::Exception);
+                }
                 event.set("target", target.to_raw() as f64)?;
                 if let Some(key) = key {
                     event.set("key", key)?;
@@ -209,12 +259,12 @@ impl Host {
                         _ => vec![],
                     };
                     args.push(event.clone().into_value());
-                    self.call(&ctx, &callback, args)?;
-                    if stop.get() {
+                    self.call_node_listener(&ctx, &callback, args)?;
+                    if context.to_bool(context.get(flags.raw(), stopped)?.raw())? {
                         break;
                     }
                 }
-                Ok(prevent.get())
+                context.to_bool(context.get(flags.raw(), prevented)?.raw())
             };
             match run() {
                 Ok(prevented) => Ok(prevented),
@@ -236,8 +286,7 @@ impl Host {
     }
 
     pub(in crate::js::player) fn observes_scroll(&self, id: u64) -> bool {
-        let refs = self.refs.borrow();
-        refs.callbacks.contains_key(&(id, 15)) || refs.callbacks.contains_key(&(id, 22))
+        bindings::has_route(self, id, 15) || bindings::has_route(self, id, 22)
     }
 
     pub(in crate::js::player) fn dispatch(
@@ -269,17 +318,25 @@ impl Host {
             self.dispatch(id, 22, a, b)?;
         }
         let _budget = self.budget(dispatch_kind(kind), id);
-        let callback = self.refs.borrow().callbacks.get(&(id, kind)).cloned();
-        let Some(callback) = callback else {
-            return Ok(());
-        };
         self.with_turn(|ctx| {
+            let Some(callback) = node::handler(
+                self,
+                &ctx,
+                crate::NodeId::from_raw(id),
+                HandlerId::Route(kind),
+            ) else {
+                return Ok(());
+            };
             let args = match kind {
                 15 | 22 => vec![number(&ctx, a), number(&ctx, b)],
                 17 | 20 => vec![number(&ctx, a)],
                 _ => vec![],
             };
-            self.listener_result(&ctx, self.call(&ctx, &callback, args), "listener")
+            self.listener_result(
+                &ctx,
+                self.call_node_listener(&ctx, &callback, args),
+                "listener",
+            )
         })
     }
 
@@ -291,13 +348,21 @@ impl Host {
         y: f32,
     ) -> Result<(), String> {
         let _budget = self.budget("zoom", id);
-        let callback = self.refs.borrow().callbacks.get(&(id, 20)).cloned();
-        let Some(callback) = callback else {
-            return Ok(());
-        };
         self.with_turn(|ctx| {
+            let Some(callback) = node::handler(
+                self,
+                &ctx,
+                crate::NodeId::from_raw(id),
+                HandlerId::Route(20),
+            ) else {
+                return Ok(());
+            };
             let args = [scale, x, y].map(|value| number(&ctx, value)).to_vec();
-            self.listener_result(&ctx, self.call(&ctx, &callback, args), "listener")
+            self.listener_result(
+                &ctx,
+                self.call_node_listener(&ctx, &callback, args),
+                "listener",
+            )
         })
     }
 
@@ -310,10 +375,6 @@ impl Host {
         pointer: crate::input::PointerEvent,
     ) -> Result<(), String> {
         let _budget = self.budget("swipe", id);
-        let callback = self.refs.borrow().callbacks.get(&(id, 29)).cloned();
-        let Some(callback) = callback else {
-            return Ok(());
-        };
         let (local_x, local_y) = self
             .inner()
             .tree
@@ -321,6 +382,14 @@ impl Host {
             .pointer_local(crate::NodeId::from_raw(id), pointer.x, pointer.y)
             .unwrap_or_default();
         self.with_turn(|ctx| {
+            let Some(callback) = node::handler(
+                self,
+                &ctx,
+                crate::NodeId::from_raw(id),
+                HandlerId::Route(29),
+            ) else {
+                return Ok(());
+            };
             let run = || -> rquickjs::Result<Value<'_>> {
                 let event = Object::new(ctx.clone())?;
                 event.set("target", id as f64)?;
@@ -343,7 +412,7 @@ impl Host {
                 event.set("vx", vx)?;
                 event.set("vy", vy)?;
                 event.set("cancelled", pointer.phase == crate::input::Phase::Cancel)?;
-                self.call(&ctx, &callback, vec![event.into_value()])
+                self.call_node_listener(&ctx, &callback, vec![event.into_value()])
             };
             self.listener_result(&ctx, run(), "listener")
         })
@@ -361,10 +430,6 @@ impl Host {
         pointer: crate::input::PointerEvent,
     ) -> Result<(), String> {
         let _budget = self.budget("rotate", id);
-        let callback = self.refs.borrow().callbacks.get(&(id, 30)).cloned();
-        let Some(callback) = callback else {
-            return Ok(());
-        };
         let (local_x, local_y) = self
             .inner()
             .tree
@@ -372,6 +437,14 @@ impl Host {
             .pointer_local(crate::NodeId::from_raw(id), x, y)
             .unwrap_or_default();
         self.with_turn(|ctx| {
+            let Some(callback) = node::handler(
+                self,
+                &ctx,
+                crate::NodeId::from_raw(id),
+                HandlerId::Route(30),
+            ) else {
+                return Ok(());
+            };
             let run = || -> rquickjs::Result<Value<'_>> {
                 let event = Object::new(ctx.clone())?;
                 event.set("target", id as f64)?;
@@ -395,7 +468,7 @@ impl Host {
                     },
                 )?;
                 event.set("cancelled", phase == crate::input::Phase::Cancel)?;
-                self.call(&ctx, &callback, vec![event.into_value()])
+                self.call_node_listener(&ctx, &callback, vec![event.into_value()])
             };
             self.listener_result(&ctx, run(), "listener")
         })
@@ -407,13 +480,17 @@ impl Host {
         action: &str,
         shortcut: &str,
     ) -> Result<(), String> {
-        let callback = node.and_then(|id| self.refs.borrow().callbacks.get(&(id, 8)).cloned());
-        if let Some(callback) = callback {
-            let _budget = self.budget("input", node.unwrap_or_default());
+        if let Some(id) = node {
+            let _budget = self.budget("input", id);
             let handled = self.with_turn(|ctx| {
+                let Some(callback) =
+                    node::handler(self, &ctx, crate::NodeId::from_raw(id), HandlerId::Route(8))
+                else {
+                    return Ok(false);
+                };
                 let result = action
                     .into_js(&ctx)
-                    .and_then(|key| self.call(&ctx, &callback, vec![key]));
+                    .and_then(|key| self.call_node_listener(&ctx, &callback, vec![key]));
                 match result {
                     Ok(result) => Ok(result.as_bool() == Some(true)),
                     Err(error) => self
@@ -433,16 +510,45 @@ impl Host {
         node: u64,
         action: crate::session::TextInputAction,
     ) -> Result<bool, String> {
-        let callback = self.refs.borrow().callbacks.get(&(node, 31)).cloned();
-        let Some(callback) = callback else {
-            return Ok(false);
-        };
         let _budget = self.budget("imeAction", node);
         self.with_turn(|ctx| {
-            let result = action
-                .name()
-                .into_js(&ctx)
-                .and_then(|value| self.call(&ctx, &callback, vec![value]));
+            let node = crate::NodeId::from_raw(node);
+            let result = (|| {
+                let route = node::handler(self, &ctx, node, HandlerId::Route(31));
+                if let Some(route) = route {
+                    let value = action.name().into_js(&ctx)?;
+                    return self.call_node_listener(&ctx, &route, vec![value]);
+                }
+                if node::lookup_tag(self, node) != Some(node::Tag::Input) {
+                    return Ok(Value::new_bool(ctx.clone(), false));
+                }
+                let ime = node::handler(
+                    self,
+                    &ctx,
+                    node,
+                    HandlerId::Prop(protocol::PropId::OnImeAction),
+                );
+                let submit = node::handler(
+                    self,
+                    &ctx,
+                    node,
+                    HandlerId::Prop(protocol::PropId::OnSubmit),
+                );
+                if let Some(ime) = ime {
+                    let value = action.name().into_js(&ctx)?;
+                    let handled = self.call_node_listener(&ctx, &ime, vec![value])?;
+                    if handled.as_bool() == Some(true) {
+                        return Ok(handled);
+                    }
+                }
+                if let Some(submit) = submit
+                    && matches!(action.name(), "done" | "go" | "search" | "send")
+                {
+                    self.call_node_listener(&ctx, &submit, Vec::new())?;
+                    return Ok(Value::new_bool(ctx.clone(), true));
+                }
+                Ok(Value::new_bool(ctx.clone(), false))
+            })();
             match result {
                 Ok(value) => Ok(value.as_bool() == Some(true)),
                 Err(error) => self
@@ -460,20 +566,11 @@ impl Host {
         span: Option<(i32, i32, i32, i32)>,
     ) -> Result<(), String> {
         let _budget = self.budget(dispatch_kind(kind), id);
-        let (callback, update) = {
-            let refs = self.refs.borrow();
-            let callback = refs.callbacks.get(&(id, kind)).cloned();
-            let update = (kind == 16)
-                .then(|| refs.callbacks.get(&(id, bindings::INPUT_UPDATE)).cloned())
-                .flatten();
-            (callback, update)
-        };
-        if callback.is_none() && update.is_none() {
-            return Ok(());
-        }
         self.with_turn(|ctx| {
-            let updated = if let Some(update) = update {
-                let result = self.call(&ctx, &update, vec![]);
+            let id = crate::NodeId::from_raw(id);
+            let callback = node::handler(self, &ctx, id, HandlerId::Route(kind));
+            let updated = if kind == 16 {
+                let result = self.deliver_input_update(&ctx, id);
                 self.listener_result(&ctx, result, "input")
             } else {
                 Ok(())
@@ -488,7 +585,7 @@ impl Host {
                             [start, end, compose_start, compose_end].map(|v| number(&ctx, v)),
                         );
                     }
-                    self.call(&ctx, &callback, args)
+                    self.call_node_listener(&ctx, &callback, args)
                 })();
                 self.listener_result(&ctx, result, "input")
             } else {
@@ -496,6 +593,50 @@ impl Host {
             };
             updated.and(delivered)
         })
+    }
+
+    fn deliver_input_update<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        id: crate::NodeId,
+    ) -> rquickjs::Result<Value<'js>> {
+        if node::lookup_tag(self, id) != Some(node::Tag::Input) {
+            return Ok(Value::new_undefined(ctx.clone()));
+        }
+        let change = node::handler(self, ctx, id, HandlerId::Prop(protocol::PropId::OnChange));
+        let selection = node::handler(
+            self,
+            ctx,
+            id,
+            HandlerId::Prop(protocol::PropId::OnSelectionChange),
+        );
+        if change.is_none() && selection.is_none() {
+            return Ok(Value::new_undefined(ctx.clone()));
+        }
+        bindings::commit_read(self, ctx)?;
+        let snapshot = self.inner().tree.borrow().editor_snapshot(id);
+        if let Some((_, snapshot)) = snapshot {
+            let input = node::lookup(self, ctx, id)?;
+            let previous = node::input_last_text(self, &input);
+            if previous.as_deref() != Some(&snapshot.text) {
+                node::set_input_last_text(self, &input, snapshot.text.clone());
+                if let Some(change) = change {
+                    let text = snapshot.text.into_js(ctx)?;
+                    self.call_node_listener(ctx, &change, vec![text])?;
+                }
+            }
+            if let Some(selection) = selection {
+                self.call_node_listener(
+                    ctx,
+                    &selection,
+                    vec![
+                        snapshot.selection.base.into_js(ctx)?,
+                        snapshot.selection.extent.into_js(ctx)?,
+                    ],
+                )?;
+            }
+        }
+        Ok(Value::new_undefined(ctx.clone()))
     }
 
     fn hook_turn(
@@ -532,9 +673,14 @@ impl Host {
         let _budget = self.budget("rectChanges", 0);
         self.with_turn(|ctx| {
             let result = (|| {
-                for (id, rect) in changes {
-                    let listener = self.refs.borrow().node_layout.get(id).cloned();
-                    let Some(listener) = listener else { continue };
+                let listeners: Vec<_> = changes
+                    .iter()
+                    .filter_map(|(id, rect)| {
+                        node::handler(self, &ctx, *id, HandlerId::Prop(protocol::PropId::OnLayout))
+                            .map(|listener| (id, rect, listener))
+                    })
+                    .collect();
+                for (id, rect, listener) in listeners {
                     let item = Object::new(ctx.clone())?;
                     item.set("node", id.to_raw() as f64)?;
                     for (key, value) in [
@@ -551,7 +697,7 @@ impl Host {
                     }
                     item.set("width", rect.w)?;
                     item.set("height", rect.h)?;
-                    self.call(&ctx, &listener, vec![item.into_value()])?;
+                    self.call_node_listener(&ctx, &listener, vec![item.into_value()])?;
                 }
                 Ok(Value::new_undefined(ctx.clone()))
             })();
@@ -569,36 +715,60 @@ impl Host {
         })
     }
 
+    pub(in crate::js::player) fn run_idle_gc(&self) -> Result<(), String> {
+        self.with_turn(|ctx| self.finish(&ctx, "idleGc", reactive::collect_and_compact(&ctx)))
+    }
+
     pub(in crate::js::player) fn scroll_threshold(
         &self,
         id: u32,
         active: bool,
     ) -> Result<(), String> {
-        let callback = self.refs.borrow().scroll_thresholds.get(&id).cloned();
-        let Some(callback) = callback else {
-            return Ok(());
-        };
+        let node = self.refs.borrow().scroll_thresholds.get(&id).copied();
+        let Some(node) = node else { return Ok(()) };
         let _budget = self.budget("scroll threshold", u64::from(id));
         self.with_turn(|ctx| {
+            let Some(callback) = node::handler(self, &ctx, node, HandlerId::Threshold(id)) else {
+                return Ok(());
+            };
             self.listener_result(
                 &ctx,
-                self.call(&ctx, &callback, vec![Value::new_bool(ctx.clone(), active)]),
+                self.call_node_listener(
+                    &ctx,
+                    &callback,
+                    vec![Value::new_bool(ctx.clone(), active)],
+                ),
                 "scroll threshold",
             )
         })
     }
 
-    pub(in crate::js::player) fn driver(
+    pub(in crate::js::player) fn driver_batch(
         &self,
-        event: &crate::tree::list::DriverEvent,
+        events: &[crate::tree::list::DriverEvent],
     ) -> Result<(), String> {
+        if events.is_empty() {
+            return Ok(());
+        }
         let _budget = self.budget("driver", 0);
-        self.with_turn(|ctx| self.finish(&ctx, "driver", dom::list::event(self, &ctx, event)))
+        self.with_turn(|ctx| self.finish(&ctx, "driver", dom::list::events(self, &ctx, events)))
+    }
+
+    pub(in crate::js::player) fn bind_lists(
+        &self,
+        batches: &[crate::tree::list::ListBindBatch],
+    ) -> Result<(), String> {
+        let _budget = self.budget("list", 0);
+        self.with_turn(|ctx| self.finish(&ctx, "list", dom::list::bind_lists(self, &ctx, batches)))
     }
 
     pub(in crate::js::player) fn run_updates(&self) -> Result<(), String> {
+        self.check_exhausted()?;
+        if !self.has_pending_reactive() {
+            return Ok(());
+        }
         let _budget = self.budget("reactive", 0);
-        self.with_turn(|ctx| self.finish(&ctx, "reactive", reactive::batch(&ctx, || ())))
+        self.with_turn(|ctx| self.finish(&ctx, "reactive", reactive::flush(&ctx)))
     }
 
     pub(in crate::js::player) fn drain_jobs(&self) -> Result<(), String> {
@@ -614,13 +784,7 @@ impl Host {
     }
 
     pub(in crate::js::player) fn tap_count(&self) -> usize {
-        self.refs
-            .borrow()
-            .callbacks
-            .keys()
-            .map(|(id, _)| *id)
-            .collect::<std::collections::HashSet<_>>()
-            .len()
+        self.refs.borrow().routes.len()
     }
 
     pub(in crate::js::player) fn forget_ids(&self, ids: &[u64]) {
@@ -632,14 +796,17 @@ impl Host {
             for &id in ids {
                 self.dom.forget(crate::NodeId::from_raw(id));
                 refs.images.remove(&crate::NodeId::from_raw(id));
-                refs.node_layout.remove(&crate::NodeId::from_raw(id));
-                for &(_, kind) in bindings::GESTURES {
-                    if refs.callbacks.remove(&(id, kind)).is_some() {
-                        refs.routed_counts[(kind % 32) as usize] -= 1;
+                if let Some(mask) = refs.routes.remove(&id) {
+                    for &(_, kind) in bindings::GESTURES {
+                        if mask & (1_u128 << kind) != 0 {
+                            refs.routed_counts[(kind % 32) as usize] -= 1;
+                        }
                     }
                 }
             }
             refs.keymaps.retain(|map| !ids.contains(&map.node.to_raw()));
+            refs.scroll_thresholds
+                .retain(|_, node| !ids.contains(&node.to_raw()));
         }
         canvas::forget_nodes(self, ids);
     }
@@ -647,12 +814,7 @@ impl Host {
     pub(in crate::js::player) fn image_observations(
         &self,
     ) -> Vec<crate::session::ImageObservation> {
-        self.refs
-            .borrow()
-            .images
-            .values()
-            .map(|(entry, _)| entry.clone())
-            .collect()
+        self.refs.borrow().images.values().cloned().collect()
     }
 
     pub(in crate::js::player) fn image_status(
@@ -662,19 +824,30 @@ impl Host {
     ) -> Result<(), String> {
         use crate::session::ImageLoadStatus;
         let mut refs = self.refs.borrow_mut();
-        let Some((current, _)) = refs.images.get(&observation.node) else {
+        let Some(current) = refs.images.get(&observation.node) else {
             return Ok(());
         };
         if current.generation != observation.generation || current.source != observation.source {
             return Ok(());
         }
-        let Some((_, callback)) = refs.images.remove(&observation.node) else {
-            return Ok(());
-        };
+        refs.images.remove(&observation.node);
         drop(refs);
         let _budget = self.budget("image", observation.node.to_raw());
         self.with_turn(|ctx| {
             let result = (|| {
+                use protocol::PropId;
+                let (primary, alias) = if matches!(status, ImageLoadStatus::Loaded { .. }) {
+                    (PropId::OnLoad, PropId::OnImageLoad)
+                } else {
+                    (PropId::OnError, PropId::OnImageError)
+                };
+                let Some(callback) =
+                    node::handler(self, &ctx, observation.node, HandlerId::Prop(primary)).or_else(
+                        || node::handler(self, &ctx, observation.node, HandlerId::Prop(alias)),
+                    )
+                else {
+                    return Ok(Value::new_undefined(ctx.clone()));
+                };
                 let event = Object::new(ctx.clone())?;
                 event.set("source", observation.source.as_ref())?;
                 match status {
@@ -691,7 +864,7 @@ impl Host {
                         event.set("message", message.as_str())?;
                     }
                 }
-                self.call(&ctx, &callback, vec![event.into_value()])
+                self.call_node_listener(&ctx, &callback, vec![event.into_value()])
             })();
             self.listener_result(&ctx, result, "image")
         })
@@ -822,42 +995,49 @@ impl Host {
     }
 
     pub(in crate::js::player) fn try_shortcut(&self, spec: &str) -> Result<bool, String> {
+        self.commit_pending().map_err(|e| e.to_string())?;
         let _budget = self.budget("shortcut", 0);
-        let mut matches = Vec::new();
-        {
-            let refs = self.refs.borrow();
-            let tree = self.inner().tree.borrow();
-            let scope = tree.active_focus_scope();
-            let mut current = tree.focused().or(scope);
-            while !refs.keymaps.is_empty()
-                && let Some(node) = current
+        self.with_turn(|ctx| {
+            let mut matches = Vec::new();
             {
-                for map in refs.keymaps.iter().rev().filter(|map| map.node == node) {
-                    if let Some(action) = map.bindings.get(spec) {
-                        matches.push((map.callback.clone(), action.clone()));
+                let refs = self.refs.borrow();
+                let tree = self.inner().tree.borrow();
+                let scope = tree.active_focus_scope();
+                let mut current = tree.focused().or(scope);
+                while !refs.keymaps.is_empty()
+                    && let Some(node) = current
+                {
+                    for map in refs.keymaps.iter().rev().filter(|map| map.node == node) {
+                        if let Some(action) = map.bindings.get(spec)
+                            && let Some(callback) =
+                                node::handler(self, &ctx, node, HandlerId::Keymap(map.id))
+                        {
+                            matches.push((callback, action.clone()));
+                        }
                     }
+                    if Some(node) == scope {
+                        break;
+                    }
+                    current = tree.parent(node).ok().flatten();
                 }
-                if Some(node) == scope {
-                    break;
-                }
-                current = tree.parent(node).ok().flatten();
             }
-        }
-        for (callback, action) in matches {
-            let handled = self.with_turn(|ctx| {
+            for (callback, action) in matches {
                 let result = action
                     .into_js(&ctx)
-                    .and_then(|arg| self.call(&ctx, &callback, vec![arg]));
-                match result {
-                    Ok(value) => Ok(value.as_bool() != Some(false)),
-                    Err(e) => self.listener_result(&ctx, Err(e), "keymap").map(|()| true),
+                    .and_then(|arg| self.call_node_listener(&ctx, &callback, vec![arg]));
+                let handled = match result {
+                    Ok(value) => value.as_bool() != Some(false),
+                    Err(error) => {
+                        self.listener_result(&ctx, Err(error), "keymap")?;
+                        true
+                    }
+                };
+                if handled {
+                    return Ok(true);
                 }
-            })?;
-            if handled {
-                return Ok(true);
             }
-        }
-        Ok(false)
+            Ok(false)
+        })
     }
 
     pub(in crate::js::player) fn effective_dark(&self) -> bool {
@@ -904,10 +1084,12 @@ impl Host {
             return Ok(());
         }
         let mut result = Ok(());
+        self.enter_script();
         let due = self.runtime.run_due_timers(|ctx, error| {
             self.keep_first_error(ctx, "timer", error, &mut result);
-            !self.runtime.extension().exhausted()
+            !self.is_halted() && !self.runtime.extension().exhausted()
         });
+        self.leave_script()?;
         self.check_exhausted()?;
         if let Err(error) = due
             && result.is_ok()
@@ -931,28 +1113,34 @@ impl Host {
         let _budget = self.budget("raf", 0);
         let mut output = Ok(());
         let turn = self.runtime.timer_turn();
-        loop {
-            let callback = javascript::runtime::extension::poll_timer(
-                &mut self.raf.borrow_mut(),
-                true,
-                turn,
-                0,
-            );
-            let Some((function, arguments)) = callback else {
-                break;
-            };
-            self.with_turn(|ctx| {
-                let result = arguments
-                    .into_iter()
-                    .map(|value| value.restore(&ctx))
-                    .collect::<rquickjs::Result<Vec<_>>>()
-                    .and_then(|values| self.call(&ctx, &function, values));
-                if let Err(error) = result {
-                    self.keep_first_error(&ctx, "timer", error, &mut output);
-                }
-                Ok(())
-            })?;
-        }
+        self.enter_script();
+        let result = (|| -> Result<(), String> {
+            loop {
+                let callback = javascript::runtime::extension::poll_timer(
+                    &mut self.raf.borrow_mut(),
+                    true,
+                    turn,
+                    0,
+                );
+                let Some((function, arguments)) = callback else {
+                    break;
+                };
+                self.with_turn(|ctx| {
+                    let result = arguments
+                        .into_iter()
+                        .map(|value| value.restore(&ctx))
+                        .collect::<rquickjs::Result<Vec<_>>>()
+                        .and_then(|values| self.call(&ctx, &function, values));
+                    if let Err(error) = result {
+                        self.keep_first_error(&ctx, "timer", error, &mut output);
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })();
+        self.leave_script()?;
+        result?;
         self.raf.borrow_mut().retain(|timer| timer.active);
         output
     }

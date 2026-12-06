@@ -8,6 +8,8 @@ pub enum Error {
     Layout(#[from] taffy::TaffyError),
     #[error("node is not in this tree")]
     UnknownNode,
+    #[error("node identity space exhausted")]
+    NodeIdsExhausted,
     #[error("the tree has no root")]
     NoRoot,
     #[error("this node cannot have children")]

@@ -5,25 +5,14 @@ use crate::tree::NodeId;
 use super::*;
 
 pub(super) fn sweep_detached(host: &Host) {
-    let inner = host.inner();
-    let releases = host.with(|ctx| {
-        javascript::runtime::extension::reactive::take_node_releases(&ctx).unwrap_or_default()
-    });
-    let retired = {
-        let mut tree = inner.tree.borrow_mut();
-        for id in releases {
-            tree.discard_if_unattached(NodeId::from_raw(id));
-        }
-        tree.discard_detached()
-    };
-    if let Err(message) = dispatch_gestures(host, retired.gestures) {
-        (inner.log)(3, &message);
-    }
-    if retired.ids.is_empty() {
+    if host.commit_pending().is_err() {
         return;
     }
-    let raw: Vec<u64> = retired.ids.into_iter().map(NodeId::to_raw).collect();
-    host.forget_ids(&raw);
+    let released = host.take_node_releases();
+    if !released.is_empty() || host.inner().tree.borrow().has_pending_discard() {
+        host.enqueue(crate::tree::ops::Op::SweepDetached { released });
+    }
+    let _ = host.commit_pending();
 }
 
 pub(super) fn gesture_parts(gesture: crate::tree::Gesture) -> (NodeId, i32, f64, f64) {
@@ -65,6 +54,7 @@ pub(super) fn dispatch_pointer(
     let notices = inner.tree.borrow_mut().take_scroll_notices();
     let (lead, early) = split_phases(gestures);
     dispatch_gestures(host, lead)?;
+    host.commit_pending().map_err(|error| error.to_string())?;
     let mut queued = inner.tree.borrow_mut().take_scroll_notices();
     queued.splice(0..0, notices);
     let (more, late) = split_phases(queued);
@@ -122,6 +112,7 @@ pub(in crate::js::player) fn dispatch_gestures(
 fn dispatch_gesture_list(host: &Host, gestures: Vec<crate::tree::Gesture>) -> Result<(), String> {
     let inner = host.inner();
     for gesture in gestures {
+        host.commit_pending().map_err(|error| error.to_string())?;
         note_gesture(&inner.marks, &gesture);
         match gesture {
             crate::tree::Gesture::Focus(id) => {

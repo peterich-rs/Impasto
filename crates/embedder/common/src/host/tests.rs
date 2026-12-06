@@ -120,6 +120,7 @@ struct SessionLog {
     wants: bool,
     launch_urls: Vec<String>,
     clipboard: Option<String>,
+    idle_gc_needed: bool,
 }
 
 struct MockSession {
@@ -127,6 +128,10 @@ struct MockSession {
 }
 
 impl engine::session::Session for MockSession {
+    fn idle_gc_needed(&self) -> bool {
+        self.log.borrow().idle_gc_needed
+    }
+
     fn metrics(&mut self, _: &Metrics) {}
 
     fn prepare_frame_input(&mut self, time: FrameTime) {
@@ -185,6 +190,7 @@ impl TestHarness {
             wants: false,
             launch_urls: Vec::new(),
             clipboard: None,
+            idle_gc_needed: false,
         }));
         let shaper = Rc::new(RefCell::new(raster::ParleyShaper::new(library)));
         let aliases = Arc::default();
@@ -272,6 +278,7 @@ impl TestHarness {
                 Arc::new(crate::ManualTaskRunner::default()),
                 Arc::new(Inbox::new()),
             ),
+            idle_gc: Default::default(),
             dump_list: false,
             present_retry_at: None,
             raster_dirty: true,
@@ -309,6 +316,12 @@ impl TestHarness {
     fn frame_count(&self) -> usize {
         self.session.borrow().frames.len()
     }
+}
+
+pub(super) fn runtime_with_pending_idle_gc() -> UiHost {
+    let harness = TestHarness::new();
+    harness.session.borrow_mut().idle_gc_needed = true;
+    harness.runtime
 }
 
 fn now() -> FrameTime {

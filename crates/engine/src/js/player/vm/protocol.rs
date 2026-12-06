@@ -1,205 +1,789 @@
 //! Decode authored JSX props into tree operations.
 
-use rquickjs::{Coerced, FromJs, function::This};
-use style::{Style, StylePatch, StyleValue};
+use std::ffi::CStr;
+use std::sync::Arc;
 
-use super::bindings::{apply, dispatch};
-use super::dom::node::{self, Tag};
+use rquickjs::{Coerced, FromJs, function::This, qjs};
+use style::{StyleKey, StylePatch, StyleValue};
+
+use super::bindings::dispatch;
+use super::dom::node::{self, NodeFlags, SemanticsProps, Tag};
 use super::*;
-use crate::js::player::mutation::Mutation;
+use crate::tree::ops::{FocusNotice, ImageUpdate, InputPresentation, Op};
+use crate::tree::platform_view::PlatformViewSpec;
+use crate::tree::topology::Topology;
 use crate::tree::{NodeId, NodeState, StateStyle};
 
-pub(super) fn patch<'js>(
-    ctx: &Ctx<'js>,
-    value: Value<'js>,
-) -> rquickjs::Result<Option<StylePatch>> {
-    fn read<'js>(
-        ctx: &Ctx<'js>,
-        value: Value<'js>,
-        output: &mut StylePatch,
-        style: &mut Style,
-        depth: usize,
-        budget: &mut usize,
-    ) -> rquickjs::Result<()> {
-        if depth > 64 || *budget == 0 {
-            return Err(rquickjs::Exception::throw_range(
-                ctx,
-                "style exceeds renderer limits",
-            ));
-        }
-        *budget -= 1;
-        if let Some(array) = value.as_array() {
-            let len = array_len(ctx, array, *budget, "style exceeds renderer limits")?;
-            for index in 0..len {
-                read(ctx, array.get(index)?, output, style, depth + 1, budget)?;
-            }
-        } else if let Some(object) = value.as_object() {
-            for prop in object.props::<String, Value>() {
-                let (key, value) = prop?;
-                let string = value.as_string().map(|v| v.to_string()).transpose()?;
-                let value = if let Some(s) = &string {
-                    StyleValue::Str(s)
-                } else if value.is_number() {
-                    StyleValue::Number(f32::from_js(ctx, value)?)
-                } else if let Some(b) = value.as_bool() {
-                    StyleValue::Bool(b)
-                } else if value.is_undefined() || value.is_null() {
-                    StyleValue::Null
-                } else {
-                    return Err(type_error(
-                        ctx,
-                        &format!("unsupported style value for {key}"),
-                    ));
-                };
-                output
-                    .set(style, &key, value)
-                    .map_err(|e| type_error(ctx, &format!("{key}: {e}")))?;
-            }
-        } else if !value.is_undefined() && !value.is_null() && value.as_bool() != Some(false) {
-            return Err(type_error(ctx, "expected a style object or array"));
-        }
-        Ok(())
+#[repr(i32)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::js::player::vm) enum PropId {
+    Class = 0,
+    ClassList = 1,
+    Style = 2,
+    State = 3,
+    Focusable = 4,
+    Selectable = 5,
+    Role = 6,
+    AccessibilityLabel = 7,
+    AccessibilityHint = 8,
+    AccessibilityValue = 9,
+    TestId = 10,
+    Children = 11,
+    PointerEvents = 12,
+    ObjectFit = 13,
+    TintColor = 14,
+    Value = 15,
+    Group = 16,
+    Axis = 17,
+    RepaintBoundary = 18,
+    Recognizers = 19,
+    HitSlop = 20,
+    DragClaim = 21,
+    LayoutInset = 22,
+    FocusGroup = 23,
+    AccessibilityElementsHidden = 24,
+    ReadOnly = 25,
+    Secure = 26,
+    Autofill = 27,
+    Multiline = 28,
+    ReturnKeyType = 29,
+    KeyboardType = 30,
+    Placeholder = 31,
+    Ref = 32,
+    ScrollController = 33,
+    OnLayout = 34,
+    Source = 35,
+    Kind = 36,
+    ClipPath = 37,
+    Shader = 38,
+    Uniforms = 39,
+    Textures = 40,
+    Draw = 41,
+    DeferWhenOffscreen = 42,
+    Anchor = 43,
+    Placement = 44,
+    InlineAlign = 45,
+    InlineAlt = 46,
+    SelectionArea = 47,
+    HoverStyle = 48,
+    ActiveStyle = 49,
+    FocusStyle = 50,
+    FocusVisibleStyle = 51,
+    DisabledStyle = 52,
+    SelectedStyle = 53,
+    CheckedStyle = 54,
+    OnChange = 55,
+    OnSelectionChange = 56,
+    OnSubmit = 57,
+    OnImeAction = 58,
+    OnLoad = 59,
+    OnError = 60,
+    OnImageLoad = 61,
+    OnImageError = 62,
+    OnPressOutside = 63,
+    OnCancel = 64,
+}
+
+impl PropId {
+    pub(super) const ALL_CSTR: [&'static CStr; 65] = [
+        c"class",
+        c"classList",
+        c"style",
+        c"state",
+        c"focusable",
+        c"selectable",
+        c"role",
+        c"accessibilityLabel",
+        c"accessibilityHint",
+        c"accessibilityValue",
+        c"testID",
+        c"children",
+        c"pointerEvents",
+        c"objectFit",
+        c"tintColor",
+        c"value",
+        c"group",
+        c"axis",
+        c"repaintBoundary",
+        c"recognizers",
+        c"hitSlop",
+        c"dragClaim",
+        c"layoutInset",
+        c"focusGroup",
+        c"accessibilityElementsHidden",
+        c"readOnly",
+        c"secure",
+        c"autofill",
+        c"multiline",
+        c"returnKeyType",
+        c"keyboardType",
+        c"placeholder",
+        c"ref",
+        c"scrollController",
+        c"onLayout",
+        c"source",
+        c"kind",
+        c"clipPath",
+        c"shader",
+        c"uniforms",
+        c"textures",
+        c"draw",
+        c"deferWhenOffscreen",
+        c"anchor",
+        c"placement",
+        c"inlineAlign",
+        c"inlineAlt",
+        c"selectionArea",
+        c"hoverStyle",
+        c"activeStyle",
+        c"focusStyle",
+        c"focusVisibleStyle",
+        c"disabledStyle",
+        c"selectedStyle",
+        c"checkedStyle",
+        c"onChange",
+        c"onSelectionChange",
+        c"onSubmit",
+        c"onImeAction",
+        c"onLoad",
+        c"onError",
+        c"onImageLoad",
+        c"onImageError",
+        c"onPressOutside",
+        c"onCancel",
+    ];
+
+    pub(super) fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "class" => Self::Class,
+            "classList" => Self::ClassList,
+            "style" => Self::Style,
+            "state" => Self::State,
+            "focusable" => Self::Focusable,
+            "selectable" => Self::Selectable,
+            "role" => Self::Role,
+            "accessibilityLabel" => Self::AccessibilityLabel,
+            "accessibilityHint" => Self::AccessibilityHint,
+            "accessibilityValue" => Self::AccessibilityValue,
+            "testID" => Self::TestId,
+            "children" => Self::Children,
+            "pointerEvents" => Self::PointerEvents,
+            "objectFit" => Self::ObjectFit,
+            "tintColor" => Self::TintColor,
+            "value" => Self::Value,
+            "group" => Self::Group,
+            "axis" => Self::Axis,
+            "repaintBoundary" => Self::RepaintBoundary,
+            "recognizers" => Self::Recognizers,
+            "hitSlop" => Self::HitSlop,
+            "dragClaim" => Self::DragClaim,
+            "layoutInset" => Self::LayoutInset,
+            "focusGroup" => Self::FocusGroup,
+            "accessibilityElementsHidden" => Self::AccessibilityElementsHidden,
+            "readOnly" => Self::ReadOnly,
+            "secure" => Self::Secure,
+            "autofill" => Self::Autofill,
+            "multiline" => Self::Multiline,
+            "returnKeyType" => Self::ReturnKeyType,
+            "keyboardType" => Self::KeyboardType,
+            "placeholder" => Self::Placeholder,
+            "ref" => Self::Ref,
+            "scrollController" => Self::ScrollController,
+            "onLayout" => Self::OnLayout,
+            "source" => Self::Source,
+            "kind" => Self::Kind,
+            "clipPath" => Self::ClipPath,
+            "shader" => Self::Shader,
+            "uniforms" => Self::Uniforms,
+            "textures" => Self::Textures,
+            "draw" => Self::Draw,
+            "deferWhenOffscreen" => Self::DeferWhenOffscreen,
+            "anchor" => Self::Anchor,
+            "placement" => Self::Placement,
+            "inlineAlign" => Self::InlineAlign,
+            "inlineAlt" => Self::InlineAlt,
+            "selectionArea" => Self::SelectionArea,
+            "hoverStyle" => Self::HoverStyle,
+            "activeStyle" => Self::ActiveStyle,
+            "focusStyle" => Self::FocusStyle,
+            "focusVisibleStyle" => Self::FocusVisibleStyle,
+            "disabledStyle" => Self::DisabledStyle,
+            "selectedStyle" => Self::SelectedStyle,
+            "checkedStyle" => Self::CheckedStyle,
+            "onChange" => Self::OnChange,
+            "onSelectionChange" => Self::OnSelectionChange,
+            "onSubmit" => Self::OnSubmit,
+            "onImeAction" => Self::OnImeAction,
+            "onLoad" => Self::OnLoad,
+            "onError" => Self::OnError,
+            "onImageLoad" => Self::OnImageLoad,
+            "onImageError" => Self::OnImageError,
+            "onPressOutside" => Self::OnPressOutside,
+            "onCancel" => Self::OnCancel,
+            _ => return None,
+        })
     }
-    if value.is_null() || value.is_undefined() {
+
+    pub(super) fn from_i32(raw: i32) -> Option<Self> {
+        Some(match raw {
+            0 => Self::Class,
+            1 => Self::ClassList,
+            2 => Self::Style,
+            3 => Self::State,
+            4 => Self::Focusable,
+            5 => Self::Selectable,
+            6 => Self::Role,
+            7 => Self::AccessibilityLabel,
+            8 => Self::AccessibilityHint,
+            9 => Self::AccessibilityValue,
+            10 => Self::TestId,
+            11 => Self::Children,
+            12 => Self::PointerEvents,
+            13 => Self::ObjectFit,
+            14 => Self::TintColor,
+            15 => Self::Value,
+            16 => Self::Group,
+            17 => Self::Axis,
+            18 => Self::RepaintBoundary,
+            19 => Self::Recognizers,
+            20 => Self::HitSlop,
+            21 => Self::DragClaim,
+            22 => Self::LayoutInset,
+            23 => Self::FocusGroup,
+            24 => Self::AccessibilityElementsHidden,
+            25 => Self::ReadOnly,
+            26 => Self::Secure,
+            27 => Self::Autofill,
+            28 => Self::Multiline,
+            29 => Self::ReturnKeyType,
+            30 => Self::KeyboardType,
+            31 => Self::Placeholder,
+            32 => Self::Ref,
+            33 => Self::ScrollController,
+            34 => Self::OnLayout,
+            35 => Self::Source,
+            36 => Self::Kind,
+            37 => Self::ClipPath,
+            38 => Self::Shader,
+            39 => Self::Uniforms,
+            40 => Self::Textures,
+            41 => Self::Draw,
+            42 => Self::DeferWhenOffscreen,
+            43 => Self::Anchor,
+            44 => Self::Placement,
+            45 => Self::InlineAlign,
+            46 => Self::InlineAlt,
+            47 => Self::SelectionArea,
+            48 => Self::HoverStyle,
+            49 => Self::ActiveStyle,
+            50 => Self::FocusStyle,
+            51 => Self::FocusVisibleStyle,
+            52 => Self::DisabledStyle,
+            53 => Self::SelectedStyle,
+            54 => Self::CheckedStyle,
+            55 => Self::OnChange,
+            56 => Self::OnSelectionChange,
+            57 => Self::OnSubmit,
+            58 => Self::OnImeAction,
+            59 => Self::OnLoad,
+            60 => Self::OnError,
+            61 => Self::OnImageLoad,
+            62 => Self::OnImageError,
+            63 => Self::OnPressOutside,
+            64 => Self::OnCancel,
+            _ => return None,
+        })
+    }
+
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Class => "class",
+            Self::ClassList => "classList",
+            Self::Style => "style",
+            Self::State => "state",
+            Self::Focusable => "focusable",
+            Self::Selectable => "selectable",
+            Self::Role => "role",
+            Self::AccessibilityLabel => "accessibilityLabel",
+            Self::AccessibilityHint => "accessibilityHint",
+            Self::AccessibilityValue => "accessibilityValue",
+            Self::TestId => "testID",
+            Self::Children => "children",
+            Self::PointerEvents => "pointerEvents",
+            Self::ObjectFit => "objectFit",
+            Self::TintColor => "tintColor",
+            Self::Value => "value",
+            Self::Group => "group",
+            Self::Axis => "axis",
+            Self::RepaintBoundary => "repaintBoundary",
+            Self::Recognizers => "recognizers",
+            Self::HitSlop => "hitSlop",
+            Self::DragClaim => "dragClaim",
+            Self::LayoutInset => "layoutInset",
+            Self::FocusGroup => "focusGroup",
+            Self::AccessibilityElementsHidden => "accessibilityElementsHidden",
+            Self::ReadOnly => "readOnly",
+            Self::Secure => "secure",
+            Self::Autofill => "autofill",
+            Self::Multiline => "multiline",
+            Self::ReturnKeyType => "returnKeyType",
+            Self::KeyboardType => "keyboardType",
+            Self::Placeholder => "placeholder",
+            Self::Ref => "ref",
+            Self::ScrollController => "scrollController",
+            Self::OnLayout => "onLayout",
+            Self::Source => "source",
+            Self::Kind => "kind",
+            Self::ClipPath => "clipPath",
+            Self::Shader => "shader",
+            Self::Uniforms => "uniforms",
+            Self::Textures => "textures",
+            Self::Draw => "draw",
+            Self::DeferWhenOffscreen => "deferWhenOffscreen",
+            Self::Anchor => "anchor",
+            Self::Placement => "placement",
+            Self::InlineAlign => "inlineAlign",
+            Self::InlineAlt => "inlineAlt",
+            Self::SelectionArea => "selectionArea",
+            Self::HoverStyle => "hoverStyle",
+            Self::ActiveStyle => "activeStyle",
+            Self::FocusStyle => "focusStyle",
+            Self::FocusVisibleStyle => "focusVisibleStyle",
+            Self::DisabledStyle => "disabledStyle",
+            Self::SelectedStyle => "selectedStyle",
+            Self::CheckedStyle => "checkedStyle",
+            Self::OnChange => "onChange",
+            Self::OnSelectionChange => "onSelectionChange",
+            Self::OnSubmit => "onSubmit",
+            Self::OnImeAction => "onImeAction",
+            Self::OnLoad => "onLoad",
+            Self::OnError => "onError",
+            Self::OnImageLoad => "onImageLoad",
+            Self::OnImageError => "onImageError",
+            Self::OnPressOutside => "onPressOutside",
+            Self::OnCancel => "onCancel",
+        }
+    }
+}
+
+fn set_style_decl(
+    raw: dom::raw::Context<'_>,
+    output: &mut StylePatch,
+    key: StyleKey,
+    value: qjs::JSValue,
+) -> rquickjs::Result<()> {
+    let invalid = |e| raw.type_error(&format!("{}: {e}", key.name()));
+    // SAFETY: value is borrowed on this context. The accessors inspect its tag
+    // before reading the immediate boolean field or converting its number.
+    match unsafe { qjs::JS_VALUE_GET_NORM_TAG(value) } {
+        qjs::JS_TAG_STRING => raw
+            .with_string(value, |text| {
+                output.set_decl_key(key, StyleValue::Str(text))
+            })?
+            .map_err(invalid),
+        qjs::JS_TAG_INT | qjs::JS_TAG_FLOAT64 => output
+            .set_decl_key(
+                key,
+                StyleValue::Number(crate::cast::f32_from_f64(raw.number(value)?)),
+            )
+            .map_err(invalid),
+        qjs::JS_TAG_BOOL => {
+            // SAFETY: the tag check above established that this is a boolean.
+            let enabled = unsafe { qjs::JS_VALUE_GET_BOOL(value) };
+            output
+                .set_decl_key(key, StyleValue::Bool(enabled))
+                .map_err(invalid)
+        }
+        qjs::JS_TAG_UNDEFINED | qjs::JS_TAG_NULL => {
+            output.set_decl_key(key, StyleValue::Null).map_err(invalid)
+        }
+        _ => Err(raw.type_error(&format!("unsupported style value for {}", key.name()))),
+    }
+}
+
+fn patch_into(
+    host: &Host,
+    raw: dom::raw::Context<'_>,
+    value: qjs::JSValue,
+    output: &mut StylePatch,
+    depth: usize,
+    budget: &mut usize,
+) -> rquickjs::Result<()> {
+    const LIMIT: &CStr = c"style exceeds renderer limits";
+    let limit = || raw.range_error(LIMIT);
+    if depth > 64 || *budget == 0 {
+        return Err(limit());
+    }
+    if host.past_deadline() {
+        return Err(raw.local(|ctx| host.runtime.extension().throw_interrupted(ctx)));
+    }
+    *budget -= 1;
+    // SAFETY: all tag tests inspect a live value borrowed from the current frame.
+    if unsafe { qjs::JS_IsArray(value) } {
+        let length = raw.array_length(value, host.dom.fixed_atom("length"), *budget, LIMIT)?;
+        for index in 0..length {
+            let child = raw.index(value, index)?;
+            patch_into(host, raw, child.raw(), output, depth + 1, budget)?;
+        }
+    // SAFETY: the value is still rooted by the caller.
+    } else if unsafe { qjs::JS_IsObject(value) } {
+        let names = raw.properties(value, qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_ENUM_ONLY)?;
+        for atom in names.atoms() {
+            *budget = budget.checked_sub(1).ok_or_else(limit)?;
+            if host.past_deadline() {
+                return Err(raw.local(|ctx| host.runtime.extension().throw_interrupted(ctx)));
+            }
+            let decl = raw.get(value, atom)?;
+            if let Some(key) = host.dom.style_key(atom) {
+                set_style_decl(raw, output, key, decl.raw())?;
+            } else {
+                let name = raw.atom_string(atom)?;
+                return raw.with_string(name.raw(), |name| {
+                    Err(raw.type_error(&format!("{name}: {}", style::StyleError::UnknownProperty)))
+                })?;
+            }
+        }
+    } else if !raw.is_nullish(value)
+        // SAFETY: check the tag before reading the boolean payload.
+        && !unsafe { qjs::JS_IsBool(value) && !qjs::JS_VALUE_GET_BOOL(value) }
+    {
+        return Err(raw.type_error("expected a style object or array"));
+    }
+    Ok(())
+}
+
+fn patch(
+    host: &Host,
+    raw: dom::raw::Context<'_>,
+    value: qjs::JSValue,
+) -> rquickjs::Result<Option<StylePatch>> {
+    if raw.is_nullish(value) {
         return Ok(None);
     }
     let mut output = StylePatch::default();
-    read(
-        ctx,
-        value,
-        &mut output,
-        &mut Style::default(),
-        0,
-        &mut 65_536,
-    )?;
+    patch_into(host, raw, value, &mut output, 0, &mut 65_536)?;
     Ok(Some(output))
 }
 
-pub(super) fn set_prop<'js>(
+const STATE_FLAGS: [NodeState; 8] = [
+    NodeState::DISABLED,
+    NodeState::SELECTED,
+    NodeState::CHECKED,
+    NodeState::EXPANDED,
+    NodeState::INVALID,
+    NodeState::INDETERMINATE,
+    NodeState::ARIA_PRESSED,
+    NodeState::BUSY,
+];
+
+fn apply_classes<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
     node: &Value<'js>,
-    name: &str,
+    id: NodeId,
+) -> rquickjs::Result<()> {
+    let class_val = node::class_value(host, ctx, node);
+    let mut class = Option::<String>::from_js(ctx, class_val)?.unwrap_or_default();
+    let list_val = node::class_list_value(host, ctx, node);
+    if let Some(flags) = Option::<Object>::from_js(ctx, list_val)? {
+        for entry in flags.props::<String, Coerced<bool>>() {
+            let (name, enabled) = entry?;
+            if enabled.0 {
+                class.push(' ');
+                class.push_str(&name);
+            }
+        }
+    }
+    host.enqueue(Op::SetClass {
+        id,
+        class: Arc::from(class),
+    });
+    Ok(())
+}
+
+fn apply_inline_style<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    node: &Value<'js>,
+    id: NodeId,
+) -> rquickjs::Result<()> {
+    let style_val = node::style_value(host, ctx, node);
+    let mut output = StylePatch::default();
+    let mut budget = 65_536;
+    if !style_val.is_null() && !style_val.is_undefined() {
+        patch_into(
+            host,
+            dom::raw::Context::from_ctx(ctx),
+            style_val.as_raw(),
+            &mut output,
+            0,
+            &mut budget,
+        )?;
+    }
+    for key in [
+        StyleKey::PointerEvents,
+        StyleKey::ObjectFit,
+        StyleKey::TintColor,
+    ] {
+        let extra = node::rare_prop(host, ctx, node, key.name())?;
+        if !extra.is_undefined() {
+            set_style_decl(
+                dom::raw::Context::from_ctx(ctx),
+                &mut output,
+                key,
+                extra.as_raw(),
+            )?;
+        }
+    }
+    host.enqueue(Op::SetInlineStyle {
+        id,
+        patch: Some(output),
+    });
+    Ok(())
+}
+
+pub(super) fn set_prop_id<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    node: &Value<'js>,
+    prop_id: PropId,
     value: Value<'js>,
 ) -> rquickjs::Result<()> {
-    let id = node::id(host, ctx, node)?;
-    let tag = node::tag(host, node).ok_or_else(|| type_error(ctx, "invalid node"))?;
-    let state = node::state(host, ctx, node)?;
-    let props: Object = state.get("props")?;
-    props.set(name, value.clone())?;
-    let tree = &host.inner().tree;
-    let invalid = |e: crate::Error| type_error(ctx, &e.to_string());
-    let native = |key| dispatch(host, ctx, key, &[node::number(ctx, id), value.clone()]).map(drop);
-    if let Some(state) = match name {
-        "hoverStyle" => Some(StateStyle::Hover),
-        "activeStyle" => Some(StateStyle::Active),
-        "focusStyle" => Some(StateStyle::Focus),
-        "focusVisibleStyle" => Some(StateStyle::FocusVisible),
-        "disabledStyle" => Some(StateStyle::Disabled),
-        "selectedStyle" => Some(StateStyle::Selected),
-        "checkedStyle" => Some(StateStyle::Checked),
-        _ => None,
-    } {
-        let patch = patch(ctx, value)?;
-        return tree
-            .borrow_mut()
-            .set_state_style(id, state, patch)
-            .map_err(invalid);
+    set_prop_raw(
+        host,
+        dom::raw::Context::from_ctx(ctx),
+        node.as_raw(),
+        prop_id,
+        value.as_raw(),
+    )
+}
+
+pub(super) fn set_prop_raw(
+    host: &Host,
+    raw: dom::raw::Context<'_>,
+    node: qjs::JSValue,
+    prop: PropId,
+    value: qjs::JSValue,
+) -> rquickjs::Result<()> {
+    let id = node::raw_id(host, raw, node)?;
+    if node::lookup_tag(host, id).is_none() {
+        return Err(raw.type_error("node is not in this tree"));
     }
-    match name {
-        attribute if let Some(name) = attribute.strip_prefix("data-") => {
-            let enabled =
-                !value.is_undefined() && !value.is_null() && value.as_bool() != Some(false);
-            tree.borrow_mut()
-                .set_style_data(id, name, enabled)
-                .map_err(invalid)?;
-        }
-        "style" | "pointerEvents" | "objectFit" | "tintColor" => {
-            let extra = Object::new(ctx.clone())?;
-            for property in ["pointerEvents", "objectFit", "tintColor"] {
-                let value: Value = props.get(property)?;
-                if !value.is_undefined() {
-                    extra.set(property, value)?;
-                }
+    let state_style = match prop {
+        PropId::HoverStyle => Some(StateStyle::Hover),
+        PropId::ActiveStyle => Some(StateStyle::Active),
+        PropId::FocusStyle => Some(StateStyle::Focus),
+        PropId::FocusVisibleStyle => Some(StateStyle::FocusVisible),
+        PropId::DisabledStyle => Some(StateStyle::Disabled),
+        PropId::SelectedStyle => Some(StateStyle::Selected),
+        PropId::CheckedStyle => Some(StateStyle::Checked),
+        _ => None,
+    };
+    if let Some(state) = state_style {
+        let patch = patch(host, raw, value)?;
+        host.enqueue(Op::SetStateStyle {
+            id,
+            state,
+            patch: patch.map(Box::new),
+        });
+        return Ok(());
+    }
+    let op = match prop {
+        PropId::Style => {
+            node::set_style_raw(host, raw, node, value);
+            if node::flags_raw(host, node)
+                .is_some_and(|flags| flags.contains(NodeFlags::HAS_STYLE_EXTRAS))
+            {
+                raw.local(|ctx| apply_inline_style(host, ctx, &raw.wrap(ctx, node), id))?;
+                refresh_prop_paragraph(host, id, prop);
+                return Ok(());
             }
-            let input = vec![props.get::<_, Value>("style")?, extra.into_value()].into_js(ctx)?;
-            let patch = patch(ctx, input)?;
-            tree.borrow_mut()
-                .set_inline_style(id, patch)
-                .map_err(invalid)?;
+            let patch = patch(host, raw, value)?;
+            Op::SetInlineStyle { id, patch }
         }
-        "class" | "classList" => {
-            let mut class = props.get::<_, Option<String>>("class")?.unwrap_or_default();
-            if let Some(flags) = props.get::<_, Option<Object>>("classList")? {
-                for entry in flags.props::<String, Coerced<bool>>() {
-                    let (name, enabled) = entry?;
-                    if enabled.0 {
-                        class.push(' ');
-                        class.push_str(&name);
+        PropId::Class => {
+            node::set_class_raw(host, raw, node, value);
+            if node::flags_raw(host, node)
+                .is_some_and(|flags| flags.contains(NodeFlags::HAS_CLASS_LIST))
+            {
+                raw.local(|ctx| apply_classes(host, ctx, &raw.wrap(ctx, node), id))?;
+                refresh_prop_paragraph(host, id, prop);
+                return Ok(());
+            }
+            let class = if raw.is_nullish(value) {
+                Arc::from("")
+            // SAFETY: the frame roots the value while the string tag is inspected.
+            } else if unsafe { qjs::JS_IsString(value) } {
+                raw.with_string(value, |class| Arc::from(class))?
+            } else {
+                return Err(raw.type_error("expected a class string"));
+            };
+            Op::SetClass { id, class }
+        }
+        PropId::State => {
+            let mut flags = NodeState::empty();
+            // SAFETY: value is rooted on the frame, and each property is an owned temporary.
+            unsafe {
+                if qjs::JS_IsObject(value) {
+                    for (atom, flag) in host.dom.state_atoms().into_iter().zip(STATE_FLAGS) {
+                        let field = raw.get(value, atom)?;
+                        if qjs::JS_IsBool(field.raw()) {
+                            flags.set(flag, qjs::JS_VALUE_GET_BOOL(field.raw()));
+                        } else if !raw.is_nullish(field.raw()) {
+                            return Err(raw.type_error("expected a boolean state value"));
+                        }
                     }
                 }
             }
-            tree.borrow_mut()
-                .set_class_str(id, &class)
-                .map_err(invalid)?;
+            Op::SetNodeState { id, state: flags }
         }
-        "state" => {
-            let object = value.into_object();
-            let mut flags = NodeState::empty();
-            for (name, flag) in [
-                ("disabled", NodeState::DISABLED),
-                ("selected", NodeState::SELECTED),
-                ("checked", NodeState::CHECKED),
-                ("expanded", NodeState::EXPANDED),
-                ("invalid", NodeState::INVALID),
-                ("indeterminate", NodeState::INDETERMINATE),
-                ("pressed", NodeState::ARIA_PRESSED),
-                ("busy", NodeState::BUSY),
-            ] {
-                if let Some(object) = &object {
-                    flags.set(flag, object.get::<_, Option<bool>>(name)?.unwrap_or(false));
-                }
+        PropId::AccessibilityLabel => {
+            let changed = if raw.is_nullish(value) {
+                node::with_semantics_raw(host, node, |_, semantics| semantics.label.is_some())
+                    .unwrap_or(false)
+                    .then_some(None)
+            // SAFETY: the frame roots the authored value for this tag test.
+            } else if unsafe { qjs::JS_IsString(value) } {
+                raw.with_string(value, |label| {
+                    let same = node::with_semantics_raw(host, node, |_, semantics| {
+                        semantics.label.as_deref() == Some(label)
+                    })
+                    .unwrap_or(false);
+                    (!same).then(|| Some(label.to_owned()))
+                })?
+            } else {
+                return Err(raw.type_error("expected an accessibility label string"));
+            };
+            let Some(label) = changed else { return Ok(()) };
+            node::with_semantics_raw_mut(host, node, |_, semantics| {
+                semantics.label.clone_from(&label)
+            });
+            if !node::flags_raw(host, node)
+                .is_some_and(|flags| flags.contains(NodeFlags::SEMANTICS_INITIALIZED))
+            {
+                let tag =
+                    node::tag_raw(host, node).ok_or_else(|| raw.type_error("invalid node"))?;
+                semantics_raw(host, node, id, tag);
+                return Ok(());
             }
-            tree.borrow_mut()
-                .set_node_state(id, flags)
-                .map_err(invalid)?;
+            Op::SetSemanticsLabel { id, label }
         }
-        "group" => {
+        PropId::TestId => Op::SetTestId {
+            id,
+            value: raw.optional_string(value)?,
+        },
+        PropId::Role => {
+            let role = raw.optional_string(value)?;
+            let tag = node::tag_raw(host, node).ok_or_else(|| raw.type_error("invalid node"))?;
+            node::with_semantics_raw_mut(host, node, |_, semantics| semantics.role = role);
+            semantics_raw(host, node, id, tag);
+            return Ok(());
+        }
+        PropId::Focusable | PropId::Selectable => {
+            let (enabled, notice) = if node::tag_raw(host, node) == Some(Tag::Text) {
+                let flag = if prop == PropId::Selectable {
+                    NodeFlags::SELECTABLE
+                } else {
+                    NodeFlags::FOCUSABLE
+                };
+                node::set_flag_raw(host, node, flag, raw.to_bool(value)?);
+                let enabled = node::flags_raw(host, node).is_some_and(|flags| {
+                    flags.intersects(NodeFlags::SELECTABLE | NodeFlags::FOCUSABLE)
+                });
+                (enabled, FocusNotice::Silent)
+            } else if prop == PropId::Focusable {
+                (raw.to_bool(value)?, FocusNotice::Dispatch)
+            } else {
+                return Ok(());
+            };
+            return dom::set_focusable(host, raw, id, enabled, notice);
+        }
+        PropId::Axis => {
+            use crate::motion::ScrollAxis;
+            let axis = match raw.optional_string(value)?.as_deref() {
+                None | Some("vertical") => ScrollAxis::Vertical,
+                Some("horizontal") => ScrollAxis::Horizontal,
+                Some("both") => ScrollAxis::Both,
+                _ => return Err(raw.type_error("invalid scroll axis")),
+            };
+            if node::tag_raw(host, node) != Some(Tag::Scroll) {
+                return Err(raw.type_error("node is the wrong kind for this operation"));
+            }
+            Op::ScrollAxis { id, axis }
+        }
+        PropId::RepaintBoundary => {
+            let enabled = raw.to_bool(value)?;
+            Op::RepaintBoundary { id, enabled }
+        }
+        _ => {
+            return raw.local(|ctx| {
+                set_prop_value(
+                    host,
+                    ctx,
+                    &raw.wrap(ctx, node),
+                    id,
+                    prop,
+                    raw.wrap(ctx, value),
+                )
+            });
+        }
+    };
+    host.enqueue(op);
+    refresh_prop_paragraph(host, id, prop);
+    Ok(())
+}
+
+fn set_prop_value<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    node: &Value<'js>,
+    id: NodeId,
+    prop_id: PropId,
+    value: Value<'js>,
+) -> rquickjs::Result<()> {
+    let tag = node::tag(host, node).ok_or_else(|| type_error(ctx, "invalid node"))?;
+    let invalid = |e: crate::Error| type_error(ctx, &e.to_string());
+    let native =
+        |key, val: Value<'js>| dispatch(host, ctx, key, &[node::number(ctx, id), val]).map(drop);
+    match prop_id {
+        PropId::HoverStyle
+        | PropId::ActiveStyle
+        | PropId::FocusStyle
+        | PropId::FocusVisibleStyle
+        | PropId::DisabledStyle
+        | PropId::SelectedStyle
+        | PropId::CheckedStyle
+        | PropId::Style
+        | PropId::Class
+        | PropId::State
+        | PropId::AccessibilityLabel
+        | PropId::Axis
+        | PropId::Role
+        | PropId::Focusable
+        | PropId::Selectable
+        | PropId::TestId
+        | PropId::RepaintBoundary => unreachable!(),
+        PropId::PointerEvents | PropId::ObjectFit | PropId::TintColor => {
+            node::set_flag(host, node, NodeFlags::HAS_STYLE_EXTRAS, true);
+            node::set_rare_prop(host, ctx, node, prop_id.as_str(), value)?;
+            apply_inline_style(host, ctx, node, id)?;
+        }
+        PropId::ClassList => {
+            node::swap_class_list(host, ctx, node, &value);
+            apply_classes(host, ctx, node, id)?;
+        }
+        PropId::Group => {
             let group = match value.as_bool() {
                 Some(true) => Some(Arc::from("")),
                 Some(false) => None,
                 None => Option::<String>::from_js(ctx, value)?.map(Arc::from),
             };
-            tree.borrow_mut().set_group(id, group).map_err(invalid)?;
+            host.enqueue(Op::SetGroup { id, group });
         }
-        "axis" => {
-            use crate::motion::ScrollAxis;
-            let axis = match Option::<String>::from_js(ctx, value)?.as_deref() {
-                None | Some("vertical") => ScrollAxis::Vertical,
-                Some("horizontal") => ScrollAxis::Horizontal,
-                Some("both") => ScrollAxis::Both,
-                _ => return Err(type_error(ctx, "invalid scroll axis")),
-            };
-            apply(host, ctx, Mutation::ScrollAxis { id, axis })?;
-        }
-        "focusable" | "selectable" if tag == Tag::Text => {
-            let selectable = props.get::<_, Coerced<bool>>("selectable")?.0;
-            let focusable = props.get::<_, Coerced<bool>>("focusable")?.0;
-            tree.borrow_mut()
-                .set_focusable(id, selectable || focusable)
-                .map_err(invalid)?;
-        }
-        "focusable" => native("setFocusable")?,
-        "repaintBoundary" => native("setRepaintBoundary")?,
-        "recognizers" if value.is_undefined() || value.is_null() => {
-            tree.borrow_mut()
-                .set_recognizers(id, Default::default())
-                .map_err(invalid)?;
-        }
-        "recognizers" => native("setRecognizers")?,
-        "hitSlop" => native("setHitSlop")?,
-        "dragClaim" => native("setDragClaim")?,
-        "layoutInset" => {
+        PropId::Recognizers => native("setRecognizers", value)?,
+        PropId::HitSlop => native("setHitSlop", value)?,
+        PropId::DragClaim => native("setDragClaim", value)?,
+        PropId::LayoutInset => {
             use crate::tree::InsetMode;
             let mut edges = [0.0; 4];
             let mut mode = InsetMode::Padding;
@@ -213,11 +797,12 @@ pub(super) fn set_prop<'js>(
                     _ => InsetMode::Padding,
                 };
             }
-            tree.borrow_mut()
-                .set_layout_inset(id, edges, mode)
-                .map_err(invalid)?;
+            if edges.iter().any(|edge| !edge.is_finite() || *edge < 0.0) {
+                return Err(invalid(crate::Error::BadNumber));
+            }
+            host.enqueue(Op::SetLayoutInset { id, edges, mode });
         }
-        "focusGroup" => {
+        PropId::FocusGroup => {
             use crate::tree::FocusOrientation;
             let config = if let Some(data) = value.into_object() {
                 let orientation = match data.get::<_, Option<String>>("orientation")?.as_deref() {
@@ -232,54 +817,52 @@ pub(super) fn set_prop<'js>(
             } else {
                 None
             };
-            tree.borrow_mut()
-                .set_focus_group(id, config)
-                .map_err(invalid)?;
+            host.enqueue(Op::SetFocusGroup { id, config });
         }
-        "value" if tag == Tag::Input => {
+        PropId::Value if tag == Tag::Input => {
             let text = Option::<String>::from_js(ctx, value)?.unwrap_or_default();
-            let previous = tree.borrow().editor_text(id);
-            if previous.as_deref() != Some(&text) {
-                let initialized = state
-                    .get::<_, Option<bool>>("inputValueSet")?
-                    .unwrap_or(false);
-                let edit = if initialized {
-                    crate::text::Edit::Replace {
-                        text,
-                        record_undo: false,
-                    }
-                } else {
-                    crate::text::Edit::Load(text)
-                };
-                let edited = tree.borrow_mut().text_edit(id, edit).map_err(invalid)?;
-                state.set("inputLastText", edited.text)?;
-                state.set("inputValueSet", true)?;
-            }
+            host.enqueue(Op::SetInputValue { id, text });
         }
-        "value" => {
+        PropId::Value => {
             let text = if value.is_null() || value.is_undefined() {
                 String::new()
             } else {
                 Coerced::<String>::from_js(ctx, value)?.0
             };
-            apply(host, ctx, Mutation::SetText { id, text })?;
+            dom::set_node_text(host, dom::raw::Context::from_ctx(ctx), id, Arc::from(text))?;
         }
-        "source" | "onLoad" | "onError" | "onImageLoad" | "onImageError" if tag == Tag::Image => {
-            image(host, ctx, id, &props)?
+        PropId::Source
+        | PropId::OnLoad
+        | PropId::OnError
+        | PropId::OnImageLoad
+        | PropId::OnImageError
+            if tag == Tag::Image =>
+        {
+            if prop_id == PropId::Source {
+                node::set_rare_prop(host, ctx, node, "source", value)?;
+            } else {
+                node::set_handler(host, ctx, node, prop_id.as_str(), &value);
+            }
+            image(host, ctx, node, id)?;
         }
-        "kind" | "clipPath" if tag == Tag::PlatformView => {
-            let kind: Option<String> = props.get("kind")?;
-            let clip: Option<String> = props.get("clipPath")?;
-            tree.borrow_mut()
-                .set_platform_view_with_path(
-                    id,
-                    kind.as_deref().unwrap_or_default(),
-                    clip.as_deref(),
-                )
-                .map_err(invalid)?;
+        PropId::Source | PropId::OnLoad | PropId::OnImageLoad | PropId::OnImageError => {}
+        PropId::Kind | PropId::ClipPath if tag == Tag::PlatformView => {
+            node::set_rare_prop(host, ctx, node, prop_id.as_str(), value)?;
+            let kind = Option::<String>::from_js(ctx, node::rare_prop(host, ctx, node, "kind")?)?;
+            let clip =
+                Option::<String>::from_js(ctx, node::rare_prop(host, ctx, node, "clipPath")?)?;
+            let spec =
+                PlatformViewSpec::parse(kind.as_deref().unwrap_or_default(), clip.as_deref())
+                    .map_err(invalid)?;
+            host.enqueue(Op::SetPlatformView {
+                id,
+                spec: spec.map(Box::new),
+            });
         }
-        "shader" | "uniforms" | "textures" if tag == Tag::ShaderEffect => {
-            let shader: Value = props.get("shader")?;
+        PropId::Kind | PropId::ClipPath => {}
+        PropId::Shader | PropId::Uniforms | PropId::Textures if tag == Tag::ShaderEffect => {
+            node::set_rare_prop(host, ctx, node, prop_id.as_str(), value)?;
+            let shader = node::rare_prop(host, ctx, node, "shader")?;
             let shader = if let Some(name) = shader.as_string() {
                 let name = name.to_string()?;
                 host.dom
@@ -299,22 +882,27 @@ pub(super) fn set_prop<'js>(
                 &[
                     node::number(ctx, id),
                     shader,
-                    props.get("uniforms")?,
-                    props.get("textures")?,
+                    node::rare_prop(host, ctx, node, "uniforms")?,
+                    node::rare_prop(host, ctx, node, "textures")?,
                 ],
             )?;
         }
-        "draw" | "onError" | "deferWhenOffscreen" if tag == Tag::Canvas => {
-            if let Some(controller) = state.get::<_, Option<Object>>("canvas")? {
+        PropId::Shader | PropId::Uniforms | PropId::Textures => {}
+        PropId::Draw | PropId::OnError | PropId::DeferWhenOffscreen if tag == Tag::Canvas => {
+            if prop_id == PropId::DeferWhenOffscreen {
+                node::set_rare_prop(host, ctx, node, "deferWhenOffscreen", value)?;
+            } else {
+                node::set_handler(host, ctx, node, prop_id.as_str(), &value);
+            }
+            let controller = node::take_canvas(host, ctx, node);
+            if let Some(controller) = Option::<Object>::from_js(ctx, controller)? {
                 controller
                     .get::<_, Function>("release")?
                     .call::<_, ()>((This(controller),))?;
-                state.remove("canvas")?;
             }
-            let draw: Value = props.get("draw")?;
-            if draw.is_function() {
+            if node::has_handler(host, node, "draw") {
                 let draw = callback(host, ctx, id, "draw")?;
-                let error = if props.get::<_, Value>("onError")?.is_function() {
+                let error = if node::has_handler(host, node, "onError") {
                     callback(host, ctx, id, "onError")?
                 } else {
                     Value::new_undefined(ctx.clone())
@@ -326,133 +914,208 @@ pub(super) fn set_prop<'js>(
                         node::number(ctx, id),
                         draw,
                         error,
-                        props.get("deferWhenOffscreen")?,
+                        node::rare_prop(host, ctx, node, "deferWhenOffscreen")?,
                     ],
                 )?;
-                state.set("canvas", controller)?;
+                node::set_canvas(host, ctx, node, &controller);
             }
         }
-        "anchor" | "placement" if tag == Tag::Overlay => {
-            let anchor: Value = props.get("anchor")?;
+        PropId::OnError | PropId::Draw | PropId::DeferWhenOffscreen => {
+            if matches!(prop_id, PropId::OnError | PropId::Draw) {
+                node::set_handler(host, ctx, node, prop_id.as_str(), &value);
+            } else {
+                node::set_rare_prop(host, ctx, node, prop_id.as_str(), value)?;
+            }
+        }
+        PropId::Anchor | PropId::Placement if tag == Tag::Overlay => {
+            node::set_rare_prop(host, ctx, node, prop_id.as_str(), value)?;
+            let anchor = node::rare_prop(host, ctx, node, "anchor")?;
             let spec = if anchor.is_undefined() || anchor.is_null() {
                 Value::new_null(ctx.clone())
             } else {
                 let spec = Object::new(ctx.clone())?;
                 spec.set("anchor", node::number(ctx, node::id(host, ctx, &anchor)?))?;
-                spec.set("placement", props.get::<_, Value>("placement")?)?;
+                spec.set("placement", node::rare_prop(host, ctx, node, "placement")?)?;
                 spec.into_value()
             };
             dispatch(host, ctx, "setAnchor", &[node::number(ctx, id), spec])?;
         }
-        "scrollController" => drivers::bind_node(host, ctx, &value, id)?,
-        "ref" => {
-            dom::set_ref(ctx, value, node.clone())?;
+        PropId::Anchor | PropId::Placement => {
+            node::set_rare_prop(host, ctx, node, prop_id.as_str(), value)?;
         }
-        "onLayout" => {
-            if value.is_function() {
-                let listener = Persistent::save(ctx, callback(host, ctx, id, name)?);
-                tree.borrow_mut().observe_rect(id).map_err(invalid)?;
-                host.refs.borrow_mut().node_layout.insert(id, listener);
-            } else {
-                tree.borrow_mut().unobserve_rect(id);
-                host.refs.borrow_mut().node_layout.remove(&id);
+        PropId::ScrollController => drivers::bind_node(host, ctx, &value, id)?,
+        PropId::Ref => {
+            dom::set_ref(host, ctx, value, node.clone())?;
+        }
+        PropId::OnLayout => {
+            node::set_handler(host, ctx, node, "onLayout", &value);
+            host.enqueue(Op::ObserveRect {
+                id,
+                enabled: value.is_function(),
+            });
+        }
+        PropId::OnChange | PropId::OnSelectionChange if tag == Tag::Input => {
+            let previously_active = node::has_handler(host, node, "onChange")
+                || node::has_handler(host, node, "onSelectionChange");
+            node::set_handler(host, ctx, node, prop_id.as_str(), &value);
+            if !previously_active && value.is_function() {
+                host.enqueue(Op::InitInputWatch { id });
             }
         }
-        "onChange" | "onSelectionChange" if tag == Tag::Input => {
-            let active = props.get::<_, Value>("onChange")?.is_function()
-                || props.get::<_, Value>("onSelectionChange")?.is_function();
-            let had_update = host
-                .refs
-                .borrow()
-                .callbacks
-                .contains_key(&(id.to_raw(), bindings::INPUT_UPDATE));
-            let handler = if active && !had_update {
-                let text = tree.borrow().editor_text(id).unwrap_or_default();
-                state.set("inputLastText", text)?;
-                callback(host, ctx, id, "inputUpdate")?
-            } else if !active {
-                Value::new_undefined(ctx.clone())
-            } else {
-                return Ok(());
-            };
-            dispatch(host, ctx, "inputUpdate", &[node::number(ctx, id), handler])?;
+        PropId::OnSubmit | PropId::OnImeAction if tag == Tag::Input => {
+            node::set_handler(host, ctx, node, prop_id.as_str(), &value);
         }
-        "onSubmit" | "onImeAction" if tag == Tag::Input => {
-            let active = props.get::<_, Value>("onSubmit")?.is_function()
-                || props.get::<_, Value>("onImeAction")?.is_function();
-            let handler = if active {
-                callback(host, ctx, id, "inputAction")?
-            } else {
-                Value::new_undefined(ctx.clone())
-            };
-            dispatch(host, ctx, "onImeAction", &[node::number(ctx, id), handler])?;
+        PropId::OnChange | PropId::OnSelectionChange | PropId::OnSubmit => {
+            node::set_handler(host, ctx, node, prop_id.as_str(), &value);
         }
-        handler
-            if handler != "inputUpdate"
-                && bindings::GESTURES
-                    .iter()
-                    .any(|(event, _)| *event == handler) =>
-        {
-            let callback = if value.is_function() {
-                callback(host, ctx, id, handler)?
-            } else {
-                value
-            };
-            dispatch(host, ctx, handler, &[node::number(ctx, id), callback])?;
+        PropId::OnImeAction => bindings::set_route(host, ctx, node, id, 31, &value)?,
+        PropId::OnPressOutside | PropId::OnCancel => {
+            node::set_handler(host, ctx, node, prop_id.as_str(), &value);
         }
-        "testID" => tree
-            .borrow_mut()
-            .set_test_id(id, Option::<String>::from_js(ctx, value)?)
-            .map_err(invalid)?,
-        "accessibilityElementsHidden" => {
+        PropId::AccessibilityElementsHidden => {
             let hidden = Option::<bool>::from_js(ctx, value)?.unwrap_or(false);
-            tree.borrow_mut()
-                .set_semantics_hidden(id, hidden)
-                .map_err(invalid)?;
+            host.enqueue(Op::SetSemanticsHidden { id, hidden });
         }
-        "role" | "accessibilityLabel" | "accessibilityHint" | "accessibilityValue" | "readOnly"
-        | "secure" | "autofill" | "multiline" | "returnKeyType" => {
-            semantics(host, ctx, id, tag, &props)?;
+        PropId::AccessibilityHint => {
+            let hint = Option::<String>::from_js(ctx, value)?;
+            node::with_semantics_mut(host, node, |_, s| s.hint = hint);
+            semantics_from_node(host, ctx, node, id, tag)?;
         }
-        _ => {}
+        PropId::AccessibilityValue => {
+            let val = Option::<String>::from_js(ctx, value)?;
+            node::with_semantics_mut(host, node, |_, s| s.value = val);
+            semantics_from_node(host, ctx, node, id, tag)?;
+        }
+        PropId::Autofill => {
+            let autofill = Option::<String>::from_js(ctx, value)?;
+            node::with_semantics_mut(host, node, |_, s| s.autofill = autofill);
+            semantics_from_node(host, ctx, node, id, tag)?;
+        }
+        PropId::ReadOnly => {
+            let ro = Option::<bool>::from_js(ctx, value)?;
+            node::with_semantics_mut(host, node, |_, s| s.read_only = ro);
+            semantics_from_node(host, ctx, node, id, tag)?;
+        }
+        PropId::Secure => {
+            let sec = Option::<bool>::from_js(ctx, value)?;
+            node::with_semantics_mut(host, node, |_, s| s.secure = sec);
+            semantics_from_node(host, ctx, node, id, tag)?;
+        }
+        PropId::Multiline => {
+            let multi = Option::<bool>::from_js(ctx, value)?.unwrap_or(false);
+            node::with_semantics_mut(host, node, |f, _| f.set(NodeFlags::MULTILINE, multi));
+            semantics_from_node(host, ctx, node, id, tag)?;
+        }
+        PropId::ReturnKeyType => {
+            let rkt = Option::<String>::from_js(ctx, value)?;
+            node::with_semantics_mut(host, node, |_, s| s.return_key_type = rkt);
+            semantics_from_node(host, ctx, node, id, tag)?;
+        }
+        PropId::KeyboardType => {
+            let kt = Option::<String>::from_js(ctx, value)?;
+            node::with_semantics_mut(host, node, |_, s| s.keyboard_type = kt);
+        }
+        PropId::Placeholder => {
+            let placeholder = Option::<String>::from_js(ctx, value)?;
+            node::with_semantics_mut(host, node, |_, s| s.placeholder = placeholder);
+        }
+        PropId::InlineAlign | PropId::InlineAlt => {
+            node::set_rare_prop(host, ctx, node, prop_id.as_str(), value)?;
+            if let Some(parent) = node::parent(host, id)
+                && node::lookup_tag(host, parent) == Some(Tag::Text)
+            {
+                node::queue_inline_object(host, dom::raw::Context::from_ctx(ctx), id)?;
+            }
+        }
+        PropId::SelectionArea => node::set_rare_prop(host, ctx, node, prop_id.as_str(), value)?,
+        PropId::Children => {}
     }
-    if tag == Tag::Input && matches!(name, "placeholder" | "secure") {
-        let placeholder: Arc<str> = props
-            .get::<_, Option<String>>("placeholder")?
-            .unwrap_or_default()
-            .into();
-        let secure = props.get::<_, Option<bool>>("secure")?.unwrap_or(false);
-        tree.borrow_mut()
-            .set_input_presentation(id, placeholder, secure)
-            .map_err(invalid)?;
+    if tag == Tag::Input && matches!(prop_id, PropId::Placeholder | PropId::Secure) {
+        let (placeholder, secure) = node::with_semantics(host, node, |_, s| {
+            (
+                Arc::from(s.placeholder.as_deref().unwrap_or_default()),
+                s.secure.unwrap_or(false),
+            )
+        })
+        .unwrap_or_else(|| (Arc::from(""), false));
+        host.enqueue(Op::SetInputPresentation {
+            id,
+            presentation: Box::new(InputPresentation {
+                placeholder,
+                secure,
+            }),
+        });
     }
     if tag == Tag::Input
         && matches!(
-            name,
-            "readOnly" | "multiline" | "secure" | "keyboardType" | "returnKeyType"
+            prop_id,
+            PropId::ReadOnly
+                | PropId::Multiline
+                | PropId::Secure
+                | PropId::KeyboardType
+                | PropId::ReturnKeyType
         )
-        && tree.borrow().focused() == Some(id)
     {
-        update_ime(host, ctx)?;
+        host.enqueue(Op::RefreshImeFor { id });
     }
-    if matches!(
-        name,
-        "style" | "class" | "classList" | "state" | "value" | "inlineAlign" | "inlineAlt"
-    ) {
-        let parent = {
-            let tree = tree.borrow();
-            if tag == Tag::Text
-                && matches!(name, "style" | "class" | "classList" | "state")
-                && tree.first_child(id).ok().flatten().is_some()
-            {
-                Some(id)
-            } else {
-                tree.parent(id).ok().flatten()
-            }
-        };
-        node::refresh_ancestor_paragraphs(host, ctx, parent)?;
-    }
+    refresh_prop_paragraph(host, id, prop_id);
     Ok(())
+}
+
+fn refresh_prop_paragraph(host: &Host, id: NodeId, prop: PropId) {
+    let authored = matches!(
+        prop,
+        PropId::Style | PropId::Class | PropId::ClassList | PropId::State
+    );
+    if !authored
+        && !matches!(
+            prop,
+            PropId::Value | PropId::InlineAlign | PropId::InlineAlt
+        )
+    {
+        return;
+    }
+    let mirror = host.dom.mirror.borrow();
+    let Ok(links) = mirror.links(id) else { return };
+    let mut cursor = if authored && mirror.tag(id) == Some(Tag::Text) && links.first.is_some() {
+        Some(id)
+    } else {
+        links.parent
+    };
+    while let Some(from) = cursor {
+        if mirror.tag(from) == Some(Tag::Text) {
+            host.enqueue(Op::RefreshParagraphs { from });
+            return;
+        }
+        cursor = mirror.links(from).ok().and_then(|links| links.parent);
+    }
+}
+
+pub(super) fn set_prop<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    node: &Value<'js>,
+    name: &str,
+    value: Value<'js>,
+) -> rquickjs::Result<()> {
+    if let Some(prop_id) = PropId::parse(name) {
+        return set_prop_id(host, ctx, node, prop_id, value);
+    }
+    let id = node::id(host, ctx, node)?;
+    bindings::live_node(host, ctx, id)?;
+    if let Some(attr) = name.strip_prefix("data-") {
+        let enabled = !value.is_undefined() && !value.is_null() && value.as_bool() != Some(false);
+        host.enqueue(Op::SetStyleData {
+            id,
+            name: Arc::from(attr),
+            enabled,
+        });
+        return Ok(());
+    }
+    if let Some(&(_, kind)) = bindings::GESTURES.iter().find(|(event, _)| *event == name) {
+        return bindings::set_route(host, ctx, node, id, kind, &value);
+    }
+    node::set_rare_prop(host, ctx, node, name, value)
 }
 
 pub(in crate::js::player::vm) fn callback<'js>(
@@ -461,104 +1124,31 @@ pub(in crate::js::player::vm) fn callback<'js>(
     id: NodeId,
     name: &str,
 ) -> rquickjs::Result<Value<'js>> {
-    let name = name.to_owned();
-    let callback = dom::bound(
+    dom::bound(
         host,
         ctx,
-        node::weak(host, ctx, id)?,
-        move |ctx, This(weak), args| {
-            let weak = Object::from_js(&ctx, weak)?;
-            let node: Value = weak.get::<_, Function>("deref")?.call((This(weak),))?;
-            if node.is_undefined() {
+        vec![node::number(ctx, id), name.into_js(ctx)?],
+        |ctx, This(data), args| {
+            let data = Array::from_js(&ctx, data)?;
+            let id = bindings::node_id(&ctx, &[data.get(0)?], 0)?;
+            let name: String = data.get(1)?;
+            let host = host_from_ctx(&ctx)?;
+            let node = node::lookup(&host, &ctx, id)?;
+            if node.is_null() {
                 return ().into_js(&ctx);
             }
-            let host = host_from_ctx(&ctx)?;
-            let state = node::state(&host, &ctx, &node)?;
-            let props: Object = state.get("props")?;
-            let key = match name.as_str() {
-                "imageStatus" => {
-                    let failed = args
-                        .0
-                        .first()
-                        .and_then(Value::as_object)
-                        .map(|event| event.contains_key("code"))
-                        .transpose()?
-                        .unwrap_or(false);
-                    let (normal, alias) = if failed {
-                        ("onError", "onImageError")
-                    } else {
-                        ("onLoad", "onImageLoad")
-                    };
-                    if props.get::<_, Value>(normal)?.is_function() {
-                        normal
-                    } else {
-                        alias
-                    }
-                }
-                "inputAction" => {
-                    let action = args
-                        .0
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-                    if let Some(handler) = props.get::<_, Option<Function>>("onImeAction")?
-                        && handler.call::<_, Value>((action.clone(),))?.as_bool() == Some(true)
-                    {
-                        return true.into_js(&ctx);
-                    }
-                    if let Some(handler) = props.get::<_, Option<Function>>("onSubmit")?
-                        && action.as_string().is_some_and(|name| {
-                            name.to_string().is_ok_and(|name| {
-                                matches!(name.as_str(), "done" | "go" | "search" | "send")
-                            })
-                        })
-                    {
-                        handler.call::<_, ()>(())?;
-                        return true.into_js(&ctx);
-                    }
-                    return false.into_js(&ctx);
-                }
-                "inputUpdate" => {
-                    let id = node::id(&host, &ctx, &node)?;
-                    let snapshot = host.inner().tree.borrow().editor_snapshot(id);
-                    if let Some((_, snapshot)) = snapshot {
-                        let previous: Option<String> = state.get("inputLastText")?;
-                        if previous.as_deref() != Some(snapshot.text.as_str()) {
-                            state.set("inputLastText", snapshot.text.as_str())?;
-                            if let Some(change) = props.get::<_, Option<Function>>("onChange")? {
-                                change.call::<_, ()>((snapshot.text,))?;
-                            }
-                        }
-                        if let Some(change) =
-                            props.get::<_, Option<Function>>("onSelectionChange")?
-                        {
-                            change.call::<_, ()>((
-                                snapshot.selection.base,
-                                snapshot.selection.extent,
-                            ))?;
-                        }
-                    }
-                    return ().into_js(&ctx);
-                }
-                key => key,
-            };
-            if let Some(callback) = props.get::<_, Option<Function>>(key)? {
+            if let Some(callback) = node::get_handler(&host, &ctx, &node, &name) {
                 callback.call((args,))
             } else {
                 ().into_js(&ctx)
             }
         },
-    )?;
-    Ok(callback.into_value())
+    )
+    .map(Function::into_value)
 }
 
-fn image<'js>(
-    host: &Host,
-    ctx: &Ctx<'js>,
-    id: NodeId,
-    props: &Object<'js>,
-) -> rquickjs::Result<()> {
-    let source: Value = props.get("source")?;
+fn image<'js>(host: &Host, ctx: &Ctx<'js>, node: &Value<'js>, id: NodeId) -> rquickjs::Result<()> {
+    let source = node::rare_prop(host, ctx, node, "source")?;
     let (source, intrinsic) = if let Some(obj) = source.as_object() {
         let size = obj
             .get::<_, Option<f32>>("width")?
@@ -570,100 +1160,105 @@ fn image<'js>(
             None,
         )
     };
-    apply(
-        host,
-        ctx,
-        Mutation::SetImage {
-            id,
-            source: source.clone(),
+    if intrinsic.is_some_and(|(width, height)| {
+        !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0
+    }) {
+        return Err(type_error(ctx, "numeric value is not usable"));
+    }
+    let source: Arc<str> = Arc::from(source);
+    host.enqueue(Op::SetImage {
+        id,
+        image: Box::new(ImageUpdate {
+            source: Arc::clone(&source),
             intrinsic,
             required: None,
-        },
-    )?;
+        }),
+    });
     let listen = !source.is_empty()
         && ["onLoad", "onError", "onImageLoad", "onImageError"]
             .into_iter()
-            .try_fold(false, |yes, key| {
-                props.get::<_, Value>(key).map(|v| yes || v.is_function())
-            })?;
+            .any(|key| node::has_handler(host, node, key));
     if listen {
-        dispatch(
-            host,
-            ctx,
-            "observeImage",
-            &[
-                node::number(ctx, id),
-                source.into_js(ctx)?,
-                callback(host, ctx, id, "imageStatus")?,
-            ],
-        )?;
+        let generation = host
+            .runtime
+            .allocate_timer_id()
+            .ok_or_else(|| rquickjs::Exception::throw_range(ctx, "image observer IDs exhausted"))?;
+        host.refs.borrow_mut().images.insert(
+            id,
+            crate::session::ImageObservation {
+                node: id,
+                source,
+                generation,
+            },
+        );
+        host.wants_frame.set(true);
     } else {
         host.refs.borrow_mut().images.remove(&id);
     }
     Ok(())
 }
 
-pub(super) fn semantics<'js>(
+pub(super) fn semantics_from_node<'js>(
     host: &Host,
-    ctx: &Ctx<'js>,
+    _ctx: &Ctx<'js>,
+    node: &Value<'js>,
     id: NodeId,
     tag: Tag,
-    props: &Object<'js>,
 ) -> rquickjs::Result<()> {
+    semantics_raw(host, node.as_raw(), id, tag);
+    Ok(())
+}
+
+fn semantics_raw(host: &Host, node: qjs::JSValue, id: NodeId, tag: Tag) {
     use crate::semantics::{SemanticsHint, SemanticsRole};
-    let role = match props.get::<_, Option<String>>("role")?.as_deref() {
-        Some("button") => Some(SemanticsRole::Button),
-        Some("image") => Some(SemanticsRole::Image),
-        Some("checkbox") => Some(SemanticsRole::CheckBox),
-        Some("tab") => Some(SemanticsRole::Tab),
-        Some("tablist") => Some(SemanticsRole::TabList),
-        Some("tabpanel") => Some(SemanticsRole::TabPanel),
-        _ if tag == Tag::Input => Some(
-            if props.get::<_, Option<bool>>("multiline")?.unwrap_or(false) {
+    let hint = node::with_semantics_raw(host, node, |flags: NodeFlags, s: &SemanticsProps| {
+        let role = match s.role.as_deref() {
+            Some("button") => Some(SemanticsRole::Button),
+            Some("image") => Some(SemanticsRole::Image),
+            Some("checkbox") => Some(SemanticsRole::CheckBox),
+            Some("tab") => Some(SemanticsRole::Tab),
+            Some("tablist") => Some(SemanticsRole::TabList),
+            Some("tabpanel") => Some(SemanticsRole::TabPanel),
+            _ if tag == Tag::Input => Some(if flags.contains(NodeFlags::MULTILINE) {
                 SemanticsRole::TextArea
-            } else if props.get::<_, Option<String>>("returnKeyType")?.as_deref() == Some("search")
-            {
+            } else if s.return_key_type.as_deref() == Some("search") {
                 SemanticsRole::SearchField
             } else {
                 SemanticsRole::TextField
-            },
-        ),
-        _ => None,
-    };
-    let read_only = props.get::<_, Option<bool>>("readOnly")?;
-    let autofill = match props.get::<_, Option<String>>("autofill")?.as_deref() {
-        Some("username") => Some("username"),
-        Some("password") => Some("password"),
-        Some("newUsername") => Some("newUsername"),
-        Some("newPassword") => Some("newPassword"),
-        Some("email" | "emailAddress") => Some("emailAddress"),
-        _ => None,
-    };
-    let autofill = autofill.map(|hint| crate::semantics::AutofillField {
-        hint,
-        value: host
-            .inner()
-            .tree
-            .borrow()
-            .editor_text(id)
-            .unwrap_or_default(),
+            }),
+            _ => None,
+        };
+        let read_only = s.read_only;
+        let autofill = match s.autofill.as_deref() {
+            Some("username") => Some("username"),
+            Some("password") => Some("password"),
+            Some("newUsername") => Some("newUsername"),
+            Some("newPassword") => Some("newPassword"),
+            Some("email" | "emailAddress") => Some("emailAddress"),
+            _ => None,
+        };
+        let autofill = autofill.map(|hint| crate::semantics::AutofillField {
+            hint,
+            value: String::new(),
+        });
+        SemanticsHint {
+            role,
+            label: s.label.clone(),
+            value: s.value.clone(),
+            description: s.hint.clone(),
+            read_only,
+            editable: (tag == Tag::Input).then_some(!read_only.unwrap_or(false)),
+            password: s.secure.unwrap_or(false),
+            autofill,
+            ..SemanticsHint::default()
+        }
+    })
+    .unwrap_or_default();
+    node::set_flag_raw(host, node, NodeFlags::SEMANTICS_INITIALIZED, true);
+    host.enqueue(Op::SetSemantics {
+        id,
+        hint: Box::new(hint),
     });
-    let hint = SemanticsHint {
-        role,
-        label: props.get("accessibilityLabel")?,
-        value: props.get("accessibilityValue")?,
-        description: props.get("accessibilityHint")?,
-        read_only,
-        editable: (tag == Tag::Input).then_some(!read_only.unwrap_or(false)),
-        password: props.get::<_, Option<bool>>("secure")?.unwrap_or(false),
-        autofill,
-        ..SemanticsHint::default()
-    };
-    host.inner()
-        .tree
-        .borrow_mut()
-        .set_semantics(id, hint)
-        .map_err(|e| type_error(ctx, &e.to_string()))
 }
 
 pub(in crate::js::player::vm) fn update_ime(host: &Host, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
@@ -676,34 +1271,35 @@ pub(in crate::js::player::vm) fn update_ime(host: &Host, ctx: &Ctx<'_>) -> rquic
         }
         return Ok(());
     };
-    let props: Object = node::state(host, ctx, &node)?.get("props")?;
-    let keyboard = match props.get::<_, Option<String>>("keyboardType")?.as_deref() {
-        Some("number" | "numeric") => KeyboardType::Number,
-        Some("decimal") => KeyboardType::Decimal,
-        Some("phone" | "phone-pad") => KeyboardType::Phone,
-        Some("email" | "email-address") => KeyboardType::Email,
-        Some("url") => KeyboardType::Url,
-        Some("password") => KeyboardType::Password,
-        _ => KeyboardType::Text,
+    let Some((keyboard, options, action, read_only)) = node::with_semantics(host, &node, |f, s| {
+        let keyboard = match s.keyboard_type.as_deref() {
+            Some("number" | "numeric") => KeyboardType::Number,
+            Some("decimal") => KeyboardType::Decimal,
+            Some("phone" | "phone-pad") => KeyboardType::Phone,
+            Some("email" | "email-address") => KeyboardType::Email,
+            Some("url") => KeyboardType::Url,
+            Some("password") => KeyboardType::Password,
+            _ => KeyboardType::Text,
+        };
+        let mut options = ImeOptions::for_keyboard(keyboard);
+        options.multiline = f.contains(NodeFlags::MULTILINE);
+        options.secure = s.secure.unwrap_or(options.secure);
+        options.autocorrect &= !options.secure;
+        options.spellcheck &= !options.secure;
+        let action = match s.return_key_type.as_deref() {
+            Some("go") => TextInputAction::Go,
+            Some("next") => TextInputAction::Next,
+            Some("previous") => TextInputAction::Previous,
+            Some("search") => TextInputAction::Search,
+            Some("send") => TextInputAction::Send,
+            Some("newline") => TextInputAction::Newline,
+            _ if options.multiline => TextInputAction::Newline,
+            _ => TextInputAction::Done,
+        };
+        (keyboard, options, action, s.read_only.unwrap_or(false))
+    }) else {
+        return Ok(());
     };
-    let mut options = ImeOptions::for_keyboard(keyboard);
-    options.multiline = props.get::<_, Option<bool>>("multiline")?.unwrap_or(false);
-    options.secure = props
-        .get::<_, Option<bool>>("secure")?
-        .unwrap_or(options.secure);
-    options.autocorrect &= !options.secure;
-    options.spellcheck &= !options.secure;
-    let action = match props.get::<_, Option<String>>("returnKeyType")?.as_deref() {
-        Some("go") => TextInputAction::Go,
-        Some("next") => TextInputAction::Next,
-        Some("previous") => TextInputAction::Previous,
-        Some("search") => TextInputAction::Search,
-        Some("send") => TextInputAction::Send,
-        Some("newline") => TextInputAction::Newline,
-        _ if options.multiline => TextInputAction::Newline,
-        _ => TextInputAction::Done,
-    };
-    let read_only = props.get::<_, Option<bool>>("readOnly")?.unwrap_or(false);
     let mut ime = host.inner().ime.borrow_mut();
     ime.state.keyboard = keyboard;
     ime.state.options = options;
@@ -722,9 +1318,10 @@ pub(in crate::js::player::vm) fn input_config(
     if node::tag(host, &val) != Some(Tag::Input) {
         return Ok(None);
     }
-    let props: Object = node::state(host, ctx, &val)?.get("props")?;
-    Ok(Some((
-        props.get::<_, Option<bool>>("readOnly")?.unwrap_or(false),
-        props.get::<_, Option<bool>>("multiline")?.unwrap_or(false),
-    )))
+    Ok(node::with_semantics(host, &val, |f, s| {
+        (
+            s.read_only.unwrap_or(false),
+            f.contains(NodeFlags::MULTILINE),
+        )
+    }))
 }

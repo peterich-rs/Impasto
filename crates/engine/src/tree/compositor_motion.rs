@@ -452,6 +452,8 @@ impl Tree {
             }
             if let Some(children) = self.ordered_children(id, true) {
                 pending.extend(children);
+            } else if let Some(order) = self.list_child_order.get(&id) {
+                pending.extend(order.iter().rev().copied());
             } else if let Some(node) = self.get(id) {
                 let mut child = node.last_child;
                 while let Some(id) = child {

@@ -96,9 +96,51 @@ opt-level = 2
 [profile.dev.package.embedder]
 opt-level = 2
 
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
 [profile.release-profile]
 inherits = "release"
 debug = "line-tables-only"
+strip = false
+
+# Cold one-off crates (shaders, image codecs, SVG parsing, TLS/crypto): optimize for binary size
+# while keeping UI/layout/reactive/raster/JS hot crates at opt-level = 3.
+[profile.release.package.naga]
+opt-level = "s"
+[profile.release.package.image]
+opt-level = "s"
+[profile.release.package.png]
+opt-level = "s"
+[profile.release.package.fdeflate]
+opt-level = "s"
+[profile.release.package.zune-jpeg]
+opt-level = "s"
+[profile.release.package.zune-core]
+opt-level = "s"
+[profile.release.package.gif]
+opt-level = "s"
+[profile.release.package.usvg]
+opt-level = "s"
+[profile.release.package.tiny-skia-path]
+opt-level = "s"
+[profile.release.package.roxmltree]
+opt-level = "s"
+[profile.release.package.svgtypes]
+opt-level = "s"
+[profile.release.package.rustls]
+opt-level = "s"
+[profile.release.package.ring]
+opt-level = "s"
+[profile.release.package.aws-lc-rs]
+opt-level = "s"
+[profile.release.package.ed25519-dalek]
+opt-level = "s"
+[profile.release.package.curve25519-dalek]
+opt-level = "s"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -36,7 +36,27 @@ impl<'a> ExtensionContext<'a> {
             self.vm.owns(ctx),
             "extension context belongs to another runtime"
         );
+        if self.vm.is_active() {
+            return body();
+        }
         let _active = self.vm.enter(ctx);
+        body()
+    }
+
+    /// Enters on the context already on the native callback stack.
+    ///
+    /// # Safety
+    ///
+    /// The caller must supply this VM's live primary context with the runtime
+    /// locked for the duration of the call.
+    #[allow(unsafe_code, reason = "reuses the VM entry guard from a raw callback")]
+    pub unsafe fn with_current_raw<R>(
+        self,
+        raw: *mut rquickjs::qjs::JSContext,
+        body: impl FnOnce() -> R,
+    ) -> R {
+        // SAFETY: the caller guarantees the lock and the VM verifies the context.
+        let _active = unsafe { self.vm.enter_raw_callback(raw) };
         body()
     }
 

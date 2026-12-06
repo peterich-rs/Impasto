@@ -331,7 +331,7 @@ FLAVOR_VALUE = "'production'"
             ]
         );
         success(sandbox.cli(&["analyze"]));
-        fs::write(sandbox.0.join("src/probe.test.ts"),"import {signal,batch} from 'impasto'; const value=signal(1); batch(()=>value.set(2)); if(value()!==2)throw new Error('signal');").expect("test source");
+        fs::write(sandbox.0.join("src/probe.test.ts"),"import {signal,flush} from 'impasto'; const value=signal(1); flush(()=>value.set(2)); if(value()!==2)throw new Error('signal');").expect("test source");
         success(sandbox.cli(&["build", "bundle", "--debug"]));
         assert!(sandbox.0.join("build/app.js").is_file());
         let native = sandbox.cli(&["test"]);

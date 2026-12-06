@@ -155,7 +155,7 @@ fn unmount_detaches_subtree_when_cleanup_throws() {
 #[test]
 fn each_rolls_back_key_and_render_failures() {
     let source = r#"
-        import { Text, View, cleanup, debug, mount, signal } from "impasto";
+        import { Text, View, cleanup, debug, flush, mount, signal } from "impasto";
         const rows = signal([{ id: "a", label: "Alpha" }, { id: "b", label: "Beta" }]);
         const existing = new Map();
         const disposed = [];
@@ -177,12 +177,12 @@ fn each_rolls_back_key_and_render_failures() {
             const before = debug.snapshot(32);
             let caught;
             try {
-                rows.set([
+                flush(() => rows.set([
                     { id: "b", label: "changed Beta" },
                     { id: "temporary", label: "temporary" },
                     { id: "a", label: "changed Alpha" },
                     { id: "last", failKey: mode === "key", failRender: mode === "render" },
-                ]);
+                ]));
             } catch (error) { caught = error; }
             if (caught?.message !== mode + " failed") throw Error("missing " + mode + " error");
             const a = existing.get("a");
@@ -364,7 +364,7 @@ fn tab_from_input_to_view_hides_ime_and_does_not_reuse_text() {
 fn back_and_keymap_listeners_follow_their_reactive_owner() {
     let mut app = launch(
         r#"
-        import { Text, View, bindKeymap, focused, mount, onBack, signal } from "impasto";
+        import { Text, View, bindKeymap, flush, focused, mount, onBack, signal } from "impasto";
         const show = signal(true);
         const calls = [];
         let target;
@@ -384,7 +384,7 @@ fn back_and_keymap_listeners_follow_their_reactive_owner() {
             </View>;
         });
         globalThis.focusTarget = () => target.focus();
-        globalThis.hide = () => show.set(false);
+        globalThis.hide = () => flush(() => show.set(false));
         globalThis.checkCalls = expected => {
             if (calls.join("|") !== expected) throw Error("listeners: " + calls);
             if (focused() !== target) throw Error("persistent keymap target lost focus");
@@ -408,7 +408,7 @@ fn back_and_keymap_listeners_follow_their_reactive_owner() {
 fn hover_and_pointer_boundary_handlers_clear_independently() {
     let mut app = launch(
         r#"
-        import { View, mount, signal } from "impasto";
+        import { View, flush, mount, signal } from "impasto";
         const legacy = signal(true);
         const pointer = signal(true);
         const calls = [];
@@ -418,8 +418,8 @@ fn hover_and_pointer_boundary_handlers_clear_independently() {
             onPointerEnter={pointer() ? () => calls.push("enter") : undefined}
             onPointerLeave={pointer() ? () => calls.push("pointer leave") : undefined}
         />);
-        globalThis.pointerOnly = () => legacy.set(false);
-        globalThis.legacyOnly = () => { legacy.set(true); pointer.set(false); };
+        globalThis.pointerOnly = () => flush(() => legacy.set(false));
+        globalThis.legacyOnly = () => flush(() => { legacy.set(true); pointer.set(false); });
         globalThis.checkCalls = expected => {
             if (calls.splice(0).sort().join("|") !== expected) throw Error("wrong boundary callbacks");
         };
@@ -505,7 +505,7 @@ fn blurring_an_unfocused_node_leaves_the_focused_node_alone() {
 fn conditional_overlay_detaches_from_overlay_root_and_runs_cleanup() {
     let mut app = launch(
         r#"
-        import { Overlay, Text, View, cleanup, debug, mount, signal } from "impasto";
+        import { Overlay, Text, View, cleanup, debug, flush, mount, signal } from "impasto";
         const show = signal(true);
         let ref = null;
         let cleanups = 0;
@@ -526,7 +526,7 @@ fn conditional_overlay_detaches_from_overlay_root_and_runs_cleanup() {
             const host = children.find(node => node.children.some(child => child.testID === "popup"));
             if (!ref || !main || !host || main === host || host.kind !== "stack")
                 throw Error("overlay not mounted under a separate host");
-            show.set(false);
+            flush(() => show.set(false));
             const after = root().children.find(node => node.id === host.id);
             if (ref !== null || cleanups !== 1 || after?.children.length !== 0)
                 throw Error("overlay exit did not release its subtree");
@@ -644,9 +644,11 @@ fn canvas_reports_only_faults_rejected_by_on_error() {
 fn canvas_records_path_and_image_with_transform_and_composite() {
     let mut app = launch(
         r#"
-        import { Canvas, Path2D, mount } from "impasto";
+        import { Canvas, Path2D, mount, signal } from "impasto";
         const path = new Path2D("M0 0H8V8H0Z");
-        mount(() => <Canvas style={{ width: 32, height: 32 }} draw={ctx => {
+        const draw = signal(true);
+        globalThis.clearCanvas = () => draw.set(false);
+        mount(() => <Canvas style={{ width: 32, height: 32 }} draw={draw() ? ctx => {
             ctx.translate(3, 5);
             const matrix = ctx.getTransform();
             if (matrix.a !== 1 || matrix.b !== 0 || matrix.c !== 0 ||
@@ -656,7 +658,7 @@ fn canvas_records_path_and_image_with_transform_and_composite() {
             if (ctx.globalCompositeOperation !== "multiply") throw Error("wrong blend mode");
             ctx.fill(path);
             ctx.drawImage("external:regression-image", 1, 2, 8, 9);
-        }}/>);
+        } : undefined}/>);
     "#,
     );
     let frame = pump_first(&mut app);
@@ -684,6 +686,20 @@ fn canvas_records_path_and_image_with_transform_and_composite() {
     assert!(
         image_recorded,
         "drawImage must record source, transform and composite"
+    );
+    let census = frame
+        .images
+        .expect("canvas install updates the same frame's image census");
+    assert_eq!(census.counts.get("external:regression-image"), Some(&1));
+    app.test_eval("clearCanvas()")
+        .expect("clear canvas binding");
+    let clear = app.frame(FrameTime::at(32.0));
+    assert!(
+        !clear
+            .images
+            .expect("canvas clear updates the image census")
+            .counts
+            .contains_key("external:regression-image")
     );
     assert!(app.take_faults().is_empty());
 }
@@ -766,12 +782,12 @@ fn theme_token_defaults_survive_a_partial_theme() {
 fn sparse_arrays_reject_each_and_list_without_panicking() {
     let each_app = launch(
         r#"
-        import { Text, View, mount, signal } from "impasto";
+        import { Text, View, flush, mount, signal } from "impasto";
         const rows = signal([]);
         mount(() => <View><Each of={rows()}>{item => <Text>{String(item())}</Text>}</Each></View>);
         globalThis.setSparse = () => {
             try {
-                rows.set(new Array(2 ** 31));
+                flush(() => rows.set(new Array(2 ** 31)));
                 throw Error("expected sparse Each rejection");
             } catch (error) {
                 if (!(error instanceof RangeError)) throw error;
@@ -785,7 +801,7 @@ fn sparse_arrays_reject_each_and_list_without_panicking() {
 
     let list_app = launch(
         r#"
-        import { List, Text, mount, signal } from "impasto";
+        import { List, Text, flush, mount, signal } from "impasto";
         const rows = signal([]);
         mount(() => <List
             items={rows()}
@@ -794,7 +810,7 @@ fn sparse_arrays_reject_each_and_list_without_panicking() {
         />);
         globalThis.setSparse = () => {
             try {
-                rows.set(new Array(2 ** 31));
+                flush(() => rows.set(new Array(2 ** 31)));
                 throw Error("expected sparse List rejection");
             } catch (error) {
                 if (!(error instanceof RangeError)) throw error;
@@ -881,8 +897,7 @@ fn sticky_list_with_header_does_not_cover_header_at_top() {
         globalThis.scrollPastHeader = () => ctrl.scrollTo(0, 60);
     "#,
     );
-    pump_first(&mut app);
-    let top_frame = app.frame(FrameTime::at(32.0));
+    let top_frame = pump_first(&mut app);
     let mut header_y = None;
     let mut sticky_ys = Vec::new();
     visit_commands(&top_frame, &mut |command, _, origin_y| {
@@ -1154,7 +1169,7 @@ fn host_spread_preserves_children_static_spread_callbacks_and_getter_receivers()
 fn shader_uniforms_and_canvas_batch_follow_resized_typed_arrays() {
     let mut app = launch(
         r##"
-        import { Canvas, ShaderEffect, View, mount, registerShaderProgram, signal } from "impasto";
+        import { Canvas, ShaderEffect, View, flush, mount, registerShaderProgram, signal } from "impasto";
 
         const program = registerShaderProgram(
             "resizable-test",
@@ -1196,7 +1211,7 @@ fn shader_uniforms_and_canvas_batch_follow_resized_typed_arrays() {
             if (bytes > 0) {
                 uniforms.fill(9);
             }
-            rev.set(rev() + 1);
+            flush(() => rev.set(rev() + 1));
         };
         globalThis.tryOverflow = () => {
             let caught;
@@ -1286,18 +1301,18 @@ fn shader_uniforms_and_canvas_batch_follow_resized_typed_arrays() {
 fn spread_children_replacement_error_detaches_previous_nodes() {
     let mut app = launch(
         r##"
-        import { Text, View, mount, signal } from "impasto";
+        import { Text, View, flush, mount, signal } from "impasto";
         const props = signal({ style: { width: 120, height: 40 }, children: <Text>Before</Text> });
         mount(() => <View {...props()} />);
         globalThis.failChildren = () => {
             let caught;
             try {
-                props.set({
+                flush(() => props.set({
                     style: { width: 120, height: 40 },
                     get children() {
                         throw Error("broken children getter");
                     },
-                });
+                }));
             } catch (error) {
                 caught = error;
             }
@@ -1339,7 +1354,7 @@ fn spread_children_replacement_error_detaches_previous_nodes() {
 fn spread_children_cleanup_error_detaches_previous_nodes() {
     let mut app = launch(
         r##"
-        import { Text, View, cleanup, mount, signal } from "impasto";
+        import { Text, View, cleanup, flush, mount, signal } from "impasto";
         let cleanups = 0;
         let replacementCalls = 0;
         function ThrowingChild() {
@@ -1360,13 +1375,13 @@ fn spread_children_cleanup_error_detaches_previous_nodes() {
         globalThis.replaceWithThrowingGetter = () => {
             let caught;
             try {
-                props.set({
+                flush(() => props.set({
                     style: { width: 120, height: 40 },
                     get children() {
                         replacementCalls++;
                         return <Text>ShouldNotMount</Text>;
                     },
-                });
+                }));
             } catch (error) {
                 caught = error;
             }
@@ -1551,4 +1566,713 @@ fn elliptical_and_circular_radial_gradients_project_distinct_radii() {
         }
         other => panic!("expected positive-radius radial gradient, got {other:?}"),
     }
+}
+
+#[test]
+fn raw_ranges_reparent_and_reorder_around_a_marker() {
+    let mut app = launch(
+        r#"
+        import { flush, mount, signal } from "impasto";
+        import { append, element, insert, text } from "impasto:rt";
+        const first = element("text"), second = element("text");
+        const a = text("a"), b = text("b"), marker = text("!");
+        const values = signal([a, b, a]);
+        mount(() => {
+            const root = element("view");
+            append(root, first);
+            append(root, second);
+            append(first, marker);
+            insert(first, values, marker);
+            return root;
+        });
+        globalThis.move = () => {
+            append(second, a);
+            if (first.getText() !== "b!" || second.getText() !== "a") {
+                throw Error("reparenting left a stale child");
+            }
+        };
+        globalThis.reorder = () => {
+            flush(() => values.set([a, b]));
+            if (first.getText() !== "ab!" || second.getText() !== "") {
+                throw Error("range did not reconcile around its marker");
+            }
+        };
+        "#,
+    );
+    pump_first(&mut app);
+    app.test_eval("move(); reorder();")
+        .expect("reparent and reorder");
+    app.test_collect_garbage()
+        .expect("collect displaced range edges");
+    assert!(app.take_faults().is_empty());
+    app.test_verify_topology();
+}
+
+#[test]
+fn raw_each_reuses_duplicate_nan_and_signed_zero_keys_fifo() {
+    let mut app = launch(
+        r#"
+        import { mount, signal } from "impasto";
+        import { each, element, insert } from "impasto:rt";
+        const items = signal([
+            { key: NaN, label: "A" }, { key: NaN, label: "B" },
+            { key: -0, label: "C" }, { key: 0, label: "D" },
+        ]);
+        let rendered = 0;
+        mount(() => {
+            const root = element("view");
+            insert(root, each(items, (item, index) => {
+                const id = ++rendered;
+                const row = element("text");
+                insert(row, () => id + ":" + item().label + "@" + index());
+                return row;
+            }, item => item.key));
+            return root;
+        });
+        globalThis.reorder = () => {
+            items.set([
+                { key: 0, label: "one" }, { key: NaN, label: "two" },
+                { key: -0, label: "three" }, { key: NaN, label: "four" },
+            ]);
+            if (rendered !== 4) throw Error("recreated rows with equivalent keys");
+        };
+        "#,
+    );
+    assert_eq!(
+        texts(&pump_first(&mut app)),
+        ["1:A@0", "2:B@1", "3:C@2", "4:D@3"]
+    );
+    app.test_eval("reorder()").expect("reuse four keyed rows");
+    assert_eq!(
+        texts(&app.frame(FrameTime::at(32.0))),
+        ["3:one@0", "1:two@1", "4:three@2", "2:four@3"]
+    );
+}
+
+#[test]
+fn raw_spread_reads_winning_proxy_getters_and_recovers_after_a_throw() {
+    let mut app = launch(
+        r#"
+        import { flush, mount, signal } from "impasto";
+        import { element, spread } from "impasto:rt";
+        const reads = [];
+        const failure = Error("winning getter failed");
+        const flag = signal(false);
+        const losing = { get style() { throw Error("read a losing getter"); } };
+        const winning = new Proxy({
+            get style() {
+                reads.push("style");
+                if (flag()) throw failure;
+                return { width: 70, height: 20 };
+            },
+            get testId() { reads.push("id"); return "winner"; },
+        }, {
+            ownKeys(target) { reads.push("keys"); return Reflect.ownKeys(target); },
+        });
+        mount(() => {
+            const view = element("view");
+            spread(view, [losing, winning], false, true);
+            return view;
+        });
+        globalThis.check = () => {
+            if (reads.join() !== "keys,style,id") throw Error(reads.join());
+            try {
+                flush(() => flag.set(true));
+                throw Error("getter did not fail");
+            } catch (error) {
+                if (error !== failure) throw error;
+            }
+            flush(() => flag.set(false));
+            if (reads.join() !== "keys,style,id,keys,style,keys,style,id") throw Error(reads.join());
+        };
+        "#,
+    );
+    pump_first(&mut app);
+    app.test_eval("check()")
+        .expect("respect getter order and preserve the original error");
+}
+
+#[test]
+fn routed_handlers_can_replace_themselves_and_release_their_routes() {
+    let mut app = launch(
+        r#"
+        import { mount } from "impasto";
+        import { element, prop } from "impasto:rt";
+        const delivered = [];
+        globalThis.check = expected => {
+            if (delivered.join() !== expected) throw Error(delivered.join());
+        };
+        globalThis.dispose = mount(() => {
+            const button = element("view");
+            prop(button, "style", { width: 80, height: 80 });
+            prop(button, "onClick", () => {
+                delivered.push("first");
+                prop(button, "onClick", () => {
+                    delivered.push("second");
+                    prop(button, "onClick", undefined);
+                });
+            });
+            return button;
+        });
+        "#,
+    );
+    pump_first(&mut app);
+    for time in [20.0, 40.0, 60.0] {
+        app.pointer(PointerEvent::new(Phase::Down, 20.0, 20.0, time));
+        app.pointer(PointerEvent::new(Phase::Up, 20.0, 20.0, time + 4.0));
+        app.test_collect_garbage()
+            .expect("collect replaced handlers");
+        app.frame(FrameTime::at(time + 8.0));
+    }
+    app.test_eval("check('first,second'); dispose(); dispose();")
+        .expect("replace, remove, and dispose");
+    app.test_collect_garbage()
+        .expect("retire node and route metadata");
+    assert_eq!(app.tap_count(), 0);
+}
+
+#[test]
+fn native_list_each_and_range_cycles_collect_after_repeated_unmount() {
+    let mut app = launch(
+        r#"
+        import { List, Text, View, createScrollController, mount, signal } from "impasto";
+        import { append, each, element, insert, prop } from "impasto:rt";
+        let references, dispose;
+        globalThis.start = () => {
+            references = [];
+            dispose = mount(() => {
+                const root = element("view");
+                const data = signal([1, 2, 3]);
+                const controller = createScrollController();
+                const rows = element("view");
+                append(root, rows);
+                insert(rows, each(data, item => {
+                    const child = element("text");
+                    prop(child, "onClick", () => rows.rect());
+                    insert(child, item);
+                    references.push(new WeakRef(child));
+                    return child;
+                }));
+                const list = <List scrollController={controller} items={[1, 2, 3]}
+                    style={{ height: 120, width: 100 }}
+                    renderItem={item => {
+                        const viewport = controller.node();
+                        return <Text ref={cell => references.push(new WeakRef(cell))}
+                            onClick={() => viewport.rect()}>{item()}</Text>;
+                    }} />;
+                append(root, list);
+                references.push(new WeakRef(controller.node()), new WeakRef(rows), new WeakRef(root));
+                return root;
+            });
+        };
+        globalThis.stop = () => {
+            dispose();
+            dispose = undefined;
+        };
+        globalThis.check = () => {
+            if (references.length <= 6) throw Error("list cells were not mounted");
+            for (const ref of references) {
+                if (ref.deref() !== undefined) throw Error("native renderer edge survived disposal");
+            }
+        };
+        "#,
+    );
+    for run in 0..3 {
+        app.test_eval("start()")
+            .expect("mount cyclic ranges and list cells");
+        app.frame(FrameTime::at(16.0 + f64::from(run) * 32.0));
+        app.frame(FrameTime::at(32.0 + f64::from(run) * 32.0));
+        app.test_eval("stop()").expect("dispose the mount");
+        app.test_collect_garbage()
+            .expect("collect native class cycles");
+        app.test_eval("check()")
+            .expect("release the viewport, rows, and cells");
+        assert_eq!(app.tap_count(), 0);
+    }
+}
+
+#[test]
+fn style_getter_oom_halts_the_session_and_preserves_the_allocator_fault() {
+    let mut app = launch(
+        r#"
+        import { mount } from "impasto";
+        import { element, prop } from "impasto:rt";
+        mount(() => {
+            const node = element("view");
+            globalThis.exhaust = () => prop(node, "style", {
+                get width() { return new ArrayBuffer(256 * 1024 * 1024); },
+            });
+            return node;
+        });
+        "#,
+    );
+    pump_first(&mut app);
+    let result = app.test_eval("try { exhaust(); } catch {}");
+    assert_eq!(result, Err("out of memory".to_owned()));
+    assert_eq!(
+        app.test_eval("throw Error('unexpected eval')"),
+        Err("out of memory".to_owned())
+    );
+    assert_eq!(
+        app.take_faults()
+            .iter()
+            .filter(|fault| fault.message.contains("out of memory"))
+            .count(),
+        1,
+    );
+}
+
+#[test]
+fn style_getter_interrupt_keeps_the_original_diagnostic() {
+    let result = open(
+        r#"
+        import { element, prop } from "impasto:rt";
+        const node = element("view");
+        prop(node, "style", { get width() { while (true) {} } });
+        "#,
+        "style-getter.js",
+        MonoShaper::default(),
+        no_log(),
+    );
+    assert!(matches!(result, Err(Error::Script(message)) if message.contains("interrupted")));
+}
+
+#[test]
+fn raw_style_updates_rebuild_the_enclosing_paragraph() {
+    let mut app = launch(
+        r##"
+        import { Text, mount, signal } from "impasto";
+        const tint = signal("#112233");
+        mount(() => <Text><Text style={{ color: tint() }}>nested</Text> tail</Text>);
+        globalThis.recolor = () => tint.set("#445566");
+        "##,
+    );
+    pump_first(&mut app);
+    assert_eq!(app.test_text_spans()[0].color, [0x11, 0x22, 0x33, 0xff]);
+    app.test_eval("recolor()").expect("update raw inline style");
+    app.frame(FrameTime::at(32.0));
+    assert_eq!(app.test_text_spans()[0].color, [0x44, 0x55, 0x66, 0xff]);
+}
+
+#[test]
+fn failed_range_fallback_resynchronizes_its_partially_moved_children() {
+    let mut app = launch(
+        r#"
+        import { mount } from "impasto";
+        import { append, element, insert, prop, text } from "impasto:rt";
+        const left = element("text"), right = element("text");
+        const moved = text("moved");
+        append(left, moved);
+        mount(() => {
+            const root = element("view");
+            append(root, left);
+            append(root, right);
+            return root;
+        });
+        globalThis.recover = () => {
+            try {
+                insert(right, [right, moved]);
+                throw Error("reconciled a parent into itself");
+            } catch (error) {
+                if (!(error instanceof TypeError) || !error.message.includes("invalid scene mutation")) {
+                    throw error;
+                }
+            }
+            prop(right, "class", "font-bold");
+            if (right.getText() !== "moved") throw Error("fallback did not exercise a partial edit");
+            append(left, moved);
+            if (left.getText() !== "moved" || right.getText() !== "") {
+                throw Error("post-error reparenting kept stale links");
+            }
+        };
+        "#,
+    );
+    pump_first(&mut app);
+    app.test_eval("recover()")
+        .expect("recover from a partial range edit");
+    app.test_collect_garbage()
+        .expect("collect failed range edges");
+    app.test_verify_topology();
+}
+
+#[test]
+fn oom_in_list_cell_creation_halts_the_driver_without_losing_the_fault() {
+    let mut app = launch(
+        r#"
+        import { List, mount } from "impasto";
+        mount(() => <List items={[1, 2, 3]} style={{ height: 120, width: 100 }}
+            renderItem={() => new ArrayBuffer(256 * 1024 * 1024)} />);
+        "#,
+    );
+    app.frame(FrameTime::at(16.0));
+    assert_eq!(app.take_script_error().as_deref(), Some("out of memory"));
+    assert_eq!(app.test_eval("1"), Err("out of memory".to_owned()));
+}
+
+#[test]
+fn interrupt_in_each_row_creation_keeps_the_original_diagnostic() {
+    let result = open(
+        r#"
+        import { mount } from "impasto";
+        import { each } from "impasto:rt";
+        mount(() => each(() => [1, 2], () => { while (true) {} }));
+        "#,
+        "each-row-interrupt.js",
+        MonoShaper::default(),
+        no_log(),
+    );
+    assert!(matches!(result, Err(Error::Script(message)) if message.contains("interrupted")));
+}
+
+#[test]
+fn detaching_focused_subtree_commits_before_reentrant_blur() {
+    let mut app = launch(
+        r#"
+        import { View, flush, focused, mount, signal } from "impasto";
+        import { prop } from "impasto:rt";
+        const children = signal([]);
+        let count = 0;
+        const sibling = View({ style: { width: 17, height: 15 } });
+        const child = View({ focusable: true, onBlur: () => {
+            count++;
+            if (focused() !== null || sibling.rect().width !== 83)
+                throw Error("blur saw stale interactive state or geometry");
+            prop(sibling, "testID", "blur committed");
+        } });
+        children.set([child]);
+        mount(() => <View>{sibling}{children()}</View>);
+        globalThis.checkFence = () => {
+            child.focus();
+            prop(sibling, "style", { width: 83, height: 15 });
+            flush(() => children.set([]));
+            if (count !== 1) throw Error("blur did not run inside the detach");
+            flush(() => children.set([child]));
+        };
+        "#,
+    );
+    pump_first(&mut app);
+    app.test_eval("checkFence()")
+        .expect("detach and reinsert during one script phase");
+    app.test_collect_garbage()
+        .expect("collect wrapper releases");
+    app.test_verify_topology();
+    assert!(app.take_faults().is_empty());
+}
+
+#[test]
+fn animate_retargets_committed_style_and_can_be_cancelled_in_the_same_phase() {
+    let mut app = launch(
+        r#"
+        import { animate, mount, stopAnimation, View } from "impasto";
+        import { prop } from "impasto:rt";
+        const node = View({ style: { width: 80, height: 50 } });
+        mount(() => node);
+        globalThis.retarget = () => {
+            prop(node, "style", { width: 80, height: 50, opacity: 0.4 });
+            const first = animate(node, "opacity", 0.4, 0.9, 250, 30, false);
+            const second = animate(node, "opacity", 0.1, 0.7, 250, 30, true);
+            if (first === second) throw Error("animation track was reused");
+            stopAnimation(first);
+            globalThis.stop = () => stopAnimation(second);
+        };
+        "#,
+    );
+    pump_first(&mut app);
+    app.test_eval("retarget()")
+        .expect("retarget after buffered style");
+    assert!(app.test_motion_active());
+    app.test_eval("stop()").expect("cancel retargeted track");
+    assert!(!app.test_motion_active());
+    assert!(app.take_faults().is_empty());
+}
+
+#[test]
+fn a_collected_parent_retires_a_retained_child_handle_without_affecting_reuse() {
+    let mut app = launch(
+        r#"
+        import { mount, View } from "impasto";
+        import { append, element, prop } from "impasto:rt";
+        const root = View({});
+        mount(() => root);
+        globalThis.stage = () => {
+            const parent = element("view");
+            globalThis.retired = element("text");
+            append(parent, retired);
+        };
+        globalThis.reuse = () => {
+            const fresh = element("text");
+            append(root, fresh);
+            prop(fresh, "value", "live");
+            try {
+                prop(retired, "value", "stale");
+                throw Error("accepted a setter from a retired handle");
+            } catch (error) {
+                if (!(error instanceof TypeError)) throw error;
+            }
+            if (retired.sceneRect() !== null || fresh.getText() !== "live")
+                throw Error("stale handle addressed the live tree");
+            globalThis.retired = null;
+        };
+        "#,
+    );
+    app.test_eval("stage()")
+        .expect("create a pending detached subtree");
+    app.test_collect_garbage()
+        .expect("retire the detached subtree");
+    app.test_eval("reuse()").expect("reuse scene slots");
+    app.test_collect_garbage()
+        .expect("ignore the stale wrapper release");
+    app.test_verify_topology();
+    assert_eq!(texts(&pump_first(&mut app)), ["live"]);
+    assert!(app.take_faults().is_empty());
+}
+
+#[test]
+fn buffered_input_value_keeps_composition_and_updates_the_autofill_baseline() {
+    let mut app = launch(
+        r#"
+        import { Input, mount, signal } from "impasto";
+        const value = signal("seed");
+        let input;
+        const changes = [];
+        mount(() => <Input ref={node => { input = node; }} value={value()}
+            autofill="username" keyboardType="email" onChange={text => changes.push(text)}/>);
+        globalThis.focusInput = () => input.focus();
+        globalThis.control = () => value.set("seedXY");
+        globalThis.checkInput = () => {
+            if (input.getText() !== "filled" || changes.join("|") !== "seedX|filled")
+                throw Error(JSON.stringify(changes));
+        };
+        "#,
+    );
+    app.set_autofill_enabled(true);
+    app.set_semantics_enabled(true);
+    pump_first(&mut app);
+    let before = app.semantics().expect("initial semantics");
+    let field = before
+        .nodes
+        .iter()
+        .find(|node| node.autofill.is_some())
+        .unwrap();
+    assert_eq!(field.autofill.as_ref().unwrap().value, "seed");
+    app.test_eval("focusInput()").expect("focus input");
+    let frame = app.frame(FrameTime::at(16.0));
+    assert!(
+        matches!(frame.ime, Some(ImeUpdate::Show(ref state)) if state.text == "seed"
+        && state.selection == (4..4) && state.keyboard == session::KeyboardType::Email)
+    );
+    app.input(InputEvent::Composing(Some("X".to_owned())));
+    app.test_eval("control()")
+        .expect("replace the controlled value during composition");
+    let frame = app.frame(FrameTime::at(32.0));
+    assert!(matches!(frame.ime, Some(ImeUpdate::Update(ref state))
+        if state.text == "seedXY" && state.composing == Some(4..5)));
+    app.semantics_action(crate::semantics::SemanticsAction::Autofill {
+        id: field.id,
+        text: "filled".to_owned(),
+    });
+    app.test_eval("checkInput()")
+        .expect("autofill crosses the committed editor baseline");
+    assert!(app.take_faults().is_empty());
+}
+
+#[test]
+fn reordered_keyed_rows_hit_topmost_in_logical_order() {
+    let mut app = launch(
+        r#"
+        import { List, View, mount, signal } from "impasto";
+        const items = signal([1, 2]);
+        const hits = [];
+        mount(() => <List items={items()} key={item => item} estimatedItemHeight={20}
+            style={{ width: 60, height: 60, flexGrow: 0 }}
+            renderItem={(item, index) => <View style={{
+                width: 60, height: 20,
+                transform: index() === 0 ? "translateY(10px)" : undefined
+            }} onClick={() => hits.push(item())}/>}/>);
+        globalThis.swap = () => items.set([2, 1]);
+        globalThis.expectHit = expected => {
+            const hit = hits.shift();
+            if (hit !== expected) throw Error("expected row " + expected + ", hit " + hit);
+        };
+    "#,
+    );
+    pump_first(&mut app);
+    let click = |app: &mut JsSession, time| {
+        app.pointer(PointerEvent::new(Phase::Down, 5.0, 25.0, time));
+        app.pointer(PointerEvent::new(Phase::Up, 5.0, 25.0, time + 4.0));
+        app.frame(FrameTime::at(time + 8.0));
+    };
+    click(&mut app, 20.0);
+    app.test_eval("expectHit(2)").expect("hit the second row");
+    app.test_eval("swap()").expect("swap keyed rows");
+    app.frame(FrameTime::at(32.0));
+    click(&mut app, 40.0);
+    app.test_eval("expectHit(1)")
+        .expect("hit the new second row");
+}
+
+#[test]
+fn keyed_list_updates_replaced_item_in_the_same_array() {
+    let mut app = launch(
+        r#"
+        import { List, Text, mount, signal } from "impasto";
+        const rows = [{ id: 1, title: "before" }];
+        const tick = signal(0);
+        let renders = 0;
+        mount(() => List({
+            get items() { tick(); return rows; },
+            key: row => row.id,
+            style: { width: 100, height: 60, flexGrow: 0 },
+            renderItem: item => { renders++; return <Text>{item().title}</Text>; }
+        }));
+        globalThis.replaceItem = () => {
+            rows[0] = { id: 1, title: "after" };
+            tick.set(1);
+        };
+        globalThis.checkRenders = () => {
+            if (renders !== 1) throw Error("replaced item remounted its row");
+        };
+    "#,
+    );
+    assert_eq!(texts(&pump_first(&mut app)), ["before"]);
+    app.test_eval("replaceItem()")
+        .expect("replace item in place");
+    assert_eq!(texts(&app.frame(FrameTime::at(32.0))), ["after"]);
+    app.test_eval("checkRenders()")
+        .expect("reuse the keyed row");
+}
+
+#[test]
+fn canvas_in_a_spare_list_row_does_not_draw() {
+    let mut app = launch(
+        r#"
+        import { Canvas, List, mount, signal } from "impasto";
+        const items = signal([1]);
+        const color = signal("red");
+        let draws = 0;
+        mount(() => <List items={items()} style={{ width: 100, height: 60, flexGrow: 0 }}
+            renderItem={() => <Canvas style={{ width: 32, height: 32, transform: "scale(1.1)" }}
+                draw={ctx => { draws++; ctx.fillStyle = color(); ctx.fillRect(0, 0, 32, 32); }}/>}/>);
+        globalThis.remove = () => {
+            if (!draws) throw Error("the mounted row did not draw");
+            items.set([]);
+        };
+        globalThis.invalidate = () => { draws = 0; color.set("blue"); };
+        globalThis.checkDraws = () => {
+            if (draws) throw Error("spare row drew " + draws + " times");
+        };
+    "#,
+    );
+    pump_first(&mut app);
+    app.test_eval("remove()").expect("park the Canvas row");
+    app.frame(FrameTime::at(32.0));
+    app.test_eval("invalidate()")
+        .expect("invalidate the parked Canvas");
+    app.frame(FrameTime::at(48.0));
+    app.test_eval("checkDraws()")
+        .expect("skip the parked Canvas");
+}
+
+#[test]
+fn nested_scroll_controller_detaches_and_reattaches_with_list_row() {
+    let mut app = launch(
+        r#"
+        import { List, Scroll, View, createScrollController, mount, signal } from "impasto";
+        const items = signal([1]);
+        const ctl = createScrollController();
+        let original;
+        mount(() => <List items={items()} style={{ width: 100, height: 60, flexGrow: 0 }}
+            renderItem={() => <Scroll scrollController={ctl} style={{ width: 60, height: 20 }}>
+                <View style={{ height: 40 }}/>
+            </Scroll>}/>);
+        globalThis.remove = () => {
+            original = ctl.node();
+            if (!original) throw Error("controller was not attached");
+            items.set([]);
+        };
+        globalThis.restore = () => {
+            if (ctl.node() !== null) throw Error("controller remained attached to a spare row");
+            items.set([1]);
+        };
+        globalThis.checkReused = () => {
+            if (ctl.node() !== original) throw Error("controller did not reattach to the reused row");
+        };
+    "#,
+    );
+    pump_first(&mut app);
+    app.test_eval("remove()").expect("park the scroll row");
+    app.frame(FrameTime::at(32.0));
+    app.test_eval("restore()")
+        .expect("detach the parked controller");
+    app.frame(FrameTime::at(48.0));
+    app.test_eval("checkReused()")
+        .expect("reattach the controller");
+}
+
+#[test]
+fn canvas_draw_can_query_scroll_controller_but_cannot_scroll() {
+    let mut app = launch(
+        r#"
+        import { Canvas, Scroll, createScrollController, mount, signal } from "impasto";
+        const ctl = createScrollController();
+        const mutate = signal(false);
+        let offset, node, error;
+        mount(() => <Scroll scrollController={ctl} style={{ width: 32, height: 32 }}>
+            <Canvas style={{ width: 32, height: 64 }} draw={ctx => {
+                offset = ctl.offset().y;
+                node = ctl.node();
+                if (mutate()) {
+                    try { ctl.scrollTo(0, 10); } catch (e) { error = e.code; }
+                }
+                ctx.fillRect(0, 0, 32, 32);
+            }}/>
+        </Scroll>);
+        globalThis.tryMutation = () => {
+            if (offset !== 0 || !node || error) throw Error("initial query failed: " + error);
+            mutate.set(true);
+        };
+        globalThis.checkBlocked = () => {
+            if (error !== "DrawSideEffect" || ctl.offset().y !== 0)
+                throw Error("scroll mutation was not blocked: " + error);
+        };
+    "#,
+    );
+    pump_first(&mut app);
+    app.test_eval("tryMutation()")
+        .expect("allow scroll queries in draw");
+    app.frame(FrameTime::at(32.0));
+    app.test_eval("checkBlocked()")
+        .expect("block scrolling from draw");
+}
+
+#[test]
+fn list_reads_empty_getter_only_while_empty() {
+    let mut app = launch(
+        r#"
+        import { List, Text, mount, signal } from "impasto";
+        const items = signal([1]);
+        let reads = 0;
+        mount(() => List({
+            get items() { return items(); },
+            get empty() { reads++; return <Text>empty</Text>; },
+            style: { width: 100, height: 60, flexGrow: 0 },
+            renderItem: item => <Text>{"row " + item()}</Text>
+        }));
+        globalThis.setItems = next => items.set(next);
+        globalThis.checkReads = expected => {
+            if (reads !== expected) throw Error("expected " + expected + " empty reads, got " + reads);
+        };
+    "#,
+    );
+    assert_eq!(texts(&pump_first(&mut app)), ["row 1"]);
+    app.test_eval("checkReads(0)")
+        .expect("skip the empty getter on mount");
+    app.test_eval("setItems([])").expect("empty the list");
+    assert_eq!(texts(&app.frame(FrameTime::at(32.0))), ["empty"]);
+    app.test_eval("checkReads(1)")
+        .expect("evaluate the empty getter");
+    app.test_eval("setItems([1])").expect("restore the row");
+    assert_eq!(texts(&app.frame(FrameTime::at(48.0))), ["row 1"]);
+    app.test_eval("checkReads(1)")
+        .expect("skip the empty getter with a row");
 }

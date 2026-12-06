@@ -369,6 +369,12 @@ pub trait Session {
     }
     /// Releases application-owned caches in response to system memory pressure.
     fn memory_pressure(&mut self) {}
+    /// Whether structural tree changes happened since the last garbage collection.
+    fn idle_gc_needed(&self) -> bool {
+        false
+    }
+    /// Runs an owner-thread garbage collection and detached-node sweep during idle time.
+    fn run_idle_gc(&mut self) {}
     fn lifecycle(&mut self, _event: Lifecycle) {}
     fn settings(&mut self, _settings: &PlatformSettings) {}
     /// The window became or resigned key. This is not text focus.

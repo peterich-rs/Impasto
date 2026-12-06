@@ -251,7 +251,7 @@ pub(super) enum Kind {
 
 bitflags::bitflags! {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub(super) struct LayoutFlags: u8 {
+    pub(super) struct LayoutFlags: u16 {
         const LAYOUT_DIRTY = 1 << 0;
         const BOUNDARY_DIRTY = 1 << 1;
         const RELAYOUT_BOUNDARY = 1 << 2;
@@ -259,6 +259,10 @@ bitflags::bitflags! {
         const TEXT_DIRTY = 1 << 4;
         const GRID = 1 << 5;
         const INLINE_HIDDEN = 1 << 6;
+        const POSITIONAL_DIRTY = 1 << 7;
+        const LIST_CELL = 1 << 8;
+        const LIST_SPARE = 1 << 9;
+        const LIST_CONTENT = 1 << 10;
     }
 }
 
@@ -296,6 +300,10 @@ pub(super) enum Content {
 
 pub(super) struct TextPayload {
     pub(super) utf8: Arc<str>,
+    #[cfg(feature = "js")]
+    pub(super) paragraph: bool,
+    #[cfg(feature = "js")]
+    pub(super) input_value_set: bool,
     placeholder: Arc<str>,
     secure: bool,
     masked: Arc<str>,
@@ -362,6 +370,10 @@ impl TextPayload {
     pub(super) fn new(utf8: impl Into<Arc<str>>, font_size: f32, color: [u8; 4]) -> Self {
         Self {
             utf8: utf8.into(),
+            #[cfg(feature = "js")]
+            paragraph: false,
+            #[cfg(feature = "js")]
+            input_value_set: false,
             placeholder: Arc::from(""),
             secure: false,
             masked: Arc::from(""),
@@ -484,7 +496,8 @@ pub(super) struct ScrollGeom {
     pub(super) phase: crate::motion::ScrollPhase,
     pub(super) axis: crate::motion::ScrollAxis,
     /// Floor added to the content height when computing limits.
-    pub(super) content_min: f32,
+    pub(super) content_min_x: f32,
+    pub(super) content_min_y: f32,
     pub(super) pull_mode: crate::motion::PullMode,
     pub(super) pull_threshold: f32,
     /// Edge-mode accumulator. Overscroll mode uses [`ScrollGeom::pull_armed`].
@@ -518,7 +531,8 @@ impl ScrollGeom {
             pre_scroll_child: None,
             phase: crate::motion::ScrollPhase::Idle,
             axis,
-            content_min: 0.0,
+            content_min_x: 0.0,
+            content_min_y: 0.0,
             pull_mode: crate::motion::PullMode::Off,
             pull_threshold: 64.0,
             pull: 0.0,
@@ -832,11 +846,14 @@ impl Node {
         })
     }
 
-    pub(super) fn hidden_from_semantics(&self) -> bool {
+    pub(super) fn hidden_from_paint(&self) -> bool {
         self.layout_flags
-            .intersects(LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN)
+            .intersects(LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN | LayoutFlags::LIST_SPARE)
             || self.paint_flags.contains(PaintFlags::CULL_PAINT)
-            || self.behavior.as_ref().is_some_and(|b| b.semantics_hidden)
+    }
+
+    pub(super) fn hidden_from_semantics(&self) -> bool {
+        self.hidden_from_paint() || self.behavior.as_ref().is_some_and(|b| b.semantics_hidden)
     }
 
     pub(super) fn is_pointer(&self) -> bool {

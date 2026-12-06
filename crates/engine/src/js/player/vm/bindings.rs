@@ -1,6 +1,6 @@
-//! JavaScript argument decoding. Tree writes continue through player::mutation.
-use super::super::mutation::{self, Mutation};
+//! JavaScript argument decoding and scene admission.
 use super::*;
+use crate::tree::ops::{FocusNotice, Op};
 
 mod scene;
 
@@ -9,7 +9,6 @@ use rquickjs::{Array, Coerced, FromJs, function::Rest};
 
 pub(super) const POINTER_ENTER: i32 = 75;
 pub(super) const POINTER_LEAVE: i32 = 76;
-pub(super) const INPUT_UPDATE: i32 = 80;
 
 pub(super) fn pointer_alias(kind: i32) -> Option<i32> {
     match kind {
@@ -55,7 +54,6 @@ pub(super) const GESTURES: &[(&str, i32)] = &[
     ("onSecondaryClick", 14),
     ("onScroll", 15),
     ("onTextReplaced", 16),
-    ("inputUpdate", INPUT_UPDATE),
     ("onLink", 17),
     ("onLongPress", 18),
     ("onDoubleTap", 19),
@@ -125,8 +123,17 @@ pub(super) fn node_id<'js>(
     Ok(NodeId::from_raw(handle(ctx, args, index)?))
 }
 
-pub(super) fn apply(host: &Host, ctx: &Ctx<'_>, mutation: Mutation) -> rquickjs::Result<u64> {
-    mutation::mutate(host, mutation).map_err(|_| type_error(ctx, "invalid scene mutation"))
+pub(super) fn commit_read(host: &Host, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    host.commit_pending()
+        .map_err(|error| type_error(ctx, &error.to_string()))
+}
+
+pub(super) fn live_node(host: &Host, ctx: &Ctx<'_>, id: NodeId) -> rquickjs::Result<()> {
+    if dom::node::lookup_tag(host, id).is_some() {
+        Ok(())
+    } else {
+        Err(type_error(ctx, "node is not in this tree"))
+    }
 }
 
 type NativeCall =
@@ -156,6 +163,17 @@ pub(super) fn dispatch<'js>(
     dispatch_call(host, ctx, name, args, native)
 }
 
+pub(super) fn dispatch_node<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    name: &str,
+    node: NodeId,
+    args: &[Value<'js>],
+) -> rquickjs::Result<Value<'js>> {
+    super::super::frame::bump(&host.inner().marks.ffi_calls);
+    scene::scene_call(host, ctx, name, Some(node), args)
+}
+
 fn bind<'js>(
     ctx: &Ctx<'js>,
     object: &Object<'js>,
@@ -171,12 +189,10 @@ fn bind<'js>(
 }
 
 pub(super) fn install<'js>(host: &Host, ctx: &Ctx<'js>) -> rquickjs::Result<()> {
-    let bind_intrinsic = Function::prototype(ctx.clone()).get::<_, Function>("bind")?;
     let globals = ctx.globals();
     let string = globals.get::<_, Function>("String")?;
     {
         let mut refs = host.refs.borrow_mut();
-        refs.bind = Some(Persistent::save(ctx, bind_intrinsic));
         refs.string = Some(Persistent::save(ctx, string));
     }
     let weak = host.downgrade();
@@ -209,6 +225,99 @@ fn saved_function<'js>(ctx: &Ctx<'js>, args: &[Value<'js>], i: usize) -> rquickj
     }
     Ok(Persistent::save(ctx, value))
 }
+pub(super) fn set_route<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    node: &Value<'js>,
+    id: NodeId,
+    kind: i32,
+    value: &Value<'js>,
+) -> rquickjs::Result<()> {
+    set_route_raw(
+        host,
+        dom::raw::Context::from_ctx(ctx),
+        node.as_raw(),
+        id,
+        kind,
+        value.as_raw(),
+    )
+}
+
+pub(super) fn set_route_raw(
+    host: &Host,
+    context: dom::raw::Context<'_>,
+    node: rquickjs::qjs::JSValue,
+    id: NodeId,
+    kind: i32,
+    value: rquickjs::qjs::JSValue,
+) -> rquickjs::Result<()> {
+    let enabled = !context.is_nullish(value);
+    if enabled && !context.is_function(value) {
+        return Err(context.type_error("expected an event callback"));
+    }
+    if context.is_nullish(node) {
+        return if enabled {
+            Err(context.type_error("expected a live Node"))
+        } else {
+            Ok(())
+        };
+    }
+    let event = match kind {
+        POINTER_ENTER => 11,
+        POINTER_LEAVE => 12,
+        kind => kind,
+    };
+    if kind == 20 {
+        host.enqueue(Op::ZoomTarget { id, enabled });
+    }
+    let alternate_enabled = pointer_alias(event).is_some_and(|alias| {
+        let alternate = if kind == alias { event } else { alias };
+        has_route(host, id.to_raw(), alternate)
+    });
+    if !matches!(kind, 20 | 22)
+        && (enabled || !alternate_enabled)
+        && dom::node::lookup_tag(host, id).is_some()
+    {
+        host.enqueue(Op::EventListener(id, event as u32, enabled));
+    }
+    dom::node::replace_handler_raw(
+        host,
+        context,
+        node,
+        dom::node::HandlerId::Route(kind),
+        value,
+    );
+    let mut refs = host.refs.borrow_mut();
+    let mask = refs.routes.entry(id.to_raw()).or_default();
+    let bit = 1_u128 << kind;
+    let previous = *mask & bit != 0;
+    if enabled {
+        *mask |= bit;
+    } else {
+        *mask &= !bit;
+        if *mask == 0 {
+            refs.routes.remove(&id.to_raw());
+        }
+    }
+    if enabled != previous {
+        let count = &mut refs.routed_counts[(kind % 32) as usize];
+        if enabled {
+            *count += 1;
+        } else {
+            *count -= 1;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn has_route(host: &Host, id: u64, kind: i32) -> bool {
+    host.refs
+        .borrow()
+        .routes
+        .get(&id)
+        .is_some_and(|mask| mask & (1_u128 << kind) != 0)
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "JavaScript f64 values convert to the existing fixed-width callback record and f32 geometry"
@@ -229,95 +338,13 @@ fn native<'js>(
         return Err(type_error(ctx, name));
     }
     if let Some((_, kind)) = GESTURES.iter().find(|(n, _)| *n == name) {
-        let id = handle(ctx, args, 0)?;
+        let id = node_id(ctx, args, 0)?;
         let value = value(ctx, args, 1);
-        let event = match *kind {
-            POINTER_ENTER => 11,
-            POINTER_LEAVE => 12,
-            kind => kind,
-        };
-        let tracks_event = !matches!(*kind, 22 | INPUT_UPDATE);
-        if value.is_null() || value.is_undefined() {
-            if name == "onZoom" {
-                apply(
-                    host,
-                    ctx,
-                    Mutation::ZoomTarget {
-                        id: NodeId::from_raw(id),
-                        enabled: false,
-                    },
-                )?;
-            }
-            let also_listening = pointer_alias(event).is_some_and(|alias| {
-                let alternate = if *kind == alias { event } else { alias };
-                host.refs.borrow().callbacks.contains_key(&(id, alternate))
-            });
-            if tracks_event
-                && !also_listening
-                && host.inner().tree.borrow().has_node(NodeId::from_raw(id))
-            {
-                apply(
-                    host,
-                    ctx,
-                    Mutation::EventListener(NodeId::from_raw(id), event as u32, false),
-                )?;
-            }
-            let mut refs = host.refs.borrow_mut();
-            if refs.callbacks.remove(&(id, *kind)).is_some() {
-                refs.routed_counts[(*kind % 32) as usize] -= 1;
-            }
-            return Ok(undefined());
-        }
-        let callback = saved_function(ctx, args, 1)?;
-        if name == "onZoom" {
-            apply(
-                host,
-                ctx,
-                Mutation::ZoomTarget {
-                    id: NodeId::from_raw(id),
-                    enabled: true,
-                },
-            )?;
-        } else if tracks_event {
-            apply(
-                host,
-                ctx,
-                Mutation::EventListener(NodeId::from_raw(id), event as u32, true),
-            )?;
-        }
-        let mut refs = host.refs.borrow_mut();
-        if refs.callbacks.insert((id, *kind), callback).is_none() {
-            refs.routed_counts[(*kind % 32) as usize] += 1;
-        }
+        let node = dom::lookup(host, ctx, id)?;
+        set_route(host, ctx, &node, id, *kind, &value)?;
         return Ok(undefined());
     }
     match name {
-        "observeImage" => {
-            let node = node_id(ctx, args, 0)?;
-            let source = value(ctx, args, 1);
-            if source.is_null() || source.is_undefined() {
-                host.refs.borrow_mut().images.remove(&node);
-            } else {
-                let source = String::from_js(ctx, source)?;
-                let callback = saved_function(ctx, args, 2)?;
-                if !host.inner().tree.borrow().has_node(node) {
-                    return Err(type_error(ctx, "observeImage requires a live node"));
-                }
-                let generation = host.runtime.allocate_timer_id().ok_or_else(|| {
-                    rquickjs::Exception::throw_range(ctx, "image observer IDs exhausted")
-                })?;
-                let observation = crate::session::ImageObservation {
-                    node,
-                    source: source.into(),
-                    generation,
-                };
-                host.refs
-                    .borrow_mut()
-                    .images
-                    .insert(node, (observation, callback));
-                host.wants_frame.set(true);
-            }
-        }
         "prefetchImage" => {
             let source: Arc<str> = string(ctx, args, 0)?.into();
             if source.is_empty() {
@@ -353,12 +380,20 @@ fn native<'js>(
         "setRepaintBoundary" => {
             let id = node_id(ctx, args, 0)?;
             let enabled = boolean(ctx, args, 1)?;
-            apply(host, ctx, Mutation::RepaintBoundary { id, enabled })?;
+            live_node(host, ctx, id)?;
+            host.enqueue(Op::RepaintBoundary { id, enabled });
         }
         "setFocusable" => {
             let id = node_id(ctx, args, 0)?;
             let enabled = boolean(ctx, args, 1)?;
-            apply(host, ctx, Mutation::Focusable { id, enabled })?;
+            live_node(host, ctx, id)?;
+            dom::set_focusable(
+                host,
+                dom::raw::Context::from_ctx(ctx),
+                id,
+                enabled,
+                FocusNotice::Dispatch,
+            )?;
         }
         "setDragClaim" => {
             let id = node_id(ctx, args, 0)?;
@@ -374,15 +409,12 @@ fn native<'js>(
             } else {
                 scene::pointer_mask(ctx, Some(&string(ctx, args, 2)?))?
             };
-            apply(
-                host,
-                ctx,
-                Mutation::DragClaim {
-                    id,
-                    claim,
-                    pointers,
-                },
-            )?;
+            live_node(host, ctx, id)?;
+            host.enqueue(Op::DragClaim {
+                id,
+                claim,
+                pointers,
+            });
         }
         "onFrame" | "onLayout" | "onBackGesture" => {
             let key = match name {
@@ -434,25 +466,50 @@ fn native<'js>(
                 let key: String = item.get("key")?;
                 bindings.insert(key.to_ascii_lowercase(), item.get::<_, String>("action")?);
             }
-            let callback = saved_function(ctx, args, 2)?;
-            if !host.inner().tree.borrow().has_node(node) {
+            let callback = value(ctx, args, 2);
+            if !callback.is_function() {
+                return Err(type_error(ctx, "expected a keymap callback"));
+            }
+            let node_value = dom::lookup(host, ctx, node)?;
+            if node_value.is_null() || dom::node::lookup_tag(host, node).is_none() {
                 return Err(type_error(ctx, "unknown keymap node"));
             }
             let id = host
                 .runtime
                 .allocate_timer_id()
                 .ok_or_else(|| type_error(ctx, "keymap IDs exhausted"))?;
-            host.refs.borrow_mut().keymaps.push(Keymap {
-                id,
-                node,
-                bindings,
-                callback,
-            });
+            dom::node::replace_handler(
+                host,
+                ctx,
+                &node_value,
+                dom::node::HandlerId::Keymap(id),
+                &callback,
+            );
+            host.refs
+                .borrow_mut()
+                .keymaps
+                .push(Keymap { id, node, bindings });
             return (id as f64).into_js(ctx);
         }
         "unbindKeymap" => {
             let id = handle(ctx, args, 0)?;
-            host.refs.borrow_mut().keymaps.retain(|map| map.id != id);
+            let removed = {
+                let mut refs = host.refs.borrow_mut();
+                refs.keymaps
+                    .iter()
+                    .position(|map| map.id == id)
+                    .map(|index| refs.keymaps.remove(index))
+            };
+            if let Some(map) = removed {
+                let node = dom::lookup(host, ctx, map.node)?;
+                dom::node::replace_handler(
+                    host,
+                    ctx,
+                    &node,
+                    dom::node::HandlerId::Keymap(id),
+                    &undefined(),
+                );
+            }
         }
         "debugMemory" => {
             use rquickjs::qjs;
@@ -477,6 +534,7 @@ fn native<'js>(
         "debugProbe" => {
             let x = optional_num(ctx, args, 0)? as f32;
             let y = optional_num(ctx, args, 1)? as f32;
+            commit_read(host, ctx)?;
             let text = super::super::vm_entry!(None, {
                 Some(host.inner().tree.borrow().debug_probe(x, y))
             });
@@ -515,6 +573,9 @@ fn native<'js>(
             } else {
                 None
             };
+            if name != "debugLastPointer" {
+                commit_read(host, ctx)?;
+            }
             let text = super::super::vm_entry!(None, {
                 let mut tree = host.inner().tree.borrow_mut();
                 Some(match name {
@@ -542,11 +603,15 @@ fn native<'js>(
             } else {
                 0
             };
-            super::super::vm_entry!((), {
-                let mut tree = host.inner().tree.borrow_mut();
-                match name {
-                    "debugSetPointerTrace" => tree.set_pointer_trace(a, b),
-                    _ => tree.set_debug_owned(NodeId::from_raw(id), b),
+            host.enqueue(if name == "debugSetPointerTrace" {
+                Op::SetPointerTrace {
+                    enabled: a,
+                    suppress: b,
+                }
+            } else {
+                Op::SetDebugOwned {
+                    id: NodeId::from_raw(id),
+                    enabled: b,
                 }
             });
         }

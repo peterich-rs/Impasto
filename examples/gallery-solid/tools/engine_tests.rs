@@ -491,8 +491,11 @@ fn scrolled_watch_rows_stay_in_order() {
         return;
     };
     session.metrics(&phone());
-    let _first = pump_first(session.as_mut());
-    let mut shown = session.frame(session::FrameTime::at(16.0));
+    let mut shown = pump_first(session.as_mut());
+    let next = session.frame(session::FrameTime::at(16.0));
+    if next.layers.is_some() {
+        shown = next;
+    }
     for step in 0..6 {
         let next = session.frame(session::FrameTime::at(32.0 + f64::from(step) * 16.0));
         if next.layers.is_some() {

@@ -5,7 +5,7 @@ pub const IMPASTO_EXPORTS: &[&str] = &[
     "signal",
     "computed",
     "effect",
-    "batch",
+    "flush",
     "untracked",
     "cleanup",
     "resource",

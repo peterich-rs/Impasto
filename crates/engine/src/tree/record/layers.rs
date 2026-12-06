@@ -120,7 +120,8 @@ impl Tree {
             .contains(crate::tree::node::PaintFlags::CULL_PAINT)
             || node.layout_flags.intersects(
                 crate::tree::node::LayoutFlags::HIDDEN
-                    | crate::tree::node::LayoutFlags::INLINE_HIDDEN,
+                    | crate::tree::node::LayoutFlags::INLINE_HIDDEN
+                    | crate::tree::node::LayoutFlags::LIST_SPARE,
             )
             || node.alpha() == Some(0) && !transition_opacity
         {
@@ -651,6 +652,7 @@ impl Tree {
                     y: -scroll.1,
                 },
             );
+            self.retained_layers.scrolls.insert(node, layer);
             if let Some(links) = self.motion_layers.get_mut(&node) {
                 links.scroll = Some(layer);
             }

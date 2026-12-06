@@ -179,6 +179,11 @@ pub(super) fn on_frame(
     if let Some(schedule) = submission.schedule.as_mut() {
         schedule.ui_done_ns = mono_ns();
     }
+    super::idle_gc::note_frame_activity(
+        runtime,
+        Instant::now(),
+        again || compositor_epoch.is_some() || runtime.compositor_generation.is_some(),
+    );
     if let Some(generation) = prefetch_generation {
         note_prefetch(&submission);
         if prefetch_wait && !leave && !placements_changed && submission.reloads.is_empty() {

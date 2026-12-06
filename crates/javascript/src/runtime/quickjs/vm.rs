@@ -1,5 +1,4 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::{
@@ -8,8 +7,8 @@ use std::sync::{
 };
 use std::time::Instant;
 
-use rquickjs::object::Property;
-use rquickjs::{Context, Ctx, Function, Object, Persistent, Runtime, Value};
+use rquickjs::{Context, Ctx, Function, Persistent, Runtime, Value, qjs};
+use rustc_hash::FxHashMap;
 
 use crate::runtime::{JsGcResult, JsMemoryDetail, SamplerConfig, StackSample, thread_cpu_ms};
 
@@ -60,14 +59,14 @@ pub struct Vm {
     runtime: Option<Runtime>,
     memory_limit: usize,
     clamped_gc_threshold: Cell<usize>,
-    runtime_raw: Arc<AtomicPtr<rquickjs::qjs::JSRuntime>>,
+    runtime_raw: Arc<AtomicPtr<qjs::JSRuntime>>,
     active: Cell<bool>,
     execution: Rc<Execution>,
     opaque: Option<NonNull<VmOpaque>>,
     pub entry: Rc<Cell<(&'static str, u64)>>,
     pub error: RefCell<(String, String)>,
     pub rejections: Rc<RefCell<Vec<(Saved, Saved)>>>,
-    pub promises: RefCell<HashMap<u64, (Saved, Saved)>>,
+    pub promises: RefCell<FxHashMap<u64, (Saved, Saved)>>,
     pub rejection_overflows: Rc<Cell<usize>>,
     pub promise_peak: Cell<usize>,
     pub rejection_peak: Rc<Cell<usize>>,
@@ -167,20 +166,20 @@ impl Vm {
         runtime.set_gc_threshold(target);
     }
 
-    fn enforce_gc_threshold_raw(&self, rt: *mut rquickjs::qjs::JSRuntime) {
+    fn enforce_gc_threshold_raw(&self, rt: *mut qjs::JSRuntime) {
         if self.memory_limit == 0 {
             return;
         }
         // SAFETY: `rt` is the live JSRuntime owned exclusively by this thread.
-        let current = unsafe { rquickjs::qjs::JS_GetGCThreshold(rt) };
+        let current = unsafe { qjs::JS_GetGCThreshold(rt) };
         let current = usize::try_from(current).unwrap_or(usize::MAX);
         if let Some(target) =
             clamped_threshold_for_auto(current, self.memory_limit, self.clamped_gc_threshold.get())
-            && let Ok(raw_target) = rquickjs::qjs::size_t::try_from(target)
+            && let Ok(raw_target) = qjs::size_t::try_from(target)
         {
             self.clamped_gc_threshold.set(target);
             // SAFETY: `rt` is live on its owning thread and `raw_target` bounds automatic GC triggering.
-            unsafe { rquickjs::qjs::JS_SetGCThreshold(rt, raw_target) };
+            unsafe { qjs::JS_SetGCThreshold(rt, raw_target) };
         }
     }
 
@@ -227,7 +226,7 @@ impl Vm {
         let opaque = context
             .with(|ctx| {
                 // SAFETY: this runtime stays alive until `Vm::close` clears `runtime_raw`.
-                let rt = unsafe { rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+                let rt = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
                 runtime_raw.store(rt, Ordering::Relaxed);
                 VmOpaque::install(&ctx, Rc::clone(&execution))
             })
@@ -244,7 +243,7 @@ impl Vm {
             entry: Rc::new(Cell::new(("", 0))),
             error: RefCell::new((String::new(), String::new())),
             rejections: Rc::default(),
-            promises: RefCell::new(HashMap::new()),
+            promises: RefCell::new(FxHashMap::default()),
             rejection_overflows: Rc::default(),
             promise_peak: Cell::new(0),
             rejection_peak: Rc::default(),
@@ -260,14 +259,29 @@ impl Vm {
     }
 
     /// Allocate one promise and remember its resolve and reject functions.
+    #[expect(
+        unsafe_code,
+        reason = "sets the promise token property directly on the QuickJS promise value"
+    )]
     pub fn make_promise<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<(u64, Value<'js>)> {
         let token = crate::runtime::resources::next_id()
             .ok_or_else(|| rquickjs::Exception::throw_range(ctx, "request IDs exhausted"))?;
         let (promise, resolve, reject) = ctx.promise()?;
-        Object::from_value(promise.as_value().clone())?.prop(
-            "token",
-            Property::from(crate::runtime::resources::number(token)).enumerable(),
-        )?;
+        let promise = promise.into_value();
+        let cx = ctx.as_raw().as_ptr();
+        let token_val = crate::runtime::resources::number(token);
+        // SAFETY: `promise` is a live object on `cx`; `JS_SetPropertyStr` takes ownership of the number value.
+        let status = unsafe {
+            qjs::JS_SetPropertyStr(
+                cx,
+                promise.as_raw(),
+                c"token".as_ptr(),
+                qjs::JS_NewFloat64(token_val),
+            )
+        };
+        if status < 0 {
+            return Err(rquickjs::Error::Exception);
+        }
         let mut promises = self.promises.borrow_mut();
         promises.insert(
             token,
@@ -278,7 +292,7 @@ impl Vm {
         );
         self.promise_peak
             .set(self.promise_peak.get().max(promises.len()));
-        Ok((token, promise.into_value()))
+        Ok((token, promise))
     }
 
     /// Settle a token once. An unknown or already settled token is ignored.
@@ -298,9 +312,13 @@ impl Vm {
     }
 
     pub fn owns(&self, ctx: &Ctx<'_>) -> bool {
+        self.owns_raw(ctx.as_raw().as_ptr())
+    }
+
+    pub(super) fn owns_raw(&self, raw: *mut qjs::JSContext) -> bool {
         self.context
             .as_ref()
-            .is_some_and(|context| context.as_raw() == ctx.as_raw())
+            .is_some_and(|context| context.as_raw().as_ptr() == raw)
     }
 
     pub fn is_active(&self) -> bool {
@@ -312,8 +330,8 @@ impl Vm {
             self.with(|ctx| {
                 // SAFETY: the active context owns this live runtime under its existing lock.
                 unsafe {
-                    let runtime = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
-                    rquickjs::qjs::JS_IsJobPending(runtime)
+                    let runtime = qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+                    qjs::JS_IsJobPending(runtime)
                 }
             })
         } else {
@@ -339,7 +357,7 @@ impl Vm {
             let entry = Rc::clone(&self.entry);
             let sampler = self.sampler.clone();
             runtime.set_interrupt_handler(Some(Box::new(move || {
-                let abort = execution.should_abort();
+                let abort = execution.should_abort_exact();
                 if abort {
                     execution.interrupted.set(true);
                 } else if let Some(sampler) = &sampler {
@@ -397,8 +415,8 @@ impl Vm {
         if let Some(context) = &self.context {
             // SAFETY: the owning thread has exclusive access to the idle runtime.
             unsafe {
-                let runtime = rquickjs::qjs::JS_GetRuntime(context.as_raw().as_ptr());
-                rquickjs::qjs::JS_UpdateStackTop(runtime);
+                let runtime = qjs::JS_GetRuntime(context.as_raw().as_ptr());
+                qjs::JS_UpdateStackTop(runtime);
             }
             self.arm();
         }
@@ -449,7 +467,19 @@ impl Vm {
         reason = "the caller must hold the runtime lock through the guard"
     )]
     pub(crate) unsafe fn enter_callback(&self, ctx: &Ctx<'_>) -> Active<'_> {
-        assert!(self.owns(ctx), "native callback belongs to another runtime");
+        // SAFETY: the caller holds the runtime lock and Ctx supplies the live context.
+        unsafe { self.enter_raw_callback(ctx.as_raw().as_ptr()) }
+    }
+
+    /// # Safety
+    ///
+    /// The runtime must remain locked until the guard is dropped.
+    #[allow(unsafe_code, reason = "raw callback callers hold the runtime lock")]
+    pub(super) unsafe fn enter_raw_callback(&self, raw: *mut qjs::JSContext) -> Active<'_> {
+        assert!(
+            self.owns_raw(raw),
+            "native callback belongs to another runtime"
+        );
         Active {
             vm: self,
             previous: self.active.replace(true),
@@ -490,6 +520,7 @@ impl Vm {
             .saturating_add(limit)
             .min(self.execution.deadline.get());
         let previous_deadline = self.execution.deadline.replace(deadline);
+        self.execution.deadline_checks.set(0);
         Budget {
             vm: self,
             previous_entry,
@@ -608,7 +639,7 @@ impl Drop for Budget<'_> {
     fn drop(&mut self) {
         if let Some(context) = &self.vm.context {
             // SAFETY: `context` belongs to this thread and stays alive until `Vm::close`.
-            let rt = unsafe { rquickjs::qjs::JS_GetRuntime(context.as_raw().as_ptr()) };
+            let rt = unsafe { qjs::JS_GetRuntime(context.as_raw().as_ptr()) };
             if self.vm.is_active() {
                 self.vm.enforce_gc_threshold_raw(rt);
             } else {

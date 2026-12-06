@@ -140,9 +140,14 @@ pub unsafe trait Host: Copy + 'static {
     /// error to report.
     fn runaway(self);
     /// Whether a flush should stop before running the next computation.
+    #[inline]
     fn should_abort(self) -> bool {
         false
     }
+    /// Notifies the host that pending updates or effects need a [`flush`].
+    /// Called outside any borrow of the graph, at most once until [`flush`] starts.
+    #[inline]
+    fn schedule_flush(self) {}
 }
 
 /// A context frame set by a provider, and the frame it shadows.
@@ -274,15 +279,20 @@ pub struct Graph<H: Host> {
     updates: Option<Vec<u32>>,
     /// Solid's `Effects`.
     effects: Option<Vec<u32>>,
-    /// Unprocessed updates preserved when a flush is aborted mid-turn.
-    deferred_updates: Vec<(u32, u32)>,
-    /// Unprocessed effects preserved when a flush is aborted mid-turn.
-    deferred_effects: Vec<(u32, u32)>,
+    /// Queued memo updates waiting for the next [`flush`].
+    pending_updates: Vec<(u32, u32)>,
+    /// Queued effects waiting for the next [`flush`].
+    pending_effects: Vec<(u32, u32)>,
     /// Update work waiting for an ancestor to settle in the paint phase.
     paint_deferred: Vec<(u32, u32)>,
     paints: Vec<(u32, u32)>,
+    paint_nodes: u32,
     painting: bool,
     paint_blocked: bool,
+    /// Whether [`Host::schedule_flush`] was already notified for the current pending work.
+    flush_scheduled: bool,
+    /// Non-empty outer flushes completed since the last [`Graph::take_flush_count`].
+    flushes: u32,
     exec: u64,
     runs: u64,
     /// Monotonic per-run counter used to ignore superseded failure rollbacks.
@@ -308,12 +318,15 @@ impl<H: Host> Graph<H> {
             owner: NONE,
             updates: None,
             effects: None,
-            deferred_updates: Vec::new(),
-            deferred_effects: Vec::new(),
+            pending_updates: Vec::new(),
+            pending_effects: Vec::new(),
             paint_deferred: Vec::new(),
             paints: Vec::new(),
+            paint_nodes: 0,
             painting: false,
             paint_blocked: false,
+            flush_scheduled: false,
+            flushes: 0,
             exec: 0,
             runs: 0,
             run_seq: 0,
@@ -328,6 +341,9 @@ impl<H: Host> Graph<H> {
         reason = "node indices fit in the graph ID space"
     )]
     fn alloc(&mut self, kind: Kind) -> u32 {
+        if kind == Kind::Paint {
+            self.paint_nodes += 1;
+        }
         match self.free.pop() {
             Some(id) => {
                 let generation = self.nodes[id as usize].generation.wrapping_add(1).max(1);
@@ -355,8 +371,8 @@ impl<H: Host> Graph<H> {
         if self.updates.is_some()
             || self.effects.is_some()
             || self.painting
-            || !self.deferred_updates.is_empty()
-            || !self.deferred_effects.is_empty()
+            || !self.pending_updates.is_empty()
+            || !self.pending_effects.is_empty()
             || self.free.is_empty()
         {
             return;
@@ -732,13 +748,28 @@ impl<H: Host> Graph<H> {
         !self.paints.is_empty()
     }
 
-    /// Whether updates or effects remain deferred.
-    pub fn has_deferred(&self) -> bool {
-        self.has_deferred_updates() || !self.paint_deferred.is_empty()
+    /// Whether updates or effects are queued for the next [`flush`].
+    pub fn has_pending(&self) -> bool {
+        !self.pending_updates.is_empty() || !self.pending_effects.is_empty()
     }
 
-    fn has_deferred_updates(&self) -> bool {
-        !self.deferred_updates.is_empty() || !self.deferred_effects.is_empty()
+    /// Whether updates, effects, or paint-blocked work remain deferred.
+    pub fn has_deferred(&self) -> bool {
+        self.has_pending() || !self.paint_deferred.is_empty()
+    }
+
+    /// Returns and clears the count of non-empty outer flushes.
+    pub fn take_flush_count(&mut self) -> u32 {
+        std::mem::take(&mut self.flushes)
+    }
+
+    fn take_flush_trigger(&mut self) -> bool {
+        if self.updates.is_none() && self.has_pending() && !self.flush_scheduled {
+            self.flush_scheduled = true;
+            true
+        } else {
+            false
+        }
     }
 
     /// Whether the host is running deferred paint work.
@@ -752,10 +783,19 @@ impl<H: Host> Graph<H> {
     }
 
     fn queue_observer(&mut self, id: u32) {
-        match self.kind(id) {
-            Kind::Memo => self.queue_update(id),
-            Kind::Paint => self.paints.push((id, self.generation(id))),
-            _ => self.queue_effect(id),
+        if self.updates.is_some() {
+            match self.kind(id) {
+                Kind::Memo => self.queue_update(id),
+                Kind::Paint => self.paints.push((id, self.generation(id))),
+                _ => self.queue_effect(id),
+            }
+        } else {
+            let generation = self.generation(id);
+            match self.kind(id) {
+                Kind::Memo => self.pending_updates.push((id, generation)),
+                Kind::Paint => self.paints.push((id, generation)),
+                _ => self.pending_effects.push((id, generation)),
+            }
         }
     }
 
@@ -824,6 +864,9 @@ impl<H: Host> Graph<H> {
     /// borrow of the graph is live.
     fn release(&mut self, id: u32) -> Held<H> {
         let n = &mut self.nodes[id as usize];
+        if n.kind == Kind::Paint {
+            self.paint_nodes = self.paint_nodes.saturating_sub(1);
+        }
         let held = Held {
             value: std::mem::replace(&mut n.value, H::empty()),
             func: n.func.take(),
@@ -877,9 +920,12 @@ impl<H: Host> Graph<H> {
             n.kind = Kind::Free;
         }
         self.paints.clear();
-        self.deferred_updates.clear();
-        self.deferred_effects.clear();
+        self.paint_nodes = 0;
+        self.pending_updates.clear();
+        self.pending_effects.clear();
         self.paint_deferred.clear();
+        self.flush_scheduled = false;
+        self.flushes = 0;
         self.companions.clear();
     }
 
@@ -932,7 +978,7 @@ pub fn run_updates<H: Host, R>(h: H, init: bool, f: impl FnOnce() -> R) -> R {
         return f();
     };
     let r = f();
-    end_updates(h, wait);
+    end_updates(h, init, wait);
     r
 }
 
@@ -946,21 +992,43 @@ fn begin_updates<H: Host>(h: H, init: bool) -> Option<bool> {
     if graph.updates.is_some() {
         return None;
     }
-    if !init {
+    if init {
+        let wait = if graph.effects.is_some() {
+            true
+        } else {
+            graph.effects = Some(Vec::new());
+            false
+        };
+        graph.exec += 1;
+        return Some(wait);
+    }
+    graph.flush_scheduled = false;
+    if graph.pending_updates.is_empty() {
+        graph.updates = Some(Vec::new());
+    } else {
         let mut updates = Vec::new();
-        for (id, generation) in std::mem::take(&mut graph.deferred_updates) {
-            if graph.live(id, generation, u32::MAX) {
+        for (id, generation) in std::mem::take(&mut graph.pending_updates) {
+            if graph.live(id, generation, u32::MAX) && !graph.disposed(id) {
                 updates.push(id);
             }
         }
         graph.updates = Some(updates);
     }
-    let wait = if graph.effects.is_some() {
+    let wait = if let Some(mut existing) = graph.effects.take() {
+        for (id, generation) in std::mem::take(&mut graph.pending_effects) {
+            if graph.live(id, generation, u32::MAX) && !graph.disposed(id) {
+                existing.push(id);
+            }
+        }
+        graph.effects = Some(existing);
         true
+    } else if graph.pending_effects.is_empty() {
+        graph.effects = Some(Vec::new());
+        false
     } else {
         let mut effects = Vec::new();
-        for (id, generation) in std::mem::take(&mut graph.deferred_effects) {
-            if graph.live(id, generation, u32::MAX) {
+        for (id, generation) in std::mem::take(&mut graph.pending_effects) {
+            if graph.live(id, generation, u32::MAX) && !graph.disposed(id) {
                 effects.push(id);
             }
         }
@@ -973,8 +1041,8 @@ fn begin_updates<H: Host>(h: H, init: bool) -> Option<bool> {
 
 /// The end of a [`run_updates`] round.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
-fn end_updates<H: Host>(h: H, wait: bool) {
-    complete_updates(h, wait);
+fn end_updates<H: Host>(h: H, init: bool, wait: bool) {
+    complete_updates(h, init, wait);
     if !wait {
         // The round ended: the runaway count starts over. The JS host also
         // resets it when a call returns; Rust components make no such call.
@@ -986,7 +1054,15 @@ fn end_updates<H: Host>(h: H, wait: bool) {
 /// end runs the effects that round queued, and so on: here that recursion
 /// is a loop (the same order), so an effect that keeps changing what it
 /// reads ends in the runaway error, not in a stack overflow.
-fn complete_updates<H: Host>(h: H, wait: bool) {
+fn complete_updates<H: Host>(h: H, init: bool, wait: bool) {
+    if !wait && !init {
+        let graph = g(h);
+        let has_work = graph.updates.as_ref().is_some_and(|u| !u.is_empty())
+            || graph.effects.as_ref().is_some_and(|e| !e.is_empty());
+        if has_work {
+            graph.flushes = graph.flushes.saturating_add(1);
+        }
+    }
     run_queued_updates(h);
     if wait {
         return;
@@ -1003,7 +1079,7 @@ fn complete_updates<H: Host>(h: H, wait: bool) {
                     && n.kind != Kind::Free
                     && !n.disposed
                 {
-                    graph.deferred_effects.push((e, n.generation));
+                    graph.pending_effects.push((e, n.generation));
                 }
             }
             break;
@@ -1024,7 +1100,7 @@ fn complete_updates<H: Host>(h: H, wait: bool) {
                         && n.kind != Kind::Free
                         && !n.disposed
                     {
-                        graph.deferred_effects.push((e, n.generation));
+                        graph.pending_effects.push((e, n.generation));
                     }
                 }
             }
@@ -1059,7 +1135,7 @@ fn run_queued_updates<H: Host>(h: H) {
                 && n.kind != Kind::Free
                 && !n.disposed
             {
-                graph.deferred_updates.push((id, n.generation));
+                graph.pending_updates.push((id, n.generation));
             }
         }
     }
@@ -1085,10 +1161,14 @@ fn run_effects<H: Host>(h: H, effects: &[u32]) {
             && n.kind != Kind::Free
             && !n.disposed
         {
-            graph.deferred_effects.push((e, n.generation));
+            graph.pending_effects.push((e, n.generation));
         }
     };
+    let mut has_user = false;
     for user in [false, true] {
+        if user && !has_user {
+            break;
+        }
         for (idx, &e) in effects.iter().enumerate() {
             if h.should_abort() {
                 let graph = g(h);
@@ -1119,6 +1199,9 @@ fn run_effects<H: Host>(h: H, effects: &[u32]) {
                 return;
             }
             let kind = g(h).nodes[e as usize].kind;
+            if kind == Kind::UserEffect {
+                has_user = true;
+            }
             if (kind == Kind::UserEffect) == user && count_run(h) {
                 run_top(h, e);
             }
@@ -1164,29 +1247,69 @@ fn run_top<H: Host>(h: H, id: u32) {
     }
     let (state, generation) = (node.state, node.generation);
     let exec = graph.exec;
-    // Owners needing an update run outermost first, then the node itself.
-    // A dirty paint owner may dispose the node when the host runs paints.
     let mut ancestors = Vec::new();
-    let mut collect = state == STALE;
-    let mut at = graph.owner_of(id);
-    while is_node(at) {
-        let n = &graph.nodes[at as usize];
-        if n.state != CLEAN && n.kind == Kind::Paint && !n.disposed {
-            let allow_pending_memo =
-                node.kind == Kind::Memo && n.state == PENDING && paint_depends_on(graph, at, id);
-            if !allow_pending_memo {
-                graph.paint_deferred.push((id, generation));
-                return;
+    if graph.paint_nodes == 0 {
+        if state == PENDING {
+            look_upstream(h, id, NONE);
+            let rerun = {
+                let graph = g(h);
+                !graph.left(id, generation) && {
+                    let n = &graph.nodes[id as usize];
+                    !n.disposed && n.state == STALE
+                }
+            };
+            if rerun {
+                run_top(h, id);
             }
+            return;
         }
-        collect &= n.updated_at.is_none_or(|t| t < exec);
-        if collect && n.state != CLEAN && n.is_computation() && !n.disposed {
-            ancestors.push((at, n.generation));
+        let mut at = graph.owner_of(id);
+        while is_node(at) {
+            let n = &graph.nodes[at as usize];
+            if n.updated_at.is_some_and(|t| t >= exec) {
+                break;
+            }
+            if n.state != CLEAN && n.is_computation() && !n.disposed {
+                ancestors.push((at, n.generation));
+            }
+            at = graph.owner_of(at);
         }
-        at = graph.owner_of(at);
-    }
-    if state == PENDING {
-        return look_upstream(h, id, NONE);
+    } else {
+        // Owners needing an update run outermost first, then the node itself.
+        // A dirty paint owner may dispose the node when the host runs paints.
+        let mut collect = state == STALE;
+        let mut at = graph.owner_of(id);
+        while is_node(at) {
+            let n = &graph.nodes[at as usize];
+            if n.state != CLEAN && n.kind == Kind::Paint && !n.disposed {
+                let allow_pending_memo = node.kind == Kind::Memo
+                    && n.state == PENDING
+                    && paint_depends_on(graph, at, id);
+                if !allow_pending_memo {
+                    graph.paint_deferred.push((id, generation));
+                    return;
+                }
+            }
+            collect &= n.updated_at.is_none_or(|t| t < exec);
+            if collect && n.state != CLEAN && n.is_computation() && !n.disposed {
+                ancestors.push((at, n.generation));
+            }
+            at = graph.owner_of(at);
+        }
+        if state == PENDING {
+            look_upstream(h, id, NONE);
+            let rerun = {
+                let graph = g(h);
+                !graph.left(id, generation) && {
+                    let n = &graph.nodes[id as usize];
+                    !n.disposed && n.state == STALE
+                }
+            };
+            if rerun {
+                run_top(h, id);
+            }
+            return;
+        }
     }
     for (node, generation) in ancestors
         .into_iter()
@@ -1201,9 +1324,17 @@ fn run_top<H: Host>(h: H, id: u32) {
         if n.state == STALE {
             update_computation(h, node);
         } else if n.state == PENDING {
-            let updates = g(h).updates.take();
-            run_updates(h, false, || look_upstream(h, node, id));
-            g(h).updates = updates;
+            look_upstream(h, node, id);
+            let rerun = {
+                let graph = g(h);
+                !graph.left(node, generation) && {
+                    let n = &graph.nodes[node as usize];
+                    !n.disposed && n.state == STALE
+                }
+            };
+            if rerun {
+                update_computation(h, node);
+            }
         }
     }
 }
@@ -1232,7 +1363,21 @@ fn look_upstream<H: Host>(h: H, id: u32, ignore: u32) {
                 run_top(h, source);
             }
         } else if s.state == PENDING {
+            let source_gen = s.generation;
             look_upstream(h, source, ignore);
+            let should_run = {
+                let graph = g(h);
+                !graph.left(source, source_gen) && {
+                    let s = &graph.nodes[source as usize];
+                    s.state == STALE
+                        && !s.disposed
+                        && source != ignore
+                        && s.updated_at.is_none_or(|t| t < graph.exec)
+                }
+            };
+            if should_run {
+                run_top(h, source);
+            }
         }
     }
 }
@@ -1385,8 +1530,13 @@ pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
     if !observed || g(h).left(id, generation) {
         return;
     }
-    run_updates(h, false, || {
+    let notify = {
         let graph = g(h);
+        // Advance exec when writing outside a round or writing a signal so lazy
+        // memo reads before flush() see `updated_at < exec` in `look_upstream`.
+        if graph.updates.is_none() || graph.nodes[id as usize].kind == Kind::Signal {
+            graph.exec += 1;
+        }
         let mut i = 0;
         while i < graph.nodes[id as usize].observers.len() {
             let o = graph.nodes[id as usize].observers[i].0;
@@ -1402,7 +1552,11 @@ pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
             }
             graph.nodes[o as usize].state = STALE;
         }
-    });
+        graph.take_flush_trigger()
+    };
+    if notify {
+        h.schedule_flush();
+    }
 }
 
 /// Solid's `readSignal`: brings a memo up to date, tracks, and returns
@@ -1410,14 +1564,24 @@ pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
 pub fn read<H: Host>(h: H, id: u32) -> H::Value {
     let n = &g(h).nodes[id as usize];
     if n.kind == Kind::Memo && !n.disposed && (n.state != CLEAN || n.failed) {
-        let (generation, stale) = (n.generation, n.state == STALE || n.failed);
+        let (generation, state, failed) = (n.generation, n.state, n.failed);
         let last = h.dup(&n.value);
-        if stale {
+        if state == STALE {
             update_computation(h, id);
-        } else {
-            let updates = g(h).updates.take();
-            run_updates(h, false, || look_upstream(h, id, NONE));
-            g(h).updates = updates;
+        } else if state == PENDING {
+            look_upstream(h, id, NONE);
+            let should_run = {
+                let graph = g(h);
+                !graph.left(id, generation) && {
+                    let n = &graph.nodes[id as usize];
+                    !n.disposed && (n.state == STALE || (failed && n.failed))
+                }
+            };
+            if should_run {
+                update_computation(h, id);
+            }
+        } else if failed {
+            update_computation(h, id);
         }
         // Bringing it up to date let the memo go (what it read disposed its
         // owner, as a list lets a cell's content go) and freed its slot,
@@ -1551,8 +1715,8 @@ pub fn memo<H: Host>(
 }
 
 /// Makes an effect of `func` under the current owner. A render effect runs
-/// at once (inside a round too); a user effect after the render effects of
-/// the round, or now outside one.
+/// at once (inside a round too); a user effect waits for the round to end
+/// or is queued for the next [`flush`].
 pub fn effect<H: Host>(h: H, kind: Kind, func: H::Func, value: H::Value) -> u32 {
     debug_assert!(matches!(kind, Kind::Effect | Kind::UserEffect));
     let graph = g(h);
@@ -1560,8 +1724,21 @@ pub fn effect<H: Host>(h: H, kind: Kind, func: H::Func, value: H::Value) -> u32 
     let id = graph.computation(kind, func, value);
     if gone {
         dispose(h, id);
-    } else if kind == Kind::UserEffect && graph.effects.is_some() {
-        graph.queue_effect(id);
+    } else if kind == Kind::UserEffect {
+        let notify = {
+            let graph = g(h);
+            if graph.effects.is_some() {
+                graph.queue_effect(id);
+                false
+            } else {
+                let generation = graph.generation(id);
+                graph.pending_effects.push((id, generation));
+                graph.take_flush_trigger()
+            }
+        };
+        if notify {
+            h.schedule_flush();
+        }
     } else {
         update_computation(h, id);
     }
@@ -1632,35 +1809,52 @@ pub fn run_paints<H: Host>(h: H) {
             update_computation(h, id);
         }
     }
-    let graph = g(h);
-    for (id, generation) in std::mem::take(&mut graph.paint_deferred) {
-        if graph.left(id, generation) || graph.nodes[id as usize].disposed {
-            continue;
-        }
-        let mut owner = graph.owner_of(id);
-        while is_node(owner) {
-            let n = &graph.nodes[owner as usize];
-            if n.kind == Kind::Paint && n.state != CLEAN && !n.disposed {
-                break;
+    let notify = {
+        let graph = g(h);
+        for (id, generation) in std::mem::take(&mut graph.paint_deferred) {
+            if graph.left(id, generation) || graph.nodes[id as usize].disposed {
+                continue;
             }
-            owner = graph.owner_of(owner);
+            let mut owner = graph.owner_of(id);
+            while is_node(owner) {
+                let n = &graph.nodes[owner as usize];
+                if n.kind == Kind::Paint && n.state != CLEAN && !n.disposed {
+                    break;
+                }
+                owner = graph.owner_of(owner);
+            }
+            let queue = if is_node(owner) {
+                &mut graph.paint_deferred
+            } else if graph.kind(id) == Kind::Memo {
+                &mut graph.pending_updates
+            } else {
+                &mut graph.pending_effects
+            };
+            queue.push((id, generation));
         }
-        let queue = if is_node(owner) {
-            &mut graph.paint_deferred
-        } else if graph.kind(id) == Kind::Memo {
-            &mut graph.deferred_updates
-        } else {
-            &mut graph.deferred_effects
-        };
-        queue.push((id, generation));
+        graph.take_flush_trigger()
+    };
+    if notify {
+        h.schedule_flush();
     }
 }
 
-/// Drains updates and effects that are ready to resume.
-pub fn flush_deferred<H: Host>(h: H) {
-    if g(h).has_deferred_updates() {
-        run_updates(h, false, || {});
+/// Drains pending memo updates and effects synchronously.
+pub fn flush<H: Host>(h: H) {
+    let graph = g(h);
+    if graph.updates.is_some() {
+        return;
     }
+    if !graph.has_pending() {
+        graph.flush_scheduled = false;
+        return;
+    }
+    run_updates(h, false, || {});
+}
+
+/// Runs `f` with writes auto-batched, then drains pending updates and effects synchronously.
+pub fn flush_with<H: Host, R>(h: H, f: impl FnOnce() -> R) -> R {
+    run_updates(h, false, f)
 }
 
 /// Runs `f` with no listener (untracked).
@@ -1682,11 +1876,6 @@ fn enter_listener<H: Host>(h: H, listener: u32) -> SavedOwner {
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 fn leave_listener<H: Host>(h: H, saved: SavedOwner) {
     g(h).leave_listener(saved)
-}
-
-/// Runs `f` as one batch: its writes apply together at the end.
-pub fn batch<H: Host, R>(h: H, f: impl FnOnce() -> R) -> R {
-    run_updates(h, false, f)
 }
 
 /// Runs `f` under owner `owner` with no listener, as a root runs (what `f`
@@ -1763,6 +1952,12 @@ pub fn dispose_with<H: Host>(h: H, root: u32, owner: u32) {
 /// Disposes owner `id`, untracked.
 pub fn dispose_owner<H: Host>(h: H, id: u32) {
     untracked(h, || dispose(h, id));
+}
+
+/// Whether handle `(id, generation)` names a live, undisposed owner.
+pub fn is_owner_live<H: Host>(h: H, id: u32, generation: u32) -> bool {
+    let graph = g(h);
+    graph.is_live_owner(id) && graph.live(id, generation, u32::MAX)
 }
 
 #[cfg(test)]

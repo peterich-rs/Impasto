@@ -17,8 +17,12 @@ mod layout;
 mod layout_store;
 pub mod list;
 mod node;
+mod node_ids;
+pub(crate) use node_ids::NodeIds;
+#[cfg(feature = "js")]
+pub(crate) mod ops;
 pub(crate) mod picture_id;
-mod platform_view;
+pub(crate) mod platform_view;
 mod record;
 mod repaint;
 mod scroll;
@@ -30,6 +34,7 @@ mod style;
 mod style_presets;
 pub use self::style::{InsetMode, StateStyle, StyleDebug};
 mod text;
+pub(crate) mod topology;
 
 pub use crate::geometry::{NodeId, Rect};
 pub use crate::style::PointerEvents;
@@ -112,7 +117,11 @@ use crate::text::Shaper;
 /// context stays on the UI thread, and so does the tree.
 pub struct Tree {
     slots: Vec<Slot>,
-    free: Vec<u32>,
+    #[cfg(feature = "js")]
+    inline_objects: HashMap<NodeId, (crate::text::InlineAlign, Option<Arc<str>>)>,
+    #[cfg(feature = "js")]
+    pub(crate) drivers: list::DriverSet,
+    ids: std::rc::Rc<NodeIds>,
     taffy: LayoutStore,
     shaper: Box<dyn Shaper>,
     /// [`Shaper::begin_frame`] stays open until [`Tree::record_layers`] closes it.
@@ -139,6 +148,7 @@ pub struct Tree {
     scroll_threshold_epoch: Option<(u64, u64)>,
     scroll_thresholds: std::collections::BTreeMap<u32, scroll_rules::ThresholdState>,
     motion_layers: HashMap<NodeId, compositor_motion::MotionLayers>,
+    list_child_order: rustc_hash::FxHashMap<NodeId, Vec<NodeId>>,
     list_compositor_windows: HashMap<NodeId, Option<compositor_motion::ListCompositorWindow>>,
     /// Motions that finished since the last [`Tree::take_motion_ends`].
     motion_ends: Vec<(crate::scene::CompositorTrackId, NodeId, AnimProp)>,
@@ -254,6 +264,7 @@ pub struct Tree {
     cursor_sent: crate::style::Cursor,
     style_nodes: HashMap<u32, style::NodeStyle>,
     style_queue: Vec<NodeId>,
+    positional_parents: Vec<NodeId>,
     style_applying: bool,
     class_env: ::style::tailwind::ClassEnvironment,
     style_theme_rev: u64,
@@ -339,7 +350,6 @@ mod slot_tests {
         let index = text.index;
         tree.slots[index as usize].generation = MAX_GENERATION;
         tree.retire(index);
-        assert!(tree.free.is_empty());
         let next = tree.text("Yo", 16.0, [0, 0, 0, 255])?;
         assert_ne!(next.index, index);
         Ok(())
