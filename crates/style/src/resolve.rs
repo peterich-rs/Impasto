@@ -62,6 +62,7 @@ impl ResolvedClassStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ResolvedKey {
     class_ptr: usize,
+    preset_ptr: usize,
     preset_tag: u8,
     theme_rev: u64,
     width: Option<u32>,
@@ -90,6 +91,7 @@ impl ResolvedKey {
         } = cx.classes;
         Self {
             class_ptr: Rc::as_ptr(list) as usize,
+            preset_ptr: Rc::as_ptr(input.preset) as usize,
             preset_tag: input.preset_tag,
             theme_rev: input.theme_rev,
             width: has(deps::WIDTH).then(|| window.width.0.to_bits()),
@@ -114,10 +116,17 @@ impl ResolvedKey {
     }
 }
 
-/// A bounded, per-tree cache. A live class allocation owns every pointer key.
+#[derive(Debug)]
+struct CachedStyle {
+    _classes: Rc<ClassList>,
+    _preset: Rc<taffy::Style>,
+    value: Rc<ResolvedClassStyle>,
+}
+
+/// A bounded, per-tree cache. Each entry holds the allocations used by its pointer key.
 #[derive(Debug, Default)]
 pub struct ResolvedStyleCache {
-    entries: FxHashMap<ResolvedKey, (Rc<ClassList>, Rc<ResolvedClassStyle>)>,
+    entries: FxHashMap<ResolvedKey, CachedStyle>,
 }
 
 impl ResolvedStyleCache {
@@ -139,8 +148,8 @@ impl ResolvedStyleCache {
             .classes
             .filter(|list| cacheable && list.deps() & (deps::GROUP | deps::DATA | deps::CH) == 0);
         let key = entry.map(|list| ResolvedKey::new(list, &input, cx));
-        if let Some((_, value)) = key.and_then(|key| self.entries.get(&key)) {
-            return Rc::clone(value);
+        if let Some(cached) = key.and_then(|key| self.entries.get(&key)) {
+            return Rc::clone(&cached.value);
         }
 
         let (style, props) = resolve(&input, cx);
@@ -163,8 +172,14 @@ impl ResolvedStyleCache {
             if self.entries.len() >= 4096 {
                 self.entries.clear();
             }
-            self.entries
-                .insert(key, (Rc::clone(list), Rc::clone(&result)));
+            self.entries.insert(
+                key,
+                CachedStyle {
+                    _classes: Rc::clone(list),
+                    _preset: Rc::clone(input.preset),
+                    value: Rc::clone(&result),
+                },
+            );
         }
         result
     }
@@ -176,18 +191,26 @@ fn resolve(input: &ResolveInput<'_>, cx: &ResolveContext<'_>) -> (Style, ClassPr
         ..Style::default()
     };
     let mut props = ClassProps::default();
-    let mut inline_style = Style::default();
-    for patch in input.patches {
-        patch.apply(&mut inline_style);
-    }
+    let inline = if input.patches.is_empty() {
+        None
+    } else {
+        let mut inline_style = Style::default();
+        for patch in input.patches {
+            patch.apply(&mut inline_style);
+        }
+        inline_style.text.color
+    };
     let color = CurrentColor {
         inherited: cx.inherited_color,
-        inline: inline_style.text.color,
+        inline,
     };
-    let current = input.classes.map_or_else(
-        || color.inline.or(color.inherited).unwrap_or(Color::BLACK),
-        |classes| classes.current_color(&cx.classes, cx.data, color),
-    );
+    let current = input
+        .classes
+        .filter(|classes| !input.patches.is_empty() || classes.deps() & deps::CURRENT_COLOR != 0)
+        .map_or_else(
+            || color.inline.or(color.inherited).unwrap_or(Color::BLACK),
+            |classes| classes.current_color(&cx.classes, cx.data, color),
+        );
     if let Some(space) = input.spacing {
         space.apply(&mut style, false, cx.classes.rtl);
     }

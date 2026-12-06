@@ -381,6 +381,7 @@ impl Condition {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Rule {
     cond: Condition,
+    conditional: bool,
     decls: Rc<[Decl]>,
     /// Variant order: plain utilities first, then by Tailwind's order.
     rank: Rank,
@@ -388,6 +389,12 @@ pub(crate) struct Rule {
     important: bool,
     /// Names theme tokens ([`deps::THEME`]).
     theme: bool,
+}
+
+impl Rule {
+    fn matches(&self, cx: &Context<'_>, data: Data<'_>) -> bool {
+        !self.conditional || self.cond.matches(cx, data)
+    }
 }
 
 /// One variant's place in Tailwind's variant order (Tailwind sorts the
@@ -434,13 +441,25 @@ const BREAKPOINT_UNITS: [&str; 4] = ["", "pt", "px", "rem"];
 /// highest, and a rule with one more variant comes later. Plain
 /// utilities have none and come first.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Rank(Vec<Key>);
+pub(crate) struct Rank {
+    first: Option<Key>,
+    rest: Vec<Key>,
+}
 
 impl Rank {
     /// Adds `key`, keeping the keys highest first.
     pub(crate) fn add(&mut self, key: Key) {
-        if let Err(i) = self.0.binary_search_by(|k| key.cmp(k)) {
-            self.0.insert(i, key);
+        let Some(first) = &mut self.first else {
+            self.first = Some(key);
+            return;
+        };
+        let key = match key.cmp(first) {
+            std::cmp::Ordering::Greater => std::mem::replace(first, key),
+            std::cmp::Ordering::Equal => return,
+            std::cmp::Ordering::Less => key,
+        };
+        if let Err(i) = self.rest.binary_search_by(|k| key.cmp(k)) {
+            self.rest.insert(i, key);
         }
     }
 
@@ -457,7 +476,10 @@ impl Rank {
 
 impl From<Key> for Rank {
     fn from(key: Key) -> Self {
-        Rank(vec![key])
+        Self {
+            first: Some(key),
+            rest: Vec::new(),
+        }
     }
 }
 
@@ -759,7 +781,7 @@ impl ClassList {
         }
         if self.flags & rule_flags::DEFAULTS != 0 {
             for rule in &self.rules {
-                if rule.cond.pseudo() || !rule.cond.matches(cx, data) {
+                if rule.cond.pseudo() || !rule.matches(cx, data) {
                     continue;
                 }
                 for decl in rule.decls.iter() {
@@ -780,7 +802,7 @@ impl ClassList {
         let mut state_background = false;
         let mut state_image = false;
         for rule in &self.rules {
-            if rule.cond.pseudo() || !rule.cond.matches(cx, data) {
+            if rule.cond.pseudo() || !rule.matches(cx, data) {
                 continue;
             }
             important |= rule.important;
@@ -817,7 +839,7 @@ impl ClassList {
         if self.flags & rule_flags::PSEUDO != 0 {
             // `placeholder:` and `selection:` rules only carry a color.
             for rule in self.rules.iter().filter(|r| r.cond.pseudo()) {
-                if !rule.cond.matches(cx, data) {
+                if !rule.matches(cx, data) {
                     continue;
                 }
                 if let Some(c) = rule.cond.pseudo_color(&rule.decls) {
@@ -854,7 +876,7 @@ impl ClassList {
                 .iter()
                 .filter(|r| r.important && !r.cond.pseudo())
             {
-                if rule.cond.matches(cx, data) {
+                if rule.matches(cx, data) {
                     for decl in rule.decls.iter() {
                         decl.apply(
                             cx.env.dark,
@@ -907,7 +929,7 @@ impl ClassList {
     fn text_colors(&self, cx: &Context<'_>, data: Data<'_>) -> [Option<Color>; 2] {
         let mut out = [None; 2];
         for rule in &self.rules {
-            if rule.cond.pseudo() || !rule.cond.matches(cx, data) {
+            if rule.cond.pseudo() || !rule.matches(cx, data) {
                 continue;
             }
             for decl in rule.decls.iter() {
@@ -920,8 +942,10 @@ impl ClassList {
     }
 
     fn add(&mut self, rule: Rule) {
-        let rule = normalized(rule);
-        self.deps |= rule.cond.deps();
+        let mut rule = normalized(rule);
+        let conditions = rule.cond.deps();
+        rule.conditional = conditions != 0;
+        self.deps |= conditions;
         self.state_mask |= rule.cond.states | rule.cond.not_states;
         self.tracked |= rule.cond.states & !(state::DISABLED | state::ACCESSIBILITY);
         if rule.cond.states & state::FOCUS_WITHIN != 0 {
@@ -1009,7 +1033,8 @@ impl TokenCache {
 #[derive(Debug, Default)]
 pub struct Tailwind {
     theme: Theme,
-    cache: FxHashMap<Box<str>, Rc<ClassList>>,
+    cache: FxHashMap<Arc<str>, Rc<ClassList>>,
+    recent: Option<(Arc<str>, Rc<ClassList>)>,
     token_cache: TokenCache,
 }
 
@@ -1034,6 +1059,7 @@ impl Tailwind {
         theme.share_tokens(&self.theme);
         self.theme = theme;
         self.cache.clear();
+        self.recent = None;
         self.token_cache.entries.clear();
     }
 
@@ -1056,6 +1082,7 @@ impl Tailwind {
             self.token_cache.entries.clear();
             u16::MAX
         };
+        self.recent = None;
         self.theme.replace_tokens(Arc::new(tokens));
         Some(changed)
     }
@@ -1073,9 +1100,36 @@ impl Tailwind {
     /// Like [`Tailwind::classes`], and whether `classes` was parsed just
     /// now (to report its unknown classes once).
     pub fn get(&mut self, classes: &str) -> (Rc<ClassList>, bool) {
-        if let Some(c) = self.cache.get(classes) {
-            return (Rc::clone(c), false);
+        if let Some((source, list)) = &self.recent
+            && source.as_ref() == classes
+        {
+            return (Rc::clone(list), false);
         }
+        if let Some((source, list)) = self.cache.get_key_value(classes) {
+            self.recent = Some((Arc::clone(source), Rc::clone(list)));
+            return (Rc::clone(list), false);
+        }
+        let (source, parsed) = self.parse_and_cache(classes);
+        self.recent = Some((source, Rc::clone(&parsed)));
+        (parsed, true)
+    }
+
+    /// Returns the interned source together with its parsed classes.
+    pub fn shared_classes(&mut self, classes: &str) -> (Arc<str>, Rc<ClassList>) {
+        if let Some(recent) = &self.recent
+            && recent.0.as_ref() == classes
+        {
+            return recent.clone();
+        }
+        let shared = match self.cache.get_key_value(classes) {
+            Some((source, list)) => (Arc::clone(source), Rc::clone(list)),
+            None => self.parse_and_cache(classes),
+        };
+        self.recent = Some(shared.clone());
+        shared
+    }
+
+    fn parse_and_cache(&mut self, classes: &str) -> (Arc<str>, Rc<ClassList>) {
         let parsed = Rc::new(parse_with_cache(
             &self.theme,
             classes,
@@ -1086,8 +1140,9 @@ impl Tailwind {
         if self.cache.len() >= 4096 {
             self.cache.clear();
         }
-        self.cache.insert(classes.into(), Rc::clone(&parsed));
-        (parsed, true)
+        let source: Arc<str> = Arc::from(classes);
+        self.cache.insert(Arc::clone(&source), Rc::clone(&parsed));
+        (source, parsed)
     }
 }
 
@@ -1247,6 +1302,7 @@ fn parse_token(theme: &Theme, token: &str) -> Option<Token> {
     }
     Some(Token::Rule(Rule {
         cond,
+        conditional: false,
         decls: Rc::from(decls),
         rank,
         important,
@@ -1308,6 +1364,7 @@ fn themed(
     };
     let rule = |cond: Condition, decls: Vec<Decl>| Rule {
         cond,
+        conditional: false,
         decls: Rc::from(decls),
         rank: rank.clone(),
         important,
@@ -1527,7 +1584,7 @@ fn variant(theme: &Theme, v: &str, cond: &mut Condition) -> Option<Key> {
                     }
                     let mut group = Rank::default();
                     group.add_group(&Key::data(data), name);
-                    return group.0.pop();
+                    return group.first;
                 }
                 let (bit, inner) = match s {
                     "hover" => (HOVERED, rank::HOVER),
@@ -1554,7 +1611,7 @@ fn variant(theme: &Theme, v: &str, cond: &mut Condition) -> Option<Key> {
                 entry.1 |= bit;
                 let mut group = Rank::default();
                 group.add_group(&inner, name);
-                return group.0.pop();
+                return group.first;
             }
             if let Some(name) = v.strip_prefix('@') {
                 let (max, name) = match name.strip_prefix("max-") {

@@ -262,7 +262,7 @@ pub struct Tree {
     cursor_pointer: Option<(f32, f32)>,
     cursor_hit: crate::input::HitPath,
     cursor_sent: crate::style::Cursor,
-    style_nodes: HashMap<u32, style::NodeStyle>,
+    style_nodes: style::StyleNodes,
     style_queue: Vec<NodeId>,
     positional_parents: Vec<NodeId>,
     style_applying: bool,
