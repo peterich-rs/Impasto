@@ -2167,39 +2167,44 @@ impl Tree {
     }
 
     pub(super) fn write_shared_style(&mut self, id: NodeId, style: Rc<Style>) -> Result<(), Error> {
-        let taffy_id = self.node(id)?.taffy;
-        let kind = self.node(id)?.kind;
-        let is_root = self.root == Some(id);
-        {
-            let node = self.node_mut(id)?;
-            node.style = Rc::clone(&style);
-            let points = is_length(style.size.width) && is_length(style.size.height);
-            node.layout_flags.set(
-                LayoutFlags::RELAYOUT_BOUNDARY,
-                node.layout_flags.contains(LayoutFlags::LIST_CELL)
-                    || kind == Kind::Scroll
-                    || is_root
-                    || points,
-            );
-        }
-        if let Some(taffy_id) = taffy_id {
-            self.taffy.set_style(taffy_id, style)?;
-            if is_root {
-                self.taffy.dirty_root(taffy_id, "style");
+        let node = self.node(id)?;
+        let changed = !Rc::ptr_eq(&node.style, &style) && node.style != style;
+        if changed {
+            let taffy_id = node.taffy;
+            let kind = node.kind;
+            let is_root = self.root == Some(id);
+            {
+                let node = self.node_mut(id)?;
+                node.style = Rc::clone(&style);
+                let points = is_length(style.size.width) && is_length(style.size.height);
+                node.layout_flags.set(
+                    LayoutFlags::RELAYOUT_BOUNDARY,
+                    node.layout_flags.contains(LayoutFlags::LIST_CELL)
+                        || kind == Kind::Scroll
+                        || is_root
+                        || points,
+                );
+            }
+            if let Some(taffy_id) = taffy_id {
+                self.taffy.set_style(taffy_id, Rc::clone(&style))?;
+                if is_root {
+                    self.taffy.dirty_root(taffy_id, "style");
+                }
             }
         }
         if !self.style_applying {
-            let preset = Rc::clone(&self.node(id)?.style);
             let generation = id.generation;
             if let Some(slot) = self.style_nodes.get_mut(id.index)
                 && slot.generation == generation
             {
-                slot.preset = preset;
+                slot.preset = Rc::clone(&style);
                 slot.preset_tag = 0;
             }
         }
-        self.note_layout(LayoutCause::Style);
-        self.mark_layout_from(id);
+        if changed {
+            self.note_layout(LayoutCause::Style);
+            self.mark_layout_from(id);
+        }
         Ok(())
     }
 
@@ -2227,6 +2232,8 @@ impl Tree {
     pub(super) fn mark_layout_from(&mut self, id: NodeId) {
         if let Ok(node) = self.node_mut(id) {
             node.layout_flags.insert(LayoutFlags::LAYOUT_DIRTY);
+            let parent = node.parent;
+            self.note_parent_placement(parent);
         }
         self.mark_boundary(id);
         if self.list_cell_ancestor(id).is_none() {
@@ -2235,7 +2242,17 @@ impl Tree {
         self.mark_repaint(id);
     }
 
-    pub(super) fn mark_boundary(&mut self, mut id: NodeId) {
+    fn note_parent_placement(&mut self, parent: Option<NodeId>) {
+        if let Some(taffy) = parent
+            .and_then(|parent| self.get(parent))
+            .and_then(|parent| parent.taffy)
+        {
+            self.taffy.set_child_placement_pending(taffy, true);
+        }
+    }
+
+    fn mark_boundary(&mut self, origin: NodeId) {
+        let mut id = origin;
         loop {
             let Ok(node) = self.node(id) else {
                 return;
@@ -2249,6 +2266,9 @@ impl Tree {
                     if is_root {
                         node.layout_flags.insert(LayoutFlags::RELAYOUT_BOUNDARY);
                     }
+                }
+                if origin != id {
+                    self.note_parent_placement(parent);
                 }
                 return;
             }
@@ -2264,22 +2284,25 @@ impl Tree {
     }
 
     fn place_boundary_at(&mut self, id: NodeId, origin: Option<(f32, f32)>) -> Result<(), Error> {
-        if origin.is_some() {
-            self.write_box_at(id, origin)?;
-        } else {
-            self.write_box_from_taffy(id)?;
-        }
-        if self.node(id)?.kind == Kind::Text {
+        self.write_box_at(id, origin)?;
+        let node = self.node(id)?;
+        let taffy = node.taffy.ok_or(Error::UnknownNode)?;
+        if node.kind == Kind::Text {
+            self.taffy.set_child_placement_pending(taffy, false);
             return self.place_inline_children(id);
         }
-        let mut child = self.node(id)?.first_child;
+        // A moved box can keep all of its descendants' scene-local geometry.
+        // Rounding, hoisted positioning and inline measurement report descendant changes.
+        let dirty = LayoutFlags::LAYOUT_DIRTY | LayoutFlags::BOUNDARY_DIRTY;
+        if !node.layout_flags.intersects(dirty) && !self.taffy.children_need_placement(taffy) {
+            return Ok(());
+        }
+        let mut child = node.first_child;
         while let Some(current) = child {
             let node = self.node(current)?;
             child = node.next;
             if !node.layout_flags.contains(LayoutFlags::LIST_CELL)
-                && (node
-                    .layout_flags
-                    .intersects(LayoutFlags::LAYOUT_DIRTY | LayoutFlags::BOUNDARY_DIRTY)
+                && (node.layout_flags.intersects(dirty)
                     || node
                         .taffy
                         .is_some_and(|taffy| self.taffy.subtree_changed(taffy)))
@@ -2287,6 +2310,7 @@ impl Tree {
                 self.place_boundary(current)?;
             }
         }
+        self.taffy.set_child_placement_pending(taffy, false);
         self.clear_layout_flags(id);
         Ok(())
     }
@@ -2341,10 +2365,6 @@ impl Tree {
     #[cfg(feature = "js")]
     pub(crate) fn has_layout(&self) -> bool {
         self.laid_out
-    }
-
-    pub(super) fn write_box_from_taffy(&mut self, id: NodeId) -> Result<(), Error> {
-        self.write_box_at(id, None)
     }
 
     fn write_box_at(&mut self, id: NodeId, origin: Option<(f32, f32)>) -> Result<(), Error> {
@@ -3035,6 +3055,43 @@ fn relayout_boundary_moves_siblings_and_skips_a_clean_scroll() -> Result<(), Err
     let (scene_x, scene_y) = tree.layout_point(left)?;
     assert_eq!((tree.rect(left)?.x, tree.rect(left)?.y), (scene_x, scene_y));
     Ok(())
+}
+
+#[test]
+fn moving_clean_subtree_updates_scene_geometry() -> Result<(), Error> {
+    let mut tree = Tree::new(crate::text::MonoShaper::default());
+    let root = tree.column(0.0)?;
+    tree.set_size(root, 200.0, 150.0)?;
+    let spacer = tree.sized(200.0, 20.0)?;
+    let panel = tree.sized(200.0, 60.0)?;
+    tree.set_picture_owner(panel, true)?;
+    let label = tree.text("Moving label", 14.0, [0, 0, 0, 255])?;
+    tree.set_pointer_target(label)?;
+    tree.add_child(root, spacer)?;
+    tree.add_child(root, panel)?;
+    tree.add_child(panel, label)?;
+    tree.layout()?;
+    tree.record_layers()?;
+    let initial = tree.rect(label)?;
+    let local = (tree.node(label)?.x, tree.node(label)?.y);
+
+    tree.set_size(spacer, 200.0, 37.0)?;
+    tree.layout()?;
+    let moved = tree.rect(label)?;
+    assert_eq!(moved.y, initial.y + 17.0);
+    assert_eq!((tree.node(label)?.x, tree.node(label)?.y), local);
+    let mut path = crate::input::HitPath::default();
+    tree.hit_path(moved.x + 1.0, moved.y + 1.0, &mut path);
+    assert!(path.entries().iter().any(|entry| entry.id == label));
+    let semantics = tree.semantics().expect("laid out scene semantics");
+    let label_semantics = semantics
+        .nodes
+        .iter()
+        .find(|node| node.label == "Moving label")
+        .expect("label in semantics tree");
+    assert_eq!(label_semantics.rect, moved);
+    tree.record_layers()?;
+    tree.assert_full_scene_matches()
 }
 
 #[test]

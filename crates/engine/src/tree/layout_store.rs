@@ -30,6 +30,8 @@ pub const MAX_MASONRY_COLUMNS: u32 = 64;
 
 const QUERY_LIMIT: usize = 8;
 const ROUND_PARENT: NodeId = NodeId::new(u64::MAX);
+// Even rounding epochs mark a box change. The low bit marks a descendant change.
+const DESCENDANT_ROUNDED: u64 = 1;
 
 #[derive(Default)]
 struct Queries {
@@ -82,6 +84,7 @@ struct LayoutNode {
     inline: Option<Box<InlineChildren>>,
     inline_owner: Option<NodeId>,
     rounded_epoch: u64,
+    child_placement_pending: bool,
     children: Vec<NodeId>,
     hoisted: Vec<NodeId>,
     details: Option<DetailedLayoutInfo>,
@@ -127,6 +130,8 @@ pub(super) struct LayoutStore {
     force_full_flex: bool,
     #[cfg(test)]
     linear_flex_root: bool,
+    #[cfg(test)]
+    linear_flex_layouts: usize,
 }
 
 impl LayoutStore {
@@ -184,6 +189,7 @@ impl LayoutStore {
             inline: None,
             inline_owner: None,
             rounded_epoch: 0,
+            child_placement_pending: false,
             children: Vec::new(),
             hoisted: Vec::new(),
             details: None,
@@ -270,14 +276,17 @@ impl LayoutStore {
             self.begin_layout();
         }
         let epoch = self.rounded_epoch;
-        let mut current = Some(id);
-        while let Some(id) = current {
+        let node = self.at_mut(id);
+        node.rounded_epoch = node.rounded_epoch.max(epoch);
+        let descendant = epoch | DESCENDANT_ROUNDED;
+        let mut parent = self.layout_parent(id);
+        while let Some(id) = parent {
             let node = self.at_mut(id);
-            if node.rounded_epoch == epoch {
+            if node.rounded_epoch == descendant {
                 break;
             }
-            node.rounded_epoch = epoch;
-            current = node.parent.or(node.inline_owner);
+            node.rounded_epoch = descendant;
+            parent = node.parent.or(node.inline_owner);
         }
     }
 
@@ -698,12 +707,12 @@ impl LayoutStore {
     }
 
     pub(super) fn begin_layout(&mut self) {
-        self.rounded_epoch = self.rounded_epoch.wrapping_add(1);
+        self.rounded_epoch = self.rounded_epoch.wrapping_add(2);
         if self.rounded_epoch == 0 {
             for node in self.nodes.iter_mut().flatten() {
                 node.rounded_epoch = 0;
             }
-            self.rounded_epoch = 1;
+            self.rounded_epoch = 2;
         }
     }
 
@@ -711,7 +720,17 @@ impl LayoutStore {
         self.rounded_epoch != 0
             && self
                 .get(id)
-                .is_ok_and(|node| node.rounded_epoch == self.rounded_epoch)
+                .is_ok_and(|node| node.rounded_epoch >= self.rounded_epoch)
+    }
+
+    pub(super) fn children_need_placement(&self, id: NodeId) -> bool {
+        let node = self.at(id);
+        node.child_placement_pending
+            || node.rounded_epoch == (self.rounded_epoch | DESCENDANT_ROUNDED)
+    }
+
+    pub(super) fn set_child_placement_pending(&mut self, id: NodeId, pending: bool) {
+        self.at_mut(id).child_placement_pending = pending;
     }
 
     pub(super) fn can_probe_text(&self, id: NodeId) -> bool {
@@ -1045,13 +1064,14 @@ fn same_boundary_output(
         && current.oof_positioning_area == previous.oof_positioning_area
 }
 
-/// The single-line solver leaves intrinsic sizing, min/max redistribution,
-/// baseline alignment, and scroll containers to Taffy.
+/// The single-line solver delegates wrapping, baseline alignment and min/max
+/// redistribution to Taffy.
 #[derive(Clone, Copy)]
 struct LinearFlex {
     row: bool,
-    size: Size<f32>,
-    inner: Size<f32>,
+    outer: Size<Option<f32>>,
+    inner: Size<Option<f32>>,
+    available: Size<AvailableSpace>,
     definite_main: bool,
     definite_cross_space: bool,
     border: Rect<f32>,
@@ -1065,7 +1085,13 @@ struct LinearFlex {
 struct LinearItem {
     basis: f32,
     main: f32,
-    cross: Option<f32>,
+    min_main: f32,
+    preferred_main: Option<f32>,
+    preferred_cross: Option<f32>,
+    min_cross: Option<f32>,
+    cross: f32,
+    basis_definite: bool,
+    automatic_min: bool,
     align: AlignItems,
     grow: f32,
     shrink: f32,
@@ -1078,7 +1104,13 @@ impl LinearItem {
     const EMPTY: Self = Self {
         basis: 0.0,
         main: 0.0,
-        cross: None,
+        min_main: 0.0,
+        preferred_main: None,
+        preferred_cross: None,
+        min_cross: None,
+        cross: 0.0,
+        basis_definite: false,
+        automatic_min: false,
         align: AlignItems::START,
         grow: 0.0,
         shrink: 0.0,
@@ -1086,12 +1118,17 @@ impl LinearItem {
         border: Rect::ZERO,
         margin: Rect::ZERO,
     };
+
+    fn stretches(self) -> bool {
+        self.preferred_cross.is_none()
+            && (self.align == AlignItems::STRETCH
+                || self.align.keyword() == AlignItemsKeyword::Normal)
+    }
 }
 
 impl LinearFlex {
     fn prepare(style: &Style, input: LayoutInput) -> Option<Self> {
-        if input.run_mode != RunMode::PerformLayout
-            || style.flex_wrap != FlexWrap::NoWrap
+        if style.flex_wrap != FlexWrap::NoWrap
             || !matches!(
                 style.flex_direction,
                 FlexDirection::Row | FlexDirection::Column
@@ -1109,94 +1146,100 @@ impl LinearFlex {
         let padding = linear_edges(style.padding, input.parent_size.width)?;
         let inset = padding + border;
         let inset_size = inset.sum_axes();
+        let padding_border = padding.sum_axes() + border.sum_axes();
         let adjustment = if style.box_sizing == BoxSizing::ContentBox {
-            padding.sum_axes() + border.sum_axes()
+            padding_border
         } else {
             Size::ZERO
         };
-        let preferred = |known, value, basis, additional, inset| {
-            if let Some(known) = known {
+        let preferred = |known: Option<f32>, value, basis, additional, floor| {
+            if known.is_some() || input.sizing_mode != SizingMode::InherentSize {
                 return Some(known);
             }
-            if input.sizing_mode != SizingMode::InherentSize {
-                return None;
-            }
-            let resolved = linear_dimension(value, basis)??;
-            Some(f32::max(resolved + additional, inset))
+            Some(linear_dimension(value, basis)?.map(|size| f32::max(size + additional, floor)))
         };
-        let width = preferred(
-            input.known_dimensions.width,
-            style.size.width,
-            input.parent_size.width,
-            adjustment.width,
-            (padding.sum_axes() + border.sum_axes()).width,
-        )?;
-        let height = preferred(
-            input.known_dimensions.height,
-            style.size.height,
-            input.parent_size.height,
-            adjustment.height,
-            (padding.sum_axes() + border.sum_axes()).height,
-        )?;
-        if !width.is_finite()
-            || !height.is_finite()
-            || width < inset_size.width
-            || height < inset_size.height
+        let outer = Size {
+            width: preferred(
+                input.known_dimensions.width,
+                style.size.width,
+                input.parent_size.width,
+                adjustment.width,
+                padding_border.width,
+            )?,
+            height: preferred(
+                input.known_dimensions.height,
+                style.size.height,
+                input.parent_size.height,
+                adjustment.height,
+                padding_border.height,
+            )?,
+        };
+        let valid = |size: Option<f32>, inset| size.is_none_or(|v| v.is_finite() && v >= inset);
+        if !valid(outer.width, inset_size.width)
+            || !valid(outer.height, inset_size.height)
+            || row && outer.width.is_none()
         {
             return None;
         }
-        let inner = Size {
-            width: width - inset_size.width,
-            height: height - inset_size.height,
+        let min_fits = |authored: LengthPercentageAuto, size: Option<f32>, inset, additional| {
+            authored.is_auto() || size.unwrap_or(inset) >= additional
         };
-        let (gap, basis) = if row {
-            (style.gap.width, inner.width)
-        } else {
-            (style.gap.height, inner.height)
-        };
-        let (known_cross, definite_cross, available_cross) = if row {
+        if !min_fits(
+            style.min_size.width,
+            outer.width,
+            inset_size.width,
+            adjustment.width,
+        ) || !min_fits(
+            style.min_size.height,
+            outer.height,
+            inset_size.height,
+            adjustment.height,
+        ) {
+            return None;
+        }
+        let inner = outer.zip_map(inset_size, |size, inset| size.map(|size| size - inset));
+        let available = inner.zip_map(
+            input.available_space.zip_map(inset_size, |space, inset| {
+                space.map_definite_value(|size| (size - inset).max(0.0))
+            }),
+            |known, space| known.map_or(space, AvailableSpace::Definite),
+        );
+        let definite = input
+            .known_dimensions_are_definite
+            .zip_map(input.known_dimensions, |definite, known| {
+                definite || known.is_none()
+            });
+        let (gap, basis, definite_main, definite_cross_space) = if row {
             (
-                input.known_dimensions.height,
-                input.known_dimensions_are_definite.height,
-                input.available_space.height,
+                style.gap.width,
+                inner.width,
+                definite.width && outer.width.is_some(),
+                definite.height && outer.height.is_some()
+                    || matches!(input.available_space.height, AvailableSpace::Definite(_)),
             )
         } else {
             (
-                input.known_dimensions.width,
-                input.known_dimensions_are_definite.width,
-                input.available_space.width,
+                style.gap.height,
+                inner.height,
+                definite.height && outer.height.is_some(),
+                definite.width && outer.width.is_some()
+                    || matches!(input.available_space.width, AvailableSpace::Definite(_)),
             )
         };
+        // An intrinsic main size re-resolves percentage gaps after sizing.
+        let gap = linear_length(gap.into_raw(), basis)?;
         Some(Self {
             row,
-            size: Size {
-                // The main dimension is reconstructed from the inner size by Taffy.
-                width: if row {
-                    inner.width + inset_size.width
-                } else {
-                    width
-                },
-                height: if row {
-                    height
-                } else {
-                    inner.height + inset_size.height
-                },
-            },
+            outer,
             inner,
-            definite_main: if row {
-                input.known_dimensions.width.is_none() || input.known_dimensions_are_definite.width
-            } else {
-                input.known_dimensions.height.is_none()
-                    || input.known_dimensions_are_definite.height
-            },
-            definite_cross_space: known_cross.is_none()
-                || definite_cross
-                || matches!(available_cross, AvailableSpace::Definite(_)),
+            available,
+            definite_main,
+            definite_cross_space,
             border,
             inset,
             align: style.align_items,
             justify: style.justify_content,
-            gap: linear_length(gap.into_raw(), Some(basis))?,
+            gap,
         })
     }
 
@@ -1249,7 +1292,7 @@ impl LinearFlex {
         ) {
             return None;
         }
-        let width = Some(self.inner.width);
+        let width = self.inner.width;
         let padding = linear_edges(style.padding, width)?;
         let border = linear_edges(style.border, width)?;
         let margin = Rect {
@@ -1260,67 +1303,37 @@ impl LinearFlex {
         };
         let (inner_main, inner_cross) = self.axes(self.inner);
         let (main_style, cross_style) = self.axes(style.size);
-        let main_basis = self.definite_main.then_some(inner_main);
+        let main_basis = inner_main.filter(|_| self.definite_main);
         let main_size = linear_dimension(main_style, main_basis)?;
         let flex_basis = linear_dimension(style.flex_basis, main_basis)?;
-        let item_main = flex_basis.or(main_size)?;
-        let padding_border = (padding + border).sum_axes();
-        let adjustment = if style.box_sizing == BoxSizing::ContentBox {
-            padding_border
+        let (inset_main, inset_cross) = self.axes((padding + border).sum_axes());
+        let (add_main, add_cross) = if style.box_sizing == BoxSizing::ContentBox {
+            (inset_main, inset_cross)
         } else {
-            Size::ZERO
+            (0.0, 0.0)
         };
-        let (add_main, add_cross) = self.axes(adjustment);
-        let (inset_main, inset_cross) = self.axes(padding_border);
-        let (main_min, _) = self.axes(style.min_size);
-        // Auto min-size may be as large as the authored main size. That
-        // cannot bind here unless a distinct basis or shrinking is used.
-        if main_min.is_auto() && (flex_basis.is_some() || style.flex_shrink > 0.0)
-            || item_main + add_main < inset_main
-            || inset_main != 0.0 && style.flex_shrink > 0.0
-        {
-            return None;
-        }
-        let cross_size = linear_dimension(cross_style, Some(inner_cross))?;
-        let (_, cross_margin) = self.axes(margin.sum_axes());
-        let cross = match cross_size {
-            Some(cross) => Some((cross + add_cross).max(inset_cross)),
-            None if matches!(
-                align.keyword(),
-                AlignItemsKeyword::Normal | AlignItemsKeyword::Stretch
-            ) =>
-            {
-                // Taffy leaves this target below the inset in border-box mode, then
-                // the child floors its output. Fall back when those sizes differ.
-                let cross = (inner_cross - cross_margin).max(add_cross);
-                if cross < inset_cross {
-                    return None;
-                }
-                Some(cross)
-            }
-            None => None,
-        };
-        let basis = item_main + add_main;
-        let (padding_main, _) = self.axes(padding.sum_axes());
-        let (border_main, _) = self.axes(border.sum_axes());
-        if basis < padding_main + border_main {
-            return None;
-        }
+        let (main_min, cross_min) = self.axes(style.min_size);
+        let basis = flex_basis.or(main_size);
         Some(LinearItem {
-            basis,
-            main: basis,
-            cross,
+            basis: basis.map_or(0.0, |size| size + add_main),
+            preferred_main: main_size.map(|size| size + add_main),
+            preferred_cross: linear_dimension(cross_style, inner_cross)?
+                .map(|size| size + add_cross),
+            min_main: if main_min.is_auto() { 0.0 } else { add_main },
+            min_cross: (!cross_min.is_auto()).then_some(add_cross),
+            basis_definite: basis.is_some(),
+            automatic_min: main_min.is_auto(),
             align,
             grow: style.flex_grow,
             shrink: style.flex_shrink,
             padding,
             border,
             margin,
+            ..LinearItem::EMPTY
         })
     }
 
-    fn flex_lengths(&self, items: &mut [LinearItem], gaps: f32) -> Option<f32> {
-        let (inner, _) = self.axes(self.inner);
+    fn flex_lengths(&self, items: &mut [LinearItem], inner: f32, gaps: f32) -> Option<f32> {
         let used = |items: &[LinearItem]| {
             gaps + items
                 .iter()
@@ -1331,7 +1344,7 @@ impl LinearFlex {
         if !free.is_finite() {
             return None;
         }
-        if free.is_normal() {
+        if free != 0.0 {
             let (grow, shrink, scaled) = items
                 .iter()
                 .filter(|item| item.grow != 0.0 || item.shrink != 0.0)
@@ -1339,7 +1352,7 @@ impl LinearFlex {
                     (
                         grow + item.grow,
                         shrink + item.shrink,
-                        scaled + item.basis * item.shrink,
+                        scaled + self.scaled_shrink(item),
                     )
                 });
             let (space, sum) = if free > 0.0 {
@@ -1369,11 +1382,11 @@ impl LinearFlex {
                     let factor = if free > 0.0 {
                         item.grow
                     } else {
-                        item.basis * item.shrink
+                        self.scaled_shrink(item)
                     };
                     item.main = item.basis + space * (factor / sum);
                     let (inset_main, _) = self.axes((item.padding + item.border).sum_axes());
-                    if item.main < inset_main || !item.main.is_finite() {
+                    if item.main < inset_main.max(item.min_main) || !item.main.is_finite() {
                         return None;
                     }
                 }
@@ -1382,6 +1395,12 @@ impl LinearFlex {
             }
         }
         Some(inner - used(items))
+    }
+
+    fn scaled_shrink(&self, item: &LinearItem) -> f32 {
+        let (padding, _) = self.axes(item.padding.sum_axes());
+        let (border, _) = self.axes(item.border.sum_axes());
+        (item.basis - (padding + border)) * item.shrink
     }
 
     fn justify_offsets(&self, free: f32, count: usize) -> (f32, f32) {
@@ -1574,12 +1593,153 @@ where
         output
     }
 
+    fn linear_basis(
+        &mut self,
+        child: NodeId,
+        flex: LinearFlex,
+        item: &mut LinearItem,
+    ) -> Option<()> {
+        let (main_space, cross_space) = flex.axes(flex.available);
+        let (_, parent_cross) = flex.axes(flex.inner);
+        let (_, cross_margin) = flex.axes(item.margin.sum_axes());
+        let cross_space = match cross_space {
+            AvailableSpace::Definite(space) => (parent_cross.unwrap_or(space) - cross_margin)
+                .max(item.min_cross.unwrap_or(0.0))
+                .into(),
+            AvailableSpace::MinContent => item.min_cross.map_or(cross_space, Into::into),
+            AvailableSpace::MaxContent => cross_space,
+        };
+        let known_cross = if item.stretches() {
+            cross_space.into_option()
+        } else {
+            item.preferred_cross
+                .map(|cross| cross.max(item.min_cross.unwrap_or(0.0)))
+        };
+        let axis = if flex.row {
+            RequestedAxis::Horizontal
+        } else {
+            RequestedAxis::Vertical
+        };
+        let probe = LayoutInput {
+            run_mode: RunMode::ComputeSize,
+            sizing_mode: SizingMode::ContentSize,
+            axis,
+            known_dimensions: flex.size(None, known_cross),
+            known_dimensions_are_definite: Size {
+                width: true,
+                height: true,
+            },
+            parent_size: flex.size(None, parent_cross),
+            available_space: flex.size(
+                if main_space == AvailableSpace::MinContent {
+                    AvailableSpace::MinContent
+                } else {
+                    AvailableSpace::MaxContent
+                },
+                cross_space,
+            ),
+            vertical_margins_are_collapsible: Line::FALSE,
+        };
+        let (inset, _) = flex.axes((item.padding + item.border).sum_axes());
+        let (padding, _) = flex.axes(item.padding.sum_axes());
+        let (border, _) = flex.axes(item.border.sum_axes());
+        if !item.basis_definite {
+            item.basis = flex.axes(self.compute_child_layout(child, probe).size).0;
+        }
+        item.basis = item.basis.max(padding + border);
+        if item.automatic_min {
+            // A preferred main size caps the automatic minimum. With a definite
+            // container and no shrinking it cannot affect a basis at least that large.
+            if flex.axes(flex.inner).0.is_some()
+                && item.shrink == 0.0
+                && item.preferred_main.is_some_and(|size| size <= item.basis)
+            {
+                item.min_main = inset;
+            } else {
+                let min_input = LayoutInput {
+                    available_space: flex.size(AvailableSpace::MinContent, cross_space),
+                    ..probe
+                };
+                let min_content = flex
+                    .axes(self.compute_child_layout(child, min_input).size)
+                    .0;
+                item.min_main = min_content
+                    .min(item.preferred_main.unwrap_or(f32::INFINITY))
+                    .max(inset);
+            }
+        }
+        // Delegate flex lines that require freezing and redistributing clamped items.
+        if !item.basis.is_finite() || item.basis < item.min_main.max(inset) {
+            return None;
+        }
+        item.main = item.basis;
+        Some(())
+    }
+
+    fn linear_main_size(flex: LinearFlex, items: &[LinearItem], gaps: f32) -> Option<(f32, f32)> {
+        let (inner, _) = flex.axes(flex.inner);
+        let (inset, _) = flex.axes(flex.inset.sum_axes());
+        if let Some(inner) = inner {
+            return Some((inner + inset, inner));
+        }
+        let (space, _) = flex.axes(flex.available);
+        // Under an intrinsic constraint, inflexible bases also serve as their
+        // own min/max contributions. Other items need Taffy's content fractions.
+        if !matches!(space, AvailableSpace::Definite(_))
+            && items.iter().any(|item| {
+                item.grow != 0.0
+                    || (item.shrink != 0.0
+                        && item.min_main < item.basis
+                        && item.preferred_main.is_none_or(|size| size < item.basis))
+            })
+        {
+            return None;
+        }
+        let used = items
+            .iter()
+            .map(|item| {
+                let (margin, _) = flex.axes(item.margin.sum_axes());
+                if matches!(space, AvailableSpace::Definite(_)) {
+                    return item.basis + margin;
+                }
+                // Preserve Taffy's intrinsic contribution arithmetic even when
+                // adding and removing the margin changes the last float bit.
+                let inset =
+                    flex.axes(item.padding.sum_axes()).0 + flex.axes(item.border.sum_axes()).0;
+                let scaled = item.basis - inset;
+                let delta = (item.basis + margin) - margin - item.basis;
+                let contribution = if delta < 0.0 && scaled > 0.0 {
+                    scaled * (delta / scaled)
+                } else {
+                    delta.max(0.0)
+                };
+                item.basis + contribution + margin
+            })
+            .sum::<f32>()
+            + gaps;
+        let outer = used + inset;
+        outer
+            .is_finite()
+            .then_some((outer, (outer - inset).max(0.0)))
+    }
+
     fn compute_linear_flex(&mut self, id: NodeId, input: LayoutInput) -> Option<LayoutOutput> {
         #[cfg(test)]
         if self.store.force_full_flex {
             return None;
         }
         let flex = LinearFlex::prepare(&self.store.at(id).style, input)?;
+        let (_, outer_cross) = flex.axes(flex.outer);
+        if input.run_mode == RunMode::ComputeSize {
+            if let (Some(width), Some(height)) = (flex.outer.width, flex.outer.height) {
+                return Some(LayoutOutput::from_outer_size(Size { width, height }));
+            }
+            if input.axis == RequestedAxis::Horizontal
+                && let Some(width) = flex.outer.width
+            {
+                return Some(LayoutOutput::from_outer_size(Size { width, height: 0.0 }));
+            }
+        }
         let count = self.child_count(id);
         let mut inline = [LinearItem::EMPTY; 8];
         let mut heap;
@@ -1592,12 +1752,83 @@ where
         for (item, child) in items.iter_mut().zip(self.child_ids(id)) {
             *item = flex.item(&self.store.at(child).style)?;
         }
+        for (index, item) in items.iter_mut().enumerate() {
+            let child = self.get_child_id(id, index);
+            self.linear_basis(child, flex, item)?;
+        }
         #[expect(
             clippy::cast_precision_loss,
             reason = "follow Taffy's f32 gap arithmetic"
         )]
         let gaps = flex.gap * count.saturating_sub(1) as f32;
-        let remaining = flex.flex_lengths(items, gaps)?;
+        let (main_size, inner_main) = Self::linear_main_size(flex, items, gaps)?;
+        let (main_axis, cross_axis) = if flex.row {
+            (RequestedAxis::Horizontal, RequestedAxis::Vertical)
+        } else {
+            (RequestedAxis::Vertical, RequestedAxis::Horizontal)
+        };
+        if input.run_mode == RunMode::ComputeSize && input.axis == main_axis {
+            return Some(LayoutOutput::from_outer_size(flex.size(main_size, 0.0)));
+        }
+        let remaining = flex.flex_lengths(items, inner_main, gaps)?;
+        let (_, inner_cross) = flex.axes(flex.inner);
+        let (_, cross_space) = flex.axes(flex.available);
+        let (_, cross_inset) = flex.axes(flex.inset.sum_axes());
+        let parent_size = flex.size(Some(inner_main), inner_cross);
+        let mut line_cross = inner_cross.unwrap_or(0.0);
+        for (order, item) in items.iter_mut().enumerate() {
+            let (main_margin, cross_margin) = flex.axes(item.margin.sum_axes());
+            let (_, inset) = flex.axes((item.padding + item.border).sum_axes());
+            if !(item.stretches() && inner_cross.is_some()) {
+                item.cross = item
+                    .preferred_cross
+                    .unwrap_or_else(|| {
+                        let result = self.compute_child_layout(
+                            self.get_child_id(id, order),
+                            LayoutInput {
+                                run_mode: RunMode::ComputeSize,
+                                sizing_mode: SizingMode::ContentSize,
+                                axis: cross_axis,
+                                known_dimensions: flex.size(Some(item.main), None),
+                                known_dimensions_are_definite: flex.size(
+                                    flex.definite_main || item.basis_definite,
+                                    item.stretches() || (!flex.row && flex.definite_cross_space),
+                                ),
+                                parent_size,
+                                available_space: flex.size(
+                                    (main_size - main_margin).max(0.0).into(),
+                                    cross_space.map_definite_value(|space| {
+                                        (space - cross_margin).max(inset)
+                                    }),
+                                ),
+                                vertical_margins_are_collapsible: Line::FALSE,
+                            },
+                        );
+                        flex.axes(result.size).1
+                    })
+                    .max(inset);
+                if inner_cross.is_none() {
+                    line_cross = line_cross.max(item.cross + cross_margin);
+                }
+            }
+        }
+        let cross_size = outer_cross.unwrap_or(line_cross + cross_inset);
+        let size = flex.size(main_size, cross_size);
+        if !cross_size.is_finite() {
+            return None;
+        }
+        if input.run_mode == RunMode::ComputeSize {
+            return Some(LayoutOutput::from_outer_size(size));
+        }
+        for item in items.iter_mut().filter(|item| item.stretches()) {
+            let (_, cross_margin) = flex.axes(item.margin.sum_axes());
+            let (_, inset) = flex.axes((item.padding + item.border).sum_axes());
+            item.cross = (line_cross - cross_margin).max(item.min_cross.unwrap_or(0.0));
+            // The child may floor a smaller target to its padding and border.
+            if item.cross < inset {
+                return None;
+            }
+        }
         let (first, step) = flex.justify_offsets(remaining, count);
         let mut overflow = Rect::ZERO;
         let mut baseline = None;
@@ -1606,7 +1837,6 @@ where
             width: flex.inset.left,
             height: flex.inset.top,
         });
-        let (_, inner_cross) = flex.axes(flex.inner);
         for (order, item) in items.iter().enumerate() {
             let child = self.get_child_id(id, order);
             let (main_sum, cross_sum) = flex.axes(item.margin.sum_axes());
@@ -1614,36 +1844,13 @@ where
                 width: item.margin.left,
                 height: item.margin.top,
             });
-            let cross_is_definite =
-                item.cross.is_some() || (!flex.row && flex.definite_cross_space);
-            let available = (flex.size - item.margin.sum_axes()).map(|size| size.max(0.0).into());
-            let cross = item.cross.unwrap_or_else(|| {
-                let (available_main, _) = flex.axes(available);
-                let (_, inset) = flex.axes((item.padding + item.border).sum_axes());
-                let result = self.compute_child_layout(
-                    child,
-                    LayoutInput {
-                        run_mode: RunMode::ComputeSize,
-                        sizing_mode: SizingMode::ContentSize,
-                        axis: if flex.row {
-                            RequestedAxis::Vertical
-                        } else {
-                            RequestedAxis::Horizontal
-                        },
-                        known_dimensions: flex.size(Some(item.main), None),
-                        known_dimensions_are_definite: flex.size(true, cross_is_definite),
-                        parent_size: flex.inner.map(Some),
-                        available_space: flex.size(
-                            available_main,
-                            (inner_cross - cross_sum).max(0.0).max(inset).into(),
-                        ),
-                        vertical_margins_are_collapsible: Line::FALSE,
-                    },
-                );
-                flex.axes(result.size).1.max(inset)
-            });
+            let cross_is_definite = item.preferred_cross.is_some()
+                || item.stretches()
+                || (!flex.row && flex.definite_cross_space);
+            let available = (size - item.margin.sum_axes()).map(|size| size.max(0.0).into());
+            let cross = item.cross;
             let alignment_offset = if order == 0 { first } else { step };
-            let room = inner_cross - (cross + cross_sum);
+            let room = line_cross - (cross + cross_sum);
             let cross_offset = match item.align.keyword() {
                 _ if item.align.is_safe() && room < 0.0 => 0.0,
                 AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd => room,
@@ -1665,8 +1872,9 @@ where
                     sizing_mode: SizingMode::ContentSize,
                     axis: RequestedAxis::Both,
                     known_dimensions: flex.size(Some(item.main), Some(cross)),
-                    known_dimensions_are_definite: flex.size(true, cross_is_definite),
-                    parent_size: flex.inner.map(Some),
+                    known_dimensions_are_definite: flex
+                        .size(flex.definite_main || item.basis_definite, cross_is_definite),
+                    parent_size,
                     available_space: available,
                     vertical_margins_are_collapsible: Line::FALSE,
                 },
@@ -1710,9 +1918,10 @@ where
         #[cfg(test)]
         {
             self.store.linear_flex_root |= self.root == Some(id);
+            self.store.linear_flex_layouts += 1;
         }
         Some(LayoutOutput {
-            size: flex.size,
+            size,
             baselines: Baselines::from_first(baseline),
             scrollable_overflow_rect: ScrollableOverflow::new(
                 overflow,
@@ -1720,7 +1929,7 @@ where
             ),
             oof_candidates: candidates,
             oof_positioning_area: Some(OofPositioningArea {
-                size: flex.size - flex.border.sum_axes(),
+                size: size - flex.border.sum_axes(),
                 offset: Point {
                     x: flex.border.left,
                     y: flex.border.top,
@@ -2656,6 +2865,253 @@ mod tests {
             eligible >= 500,
             "only {eligible} trees reached the linear solver"
         );
+        Ok(())
+    }
+
+    fn layout_bits(layout: &Layout) -> [u32; 22] {
+        let overflow = layout.scrollable_overflow_rect.rect();
+        [
+            layout.location.x,
+            layout.location.y,
+            layout.size.width,
+            layout.size.height,
+            layout.padding.left,
+            layout.padding.right,
+            layout.padding.top,
+            layout.padding.bottom,
+            layout.border.left,
+            layout.border.right,
+            layout.border.top,
+            layout.border.bottom,
+            layout.margin.left,
+            layout.margin.right,
+            layout.margin.top,
+            layout.margin.bottom,
+            overflow.left,
+            overflow.right,
+            overflow.top,
+            overflow.bottom,
+            layout.scrollbar_size.width,
+            layout.scrollbar_size.height,
+        ]
+        .map(f32::to_bits)
+    }
+
+    #[test]
+    fn linear_flex_auto_sizes_match_taffy_bit_for_bit() -> std::result::Result<(), crate::Error> {
+        use super::super::{Tree, node::Kind};
+        use crate::text::MonoShaper;
+
+        let mut seed = 0x0e28_76ed_u32;
+        let mut next = |limit| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 12) % limit
+        };
+        let points = |value| f32::from(u16::try_from(value).unwrap_or_default());
+        let align = [
+            AlignItems::STRETCH,
+            AlignItems::START,
+            AlignItems::CENTER,
+            AlignItems::END,
+        ];
+        let justify = [
+            JustifyContent::START,
+            JustifyContent::END,
+            JustifyContent::CENTER,
+            JustifyContent::SPACE_AROUND,
+            JustifyContent::SPACE_BETWEEN,
+            JustifyContent::SPACE_EVENLY,
+        ];
+        let zero = Size {
+            width: length(0.0),
+            height: length(0.0),
+        };
+        let (mut fast_rows, mut fast_columns, mut nested_passes, mut fallbacks) = (0, 0, 0, 0);
+        for case in 0..2048 {
+            let row = case % 2 == 0;
+            let unit = if case % 3 == 0 { 0.1 } else { 0.25 };
+            let root = Style {
+                flex_direction: if row {
+                    FlexDirection::Row
+                } else {
+                    FlexDirection::Column
+                },
+                size: Size {
+                    width: length(130.0 + points(next(190)) * unit),
+                    height: if case % 5 == 0 {
+                        length(104.0 + points(next(30)) * unit)
+                    } else {
+                        auto()
+                    },
+                },
+                gap: Size {
+                    width: length(points(next(13)) * unit),
+                    height: length(points(next(11)) * unit),
+                },
+                padding: Rect::length(points(next(7)) * unit),
+                border: Rect::length(points(next(5)) * unit),
+                align_items: align[case / 8 % align.len()],
+                justify_content: justify[case / 2 % justify.len()],
+                box_sizing: if case % 4 == 0 {
+                    BoxSizing::ContentBox
+                } else {
+                    BoxSizing::BorderBox
+                },
+                ..Style::default()
+            };
+            let nested = Style {
+                flex_direction: FlexDirection::Column,
+                padding: Rect::length(points(next(7)) * unit),
+                border: Rect::length(points(next(5)) * unit),
+                margin: Rect::length(points(next(5)) * unit),
+                gap: Size {
+                    width: length(0.0),
+                    height: length(points(next(9)) * unit),
+                },
+                flex_grow: if row { points(next(3)) } else { 0.0 },
+                flex_shrink: 0.0,
+                align_items: align[case / 11 % align.len()],
+                justify_content: justify[case / 19 % justify.len()],
+                min_size: if case % 7 == 0 { Size::auto() } else { zero },
+                ..Style::default()
+            };
+            let mut styles = vec![(None, root, None), (Some(0), nested, None)];
+            for index in 0..(1 + next(4)) {
+                let leaf = Style {
+                    size: Size {
+                        width: if next(3) == 0 {
+                            length(55.0 + points(next(40)) * unit)
+                        } else {
+                            auto()
+                        },
+                        height: if next(4) == 0 {
+                            length(12.0 + points(next(30)) * unit)
+                        } else {
+                            auto()
+                        },
+                    },
+                    padding: Rect::length(points(next(7)) * unit),
+                    border: Rect::length(points(next(3)) * unit),
+                    margin: Rect::length(points(next(5)) * unit),
+                    flex_shrink: 0.0,
+                    min_size: if next(3) == 0 { Size::auto() } else { zero },
+                    ..Style::default()
+                };
+                let text = [
+                    "A",
+                    "A wider title",
+                    "Line one\nLine two",
+                    "abcdefghijklmnop",
+                ][(case + usize::try_from(index).unwrap_or_default()) % 4];
+                styles.push((Some(1), leaf, Some(text)));
+            }
+            if case % 7 != 0 {
+                let sibling = Style {
+                    size: Size {
+                        width: if row && case % 3 == 0 {
+                            percent(0.18)
+                        } else {
+                            length(18.0)
+                        },
+                        height: if !row && case % 5 == 0 {
+                            percent(0.12)
+                        } else {
+                            length(14.0)
+                        },
+                    },
+                    flex_grow: points(next(3)),
+                    flex_shrink: 0.0,
+                    min_size: zero,
+                    ..Style::default()
+                };
+                styles.push((Some(0), sibling, None));
+                styles.push((
+                    Some(0),
+                    Style {
+                        size: Size {
+                            width: length(21.0),
+                            height: length(19.0),
+                        },
+                        flex_shrink: 0.0,
+                        min_size: zero,
+                        ..Style::default()
+                    },
+                    None,
+                ));
+            }
+            let unsupported = case % 16 == 15;
+            if unsupported {
+                match case / 16 % 4 {
+                    0 => styles[0].1.flex_wrap = FlexWrap::Wrap,
+                    1 => styles[1].1.margin.left = auto(),
+                    2 => styles[1].1.align_self = Some(AlignItems::BASELINE),
+                    _ => styles[1].1.aspect_ratio = Some(1.5),
+                }
+            }
+
+            let layout = |force_full_flex| -> std::result::Result<_, crate::Error> {
+                let mut tree = Tree::new(MonoShaper::default());
+                tree.taffy.force_full_flex = force_full_flex;
+                tree.set_viewport(0.0, 0.0, 220.0, 170.0)?;
+                let mut ids = Vec::new();
+                for (parent, style, text) in &styles {
+                    let id = if let Some(text) = text {
+                        let id = tree.text(*text, 13.0, [0, 0, 0, 255])?;
+                        tree.write_style(id, style.clone())?;
+                        id
+                    } else {
+                        tree.container(Kind::View, style.clone())?
+                    };
+                    if let Some(parent) = parent {
+                        tree.add_child(ids[*parent], id)?;
+                    }
+                    ids.push(id);
+                }
+                tree.layout()?;
+                Ok((tree, ids))
+            };
+            let (fast, ids) = layout(false)?;
+            let (full, full_ids) = layout(true)?;
+            if unsupported {
+                assert!(!fast.taffy.linear_flex_root, "unsupported case {case}");
+                fallbacks += 1;
+            } else if fast.taffy.linear_flex_root {
+                if row {
+                    fast_rows += 1;
+                } else {
+                    fast_columns += 1;
+                }
+                nested_passes += fast.taffy.linear_flex_layouts - 1;
+            }
+            for (index, (&id, &full_id)) in ids.iter().zip(&full_ids).enumerate() {
+                let actual = fast.taffy.at(fast.node(id)?.taffy.unwrap());
+                let expected = full.taffy.at(full.node(full_id)?.taffy.unwrap());
+                for (actual, expected) in [
+                    (&actual.unrounded, &expected.unrounded),
+                    (&actual.rounded, &expected.rounded),
+                ] {
+                    assert_eq!(
+                        actual, expected,
+                        "case {case}, node {index}, styles {styles:#?}"
+                    );
+                    assert_eq!(
+                        layout_bits(actual),
+                        layout_bits(expected),
+                        "case {case}, node {index}"
+                    );
+                }
+                assert_eq!(
+                    fast.rect(id)?,
+                    full.rect(full_id)?,
+                    "case {case}, node {index}"
+                );
+            }
+        }
+        println!(
+            "auto flex cases: {fast_rows} fast rows, {fast_columns} fast columns, {nested_passes} nested fast layouts, {fallbacks} explicit fallbacks"
+        );
+        assert!(fast_rows + fast_columns >= 1_000);
+        assert!(fast_rows >= 400 && fast_columns >= 400 && nested_passes >= 1_000);
         Ok(())
     }
 

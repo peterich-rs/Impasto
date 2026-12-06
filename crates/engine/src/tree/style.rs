@@ -648,13 +648,8 @@ impl Tree {
         }
         let node = self.node(id)?;
         let direction_changed = node.style.direction != layout.direction;
-        if !Rc::ptr_eq(&node.style, &layout) && node.style != layout {
+        if !Rc::ptr_eq(&node.style, &layout) {
             self.write_shared_style(id, layout)?;
-        } else if !Rc::ptr_eq(&node.style, &layout) {
-            if let Some(taffy) = node.taffy {
-                self.taffy.set_style(taffy, Rc::clone(&layout))?;
-            }
-            self.node_mut(id)?.style = layout;
         }
         let node = self.node(id)?;
         let slot = self.style_nodes.get(id.index).ok_or(Error::UnknownNode)?;
@@ -1750,6 +1745,34 @@ mod tests {
             &tree.node(stack)?.style,
             &tree.node(scroll)?.style
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn paint_only_projection_preserves_layout_and_updates_retained_paint() -> Result<(), Error> {
+        let mut tree = Tree::new(MonoShaper::default());
+        let root = tree.view()?;
+        let card = tree.sized(60.0, 30.0)?;
+        tree.add_child(root, card)?;
+        tree.set_class_str(card, "bg-red-500")?;
+        tree.layout()?;
+        tree.record_layers()?;
+        let before = tree.rect(card)?;
+        let initial_color = tree.color(card)?;
+        let passes = tree.layout_passes();
+
+        tree.set_class_str(card, "bg-blue-500")?;
+        tree.layout()?;
+        assert_eq!(tree.layout_passes(), passes);
+        assert_eq!(tree.rect(card)?, before);
+        assert_ne!(tree.color(card)?, initial_color);
+        tree.record_layers()?;
+        tree.assert_full_scene_matches()?;
+
+        tree.set_class_str(card, "w-24 bg-blue-500")?;
+        tree.layout()?;
+        assert!(tree.layout_passes() > passes);
+        assert_eq!(tree.rect(card)?.w, 96.0);
         Ok(())
     }
 
