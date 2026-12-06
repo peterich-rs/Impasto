@@ -139,6 +139,39 @@ fn user_effect(f: impl Fn() + 'static) -> u32 {
 }
 
 #[test]
+fn render_binding_releases_dependency_free_callbacks_and_keeps_cleanups() {
+    let capture = Rc::new(12);
+    let cleaned = Rc::new(Cell::new(false));
+    let (owner, ()) = with_root(Test, || {
+        let borrowed = Rc::clone(&capture);
+        let cleanup = Rc::clone(&cleaned);
+        render_binding(
+            Test,
+            func(move |_| {
+                let cleanup = Rc::clone(&cleanup);
+                assert!(
+                    g(Test)
+                        .on_cleanup(Box::new(move || cleanup.set(true)))
+                        .is_ok()
+                );
+                *borrowed
+            }),
+        );
+    });
+    assert_eq!(
+        Rc::strong_count(&capture),
+        1,
+        "the initial run retained its callback"
+    );
+    assert!(!cleaned.get(), "cleanup ran before owner disposal");
+    dispose_owner(Test, owner);
+    assert!(
+        cleaned.get(),
+        "owner disposal must run the original cleanup"
+    );
+}
+
+#[test]
 fn a_diamond_runs_each_memo_once_per_write() {
     let a = signal(1);
     let runs = Rc::new(Cell::new(0));

@@ -343,7 +343,7 @@ fn properties(context: raw::Context<'_>, object: qjs::JSValue) -> Result<raw::Pr
 }
 
 fn check_deadline(frame: &raw::Frame<'_>) -> Result<()> {
-    if frame.host.past_deadline() {
+    if frame.host.should_abort() {
         return Err(frame
             .context
             .local(|ctx| frame.host.runtime.extension().throw_interrupted(ctx)));

@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use crate::runtime::modules::{ArchiveLoader, ArchiveResolver, ModuleTable};
 
-use super::vm::{Budget, JsDiagnostic, Saved, Vm};
+use super::vm::{Budget, JitEntries, JsDiagnostic, Saved, Vm};
 
 /// Borrowed access to the backend of a live Runtime. The owner installs
 /// native modules before entering the application and releases its roots
@@ -24,6 +24,11 @@ impl<'a> ExtensionContext<'a> {
 
     pub fn is_open(self) -> bool {
         self.vm.is_open()
+    }
+
+    /// Reports native execution since initialization when a JIT is attached.
+    pub fn jit_entries(self) -> Option<JitEntries> {
+        self.vm.jit_entries()
     }
 
     pub fn with<R>(self, body: impl for<'js> FnOnce(Ctx<'js>) -> R) -> R {
@@ -78,6 +83,11 @@ impl<'a> ExtensionContext<'a> {
 
     pub fn past_deadline(self) -> bool {
         self.vm.past_deadline()
+    }
+
+    /// Polls execution in a native loop, sampling the CPU clock every 128 calls.
+    pub fn should_abort(self) -> bool {
+        self.vm.should_abort()
     }
 
     pub fn was_interrupted(self) -> bool {

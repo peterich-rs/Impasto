@@ -70,6 +70,7 @@ javascript = { path = "crates/javascript", default-features = false }
 reactive = { path = "crates/reactive" }
 embedder = { path = "crates/embedder/common" }
 rquickjs = { package = "quickjs-jit", version = "=0.14.2", default-features = false, features = ["std", "loader", "macro", "bindgen"] }
+quickjs-jit-runtime = { version = "=0.14.2", features = ["compiler"] }
 
 [patch.impasto]
 impasto-media-session = { path = "packages/media-session/rust" }

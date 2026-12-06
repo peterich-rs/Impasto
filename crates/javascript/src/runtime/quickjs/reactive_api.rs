@@ -19,6 +19,14 @@ pub struct Owner {
     generation: u32,
 }
 
+/// Runs a native binding with its target, property atom, and tracked getter.
+///
+/// # Safety
+/// Callers must supply borrowed references on the live locked context. The
+/// result transfers a reference or signals a pending QuickJS exception.
+pub type ApplyBinding =
+    unsafe fn(*mut qjs::JSContext, qjs::JSValue, qjs::JSAtom, qjs::JSValue) -> qjs::JSValue;
+
 /// Renderer operations scoped to a native callback on the primary context.
 ///
 /// Raw values passed to this interface are borrowed. A successful value
@@ -121,6 +129,26 @@ impl RawRenderer<'_> {
         reactive::finish(self.cx, reactive::render_effect(self.cx, owned))
     }
 
+    /// Runs a native binding and retains the values if it tracks dependencies.
+    ///
+    /// # Safety
+    /// `target`, `name`, and `getter` must be live on this renderer context.
+    /// `apply` runs with the runtime locked and must honor [`ApplyBinding`].
+    #[expect(
+        unsafe_code,
+        reason = "accepts borrowed values and an internal callback"
+    )]
+    pub unsafe fn bind(
+        &self,
+        target: qjs::JSValue,
+        name: qjs::JSAtom,
+        getter: qjs::JSValue,
+        apply: ApplyBinding,
+    ) -> qjs::JSValue {
+        reactive::bind(self.cx, target, name, getter, apply);
+        reactive::finish(self.cx, qjs::JS_UNDEFINED)
+    }
+
     /// Registers a cleanup under the current owner.
     ///
     /// # Safety
@@ -149,7 +177,7 @@ impl RawRenderer<'_> {
     )]
     pub fn owner_handle(&self) -> Option<Owner> {
         // SAFETY: no JS runs while copying the current owner index.
-        let id = unsafe { (*self.state).graph.owner() };
+        let id = unsafe { (*self.state).graph.export_owner() };
         owner_from_state(self.state, id)
     }
 
@@ -393,7 +421,7 @@ pub fn render_effect<'js>(ctx: &Ctx<'js>, callback: &Function<'js>) -> Result<Va
 pub fn paint_effect<'js>(ctx: &Ctx<'js>, callback: &Function<'js>) -> Result<()> {
     graph::paint_effect(
         host(ctx)?,
-        dup(ctx, callback.as_value())?,
+        dup(ctx, callback.as_value())?.into(),
         qjs::JS_UNDEFINED,
     );
     Ok(())
@@ -513,7 +541,7 @@ fn live_owner(ctx: &Ctx<'_>, owner: Owner) -> Result<u32> {
 pub fn owner_handle(ctx: &Ctx<'_>) -> Result<Option<Owner>> {
     let vm = state(ctx)?;
     // SAFETY: copying the owner index ends the borrow before checking its generation.
-    let id = unsafe { (*vm).graph.owner() };
+    let id = unsafe { (*vm).graph.export_owner() };
     owner_at(ctx, id)
 }
 

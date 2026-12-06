@@ -223,7 +223,6 @@ pub(super) fn install(host: &Host, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     drivers::install(host, ctx)?;
     flow::install(host, raw::Context::from_ctx(ctx))?;
     spread::install(host, raw::Context::from_ctx(ctx))?;
-    props::install(host, raw::Context::from_ctx(ctx))?;
     let invoke = new_cfunc(ctx, hot_invoke, c"invoke", 2)?;
     host.dom
         .hot_invoke
@@ -274,7 +273,19 @@ unsafe extern "C" fn rt_element(
             let Some(tag) = tag else {
                 return Ok(frame.context.throw_type(c"unknown JSX host element"));
             };
-            create_element(frame.host, frame.context, tag)
+            let node = frame
+                .context
+                .owned(create_element(frame.host, frame.context, tag)?)?;
+            for &[name, value] in frame.args()[1..].as_chunks::<2>().0 {
+                if frame.host.should_abort() {
+                    return Err(frame
+                        .context
+                        .local(|ctx| frame.host.runtime.extension().throw_interrupted(ctx)));
+                }
+                let name = frame.context.atom(name)?;
+                props::set_atom(frame.host, frame.context, node.raw(), name.raw(), value)?;
+            }
+            Ok(node.take())
         })
     }
 }
@@ -325,6 +336,14 @@ unsafe extern "C" fn rt_append(
     unsafe {
         raw::enter(cx, argc, argv, |frame| {
             append_one(frame.host, frame.context, frame.arg(0), frame.arg(1))?;
+            for &child in frame.args().get(2..).unwrap_or_default() {
+                if frame.host.should_abort() {
+                    return Err(frame
+                        .context
+                        .local(|ctx| frame.host.runtime.extension().throw_interrupted(ctx)));
+                }
+                append_one(frame.host, frame.context, frame.arg(0), child)?;
+            }
             Ok(frame.context.dup(frame.arg(0)))
         })
     }

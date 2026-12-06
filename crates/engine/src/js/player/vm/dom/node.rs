@@ -236,10 +236,10 @@ impl AtomCatalog {
 pub(in crate::js::player::vm) struct Dom {
     class: Cell<qjs::JSClassID>,
     pub(super) each_class: Cell<qjs::JSClassID>,
-    pub(super) prop_binding_class: Cell<qjs::JSClassID>,
     pub(super) spread_class: Cell<qjs::JSClassID>,
     pub(in crate::js::player::vm) child_range_class: Cell<qjs::JSClassID>,
     atoms: RefCell<AtomCatalog>,
+    class_strings: RefCell<FxHashMap<qjs::JSAtom, (raw::AtomEdge, Arc<str>)>>,
     pub(super) subscribers: RefCell<HashMap<&'static str, Vec<(u64, Saved)>>>,
     pub(super) signals: RefCell<HashMap<String, Saved>>,
     pub(super) tokens: RefCell<style::Tokens>,
@@ -335,6 +335,25 @@ impl Dom {
         self.atoms.borrow().styles.get(&atom).copied()
     }
 
+    pub(in crate::js::player::vm) fn class_string(
+        &self,
+        context: raw::Context<'_>,
+        value: qjs::JSValue,
+    ) -> rquickjs::Result<Arc<str>> {
+        const MAX_ENTRIES: usize = 256;
+        const MAX_KEY_BYTES: usize = 512;
+        let atom = context.atom(value)?;
+        if let Some((_, class)) = self.class_strings.borrow().get(&atom.raw()) {
+            return Ok(Arc::clone(class));
+        }
+        let class: Arc<str> = context.with_string(value, |class| Arc::from(class))?;
+        let mut cached = self.class_strings.borrow_mut();
+        if cached.len() < MAX_ENTRIES && class.len() <= MAX_KEY_BYTES {
+            cached.insert(atom.raw(), (atom.into_edge(), Arc::clone(&class)));
+        }
+        Ok(class)
+    }
+
     pub(in crate::js::player::vm) fn clear(&self, ctx: &Ctx<'_>) {
         self.root.take();
         self.overlay.take();
@@ -349,6 +368,7 @@ impl Dom {
         self.split.take();
         self.vector_factory.take();
         self.path_constructor.take();
+        self.class_strings.borrow_mut().clear();
         self.atoms.take().release(ctx);
     }
 
