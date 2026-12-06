@@ -2191,7 +2191,7 @@ impl Tree {
         if !self.style_applying {
             let preset = Rc::clone(&self.node(id)?.style);
             let generation = id.generation;
-            if let Some(slot) = self.style_nodes.get_mut(&id.index)
+            if let Some(slot) = self.style_nodes.get_mut(id.index)
                 && slot.generation == generation
             {
                 slot.preset = preset;
@@ -2274,21 +2274,18 @@ impl Tree {
         }
         let mut child = self.node(id)?.first_child;
         while let Some(current) = child {
-            let next = self.node(current)?.next;
-            let flags = self.node(current)?.layout_flags;
-            if flags.contains(LayoutFlags::LIST_CELL) {
-                child = next;
-                continue;
-            }
-            let changed = self
-                .node(current)?
-                .taffy
-                .is_some_and(|taffy| self.taffy.subtree_changed(taffy));
-            if changed || flags.intersects(LayoutFlags::LAYOUT_DIRTY | LayoutFlags::BOUNDARY_DIRTY)
+            let node = self.node(current)?;
+            child = node.next;
+            if !node.layout_flags.contains(LayoutFlags::LIST_CELL)
+                && (node
+                    .layout_flags
+                    .intersects(LayoutFlags::LAYOUT_DIRTY | LayoutFlags::BOUNDARY_DIRTY)
+                    || node
+                        .taffy
+                        .is_some_and(|taffy| self.taffy.subtree_changed(taffy)))
             {
                 self.place_boundary(current)?;
             }
-            child = next;
         }
         self.clear_layout_flags(id);
         Ok(())
@@ -2390,6 +2387,18 @@ impl Tree {
             } else {
                 (w, h, content_w, content_h)
             };
+        // Relative descendants keep their scene-local coordinates when their
+        // parent moves. Hoisted boxes still go through the origin calculation.
+        if (scene_node.x, scene_node.y, scene_node.w, scene_node.h) == (x, y, w, h)
+            && (
+                scene_node.content_x,
+                scene_node.content_y,
+                scene_node.content_w,
+                scene_node.content_h,
+            ) == (content_x, content_y, content_w, content_h)
+        {
+            return Ok(());
+        }
         let node = self.node_mut(id)?;
         let resized_page = node
             .scroll_geom()
@@ -2401,13 +2410,6 @@ impl Tree {
                     )
             })
             .and_then(|s| s.page_anchor);
-        let changed = (node.x, node.y, node.w, node.h) != (x, y, w, h)
-            || (
-                node.content_x,
-                node.content_y,
-                node.content_w,
-                node.content_h,
-            ) != (content_x, content_y, content_w, content_h);
         let parent = node.parent;
         node.x = x;
         node.y = y;
@@ -2420,17 +2422,15 @@ impl Tree {
         if let Some(page) = resized_page {
             self.constraints.resized_pages.insert(id, page);
         }
-        if changed {
-            self.layout_geometry_epoch = self.layout_geometry_epoch.wrapping_add(1);
-            self.stage_repaint(id, super::RepaintReason::LAYOUT_GEOMETRY);
-            self.dirty_picture(id);
-            if (self.renders_layer_node(id) || self.is_picture_owner(id))
-                && let Some(parent) = parent
-            {
-                self.dirty_picture(parent);
-            }
-            self.layer_epoch = self.layer_epoch.wrapping_add(1);
+        self.layout_geometry_epoch = self.layout_geometry_epoch.wrapping_add(1);
+        self.stage_repaint(id, super::RepaintReason::LAYOUT_GEOMETRY);
+        self.dirty_picture(id);
+        if (self.renders_layer_node(id) || self.is_picture_owner(id))
+            && let Some(parent) = parent
+        {
+            self.dirty_picture(parent);
         }
+        self.layer_epoch = self.layer_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -3478,5 +3478,39 @@ fn masonry_lays_out_absolute_children_enforces_column_cap_and_persists_spec_acro
     assert_eq!(tree.rect(badge)?, rect);
     assert_eq!(tree.rect(nested_badge)?, nested);
     assert_eq!(tree.rect(fixed_badge)?, fixed);
+    Ok(())
+}
+
+#[test]
+fn stretched_fixed_height_row_replays_local_resize_and_escalates_overflow() -> Result<(), Error> {
+    let mut tree = Tree::new(crate::text::MonoShaper::default());
+    tree.set_viewport(0.0, 0.0, 400.0, 200.0)?;
+    let root = tree.column(4.0)?;
+    let row = tree.row(4.0)?;
+    tree.set_size_axis(row, 1, AxisSize::Points(48.0))?;
+    let tall = tree.sized(20.0, 48.0)?;
+    let badge = tree.sized(20.0, 12.0)?;
+    let next = tree.sized(20.0, 20.0)?;
+    tree.add_child(root, row)?;
+    tree.add_child(row, tall)?;
+    tree.add_child(row, badge)?;
+    tree.add_child(root, next)?;
+    tree.layout()?;
+    let next_before = tree.rect(next)?;
+    let _ = tree.take_layout_trace();
+
+    tree.set_size(badge, 20.0, 24.0)?;
+    tree.layout()?;
+    let inside = tree.take_layout_trace();
+    assert_eq!((inside.root_layouts, inside.local_layouts), (0, 1));
+    assert_eq!(tree.rect(badge)?.h, 24.0);
+    assert_eq!(tree.rect(next)?, next_before);
+
+    tree.set_size(badge, 20.0, 60.0)?;
+    tree.layout()?;
+    let outside = tree.take_layout_trace();
+    assert_eq!(outside.root_layouts, 1);
+    assert_eq!(tree.rect(badge)?.h, 60.0);
+    assert_eq!(tree.rect(next)?, next_before);
     Ok(())
 }

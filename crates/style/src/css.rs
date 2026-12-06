@@ -5,6 +5,8 @@
 //! and the lists of `box-shadow`, `filter` and gradients. Lengths are
 //! points: `px` and bare numbers are points, `rem` is 16 points.
 
+use std::borrow::Cow;
+
 use crate::style::Color;
 
 /// Points per `rem` in style strings.
@@ -12,51 +14,60 @@ pub(crate) const REM: f32 = 16.0;
 
 /// Splits `s` at `sep` outside parentheses and brackets.
 pub(crate) fn split_top(s: &str, sep: char) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth -= 1,
-            c if c == sep && depth == 0 => {
-                parts.push(s[start..i].trim());
-                start = i + c.len_utf8();
+    top_parts(s, sep).collect()
+}
+
+fn top_parts(s: &str, sep: char) -> impl Iterator<Item = &str> {
+    let mut chars = s.char_indices();
+    let mut start = Some(0);
+    std::iter::from_fn(move || {
+        let from = start.take()?;
+        let mut depth = 0i32;
+        for (i, c) in chars.by_ref() {
+            match c {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth -= 1,
+                c if c == sep && depth == 0 => {
+                    start = Some(i + c.len_utf8());
+                    return Some(s[from..i].trim());
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
-    parts.push(s[start..].trim());
-    parts
+        Some(s[from..].trim())
+    })
 }
 
 /// The whitespace-separated words of `s`, keeping functions (`rgb(0 0 0)`)
 /// whole.
 pub(crate) fn words(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
+    top_words(s).collect()
+}
+
+fn top_words(s: &str) -> impl Iterator<Item = &str> {
+    let mut chars = s.char_indices();
     let mut depth = 0i32;
-    let mut start: Option<usize> = None;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' | '[' => {
-                depth += 1;
-                start.get_or_insert(i);
-            }
-            ')' | ']' => depth -= 1,
-            c if c.is_whitespace() && depth == 0 => {
-                if let Some(st) = start.take() {
-                    out.push(&s[st..i]);
+    std::iter::from_fn(move || {
+        let mut start = None;
+        for (i, c) in chars.by_ref() {
+            match c {
+                '(' | '[' => {
+                    depth += 1;
+                    start.get_or_insert(i);
+                }
+                ')' | ']' => depth -= 1,
+                c if c.is_whitespace() && depth == 0 => {
+                    if let Some(from) = start {
+                        return Some(&s[from..i]);
+                    }
+                }
+                _ => {
+                    start.get_or_insert(i);
                 }
             }
-            _ => {
-                start.get_or_insert(i);
-            }
         }
-    }
-    if let Some(st) = start {
-        out.push(&s[st..]);
-    }
-    out
+        start.map(|from| &s[from..])
+    })
 }
 
 /// A number, with an optional `%` (as a fraction when `percent` is set).
@@ -469,37 +480,67 @@ fn mix_coords(
     space: MixSpace,
     hue: Option<HueMethod>,
 ) -> ([f32; 3], f32) {
-    let resolve = |parsed: ParsedColor| match (space, parsed.oklch_missing_hue) {
-        (MixSpace::Oklch, Some((l, c, a))) => ([l, c, 0.0], a, true),
-        _ => to_mix_space(parsed.color, space),
-    };
-    let (mut v1, a1, missing1) = resolve(c1);
-    let (mut v2, a2, missing2) = resolve(c2);
-    let alpha = a1 * w1 + a2 * (1.0 - w1);
-    let hue_index = match space {
-        MixSpace::Oklch => Some(2),
-        MixSpace::Hsl => Some(0),
-        _ => None,
-    };
-    let mut out = [0.0; 3];
-    for i in 0..3 {
-        out[i] = if hue_index == Some(i) {
-            // A missing hue takes the other color's, so mixing with a grey
-            // keeps the hue instead of sweeping from red (hue 0).
-            match (missing1, missing2) {
-                (true, false) => v1[i] = v2[i],
-                (false, true) => v2[i] = v1[i],
+    ColorPair::new(c1, c2, space, hue).mix(w1)
+}
+
+struct ColorPair {
+    first: [f32; 3],
+    second: [f32; 3],
+    alpha_first: f32,
+    alpha_second: f32,
+    hue_axis: Option<usize>,
+}
+
+impl ColorPair {
+    fn new(c1: ParsedColor, c2: ParsedColor, space: MixSpace, hue: Option<HueMethod>) -> Self {
+        let resolve = |parsed: ParsedColor| match (space, parsed.oklch_missing_hue) {
+            (MixSpace::Oklch, Some((l, c, a))) => ([l, c, 0.0], a, true),
+            _ => to_mix_space(parsed.color, space),
+        };
+        let (mut first, alpha_first, missing_first) = resolve(c1);
+        let (mut second, alpha_second, missing_second) = resolve(c2);
+        let hue_axis = match space {
+            MixSpace::Oklch => Some(2),
+            MixSpace::Hsl => Some(0),
+            _ => None,
+        };
+        if let Some(axis) = hue_axis {
+            // An achromatic stop takes the other stop's hue.
+            match (missing_first, missing_second) {
+                (true, false) => first[axis] = second[axis],
+                (false, true) => second[axis] = first[axis],
                 _ => {}
             }
-            let (h1, h2) = fix_hues(v1[i], v2[i], hue.unwrap_or(HueMethod::Shorter));
-            (h1 * w1 + h2 * (1.0 - w1)).rem_euclid(360.0)
-        } else if alpha > 0.0 {
-            (v1[i] * a1 * w1 + v2[i] * a2 * (1.0 - w1)) / alpha
-        } else {
-            v1[i] * w1 + v2[i] * (1.0 - w1)
-        };
+            (first[axis], second[axis]) =
+                fix_hues(first[axis], second[axis], hue.unwrap_or(HueMethod::Shorter));
+        }
+        Self {
+            first,
+            second,
+            alpha_first,
+            alpha_second,
+            hue_axis,
+        }
     }
-    (out, alpha)
+
+    fn mix(&self, first_weight: f32) -> ([f32; 3], f32) {
+        let second_weight = 1.0 - first_weight;
+        let alpha = self.alpha_first * first_weight + self.alpha_second * second_weight;
+        let out = std::array::from_fn(|i| {
+            let first = self.first[i];
+            let second = self.second[i];
+            if self.hue_axis == Some(i) {
+                (first * first_weight + second * second_weight).rem_euclid(360.0)
+            } else if alpha > 0.0 {
+                (first * self.alpha_first * first_weight
+                    + second * self.alpha_second * second_weight)
+                    / alpha
+            } else {
+                first * first_weight + second * second_weight
+            }
+        });
+        (out, alpha)
+    }
 }
 
 /// `in <space> [<hue-method> hue]?`; a hue method only for polar spaces.
@@ -721,7 +762,7 @@ pub(crate) fn gradients(s: &str) -> Option<Vec<Gradient>> {
     if s.is_empty() || s == "none" {
         return Some(Vec::new());
     }
-    split_top(s, ',').into_iter().map(gradient).collect()
+    top_parts(s, ',').map(gradient).collect()
 }
 
 /// `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`
@@ -735,8 +776,7 @@ pub(crate) fn gradient(s: &str) -> Option<Gradient> {
         Some(b) => (true, b),
         None => (false, name),
     };
-    let parts = split_top(args, ',');
-    let mut parts = parts.as_slice();
+    let mut parts = top_parts(args, ',').peekable();
     let mut kind = match base {
         "linear-gradient" => GradientKind::Linear { angle: deg(180.0) },
         "radial-gradient" => GradientKind::Radial {
@@ -756,16 +796,22 @@ pub(crate) fn gradient(s: &str) -> Option<Gradient> {
     // its geometry and how its colors mix (`in oklab`).
     let mut interpolation = Interpolation::SRGB;
     let mut explicit = false;
-    if let Some(first) = parts.first() {
+    if let Some(first) = parts.peek() {
         let first = first.trim();
         // `to right in oklab` or `in oklab to right`: CSS takes both orders.
         let (geometry, method) = match interpolation_at(first) {
             Some(i) => {
                 let end = method_end(&first[i..]) + i;
-                let geometry = format!("{} {}", &first[..i], &first[end..]);
+                let before = first[..i].trim_end();
+                let after = first[end..].trim_start();
+                let geometry = match (before.is_empty(), after.is_empty()) {
+                    (true, _) => Cow::Borrowed(after),
+                    (_, true) => Cow::Borrowed(before),
+                    _ => Cow::Owned(format!("{before} {after}")),
+                };
                 (geometry, Some(&first[i..end]))
             }
-            None => (first.to_string(), None),
+            None => (Cow::Borrowed(first), None),
         };
         if let Some(method) = method {
             let (space, hue) = mix_method(method)?;
@@ -777,33 +823,34 @@ pub(crate) fn gradient(s: &str) -> Option<Gradient> {
             return None;
         }
         if configured {
-            parts = &parts[1..];
+            parts.next();
         }
     }
     let conic = matches!(kind, GradientKind::Conic { .. });
-    let mut stops = Vec::with_capacity(parts.len());
+    let mut stops = Vec::with_capacity(4);
     let mut modern = false;
     for part in parts {
-        let w = words(part);
-        let (c, positions) = w.split_first()?;
+        let mut words = top_words(part);
+        let c = words.next()?;
         let color = color(c)?;
         modern |= !is_legacy_color(c);
-        // A stop takes up to two positions (`red 0 10px`: a band of one
-        // color).
-        if positions.len() > 2 {
-            return None;
-        }
-        if positions.is_empty() {
-            stops.push(ColorStop {
-                color,
-                position: None,
-            });
-        }
-        for p in positions {
+        let position = words.next().map(|p| stop_position(p, conic));
+        stops.push(ColorStop {
+            color,
+            position: match position {
+                Some(position) => Some(position?),
+                None => None,
+            },
+        });
+        // Two positions form a solid band.
+        if let Some(p) = words.next() {
             stops.push(ColorStop {
                 color,
                 position: Some(stop_position(p, conic)?),
             });
+        }
+        if words.next().is_some() {
+            return None;
         }
     }
     if stops.is_empty() {
@@ -829,10 +876,13 @@ pub(crate) fn gradient(s: &str) -> Option<Gradient> {
 /// `hsl()`, `hwb()`, a name), which CSS mixes in sRGB where no
 /// interpolation method is given, and in Oklab otherwise.
 pub(crate) fn is_legacy_color(s: &str) -> bool {
-    let s = s.trim().to_ascii_lowercase();
+    let s = s.trim().as_bytes();
     !["oklch(", "oklab(", "lab(", "lch(", "color(", "color-mix("]
         .iter()
-        .any(|p| s.starts_with(p))
+        .any(|p| {
+            s.get(..p.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(p.as_bytes()))
+        })
 }
 
 /// Where `arg` (a gradient's first argument) says `in <space>`, outside
@@ -861,31 +911,25 @@ fn interpolation_at(arg: &str) -> Option<usize> {
 /// The length of the `<color-interpolation-method>` `s` starts with: `in`,
 /// the space, and `<method> hue` when it follows.
 fn method_end(s: &str) -> usize {
-    let mut words = Vec::with_capacity(4);
-    let mut word = None;
-    for (i, c) in s.char_indices().chain([(s.len(), ' ')]) {
-        match (c.is_whitespace(), word) {
-            (false, None) => word = Some(i),
-            (true, Some(start)) => {
-                words.push((start, i));
-                word = None;
-                if words.len() == 4 {
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let text = |n: usize| words.get(n).map(|&(a, b)| s[a..b].to_ascii_lowercase());
-    let hue = matches!(
-        text(2).as_deref(),
-        Some("shorter" | "longer" | "increasing" | "decreasing")
-    ) && text(3).as_deref() == Some("hue");
-    match (hue, words.get(1)) {
-        (true, _) => words[3].1,
-        (false, Some(&(_, end))) => end,
-        (false, None) => s.len(),
-    }
+    let mut words = s.split_whitespace();
+    let _intro = words.next();
+    let Some(space) = words.next() else {
+        return s.len();
+    };
+    let hue_method = words.next().is_some_and(|word| {
+        ["shorter", "longer", "increasing", "decreasing"]
+            .iter()
+            .any(|method| word.eq_ignore_ascii_case(method))
+    });
+    let end = if hue_method {
+        words
+            .next()
+            .filter(|word| word.eq_ignore_ascii_case("hue"))
+            .unwrap_or(space)
+    } else {
+        space
+    };
+    end.as_ptr().addr() + end.len() - s.as_ptr().addr()
 }
 
 /// How a gradient's colors mix between its stops (CSS's
@@ -907,18 +951,6 @@ impl Interpolation {
         space: MixSpace::Oklab,
         hue: None,
     };
-
-    /// `t` of the way from `a` to `b`.
-    fn mix(self, a: Color, b: Color, t: f32) -> Color {
-        let (v, alpha) = mix_coords(
-            ParsedColor::solid(a),
-            ParsedColor::solid(b),
-            1.0 - t,
-            self.space,
-            self.hue,
-        );
-        from_mix_space(v, alpha, self.space)
-    }
 }
 
 /// `stops` mixed in `method`, as the platforms draw: they interpolate in
@@ -969,9 +1001,13 @@ pub fn interpolate_stops(mut stops: Vec<ColorStop>, method: Interpolation) -> Ve
                 0
             };
         let span = GradientSpan {
-            method,
-            a: stop.color,
-            b: next.color,
+            space: method.space,
+            colors: ColorPair::new(
+                ParsedColor::solid(stop.color),
+                ParsedColor::solid(next.color),
+                method.space,
+                method.hue,
+            ),
             min_depth,
         };
         span.subdivide((0.0, stop.color), (1.0, next.color), 0, &mut |t, color| {
@@ -985,9 +1021,8 @@ pub fn interpolate_stops(mut stops: Vec<ColorStop>, method: Interpolation) -> Ve
 }
 
 struct GradientSpan {
-    method: Interpolation,
-    a: Color,
-    b: Color,
+    space: MixSpace,
+    colors: ColorPair,
     min_depth: u8,
 }
 
@@ -1004,7 +1039,8 @@ impl GradientSpan {
             return;
         }
         let t = (lo.0 + hi.0) / 2.0;
-        let mid = self.method.mix(self.a, self.b, t);
+        let (coords, alpha) = self.colors.mix(1.0 - t);
+        let mid = from_mix_space(coords, alpha, self.space);
         // Premultiplied, as a fully transparent end has no color to leave.
         let premultiplied = |c: Color| {
             let c = crate::color::Rgba::from(c);

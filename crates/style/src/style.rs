@@ -3924,9 +3924,11 @@ impl Style {
             self.text.shadow_color = Some(current);
         }
         let colors = self.pending.current_colors;
-        for (bit, key) in CURRENT_KEYS.iter().enumerate() {
-            if colors & 1 << bit != 0 {
-                self.put_color(*key, current);
+        if colors != 0 {
+            for (bit, key) in CURRENT_KEYS.iter().enumerate() {
+                if colors & 1 << bit != 0 {
+                    self.put_color(*key, current);
+                }
             }
         }
     }

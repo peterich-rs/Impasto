@@ -133,7 +133,7 @@ impl Tree {
             cursor_pointer: None,
             cursor_hit: Default::default(),
             cursor_sent: style::Cursor::Default,
-            style_nodes: HashMap::new(),
+            style_nodes: Default::default(),
             style_queue: Vec::new(),
             positional_parents: Vec::new(),
             style_applying: false,

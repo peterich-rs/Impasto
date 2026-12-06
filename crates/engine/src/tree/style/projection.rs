@@ -1,6 +1,6 @@
 //! Converts style values to the existing scene and layout contracts.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use style::{
     Color, EllipsizeMode, ResizeMode, ResolvedClassStyle, StyleKey, StylePatch, ViewStyle,
@@ -40,10 +40,15 @@ pub(super) struct Presentation {
     pub image: Option<scene::ContentMode>,
 }
 
+pub(super) fn live_paint(node: &Node) -> &PaintProps {
+    static DEFAULT_PAINT: LazyLock<PaintProps> = LazyLock::new(PaintProps::default);
+    node.paint.as_deref().unwrap_or(&DEFAULT_PAINT)
+}
+
 impl Presentation {
     pub(super) fn capture(node: &Node) -> Self {
         Self {
-            paint: node.paint.as_deref().cloned().unwrap_or_default(),
+            paint: live_paint(node).clone(),
             transform: node.transform.as_deref().copied(),
             text: node.text().map(|text| TextPresentation {
                 size: text.font_size,
@@ -258,7 +263,11 @@ pub(super) fn project(
         if let Some(ellipsis) = props.and_then(|props| props.ellipsis.as_deref()) {
             paragraph.ellipsis = Some(ellipsis.to_owned());
         }
-        text.style = Arc::new(paragraph);
+        if let Some(live) = node.text().filter(|live| *live.style == paragraph) {
+            text.style = Arc::clone(&live.style);
+        } else if *text.style != paragraph {
+            text.style = Arc::new(paragraph);
+        }
     }
     if next.image.is_some()
         && let Some(fit) = resolved.object_fit

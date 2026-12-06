@@ -153,7 +153,7 @@ pub struct ListDriver {
     blocked: bool,
     nodes: ListNodes,
     len: u32,
-    sizes: Vec<f32>,
+    sizes: FxHashMap<u32, f32>,
     sticky: Vec<u32>,
     slots: Vec<Slot>,
     by_index: FxHashMap<u32, u32>,
@@ -189,7 +189,7 @@ impl ListDriver {
             blocked: false,
             nodes: ListNodes::default(),
             len: 0,
-            sizes: Vec::new(),
+            sizes: FxHashMap::default(),
             sticky: Vec::new(),
             slots: Vec::new(),
             by_index: FxHashMap::default(),
@@ -242,7 +242,7 @@ impl ListDriver {
                 || self.layout.columns != layout.columns
                 || self.layout.cross_gap != layout.cross_gap
             {
-                self.sizes.fill(f32::NAN);
+                self.sizes.clear();
                 self.range = WindowRange::EMPTY;
             }
             self.axis = layout.axis;
@@ -339,27 +339,26 @@ impl ListDriver {
                 tree.set_cell_spare(node, true);
             }
         }
-        match diff {
-            ListDiff::Splice {
-                at,
-                removed,
-                added,
-                new_len,
-            } => {
-                self.sizes.splice(
-                    at as usize..(at + removed) as usize,
-                    std::iter::repeat_n(f32::NAN, added as usize),
-                );
-                self.len = new_len;
-            }
-            ListDiff::Map { old_indices } => {
-                self.len = crate::cast::u32_from_usize(old_indices.len());
-                self.sizes = old_indices
-                    .into_iter()
-                    .map(|index| self.sizes.get(index as usize).copied().unwrap_or(f32::NAN))
-                    .collect();
-            }
+        if !self.sizes.is_empty() {
+            self.sizes = match &diff {
+                ListDiff::Splice { .. } => self
+                    .sizes
+                    .iter()
+                    .filter_map(|(&old, &extent)| Some((map(old)?, extent)))
+                    .collect(),
+                ListDiff::Map { old_indices } => old_indices
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(new, old)| {
+                        Some((crate::cast::u32_from_usize(new), *self.sizes.get(old)?))
+                    })
+                    .collect(),
+            };
         }
+        self.len = match diff {
+            ListDiff::Splice { new_len, .. } => new_len,
+            ListDiff::Map { old_indices } => crate::cast::u32_from_usize(old_indices.len()),
+        };
         self.rebuild_prefix();
         self.pending_anchor =
             anchor.map(|(index, inside)| (from, self.anchored_offset(index, inside)));
@@ -377,8 +376,8 @@ impl ListDriver {
         if let Some(index) = map(crate::cast::u32_from_usize(old)) {
             return Some((index as usize, inside));
         }
-        for distance in 1..self.sizes.len() {
-            let following = (old + distance < self.sizes.len()).then(|| old + distance);
+        for distance in 1..self.len as usize {
+            let following = (old + distance < self.len as usize).then(|| old + distance);
             for neighbor in [following, old.checked_sub(distance)].into_iter().flatten() {
                 if let Some(index) = map(crate::cast::u32_from_usize(neighbor)) {
                     return Some((index as usize, inside));
@@ -544,7 +543,7 @@ impl ListDriver {
         }
         let index = self
             .item_at_offset(items_offset)
-            .min(self.sizes.len().checked_sub(1)?);
+            .min((self.len as usize).checked_sub(1)?);
         Some((index, items_offset - self.anchor_start(index)))
     }
 
@@ -661,8 +660,8 @@ impl ListDriver {
                 };
                 stabilize_window(prefix, previous, next, self.overscan)
             };
-            range.start = (range.start * self.cols()).min(self.sizes.len());
-            range.end = (range.end * self.cols()).min(self.sizes.len());
+            range.start = (range.start * self.cols()).min(self.len as usize);
+            range.end = (range.end * self.cols()).min(self.len as usize);
             replace_window |= self.range != range;
             self.range = range;
             self.force = false;
@@ -729,7 +728,7 @@ impl ListDriver {
         if !self.blocked
             && self.len != 0
             && self.end_length != Some(self.len)
-            && near_end(self.range.end, self.sizes.len(), self.overscan)
+            && near_end(self.range.end, self.len as usize, self.overscan)
         {
             self.end_length = Some(self.len);
             batch.end_reached = true;
@@ -761,17 +760,25 @@ impl ListDriver {
 
     fn rebuild_prefix(&mut self) {
         let estimate = self.estimate * self.scale;
-        let heights: Vec<_> = self
-            .sizes
-            .iter()
-            .map(|&size| if size.is_nan() { estimate } else { size })
-            .collect();
-        self.prefix.rebuild(&heights);
+        let count = self.len as usize;
+        self.prefix.rebuild_estimated(
+            count,
+            estimate,
+            self.sizes
+                .iter()
+                .map(|(&index, &extent)| (index as usize, extent)),
+        );
         if self.has_row_prefix() {
-            let rows: Vec<_> = (0..heights.len().div_ceil(self.cols()))
-                .map(|row| self.row_extent(row))
-                .collect();
-            self.row_prefix.rebuild(&rows);
+            let cols = self.cols();
+            let gap = self.layout.main_gap;
+            let rows = count.div_ceil(cols);
+            let prefix = &self.prefix;
+            if prefix.is_uniform() && gap == 0.0 {
+                self.row_prefix.reset_estimate(rows, estimate);
+            } else {
+                self.row_prefix
+                    .rebuild_from((0..rows).map(|row| row_extent_at(prefix, cols, gap, row)));
+            }
         }
     }
 
@@ -826,7 +833,7 @@ impl ListDriver {
         let mut changed = resized || updated.is_some();
         if axis_changed || cross != self.placed_w || scale != self.scale {
             self.scale = scale;
-            self.sizes.fill(f32::NAN);
+            self.sizes.clear();
             self.rebuild_prefix();
             changed = true;
         }
@@ -861,8 +868,12 @@ impl ListDriver {
             if let Some((index, node)) = slot.bound()
                 && let Some(extent) = measured(tree, node, axis, cell_cross)
             {
+                if extent.is_nan() {
+                    self.sizes.remove(&index);
+                } else {
+                    self.sizes.insert(index, extent);
+                }
                 let index = index as usize;
-                self.sizes[index] = extent;
                 let prev = self.prefix.height_at(index);
                 if (extent - prev).abs() > f32::EPSILON {
                     self.prefix.add(index, extent - prev);
@@ -909,7 +920,7 @@ impl ListDriver {
                 target = next;
             }
             pending.passes_left -= 1;
-            if pending.passes_left > 0 && self.sizes[pending.index as usize].is_nan() {
+            if pending.passes_left > 0 && !self.sizes.contains_key(&pending.index) {
                 self.pending_scroll_to = Some(pending);
             }
         }
@@ -964,12 +975,11 @@ impl ListDriver {
             };
             let cross = f32::from(u16::try_from(col).unwrap_or(u16::MAX))
                 * (cell_cross + self.layout.cross_gap);
-            let size = self.sizes[index as usize];
-            let extent = if size.is_nan() {
-                self.item_main_size(index as usize)
-            } else {
-                size
-            };
+            let extent = self
+                .sizes
+                .get(&index)
+                .copied()
+                .unwrap_or_else(|| self.item_main_size(index as usize));
             let (x, y) = position(self.sticky_start(index as usize), extent, cross);
             tree.set_cell_origin(node, x, y);
             let _ = tree.set_cull_paint(node, pin.is_some_and(|(pinned, _)| pinned == index));
@@ -1064,7 +1074,7 @@ impl ListDriver {
         } else {
             self.sticky_start(self.range.start)
         };
-        let bottom = if self.range.end == self.sizes.len() {
+        let bottom = if self.range.end == self.len as usize {
             self.total_extent()
         } else {
             self.sticky_start(self.range.end) - self.layout.main_gap
@@ -1093,7 +1103,7 @@ impl ListDriver {
             bounds: [low, high],
             prefetch_edges: [
                 (self.range.start > 0).then_some(top + slack),
-                (self.range.end < self.sizes.len()).then_some(bottom - view - slack),
+                (self.range.end < self.len as usize).then_some(bottom - view - slack),
             ],
             vertical_thumb: self.nodes.v_thumb.map(|node| ListCompositorLink {
                 node,

@@ -911,3 +911,29 @@ fn overlapping_cells_paint_and_hit_in_logical_order_after_range_removal() -> Res
     assert_eq!(hit.leaf(), Some(*blue_marker));
     Ok(())
 }
+
+#[test]
+fn estimated_prefix_matches_a_materialized_tree_through_updates() {
+    let mut estimated = PrefixHeights::default();
+    let mut dense = PrefixHeights::default();
+    estimated.reset_estimate(10_003, 27.125);
+    dense.rebuild(&vec![27.125; 10_003]);
+    let check = |estimated: &PrefixHeights, dense: &PrefixHeights| {
+        assert_eq!(estimated.total_f64(), dense.total_f64());
+        for index in (0..10_003).step_by(47) {
+            let start = dense.sum_f64(index);
+            assert_eq!(estimated.sum_f64(index), start);
+            assert_eq!(estimated.find_index_f64(start), index);
+            assert_eq!(
+                estimated.find_index_f64(start - 0.001),
+                index.saturating_sub(1)
+            );
+        }
+    };
+    check(&estimated, &dense);
+    for (index, delta) in [(0, 8.5), (1_234, -3.25), (10_002, 5.0)] {
+        estimated.add(index, delta);
+        dense.add(index, delta);
+    }
+    check(&estimated, &dense);
+}
