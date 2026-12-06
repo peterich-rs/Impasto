@@ -214,11 +214,14 @@ fn widths_without_a_color_are_current_color() {
         };
         let mut style = Style::default();
         list.apply_with(
-            &cx,
-            &no_data,
-            &theme,
-            current,
-            DEFAULT_CH,
+            ClassApplication {
+                context: &cx,
+                data: &no_data,
+                theme: &theme,
+                current,
+                resolved_current: None,
+                ch: DEFAULT_CH,
+            },
             &mut style,
             &mut ClassProps::default(),
             |_| {},
@@ -1443,11 +1446,14 @@ fn styled_data(classes: &str, own: &[&str], group: &[&str], states: u16) -> Styl
         group: &groups,
     };
     list.apply_with(
-        &context,
-        &data,
-        &theme,
-        CurrentColor::default(),
-        DEFAULT_CH,
+        ClassApplication {
+            context: &context,
+            data: &data,
+            theme: &theme,
+            current: CurrentColor::default(),
+            resolved_current: None,
+            ch: DEFAULT_CH,
+        },
         &mut style,
         &mut props,
         |_| {},
@@ -2582,4 +2588,34 @@ fn set_theme_reparses_cached_tokens() {
     assert!(tailwind.token_cache.entries.is_empty());
     let after = tailwind.get("p-4").0;
     assert_ne!(before, after);
+}
+
+#[test]
+fn invalid_container_grid_and_bezier_utilities_are_rejected() {
+    let theme = themed();
+    for token in [
+        "@max-[-1e30px]:flex",
+        "max-[-20px]:flex",
+        "-col-start-[-32768]",
+        "col-start-[1.5]",
+        "ease-[cubic-bezier(0,junk,0,1,1)]",
+        "ease-[cubic-bezier(0,0,1.01,1)]",
+    ] {
+        let classes = parse(&theme, token);
+        assert_eq!(classes.unknown(), [Box::<str>::from(token)], "{token}");
+    }
+    assert!(
+        parse(
+            &theme,
+            "@max-[1e30px]:flex -col-start-2 ease-[cubic-bezier(0,-1,1,2)]"
+        )
+        .unknown()
+        .is_empty()
+    );
+}
+
+#[test]
+fn overflowing_theme_numbers_are_rejected() {
+    let (_, diagnostics) = Theme::from_json_lenient(r#"{"spacing":1e40}"#).unwrap();
+    assert_eq!(diagnostics, ["`spacing` must be a finite number"]);
 }

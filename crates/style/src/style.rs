@@ -2730,6 +2730,10 @@ pub enum StyleError {
     InvalidValue,
 }
 
+fn finite(n: f32) -> Result<f32, StyleError> {
+    n.is_finite().then_some(n).ok_or(StyleError::InvalidValue)
+}
+
 enum Len {
     Px(f32),
     Pct(f32),
@@ -2740,11 +2744,11 @@ impl Len {
     fn parse(v: StyleValue<'_>) -> Result<Len, StyleError> {
         match v {
             StyleValue::Bool(_) => Err(StyleError::InvalidValue),
-            StyleValue::Number(n) => Ok(Len::Px(n)),
+            StyleValue::Number(n) => finite(n).map(Len::Px),
             StyleValue::Str("auto") => Ok(Len::Auto),
             StyleValue::Str(s) => s
                 .strip_suffix('%')
-                .and_then(|p| p.trim().parse::<f32>().ok())
+                .and_then(css::number)
                 .map(|p| Len::Pct(p / 100.0))
                 .ok_or(StyleError::InvalidValue),
             StyleValue::Null => Ok(Len::Auto),
@@ -2869,7 +2873,7 @@ fn lpa_or_zero(v: StyleValue<'_>) -> Result<LengthPercentageAuto, StyleError> {
 fn number(v: StyleValue<'_>, default: f32) -> Result<f32, StyleError> {
     match v {
         StyleValue::Bool(_) => Err(StyleError::InvalidValue),
-        StyleValue::Number(n) => Ok(n),
+        StyleValue::Number(n) => finite(n),
         StyleValue::Null => Ok(default),
         StyleValue::Str(_) => Err(StyleError::InvalidValue),
     }
@@ -2884,7 +2888,7 @@ pub(crate) fn frame_rate(hz: Option<f32>) -> Option<f32> {
 fn opt_number(v: StyleValue<'_>) -> Result<Option<f32>, StyleError> {
     match v {
         StyleValue::Bool(_) => Err(StyleError::InvalidValue),
-        StyleValue::Number(n) => Ok(Some(n)),
+        StyleValue::Number(n) => finite(n).map(Some),
         StyleValue::Null => Ok(None),
         StyleValue::Str(_) => Err(StyleError::InvalidValue),
     }
@@ -3006,7 +3010,7 @@ fn font_weight(v: StyleValue<'_>) -> Result<Option<u16>, StyleError> {
     Ok(match v {
         StyleValue::Bool(_) => return Err(StyleError::InvalidValue),
         StyleValue::Null => None,
-        StyleValue::Number(n) => Some((n as u16).clamp(100, 900)),
+        StyleValue::Number(n) => Some((finite(n)? as u16).clamp(100, 900)),
         StyleValue::Str("normal") => Some(400),
         StyleValue::Str("bold") => Some(700),
         StyleValue::Str(s) => Some(
@@ -3021,7 +3025,7 @@ fn font_weight(v: StyleValue<'_>) -> Result<Option<u16>, StyleError> {
 fn length_value(v: StyleValue<'_>, default: f32) -> Result<f32, StyleError> {
     match v {
         StyleValue::Bool(_) => Err(StyleError::InvalidValue),
-        StyleValue::Number(n) => Ok(n),
+        StyleValue::Number(n) => finite(n),
         StyleValue::Str(s) => css::length(s).ok_or(StyleError::InvalidValue),
         StyleValue::Null => Ok(default),
     }
@@ -3031,7 +3035,7 @@ fn length_value(v: StyleValue<'_>, default: f32) -> Result<f32, StyleError> {
 fn duration(v: StyleValue<'_>) -> Result<f32, StyleError> {
     match v {
         StyleValue::Bool(_) => Err(StyleError::InvalidValue),
-        StyleValue::Number(n) => Ok(n.max(0.0)),
+        StyleValue::Number(n) => Ok(finite(n)?.max(0.0)),
         StyleValue::Null => Ok(0.0),
         StyleValue::Str(s) => {
             let s = s.trim();
@@ -3042,7 +3046,7 @@ fn duration(v: StyleValue<'_>) -> Result<f32, StyleError> {
             } else {
                 css::number(s)
             };
-            ms.map(|n| n.max(0.0)).ok_or(StyleError::InvalidValue)
+            Ok(finite(ms.ok_or(StyleError::InvalidValue)?)?.max(0.0))
         }
     }
 }
@@ -3058,17 +3062,7 @@ fn timing_function(v: StyleValue<'_>) -> Result<[f32; 4], StyleError> {
         "ease-in" => [0.42, 0.0, 1.0, 1.0],
         "ease-out" => [0.0, 0.0, 0.58, 1.0],
         "ease-in-out" => [0.42, 0.0, 0.58, 1.0],
-        s => {
-            let args = s
-                .strip_prefix("cubic-bezier(")
-                .and_then(|a| a.strip_suffix(')'))
-                .ok_or(StyleError::InvalidValue)?;
-            let n: Vec<f32> = args.split(',').filter_map(css::number).collect();
-            let [a, b, c, d] = n.as_slice() else {
-                return Err(StyleError::InvalidValue);
-            };
-            [*a, *b, *c, *d]
-        }
+        s => css::cubic_bezier(s).ok_or(StyleError::InvalidValue)?,
     })
 }
 
@@ -3191,10 +3185,10 @@ fn aspect_ratio(s: &str) -> Result<Option<f32>, StyleError> {
     reason = "CSS quantizes this value to the range and precision of the target property."
 )]
 fn line_index(n: f32) -> Result<taffy::GridPlacement<String>, StyleError> {
-    match n as i16 {
-        0 => Err(StyleError::InvalidValue),
-        n => Ok(grid::line_number(n)),
+    if n == 0.0 || n.fract() != 0.0 || !(f32::from(i16::MIN)..=f32::from(i16::MAX)).contains(&n) {
+        return Err(StyleError::InvalidValue);
     }
+    Ok(grid::line_number(n as i16))
 }
 
 fn grid_line(v: StyleValue<'_>) -> Result<taffy::Line<taffy::GridPlacement<String>>, StyleError> {
@@ -3248,8 +3242,10 @@ impl StyleKey {
 
         use crate::geometry::Length;
         let len = match length {
-            Length::Definite(DefiniteLength::Absolute(a)) => Len::Px(a.to_points(REM_SIZE).0),
-            Length::Definite(DefiniteLength::Fraction(f)) => Len::Pct(f.0),
+            Length::Definite(DefiniteLength::Absolute(a)) => {
+                Len::Px(finite(a.to_points(REM_SIZE).0)?)
+            }
+            Length::Definite(DefiniteLength::Fraction(f)) => Len::Pct(finite(f.0)?),
             Length::Auto => Len::Auto,
         };
         Ok(match (self, len) {
@@ -3305,6 +3301,9 @@ impl StyleKey {
         reason = "CSS quantizes this value to the range and precision of the target property."
     )]
     fn parse_inner(self, value: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
+        if let StyleValue::Number(n) = value {
+            finite(n)?;
+        }
         use StyleKey as K;
         let of = OrderedFloat;
         Ok(match self {
@@ -5228,7 +5227,7 @@ mod tests {
         s.set("animationFrameRate", Number(24.0)).unwrap();
         assert_eq!(s.view.animation.unwrap().frame_rate, Some(24.0));
         // Not a rate: none asked for.
-        for hz in [0.0, -30.0, f32::INFINITY] {
+        for hz in [0.0, -30.0] {
             s.set("animationFrameRate", Number(hz)).unwrap();
             assert_eq!(s.view.animation.unwrap().frame_rate, None);
         }
@@ -5813,5 +5812,74 @@ mod tests {
         );
         s.set("width", StyleValue::Str("50%")).unwrap();
         assert_eq!(s.layout.size.width, Dimension::percent(0.5));
+    }
+}
+
+#[cfg(test)]
+mod parse_regressions {
+    use super::*;
+
+    #[test]
+    fn style_values_require_finite_numbers_and_integral_grid_lines() {
+        for property in [
+            "width",
+            "opacity",
+            "aspectRatio",
+            "fontSize",
+            "fontWeight",
+            "translate",
+            "animationDuration",
+            "animationFrameRate",
+            "gridColumnStart",
+        ] {
+            let key = StyleKey::parse(property).unwrap();
+            for n in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                assert_eq!(
+                    key.parse_value(StyleValue::Number(n)),
+                    Err(StyleError::InvalidValue),
+                    "{property}"
+                );
+                assert_eq!(
+                    key.number_value(n),
+                    Err(StyleError::InvalidValue),
+                    "{property}"
+                );
+            }
+        }
+        assert_eq!(
+            StyleKey::Width.parse_value(StyleValue::Str("NaN%")),
+            Err(StyleError::InvalidValue)
+        );
+        assert_eq!(
+            StyleKey::FontSize.parse_value(StyleValue::Str("1e38rem")),
+            Err(StyleError::InvalidValue)
+        );
+        assert_eq!(
+            StyleKey::TransitionDuration.parse_value(StyleValue::Str("1e38s")),
+            Err(StyleError::InvalidValue)
+        );
+        assert_eq!(
+            StyleKey::GridColumnStart.number_value(1.5),
+            Err(StyleError::InvalidValue)
+        );
+        assert!(StyleKey::GridColumnStart.number_value(-2.0).is_ok());
+    }
+
+    #[test]
+    fn cubic_bezier_rejects_junk_and_requires_unit_interval_x_coordinates() {
+        for value in [
+            "cubic-bezier(0,junk,0,1,1)",
+            "cubic-bezier(-0.1,0,1,1)",
+            "cubic-bezier(0,0,1.1,1)",
+        ] {
+            assert_eq!(
+                timing_function(StyleValue::Str(value)),
+                Err(StyleError::InvalidValue)
+            );
+        }
+        assert_eq!(
+            timing_function(StyleValue::Str("cubic-bezier(0,-1,1,2)")),
+            Ok([0.0, -1.0, 1.0, 2.0])
+        );
     }
 }

@@ -2782,15 +2782,7 @@ static PREFIXES: &[(&str, Handler)] = &[
                 };
                 return part(Part::Spring(crate::style::spring_of(physics)?));
             }
-            None => {
-                let a = arbitrary(v)?;
-                let args = a.strip_prefix("cubic-bezier(")?.strip_suffix(')')?;
-                let n: Vec<f32> = args.split(',').filter_map(css::number).collect();
-                let [a, b, c, d] = n.as_slice() else {
-                    return None;
-                };
-                [*a, *b, *c, *d]
-            }
+            None => css::cubic_bezier(&arbitrary(v)?)?,
         };
         part(Part::Ease(e))
     }),
@@ -2886,10 +2878,6 @@ fn count(v: &str, neg: bool) -> Option<u16> {
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "The normalized class value is quantized to the target property type."
-)]
 fn line_index(v: &str, neg: bool) -> Option<taffy::GridPlacement<String>> {
     if v == "auto" {
         return (!neg).then_some(taffy::GridPlacement::Auto);
@@ -2901,10 +2889,14 @@ fn line_index(v: &str, neg: bool) -> Option<taffy::GridPlacement<String>> {
             Err(_) if !neg => return crate::grid::placement(unhinted(&a)),
             Err(_) => return None,
         },
-        None => int(v)? as i16,
+        None => v
+            .parse::<i16>()
+            .ok()
+            .filter(|n| *n > 0 && n.to_string() == v)?,
     };
+    let n = if neg { n.checked_neg()? } else { n };
     // CSS has no line 0.
-    (n != 0).then(|| crate::grid::line_number(if neg { -n } else { n }))
+    (n != 0).then(|| crate::grid::line_number(n))
 }
 
 #[expect(

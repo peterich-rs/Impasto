@@ -619,7 +619,7 @@ impl Space {
 }
 
 /// Precomputed rule capabilities on [`ClassList`], maintained by [`ClassList::add`]
-/// so [`ClassList::apply_with_current`] skips unnecessary passes and `Parts` allocations.
+/// so [`ClassList::apply_with`] skips unnecessary passes and `Parts` allocations.
 mod rule_flags {
     pub(super) const DEFAULTS: u8 = 1 << 0;
     pub(super) const PSEUDO: u8 = 1 << 1;
@@ -650,6 +650,15 @@ fn normalized(mut rule: Rule) -> Rule {
         rule.cond.not_states |= state::DISABLED;
     }
     rule
+}
+
+pub(crate) struct ClassApplication<'a> {
+    pub context: &'a Context<'a>,
+    pub data: Data<'a>,
+    pub theme: &'a Theme,
+    pub current: CurrentColor,
+    pub resolved_current: Option<Color>,
+    pub ch: f32,
 }
 
 impl ClassList {
@@ -707,55 +716,36 @@ impl ClassList {
         inline: impl FnOnce(&mut Style),
     ) {
         self.apply_with(
-            cx,
-            &no_data,
-            theme,
-            CurrentColor::default(),
-            DEFAULT_CH,
+            ClassApplication {
+                context: cx,
+                data: &no_data,
+                theme,
+                current: CurrentColor::default(),
+                resolved_current: None,
+                ch: DEFAULT_CH,
+            },
             style,
             props,
             inline,
         );
     }
 
-    /// [`ClassList::apply`] in a tree, where `current` says what the
-    /// node's `currentColor` comes from and `ch` is its font's `0` advance.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Preserve the extracted parser and value APIs"
-    )]
+    /// Applies classes in a tree with its data, inherited color, and font metrics.
     pub(crate) fn apply_with(
         &self,
-        cx: &Context<'_>,
-        data: Data<'_>,
-        theme: &Theme,
-        current: CurrentColor,
-        ch: f32,
+        application: ClassApplication<'_>,
         style: &mut Style,
         props: &mut ClassProps,
         inline: impl FnOnce(&mut Style),
     ) {
-        self.apply_with_current(cx, data, theme, current, None, ch, style, props, inline);
-    }
-
-    /// [`ClassList::apply_with`] taking a precomputed `resolved_current` when
-    /// the caller already resolved `current_color` for an inline style.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Preserve the extracted parser and value APIs"
-    )]
-    pub(crate) fn apply_with_current(
-        &self,
-        cx: &Context<'_>,
-        data: Data<'_>,
-        theme: &Theme,
-        current: CurrentColor,
-        resolved_current: Option<Color>,
-        ch: f32,
-        style: &mut Style,
-        props: &mut ClassProps,
-        inline: impl FnOnce(&mut Style),
-    ) {
+        let ClassApplication {
+            context: cx,
+            data,
+            theme,
+            current,
+            resolved_current,
+            ch,
+        } = application;
         let mut parts = (self.flags & rule_flags::PARTS != 0).then(Parts::default);
         let mut important = false;
         let current = if self.deps & deps::CURRENT_COLOR != 0 {
@@ -1578,6 +1568,10 @@ fn variant(theme: &Theme, v: &str, cond: &mut Condition) -> Option<Key> {
                     Some(value) => crate::css::length(value)?,
                     None => theme.containers.get(name).copied()?,
                 };
+                if !width.is_finite() || width < 0.0 {
+                    return None;
+                }
+                let value = (f64::from(width) * 1000.0).round() as i64;
                 let slot = if max {
                     &mut cond.max_container
                 } else {
@@ -1590,7 +1584,7 @@ fn variant(theme: &Theme, v: &str, cond: &mut Condition) -> Option<Key> {
                 return Some(Key {
                     order: if max { rank::MAX } else { rank::MIN },
                     unit: 4,
-                    value: (f64::from(width) * 1000.0).round() as i64 * if max { -1 } else { 1 },
+                    value: if max { value.saturating_neg() } else { value },
                     name: None,
                 });
             }
@@ -1622,6 +1616,9 @@ fn variant(theme: &Theme, v: &str, cond: &mut Condition) -> Option<Key> {
                         }
                     }
                 };
+            if !width.is_finite() || width < 0.0 || !value.is_finite() || value < 0.0 {
+                return None;
+            }
             let thousandths = (f64::from(value) * 1000.0).round() as i64;
             let key = |order, value| Key {
                 order,
@@ -1631,7 +1628,7 @@ fn variant(theme: &Theme, v: &str, cond: &mut Condition) -> Option<Key> {
             };
             if max {
                 cond.max_width = Some(cond.max_width.map_or(width, |w| w.min(width)));
-                key(rank::MAX, -thousandths)
+                key(rank::MAX, thousandths.saturating_neg())
             } else {
                 cond.min_width = Some(cond.min_width.map_or(width, |w| w.max(width)));
                 key(rank::MIN, thousandths)

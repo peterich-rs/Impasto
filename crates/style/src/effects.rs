@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use crate::{
-    color::Hsla,
+    color::{Hsla, lerp_color},
     geometry::{
         AbsoluteLength, Bounds, Corners, DefiniteLength, Edges, Percentage, Point, Points,
         REM_SIZE, Radians, Size, deg, point, size,
@@ -496,7 +496,7 @@ impl Gradient {
                     _ => return None,
                 };
                 Some(ColorStop {
-                    color: crate::color::lerp_color(a.color, b.color, t),
+                    color: lerp_color(a.color, b.color, t),
                     position,
                 })
             })
@@ -646,13 +646,18 @@ const MAX_UNROLLED_STOPS: usize = 16_384;
 fn repeat_stops(stops: &[(Color, Percentage)], reach: f32) -> Option<Vec<(Color, Percentage)>> {
     let (first, last) = (stops.first()?.1.0, stops.last()?.1.0);
     let period = last - first;
-    if period <= 1e-4 {
+    if !period.is_finite() || period <= 1e-4 {
         return None;
     }
     let start = ((0.0 - last) / period).floor();
     let end = ((reach - first) / period).ceil();
-    let copies = end - start + 1.0;
-    if copies * stops.len() as f32 > MAX_UNROLLED_STOPS as f32 {
+    // i32::MAX rounds up in f32, so the upper bound is exclusive.
+    let index_range = i32::MIN as f32..-(i32::MIN as f32);
+    if !index_range.contains(&start) || !index_range.contains(&end) || start > end {
+        return None;
+    }
+    let copies = i64::from(end as i32) - i64::from(start as i32) + 1;
+    if usize::try_from(copies).ok()? > MAX_UNROLLED_STOPS / stops.len() {
         return None;
     }
     let mut out: Vec<(Color, Percentage)> = (start as i32..=end as i32)
@@ -685,7 +690,7 @@ pub(crate) fn cut_stops(
         };
         match stops.get(i + 1) {
             Some(&(c, p)) if p.0 > stops[i].1.0 => {
-                mix(stops[i].0, c, (t - stops[i].1.0) / (p.0 - stops[i].1.0))
+                lerp_color(stops[i].0, c, (t - stops[i].1.0) / (p.0 - stops[i].1.0))
             }
             _ => stops[i].0,
         }
@@ -696,7 +701,7 @@ pub(crate) fn cut_stops(
         };
         match i.checked_sub(1).and_then(|prev| stops.get(prev)) {
             Some(&(c, p)) if stops[i].1.0 > t && p.0 < stops[i].1.0 => {
-                mix(c, stops[i].0, (t - p.0) / (stops[i].1.0 - p.0))
+                lerp_color(c, stops[i].0, (t - p.0) / (stops[i].1.0 - p.0))
             }
             _ => stops[i].0,
         }
@@ -706,27 +711,6 @@ pub(crate) fn cut_stops(
     out.extend(stops.iter().copied().filter(|s| s.1.0 > 0.0 && s.1 < reach));
     out.push((color_at_end(reach.0), reach));
     out
-}
-
-/// `a` mixed with `b` by `t` (0: `a`) with premultiplied alpha, as CSS
-/// interpolates gradients: a fade to transparent keeps its hue.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Converts computed positions to bounded repeat indices or rounded color bytes."
-)]
-fn mix(a: Color, b: Color, t: f32) -> Color {
-    let channel = |c: Color, shift: u32| ((c.0 >> shift) & 0xff) as f32;
-    let (alpha_a, alpha_b) = (channel(a, 0), channel(b, 0));
-    let alpha = alpha_a + (alpha_b - alpha_a) * t;
-    let color = |shift: u32| {
-        if alpha <= 0.0 {
-            return 0;
-        }
-        let (x, y) = (channel(a, shift) * alpha_a, channel(b, shift) * alpha_b);
-        ((x + (y - x) * t) / alpha).round().clamp(0.0, 255.0) as u32
-    };
-    let alpha_byte = alpha.round().clamp(0.0, 255.0) as u32;
-    Color((color(24) << 24) | (color(16) << 16) | (color(8) << 8) | alpha_byte)
 }
 
 /// The radii of a radial gradient's ending shape centered at `cx`, `cy`
@@ -1106,7 +1090,7 @@ impl GlassEffect {
 
 /// `mixBlendMode`: how the view composites with what is behind it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(missing_docs, reason = "Preserve the extracted parser and value APIs")]
+
 pub enum BlendMode {
     #[default]
     Normal,
@@ -1217,7 +1201,7 @@ impl Default for Outline {
 /// The pointer's look over a view (`cursor`; iPad, Mac Catalyst and
 /// Android with a mouse).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(missing_docs, reason = "Preserve the extracted parser and value APIs")]
+
 pub enum Cursor {
     #[default]
     Auto,
@@ -1992,5 +1976,27 @@ mod tests {
                 .abs()
                 < 1e-4
         );
+    }
+}
+
+#[cfg(test)]
+mod repeat_regressions {
+    use super::*;
+
+    #[test]
+    fn repeated_stop_indices_and_stop_count_stay_bounded() {
+        let stops = [
+            (Color::BLACK, Percentage(0.0)),
+            (Color(0xffff_ffff), Percentage(1.0)),
+        ];
+        for reach in [f32::NAN, f32::INFINITY, 3e9, 100_000.0] {
+            assert!(repeat_stops(&stops, reach).is_none());
+        }
+        let shifted = [
+            (Color::BLACK, Percentage(3e9)),
+            (Color(0xffff_ffff), Percentage(3e9 + 512.0)),
+        ];
+        assert!(repeat_stops(&shifted, 3e9).is_none());
+        assert!(repeat_stops(&stops, 2.0).is_some());
     }
 }

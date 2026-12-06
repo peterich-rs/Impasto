@@ -84,6 +84,10 @@ impl<'a> ExtensionContext<'a> {
         self.vm.was_interrupted()
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "ctx and value belong to this thread's live QuickJS context, and"
+    )]
     pub fn throw_interrupted(self, ctx: &Ctx<'_>) -> rquickjs::Error {
         self.vm.mark_interrupted();
         let _ = rquickjs::Exception::throw_internal(ctx, "interrupted");
@@ -147,6 +151,10 @@ impl<'a> ExtensionContext<'a> {
 }
 
 /// Reports whether a caught QuickJS exception is uncatchable (interrupt or out-of-memory).
+#[expect(
+    unsafe_code,
+    reason = "value is a live JSValue on the current thread; the C call inspects its tag and flags"
+)]
 pub fn is_uncatchable_error(value: &Value<'_>) -> bool {
     // SAFETY: `value` is a live JSValue on the current thread; the C call inspects its tag and flags.
     unsafe { rquickjs::qjs::JS_IsUncatchableError(value.as_raw()) }

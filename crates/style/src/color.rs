@@ -418,15 +418,6 @@ pub const fn yellow() -> Hsla {
     }
 }
 
-/// WCAG's relative luminance of one sRGB channel.
-fn linear(c: f32) -> f32 {
-    if c <= 0.039_28 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
-
 impl Hsla {
     /// This color in RGBA.
     pub fn to_rgb(self) -> Rgba {
@@ -647,7 +638,7 @@ impl Hsla {
     /// WCAG's relative luminance (`0` black to `1` white), alpha ignored.
     pub fn luminance(&self) -> f32 {
         let c = self.to_rgb();
-        0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+        0.2126 * srgb_to_linear(c.r) + 0.7152 * srgb_to_linear(c.g) + 0.0722 * srgb_to_linear(c.b)
     }
 
     /// WCAG's contrast ratio of this color and `other`, `1` to `21`
@@ -681,7 +672,8 @@ impl Hsla {
     /// A hex color, `#` optional: `rgb`, `rgba`, `rrggbb` or `rrggbbaa`
     /// (gpui-kit's `parse_hex`; it took only the long forms).
     pub fn parse_hex(hex: &str) -> Result<Self, ColorParseError> {
-        let digits = hex.trim().trim_start_matches('#');
+        let hex = hex.trim();
+        let digits = hex.strip_prefix('#').unwrap_or(hex);
         if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(ColorParseError(hex.into()));
         }
@@ -801,6 +793,19 @@ mod tests {
 
     fn packed(c: impl Into<Color>) -> u32 {
         c.into().0
+    }
+
+    #[test]
+    fn luminance_uses_the_srgb_transfer_threshold() {
+        let gray = Rgba {
+            r: 0.04,
+            g: 0.04,
+            b: 0.04,
+            a: 1.0,
+        };
+        assert!((Hsla::from(gray).luminance() - 0.04 / 12.92).abs() < 1e-7);
+        assert!(Hsla::parse_hex("#0ff").is_ok());
+        assert!(Hsla::parse_hex("##0ff").is_err());
     }
 
     #[test]

@@ -8,7 +8,10 @@ use taffy::{LengthPercentage, LengthPercentageAuto, Overflow};
 use crate::{
     Color, ResizeMode, Style, StylePatch, TextStyle, ViewStyle,
     style::{AuthoredProperties, EnvVar, StyleKey, apply_direction},
-    tailwind::{self, ClassList, ClassProps, Context, CurrentColor, Data, Space, Theme, deps},
+    tailwind::{
+        self, ClassApplication, ClassList, ClassProps, Context, CurrentColor, Data, Space, Theme,
+        deps,
+    },
 };
 
 /// Inputs to style resolution that are owned by the caller's tree.
@@ -200,13 +203,15 @@ fn resolve(input: &ResolveInput<'_>, cx: &ResolveContext<'_>) -> (Style, ClassPr
         }
     };
     if let Some(classes) = input.classes {
-        classes.apply_with_current(
-            &cx.classes,
-            cx.data,
-            input.theme,
-            color,
-            Some(current),
-            cx.ch,
+        classes.apply_with(
+            ClassApplication {
+                context: &cx.classes,
+                data: cx.data,
+                theme: input.theme,
+                current: color,
+                resolved_current: Some(current),
+                ch: cx.ch,
+            },
             &mut style,
             &mut props,
             apply_inline,

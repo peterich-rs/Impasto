@@ -1,10 +1,5 @@
 //! QuickJS heap allocation and exhaustion tracking.
 
-#![expect(
-    unsafe_code,
-    reason = "QuickJS allocator callbacks use the platform allocation API"
-)]
-
 use std::ptr;
 use std::sync::{
     Arc,
@@ -96,6 +91,10 @@ impl HeapAllocator {
         (allocator, exhausted, rt)
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "Vm::close clears rt before teardown; allocator calls run on the owning thread"
+    )]
     fn clamp_rt(&mut self) {
         let rt = self.rt.load(Ordering::Relaxed);
         if rt.is_null() {
@@ -120,7 +119,7 @@ impl HeapAllocator {
 
     /// Whether `size` more bytes fit; records a refusal.
     fn fits(&self, size: usize) -> bool {
-        let fits = self.limit == 0 || self.used.saturating_add(size) <= self.limit;
+        let fits = size == 0 || self.limit == 0 || self.used.saturating_add(size) <= self.limit;
         if !fits {
             self.exhausted.store(true, Ordering::Relaxed);
         }
@@ -128,9 +127,12 @@ impl HeapAllocator {
     }
 
     /// Counts an allocation just made (null: none).
-    fn counted(&mut self, ptr: *mut u8) -> *mut u8 {
+    #[expect(unsafe_code, reason = "an allocation of this allocator")]
+    fn counted(&mut self, ptr: *mut u8, size: usize) -> *mut u8 {
         if ptr.is_null() {
-            self.exhausted.store(true, Ordering::Relaxed);
+            if size > 0 {
+                self.exhausted.store(true, Ordering::Relaxed);
+            }
         } else {
             // SAFETY: an allocation of this allocator.
             self.used += unsafe { <Self as Allocator>::usable_size(ptr) };
@@ -154,6 +156,10 @@ mod system {
     /// # Safety
     ///
     /// `ptr` must point to a live allocation from the system allocator.
+    #[expect(
+        unsafe_code,
+        reason = "QuickJS FFI operates on values owned by the live context"
+    )]
     pub(super) unsafe fn usable_size(ptr: *mut c_void) -> usize {
         // SAFETY: guaranteed by the caller.
         unsafe {
@@ -167,16 +173,28 @@ mod system {
     }
 
     #[cfg(windows)]
+    #[expect(
+        unsafe_code,
+        reason = "Windows provides the usable size of a native allocation"
+    )]
     unsafe extern "C" {
         fn _msize(ptr: *mut c_void) -> usize;
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "QuickJS allocations preserve the backing allocator contract"
+)]
 // SAFETY: allocations come from the system's `malloc` (aligned for any
 // type, `usable_size` from it) or from `RustAllocator`, which meets the
 // trait's requirements; this only refuses some (returning null, as
 // allowed) and counts what it hands out.
 unsafe impl Allocator for HeapAllocator {
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        expect(unsafe_code, reason = "a plain allocation")
+    )]
     fn alloc(&mut self, size: usize) -> *mut u8 {
         if !self.fits(size) {
             return ptr::null_mut();
@@ -186,9 +204,13 @@ unsafe impl Allocator for HeapAllocator {
         let ptr = unsafe { system::malloc(size) }.cast();
         #[cfg(target_arch = "wasm32")]
         let ptr = self.inner.alloc(size);
-        self.counted(ptr)
+        self.counted(ptr, size)
     }
 
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        expect(unsafe_code, reason = "a plain allocation")
+    )]
     fn calloc(&mut self, count: usize, size: usize) -> *mut u8 {
         let Some(total) = count.checked_mul(size) else {
             self.exhausted.store(true, Ordering::Relaxed);
@@ -202,12 +224,16 @@ unsafe impl Allocator for HeapAllocator {
         let ptr = unsafe { system::calloc(count, size) }.cast();
         #[cfg(target_arch = "wasm32")]
         let ptr = self.inner.calloc(count, size);
-        self.counted(ptr)
+        self.counted(ptr, total)
     }
 
     /// # Safety
     ///
     /// A non-null `ptr` must be a live allocation from this allocator.
+    #[expect(
+        unsafe_code,
+        reason = "QuickJS FFI operates on values owned by the live context"
+    )]
     unsafe fn dealloc(&mut self, ptr: *mut u8) {
         if ptr.is_null() {
             return;
@@ -229,6 +255,10 @@ unsafe impl Allocator for HeapAllocator {
     /// # Safety
     ///
     /// A non-null `ptr` must be a live allocation from this allocator.
+    #[expect(
+        unsafe_code,
+        reason = "QuickJS FFI operates on values owned by the live context"
+    )]
     unsafe fn realloc(&mut self, ptr: *mut u8, new_size: usize) -> *mut u8 {
         if new_size == 0 {
             // SAFETY: the caller supplied null or a live allocation from this allocator.
@@ -252,12 +282,16 @@ unsafe impl Allocator for HeapAllocator {
         if !new.is_null() {
             self.used = self.used.saturating_sub(old);
         }
-        self.counted(new)
+        self.counted(new, new_size)
     }
 
     /// # Safety
     ///
     /// `ptr` must point to a live allocation from the backing allocator.
+    #[expect(
+        unsafe_code,
+        reason = "QuickJS FFI operates on values owned by the live context"
+    )]
     unsafe fn usable_size(ptr: *mut u8) -> usize {
         // SAFETY: the caller hands over an allocation of this allocator.
         unsafe {
@@ -266,5 +300,19 @@ unsafe impl Allocator for HeapAllocator {
             #[cfg(target_arch = "wasm32")]
             return rquickjs::allocator::RustAllocator::usable_size(ptr);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_allocations_do_not_mark_heap_exhausted() {
+        let (mut allocator, exhausted, _) = HeapAllocator::new(1024);
+        assert!(allocator.counted(ptr::null_mut(), 0).is_null());
+        assert!(!exhausted.load(Ordering::Relaxed));
+        assert!(allocator.counted(ptr::null_mut(), 1).is_null());
+        assert!(exhausted.load(Ordering::Relaxed));
     }
 }

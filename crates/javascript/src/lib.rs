@@ -3,19 +3,17 @@
 pub mod host;
 
 #[cfg(feature = "runtime")]
-#[allow(unsafe_code, reason = "QuickJS compilation uses the native engine API")]
 pub mod compiler;
 
 #[cfg(feature = "runtime")]
-#[allow(
-    unsafe_code,
-    reason = "QuickJS runtime and clock operations use the native API"
-)]
 pub mod runtime;
 
 #[cfg(feature = "runtime")]
-#[allow(
-    unsafe_code,
-    reason = "standard bindings install native functions into QuickJS"
-)]
 pub mod standard;
+
+#[cfg(feature = "runtime")]
+#[expect(unsafe_code, reason = "inspects the QuickJS value tag")]
+fn is_exception(value: rquickjs::qjs::JSValue) -> bool {
+    // SAFETY: Reading a value tag never accesses its payload.
+    unsafe { rquickjs::qjs::JS_IsException(value) }
+}

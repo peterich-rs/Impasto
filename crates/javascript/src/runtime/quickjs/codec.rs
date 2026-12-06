@@ -10,6 +10,10 @@ const MAX_DEPTH: usize = 256;
 const MAX_ITEMS: usize = 65_536;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 
+#[expect(
+    unsafe_code,
+    reason = "no JavaScript executes before the borrowed bytes are copied"
+)]
 fn bytes<'js>(ctx: &Ctx<'js>, value: &Value<'js>, max: usize) -> rquickjs::Result<Option<Vec<u8>>> {
     let bounded = |bytes: Option<&[u8]>| {
         let bytes = bytes.ok_or_else(|| Exception::throw_type(ctx, "detached buffer"))?;

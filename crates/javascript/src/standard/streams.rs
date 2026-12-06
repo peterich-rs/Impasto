@@ -89,7 +89,7 @@ impl ReadAnchor {
     }
 
     fn holder<'js>(self, ctx: &Ctx<'js>) -> Result<Object<'js>> {
-        ensure_anchors(ctx)?.get(self.key())
+        read_anchors(ctx)?.get(self.key())
     }
 }
 
@@ -101,12 +101,12 @@ fn read_anchors<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     Class::<ReadAnchors>::prototype(ctx)?.ok_or(Error::Unknown)
 }
 
-fn ensure_anchors<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+pub(super) fn install_anchors<'js>(ctx: &Ctx<'js>, globals: &Object<'js>) -> Result<()> {
     let anchors = read_anchors(ctx)?;
-    if anchors.contains_key("script")? {
-        return Ok(anchors);
+    anchors.set_prototype(None)?;
+    if anchors.contains_key("native")? {
+        return Ok(());
     }
-    let globals = ctx.globals();
     // A script read keeps its stream alive while the read promise is reachable.
     // Native I/O can complete an awaited read even when QuickJS no longer roots
     // the promise itself. Retain those reads until they settle or are canceled.
@@ -118,7 +118,7 @@ fn ensure_anchors<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         holder.set("map", map)?;
         anchors.set(kind.key(), holder)?;
     }
-    Ok(anchors)
+    Ok(())
 }
 
 #[derive(Trace, JsLifetime)]
@@ -294,6 +294,10 @@ fn handled_deferred<'js>(ctx: &Ctx<'js>) -> Result<Deferred<'js>> {
 }
 
 /// Attach an internal reaction without consulting user-overridable Promise properties.
+#[expect(
+    unsafe_code,
+    reason = "the promise, callback values and undefined live in the current context"
+)]
 pub(super) fn promise_then<'js>(
     ctx: &Ctx<'js>,
     promise: &Promise<'js>,
@@ -648,31 +652,13 @@ fn exception_value<'js>(ctx: &Ctx<'js>, error: Error) -> Result<Value<'js>> {
 }
 
 pub(super) fn install<'js>(ctx: &Ctx<'js>, globals: &Object<'js>) -> Result<()> {
-    let anchors = read_anchors(ctx)?;
-    anchors.set_prototype(None)?;
+    install_anchors(ctx, globals)?;
     let stream_ctor = constructor::<ReadableStream<'js>, _, _>(ctx, source::construct)?;
     let stream_proto: Object = stream_ctor.get("prototype")?;
     let get_reader: Function = stream_proto.get("getReader")?;
-    anchors.set("stream", stream_ctor.clone())?;
-    anchors.set("getReader", get_reader)?;
-    let tee = Function::new(
-        ctx.clone(),
-        |ctx: Ctx<'js>, This(this): This<Value<'js>>| -> Result<Value<'js>> {
-            let anchors = read_anchors(&ctx)?;
-            let tee = if let Some(cached) = anchors.get::<_, Option<Function>>("tee")? {
-                cached
-            } else {
-                let factory: Function = ctx.eval(include_str!("streams/tee.js"))?;
-                let stream_ctor: Value = anchors.get("stream")?;
-                let get_reader: Value = anchors.get("getReader")?;
-                let compiled: Function = factory.call((stream_ctor, get_reader))?;
-                anchors.set("tee", compiled.clone())?;
-                compiled
-            };
-            tee.call((This(this),))
-        },
-    )?
-    .with_name("tee")?;
+    let promise: Constructor = globals.get("Promise")?;
+    let factory: Function = ctx.eval(include_str!("streams/tee.js"))?;
+    let tee: Function = factory.call((stream_ctor.clone(), get_reader, promise))?;
     stream_proto.prop("tee", Property::from(tee).writable().configurable())?;
     globals.set("ReadableStream", stream_ctor)?;
     globals.set(

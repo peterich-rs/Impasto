@@ -14,18 +14,6 @@ const NATIVE_BYTES: usize = 16 * 1024 * 1024;
 #[derive(JsLifetime)]
 struct Platform {
     owned_bytes: Rc<Cell<usize>>,
-    native_streams: Cell<bool>,
-}
-
-pub(super) fn native_streams_installed(ctx: &Ctx<'_>) -> bool {
-    ctx.userdata::<Platform>()
-        .is_some_and(|state| state.native_streams.get())
-}
-
-pub(super) fn mark_native_streams_installed(ctx: &Ctx<'_>) {
-    if let Some(state) = ctx.userdata::<Platform>() {
-        state.native_streams.set(true);
-    }
 }
 
 pub(super) fn is_nullish(value: &Value<'_>) -> bool {
@@ -118,7 +106,6 @@ pub(crate) fn install_with_entropy(
     let globals = ctx.globals();
     ctx.store_userdata(Platform {
         owned_bytes: Rc::default(),
-        native_streams: Cell::new(false),
     })
     .map_err(|_| Exception::throw_internal(ctx, "standard installation is already borrowed"))?;
     let error: Object = globals.get("Error")?;

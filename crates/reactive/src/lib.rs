@@ -1,6 +1,5 @@
-//! The reactive graph: signals, memos, effects, owners and context, with
-//! Solid 1.9's scheduling (`runUpdates`, the update and effect queues,
-//! stale owners updated before their children).
+//! The reactive graph and scheduler for signals, memos, effects, owners,
+//! and context. A round updates stale owners before their children.
 //!
 //! The graph is generic over a [`Host`]: what a value, a computation, an
 //! equality, a cleanup and a context frame are, and how the graph is
@@ -274,10 +273,10 @@ pub struct Graph<H: Host> {
     free: Vec<u32>,
     listener: u32,
     owner: u32,
-    /// Solid's `Updates`: computations to run in this round (`None`: not
+    /// Computations to run in this round (`None`: not
     /// in a round).
     updates: Option<Vec<u32>>,
-    /// Solid's `Effects`.
+    /// Effects waiting until the end of the round.
     effects: Option<Vec<u32>>,
     /// Queued memo updates waiting for the next [`flush`].
     pending_updates: Vec<(u32, u32)>,
@@ -825,14 +824,16 @@ impl<H: Host> Graph<H> {
             return;
         }
         // Repeated reads of the same source make one edge.
-        if self.nodes[l as usize]
-            .sources
-            .last()
-            .is_some_and(|&(s, _)| s == id)
-        {
+        let observers = &self.nodes[id as usize].observers;
+        let repeated = if n.sources.len() <= observers.len() {
+            n.sources.iter().any(|&(source, _)| source == id)
+        } else {
+            observers.iter().any(|&(observer, _)| observer == l)
+        };
+        if repeated {
             return;
         }
-        let slot = self.nodes[id as usize].observers.len() as u32;
+        let slot = observers.len() as u32;
         let back = self.nodes[l as usize].sources.len() as u32;
         self.nodes[l as usize].sources.push((id, slot));
         self.nodes[id as usize].observers.push((l, back));
@@ -883,17 +884,25 @@ impl<H: Host> Graph<H> {
         held
     }
 
-    /// Solid's `markDownstream`.
+    /// Marks downstream observers pending.
     fn mark_downstream(&mut self, id: u32) {
-        let mut i = 0;
-        while i < self.nodes[id as usize].observers.len() {
-            let o = self.nodes[id as usize].observers[i].0;
-            i += 1;
-            if self.nodes[o as usize].state == CLEAN && !self.nodes[o as usize].disposed {
-                self.nodes[o as usize].state = PENDING;
-                self.queue_observer(o);
-                if !self.nodes[o as usize].observers.is_empty() {
-                    self.mark_downstream(o);
+        let mut stack = Vec::new();
+        let (mut source, mut index) = (id, 0);
+        loop {
+            let Some(&(observer, _)) = self.nodes[source as usize].observers.get(index) else {
+                let Some(parent) = stack.pop() else { break };
+                (source, index) = parent;
+                continue;
+            };
+            index += 1;
+            let node = &mut self.nodes[observer as usize];
+            if node.state == CLEAN && !node.disposed {
+                node.state = PENDING;
+                let downstream = !node.observers.is_empty();
+                self.queue_observer(observer);
+                if downstream {
+                    stack.push((source, index));
+                    (source, index) = (observer, 0);
                 }
             }
         }
@@ -969,17 +978,68 @@ fn g<'a, H: Host>(h: H) -> &'a mut Graph<H> {
     unsafe { h.graph() }
 }
 
-/// Solid's `runUpdates`: runs `f`, then the queued computations and
+/// Runs `f`, then the queued computations and
 /// effects (unless a round is running already: they join it). `init` (a
 /// root, `runWithOwner`): what `f` makes runs at once rather than queued;
 /// only effects wait for the end.
 pub fn run_updates<H: Host, R>(h: H, init: bool, f: impl FnOnce() -> R) -> R {
+    let effects_before = g(h).effects.as_ref().map_or(0, Vec::len);
     let Some(wait) = begin_updates(h, init) else {
         return f();
     };
-    let r = f();
+    let mut round = UpdateRound {
+        host: h,
+        effects_before,
+        wait,
+        complete: false,
+    };
+    let result = f();
     end_updates(h, init, wait);
-    r
+    round.complete = true;
+    result
+}
+
+struct UpdateRound<H: Host> {
+    host: H,
+    effects_before: usize,
+    wait: bool,
+    complete: bool,
+}
+
+impl<H: Host> Drop for UpdateRound<H> {
+    fn drop(&mut self) {
+        if self.complete {
+            return;
+        }
+        let graph = g(self.host);
+        for id in graph.updates.take().into_iter().flatten() {
+            if let Some(node) = graph.nodes.get(id as usize)
+                && !node.disposed
+                && node.state != CLEAN
+            {
+                graph.pending_updates.push((id, node.generation));
+            }
+        }
+        let mut effects = graph.effects.take().unwrap_or_default();
+        let keep = if self.wait {
+            self.effects_before.min(effects.len())
+        } else {
+            0
+        };
+        for id in effects.drain(keep..) {
+            if let Some(node) = graph.nodes.get(id as usize)
+                && !node.disposed
+                && node.state != CLEAN
+            {
+                graph.pending_effects.push((id, node.generation));
+            }
+        }
+        if self.wait {
+            graph.effects = Some(effects);
+        } else {
+            graph.reset_runs();
+        }
+    }
 }
 
 /// The start of a [`run_updates`] round, out of line so the generic
@@ -1050,7 +1110,7 @@ fn end_updates<H: Host>(h: H, init: bool, wait: bool) {
     }
 }
 
-/// Solid's `completeUpdates`. Solid runs the effects in a new round, whose
+/// Runs effects in a new round, whose
 /// end runs the effects that round queued, and so on: here that recursion
 /// is a loop (the same order), so an effect that keeps changing what it
 /// reads ends in the runaway error, not in a stack overflow.
@@ -1154,7 +1214,7 @@ fn count_run<H: Host>(h: H) -> bool {
     false
 }
 
-/// Solid's `runEffects` with user effects after the render effects.
+/// Runs user effects after render effects.
 fn run_effects<H: Host>(h: H, effects: &[u32]) {
     let defer = |graph: &mut Graph<H>, e: u32| {
         if let Some(n) = graph.nodes.get(e as usize)
@@ -1202,7 +1262,10 @@ fn run_effects<H: Host>(h: H, effects: &[u32]) {
             if kind == Kind::UserEffect {
                 has_user = true;
             }
-            if (kind == Kind::UserEffect) == user && count_run(h) {
+            if (kind == Kind::UserEffect) == user {
+                if !count_run(h) {
+                    return;
+                }
                 run_top(h, e);
             }
         }
@@ -1238,7 +1301,7 @@ fn paint_depends_on<H: Host>(graph: &Graph<H>, root: u32, target: u32) -> bool {
     false
 }
 
-/// Solid's `runTop`: updates the node, its stale owners first.
+/// Updates the node after its stale owners.
 fn run_top<H: Host>(h: H, id: u32) {
     let graph = g(h);
     let node = &graph.nodes[id as usize];
@@ -1339,50 +1402,50 @@ fn run_top<H: Host>(h: H, id: u32) {
     }
 }
 
-/// Solid's `lookUpstream`: brings the stale memos `id` reads up to date.
+/// Brings the stale memos `id` reads up to date.
 fn look_upstream<H: Host>(h: H, id: u32, ignore: u32) {
-    g(h).nodes[id as usize].state = CLEAN;
-    let generation = g(h).nodes[id as usize].generation;
-    let mut i = 0;
+    let graph = g(h);
+    graph.nodes[id as usize].state = CLEAN;
+    let (mut node, mut generation, mut index) = (id, graph.generation(id), 0);
+    let mut stack = Vec::new();
     loop {
         let graph = g(h);
-        // A source's run let the node go (its slot may hold another).
-        if graph.left(id, generation) {
-            break;
-        }
-        let Some(&(source, _)) = graph.nodes[id as usize].sources.get(i) else {
-            break;
+        let source = (!graph.left(node, generation))
+            .then(|| graph.nodes[node as usize].sources.get(index))
+            .flatten()
+            .map(|&(source, _)| source);
+        let Some(source) = source else {
+            let Some(parent) = stack.pop() else { break };
+            if !graph.left(node, generation) && should_run_upstream(graph, node, ignore) {
+                run_top(h, node);
+            }
+            (node, generation, index) = parent;
+            continue;
         };
-        i += 1;
-        let s = &graph.nodes[source as usize];
-        if s.kind != Kind::Memo {
+        index += 1;
+        let entry = &mut graph.nodes[source as usize];
+        if entry.disposed || entry.kind != Kind::Memo {
             continue;
         }
-        if s.state == STALE {
-            if source != ignore && s.updated_at.is_none_or(|t| t < graph.exec) {
-                run_top(h, source);
-            }
-        } else if s.state == PENDING {
-            let source_gen = s.generation;
-            look_upstream(h, source, ignore);
-            let should_run = {
-                let graph = g(h);
-                !graph.left(source, source_gen) && {
-                    let s = &graph.nodes[source as usize];
-                    s.state == STALE
-                        && !s.disposed
-                        && source != ignore
-                        && s.updated_at.is_none_or(|t| t < graph.exec)
-                }
-            };
-            if should_run {
-                run_top(h, source);
-            }
+        if entry.state == PENDING {
+            stack.push((node, generation, index));
+            entry.state = CLEAN;
+            (node, generation, index) = (source, entry.generation, 0);
+        } else if should_run_upstream(graph, source, ignore) {
+            run_top(h, source);
         }
     }
 }
 
-/// Solid's `updateComputation`: cleans the node and runs it again.
+fn should_run_upstream<H: Host>(graph: &Graph<H>, node: u32, ignore: u32) -> bool {
+    let entry = &graph.nodes[node as usize];
+    node != ignore
+        && !entry.disposed
+        && entry.state == STALE
+        && entry.updated_at.is_none_or(|t| t < graph.exec)
+}
+
+/// Cleans the node and runs it again.
 pub fn update_computation<H: Host>(h: H, id: u32) {
     let graph = g(h);
     if graph.nodes[id as usize].disposed || graph.nodes[id as usize].kind == Kind::Free {
@@ -1399,7 +1462,7 @@ pub fn update_computation<H: Host>(h: H, id: u32) {
     run_computation(h, id, exec);
 }
 
-/// Solid's `runComputation`.
+/// Runs a computation and commits its result if the run is still current.
 fn run_computation<H: Host>(h: H, id: u32, time: u64) {
     let (func, prev, generation) = {
         let n = &g(h).nodes[id as usize];
@@ -1419,11 +1482,25 @@ fn run_computation<H: Host>(h: H, id: u32, time: u64) {
     let n = &mut graph.nodes[id as usize];
     n.failed = false;
     n.last_run = run;
-    let result = h.call(&func, prev);
-    h.free_func(func);
+    struct Function<H: Host>(H, Option<H::Func>);
+    impl<H: Host> Drop for Function<H> {
+        fn drop(&mut self) {
+            if let Some(func) = self.1.take() {
+                self.0.free_func(func);
+            }
+        }
+    }
+
+    let scope = Scope {
+        host: h,
+        owner: Some(owner),
+        listener: Some(listener),
+    };
+    let function = Function(h, Some(func));
+    let result = function.1.as_ref().and_then(|func| h.call(func, prev));
+    drop(function);
+    drop(scope);
     let graph = g(h);
-    graph.leave_listener(listener);
-    graph.leave_owner(owner);
     // The run let the node go (its owner was disposed: a list letting a
     // cell's content go) and its slot was freed, maybe made another node
     // since: the result is no one's.
@@ -1499,7 +1576,7 @@ fn changed<H: Host>(h: H, id: u32, next: &H::Value) -> bool {
     changed
 }
 
-/// Solid's `writeSignal`: takes `next` (owned).
+/// Writes the owned value `next`.
 pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
     let graph = g(h);
     if graph.painting {
@@ -1559,7 +1636,7 @@ pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
     }
 }
 
-/// Solid's `readSignal`: brings a memo up to date, tracks, and returns
+/// Brings a memo up to date, tracks, and returns
 /// another reference to the value.
 pub fn read<H: Host>(h: H, id: u32) -> H::Value {
     let n = &g(h).nodes[id as usize];
@@ -1605,71 +1682,94 @@ fn track_value<H: Host>(h: H, id: u32) -> H::Value {
     h.dup(&graph.nodes[id as usize].value)
 }
 
-/// Solid's `cleanNode`: unlinks the node's sources, disposes what it owns
-/// and runs its cleanups.
-fn clean_node<H: Host>(h: H, id: u32) {
-    let generation = g(h).nodes[id as usize].generation;
-    g(h).unlink_sources(id);
-    // The roots that go with it first, the last added first: what they
-    // run as they go (their cleanups) still finds what this one made.
-    if !g(h).companions.is_empty()
-        && let Some(companions) = g(h).companions.remove(&id)
-    {
-        for (c, c_generation) in companions.into_iter().rev() {
-            if !g(h).left(c, c_generation) {
-                dispose(h, c);
+struct Cleaning {
+    id: u32,
+    generation: u32,
+    companions: Vec<(u32, u32)>,
+    disposing: bool,
+}
+
+impl Cleaning {
+    fn start<H: Host>(graph: &mut Graph<H>, id: u32, disposing: bool) -> Self {
+        let generation = graph.generation(id);
+        if disposing {
+            let node = &mut graph.nodes[id as usize];
+            node.disposed = true;
+            node.disposing = true;
+            if graph.owner == id {
+                graph.owner = DISPOSED;
             }
         }
-    }
-    // What runs here may let the node go (a cleanup disposing its owner),
-    // and its slot may hold another node by the next step: that node's
-    // children and cleanups are not this one's.
-    while !g(h).left(id, generation) {
-        let Some(c) = g(h).nodes[id as usize].owned.pop() else {
-            break;
-        };
-        dispose(h, c);
-    }
-    while !g(h).left(id, generation) {
-        let Some(f) = g(h).nodes[id as usize].cleanups.pop() else {
-            break;
-        };
-        h.run_cleanup(f);
-    }
-    if !g(h).left(id, generation) {
-        g(h).nodes[id as usize].state = CLEAN;
+        graph.unlink_sources(id);
+        Self {
+            id,
+            generation,
+            companions: graph.companions.remove(&id).unwrap_or_default(),
+            disposing,
+        }
     }
 }
 
-/// Disposes node `id`: cleans it, unlinks it and frees it (a node named by
-/// a handle keeps its value until the handle goes).
+/// Unlinks a node's sources, disposes its companions and children, and runs its cleanups.
+fn clean_node<H: Host>(h: H, id: u32) {
+    clean_tree(h, id, false);
+}
+
+fn clean_tree<H: Host>(h: H, id: u32, disposing: bool) {
+    let mut parents = Vec::new();
+    let mut frame = Cleaning::start(g(h), id, disposing);
+    loop {
+        let graph = g(h);
+        let id = frame.id;
+        // Companions are a detached snapshot. They still need disposing if one
+        // of their cleanups removes the original owner.
+        if let Some((child, generation)) = frame.companions.pop() {
+            if !graph.left(child, generation) && !graph.disposed(child) {
+                parents.push(frame);
+                frame = Cleaning::start(graph, child, true);
+            }
+            continue;
+        }
+        if !graph.left(id, frame.generation) {
+            let node = &mut graph.nodes[id as usize];
+            if let Some(child) = node.owned.pop() {
+                if !graph.disposed(child) {
+                    parents.push(frame);
+                    frame = Cleaning::start(graph, child, true);
+                }
+                continue;
+            }
+            if let Some(cleanup) = node.cleanups.pop() {
+                h.run_cleanup(cleanup);
+                continue;
+            }
+            node.state = CLEAN;
+            if frame.disposing {
+                finish_disposal(h, id);
+            }
+        }
+        let Some(parent) = parents.pop() else { break };
+        frame = parent;
+    }
+}
+
+/// Disposes node `id`. A node with a handle keeps its value until the handle goes.
 pub fn dispose<H: Host>(h: H, id: u32) {
-    if !is_node(id) || g(h).nodes.get(id as usize).is_none_or(|n| n.disposed) {
-        return;
+    if is_node(id) && g(h).nodes.get(id as usize).is_some_and(|n| !n.disposed) {
+        clean_tree(h, id, true);
     }
-    // Disposed before it is cleaned: what runs meanwhile (what it owns
-    // going, its cleanups, a flush they start) neither tracks into it, runs
-    // it again nor disposes it again. Each would leave links to its slot
-    // once the slot is freed, or free the slot twice.
-    let n = &mut g(h).nodes[id as usize];
-    n.disposed = true;
-    n.disposing = true;
-    // Code running under it goes on under no owner it could reuse the slot
-    // of: what it makes from now on goes at once (its cleanups' too).
-    if g(h).owner == id {
-        g(h).owner = DISPOSED;
-    }
-    clean_node(h, id);
+}
+
+fn finish_disposal<H: Host>(h: H, id: u32) {
     let graph = g(h);
     graph.unlink_observers(id);
-    let n = &mut graph.nodes[id as usize];
-    n.disposing = false;
-    n.state = CLEAN;
-    if n.handle {
-        let func = n.func.take();
-        let context = n.context.take();
-        if let Some(f) = func {
-            h.free_func(f);
+    let node = &mut graph.nodes[id as usize];
+    node.disposing = false;
+    if node.handle {
+        let func = node.func.take();
+        let context = node.context.take();
+        if let Some(func) = func {
+            h.free_func(func);
         }
         drop(context);
     } else {
@@ -1690,8 +1790,8 @@ pub fn rollback_computation<H: Host>(h: H, id: u32) {
 }
 
 /// Makes a memo of `func` under the current owner and runs it at once
-/// (inside a round too: what is made while rendering reads it right away,
-/// as in Solid without transitions). With `handle`, something outside the
+/// so a memo created during rendering can be read immediately. With
+/// `handle`, something outside the
 /// graph names it and it keeps its value after it is disposed, until
 /// [`Graph::drop_handle`]; without, it is freed when disposed.
 pub fn memo<H: Host>(
@@ -1857,55 +1957,44 @@ pub fn flush_with<H: Host, R>(h: H, f: impl FnOnce() -> R) -> R {
     run_updates(h, false, f)
 }
 
+struct Scope<H: Host> {
+    host: H,
+    owner: Option<SavedOwner>,
+    listener: Option<SavedOwner>,
+}
+
+impl<H: Host> Drop for Scope<H> {
+    fn drop(&mut self) {
+        let graph = g(self.host);
+        if let Some(listener) = self.listener {
+            graph.leave_listener(listener);
+        }
+        if let Some(owner) = self.owner {
+            graph.leave_owner(owner);
+        }
+    }
+}
+
 /// Runs `f` with no listener (untracked).
 pub fn untracked<H: Host, R>(h: H, f: impl FnOnce() -> R) -> R {
-    let listener = enter_listener(h, NONE);
-    let r = f();
-    leave_listener(h, listener);
-    r
-}
-
-/// Makes `listener` the graph's, returning the previous one (out of line
-/// for the generic functions around closures).
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn enter_listener<H: Host>(h: H, listener: u32) -> SavedOwner {
-    g(h).enter_listener(listener)
-}
-
-/// Puts back the listener [`enter_listener`] saved (out of line as it is).
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn leave_listener<H: Host>(h: H, saved: SavedOwner) {
-    g(h).leave_listener(saved)
+    let _scope = Scope {
+        host: h,
+        owner: None,
+        listener: Some(g(h).enter_listener(NONE)),
+    };
+    f()
 }
 
 /// Runs `f` under owner `owner` with no listener, as a root runs (what `f`
 /// makes runs at once).
 pub fn with_owner<H: Host, R>(h: H, owner: u32, f: impl FnOnce() -> R) -> R {
-    let previous = enter_owner_untracked(h, owner);
-    let r = run_updates(h, true, f);
-    leave_owner_untracked(h, previous);
-    r
-}
-
-/// The start of [`with_owner`]: `owner` current, no listener; what was
-/// before, for [`leave_owner_untracked`].
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn enter_owner_untracked<H: Host>(h: H, owner: u32) -> (SavedOwner, SavedOwner) {
     let graph = g(h);
-    let previous_owner = graph.enter_owner(owner);
-    let previous_listener = graph.enter_listener(NONE);
-    (previous_owner, previous_listener)
-}
-
-/// The end of [`with_owner`]: the owner and listener before it back.
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn leave_owner_untracked<H: Host>(
-    h: H,
-    (previous_owner, previous_listener): (SavedOwner, SavedOwner),
-) {
-    let graph = g(h);
-    graph.leave_owner(previous_owner);
-    graph.leave_listener(previous_listener);
+    let _scope = Scope {
+        host: h,
+        owner: Some(graph.enter_owner(owner)),
+        listener: Some(graph.enter_listener(NONE)),
+    };
+    run_updates(h, true, f)
 }
 
 /// Runs `f` in a new root owner under the current one (context passes
@@ -1935,10 +2024,12 @@ fn new_root<H: Host>(h: H) -> u32 {
 pub fn with_root_under<H: Host, R>(h: H, owner: u32, f: impl FnOnce() -> R) -> (u32, R) {
     let graph = g(h);
     let live = graph.is_live_owner(owner);
-    let previous = graph.enter_owner(if live { owner } else { NONE });
-    let r = with_root(h, f);
-    g(h).leave_owner(previous);
-    r
+    let _scope = Scope {
+        host: h,
+        owner: Some(graph.enter_owner(if live { owner } else { NONE })),
+        listener: None,
+    };
+    with_root(h, f)
 }
 
 /// Disposes root `root` with owner `owner` as well, before what `owner`

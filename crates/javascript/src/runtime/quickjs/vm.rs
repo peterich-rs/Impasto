@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::{
@@ -55,14 +55,14 @@ pub enum JobStop {
 
 /// The QuickJS context and the generic bookkeeping that belongs to it.
 pub struct Vm {
-    context: Option<Context>,
-    runtime: Option<Runtime>,
+    context: RefCell<Option<Context>>,
+    runtime: RefCell<Option<Runtime>>,
     memory_limit: usize,
     clamped_gc_threshold: Cell<usize>,
     runtime_raw: Arc<AtomicPtr<qjs::JSRuntime>>,
     active: Cell<bool>,
     execution: Rc<Execution>,
-    opaque: Option<NonNull<VmOpaque>>,
+    opaque: Cell<Option<NonNull<VmOpaque>>>,
     pub entry: Rc<Cell<(&'static str, u64)>>,
     pub error: RefCell<(String, String)>,
     pub rejections: Rc<RefCell<Vec<(Saved, Saved)>>>,
@@ -75,21 +75,21 @@ pub struct Vm {
     eval_budget_ms: Cell<i64>,
     callback_budget_ms: Cell<i64>,
     armed: Cell<bool>,
-    sampler: Option<Rc<Sampler>>,
+    sampler: RefCell<Option<Rc<Sampler>>>,
     #[cfg(test)]
-    probes: [Option<AcquireProbe>; 2],
+    probes: [Cell<Option<AcquireProbe>>; 2],
 }
 
 impl Vm {
     pub(crate) fn heap_bytes(&self) -> Option<usize> {
-        usize::try_from(self.runtime.as_ref()?.memory_usage().memory_used_size).ok()
+        usize::try_from(self.runtime()?.memory_usage().memory_used_size).ok()
     }
 
     pub(crate) fn memory_detail(&self) -> Option<JsMemoryDetail> {
         if self.is_active() {
             return None;
         }
-        let usage = self.runtime.as_ref()?.memory_usage();
+        let usage = self.runtime()?.memory_usage();
         let unsigned = |value| u64::try_from(value).unwrap_or_default();
         Some(JsMemoryDetail {
             malloc_size: unsigned(usage.malloc_size),
@@ -124,12 +124,12 @@ impl Vm {
     pub(crate) fn run_gc(&self) -> Option<JsGcResult> {
         let before = self.memory_detail()?;
         let start = Instant::now();
-        let runtime = self.runtime.as_ref()?;
+        let runtime = self.runtime()?;
         runtime.run_gc();
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         let after = self.memory_detail()?;
         self.clamp_gc_threshold(
-            runtime,
+            &runtime,
             usize::try_from(after.malloc_size).unwrap_or(usize::MAX),
         );
         Some(JsGcResult {
@@ -166,6 +166,10 @@ impl Vm {
         runtime.set_gc_threshold(target);
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "rt is the live JSRuntime owned exclusively by this thread"
+    )]
     fn enforce_gc_threshold_raw(&self, rt: *mut qjs::JSRuntime) {
         if self.memory_limit == 0 {
             return;
@@ -184,7 +188,7 @@ impl Vm {
     }
 
     pub(crate) fn set_sampler(&self, config: SamplerConfig) -> bool {
-        if let Some(sampler) = &self.sampler {
+        if let Some(sampler) = self.sampler.borrow().as_ref() {
             sampler.set_config(config);
             true
         } else {
@@ -197,6 +201,10 @@ impl Vm {
             .set(self.job_limit_hits.get().saturating_add(1));
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "this runtime stays alive until Vm::close clears runtime_raw"
+    )]
     pub(crate) fn configured(
         limits: &crate::runtime::RuntimeLimits,
         stop: Option<AcquireStop>,
@@ -219,27 +227,29 @@ impl Vm {
         #[cfg(test)]
         let context_probe = AcquireProbe::new(1);
         let sampler = sampling
-            .map(|enabled| Sampler::new(&runtime, enabled))
+            .map(|enabled| Sampler::new(&runtime, enabled, Arc::clone(&exhausted)))
             .transpose()
             .map_err(|_| "sampling context did not start")?;
         let execution = Rc::new(Execution::new(exhausted));
-        let opaque = context
-            .with(|ctx| {
-                // SAFETY: this runtime stays alive until `Vm::close` clears `runtime_raw`.
-                let rt = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
-                runtime_raw.store(rt, Ordering::Relaxed);
-                VmOpaque::install(&ctx, Rc::clone(&execution))
-            })
-            .map_err(|_| "reactive context did not start")?;
+        let opaque = context.with(|ctx| {
+            // SAFETY: this runtime stays alive until `Vm::close` clears `runtime_raw`.
+            let rt = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+            runtime_raw.store(rt, Ordering::Relaxed);
+            VmOpaque::install(&ctx, Rc::clone(&execution))
+        });
+        let opaque = opaque.map_err(|_| {
+            runtime_raw.store(std::ptr::null_mut(), Ordering::Relaxed);
+            "reactive context did not start"
+        })?;
         Ok(Self {
-            context: Some(context),
-            runtime: Some(runtime),
+            context: RefCell::new(Some(context)),
+            runtime: RefCell::new(Some(runtime)),
             memory_limit: limits.heap_bytes,
             clamped_gc_threshold: Cell::new(initial_threshold),
             runtime_raw,
             active: Cell::new(false),
             execution,
-            opaque: Some(opaque),
+            opaque: Cell::new(Some(opaque)),
             entry: Rc::new(Cell::new(("", 0))),
             error: RefCell::new((String::new(), String::new())),
             rejections: Rc::default(),
@@ -252,9 +262,12 @@ impl Vm {
             eval_budget_ms: Cell::new(limits.eval_budget_ms),
             callback_budget_ms: Cell::new(limits.callback_budget_ms),
             armed: Cell::new(false),
-            sampler: sampler.map(Rc::new),
+            sampler: RefCell::new(sampler.map(Rc::new)),
             #[cfg(test)]
-            probes: [Some(runtime_probe), Some(context_probe)],
+            probes: [
+                Cell::new(Some(runtime_probe)),
+                Cell::new(Some(context_probe)),
+            ],
         })
     }
 
@@ -317,6 +330,7 @@ impl Vm {
 
     pub(super) fn owns_raw(&self, raw: *mut qjs::JSContext) -> bool {
         self.context
+            .borrow()
             .as_ref()
             .is_some_and(|context| context.as_raw().as_ptr() == raw)
     }
@@ -325,6 +339,10 @@ impl Vm {
         self.active.get()
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "the active context owns this live runtime under its existing lock"
+    )]
     pub fn jobs_pending(&self) -> bool {
         if self.is_active() {
             self.with(|ctx| {
@@ -335,16 +353,19 @@ impl Vm {
                 }
             })
         } else {
-            self.runtime.as_ref().is_some_and(Runtime::is_job_pending)
+            self.runtime
+                .borrow()
+                .as_ref()
+                .is_some_and(Runtime::is_job_pending)
         }
     }
 
-    pub fn runtime(&self) -> Option<&Runtime> {
-        self.runtime.as_ref()
+    pub fn runtime(&self) -> Option<Ref<'_, Runtime>> {
+        Ref::filter_map(self.runtime.borrow(), Option::as_ref).ok()
     }
 
     pub fn is_open(&self) -> bool {
-        self.context.is_some()
+        self.context.borrow().is_some()
     }
 
     /// Install the interrupt and rejection tracker.
@@ -352,10 +373,10 @@ impl Vm {
         if self.armed.replace(true) {
             return;
         }
-        if let Some(runtime) = &self.runtime {
+        if let Some(runtime) = self.runtime() {
             let execution = Rc::clone(&self.execution);
             let entry = Rc::clone(&self.entry);
-            let sampler = self.sampler.clone();
+            let sampler = self.sampler.borrow().clone();
             runtime.set_interrupt_handler(Some(Box::new(move || {
                 let abort = execution.should_abort_exact();
                 if abort {
@@ -388,7 +409,7 @@ impl Vm {
     }
 
     pub fn disarm(&self) {
-        if let Some(runtime) = &self.runtime {
+        if let Some(runtime) = self.runtime() {
             runtime.set_host_promise_rejection_tracker(None);
             runtime.set_interrupt_handler(None);
         }
@@ -398,7 +419,7 @@ impl Vm {
     pub(crate) fn prepare_migration(&self) {
         assert!(!self.is_active(), "cannot move a running QuickJS VM");
         self.disarm();
-        if let Some(sampler) = &self.sampler {
+        if let Some(sampler) = self.sampler.borrow().as_ref() {
             sampler.reset_interval();
         }
     }
@@ -412,7 +433,7 @@ impl Vm {
             !self.is_active() && !self.armed.get(),
             "QuickJS must be disarmed before resuming"
         );
-        if let Some(context) = &self.context {
+        if let Some(context) = self.context.borrow().as_ref() {
             // SAFETY: the owning thread has exclusive access to the idle runtime.
             unsafe {
                 let runtime = qjs::JS_GetRuntime(context.as_raw().as_ptr());
@@ -424,13 +445,17 @@ impl Vm {
         self.callback_budget_ms.set(callback_ms);
     }
 
-    pub fn close(&mut self) {
+    #[expect(
+        unsafe_code,
+        reason = "this VM owns the allocation and is shutting down its context"
+    )]
+    pub fn close(&self) {
         self.disarm();
         self.runtime_raw
             .store(std::ptr::null_mut(), Ordering::Relaxed);
         debug_assert!(!self.is_active());
         if let Some(opaque) = self.opaque.take()
-            && let Some(context) = &self.context
+            && let Some(context) = self.context.borrow().as_ref()
         {
             context.with(|ctx| {
                 // SAFETY: this VM owns the allocation and is shutting down its context.
@@ -443,15 +468,22 @@ impl Vm {
         // Drop promise roots while the QuickJS runtime is still alive.
         self.promises.borrow_mut().clear();
         self.rejections.borrow_mut().clear();
-        drop(self.sampler.take());
-        drop(self.context.take());
+        let sampler = self.sampler.borrow_mut().take();
+        drop(sampler);
+        let context = self.context.borrow_mut().take();
+        drop(context);
         #[cfg(test)]
         drop(self.probes[1].take());
-        drop(self.runtime.take());
+        let runtime = self.runtime.borrow_mut().take();
+        drop(runtime);
         #[cfg(test)]
         drop(self.probes[0].take());
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "the guard borrows the context for the duration of the entry"
+    )]
     pub(crate) fn enter<'a, 'js>(&'a self, ctx: &'a Ctx<'js>) -> Active<'a> {
         // SAFETY: the guard borrows the context for the duration of the entry.
         unsafe { self.enter_callback(ctx) }
@@ -486,8 +518,13 @@ impl Vm {
         }
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "an active entry holds the runtime lock and this VM owns the context"
+    )]
     pub fn with<R>(&self, body: impl for<'js> FnOnce(Ctx<'js>) -> R) -> R {
-        let Some(context) = &self.context else {
+        let context = self.context.borrow();
+        let Some(context) = context.as_ref() else {
             panic!("VM entry after shutdown")
         };
         if self.is_active() {
@@ -501,7 +538,7 @@ impl Vm {
     }
 
     pub fn take_stack_samples(&self) -> Vec<StackSample> {
-        if let Some(sampler) = &self.sampler
+        if let Some(sampler) = self.sampler.borrow().as_ref()
             && !self.is_active()
         {
             return sampler.take();
@@ -636,8 +673,12 @@ pub struct Budget<'a> {
 }
 
 impl Drop for Budget<'_> {
+    #[expect(
+        unsafe_code,
+        reason = "context belongs to this thread and stays alive until Vm::close"
+    )]
     fn drop(&mut self) {
-        if let Some(context) = &self.vm.context {
+        if let Some(context) = self.vm.context.borrow().as_ref() {
             // SAFETY: `context` belongs to this thread and stays alive until `Vm::close`.
             let rt = unsafe { qjs::JS_GetRuntime(context.as_raw().as_ptr()) };
             if self.vm.is_active() {

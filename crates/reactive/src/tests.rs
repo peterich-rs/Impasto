@@ -1385,3 +1385,89 @@ fn flush_count_tracks_only_non_empty_flushes() {
     });
     assert_eq!(graph().take_flush_count(), 1);
 }
+
+#[test]
+fn deep_dependency_chains_invalidate_and_refresh_without_stack_recursion() {
+    let source = signal(1);
+    let (root, leaf) = with_root(Test, || {
+        (0..10_000).fold(source, |parent, _| computed(move || get(parent) + 1))
+    });
+    flush_with(Test, || {
+        set(source, 2);
+        assert_eq!(get(leaf), 10_002);
+    });
+    dispose_owner(Test, root);
+    assert_eq!(graph().slots().0, 1);
+}
+
+#[test]
+fn deep_owner_chains_dispose_children_before_parents() {
+    let root = graph().root();
+    let count = Rc::new(Cell::new(0));
+    let mut owner = root;
+    for depth in 0..10_000 {
+        graph().set_owner(owner);
+        owner = graph().computation(Kind::Effect, func(|_| 0), 0);
+        graph().set_owner(owner);
+        let count = Rc::clone(&count);
+        assert!(
+            graph()
+                .on_cleanup(Box::new(move || {
+                    assert_eq!(count.get(), 9_999 - depth);
+                    count.set(count.get() + 1);
+                }))
+                .is_ok()
+        );
+    }
+    dispose_owner(Test, root);
+    assert_eq!(count.get(), 10_000);
+    assert_eq!(graph().slots().0, 0);
+}
+
+#[test]
+fn unwinding_restores_owner_listener_and_update_round() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let source = signal(1);
+    let result = Rc::new(Cell::new(0));
+    let (root, _) = with_root(Test, || {
+        let result = Rc::clone(&result);
+        user_effect(move || result.set(get(source)));
+    });
+    assert_eq!(result.get(), 1);
+
+    assert!(
+        catch_unwind(|| flush_with(Test, || {
+            set(source, 2);
+            with_root_under(Test, root, || untracked(Test, || panic!("callback failed")));
+        }))
+        .is_err()
+    );
+    assert_eq!(graph().owner(), NONE);
+    flush(Test);
+    assert_eq!(result.get(), 2);
+
+    let callback: Func = Rc::new(|_| panic!("computation failed"));
+    let node = with_owner(Test, root, || {
+        graph().computation(Kind::Memo, Rc::clone(&callback), 0)
+    });
+    assert!(catch_unwind(AssertUnwindSafe(|| update_computation(Test, node))).is_err());
+    assert_eq!(Rc::strong_count(&callback), 2);
+    assert_eq!(graph().owner(), NONE);
+    assert_eq!(graph().listener, NONE);
+
+    set(source, 3);
+    flush(Test);
+    assert_eq!(result.get(), 3);
+    dispose_owner(Test, root);
+}
+
+#[test]
+fn repeated_nonconsecutive_reads_share_one_dependency_edge() {
+    let (left, right) = (signal(1), signal(2));
+    let node = computed(move || get(left) + get(right) + get(left));
+    assert_eq!(get(node), 4);
+    assert_eq!(graph().nodes[node as usize].sources.len(), 2);
+    set(left, 3);
+    assert_eq!(get(node), 8);
+}

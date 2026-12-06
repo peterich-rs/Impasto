@@ -519,3 +519,128 @@ fn dropping_a_cancel_wait_releases_its_task_before_the_scope_closes() {
     }
     assert!(!token.is_cancelled());
 }
+
+#[test]
+fn native_stream_delivers_without_installing_web_globals() -> rquickjs::Result<()> {
+    use javascript::runtime::extension::{ModuleBindings, declare_host_module};
+    use rquickjs::{Function, Promise};
+
+    let catalog = catalog(Method::stream("open", |_, sink| {
+        sink.try_send(PluginValue::Str("standalone".into()))
+            .map_err(|err| err.to_string())
+    }));
+    let native = ModuleBindings::new(
+        catalog.registry().clone(),
+        Arc::new(javascript::host::ImmediateExec),
+    );
+    let mut runtime = Runtime::builder()
+        .modules(catalog)
+        .build_unstarted()
+        .expect("standalone runtime");
+    runtime.extension().with(|ctx| {
+        runtime.install_modules(&ctx, native, |_| Ok(()), None, None)?;
+        let (module, _) = declare_host_module(&ctx, "@impasto/test-native")?.eval()?;
+        let open: Function = module.get("open")?;
+        ctx.globals().set("open", open)?;
+        ctx.eval::<Promise, _>(r#"
+            globalThis.received = (async () => {
+                const reader = open().getReader();
+                const item = await reader.read();
+                const end = await reader.read();
+                return typeof ReadableStream === "undefined" && item.value === "standalone" && end.done;
+            })();
+        "#)?;
+        Ok::<_, rquickjs::Error>(())
+    })?;
+    runtime.finish_installation();
+    runtime.drive(0).expect("deliver the item and completion");
+    runtime.extension().with(|ctx| {
+        let result: Promise = ctx.globals().get("received")?;
+        assert!(result.result::<bool>().expect("stream completed")?);
+        Ok(())
+    })
+}
+
+#[test]
+fn panicking_native_stream_producer_rejects_pending_read() {
+    let catalog = catalog(Method::stream_with_exec("open", |_, _sink, _| {
+        panic!("producer failed");
+    }));
+    let mut runtime = Runtime::builder()
+        .modules(catalog)
+        .module(
+            "app:test",
+            r#"
+            import {open} from "@impasto/test-native";
+            try {
+                await open().getReader().read();
+                throw Error("a producer panic must reject the read");
+            } catch (error) {
+                if (error.message !== "native stream producer panicked") throw error;
+            }
+        "#,
+        )
+        .build()
+        .expect("runtime");
+    let ticket = runtime.start_module("app:test").expect("start");
+    runtime.drive(0).expect("deliver producer failure");
+    assert_eq!(
+        runtime.take_module_result(ticket).expect("module outcome"),
+        Some(ModuleOutcome::Fulfilled)
+    );
+}
+
+#[test]
+fn web_bindings_use_intrinsics_captured_before_application_code() {
+    let mut runtime = Runtime::builder()
+        .module(
+            "app:intrinsics",
+            r#"
+        const originalMap = Map;
+        const originalString = String;
+        const originalStream = ReadableStream;
+        const input = new Map([["key", 42]]);
+        const replaced = () => { throw Error("replaced intrinsic"); };
+        Array.from = replaced;
+        globalThis.Map = replaced;
+        globalThis.WeakMap = replaced;
+        globalThis.String = replaced;
+        globalThis.Promise = replaced;
+        globalThis.ReadableStream = replaced;
+        const clone = structuredClone;
+        globalThis.structuredClone = replaced;
+
+        const mark = performance.mark(42, { startTime: 3, detail: { label: "captured" } });
+        if (mark.name !== "42" || mark.startTime !== 3 || mark.detail.label !== "captured") {
+            throw Error("performance did not keep its intrinsics");
+        }
+        const cloned = clone(input);
+        if (!(cloned instanceof originalMap) || cloned.get("key") !== 42) {
+            throw Error("structuredClone did not keep the original Map");
+        }
+        if (originalString(new URLSearchParams([["name", "value"]])) !== "name=value") {
+            throw Error("URLSearchParams did not keep the original Array.from");
+        }
+        if (new Event(Symbol("kind")).type !== "Symbol(kind)") {
+            throw Error("Event did not keep the original String constructor");
+        }
+        const stream = new originalStream({
+            start(controller) { controller.enqueue(42); controller.close(); },
+        });
+        const [left, right] = stream.tee();
+        for (const branch of [left, right]) {
+            if ((await branch.getReader().read()).value !== 42) {
+                throw Error("tee did not keep its constructors");
+            }
+        }
+    "#,
+        )
+        .build()
+        .expect("runtime");
+    let ticket = runtime.start_module("app:intrinsics").expect("start");
+    runtime.drive(0).expect("finish tee reads");
+    assert_eq!(
+        runtime.take_module_result(ticket).expect("module outcome"),
+        Some(ModuleOutcome::Fulfilled)
+    );
+}

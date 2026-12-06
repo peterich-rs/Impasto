@@ -589,7 +589,8 @@ impl Theme {
         let num = |v: &Value, what: &str| -> Result<f32, ThemeError> {
             v.as_f64()
                 .map(|n| n as f32)
-                .ok_or_else(|| ThemeError(format!("{what} must be a number")))
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| ThemeError(format!("{what} must be a finite number")))
         };
         let color = |v: &Value, what: &str| -> Result<Color, ThemeError> {
             v.as_str()
@@ -726,14 +727,21 @@ impl Theme {
                     let Value::Array(a) = e else {
                         return Err(what());
                     };
-                    let n: Vec<f32> = a
-                        .iter()
-                        .filter_map(|x| x.as_f64().map(|x| x as f32))
-                        .collect();
-                    let [x1, y1, x2, y2] = n.as_slice() else {
+                    let [x1, y1, x2, y2] = a.as_slice() else {
                         return Err(what());
                     };
-                    self.ease.insert(name.into(), [*x1, *y1, *x2, *y2]);
+                    let points = [
+                        num(x1, name)?,
+                        num(y1, name)?,
+                        num(x2, name)?,
+                        num(y2, name)?,
+                    ];
+                    if !css::valid_cubic_bezier(points) {
+                        return Err(ThemeError(format!(
+                            "ease `{name}` x coordinates must be in 0..=1"
+                        )));
+                    }
+                    self.ease.insert(name.into(), points);
                     Ok(())
                 }),
                 other => ignored.push(format!("unknown key `{other}`")),
@@ -863,10 +871,10 @@ mod tests {
         ignored.sort();
         let mut expected = vec![
             "unknown key `colours`",
-            "`rem` must be a number",
+            "`rem` must be a finite number",
             "color `x` must be a CSS color",
             "color `brand-600` must be a CSS color",
-            "radius `pill` must be a number",
+            "radius `pill` must be a finite number",
             "`ease` must be an object",
             "`aspect` must be an object",
         ];

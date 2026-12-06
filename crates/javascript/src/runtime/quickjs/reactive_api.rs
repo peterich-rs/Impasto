@@ -182,7 +182,7 @@ impl RawRenderer<'_> {
 
     pub fn dispose_owner(&self, owner: Owner) -> Result<()> {
         let result = reactive::dispose_owner(self.cx, self.live_owner(owner)?);
-        self.finish_unit(result)
+        self.release_result(result)
     }
 
     pub fn dispose_with(&self, root: Owner, owner: Owner) -> Result<()> {
@@ -213,7 +213,14 @@ impl RawRenderer<'_> {
 
     #[allow(unsafe_code, reason = "releases the owned result of a reactive round")]
     fn finish_unit(&self, value: qjs::JSValue) -> Result<()> {
-        let result = reactive::finish(self.cx, value);
+        self.release_result(reactive::finish(self.cx, value))
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "finish returns an owned result or the exception sentinel on this context"
+    )]
+    fn release_result(&self, result: qjs::JSValue) -> Result<()> {
         // SAFETY: finish returns an owned result or the exception sentinel on this context.
         unsafe {
             if qjs::JS_IsException(result) {
@@ -253,6 +260,10 @@ pub unsafe fn set_host_slot<T: 'static>(ctx: &Ctx<'_>, pointer: *mut T) -> Resul
 }
 
 /// Clears the host pointer.
+#[expect(
+    unsafe_code,
+    reason = "the registry confirmed this is the primary context on its owning thread"
+)]
 pub fn clear_host_slot(ctx: &Ctx<'_>) -> Result<()> {
     let vm = state(ctx)?;
     // SAFETY: the registry confirmed this is the primary context on its owning thread.
@@ -261,6 +272,10 @@ pub fn clear_host_slot(ctx: &Ctx<'_>) -> Result<()> {
 }
 
 /// Reads the host pointer if its type matches, or returns null.
+#[expect(
+    unsafe_code,
+    reason = "the registry confirmed this is the primary context on its owning thread"
+)]
 pub fn host_slot<T: 'static>(ctx: &Ctx<'_>) -> *mut T {
     opaque::owned_context(ctx).map_or(ptr::null_mut(), |vm| {
         // SAFETY: the registry confirmed this is the primary context on its owning thread.
@@ -274,7 +289,7 @@ pub fn host_slot<T: 'static>(ctx: &Ctx<'_>) -> *mut T {
 /// Builds an object containing the JavaScript reactive functions.
 pub fn install<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     state(ctx)?;
-    reactive::api_object(ctx, false)
+    reactive::api_object(ctx)
 }
 
 /// Declares the native module exports for the reactive JavaScript functions.
@@ -297,13 +312,6 @@ pub fn export<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
     Ok(())
 }
 
-/// Explicit integration-test entry point for the legacy scheduling shims.
-#[doc(hidden)]
-pub fn install_solid_1_9_shims<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
-    state(ctx)?;
-    reactive::api_object(ctx, true)
-}
-
 fn same_context(ctx: &Ctx<'_>, value: &Value<'_>) -> Result<()> {
     if value.ctx().as_raw() == ctx.as_raw() {
         Ok(())
@@ -315,12 +323,20 @@ fn same_context(ctx: &Ctx<'_>, value: &Value<'_>) -> Result<()> {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "this duplicates a live value of the current context"
+)]
 fn dup(ctx: &Ctx<'_>, value: &Value<'_>) -> Result<qjs::JSValue> {
     same_context(ctx, value)?;
     // SAFETY: this duplicates a live value of the current context.
     Ok(unsafe { qjs::JS_DupValue(ctx.as_raw().as_ptr(), value.as_raw()) })
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the raw result is owned and belongs to this installed context"
+)]
 fn finish<'js>(ctx: &Ctx<'js>, raw: qjs::JSValue) -> Result<Value<'js>> {
     // SAFETY: the raw result is owned and belongs to this installed context.
     unsafe { reactive::owned_value(ctx, reactive::finish(ctx.as_raw().as_ptr(), raw)) }
@@ -351,6 +367,10 @@ pub fn memo<'js>(ctx: &Ctx<'js>, compute: &Function<'js>) -> Result<Value<'js>> 
 }
 
 /// Queues a user effect. A function returned by the effect becomes its cleanup.
+#[expect(
+    unsafe_code,
+    reason = "the native borrows one live argument from this context"
+)]
 pub fn effect<'js>(ctx: &Ctx<'js>, callback: &Function<'js>) -> Result<()> {
     let host = host(ctx)?;
     same_context(ctx, callback.as_value())?;
@@ -387,6 +407,7 @@ pub fn run_paints(ctx: &Ctx<'_>) -> Result<()> {
 }
 
 /// Reports pending paint work.
+#[expect(unsafe_code, reason = "a short graph access on the owning thread")]
 pub fn has_paints(ctx: &Ctx<'_>) -> Result<bool> {
     let host = host(ctx)?;
     // SAFETY: a short graph access on the owning thread.
@@ -401,6 +422,7 @@ pub fn set_flush_mode(ctx: &Ctx<'_>, mode: FlushMode) -> Result<()> {
 }
 
 /// Reports pending memo updates or effects waiting for the next flush.
+#[expect(unsafe_code, reason = "a short graph access on the owning thread")]
 pub fn has_pending(ctx: &Ctx<'_>) -> Result<bool> {
     let host = host(ctx)?;
     // SAFETY: a short graph access on the owning thread.
@@ -408,6 +430,7 @@ pub fn has_pending(ctx: &Ctx<'_>) -> Result<bool> {
 }
 
 /// Returns and clears the count of non-empty reactive flushes.
+#[expect(unsafe_code, reason = "a short graph access on the owning thread")]
 pub fn take_flush_count(ctx: &Ctx<'_>) -> Result<u32> {
     let host = host(ctx)?;
     // SAFETY: a short graph access on the owning thread.
@@ -415,6 +438,7 @@ pub fn take_flush_count(ctx: &Ctx<'_>) -> Result<u32> {
 }
 
 /// Reports updates, effects, or paint-blocked work deferred for a later flush.
+#[expect(unsafe_code, reason = "a short graph access on the owning thread")]
 pub fn has_deferred(ctx: &Ctx<'_>) -> Result<bool> {
     let host = host(ctx)?;
     // SAFETY: a short graph access on the owning thread.
@@ -429,6 +453,7 @@ pub fn flush(ctx: &Ctx<'_>) -> Result<()> {
 }
 
 /// Reports whether the paint phase is running.
+#[expect(unsafe_code, reason = "a short graph access on the owning thread")]
 pub fn is_painting(ctx: &Ctx<'_>) -> Result<bool> {
     let host = host(ctx)?;
     // SAFETY: a short graph access on the owning thread.
@@ -436,6 +461,7 @@ pub fn is_painting(ctx: &Ctx<'_>) -> Result<bool> {
 }
 
 /// Returns and clears the paint write rejection flag.
+#[expect(unsafe_code, reason = "a short graph access on the owning thread")]
 pub fn take_paint_blocked(ctx: &Ctx<'_>) -> Result<bool> {
     let host = host(ctx)?;
     // SAFETY: a short graph access on the owning thread.
@@ -458,6 +484,7 @@ fn owner_at(ctx: &Ctx<'_>, id: u32) -> Result<Option<Owner>> {
     Ok(owner_from_state(state(ctx)?, id))
 }
 
+#[expect(unsafe_code, reason = "a short graph access on the owning thread")]
 fn owner_from_state(vm: *mut VmOpaque, id: u32) -> Option<Owner> {
     // SAFETY: a short graph access on the owning thread.
     let (graph, identity) = unsafe { (&(*vm).graph, (*vm).identity) };
@@ -480,6 +507,10 @@ fn live_owner(ctx: &Ctx<'_>, owner: Owner) -> Result<u32> {
 }
 
 /// Captures the current owner, if any.
+#[expect(
+    unsafe_code,
+    reason = "copying the owner index ends the borrow before checking its generation"
+)]
 pub fn owner_handle(ctx: &Ctx<'_>) -> Result<Option<Owner>> {
     let vm = state(ctx)?;
     // SAFETY: copying the owner index ends the borrow before checking its generation.
@@ -513,9 +544,14 @@ pub fn with_owner<R>(ctx: &Ctx<'_>, owner: Owner, callback: impl FnOnce() -> R) 
 }
 
 /// Disposes an owner and its descendants.
+#[expect(
+    unsafe_code,
+    reason = "Disposal already finished the round and returned its owned result"
+)]
 pub fn dispose_owner(ctx: &Ctx<'_>, owner: Owner) -> Result<()> {
     let raw = reactive::dispose_owner(host(ctx)?.0, live_owner(ctx, owner)?);
-    finish(ctx, raw).map(drop)
+    // SAFETY: Disposal already finished the round and returned its owned result.
+    unsafe { reactive::owned_value(ctx, raw) }.map(drop)
 }
 
 /// Registers a cleanup with the current owner.
@@ -534,6 +570,10 @@ pub fn provide_context<'js>(ctx: &Ctx<'js>, key: &Value<'js>, value: &Value<'js>
 }
 
 /// Looks up the nearest context value for a key.
+#[expect(
+    unsafe_code,
+    reason = "lookup returns an owned value from this context"
+)]
 pub fn use_context<'js>(ctx: &Ctx<'js>, key: &Value<'js>) -> Result<Option<Value<'js>>> {
     let host = host(ctx)?;
     same_context(ctx, key)?;
@@ -546,6 +586,10 @@ pub fn use_context<'js>(ctx: &Ctx<'js>, key: &Value<'js>) -> Result<Option<Value
 }
 
 /// Runs QuickJS GC, then releases trailing free reactive slots.
+#[expect(
+    unsafe_code,
+    reason = "GC runs synchronously on the owning thread before the graph is borrowed"
+)]
 pub fn collect_and_compact(ctx: &Ctx<'_>) -> Result<()> {
     let runtime = host(ctx)?;
     // SAFETY: GC runs synchronously on the owning thread before the graph is borrowed.
@@ -557,6 +601,7 @@ pub fn collect_and_compact(ctx: &Ctx<'_>) -> Result<()> {
 }
 
 /// Reports the live and total reactive slot counts.
+#[expect(unsafe_code, reason = "a short graph access on the owning thread")]
 pub fn slots(ctx: &Ctx<'_>) -> Result<(usize, usize)> {
     let host = host(ctx)?;
     // SAFETY: a short graph access on the owning thread.
@@ -577,6 +622,7 @@ pub fn dispose_with(ctx: &Ctx<'_>, root: Owner, owner: Owner) -> Result<()> {
 }
 
 /// Reports whether `owner` still refers to a live, undisposed owner in this runtime.
+#[expect(unsafe_code, reason = "a short graph access on the owning thread")]
 pub fn is_owner_live(ctx: &Ctx<'_>, owner: Owner) -> bool {
     let Ok(vm) = state(ctx) else {
         return false;

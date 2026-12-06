@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::CStr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,7 @@ pub(super) struct Sampler {
     // The capture context shares the VM stack but has its own Error intrinsics.
     // Application Error.prepareStackTrace and stackTraceLimit must never run here.
     context: Context,
+    exhausted: Arc<AtomicBool>,
     enabled: Box<dyn Fn() -> bool>,
     forced: AtomicBool,
     interval_us: AtomicU64,
@@ -27,10 +29,15 @@ pub(super) struct Sampler {
 }
 
 impl Sampler {
-    pub fn new(runtime: &Runtime, enabled: Box<dyn Fn() -> bool>) -> rquickjs::Result<Self> {
+    pub fn new(
+        runtime: &Runtime,
+        enabled: Box<dyn Fn() -> bool>,
+        exhausted: Arc<AtomicBool>,
+    ) -> rquickjs::Result<Self> {
         let config = SamplerConfig::default();
         Ok(Self {
             context: Context::full(runtime)?,
+            exhausted,
             enabled,
             forced: AtomicBool::new(config.enabled),
             interval_us: AtomicU64::new(config.interval_us),
@@ -91,6 +98,8 @@ impl Sampler {
         reason = "Stack inspection must use the owner thread's already locked QuickJS runtime"
     )]
     fn capture(&self, depth: usize) -> Option<String> {
+        // No application JS runs during capture. Ignore allocation failures from its own work.
+        let _sample = SampleAllocations::begin(&self.exhausted)?;
         let ctx = self.context.as_raw().as_ptr();
         // SAFETY: the interrupt runs with this live runtime locked by its owner.
         // The private context is never evaluated by the application. Its original
@@ -131,5 +140,42 @@ impl Sampler {
             qjs::JS_Throw(ctx, previous);
             result
         }
+    }
+}
+
+struct SampleAllocations<'a>(&'a AtomicBool);
+
+impl<'a> SampleAllocations<'a> {
+    fn begin(exhausted: &'a AtomicBool) -> Option<Self> {
+        if exhausted.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(Self(exhausted))
+    }
+}
+
+impl Drop for SampleAllocations<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_failure_does_not_halt_application_and_preserves_previous_exhaustion() {
+        let exhausted = AtomicBool::new(true);
+        assert!(SampleAllocations::begin(&exhausted).is_none());
+        assert!(exhausted.load(Ordering::Relaxed));
+
+        exhausted.store(false, Ordering::Relaxed);
+        {
+            let sample = SampleAllocations::begin(&exhausted);
+            assert!(sample.is_some());
+            exhausted.store(true, Ordering::Relaxed);
+        }
+        assert!(!exhausted.load(Ordering::Relaxed));
     }
 }

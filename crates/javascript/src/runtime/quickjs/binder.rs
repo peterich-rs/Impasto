@@ -7,13 +7,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::host::{
-    HostEvent, Invoke, MethodExec, Module, ModuleRegistry, NativeResource, PluginValue, PromiseFn,
-    Settle, StreamSink, SyncFn,
+    HostEvent, Invoke, MethodExec, Module, ModuleRegistry, PluginValue, PromiseFn, SyncFn,
 };
 use rquickjs::function::Rest;
 use rquickjs::module::{Declarations, Exports, ModuleDef};
 use rquickjs::object::Property;
 use rquickjs::{Ctx, Exception, Function, JsLifetime, Object, Persistent, Value, qjs};
+
+use crate::runtime::BoundRuntime;
 
 use super::Saved;
 use super::codec::{decode_args_with, encode};
@@ -34,48 +35,27 @@ impl ModuleBindings {
     }
 }
 
-/// Runtime operations used while a native module is on the JavaScript stack.
-/// Implementations keep the runtime alive until its context releases this binder,
-/// or use a weak handle to the runtime state.
-pub(crate) trait ModuleRuntime {
-    fn enter<'a>(&'a self, ctx: &Ctx<'_>) -> Option<super::vm::Active<'a>>;
-    fn before(&self, ctx: &Ctx<'_>, removing_listener: bool) -> rquickjs::Result<()>;
-    fn reserve_plugin<'js>(
-        &self,
-        ctx: &Ctx<'js>,
-        awaits_user: bool,
-    ) -> rquickjs::Result<(Value<'js>, Settle)>;
-    fn open_resource<'js>(
-        &self,
-        ctx: &Ctx<'js>,
-        create: &mut dyn FnMut() -> Result<Box<dyn NativeResource>, String>,
-    ) -> rquickjs::Result<Value<'js>>;
-    fn reserve_stream<'js>(
-        &self,
-        ctx: &Ctx<'js>,
-        signal: Option<Object<'js>>,
-    ) -> rquickjs::Result<(Value<'js>, StreamSink)>;
-    fn add_listener(&self, module: &str, event: &str, callback: Saved);
-    fn remove_listener(&self, module: &str, event: &str, callback: &Saved);
-}
-
 #[derive(Clone)]
 struct Binder {
     bindings: ModuleBindings,
-    runtime: Rc<dyn ModuleRuntime>,
+    runtime: Rc<BoundRuntime>,
     sync_class: qjs::JSClassID,
 }
 
+#[expect(
+    unsafe_code,
+    reason = "native data is independent of the QuickJS context lifetime"
+)]
 // SAFETY: the binder contains only native metadata, a runtime-scoped class ID,
 // and the runtime provider. Its layout is independent of the context lifetime.
 unsafe impl<'js> JsLifetime<'js> for Binder {
     type Changed<'to> = Self;
 }
 
-pub(crate) fn install(
+pub(in crate::runtime) fn install(
     ctx: &Ctx<'_>,
     bindings: ModuleBindings,
-    runtime: Rc<dyn ModuleRuntime>,
+    runtime: Rc<BoundRuntime>,
 ) -> rquickjs::Result<()> {
     let sync_class = register_sync_class(ctx)?;
     ctx.store_userdata(Binder {
@@ -150,14 +130,15 @@ impl ModuleDef for BoundModule {
                     let runtime = Rc::clone(&binder.runtime);
                     let awaits_user = method.awaits_user;
                     Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
-                        let _active = runtime.enter(&ctx);
+                        let state = runtime.state();
+                        let _active = state.as_deref().and_then(|state| state.enter_native(&ctx));
                         runtime.before(&ctx, false)?;
                         let mut args = args.0;
                         let signal = matches!(&invoke, Invoke::Stream(_))
                             .then(|| crate::standard::native_stream::signal(&mut args))
                             .flatten();
                         let args = decode_args_with(&ctx, args, strict)?;
-                        call(&ctx, &*runtime, &*exec, &invoke, args, signal, awaits_user)
+                        call(&ctx, &runtime, &*exec, &invoke, args, signal, awaits_user)
                     })?
                 }
             };
@@ -171,7 +152,8 @@ impl ModuleDef for BoundModule {
                 let function = Function::new(
                     ctx.clone(),
                     move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
-                        let _active = runtime.enter(&ctx);
+                        let state = runtime.state();
+                        let _active = state.as_deref().and_then(|state| state.enter_native(&ctx));
                         runtime.before(&ctx, remove)?;
                         let [event, callback, ..] = &args.0[..] else {
                             return Ok(());
@@ -242,7 +224,8 @@ pub(super) fn call_resource<'js>(
         .map(|binder| (*binder).clone())
         .ok_or_else(|| Exception::throw_type(ctx, "module binder is not installed"))?;
     let runtime = &*binder.runtime;
-    let _active = runtime.enter(ctx);
+    let state = runtime.state();
+    let _active = state.as_deref().and_then(|state| state.enter_native(ctx));
     runtime.before(ctx, false)?;
     let signal = matches!(&method.invoke, Invoke::Stream(_))
         .then(|| crate::standard::native_stream::signal(&mut args))
@@ -261,7 +244,7 @@ pub(super) fn call_resource<'js>(
 
 fn call<'js>(
     ctx: &Ctx<'js>,
-    runtime: &dyn ModuleRuntime,
+    runtime: &BoundRuntime,
     exec: &dyn MethodExec,
     invoke: &Invoke,
     args: Vec<PluginValue>,
@@ -326,7 +309,7 @@ enum MethodKind {
 }
 
 struct MethodSlot {
-    runtime: Rc<dyn ModuleRuntime>,
+    runtime: Rc<BoundRuntime>,
     kind: MethodKind,
     strict: bool,
 }
@@ -376,7 +359,7 @@ unsafe extern "C" fn finalize_method_slot(_rt: *mut qjs::JSRuntime, obj: qjs::JS
 fn new_method_function<'js>(
     ctx: &Ctx<'js>,
     method_class: qjs::JSClassID,
-    runtime: Rc<dyn ModuleRuntime>,
+    runtime: Rc<BoundRuntime>,
     kind: MethodKind,
     strict: bool,
 ) -> rquickjs::Result<Function<'js>> {
@@ -447,7 +430,8 @@ unsafe extern "C" fn method_trampoline(
         let _ = Exception::throw_internal(&ctx, "native method state is missing");
         return qjs::JS_EXCEPTION;
     };
-    let _active = slot.runtime.enter(&ctx);
+    let state = slot.runtime.state();
+    let _active = state.as_deref().and_then(|state| state.enter_native(&ctx));
     if let Err(err) = slot.runtime.before(&ctx, false) {
         return throw_rquickjs(cx, &ctx, err);
     }

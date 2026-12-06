@@ -1,3 +1,4 @@
+use std::any::{TypeId, type_name};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
@@ -24,7 +25,7 @@ pub trait ImpastoType: FromPluginValue + IntoPluginValue {
 
 #[derive(Default)]
 pub struct TsTypes {
-    definitions: BTreeMap<&'static str, (&'static str, String)>,
+    definitions: BTreeMap<&'static str, (TypeId, &'static str, String)>,
     collision: Option<String>,
 }
 
@@ -34,18 +35,19 @@ impl TsTypes {
         name: &'static str,
         build: impl FnOnce(&mut Self) -> String,
     ) {
-        let ident = std::any::type_name::<T>();
-        if let Some((declared, _)) = self.definitions.get(name) {
-            if *declared != ident {
+        let id = TypeId::of::<T>();
+        let ident = type_name::<T>();
+        if let Some((declared_id, declared, _)) = self.definitions.get(name) {
+            if *declared_id != id {
                 self.collision = Some(format!(
                     "TypeScript name {name} is used by {declared} and {ident}"
                 ));
             }
             return;
         }
-        self.definitions.insert(name, (ident, String::new()));
+        self.definitions.insert(name, (id, ident, String::new()));
         let text = build(self);
-        self.definitions.insert(name, (ident, text));
+        self.definitions.insert(name, (id, ident, text));
     }
 
     pub fn render(self) -> Result<String, crate::PluginInitError> {
@@ -55,7 +57,7 @@ impl TsTypes {
         Ok(self
             .definitions
             .into_values()
-            .map(|(_, text)| text)
+            .map(|(_, _, text)| text)
             .collect::<Vec<_>>()
             .join("\n\n"))
     }

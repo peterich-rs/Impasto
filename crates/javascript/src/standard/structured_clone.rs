@@ -20,12 +20,13 @@ fn intrinsics<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     Class::<CloneIntrinsics>::prototype(ctx)?.ok_or(rquickjs::Error::Unknown)
 }
 
+#[expect(unsafe_code, reason = "QuickJS reads the class tag of this live value")]
 fn class_id(value: &Value<'_>) -> u32 {
     // SAFETY: QuickJS reads the class tag of this live value.
     unsafe { qjs::JS_GetClassID(value.as_raw()) }
 }
 
-fn ensure_intrinsics<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+fn capture_intrinsics<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let holder = intrinsics(ctx)?;
     if holder.contains_key("plain")? {
         return Ok(holder);
@@ -115,7 +116,7 @@ fn ensure_intrinsics<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
 }
 
 pub(super) fn install<'js>(ctx: &Ctx<'js>, globals: &Object<'js>) -> Result<()> {
-    intrinsics(ctx)?.set_prototype(None)?;
+    capture_intrinsics(ctx)?;
     globals.set(
         "structuredClone",
         Function::new(ctx.clone(), structured_clone)?.with_name("structuredClone")?,
@@ -129,12 +130,12 @@ fn clone_error(ctx: &Ctx<'_>, message: &str) -> rquickjs::Error {
     }
 }
 
-fn structured_clone<'js>(
+pub(super) fn structured_clone<'js>(
     ctx: Ctx<'js>,
     value: Value<'js>,
     Opt(options): Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
-    let native = ensure_intrinsics(&ctx)?;
+    let native = intrinsics(&ctx)?;
     let mut transfer = HashSet::new();
     if let Some(options) = options.filter(|value| !super::web::is_nullish(value)) {
         let options = options
@@ -263,6 +264,10 @@ impl<'js> CloneState<'_, 'js> {
         Ok(output)
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "both slices are checked against len and no JS runs while copying"
+    )]
     fn array_buffer(&self, buffer: ArrayBuffer<'js>) -> Result<Value<'js>> {
         let resizable: Option<Function> = self.native.get("resizable")?;
         if let Some(resizable) = resizable
@@ -306,23 +311,33 @@ impl<'js> CloneState<'_, 'js> {
         Ok(ArrayBuffer::new(self.ctx.clone(), data)?.into_value())
     }
 
+    #[expect(unsafe_code, reason = "this only reads the internal typed array tag")]
     fn view(&mut self, input: Value<'js>, depth: usize) -> Result<Value<'js>> {
         // SAFETY: this only reads the internal typed array tag.
         let kind = unsafe { qjs::JS_GetTypedArrayType(input.as_raw()) };
         let (buffer, offset, bytes) = buffer::view_parts(self.ctx, input)
             .map_err(|_| clone_error(self.ctx, "Detached buffer view"))?;
         let cloned = self.value(buffer.into_value(), depth)?;
-        if kind < 0 {
+        let Ok(kind) = qjs::JSTypedArrayEnum::try_from(kind) else {
             return self
                 .native
                 .get::<_, Constructor>("DataView")?
                 .construct((cloned, offset, bytes));
-        }
+        };
         let element_bytes = match kind {
-            0..=2 => 1,
-            3 | 4 | 9 => 2,
-            5 | 6 | 10 => 4,
-            _ => 8,
+            qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8C
+            | qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_INT8
+            | qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 => 1,
+            qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_INT16
+            | qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT16
+            | qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_FLOAT16 => 2,
+            qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_INT32
+            | qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT32
+            | qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_FLOAT32 => 4,
+            qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_BIG_INT64
+            | qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_BIG_UINT64
+            | qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_FLOAT64 => 8,
+            _ => return Err(clone_error(self.ctx, "Unsupported typed array")),
         };
         let mut args = [
             cloned.as_raw(),
@@ -332,7 +347,7 @@ impl<'js> CloneState<'_, 'js> {
         // SAFETY: the context and buffer are live and the arguments describe
         // a validated byte range of the same-sized cloned backing store.
         let raw = unsafe {
-            qjs::JS_NewTypedArray(self.ctx.as_raw().as_ptr(), 3, args.as_mut_ptr(), kind as _)
+            qjs::JS_NewTypedArray(self.ctx.as_raw().as_ptr(), 3, args.as_mut_ptr(), kind)
         };
         // SAFETY: this is an owned QuickJS result from the same context.
         let result = unsafe { Value::from_raw(self.ctx.clone(), raw) };

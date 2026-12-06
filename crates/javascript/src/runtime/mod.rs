@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::host::{
@@ -18,7 +18,8 @@ use rustc_hash::FxHashMap;
 
 use crate::runtime::resources::{Inbox, Kind, Resource, Resources, failure, next_id};
 use modules::ModuleTable;
-use quickjs::binder::{self, ModuleBindings, ModuleRuntime};
+use quickjs::binder;
+use quickjs::binder::ModuleBindings;
 use quickjs::{JobReport, JobStop, Vm, poll_timer, run_job_batch};
 use scheduler::Scheduler;
 mod builder;
@@ -158,13 +159,14 @@ pub type CompletionFactory = Arc<dyn Fn(u64) -> Settle + Send + Sync>;
 pub type PostDelivery = Arc<dyn Fn(Delivery) + Send + Sync>;
 pub type TransportClock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
-struct State {
+pub(crate) struct State {
     vm: Vm,
-    scheduler: Scheduler,
+    pub(crate) scheduler: Scheduler,
     transport_clock: Option<TransportClock>,
     key: RuntimeKey,
     phase: Cell<Phase>,
-    life: RefCell<Option<Rc<()>>>,
+    // Public liveness handles can outlive an owner-thread handoff.
+    closed: Arc<AtomicBool>,
     limits: RuntimeLimits,
     drive_policy: DrivePolicy,
     modules: Rc<ModuleTable>,
@@ -199,18 +201,18 @@ pub enum UserTimingKind {
 pub(crate) type UserTimingHook = Rc<dyn Fn(UserTiming<'_>)>;
 
 pub struct Runtime {
-    state: Box<State>,
+    state: Rc<State>,
 }
 
 #[derive(Clone)]
 pub struct WeakRuntime {
     key: RuntimeKey,
-    life: Weak<()>,
+    closed: Arc<AtomicBool>,
 }
 
 impl WeakRuntime {
     pub fn is_open(&self) -> bool {
-        self.life.strong_count() > 0
+        !self.closed.load(Ordering::Acquire)
     }
 
     pub fn same_runtime(&self, runtime: &Runtime) -> bool {
@@ -274,13 +276,7 @@ impl Runtime {
     pub fn downgrade(&self) -> WeakRuntime {
         WeakRuntime {
             key: self.key(),
-            life: self
-                .state
-                .life
-                .borrow()
-                .as_ref()
-                .map(Rc::downgrade)
-                .unwrap_or_default(),
+            closed: Arc::clone(&self.state.closed),
         }
     }
 
@@ -661,7 +657,7 @@ impl Runtime {
             return Err(JobStop::Failed);
         };
         let report = run_job_batch(
-            runtime,
+            &runtime,
             self.state.limits.job_batch,
             || self.state.vm.exhausted(),
             &mut failed,
@@ -949,22 +945,22 @@ impl Runtime {
         on_zero_delay: impl Fn() + Clone + 'static,
     ) -> rquickjs::Result<()> {
         self.check_context(ctx)?;
-        let state = std::ptr::from_ref(&*self.state);
+        let state = Rc::downgrade(&self.state);
+        let console = Weak::clone(&state);
         crate::standard::install_console(ctx, move |level, text| {
-            // SAFETY: the context and these callbacks are owned by boxed state.
-            (unsafe { &*state }.log)(level, text);
+            if let Some(state) = console.upgrade() {
+                (state.log)(level, text);
+            }
         })?;
-        let scheduler = &self.state.scheduler;
-        // SAFETY: the scheduler lives at a stable address in the context owner.
-        unsafe {
-            crate::standard::install_timers(ctx, scheduler, self.state.limits.timers, on_zero_delay)
-        }?;
+        crate::standard::install_timers(
+            ctx,
+            Weak::clone(&state),
+            self.state.limits.timers,
+            on_zero_delay,
+        )?;
         crate::standard::install_user_timing(
             ctx,
-            move || {
-                // SAFETY: the context and these callbacks are owned by boxed state.
-                unsafe { &*state }.scheduler.now()
-            },
+            move || state.upgrade().map_or(0.0, |state| state.scheduler.now()),
             self.state.user_timing.clone(),
         )
     }
@@ -978,9 +974,9 @@ impl Runtime {
         post: Option<PostDelivery>,
     ) -> rquickjs::Result<()> {
         self.check_context(ctx)?;
+        crate::standard::native_stream::install(ctx)?;
         let provider = Rc::new(BoundRuntime {
-            state: std::ptr::from_ref(&*self.state),
-            life: self.downgrade(),
+            state: Rc::downgrade(&self.state),
             policy: Rc::new(policy),
             completion,
             post,
@@ -1026,7 +1022,7 @@ impl Runtime {
         self.state.scheduler.timers.borrow_mut().clear();
         self.state.listeners.borrow_mut().clear();
         self.state.tickets.borrow_mut().clear();
-        self.state.life.borrow_mut().take();
+        self.state.closed.store(true, Ordering::Release);
         self.state.vm.close();
         self.state.phase.set(Phase::Closed);
     }
@@ -1039,32 +1035,17 @@ impl Drop for Runtime {
 }
 
 struct BoundRuntime {
-    state: *const State,
-    life: WeakRuntime,
+    state: Weak<State>,
     policy: Rc<HostPolicy>,
     completion: Option<CompletionFactory>,
     post: Option<PostDelivery>,
 }
 
 impl BoundRuntime {
-    fn state(&self) -> Option<&State> {
-        // SAFETY: the lifetime token is invalidated before boxed state is released.
-        self.life.is_open().then(|| unsafe { &*self.state })
-    }
-}
-
-impl ModuleRuntime for BoundRuntime {
-    fn enter<'a>(&'a self, ctx: &Ctx<'_>) -> Option<quickjs::Active<'a>> {
-        let state = self.state()?;
-        if state.vm.is_active() {
-            assert!(
-                state.vm.owns(ctx),
-                "native callback belongs to another runtime"
-            );
-            return None;
-        }
-        // SAFETY: the binder keeps this guard within the native callback that locked the runtime.
-        Some(unsafe { state.vm.enter_callback(ctx) })
+    fn state(&self) -> Option<Rc<State>> {
+        self.state
+            .upgrade()
+            .filter(|state| !state.closed.load(Ordering::Acquire))
     }
 
     fn before(&self, ctx: &Ctx<'_>, removing_listener: bool) -> rquickjs::Result<()> {
@@ -1184,7 +1165,15 @@ impl ModuleRuntime for BoundRuntime {
 }
 
 impl State {
-    fn is_open(&self) -> bool {
+    fn enter_native<'a>(&'a self, ctx: &'a Ctx<'_>) -> Option<quickjs::Active<'a>> {
+        assert!(
+            self.vm.owns(ctx),
+            "native callback belongs to another runtime"
+        );
+        (!self.vm.is_active()).then(|| self.vm.enter(ctx))
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
         matches!(self.phase.get(), Phase::Installing | Phase::Ready)
     }
 

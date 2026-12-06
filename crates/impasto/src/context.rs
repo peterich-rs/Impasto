@@ -1,5 +1,6 @@
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +18,7 @@ pub enum Lifecycle {
     Detached,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct AppPaths {
     document: Option<PathBuf>,
     data: Option<PathBuf>,
@@ -94,8 +95,8 @@ impl AppPaths {
 #[derive(Debug)]
 pub struct PathError(&'static str);
 
-impl std::fmt::Display for PathError {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for PathError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(out, "the {} directory is unavailable", self.0)
     }
 }
@@ -127,6 +128,14 @@ type Signal<T> = Mutex<Listeners<T>>;
 /// Keeps a window event handler registered until dropped.
 #[must_use]
 pub struct Subscription(pub(crate) Option<Box<dyn FnOnce() + Send + Sync>>);
+
+impl fmt::Debug for Subscription {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("Subscription")
+            .field("registered", &self.0.is_some())
+            .finish_non_exhaustive()
+    }
+}
 
 impl Drop for Subscription {
     fn drop(&mut self) {
@@ -211,6 +220,17 @@ pub struct PluginContext {
     images: crate::image::ImageRegistry,
     #[cfg(target_os = "android")]
     pub(crate) android: Option<crate::os::android::AndroidContext>,
+}
+
+impl fmt::Debug for PluginContext {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("PluginContext")
+            .field("module", &self.module)
+            .field("paths", &self.paths)
+            .field("runtime", &self.runtime)
+            .field("hosted", &self.is_hosted())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Default)]
@@ -487,6 +507,15 @@ pub struct EventEmitter<E> {
     module: &'static str,
     post: Option<EventPoster>,
     events: PhantomData<fn(E)>,
+}
+
+impl<E> fmt::Debug for EventEmitter<E> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("EventEmitter")
+            .field("module", &self.module)
+            .field("connected", &self.post.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<E: ImpastoEvents> EventEmitter<E> {

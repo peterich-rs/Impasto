@@ -42,11 +42,19 @@ pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the call reads the internal class tag of a live value"
+)]
 pub(crate) fn is_typed_array(value: &Value<'_>) -> bool {
     // SAFETY: the call reads the internal class tag of a live value.
     unsafe { qjs::JS_GetTypedArrayType(value.as_raw()) >= 0 }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the brand check reads a live value without probing its storage"
+)]
 pub fn array_buffer<'js>(value: &Value<'js>) -> Result<Option<ArrayBuffer<'js>>> {
     // SAFETY: the brand check reads a live value without probing its storage.
     // JS_GetArrayBuffer throws when used to probe a non-buffer object.
@@ -59,6 +67,10 @@ pub fn array_buffer<'js>(value: &Value<'js>) -> Result<Option<ArrayBuffer<'js>>>
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the value is live and these operations only inspect internal class tags"
+)]
 pub(crate) fn is_source(value: &Value<'_>) -> bool {
     // SAFETY: the value is live and these operations only inspect internal class tags.
     unsafe {
@@ -98,6 +110,10 @@ pub fn copy_buffer_or_typed_array<'js>(
 }
 
 /// Copy up to `max_bytes` from an `ArrayBuffer` or `TypedArray` using one fixed view.
+#[expect(
+    unsafe_code,
+    reason = "buffer is a live, non-detached ArrayBuffer; no JS runs while inspecting or copying bytes"
+)]
 pub fn copy_buffer_or_typed_array_bounded<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
@@ -124,6 +140,10 @@ pub fn copy_buffer_or_typed_array_bounded<'js>(
     bounded(unsafe { view.as_bytes() })
 }
 
+#[expect(
+    unsafe_code,
+    reason = "these calls inspect the brand of a live value without invoking JS"
+)]
 pub(crate) fn view_parts<'js>(
     ctx: &Ctx<'js>,
     input: Value<'js>,

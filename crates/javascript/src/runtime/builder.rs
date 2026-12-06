@@ -1,7 +1,7 @@
 //! Construction and partial installation of an owner-thread Runtime.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::host::{ImmediateExec, MethodExec};
 
@@ -241,14 +241,14 @@ impl RuntimeBuilder {
             generation: self.generation,
         };
         let runtime = Runtime {
-            state: Box::new(State {
+            state: Rc::new(State {
                 vm,
                 key,
                 limits,
                 scheduler: Scheduler::default(),
                 transport_clock: self.transport_clock,
                 phase: Cell::new(Phase::Installing),
-                life: RefCell::new(Some(Rc::new(()))),
+                closed: Arc::new(AtomicBool::new(false)),
                 drive_policy: self.policy,
                 modules: Rc::new(modules),
                 tickets: RefCell::new(rustc_hash::FxHashMap::default()),

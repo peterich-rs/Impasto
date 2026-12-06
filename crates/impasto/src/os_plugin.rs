@@ -9,10 +9,11 @@ use futures_core::Stream;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::os::{NativeChannel, NativeEventChannel, NativeEventStream};
+use crate::os_channel::WINDOW_DETACHED;
 use crate::{CancelToken, IntoPluginValue, PluginContext, TypedSink};
 
 /// The request and event channels of one capability in a window session.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct NativePlugin {
     namespace: &'static str,
     requests: Option<Arc<NativeChannel>>,
@@ -52,9 +53,11 @@ impl NativePluginError {
 
     fn decode(message: String) -> Self {
         match message.as_str() {
-            "the platform session is closed"
-            | "the platform window detached"
-            | "Platform window is detached" => Self {
+            "the platform session is closed" | WINDOW_DETACHED => Self {
+                code: "cancelled".into(),
+                message,
+            },
+            text if text.eq_ignore_ascii_case("platform window is detached") => Self {
                 code: "cancelled".into(),
                 message,
             },
@@ -200,5 +203,27 @@ impl NativePlugin {
             }
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detached_platform_errors_preserve_the_message_and_cancel() {
+        for message in [
+            WINDOW_DETACHED,
+            "Platform window is detached",
+            "platform window is detached",
+            "the platform session is closed",
+        ] {
+            let error = NativePluginError::decode(message.into());
+            assert_eq!(error.code, "cancelled");
+            assert_eq!(error.message, message);
+        }
+        let error =
+            NativePluginError::decode(r#"{"code":"denied","message":"permission denied"}"#.into());
+        assert_eq!(error.code, "denied");
     }
 }

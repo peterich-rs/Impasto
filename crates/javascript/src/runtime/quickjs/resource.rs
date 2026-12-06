@@ -11,11 +11,6 @@
 //! goes away) aborts the signal and marks the load as no longer counting,
 //! so a load superseded or orphaned changes nothing when it ends.
 
-#![expect(
-    unsafe_code,
-    reason = "resource callbacks manage QuickJS-owned values and opaque data"
-)]
-
 use std::{cell::RefCell, ffi::c_int, ptr};
 
 use super::resource_state::{ResourceState, Run, Runs};
@@ -65,6 +60,7 @@ impl Data {
 
 /// The resource class: calls read the value; its methods are each
 /// object's own, bound to it (`const loading = user.loading` works).
+#[expect(unsafe_code, reason = "registering a class on the context's runtime")]
 pub(super) fn register(raw: *mut JsContext) -> rquickjs::Result<qjs::JSClassID> {
     // SAFETY: registering a class on the context's runtime.
     unsafe {
@@ -90,6 +86,10 @@ pub(super) fn register(raw: *mut JsContext) -> rquickjs::Result<qjs::JSClassID> 
 
 /// Visits a live resource's data briefly. The visitor must finish before
 /// calling QuickJS or accessing the same data again.
+#[expect(
+    unsafe_code,
+    reason = "a live object of this class holds its boxed data"
+)]
 fn with_data<R>(cx: *mut JsContext, obj: JsValue, f: impl FnOnce(&mut Data) -> R) -> Option<R> {
     let class = reactive::resource_class(cx);
     // SAFETY: a live object of this class holds its boxed data.
@@ -102,6 +102,10 @@ fn with_data<R>(cx: *mut JsContext, obj: JsValue, f: impl FnOnce(&mut Data) -> R
 /// # Safety
 ///
 /// QuickJS calls this once for a resource on its owning runtime.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
     // SAFETY: the opaque of a resource object is its boxed data.
     let p = unsafe { qjs::JS_GetOpaque(obj, qjs::JS_GetClassID(obj)) }.cast::<RefCell<Data>>();
@@ -117,6 +121,10 @@ unsafe extern "C" fn finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
 /// # Safety
 ///
 /// `data` owns live values from `rt`, which is locked on its owning thread.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe fn free_data(rt: *mut qjs::JSRuntime, data: Data) {
     // SAFETY: data owns all of these values and the caller supplies their runtime.
     unsafe {
@@ -129,6 +137,10 @@ unsafe fn free_data(rt: *mut qjs::JSRuntime, data: Data) {
 /// # Safety
 ///
 /// QuickJS supplies a resource and mark function on the owning runtime.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs::JS_MarkFunc) {
     // SAFETY: as in the finalizer; marking reads only.
     let p = unsafe { qjs::JS_GetOpaque(obj, qjs::JS_GetClassID(obj)) }.cast::<RefCell<Data>>();
@@ -143,12 +155,14 @@ unsafe extern "C" fn mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs::JS_M
 }
 
 /// Reads signal `signal` (borrowed), tracked.
+#[expect(unsafe_code, reason = "calling a live signal object")]
 fn read(cx: *mut JsContext, signal: JsValue) -> JsValue {
     // SAFETY: calling a live signal object.
     unsafe { qjs::JS_Call(cx, signal, UNDEFINED, 0, ptr::null_mut()) }
 }
 
 /// A dup of the signal `pick` chooses of resource `obj`.
+#[expect(unsafe_code, reason = "this dup neither runs JS nor releases a value")]
 fn signal_of(cx: *mut JsContext, obj: JsValue, pick: fn(&Data) -> JsValue) -> Option<JsValue> {
     with_data(cx, obj, |d| {
         // SAFETY: this dup neither runs JS nor releases a value.
@@ -157,6 +171,7 @@ fn signal_of(cx: *mut JsContext, obj: JsValue, pick: fn(&Data) -> JsValue) -> Op
 }
 
 /// Reads the signal `pick` chooses of resource `obj`, tracked.
+#[expect(unsafe_code, reason = "Release the duplicate returned by signal_of")]
 fn read_of(cx: *mut JsContext, obj: JsValue, pick: fn(&Data) -> JsValue) -> JsValue {
     let Some(signal) = signal_of(cx, obj, pick) else {
         return not_a_resource(cx);
@@ -167,6 +182,7 @@ fn read_of(cx: *mut JsContext, obj: JsValue, pick: fn(&Data) -> JsValue) -> JsVa
     v
 }
 
+#[expect(unsafe_code, reason = "throwing on a live context")]
 fn not_a_resource(cx: *mut JsContext) -> JsValue {
     // SAFETY: throwing on a live context.
     unsafe { qjs::JS_ThrowTypeError(cx, c"not a resource".as_ptr()) }
@@ -177,6 +193,10 @@ fn not_a_resource(cx: *mut JsContext) -> JsValue {
 /// # Safety
 ///
 /// QuickJS supplies the live context and its borrowed callback arguments.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn call(
     cx: *mut JsContext,
     func: JsValue,
@@ -193,6 +213,10 @@ unsafe extern "C" fn call(
 /// # Safety
 ///
 /// QuickJS supplies the live context, arguments, and the bound resource.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn error(
     cx: *mut JsContext,
     _this: JsValue,
@@ -211,6 +235,10 @@ unsafe extern "C" fn error(
 /// # Safety
 ///
 /// QuickJS supplies the live context, arguments, and the bound resource.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn state(
     cx: *mut JsContext,
     _this: JsValue,
@@ -229,6 +257,10 @@ unsafe extern "C" fn state(
 /// # Safety
 ///
 /// QuickJS supplies the live context, arguments, and the bound resource.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn loading(
     cx: *mut JsContext,
     _this: JsValue,
@@ -254,6 +286,10 @@ unsafe extern "C" fn loading(
 }
 
 /// Whether `v` (borrowed) is the string `s`.
+#[expect(
+    unsafe_code,
+    reason = "an inline check, then a C string of a live value, freed"
+)]
 fn is_string(cx: *mut JsContext, v: JsValue, s: &str) -> bool {
     // SAFETY: an inline check, then a C string of a live value, freed.
     unsafe {
@@ -272,6 +308,10 @@ fn is_string(cx: *mut JsContext, v: JsValue, s: &str) -> bool {
 }
 
 /// Allocates the string before updating signals, so an exception stays pending.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS copies the string and owns the new value"
+)]
 fn state_name(cx: *mut JsContext, state: ResourceState) -> Result<JsValue, JsValue> {
     let name = state.name();
     // SAFETY: QuickJS copies the string and owns the new value.
@@ -290,6 +330,10 @@ fn state_name(cx: *mut JsContext, state: ResourceState) -> Result<JsValue, JsVal
 /// # Safety
 ///
 /// QuickJS supplies the live context and its borrowed callback arguments.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 pub(crate) unsafe extern "C" fn resource(
     cx: *mut JsContext,
     _this: JsValue,
@@ -343,6 +387,10 @@ pub(crate) unsafe extern "C" fn resource(
 /// # Safety
 ///
 /// `cx` is live and `options` is a borrowed value on it.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe fn initial_value(cx: *mut JsContext, options: JsValue) -> Result<Option<JsValue>, JsValue> {
     // SAFETY: options is a live borrowed argument.
     unsafe {
@@ -366,6 +414,10 @@ unsafe fn initial_value(cx: *mut JsContext, options: JsValue) -> Result<Option<J
 /// # Safety
 ///
 /// `obj` is a new resource of `cx` with no opaque data. The other values are borrowed from `cx`.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe fn initialize(
     cx: *mut JsContext,
     obj: JsValue,
@@ -456,6 +508,10 @@ type Bound = unsafe extern "C" fn(
 ) -> JsValue;
 
 /// A function that keeps its resource as its one bound argument.
+#[expect(
+    unsafe_code,
+    reason = "the function keeps a duplicate of this live resource"
+)]
 fn bound_method(cx: *mut JsContext, f: Bound, length: c_int, obj: JsValue) -> JsValue {
     // SAFETY: the function keeps a duplicate of this live resource.
     unsafe { qjs::JS_NewCFunctionData(cx, Some(f), length, 0, 1, [obj].as_mut_ptr()) }
@@ -466,6 +522,10 @@ fn bound_method(cx: *mut JsContext, f: Bound, length: c_int, obj: JsValue) -> Js
 /// # Safety
 ///
 /// QuickJS supplies the live context, arguments, and the bound resource.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn load(
     cx: *mut JsContext,
     _this: JsValue,
@@ -522,6 +582,7 @@ unsafe extern "C" fn load(
 
 /// Starts a load of `obj` for `source` (owned; `None`: a resource with
 /// no source), or none when the source is not set.
+#[expect(unsafe_code, reason = "inline checks of a live value")]
 fn start(cx: *mut JsContext, obj: JsValue, source: Option<JsValue>) -> JsValue {
     // SAFETY: inline checks of a live value.
     let unset = source.is_some_and(|s| unsafe {
@@ -631,6 +692,10 @@ fn start(cx: *mut JsContext, obj: JsValue, source: Option<JsValue>) -> JsValue {
 /// Follows what the fetcher gave for `run` (owned): a promise or another
 /// thenable settles the load when it settles, a throw fails it, any other
 /// value ends it.
+#[expect(
+    unsafe_code,
+    reason = "the fetch result is owned; the resource is live on this context"
+)]
 fn follow(cx: *mut JsContext, obj: JsValue, run: Run, result: JsValue) -> JsValue {
     // SAFETY: the fetch result is owned; the resource is live on this context.
     unsafe {
@@ -678,6 +743,10 @@ fn follow(cx: *mut JsContext, obj: JsValue, run: Run, result: JsValue) -> JsValu
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the context has a pending exception from the load or its thenable"
+)]
 fn load_error(cx: *mut JsContext, obj: JsValue, run: Run) -> JsValue {
     // SAFETY: the context has a pending exception from the load or its thenable.
     unsafe {
@@ -695,6 +764,10 @@ fn load_error(cx: *mut JsContext, obj: JsValue, run: Run) -> JsValue {
 /// # Safety
 ///
 /// QuickJS supplies the live context, arguments, and two bound values from `follow`.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn settled(
     cx: *mut JsContext,
     _this: JsValue,
@@ -730,6 +803,7 @@ unsafe extern "C" fn settled(
 
 /// Ends `run` with `outcome` (owned): its value or its error, when it still
 /// counts.
+#[expect(unsafe_code, reason = "owned")]
 fn settle(
     cx: *mut JsContext,
     obj: JsValue,
@@ -771,6 +845,7 @@ fn settle(
 }
 
 /// Writes `value` (owned) to the signal `pick` chooses of `obj`.
+#[expect(unsafe_code, reason = "the dup signal_of made")]
 fn write(cx: *mut JsContext, obj: JsValue, pick: fn(&Data) -> JsValue, value: JsValue) {
     match signal_of(cx, obj, pick) {
         Some(signal) => {
@@ -783,6 +858,7 @@ fn write(cx: *mut JsContext, obj: JsValue, pick: fn(&Data) -> JsValue, value: Js
     }
 }
 
+#[expect(unsafe_code, reason = "owned")]
 fn free_opt(cx: *mut JsContext, v: Option<JsValue>) {
     if let Some(v) = v {
         // SAFETY: owned.
@@ -795,6 +871,10 @@ fn free_opt(cx: *mut JsContext, v: Option<JsValue>) {
 /// # Safety
 ///
 /// QuickJS supplies the live context, arguments, and the bound resource.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn stop(
     cx: *mut JsContext,
     _this: JsValue,
@@ -828,6 +908,10 @@ unsafe extern "C" fn stop(
 /// # Safety
 ///
 /// QuickJS supplies the live context, arguments, and the bound resource.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn refetch(
     cx: *mut JsContext,
     _this: JsValue,
@@ -857,6 +941,10 @@ unsafe extern "C" fn refetch(
 /// # Safety
 ///
 /// QuickJS supplies the live context, arguments, and the bound resource.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn mutate(
     cx: *mut JsContext,
     _this: JsValue,
@@ -882,6 +970,10 @@ unsafe extern "C" fn mutate(
     reactive::finish_value(cx, unsafe { qjs::JS_DupValue(cx, value) })
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the enclosing native call has the runtime locked"
+)]
 fn new_abort_signal(cx: *mut JsContext) -> rquickjs::Result<JsValue> {
     let pointer = ptr::NonNull::new(cx).ok_or(rquickjs::Error::Unknown)?;
     // SAFETY: the enclosing native call has the runtime locked.
@@ -891,6 +983,10 @@ fn new_abort_signal(cx: *mut JsContext) -> rquickjs::Result<JsValue> {
     Ok(unsafe { qjs::JS_DupValue(cx, signal.as_raw()) })
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the native cleanup call has the runtime locked and signal is live"
+)]
 fn abort_signal(cx: *mut JsContext, signal: JsValue) -> rquickjs::Result<()> {
     let pointer = ptr::NonNull::new(cx).ok_or(rquickjs::Error::Unknown)?;
     // SAFETY: the native cleanup call has the runtime locked and signal is live.

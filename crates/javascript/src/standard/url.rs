@@ -15,7 +15,20 @@ use super::web::{Charge, constructor, is_nullish};
 
 type Pair = (String, String);
 
+#[derive(Trace, JsLifetime)]
+#[rquickjs::class]
+struct UrlIntrinsics {}
+
+fn intrinsics<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    Class::<UrlIntrinsics>::prototype(ctx)?.ok_or(rquickjs::Error::Unknown)
+}
+
 pub(super) fn install<'js>(ctx: &Ctx<'js>, globals: &Object<'js>) -> Result<()> {
+    let intrinsics = intrinsics(ctx)?;
+    intrinsics.set_prototype(None)?;
+    let array: Function = globals.get("Array")?;
+    intrinsics.set("from", array.get::<_, Function>("from")?)?;
+    intrinsics.set("Array", array)?;
     let parameters = constructor::<URLSearchParams, _, _>(ctx, move |ctx, input| {
         URLSearchParams::standalone(&ctx, input)
     })?;
@@ -175,8 +188,9 @@ fn map_iterable<'js>(
     value: Value<'js>,
     mapper: Function<'js>,
 ) -> Result<Array<'js>> {
-    let array: Function = ctx.globals().get("Array")?;
-    let from: Function = array.get("from")?;
+    let intrinsics = intrinsics(ctx)?;
+    let array: Function = intrinsics.get("Array")?;
+    let from: Function = intrinsics.get("from")?;
     from.call((This(array), value, mapper))
 }
 

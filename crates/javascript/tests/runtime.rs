@@ -961,24 +961,13 @@ fn resizable_clone_transfer_cap_and_url_search_params_do_not_panic()
             }
 
             const savedArrayFrom = Array.from;
-            let urlRejected = false;
             try {
-                let calls = 0;
-                Array.from = (input, map) => {
-                    calls++;
-                    if (calls === 1) {
-                        return [map(["k", "v"])];
-                    }
-                    return new Array(2 ** 31);
-                };
-                new URLSearchParams([["k", "v"]]);
-            } catch (error) {
-                urlRejected = error instanceof TypeError;
+                Array.from = () => { throw Error("replaced Array.from"); };
+                if (String(new URLSearchParams([["k", "v"]])) !== "k=v") {
+                    throw Error("URLSearchParams did not use the captured Array.from");
+                }
             } finally {
                 Array.from = savedArrayFrom;
-            }
-            if (!urlRejected) {
-                throw Error("URLSearchParams accepted oversized sparse pair array");
             }
         "#,
         )
@@ -989,4 +978,39 @@ fn resizable_clone_transfer_cap_and_url_search_params_do_not_panic()
         Some(javascript::runtime::ModuleOutcome::Fulfilled) => Ok(()),
         other => Err(format!("unexpected module outcome: {other:?}").into()),
     }
+}
+
+#[test]
+fn timers_coerce_numeric_strings_and_use_zero_for_nonfinite_delays() {
+    let mut runtime = RuntimeBuilder::new().build().expect("runtime");
+    runtime
+        .eval_script(
+            r#"
+        globalThis.fired = [];
+        setTimeout(() => fired.push("string"), "0x10");
+        setTimeout(() => fired.push("infinite"), Infinity);
+        setTimeout(() => fired.push("nan"), NaN);
+        const canceled = setTimeout(() => fired.push("canceled"), 0);
+        clearTimeout(String(canceled));
+    "#,
+            "timers.js",
+        )
+        .expect("schedule timers");
+    assert_eq!(runtime.drive(0).expect("immediate turn").timers_ran, 2);
+    assert_eq!(runtime.drive(15).expect("early turn").timers_ran, 0);
+    assert_eq!(
+        runtime
+            .drive(16)
+            .expect("clock reached the delay")
+            .timers_ran,
+        1
+    );
+    runtime
+        .eval_script(
+            r#"
+        if (String(fired) !== "infinite,nan,string") throw Error(String(fired));
+    "#,
+            "timers.js",
+        )
+        .expect("timer order and clearing");
 }

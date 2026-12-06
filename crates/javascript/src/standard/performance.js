@@ -1,10 +1,10 @@
 // The scheduler supplies the public clock. A recording host can also provide a
 // monotonic clock that advances inside a synchronous JS turn.
-((now, traceNow, notify) => {
+((now, traceNow, notify, { String, Number, TypeError, DOMException, freeze, isFinite, clone }) => {
     const timeline = [];
     const timestamp = value => {
         const number = Number(value);
-        if (!Number.isFinite(number) || number < 0) throw new TypeError("Invalid User Timing timestamp");
+        if (!isFinite(number) || number < 0) throw new TypeError("Invalid User Timing timestamp");
         return number;
     };
     const named = name => {
@@ -15,9 +15,9 @@
         throw new DOMException("The performance mark does not exist", "SyntaxError");
     };
     const add = (name, entryType, start, end, detail) => {
-        const entry = Object.freeze({
+        const entry = freeze({
             name, entryType, startTime: start.time, duration: end.time - start.time,
-            detail: detail === undefined ? null : structuredClone(detail),
+            detail: detail === undefined ? null : clone(detail),
         });
         timeline.push({entry, stamp: start.stamp});
         if (notify) notify(name, entryType === "mark", start.stamp, end.stamp);

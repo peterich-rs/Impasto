@@ -16,6 +16,10 @@ impl EntropySource for SystemEntropy {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "this reads the internal brand of a live JS value"
+)]
 pub(super) fn install<'js>(
     ctx: &Ctx<'js>,
     globals: &Object<'js>,

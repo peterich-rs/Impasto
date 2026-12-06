@@ -17,11 +17,22 @@ fn boot(limits: RuntimeLimits) -> Runtime {
     runtime
         .extension()
         .with(|ctx| {
-            ctx.globals().set("R", r::install_solid_1_9_shims(&ctx)?)?;
-            ctx.globals().set("N", r::install(&ctx)?)
+            let api = r::install(&ctx)?;
+            api.set(
+                "renderEffect",
+                Function::new(ctx.clone(), test_render_effect)?,
+            )?;
+            ctx.globals().set("N", api)
         })
         .expect("install reactive functions");
     runtime
+}
+
+fn test_render_effect<'js>(
+    ctx: rquickjs::Ctx<'js>,
+    callback: Function<'js>,
+) -> rquickjs::Result<()> {
+    r::render_effect(&ctx, &callback).map(drop)
 }
 
 fn eval<T: for<'js> FromJs<'js>>(runtime: &Runtime, code: &str) -> T {
@@ -76,14 +87,15 @@ fn unreachable_signals_are_collected() {
             r#"
         (() => {
             for (let i = 0; i < 5000; ++i) {
-                const [get, set] = R.createSignal(i);
+                const get = N.signal(i);
+                const set = get.set;
                 set([get, set]);
             }
         })();
     "#,
             "setter-cycles.js",
         )
-        .expect("legacy setter cycles");
+        .expect("bound setter cycles");
     runtime.run_gc().expect("second collection");
     let (after, reused) = slots(&runtime);
     assert_eq!(after, before, "every signal and setter was collected");
@@ -96,9 +108,9 @@ fn a_live_memo_keeps_its_value_when_its_object_is_collected() {
     runtime
         .eval_script(
             r#"
-        R.createRoot(dispose => {
+        N.root(dispose => {
             globalThis.dispose = dispose;
-            const m = R.createMemo(() => ({ n: 1 }));
+            const m = N.computed(() => ({ n: 1 }));
             m().memo = m;
             globalThis.weak = new WeakRef(m());
         });
@@ -128,7 +140,7 @@ fn interrupt_escapes_error_boundary_and_aborts_memo_and_effect_drains() {
                     r#"
             globalThis.trace = '';
             globalThis.spin = true;
-            R.createRoot(dispose => {{
+            N.root(dispose => {{
                 globalThis.dispose = dispose;
                 globalThis.trigger = N.signal(false);
                 N.ErrorBoundary({{
@@ -176,12 +188,7 @@ fn interrupt_escapes_error_boundary_and_aborts_memo_and_effect_drains() {
 #[test]
 fn heap_exhaustion_during_class_construction_rolls_back_and_halts_the_runtime() {
     const LIMIT: usize = 768 << 10;
-    for (module, factory) in [
-        ("N", "signal"),
-        ("N", "computed"),
-        ("N", "resource"),
-        ("R", "createSignal"),
-    ] {
+    for (module, factory) in [("N", "signal"), ("N", "computed"), ("N", "resource")] {
         let mut runtime = boot(RuntimeLimits {
             heap_bytes: LIMIT,
             ..RuntimeLimits::default()
@@ -273,7 +280,7 @@ fn effect_return_registers_a_cleanup_and_context_reaches_children() {
             const state = N.signal(1);
             const context = N.context(0);
             let stop;
-            R.createRoot(dispose => {
+            N.root(dispose => {
                 stop = dispose;
                 N.effect(() => {
                     const n = state();
@@ -305,15 +312,15 @@ fn memos_are_glitch_free_and_lazy_reads_are_current() {
     // A diamond: the effect sees each change once, consistent.
     assert_eq!(
         run(r#"
-            const [a, setA] = R.createSignal(1);
-            const b = R.createMemo(() => a() * 2);
-            const c = R.createMemo(() => a() + 1);
+            const a = N.signal(1);
+            const b = N.computed(() => a() * 2);
+            const c = N.computed(() => a() + 1);
             const log = [];
-            R.createRoot(() => R.createRenderEffect(() => log.push(`${b()}/${c()}`)));
-            setA(2);
-            R.flush();
+            N.root(() => N.renderEffect(() => log.push(`${b()}/${c()}`)));
+            a.set(2);
+            N.flush();
             // Read inside an explicit flush: memos are current before it ends.
-            R.flush(() => { setA(3); log.push(`read ${b()}`); });
+            N.flush(() => { a.set(3); log.push(`read ${b()}`); });
             return log;
         "#),
         r#"["2/2","4/3","read 6","6/4"]"#
@@ -325,15 +332,15 @@ fn a_memo_that_threw_once_still_tells_its_readers_of_changes() {
     // The round's error is thrown from the write that started it.
     assert_eq!(
         run(r#"
-            const [a, setA] = R.createSignal(0);
-            const m = R.createMemo(() => {
+            const a = N.signal(0);
+            const m = N.computed(() => {
                 if (a() === 1) throw new Error("failed once");
                 return a() * 10;
             });
             const log = [];
-            R.createRoot(() => R.createRenderEffect(() => log.push(m())));
+            N.root(() => N.renderEffect(() => log.push(m())));
             for (const v of [1, 2, 3]) {
-                try { R.flush(() => setA(v)); } catch (e) { log.push(e.message); }
+                try { N.flush(() => a.set(v)); } catch (e) { log.push(e.message); }
             }
             return log;
         "#),
@@ -345,21 +352,21 @@ fn a_memo_that_threw_once_still_tells_its_readers_of_changes() {
 fn flush_untrack_and_equality() {
     assert_eq!(
         run(r#"
-            const [a, setA] = R.createSignal(0);
-            const [b, setB] = R.createSignal(0);
-            const [c, setC] = R.createSignal({}, { equals: false });
-            const [d, setD] = R.createSignal(1, { equals: (x, y) => x % 2 === y % 2 });
+            const a = N.signal(0);
+            const b = N.signal(0);
+            const c = N.signal({}, { equals: false });
+            const d = N.signal(1, { equals: (x, y) => x % 2 === y % 2 });
             const log = [];
-            R.createRoot(() => {
-                R.createRenderEffect(() => log.push(`ab ${a()} ${R.untrack(b)}`));
-                R.createRenderEffect(() => { c(); log.push("c"); });
-                R.createRenderEffect(() => log.push(`d ${d()}`));
+            N.root(() => {
+                N.renderEffect(() => log.push(`ab ${a()} ${N.untracked(b)}`));
+                N.renderEffect(() => { c(); log.push("c"); });
+                N.renderEffect(() => log.push(`d ${d()}`));
             });
-            R.flush(() => { setA(1); setA(2); setB(5); });
-            R.flush(() => setB(6));          // untracked: nothing
-            R.flush(() => setC(c()));        // equals: false: runs again
-            R.flush(() => setD(3));          // same parity: nothing
-            R.flush(() => setD(4));
+            N.flush(() => { a.set(1); a.set(2); b.set(5); });
+            N.flush(() => b.set(6));          // untracked: nothing
+            N.flush(() => c.set(c()));        // equals: false: runs again
+            N.flush(() => d.set(3));          // same parity: nothing
+            N.flush(() => d.set(4));
             return log;
         "#),
         r#"["ab 0 0","c","d 1","ab 2 5","c","d 4"]"#
@@ -370,26 +377,26 @@ fn flush_untrack_and_equality() {
 fn owners_clean_up_and_dispose_what_they_own() {
     assert_eq!(
         run(r#"
-            const [show, setShow] = R.createSignal(true);
-            const [n, setN] = R.createSignal(0);
+            const show = N.signal(true);
+            const n = N.signal(0);
             const log = [];
-            const dispose = R.createRoot((dispose) => {
-                R.createRenderEffect(() => {
+            const dispose = N.root((dispose) => {
+                N.renderEffect(() => {
                     if (!show()) return;
-                    R.onCleanup(() => log.push("outer cleanup"));
-                    R.createRenderEffect(() => {
+                    N.cleanup(() => log.push("outer cleanup"));
+                    N.renderEffect(() => {
                         log.push(`inner ${n()}`);
-                        R.onCleanup(() => log.push(`inner cleanup ${n()}`));
+                        N.cleanup(() => log.push(`inner cleanup ${n()}`));
                     });
                 });
                 return dispose;
             });
-            R.flush(() => setN(1));
-            R.flush(() => setShow(false));   // disposes the inner effect
-            R.flush(() => setN(2));          // nothing runs
-            R.flush(() => setShow(true));
+            N.flush(() => n.set(1));
+            N.flush(() => show.set(false));   // disposes the inner effect
+            N.flush(() => n.set(2));          // nothing runs
+            N.flush(() => show.set(true));
             dispose();
-            R.flush(() => setN(3));          // disposed: nothing
+            N.flush(() => n.set(3));          // disposed: nothing
             return log;
         "#),
         // Cleanups read the signal when they run.
@@ -401,22 +408,17 @@ fn owners_clean_up_and_dispose_what_they_own() {
 fn context_owners_and_user_effects() {
     assert_eq!(
         run(r#"
-            const key = Symbol("k");
+            const context = N.context(undefined);
             const log = [];
             let owner;
-            // A root with `dispose` (one without is unowned: no context).
-            R.createRoot((dispose) => {
-                R.setContext(key, "root");
-                R.createRenderEffect(() => {
-                    log.push(`render ${R.useContext(key)}`);
-                    R.setContext(key, "inner");
-                    owner = R.getOwner();
-                });
-                R.createEffect(() => log.push("user after render"));
-                R.createRenderEffect(() => log.push("render 2"));
-            });
-            R.runWithOwner(owner, () => log.push(`with owner ${R.useContext(key)}`));
-            log.push(`outside ${R.useContext(key)}`);
+            N.root(() => context.Provider({ value: "root", children() {
+                log.push(`render ${context()}`);
+                context.Provider({ value: "inner", children() { owner = N.owner(); } });
+                N.effect(() => log.push("user after render"));
+                N.renderEffect(() => log.push("render 2"));
+            }}));
+            N.withOwner(owner, () => log.push(`with owner ${context()}`));
+            log.push(`outside ${context()}`);
             return log;
         "#),
         r#"["render root","render 2","user after render","with owner inner","outside undefined"]"#
@@ -427,14 +429,14 @@ fn context_owners_and_user_effects() {
 fn a_throwing_effect_throws_from_the_write_and_the_graph_goes_on() {
     assert_eq!(
         run(r#"
-            const [a, setA] = R.createSignal(0);
+            const a = N.signal(0);
             const log = [];
-            R.createRoot(() => {
-                R.createRenderEffect(() => { if (a() === 1) throw new Error("boom"); log.push(`ok ${a()}`); });
-                R.createRenderEffect(() => log.push(`other ${a()}`));
+            N.root(() => {
+                N.renderEffect(() => { if (a() === 1) throw new Error("boom"); log.push(`ok ${a()}`); });
+                N.renderEffect(() => log.push(`other ${a()}`));
             });
-            try { R.flush(() => setA(1)); } catch (e) { log.push(`caught ${e.message}`); }
-            R.flush(() => setA(2));
+            try { N.flush(() => a.set(1)); } catch (e) { log.push(`caught ${e.message}`); }
+            N.flush(() => a.set(2));
             return log;
         "#),
         r#"["ok 0","other 0","other 1","caught boom","ok 2","other 2"]"#
@@ -445,23 +447,23 @@ fn a_throwing_effect_throws_from_the_write_and_the_graph_goes_on() {
 fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
     assert_eq!(
         run(r#"
-            const [a, setA] = R.createSignal(0);
+            const a = N.signal(0);
             const log = [];
             let value;
-            R.createRoot(() => {
-                value = R.createMemo(() => {
+            N.root(() => {
+                value = N.computed(() => {
                     const n = a();
                     if (n === 1) throw new Error("memo boom");
                     return n * 2;
                 });
-                const derived = R.createMemo(() => value() + 1);
-                R.createRenderEffect(() => log.push(`value ${derived()}`));
+                const derived = N.computed(() => value() + 1);
+                N.renderEffect(() => log.push(`value ${derived()}`));
             });
-            try { R.flush(() => setA(1)); } catch (e) { log.push(`caught ${e.message}`); }
+            try { N.flush(() => a.set(1)); } catch (e) { log.push(`caught ${e.message}`); }
             // A lazy read of the unchanged failing memo still throws;
             // it must not silently return its last successful value.
             try { value(); } catch (e) { log.push(`read ${e.message}`); }
-            R.flush(() => setA(2));
+            N.flush(() => a.set(2));
             return log;
         "#),
         r#"["value 1","caught memo boom","read memo boom","value 5"]"#
@@ -470,11 +472,11 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
     // without needing another signal write.
     assert_eq!(
         run(r#"
-            const [a, setA] = R.createSignal(0);
+            const a = N.signal(0);
             let failOnce = true;
             let m;
-            R.createRoot(() => {
-                m = R.createMemo(() => {
+            N.root(() => {
+                m = N.computed(() => {
                     const n = a();
                     if (n === 1 && failOnce) {
                         failOnce = false;
@@ -484,7 +486,7 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 });
                 m();
             });
-            try { R.flush(() => setA(1)); } catch (_) {}
+            try { N.flush(() => a.set(1)); } catch (_) {}
             return [m(), m()];
         "#),
         "[1,1]"
@@ -492,12 +494,12 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
     // A PENDING + failed memo whose upstream memo stayed equal still retries on direct read.
     assert_eq!(
         run(r#"
-            const [x, setX] = R.createSignal(0);
+            const x = N.signal(0);
             let failOnce = true;
             let m;
-            R.createRoot(() => {
-                const p = R.createMemo(() => x() % 2);
-                m = R.createMemo(() => {
+            N.root(() => {
+                const p = N.computed(() => x() % 2);
+                m = N.computed(() => {
                     const v = p();
                     if (v === 1 && failOnce) {
                         failOnce = false;
@@ -507,10 +509,10 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 });
                 m();
             });
-            try { R.flush(() => setX(1)); } catch (_) {}
+            try { N.flush(() => x.set(1)); } catch (_) {}
             const log = [];
-            R.flush(() => {
-                setX(3);
+            N.flush(() => {
+                x.set(3);
                 log.push(m(), m());
             });
             return log;
@@ -521,15 +523,15 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
     // re-enter the memo before rollback finishes.
     assert_eq!(
         run(r#"
-            const [s, setS] = R.createSignal(0);
+            const s = N.signal(0);
             const log = [];
-            R.createRoot(() => {
-                const m = R.createMemo(() => {
+            N.root(() => {
+                const m = N.computed(() => {
                     const n = s();
                     log.push("run");
                     if (n === 1) {
-                        R.createRenderEffect(() => {
-                            R.onCleanup(() => {
+                        N.renderEffect(() => {
+                            N.cleanup(() => {
                                 log.push("cleanup");
                                 m();
                             });
@@ -540,7 +542,7 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 });
                 m();
             });
-            try { R.flush(() => setS(1)); } catch (e) { log.push(e.message); }
+            try { N.flush(() => s.set(1)); } catch (e) { log.push(e.message); }
             return log;
         "#),
         r#"["run","run","cleanup","boom"]"#
@@ -549,13 +551,13 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
     // must run once (not implicitly retry on the freshly set failed flag in the same read).
     assert_eq!(
         run(r#"
-            const [x, setX] = R.createSignal(0);
+            const x = N.signal(0);
             let failOnce = true;
             const log = [];
             let m;
-            R.createRoot(() => {
-                const p = R.createMemo(() => x());
-                m = R.createMemo(() => {
+            N.root(() => {
+                const p = N.computed(() => x());
+                m = N.computed(() => {
                     const v = p();
                     log.push(`run ${v}`);
                     if (v === 1 && failOnce) {
@@ -564,11 +566,11 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                     }
                     return v;
                 });
-                R.createRenderEffect(() => log.push(`effect ${m()}`));
+                N.renderEffect(() => log.push(`effect ${m()}`));
             });
             try {
-                R.flush(() => {
-                    setX(1);
+                N.flush(() => {
+                    x.set(1);
                     log.push(`read ${m()}`);
                 });
             } catch (e) {
@@ -576,7 +578,7 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
             }
             // A subsequent explicit read retries and recovers; downstream effects flush on the next round.
             log.push(`retry ${m()}`);
-            R.flush();
+            N.flush();
             return log;
         "#),
         r#"["run 0","effect 0","run 1","read 0","flush once","run 1","retry 1","effect 1"]"#
@@ -585,16 +587,16 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
     // reads the memo to recover it, the outer failure must not mark it failed again.
     assert_eq!(
         run(r#"
-            const [s, setS] = R.createSignal(0);
+            const s = N.signal(0);
             const log = [];
             let m;
-            R.createRoot(() => {
-                m = R.createMemo((prev) => {
+            N.root(() => {
+                m = N.computed((prev) => {
                     const n = s();
                     if (n === 1) {
-                        R.createRenderEffect(() => {
-                            R.onCleanup(() => {
-                                setS(2);
+                        N.renderEffect(() => {
+                            N.cleanup(() => {
+                                s.set(2);
                                 log.push(m());
                             });
                         });
@@ -604,7 +606,7 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 });
                 m();
             });
-            try { R.flush(() => setS(1)); } catch (_) {}
+            try { N.flush(() => s.set(1)); } catch (_) {}
             return [log, m(), m()];
         "#),
         "[[2],2,2]"
@@ -614,14 +616,14 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
     // inner success's owned effects (inner succeeds, outer fails).
     assert_eq!(
         run(r#"
-            const [s, setS] = R.createSignal(0);
+            const s = N.signal(0);
             let m;
-            R.createRoot(() => {
-                m = R.createMemo(() => {
+            N.root(() => {
+                m = N.computed(() => {
                     const v = s();
                     if (v === 1) {
-                        setS(2);
-                        R.untrack(m);
+                        s.set(2);
+                        N.untracked(m);
                         return 1;
                     }
                     if (v === 2) throw new Error("inner");
@@ -630,7 +632,7 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 m();
             });
             const log = [];
-            try { R.flush(() => setS(1)); } catch (e) { log.push("set:" + e.message); }
+            try { N.flush(() => s.set(1)); } catch (e) { log.push("set:" + e.message); }
             try { log.push("read:" + m()); } catch (e) { log.push("read:" + e.message); }
             return log;
         "#),
@@ -638,31 +640,31 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
     );
     assert_eq!(
         run(r#"
-            const [s, setS] = R.createSignal(0);
-            const [tick, setTick] = R.createSignal(0);
+            const s = N.signal(0);
+            const tick = N.signal(0);
             const log = [];
             let m;
-            R.createRoot(() => {
-                m = R.createMemo(() => {
+            N.root(() => {
+                m = N.computed(() => {
                     const v = s();
                     if (v === 1) {
-                        setS(2);
-                        R.untrack(m);
+                        s.set(2);
+                        N.untracked(m);
                         // Superseded outer run creating an effect before throwing
                         // must run under DISPOSED so the obsolete effect does not
                         // stay attached to the inner run.
-                        R.createRenderEffect(() => log.push("obsolete:" + tick()));
+                        N.renderEffect(() => log.push("obsolete:" + tick()));
                         throw new Error("outer");
                     }
                     if (v === 2) {
-                        R.createRenderEffect(() => log.push("live:" + tick()));
+                        N.renderEffect(() => log.push("live:" + tick()));
                     }
                     return v;
                 });
                 m();
             });
-            try { R.flush(() => setS(1)); } catch (e) { log.push("set:" + e.message); }
-            R.flush(() => setTick(1));
+            try { N.flush(() => s.set(1)); } catch (e) { log.push("set:" + e.message); }
+            N.flush(() => tick.set(1));
             log.push("val:" + m());
             return log;
         "#),
@@ -672,24 +674,24 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
     // re-run or rethrow a previously failed memo.
     assert_eq!(
         run(r#"
-            const [b, setB] = R.createSignal(0);
-            const [c, setC] = R.createSignal(0);
+            const b = N.signal(0);
+            const c = N.signal(0);
             const log = [];
-            R.createRoot(() => {
-                const failed = R.createMemo(() => {
+            N.root(() => {
+                const failed = N.computed(() => {
                     const n = b();
                     if (n === 1) throw new Error("boom");
                     return n;
                 });
-                const parity = R.createMemo(() => c() % 2);
-                R.createRenderEffect(() => {
+                const parity = N.computed(() => c() % 2);
+                N.renderEffect(() => {
                     log.push(`${failed()}:${parity()}`);
                 });
             });
-            try { R.flush(() => setB(1)); } catch (e) { log.push(`caught ${e.message}`); }
+            try { N.flush(() => b.set(1)); } catch (e) { log.push(`caught ${e.message}`); }
             // c: 0 -> 2 keeps parity 0, so the effect does not re-run and setC must not throw.
-            R.flush(() => setC(2));
-            R.flush(() => setB(2));
+            N.flush(() => c.set(2));
+            N.flush(() => b.set(2));
             return log;
         "#),
         r#"["0:0","caught boom","2:0"]"#
@@ -698,10 +700,10 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
     // must commit the recovered value.
     assert_eq!(
         run(r#"
-            const [s, setS] = R.createSignal(0);
+            const s = N.signal(0);
             let m;
-            R.createRoot(() => {
-                m = R.createMemo(() => {
+            N.root(() => {
+                m = N.computed(() => {
                     const n = s();
                     if (n === 1) throw new Error("batch boom");
                     return n;
@@ -709,10 +711,10 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 m();
             });
             try {
-                R.flush(() => {
-                    setS(1);
+                N.flush(() => {
+                    s.set(1);
                     try { m(); } catch (_) {}
-                    setS(2);
+                    s.set(2);
                 });
             } catch (_) {}
             return [s(), m()];
@@ -723,22 +725,22 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
     // from propagating to downstream memos inside a batch.
     assert_eq!(
         run(r#"
-            const [x, setX] = R.createSignal(0);
+            const x = N.signal(0);
             let c;
-            R.createRoot(() => {
-                const a = R.createMemo(() => x());
-                const b = R.createMemo(() => {
+            N.root(() => {
+                const a = N.computed(() => x());
+                const b = N.computed(() => {
                     const n = a();
                     if (n === 1) throw new Error("chain boom");
                     return n;
                 });
-                c = R.createMemo(() => b() + 10);
+                c = N.computed(() => b() + 10);
                 c();
             });
-            try { R.flush(() => setX(1)); } catch (_) {}
+            try { N.flush(() => x.set(1)); } catch (_) {}
             let readInside;
-            R.flush(() => {
-                setX(2);
+            N.flush(() => {
+                x.set(2);
                 readInside = c();
             });
             return [readInside, c()];
@@ -804,7 +806,7 @@ fn resource_settles_a_promise_and_aborts_superseded_loads() {
     runtime
         .eval_script(
             r#"
-        R.createRoot(dispose => {
+        N.root(dispose => {
             globalThis.dispose = dispose;
             globalThis.source = N.signal(1);
             globalThis.loads = [];
@@ -869,7 +871,7 @@ fn a_disposed_memo_keeps_its_value_while_its_cyclic_handle_survives() {
     runtime
         .eval_script(
             r#"
-            R.createRoot(dispose => {
+            N.root(dispose => {
                 const memo = N.computed(() => ({}));
                 memo().memo = memo;
                 globalThis.memo = memo;
@@ -898,7 +900,7 @@ fn cyclic_custom_equality_reenters_the_graph_and_is_collected() {
     runtime
         .eval_script(
             r#"
-            R.createRoot(dispose => {
+            N.root(dispose => {
                 let signalCalls = 0, memoCalls = 0;
                 const signal = N.signal(0, {
                     equals(previous, next) {
@@ -967,7 +969,7 @@ fn cyclic_resources_are_collected_after_their_owner_is_disposed() {
     runtime
         .eval_script(
             r#"
-            R.createRoot(dispose => {
+            N.root(dispose => {
                 const resource = N.resource(() => ({ resource: () => resource }));
                 if (resource().resource() !== resource) throw Error("missing cycle");
                 globalThis.weakResource = new WeakRef(resource);
@@ -989,14 +991,14 @@ fn resource_settlement_flushes_error_boundary_before_the_next_js_entry() {
         .eval_script(
             r#"
             globalThis.fallbacks = [];
-            R.createRoot(dispose => {
+            N.root(dispose => {
                 globalThis.dispose = dispose;
                 const resource = N.resource(() => new Promise(resolve => {
                     globalThis.resolve = resolve;
                 }));
                 globalThis.view = N.ErrorBoundary({
                     children() {
-                        R.createRenderEffect(() => {
+                        N.renderEffect(() => {
                             if (resource() === 42) throw Error("async load failed");
                         });
                         return "loading";
@@ -1033,8 +1035,8 @@ fn default_equality_matches_javascript_strict_equality() {
             const signal = N.signal(+0);
             const symbol = Symbol("same");
             const values = [];
-            const dispose = R.createRoot(dispose => {
-                R.createRenderEffect(() => {
+            const dispose = N.root(dispose => {
+                N.renderEffect(() => {
                     const value = signal();
                     values.push(Object.is(value, +0) ? "+0" : String(value));
                 });
@@ -1104,25 +1106,22 @@ fn host_slot_checks_the_pointee_type_and_clears() {
 }
 
 #[test]
-fn create_root_propagates_errors_reading_or_converting_callback_length() {
+fn root_owns_and_disposes_callbacks_regardless_of_arity() {
     assert_eq!(
         run(r#"
             const log = [];
-            const callback = () => log.push("callback ran");
-            const getFails = new Proxy(callback, {
-                get() { throw new Error("length getter"); },
-            });
-            const convertFails = new Proxy(callback, {
-                get() {
-                    return { valueOf() { throw new Error("length conversion"); } };
-                },
-            });
-            for (const fn of [getFails, convertFails]) {
-                try { R.createRoot(fn); } catch (error) { log.push(error.message); }
-            }
+            let owner;
+            N.root(new Proxy((...args) => {
+                owner = N.owner();
+                N.cleanup(() => log.push("disposed"));
+                args[0]();
+            }, {
+                get() { throw new Error("root must not read callback properties"); },
+            }));
+            N.withOwner(owner, () => log.push(N.owner() === undefined));
             return log;
         "#),
-        r#"["length getter","length conversion"]"#
+        r#"["disposed",true]"#
     );
 }
 
@@ -1136,7 +1135,7 @@ fn microtask_mode_auto_batches_writes_into_one_checkpoint_job() {
             globalThis.a = N.signal(0);
             globalThis.b = N.signal(0);
             globalThis.doubled = N.computed(() => a() * 2);
-            R.createRoot(() => {
+            N.root(() => {
                 N.effect(() => {
                     log.push(`run ${a()} ${b()} ${doubled()}`);
                 });
@@ -1203,7 +1202,7 @@ fn host_scheduled_mode_defers_without_enqueueing_jobs() {
             r#"
             globalThis.log = [];
             globalThis.s = N.signal(0);
-            R.createRoot(() => {
+            N.root(() => {
                 N.effect(() => {
                     log.push(s());
                 });
@@ -1260,7 +1259,7 @@ fn flush_js_accepts_no_args_or_callback_and_rejects_invalid_args() {
         run(r#"
             const log = [];
             const s = N.signal(1);
-            R.createRoot(() => {
+            N.root(() => {
                 N.effect(() => log.push(s()));
             });
             s.set(2);
@@ -1279,4 +1278,29 @@ fn flush_js_accepts_no_args_or_callback_and_rejects_invalid_args() {
         "#),
         r#"{"log":[1,2,3],"emptyResult":"undefined","callbackResult":42,"errorName":"TypeError"}"#
     );
+}
+
+#[test]
+fn synchronous_error_boundary_resets_stop_and_report_an_error() {
+    let mut runtime = boot(RuntimeLimits::default());
+    let error = runtime
+        .eval_script(
+            r#"
+            N.ErrorBoundary({
+                children() { throw Error("child failed"); },
+                fallback(_, reset) { reset(); },
+            });
+            "#,
+            "reset.js",
+        )
+        .expect_err("a repeatedly failing boundary reaches the synchronous reset limit");
+    assert!(
+        error
+            .message
+            .contains("too many reactive error boundary resets"),
+        "{error}"
+    );
+    runtime
+        .eval_script("N.flush()", "recover.js")
+        .expect("the boundary queue was drained");
 }

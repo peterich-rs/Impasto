@@ -64,6 +64,18 @@ pub(crate) fn number(s: &str) -> Option<f32> {
     s.trim().parse::<f32>().ok().filter(|n| n.is_finite())
 }
 
+pub(crate) fn cubic_bezier(s: &str) -> Option<[f32; 4]> {
+    let args = s.strip_prefix("cubic-bezier(")?.strip_suffix(')')?;
+    let values: Option<Vec<f32>> = args.split(',').map(number).collect();
+    let points: [f32; 4] = values?.try_into().ok()?;
+    valid_cubic_bezier(points).then_some(points)
+}
+
+pub(crate) fn valid_cubic_bezier(points: [f32; 4]) -> bool {
+    let unit = 0.0..=1.0;
+    unit.contains(&points[0]) && unit.contains(&points[2]) && points.iter().all(|n| n.is_finite())
+}
+
 /// A length in points: `4`, `4px`, `0.5rem`, `1pt` (CSS's point, 4/3 of
 /// a pixel).
 pub(crate) fn length(s: &str) -> Option<f32> {
@@ -72,10 +84,10 @@ pub(crate) fn length(s: &str) -> Option<f32> {
         return number(n);
     }
     if let Some(n) = s.strip_suffix("pt") {
-        return number(n).map(|n| n * 4.0 / 3.0);
+        return number(n).map(|n| n * (4.0 / 3.0)).filter(|n| n.is_finite());
     }
     if let Some(n) = s.strip_suffix("rem") {
-        return number(n).map(|n| n * REM);
+        return number(n).map(|n| n * REM).filter(|n| n.is_finite());
     }
     number(s)
 }
@@ -198,6 +210,10 @@ pub(crate) fn with_current_color(s: &str, color: Color) -> String {
 
 /// Parses a CSS color.
 pub(crate) fn color(s: &str) -> Option<Color> {
+    color_with_depth(s, 32)
+}
+
+fn color_with_depth(s: &str, remaining_mixes: u8) -> Option<Color> {
     let s = s.trim();
     if let Some(hex) = s.strip_prefix('#') {
         return parse_hex(hex.as_bytes());
@@ -210,7 +226,7 @@ pub(crate) fn color(s: &str) -> Option<Color> {
             "hsl" | "hsla" => hsl(args),
             "oklch" => oklab(args, true),
             "oklab" => oklab(args, false),
-            "color-mix" => color_mix(args),
+            "color-mix" => color_mix(args, remaining_mixes.checked_sub(1)?),
             _ => None,
         };
     }
@@ -323,10 +339,7 @@ fn oklab(args: &str, polar: bool) -> Option<Color> {
             Some(p) => number(p)? / 100.0 * 0.4,
             None => number(c[1])?,
         };
-        let h = angle(c[2])
-            .or_else(|| number(c[2]))
-            .unwrap_or(0.0)
-            .to_radians();
+        let h = angle(c[2]).or_else(|| number(c[2]))?.to_radians();
         (chroma * h.cos(), chroma * h.sin())
     } else {
         let axis = |s: &str| -> Option<f32> {
@@ -383,13 +396,13 @@ const ACHROMATIC: f32 = 1e-4;
 /// scaled to it and a sum below 100% kept as an alpha factor), channels
 /// interpolated with premultiplied alpha, a powerless hue taking the other
 /// color's.
-fn color_mix(args: &str) -> Option<Color> {
+fn color_mix(args: &str, remaining_mixes: u8) -> Option<Color> {
     let [method, first, second] = split_top(args, ',')[..] else {
         return None;
     };
     let (space, hue) = mix_method(method)?;
-    let (c1, p1) = mix_color(first)?;
-    let (c2, p2) = mix_color(second)?;
+    let (c1, p1) = mix_color(first, remaining_mixes)?;
+    let (c2, p2) = mix_color(second, remaining_mixes)?;
     let (p1, p2) = match (p1, p2) {
         (None, None) => (0.5, 0.5),
         (Some(p1), None) => (p1, 1.0 - p1),
@@ -480,15 +493,17 @@ fn mix_method(s: &str) -> Option<(MixSpace, Option<HueMethod>)> {
 
 /// `<color> <percentage>?` in either order; the percentage as a fraction,
 /// only within `0%..=100%`.
-fn mix_color(s: &str) -> Option<(Color, Option<f32>)> {
+fn mix_color(s: &str, remaining_mixes: u8) -> Option<(Color, Option<f32>)> {
     let percent = |w: &str| -> Option<f32> {
         let p = number(w.strip_suffix('%')?)?;
         (0.0..=100.0).contains(&p).then_some(p / 100.0)
     };
     match words(s).as_slice() {
-        [c] => Some((color(c)?, None)),
-        [a, b] if a.ends_with('%') => Some((color(b)?, Some(percent(a)?))),
-        [a, b] => Some((color(a)?, Some(percent(b)?))),
+        [c] => Some((color_with_depth(c, remaining_mixes)?, None)),
+        [a, b] if a.ends_with('%') => {
+            Some((color_with_depth(b, remaining_mixes)?, Some(percent(a)?)))
+        }
+        [a, b] => Some((color_with_depth(a, remaining_mixes)?, Some(percent(b)?))),
         _ => None,
     }
 }
@@ -598,7 +613,10 @@ pub(crate) fn shadow_layers(s: &str) -> Option<Vec<(BoxShadow, bool)>> {
     if s.is_empty() || s == "none" {
         return Some(Vec::new());
     }
-    split_top(s, ',').into_iter().map(shadow_layer).collect()
+    split_top(s, ',')
+        .into_iter()
+        .map(|layer| shadow_layer(layer, true))
+        .collect()
 }
 
 /// A `text-shadow` list (`none` is empty): offsets, blur and color.
@@ -621,7 +639,7 @@ pub(crate) fn text_shadows(s: &str) -> Option<Vec<(crate::style::TextShadow, boo
 
 /// One shadow, `[inset] <x> <y> [<blur> [<spread>]] [<color>]` (words in
 /// any order around the lengths), and whether it names its color.
-fn shadow_layer(s: &str) -> Option<(BoxShadow, bool)> {
+fn shadow_layer(s: &str, box_shadow: bool) -> Option<(BoxShadow, bool)> {
     let mut shadow = BoxShadow {
         color: Color(0x0000_00ff),
         ..BoxShadow::default()
@@ -629,7 +647,7 @@ fn shadow_layer(s: &str) -> Option<(BoxShadow, bool)> {
     let mut lengths = Vec::with_capacity(4);
     let mut color_seen = false;
     for word in words(s) {
-        if word == "inset" {
+        if word == "inset" && box_shadow && !shadow.inset {
             shadow.inset = true;
         } else if let Some(l) = length(word) {
             lengths.push(l);
@@ -645,7 +663,7 @@ fn shadow_layer(s: &str) -> Option<(BoxShadow, bool)> {
         [x, y, blur] => {
             (shadow.offset_x, shadow.offset_y, shadow.blur) = (px(*x), px(*y), px(blur.max(0.0)))
         }
-        [x, y, blur, spread] => {
+        [x, y, blur, spread] if box_shadow => {
             (shadow.offset_x, shadow.offset_y, shadow.blur, shadow.spread) =
                 (px(*x), px(*y), px(blur.max(0.0)), px(*spread))
         }
@@ -783,9 +801,10 @@ fn interpolation_at(arg: &str) -> Option<usize> {
             '(' => depth += 1,
             ')' => depth -= 1,
             _ if depth == 0
-                && arg[i..].get(..3).is_some_and(|w| {
-                    w[..2].eq_ignore_ascii_case("in") && w.ends_with(char::is_whitespace)
-                })
+                && arg.as_bytes()[i..]
+                    .get(..2)
+                    .is_some_and(|b| b.eq_ignore_ascii_case(b"in"))
+                && arg[i + 2..].starts_with(char::is_whitespace)
                 && (i == 0 || arg[..i].ends_with(char::is_whitespace)) =>
             {
                 return Some(i);
@@ -900,62 +919,60 @@ pub fn interpolate_stops(mut stops: Vec<ColorStop>, method: Interpolation) -> Ve
             } else {
                 0
             };
-        subdivide(
+        let span = GradientSpan {
             method,
-            stop.color,
-            next.color,
-            (0.0, stop.color),
-            (1.0, next.color),
-            0,
+            a: stop.color,
+            b: next.color,
             min_depth,
-            &mut |t, color| {
-                out.push(ColorStop {
-                    color,
-                    position: Some(at(t)),
-                });
-            },
-        );
+        };
+        span.subdivide((0.0, stop.color), (1.0, next.color), 0, &mut |t, color| {
+            out.push(ColorStop {
+                color,
+                position: Some(at(t)),
+            });
+        });
     }
     out
 }
 
-/// Emits the samples of `a` to `b` in `method` between `lo` and `hi` (each
-/// `(t, color)`), in order.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Preserve the extracted parser and value APIs"
-)]
-fn subdivide(
+struct GradientSpan {
     method: Interpolation,
     a: Color,
     b: Color,
-    lo: (f32, Color),
-    hi: (f32, Color),
-    depth: u8,
     min_depth: u8,
-    emit: &mut impl FnMut(f32, Color),
-) {
-    const MAX_DEPTH: u8 = 5;
-    if depth >= MAX_DEPTH {
-        return;
+}
+
+impl GradientSpan {
+    /// Emits the samples between the two `(position, color)` pairs, in order.
+    fn subdivide(
+        &self,
+        lo: (f32, Color),
+        hi: (f32, Color),
+        depth: u8,
+        emit: &mut impl FnMut(f32, Color),
+    ) {
+        const MAX_DEPTH: u8 = 5;
+        if depth >= MAX_DEPTH {
+            return;
+        }
+        let t = (lo.0 + hi.0) / 2.0;
+        let mid = self.method.mix(self.a, self.b, t);
+        // Premultiplied, as a fully transparent end has no color to leave.
+        let premultiplied = |c: Color| {
+            let c = crate::color::Rgba::from(c);
+            [c.r * c.a, c.g * c.a, c.b * c.a, c.a]
+        };
+        let (m, l, h) = (premultiplied(mid), premultiplied(lo.1), premultiplied(hi.1));
+        let off = (0..4)
+            .map(|i| (m[i] - (l[i] + h[i]) / 2.0).abs())
+            .fold(0.0f32, f32::max);
+        if depth >= self.min_depth && off * 255.0 <= 1.0 {
+            return;
+        }
+        self.subdivide(lo, (t, mid), depth + 1, emit);
+        emit(t, mid);
+        self.subdivide((t, mid), hi, depth + 1, emit);
     }
-    let t = (lo.0 + hi.0) / 2.0;
-    let mid = method.mix(a, b, t);
-    // Premultiplied, as a fully transparent end has no color to leave.
-    let premultiplied = |c: Color| {
-        let c = crate::color::Rgba::from(c);
-        [c.r * c.a, c.g * c.a, c.b * c.a, c.a]
-    };
-    let (m, l, h) = (premultiplied(mid), premultiplied(lo.1), premultiplied(hi.1));
-    let off = (0..4)
-        .map(|i| (m[i] - (l[i] + h[i]) / 2.0).abs())
-        .fold(0.0f32, f32::max);
-    if depth >= min_depth && off * 255.0 <= 1.0 {
-        return;
-    }
-    subdivide(method, a, b, lo, (t, mid), depth + 1, min_depth, emit);
-    emit(t, mid);
-    subdivide(method, a, b, (t, mid), hi, depth + 1, min_depth, emit);
 }
 
 /// Places unplaced stops as CSS does, when every placed one is a fraction
@@ -1064,7 +1081,9 @@ fn configure(kind: &mut GradientKind, arg: &str) -> bool {
                     },
                 };
                 true
-            } else if let Some(a) = angle(w[0]) {
+            } else if w.len() == 1
+                && let Some(a) = angle(w[0])
+            {
                 *kind = GradientKind::Linear { angle: deg(a) };
                 true
             } else {
@@ -1083,13 +1102,13 @@ fn configure(kind: &mut GradientKind, arg: &str) -> bool {
                     "farthest-side" => *size = GradientSize::FarthestSide,
                     "farthest-corner" => *size = GradientSize::FarthestCorner,
                     "at" => {
-                        let Some((px, py)) = position(&w[i + 1..]) else {
+                        let Some((px, py)) = gradient_position(&w[i + 1..]) else {
                             return false;
                         };
                         (*x, *y) = (Percentage(px), Percentage(py));
                         return true;
                     }
-                    _ => return any,
+                    _ => return false,
                 }
                 any = true;
                 i += 1;
@@ -1109,19 +1128,23 @@ fn configure(kind: &mut GradientKind, arg: &str) -> bool {
                         i += 2;
                     }
                     "at" => {
-                        let Some((px, py)) = position(&w[i + 1..]) else {
+                        let Some((px, py)) = gradient_position(&w[i + 1..]) else {
                             return false;
                         };
                         (*x, *y) = (Percentage(px), Percentage(py));
                         return true;
                     }
-                    _ => return any,
+                    _ => return false,
                 }
                 any = true;
             }
             any
         }
     }
+}
+
+fn gradient_position(words: &[&str]) -> Option<(f32, f32)> {
+    (1..=2).contains(&words.len()).then(|| position(words))?
 }
 
 /// A position (`center`, `top left`, `25% 75%`) as fractions of the box.
@@ -1321,7 +1344,7 @@ fn filter(s: &str) -> Option<(Filter, bool)> {
         "saturate" => Filter::Saturate(factor(1.0)?),
         "sepia" => Filter::Sepia(factor(1.0)?.clamp(0.0, 1.0)),
         "drop-shadow" => {
-            let (s, colored) = shadow_layer(arg)?;
+            let (s, colored) = shadow_layer(arg, false)?;
             named = colored;
             Filter::DropShadow {
                 offset_x: s.offset_x,
@@ -1771,5 +1794,47 @@ mod tests {
         assert_eq!(angle("0.25turn"), Some(90.0));
         assert_eq!(words("a rgb(0 0 0) b"), ["a", "rgb(0 0 0)", "b"]);
         assert_eq!(split_top("a(1,2), b", ','), ["a(1,2)", "b"]);
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn gradients_reject_invalid_geometry_without_slicing_utf8() {
+        for input in [
+            "linear-gradient(1°, red, blue)",
+            "linear-gradient(90deg junk, red, blue)",
+            "radial-gradient(circle junk, red, blue)",
+            "radial-gradient(circle at left top center, red, blue)",
+            "conic-gradient(from 90deg junk, red, blue)",
+        ] {
+            assert!(gradient(input).is_none(), "{input}");
+        }
+        assert!(gradient("linear-gradient(90deg in\u{2003}srgb, red, blue)").is_some());
+        assert!(gradient("radial-gradient(circle at top left, red, blue)").is_some());
+        assert!(gradient("conic-gradient(from 90deg at 20% 40%, red, blue)").is_some());
+    }
+
+    #[test]
+    fn nested_color_mix_is_bounded() {
+        let nested = |depth| {
+            (0..depth).fold("blue".to_owned(), |color, _| {
+                format!("color-mix(in srgb, {color}, red)")
+            })
+        };
+        assert!(color(&nested(32)).is_some());
+        assert!(color(&nested(33)).is_none());
+    }
+
+    #[test]
+    fn oklch_and_drop_shadow_reject_unsupported_tokens() {
+        assert!(color("oklch(50% 0.2 invalid)").is_none());
+        assert!(color("oklch(50% 0.2 25deg)").is_some());
+        assert!(filters("drop-shadow(inset 1px 2px)").is_none());
+        assert!(filters("drop-shadow(1px 2px 3px 0px blue)").is_none());
+        assert!(filters("drop-shadow(1px 2px 3px blue)").is_some());
+        assert!(box_shadows("inset 1px 2px 3px 4px blue").is_some());
     }
 }

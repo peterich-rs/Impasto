@@ -1,5 +1,5 @@
 // Default streams share each chunk. Each branch owns its own bounded queue.
-((Stream, getReader) => function tee() {
+((Stream, getReader, Promise) => function tee() {
       const reader = getReader.call(this);
       const controllers = [];
       const cancelled = [false, false];

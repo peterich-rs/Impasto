@@ -5,6 +5,7 @@ use rquickjs::{Ctx, Module, Persistent, Promise};
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use crate::compiler::bytecode::{self, BytecodeError, CompiledBytecode, Kind};
+use crate::is_exception;
 
 use super::exception_text;
 
@@ -21,11 +22,19 @@ impl<'a> TrustedBytecode<'a> {
     /// These bytes must be an unmodified envelope written by this toolchain.
     /// Its header identifies the format and version. Only the caller can attest
     /// that the bytecode payload is valid.
+    #[expect(
+        unsafe_code,
+        reason = "QuickJS FFI operates on values owned by the live context"
+    )]
     pub unsafe fn from_bytes(bytes: &'a [u8]) -> Self {
         Self(bytes)
     }
 
     /// Execute a script or start a module and return its evaluation promise.
+    #[expect(
+        unsafe_code,
+        reason = "TrustedBytecode attests that the payload was produced by the compiler"
+    )]
     pub fn load(
         self,
         ctx: &Ctx<'_>,
@@ -63,6 +72,10 @@ impl<'a> TrustedBytecode<'a> {
 pub(crate) struct TrustedModule<'a>(&'a [u8]);
 
 impl TrustedModule<'_> {
+    #[expect(
+        unsafe_code,
+        reason = "this wrapper is only created from the trusted module or archive envelope"
+    )]
     pub(crate) fn declare<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Module<'js>> {
         // SAFETY: this wrapper is only created from the trusted module or archive envelope.
         unsafe { Module::load(ctx.clone(), self.0) }
@@ -142,6 +155,10 @@ fn take_name(bytes: &[u8]) -> Option<(&str, &[u8])> {
 
 /// # Safety
 /// The payload must be compiler-produced script bytecode for this engine version.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe fn eval_script(ctx: &Ctx<'_>, payload: &[u8]) -> Result<(), BytecodeError> {
     let ctx_ptr = ctx.as_raw().as_ptr();
     let len = size_t::try_from(payload.len())
@@ -160,11 +177,6 @@ unsafe fn eval_script(ctx: &Ctx<'_>, payload: &[u8]) -> Result<(), BytecodeError
     // SAFETY: the completion value is owned and live in this context.
     unsafe { qjs::JS_FreeValue(ctx_ptr, result) };
     Ok(())
-}
-
-fn is_exception(value: qjs::JSValue) -> bool {
-    // SAFETY: reading the value tag does not access the payload.
-    unsafe { qjs::JS_VALUE_GET_NORM_TAG(value) == qjs::JS_TAG_EXCEPTION }
 }
 
 fn caught(ctx: &Ctx<'_>, error: rquickjs::Error) -> BytecodeError {

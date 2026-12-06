@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, Weak};
@@ -22,8 +23,8 @@ pub enum TaskError {
     Unavailable,
 }
 
-impl std::fmt::Display for TaskError {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for TaskError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cancelled => out.write_str("task cancelled"),
             Self::Unavailable => out.write_str("task could not complete"),
@@ -38,6 +39,14 @@ pub struct Task<T> {
     result: oneshot::Receiver<T>,
     cancel: CancelToken,
     cancelled: FutureTask,
+}
+
+impl<T> fmt::Debug for Task<T> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("Task")
+            .field("cancelled", &self.cancel.is_cancelled())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T> Task<T> {
@@ -87,6 +96,14 @@ impl Drop for Lease {
 pub struct Runtime {
     backend: Option<Arc<dyn RuntimeBackend>>,
     scope: Arc<Mutex<Scope>>,
+}
+
+impl fmt::Debug for Runtime {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("Runtime")
+            .field("has_backend", &self.has_backend())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Runtime {

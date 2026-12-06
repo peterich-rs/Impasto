@@ -2,10 +2,8 @@
 //!
 //! Signals hold the value, error and state. [`Runs`] tracks which load is latest,
 //! what a load that ends changes, and that a load superseded by another
-//! (or ended with its owner) changes nothing. The semantics are Solid's
-//! `createResource`, except that reading a failed resource gives its error
-//! through `error()` instead of throwing, and that a load it no longer
-//! waits for is cancelled.
+//! (or ended with its owner) changes nothing. A failed load exposes its error
+//! through `error()`. Superseded loads are cancelled.
 
 /// Where a resource is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

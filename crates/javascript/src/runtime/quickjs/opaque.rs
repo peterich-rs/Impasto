@@ -1,10 +1,5 @@
 //! VM-owned state shared by native callbacks and runtime GC hooks.
 
-#![expect(
-    unsafe_code,
-    reason = "QuickJS context registration and opaque pointer ownership"
-)]
-
 use std::any::TypeId;
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -89,6 +84,10 @@ pub(super) struct VmOpaque {
 }
 
 impl VmOpaque {
+    #[expect(
+        unsafe_code,
+        reason = "the VM owns this live context and has installed no context opaque yet"
+    )]
     pub fn install(ctx: &Ctx<'_>, execution: Rc<Execution>) -> rquickjs::Result<NonNull<Self>> {
         let identity = crate::runtime::resources::next_id().ok_or(rquickjs::Error::Allocation)?;
         let cx = ctx.as_raw().as_ptr();
@@ -119,6 +118,10 @@ impl VmOpaque {
     /// # Safety
     ///
     /// `state` is the allocation installed for `ctx` and no graph borrow is live.
+    #[expect(
+        unsafe_code,
+        reason = "QuickJS FFI operates on values owned by the live context"
+    )]
     pub unsafe fn uninstall(state: NonNull<Self>, ctx: &Ctx<'_>) {
         let cx = ctx.as_raw().as_ptr();
         // SAFETY: this is the exclusive VM shutdown path on the owning thread.
@@ -143,6 +146,10 @@ impl VmOpaque {
 /// # Safety
 ///
 /// `cx` must be a live QuickJS context on its owning thread.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 pub(super) unsafe fn of_context(cx: *mut qjs::JSContext) -> *mut VmOpaque {
     // SAFETY: the caller supplies a live context on its owning thread.
     unsafe { qjs::JS_GetContextOpaque(cx) }.cast()
@@ -161,6 +168,10 @@ pub(super) fn of_runtime(rt: *mut qjs::JSRuntime) -> Option<*mut VmOpaque> {
 
 /// Looks up this runtime's primary context through the registry. Foreign
 /// contexts may use their opaque pointer for another purpose.
+#[expect(
+    unsafe_code,
+    reason = "Ctx guarantees the context is live for this call"
+)]
 pub(super) fn owned_context(ctx: &Ctx<'_>) -> Option<*mut VmOpaque> {
     // SAFETY: Ctx guarantees the context is live for this call.
     unsafe { owned_raw_context(ctx.as_raw().as_ptr()) }
@@ -171,6 +182,10 @@ pub(super) fn owned_context(ctx: &Ctx<'_>) -> Option<*mut VmOpaque> {
 /// # Safety
 ///
 /// The context must be live and the caller must hold the runtime lock.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 pub(super) unsafe fn owned_raw_context(raw: *mut qjs::JSContext) -> Option<*mut VmOpaque> {
     let cx_addr = raw as usize;
     let epoch = UNINSTALL_EPOCH.load(Ordering::Acquire);

@@ -19,11 +19,6 @@
 //! context's opaque pointer, every access is short, and values leave their
 //! node before they are freed.
 
-#![expect(
-    unsafe_code,
-    reason = "reactive callbacks bridge QuickJS values and the context-owned graph"
-)]
-
 use std::{
     ffi::{CStr, c_int, c_void},
     ptr,
@@ -82,6 +77,10 @@ pub(crate) struct JsFrame {
 }
 
 impl Drop for JsFrame {
+    #[expect(
+        unsafe_code,
+        reason = "frames only live in a graph that is torn down before its context"
+    )]
     fn drop(&mut self) {
         // SAFETY: frames only live in a graph, which is torn down before
         // its context.
@@ -92,6 +91,10 @@ impl Drop for JsFrame {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the native graph host projects the installed context state"
+)]
 // SAFETY: the graph is reached through the context's state, and the
 // generic graph and the natives here take only short borrows of it.
 unsafe impl r::Host for JsHost {
@@ -106,6 +109,10 @@ unsafe impl r::Host for JsHost {
     /// # Safety
     ///
     /// The caller holds exclusive access to this context’s installed graph.
+    #[expect(
+        unsafe_code,
+        reason = "QuickJS FFI operates on values owned by the live context"
+    )]
     unsafe fn graph<'a>(self) -> &'a mut Graph {
         // SAFETY: as the caller promises; a projection of the state's field.
         unsafe { &mut (*opaque::of_context(self.0)).graph }
@@ -117,12 +124,14 @@ unsafe impl r::Host for JsHost {
     }
 
     #[inline]
+    #[expect(unsafe_code, reason = "a live value")]
     fn dup(self, v: &JsValue) -> JsValue {
         // SAFETY: a live value.
         unsafe { qjs::JS_DupValue(self.0, *v) }
     }
 
     #[inline]
+    #[expect(unsafe_code, reason = "an owned value")]
     fn free(self, v: JsValue) {
         // SAFETY: an owned value.
         unsafe { qjs::JS_FreeValue(self.0, v) }
@@ -146,11 +155,19 @@ unsafe impl r::Host for JsHost {
         self.free(e)
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "the callback runs on the owning thread of the installed context"
+    )]
     fn should_abort(self) -> bool {
         // SAFETY: the callback runs on the owning thread of the installed context.
         unsafe { (*opaque::of_context(self.0)).execution.should_abort() }
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "the graph is borrowed only before and after the call"
+    )]
     fn call(self, f: &JsValue, prev: JsValue) -> Option<JsValue> {
         let cx = self.0;
         if self.should_abort() {
@@ -190,12 +207,14 @@ unsafe impl r::Host for JsHost {
     }
 
     #[inline]
+    #[expect(unsafe_code, reason = "live values; strict equality runs no JS")]
     fn same(self, a: &JsValue, b: &JsValue) -> bool {
         // SAFETY: live values; strict equality runs no JS.
         unsafe { qjs::JS_IsStrictEqual(self.0, *a, *b) }
     }
 
     #[inline]
+    #[expect(unsafe_code, reason = "a live value; truthiness runs no JS")]
     fn truthy(self, v: &JsValue) -> bool {
         // SAFETY: a live value; truthiness runs no JS.
         unsafe { qjs::JS_ToBool(self.0, *v) == 1 }
@@ -230,6 +249,10 @@ unsafe impl r::Host for JsHost {
         self.free(f);
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "throws on the live context before transferring the exception to the graph"
+    )]
     fn runaway(self) {
         // SAFETY: throws on the live context before transferring the exception to the graph.
         unsafe {
@@ -241,6 +264,10 @@ unsafe impl r::Host for JsHost {
         take_exception(self.0);
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "short borrow of the installed graph on its owning thread"
+    )]
     fn schedule_flush(self) {
         let cx = self.0;
         // SAFETY: short borrow of the installed graph on its owning thread.
@@ -258,6 +285,10 @@ unsafe impl r::Host for JsHost {
 /// # Safety
 ///
 /// QuickJS invokes this microtask job on the live primary context.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn flush_job(cx: *mut JsContext, _argc: c_int, _argv: *mut JsValue) -> JsValue {
     r::flush(JsHost(cx));
     finish(cx, UNDEFINED)
@@ -267,7 +298,6 @@ unsafe extern "C" fn flush_job(cx: *mut JsContext, _argc: c_int, _argv: *mut JsV
 #[derive(Clone, Copy)]
 struct Classes {
     signal: qjs::JSClassID,
-    setter: qjs::JSClassID,
     memo: qjs::JSClassID,
     resource: qjs::JSClassID,
 }
@@ -279,6 +309,10 @@ struct Classes {
 /// `cx` has an installed VM state, and the caller holds no
 /// other reference to the graph.
 #[inline]
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 pub(crate) unsafe fn graph<'a>(cx: *mut JsContext) -> &'a mut Graph {
     // SAFETY: as the caller promises.
     unsafe { r::Host::graph(JsHost(cx)) }
@@ -324,6 +358,7 @@ fn unpack(p: *mut c_void) -> (u32, u32) {
 }
 
 /// An exception of a JS call: kept as the round's error (the first wins).
+#[expect(unsafe_code, reason = "an exception is pending")]
 fn take_exception(cx: *mut JsContext) {
     // SAFETY: an exception is pending.
     let exception = unsafe { qjs::JS_GetException(cx) };
@@ -339,6 +374,10 @@ pub(super) fn should_abort(cx: *mut JsContext) -> bool {
     r::Host::should_abort(JsHost(cx))
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the VM owns the exception and the execution state on this thread"
+)]
 fn keep_abort(cx: *mut JsContext, exception: JsValue) {
     // SAFETY: the VM owns the exception and the execution state on this thread.
     unsafe {
@@ -359,6 +398,7 @@ fn keep_abort(cx: *mut JsContext, exception: JsValue) {
 }
 
 /// Keeps `exception` (owned) as the round's error, unless one is kept.
+#[expect(unsafe_code, reason = "no other reference to the graph is live here")]
 fn keep_error(cx: *mut JsContext, exception: JsValue) {
     // SAFETY: no other reference to the graph is live here.
     let g = unsafe { graph(cx) };
@@ -373,6 +413,7 @@ fn keep_error(cx: *mut JsContext, exception: JsValue) {
 /// Error boundary `boundary` (its signal, owned) caught `exception`
 /// (owned): it shows it once no computation runs. The first a boundary
 /// catches wins: the fallback replaces what failed after.
+#[expect(unsafe_code, reason = "a short borrow; strict equality runs no JS")]
 fn catch(cx: *mut JsContext, boundary: JsValue, exception: JsValue) {
     // SAFETY: a short borrow; strict equality runs no JS.
     let g = unsafe { graph(cx) };
@@ -393,6 +434,7 @@ fn catch(cx: *mut JsContext, boundary: JsValue, exception: JsValue) {
 
 /// The error boundary (its signal, owned) of what owner `owner` (from
 /// [`owner_handle`]) runs, if it is still live and under one.
+#[expect(unsafe_code, reason = "short borrows")]
 pub(crate) fn boundary_of(cx: *mut JsContext, (owner, generation): (u32, u32)) -> Option<JsValue> {
     // SAFETY: short borrows.
     let g = unsafe { graph(cx) };
@@ -405,6 +447,7 @@ pub(crate) fn boundary_of(cx: *mut JsContext, (owner, generation): (u32, u32)) -
 
 /// The current owner and its generation, for [`boundary_of`] later
 /// (`NONE` without one).
+#[expect(unsafe_code, reason = "a short borrow")]
 pub(crate) fn owner_handle(cx: *mut JsContext) -> (u32, u32) {
     // SAFETY: a short borrow.
     let g = unsafe { graph(cx) };
@@ -417,6 +460,7 @@ pub(crate) fn owner_handle(cx: *mut JsContext) -> (u32, u32) {
 }
 
 /// Hands a pending property getter exception to the active boundary.
+#[expect(unsafe_code, reason = "an exception is pending on this context")]
 fn catch_pending_at(cx: *mut JsContext, boundary: JsValue) {
     // SAFETY: an exception is pending on this context.
     unsafe {
@@ -432,11 +476,28 @@ fn catch_pending_at(cx: *mut JsContext, boundary: JsValue) {
 /// Shows what error boundaries caught: each boundary's signal is set to
 /// `[error]`, which runs it again (its fallback may fail in turn, for the
 /// boundary above).
+#[expect(unsafe_code, reason = "a short borrow")]
 fn deliver_caught(cx: *mut JsContext) {
-    loop {
+    const MAX_BOUNDARY_ROUNDS: usize = 256;
+    for round in 0..=MAX_BOUNDARY_ROUNDS {
         // SAFETY: a short borrow.
         let caught = std::mem::take(&mut unsafe { graph(cx) }.data.caught);
         if caught.is_empty() {
+            return;
+        }
+        if round == MAX_BOUNDARY_ROUNDS {
+            for (boundary, error) in caught {
+                // SAFETY: Both values are owned by this delivery.
+                unsafe {
+                    qjs::JS_FreeValue(cx, boundary);
+                    qjs::JS_FreeValue(cx, error);
+                }
+            }
+            // SAFETY: Report directly to the caller so a boundary cannot catch its own limit.
+            unsafe {
+                qjs::JS_ThrowInternalError(cx, c"too many reactive error boundary resets".as_ptr());
+                keep_error(cx, qjs::JS_GetException(cx));
+            }
             return;
         }
         r::flush_with(JsHost(cx), || {
@@ -466,6 +527,10 @@ fn deliver_caught(cx: *mut JsContext) {
     clippy::cast_possible_truncation,
     reason = "native reactive callbacks receive at most one argument"
 )]
+#[expect(
+    unsafe_code,
+    reason = "f and args are live values; the call may re-enter the"
+)]
 fn call(cx: *mut JsContext, f: JsValue, args: &mut [JsValue]) -> Result<JsValue, ()> {
     // SAFETY: `f` and `args` are live values; the call may re-enter the
     // graph, which holds no reference here.
@@ -481,11 +546,15 @@ fn call(cx: *mut JsContext, f: JsValue, args: &mut [JsValue]) -> Result<JsValue,
 
 // --- The JS objects -------------------------------------------------------
 
-/// The node a signal / setter / memo object names, if it is still live.
+/// The node a signal or memo object names, if it is still live.
 ///
 /// # Safety
 ///
 /// `cx` is the live primary context and `obj` is a borrowed value on it.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe fn node_of(cx: *mut JsContext, obj: JsValue, class: qjs::JSClassID) -> Option<u32> {
     // SAFETY: an object of `class` holds a packed handle.
     let p = unsafe { qjs::JS_GetOpaque(obj, class) };
@@ -502,6 +571,10 @@ unsafe fn node_of(cx: *mut JsContext, obj: JsValue, class: qjs::JSClassID) -> Op
 /// # Safety
 ///
 /// QuickJS supplies the live context and its borrowed callback arguments.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn signal_call(
     cx: *mut JsContext,
     func: JsValue,
@@ -524,56 +597,11 @@ unsafe extern "C" fn signal_call(
     }
 }
 
-/// # Safety
-///
-/// QuickJS supplies the live context and its borrowed callback arguments.
-unsafe extern "C" fn setter_call(
-    cx: *mut JsContext,
-    func: JsValue,
-    _this: JsValue,
-    argc: c_int,
-    argv: *mut JsValue,
-    _flags: c_int,
-) -> JsValue {
-    // SAFETY: The callback runs on the context with the registered setter class.
-    let class = unsafe { graph(cx) }.data.classes.setter;
-    // SAFETY: The callable object belongs to this context and no graph borrow is held.
-    let Some(id) = (unsafe { node_of(cx, func, class) }) else {
-        return UNDEFINED;
-    };
-    let mut value = if argc > 0 {
-        // SAFETY: QuickJS passed at least one borrowed argument.
-        unsafe { qjs::JS_DupValue(cx, *argv) }
-    } else {
-        UNDEFINED
-    };
-    // An updater gets the previous value.
-    let generation = generation(cx, id);
-    // SAFETY: Value is owned by this call and the function check runs no JS.
-    if unsafe { qjs::JS_IsFunction(cx, value) } {
-        // SAFETY: The setter named a live slot and duplicating its value does not re-enter.
-        let prev = unsafe { qjs::JS_DupValue(cx, *graph(cx).value(id)) };
-        let mut args = [prev];
-        // SAFETY: The updater and its single argument are live through the call.
-        let r = unsafe { qjs::JS_Call(cx, value, UNDEFINED, 1, args.as_mut_ptr()) };
-        // SAFETY: These references were duplicated by this invocation.
-        unsafe {
-            qjs::JS_FreeValue(cx, args[0]);
-            qjs::JS_FreeValue(cx, value);
-        }
-        // SAFETY: The result belongs to the current QuickJS call.
-        if unsafe { qjs::JS_IsException(r) } {
-            return r;
-        }
-        value = r;
-    }
-    // SAFETY: The caller and graph each need a reference to the owned result.
-    let returned = unsafe { qjs::JS_DupValue(cx, value) };
-    write_if_live(cx, id, generation, value);
-    finish(cx, returned)
-}
-
 /// Returns `value`, or throws the error a round kept.
+#[expect(
+    unsafe_code,
+    reason = "inline checks of a live result from this context"
+)]
 pub(super) fn finish(cx: *mut JsContext, value: JsValue) -> JsValue {
     // SAFETY: inline checks of a live result from this context.
     if unsafe { qjs::JS_IsException(value) } {
@@ -602,6 +630,10 @@ pub(super) fn finish(cx: *mut JsContext, value: JsValue) -> JsValue {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the context and its execution state are live on the VM thread"
+)]
 fn throw_abort(cx: *mut JsContext) -> JsValue {
     // SAFETY: the context and its execution state are live on the VM thread.
     unsafe {
@@ -616,6 +648,10 @@ fn throw_abort(cx: *mut JsContext) -> JsValue {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "allocation and exception handling take place on this live context"
+)]
 fn abort_error(cx: *mut JsContext, message: &CStr) -> JsValue {
     // SAFETY: allocation and exception handling take place on this live context.
     unsafe {
@@ -626,6 +662,7 @@ fn abort_error(cx: *mut JsContext, message: &CStr) -> JsValue {
     }
 }
 
+#[expect(unsafe_code, reason = "the native call owns the VM's live context")]
 fn exhausted(cx: *mut JsContext) -> bool {
     // SAFETY: the native call owns the VM's live context.
     unsafe { (*opaque::of_context(cx)).execution.exhausted() }
@@ -634,6 +671,10 @@ fn exhausted(cx: *mut JsContext) -> bool {
 /// # Safety
 ///
 /// QuickJS calls this once for the object with its owning runtime.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
     let Some(state) = opaque::of_runtime(rt) else {
         return;
@@ -644,7 +685,7 @@ unsafe extern "C" fn finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
         let g = &mut (*state).graph;
         let class = qjs::JS_GetClassID(obj);
         let pointer = qjs::JS_GetOpaque(obj, class);
-        if class == g.data.classes.setter || pointer.is_null() {
+        if pointer.is_null() {
             return;
         }
         let (id, generation) = unpack(pointer);
@@ -661,6 +702,10 @@ unsafe extern "C" fn finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
 /// # Safety
 ///
 /// QuickJS calls this with a live object and mark function on its owning runtime.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn gc_mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs::JS_MarkFunc) {
     let Some(state) = opaque::of_runtime(rt) else {
         return;
@@ -693,6 +738,10 @@ unsafe extern "C" fn gc_mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs::J
 /// # Safety
 ///
 /// `cx` is live and `class` is registered on its runtime.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe fn new_object(cx: *mut JsContext, class: qjs::JSClassID) -> Result<JsValue, JsValue> {
     // SAFETY: the class is registered on this live context.
     unsafe {
@@ -705,6 +754,10 @@ unsafe fn new_object(cx: *mut JsContext, class: qjs::JSClassID) -> Result<JsValu
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "this object belongs to the installed context and has no opaque yet"
+)]
 fn attach(cx: *mut JsContext, obj: JsValue, id: u32) -> Result<JsValue, JsValue> {
     // SAFETY: this object belongs to the installed context and has no opaque yet.
     unsafe {
@@ -729,6 +782,10 @@ fn attach(cx: *mut JsContext, obj: JsValue, id: u32) -> Result<JsValue, JsValue>
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the inputs are owned values and the signal class is registered"
+)]
 fn signal_object(cx: *mut JsContext, value: JsValue, equals: Equals<JsValue>) -> JsValue {
     // SAFETY: the inputs are owned values and the signal class is registered.
     unsafe {
@@ -747,6 +804,10 @@ fn signal_object(cx: *mut JsContext, value: JsValue, equals: Equals<JsValue>) ->
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "all values belong to this runtime and have left the graph"
+)]
 fn release_held(held: r::Held<JsHost>, rt: *mut qjs::JSRuntime) {
     let r::Held {
         value,
@@ -765,6 +826,7 @@ fn release_held(held: r::Held<JsHost>, rt: *mut qjs::JSRuntime) {
 
 // --- Natives --------------------------------------------------------------
 
+#[expect(unsafe_code, reason = "QuickJS passes argc values")]
 pub(crate) fn arg(argc: c_int, argv: *mut JsValue, i: usize) -> JsValue {
     if argc > 0 && i < argc as usize {
         // SAFETY: QuickJS passes `argc` values.
@@ -775,6 +837,7 @@ pub(crate) fn arg(argc: c_int, argv: *mut JsValue, i: usize) -> JsValue {
 }
 
 /// `equals` of an options object.
+#[expect(unsafe_code, reason = "reading an option from a live value")]
 fn equals_option(cx: *mut JsContext, options: JsValue) -> Result<Equals<JsValue>, JsValue> {
     // SAFETY: reading an option from a live value.
     unsafe {
@@ -801,72 +864,10 @@ fn equals_option(cx: *mut JsContext, options: JsValue) -> Result<Equals<JsValue>
 pub(crate) type Native =
     unsafe extern "C" fn(*mut JsContext, JsValue, c_int, *mut JsValue) -> JsValue;
 
-/// `createSignal(value, options)`: `[read, write]`.
-///
-/// # Safety
-///
-/// QuickJS supplies the live context and its borrowed callback arguments.
-unsafe extern "C" fn create_signal(
-    cx: *mut JsContext,
-    this: JsValue,
-    argc: c_int,
-    argv: *mut JsValue,
-) -> JsValue {
-    // SAFETY: all arguments are borrowed from the native callback.
-    unsafe {
-        let getter = signal(cx, this, argc, argv);
-        if qjs::JS_IsException(getter) {
-            return getter;
-        }
-        let classes = graph(cx).data.classes;
-        let handle = qjs::JS_GetOpaque(getter, classes.signal);
-        let setter = match new_object(cx, classes.setter) {
-            Ok(obj) => obj,
-            Err(exception) => {
-                qjs::JS_FreeValue(cx, getter);
-                return exception;
-            }
-        };
-        if qjs::JS_SetOpaque(setter, handle) < 0 {
-            qjs::JS_FreeValue(cx, getter);
-            qjs::JS_FreeValue(cx, setter);
-            return qjs::JS_ThrowInternalError(cx, c"signal setter initialization failed".as_ptr());
-        }
-        qjs::JS_NewArrayFrom(cx, 2, [getter, setter].as_ptr())
-    }
-}
-
-/// `createMemo(fn, value, options)`.
-///
-/// # Safety
-///
-/// QuickJS supplies the live context and its borrowed callback arguments.
-unsafe extern "C" fn create_memo(
-    cx: *mut JsContext,
-    _this: JsValue,
-    argc: c_int,
-    argv: *mut JsValue,
-) -> JsValue {
-    let equals = match equals_option(cx, arg(argc, argv, 2)) {
-        Ok(equals) => equals,
-        Err(exception) => return exception,
-    };
-    // SAFETY: duplicate the borrowed callback arguments before storing them.
-    let (func, value) = unsafe {
-        (
-            qjs::JS_DupValue(cx, arg(argc, argv, 0)),
-            qjs::JS_DupValue(cx, arg(argc, argv, 1)),
-        )
-    };
-    let obj = make_memo(cx, func, value, equals);
-    // SAFETY: returns the existing exception if class construction failed.
-    if unsafe { qjs::JS_IsException(obj) } {
-        obj
-    } else {
-        finish(cx, obj)
-    }
-}
-
+#[expect(
+    unsafe_code,
+    reason = "the class is registered and the values are owned by this call"
+)]
 fn make_memo(
     cx: *mut JsContext,
     func: JsValue,
@@ -917,68 +918,27 @@ fn make_memo(
     }
 }
 
-fn create_effect(cx: *mut JsContext, argc: c_int, argv: *mut JsValue, kind: Kind) -> JsValue {
-    // SAFETY: Both arguments are borrowed from the callback and need owned references.
-    let (func, value) = unsafe {
-        (
-            qjs::JS_DupValue(cx, arg(argc, argv, 0)),
-            qjs::JS_DupValue(cx, arg(argc, argv, 1)),
-        )
-    };
-    r::effect(JsHost(cx), kind, func, value);
-    finish(cx, UNDEFINED)
-}
-
-/// `createRenderEffect(fn, value)`.
-///
-/// # Safety
-///
-/// QuickJS supplies the live context and its borrowed callback arguments.
-unsafe extern "C" fn create_render_effect(
-    cx: *mut JsContext,
-    _this: JsValue,
-    argc: c_int,
-    argv: *mut JsValue,
-) -> JsValue {
-    create_effect(cx, argc, argv, Kind::Effect)
-}
-
-/// `createEffect(fn, value)`.
-///
-/// # Safety
-///
-/// QuickJS supplies the live context and its borrowed callback arguments.
-unsafe extern "C" fn create_user_effect(
-    cx: *mut JsContext,
-    _this: JsValue,
-    argc: c_int,
-    argv: *mut JsValue,
-) -> JsValue {
-    create_effect(cx, argc, argv, Kind::UserEffect)
-}
-
-/// The owner a handle names (`getOwner()`'s value), `UNOWNED` for others.
+/// Resolves an optional JavaScript owner token to a current graph owner.
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "validated exact JS integer and low 32-bit node index"
+    reason = "the low 32 bits hold the node ID"
+)]
+#[expect(
+    unsafe_code,
+    reason = "The caller supplied a live context and a borrowed value"
 )]
 fn owner_of(cx: *mut JsContext, handle: JsValue) -> Option<u32> {
-    // SAFETY: inline tag checks.
+    // SAFETY: The caller supplied a live context and a borrowed value.
     unsafe {
         if qjs::JS_IsUndefined(handle) {
             return None;
         }
-        let mut v = 0f64;
-        if !qjs::JS_IsNumber(handle) || qjs::JS_ToFloat64(cx, &mut v, handle) != 0 {
+        let mut bits = 0;
+        if !qjs::JS_IsBigInt(handle) || qjs::JS_ToBigUint64(cx, &mut bits, handle) != 0 {
             return Some(UNOWNED);
         }
-        if !(0.0..9_007_199_254_740_992.0).contains(&v) || v.fract() != 0.0 {
-            return Some(UNOWNED);
-        }
-        let bits = v as u64;
         let (id, generation) = (bits as u32, (bits >> 32) as u32);
-        let g = graph(cx);
-        Some(if g.live(id, generation, u32::MAX) && !g.disposed(id) {
+        Some(if r::is_owner_live(JsHost(cx), id, generation) {
             id
         } else {
             UNOWNED
@@ -988,7 +948,11 @@ fn owner_of(cx: *mut JsContext, handle: JsValue) -> Option<u32> {
 
 /// # Safety
 ///
-/// QuickJS supplies the live context and the disposer’s one bound owner token.
+/// QuickJS supplies the live context and the disposer's two bound numbers.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn dispose_root(
     cx: *mut JsContext,
     _this: JsValue,
@@ -997,82 +961,80 @@ unsafe extern "C" fn dispose_root(
     _magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: The root disposer was created with one bound handle.
-    let handle = unsafe { *data };
-    if let Some(id) = owner_of(cx, handle).filter(|&id| id != UNOWNED) {
-        // Untracked: disposing reads nothing.
-        r::dispose_owner(JsHost(cx), id);
+    let (mut id, mut generation) = (0, 0);
+    // SAFETY: The disposer was created with two numeric values, each an exact u32.
+    unsafe {
+        qjs::JS_ToInt32(cx, &mut id, *data);
+        qjs::JS_ToInt32(cx, &mut generation, *data.add(1));
     }
-    finish(cx, UNDEFINED)
+    let id = u32::from_ne_bytes(id.to_ne_bytes());
+    let generation = u32::from_ne_bytes(generation.to_ne_bytes());
+    if r::is_owner_live(JsHost(cx), id, generation) {
+        dispose_owner(cx, id)
+    } else {
+        finish(cx, UNDEFINED)
+    }
 }
 
-/// `createRoot(fn, owner)`: `fn(dispose)` (a root without the parameter
-/// is never disposed and owns nothing).
+/// `root(fn, parent?)`: creates an owner and passes its disposer to `fn`.
 ///
 /// # Safety
 ///
 /// QuickJS supplies the live context and its borrowed callback arguments.
-unsafe extern "C" fn create_root(
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
+unsafe extern "C" fn root(
     cx: *mut JsContext,
     _this: JsValue,
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
+    let parent = owner_of(cx, arg(argc, argv, 1));
     let func = arg(argc, argv, 0);
-    let mut length = 0i32;
-    // SAFETY: The callback receives a live function and reading length may call JS.
-    unsafe {
-        let l = qjs::JS_GetPropertyStr(cx, func, c"length".as_ptr());
-        if qjs::JS_IsException(l) {
-            return l;
-        }
-        let status = qjs::JS_ToInt32(cx, &mut length, l);
-        qjs::JS_FreeValue(cx, l);
-        if status < 0 {
-            return qjs::JS_EXCEPTION;
-        }
-    }
-    let detached = owner_of(cx, arg(argc, argv, 1));
-    let (root, args) = if length == 0 {
-        (UNOWNED, Vec::new())
-    } else {
-        // SAFETY: All graph access ends before the disposer is allocated.
-        let g = unsafe { graph(cx) };
-        let previous = detached.map(|owner| g.set_owner(owner));
-        let id = g.root();
-        if let Some(previous) = previous {
-            g.set_owner(previous);
-        }
-        let mut data = [handle_value(cx, id)];
-        let dispose =
-            // SAFETY: The disposer keeps a copy of its one bound handle.
-            unsafe { qjs::JS_NewCFunctionData(cx, Some(dispose_root), 0, 0, 1, data.as_mut_ptr()) };
-        // SAFETY: the constructor returns an owned result or the exception sentinel.
-        if unsafe { qjs::JS_IsException(dispose) } {
-            r::dispose_owner(JsHost(cx), id);
+    let host = JsHost(cx);
+    let run = || {
+        let (id, generation) = owner_handle(cx);
+        let dispose = root_disposer(cx, id, generation);
+        if crate::is_exception(dispose) {
+            r::dispose_owner(host, id);
             return dispose;
         }
-        (id, vec![dispose])
+        let result = call(cx, func, &mut [dispose]);
+        // SAFETY: The disposer is owned by this call.
+        unsafe { qjs::JS_FreeValue(cx, dispose) };
+        result.unwrap_or(UNDEFINED)
     };
-    let mut args = args;
-    // SAFETY: Keep the callback alive while it runs under the new owner.
-    let func = unsafe { qjs::JS_DupValue(cx, func) };
-    let result = r::with_owner(JsHost(cx), root, || call(cx, func, &mut args));
-    // SAFETY: The function and the disposable root arguments are owned here.
-    unsafe {
-        qjs::JS_FreeValue(cx, func);
-        for a in args {
-            qjs::JS_FreeValue(cx, a);
-        }
-    }
-    finish(cx, result.unwrap_or(UNDEFINED))
+    let (_, result) = match parent {
+        Some(parent) => r::with_root_under(host, parent, run),
+        None => r::with_root(host, run),
+    };
+    finish(cx, result)
 }
 
-/// An owner handle: a number packing the node and its generation.
-fn handle_value(cx: *mut JsContext, id: u32) -> JsValue {
-    // SAFETY: The caller supplies a live slot in this installed context.
-    let generation = unsafe { graph(cx) }.generation(id);
-    qjs::JS_NewFloat64((((generation as u64) << 32) | id as u64) as f64)
+#[expect(
+    unsafe_code,
+    reason = "The live context copies both numbers into the disposer"
+)]
+fn root_disposer(cx: *mut JsContext, id: u32, generation: u32) -> JsValue {
+    let mut data = [
+        qjs::JS_NewFloat64(f64::from(id)),
+        qjs::JS_NewFloat64(f64::from(generation)),
+    ];
+    // SAFETY: The live context copies both numbers into the disposer.
+    unsafe { qjs::JS_NewCFunctionData(cx, Some(dispose_root), 0, 0, 2, data.as_mut_ptr()) }
+}
+
+/// Encodes the full slot ID and generation in a JavaScript BigInt.
+#[expect(
+    unsafe_code,
+    reason = "The context is live and ownership of the new value passes to the caller"
+)]
+fn owner_token(cx: *mut JsContext, id: u32, generation: u32) -> JsValue {
+    let bits = (u64::from(generation) << 32) | u64::from(id);
+    // SAFETY: The context is live and ownership of the new value passes to the caller.
+    unsafe { qjs::JS_NewBigUint64(cx, bits) }
 }
 
 /// `untrack(fn)`.
@@ -1080,6 +1042,10 @@ fn handle_value(cx: *mut JsContext, id: u32) -> JsValue {
 /// # Safety
 ///
 /// QuickJS supplies the live context and its borrowed callback arguments.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 pub(crate) unsafe extern "C" fn untrack(
     cx: *mut JsContext,
     _this: JsValue,
@@ -1097,6 +1063,10 @@ pub(crate) unsafe extern "C" fn untrack(
 /// # Safety
 ///
 /// QuickJS supplies the live context and its borrowed callback arguments.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 pub(crate) unsafe extern "C" fn flush(
     cx: *mut JsContext,
     _this: JsValue,
@@ -1127,6 +1097,10 @@ pub(crate) unsafe extern "C" fn flush(
 /// # Safety
 ///
 /// QuickJS supplies the live context and its borrowed callback arguments.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 pub(crate) unsafe extern "C" fn on_cleanup(
     cx: *mut JsContext,
     _this: JsValue,
@@ -1145,32 +1119,39 @@ pub(crate) unsafe extern "C" fn on_cleanup(
     unsafe { qjs::JS_DupValue(cx, f) }
 }
 
-/// `getOwner()`: a handle, or `undefined`.
+/// `owner()`: a handle, or `undefined`.
 ///
 /// # Safety
 ///
 /// QuickJS supplies the live context and its borrowed callback arguments.
-unsafe extern "C" fn get_owner(
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
+unsafe extern "C" fn owner(
     cx: *mut JsContext,
     _this: JsValue,
     _argc: c_int,
     _argv: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: The callback runs on the installed context. This only reads the owner.
-    let g = unsafe { graph(cx) };
-    if g.has_owner() {
-        handle_value(cx, g.owner())
-    } else {
+    let (id, generation) = owner_handle(cx);
+    if id == r::NONE {
         UNDEFINED
+    } else {
+        owner_token(cx, id, generation)
     }
 }
 
-/// `runWithOwner(owner, fn)`.
+/// `withOwner(owner, fn)`.
 ///
 /// # Safety
 ///
 /// QuickJS supplies the live context and its borrowed callback arguments.
-unsafe extern "C" fn run_with_owner(
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
+unsafe extern "C" fn with_owner_token(
     cx: *mut JsContext,
     _this: JsValue,
     argc: c_int,
@@ -1185,41 +1166,21 @@ unsafe extern "C" fn run_with_owner(
     finish(cx, r.unwrap_or(UNDEFINED))
 }
 
-/// `setContext(key, value)`: the current owner and what is made under it
-/// from now on see `value` for `key`.
-///
-/// # Safety
-///
-/// QuickJS supplies the live context and its borrowed callback arguments.
-unsafe extern "C" fn set_context(
-    cx: *mut JsContext,
-    _this: JsValue,
-    argc: c_int,
-    argv: *mut JsValue,
-) -> JsValue {
-    // SAFETY: Duplicate the key and value while both are on the callback stack.
-    let frame = unsafe {
-        JsFrame {
-            key: qjs::JS_DupValue(cx, arg(argc, argv, 0)),
-            value: qjs::JS_DupValue(cx, arg(argc, argv, 1)),
-            rt: qjs::JS_GetRuntime(cx),
-        }
-    };
-    // The frame replaced (or the new one, without an owner) is dropped
-    // once the graph is no longer borrowed.
-    // SAFETY: Only the installed graph is borrowed. Dropping frames happens afterwards.
-    let replaced = unsafe { graph(cx) }.provide(frame);
-    drop(replaced);
-    UNDEFINED
-}
-
 /// The value of `key` in the current owner's context (owned), if set.
+#[expect(
+    unsafe_code,
+    reason = "Get an owned reference to the frame before walking the chain"
+)]
 pub(crate) fn lookup(cx: *mut JsContext, key: JsValue) -> Option<JsValue> {
     // SAFETY: Get an owned reference to the frame before walking the chain.
     find(cx, unsafe { graph(cx) }.context(), key)
 }
 
 /// The value of `key` in `frame` or a frame it shadows (owned), if set.
+#[expect(
+    unsafe_code,
+    reason = "The frame owns both values and QuickJS strict comparison runs no JS"
+)]
 fn find(
     cx: *mut JsContext,
     mut frame: Option<std::rc::Rc<r::Frame<JsHost>>>,
@@ -1236,25 +1197,15 @@ fn find(
     None
 }
 
-/// `useContext(key)`: the nearest value set for `key`, or `undefined`.
-///
-/// # Safety
-///
-/// QuickJS supplies the live context and its borrowed callback arguments.
-unsafe extern "C" fn use_context(
-    cx: *mut JsContext,
-    _this: JsValue,
-    argc: c_int,
-    argv: *mut JsValue,
-) -> JsValue {
-    lookup(cx, arg(argc, argv, 0)).unwrap_or(UNDEFINED)
-}
-
 /// Builds the graph and registers its classes.
 ///
 /// # Safety
 ///
 /// `raw` is the live primary context, locked on the owner thread.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 pub(super) unsafe fn new_graph(raw: *mut JsContext) -> rquickjs::Result<Graph> {
     // SAFETY: the caller owns the live context and class registration exclusively.
     unsafe {
@@ -1311,12 +1262,6 @@ pub(super) unsafe fn new_graph(raw: *mut JsContext) -> rquickjs::Result<Graph> {
             }
             let classes = Classes {
                 signal: class(c"Signal", Some(signal_call), true, signal_proto)?,
-                setter: class(
-                    c"SignalSetter",
-                    Some(setter_call),
-                    false,
-                    qjs::JS_DupValue(raw, function_proto),
-                )?,
                 memo: class(
                     c"Memo",
                     Some(signal_call),
@@ -1345,6 +1290,7 @@ pub(super) unsafe fn new_graph(raw: *mut JsContext) -> rquickjs::Result<Graph> {
 
 /// Frees every JS value the graph holds (the state is unregistered:
 /// finalizers that run meanwhile leave the graph alone).
+#[expect(unsafe_code, reason = "the graph's own value; no JS runs from here on")]
 pub(crate) fn free_all(graph: &mut Graph, raw: *mut JsContext) {
     graph.free_all(JsHost(raw));
     if let Some(e) = graph.data.error.take() {
@@ -1364,6 +1310,7 @@ pub(crate) fn free_all(graph: &mut Graph, raw: *mut JsContext) {
 }
 
 /// A native function named `name`.
+#[expect(unsafe_code, reason = "a plain C function")]
 pub(crate) fn new_function(cx: *mut JsContext, name: &CStr, f: Native, length: c_int) -> JsValue {
     // SAFETY: a plain C function.
     unsafe {
@@ -1378,26 +1325,13 @@ pub(crate) fn new_function(cx: *mut JsContext, name: &CStr, f: Native, length: c
     }
 }
 
-const SOLID_SHIMS: &[(&CStr, Native, c_int)] = &[
-    (c"createSignal", create_signal, 2),
-    (c"createMemo", create_memo, 3),
-    (c"createRenderEffect", create_render_effect, 2),
-    (c"createEffect", create_user_effect, 2),
-    (c"createRoot", create_root, 2),
-    (c"untrack", untrack, 1),
-    (c"flush", flush, 1),
-    (c"onCleanup", on_cleanup, 1),
-    (c"getOwner", get_owner, 0),
-    (c"runWithOwner", run_with_owner, 2),
-    (c"setContext", set_context, 2),
-    (c"useContext", use_context, 1),
-    (c"isAccessor", is_accessor, 1),
-];
-
 pub(super) const EXPORTS: &[(&CStr, Native, c_int)] = &[
     (c"signal", signal, 2),
     (c"computed", computed, 2),
     (c"effect", effect, 1),
+    (c"root", root, 1),
+    (c"owner", owner, 0),
+    (c"withOwner", with_owner_token, 2),
     (c"flush", flush, 1),
     (c"untracked", untrack, 1),
     (c"cleanup", on_cleanup, 1),
@@ -1406,16 +1340,19 @@ pub(super) const EXPORTS: &[(&CStr, Native, c_int)] = &[
     (c"ErrorBoundary", error_boundary, 1),
 ];
 
-pub(super) fn api_object<'js>(cx: &Ctx<'js>, solid_shims: bool) -> rquickjs::Result<Object<'js>> {
+pub(super) fn api_object<'js>(cx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
     let object = Object::new(cx.clone())?;
-    let entries = if solid_shims { SOLID_SHIMS } else { EXPORTS };
-    for &(name, native, length) in entries {
+    for &(name, native, length) in EXPORTS {
         let value = native_value(cx, name, native, length)?;
         object.set(name.to_str().map_err(|_| rquickjs::Error::Unknown)?, value)?;
     }
     Ok(object)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "raw is an owned value of this context or the exception sentinel"
+)]
 pub(super) fn native_value<'js>(
     cx: &Ctx<'js>,
     name: &CStr,
@@ -1430,6 +1367,10 @@ pub(super) fn native_value<'js>(
 /// # Safety
 ///
 /// `value` is an owned value from `cx` or the exception sentinel.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 pub(super) unsafe fn owned_value<'js>(
     cx: &Ctx<'js>,
     value: JsValue,
@@ -1444,33 +1385,15 @@ pub(super) unsafe fn owned_value<'js>(
     }
 }
 
-/// `isAccessor(value)`: whether `value` is a signal or memo object.
-///
-/// # Safety
-///
-/// QuickJS supplies the live context and its borrowed callback arguments.
-unsafe extern "C" fn is_accessor(
-    cx: *mut JsContext,
-    _this: JsValue,
-    argc: c_int,
-    argv: *mut JsValue,
-) -> JsValue {
-    let v = arg(argc, argv, 0);
-    // SAFETY: Class IDs are copied from the callback context.
-    let classes = unsafe { graph(cx) }.data.classes;
-    // SAFETY: The class lookup only inspects a live argument.
-    let class = unsafe { qjs::JS_GetClassID(v) };
-    let yes = class == classes.signal || class == classes.memo;
-    if yes { qjs::JS_TRUE } else { qjs::JS_FALSE }
-}
-
-// --- Impasto reactive API --------------------------------------------------
-
 /// `signal(value, options)`: a signal object, read by calling it.
 ///
 /// # Safety
 ///
 /// QuickJS supplies the live context and its borrowed callback arguments.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 pub(crate) unsafe extern "C" fn signal(
     cx: *mut JsContext,
     _this: JsValue,
@@ -1491,6 +1414,10 @@ pub(crate) unsafe extern "C" fn signal(
 /// handle, not the signal, so they keep nothing alive and write nothing
 /// once the signal is gone. Read off anything but a signal (the
 /// prototype), they are the unbound methods, which throw.
+#[expect(
+    unsafe_code,
+    reason = "The getter runs on the context that registered Signal"
+)]
 fn bound_method(cx: *mut JsContext, this: JsValue, name: &CStr, update: bool) -> JsValue {
     // SAFETY: The getter runs on the context that registered Signal.
     let class = unsafe { graph(cx) }.data.classes.signal;
@@ -1548,6 +1475,10 @@ fn bound_method(cx: *mut JsContext, this: JsValue, name: &CStr, update: bool) ->
 /// # Safety
 ///
 /// QuickJS supplies the live context and its borrowed callback arguments.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn signal_set_getter(
     cx: *mut JsContext,
     this: JsValue,
@@ -1560,6 +1491,10 @@ unsafe extern "C" fn signal_set_getter(
 /// # Safety
 ///
 /// QuickJS supplies the live context and its borrowed callback arguments.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn signal_update_getter(
     cx: *mut JsContext,
     this: JsValue,
@@ -1578,6 +1513,10 @@ unsafe extern "C" fn signal_update_getter(
 /// # Safety
 ///
 /// QuickJS supplies the live context and two bound numbers identifying the signal.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn bound_call(
     cx: *mut JsContext,
     _this: JsValue,
@@ -1605,6 +1544,7 @@ unsafe extern "C" fn bound_call(
 }
 
 /// The signal `this` names, or a thrown `TypeError`.
+#[expect(unsafe_code, reason = "Copy the class ID from the installed context")]
 fn this_signal(cx: *mut JsContext, this: JsValue) -> Result<u32, JsValue> {
     // SAFETY: Copy the class ID from the installed context.
     let class = unsafe { graph(cx) }.data.classes.signal;
@@ -1621,6 +1561,10 @@ fn this_signal(cx: *mut JsContext, this: JsValue) -> Result<u32, JsValue> {
 /// # Safety
 ///
 /// QuickJS supplies the live context and its borrowed callback arguments.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn signal_set(
     cx: *mut JsContext,
     this: JsValue,
@@ -1638,6 +1582,10 @@ unsafe extern "C" fn signal_set(
 /// # Safety
 ///
 /// QuickJS supplies the live context and its borrowed callback arguments.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn signal_update(
     cx: *mut JsContext,
     this: JsValue,
@@ -1651,6 +1599,10 @@ unsafe extern "C" fn signal_update(
 }
 
 /// Sets signal `id` to `value` (borrowed).
+#[expect(
+    unsafe_code,
+    reason = "The callback borrows value so the graph needs a separate reference"
+)]
 fn write_value(cx: *mut JsContext, id: u32, value: JsValue) -> JsValue {
     // SAFETY: The callback borrows value so the graph needs a separate reference.
     let value = unsafe { qjs::JS_DupValue(cx, value) };
@@ -1659,6 +1611,10 @@ fn write_value(cx: *mut JsContext, id: u32, value: JsValue) -> JsValue {
 }
 
 /// Sets signal `id` to `f(current value)`.
+#[expect(
+    unsafe_code,
+    reason = "duplicate the current value before entering the user callback"
+)]
 fn update_value(cx: *mut JsContext, id: u32, f: JsValue) -> JsValue {
     let generation = generation(cx, id);
     // SAFETY: duplicate the current value before entering the user callback.
@@ -1681,15 +1637,29 @@ fn update_value(cx: *mut JsContext, id: u32, f: JsValue) -> JsValue {
 /// # Safety
 ///
 /// QuickJS supplies the live context and its borrowed callback arguments.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 pub(crate) unsafe extern "C" fn computed(
     cx: *mut JsContext,
     _this: JsValue,
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let mut args = [arg(argc, argv, 0), UNDEFINED, arg(argc, argv, 1)];
-    // SAFETY: borrowed arguments, as `createMemo` takes them.
-    unsafe { create_memo(cx, UNDEFINED, 3, args.as_mut_ptr()) }
+    let equals = match equals_option(cx, arg(argc, argv, 1)) {
+        Ok(equals) => equals,
+        Err(exception) => return exception,
+    };
+    // SAFETY: Duplicate the borrowed callback before storing it in the graph.
+    let func = unsafe { qjs::JS_DupValue(cx, arg(argc, argv, 0)) };
+    let obj = make_memo(cx, func, UNDEFINED, equals);
+    // SAFETY: Inspecting the tag preserves the exception, if any.
+    if unsafe { qjs::JS_IsException(obj) } {
+        obj
+    } else {
+        finish(cx, obj)
+    }
 }
 
 /// `effect(fn)`: runs `fn` after rendering, and again when what it read
@@ -1698,6 +1668,10 @@ pub(crate) unsafe extern "C" fn computed(
 /// # Safety
 ///
 /// QuickJS supplies the live context and its borrowed callback arguments.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 pub(crate) unsafe extern "C" fn effect(
     cx: *mut JsContext,
     _this: JsValue,
@@ -1711,10 +1685,8 @@ pub(crate) unsafe extern "C" fn effect(
         if qjs::JS_IsException(run) {
             return run;
         }
-        let mut args = [run];
-        let r = create_user_effect(cx, UNDEFINED, 1, args.as_mut_ptr());
-        qjs::JS_FreeValue(cx, run);
-        r
+        r::effect(JsHost(cx), Kind::UserEffect, run, UNDEFINED);
+        finish(cx, UNDEFINED)
     }
 }
 
@@ -1726,6 +1698,10 @@ pub(crate) unsafe extern "C" fn effect(
 /// # Safety
 ///
 /// QuickJS supplies the live context and the effect’s one bound function.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn effect_run(
     cx: *mut JsContext,
     _this: JsValue,
@@ -1754,6 +1730,10 @@ unsafe extern "C" fn effect_run(
 
 /// Makes a render effect running `func` (owned) under the current owner,
 /// runs it, and returns the value of that first run (owned).
+#[expect(
+    unsafe_code,
+    reason = "the computation may have been disposed and reused while running"
+)]
 pub(crate) fn render_effect(cx: *mut JsContext, func: JsValue) -> JsValue {
     let (id, generation) = run_render_effect(cx, func);
     // SAFETY: the computation may have been disposed and reused while running.
@@ -1767,6 +1747,10 @@ pub(crate) fn render_effect(cx: *mut JsContext, func: JsValue) -> JsValue {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the graph is installed and we end its borrow before executing JS"
+)]
 fn run_render_effect(cx: *mut JsContext, run: JsValue) -> (u32, u32) {
     // SAFETY: the graph is installed and we end its borrow before executing JS.
     let g = unsafe { graph(cx) };
@@ -1782,6 +1766,7 @@ fn run_render_effect(cx: *mut JsContext, run: JsValue) -> (u32, u32) {
 }
 
 /// A new signal object holding `value` (borrowed).
+#[expect(unsafe_code, reason = "borrowed arguments, as signal takes them")]
 pub(crate) fn new_signal(cx: *mut JsContext, value: JsValue) -> JsValue {
     let mut args = [value];
     // SAFETY: borrowed arguments, as `signal` takes them.
@@ -1789,6 +1774,7 @@ pub(crate) fn new_signal(cx: *mut JsContext, value: JsValue) -> JsValue {
 }
 
 /// The class of resource objects (`crate::resource`).
+#[expect(unsafe_code, reason = "Copy the class ID from the installed context")]
 pub(crate) fn resource_class(cx: *mut JsContext) -> qjs::JSClassID {
     // SAFETY: Copy the class ID from the installed context.
     unsafe { graph(cx) }.data.classes.resource
@@ -1796,6 +1782,10 @@ pub(crate) fn resource_class(cx: *mut JsContext) -> qjs::JSClassID {
 
 /// Registers `f` (owned) to run before the current owner runs again or is
 /// disposed (freed at once with no owner).
+#[expect(
+    unsafe_code,
+    reason = "The context owns the graph and this access runs no JS"
+)]
 pub(crate) fn add_cleanup(cx: *mut JsContext, f: JsValue) {
     // SAFETY: The context owns the graph and this access runs no JS.
     if let Err(f) = unsafe { graph(cx) }.on_cleanup(f) {
@@ -1806,20 +1796,29 @@ pub(crate) fn add_cleanup(cx: *mut JsContext, f: JsValue) {
 
 /// Writes `value` (owned) to signal object `obj` (does nothing for a dead
 /// one).
+#[expect(
+    unsafe_code,
+    reason = "Copy the class ID and validate the borrowed signal without throwing"
+)]
 pub(crate) fn set_signal(cx: *mut JsContext, obj: JsValue, value: JsValue) {
-    match this_signal(cx, obj) {
-        Ok(id) => r::write(JsHost(cx), id, value),
-        // SAFETY: The brand check threw and the value belongs to this call.
-        Err(e) => unsafe {
-            // Not reachable for the renderer's own signals; drop the error.
-            qjs::JS_FreeValue(cx, e);
-            qjs::JS_FreeValue(cx, qjs::JS_GetException(cx));
-            qjs::JS_FreeValue(cx, value);
-        },
+    // SAFETY: Copy the class ID and validate the borrowed signal without throwing.
+    let id = unsafe {
+        let class = graph(cx).data.classes.signal;
+        node_of(cx, obj, class)
+    };
+    if let Some(id) = id {
+        r::write(JsHost(cx), id, value);
+    } else {
+        // SAFETY: This call owns the unused value.
+        unsafe { qjs::JS_FreeValue(cx, value) };
     }
 }
 
 /// The number signal object `obj` holds (untracked), if it holds one.
+#[expect(
+    unsafe_code,
+    reason = "an inline check and a conversion of a live value"
+)]
 pub(crate) fn peek_number(cx: *mut JsContext, obj: JsValue) -> Option<f64> {
     let v = peek(cx, obj);
     // SAFETY: an inline check and a conversion of a live value.
@@ -1834,6 +1833,7 @@ pub(crate) fn peek_number(cx: *mut JsContext, obj: JsValue) -> Option<f64> {
 }
 
 /// The current value of signal object `obj` (borrowed; untracked), if live.
+#[expect(unsafe_code, reason = "Copy the class ID from the installed context")]
 pub(crate) fn peek(cx: *mut JsContext, obj: JsValue) -> JsValue {
     // SAFETY: Copy the class ID from the installed context.
     let class = unsafe { graph(cx) }.data.classes.signal;
@@ -1857,6 +1857,10 @@ pub(crate) fn memo(cx: *mut JsContext, func: JsValue, equals_truthy: bool) -> Js
 }
 
 /// Configures how out-of-round reactive writes schedule their flush.
+#[expect(
+    unsafe_code,
+    reason = "short borrow of the installed graph on its owning thread"
+)]
 pub(crate) fn set_flush_mode(cx: *mut JsContext, mode: FlushMode) {
     // SAFETY: short borrow of the installed graph on its owning thread.
     unsafe { graph(cx) }.data.flush_mode = mode;
@@ -1900,6 +1904,10 @@ pub(crate) fn with_root_under<R>(
 
 /// Disposes owner `id` (a root from [`with_root`]), untracked, surfacing any
 /// cleanup or abort error immediately even inside an active reactive round.
+#[expect(
+    unsafe_code,
+    reason = "short borrow of the installed graph on its owner thread"
+)]
 pub(crate) fn dispose_owner(cx: *mut JsContext, id: u32) -> JsValue {
     // SAFETY: short borrow of the installed graph on its owner thread.
     let previous = unsafe { graph(cx) }.data.error.take();
@@ -1920,10 +1928,22 @@ pub(crate) fn dispose_owner(cx: *mut JsContext, id: u32) -> JsValue {
 }
 
 /// Sets `key` to `value` (both borrowed) in the current owner's context.
+#[expect(
+    unsafe_code,
+    reason = "Duplicate the key and value while both borrowed values are live"
+)]
 pub(crate) fn provide(cx: *mut JsContext, key: JsValue, value: JsValue) {
-    let mut args = [key, value];
-    // SAFETY: borrowed arguments.
-    unsafe { set_context(cx, UNDEFINED, 2, args.as_mut_ptr()) };
+    // SAFETY: Duplicate the key and value while both borrowed values are live.
+    let frame = unsafe {
+        JsFrame {
+            key: qjs::JS_DupValue(cx, key),
+            value: qjs::JS_DupValue(cx, value),
+            rt: qjs::JS_GetRuntime(cx),
+        }
+    };
+    // SAFETY: Drop the replaced frame after ending the graph borrow.
+    let replaced = unsafe { graph(cx) }.provide(frame);
+    drop(replaced);
 }
 
 /// Throws the error the last round kept, if any (natives that ran JS
@@ -1932,11 +1952,16 @@ pub(crate) fn finish_value(cx: *mut JsContext, value: JsValue) -> JsValue {
     finish(cx, value)
 }
 
+#[expect(unsafe_code, reason = "the slot exists in this installed context")]
 fn generation(cx: *mut JsContext, id: u32) -> u32 {
     // SAFETY: the slot exists in this installed context.
     unsafe { graph(cx) }.generation(id)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the slot may have disappeared while user code ran"
+)]
 fn write_if_live(cx: *mut JsContext, id: u32, generation: u32, value: JsValue) {
     // SAFETY: the slot may have disappeared while user code ran.
     if unsafe { graph(cx) }.live(id, generation, u32::MAX) {
@@ -1952,6 +1977,10 @@ fn write_if_live(cx: *mut JsContext, id: u32, generation: u32, value: JsValue) {
 /// # Safety
 ///
 /// QuickJS supplies the live context and its borrowed callback arguments.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn context(
     cx: *mut JsContext,
     _this: JsValue,
@@ -1993,6 +2022,10 @@ unsafe extern "C" fn context(
 /// # Safety
 ///
 /// QuickJS supplies the live context and its borrowed callback arguments.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn context_read(
     cx: *mut JsContext,
     _: JsValue,
@@ -2008,6 +2041,10 @@ unsafe extern "C" fn context_read(
 /// # Safety
 ///
 /// QuickJS supplies the live context and its borrowed callback arguments.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn provider(
     cx: *mut JsContext,
     _: JsValue,
@@ -2037,6 +2074,10 @@ unsafe extern "C" fn provider(
 /// # Safety
 ///
 /// QuickJS supplies the live context and the values bound by the provider.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn provider_run(
     cx: *mut JsContext,
     _: JsValue,
@@ -2063,6 +2104,10 @@ unsafe extern "C" fn provider_run(
 /// # Safety
 ///
 /// QuickJS supplies the live context and its borrowed callback arguments.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn error_boundary(
     cx: *mut JsContext,
     _: JsValue,
@@ -2095,6 +2140,10 @@ unsafe extern "C" fn error_boundary(
 /// # Safety
 ///
 /// QuickJS supplies the live context and the values bound by the boundary.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn boundary_run(
     cx: *mut JsContext,
     _: JsValue,
@@ -2157,6 +2206,10 @@ unsafe extern "C" fn boundary_run(
 /// # Safety
 ///
 /// QuickJS supplies the live context and the values bound by the boundary.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn boundary_children(
     cx: *mut JsContext,
     _: JsValue,
@@ -2183,6 +2236,10 @@ unsafe extern "C" fn boundary_children(
 /// # Safety
 ///
 /// QuickJS supplies the live context and the values bound by the boundary.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
 unsafe extern "C" fn boundary_reset(
     cx: *mut JsContext,
     _: JsValue,
@@ -2196,6 +2253,7 @@ unsafe extern "C" fn boundary_reset(
     finish(cx, UNDEFINED)
 }
 
+#[expect(unsafe_code, reason = "props is live and the property result is owned")]
 fn read_children(cx: *mut JsContext, props: JsValue) -> JsValue {
     // SAFETY: props is live and the property result is owned.
     unsafe {
@@ -2209,6 +2267,10 @@ fn read_children(cx: *mut JsContext, props: JsValue) -> JsValue {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "obj remains owned by the constructor while the effect runs"
+)]
 pub(super) fn start_resource(cx: *mut JsContext, run: JsValue, obj: JsValue) -> JsValue {
     let (id, generation) = run_render_effect(cx, run);
     // SAFETY: obj remains owned by the constructor while the effect runs.
@@ -2228,6 +2290,10 @@ pub(super) fn start_resource(cx: *mut JsContext, run: JsValue, obj: JsValue) -> 
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "a failed brand check leaves an exception pending; value is owned"
+)]
 pub(super) fn write_signal(
     cx: *mut JsContext,
     obj: JsValue,
@@ -2240,5 +2306,47 @@ pub(super) fn write_signal(
         // SAFETY: a failed brand check leaves an exception pending; value is owned.
         unsafe { qjs::JS_FreeValue(cx, value) };
         Err(rquickjs::Error::Exception)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::Runtime;
+
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "sets up a reused graph slot on the live test VM"
+    )]
+    fn owner_token_and_disposer_preserve_high_generation_bits() -> rquickjs::Result<()> {
+        let runtime = Runtime::builder()
+            .build_unstarted()
+            .map_err(|_| rquickjs::Error::Unknown)?;
+        runtime.extension().with(|ctx| {
+            let host = JsHost(ctx.as_raw().as_ptr());
+            for _ in 0..(1 << 21) {
+                // SAFETY: This VM is active and the graph borrow ends before disposal.
+                let root = unsafe { graph(host.0) }.root();
+                r::dispose_owner(host, root);
+            }
+            ctx.globals().set("R", api_object(&ctx)?)?;
+            let result: bool = ctx.eval(
+                r#"
+                let token, dispose, cleaned = false;
+                R.root(stop => {
+                    token = R.owner();
+                    dispose = stop;
+                    R.cleanup(() => { cleaned = true; });
+                });
+                const restored = R.withOwner(token, () => R.owner());
+                dispose();
+                const dead = R.withOwner(token, () => R.owner());
+                token >> 32n >= 2n ** 21n && token === restored && cleaned && dead === undefined;
+            "#,
+            )?;
+            assert!(result);
+            Ok(())
+        })
     }
 }
