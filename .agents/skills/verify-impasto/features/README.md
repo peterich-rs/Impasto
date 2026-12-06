@@ -40,6 +40,3 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 ## Features
 
 - [Gallery desktop runtime](./gallery-desktop-runtime.md) covers launching Gallery, deep-link routing, view inspection/probing, Metal frame capture, and interactive QuickJS UI journeys.
-- [DevTools telemetry and trace](./devtools-telemetry-trace.md) covers authenticated DevTools v2 sessions, channel subscriptions, frame layer trees, JS runtime telemetry, and `.pftrace` export.
-- [App scaffold and check](./app-scaffold-and-check.md) covers `impasto doctor`, `devices`, `create --template tabs`, `sync`, `analyze`, `test`, and `clean` in a disposable workspace.
-- [Release bundle and symbolicate](./release-bundle-and-symbolicate.md) covers `impasto build bundle` release IQJS bytecode (`app.bin`), size analysis JSON, bytecode `impasto test`, and `impasto symbolicate`.

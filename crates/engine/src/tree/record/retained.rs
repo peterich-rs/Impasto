@@ -49,14 +49,21 @@ impl Tree {
                 return false;
             }
             let slot = rect_slot(node, bounds);
-            if node.paint_flags.contains(PaintFlags::CLIP)
-                && (previous.radius != slot.radius || previous.corners != slot.corners)
-            {
-                let Some((clip, shape)) = self.clip_slot(id) else {
+            if previous.radius != slot.radius || previous.corners != slot.corners {
+                if node
+                    .paint
+                    .as_deref()
+                    .is_some_and(|paint| paint.outline_width > 0.0)
+                {
                     return false;
-                };
-                if !self.queue_layer_patch(clip, shape) {
-                    return false;
+                }
+                if node.paint_flags.contains(PaintFlags::CLIP) {
+                    let Some((clip, shape)) = self.clip_slot(id) else {
+                        return false;
+                    };
+                    if !self.queue_layer_patch(clip, shape) {
+                        return false;
+                    }
                 }
             }
             return self.queue_layer_patch(layer, crate::scene::LayerKind::Paint(slot));

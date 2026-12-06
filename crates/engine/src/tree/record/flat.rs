@@ -35,7 +35,11 @@ impl Tree {
         let x = abs_x - at.offset.0 - at.space.0;
         let y = abs_y - at.offset.1 - at.space.1;
         let paint = paint_kind(node);
-        if !paint.transform && outside(at.clip, x, y, node.w, node.h) {
+        if !paint.transform
+            && outside(at.clip, x, y, node.w, node.h)
+            && pass::outline_bounds(node, x, y)
+                .is_none_or(|([ox, oy, ow, oh], _)| outside(at.clip, ox, oy, ow, oh))
+        {
             return 1;
         }
         let frame = RecordFrame::capture(node, x, y);

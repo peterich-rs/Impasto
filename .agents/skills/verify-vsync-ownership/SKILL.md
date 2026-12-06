@@ -40,7 +40,7 @@ Covered files and symbols:
 Run:
 
 ```sh
-git diff 0837b6c0a56c350957068b6c36166581ac6dc042..HEAD -- \
+git diff f2c6b34a3b7b383e468fc7819867575137c8f1d7..HEAD -- \
   crates/embedder/common/src/scheduler.rs \
   crates/embedder/common/src/host/compositor_animation.rs \
   crates/embedder/common/src/host.rs \

@@ -1960,4 +1960,100 @@ mod tests {
         assert_eq!(tree.node(second)?.y, 36.0);
         Ok(())
     }
+
+    #[test]
+    fn outline_overflow_and_non_finite_width_emit_no_command() -> Result<(), Error> {
+        let count_outlines = |list: &scene::DrawList| {
+            list.commands
+                .iter()
+                .filter(|cmd| match cmd {
+                    scene::Command::Rect {
+                        stroke_width,
+                        color,
+                        ..
+                    } => *stroke_width > 0.0 && *color == [0; 4],
+                    scene::Command::ShapedRect { paint, .. } => {
+                        paint.stroke_width > 0.0 && paint.color == [0; 4]
+                    }
+                    _ => false,
+                })
+                .count()
+        };
+
+        for bad_width in [f32::MAX, f32::INFINITY, f32::NAN] {
+            let mut tree = Tree::new(MonoShaper::default());
+            let node = tree.sized(40.0, 20.0)?;
+            tree.layout()?;
+            tree.node_mut(node)?.write_paint(|paint| {
+                paint.outline_width = bad_width;
+                paint.outline_color = [255, 0, 0, 255];
+            });
+            assert_eq!(
+                count_outlines(&tree.record()?),
+                0,
+                "width {bad_width:?} should emit no outline command"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn outset_outline_is_not_culled_by_ancestor_clip() -> Result<(), Error> {
+        let mut tree = Tree::new(MonoShaper::default());
+        let root = tree.view()?;
+        let owner = tree.view()?;
+        tree.set_picture_owner(owner, true)?;
+        let viewport = tree.row(0.0)?;
+        tree.set_size(viewport, 100.0, 100.0)?;
+        tree.set_class_str(viewport, "overflow-hidden")?;
+        let spacer = tree.sized(102.0, 20.0)?;
+        let child = tree.sized(20.0, 20.0)?;
+        tree.add_child(root, owner)?;
+        tree.add_child(owner, viewport)?;
+        tree.add_child(viewport, spacer)?;
+        tree.add_child(viewport, child)?;
+        tree.layout()?;
+        tree.node_mut(child)?.write_paint(|paint| {
+            paint.outline_width = 4.0;
+            paint.outline_color = [255, 0, 0, 255];
+        });
+        tree.record_layers()?;
+        let has_outline = tree.layer_tree().pictures.iter().any(|picture| {
+            picture.commands().iter().any(|cmd| {
+                matches!(
+                    cmd,
+                    scene::Command::Rect {
+                        x,
+                        stroke_width,
+                        color,
+                        ..
+                    } if *stroke_width == 4.0 && *color == [0; 4] && (*x - 98.0).abs() < 1e-4
+                )
+            })
+        });
+        assert!(
+            has_outline,
+            "outset outline intersecting clip should not be culled: {:?}",
+            tree.layer_tree().pictures
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retained_paint_slot_radius_change_refreshes_outline_corners() -> Result<(), Error> {
+        let mut tree = Tree::new(MonoShaper::default());
+        let root = tree.view()?;
+        let card = tree.sized(60.0, 30.0)?;
+        tree.add_child(root, card)?;
+        tree.set_class_str(card, "bg-red-500 outline-2 rounded-[4px]")?;
+        tree.layout()?;
+        tree.record_layers()?;
+
+        // Arm the node's PaintSlot on a color mutation, then mutate corner radius.
+        tree.set_class_str(card, "bg-blue-500 outline-2 rounded-[4px]")?;
+        tree.record_layers()?;
+        tree.set_class_str(card, "bg-blue-500 outline-2 rounded-[10px]")?;
+        tree.record_layers()?;
+        tree.assert_full_scene_matches()
+    }
 }

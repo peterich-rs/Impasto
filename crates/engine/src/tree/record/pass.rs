@@ -148,19 +148,59 @@ fn composite_srgb_over(src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
     ]
 }
 
+pub(super) fn outline_bounds(node: &Node, x: f32, y: f32) -> Option<([f32; 4], f32)> {
+    let paint = node.paint.as_deref()?;
+    let width = paint.outline_width;
+    if !width.is_finite()
+        || width <= 0.0
+        || !x.is_finite()
+        || !y.is_finite()
+        || !node.w.is_finite()
+        || !node.h.is_finite()
+        || node.w <= 0.0
+        || node.h <= 0.0
+    {
+        return None;
+    }
+    let delta = width;
+    let bx = x - delta;
+    let by = y - delta;
+    let bw = node.w + 2.0 * delta;
+    let bh = node.h + 2.0 * delta;
+    if !bx.is_finite()
+        || !by.is_finite()
+        || !bw.is_finite()
+        || !bh.is_finite()
+        || !(bx + bw).is_finite()
+        || !(by + bh).is_finite()
+        || bw <= 0.0
+        || bh <= 0.0
+    {
+        return None;
+    }
+    Some(([bx, by, bw, bh], delta))
+}
+
 pub(super) fn emit_outline(commands: &mut Vec<Command>, node: &Node, x: f32, y: f32) {
+    let Some((bounds, delta)) = outline_bounds(node, x, y) else {
+        return;
+    };
     let Some(paint) = node.paint.as_deref() else {
         return;
     };
     let width = paint.outline_width;
-    if width <= 0.0 || node.w <= 0.0 || node.h <= 0.0 {
-        return;
-    }
-    let delta = width;
+    let radius = (node.corner_radius() + delta).max(0.0);
     let corners = node.corners().map(|mut shape| {
-        shape.radii = shape.radii.map(|radius| radius + delta);
+        shape.radii = shape.radii.map(|r| (r + delta).max(0.0));
         shape
     });
+    if !radius.is_finite()
+        || corners
+            .as_ref()
+            .is_some_and(|shape| shape.radii.iter().any(|r| !r.is_finite()))
+    {
+        return;
+    }
     commands.push(
         SceneRectPaint {
             color: [0; 4],
@@ -170,16 +210,7 @@ pub(super) fn emit_outline(commands: &mut Vec<Command>, node: &Node, x: f32, y: 
             shadow: None,
             box_shadows: Arc::from([]),
         }
-        .command(
-            [
-                x - delta,
-                y - delta,
-                node.w + 2.0 * delta,
-                node.h + 2.0 * delta,
-            ],
-            node.corner_radius() + delta,
-            corners,
-        ),
+        .command(bounds, radius, corners),
     );
 }
 

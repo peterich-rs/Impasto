@@ -2,6 +2,7 @@
 """Check that host contracts, runtime boundaries, lint policies, and repo hygiene hold."""
 
 import json
+import os
 import re
 import subprocess
 import tomllib
@@ -209,7 +210,15 @@ def _should_check_markdown(rel_path: str) -> bool:
         return False
     if not rel_path.startswith(".agents/"):
         return True
-    return rel_path.startswith((".agents/skills/verify-", ".agents/skills/poteto-help/"))
+    return rel_path.startswith(
+        (
+            ".agents/skills/verify-",
+            ".agents/skills/poteto-help/",
+            ".agents/skills/rust-best-practice/",
+            ".agents/skills/rust-best-practices/",
+            ".agents/skills/typescript-best-practices/",
+        )
+    )
 
 
 def check_markdown_links(root: Path, tracked_files: list[str]) -> None:
@@ -234,6 +243,83 @@ def check_markdown_links(root: Path, tracked_files: list[str]) -> None:
             resolved = (md_path.parent / target_part).resolve()
             if not resolved.exists():
                 raise SystemExit(f"{rel_str} has broken relative markdown link: {raw}")
+
+
+TLA_CFG_SECTIONS = {
+    "SPECIFICATION",
+    "INIT",
+    "NEXT",
+    "CONSTANT",
+    "CONSTANTS",
+    "INVARIANT",
+    "INVARIANTS",
+    "PROPERTY",
+    "PROPERTIES",
+    "SYMMETRY",
+    "CONSTRAINT",
+    "CONSTRAINTS",
+    "ACTION_CONSTRAINT",
+    "ACTION_CONSTRAINTS",
+    "VIEW",
+    "ALIAS",
+    "CHECK_DEADLOCK",
+}
+
+
+def check_vsync_tla_spec_integrity(root: Path) -> None:
+    """Verify TLA+ config invariants match VsyncOwnership.tla definitions and skill code paths."""
+    spec_dir = root / "tools/vsync-ownership"
+    tla_path = spec_dir / "VsyncOwnership.tla"
+    cfg_path = spec_dir / "VsyncOwnership.cfg"
+    check_sh = spec_dir / "check.sh"
+    for req in (tla_path, cfg_path, check_sh):
+        if not req.exists():
+            raise SystemExit(f"missing vsync TLA+ verification artifact: {req.relative_to(root)}")
+    if not os.access(check_sh, os.X_OK):
+        raise SystemExit(f"{check_sh.relative_to(root)} must be executable")
+
+    tla_text = tla_path.read_text()
+    for required_var in ("schedArmed", "schedPending"):
+        if not re.search(rf"\b{required_var}\b", tla_text):
+            raise SystemExit(
+                f"{tla_path.relative_to(root)} missing required scheduler variable `{required_var}`"
+            )
+
+    declared_checks: list[str] = []
+    mode: str | None = None
+    for raw_line in cfg_path.read_text().splitlines():
+        line = raw_line.split(r"\*", 1)[0].strip()
+        if not line or line.startswith("(*"):
+            continue
+        tokens = line.split()
+        head = tokens[0]
+        if head in TLA_CFG_SECTIONS:
+            if head in ("INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES"):
+                mode = "checks"
+                declared_checks.extend(tokens[1:])
+            else:
+                mode = None
+            continue
+        if mode == "checks":
+            declared_checks.extend(tokens)
+
+    if not declared_checks:
+        raise SystemExit(f"{cfg_path.relative_to(root)} declares no INVARIANT or PROPERTY entries")
+
+    for name in declared_checks:
+        if not re.search(rf"^{re.escape(name)}\s*(?:\([^)]*\))?\s*==", tla_text, re.M):
+            raise SystemExit(
+                f"{cfg_path.relative_to(root)} declares `{name}` which is not defined in {tla_path.relative_to(root)}"
+            )
+
+    skill_path = root / ".agents/skills/verify-vsync-ownership/SKILL.md"
+    if skill_path.exists():
+        for match in re.finditer(r"`(crates/[^`\s]+\.rs)`", skill_path.read_text()):
+            code_rel = match.group(1)
+            if not (root / code_rel).exists():
+                raise SystemExit(
+                    f"{skill_path.relative_to(root)} cites missing covered file: {code_rel}"
+                )
 
 
 def dependencies(package, *features, default_features=False):
@@ -373,6 +459,7 @@ def main():
     )
     check_repo_hygiene(ROOT, tracked_files)
     check_vsync_token_api(ROOT)
+    check_vsync_tla_spec_integrity(ROOT)
     check_markdown_links(ROOT, tracked_files)
 
     print(

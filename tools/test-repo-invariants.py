@@ -142,6 +142,51 @@ class RepoInvariantChecksTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 boundaries.check_markdown_links(root, ["README.md"])
 
+            # Kept coding skills must also pass link checking.
+            skill = root / ".agents/skills/rust-best-practice/SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("[Broken](references/missing.md)\n")
+            with self.assertRaises(SystemExit):
+                boundaries.check_markdown_links(root, [".agents/skills/rust-best-practice/SKILL.md"])
+
+    def test_vsync_tla_spec_integrity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = root / "tools/vsync-ownership"
+            spec.mkdir(parents=True)
+            check_sh = spec / "check.sh"
+            check_sh.write_text("#!/usr/bin/env bash\n")
+            check_sh.chmod(0o755)
+            tla = spec / "VsyncOwnership.tla"
+            cfg = spec / "VsyncOwnership.cfg"
+            tla.write_text("VARIABLES schedArmed, schedPending\nTypeOK == TRUE\nSingleVsyncOwner == TRUE\n")
+            cfg.write_text("SPECIFICATION Spec\nINVARIANTS\n    TypeOK\nINVARIANT SingleVsyncOwner\n")
+            skill = root / ".agents/skills/verify-vsync-ownership/SKILL.md"
+            skill.parent.mkdir(parents=True)
+            covered = root / "crates/embedder/common/src/scheduler.rs"
+            covered.parent.mkdir(parents=True)
+            covered.write_text("// ok\n")
+            skill.write_text("- `crates/embedder/common/src/scheduler.rs`\n")
+
+            boundaries.check_vsync_tla_spec_integrity(root)
+
+            cfg.write_text("SPECIFICATION Spec\nINVARIANTS\n    TypeOK\n    BogusInvariant\n")
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_vsync_tla_spec_integrity(root)
+            self.assertIn("BogusInvariant", str(ctx.exception))
+
+            cfg.write_text("SPECIFICATION Spec\nINVARIANTS\n    TypeOK\n")
+            tla.write_text("VARIABLES schedArmed\nTypeOK == TRUE\n")
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_vsync_tla_spec_integrity(root)
+            self.assertIn("schedPending", str(ctx.exception))
+
+            tla.write_text("VARIABLES schedArmed, schedPending\nTypeOK == TRUE\n")
+            covered.unlink()
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_vsync_tla_spec_integrity(root)
+            self.assertIn("crates/embedder/common/src/scheduler.rs", str(ctx.exception))
+
     def test_commit_message_validation(self):
         commit_msg.validate_commit_message(
             "fix(engine): clamp outline corner radii\n\n- pass.rs: clamp negative offset\n"

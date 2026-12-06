@@ -40,7 +40,7 @@ tools/control-impasto build --app gallery
 tools/control-impasto launch --run-id "$RUN_ID" --app gallery
 ```
 
-`launch` requires an awake, unlocked macOS display (`CGDisplayIsAsleep == 0`, `CGDisplayIsActive == 1`) because `embedder-macos` drives rendering via AppKit `CADisplayLink`, which does not tick while the screen is asleep or locked. `launch` (and `capture`) run a fast CoreGraphics preflight and fail immediately instead of hanging if the display is asleep or inactive. CLI and headless QuickJS journeys (`doctor --cli-only`, `app-scaffold-and-check`, `release-bundle-and-symbolicate`, `impasto test`) run without an awake display.
+`launch` requires an awake, unlocked macOS display (`CGDisplayIsAsleep == 0`, `CGDisplayIsActive == 1`) because `embedder-macos` drives rendering via AppKit `CADisplayLink`, which does not tick while the screen is asleep or locked. `launch` (and `capture`) run a fast CoreGraphics preflight and fail immediately instead of hanging if the display is asleep or inactive. CLI and headless QuickJS journeys (`doctor --cli-only`, `impasto test`) run without an awake display.
 
 `launch` spawns `target/debug/macos` detached in its own session with:
 - `IMPASTO_DEVTOOLS=1`
