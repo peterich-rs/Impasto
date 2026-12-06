@@ -20,7 +20,7 @@ Each invariant states one promise and the user harm prevented when it breaks:
 
 ## Coverage record & sync commit
 
-- **`sync_commit`**: `0837b6c0a56c350957068b6c36166581ac6dc042`
+- **`sync_commit`**: `f2c6b34a3b7b383e468fc7819867575137c8f1d7`
 
 Covered files and symbols:
 
@@ -79,7 +79,7 @@ When TLC fails:
 ## Scope, bounds & exclusions
 
 - **Bounds**: `MaxUiTok = 3` (up to 3 UI tokens), `MaxRasterTok = 3` (up to 3 Raster compositor tokens), and `FramePipeline::MAX_DEPTH = 2` (up to 2 UI frames in flight to Raster).
-- **Baseline status at `0837b6c0a56c350957068b6c36166581ac6dc042`**: Passing (`297,812` states generated, `50,548` distinct states, search depth `36`).
+- **Baseline status at `f2c6b34a3b7b383e468fc7819867575137c8f1d7`**: Passing (`365,980` states generated, `61,600` distinct states, search depth `36`).
 - **Not covered**:
   - Single-threaded `RasterPort::Local` rendering and `FrameScheduler::prepare_next`.
   - Platform-specific Objective-C/Kotlin/Swift display-link internals below the Rust `Vsync` trait (`CADisplayLink`, `Choreographer`, iOS `DisplayLink`).
