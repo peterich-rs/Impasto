@@ -509,6 +509,38 @@ fn apply_classes<'js>(
     Ok(())
 }
 
+fn merge_style_extras<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    node: &Value<'js>,
+    output: &mut StylePatch,
+) -> rquickjs::Result<()> {
+    let [pointer, fit, tint] = [
+        StyleKey::PointerEvents,
+        StyleKey::ObjectFit,
+        StyleKey::TintColor,
+    ]
+    .map(|key| node::rare_prop(host, ctx, node, key.name()).map(|value| (key, value)));
+    let extras = [pointer?, fit?, tint?];
+    node::set_flag(
+        host,
+        node,
+        NodeFlags::HAS_STYLE_EXTRAS,
+        extras.iter().any(|(_, extra)| !extra.is_undefined()),
+    );
+    for (key, extra) in extras {
+        if !extra.is_undefined() {
+            set_style_decl(
+                dom::raw::Context::from_ctx(ctx),
+                output,
+                key,
+                extra.as_raw(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn apply_inline_style<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
@@ -528,29 +560,7 @@ fn apply_inline_style<'js>(
             &mut budget,
         )?;
     }
-    let [pointer, fit, tint] = [
-        StyleKey::PointerEvents,
-        StyleKey::ObjectFit,
-        StyleKey::TintColor,
-    ]
-    .map(|key| node::rare_prop(host, ctx, node, key.name()).map(|value| (key, value)));
-    let extras = [pointer?, fit?, tint?];
-    node::set_flag(
-        host,
-        node,
-        NodeFlags::HAS_STYLE_EXTRAS,
-        extras.iter().any(|(_, extra)| !extra.is_undefined()),
-    );
-    for (key, extra) in extras {
-        if !extra.is_undefined() {
-            set_style_decl(
-                dom::raw::Context::from_ctx(ctx),
-                &mut output,
-                key,
-                extra.as_raw(),
-            )?;
-        }
-    }
+    merge_style_extras(host, ctx, node, &mut output)?;
     host.enqueue(Op::SetInlineStyle {
         id,
         patch: Some(output),
@@ -611,14 +621,14 @@ pub(super) fn set_prop_raw(
     let op = match prop {
         PropId::Style => {
             node::set_style_raw(host, raw, node, value);
+            let mut patch = patch(host, raw, value)?;
             if node::flags_raw(host, node)
                 .is_some_and(|flags| flags.contains(NodeFlags::HAS_STYLE_EXTRAS))
             {
-                raw.local(|ctx| apply_inline_style(host, ctx, &raw.wrap(ctx, node), id))?;
-                refresh_prop_paragraph(host, id, prop);
-                return Ok(());
+                let mut output = patch.unwrap_or_default();
+                raw.local(|ctx| merge_style_extras(host, ctx, &raw.wrap(ctx, node), &mut output))?;
+                patch = Some(output);
             }
-            let patch = patch(host, raw, value)?;
             Op::SetInlineStyle { id, patch }
         }
         PropId::Class => {

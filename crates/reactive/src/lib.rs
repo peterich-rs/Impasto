@@ -1009,33 +1009,40 @@ impl<H: Host> Drop for UpdateRound<H> {
         if self.complete {
             return;
         }
-        let graph = g(self.host);
-        for id in graph.updates.take().into_iter().flatten() {
-            if let Some(node) = graph.nodes.get(id as usize)
-                && !node.disposed
-                && node.state != CLEAN
-            {
-                graph.pending_updates.push((id, node.generation));
+        let notify = {
+            let graph = g(self.host);
+            for id in graph.updates.take().into_iter().flatten() {
+                if let Some(node) = graph.nodes.get(id as usize)
+                    && !node.disposed
+                    && node.state != CLEAN
+                {
+                    graph.pending_updates.push((id, node.generation));
+                }
             }
-        }
-        let mut effects = graph.effects.take().unwrap_or_default();
-        let keep = if self.wait {
-            self.effects_before.min(effects.len())
-        } else {
-            0
+            let mut effects = graph.effects.take().unwrap_or_default();
+            let keep = if self.wait {
+                self.effects_before.min(effects.len())
+            } else {
+                0
+            };
+            for id in effects.drain(keep..) {
+                if let Some(node) = graph.nodes.get(id as usize)
+                    && !node.disposed
+                    && node.state != CLEAN
+                {
+                    graph.pending_effects.push((id, node.generation));
+                }
+            }
+            if self.wait {
+                graph.effects = Some(effects);
+                false
+            } else {
+                graph.reset_runs();
+                graph.take_flush_trigger()
+            }
         };
-        for id in effects.drain(keep..) {
-            if let Some(node) = graph.nodes.get(id as usize)
-                && !node.disposed
-                && node.state != CLEAN
-            {
-                graph.pending_effects.push((id, node.generation));
-            }
-        }
-        if self.wait {
-            graph.effects = Some(effects);
-        } else {
-            graph.reset_runs();
+        if notify {
+            self.host.schedule_flush();
         }
     }
 }

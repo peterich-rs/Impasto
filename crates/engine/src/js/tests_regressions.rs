@@ -2652,3 +2652,37 @@ fn nested_pointer_prop_survives_style_getter() {
     app.test_eval("check()").unwrap();
     assert!(app.take_faults().is_empty());
 }
+
+#[test]
+fn nested_pointer_prop_from_fast_path_survives_style_getter() {
+    let mut app = launch(
+        r#"
+        import { View, mount } from "impasto";
+        import { prop } from "impasto:rt";
+        let taps = 0;
+        const target = <View style={{width: 80, height: 40}} onClick={() => taps++}/>;
+        mount(() => target);
+        globalThis.update = () => {
+            let once = true;
+            prop(target, "style", {
+                get width() {
+                    if (once) { once = false; prop(target, "pointerEvents", "none"); }
+                    return 80;
+                },
+                height: 40,
+            });
+        };
+        globalThis.check = () => {
+            if (taps) throw Error("received " + taps + " click after pointerEvents=none");
+        };
+        "#,
+    );
+    pump_first(&mut app);
+    app.test_eval("update()").unwrap();
+    app.frame(FrameTime::at(16.0));
+    app.pointer(PointerEvent::new(Phase::Down, 5.0, 5.0, 20.0));
+    app.pointer(PointerEvent::new(Phase::Up, 5.0, 5.0, 24.0));
+    app.frame(FrameTime::at(32.0));
+    app.test_eval("check()").unwrap();
+    assert!(app.take_faults().is_empty());
+}

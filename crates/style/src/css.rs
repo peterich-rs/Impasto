@@ -208,25 +208,40 @@ pub(crate) fn with_current_color(s: &str, color: Color) -> String {
     out
 }
 
-/// Parses a CSS color.
-pub(crate) fn color(s: &str) -> Option<Color> {
-    color_with_depth(s, 32)
+#[derive(Clone, Copy)]
+struct ParsedColor {
+    color: Color,
+    oklch_missing_hue: Option<(f32, f32, f32)>,
 }
 
-fn color_with_depth(s: &str, remaining_mixes: u8) -> Option<Color> {
+impl ParsedColor {
+    const fn solid(color: Color) -> Self {
+        Self {
+            color,
+            oklch_missing_hue: None,
+        }
+    }
+}
+
+/// Parses a CSS color.
+pub(crate) fn color(s: &str) -> Option<Color> {
+    color_with_depth(s, 32).map(|parsed| parsed.color)
+}
+
+fn color_with_depth(s: &str, remaining_mixes: u8) -> Option<ParsedColor> {
     let s = s.trim();
     if let Some(hex) = s.strip_prefix('#') {
-        return parse_hex(hex.as_bytes());
+        return parse_hex(hex.as_bytes()).map(ParsedColor::solid);
     }
     if let Some(open) = s.find('(') {
         let name = s[..open].trim().to_ascii_lowercase();
         let args = s[open + 1..].strip_suffix(')')?;
         return match name.as_str() {
-            "rgb" | "rgba" => rgb(args),
-            "hsl" | "hsla" => hsl(args),
+            "rgb" | "rgba" => rgb(args).map(ParsedColor::solid),
+            "hsl" | "hsla" => hsl(args).map(ParsedColor::solid),
             "oklch" => oklab(args, true),
             "oklab" => oklab(args, false),
-            "color-mix" => color_mix(args, remaining_mixes.checked_sub(1)?),
+            "color-mix" => color_mix(args, remaining_mixes.checked_sub(1)?).map(ParsedColor::solid),
             _ => None,
         };
     }
@@ -238,12 +253,12 @@ fn color_with_depth(s: &str, remaining_mixes: u8) -> Option<Color> {
         s
     };
     if name == "transparent" {
-        return Some(Color::TRANSPARENT);
+        return Some(ParsedColor::solid(Color::TRANSPARENT));
     }
     crate::css_named::NAMED
         .binary_search_by(|(n, _)| (*n).cmp(name))
         .ok()
-        .map(|i| Color(crate::css_named::NAMED[i].1))
+        .map(|i| ParsedColor::solid(Color(crate::css_named::NAMED[i].1)))
 }
 
 #[inline]
@@ -287,7 +302,8 @@ fn channels(args: &str) -> Option<([&str; 3], f32)> {
         Some((m, a)) => (m, Some(a.trim())),
         None => (args, None),
     };
-    let parts: Vec<&str> = if main.contains(',') {
+    let legacy = main.contains(',');
+    let parts: Vec<&str> = if legacy {
         main.split(',').map(str::trim).collect()
     } else {
         main.split_whitespace().collect()
@@ -298,6 +314,7 @@ fn channels(args: &str) -> Option<([&str; 3], f32)> {
         _ => return None,
     };
     let alpha = match alpha {
+        Some("none") if !legacy => 0.0,
         Some(a) => amount(a)?.clamp(0.0, 1.0),
         None => 1.0,
     };
@@ -328,7 +345,7 @@ fn hsl(args: &str) -> Option<Color> {
 
 /// `oklch(L C H)` (`polar`) or `oklab(L a b)`, to sRGB with clamped
 /// channels.
-fn oklab(args: &str, polar: bool) -> Option<Color> {
+fn oklab(args: &str, polar: bool) -> Option<ParsedColor> {
     let (c, alpha) = channels(args)?;
     let l = if c[0] == "none" {
         0.0
@@ -337,6 +354,7 @@ fn oklab(args: &str, polar: bool) -> Option<Color> {
     } else {
         number(c[0])?
     };
+    let mut oklch_missing_hue = None;
     let (a, b) = if polar {
         let chroma = if c[1] == "none" {
             0.0
@@ -345,7 +363,11 @@ fn oklab(args: &str, polar: bool) -> Option<Color> {
         } else {
             number(c[1])?
         };
-        let h = if c[2] == "none" {
+        let missing_hue = c[2] == "none";
+        if missing_hue {
+            oklch_missing_hue = Some((l, chroma, alpha));
+        }
+        let h = if missing_hue {
             0.0
         } else {
             angle(c[2]).or_else(|| number(c[2]))?
@@ -364,7 +386,10 @@ fn oklab(args: &str, polar: bool) -> Option<Color> {
         };
         (axis(c[1])?, axis(c[2])?)
     };
-    Some(oklab_to_color(l, a, b, alpha))
+    Some(ParsedColor {
+        color: oklab_to_color(l, a, b, alpha),
+        oklch_missing_hue,
+    })
 }
 
 /// OKLab to sRGB (Björn Ottosson's matrices).
@@ -438,14 +463,18 @@ fn color_mix(args: &str, remaining_mixes: u8) -> Option<Color> {
 /// alpha, channels interpolated with premultiplied alpha, a powerless
 /// hue taking the other color's.
 fn mix_coords(
-    c1: Color,
-    c2: Color,
+    c1: ParsedColor,
+    c2: ParsedColor,
     w1: f32,
     space: MixSpace,
     hue: Option<HueMethod>,
 ) -> ([f32; 3], f32) {
-    let (mut v1, a1, missing1) = to_mix_space(c1, space);
-    let (mut v2, a2, missing2) = to_mix_space(c2, space);
+    let resolve = |parsed: ParsedColor| match (space, parsed.oklch_missing_hue) {
+        (MixSpace::Oklch, Some((l, c, a))) => ([l, c, 0.0], a, true),
+        _ => to_mix_space(parsed.color, space),
+    };
+    let (mut v1, a1, missing1) = resolve(c1);
+    let (mut v2, a2, missing2) = resolve(c2);
     let alpha = a1 * w1 + a2 * (1.0 - w1);
     let hue_index = match space {
         MixSpace::Oklch => Some(2),
@@ -507,7 +536,7 @@ fn mix_method(s: &str) -> Option<(MixSpace, Option<HueMethod>)> {
 
 /// `<color> <percentage>?` in either order; the percentage as a fraction,
 /// only within `0%..=100%`.
-fn mix_color(s: &str, remaining_mixes: u8) -> Option<(Color, Option<f32>)> {
+fn mix_color(s: &str, remaining_mixes: u8) -> Option<(ParsedColor, Option<f32>)> {
     let percent = |w: &str| -> Option<f32> {
         let p = number(w.strip_suffix('%')?)?;
         (0.0..=100.0).contains(&p).then_some(p / 100.0)
@@ -881,7 +910,13 @@ impl Interpolation {
 
     /// `t` of the way from `a` to `b`.
     fn mix(self, a: Color, b: Color, t: f32) -> Color {
-        let (v, alpha) = mix_coords(a, b, 1.0 - t, self.space, self.hue);
+        let (v, alpha) = mix_coords(
+            ParsedColor::solid(a),
+            ParsedColor::solid(b),
+            1.0 - t,
+            self.space,
+            self.hue,
+        );
         from_mix_space(v, alpha, self.space)
     }
 }
@@ -1182,12 +1217,22 @@ fn assign_gradient_edge(
     slot.replace(axis).is_none().then_some(())
 }
 
+fn gradient_offset(s: &str) -> Option<f32> {
+    if let Some(p) = s.trim().strip_suffix('%') {
+        return number(p).map(|p| p / 100.0);
+    }
+    (number(s) == Some(0.0)).then_some(0.0)
+}
+
+/// Gradient center `<position>` as normalized box fractions. Three- and
+/// four-word forms accept percentage offsets and unitless `0` (matching CSS
+/// edge offsets when only normalized box coordinates are representable).
 fn gradient_position(words: &[&str]) -> Option<(f32, f32)> {
     match words {
         [_] | [_, _] => position(words),
         [a, b, c] => {
             let (mut x, mut y) = (None, None);
-            let ((edge1, off1), edge2) = match (amount(b), amount(c)) {
+            let ((edge1, off1), edge2) = match (gradient_offset(b), gradient_offset(c)) {
                 (Some(o1), None) => ((*a, Some(o1)), *c),
                 (None, Some(o2)) => ((*b, Some(o2)), *a),
                 _ => return None,
@@ -1198,8 +1243,8 @@ fn gradient_position(words: &[&str]) -> Option<(f32, f32)> {
         }
         [e1, o1, e2, o2] => {
             let (mut x, mut y) = (None, None);
-            assign_gradient_edge(&mut x, &mut y, e1, Some(amount(o1)?))?;
-            assign_gradient_edge(&mut x, &mut y, e2, Some(amount(o2)?))?;
+            assign_gradient_edge(&mut x, &mut y, e1, Some(gradient_offset(o1)?))?;
+            assign_gradient_edge(&mut x, &mut y, e2, Some(gradient_offset(o2)?))?;
             Some((x?, y?))
         }
         _ => None,
@@ -1573,7 +1618,7 @@ mod tests {
 
     /// Whether two packed colors differ by at most one step per channel:
     /// mixes of polar colors go through 8-bit inputs and `f32` math.
-    fn near(a: Option<Color>, b: Option<Color>) -> bool {
+    pub(super) fn near(a: Option<Color>, b: Option<Color>) -> bool {
         let (Some(Color(a)), Some(Color(b))) = (a, b) else {
             return false;
         };
@@ -1907,9 +1952,14 @@ mod regression_tests {
         for invalid in [
             "radial-gradient(circle at left 25% right, red, blue)",
             "radial-gradient(circle at center 25% top, red, blue)",
+            "radial-gradient(circle at left 10 top 0, red, blue)",
+            "radial-gradient(circle at left 10px top 0, red, blue)",
         ] {
             assert!(gradient(invalid).is_none(), "{invalid}");
         }
+        let left_pct_top_zero =
+            gradient("radial-gradient(circle at left 25% top 0, red, blue)").unwrap();
+        assert_eq!(left_pct_top_zero.kind, expected_pos.kind);
         assert!(gradient("conic-gradient(from 90deg at 20% 40%, red, blue)").is_some());
     }
 
@@ -1929,6 +1979,19 @@ mod regression_tests {
         assert!(color("oklch(50% 0.2 invalid)").is_none());
         assert!(color("oklch(50% 0.2 25deg)").is_some());
         assert_eq!(color("oklch(50% 0 none)"), color("oklch(50% 0 0)"));
+        assert_eq!(
+            color("oklch(50% 0.2 120 / none)"),
+            color("oklch(50% 0.2 120 / 0)")
+        );
+        assert!(color("rgb(255, 0, 0 / none)").is_none());
+        assert!(tests::near(
+            color("color-mix(in oklch, oklch(0.7 0.1 none), oklch(0.7 0.1 120))"),
+            color("oklch(0.7 0.1 120)"),
+        ));
+        assert_ne!(
+            color("color-mix(in oklch, oklch(0.7 0.1 none), oklch(0.7 0.1 120))"),
+            color("color-mix(in oklch, oklch(0.7 0.1 0), oklch(0.7 0.1 120))"),
+        );
         assert!(filters("drop-shadow(inset 1px 2px)").is_none());
         assert!(filters("drop-shadow(1px 2px 3px 0px blue)").is_none());
         assert!(filters("drop-shadow(1px 2px 3px blue)").is_some());

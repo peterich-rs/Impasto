@@ -44,6 +44,7 @@ impl ImpastoError for SocketError {
     }
 }
 
+#[derive(Debug)]
 enum SocketData {
     Text(String),
     Bytes(Bytes),
@@ -73,7 +74,7 @@ impl ImpastoType for SocketData {
     }
 }
 
-#[derive(ImpastoType)]
+#[derive(Debug, ImpastoType)]
 #[impasto(tag = "type")]
 enum NativeWebSocketEvent {
     Open {

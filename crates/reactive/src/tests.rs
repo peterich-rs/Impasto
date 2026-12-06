@@ -1486,7 +1486,9 @@ fn sibling_effect_survives_effect_panic() {
         user_effect(move || observed.set(get(source)));
     });
     set(source, 1);
+    let scheduled_before = graph().data.scheduled;
     assert!(std::panic::catch_unwind(|| flush(Test)).is_err());
+    assert_eq!(graph().data.scheduled, scheduled_before + 1);
     flush(Test);
     assert_eq!(observed.get(), 1);
     set(source, 2);

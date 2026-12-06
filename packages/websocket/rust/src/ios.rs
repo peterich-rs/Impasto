@@ -289,23 +289,42 @@ impl WebSocketTransport for WebSocket {
                 pong_deadline = Some(Instant::now() + heartbeat.timeout());
                 next_ping = None;
             }
-            while pending_sends.len() < MAX_PENDING_SENDS {
-                match commands.try_recv() {
-                    Ok(WebSocketCommand::Send { text, data }) => {
-                        pending_sends.push_back((text, data));
+            let next_send = if !opened {
+                loop {
+                    match commands.try_recv() {
+                        Ok(WebSocketCommand::Send { text, data }) => {
+                            if pending_sends.len() >= MAX_PENDING_SENDS {
+                                return Err("outbound WebSocket buffer is full".into());
+                            }
+                            pending_sends.push_back((text, data));
+                        }
+                        Ok(WebSocketCommand::Close { code, reason }) => {
+                            autoreleasepool(|_| connection.close(code, &reason));
+                            return Ok(());
+                        }
+                        Err(TryRecvError::Disconnected) => return Ok(()),
+                        Err(TryRecvError::Empty) => break,
                     }
-                    Ok(WebSocketCommand::Close { code, reason }) => {
-                        autoreleasepool(|_| connection.close(code, &reason));
-                        return Ok(());
-                    }
-                    Err(TryRecvError::Disconnected) => return Ok(()),
-                    Err(TryRecvError::Empty) => break,
                 }
-            }
-            if opened
-                && sending.is_none()
-                && let Some((text, data)) = pending_sends.pop_front()
-            {
+                None
+            } else if sending.is_none() {
+                if let Some(msg) = pending_sends.pop_front() {
+                    Some(msg)
+                } else {
+                    match commands.try_recv() {
+                        Ok(WebSocketCommand::Send { text, data }) => Some((text, data)),
+                        Ok(WebSocketCommand::Close { code, reason }) => {
+                            autoreleasepool(|_| connection.close(code, &reason));
+                            return Ok(());
+                        }
+                        Err(TryRecvError::Disconnected) => return Ok(()),
+                        Err(TryRecvError::Empty) => None,
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some((text, data)) = next_send {
                 autoreleasepool(|_| connection.send(text, &data, &sender))?;
                 observed = sent.is_some().then_some((text, data));
                 sending = Some(Instant::now());
@@ -527,6 +546,221 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "pre-open close stalled for {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn send_followed_by_close_delivers_message_before_close() -> Result<(), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| error.to_string())?;
+        let address = listener.local_addr().map_err(|error| error.to_string())?;
+        let server = thread::spawn(move || -> Result<(), String> {
+            let started = Instant::now();
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && started.elapsed() < Duration::from_secs(3) =>
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => return Err(error.to_string()),
+                }
+            };
+            stream
+                .set_nonblocking(false)
+                .map_err(|error| error.to_string())?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .map_err(|error| error.to_string())?;
+            let mut socket = tungstenite::accept(stream).map_err(|error| error.to_string())?;
+            let first = socket.read().map_err(|error| error.to_string())?;
+            assert_eq!(first.to_text().map_err(|error| error.to_string())?, "last");
+            let second = socket.read().map_err(|error| error.to_string())?;
+            let tungstenite::Message::Close(Some(frame)) = second else {
+                return Err(format!("expected close frame after send, got {second:?}"));
+            };
+            assert_eq!(u16::from(frame.code), 4001);
+            assert_eq!(frame.reason.as_str(), "bye");
+            Ok(())
+        });
+
+        let (send, commands) = mpsc::channel();
+        let started = Instant::now();
+        let result = WebSocket.run(
+            &format!("ws://{address}"),
+            &[],
+            &WebSocketSettings::default(),
+            commands,
+            &|| started.elapsed() < Duration::from_secs(4),
+            TransportEvents {
+                emit: &mut |event| {
+                    if matches!(event, WebSocketEvent::Open { .. }) {
+                        let sent_msg = send
+                            .send(WebSocketCommand::Send {
+                                text: true,
+                                data: b"last".to_vec(),
+                            })
+                            .is_ok();
+                        let sent_close = send
+                            .send(WebSocketCommand::Close {
+                                code: Some(4001),
+                                reason: "bye".to_owned(),
+                            })
+                            .is_ok();
+                        return sent_msg && sent_close;
+                    }
+                    true
+                },
+                sent: None,
+            },
+        );
+        let server = server
+            .join()
+            .map_err(|_| "WebSocket fixture panicked".to_owned())?;
+        result?;
+        server?;
+        Ok(())
+    }
+
+    #[test]
+    fn pre_open_close_not_blocked_by_64_sends() -> Result<(), String> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let address = listener.local_addr().map_err(|e| e.to_string())?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::clone(&stop);
+        let (send, commands) = mpsc::channel();
+        for _ in 0..MAX_PENDING_SENDS {
+            send.send(WebSocketCommand::Send {
+                text: true,
+                data: b"queued".to_vec(),
+            })
+            .map_err(|e| e.to_string())?;
+        }
+        send.send(WebSocketCommand::Close {
+            code: Some(4003),
+            reason: "after 64".to_owned(),
+        })
+        .map_err(|e| e.to_string())?;
+
+        let server = thread::spawn(move || {
+            let mut held = None;
+            while !stop_server.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        held = Some(stream);
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            while !stop_server.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            drop(held);
+        });
+        let started = Instant::now();
+        let result = WebSocket.run(
+            &format!("ws://{address}"),
+            &[],
+            &WebSocketSettings::default(),
+            commands,
+            &|| started.elapsed() < Duration::from_secs(5),
+            TransportEvents {
+                emit: &mut |_| true,
+                sent: None,
+            },
+        );
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+        result?;
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "pre-open close after 64 sends stalled for {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pre_open_session_close_exits_before_connect_timeout() -> Result<(), String> {
+        use crate::NativeWebSocketEvent;
+        use crate::socket::{READY_CLOSED, SocketSession, SocketSlotTracker};
+        use impasto::CancelToken;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let address = listener.local_addr().map_err(|e| e.to_string())?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::clone(&stop);
+        let tracker = SocketSlotTracker::default();
+        let session = SocketSession::open(
+            format!("ws://{address}"),
+            Vec::new(),
+            WebSocketSettings::default(),
+            &tracker,
+            Some(Arc::new(WebSocket)),
+            None,
+        )?;
+        let session_close = Arc::clone(&session);
+        let server = thread::spawn(move || {
+            let mut held = None;
+            while !stop_server.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        held = Some(stream);
+                        let _ = session_close.close(Some(4002), "cancelled before open".to_owned());
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            while !stop_server.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            drop(held);
+        });
+
+        let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+        let (tx, rx) = mpsc::channel();
+        let started = Instant::now();
+        let stream_res = runtime.block_on(session.start_stream_for_test(tx, CancelToken::new()));
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+        stream_res?;
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "session pre-open close stalled for {elapsed:?}"
+        );
+        assert_eq!(session.ready_state(), READY_CLOSED);
+        let events: Vec<NativeWebSocketEvent> = rx.try_iter().collect();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [NativeWebSocketEvent::Close {
+                    code: 4002,
+                    reason,
+                    clean: false,
+                }] if reason == "cancelled before open"
+            ),
+            "unexpected session close events: {events:?}"
         );
         Ok(())
     }

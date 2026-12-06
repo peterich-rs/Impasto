@@ -145,7 +145,8 @@ pub(crate) fn install_user_timing<'js>(
     for name in ["String", "Number", "TypeError"] {
         intrinsics.set(name, globals.get::<_, Function>(name)?)?;
     }
-    if let Ok(dom_exception) = globals.get::<_, Function>("DOMException") {
+    let dom_exception: Value = globals.get("DOMException")?;
+    if let Some(dom_exception) = dom_exception.into_function() {
         intrinsics.set("DOMException", dom_exception)?;
     }
     let object: Object = globals.get("Object")?;
@@ -356,3 +357,31 @@ declare const performance: {
   clearMeasures(name?: string): void;
 };
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_user_timing_propagates_throwing_dom_exception_getter() {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            ctx.eval::<(), _>(
+                r#"Object.defineProperty(globalThis, "DOMException", {
+                    get() { throw new Error("boom"); }
+                });"#,
+            )
+            .unwrap();
+            let err = install_user_timing(&ctx, || 0.0, None).unwrap_err();
+            assert!(matches!(err, rquickjs::Error::Exception));
+            let caught = ctx.catch();
+            assert!(
+                caught
+                    .into_object()
+                    .and_then(|o| o.get::<_, String>("message").ok())
+                    .is_some_and(|m| m == "boom")
+            );
+        });
+    }
+}
