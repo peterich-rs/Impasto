@@ -1,25 +1,31 @@
 import { computed, signal, effect, cleanup, Canvas, Image, View, type Node } from "impasto";
-import { Column, Pressable, Row } from "../components/ui.tsx";
 import * as core from "@app/devtools-core";
-import { Bar, Divider, Empty, KeyValues, Label, Pane, Readable, Search, Section, Spacer, Tabs, Tool, bytes, ms } from "../components/ui";
+import { Badge, Bar, Divider, Empty, KeyValues, Label, Pane, Readable, Search, Section, Spacer, Tabs, Tool, bytes, ms } from "../components/ui";
 import { SliceTable, TableRow } from "../components/SliceTable";
 import { InteractiveCanvas } from "../charts/InteractiveCanvas";
 import { PageLayout } from "../shell/PageLayout";
 import { useWorkspace } from "../state/workspace";
-import { useTokens } from "../theme/tokens";
+import { canvasPalette, schemeSignal } from "../theme/tokens";
 
 const inspectorTabs = [{ id: "timing", label: "Timing" }, { id: "headers", label: "Headers" },
   { id: "body", label: "Payload" }, { id: "ws", label: "WS frames" }];
 const kinds = [{ id: "", label: "All" }, { id: "http", label: "HTTP" }, { id: "socket", label: "WS" }, { id: "image", label: "Images" }];
 const statusFilters = ["all", "pending", "2xx", "3xx", "4xx", "5xx", "failed", "error"];
-const columnSizes = [48, 38, 0, 62, 48, 52, 54, 72];
+const columnSizes = [54, 42, 0, 64, 52, 56, 58, 76];
 const sortFields = ["status", "", "start", "", "", "size", "time", ""];
 
+function statusTone(value: string) {
+  if (/^[45]|failed/.test(value)) return "danger" as const;
+  if (value.startsWith("2")) return "ok" as const;
+  return "warn" as const;
+}
+
 function Waterfall(props: { segments: readonly number[]; width: number }) {
-  const c = useTokens();
-  return <Canvas style={{ width: props.width, height: 12, flexShrink: 0, backgroundColor: c().elevated, borderRadius: 2 }} draw={(ctx, size) => {
+  const scheme = schemeSignal();
+  return <Canvas class="shrink-0 bg-secondary rounded-sm" style={{ width: props.width, height: 12 }} draw={(ctx, size) => {
+    const palette = canvasPalette(scheme()).buckets;
     for (let i = 0; i < props.segments.length; i += 3) {
-      ctx.fillStyle = c().buckets[props.segments[i + 2]];
+      ctx.fillStyle = palette[props.segments[i + 2]];
       ctx.fillRect(props.segments[i] * size.width, 1, Math.max(1, props.segments[i + 1] * size.width), size.height - 2);
     }
   }} />;
@@ -27,7 +33,6 @@ function Waterfall(props: { segments: readonly number[]; width: number }) {
 
 function NetworkBody(props: { token: string; side: string; state?: string; height?: number }) {
   const ws = useWorkspace();
-  const c = useTokens();
   const body = signal<core.BodySummary | undefined>(undefined);
   const message = signal("");
   const mode = signal("raw");
@@ -67,7 +72,7 @@ function NetworkBody(props: { token: string; side: string; state?: string; heigh
     const path = body()?.imageSource;
     cleanup(() => releaseImage(path));
   });
-  return <Column style={{ flex: 1, minHeight: 0, height: props.height }}>
+  return <View class="flex-col flex-1 min-h-0" style={props.height != null ? { height: props.height } : undefined}>
     <If when={body()} else={<Empty title={message() ? "Body unavailable" : "Loading body"} hint={message() || undefined} />}>
       {value => <If when={value().available} else={<Empty title="Body unavailable"
         hint={value().evicted ? "The target evicted this body before it was retrieved." : "The recording contains no bytes for this body."} />}>
@@ -80,19 +85,18 @@ function NetworkBody(props: { token: string; side: string; state?: string; heigh
             void ws.run(async () => ws.copy(await core.copyBodyText(props.token, props.side)))} />
         </Bar>
         <If when={value().truncated || value().evicted}><Bar>
-          <Label tone={c().warn} lines={2}>{value().evicted ? "Original body evicted · showing retained preview" : "Showing a truncated capture"}</Label>
+          <Label tone="warn" lines={2}>{value().evicted ? "Original body evicted · showing retained preview" : "Showing a truncated capture"}</Label>
         </Bar></If>
         <Divider />
         <If when={mode() === "json"} else={
           <If when={mode() === "image" && value().imageSource} else={<SliceTable reset={`${props.token}|${props.side}|${mode()}`} empty="Empty payload"
             query={(offset, limit) => core.queryBodyRows(props.token, props.side, mode() === "hex" || value().mode === "hex", offset, limit)}
-            render={row => <Row style={{ height: 26, alignItems: "center", paddingLeft: 10 }}>
+            render={row => <View class="flex-row h-[26px] items-center pl-2.5">
               <Readable mono size={11} lines={1}>{row().name}</Readable>
-            </Row>} />
+            </View>} />
           }>
             <Section title="Captured image" detail={`${value().imageWidth} × ${value().imageHeight}`}>
               <Image source={`external:${value().imageSource}`} accessibilityLabel="Captured response"
-
                 style={{ width: "100%", height: 220, objectFit: "contain" }} />
             </Section>
           </If>
@@ -110,7 +114,7 @@ function NetworkBody(props: { token: string; side: string; state?: string; heigh
               });
             }} />
           </Bar>
-          <If when={!formatted()} else={<Pane><View style={{ padding: 9 }}><Readable mono>{preview()}</Readable></View></Pane>}>
+          <If when={!formatted()} else={<Pane><View class="p-2.5"><Readable mono>{preview()}</Readable></View></Pane>}>
             <SliceTable reset={search()} query={(offset, limit) => core.queryJsonRows(props.token, props.side, expanded(), expandAll(), search(), offset, limit)}
               render={row => <TableRow row={row()} expanded={expandAll() !== expanded().includes(Number(row().id))}
                 actions={() => [true, false].map(path => ({ label: path ? "Copy JSON Pointer" : "Copy JSON value", run: () =>
@@ -123,7 +127,7 @@ function NetworkBody(props: { token: string; side: string; state?: string; heigh
         </If>
       </If>}
     </If>
-  </Column>;
+  </View>;
 }
 
 function SocketFrames(props: { token: string }) {
@@ -144,7 +148,7 @@ function SocketFrames(props: { token: string }) {
     return () => { active = false; };
   });
   effect(() => { props.token; selected.set(""); });
-  return <Column style={{ flex: 1, minHeight: 0 }}>
+  return <View class="flex-col flex-1 min-h-0">
     <Section title="Socket traffic"><KeyValues fields={counters()} /></Section>
     <Bar>
       <Tool label={direction() || "Both directions"} onClick={() => direction.set(direction() === "" ? "in" : direction() === "in" ? "out" : "")} />
@@ -159,14 +163,13 @@ function SocketFrames(props: { token: string }) {
     <If when={selected()}>
       <Divider /><Bar><Label mono>{`Frame #${selected()}`}</Label><Spacer />
         <Tool label="Close frame body" icon="close" iconOnly onClick={() => selected.set("")} /></Bar>
-      <View style={{ height: 195, minHeight: 0, flexShrink: 0 }}><NetworkBody token={props.token} side={`ws:${selected()}`} /></View>
+      <View class="h-[195px] min-h-0 shrink-0"><NetworkBody token={props.token} side={`ws:${selected()}`} /></View>
     </If>
-  </Column>;
+  </View>;
 }
 
 export function NetworkPage() {
   const ws = useWorkspace();
-  const c = useTokens();
   const [query, setQuery] = ws.preference("network.query", "");
   const [kind, setKind] = ws.preference("network.kind", "");
   const [status, setStatus] = ws.preference("network.status", "all");
@@ -176,6 +179,7 @@ export function NetworkPage() {
   const resize = (index: number, delta: number, measured: number) => widths.update(old => old.map((value, i) => i === index
     ? Math.max(38, Math.min(600, (value || measured) + delta)) : value));
   const token = signal("");
+  const selectedUrl = signal("");
   const isSocket = signal(false);
   const tab = signal("timing");
   const hop = signal<number | undefined>(undefined);
@@ -190,6 +194,7 @@ export function NetworkPage() {
   });
   function pick(entry: core.NetworkRow) {
     token.set(entry.id);
+    selectedUrl.set(entry.url);
     ws.setCopyScope("network");
     hop.set(undefined);
     side.set("response");
@@ -198,8 +203,10 @@ export function NetworkPage() {
     ws.showInspector(true);
   }
   const details = (section: string) => { ws.network(); return token() ? core.getNetworkDetail(token(), section) : []; };
+  const reqHeaders = computed(() => details("request_headers"));
+  const resHeaders = computed(() => details("response_headers"));
   const url = (request: string) => core.getNetworkDetail(request, "general").find(field => field.name === "url")?.value;
-  ws.bindCopy("network", () => token() ? url(token()) : undefined);
+  ws.bindCopy("network", () => selectedUrl() || (token() ? url(token()) : undefined));
   function requestActions(request: string) {
     return [
       { label: "Copy URL", run: () => void ws.copy(url(request) ?? "") },
@@ -216,8 +223,8 @@ export function NetworkPage() {
   }
   const responseState = computed(() => details("general").find(field => field.name === "state")?.value);
   return <PageLayout title="Network" inspectorTitle="Request inspector" actions={<Label mono subtle>{summary().total} requests · {bytes(summary().bytes)}</Label>}
-    inspector={<If when={token()} else={<Empty title="Select a request" hint="Inspect the connection, redirect hops, redacted headers and captured payload." />}>
-      <Column style={{ flex: 1, minHeight: 0 }}>
+    inspector={() => <If when={token()} else={<Empty title="Select a request" hint="Inspect the connection, redirect hops, redacted headers and captured payload." />}>
+      <View class="flex-col flex-1 min-h-0">
         <Bar><Tabs items={inspectorTabs.filter(item => item.id !== "ws" || isSocket())} selected={tab()} select={tab.set} /></Bar>
         <Divider />
         <If when={tab() === "ws"} else={
@@ -239,19 +246,19 @@ export function NetworkPage() {
               </Section>
               <Divider /><Section title="Connection"><KeyValues fields={details("connection")} /></Section>
             </>}>
-              <Section title="Request headers" fields={details("request_headers")}><KeyValues fields={details("request_headers")} /></Section>
+              <Section title="Request headers" fields={reqHeaders()}><KeyValues fields={reqHeaders()} /></Section>
               <Divider />
-              <Section title="Response headers" fields={details("response_headers")}><KeyValues fields={details("response_headers")} /></Section>
+              <Section title="Response headers" fields={resHeaders()}><KeyValues fields={resHeaders()} /></Section>
             </If>
           </Pane>}>
             <Bar><Tabs items={[{ id: "request", label: "Request" }, { id: "response", label: "Response" }]} selected={side()} select={side.set} /></Bar>
             <NetworkBody token={token()} side={side()} state={responseState()} />
           </If>
         }><SocketFrames token={token()} /></If>
-      </Column>
+      </View>
     </If>}>
     <Bar>
-      <Tool label="Clear" disabled={!ws.live()} onClick={() => { token.set(""); void ws.run(() => core.clearSession("network")); }} />
+      <Tool label="Clear" disabled={!ws.live()} onClick={() => { token.set(""); selectedUrl.set(""); void ws.run(() => core.clearSession("network")); }} />
       <Tool label="Export HAR" onClick={() => void ws.saveFile(core.stageHarExport(Date.now()), "network.har", "har")} />
       <Search value={query()} change={setQuery} placeholder="Filter URL, headers or body" controller={ws.bindSearch} />
       <Tabs items={kinds} selected={kind()} select={setKind} />
@@ -260,42 +267,48 @@ export function NetworkPage() {
       <Label mono size={11} subtle>Mean TTFB {ms(summary().ttfb || null)}</Label>
     </Bar>
     <Divider />
-    <Row style={{ backgroundColor: c().panel, height: 30, paddingLeft: 8, paddingRight: 8, alignItems: "center", gap: 4 }}>
+    <View class="flex-row bg-card h-[30px] px-2 items-center gap-1">
       <Each of={["Status", "Verb", "Name / Path", "Initiator", "Protocol", "Size", "Time", "Waterfall"]}>{(label, index) => {
         let header: Node | null = null;
-        return <Row ref={node => { header = node; }} style={{ ...column(index()), alignItems: "center", justifyContent: "space-between" }}>
+        return <View ref={node => { header = node; }} class="flex-row items-center justify-between" style={column(index())}>
           <If when={sortFields[index()]} else={<Label subtle size={11}>{label()}</Label>}>{field => {
             const active = () => sort().split(":")[0] === field();
-            return <View style={{ flex: 1, minWidth: 0, overflow: "hidden" }}>
+            return <View class="flex-1 min-w-0 overflow-hidden flex-row items-center">
               <Tool style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%", justifyContent: "flex-start" }}
                 label={`${label()}${active() ? sort().endsWith(":asc") ? " ↑" : " ↓" : ""}`}
-                              active={active()} onClick={() => setSort(active() && !sort().endsWith(":asc") ? `${field()}:asc` : field())} />
+                active={active()} onClick={() => setSort(active() && !sort().endsWith(":asc") ? `${field()}:asc` : field())} />
             </View>;
           }}</If>
-            <View accessibilityLabel={`Resize ${label()}`} style={{ height: 24, width: 5, flexShrink: 0, cursor: "col-resize", backgroundColor: c().border }}
-              dragClaim="horizontal" onDragBy={dx => resize(index(), dx, header === null ? 160 : header.rect().width)} />
-        </Row>;
+          <View accessibilityLabel={`Resize ${label()}`} class="h-6 w-[5px] shrink-0 cursor-col-resize bg-border"
+            dragClaim="horizontal" onDragBy={dx => resize(index(), dx, header === null ? 160 : header.rect().width)} />
+        </View>;
       }}</Each>
-    </Row>
+    </View>
     <Divider />
     <SliceTable reset={`${query()}|${kind()}|${status()}|${sort()}`} query={(offset, limit) => {
       ws.network();
       const result = core.queryNetworkSlice(query(), kind(), status(), sort(), offset, limit);
-      queueMicrotask(() => summary.set({ total: result.total, bytes: result.bytes, ttfb: result.meanTtfb }));
+      queueMicrotask(() => {
+        const prev = summary();
+        if (result.total !== prev.total || result.bytes !== prev.bytes || result.meanTtfb !== prev.ttfb) {
+          summary.set({ total: result.total, bytes: result.bytes, ttfb: result.meanTtfb });
+        }
+      });
       return result;
     }} render={entry =>
-      <Pressable onSecondaryClick={() => ws.showMenu(requestActions(entry().id))} role="button" accessibilityLabel={entry().url} onClick={() => pick(entry())}
-        style={{ height: 26, paddingLeft: 8, paddingRight: 8, flexDirection: "row", alignItems: "center", gap: 4,
-          backgroundColor: token() === entry().id ? c().selected : c().canvas, cursor: "pointer" }}>
+      <View role="button" focusable state={{ selected: token() === entry().id }} accessibilityLabel={entry().url}
+        onClick={() => pick(entry())} onSecondaryClick={() => ws.showMenu(requestActions(entry().id))}
+        class="h-[26px] px-2 flex-row items-center gap-1 bg-background hover:bg-accent/50 selected:bg-primary/15 cursor-pointer focus-visible:ring-1 focus-visible:ring-ring">
         <Each of={[
           entry().status, entry().method || "—", entry().url || "—", entry().initiator || "—", entry().protocol ? (entry().reused ? `${entry().protocol} ↻` : entry().protocol) : "—",
           bytes(entry().bytes), ms(entry().elapsedMs),
         ]} key={(_value, index) => index}>{(value, index) => <View style={column(index())}>
-          <Label size={11} mono={index() !== 2} subtle={index() > 2}
-            tone={index() === 0 ? (/^[45]|failed/.test(value()) ? c().danger : value().startsWith("2") ? c().ok : c().warn) : undefined}>{value()}</Label>
+          <If when={index() === 0} else={<Label size={11} mono={index() !== 2} subtle={index() > 2}>{value()}</Label>}>
+            <Badge label={value()} tone={statusTone(value())} mono />
+          </If>
         </View>}</Each>
         <Waterfall width={Math.max(25, widths()[7] - 4)} segments={entry().segments} />
-      </Pressable>
+      </View>
     } />
   </PageLayout>;
 }

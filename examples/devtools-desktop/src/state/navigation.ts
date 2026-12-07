@@ -15,8 +15,16 @@ export const pages: readonly { id: Page; label: string }[] = [
   { id: "network", label: "Network" }, { id: "resources", label: "Resources" },
 ];
 
-export function navigation(apply: (intent: NavigationIntent) => void) {
-  let entries: NavigationIntent[] = [{ kind: "overview" }];
+export function parsePage(value: string | null | undefined): Page | undefined {
+  const normalized = value?.trim().toLowerCase();
+  if (!normalized) return undefined;
+  if (normalized === "frames") return "frame";
+  if (normalized === "views") return "view";
+  return pages.some(page => page.id === normalized) ? normalized as Page : undefined;
+}
+
+export function navigation(apply: (intent: NavigationIntent) => void, initial: NavigationIntent = { kind: "overview" }) {
+  let entries: NavigationIntent[] = [initial];
   let index = 0;
   const position = signal({ index, total: 1 });
   return {

@@ -1,5 +1,4 @@
-import { computed, signal, effect } from "impasto";
-import { Column, Row } from "../components/ui.tsx";
+import { computed, signal, effect, View } from "impasto";
 import { pickFiles } from "@impasto/file-system";
 import * as core from "@app/devtools-core";
 import { Bar, Divider, Empty, KeyValues, Label, Pane, Section, Tabs, Tool, bytes } from "../components/ui";
@@ -24,7 +23,7 @@ export function ResourcesPage() {
   const hit = signal<core.Hit | undefined>(undefined);
   const tooltip = signal("");
   const assets = signal(false);
-  const bundle = computed(() => ws.tick()?.bundleLoaded ?? false);
+  const bundle = ws.bundleLoaded;
   const artifact = ws.artifact;
   const comparison = signal<{ a: string; b: string; rows: core.Row[] } | undefined>(undefined);
   const comparing = signal(false);
@@ -47,16 +46,20 @@ export function ResourcesPage() {
     path.set([]);
     hit.set(undefined);
   });
+  const resourceFields = computed(() => {
+    ws.frame();
+    return core.resourceDetail();
+  });
   return <PageLayout title="Resources & Bundle" actions={<Tool label="Open artifact" icon="open" onClick={() => void ws.openArtifact()} />}
     inspectorTitle={tab() === "bundle" ? "Bundle inspector" : "Resources inspector"}
-    inspector={<If when={tab() === "bundle" && bundle()} else={<Pane>
-      <Section title="Latest frame"><KeyValues fields={(ws.frame(), core.resourceDetail())} empty="Connect to capture resource metrics" /></Section>
+    inspector={() => <If when={tab() === "bundle" && bundle()} else={<Pane>
+      <Section title="Latest frame"><KeyValues fields={resourceFields()} empty="Connect to capture resource metrics" /></Section>
       <If when={artifact()}>{file => <><Divider /><Section title="Loaded artifact" detail={bytes(file().bytes)}>
         <Label lines={3}>{file().name}</Label><Label subtle>{file().kind}</Label>
         <If when={file().packets != null}><Label mono subtle>{file().packets} packets</Label></If>
       </Section></>}</If>
     </Pane>}>
-      <Column style={{ flex: 1, minHeight: 0 }}>
+      <View class="flex-col flex-1 min-h-0">
         <If when={hit()}>{item => <><Section title={item().name} detail={item().detail}>
           <KeyValues fields={item().fields} />
         </Section><Divider /></>}</If>
@@ -67,7 +70,7 @@ export function ResourcesPage() {
           ws.resource(); return core.queryBundleRows(assets(), offset, limit);
         }} render={row => <TableRow row={row()} />}
           empty={assets() ? "No external assets in the report" : "No modules in the report"} />
-      </Column>
+      </View>
     </If>}>
     <Bar><Tabs items={tabs} selected={tab()} select={tab.set} /></Bar>
     <Divider />
@@ -75,11 +78,11 @@ export function ResourcesPage() {
       <If when={tab() === "bundle"} else={<Pane>
         <Section title="Session recording">
           <Label subtle lines={3}>Export the retained telemetry for offline inspection. ZIP can include a staged Perfetto capture.</Label>
-          <Row style={{ gap: 4, flexWrap: "wrap" }}>
-            <Tool label="Export session ZIP" icon="export" disabled={!ws.tick()?.session} onClick={() => void ws.saveSession("zip")} />
-            <Tool label="Export .impasto-session" disabled={!ws.tick()?.session} onClick={() => void ws.saveSession("gzip")} />
+          <View class="flex-row gap-1.5 flex-wrap">
+            <Tool label="Export session ZIP" icon="export" disabled={!ws.session()} onClick={() => void ws.saveSession("zip")} />
+            <Tool label="Export .impasto-session" disabled={!ws.session()} onClick={() => void ws.saveSession("gzip")} />
             <Tool label="Open recording" icon="open" onClick={() => void ws.openArtifact()} />
-          </Row>
+          </View>
         </Section>
         <Divider />
         <Section title="Compare offline sessions">
@@ -111,11 +114,11 @@ export function ResourcesPage() {
               <KeyValues fields={(ws.resource(), core.bundleSummary())} />
               <Tabs items={[{ id: "bytecode", label: "Apportioned bytecode" }, { id: "rendered", label: "Rendered JS" }]}
                 selected={metric()} select={value => { metric.set(value); hit.set(undefined); }} />
-              <Row style={{ gap: 4, flexWrap: "wrap" }}>
+              <View class="flex-row gap-1.5 flex-wrap">
                 <Tool label="All chunks" active={path().length === 0} onClick={() => { path.set([]); hit.set(undefined); }} />
                 <Each of={path()}>{(name, index) => <Tool label={name()} icon="chevron" active={index() === path().length - 1}
                   onClick={() => { path.set(path().slice(0, index() + 1)); hit.set(undefined); }} />}</Each>
-              </Row>
+              </View>
               <InteractiveCanvas label="Squarified bundle treemap" height={380} interactive tip={tooltip()}
                 project={(width, height) => { ws.resource(); return core.projectBundleTreemap(width, height, path(), metric()); }}
                 onHover={point => {

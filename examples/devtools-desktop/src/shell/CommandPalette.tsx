@@ -1,8 +1,6 @@
-import { computed, signal, Scroll } from "impasto";
-import { Column, Pressable, Row } from "../components/ui.tsx";
+import { computed, signal, Scroll, View } from "impasto";
 import * as core from "@app/devtools-core";
 import { useWorkspace } from "../state/workspace";
-import { useTokens } from "../theme/tokens";
 import { Bar, Divider, Empty, Label, Search, Spacer, Tool } from "../components/ui";
 import { pages } from "../state/navigation";
 
@@ -19,7 +17,6 @@ function matches(label: string, query: string) {
 
 export function CommandPalette() {
   const ws = useWorkspace();
-  const c = useTokens();
   const query = signal("");
   const selected = signal(0);
   const commands = computed(() => [
@@ -57,28 +54,26 @@ export function CommandPalette() {
     selected.update(previous => Math.max(0, Math.min(commands().length - 1, previous + delta)));
     return true;
   }
-  return <Column style={{ width: 480, maxHeight: 400, alignSelf: "center", backgroundColor: c().panel, borderWidth: 1,
-    borderColor: c().strong, borderRadius: 8, overflow: "hidden" }}>
+  return <View class="w-[480px] max-h-[400px] self-center bg-popover border border-input rounded-lg overflow-hidden flex-col">
     <Bar>
-      <Search value={query()} change={text => { query.set(text); selected.set(0); }} width={398}
+      <Search flex value={query()} change={text => { query.set(text); selected.set(0); }}
         placeholder="Type a command or target" controller={field => queueMicrotask(() => field.focus())}
         submit={() => execute()} onKeyDown={move} />
-      <Spacer /><Tool label="Close commands" icon="close" iconOnly onClick={() => ws.setCommand(false)} />
+      <Tool label="Close commands" icon="close" iconOnly onClick={() => ws.setCommand(false)} />
     </Bar>
     <Divider />
     <If when={commands().length > 0} else={<Empty title="No matching commands" />}>
       <Scroll style={{ height: Math.min(312, commands().length * 30), minHeight: 0 }}>
         <Each of={commands()}>{(item, index) =>
-          <Pressable role="button" accessibilityLabel={item().label} onClick={() => execute(index())}
+          <View role="button" focusable accessibilityLabel={item().label}
+            state={{ selected: selected() === index() }}
+            onClick={() => execute(index())}
             onHover={() => selected.set(index())}
-            style={{ height: 30, paddingLeft: 12, paddingRight: 12, cursor: "pointer",
-              backgroundColor: selected() === index() ? c().selected : c().panel }}>
-            <Row style={{ flex: 1, alignItems: "center", gap: 8 }}>
-              <Label>{item().label}</Label><Spacer /><Label mono subtle>{item().hint}</Label>
-            </Row>
-          </Pressable>
+            class="h-[30px] px-3 cursor-pointer flex-row items-center gap-2 bg-popover hover:bg-accent/60 selected:bg-primary/15">
+            <Label>{item().label}</Label><Spacer /><Label mono subtle>{item().hint}</Label>
+          </View>
         }</Each>
       </Scroll>
     </If>
-  </Column>;
+  </View>;
 }

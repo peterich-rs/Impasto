@@ -1,21 +1,24 @@
-import { computed, signal, effect, cleanup, untracked, View, type Node } from "impasto";
-import { Column, Pressable, Row } from "../components/ui.tsx";
+import { colorScheme, computed, signal, effect, cleanup, untracked, View, type Node } from "impasto";
 import * as core from "@app/devtools-core";
 import { Bar, Divider, Empty, KeyValues, Label, Pane, Search, Section, Spacer, Tabs, Tool } from "../components/ui";
 import { SourceLink } from "../components/SourceLink";
 import { SliceTable, TableRow } from "../components/SliceTable";
 import { PageLayout } from "../shell/PageLayout";
-
 import { useWorkspace } from "../state/workspace";
-import { useTokens } from "../theme/tokens";
+import { canvasPalette } from "../theme/tokens";
 
 const modes = [{ id: "tree", label: "Tree" }, { id: "leaderboard", label: "Repaint leaderboard" },
   { id: "layout", label: "Layout issues" }, { id: "layers", label: "Layer tree" }];
 const paths = ["", "full_picture_rebuild", "picture_patch", "canvas_redraw", "fast_layer_patch"];
 
+function parseJson<T>(raw: string | undefined | null): T | undefined {
+  if (!raw) return undefined;
+  try { return JSON.parse(raw) as T; }
+  catch { return undefined; }
+}
+
 export function ViewsPage() {
   const ws = useWorkspace();
-  const c = useTokens();
   const mode = signal("tree");
   const layerMode = signal("layers");
   const query = signal("");
@@ -27,7 +30,7 @@ export function ViewsPage() {
   const locate = signal<number | undefined>(undefined);
   const layerFrame = signal<string | undefined>(undefined);
   const overlay = ws.overlay;
-  const deepInspect = computed(() => ws.tick()?.profile === "deep_inspect");
+  const deepInspect = computed(() => ws.profile() === "deep_inspect");
   let hover: ReturnType<typeof setTimeout> | undefined;
   let treePanel: Node | null = null;
 
@@ -88,16 +91,15 @@ export function ViewsPage() {
       : mode() !== "tree" ? core.viewInspectionDetail(mode(), selected())
       : selected() ? core.getViewNodeDetail(selected()) : [];
   });
-  const dimension = (name: string) => Number(detail().find(field => field.name === name)?.value) || 0;
   const model = computed<Record<string, number[]>>(() => {
     ws.repaint();
     if (!selected()) return {};
-    return JSON.parse(core.viewNodeJson(selected(), "box_model") ?? "null") ?? {};
+    return parseJson<Record<string, number[]>>(core.viewNodeJson(selected(), "box_model")) ?? {};
   });
   const origins = computed<Record<string, Record<string, string>>>(() => {
     ws.repaint();
     if (!selected()) return {};
-    return JSON.parse(core.viewNodeJson(selected(), "style_origins") ?? "null") ?? {};
+    return parseJson<Record<string, Record<string, string>>>(core.viewNodeJson(selected(), "style_origins")) ?? {};
   });
   const box = (name: string) => {
     const values = model()[name] as number[] | undefined;
@@ -139,7 +141,7 @@ export function ViewsPage() {
       <Tool label="Layout scan" active={overlay().layoutScan} disabled={!ws.live()} onClick={() => void ws.updateOverlay({ layoutScan: !overlay().layoutScan })} />
       <Tool label="Refresh inspection" icon="refresh" iconOnly disabled={!ws.live()} onClick={() => void ws.run(() => refresh(mode()))} />
     </>}
-    inspector={<Pane>
+    inspector={() => <Pane>
       <If when={mode() === "layers" ? layer() : selected()} else={<Empty title="Select a view" hint="Inspect its layout, repaint history and original source." />}>
         <If when={mode() === "tree" && selected()}>
           <Section title="Scene box">
@@ -151,10 +153,10 @@ export function ViewsPage() {
             <Section title="Winning style declarations">
               <Each of={Object.keys(origins())}>{origin => {
                 const values = () => origins()[origin()] as Record<string, string>;
-                return <Column style={{ gap: 3 }}>
+                return <View class="flex-col gap-1">
                   <Label weight={600}>{origin()}</Label>
                   <KeyValues fields={Object.entries(values()).map(([name, value]) => ({ name, value, depth: 0 }))} />
-                </Column>;
+                </View>;
               }}</Each>
             </Section><Divider />
           </If>
@@ -174,16 +176,16 @@ export function ViewsPage() {
           </If>
         </Section>
         <If when={repaintFrames().length > 0}>
-          <Divider /><Section title="Repainted in frames"><Row style={{ gap: 4, flexWrap: "wrap" }}>
+          <Divider /><Section title="Repainted in frames"><View class="flex-row gap-1 flex-wrap">
             <Each of={repaintFrames()}>{id => <Tool label={`#${id()}`} onClick={() => ws.nav.go({ kind: "frame", frameId: id(), tab: "repaints" })} />}</Each>
-          </Row></Section>
+          </View></Section>
         </If>
       </If>
     </Pane>}>
     <Bar><Tabs items={modes} selected={mode()} select={next => { mode.set(next); locate.set(undefined); }} /></Bar>
     <Divider />
     <If when={mode() === "tree"} else={
-      <If when={mode() === "layers" && ws.live() && ws.tick()?.profile !== "deep_inspect"} else={<>
+      <If when={mode() === "layers" && ws.live() && !deepInspect()} else={<>
         <If when={mode() === "layers"}>
           <Bar><Tabs items={[{ id: "layers", label: "Layers" }, { id: "pictures", label: "Pictures" }]} selected={layerMode()} select={layerMode.set} />
             <Spacer /><Label mono subtle>{layerFrame() ? `Frame #${layerFrame()}` : "Latest retained tree"}</Label></Bar>
@@ -195,7 +197,7 @@ export function ViewsPage() {
           else if (mode() === "layout") {
             ws.nav.go({ kind: "view", mode: "tree", nodeId: row().id, highlight: true });
           } else selectedNode(row().id);
-        }}><If when={row().count}><Label mono size={11} tone={c().warn}>{mode() === "layout" ? `+${row().count.toFixed(1)} px` : row().count}</Label></If></TableRow>} />
+        }}><If when={row().count}><Label mono size={11} tone="warn">{mode() === "layout" ? `+${row().count.toFixed(1)} px` : row().count}</Label></If></TableRow>} />
       </>}>
         <Empty title="Layer tree capture is off" hint="Enable Deep Inspect to retain layer and picture metadata."
           action={<Tool label="Enable Deep Inspect" onClick={() => void ws.run(() => core.setProfile("deep_inspect"))} />} />
@@ -210,30 +212,35 @@ export function ViewsPage() {
         <Tool label={filter() ? filter().replace(/_/g, " ") : "All repaint paths"} onClick={() => setFilter(paths[(paths.indexOf(filter()) + 1) % paths.length])} />
       </Bar>
       <Divider />
-      <View focusable ref={node => { treePanel = node; }} onKey={treeKey} style={{ flex: 1, minHeight: 0 }}>
-      <SliceTable reset={`${query()}|${filter()}`} locate={locate()}
-        empty={ws.live() ? "No views match the current snapshot" : "No view tree in this session"}
-        query={tree}
-        render={row => <TableRow row={row()} selected={selected() === row().id}
-          onClick={() => { selectedNode(row().id); if (treePanel !== null) treePanel.focus(); }}
-          actions={() => [
-            { label: "Copy node ID", run: () => void ws.copy(row().id) },
-            ...[["source", "Component and source path"], ["box_model", "Layout JSON"], ["style_origins", "Styles JSON"]].map(([section, label]) => ({
-              label: `Copy ${label}`, run: () => void ws.copy(core.viewNodeJson(row().id, section) ?? ""),
-            })),
-          ]}
-          onHover={() => {
-            if (!ws.live() || overlay().pickMode) return;
-            if (hover !== undefined) clearTimeout(hover);
-            hover = setTimeout(() => void ws.updateOverlay({ highlightNode: row().id }), 50);
-          }}
-          onLeave={() => { if (hover !== undefined) clearTimeout(hover); }}
-          expanded={expanded().includes(row().id)}
-          onExpand={() => expanded.update(current => current.includes(row().id) ? current.filter(id => id !== row().id) : [...current, row().id])}>
-          <If when={row().meta}><View style={{ width: 65, backgroundColor: c().elevated, padding: 2, borderRadius: 3 }}><Label subtle mono size={9}>{row().meta}</Label></View></If>
-          <If when={row().count}><Label mono subtle size={10}>{row().count}</Label></If>
-        </TableRow>}
-      />
+      <View focusable ref={node => { treePanel = node; }} onKey={treeKey} class="flex-1 min-h-0">
+        <SliceTable reset={`${query()}|${filter()}`} locate={locate()}
+          empty={ws.live() ? "No views match the current snapshot" : "No view tree in this session"}
+          query={tree}
+          render={row => <TableRow row={row()} selected={selected() === row().id}
+            onClick={() => { selectedNode(row().id); if (treePanel !== null) treePanel.focus(); }}
+            actions={() => [
+              { label: "Copy node ID", run: () => void ws.copy(row().id) },
+              ...[["source", "Component and source path"], ["box_model", "Layout JSON"], ["style_origins", "Styles JSON"]].map(([section, label]) => ({
+                label: `Copy ${label}`, run: () => void ws.copy(core.viewNodeJson(row().id, section) ?? ""),
+              })),
+            ]}
+            onHover={() => {
+              if (!ws.live() || overlay().pickMode) return;
+              if (hover !== undefined) clearTimeout(hover);
+              hover = setTimeout(() => void ws.updateOverlay({ highlightNode: row().id }), 50);
+            }}
+            onLeave={() => {
+              if (hover !== undefined) { clearTimeout(hover); hover = undefined; }
+              if (ws.live() && !overlay().pickMode && overlay().highlightNode !== (selected() || null)) {
+                void ws.updateOverlay({ highlightNode: selected() || undefined });
+              }
+            }}
+            expanded={expanded().includes(row().id)}
+            onExpand={() => expanded.update(current => current.includes(row().id) ? current.filter(id => id !== row().id) : [...current, row().id])}>
+            <If when={row().meta}><View class="w-[65px] bg-secondary px-1 py-0.5 rounded-sm"><Label subtle mono size={9}>{row().meta}</Label></View></If>
+            <If when={row().count}><Label mono subtle size={10}>{row().count}</Label></If>
+          </TableRow>}
+        />
       </View>
     </If>
   </PageLayout>;
@@ -242,30 +249,26 @@ export function ViewsPage() {
 const boxLayers = ["margin", "border", "padding", "content"] as const;
 
 function BoxModel(props: { model: Record<string, number[]>; copy: (layer: string) => void }) {
-  const c = useTokens();
-  const hover = signal("");
   function layer(index: number): JSX.Element {
     const name = boxLayers[index];
     const data = () => props.model[name] ?? [];
-    const side = (index: number) => data()[index]?.toFixed(1) ?? "—";
-    const color = () => c().buckets[index + 1];
+    const side = (sideIndex: number) => data()[sideIndex]?.toFixed(1) ?? "—";
+    const color = () => canvasPalette(colorScheme()).buckets[index + 1];
     const title = name.charAt(0).toUpperCase() + name.slice(1);
-    return <Column style={{ minWidth: 0, padding: 3, borderWidth: 1, borderColor: color(), borderRadius: 2,
-      backgroundColor: hover() === name ? c().selected : c().elevated }}>
-      <Pressable accessibilityLabel={`Copy ${name} geometry`} onClick={() => props.copy(name)}
-        onHover={() => hover.set(name)} onLeave={() => hover.set("")}
-        style={{ alignItems: "center", padding: 2, cursor: "pointer" }}>
+    return <View class="flex-col min-w-0 p-1 border rounded-sm bg-secondary" style={{ borderColor: color() }}>
+      <View role="button" focusable accessibilityLabel={`Copy ${name} geometry`} onClick={() => props.copy(name)}
+        class="items-center p-0.5 cursor-pointer hover:bg-accent/60 rounded-sm focus-visible:ring-1 focus-visible:ring-ring">
         <Label mono size={10}>{index === 3 ? `${title} ${side(0)} × ${side(1)}` : `${title} · ${side(0)}`}</Label>
-      </Pressable>
+      </View>
       <If when={index < 3}>
-        <Row style={{ alignItems: "center", justifyContent: "center", gap: 3 }}>
+        <View class="flex-row items-center justify-center gap-1">
           <Label mono size={9}>{side(3)}</Label>
-          <View style={{ flex: 1, minWidth: 0 }}>{layer(index + 1)}</View>
+          <View class="flex-1 min-w-0">{layer(index + 1)}</View>
           <Label mono size={9}>{side(1)}</Label>
-        </Row>
-        <Row style={{ justifyContent: "center", padding: 2 }}><Label mono size={9}>{side(2)}</Label></Row>
+        </View>
+        <View class="flex-row justify-center p-0.5"><Label mono size={9}>{side(2)}</Label></View>
       </If>
-    </Column>;
+    </View>;
   }
   return layer(0);
 }

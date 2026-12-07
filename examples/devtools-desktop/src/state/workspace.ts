@@ -5,7 +5,7 @@ import { setString } from "@impasto/clipboard";
 
 import * as core from "@app/devtools-core";
 import { streamTicks } from "./core";
-import { navigation, type NavigationIntent, type Page } from "./navigation";
+import { navigation, parsePage, type NavigationIntent, type Page } from "./navigation";
 
 export function formatCadence(stats: core.FrameStats | undefined): string {
   if (!stats) return "—";
@@ -37,14 +37,32 @@ export function createWorkspace() {
   const copyTargets = new Map<string, () => string | undefined>();
   let activeCopyScope = "";
   const notice = signal("");
-  const page = signal<Page>("overview");
-  const intent = signal<NavigationIntent>({ kind: "overview" });
+  let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+  function setNotice(text: string) {
+    if (noticeTimer !== undefined) {
+      clearTimeout(noticeTimer);
+      noticeTimer = undefined;
+    }
+    notice.set(text);
+    if (text) {
+      noticeTimer = setTimeout(() => {
+        noticeTimer = undefined;
+        notice.set("");
+      }, 4000);
+    }
+  }
+  cleanup(() => { if (noticeTimer !== undefined) clearTimeout(noticeTimer); });
+  const initialPage = parsePage(core.preferredPage()) ?? "overview";
+  const page = signal<Page>(initialPage);
+  const intent = signal<NavigationIntent>({ kind: initialPage } as NavigationIntent);
   const consoleIntent = signal<Extract<NavigationIntent, { kind: "console" }> | undefined>(undefined);
   const inspector = signal(true);
-  const inspectorWidth = signal(dimension(preferences.inspectorWidth, 339, 235, 630));
+  const inspectorWidth = signal(dimension(preferences.inspectorWidth, 344, 256, 560));
   const drawer = signal(false);
   const frameTab = signal("breakdown");
-  const appearance = preferences.theme ?? core.preferredAppearance();
+  const forcedAppearance = core.preferredAppearance();
+  const appearance = forcedAppearance !== "system" ? forcedAppearance : preferences.theme;
+  const savedThemePreference = preferences.theme;
   const theme = signal<"system" | "dark" | "light">(appearance === "dark" || appearance === "light" ? appearance : "system");
   const editor = signal<"vscode" | "cursor" | "zed">(preferences.editor === "cursor" || preferences.editor === "zed" ? preferences.editor : "vscode");
   const command = signal(false);
@@ -55,20 +73,45 @@ export function createWorkspace() {
   const busy = signal(false);
   const search = signal<FieldController | undefined>(undefined);
   const frameStep = signal(0);
-  const stream = streamTicks(error => notice.set(String(error)));
-  const tick = stream.tick;
-  const state = computed(() => tick()?.state ?? "idle");
+  const stream = streamTicks(error => setNotice(String(error)));
+  const state = stream.state;
   const live = computed(() => state() === "connected");
-  const generation = computed(() => tick()?.generation ?? "");
-  const capture = computed(() => tick()?.activeCapture ?? undefined);
-  const sessions = computed(() => { stream.targetsRev(); return untracked(tick)?.targets ?? []; });
-  const session = computed(() => { stream.sessionRev(); return untracked(tick)?.session; });
-  const capabilities = computed(() => { stream.sessionRev(); return untracked(tick)?.capabilities ?? []; });
+  const generation = stream.generation;
+  const capture = stream.activeCapture;
+  const paused = stream.paused;
+  const profile = stream.profile;
+  const frameCount = stream.frameCount;
+  const logCount = stream.logCount;
+  const errorCount = stream.errorCount;
+  const latestFrame = stream.latestFrame;
+  const latestCapture = stream.latestCapture;
+  const latestErrorSeq = stream.latestErrorSeq;
+  const bundleLoaded = stream.bundleLoaded;
+  const symbolsLoaded = stream.symbolsLoaded;
+  const reconnectAttempt = stream.reconnectAttempt;
+  const reconnectedNewPid = stream.reconnectedNewPid;
+  const tickMessage = stream.tickMessage;
+  const rttMs = stream.rttMs;
+  const jsHeapBytes = stream.jsHeapBytes;
+  const networkCount = stream.networkCount;
+  const activeNetCount = stream.activeNetCount;
+  const hudStats = stream.hudStats;
+  const hudFrameCount = stream.hudFrameCount;
+  const hudLogCount = stream.hudLogCount;
+  const hudLatestFrame = stream.hudLatestFrame;
+  const hudRttMs = stream.hudRttMs;
+  const sessions = computed(() => { stream.targetsRev(); return core.getTargets(); });
+  const session = computed(() => { stream.sessionRev(); return core.getSessionOverview() ?? undefined; });
+  const capabilities = computed(() => { stream.sessionRev(); return core.getCapabilities(); });
   let preferenceTimer: ReturnType<typeof setTimeout> | undefined;
   let previousPreferences = "";
   effect(() => {
+    const chosenTheme = theme();
+    const persistTheme = forcedAppearance !== "system" && chosenTheme === forcedAppearance
+      ? (savedThemePreference ?? "system")
+      : chosenTheme;
     const next = JSON.stringify({ inspectorWidth: inspectorWidth(), consoleHeight: consoleHeight(),
-      theme: theme(), editor: editor(), filters: filters() });
+      theme: persistTheme, editor: editor(), filters: filters() });
     if (preferenceTimer !== undefined) clearTimeout(preferenceTimer);
     if (previousPreferences === next) return;
     previousPreferences = next;
@@ -76,23 +119,23 @@ export function createWorkspace() {
   });
   cleanup(() => { if (preferenceTimer !== undefined) clearTimeout(preferenceTimer); });
 
-  const current = computed(() => tick()?.targetId ?? undefined);
-  const inspectingSelf = computed(() => live() && !!tick()?.inspectingSelf);
+  const current = stream.targetId;
+  const inspectingSelf = computed(() => live() && stream.inspectingSelf());
   const hitchLabel = computed(() => {
-    const stats = tick()?.stats;
+    const stats = hudStats();
     if (!stats?.count) return "—";
     const hitch = stats.hitchMsPerSec;
     return `${hitch < 0.05 ? "0" : hitch.toFixed(1)} ms/s`;
   });
   const hitchTone = computed(() => {
-    const hitch = tick()?.stats.hitchMsPerSec ?? 0;
+    const hitch = hudStats()?.hitchMsPerSec ?? 0;
     return hitch >= 10 ? "danger" : hitch >= 5 ? "warn" : undefined;
   });
-  const cadenceLabel = computed(() => formatCadence(tick()?.stats));
+  const cadenceLabel = computed(() => formatCadence(hudStats()));
 
   async function run<T>(task: () => T | Promise<T>): Promise<T | undefined> {
     try { return await task(); }
-    catch (error) { notice.set(String(error)); }
+    catch (error) { setNotice(String(error)); }
   }
 
   const nav = navigation(next => {
@@ -109,12 +152,12 @@ export function createWorkspace() {
     activeCopyScope = next.kind;
     intent.set(next);
     page.set(next.kind);
-  });
+  }, { kind: initialPage } as NavigationIntent);
 
   async function attach(id: string) {
     if (busy()) return;
     busy.set(true);
-    notice.set("");
+    setNotice("");
     try { await run(() => core.attach(id)); }
     finally { busy.set(false); }
   }
@@ -146,11 +189,10 @@ export function createWorkspace() {
     sampling.set(false);
   });
   effect(() => {
-    const picked = tick()?.pickedNodeId;
-    const seq = tick()?.pickedSeq;
-    if (!picked || !seq || seq === lastPick) return;
-    lastPick = seq;
-    untracked(() => nav.go({ kind: "view", nodeId: picked, mode: "tree" }));
+    const next = stream.picked();
+    if (!next || next.seq === lastPick) return;
+    lastPick = next.seq;
+    untracked(() => nav.go({ kind: "view", nodeId: next.nodeId, mode: "tree" }));
   });
 
   const leases = new Set<string>();
@@ -193,7 +235,7 @@ export function createWorkspace() {
     try { await core.setOverlay(config); }
     catch (error) {
       if (overlayRequest === request) overlay.set(previous);
-      notice.set(String(error));
+      setNotice(String(error));
     }
   }
 
@@ -205,14 +247,14 @@ export function createWorkspace() {
     if (loaded.kind === "Session recording") nav.go({ kind: "overview" });
     if (loaded.kind === "Bundle size report") nav.go({ kind: "resources", subTab: "bundle" });
     if (loaded.kind === "Perfetto trace") nav.go({ kind: "resources", subTab: "archive" });
-    notice.set(`Opened ${loaded.name}`);
+    setNotice(`Opened ${loaded.name}`);
   }
 
   async function save(stage: Promise<string>, name: string, extension: string) {
     const path = await stage;
     try {
       if (await saveFile({ sourcePath: path, scope: "cache", suggestedName: name, allowedExtensions: [extension] })) {
-        notice.set(`Saved ${name}`);
+        setNotice(`Saved ${name}`);
       }
     } finally { await core.removeStaged(path); }
   }
@@ -227,7 +269,7 @@ export function createWorkspace() {
     cleanup(() => { if (copyTargets.get(scope) === target) copyTargets.delete(scope); });
   }
   function copy(text: string, name?: string) {
-    return run(() => { setString(text); notice.set(name ? `Copied ${name}` : "Copied to clipboard"); });
+    return run(() => { setString(text); setNotice(name ? `Copied ${name}` : "Copied to clipboard"); });
   }
   function copySelected() {
     const selected = copyTargets.get(activeCopyScope)?.() ?? copyTargets.get(page())?.();
@@ -244,8 +286,11 @@ export function createWorkspace() {
   }
 
   return {
-    ...stream, tick, live, state, generation, current, sessions, session, capabilities, capture, hitchLabel, hitchTone, cadenceLabel, inspectingSelf,
-    notice, setNotice: notice.set, page, intent, consoleIntent, nav, inspector, showInspector: inspector.set, drawer, showDrawer: drawer.set,
+    ...stream, live, state, generation, current, sessions, session, capabilities, capture, hitchLabel, hitchTone, cadenceLabel, inspectingSelf,
+    paused, profile, frameCount, logCount, errorCount, latestFrame, latestCapture, latestErrorSeq, bundleLoaded, symbolsLoaded,
+    reconnectAttempt, reconnectedNewPid, tickMessage, rttMs, jsHeapBytes, networkCount, activeNetCount,
+    hudStats, hudFrameCount, hudLogCount, hudLatestFrame, hudRttMs, flushHud: stream.flushHud,
+    notice, setNotice, page, intent, consoleIntent, nav, inspector, showInspector: inspector.set, drawer, showDrawer: drawer.set,
     inspectorWidth, setInspectorWidth: inspectorWidth.update, frameTab, setFrameTab: frameTab.set, theme, setTheme: theme.set, editor, setEditor: editor.set, command, setCommand: command.set,
     overlay, updateOverlay, sampling, setSampling: sampling.set, recordDetail, setRecordDetail: recordDetail.set, record,
     busy, attach, artifact, bindSearch: search.set, focusSearch: () => search()?.focus(), frameStep,
@@ -262,7 +307,7 @@ export function createWorkspace() {
     saveFile: (stage: Promise<string>, name: string, extension: string) => run(() => save(stage, name, extension)),
     copy, bindCopy, copySelected, setCopyScope: (scope: string) => { activeCopyScope = scope; },
     preference, consoleHeight, setConsoleHeight: consoleHeight.update, menu, showMenu, dismissMenu,
-    togglePause: () => run(() => core.setPaused(!tick()?.paused)),
+    togglePause: () => run(() => core.setPaused(!paused())),
   };
 }
 

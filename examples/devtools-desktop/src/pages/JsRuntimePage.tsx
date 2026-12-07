@@ -1,5 +1,4 @@
 import { computed, signal, effect, untracked, View } from "impasto";
-import { Column, Row } from "../components/ui.tsx";
 import * as core from "@app/devtools-core";
 import { InteractiveCanvas, type PlotSize } from "../charts/InteractiveCanvas";
 import { zoomWindow, panWindow, type TimeWindow } from "../charts/viewport";
@@ -10,7 +9,6 @@ import { SourceLink } from "../components/SourceLink";
 import { ConsoleDrawer } from "../shell/ConsoleDrawer";
 import { PageLayout } from "../shell/PageLayout";
 import { useWorkspace } from "../state/workspace";
-import { useTokens } from "../theme/tokens";
 
 const tabs = [{ id: "flamegraph", label: "CPU profile" }, { id: "memory", label: "Memory & GC" },
   { id: "resources", label: "Timers & promises" }, { id: "console", label: "Console & errors" }];
@@ -32,7 +30,6 @@ function ProfileTable(props: {
 export function JsRuntimePage() {
   const ws = useWorkspace();
   const gcHistory = computed(() => { ws.runtime(); ws.generation(); return core.queryGcHistory(); });
-  const c = useTokens();
   const tab = signal("flamegraph");
   const mode = signal("flame");
   const [query, setQuery] = ws.preference("runtime.search", "");
@@ -76,7 +73,7 @@ export function JsRuntimePage() {
     heapWindow.set(undefined); memoryA.set([]); memoryB.set([]); snapshots.set([]); hit.set(undefined); resetZoom();
     if (ws.live()) untracked(() => { void ws.run(core.refreshJsRuntime); });
   });
-  const capture = computed(() => ws.tick()?.latestCapture);
+  const capture = ws.latestCapture;
   effect(() => {
     const id = frame();
     const trace = capture();
@@ -155,9 +152,9 @@ export function JsRuntimePage() {
         if (ws.sampling()) void ws.run(() => sampling(true, next)); else interval.set(next);
       }} />
       <Tool label="Run GC" disabled={!ws.live()} onClick={() => void ws.run(async () => { gc.set(await core.runJsGc()); ws.showInspector(true); })} />
-      <Tool label={ws.tick()?.symbolsLoaded ? "Symbols loaded" : "Load symbols"} icon="open" onClick={() => void ws.openArtifact()} />
+      <Tool label={ws.symbolsLoaded() ? "Symbols loaded" : "Load symbols"} icon="open" onClick={() => void ws.openArtifact()} />
     </>}
-    inspector={<Pane>
+    inspector={() => <Pane>
       <If when={hit()}>{selected => <><Section title="Selected function">
         <SourceLink text={selected().name} />
         <Label subtle mono>{selected().detail}</Label>
@@ -181,7 +178,7 @@ export function JsRuntimePage() {
           heapHover.set(time);
           const amounts = core.heapSample(time);
           const total = amounts.reduce((sum, value) => sum + value, 0);
-          heapTip.set(amounts.map((value, index) => `${heap[index][0]} ${bytes(value)} (${(100 * value / Math.max(1, total)).toFixed(1)}%)`).join("\n"));
+          heapTip.set(amounts.map((value, index) => heap[index] ? `${heap[index][0]} ${bytes(value)} (${(100 * value / Math.max(1, total)).toFixed(1)}%)` : "").filter(Boolean).join("\n"));
         }}
         onLeave={() => { heapHover.set(undefined); heapTip.set(""); }} onReset={() => heapWindow.set(undefined)} />
       <Legend entries={heap} />
@@ -196,17 +193,17 @@ export function JsRuntimePage() {
             <Bar><Tool label="Capture A" onClick={() => void ws.run(() => captureMemory(memoryA.set))} />
               <Tool label="Capture B" onClick={() => void ws.run(() => captureMemory(memoryB.set))} /></Bar>
             <If when={memoryA().length || memoryB().length} else={<Label subtle>Capture two samples to compare the seven heap categories.</Label>}>
-              <Each of={heap}>{(item, index) => <Row style={{ justifyContent: "space-between", gap: 8 }}>
+              <Each of={heap}>{(item, index) => <View class="flex-row justify-between gap-2">
                 <Label>{item()[0]}</Label><Label mono>{memoryA().length ? bytes(memoryA()[index()]) : "—"}</Label>
                 <Label mono>{memoryB().length ? bytes(memoryB()[index()]) : "—"}</Label>
                 <Label mono>{memoryA().length && memoryB().length ? `${memoryB()[index()] - memoryA()[index()] >= 0 ? "+" : "−"}${bytes(Math.abs(memoryB()[index()] - memoryA()[index()]))}` : "—"}</Label>
-              </Row>}</Each>
+              </View>}</Each>
             </If>
-            <Each of={snapshots()} key={snapshot => snapshot.id}>{snapshot => <Row style={{ gap: 6, alignItems: "center" }}>
+            <Each of={snapshots()} key={snapshot => snapshot.id}>{snapshot => <View class="flex-row gap-1.5 items-center">
               <Label mono>{`Snapshot #${snapshot().id}`}</Label><Spacer />
               <Tool label="Use as A" active={memoryA() === snapshot().values} onClick={() => memoryA.set(snapshot().values)} />
               <Tool label="Use as B" active={memoryB() === snapshot().values} onClick={() => memoryB.set(snapshot().values)} />
-            </Row>}</Each>
+            </View>}</Each>
           </Section>
           <Divider />
           <Section title="GC history">
@@ -217,15 +214,15 @@ export function JsRuntimePage() {
             </If>
           </Section>
         </Pane>}>
-          <Column style={{ flex: 1, minHeight: 0 }}>
-            <View style={{ height: 145 }}><Pane>
+          <View class="flex-col flex-1 min-h-0">
+            <View class="h-[145px]"><Pane>
               <Section title="Async counters"><KeyValues fields={(ws.resource(), core.jsResourceDetail())} /></Section>
             </Pane></View>
             <Divider />
             <Bar><Label weight={600}>Active timers</Label></Bar>
             <SliceTable query={(offset, limit) => { ws.resource(); return core.queryTimers(offset, limit); }}
               render={row => <TableRow row={row()} />} />
-          </Column>
+          </View>
         </If>
       }><ConsoleDrawer full /></If>
     }>
@@ -273,7 +270,7 @@ export function JsRuntimePage() {
           </If>
         </Pane>
       </If>
-      <View style={{ height: 1, backgroundColor: c().border }} />
+      <Divider />
     </If>
   </PageLayout>;
 }

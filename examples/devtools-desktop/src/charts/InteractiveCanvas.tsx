@@ -1,8 +1,7 @@
-import { pointerPosition, signal, effect, cleanup, untracked, Canvas, View, type CanvasRenderingContext2D, onLayout, type Node } from "impasto";
-import { RepaintBoundary } from "../components/ui.tsx";
+import { pointerPosition, signal, effect, untracked, Canvas, View, type CanvasRenderingContext2D, type Node } from "impasto";
 import type { ProjectedCanvas } from "@app/devtools-core";
 import { Label } from "../components/ui";
-import { useTokens } from "../theme/tokens";
+import { canvasPalette, schemeSignal } from "../theme/tokens";
 
 type Position = { x: number; y: number; width: number; height: number };
 export type PlotSize = Pick<Position, "width" | "height">;
@@ -65,7 +64,7 @@ export function InteractiveCanvas(props: {
   onZoom?: (scale: number, point: Position) => void;
   onViewport?: (start: number, end: number) => void;
   verticalDrag?: boolean;
-  onKey?: (key: string) => void;
+  onKey?: (key: string) => boolean | void;
   onKeyUp?: (key: string) => void;
   onBlur?: () => void;
   onReset?: () => void;
@@ -74,94 +73,133 @@ export function InteractiveCanvas(props: {
   range?: [number, number];
   interactive?: boolean;
 }) {
-  const colors = useTokens();
+  const scheme = schemeSignal();
   const size = signal<PlotSize>({ width: 0, height: 0 });
   const position = signal<Position | undefined>(undefined);
   const dragging = signal(false);
-  let node: Node | null = null;
+  let canvas: Node | null = null;
   let view: Node | null = null;
-  cleanup(onLayout(() => {
-    if (!node) return;
-    const { w, h } = node.rect();
-    const old = size();
-    if (w === old.width && h === old.height) return;
-    const next = { width: w, height: h };
-    size.set(next);
-    props.onSize?.(next);
-  }));
+  let prevMinX = Number.NaN;
+  let prevMaxX = Number.NaN;
   const projected = signal<ProjectedCanvas | undefined>(undefined);
-  // Native plugin calls belong to a reactive effect. The paint callback only
-  // reads the completed projection while the Canvas recorder owns the scene.
   effect(() => {
     const { width, height } = size();
     const nextPlot = width > 0 && height > 0 ? props.project(width, height) : undefined;
     projected.set(nextPlot);
-    if (nextPlot) untracked(() => props.onViewport?.(nextPlot.minX, nextPlot.maxX));
+    if (nextPlot && (nextPlot.minX !== prevMinX || nextPlot.maxX !== prevMaxX)) {
+      prevMinX = nextPlot.minX;
+      prevMaxX = nextPlot.maxX;
+      untracked(() => props.onViewport?.(nextPlot.minX, nextPlot.maxX));
+    }
   });
   const pointer = (scenePoint = pointerPosition()) => {
-    const p = node?.toLocal(scenePoint);
+    const p = canvas?.toLocal(scenePoint);
     if (!p) return;
     return { ...p, ...size() };
   };
-  return <View
-    accessibilityLabel={props.label}
-    focusable={!!props.onKey}
-    style={{ width: "100%", height: props.height, flex: props.height == null ? 1 : "none", minHeight: 0, position: "relative", flexShrink: 0,
-      backgroundColor: colors().canvas, overflow: "hidden",
-      cursor: dragging() ? "grabbing" : props.interactive ? "grab" : "default" }}
-    ref={element => { view = element; }}
-    dragClaim={props.onDrag ? (props.verticalDrag ? "free" : "horizontal") : "none"}
-    onKey={props.onKey}
-    onKeyUp={props.onKeyUp}
-    onText={props.onKey ? text => { if (text.length === 1) props.onKey?.(text); } : undefined}
-    onBlur={props.onBlur}
-    onSecondaryClick={props.onContext ? () => {
-      const scenePoint = pointerPosition();
-      const point = pointer(scenePoint);
-      if (point) props.onContext?.(point, scenePoint);
-    } : undefined}
-    onPress={() => {
-      if (view !== null && props.onKey) view.focus();
-      const point = pointer();
-      if (point) props.onPress?.(point);
-    }}
-    onClick={() => { const p = pointer(); if (p) props.onClick?.(p); }}
-    onHover={() => { const p = pointer(); if (p) { if (props.tip !== undefined) position.set(p); props.onHover?.(p); } }}
-    onLeave={() => { position.set(undefined); props.onLeave?.(); }}
-    onDragBegin={() => dragging.set(true)}
-    onDragBy={(dx, dy) => { const p = pointer(); if (p) props.onDrag?.(p, dx, dy); }}
-    onDragEnd={() => { dragging.set(false); props.onDragEnd?.(); }}
-    onWheel={(dx, dy) => props.onWheel?.(dx, dy, size())}
-    onZoom={(scale, x, y) => {
-      if (!props.onZoom || !Number.isFinite(scale) || scale <= 0) return;
-      const point = node?.toLocal({ x, y }) ?? pointer();
-      if (point) props.onZoom(scale, { ...point, ...size() });
-    }}
-    onDoubleTap={() => props.onReset?.()}>
-    <Canvas
-      ref={element => { node = element; }}
-      deferWhenOffscreen
-      style={{ width: "100%", height: "100%" }}
-      onError={error => {
-        console.error(`${props.label} · ${error.api ?? error.code} · ${error.message}`);
+  return (
+    <View
+      accessibilityLabel={props.label}
+      focusable={!!props.onKey}
+      class="w-full min-h-0 relative shrink-0 bg-background overflow-hidden"
+      classList={{
+        "flex-1": props.height == null,
+        "cursor-grabbing": dragging(),
+        "cursor-grab": !dragging() && !!props.interactive,
       }}
-      draw={ctx => { const plot = projected(); if (plot) paint(ctx, plot, colors().buckets, colors().primary); }}
-    />
-    <If when={props.range}>{range => <RepaintBoundary style={{
-      position: "absolute", top: 0, height: size().height, left: range()[0] * size().width,
-      width: (range()[1] - range()[0]) * size().width, backgroundColor: "#3989e93d",
-    }} />}</If>
-    <If when={props.cursor != null}>
-      <RepaintBoundary style={{ position: "absolute", width: 1, height: size().height, top: 0,
-        left: (props.cursor ?? 0) * size().width, backgroundColor: colors().secondary }} />
-    </If>
-    <If when={props.tip && position()}>
-      <RepaintBoundary style={{ position: "absolute", width: Math.min(300, size().width),
-        left: Math.min((position()?.x ?? 0) + 12, Math.max(0, size().width - 300)),
-        top: Math.min(Math.max(0, (position()?.y ?? 0) + 12), Math.max(0, size().height - 26)),
-        padding: 6, backgroundColor: colors().elevated, borderRadius: 4 }}>
-        <Label size={11} mono lines={8}>{props.tip}</Label>
-      </RepaintBoundary>
-    </If>
-  </View>;
+      style={props.height != null ? { height: props.height } : undefined}
+      ref={element => { view = element; }}
+      onLayout={rect => {
+        const old = size();
+        if (rect.width === old.width && rect.height === old.height) return;
+        const next = { width: rect.width, height: rect.height };
+        size.set(next);
+        props.onSize?.(next);
+      }}
+      dragClaim={props.onDrag ? (props.verticalDrag ? "free" : "horizontal") : "none"}
+      onKey={props.onKey}
+      onKeyUp={props.onKeyUp}
+      onText={props.onKey ? text => { if (text.length === 1) props.onKey?.(text); } : undefined}
+      onBlur={props.onBlur}
+      onSecondaryClick={props.onContext ? () => {
+        const scenePoint = pointerPosition();
+        const point = pointer(scenePoint);
+        if (point) props.onContext?.(point, scenePoint);
+      } : undefined}
+      onPress={() => {
+        if (view !== null && props.onKey) view.focus();
+        const point = pointer();
+        if (point) props.onPress?.(point);
+      }}
+      onClick={() => { const p = pointer(); if (p) props.onClick?.(p); }}
+      onHover={() => {
+        const p = pointer();
+        if (p) {
+          if (props.tip !== undefined) position.set(p);
+          props.onHover?.(p);
+        }
+      }}
+      onLeave={() => { position.set(undefined); props.onLeave?.(); }}
+      onDragBegin={() => dragging.set(true)}
+      onDragBy={(dx, dy) => { const p = pointer(); if (p) props.onDrag?.(p, dx, dy); }}
+      onDragEnd={() => { dragging.set(false); props.onDragEnd?.(); }}
+      onWheel={(dx, dy) => props.onWheel?.(dx, dy, size())}
+      onZoom={(scale, x, y) => {
+        if (!props.onZoom || !Number.isFinite(scale) || scale <= 0) return;
+        const point = canvas?.toLocal({ x, y }) ?? pointer();
+        if (point) props.onZoom(scale, { ...point, ...size() });
+      }}
+      onDoubleTap={() => props.onReset?.()}
+    >
+      <View repaintBoundary class="w-full h-full">
+        <Canvas
+          ref={element => { canvas = element; }}
+          deferWhenOffscreen
+          class="w-full h-full"
+          onError={error => {
+            console.error(`${props.label} · ${error.api ?? error.code} · ${error.message}`);
+          }}
+          draw={ctx => {
+            const plot = projected();
+            if (!plot) return;
+            const pal = canvasPalette(scheme());
+            paint(ctx, plot, pal.buckets, pal.primary);
+          }}
+        />
+      </View>
+      <If when={props.range}>
+        {range => (
+          <View
+            repaintBoundary
+            class="absolute top-0 bg-primary/20"
+            style={{
+              height: size().height,
+              left: range()[0] * size().width,
+              width: (range()[1] - range()[0]) * size().width,
+            }}
+          />
+        )}
+      </If>
+      <If when={props.cursor != null}>
+        <View
+          repaintBoundary
+          class="absolute top-0 w-px bg-muted-foreground"
+          style={{ height: size().height, left: (props.cursor ?? 0) * size().width }}
+        />
+      </If>
+      <If when={props.tip && position()}>
+        <View
+          repaintBoundary
+          class="absolute p-1.5 rounded bg-popover border border-input"
+          style={{
+            width: Math.min(300, size().width),
+            left: Math.min((position()?.x ?? 0) + 12, Math.max(0, size().width - 300)),
+            top: Math.min(Math.max(0, (position()?.y ?? 0) + 12), Math.max(0, size().height - 26)),
+          }}
+        >
+          <Label size={11} mono lines={8}>{props.tip}</Label>
+        </View>
+      </If>
+    </View>
+  );
 }

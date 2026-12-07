@@ -1,17 +1,24 @@
-import { computed, mount, platformSettings } from "impasto";
+import { computed, effect, mount, platformSettings, setColorScheme } from "impasto";
 import { Workbench } from "./shell/Workbench";
 import { createWorkspace, Workspace } from "./state/workspace";
-import { palette, Tokens } from "./theme/tokens";
+import { applyDevtoolsTheme } from "./theme/tokens";
 
 function Desktop() {
+  applyDevtoolsTheme();
   const workspace = createWorkspace();
-  const tokens = computed(() => {
-    const theme = workspace.theme();
-    return palette(theme === "system" ? platformSettings().colorScheme : theme);
+  const resolvedScheme = computed<"dark" | "light">(() => {
+    const preference = workspace.theme();
+    if (preference === "dark" || preference === "light") return preference;
+    return platformSettings().brightness;
   });
-  return <Workspace.Provider value={workspace}>
-    <Tokens.Provider value={tokens}><Workbench /></Tokens.Provider>
-  </Workspace.Provider>;
+  effect(() => {
+    setColorScheme(resolvedScheme());
+  });
+  return (
+    <Workspace.Provider value={workspace}>
+      <Workbench />
+    </Workspace.Provider>
+  );
 }
 
 mount(Desktop);

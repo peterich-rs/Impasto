@@ -1,5 +1,5 @@
 import { Canvas, Path2D, type Path } from "impasto";
-import { useTokens } from "../theme/tokens";
+import { schemeSignal, toneColor, type Tone } from "../theme/tokens";
 
 const paths = {
   overview: "M2 12h5l3-6 4 12 3-6h5",
@@ -28,17 +28,27 @@ const paths = {
 
 export type Glyph = keyof typeof paths;
 const shapes = new Map<Glyph, Path>();
-export function Icon(props: { name: Glyph; size?: number; color?: string }) {
-  const tokens = useTokens();
+
+export function Icon(props: { name: Glyph; size?: number; tone?: Tone; color?: string }) {
+  const scheme = schemeSignal();
   const size = () => props.size ?? 16;
-  return <Canvas style={{ width: size(), height: size(), flexShrink: 0 }} draw={(ctx, dimensions) => {
-    let path = shapes.get(props.name);
-    if (!path) { path = new Path2D(paths[props.name]); shapes.set(props.name, path); }
-    ctx.scale(dimensions.width / 24, dimensions.height / 24);
-    ctx.strokeStyle = props.color ?? tokens().secondary;
-    ctx.lineWidth = 1.65;
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    ctx.stroke(path);
-  }} />;
+  return (
+    <Canvas
+      class="shrink-0"
+      style={{ width: size(), height: size() }}
+      draw={(ctx, dimensions) => {
+        let path = shapes.get(props.name);
+        if (!path) {
+          path = new Path2D(paths[props.name]);
+          shapes.set(props.name, path);
+        }
+        ctx.scale(dimensions.width / 24, dimensions.height / 24);
+        ctx.strokeStyle = props.color ?? toneColor(scheme(), props.tone ?? "muted");
+        ctx.lineWidth = 1.65;
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.stroke(path);
+      }}
+    />
+  );
 }

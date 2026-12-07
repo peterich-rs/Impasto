@@ -1,21 +1,19 @@
-import { computed, signal, View } from "impasto";
-import { Column, Row } from "../components/ui.tsx";
+import { colorScheme, computed, signal, View } from "impasto";
 import { trackReadings, type ProjectedCanvas } from "@app/devtools-core";
 import { InteractiveCanvas } from "./InteractiveCanvas";
 import { Bar, Divider, Label, Spacer, Tool } from "../components/ui";
 import { panWindow, zoomWindow, type TimeWindow } from "./viewport";
-import { useTokens } from "../theme/tokens";
+import { canvasPalette } from "../theme/tokens";
 
 export type Track = { label: string; legend: readonly [string, number][]; unit: string };
 
 export function Legend(props: { entries: readonly [string, number][] }) {
-  const c = useTokens();
-  return <Row style={{ gap: 12, flexWrap: "wrap" }}>
-    <Each of={props.entries}>{(item) => <Row style={{ gap: 5, alignItems: "center" }}>
-      <View style={{ width: 7, height: 7, borderRadius: 1, flexShrink: 0, backgroundColor: c().buckets[item()[1]] }} />
+  return <View class="flex-row gap-3 flex-wrap">
+    <Each of={props.entries}>{(item) => <View class="flex-row gap-1.5 items-center">
+      <View class="w-2 h-2 rounded-sm shrink-0" style={{ backgroundColor: canvasPalette(colorScheme()).buckets[item()[1]] }} />
       <Label size={11} subtle>{item()[0]}</Label>
-    </Row>}</Each>
-  </Row>;
+    </View>}</Each>
+  </View>;
 }
 
 export function Tracks(props: {
@@ -40,7 +38,7 @@ export function Tracks(props: {
   let dragWindow: TimeWindow | undefined;
   const height = () => props.height ?? 63;
   const plots = computed(() => width() && props.project ? props.project(width(), height(), window()) : []);
-  return <Column style={{ width: "100%" }}>
+  return <View class="flex-col w-full">
     <If when={window()}>{range => <Bar><Label mono subtle>{`${(range()[0] / 1000).toFixed(2)} – ${(range()[1] / 1000).toFixed(2)} s`}</Label>
       <Tool label="Fit" onClick={() => zoom.set(undefined)} /></Bar>}</If>
     <Each of={props.tracks}>{(track, index) => {
@@ -56,14 +54,14 @@ export function Tracks(props: {
         const [start, end] = bounds();
         return hover == null || end <= start ? [] : trackReadings(!!props.overview, index(), time(hover), start, end);
       });
-      return <Column style={{ gap: 6, marginBottom: 7 }}>
-        <Row style={{ alignItems: "center", gap: 9 }}>
+      return <View class="flex-col gap-1.5 mb-2">
+        <View class="flex-row items-center gap-2.5">
           <Label weight={600}>{track().label}</Label>
           <Legend entries={track().legend} />
           <Spacer />
           <Label subtle mono size={11}>{plot() ? `${plot()!.maxY.toFixed(1)} ${track().unit}` : "—"}</Label>
-        </Row>
-        <Row style={{ height: 17, minWidth: 0 }}>
+        </View>
+        <View class="flex-row h-[17px] min-w-0">
           <If when={cursor() != null && readings().length}>
             <Label mono subtle size={10}>{[
               `${(time(cursor() ?? 0) / 1000).toFixed(3)} s`,
@@ -71,7 +69,7 @@ export function Tracks(props: {
                 `${track().legend.find(([, color]) => color === value.color)?.[0] ?? "Value"} ${value.value.toFixed(2)} ${track().unit} @ ${(value.atMs / 1000).toFixed(3)} s`),
             ].join("  ·  ")}</Label>
           </If>
-        </Row>
+        </View>
         <InteractiveCanvas label={track().label} height={height()} project={plot}
           onSize={size => { if (index() === 0) width.set(size.width); }}
           cursor={cursor()} range={selection()}
@@ -111,7 +109,7 @@ export function Tracks(props: {
           }}
         />
         <Divider />
-      </Column>;
+      </View>;
     }}</Each>
-  </Column>;
+  </View>;
 }
