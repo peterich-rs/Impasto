@@ -9,23 +9,79 @@ const CAPACITY: usize = 2400;
 pub(crate) const LIVE_WINDOW_MS: f64 = 2_000.;
 const IDLE_AFTER_MS: f64 = 500.;
 
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub(crate) struct Frames(VecDeque<FrameRecord>);
+#[derive(Clone)]
+pub(crate) struct Frames {
+    entries: VecDeque<FrameRecord>,
+    monotonic_at: bool,
+}
+
+impl Default for Frames {
+    fn default() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            monotonic_at: true,
+        }
+    }
+}
+
+impl Serialize for Frames {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.entries.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Frames {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let entries = VecDeque::<FrameRecord>::deserialize(deserializer)?;
+        let monotonic_at = is_monotonic(&entries);
+        Ok(Self {
+            entries,
+            monotonic_at,
+        })
+    }
+}
+
+fn is_monotonic(entries: &VecDeque<FrameRecord>) -> bool {
+    let mut prev = f64::NEG_INFINITY;
+    for frame in entries {
+        if !frame.at_ms.is_finite() || frame.at_ms < prev {
+            return false;
+        }
+        prev = frame.at_ms;
+    }
+    true
+}
 
 impl Frames {
     pub(crate) fn update(&mut self, reset: bool, entries: Vec<FrameRecord>) {
         if reset {
-            self.0.clear();
+            self.entries.clear();
+            self.monotonic_at = true;
         }
         for frame in entries {
-            match self.0.binary_search_by_key(&frame.id, |entry| entry.id) {
-                Ok(index) if self.0[index].revision < frame.revision => self.0[index] = frame,
+            match self.entries.binary_search_by_key(&frame.id, |entry| entry.id) {
+                Ok(index) if self.entries[index].revision < frame.revision => {
+                    if !frame.at_ms.is_finite()
+                        || (index > 0 && frame.at_ms < self.entries[index - 1].at_ms)
+                        || (index + 1 < self.entries.len()
+                            && frame.at_ms > self.entries[index + 1].at_ms)
+                    {
+                        self.monotonic_at = false;
+                    }
+                    self.entries[index] = frame;
+                }
                 Ok(_) => {}
-                Err(0) if self.0.len() >= CAPACITY => {}
+                Err(0) if self.entries.len() >= CAPACITY => {}
                 Err(index) => {
-                    self.0.insert(index, frame);
-                    if self.0.len() > CAPACITY {
-                        self.0.pop_front();
+                    if !frame.at_ms.is_finite()
+                        || (index > 0 && frame.at_ms < self.entries[index - 1].at_ms)
+                        || (index < self.entries.len() && frame.at_ms > self.entries[index].at_ms)
+                    {
+                        self.monotonic_at = false;
+                    }
+                    self.entries.insert(index, frame);
+                    if self.entries.len() > CAPACITY {
+                        self.entries.pop_front();
                     }
                 }
             }
@@ -33,19 +89,94 @@ impl Frames {
     }
 
     pub(crate) fn get(&self, id: u64) -> Option<&FrameRecord> {
-        self.0
+        self.entries
             .binary_search_by_key(&id, |entry| entry.id)
             .ok()
-            .and_then(|index| self.0.get(index))
+            .and_then(|index| self.entries.get(index))
     }
 
     pub(crate) fn entries(&self) -> &VecDeque<FrameRecord> {
-        &self.0
+        &self.entries
     }
 
     pub(crate) fn restore(&mut self) {
-        let entries = std::mem::take(&mut self.0).into();
+        let entries = std::mem::take(&mut self.entries).into();
         self.update(true, entries);
+    }
+
+    pub(crate) fn start_index_since(&self, cutoff: f64) -> Option<usize> {
+        if !self.monotonic_at {
+            return None;
+        }
+        let (first, second) = self.entries.as_slices();
+        let idx = match first.last() {
+            Some(last) if last.at_ms < cutoff => {
+                first.len() + second.partition_point(|frame| frame.at_ms < cutoff)
+            }
+            _ => first.partition_point(|frame| frame.at_ms < cutoff),
+        };
+        Some(idx)
+    }
+
+    pub(crate) fn last_presented_ms(&self) -> Option<f64> {
+        if self.monotonic_at {
+            self.entries
+                .iter()
+                .rev()
+                .find(|frame| frame.presented)
+                .map(|frame| frame.at_ms)
+        } else {
+            self.entries
+                .iter()
+                .filter(|frame| frame.presented)
+                .map(|frame| frame.at_ms)
+                .max_by(f64::total_cmp)
+        }
+    }
+
+    pub(crate) fn earliest_at_ms(&self) -> Option<f64> {
+        if self.monotonic_at {
+            self.entries.front().map(|frame| frame.at_ms)
+        } else {
+            self.entries
+                .iter()
+                .map(|frame| frame.at_ms)
+                .min_by(f64::total_cmp)
+        }
+    }
+
+    pub(crate) fn near_time(&self, time: f64) -> Option<&FrameRecord> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        if !self.monotonic_at || !time.is_finite() {
+            return self.entries.iter().min_by(|left, right| {
+                (left.at_ms - time)
+                    .abs()
+                    .total_cmp(&(right.at_ms - time).abs())
+            });
+        }
+        let (first, second) = self.entries.as_slices();
+        let idx = match first.last() {
+            Some(last) if last.at_ms <= time => {
+                first.len() + second.partition_point(|frame| frame.at_ms <= time)
+            }
+            _ => first.partition_point(|frame| frame.at_ms <= time),
+        };
+        let pick_left = idx.checked_sub(1).and_then(|i| self.entries.get(i));
+        let pick_right = self.entries.get(idx);
+        match (pick_left, pick_right) {
+            (Some(a), Some(b)) => {
+                if (a.at_ms - time).abs() <= (b.at_ms - time).abs() {
+                    Some(a)
+                } else {
+                    Some(b)
+                }
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 }
 
@@ -129,7 +260,7 @@ pub(crate) fn failed_or_skipped(frame: &FrameRecord) -> bool {
     !frame.presented || frame.skip_reason.is_some()
 }
 
-pub(crate) fn dropped_vsyncs(frame: &FrameRecord, fallback_budget: f64) -> u32 {
+fn dropped_with_flags(frame: &FrameRecord, fallback_budget: f64, flags: StageFlags) -> u32 {
     let budget = effective_budget(frame, fallback_budget);
     let stage = stage_duration(frame);
     let stage_dropped = if budget > 0. && stage > budget {
@@ -137,13 +268,11 @@ pub(crate) fn dropped_vsyncs(frame: &FrameRecord, fallback_budget: f64) -> u32 {
     } else {
         0
     };
-    stage_dropped.max(u32::from(
-        failed_or_skipped(frame) || stage_flags(frame, fallback_budget).any(),
-    ))
+    stage_dropped.max(u32::from(failed_or_skipped(frame) || flags.any()))
 }
 
-pub(crate) fn frame_hitch_ms(frame: &FrameRecord, fallback_budget: f64) -> f64 {
-    f64::from(dropped_vsyncs(frame, fallback_budget)) * effective_budget(frame, fallback_budget)
+pub(crate) fn dropped_vsyncs(frame: &FrameRecord, fallback_budget: f64) -> u32 {
+    dropped_with_flags(frame, fallback_budget, stage_flags(frame, fallback_budget))
 }
 
 pub(crate) fn is_idle(now_ms: f64, latest_presented_ms: Option<f64>) -> bool {
@@ -194,14 +323,13 @@ fn summarize<'a>(
         work.push(stage_duration(frame));
         latency.push(frame.e2e_ms);
         let flags = stage_flags(frame, fallback_budget);
+        let dropped = dropped_with_flags(frame, fallback_budget, flags);
         stats.ui_jank_count += u32::from(flags.ui);
         stats.raster_jank_count += u32::from(flags.raster);
         stats.gpu_jank_count += u32::from(flags.gpu);
         stats.jank_count += u32::from(flags.any() || failed_or_skipped(frame));
-        stats.dropped_frames = stats
-            .dropped_frames
-            .saturating_add(dropped_vsyncs(frame, fallback_budget));
-        stats.hitch_ms += frame_hitch_ms(frame, fallback_budget);
+        stats.dropped_frames = stats.dropped_frames.saturating_add(dropped);
+        stats.hitch_ms += f64::from(dropped) * effective_budget(frame, fallback_budget);
         stats.presented_count += u32::from(frame.presented);
         stats.failed_present_count += u32::from(!frame.presented && frame.present_error.is_some());
         stats.wake_count += u32::from(frame.trigger == "wake");

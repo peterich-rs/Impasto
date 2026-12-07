@@ -94,10 +94,62 @@ pub(crate) fn ui_stages(frame: &FrameRecord) -> impl Iterator<Item = (&'static s
 }
 
 pub(crate) fn ui_totals(frame: &FrameRecord) -> [f64; 4] {
-    let mut totals = [0.; 4];
-    for (_, duration, color) in ui_stages(frame) {
-        totals[usize::from(color)] += duration;
+    let scripted_sync = frame
+        .script_sync_layout_ms
+        .clamp(0., frame.script_ms.max(0.));
+    let script = (frame.script_ms - scripted_sync).max(0.);
+    let [dispatch_jobs, timer_jobs, raf_jobs, callback_jobs] = frame
+        .job_checkpoints_ms
+        .unwrap_or([0., 0., 0., frame.microtask_ms]);
+    let mut scripted = [
+        frame.motion_ms,
+        frame.dispatch_ms,
+        dispatch_jobs,
+        frame.io_ms,
+        frame.timer_ms,
+        timer_jobs,
+        frame.raf_ms,
+        raf_jobs,
+        frame.flush_before_callbacks_ms,
+        frame.callback_ms,
+        callback_jobs,
+        (frame.flush_ms - frame.flush_before_callbacks_ms).max(0.),
+        frame.cleanup_ms,
+    ];
+    let known = scripted.iter().map(|ms| ms.max(0.)).sum::<f64>();
+    if known > script {
+        for duration in &mut scripted {
+            *duration *= script / known;
+        }
     }
+    let layout = frame.laywork_ms.max(frame.layout_ms);
+    let post_sync = (frame.sync_layout_ms - frame.input_sync_layout_ms - scripted_sync).max(0.);
+    let mut remaining = frame.ui_ms.max(0.);
+    let mut totals = [0.; 4];
+    let mut push = |cat: usize, raw: f64| {
+        let duration = raw.clamp(0., remaining);
+        remaining = (remaining - duration).max(0.);
+        totals[cat] += duration;
+    };
+    push(0, (frame.gesture_ms - frame.input_sync_layout_ms).max(0.));
+    push(1, frame.input_sync_layout_ms);
+    for duration in scripted {
+        push(0, duration);
+    }
+    push(0, (script - known).max(0.));
+    push(1, scripted_sync);
+    push(1, frame.style_flush_ms);
+    push(1, (layout - frame.sync_layout_work_ms).max(0.));
+    push(0, frame.driver_ms);
+    push(0, (frame.layout_cb_ms - frame.layout_cb_sync_ms).max(0.));
+    push(1, post_sync);
+    push(2, frame.canvas_record_ms);
+    push(2, frame.canvas_prepare_ms);
+    push(2, frame.record_ms);
+    push(2, frame.semantics_ms);
+    push(2, frame.platform_views_ms);
+    push(2, frame.accessibility_ms);
+    push(3, frame.ui_ms);
     totals
 }
 
@@ -140,6 +192,14 @@ fn span_color(span: &Value, lane: usize) -> u16 {
 }
 
 pub(crate) fn bars(frame: &FrameRecord, capture: Option<&Value>) -> Vec<Bar> {
+    bars_with_options(frame, capture, true)
+}
+
+pub(crate) fn bars_with_options(
+    frame: &FrameRecord,
+    capture: Option<&Value>,
+    include_fields: bool,
+) -> Vec<Bar> {
     let mut bars = Vec::new();
     if let Some(spans) = capture
         .and_then(|value| value["spans"].as_array())
@@ -167,7 +227,11 @@ pub(crate) fn bars(frame: &FrameRecord, capture: Option<&Value>) -> Vec<Bar> {
                 start: number(span, "offset_ns") / 1_000_000.,
                 duration: (number(span, "duration_ns") / 1_000_000.).max(0.001),
                 color: span_color(span, lane),
-                fields: span.clone(),
+                fields: if include_fields {
+                    span.clone()
+                } else {
+                    Value::Null
+                },
             });
         }
     } else {
@@ -181,7 +245,11 @@ pub(crate) fn bars(frame: &FrameRecord, capture: Option<&Value>) -> Vec<Bar> {
                     start,
                     duration,
                     color,
-                    fields: json!({"phase": name, "start_ms": start, "end_ms": start + duration, "duration_ms": duration}),
+                    fields: if include_fields {
+                        json!({"phase": name, "start_ms": start, "end_ms": start + duration, "duration_ms": duration})
+                    } else {
+                        Value::Null
+                    },
                 });
             }
             start + f64::max(duration, 0.0)
@@ -229,7 +297,11 @@ pub(crate) fn bars(frame: &FrameRecord, capture: Option<&Value>) -> Vec<Bar> {
                 start: raster,
                 duration: remaining,
                 color: 7,
-                fields: json!({"phase": "Present failed", "duration_ms": remaining, "reason": error}),
+                fields: if include_fields {
+                    json!({"phase": "Present failed", "duration_ms": remaining, "reason": error})
+                } else {
+                    Value::Null
+                },
             });
         } else {
             let label = if remaining == frame.present_ms {
@@ -253,7 +325,11 @@ pub(crate) fn bars(frame: &FrameRecord, capture: Option<&Value>) -> Vec<Bar> {
                 start: pass.start_us / 1000.,
                 duration: pass.duration_us / 1000.,
                 color: 5,
-                fields: serde_json::to_value(pass).unwrap_or_default(),
+                fields: if include_fields {
+                    serde_json::to_value(pass).unwrap_or_default()
+                } else {
+                    Value::Null
+                },
             });
         }
     }
@@ -349,5 +425,61 @@ mod tests {
                 .iter()
                 .any(|bar| bar.label == "Forced sync layout (×2 in frame)" && bar.duration == 6.)
         );
+    }
+
+    #[test]
+    fn ui_totals_matches_ui_stages_across_clamping_and_scaling_cases() {
+        let cases = [
+            FrameRecord::default(),
+            FrameRecord {
+                ui_ms: 0.4,
+                gesture_ms: 0.2,
+                input_sync_layout_ms: 0.1,
+                script_ms: 0.8,
+                motion_ms: 0.5,
+                dispatch_ms: 0.6,
+                flush_ms: 0.3,
+                layout_ms: 0.5,
+                record_ms: 0.4,
+                ..FrameRecord::default()
+            },
+            FrameRecord {
+                ui_ms: 12.5,
+                script_ms: 4.0,
+                script_sync_layout_ms: 1.5,
+                job_checkpoints_ms: Some([0.3, 0.2, 0.4, 0.5]),
+                motion_ms: 1.2,
+                dispatch_ms: 0.9,
+                flush_before_callbacks_ms: 0.6,
+                flush_ms: 1.1,
+                sync_layout_ms: 2.7,
+                sync_layout_work_ms: 1.8,
+                laywork_ms: 3.1,
+                layout_cb_ms: 0.8,
+                layout_cb_sync_ms: 0.2,
+                canvas_record_ms: 0.4,
+                canvas_prepare_ms: 0.3,
+                record_ms: 0.7,
+                semantics_ms: 0.1,
+                platform_views_ms: 0.2,
+                accessibility_ms: 0.1,
+                ..FrameRecord::default()
+            },
+        ];
+        for frame in &cases {
+            let mut expected = [0.; 4];
+            for (_, duration, color) in ui_stages(frame) {
+                expected[usize::from(color)] += duration;
+            }
+            let actual = ui_totals(frame);
+            for i in 0..4 {
+                assert!(
+                    (actual[i] - expected[i]).abs() < 1e-12,
+                    "channel {i}: actual={} expected={}",
+                    actual[i],
+                    expected[i]
+                );
+            }
+        }
     }
 }

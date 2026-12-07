@@ -15,6 +15,7 @@ mod archive;
 mod client;
 mod discovery;
 mod error;
+mod frame_fields;
 mod projection;
 mod store;
 mod types;
@@ -25,6 +26,7 @@ use analyzer::{audits::Finding, flamegraph};
 use archive::{Artifact, ArtifactSummary};
 use client::{Client, Payload};
 use discovery::TargetSummary;
+use frame_fields::FrameSummary;
 use projection::{Hit, ProjectedCanvas, TrackReading, Viewport};
 use store::{
     ConnectionState, Shared, Store, frames,
@@ -352,6 +354,16 @@ impl Desktop {
     }
 }
 
+fn cli_arg(flag: &str) -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == flag {
+            return args.next();
+        }
+    }
+    None
+}
+
 fn parse_id(key: &str) -> Result<u64, DesktopError> {
     key.parse()
         .map_err(|_| DesktopError::new("Invalid record identity"))
@@ -409,13 +421,23 @@ impl Desktop {
     }
 
     pub fn preferred_target() -> Option<String> {
-        let mut args = std::env::args().skip(1);
-        while let Some(arg) = args.next() {
-            if arg == "--attach" {
-                return args.next();
-            }
-        }
-        None
+        cli_arg("--attach")
+    }
+
+    pub fn preferred_page() -> Option<String> {
+        std::env::var("IMPASTO_DEVTOOLS_PAGE").ok()
+    }
+
+    pub fn get_targets(&self) -> Vec<TargetSummary> {
+        self.read().targets.clone()
+    }
+
+    pub fn get_session_overview(&self) -> Option<SessionOverview> {
+        self.read().data.info.as_ref().map(Into::into)
+    }
+
+    pub fn get_capabilities(&self) -> Vec<String> {
+        self.read().capabilities.clone()
     }
 
     pub async fn discover(&self) -> Result<Vec<TargetSummary>, DesktopError> {
@@ -552,6 +574,44 @@ impl Desktop {
             .unwrap_or_default()
     }
 
+    pub fn get_frame_summary(&self, frame_id: String, hide_zero: bool) -> Option<FrameSummary> {
+        let id = frame_id.parse().ok()?;
+        let state = self.read();
+        let budget = state.data.frame_budget();
+        state
+            .data
+            .frame(id)
+            .map(|frame| frame_fields::summarize(frame.as_ref(), budget, hide_zero))
+    }
+
+    pub fn get_frame_group_fields(
+        &self,
+        frame_id: String,
+        group: u32,
+        search: String,
+        hide_zero: bool,
+    ) -> Vec<DetailField> {
+        let Some(id) = frame_id.parse().ok() else {
+            return Vec::new();
+        };
+        self.read()
+            .data
+            .frame(id)
+            .map(|frame| frame_fields::group_fields(frame.as_ref(), group, &search, hide_zero))
+            .unwrap_or_default()
+    }
+
+    pub fn get_frame_js_fields(&self, frame_id: String) -> Vec<DetailField> {
+        let Some(id) = frame_id.parse().ok() else {
+            return Vec::new();
+        };
+        self.read()
+            .data
+            .frame(id)
+            .map(|frame| frame_fields::js_fields(frame.as_ref()))
+            .unwrap_or_default()
+    }
+
     pub fn frame_phase_table(&self, frame: String) -> Vec<DetailField> {
         let Some(id) = frame.parse().ok() else {
             return Vec::new();
@@ -560,7 +620,7 @@ impl Desktop {
         let Some(frame) = state.data.frame(id) else {
             return Vec::new();
         };
-        analyzer::gantt::bars(&frame, None)
+        analyzer::gantt::bars_with_options(&frame, None, false)
             .into_iter()
             .map(|stage| DetailField {
                 name: stage.label,
@@ -698,10 +758,10 @@ impl Desktop {
         }
         for sample in state
             .data
-            .stacks
-            .iter()
-            .rev()
-            .filter(|sample| sample["value"]["frame_id"].as_u64() == Some(frame))
+            .stacks_by_frame
+            .get(&frame)
+            .into_iter()
+            .flat_map(|entries| entries.iter().rev())
             .take(4)
         {
             let raw = string(&sample["value"], "stack");
@@ -724,13 +784,7 @@ impl Desktop {
         self.read()
             .data
             .frames
-            .entries()
-            .iter()
-            .min_by(|left, right| {
-                (left.at_ms - time)
-                    .abs()
-                    .total_cmp(&(right.at_ms - time).abs())
-            })
+            .near_time(time)
             .map(|frame| frame.id.to_string())
     }
 
