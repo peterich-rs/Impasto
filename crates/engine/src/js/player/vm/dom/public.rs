@@ -56,7 +56,12 @@ pub(in crate::js::player::vm) fn populate_public<'js>(
         let function = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
             let host = host_from_ctx(&ctx)?;
             host.with_current(&ctx, || {
-                canvas::check_side_effect(&host, &ctx)?;
+                if !matches!(
+                    name,
+                    "colorScheme" | "windowMetrics" | "platformSettings" | "token"
+                ) {
+                    canvas::check_side_effect(&host, &ctx)?;
+                }
                 call(&host, &ctx, name, &args.0)
             })
         })?;

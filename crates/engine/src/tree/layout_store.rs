@@ -1445,6 +1445,8 @@ fn linear_box(style: &Style) -> bool {
     let zero_or_auto = |length: LengthPercentageAuto| {
         length.is_auto() || length == LengthPercentageAuto::length(0.0)
     };
+    // Taffy 0.16.0 changes automatic minimum sizing and scrollable overflow
+    // propagation/containment when either axis uses Hidden, Clip, or Scroll.
     style.direction == Direction::Ltr
         && style.contain == Contain::NONE
         && style.aspect_ratio.is_none()
@@ -1702,7 +1704,7 @@ where
                 if matches!(space, AvailableSpace::Definite(_)) {
                     return item.basis + margin;
                 }
-                // Preserve Taffy's intrinsic contribution arithmetic even when
+                // Preserve Taffy 0.16.0 intrinsic contribution arithmetic even when
                 // adding and removing the margin changes the last float bit.
                 let inset =
                     flex.axes(item.padding.sum_axes()).0 + flex.axes(item.border.sum_axes()).0;

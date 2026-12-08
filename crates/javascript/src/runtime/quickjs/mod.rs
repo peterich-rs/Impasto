@@ -28,4 +28,4 @@ pub(crate) use vm::{AcquireStop, run_job_batch};
 
 pub use vm::Budget;
 pub(crate) use vm::{Active, Vm};
-pub use vm::{JitEntries, JobStop, JsDiagnostic, Saved, Timer, poll_timer};
+pub use vm::{JobStop, JsDiagnostic, Saved, Timer, poll_timer};

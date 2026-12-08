@@ -53,24 +53,8 @@ pub enum JobStop {
     Failed,
 }
 
-/// Cumulative native execution counts from the attached JIT.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct JitEntries {
-    /// Entries into any native tier.
-    pub native: u64,
-    /// Entries into optimized native code.
-    pub tier2: u64,
-}
-
 /// The QuickJS context and the generic bookkeeping that belongs to it.
 pub struct Vm {
-    #[cfg(all(
-        feature = "jit",
-        target_endian = "little",
-        any(target_os = "macos", target_os = "linux", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    jit: RefCell<Option<rquickjs_jit::Jit>>,
     context: RefCell<Option<Context>>,
     runtime: RefCell<Option<Runtime>>,
     memory_limit: usize,
@@ -97,23 +81,6 @@ pub struct Vm {
 }
 
 impl Vm {
-    pub(crate) fn jit_entries(&self) -> Option<JitEntries> {
-        #[cfg(all(
-            feature = "jit",
-            target_endian = "little",
-            any(target_os = "macos", target_os = "linux", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        if let Some(jit) = self.jit.borrow().as_ref() {
-            let metrics = jit.metrics();
-            return Some(JitEntries {
-                native: metrics.native_entries,
-                tier2: metrics.tier2_entries,
-            });
-        }
-        None
-    }
-
     pub(crate) fn heap_bytes(&self) -> Option<usize> {
         usize::try_from(self.runtime()?.memory_usage().memory_used_size).ok()
     }
@@ -249,14 +216,6 @@ impl Vm {
         let (allocator, exhausted, suppress_exhausted, runtime_raw) =
             HeapAllocator::new(limits.heap_bytes);
         let runtime = Runtime::new_with_alloc(allocator).map_err(|_| "runtime did not start")?;
-        #[cfg(all(
-            feature = "jit",
-            target_endian = "little",
-            any(target_os = "macos", target_os = "linux", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        let jit = rquickjs_jit::Jit::attach(&runtime, rquickjs_jit::JitConfig::default())
-            .map_err(|_| "JavaScript JIT did not attach")?;
         #[cfg(test)]
         let runtime_probe = AcquireProbe::new(0);
         let initial_threshold = initial_gc_threshold(limits.heap_bytes);
@@ -291,13 +250,6 @@ impl Vm {
             "reactive context did not start"
         })?;
         Ok(Self {
-            #[cfg(all(
-                feature = "jit",
-                target_endian = "little",
-                any(target_os = "macos", target_os = "linux", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
-            jit: RefCell::new(Some(jit)),
             context: RefCell::new(Some(context)),
             runtime: RefCell::new(Some(runtime)),
             memory_limit: limits.heap_bytes,
@@ -526,13 +478,6 @@ impl Vm {
         self.rejections.borrow_mut().clear();
         let sampler = self.sampler.borrow_mut().take();
         drop(sampler);
-        #[cfg(all(
-            feature = "jit",
-            target_endian = "little",
-            any(target_os = "macos", target_os = "linux", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        drop(self.jit.borrow_mut().take());
         let context = self.context.borrow_mut().take();
         drop(context);
         #[cfg(test)]

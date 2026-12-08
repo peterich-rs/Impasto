@@ -1038,12 +1038,52 @@ fn bench_layout_core() {
         }
     }
 
+    let mut wrap_overflow_samples = Vec::with_capacity(rounds);
+    for round in 0..rounds {
+        let mut tree = Tree::new(MonoShaper::default());
+        tree.set_viewport(0.0, 0.0, 1280.0, 800.0)
+            .expect("viewport");
+        let grid = tree.row(8.0).expect("grid");
+        tree.set_class_str(grid, "flex-row flex-wrap gap-2 p-2")
+            .expect("grid class");
+        let mut last_card = grid;
+        for index in 0..200 {
+            let card = tree.column(4.0).expect("card");
+            tree.set_class_str(card, "w-[240px] px-3 py-2 overflow-hidden bg-[#1e293b]")
+                .expect("card class");
+            let title = tree
+                .text(format!("Card #{index} · r{round}"), 14.0, [255, 255, 255, 255])
+                .expect("title");
+            let sub = tree
+                .text(
+                    format!("Fallback taffy grid overflow metrics item={}", index % 11),
+                    12.0,
+                    [160, 174, 192, 255],
+                )
+                .expect("sub");
+            tree.add_child(card, title).expect("title child");
+            tree.add_child(card, sub).expect("sub child");
+            tree.add_child(grid, card).expect("card child");
+            last_card = card;
+        }
+        let started = Instant::now();
+        tree.flush_styles().expect("flush");
+        tree.layout().expect("layout");
+        let elapsed = started.elapsed();
+        let rect = tree.rect(last_card).expect("last card rect");
+        assert!(rect.w > 0.0 && rect.y > 0.0);
+        if round > 0 {
+            wrap_overflow_samples.push(elapsed);
+        }
+    }
+
     for (label, mut samples) in [
         ("build_1000_flex", build_samples),
         ("layout_cold_1000_flex", cold_layout_samples),
         ("layout_incr_1node_1000", incr_1node_samples),
         ("layout_incr_resize_1node_1000", incr_resize_1node_samples),
         ("layout_incr_200_styles", incr_200_styles_samples),
+        ("layout_wrap_overflow_hidden_200", wrap_overflow_samples),
     ] {
         samples.sort_unstable();
         let min_ns = samples[0].as_nanos();

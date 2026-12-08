@@ -494,9 +494,10 @@ fn apply_classes<'js>(
     let mut class = Option::<String>::from_js(ctx, class_val)?.unwrap_or_default();
     let list_val = node::class_list_value(host, ctx, node);
     if let Some(flags) = Option::<Object>::from_js(ctx, list_val)? {
-        for entry in flags.props::<String, Coerced<bool>>() {
+        for entry in flags.props::<rquickjs::Atom<'js>, Coerced<bool>>() {
             let (name, enabled) = entry?;
             if enabled.0 {
+                let name = name.to_string()?;
                 class.push(' ');
                 class.push_str(&name);
             }

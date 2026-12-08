@@ -1908,6 +1908,47 @@ fn canvas_reads_signals_during_post_layout_paint() {
 }
 
 #[test]
+fn canvas_reads_color_scheme_and_token_signals_during_paint() {
+    let source = tsx(r##"
+        import { Canvas, Path2D, colorScheme, mount, setColorScheme, setTheme, token } from "impasto";
+        setTheme({ accent: { light: "#112233", dark: "#445566" } });
+        const accent = token("accent");
+        const path = new Path2D("M0 0H5V5H0Z");
+        const seen = [];
+        let blockedWrite = false;
+        mount(() => <Canvas style={{ width: 64, height: 40 }} draw={(ctx) => {
+            seen.push(`${colorScheme()}:${accent()}`);
+            try {
+                setColorScheme("light");
+            } catch (_) {
+                blockedWrite = true;
+            }
+            ctx.fill(path);
+        }}/>);
+        globalThis.setDark = () => setColorScheme("dark");
+        globalThis.inspectState = () => ({ seen, blockedWrite });
+    "##);
+    let mut app = super::JsSession::open(
+        &source,
+        "canvas-theme.js",
+        crate::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount Canvas");
+    app.metrics(&metrics());
+    let _ = pump_first(&mut app);
+    app.test_eval(
+        "(() => { const st = inspectState(); if (st.seen.length !== 1 || !st.seen[0].startsWith('light:#112233') || !st.blockedWrite) throw Error(JSON.stringify(st)); setDark(); })()",
+    )
+    .expect("initial canvas scheme + blocked mutation check");
+    let _ = app.frame(session::FrameTime::at(16.0));
+    app.test_eval(
+        "(() => { const st = inspectState(); if (st.seen.length !== 2 || !st.seen[1].startsWith('dark:#445566')) throw Error(JSON.stringify(st)); })()",
+    )
+    .expect("canvas repainted after setColorScheme");
+}
+
+#[test]
 fn one_selection_scope_copies_text_from_multiple_nodes() {
     let source = tsx(r#"
         import { View, Text, signal, mount } from "impasto";

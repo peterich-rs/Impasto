@@ -158,6 +158,44 @@ fn bench_parley_measure() {
         }
     }
 
+    let mut monospace_samples = Vec::with_capacity(rounds);
+    #[cfg(target_os = "macos")]
+    let mono_bytes = std::fs::read("/System/Library/Fonts/SFNSMono.ttf").ok();
+    #[cfg(not(target_os = "macos"))]
+    let mono_bytes: Option<Vec<u8>> = None;
+    let style_mono = Arc::new(TextStyle {
+        family: Some("Monospace".to_owned()),
+        ..TextStyle::default()
+    });
+    for round in 0..rounds {
+        let mut shaper = parley_with_roboto(FontLibrary::new());
+        let mono_font = mono_bytes.as_deref().unwrap_or(ROBOTO);
+        assert!(shaper.register("Monospace", mono_font));
+        let keys: Vec<_> = (0..100)
+            .map(|i| {
+                metrics_key(
+                    Arc::from(format!("0x{i:04x} frame_ms={:.2} status=ok", i as f32 * 0.25)),
+                    Arc::clone(&style_mono),
+                    &[],
+                    12.0,
+                    SINGLE_LINE_MAX,
+                )
+            })
+            .collect();
+        let started = Instant::now();
+        let mut width_sum = 0.0_f32;
+        for key in &keys {
+            let m = shaper.metrics(key);
+            width_sum += m.size.width;
+        }
+        let elapsed = started.elapsed();
+        assert!(width_sum > 1000.0);
+        black_box(width_sum);
+        if round > 0 {
+            monospace_samples.push(elapsed);
+        }
+    }
+
     let mut tree_parley_samples = Vec::with_capacity(rounds);
     for round in 0..rounds {
         let shaper = parley_with_roboto(FontLibrary::new());
@@ -198,6 +236,7 @@ fn bench_parley_measure() {
         ("ascii_ticker_1000", ascii_ticker_samples),
         ("wrapped_ellipsis_50", wrapped_ellipsis_samples),
         ("complex_cjk_50", complex_cjk_samples),
+        ("monospace_labels_100", monospace_samples),
         ("tree_text_layout_200_parley", tree_parley_samples),
     ] {
         let (min_ns, med_ns, max_ns) = summarize(&mut samples);

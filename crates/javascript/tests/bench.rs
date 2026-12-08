@@ -247,11 +247,5 @@ fn bench_js_compute() {
         }
     }
 
-    if let Some(entries) = runtime.extension().jit_entries() {
-        println!(
-            "JIT entries: {} native, {} tier 2",
-            entries.native, entries.tier2
-        );
-    }
     runtime.shutdown();
 }
