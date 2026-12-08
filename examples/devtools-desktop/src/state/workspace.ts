@@ -311,7 +311,8 @@ export function createWorkspace() {
   };
 }
 
-export const Workspace = context<ReturnType<typeof createWorkspace>>();
+export type WorkspaceState = ReturnType<typeof createWorkspace>;
+export const Workspace = context<WorkspaceState>();
 export function useWorkspace() {
   const state = Workspace();
   if (!state) throw new Error("DevTools workspace is missing");

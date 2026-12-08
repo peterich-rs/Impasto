@@ -61,9 +61,10 @@ pub(crate) struct Recording {
     pub runtime: VecDeque<Value>,
     pub resources: VecDeque<Value>,
     pub resource_samples: VecDeque<resources::Sample>,
-    pub stacks: VecDeque<Value>,
+    #[serde(with = "serde_arc_deque")]
+    pub stacks: VecDeque<Arc<Value>>,
     #[serde(skip)]
-    pub stacks_by_frame: HashMap<u64, VecDeque<Value>>,
+    pub stacks_by_frame: HashMap<u64, VecDeque<Arc<Value>>>,
     pub spans: BTreeMap<u64, Value>,
     pub view: views::ViewIndex,
     pub layouts: Value,
@@ -147,12 +148,13 @@ impl Recording {
     }
 
     pub(crate) fn push_stack(&mut self, entry: Value) {
+        let entry = Arc::new(entry);
         if let Some(fid) = entry["value"]["frame_id"].as_u64() {
             let bucket = self.stacks_by_frame.entry(fid).or_default();
             if bucket.len() >= 4 {
                 bucket.pop_front();
             }
-            bucket.push_back(entry.clone());
+            bucket.push_back(Arc::clone(&entry));
         }
         self.stacks.push_back(entry);
         while self.stacks.len() > 8192 {
@@ -160,13 +162,10 @@ impl Recording {
                 && let Some(fid) = evicted["value"]["frame_id"].as_u64()
                 && let Some(bucket) = self.stacks_by_frame.get_mut(&fid)
             {
-                if bucket.front().is_some_and(|head| {
-                    if evicted["seq"].is_null() {
-                        head == &evicted
-                    } else {
-                        head["seq"] == evicted["seq"]
-                    }
-                }) {
+                if bucket
+                    .front()
+                    .is_some_and(|head| Arc::ptr_eq(head, &evicted))
+                {
                     bucket.pop_front();
                 }
                 if bucket.is_empty() {
@@ -184,9 +183,54 @@ impl Recording {
                 if bucket.len() >= 4 {
                     bucket.pop_front();
                 }
-                bucket.push_back(entry.clone());
+                bucket.push_back(Arc::clone(entry));
             }
         }
+    }
+}
+
+mod serde_arc_deque {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    use serde::Serializer;
+    use serde::de::{Deserializer, SeqAccess, Visitor};
+    use serde::ser::SerializeSeq;
+    use serde_json::Value;
+
+    pub(super) fn serialize<S: Serializer>(
+        values: &VecDeque<Arc<Value>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(values.len()))?;
+        for value in values {
+            seq.serialize_element(value.as_ref())?;
+        }
+        seq.end()
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<VecDeque<Arc<Value>>, D::Error> {
+        struct ArcDequeVisitor;
+        impl<'de> Visitor<'de> for ArcDequeVisitor {
+            type Value = VecDeque<Arc<Value>>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a sequence of stack entries")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = seq
+                    .size_hint()
+                    .map_or_else(VecDeque::new, VecDeque::with_capacity);
+                while let Some(value) = seq.next_element::<Value>()? {
+                    out.push_back(Arc::new(value));
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_seq(ArcDequeVisitor)
     }
 }
 
@@ -763,7 +807,9 @@ mod tests {
     fn stack_index_tracks_cap_and_eviction_in_reverse_order() {
         let mut rec = Recording::default();
         for seq in 1_u64..=6 {
-            rec.push_stack(json!({"seq": seq, "value": {"frame_id": 10, "stack": format!("f{seq}")}}));
+            rec.push_stack(
+                json!({"seq": seq, "value": {"frame_id": 10, "stack": format!("f{seq}")}}),
+            );
         }
         let indexed: Vec<_> = rec
             .stacks_by_frame
@@ -827,7 +873,14 @@ mod tests {
         let t1 = Instant::now();
         for _ in 0..200 {
             let _ = std::hint::black_box(crate::projection::frame_strip(
-                &store.data, 900., 110., 2250, 150, None, None, None,
+                &store.data,
+                900.,
+                110.,
+                2250,
+                150,
+                None,
+                None,
+                None,
             ));
         }
         let strip_us = t1.elapsed().as_secs_f64() * 1e6 / 200.0;

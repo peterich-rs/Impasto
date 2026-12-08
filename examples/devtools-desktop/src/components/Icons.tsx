@@ -1,5 +1,5 @@
-import { Canvas, Path2D, type Path } from "impasto";
-import { schemeSignal, toneColor, type Tone } from "../theme/tokens";
+import { Canvas, Path2D, colorScheme, type Path } from "impasto";
+import { toneColor, type Tone } from "../theme/tokens";
 
 const paths = {
   overview: "M2 12h5l3-6 4 12 3-6h5",
@@ -30,7 +30,6 @@ export type Glyph = keyof typeof paths;
 const shapes = new Map<Glyph, Path>();
 
 export function Icon(props: { name: Glyph; size?: number; tone?: Tone; color?: string }) {
-  const scheme = schemeSignal();
   const size = () => props.size ?? 16;
   return (
     <Canvas
@@ -43,7 +42,7 @@ export function Icon(props: { name: Glyph; size?: number; tone?: Tone; color?: s
           shapes.set(props.name, path);
         }
         ctx.scale(dimensions.width / 24, dimensions.height / 24);
-        ctx.strokeStyle = props.color ?? toneColor(scheme(), props.tone ?? "muted");
+        ctx.strokeStyle = props.color ?? toneColor(colorScheme(), props.tone ?? "muted");
         ctx.lineWidth = 1.65;
         ctx.lineCap = "round";
         ctx.lineJoin = "round";

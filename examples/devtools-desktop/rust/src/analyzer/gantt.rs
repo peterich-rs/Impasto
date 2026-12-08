@@ -19,8 +19,7 @@ pub(crate) struct Bar {
     pub fields: Value,
 }
 
-/// Mutually exclusive estimates used by both frame charts.
-pub(crate) fn ui_stages(frame: &FrameRecord) -> impl Iterator<Item = (&'static str, f64, u16)> {
+fn clamp_ui_stages(frame: &FrameRecord) -> [(&'static str, f64, u16); 29] {
     let scripted_sync = frame
         .script_sync_layout_ms
         .clamp(0., frame.script_ms.max(0.));
@@ -29,44 +28,51 @@ pub(crate) fn ui_stages(frame: &FrameRecord) -> impl Iterator<Item = (&'static s
         .job_checkpoints_ms
         .unwrap_or([0., 0., 0., frame.microtask_ms]);
     let mut scripted = [
-        ("Motion", frame.motion_ms, 0),
-        ("Dispatch", frame.dispatch_ms, 0),
-        ("Jobs after dispatch", dispatch_jobs, 0),
-        ("Local I/O", frame.io_ms, 0),
-        ("Timers", frame.timer_ms, 0),
-        ("Jobs after timers", timer_jobs, 0),
-        ("Animation callbacks", frame.raf_ms, 0),
-        ("Jobs and motion completion", raf_jobs, 0),
-        ("Reactive flush", frame.flush_before_callbacks_ms, 0),
-        ("Frame callbacks", frame.callback_ms, 0),
-        ("Jobs after frame callbacks", callback_jobs, 0),
+        ("Motion", frame.motion_ms),
+        ("Dispatch", frame.dispatch_ms),
+        ("Jobs after dispatch", dispatch_jobs),
+        ("Local I/O", frame.io_ms),
+        ("Timers", frame.timer_ms),
+        ("Jobs after timers", timer_jobs),
+        ("Animation callbacks", frame.raf_ms),
+        ("Jobs and motion completion", raf_jobs),
+        ("Reactive flush", frame.flush_before_callbacks_ms),
+        ("Frame callbacks", frame.callback_ms),
+        ("Jobs after frame callbacks", callback_jobs),
         (
             "Post-callback flush",
             (frame.flush_ms - frame.flush_before_callbacks_ms).max(0.),
-            0,
         ),
-        ("Detached node cleanup", frame.cleanup_ms, 0),
+        ("Detached node cleanup", frame.cleanup_ms),
     ];
-    let known = scripted.iter().map(|(_, ms, _)| ms.max(0.)).sum::<f64>();
+    let known = scripted.iter().map(|(_, ms)| ms.max(0.)).sum::<f64>();
     if known > script {
-        for (_, duration, _) in &mut scripted {
+        for (_, duration) in &mut scripted {
             *duration *= script / known;
         }
     }
     let layout = frame.laywork_ms.max(frame.layout_ms);
     let post_sync = (frame.sync_layout_ms - frame.input_sync_layout_ms - scripted_sync).max(0.);
-    let mut remaining = frame.ui_ms.max(0.);
-    [
+    let mut stages = [
         (
             "Gesture",
             (frame.gesture_ms - frame.input_sync_layout_ms).max(0.),
             0,
         ),
         ("Input sync layout", frame.input_sync_layout_ms, 1),
-    ]
-    .into_iter()
-    .chain(scripted)
-    .chain([
+        (scripted[0].0, scripted[0].1, 0),
+        (scripted[1].0, scripted[1].1, 0),
+        (scripted[2].0, scripted[2].1, 0),
+        (scripted[3].0, scripted[3].1, 0),
+        (scripted[4].0, scripted[4].1, 0),
+        (scripted[5].0, scripted[5].1, 0),
+        (scripted[6].0, scripted[6].1, 0),
+        (scripted[7].0, scripted[7].1, 0),
+        (scripted[8].0, scripted[8].1, 0),
+        (scripted[9].0, scripted[9].1, 0),
+        (scripted[10].0, scripted[10].1, 0),
+        (scripted[11].0, scripted[11].1, 0),
+        (scripted[12].0, scripted[12].1, 0),
         ("Script other", (script - known).max(0.), 0),
         ("Forced sync layout", scripted_sync, 1),
         ("Style flush", frame.style_flush_ms, 1),
@@ -85,71 +91,25 @@ pub(crate) fn ui_stages(frame: &FrameRecord) -> impl Iterator<Item = (&'static s
         ("Platform view geometry", frame.platform_views_ms, 2),
         ("Accessibility projection", frame.accessibility_ms, 2),
         ("Other UI / host overhead", frame.ui_ms, 3),
-    ])
-    .map(move |(name, duration, color)| {
-        let duration = duration.clamp(0., remaining);
-        remaining = (remaining - duration).max(0.);
-        (name, duration, color)
-    })
+    ];
+    let mut remaining = frame.ui_ms.max(0.);
+    for (_, duration, _) in &mut stages {
+        *duration = duration.clamp(0., remaining);
+        remaining = (remaining - *duration).max(0.);
+    }
+    stages
+}
+
+/// Mutually exclusive estimates used by both frame charts.
+pub(crate) fn ui_stages(frame: &FrameRecord) -> impl Iterator<Item = (&'static str, f64, u16)> {
+    clamp_ui_stages(frame).into_iter()
 }
 
 pub(crate) fn ui_totals(frame: &FrameRecord) -> [f64; 4] {
-    let scripted_sync = frame
-        .script_sync_layout_ms
-        .clamp(0., frame.script_ms.max(0.));
-    let script = (frame.script_ms - scripted_sync).max(0.);
-    let [dispatch_jobs, timer_jobs, raf_jobs, callback_jobs] = frame
-        .job_checkpoints_ms
-        .unwrap_or([0., 0., 0., frame.microtask_ms]);
-    let mut scripted = [
-        frame.motion_ms,
-        frame.dispatch_ms,
-        dispatch_jobs,
-        frame.io_ms,
-        frame.timer_ms,
-        timer_jobs,
-        frame.raf_ms,
-        raf_jobs,
-        frame.flush_before_callbacks_ms,
-        frame.callback_ms,
-        callback_jobs,
-        (frame.flush_ms - frame.flush_before_callbacks_ms).max(0.),
-        frame.cleanup_ms,
-    ];
-    let known = scripted.iter().map(|ms| ms.max(0.)).sum::<f64>();
-    if known > script {
-        for duration in &mut scripted {
-            *duration *= script / known;
-        }
-    }
-    let layout = frame.laywork_ms.max(frame.layout_ms);
-    let post_sync = (frame.sync_layout_ms - frame.input_sync_layout_ms - scripted_sync).max(0.);
-    let mut remaining = frame.ui_ms.max(0.);
     let mut totals = [0.; 4];
-    let mut push = |cat: usize, raw: f64| {
-        let duration = raw.clamp(0., remaining);
-        remaining = (remaining - duration).max(0.);
-        totals[cat] += duration;
-    };
-    push(0, (frame.gesture_ms - frame.input_sync_layout_ms).max(0.));
-    push(1, frame.input_sync_layout_ms);
-    for duration in scripted {
-        push(0, duration);
+    for (_, duration, color) in clamp_ui_stages(frame) {
+        totals[usize::from(color)] += duration;
     }
-    push(0, (script - known).max(0.));
-    push(1, scripted_sync);
-    push(1, frame.style_flush_ms);
-    push(1, (layout - frame.sync_layout_work_ms).max(0.));
-    push(0, frame.driver_ms);
-    push(0, (frame.layout_cb_ms - frame.layout_cb_sync_ms).max(0.));
-    push(1, post_sync);
-    push(2, frame.canvas_record_ms);
-    push(2, frame.canvas_prepare_ms);
-    push(2, frame.record_ms);
-    push(2, frame.semantics_ms);
-    push(2, frame.platform_views_ms);
-    push(2, frame.accessibility_ms);
-    push(3, frame.ui_ms);
     totals
 }
 

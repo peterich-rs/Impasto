@@ -54,10 +54,13 @@ pub struct Hit {
     pub fields: Vec<DetailField>,
 }
 
+/// Covers all indexed canvas palette bands (`0..=85`) defined in `src/theme/tokens.ts`.
+const FAST_COLOR_BUCKETS: usize = 96;
+
 struct Plot {
     width: f64,
     height: f64,
-    rects: [Vec<u8>; 96],
+    rects: [Vec<u8>; FAST_COLOR_BUCKETS],
     overflow: BTreeMap<u16, Vec<u8>>,
     canvas: ProjectedCanvas,
 }
@@ -67,7 +70,7 @@ impl Plot {
         Self {
             width: dimension(width),
             height: dimension(height),
-            rects: [const { Vec::new() }; 96],
+            rects: [const { Vec::new() }; FAST_COLOR_BUCKETS],
             overflow: BTreeMap::new(),
             canvas: ProjectedCanvas::default(),
         }
@@ -79,7 +82,7 @@ impl Plot {
         let w = (rect.x + rect.w).clamp(0., self.width) - x;
         let h = (rect.y + rect.h).clamp(0., self.height) - y;
         if w > 0. && h > 0. {
-            let bucket = if usize::from(color) < 96 {
+            let bucket = if usize::from(color) < FAST_COLOR_BUCKETS {
                 &mut self.rects[usize::from(color)]
             } else {
                 self.overflow.entry(color).or_default()

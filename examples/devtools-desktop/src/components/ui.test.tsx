@@ -1,18 +1,17 @@
 import { View, signal } from "impasto";
 import { assert, fire, screen, test } from "impasto:test";
 
+import { createMockWorkspace } from "../state/testWorkspace";
 import { Workspace } from "../state/workspace";
 import { SliceTable, TableRow } from "./SliceTable";
 import { KeyValues, Tabs } from "./ui";
 
 function fakeWorkspace(copied: string[]) {
-  return {
-    copy(text: string) {
+  return createMockWorkspace({
+    copy: async (text: string) => {
       copied.push(text);
     },
-    showMenu() {},
-    dismissMenu() {},
-  } as unknown as ReturnType<typeof import("../state/workspace").createWorkspace>;
+  });
 }
 
 test("Tabs switches selection on press", async () => {

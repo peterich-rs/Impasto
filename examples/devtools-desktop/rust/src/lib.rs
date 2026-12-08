@@ -306,7 +306,7 @@ impl Desktop {
                 {
                     return Ok(Arc::clone(tree));
                 }
-                let stacks: Vec<Value> = state
+                let stacks: Vec<Arc<Value>> = state
                     .data
                     .stacks
                     .iter()
@@ -330,13 +330,15 @@ impl Desktop {
                         .flatten()
                         .filter_map(|span| {
                             let stack = span["fields"]["js_stack"].as_str()?;
-                            Some(json!({"value": {"frame_id": frame, "stack": stack}}))
+                            Some(Arc::new(
+                                json!({"value": {"frame_id": frame, "stack": stack}}),
+                            ))
                         }),
                 );
             }
             let resolver = symbols.as_ref().map(|symbols| symbols.resolver());
             let tree = Arc::new(flamegraph::Tree::build(
-                stacks.iter(),
+                stacks.iter().map(Arc::as_ref),
                 resolver.as_ref(),
                 frame,
             ));
@@ -2599,8 +2601,8 @@ impl Desktop {
             if let Some(symbols) = symbols {
                 let resolver = symbols.resolver();
                 for sample in &mut data.stacks {
-                    if let Some(raw) = sample["value"]["stack"].as_str() {
-                        sample["value"]["stack"] = json!(resolver.remap(raw));
+                    if let Some(raw) = sample["value"]["stack"].as_str().map(str::to_owned) {
+                        Arc::make_mut(sample)["value"]["stack"] = json!(resolver.remap(&raw));
                     }
                 }
             }

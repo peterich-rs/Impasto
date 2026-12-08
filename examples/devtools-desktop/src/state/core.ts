@@ -46,143 +46,82 @@ export function streamTicks(onError: (error: unknown) => void) {
 
   let lastTick: core.TickSummary | undefined;
   let lastHudMs = 0;
-  const prevHud = {
-    frameCount: 0,
-    logCount: 0,
-    latestFrame: undefined as string | undefined,
-    rttMs: undefined as number | undefined,
-  };
-  const prev = {
-    state: "idle",
-    generation: "",
-    targetId: undefined as string | undefined,
-    inspectingSelf: false,
-    activeCapture: undefined as string | undefined,
-    paused: false,
-    profile: "counters",
-    frameCount: 0,
-    logCount: 0,
-    errorCount: 0,
-    latestFrame: undefined as string | undefined,
-    latestCapture: undefined as string | undefined,
-    latestErrorSeq: undefined as string | undefined,
-    bundleLoaded: false,
-    symbolsLoaded: false,
-    reconnectAttempt: 0,
-    reconnectedNewPid: false,
-    message: "",
-    rttMs: undefined as number | undefined,
-    jsHeapBytes: 0,
-    networkCount: 0,
-    activeNetCount: 0,
-    pickedNodeId: undefined as string | undefined,
-    pickedSeq: undefined as string | undefined,
-    framesRev: 0,
-    repaintsRev: 0,
-    networkRev: 0,
-    networkRecordsRev: 0,
-    logsRev: 0,
-    errorsRev: 0,
-    runtimeRev: 0,
-    resourcesRev: 0,
-    auditsRev: 0,
-    sessionRev: 0,
-    targetsRev: 0,
-  };
 
   function syncHud(next: core.TickSummary, now: number) {
     lastHudMs = now;
     hudStats.set(next.stats);
-    const nextLatest = next.latestFrame ?? undefined;
-    if (nextLatest !== prevHud.latestFrame) {
-      prevHud.latestFrame = nextLatest;
-      hudLatestFrame.set(nextLatest);
-    }
-    if (next.frameCount !== prevHud.frameCount) {
-      prevHud.frameCount = next.frameCount;
-      hudFrameCount.set(next.frameCount);
-    }
-    if (next.logCount !== prevHud.logCount) {
-      prevHud.logCount = next.logCount;
-      hudLogCount.set(next.logCount);
-    }
-    const nextRtt = next.rttMs ?? undefined;
-    if (nextRtt !== prevHud.rttMs) {
-      prevHud.rttMs = nextRtt;
-      hudRttMs.set(nextRtt);
-    }
+    hudLatestFrame.set(next.latestFrame ?? undefined);
+    hudFrameCount.set(next.frameCount);
+    hudLogCount.set(next.logCount);
+    hudRttMs.set(next.rttMs ?? undefined);
   }
 
   function push(next: core.TickSummary) {
+    const previous = lastTick;
     const nextTargetId = next.targetId ?? undefined;
     const nextActiveCapture = next.activeCapture ?? undefined;
-    const nextLatestFrame = next.latestFrame ?? undefined;
-    const nextLatestCapture = next.latestCapture ?? undefined;
-    const nextLatestErrorSeq = next.latestErrorSeq ?? undefined;
     const nextMessage = next.message ?? "";
-    const nextRttMs = next.rttMs ?? undefined;
     const nextPaused = !!next.paused;
-    const nextInspectingSelf = !!next.inspectingSelf;
     const nextReconnectedNewPid = !!next.reconnectedNewPid;
-    const nextBundleLoaded = !!next.bundleLoaded;
-    const nextSymbolsLoaded = !!next.symbolsLoaded;
     const nextPickedNodeId = next.pickedNodeId ?? undefined;
     const nextPickedSeq = next.pickedSeq ?? undefined;
 
-    const prevFrameCount = prev.frameCount;
+    const prevFrameCount = previous?.frameCount ?? 0;
     const discreteChange =
-      next.state !== prev.state ||
-      nextPaused !== prev.paused ||
-      next.generation !== prev.generation ||
-      nextTargetId !== prev.targetId ||
-      nextActiveCapture !== prev.activeCapture ||
-      next.errorCount !== prev.errorCount ||
-      next.profile !== prev.profile ||
-      nextMessage !== prev.message ||
-      nextReconnectedNewPid !== prev.reconnectedNewPid;
+      !previous ||
+      next.state !== previous.state ||
+      nextPaused !== !!previous.paused ||
+      next.generation !== previous.generation ||
+      nextTargetId !== (previous.targetId ?? undefined) ||
+      nextActiveCapture !== (previous.activeCapture ?? undefined) ||
+      next.errorCount !== previous.errorCount ||
+      next.profile !== previous.profile ||
+      nextMessage !== (previous.message ?? "") ||
+      nextReconnectedNewPid !== !!previous.reconnectedNewPid;
 
-    if (next.framesRev !== prev.framesRev) { prev.framesRev = next.framesRev; frame.set(next.framesRev); }
-    if (next.repaintsRev !== prev.repaintsRev) { prev.repaintsRev = next.repaintsRev; repaint.set(next.repaintsRev); }
-    if (next.networkRev !== prev.networkRev) { prev.networkRev = next.networkRev; network.set(next.networkRev); }
-    if (next.networkRecordsRev !== prev.networkRecordsRev) { prev.networkRecordsRev = next.networkRecordsRev; networkRecords.set(next.networkRecordsRev); }
-    if (next.logsRev !== prev.logsRev) { prev.logsRev = next.logsRev; log.set(next.logsRev); }
-    if (next.errorsRev !== prev.errorsRev) { prev.errorsRev = next.errorsRev; error.set(next.errorsRev); }
-    if (next.runtimeRev !== prev.runtimeRev) { prev.runtimeRev = next.runtimeRev; runtime.set(next.runtimeRev); }
-    if (next.resourcesRev !== prev.resourcesRev) { prev.resourcesRev = next.resourcesRev; resource.set(next.resourcesRev); }
-    if (next.auditsRev !== prev.auditsRev) { prev.auditsRev = next.auditsRev; audit.set(next.auditsRev); }
-    if (next.sessionRev !== prev.sessionRev) { prev.sessionRev = next.sessionRev; sessionRev.set(next.sessionRev); }
-    if (next.targetsRev !== prev.targetsRev) { prev.targetsRev = next.targetsRev; targetsRev.set(next.targetsRev); }
+    frame.set(next.framesRev);
+    repaint.set(next.repaintsRev);
+    network.set(next.networkRev);
+    networkRecords.set(next.networkRecordsRev);
+    log.set(next.logsRev);
+    error.set(next.errorsRev);
+    runtime.set(next.runtimeRev);
+    resource.set(next.resourcesRev);
+    audit.set(next.auditsRev);
+    sessionRev.set(next.sessionRev);
+    targetsRev.set(next.targetsRev);
 
-    if (next.state !== prev.state) { prev.state = next.state; state.set(next.state); }
-    if (next.generation !== prev.generation) { prev.generation = next.generation; generation.set(next.generation); }
-    if (nextTargetId !== prev.targetId) { prev.targetId = nextTargetId; targetId.set(nextTargetId); }
-    if (nextInspectingSelf !== prev.inspectingSelf) { prev.inspectingSelf = nextInspectingSelf; inspectingSelf.set(nextInspectingSelf); }
-    if (nextActiveCapture !== prev.activeCapture) { prev.activeCapture = nextActiveCapture; activeCapture.set(nextActiveCapture); }
-    if (nextPaused !== prev.paused) { prev.paused = nextPaused; paused.set(nextPaused); }
-    if (next.profile !== prev.profile) { prev.profile = next.profile; profile.set(next.profile); }
-    if (next.frameCount !== prev.frameCount) { prev.frameCount = next.frameCount; frameCount.set(next.frameCount); }
-    if (next.logCount !== prev.logCount) { prev.logCount = next.logCount; logCount.set(next.logCount); }
-    if (next.errorCount !== prev.errorCount) { prev.errorCount = next.errorCount; errorCount.set(next.errorCount); }
-    if (nextLatestFrame !== prev.latestFrame) { prev.latestFrame = nextLatestFrame; latestFrame.set(nextLatestFrame); }
-    if (nextLatestCapture !== prev.latestCapture) { prev.latestCapture = nextLatestCapture; latestCapture.set(nextLatestCapture); }
-    if (nextLatestErrorSeq !== prev.latestErrorSeq) { prev.latestErrorSeq = nextLatestErrorSeq; latestErrorSeq.set(nextLatestErrorSeq); }
-    if (nextBundleLoaded !== prev.bundleLoaded) { prev.bundleLoaded = nextBundleLoaded; bundleLoaded.set(nextBundleLoaded); }
-    if (nextSymbolsLoaded !== prev.symbolsLoaded) { prev.symbolsLoaded = nextSymbolsLoaded; symbolsLoaded.set(nextSymbolsLoaded); }
-    if (next.reconnectAttempt !== prev.reconnectAttempt) { prev.reconnectAttempt = next.reconnectAttempt; reconnectAttempt.set(next.reconnectAttempt); }
-    if (nextReconnectedNewPid !== prev.reconnectedNewPid) { prev.reconnectedNewPid = nextReconnectedNewPid; reconnectedNewPid.set(nextReconnectedNewPid); }
-    if (nextMessage !== prev.message) { prev.message = nextMessage; tickMessage.set(nextMessage); }
-    if (nextRttMs !== prev.rttMs) { prev.rttMs = nextRttMs; rttMs.set(nextRttMs); }
-    if (next.jsHeapBytes !== prev.jsHeapBytes) { prev.jsHeapBytes = next.jsHeapBytes; jsHeapBytes.set(next.jsHeapBytes); }
-    if (next.networkCount !== prev.networkCount) { prev.networkCount = next.networkCount; networkCount.set(next.networkCount); }
-    if (next.activeNetCount !== prev.activeNetCount) { prev.activeNetCount = next.activeNetCount; activeNetCount.set(next.activeNetCount); }
-    if (nextPickedNodeId !== prev.pickedNodeId || nextPickedSeq !== prev.pickedSeq) {
-      prev.pickedNodeId = nextPickedNodeId;
-      prev.pickedSeq = nextPickedSeq;
+    state.set(next.state);
+    generation.set(next.generation);
+    targetId.set(nextTargetId);
+    inspectingSelf.set(!!next.inspectingSelf);
+    activeCapture.set(nextActiveCapture);
+    paused.set(nextPaused);
+    profile.set(next.profile);
+    frameCount.set(next.frameCount);
+    logCount.set(next.logCount);
+    errorCount.set(next.errorCount);
+    latestFrame.set(next.latestFrame ?? undefined);
+    latestCapture.set(next.latestCapture ?? undefined);
+    latestErrorSeq.set(next.latestErrorSeq ?? undefined);
+    bundleLoaded.set(!!next.bundleLoaded);
+    symbolsLoaded.set(!!next.symbolsLoaded);
+    reconnectAttempt.set(next.reconnectAttempt);
+    reconnectedNewPid.set(nextReconnectedNewPid);
+    tickMessage.set(nextMessage);
+    rttMs.set(next.rttMs ?? undefined);
+    jsHeapBytes.set(next.jsHeapBytes);
+    networkCount.set(next.networkCount);
+    activeNetCount.set(next.activeNetCount);
+    if (
+      nextPickedNodeId !== (previous?.pickedNodeId ?? undefined) ||
+      nextPickedSeq !== (previous?.pickedSeq ?? undefined)
+    ) {
       picked.set(nextPickedNodeId && nextPickedSeq ? { nodeId: nextPickedNodeId, seq: nextPickedSeq } : undefined);
     }
 
     lastTick = next;
-    const now = Date.now();
+    const now = performance.now();
     const firstFrames = prevFrameCount === 0 && next.frameCount > 0;
     const cleared = next.frameCount < prevFrameCount;
     if (firstFrames || cleared || discreteChange || lastHudMs === 0 || now - lastHudMs >= 1000) {
@@ -218,6 +157,6 @@ export function streamTicks(onError: (error: unknown) => void) {
     bundleLoaded, symbolsLoaded, reconnectAttempt, reconnectedNewPid, tickMessage, rttMs,
     jsHeapBytes, networkCount, activeNetCount, picked,
     hudStats, hudFrameCount, hudLogCount, hudLatestFrame, hudRttMs,
-    flushHud: () => { if (lastTick) syncHud(lastTick, Date.now()); },
+    flushHud: () => { if (lastTick) syncHud(lastTick, performance.now()); },
   };
 }

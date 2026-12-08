@@ -59,7 +59,10 @@ impl Frames {
             self.monotonic_at = true;
         }
         for frame in entries {
-            match self.entries.binary_search_by_key(&frame.id, |entry| entry.id) {
+            match self
+                .entries
+                .binary_search_by_key(&frame.id, |entry| entry.id)
+            {
                 Ok(index) if self.entries[index].revision < frame.revision => {
                     if !frame.at_ms.is_finite()
                         || (index > 0 && frame.at_ms < self.entries[index - 1].at_ms)
@@ -548,5 +551,35 @@ mod tests {
         );
         assert_eq!(stats.dropped_frames, 5);
         assert!((stats.hitch_ms_per_sec - 83.3333).abs() < 0.001);
+    }
+
+    #[test]
+    fn monotonic_index_tracks_out_of_order_fallback_and_recovers_after_restore() {
+        let mut frames = Frames::default();
+        assert!(frames.monotonic_at);
+        frames.update(false, vec![sample(1, 10.), sample(2, 20.), sample(3, 30.)]);
+        assert!(frames.monotonic_at);
+        assert_eq!(frames.start_index_since(20.), Some(1));
+        assert_eq!(frames.near_time(19.).map(|f| f.id), Some(2));
+
+        // Inserting an out-of-order timestamp clears `monotonic_at` and falls back cleanly.
+        frames.update(false, vec![sample(4, 15.)]);
+        assert!(!frames.monotonic_at);
+        assert_eq!(frames.start_index_since(20.), None);
+        assert_eq!(frames.near_time(16.).map(|f| f.id), Some(4));
+
+        // Resetting or restoring from a monotonic entry sequence recovers `monotonic_at`.
+        frames.update(
+            false,
+            vec![FrameRecord {
+                revision: 1,
+                ..sample(4, 40.)
+            }],
+        );
+        assert!(!frames.monotonic_at);
+        frames.restore();
+        assert!(frames.monotonic_at);
+        assert_eq!(frames.start_index_since(20.), Some(1));
+        assert_eq!(frames.near_time(39.).map(|f| f.id), Some(4));
     }
 }

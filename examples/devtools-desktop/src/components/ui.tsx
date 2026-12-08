@@ -12,6 +12,77 @@ export function Divider(props: { vertical?: boolean }) {
   );
 }
 
+const TONE_CLASS: Record<Tone, string> = {
+  default: "text-foreground",
+  muted: "text-muted-foreground",
+  accent: "text-primary",
+  ok: "text-emerald-700 dark:text-emerald-400",
+  warn: "text-amber-700 dark:text-amber-400",
+  danger: "text-destructive",
+};
+
+const LABEL_SIZE_CLASS: Record<number, string> = {
+  9: "text-[9px]",
+  10: "text-[10px]",
+  11: "text-[11px]",
+  12: "text-xs",
+  13: "text-[13px]",
+  14: "text-sm",
+  16: "text-base",
+};
+
+const READABLE_SIZE_CLASS: Record<number, string> = {
+  11: "text-[11px]",
+  12: "text-xs",
+};
+
+const WEIGHT_CLASS: Record<number, string> = {
+  400: "font-normal",
+  500: "font-medium",
+  600: "font-semibold",
+};
+
+const LABEL_LINES_CLASS: Record<number, string> = {
+  0: "line-clamp-none",
+  1: "line-clamp-1",
+  2: "line-clamp-2",
+  3: "line-clamp-3",
+  5: "line-clamp-5",
+  8: "line-clamp-8",
+};
+
+const READABLE_LINES_CLASS: Record<number, string> = {
+  1: "line-clamp-1",
+  3: "line-clamp-3",
+};
+
+function labelClass(props: {
+  subtle?: boolean;
+  size?: number;
+  mono?: boolean;
+  tone?: Tone;
+  lines?: number;
+  weight?: number;
+}): string {
+  const tone: Tone = props.tone ?? (props.subtle ? "muted" : "default");
+  const size = LABEL_SIZE_CLASS[props.size ?? 12] ?? "";
+  const weight = WEIGHT_CLASS[props.weight ?? 400] ?? "";
+  const lines = LABEL_LINES_CLASS[props.lines ?? 1] ?? "";
+  return `text-ellipsis ${TONE_CLASS[tone]} ${props.mono ? "font-mono" : ""} ${size} ${weight} ${lines}`;
+}
+
+function readableClass(props: {
+  lines?: number;
+  mono?: boolean;
+  size?: number;
+  tone?: Tone;
+}): string {
+  const tone: Tone = props.tone ?? "default";
+  const size = READABLE_SIZE_CLASS[props.size ?? 12] ?? "";
+  const lines = props.lines != null ? (READABLE_LINES_CLASS[props.lines] ?? "") : "";
+  return `text-ellipsis ${TONE_CLASS[tone]} ${props.mono ? "font-mono" : ""} ${size} ${lines}`;
+}
+
 export function Label(props: {
   children?: Child;
   subtle?: boolean;
@@ -26,37 +97,7 @@ export function Label(props: {
       ? { numberOfLines: props.lines }
       : undefined;
   return (
-    <Text
-      class="text-ellipsis"
-      classList={{
-        "text-foreground": !props.tone && !props.subtle || props.tone === "default",
-        "text-muted-foreground": props.tone === "muted" || (!props.tone && !!props.subtle),
-        "text-primary": props.tone === "accent",
-        "text-emerald-700": props.tone === "ok",
-        "dark:text-emerald-400": props.tone === "ok",
-        "text-amber-700": props.tone === "warn",
-        "dark:text-amber-400": props.tone === "warn",
-        "text-destructive": props.tone === "danger",
-        "font-mono": !!props.mono,
-        "text-[9px]": props.size === 9,
-        "text-[10px]": props.size === 10,
-        "text-[11px]": props.size === 11,
-        "text-xs": !props.size || props.size === 12,
-        "text-[13px]": props.size === 13,
-        "text-sm": props.size === 14,
-        "text-base": props.size === 16,
-        "font-normal": !props.weight || props.weight === 400,
-        "font-medium": props.weight === 500,
-        "font-semibold": props.weight === 600,
-        "line-clamp-none": props.lines === 0,
-        "line-clamp-1": props.lines == null || props.lines === 1,
-        "line-clamp-2": props.lines === 2,
-        "line-clamp-3": props.lines === 3,
-        "line-clamp-5": props.lines === 5,
-        "line-clamp-8": props.lines === 8,
-      }}
-      style={customLines()}
-    >
+    <Text class={labelClass(props)} style={customLines()}>
       {props.children}
     </Text>
   );
@@ -70,25 +111,7 @@ export function Readable(props: {
   tone?: Tone;
 }) {
   return (
-    <Text
-      selectable
-      class="text-ellipsis"
-      classList={{
-        "text-foreground": !props.tone || props.tone === "default",
-        "text-muted-foreground": props.tone === "muted",
-        "text-primary": props.tone === "accent",
-        "text-emerald-700": props.tone === "ok",
-        "dark:text-emerald-400": props.tone === "ok",
-        "text-amber-700": props.tone === "warn",
-        "dark:text-amber-400": props.tone === "warn",
-        "text-destructive": props.tone === "danger",
-        "font-mono": !!props.mono,
-        "text-[11px]": props.size === 11,
-        "text-xs": !props.size || props.size === 12,
-        "line-clamp-1": props.lines === 1,
-        "line-clamp-3": props.lines === 3,
-      }}
-    >
+    <Text selectable class={readableClass(props)}>
       {props.children}
     </Text>
   );

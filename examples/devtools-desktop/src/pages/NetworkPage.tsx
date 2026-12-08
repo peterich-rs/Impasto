@@ -1,11 +1,11 @@
-import { computed, signal, effect, cleanup, Canvas, Image, View, type Node } from "impasto";
+import { colorScheme, computed, signal, effect, cleanup, Canvas, Image, View, type Node } from "impasto";
 import * as core from "@app/devtools-core";
 import { Badge, Bar, Divider, Empty, KeyValues, Label, Pane, Readable, Search, Section, Spacer, Tabs, Tool, bytes, ms } from "../components/ui";
 import { SliceTable, TableRow } from "../components/SliceTable";
 import { InteractiveCanvas } from "../charts/InteractiveCanvas";
 import { PageLayout } from "../shell/PageLayout";
 import { useWorkspace } from "../state/workspace";
-import { canvasPalette, schemeSignal } from "../theme/tokens";
+import { canvasPalette } from "../theme/tokens";
 
 const inspectorTabs = [{ id: "timing", label: "Timing" }, { id: "headers", label: "Headers" },
   { id: "body", label: "Payload" }, { id: "ws", label: "WS frames" }];
@@ -21,9 +21,8 @@ function statusTone(value: string) {
 }
 
 function Waterfall(props: { segments: readonly number[]; width: number }) {
-  const scheme = schemeSignal();
   return <Canvas class="shrink-0 bg-secondary rounded-sm" style={{ width: props.width, height: 12 }} draw={(ctx, size) => {
-    const palette = canvasPalette(scheme()).buckets;
+    const palette = canvasPalette(colorScheme()).buckets;
     for (let i = 0; i < props.segments.length; i += 3) {
       ctx.fillStyle = palette[props.segments[i + 2]];
       ctx.fillRect(props.segments[i] * size.width, 1, Math.max(1, props.segments[i + 1] * size.width), size.height - 2);

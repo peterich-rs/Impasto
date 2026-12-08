@@ -1,7 +1,7 @@
-import { pointerPosition, signal, effect, untracked, Canvas, View, type CanvasRenderingContext2D, type Node } from "impasto";
+import { colorScheme, pointerPosition, signal, effect, untracked, Canvas, View, type CanvasRenderingContext2D, type Node } from "impasto";
 import type { ProjectedCanvas } from "@app/devtools-core";
 import { Label } from "../components/ui";
-import { canvasPalette, schemeSignal } from "../theme/tokens";
+import { canvasPalette } from "../theme/tokens";
 
 type Position = { x: number; y: number; width: number; height: number };
 export type PlotSize = Pick<Position, "width" | "height">;
@@ -73,7 +73,6 @@ export function InteractiveCanvas(props: {
   range?: [number, number];
   interactive?: boolean;
 }) {
-  const scheme = schemeSignal();
   const size = signal<PlotSize>({ width: 0, height: 0 });
   const position = signal<Position | undefined>(undefined);
   const dragging = signal(false);
@@ -162,7 +161,7 @@ export function InteractiveCanvas(props: {
           draw={ctx => {
             const plot = projected();
             if (!plot) return;
-            const pal = canvasPalette(scheme());
+            const pal = canvasPalette(colorScheme());
             paint(ctx, plot, pal.buckets, pal.primary);
           }}
         />

@@ -286,7 +286,10 @@ fn visit_group(
             e.u32("canvas segments", frame.canvas_segments);
             e.u32("canvas redraws", frame.canvas_redraws);
             e.u32("canvas reused", frame.canvas_reused);
-            e.u32("repaint boundaries dirtied", frame.repaint_boundaries_dirtied);
+            e.u32(
+                "repaint boundaries dirtied",
+                frame.repaint_boundaries_dirtied,
+            );
             e.opt_u32("repainted view count", frame.repainted_view_count);
             e.f64("semantics ms", frame.semantics_ms);
             e.str("semantics mode", &frame.semantics_mode);

@@ -1,4 +1,4 @@
-import { colorScheme, effect, setTheme, signal, type ColorScheme } from "impasto";
+import { setTheme, type ColorScheme } from "impasto";
 
 export type Tone = "default" | "muted" | "accent" | "ok" | "warn" | "danger";
 
@@ -16,50 +16,70 @@ export interface CanvasPalette {
   danger: string;
 }
 
+const THEME_COLORS = {
+  background: { light: "#F5F7FA", dark: "#0D1014" },
+  foreground: { light: "#121822", dark: "#E6ECF5" },
+  card: { light: "#FFFFFF", dark: "#14181F" },
+  popover: { light: "#FFFFFF", dark: "#191F29" },
+  primary: { light: "#1D6FE8", dark: "#4C9AFF" },
+  primaryForeground: { light: "#FFFFFF", dark: "#0B1220" },
+  secondary: { light: "#EDF1F7", dark: "#1C222C" },
+  muted: { light: "#EDF1F7", dark: "#181E27" },
+  mutedForeground: { light: "#4C596E", dark: "#9AA6B8" },
+  accent: { light: "#E4E9F2", dark: "#232A36" },
+  destructive: { light: "#C12A31", dark: "#F05D5E" },
+  border: { light: "#D8DFEA", dark: "#262D3A" },
+  input: { light: "#B8C4D6", dark: "#364154" },
+  sidebar: { light: "#FAFBFD", dark: "#11151B" },
+  sidebarAccent: { light: "#E4E9F2", dark: "#222A37" },
+  ok: { light: "#13784D", dark: "#2EC486" },
+  warn: { light: "#926000", dark: "#F0B429" },
+} as const;
+
 export function applyDevtoolsTheme(): void {
   setTheme({
     radius: 6,
-    background: { light: "#F5F7FA", dark: "#0D1014" },
-    foreground: { light: "#121822", dark: "#E6ECF5" },
-    card: { light: "#FFFFFF", dark: "#14181F" },
-    "card-foreground": { light: "#121822", dark: "#E6ECF5" },
-    popover: { light: "#FFFFFF", dark: "#191F29" },
-    "popover-foreground": { light: "#121822", dark: "#E6ECF5" },
-    primary: { light: "#1D6FE8", dark: "#4C9AFF" },
-    "primary-foreground": { light: "#FFFFFF", dark: "#0B1220" },
-    secondary: { light: "#EDF1F7", dark: "#1C222C" },
-    "secondary-foreground": { light: "#121822", dark: "#E6ECF5" },
-    muted: { light: "#EDF1F7", dark: "#181E27" },
-    "muted-foreground": { light: "#4C596E", dark: "#9AA6B8" },
-    accent: { light: "#E4E9F2", dark: "#232A36" },
-    "accent-foreground": { light: "#121822", dark: "#E6ECF5" },
-    destructive: { light: "#C12A31", dark: "#F05D5E" },
-    border: { light: "#D8DFEA", dark: "#262D3A" },
-    input: { light: "#B8C4D6", dark: "#364154" },
-    ring: { light: "#1D6FE8", dark: "#4C9AFF" },
-    sidebar: { light: "#FAFBFD", dark: "#11151B" },
-    "sidebar-foreground": { light: "#121822", dark: "#E6ECF5" },
-    "sidebar-primary": { light: "#1D6FE8", dark: "#4C9AFF" },
-    "sidebar-primary-foreground": { light: "#FFFFFF", dark: "#0B1220" },
-    "sidebar-accent": { light: "#E4E9F2", dark: "#222A37" },
-    "sidebar-accent-foreground": { light: "#121822", dark: "#E6ECF5" },
-    "sidebar-border": { light: "#D8DFEA", dark: "#262D3A" },
-    "sidebar-ring": { light: "#1D6FE8", dark: "#4C9AFF" },
+    background: THEME_COLORS.background,
+    foreground: THEME_COLORS.foreground,
+    card: THEME_COLORS.card,
+    "card-foreground": THEME_COLORS.foreground,
+    popover: THEME_COLORS.popover,
+    "popover-foreground": THEME_COLORS.foreground,
+    primary: THEME_COLORS.primary,
+    "primary-foreground": THEME_COLORS.primaryForeground,
+    secondary: THEME_COLORS.secondary,
+    "secondary-foreground": THEME_COLORS.foreground,
+    muted: THEME_COLORS.muted,
+    "muted-foreground": THEME_COLORS.mutedForeground,
+    accent: THEME_COLORS.accent,
+    "accent-foreground": THEME_COLORS.foreground,
+    destructive: THEME_COLORS.destructive,
+    border: THEME_COLORS.border,
+    input: THEME_COLORS.input,
+    ring: THEME_COLORS.primary,
+    sidebar: THEME_COLORS.sidebar,
+    "sidebar-foreground": THEME_COLORS.foreground,
+    "sidebar-primary": THEME_COLORS.primary,
+    "sidebar-primary-foreground": THEME_COLORS.primaryForeground,
+    "sidebar-accent": THEME_COLORS.sidebarAccent,
+    "sidebar-accent-foreground": THEME_COLORS.foreground,
+    "sidebar-border": THEME_COLORS.border,
+    "sidebar-ring": THEME_COLORS.primary,
   });
 }
 
 function buildCanvasPalette(brightness: ColorScheme): CanvasPalette {
   const dark = brightness === "dark";
-  const background = dark ? "#0D1014" : "#F5F7FA";
-  const panel = dark ? "#14181F" : "#FFFFFF";
-  const elevated = dark ? "#1C222C" : "#EDF1F7";
-  const border = dark ? "#262D3A" : "#D8DFEA";
-  const primary = dark ? "#E6ECF5" : "#121822";
-  const secondary = dark ? "#9AA6B8" : "#4C596E";
-  const accent = dark ? "#4C9AFF" : "#1D6FE8";
-  const ok = dark ? "#2EC486" : "#13784D";
-  const warn = dark ? "#F0B429" : "#926000";
-  const danger = dark ? "#F05D5E" : "#C12A31";
+  const background = THEME_COLORS.background[brightness];
+  const panel = THEME_COLORS.card[brightness];
+  const elevated = THEME_COLORS.secondary[brightness];
+  const border = THEME_COLORS.border[brightness];
+  const primary = THEME_COLORS.foreground[brightness];
+  const secondary = THEME_COLORS.mutedForeground[brightness];
+  const accent = THEME_COLORS.primary[brightness];
+  const ok = THEME_COLORS.ok[brightness];
+  const warn = THEME_COLORS.warn[brightness];
+  const danger = THEME_COLORS.destructive[brightness];
 
   const buckets: string[] = [];
   const put = (first: number, entries: readonly string[]) => {
@@ -87,12 +107,6 @@ const palettes: Record<ColorScheme, CanvasPalette> = {
   dark: buildCanvasPalette("dark"),
   light: buildCanvasPalette("light"),
 };
-
-export function schemeSignal(): () => ColorScheme {
-  const value = signal<ColorScheme>(colorScheme());
-  effect(() => value.set(colorScheme()));
-  return value;
-}
 
 export function canvasPalette(scheme: ColorScheme): CanvasPalette {
   return palettes[scheme];

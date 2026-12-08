@@ -32,6 +32,13 @@ const frameLegend: readonly [string, number][] = [
 ];
 const paintPaths = ["", "fast_layer_patch", "picture_patch", "full_picture_rebuild", "canvas_redraw"];
 
+export function resolveStepAnchor(
+  focus: string | undefined,
+  latestFrame: string | undefined,
+): string | null {
+  return focus ?? latestFrame ?? null;
+}
+
 export function FramesPage() {
   const ws = useWorkspace();
   const focus = signal<string | undefined>(undefined);
@@ -86,7 +93,9 @@ export function FramesPage() {
     timelineFit.set(0);
     timelineTip.set("");
     ws.showInspector(true);
+    ws.flushHud();
   }
+  const stepAnchor = () => resolveStepAnchor(focus(), ws.latestFrame());
   function followLatest() {
     focus.set(undefined);
     skip.set(0);
@@ -108,7 +117,7 @@ export function FramesPage() {
   effect(() => {
     const delta = ws.frameStep() - previousStep;
     previousStep = ws.frameStep();
-    if (delta) untracked(() => choose(core.stepFrame(frame() ?? null, delta)));
+    if (delta) untracked(() => choose(core.stepFrame(stepAnchor(), delta)));
   });
   let generation = ws.generation();
   effect(() => {
@@ -205,7 +214,7 @@ export function FramesPage() {
   }
   function moveTimeline(fraction: number) { timeline.set(panWindow(timelineWindow(), fraction)); }
   function zoomTimeline(scale: number, fraction = 0.5) { timeline.set(zoomWindow(timelineWindow(), scale, fraction)); }
-  function jumpJank(direction: number) { choose(core.stepProblemFrame(frame() ?? null, direction, jank())); }
+  function jumpJank(direction: number) { choose(core.stepProblemFrame(stepAnchor(), direction, jank())); }
   function toggleGroup(index: number) {
     openGroups.update(open => (open.includes(index) ? open.filter(item => item !== index) : [...open, index]));
   }
@@ -515,7 +524,7 @@ export function FramesPage() {
           onZoom={(scale, point) => zoomFrames(scale, point.x, point.width)}
           onKey={key => {
             if (key === "Left" || key === "Right") {
-              choose(core.stepFrame(frame() ?? null, key === "Left" ? -1 : 1));
+              choose(core.stepFrame(stepAnchor(), key === "Left" ? -1 : 1));
               return true;
             }
             if (key === "Escape") { range.set(undefined); return true; }
