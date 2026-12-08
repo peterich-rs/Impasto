@@ -151,14 +151,43 @@ fn manifest(path: &Path) -> Result<Table> {
     toml::from_str(&fs::read_to_string(&path)?).with_context(|| format!("Parse {}", path.display()))
 }
 
+fn enclosing_workspace(path: &Path) -> Result<Option<Table>> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    for dir in abs.ancestors().skip(1) {
+        if dir.join("Cargo.toml").is_file() {
+            let table = manifest(dir)?;
+            if table.contains_key("workspace") {
+                return Ok(Some(table));
+            }
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn package_version(path: &Path) -> Result<String> {
     let config = manifest(path)?;
-    Ok(config
-        .get("package")
-        .and_then(|pkg| pkg.get("version"))
-        .and_then(toml::Value::as_str)
-        .with_context(|| format!("{} is missing a Cargo package version", path.display()))?
-        .to_owned())
+    let version = config.get("package").and_then(|pkg| pkg.get("version"));
+    if let Some(version) = version.and_then(toml::Value::as_str) {
+        return Ok(version.to_owned());
+    }
+    if version
+        .and_then(|item| item.get("workspace"))
+        .and_then(toml::Value::as_bool)
+        .is_some_and(|inherited| inherited)
+        && let Some(workspace) = enclosing_workspace(path)?
+        && let Some(version) = workspace
+            .get("workspace")
+            .and_then(|table| table.get("package"))
+            .and_then(|pkg| pkg.get("version"))
+            .and_then(toml::Value::as_str)
+    {
+        return Ok(version.to_owned());
+    }
+    bail!("{} is missing a Cargo package version", path.display())
 }
 
 fn entry(path: &Path, framework: &Path, index: &str) -> Result<Value> {
@@ -171,7 +200,10 @@ fn entry(path: &Path, framework: &Path, index: &str) -> Result<Value> {
         .and_then(toml::Value::as_str)
         .context("Missing Cargo package name")?;
     let version = package_version(path)?;
-    let workspace = manifest(framework)?;
+    let workspace = match enclosing_workspace(path)? {
+        Some(workspace) => workspace,
+        None => manifest(framework)?,
+    };
     let inherited = workspace
         .get("workspace")
         .and_then(|table| table.get("dependencies"))
@@ -207,6 +239,9 @@ fn entry(path: &Path, framework: &Path, index: &str) -> Result<Value> {
                     }
                     _ => None,
                 };
+                if get("path").is_some() && registry.is_none() {
+                    continue;
+                }
                 deps.push(json!({
                     "name": alias,
                     "req": source.as_str().or_else(|| get("version").and_then(toml::Value::as_str)).unwrap_or("*"),
@@ -275,4 +310,51 @@ pub(crate) fn check_registry_dependencies(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_workspace_version_and_skips_private_subcrates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let framework = dir.path().join("framework");
+        fs::create_dir_all(&framework).expect("framework");
+        fs::write(framework.join("Cargo.toml"), "[workspace]\nmembers = []\n")
+            .expect("framework manifest");
+
+        let ws = dir.path().join("packages/storage/rust");
+        let sys = ws.join("mmkv-sys");
+        let entry_dir = ws.join("impasto-storage");
+        fs::create_dir_all(&sys).expect("sys dir");
+        fs::create_dir_all(&entry_dir).expect("entry dir");
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"mmkv-sys\", \"impasto-storage\"]\n[workspace.package]\nversion = \"0.2.3\"\n",
+        )
+        .expect("ws manifest");
+        fs::write(
+            sys.join("Cargo.toml"),
+            "[package]\nname = \"mmkv-sys\"\nversion.workspace = true\n",
+        )
+        .expect("sys manifest");
+        fs::write(
+            entry_dir.join("Cargo.toml"),
+            "[package]\nname = \"impasto-storage\"\nversion.workspace = true\n[dependencies]\nimpasto = { version = \"0.1.0\", path = \"../../../../crates/impasto\" }\nmmkv-sys = { path = \"../mmkv-sys\" }\nserde = \"1\"\n",
+        )
+        .expect("entry manifest");
+
+        assert_eq!(package_version(&entry_dir).expect("version"), "0.2.3");
+        let record = entry(&entry_dir, &framework, "file:///tmp/index").expect("index entry");
+        assert_eq!(record["vers"], "0.2.3");
+        let deps = record["deps"].as_array().expect("deps array");
+        let names = deps
+            .iter()
+            .filter_map(|dep| dep["name"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["impasto", "serde"]);
+        assert_eq!(deps[0]["registry"], "file:///tmp/index");
+        assert!(deps[1]["registry"].is_null());
+    }
 }

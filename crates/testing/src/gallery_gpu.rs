@@ -20,16 +20,22 @@ fn open_gallery(shaper: impl Shaper + 'static) -> Result<JsSession> {
     let root = framework.join("examples/gallery-solid");
     let modules = vec![
         Module {
-            name: "AsyncStorage",
-            specifier: "@impasto/async-storage/native",
+            name: "Storage",
+            specifier: "@impasto/storage/native",
             methods: vec![
-                Method::sync("multiGet", |_| Ok(PluginValue::List(Vec::new()))),
-                Method::sync("multiSet", |_| Ok(PluginValue::Null)),
+                Method::sync("openStorage", |_| Err("unlinked scene".into())),
+                Method::sync("openSecureStorage", |_| Err("unlinked scene".into())),
+                Method::sync("openTestStorage", |_| Err("unlinked scene".into())),
+                Method::sync("deleteStorage", |_| Ok(PluginValue::Bool(false))),
+                Method::sync("deleteSecureStorage", |_| Ok(PluginValue::Bool(false))),
+                Method::sync("isSecureHostAvailable", |_| Ok(PluginValue::Bool(false))),
+                Method::sync("secureGet", |_| Err("unlinked scene".into())),
+                Method::sync("secureSet", |_| Err("unlinked scene".into())),
+                Method::sync("secureRemove", |_| Err("unlinked scene".into())),
+                Method::sync("secureContains", |_| Err("unlinked scene".into())),
+                Method::sync("secureClear", |_| Err("unlinked scene".into())),
             ],
-            exports: ModuleExports {
-                object: true,
-                ..Default::default()
-            },
+            exports: ModuleExports::default(),
         },
         Module {
             name: "Linking",

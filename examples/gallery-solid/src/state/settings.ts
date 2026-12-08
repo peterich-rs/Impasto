@@ -25,8 +25,8 @@ export function updateSettings(patch: Partial<Settings>): void {
 }
 async function persist(): Promise<void> {
   try {
-    const { AsyncStorage } = await import("@impasto/async-storage");
-    await AsyncStorage.multiSet([[KEY, JSON.stringify(settings())]]);
+    const { asyncStorage } = await import("@impasto/storage");
+    await asyncStorage.setItem(KEY, JSON.stringify(settings()));
   } catch {
     /* unlinked scene: keep the in-memory copy */
   }
@@ -37,8 +37,8 @@ export async function loadSettings(): Promise<void> {
   }
   loaded.set(true);
   try {
-    const { AsyncStorage } = await import("@impasto/async-storage");
-    const [[, raw]] = await AsyncStorage.multiGet([KEY]);
+    const { asyncStorage } = await import("@impasto/storage");
+    const raw = await asyncStorage.getItem(KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<Settings>;
       settings.update((prev) => ({

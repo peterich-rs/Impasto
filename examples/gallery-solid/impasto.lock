@@ -1,15 +1,15 @@
 version = 2
 roots = [
-    "@impasto/async-storage",
     "@impasto/clipboard",
     "@impasto/devtools",
     "@impasto/linking",
+    "@impasto/storage",
 ]
 
 [graph]
-"@impasto/async-storage" = []
 "@impasto/clipboard" = []
 "@impasto/devtools" = ["@impasto/clipboard"]
 "@impasto/linking" = []
+"@impasto/storage" = []
 
 [packages]

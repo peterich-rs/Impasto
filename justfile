@@ -10,11 +10,13 @@ default:
 
 fmt-check:
     cargo fmt --all -- --check
+    cargo fmt --manifest-path "{{root}}/packages/storage/rust/Cargo.toml" --all -- --check
 
 # Same gate as the Linux lint job in `.github/workflows/check.yml`.
 clippy:
     cargo clippy --locked --manifest-path "{{root}}/Cargo.toml" --workspace --exclude embedder-macos --all-targets -- -D warnings
     cargo clippy --locked --manifest-path "{{root}}/Cargo.toml" -p engine --features gallery-tests --all-targets -- -D warnings
+    cargo clippy --locked --manifest-path "{{root}}/packages/storage/rust/Cargo.toml" --workspace --all-targets -- -D warnings
 
 declarations-check:
     cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p engine --features js declarations_match_native_exports
@@ -40,6 +42,7 @@ check: fmt-check declarations-check boundaries clippy test solid standard-check 
 
 test:
     cargo test --locked --manifest-path "{{root}}/Cargo.toml" --workspace
+    cargo test --locked --manifest-path "{{root}}/packages/storage/rust/Cargo.toml" --workspace
 
 solid:
     cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- test --framework

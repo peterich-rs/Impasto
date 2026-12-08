@@ -94,6 +94,48 @@ class RepoInvariantChecksTest(unittest.TestCase):
                 boundaries.check_plugin_conventions(root, {manifest: "impasto-sample-api"})
             self.assertIn('registry = "impasto"', str(ctx.exception))
 
+    def test_plugin_mini_workspace_conventions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = []\nexclude = ["packages/storage/rust"]\n'
+            )
+            plugin_root = root / "packages/storage"
+            rust_ws = plugin_root / "rust"
+            entry = rust_ws / "impasto-storage/Cargo.toml"
+            sys_manifest = rust_ws / "mmkv-sys/Cargo.toml"
+            entry.parent.mkdir(parents=True)
+            sys_manifest.parent.mkdir(parents=True)
+
+            (plugin_root / "plugin.toml").write_text(
+                '[plugin]\nplatforms = ["macos"]\n[rust]\npath = "rust/impasto-storage"\n'
+            )
+            (rust_ws / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["mmkv-sys", "impasto-storage"]\n'
+            )
+            sys_manifest.write_text('[package]\nname = "mmkv-sys"\n[lints]\nworkspace = true\n')
+            entry.write_text(
+                '[package]\nname = "impasto-storage"\n[dependencies]\nmmkv-sys = { path = "../mmkv-sys" }\n[lints]\nworkspace = true\n'
+            )
+
+            boundaries.check_plugin_conventions(
+                root,
+                {entry: "impasto-storage", sys_manifest: "mmkv-sys"},
+                {(rust_ws / "Cargo.toml").resolve(): [entry, sys_manifest]},
+            )
+
+            # Sub-crate using path instead of registry for impasto-* must fail.
+            sys_manifest.write_text(
+                '[package]\nname = "mmkv-sys"\n[dependencies]\nimpasto-crypto = { path = "../../../crypto/rust" }\n'
+            )
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_plugin_conventions(
+                    root,
+                    {entry: "impasto-storage", sys_manifest: "mmkv-sys"},
+                    {(rust_ws / "Cargo.toml").resolve(): [entry, sys_manifest]},
+                )
+            self.assertIn('registry = "impasto"', str(ctx.exception))
+
     def test_repo_hygiene(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

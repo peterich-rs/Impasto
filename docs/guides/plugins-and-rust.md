@@ -137,7 +137,18 @@ Running `impasto sync` generates a local Cargo index under `.impasto/cargo/index
 Reference examples:
 - [`examples/native-order`](../../examples/native-order): app-local Rust calling `impasto-http`, resource objects, and streams.
 - [`examples/native-camera`](../../examples/native-camera): Swift and Kotlin camera bridges, QR scanning, JPEG capture, and `ExternalTexture`.
+- [`packages/storage`](../../packages/storage): standalone plugin mini-workspace wrapping a vendored C/C++ library (`mmkv-sys` via `cc` + `cxx-build`) paired with native Apple Keychain / Android Keystore master-key encryption.
 - `@impasto/permissions/testing`: permission mocking inside `impasto test`.
+
+## C/C++ Plugin Mini-Workspaces (`packages/storage`)
+
+Plugins that wrap a C or C++ library can isolate their native `-sys` crate in a standalone workspace (`packages/<name>/rust/Cargo.toml` excluded from the root workspace) and point `[rust].path` in `plugin.toml` at the public entry crate (for example `rust/impasto-storage`):
+
+- **Fast host metadata extraction**: When `impasto sync` or host tooling runs with `--cfg impasto_metadata`, `build.rs` skips C/C++ compilation (`CARGO_CFG_IMPASTO_METADATA`) and the `-sys` crate compiles lightweight FFI stubs while preserving exact public Rust/TypeScript signatures.
+- **C++ runtime linking**: Use `link-cplusplus = { version = "1.0", features = ["nothing"] }` and `.cpp_link_stdlib(None)` so `-sys` crates control C++ runtime linkage uniformly:
+  - **Android**: Export `CC_<triple>`, `CXX_<triple>`, `AR_<triple>`, `CARGO_NDK_PLATFORM`, and `CARGO_NDK_SYSROOT_PATH` in Gradle (`CargoImpasto`), and copy NDK `libc++_static.a` and `libc++abi.a` into an isolated `OUT_DIR` subdirectory so `libimpasto.so` stays single-`.so` with zero `libc++_shared.so` dependency.
+  - **Apple (iOS / macOS)**: Link `-lc++` explicitly (`cargo:rustc-link-lib=c++`) and set platform deployment target flags on C/C++ and assembly compile units.
+- **Secure master keys + MMKV**: On Apple (`Security.framework`) and Android (`AndroidKeyStore` AES-256-GCM), `@impasto/storage` protects per-store 256-bit master keys in platform hardware-backed storage to key AES-256 encrypted MMKV instances (`openSecureStorage`), alongside direct small-secret helpers (`keychain`).
 
 ### Image providers and external frames
 

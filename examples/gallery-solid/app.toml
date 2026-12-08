@@ -7,7 +7,7 @@ assets = "assets"
 application_id = "dev.impasto.gallery"
 
 [dependencies]
-"@impasto/async-storage" = "builtin"
+"@impasto/storage" = "builtin"
 "@impasto/clipboard" = "builtin"
 "@impasto/devtools" = "builtin"
 "@impasto/linking" = "builtin"

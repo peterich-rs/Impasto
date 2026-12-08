@@ -218,21 +218,21 @@ export function createAccount(engine: QuoteEngine) {
   }
   async function persist(): Promise<void> {
     try {
-      const { AsyncStorage } = await import("@impasto/async-storage");
+      const { asyncStorage } = await import("@impasto/storage");
       const snap: Snapshot = {
         cash: cash(),
         positions: positions(),
         orders: orders(),
       };
-      await AsyncStorage.multiSet([[KEY, JSON.stringify(snap)]]);
+      await asyncStorage.setItem(KEY, JSON.stringify(snap));
     } catch {
       /* unlinked scene */
     }
   }
   async function hydrate(): Promise<void> {
     try {
-      const { AsyncStorage } = await import("@impasto/async-storage");
-      const [[, raw]] = await AsyncStorage.multiGet([KEY]);
+      const { asyncStorage } = await import("@impasto/storage");
+      const raw = await asyncStorage.getItem(KEY);
       if (!raw) {
         return;
       }

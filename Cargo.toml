@@ -22,7 +22,6 @@ members = [
     "crates/impasto-macros",
     "crates/embedder/bundled",
     "packages/app-state/rust",
-    "packages/async-storage/rust",
     "packages/clipboard/rust",
     "packages/connectivity/rust",
     "packages/crypto/rust",
@@ -47,7 +46,11 @@ members = [
     "packages/notifications/rust",
     "packages/websocket/rust",
 ]
-exclude = ["examples/native-order/rust", "examples/devtools-desktop/rust"]
+exclude = [
+    "examples/native-order/rust",
+    "examples/devtools-desktop/rust",
+    "packages/storage/rust",
+]
 
 [workspace.package]
 edition = "2024"

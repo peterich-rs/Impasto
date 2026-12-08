@@ -13,6 +13,7 @@ import dev.impasto.plugins.haptics.HapticsPlugin
 import dev.impasto.plugins.linking.LinkingPlugin
 import dev.impasto.plugins.permissions.PermissionsPlugin
 import dev.impasto.plugins.share.SharePlugin
+import dev.impasto.plugins.storage.StoragePlugin
 import dev.impasto.plugins.systeminfo.SystemInfoPlugin
 
 class MainActivity : ImpastoActivity() {
@@ -28,6 +29,7 @@ class MainActivity : ImpastoActivity() {
         LinkingPlugin.register(host)
         PermissionsPlugin.register(host)
         SharePlugin.register(host)
+        StoragePlugin.register(host)
         SystemInfoPlugin.register(host)
     }
 }

@@ -66,7 +66,9 @@ jobs:
         run: just typecheck
       - name: Rust logic tests
         id: logic-tests
-        run: cargo test --locked --workspace --exclude embedder-macos --exclude raster
+        run: |
+          cargo test --locked --workspace --exclude embedder-macos --exclude raster
+          cargo test --locked --manifest-path packages/storage/rust/Cargo.toml --workspace
       - name: QuickJS framework and Gallery tests
         run: just solid solid-app gallery-tests
       - name: Showcase and benchmark examples
@@ -176,6 +178,7 @@ jobs:
         run: |
           just android-build-check
           crates/embedder/android/apk/gradlew -p packages/camera/android :assembleDebug
+          crates/embedder/android/apk/gradlew -p packages/storage/android :assembleDebug
       - name: Install Fontconfig for the host CLI
         run: sudo apt-get install -y libfontconfig-dev
       - name: Link media acceptance apps and verify audio-only release pruning

@@ -175,15 +175,21 @@ fn gallery_host() -> ModuleConfig {
         asset_reader: None,
         registry: std::sync::Arc::new(ModuleRegistry::new(vec![
             Module {
-                name: "AsyncStorage",
-                exports: session::ModuleExports {
-                    object: true,
-                    ..Default::default()
-                },
-                specifier: "@impasto/async-storage/native",
+                name: "Storage",
+                exports: session::ModuleExports::default(),
+                specifier: "@impasto/storage/native",
                 methods: vec![
-                    Method::sync("multiGet", |_| Ok(PluginValue::List(Vec::new()))),
-                    Method::sync("multiSet", |_| Ok(PluginValue::Null)),
+                    Method::sync("openStorage", |_| Err("unlinked scene".into())),
+                    Method::sync("openSecureStorage", |_| Err("unlinked scene".into())),
+                    Method::sync("openTestStorage", |_| Err("unlinked scene".into())),
+                    Method::sync("deleteStorage", |_| Ok(PluginValue::Bool(false))),
+                    Method::sync("deleteSecureStorage", |_| Ok(PluginValue::Bool(false))),
+                    Method::sync("isSecureHostAvailable", |_| Ok(PluginValue::Bool(false))),
+                    Method::sync("secureGet", |_| Err("unlinked scene".into())),
+                    Method::sync("secureSet", |_| Err("unlinked scene".into())),
+                    Method::sync("secureRemove", |_| Err("unlinked scene".into())),
+                    Method::sync("secureContains", |_| Err("unlinked scene".into())),
+                    Method::sync("secureClear", |_| Err("unlinked scene".into())),
                 ],
             },
             Module {

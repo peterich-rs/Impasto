@@ -10,7 +10,7 @@ impasto-audio = { path = "../../../packages/audio/rust" }
 impasto-video = { path = "../../../packages/video/rust" }
 impasto-webview = { path = "../../../packages/webview/rust" }
 impasto-app-state = { path = "../../../packages/app-state/rust" }
-impasto-async-storage = { path = "../../../packages/async-storage/rust" }
+impasto-storage = { path = "../../../packages/storage/rust/impasto-storage" }
 impasto-clipboard = { path = "../../../packages/clipboard/rust" }
 impasto-connectivity = { path = "../../../packages/connectivity/rust" }
 impasto-devtools = { path = "../../../packages/devtools/rust" }

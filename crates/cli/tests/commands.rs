@@ -563,7 +563,6 @@ test("click re-renders text", async () => {
             sandbox.0.join("src/main.tsx"),
             r#"
 import { AppState } from "@impasto/app-state";
-import { AsyncStorage } from "@impasto/async-storage";
 import { Clipboard, hasHtml, read, write } from "@impasto/clipboard";
 import { getStatus } from "@impasto/connectivity";
 import { FileSystem } from "@impasto/file-system";
@@ -571,16 +570,25 @@ import { isSupported } from "@impasto/haptics";
 import { Linking } from "@impasto/linking";
 import { Permission } from "@impasto/permissions";
 import { shareText } from "@impasto/share";
+import { asyncStorage, isSecureHostAvailable, keychain, storage } from "@impasto/storage";
 import { mount, View } from "impasto";
 import { getDeviceInfo } from "@impasto/system-info";
 
 mount(() => <View />);
 Clipboard.setString("copied");
 const copied: string = Clipboard.getString();
-if (copied !== "copied" || AppState.currentState !== "active") {
+storage.setString("sync-token", "ok");
+storage.setBytes("sync-bytes", new Uint8Array([1, 2, 3]));
+if (
+  copied !== "copied" ||
+  AppState.currentState !== "active" ||
+  storage.getString("sync-token") !== "ok" ||
+  storage.getBytes("sync-bytes")?.length !== 3 ||
+  isSecureHostAvailable()
+) {
   throw new Error("sync capability exports");
 }
-for (const plugin of [Clipboard, AsyncStorage, FileSystem]) {
+for (const plugin of [Clipboard, FileSystem]) {
   if ("addEventListener" in plugin || "removeEventListener" in plugin) {
     throw new Error("listener exposed on a module without events");
   }
@@ -599,8 +607,11 @@ const initialURL: string | null = Linking.getInitialURL();
 if (initialURL !== null) throw new Error("initial URL");
 
 async function check() {
-  const [[key, value]] = await AsyncStorage.multiGet(["missing"]);
+  const [[key, value]] = await asyncStorage.multiGet(["missing"]);
   if (key !== "missing" || value !== null) throw new Error("storage tuple");
+  let keychainError = "";
+  try { await keychain.get("missing"); } catch (error) { keychainError = String(error); }
+  if (!keychainError.includes("[storage:host-unavailable]")) throw new Error("keychain needs a host");
   if (receivedURL !== "demo://open" || receivedState !== "inactive" ||
       receivedFocus !== "false" || removedCalls !== 0) {
     throw new Error("declared module events");
@@ -639,7 +650,6 @@ void check().catch(error => console.error(error));
             .expect("app TOML");
         for name in [
             "app-state",
-            "async-storage",
             "clipboard",
             "connectivity",
             "file-system",
@@ -647,6 +657,7 @@ void check().catch(error => console.error(error));
             "linking",
             "permissions",
             "share",
+            "storage",
             "system-info",
         ] {
             document["dependencies"][format!("@impasto/{name}")] = toml_edit::value("builtin");
