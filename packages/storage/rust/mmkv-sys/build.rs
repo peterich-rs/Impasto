@@ -40,11 +40,13 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
 
+    // Static archives are single-pass: the bridge must precede the core it
+    // calls, and the core must precede the ARM AES objects it calls.
+    compile_cxx_bridge(&manifest_dir, &mmkv_dir, &target, &target_os);
     compile_mmkv_core(&mmkv_dir, &target, &target_os);
     if target_arch == "aarch64" {
         compile_aes_arm64_asm(&mmkv_dir, &target, &target_os);
     }
-    compile_cxx_bridge(&manifest_dir, &mmkv_dir, &target, &target_os);
     link_cxx_runtime(&target, &target_os);
 }
 
