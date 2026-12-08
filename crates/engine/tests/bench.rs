@@ -1052,7 +1052,11 @@ fn bench_layout_core() {
             tree.set_class_str(card, "w-[240px] px-3 py-2 overflow-hidden bg-[#1e293b]")
                 .expect("card class");
             let title = tree
-                .text(format!("Card #{index} · r{round}"), 14.0, [255, 255, 255, 255])
+                .text(
+                    format!("Card #{index} · r{round}"),
+                    14.0,
+                    [255, 255, 255, 255],
+                )
                 .expect("title");
             let sub = tree
                 .text(

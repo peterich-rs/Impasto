@@ -138,8 +138,7 @@ impl Frame<'_> {
         let glyphs = std::iter::once(run)
             .chain(next)
             .filter(|run| {
-                let keep =
-                    visible.is_none_or(|clip| run.bounds.clip(clip) != PictureBounds::Empty);
+                let keep = visible.is_none_or(|clip| run.bounds.clip(clip) != PictureBounds::Empty);
                 if keep && matches!(run.bounds, PictureBounds::Unbounded) {
                     unbounded.set(unbounded.get().saturating_add(1));
                 }

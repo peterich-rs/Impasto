@@ -819,7 +819,10 @@ mod tests {
 
         let h_ext = super::scale_glyph_extent(&mut scaler, &mut outline, upem, charmap.map('H'))
             .expect("H outline");
-        assert!(h_ext.top < -0.5, "ascender should be negative y-down: {h_ext:?}");
+        assert!(
+            h_ext.top < -0.5,
+            "ascender should be negative y-down: {h_ext:?}"
+        );
         assert!(h_ext.right > 0.4, "H should advance positively: {h_ext:?}");
         assert!(h_ext.left >= face_extent.left - 0.01);
         assert!(h_ext.right <= face_extent.right + 0.01);
@@ -828,7 +831,10 @@ mod tests {
 
         let g_ext = super::scale_glyph_extent(&mut scaler, &mut outline, upem, charmap.map('g'))
             .expect("g outline");
-        assert!(g_ext.bottom > 0.1, "descender should be positive y-down: {g_ext:?}");
+        assert!(
+            g_ext.bottom > 0.1,
+            "descender should be positive y-down: {g_ext:?}"
+        );
     }
 
     #[test]
@@ -849,12 +855,7 @@ mod tests {
                 };
                 let key = metrics_key(Arc::from("Hello 01"), Arc::new(style), &[], 14.0, 200.0);
                 let shaped = shaper.metrics(&key).shaped.clone();
-                let face_id = shaped
-                    .as_ref()
-                    .expect("shaped paragraph")
-                    .runs[0]
-                    .face
-                    .clone();
+                let face_id = Arc::clone(&shaped.as_ref().expect("shaped paragraph").runs[0].face);
                 assert!(
                     library.face_ink_extent(&face_id).is_some(),
                     "SFNSMono should expose whole-face glyf bounds at default axis"
@@ -891,7 +892,13 @@ mod tests {
                 family: Some("SansCJK".to_owned()),
                 ..TextStyle::default()
             };
-            let key = metrics_key(Arc::from("你好 hello 世界"), Arc::new(style), &[], 14.0, 200.0);
+            let key = metrics_key(
+                Arc::from("你好 hello 世界"),
+                Arc::new(style),
+                &[],
+                14.0,
+                200.0,
+            );
             let shaped = shaper.metrics(&key).shaped.clone();
             let pic = Picture::new(
                 PictureId(2),

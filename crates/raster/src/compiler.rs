@@ -1388,22 +1388,27 @@ fn append_glyphs(
     let coords =
         (!run.normalized_coords.is_empty()).then(|| Arc::from(run.normalized_coords.as_ref()));
     let color = pack_glyph_color(paint.solid);
-    out.extend(run.glyphs.iter().enumerate().map(|(index, glyph)| GlyphDraw {
-        atlas_slot: Default::default(),
-        offset: [0.0; 2],
-        face: Arc::clone(&run.face),
-        glyph: glyph.id,
-        x: x + glyph.x,
-        y: y + glyph.y,
-        size: run.font_size,
-        coords: coords.clone(),
-        embolden: run.embolden,
-        skew: run.skew_degrees,
-        color,
-        gradient: paint.gradient.clone(),
-        decoration: None,
-        ink_extent: ink_extent(index),
-    }));
+    out.extend(
+        run.glyphs
+            .iter()
+            .enumerate()
+            .map(|(index, glyph)| GlyphDraw {
+                atlas_slot: Default::default(),
+                offset: [0.0; 2],
+                face: Arc::clone(&run.face),
+                glyph: glyph.id,
+                x: x + glyph.x,
+                y: y + glyph.y,
+                size: run.font_size,
+                coords: coords.clone(),
+                embolden: run.embolden,
+                skew: run.skew_degrees,
+                color,
+                gradient: paint.gradient.clone(),
+                decoration: None,
+                ink_extent: ink_extent(index),
+            }),
+    );
 }
 
 /// Paint of a run: a solid premultiplied color and an optional gradient

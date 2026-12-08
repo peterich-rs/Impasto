@@ -1567,7 +1567,10 @@ fn shape_stats_and_render_stats_track_fast_ascii_and_unbounded_runs() {
     );
     let _ = shaper.metrics(&key);
     let stats = shaper.take_shape_stats();
-    assert!(stats.ascii_fast_hits >= 1, "expected fast ASCII hit: {stats:?}");
+    assert!(
+        stats.ascii_fast_hits >= 1,
+        "expected fast ASCII hit: {stats:?}"
+    );
 
     let Some(mut raster) = headless(fonts) else {
         return;

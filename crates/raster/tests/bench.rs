@@ -174,7 +174,10 @@ fn bench_parley_measure() {
         let keys: Vec<_> = (0..100)
             .map(|i| {
                 metrics_key(
-                    Arc::from(format!("0x{i:04x} frame_ms={:.2} status=ok", i as f32 * 0.25)),
+                    Arc::from(format!(
+                        "0x{i:04x} frame_ms={:.2} status=ok",
+                        i as f32 * 0.25
+                    )),
                     Arc::clone(&style_mono),
                     &[],
                     12.0,

@@ -852,9 +852,7 @@ pub(crate) fn stage_assets(
         fs::create_dir(stage.join("fonts"))?;
         for file in ["Sans.ttf", "NOTICE"] {
             fs::copy(
-                framework
-                    .join("crates/raster/assets/fonts")
-                    .join(file),
+                framework.join("crates/raster/assets/fonts").join(file),
                 stage.join("fonts").join(file),
             )?;
         }
