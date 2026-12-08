@@ -142,6 +142,7 @@ pub struct RenderStats {
     pub transient_bytes: u64,
     pub synchronous_pipeline_compiles: u32,
     pub occluded_siblings: u32,
+    pub unbounded_glyph_runs: u32,
 }
 
 pub(crate) struct Scene<'a> {

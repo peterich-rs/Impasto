@@ -2075,7 +2075,7 @@ mod url_tests {
         MOCK_PLATFORM_THREAD.set(true);
         let _reset = ThreadFlagReset;
 
-        let font = include_bytes!("../../android/assets/fonts/Sans.ttf");
+        let font = raster::DEFAULT_SANS_FONT;
         let exit = Arc::new(AppExit::new());
         let (entered, opening) = mpsc::channel();
         let (proceed, released) = mpsc::channel();

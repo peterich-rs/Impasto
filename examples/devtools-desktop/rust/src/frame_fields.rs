@@ -276,6 +276,7 @@ fn visit_group(
             e.u32("style resolves", frame.style_resolves);
             e.u32("text shaped", frame.text_shaped);
             e.u32("text reused", frame.text_reused);
+            e.u32("text ascii fast hits", frame.text_ascii_fast_hits);
         }
         3 => {
             e.f64("record ms", frame.record_ms);
@@ -310,6 +311,7 @@ fn visit_group(
             e.f64("queue submit ms", frame.queue_submit_ms);
             e.f64("acquire ms", frame.acquire_ms);
             e.u32("offscreen passes", frame.offscreen_passes);
+            e.u32("unbounded glyph runs", frame.unbounded_glyph_runs);
             e.str("gpu state", &frame.gpu.state);
             e.u64("gpu generation", frame.gpu.generation);
             e.opt_f64("gpu frame span us", frame.gpu.frame_span_us);

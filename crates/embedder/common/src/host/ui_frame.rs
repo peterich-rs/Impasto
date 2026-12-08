@@ -248,6 +248,7 @@ fn note_prefetch(submission: &FrameSubmission) {
             shapes_measure_miss: measure.measure_miss,
             shapes_paint_hit: measure.paint_hit,
             shapes_paint_miss: measure.paint_miss,
+            shapes_ascii_fast_hits: measure.ascii_fast_hits,
             schedule,
             ..Default::default()
         },

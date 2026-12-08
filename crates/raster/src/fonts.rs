@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex, Weak};
 
 use fontique::{Blob, FamilyId, FontInfoOverride, GenericFamily};
 use parley::FontContext;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::status::Status;
-use engine::scene::FontFaceId;
+use engine::scene::{FontFaceId, PositionedGlyph};
 
 /// Conservative per-em glyph ink bounds in y-down scene space relative to the baseline origin.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23,22 +24,30 @@ pub(crate) struct FaceInkExtent {
 }
 
 impl FaceInkExtent {
+    pub(crate) const ZERO: Self = Self {
+        left: 0.0,
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+    };
+
+    #[cfg(test)]
     pub(crate) fn from_font(bytes: &[u8], index: u32) -> Option<Self> {
         let index = usize::try_from(index).ok()?;
         let font = swash::FontRef::from_index(bytes, index)?;
-        if font.table(swash::tag_from_bytes(b"fvar")).is_some()
-            || font.table(swash::tag_from_bytes(b"COLR")).is_some()
+        if font.table(swash::tag_from_bytes(b"COLR")).is_some()
             || font.color_strikes().next().is_some()
             || font.alpha_strikes().next().is_some()
         {
             return None;
         }
+        let upem = read_upem(font)?;
+        Self::from_glyf(font, upem)
+    }
+
+    fn from_glyf(font: swash::FontRef<'_>, upem: u16) -> Option<Self> {
         let head = font.table(swash::tag_from_bytes(b"head"))?;
         if head.len() < 54 {
-            return None;
-        }
-        let upem = u16::from_be_bytes([head[18], head[19]]);
-        if upem == 0 {
             return None;
         }
         let mut x_min = i16::from_be_bytes([head[36], head[37]]);
@@ -137,13 +146,106 @@ impl FaceInkExtent {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FaceInkKind {
+    WholeFace { extent: FaceInkExtent, upem: u16 },
+    PerGlyph { upem: u16 },
+    Unbounded,
+}
+
+impl FaceInkKind {
+    fn from_font(bytes: &[u8], index: u32) -> Self {
+        let Some(idx) = usize::try_from(index).ok() else {
+            return Self::Unbounded;
+        };
+        let Some(font) = swash::FontRef::from_index(bytes, idx) else {
+            return Self::Unbounded;
+        };
+        if font.table(swash::tag_from_bytes(b"COLR")).is_some()
+            || font.color_strikes().next().is_some()
+            || font.alpha_strikes().next().is_some()
+        {
+            return Self::Unbounded;
+        }
+        let Some(upem) = read_upem(font) else {
+            return Self::Unbounded;
+        };
+        if let Some(extent) = FaceInkExtent::from_glyf(font, upem) {
+            return Self::WholeFace { extent, upem };
+        }
+        let mut context = swash::scale::ScaleContext::new();
+        if context.builder(font).size(0.0).build().has_outlines() {
+            return Self::PerGlyph { upem };
+        }
+        Self::Unbounded
+    }
+
+    fn upem(self) -> Option<u16> {
+        match self {
+            Self::WholeFace { upem, .. } | Self::PerGlyph { upem } => Some(upem),
+            Self::Unbounded => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum RunInkExtent {
+    Uniform(Option<FaceInkExtent>),
+    PerGlyph,
+}
+
+fn read_upem(font: swash::FontRef<'_>) -> Option<u16> {
+    let head = font.table(swash::tag_from_bytes(b"head"))?;
+    if head.len() < 54 {
+        return None;
+    }
+    let upem = u16::from_be_bytes([head[18], head[19]]);
+    (upem > 0).then_some(upem)
+}
+
+fn scale_glyph_extent(
+    scaler: &mut swash::scale::Scaler<'_>,
+    outline: &mut swash::scale::outline::Outline,
+    upem: u16,
+    glyph_id: u16,
+) -> Option<FaceInkExtent> {
+    if !scaler.scale_outline_into(glyph_id, outline) {
+        return None;
+    }
+    if outline.points().is_empty() {
+        return Some(FaceInkExtent::ZERO);
+    }
+    let bounds = outline.bounds();
+    if bounds.is_empty() {
+        return Some(FaceInkExtent::ZERO);
+    }
+    let inv = 1.0 / f32::from(upem);
+    let left = bounds.min.x * inv;
+    let top = -bounds.max.y * inv;
+    let right = bounds.max.x * inv;
+    let bottom = -bounds.min.y * inv;
+    if ![left, top, right, bottom].into_iter().all(f32::is_finite) {
+        return None;
+    }
+    Some(FaceInkExtent {
+        left: left.min(0.0),
+        top: top.min(0.0),
+        right: right.max(0.0),
+        bottom: bottom.max(0.0),
+    })
+}
+
+const MAX_GLYPH_EXTENT_VARIANTS: usize = 32;
+const MAX_GLYPH_EXTENTS_PER_VARIANT: usize = 8192;
+
 /// One face file the library keeps readable.
 struct Face {
     /// Holds the mapped or copied file. Fontique hands out `Blob` handles
     /// for the same data; keeping one alive keeps the address stable.
     bytes: Blob<u8>,
     index: u32,
-    ink: Option<Option<FaceInkExtent>>,
+    ink: Option<FaceInkKind>,
+    glyph_extents: FxHashMap<Box<[i16]>, FxHashMap<u16, Option<FaceInkExtent>>>,
     /// Set while a scene, a compiled picture, or a pending frame still
     /// names this face.
     live: Weak<FontFaceId>,
@@ -226,20 +328,118 @@ impl FontLibrary {
         Some((face.bytes.clone(), face.index))
     }
 
-    pub(crate) fn face_ink_extent(&self, id: &FontFaceId) -> Option<FaceInkExtent> {
-        let (bytes, index) = {
+    fn face_ink_kind(&self, id: &FontFaceId) -> Option<(FaceInkKind, Blob<u8>, u32)> {
+        let (cached, bytes, index) = {
             let library = self.lock();
             let face = library.faces.get(id)?;
-            if let Some(cached) = face.ink {
-                return cached;
-            }
-            (face.bytes.clone(), face.index)
+            (face.ink, face.bytes.clone(), face.index)
         };
-        let computed = FaceInkExtent::from_font(bytes.data(), index);
-        if let Some(face) = self.lock().faces.get_mut(id) {
-            face.ink = Some(computed);
+        if let Some(kind) = cached {
+            return Some((kind, bytes, index));
         }
-        computed
+        let kind = FaceInkKind::from_font(bytes.data(), index);
+        if let Some(face) = self.lock().faces.get_mut(id) {
+            face.ink = Some(kind);
+        }
+        Some((kind, bytes, index))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn face_ink_extent(&self, id: &FontFaceId) -> Option<FaceInkExtent> {
+        let (kind, _, _) = self.face_ink_kind(id)?;
+        match kind {
+            FaceInkKind::WholeFace { extent, .. } => Some(extent),
+            FaceInkKind::PerGlyph { .. } | FaceInkKind::Unbounded => None,
+        }
+    }
+
+    pub(crate) fn run_glyph_extents(
+        &self,
+        id: &FontFaceId,
+        coords: &[i16],
+        glyphs: &[PositionedGlyph],
+        per_glyph: &mut Vec<Option<FaceInkExtent>>,
+    ) -> RunInkExtent {
+        let Some((kind, bytes, index)) = self.face_ink_kind(id) else {
+            return RunInkExtent::Uniform(None);
+        };
+        let coords_key: &[i16] = if coords.iter().any(|&c| c != 0) {
+            coords
+        } else {
+            &[]
+        };
+        match kind {
+            FaceInkKind::Unbounded => return RunInkExtent::Uniform(None),
+            FaceInkKind::WholeFace { extent, .. } if coords_key.is_empty() => {
+                return RunInkExtent::Uniform(Some(extent));
+            }
+            FaceInkKind::WholeFace { .. } | FaceInkKind::PerGlyph { .. } => {}
+        }
+        let Some(upem) = kind.upem() else {
+            return RunInkExtent::Uniform(None);
+        };
+        per_glyph.clear();
+        per_glyph.reserve(glyphs.len());
+        let mut missing_indices = Vec::new();
+        {
+            let library = self.lock();
+            let cache = library
+                .faces
+                .get(id)
+                .and_then(|face| face.glyph_extents.get(coords_key));
+            for (slot_idx, glyph) in glyphs.iter().enumerate() {
+                if let Some(&cached) = cache.and_then(|map| map.get(&glyph.id)) {
+                    per_glyph.push(cached);
+                } else {
+                    per_glyph.push(None);
+                    missing_indices.push(slot_idx);
+                }
+            }
+        }
+        if missing_indices.is_empty() {
+            return RunInkExtent::PerGlyph;
+        }
+        let Some(face_idx) = usize::try_from(index).ok() else {
+            return RunInkExtent::PerGlyph;
+        };
+        let Some(font) = swash::FontRef::from_index(bytes.data(), face_idx) else {
+            return RunInkExtent::PerGlyph;
+        };
+        let mut seen = FxHashSet::default();
+        let mut computed: FxHashMap<u16, Option<FaceInkExtent>> = FxHashMap::default();
+        let mut context = swash::scale::ScaleContext::new();
+        let mut scaler = context
+            .builder(font)
+            .size(0.0)
+            .hint(false)
+            .normalized_coords(coords_key.iter().copied())
+            .build();
+        let mut outline = swash::scale::outline::Outline::new();
+        for &slot_idx in &missing_indices {
+            let gid = glyphs[slot_idx].id;
+            if seen.insert(gid) {
+                let extent = scale_glyph_extent(&mut scaler, &mut outline, upem, gid);
+                computed.insert(gid, extent);
+            }
+        }
+        for slot_idx in missing_indices {
+            let gid = glyphs[slot_idx].id;
+            per_glyph[slot_idx] = computed.get(&gid).copied().flatten();
+        }
+        let mut library = self.lock();
+        if let Some(face) = library.faces.get_mut(id) {
+            if !face.glyph_extents.contains_key(coords_key)
+                && face.glyph_extents.len() >= MAX_GLYPH_EXTENT_VARIANTS
+            {
+                face.glyph_extents.clear();
+            }
+            let entry = face.glyph_extents.entry(Box::from(coords_key)).or_default();
+            if entry.len().saturating_add(computed.len()) > MAX_GLYPH_EXTENTS_PER_VARIANT {
+                entry.clear();
+            }
+            entry.extend(computed);
+        }
+        RunInkExtent::PerGlyph
     }
 
     /// True while the library still holds bytes for `id`.
@@ -395,6 +595,7 @@ impl Library {
                 bytes,
                 index,
                 ink: None,
+                glyph_extents: FxHashMap::default(),
                 live: Arc::downgrade(&id),
                 retained: family.map(|_| Arc::clone(&id)),
                 family: family.map(str::to_owned),
@@ -482,6 +683,8 @@ pub struct ShapeStats {
     pub evicted: u32,
     /// Entries discarded after changing the font mapping.
     pub registration_invalidated: u32,
+    /// Lookups satisfied by the ASCII fast path instead of Parley.
+    pub ascii_fast_hits: u32,
     /// Shape misses grouped by UTF-8 length: up to 64, 256, 4096, and larger.
     pub size_buckets: [u32; 4],
 }
@@ -494,6 +697,10 @@ impl ShapeStats {
             self.measure_miss = self.measure_miss.saturating_add(1);
             self.built = self.built.saturating_add(1);
         }
+    }
+
+    pub fn note_ascii_fast(&mut self) {
+        self.ascii_fast_hits = self.ascii_fast_hits.saturating_add(1);
     }
 
     pub fn note_freeze(&mut self, hit: bool) {
@@ -591,5 +798,122 @@ mod tests {
         );
         assert!(extent.left < 0.0 && extent.top < 0.0 && extent.bottom > 0.0);
         assert_eq!(library.face_ink_extent(&ids[0]), Some(extent));
+    }
+
+    #[test]
+    fn swash_outline_extent_matches_glyf_orientation() {
+        let font = swash::FontRef::from_index(crate::DEFAULT_SANS_FONT, 0).expect("font");
+        let upem = super::read_upem(font).expect("upem");
+        let face_extent = super::FaceInkExtent::from_font(crate::DEFAULT_SANS_FONT, 0)
+            .expect("Roboto whole-face extent");
+        let charmap = font.charmap();
+        let mut ctx = swash::scale::ScaleContext::new();
+        let mut scaler = ctx.builder(font).size(0.0).hint(false).build();
+        let mut outline = swash::scale::outline::Outline::new();
+
+        let space_id = charmap.map(' ');
+        assert_eq!(
+            super::scale_glyph_extent(&mut scaler, &mut outline, upem, space_id),
+            Some(super::FaceInkExtent::ZERO)
+        );
+
+        let h_ext = super::scale_glyph_extent(&mut scaler, &mut outline, upem, charmap.map('H'))
+            .expect("H outline");
+        assert!(h_ext.top < -0.5, "ascender should be negative y-down: {h_ext:?}");
+        assert!(h_ext.right > 0.4, "H should advance positively: {h_ext:?}");
+        assert!(h_ext.left >= face_extent.left - 0.01);
+        assert!(h_ext.right <= face_extent.right + 0.01);
+        assert!(h_ext.top >= face_extent.top - 0.01);
+        assert!(h_ext.bottom <= face_extent.bottom + 0.01);
+
+        let g_ext = super::scale_glyph_extent(&mut scaler, &mut outline, upem, charmap.map('g'))
+            .expect("g outline");
+        assert!(g_ext.bottom > 0.1, "descender should be positive y-down: {g_ext:?}");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn sfns_mono_and_hiragino_produce_finite_run_bounds() {
+        use engine::scene::{Command, Picture, PictureId, TextStyle};
+        use engine::text::{Shaper, metrics_key};
+
+        if let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNSMono.ttf") {
+            let library = FontLibrary::new();
+            let mut shaper = crate::ParleyShaper::new(library.clone());
+            assert!(shaper.register("Monospace", &bytes));
+            for weight in [400u16, 700u16] {
+                let style = TextStyle {
+                    family: Some("Monospace".to_owned()),
+                    weight,
+                    ..TextStyle::default()
+                };
+                let key = metrics_key(Arc::from("Hello 01"), Arc::new(style), &[], 14.0, 200.0);
+                let shaped = shaper.metrics(&key).shaped.clone();
+                let face_id = shaped
+                    .as_ref()
+                    .expect("shaped paragraph")
+                    .runs[0]
+                    .face
+                    .clone();
+                assert!(
+                    library.face_ink_extent(&face_id).is_some(),
+                    "SFNSMono should expose whole-face glyf bounds at default axis"
+                );
+                let pic = Picture::new(
+                    PictureId(1),
+                    1,
+                    (0.0, 0.0),
+                    Arc::from([Command::Text {
+                        x: 0.0,
+                        y: 0.0,
+                        shaped,
+                        color: [0, 0, 0, 255],
+                        span_paints: Arc::from([]),
+                    }]),
+                );
+                let prepared = crate::compiler::prepare(&pic, &library, 2.0, None, &mut |_| {
+                    crate::textures::Load::Missing
+                })
+                .expect("prepare SFNSMono");
+                assert!(
+                    matches!(prepared.bounds(), crate::compiler::PictureBounds::Rect(_)),
+                    "SFNSMono weight {weight} bounds should be finite, got {:?}",
+                    prepared.bounds()
+                );
+            }
+        }
+
+        if let Ok(bytes) = std::fs::read("/System/Library/Fonts/Hiragino Sans GB.ttc") {
+            let library = FontLibrary::new();
+            let mut shaper = crate::ParleyShaper::new(library.clone());
+            assert!(shaper.register("SansCJK", &bytes));
+            let style = TextStyle {
+                family: Some("SansCJK".to_owned()),
+                ..TextStyle::default()
+            };
+            let key = metrics_key(Arc::from("你好 hello 世界"), Arc::new(style), &[], 14.0, 200.0);
+            let shaped = shaper.metrics(&key).shaped.clone();
+            let pic = Picture::new(
+                PictureId(2),
+                1,
+                (0.0, 0.0),
+                Arc::from([Command::Text {
+                    x: 0.0,
+                    y: 0.0,
+                    shaped,
+                    color: [0, 0, 0, 255],
+                    span_paints: Arc::from([]),
+                }]),
+            );
+            let prepared = crate::compiler::prepare(&pic, &library, 2.0, None, &mut |_| {
+                crate::textures::Load::Missing
+            })
+            .expect("prepare Hiragino");
+            assert!(
+                matches!(prepared.bounds(), crate::compiler::PictureBounds::Rect(_)),
+                "Hiragino CFF bounds should be finite via per-glyph outlines, got {:?}",
+                prepared.bounds()
+            );
+        }
     }
 }

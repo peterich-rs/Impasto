@@ -361,12 +361,14 @@ impl ParleyShaper {
         {
             self.stats.note_shape(true);
             self.stats.note_freeze(true);
+            self.stats.note_ascii_fast();
             return Some(Arc::clone(&entry.metrics));
         }
         let metrics = AsciiParagraph::new(key, &face)?.metrics();
         self.note_text_size(key.text.len());
         self.stats.note_shape(true);
         self.stats.note_freeze(false);
+        self.stats.note_ascii_fast();
         let bytes = 512usize
             .saturating_add(key.text.len().saturating_mul(16))
             .saturating_add(metrics.lines.len().saturating_mul(192))
@@ -949,6 +951,7 @@ impl Shaper for ParleyShaper {
             && let Some(paragraph) = AsciiParagraph::new(key, &face)
         {
             self.stats.note_shape(true);
+            self.stats.note_ascii_fast();
             return paragraph.measure();
         }
         let id = shape_id(&self.library, key);
@@ -964,6 +967,7 @@ impl Shaper for ParleyShaper {
             && let Some(width) = AsciiParagraph::min_width(key, &face)
         {
             self.stats.note_shape(true);
+            self.stats.note_ascii_fast();
             return width;
         }
         let (shaped, hit) = self.shaped(&shape_id(&self.library, key));
@@ -978,6 +982,7 @@ impl Shaper for ParleyShaper {
             && let Some(paragraph) = AsciiParagraph::new(key, &face)
         {
             self.stats.note_shape(true);
+            self.stats.note_ascii_fast();
             let (size, baseline) = paragraph.measure();
             return (width, size, baseline);
         }

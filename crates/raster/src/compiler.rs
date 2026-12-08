@@ -488,8 +488,8 @@ fn group_output(content: PictureBounds, group: Group, origin: Affine) -> Picture
 
 struct Compiler<'a> {
     fonts: &'a crate::FontLibrary,
-    face_extents:
-        rustc_hash::FxHashMap<engine::scene::FontFaceId, Option<crate::fonts::FaceInkExtent>>,
+    face_extents: rustc_hash::FxHashMap<engine::scene::FontFaceId, crate::fonts::RunInkExtent>,
+    glyph_extents: Vec<Option<crate::fonts::FaceInkExtent>>,
     load: &'a mut dyn FnMut(&Arc<str>) -> Load,
     pool: Option<&'a rayon::ThreadPool>,
     point_scale: f32,
@@ -519,18 +519,59 @@ impl Compiler<'_> {
         &mut self.stack[count]
     }
 
-    pub(super) fn face_ink_extent(
+    pub(super) fn append_run_glyphs(
         &mut self,
-        face: &engine::scene::FontFaceId,
-        coords: &[i16],
-    ) -> Option<crate::fonts::FaceInkExtent> {
-        if !coords.is_empty() {
-            return None;
+        out: &mut Vec<GlyphDraw>,
+        run: &ShapedRun,
+        x: f32,
+        y: f32,
+        paint: &RunPaint,
+    ) {
+        let uniform = if run.normalized_coords.iter().all(|&c| c == 0) {
+            match self.face_extents.get(&run.face).copied() {
+                Some(crate::fonts::RunInkExtent::Uniform(extent)) => Some(extent),
+                Some(crate::fonts::RunInkExtent::PerGlyph) => {
+                    let _ = self.fonts.run_glyph_extents(
+                        &run.face,
+                        &[],
+                        &run.glyphs,
+                        &mut self.glyph_extents,
+                    );
+                    None
+                }
+                None => {
+                    let kind = self.fonts.run_glyph_extents(
+                        &run.face,
+                        &[],
+                        &run.glyphs,
+                        &mut self.glyph_extents,
+                    );
+                    self.face_extents.insert(*run.face, kind);
+                    match kind {
+                        crate::fonts::RunInkExtent::Uniform(extent) => Some(extent),
+                        crate::fonts::RunInkExtent::PerGlyph => None,
+                    }
+                }
+            }
+        } else {
+            match self.fonts.run_glyph_extents(
+                &run.face,
+                &run.normalized_coords,
+                &run.glyphs,
+                &mut self.glyph_extents,
+            ) {
+                crate::fonts::RunInkExtent::Uniform(extent) => Some(extent),
+                crate::fonts::RunInkExtent::PerGlyph => None,
+            }
+        };
+        if let Some(extent) = uniform {
+            append_glyphs(out, run, x, y, paint, |_| extent);
+        } else {
+            let extents = &self.glyph_extents;
+            append_glyphs(out, run, x, y, paint, |index| {
+                extents.get(index).copied().flatten()
+            });
         }
-        *self
-            .face_extents
-            .entry(*face)
-            .or_insert_with(|| self.fonts.face_ink_extent(face))
     }
 
     fn push_draw(&mut self, draw: Draw) {
@@ -1070,8 +1111,7 @@ impl Compiler<'_> {
             else {
                 continue;
             };
-            let ink_extent = self.face_ink_extent(&run.face, &run.normalized_coords);
-            append_glyphs(&mut glyphs, run, x, y, &paint, ink_extent);
+            self.append_run_glyphs(&mut glyphs, run, x, y, &paint);
         }
         for line in &shaped.decorations {
             let Some(paint) =
@@ -1343,12 +1383,12 @@ fn append_glyphs(
     x: f32,
     y: f32,
     paint: &RunPaint,
-    ink_extent: Option<crate::fonts::FaceInkExtent>,
+    mut ink_extent: impl FnMut(usize) -> Option<crate::fonts::FaceInkExtent>,
 ) {
     let coords =
         (!run.normalized_coords.is_empty()).then(|| Arc::from(run.normalized_coords.as_ref()));
     let color = pack_glyph_color(paint.solid);
-    out.extend(run.glyphs.iter().map(|glyph| GlyphDraw {
+    out.extend(run.glyphs.iter().enumerate().map(|(index, glyph)| GlyphDraw {
         atlas_slot: Default::default(),
         offset: [0.0; 2],
         face: Arc::clone(&run.face),
@@ -1362,7 +1402,7 @@ fn append_glyphs(
         color,
         gradient: paint.gradient.clone(),
         decoration: None,
-        ink_extent,
+        ink_extent: ink_extent(index),
     }));
 }
 

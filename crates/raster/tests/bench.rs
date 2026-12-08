@@ -11,7 +11,7 @@ use engine::text::{SINGLE_LINE_MAX, Shaper, metrics_key};
 use engine::tree::Tree;
 use raster::{FontLibrary, ParleyShaper, PixelSize, RasterOptions, Rasterizer, Status};
 
-const ROBOTO: &[u8] = include_bytes!("../../embedder/android/assets/fonts/Sans.ttf");
+const ROBOTO: &[u8] = raster::DEFAULT_SANS_FONT;
 
 fn parley_with_roboto(fonts: FontLibrary) -> ParleyShaper {
     let mut shaper = ParleyShaper::new(fonts);

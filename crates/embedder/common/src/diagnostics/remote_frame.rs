@@ -98,6 +98,7 @@ pub(super) fn record(
         repaint_boundaries_dirtied: phase.repaint_boundaries_dirtied,
         text_reused: phase.text_reused,
         text_shaped: phase.text_shaped,
+        text_ascii_fast_hits: frame.shapes_ascii_fast_hits,
         canvas_ops: phase.canvas_ops,
         canvas_segments: phase.canvas_segments,
         canvas_redraws: phase.canvas_redraws,
@@ -161,6 +162,7 @@ pub(super) fn record(
         direct_present: render.direct_present,
         partial_redraw: render.partial_redraw,
         damage_area_pct: render.damage_area_pct,
+        unbounded_glyph_runs: render.unbounded_glyph_runs,
         runtime_sample: frame.runtime.map(|sample| RuntimeSample {
             promises: sample.promises,
             timers: sample.timers,

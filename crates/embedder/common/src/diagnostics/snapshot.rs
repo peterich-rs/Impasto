@@ -356,6 +356,14 @@ fn frames_channel(hub: &DiagnosticsHub, args: &[PluginValue]) -> Result<PluginVa
                 ("atlasHits", num(u64::from(frame.atlas_hits))),
                 ("paintHit", num(u64::from(frame.shapes_paint_hit))),
                 ("paintMiss", num(u64::from(frame.shapes_paint_miss))),
+                (
+                    "asciiFastHits",
+                    num(u64::from(frame.shapes_ascii_fast_hits)),
+                ),
+                (
+                    "unboundedGlyphRuns",
+                    num(u64::from(frame.raster.render.unbounded_glyph_runs)),
+                ),
                 ("pictureRebuilt", num(u64::from(frame.picture_rebuilt))),
                 ("pictureReused", num(u64::from(frame.picture_reused))),
                 (

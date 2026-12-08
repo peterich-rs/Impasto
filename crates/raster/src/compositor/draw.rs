@@ -127,6 +127,7 @@ impl Frame<'_> {
         draws: &mut Draws<'_>,
     ) -> Result<(), Status> {
         let visible = self.local_scissor(target, transform, clip);
+        let unbounded = std::cell::Cell::new(0u32);
         let next = std::iter::from_fn(|| {
             let Draw::Glyphs(glyphs) = draws.as_slice().first()? else {
                 return None;
@@ -136,9 +137,22 @@ impl Frame<'_> {
         });
         let glyphs = std::iter::once(run)
             .chain(next)
-            .filter(|run| visible.is_none_or(|clip| run.bounds.clip(clip) != PictureBounds::Empty))
+            .filter(|run| {
+                let keep =
+                    visible.is_none_or(|clip| run.bounds.clip(clip) != PictureBounds::Empty);
+                if keep && matches!(run.bounds, PictureBounds::Unbounded) {
+                    unbounded.set(unbounded.get().saturating_add(1));
+                }
+                keep
+            })
             .flat_map(|run| &run.glyphs);
-        self.glyphs(target, transform, clip, glyphs, 1.0)
+        let result = self.glyphs(target, transform, clip, glyphs, 1.0);
+        self.compositor.render_stats.unbounded_glyph_runs = self
+            .compositor
+            .render_stats
+            .unbounded_glyph_runs
+            .saturating_add(unbounded.get());
+        result
     }
 
     fn draw_rect_runs(

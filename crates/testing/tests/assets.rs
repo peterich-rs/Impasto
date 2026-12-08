@@ -94,7 +94,7 @@ fn imported_fonts_use_the_packaged_asset_reader() {
     let assets = root.join("assets");
     fs::create_dir_all(assets.join("fonts")).unwrap();
     fs::copy(
-        framework.join("crates/embedder/android/assets/fonts/Sans.ttf"),
+        framework.join("crates/raster/assets/fonts/Sans.ttf"),
         assets.join("fonts/Sans.ttf"),
     )
     .unwrap();

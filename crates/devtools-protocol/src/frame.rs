@@ -95,6 +95,8 @@ pub struct FrameRecord {
     pub repaint_boundaries_dirtied: u32,
     pub text_reused: u32,
     pub text_shaped: u32,
+    #[serde(default)]
+    pub text_ascii_fast_hits: u32,
     pub canvas_ops: u32,
     pub canvas_segments: u32,
     pub canvas_redraws: u32,
@@ -146,6 +148,8 @@ pub struct FrameRecord {
     pub partial_redraw: bool,
     #[serde(default)]
     pub damage_area_pct: f32,
+    #[serde(default)]
+    pub unbounded_glyph_runs: u32,
 }
 
 fn semantics_off() -> String {

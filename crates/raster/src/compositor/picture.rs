@@ -215,6 +215,13 @@ impl Frame<'_> {
                         }
                     }
                     Draw::Glyphs(glyphs) => {
+                        if matches!(glyphs.bounds, PictureBounds::Unbounded) {
+                            self.compositor.render_stats.unbounded_glyph_runs = self
+                                .compositor
+                                .render_stats
+                                .unbounded_glyph_runs
+                                .saturating_add(1);
+                        }
                         self.glyphs(target, transform, &coverage, &glyphs.glyphs, group.opacity)?;
                     }
                     _ => return Err(Status::BadScene),

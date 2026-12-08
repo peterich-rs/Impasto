@@ -201,9 +201,9 @@ androidComponents {
         val assets = tasks.register<StageApkAssets>("stageApkAssets$capital") {
             scriptFile.set(providers.gradleProperty("impastoScript").orNull?.let(::file)
                 ?: repoRoot.resolve("crates/testing/fixtures/frame-replay.js"))
-            font.set(repoRoot.resolve("crates/embedder/android/assets/fonts/Sans.ttf"))
+            font.set(repoRoot.resolve("crates/raster/assets/fonts/Sans.ttf"))
             logo.set(repoRoot.resolve("crates/embedder/macos/assets/logo.png"))
-            fontNotice.set(repoRoot.resolve("crates/embedder/android/assets/fonts/NOTICE"))
+            fontNotice.set(repoRoot.resolve("crates/raster/assets/fonts/NOTICE"))
             license.set(repoRoot.resolve("LICENSE"))
             notice.set(repoRoot.resolve("NOTICE"))
             trace.set(profileBuild)

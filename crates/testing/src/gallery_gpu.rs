@@ -197,10 +197,7 @@ mod gpu_tests {
         let fonts = FontLibrary::new();
         let mut shaper = ParleyShaper::new(fonts.clone());
         ensure!(
-            shaper.register(
-                "Sans",
-                include_bytes!("../../embedder/android/assets/fonts/Sans.ttf")
-            ),
+            shaper.register("Sans", raster::DEFAULT_SANS_FONT),
             "failed to register the Gallery smoke-test font"
         );
         let mut raster = match Rasterizer::headless(RasterOptions::default(), fonts) {

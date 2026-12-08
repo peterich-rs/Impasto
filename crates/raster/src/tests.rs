@@ -14,7 +14,7 @@ use super::{
     FontLibrary, ImagePixels, ParleyShaper, PixelSize, RasterOptions, Rasterizer, Status, batch,
 };
 
-pub(crate) const ROBOTO: &[u8] = include_bytes!("../../embedder/android/assets/fonts/Sans.ttf");
+pub(crate) const ROBOTO: &[u8] = crate::DEFAULT_SANS_FONT;
 
 pub(crate) fn headless(fonts: FontLibrary) -> Option<Rasterizer> {
     match Rasterizer::headless(RasterOptions::default(), fonts) {
@@ -1548,5 +1548,63 @@ fn platform_view_external_texture_composites_in_single_main_pass() {
     assert!(
         blended[0] > 90 && blended[2] > 90 && blended[3] == 255,
         "{blended:?}"
+    );
+}
+
+#[test]
+fn shape_stats_and_render_stats_track_fast_ascii_and_unbounded_runs() {
+    use engine::scene::{FontFaceId, PositionedGlyph, ShapedParagraph, ShapedRun};
+
+    let fonts = FontLibrary::new();
+    let mut shaper = ParleyShaper::new(fonts.clone());
+    assert!(shaper.register("Sans", ROBOTO));
+    let key = metrics_key(
+        Arc::from("fast ascii telemetry"),
+        Arc::new(TextStyle::default()),
+        &[],
+        14.0,
+        200.0,
+    );
+    let _ = shaper.metrics(&key);
+    let stats = shaper.take_shape_stats();
+    assert!(stats.ascii_fast_hits >= 1, "expected fast ASCII hit: {stats:?}");
+
+    let Some(mut raster) = headless(fonts) else {
+        return;
+    };
+    let shaped = Arc::new(ShapedParagraph {
+        runs: Box::from([ShapedRun {
+            face: Arc::new(FontFaceId(999_999)),
+            font_size: 14.0,
+            normalized_coords: Box::default(),
+            embolden: false,
+            skew_degrees: None,
+            span_index: None,
+            span_bounds: [0.0; 4],
+            glyphs: Box::from([PositionedGlyph {
+                id: 1,
+                x: 0.0,
+                y: 0.0,
+            }]),
+        }]),
+        decorations: Box::from([]),
+        size: [20.0, 20.0],
+    });
+    let scene = tree(
+        1,
+        [Command::Text {
+            x: 0.0,
+            y: 0.0,
+            shaped: Some(shaped),
+            color: [0, 0, 0, 255],
+            span_paints: Arc::from([]),
+        }],
+    );
+    raster.submit_layers(&scene, 1.0, |_| None).expect("submit");
+    let _ = raster.render_rgba(PixelSize::new(32, 32)).expect("render");
+    assert!(
+        raster.submit_stats().render.unbounded_glyph_runs >= 1,
+        "expected unbounded glyph run telemetry, got {:?}",
+        raster.submit_stats().render
     );
 }

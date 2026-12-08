@@ -853,7 +853,7 @@ pub(crate) fn stage_assets(
         for file in ["Sans.ttf", "NOTICE"] {
             fs::copy(
                 framework
-                    .join("crates/embedder/android/assets/fonts")
+                    .join("crates/raster/assets/fonts")
                     .join(file),
                 stage.join("fonts").join(file),
             )?;

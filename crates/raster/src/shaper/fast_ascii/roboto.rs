@@ -9,7 +9,7 @@ pub(super) const ELLIPSIS: u8 = 0x7f;
 pub(super) const FI: u8 = ELLIPSIS + 1;
 pub(super) const GLYPHS: usize = (FI - ASCII_START + 1) as usize;
 
-const ROBOTO: &[u8] = include_bytes!("../../../../embedder/android/assets/fonts/Sans.ttf");
+use crate::DEFAULT_SANS_FONT as ROBOTO;
 
 pub(super) struct Roboto {
     pub(super) glyph_ids: [u16; GLYPHS],

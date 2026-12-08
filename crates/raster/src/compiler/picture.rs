@@ -56,6 +56,11 @@ pub struct PreparedPicture {
 }
 
 impl PreparedPicture {
+    #[cfg(test)]
+    pub(crate) fn bounds(&self) -> PictureBounds {
+        self.compiled.bounds
+    }
+
     pub fn install(
         mut self,
         gpu: &Gpu,
@@ -99,6 +104,7 @@ pub fn prepare(
     let mut compiler = Compiler {
         fonts,
         face_extents: rustc_hash::FxHashMap::default(),
+        glyph_extents: Vec::new(),
         load,
         pool,
         point_scale,

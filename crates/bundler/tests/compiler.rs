@@ -452,7 +452,7 @@ mod linker {
         );
         let font = app.0.join("assets/font.ttf");
         fs::copy(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../embedder/android/assets/fonts/Sans.ttf"),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../raster/assets/fonts/Sans.ttf"),
             font,
         )
         .expect("copy fixture font");

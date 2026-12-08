@@ -298,6 +298,7 @@ pub(super) fn render_layers(
         shapes_measure_miss: shapes.measure_miss,
         shapes_paint_hit: shapes.paint_hit,
         shapes_paint_miss: shapes.paint_miss,
+        shapes_ascii_fast_hits: shapes.ascii_fast_hits,
         atlas_hits: stats.atlas.hits,
         picture_rebuilt: stats.picture_rebuilt,
         picture_reused: stats.picture_reused,

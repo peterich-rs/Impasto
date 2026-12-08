@@ -12,8 +12,8 @@ use objc2_foundation::{NSBundle, NSFileManager, NSSearchPathDirectory, NSSearchP
 #[path = "decode.rs"]
 mod decode;
 const FONT_FAMILY: &str = "Sans";
-// This is the same Apache-2.0 licensed Roboto font shipped in Android.
-const FONT: &[u8] = include_bytes!("../../android/assets/fonts/Sans.ttf");
+// This is the same Apache-2.0 licensed Roboto font shipped with raster.
+const FONT: &[u8] = raster::DEFAULT_SANS_FONT;
 
 pub(crate) struct Bundle {
     pub launch: Launch,

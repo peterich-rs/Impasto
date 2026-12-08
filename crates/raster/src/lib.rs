@@ -43,6 +43,9 @@ pub use shaper::ParleyShaper;
 pub use status::{RasterBackend, RasterOptions, Status, ValidationMode};
 pub use wgpu;
 
+/// Bundled Apache-2.0 Roboto Regular face registered under the `"Sans"` family.
+pub const DEFAULT_SANS_FONT: &[u8] = include_bytes!("../assets/fonts/Sans.ttf");
+
 /// Drawable size in physical pixels. A zero axis means the size is unknown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PixelSize {
