@@ -702,9 +702,10 @@ fn bounded_heap_clamps_automatic_gc_threshold_across_cycles()
             ..RuntimeLimits::default()
         })
         .build()?;
-    // Retain ~5.6 MiB so 1.5x auto-GC threshold would exceed the 8 MiB limit if unclamped.
+    // 1300 buffers of 4 KiB stay near 6 MiB of live malloc without a JIT
+    // attached, so an unclamped 1.5x automatic GC threshold would exceed the 8 MiB limit.
     runtime.eval_script(
-        "globalThis.held = Array.from({ length: 1020 }, () => new Uint8Array(4096));",
+        "globalThis.held = Array.from({ length: 1300 }, () => new Uint8Array(4096));",
         "hold.js",
     )?;
     let retained = runtime.memory_detail().expect("open runtime").malloc_size;
