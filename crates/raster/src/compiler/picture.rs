@@ -56,7 +56,9 @@ pub struct PreparedPicture {
 }
 
 impl PreparedPicture {
-    #[cfg(test)]
+    // The only caller is the macOS system-font bounds test, so Linux
+    // `cfg(test)` builds must not compile this accessor.
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn bounds(&self) -> PictureBounds {
         self.compiled.bounds
     }
