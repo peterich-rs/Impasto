@@ -5,14 +5,17 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 
+use objc2::rc::Retained;
+
 use embedder::{Presented, Surface, SurfaceTarget};
 use raster::{PixelSize, Rasterizer, RawSurfaceHandle, Status, WgpuSurface};
 
+use crate::compositor::Layer;
 use crate::pixels::write_rgba_png;
 
 pub struct MetalSurface {
     surface: WgpuSurface,
-    layer: embedder::NativePtr,
+    layer: Layer,
     compositor: Option<Arc<crate::compositor::Compositor>>,
     dump: Option<PathBuf>,
     exit_code: Arc<AtomicI32>,
@@ -27,13 +30,16 @@ impl MetalSurface {
         exit_code: Arc<AtomicI32>,
     ) -> Result<Self, Status> {
         let layer = NonNull::new(target.layer.0).ok_or(Status::SurfaceLost)?;
-        // SAFETY: the main thread keeps the layer alive until raster shutdown.
+        // SAFETY: SurfaceReady lends a live layer until raster takes ownership.
+        let retained =
+            unsafe { Layer::retain(layer.as_ptr().cast()) }.ok_or(Status::SurfaceLost)?;
+        // SAFETY: the retained layer outlives the wgpu surface.
         let surface = unsafe {
             raster.create_surface(RawSurfaceHandle::CoreAnimationLayer(layer), target.pixels)
         }?;
         Ok(Self {
             surface,
-            layer: target.layer,
+            layer: retained,
             compositor,
             dump,
             exit_code,
@@ -74,7 +80,7 @@ impl Surface for MetalSurface {
                 return Ok(Presented::Continue);
             };
             let now = std::time::Instant::now();
-            let drawables = std::iter::once(self.layer.0.cast())
+            let drawables = std::iter::once(self.layer.ptr())
                 .chain(layers.iter().map(|l| l.ptr()))
                 .map(|layer| {
                     // SAFETY: the root surface or layers vector retains each CAMetalLayer.
@@ -89,7 +95,7 @@ impl Surface for MetalSurface {
                     raster.encode_metal_slice(
                         &mut batch,
                         (!views.is_empty()).then_some(i),
-                        objc2::rc::Retained::as_ptr(drawable).cast_mut().cast(),
+                        Retained::as_ptr(drawable).cast_mut().cast(),
                         pixels,
                     )
                 }?;

@@ -1,6 +1,8 @@
 //! Scene preparation and atomic installation on the raster queue.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -14,6 +16,18 @@ use crate::{
     DamageRect, Frame, ImagePixels, Rasterizer, Status, SubmitInfo, SubmitStats, batch, damage,
     prepare,
 };
+
+#[derive(Default)]
+pub(crate) struct SubmissionScratch {
+    order: Vec<LayerId>,
+    sibling_tails: Vec<LayerId>,
+    pending: Vec<(LayerId, Option<LayerId>, u16)>,
+    seen: Vec<bool>,
+    transforms: Vec<Affine>,
+    scales: FxHashMap<PictureId, f32>,
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    slices: Vec<HashSet<LayerId>>,
+}
 
 impl Rasterizer {
     /// Validates and installs a complete scene. On failure the previous frame stays intact.
@@ -50,8 +64,9 @@ impl Rasterizer {
         let started = Instant::now();
         let _prepare_span =
             tracing::debug_span!(target: "impasto::render", "prepare_pictures").entered();
-        let order = paint_order(&tree)?;
-        let scales = picture_scales(&tree, &order, point_scale)?;
+        let scratch = &mut self.submission_scratch;
+        scratch.paint_order(&tree)?;
+        scratch.picture_scales(&tree, point_scale)?;
         let device = self.device.as_mut().ok_or(Status::NotReady)?;
         if device.gpu.is_lost() {
             return Err(Status::DeviceLost);
@@ -62,6 +77,7 @@ impl Rasterizer {
         let mut context = CompileContext {
             gpu: &device.gpu,
             device_generation: device.generation,
+            fonts: &self.fonts,
             textures: &mut textures,
             resolve: &mut resolve,
             point_scale,
@@ -72,17 +88,31 @@ impl Rasterizer {
             mut stats,
             has_glyphs,
             mut has_images,
+            has_gpu_views,
             rebuilt_atlas_pictures,
         } = prepare_pictures(
             &tree,
-            &scales,
+            &scratch.scales,
             previous,
             self.parallel_prepare,
             &mut context,
         )?;
         let mut views = Vec::new();
-        for &id in &order {
-            match tree.layers[id.0 as usize].kind {
+        let mut layers_block_partial = false;
+        let mut layers_read_root = false;
+        for &id in &scratch.order {
+            let layer = &tree.layers[id.0 as usize];
+            layers_block_partial |= layer_blocks_partial_redraw(&layer.kind);
+            layers_read_root |= matches!(
+                layer.kind,
+                LayerKind::BackdropBlur { .. }
+                    | LayerKind::BackdropMaterial { .. }
+                    | LayerKind::Blend {
+                        mode: engine::scene::BlendMode::Multiply,
+                        ..
+                    }
+            );
+            match layer.kind {
                 LayerKind::PlatformView { node, .. } => {
                     let key = format!("external:platform-view-{node}");
                     if textures.get(&key).is_some() {
@@ -98,12 +128,16 @@ impl Rasterizer {
             }
         }
         #[cfg(any(target_os = "ios", target_os = "macos"))]
-        let slices = if views.is_empty() {
-            Vec::new()
+        if views.is_empty() {
+            scratch.slices.clear();
         } else {
-            let mut slices = Vec::with_capacity(views.len() + 1);
-            let mut current = HashSet::new();
-            for &id in &order {
+            scratch.slices.resize_with(views.len() + 1, HashSet::new);
+            for slice in &mut scratch.slices {
+                slice.clear();
+            }
+            let mut slice = 0;
+            for &id in &scratch.order {
+                let current = &mut scratch.slices[slice];
                 match tree.layers[id.0 as usize].kind {
                     LayerKind::PlatformView { node, .. } => {
                         if textures
@@ -118,7 +152,7 @@ impl Rasterizer {
                                 ancestor = tree.layers[parent.0 as usize].parent;
                             }
                         } else {
-                            slices.push(std::mem::take(&mut current));
+                            slice += 1;
                         }
                     }
                     LayerKind::Picture { .. } | LayerKind::Fill { .. } | LayerKind::Paint(_) => {
@@ -133,54 +167,59 @@ impl Rasterizer {
                     _ => {}
                 }
             }
-            slices.push(current);
-            slices
-        };
+            scratch.slices.truncate(slice + 1);
+        }
         if device.gpu.is_lost() {
             return Err(Status::DeviceLost);
         }
         let platform_views: Arc<[u64]> = views.into();
-        let gpu_view_requests = self.gpu_views.requests(&tree, &scales, point_scale);
+        let gpu_view_requests = if has_gpu_views {
+            let scales = scratch
+                .scales
+                .iter()
+                .map(|(&id, &scale)| (id, scale))
+                .collect();
+            self.gpu_views.requests(&tree, &scales, point_scale)
+        } else {
+            Vec::new()
+        };
         let complex_damage = !platform_views.is_empty()
             || pictures
                 .values()
                 .any(|picture| picture.has_shader_effect || picture.reads_root)
-            || tree.layers.iter().any(|layer| {
-                matches!(
-                    layer.kind,
-                    LayerKind::BackdropBlur { .. }
-                        | LayerKind::BackdropMaterial { .. }
-                        | LayerKind::Blend {
-                            mode: engine::scene::BlendMode::Multiply,
-                            ..
-                        }
-                )
-            });
-        let mut sibling_tails = vec![LayerId(0); tree.layers.len()];
-        for &id in order.iter().rev() {
+            || layers_read_root;
+        let partial_redraw_blockers = (!layers_block_partial).then(|| {
+            pictures
+                .values()
+                .filter(|picture| picture_blocks_partial_redraw(picture))
+                .count()
+        });
+        scratch.sibling_tails.resize(tree.layers.len(), LayerId(0));
+        for &id in scratch.order.iter().rev() {
             let index = id.0 as usize;
-            sibling_tails[index] = tree.layers[index]
+            scratch.sibling_tails[index] = tree.layers[index]
                 .next
-                .map_or(id, |next| sibling_tails[next.0 as usize]);
+                .map_or(id, |next| scratch.sibling_tails[next.0 as usize]);
         }
         let mut frame = Frame {
             shader_uniforms: tree.shader_uniforms.clone(),
             tree,
-            order,
-            sibling_tails,
-            sampled_layers: HashMap::new(),
+            order: std::mem::take(&mut scratch.order),
+            sibling_tails: std::mem::take(&mut scratch.sibling_tails),
+            sampled_layers: FxHashMap::default(),
             scale: point_scale,
             pictures,
             views: Arc::clone(&platform_views),
             gpu_view_requests,
             damage: DamageRect::Full,
             complex_damage,
+            partial_redraw_blockers,
             has_images,
             has_glyphs,
             revision: previous_revision.wrapping_add(1),
             previous_revision,
             #[cfg(any(target_os = "ios", target_os = "macos"))]
-            slices,
+            slices: std::mem::take(&mut scratch.slices),
         };
         let gpu = &device.gpu;
         let (damage, upload) = {
@@ -217,6 +256,7 @@ impl Rasterizer {
             _ => None,
         };
         if self.parallel_prepare
+            && frame.has_glyphs
             && let Some(changes) = glyph_changes
         {
             stats.glyph_prepare = device.compositor.prepare_glyphs(
@@ -241,7 +281,14 @@ impl Rasterizer {
         stats.layer_count = u32::try_from(frame.tree.layers.len()).unwrap_or(u32::MAX);
         stats.pictures = u32::try_from(frame.pictures.len()).unwrap_or(u32::MAX);
         stats.textures = u32::try_from(device.textures.len()).unwrap_or(u32::MAX);
-        self.frame = Some(frame);
+        if let Some(old) = self.frame.replace(frame) {
+            scratch.order = old.order;
+            scratch.sibling_tails = old.sibling_tails;
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            {
+                scratch.slices = old.slices;
+            }
+        }
         self.reuse_pictures = true;
         #[cfg(any(target_os = "ios", target_os = "macos"))]
         {
@@ -283,6 +330,8 @@ impl Rasterizer {
                 && frame.tree.epoch == delta.base_epoch
                 && frame.scale == scale
                 && frame.tree.layers.len() == tree.layers.len()
+                && frame.tree.root == tree.root
+                && frame.tree.shader_programs == tree.shader_programs
                 && (Arc::ptr_eq(&frame.tree.tracks, &tree.tracks)
                     || (frame.tree.tracks.len() == tree.tracks.len()
                         && frame.tree.tracks.iter().zip(tree.tracks.iter()).all(
@@ -297,10 +346,12 @@ impl Rasterizer {
         }) else {
             return Ok(None);
         };
+        let mut can_change_glyph_visibility = false;
         if delta.inserted_or_changed.iter().any(|id| {
             let index = id.0 as usize;
             match (frame.tree.layers.get(index), tree.layers.get(index)) {
                 (Some(before), Some(after)) => {
+                    can_change_glyph_visibility |= !matches!(after.kind, LayerKind::Paint(_));
                     before.parent != after.parent
                         || before.next != after.next
                         || before.first_child != after.first_child
@@ -312,7 +363,7 @@ impl Rasterizer {
             return Ok(None);
         }
         let mut stats = SubmitStats::default();
-        let mut prepared = HashMap::with_capacity(updates.len());
+        let mut prepared = FxHashMap::with_capacity_and_hasher(updates.len(), Default::default());
         let pool = self.parallel_prepare.then(prepare::pool).flatten();
         for update in updates {
             let Some(picture) = tree.pictures.get(update.index) else {
@@ -329,13 +380,14 @@ impl Rasterizer {
             {
                 return Ok(None);
             }
-            let compiled = compiler::prepare(picture, before.scale, pool, &mut |source| {
-                device
-                    .textures
-                    .get(source)
-                    .map_or(crate::textures::Load::Failed, crate::GpuImage::load)
-            })?
-            .install(&device.gpu, device.generation, true)?;
+            let compiled =
+                compiler::prepare(picture, &self.fonts, before.scale, pool, &mut |source| {
+                    device
+                        .textures
+                        .get(source)
+                        .map_or(crate::textures::Load::Failed, crate::GpuImage::load)
+                })?
+                .install(&device.gpu, device.generation, true)?;
             if let Some(mesh) = compiled
                 .mesh_buffer
                 .get()
@@ -363,6 +415,12 @@ impl Rasterizer {
             delta,
         );
         frame.complex_damage = complex_damage;
+        if let Some(blockers) = &mut frame.partial_redraw_blockers {
+            for (id, picture) in &prepared {
+                *blockers -= usize::from(picture_blocks_partial_redraw(&frame.pictures[id]));
+                *blockers += usize::from(picture_blocks_partial_redraw(picture));
+            }
+        }
         frame.has_images |= prepared.values().any(|picture| !picture.images.is_empty());
         frame.has_glyphs |= prepared.values().any(|picture| picture.has_glyphs);
         frame.pictures.extend(prepared);
@@ -372,7 +430,7 @@ impl Rasterizer {
         frame.damage = damage;
         frame.previous_revision = frame.revision;
         frame.revision = frame.revision.wrapping_add(1);
-        if self.parallel_prepare {
+        if self.parallel_prepare && frame.has_glyphs && can_change_glyph_visibility {
             stats.glyph_prepare = device.compositor.prepare_glyphs(
                 &device.gpu,
                 GlyphScene {
@@ -410,17 +468,35 @@ impl Rasterizer {
     }
 }
 
+fn layer_blocks_partial_redraw(kind: &LayerKind) -> bool {
+    matches!(
+        kind,
+        LayerKind::Blur { .. }
+            | LayerKind::BackdropBlur { .. }
+            | LayerKind::BackdropMaterial { .. }
+            | LayerKind::PlatformView { .. }
+            | LayerKind::Blend { .. }
+            | LayerKind::ColorFilter { .. }
+            | LayerKind::Opacity { .. }
+    )
+}
+
+fn picture_blocks_partial_redraw(picture: &CompiledPicture) -> bool {
+    !picture.groups.is_empty() || picture.has_shader_effect
+}
+
 struct PreparedPictures {
-    pictures: HashMap<PictureId, Arc<CompiledPicture>>,
+    pictures: FxHashMap<PictureId, Arc<CompiledPicture>>,
     stats: SubmitStats,
     has_glyphs: bool,
     has_images: bool,
-    rebuilt_atlas_pictures: HashSet<PictureId>,
+    has_gpu_views: bool,
+    rebuilt_atlas_pictures: FxHashSet<PictureId>,
 }
 
 fn prepare_pictures(
     tree: &LayerTree,
-    scales: &HashMap<PictureId, f32>,
+    scales: &FxHashMap<PictureId, f32>,
     previous: Option<&Frame>,
     parallel_prepare: bool,
     context: &mut CompileContext<'_, '_, '_>,
@@ -438,10 +514,11 @@ fn prepare_pictures(
                     });
                 (!cached).then_some((picture.as_ref(), scale))
             }),
+            context.fonts,
             |source| context.textures.get(source).map(crate::GpuImage::load),
         )
     } else {
-        (None, HashMap::new())
+        (None, FxHashMap::default())
     };
     let mut stats = SubmitStats {
         picture_workers: pool.map_or(0, |pool| {
@@ -449,11 +526,16 @@ fn prepare_pictures(
         }),
         ..SubmitStats::default()
     };
-    let mut pictures = HashMap::with_capacity(tree.pictures.len());
+    let mut pictures = FxHashMap::with_capacity_and_hasher(tree.pictures.len(), Default::default());
     let mut has_glyphs = false;
     let mut has_images = false;
-    let mut rebuilt_atlas_pictures = HashSet::new();
+    let mut has_gpu_views = false;
+    let mut rebuilt_atlas_pictures = FxHashSet::default();
     for picture in &tree.pictures {
+        has_gpu_views |= picture
+            .images()
+            .iter()
+            .any(|(source, _)| source.starts_with(engine::scene::image::GPU_VIEW_TEXTURE_PREFIX));
         let compile_scale = compile_scale(picture.id);
         let cached = previous
             .and_then(|frame| frame.pictures.get(&picture.id))
@@ -520,6 +602,7 @@ fn prepare_pictures(
         stats,
         has_glyphs,
         has_images,
+        has_gpu_views,
         rebuilt_atlas_pictures,
     })
 }
@@ -562,73 +645,87 @@ fn patch_preserves_picture_scale(before: &LayerKind, after: &LayerKind) -> bool 
     }
 }
 
-fn picture_scales(
-    tree: &LayerTree,
-    order: &[LayerId],
-    scale: f32,
-) -> Result<HashMap<PictureId, f32>, Status> {
-    let mut transforms: Vec<Affine> = vec![IDENTITY; tree.layers.len()];
-    let mut pictures = HashMap::<PictureId, f32>::new();
-    for id in order {
-        let index = id.0 as usize;
-        let layer = &tree.layers[index];
-        let parent = layer
-            .parent
-            .map_or(IDENTITY, |parent| transforms[parent.0 as usize]);
-        let transform = compose(parent, layer_transform(&layer.kind));
-        if !transform.iter().all(|value| value.is_finite()) {
-            return Err(Status::BadScene);
-        }
-        transforms[index] = transform;
-        if let LayerKind::Picture { picture } = layer.kind {
-            let [a, b, c, d, ..] = transform;
-            // Half-octave buckets keep scrolling and small transform updates
-            // from rebuilding tessellation while bounding pixel error.
-            let magnitude = (scale * a.hypot(b).max(c.hypot(d))).clamp(0.25, 128.0);
-            let bucket = (magnitude.log2() * 2.0).ceil() * 0.5;
-            let scale = bucket.exp2();
-            pictures
-                .entry(picture)
-                .and_modify(|previous| *previous = previous.max(scale))
-                .or_insert(scale);
-        }
-    }
-    Ok(pictures)
-}
-
-fn paint_order(tree: &LayerTree) -> Result<Vec<LayerId>, Status> {
-    if tree.layers.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut pending = vec![(tree.root, None, 0)];
-    let mut seen = vec![false; tree.layers.len()];
-    let mut ordered = Vec::with_capacity(tree.layers.len());
-    while let Some((id, parent, depth)) = pending.pop() {
-        let index = id.0 as usize;
-        let layer = tree.layers.get(index).ok_or(Status::BadScene)?;
-        if seen[index] || layer.parent != parent || depth > 256 {
-            return Err(Status::BadScene);
-        }
-        seen[index] = true;
-        ordered.push(id);
-        if let Some(next) = layer.next {
-            pending.push((next, parent, depth));
-        }
-        if let Some(child) = layer.first_child {
-            if matches!(
+impl SubmissionScratch {
+    fn picture_scales(&mut self, tree: &LayerTree, scale: f32) -> Result<(), Status> {
+        self.transforms.resize(tree.layers.len(), IDENTITY);
+        self.scales.clear();
+        // Half-octave buckets keep scrolling and small transform updates from
+        // rebuilding tessellation while bounding pixel error.
+        let scale_bucket =
+            |scale: f32| ((scale.clamp(0.25, 128.0).log2() * 2.0).ceil() * 0.5).exp2();
+        let untransformed = scale_bucket(scale);
+        for id in &self.order {
+            let index = id.0 as usize;
+            let layer = &tree.layers[index];
+            let parent = layer
+                .parent
+                .map_or(IDENTITY, |parent| self.transforms[parent.0 as usize]);
+            let transform = if matches!(
                 layer.kind,
-                LayerKind::Picture { .. }
-                    | LayerKind::PlatformView { .. }
-                    | LayerKind::Fill { .. }
-                    | LayerKind::Paint(_)
+                LayerKind::Offset { .. } | LayerKind::Transform { .. }
             ) {
+                let transform = compose(parent, layer_transform(&layer.kind));
+                if !transform.iter().all(|value| value.is_finite()) {
+                    return Err(Status::BadScene);
+                }
+                transform
+            } else {
+                parent
+            };
+            self.transforms[index] = transform;
+            if let LayerKind::Picture { picture } = layer.kind {
+                let [a, b, c, d, ..] = transform;
+                let scale = if [a, b, c, d] == IDENTITY[..4] {
+                    untransformed
+                } else {
+                    scale_bucket(scale * a.hypot(b).max(c.hypot(d)))
+                };
+                self.scales
+                    .entry(picture)
+                    .and_modify(|previous| *previous = previous.max(scale))
+                    .or_insert(scale);
+            }
+        }
+        Ok(())
+    }
+
+    fn paint_order(&mut self, tree: &LayerTree) -> Result<(), Status> {
+        self.order.clear();
+        if tree.layers.is_empty() {
+            return Ok(());
+        }
+        self.pending.clear();
+        self.pending.push((tree.root, None, 0));
+        self.seen.clear();
+        self.seen.resize(tree.layers.len(), false);
+        self.order.reserve(tree.layers.len());
+        while let Some((id, parent, depth)) = self.pending.pop() {
+            let index = id.0 as usize;
+            let layer = tree.layers.get(index).ok_or(Status::BadScene)?;
+            if self.seen[index] || layer.parent != parent || depth > 256 {
                 return Err(Status::BadScene);
             }
-            pending.push((child, Some(id), depth + 1));
+            self.seen[index] = true;
+            self.order.push(id);
+            if let Some(next) = layer.next {
+                self.pending.push((next, parent, depth));
+            }
+            if let Some(child) = layer.first_child {
+                if matches!(
+                    layer.kind,
+                    LayerKind::Picture { .. }
+                        | LayerKind::PlatformView { .. }
+                        | LayerKind::Fill { .. }
+                        | LayerKind::Paint(_)
+                ) {
+                    return Err(Status::BadScene);
+                }
+                self.pending.push((child, Some(id), depth + 1));
+            }
         }
+        if self.order.len() != tree.layers.len() {
+            return Err(Status::BadScene);
+        }
+        Ok(())
     }
-    if ordered.len() != tree.layers.len() {
-        return Err(Status::BadScene);
-    }
-    Ok(ordered)
 }

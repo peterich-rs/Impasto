@@ -15,6 +15,7 @@ use rquickjs::{
 };
 
 use crate::compiler::CompileEnvironment;
+use crate::is_exception;
 
 const BINDING_VERSION: &str = "quickjs-jit-0.14.2";
 const NG_REVISION: &str = "0fdea21";
@@ -240,6 +241,10 @@ pub fn open_kind(bytes: &[u8], kind: Kind) -> Result<&[u8], BytecodeError> {
 }
 
 /// Detects ESM syntax with the pinned engine's lexer.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS borrows these bytes and requires a trailing NUL"
+)]
 pub fn is_module(source: &[u8]) -> bool {
     let mut terminated = source.to_vec();
     terminated.push(0);
@@ -265,6 +270,10 @@ fn encode(version: &str, kind: Kind, payload: &[u8]) -> Result<Vec<u8>, Bytecode
     Ok(out)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "JS_GetVersion returns the engine's static version, or null"
+)]
 fn engine_release() -> Result<&'static str, BytecodeError> {
     // SAFETY: `JS_GetVersion` returns the engine's static version, or null.
     let ptr = unsafe { qjs::JS_GetVersion() };
@@ -301,6 +310,10 @@ pub(crate) fn write_module(module: &Module<'_>) -> rquickjs::Result<Vec<u8>> {
     })
 }
 
+#[expect(
+    unsafe_code,
+    reason = "ctx_ptr is the live context. Both strings are NUL-terminated and"
+)]
 fn compile_script(ctx: &Ctx<'_>, source: &str, name: &str) -> Result<Vec<u8>, BytecodeError> {
     let source = c_string("source", source)?;
     let name = c_string("name", name)?;
@@ -319,6 +332,10 @@ fn compile_script(ctx: &Ctx<'_>, source: &str, name: &str) -> Result<Vec<u8>, By
     written
 }
 
+#[expect(
+    unsafe_code,
+    reason = "value is a live object in this context. On success the buffer is"
+)]
 fn write_script(ctx: &Ctx<'_>, value: qjs::JSValue) -> Result<Vec<u8>, BytecodeError> {
     let ctx_ptr = ctx.as_raw().as_ptr();
     let mut len: size_t = 0;
@@ -355,12 +372,6 @@ fn byte_len(len: usize) -> Result<size_t, BytecodeError> {
 
 fn c_string(label: &str, text: &str) -> Result<CString, BytecodeError> {
     CString::new(text).map_err(|_| BytecodeError::Script(format!("{label} contains a nul byte")))
-}
-
-fn is_exception(value: qjs::JSValue) -> bool {
-    // SAFETY: a `JSValue` is a by-value tag plus payload. Reading the tag does
-    // not dereference the payload or change its reference count.
-    unsafe { qjs::JS_VALUE_GET_NORM_TAG(value) == qjs::JS_TAG_EXCEPTION }
 }
 
 fn pending_exception(ctx: &Ctx<'_>) -> BytecodeError {

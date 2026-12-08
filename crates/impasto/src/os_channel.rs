@@ -1,9 +1,12 @@
 //! One-shot requests to plugins registered on the platform window.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures_channel::oneshot;
+
+pub(super) const WINDOW_DETACHED: &str = "the platform window detached";
 
 type ResultValue = Result<Option<String>, String>;
 type Notification = Box<dyn FnOnce(ResultValue) + Send>;
@@ -19,6 +22,12 @@ enum Reply {
 pub struct NativeChannel {
     dispatch: Arc<Dispatch>,
     state: Arc<Mutex<Pending>>,
+}
+
+impl fmt::Debug for NativeChannel {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("NativeChannel").finish_non_exhaustive()
+    }
 }
 
 #[derive(Default)]
@@ -62,9 +71,7 @@ impl NativeChannel {
         if !(self.dispatch)(id, operation, payload) {
             return Err("the platform window is unavailable".into());
         }
-        receiver
-            .await
-            .map_err(|_| "the platform window detached".to_owned())?
+        receiver.await.map_err(|_| WINDOW_DETACHED.to_owned())?
     }
 
     fn reserve(&self, reply: Reply) -> Result<u64, String> {
@@ -132,7 +139,7 @@ impl NativeChannel {
     fn detach(pending: HashMap<u64, Reply>) {
         for reply in pending.into_values() {
             if let Reply::Notification(notify) = reply {
-                notify(Err("the platform window detached".into()));
+                notify(Err(WINDOW_DETACHED.into()));
             }
         }
     }

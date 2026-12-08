@@ -1,0 +1,15 @@
+[package]
+name = "impasto-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+impasto = { version = "0.1.0", path = "../../../../crates/impasto" }
+mmkv-sys = { path = "../mmkv-sys" }
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+
+[lints]
+workspace = true

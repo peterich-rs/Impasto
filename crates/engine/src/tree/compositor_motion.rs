@@ -452,6 +452,8 @@ impl Tree {
             }
             if let Some(children) = self.ordered_children(id, true) {
                 pending.extend(children);
+            } else if let Some(order) = self.list_child_order.get(&id) {
+                pending.extend(order.iter().rev().copied());
             } else if let Some(node) = self.get(id) {
                 let mut child = node.last_child;
                 while let Some(id) = child {
@@ -954,11 +956,10 @@ mod platform_conflicts {
         let card = tree.sized(60.0, 40.0)?;
         tree.set_inline_style(
             card,
-            crate::style::Style::fragment(vec![crate::style::Declaration::set(
-                crate::style::Property::BackgroundColor(crate::style::PaintColor::Rgba([
-                    255, 0, 0, 255,
-                ])),
-            )])?,
+            Some(style::StylePatch::parse([(
+                "backgroundColor",
+                style::StyleValue::Str("#f00"),
+            )])?),
         )?;
         tree.add_child(root, card)?;
         tree.layout()?;

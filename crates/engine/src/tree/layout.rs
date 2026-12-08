@@ -1,10 +1,11 @@
 //! Taffy styles, measure, and the viewport.
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use taffy::prelude::*;
 use taffy::style::{ExpandedDimension, ExpandedLengthPercentage, ExpandedLengthPercentageAuto};
@@ -16,7 +17,7 @@ use crate::{
     text::{SINGLE_LINE_MAX, Shaper, TextSize},
 };
 
-pub(super) use crate::style::defaults::{
+pub(super) use super::style_presets::{
     content_box, fill_track, flex_style, scroll_style_for, stack_style,
 };
 
@@ -32,22 +33,13 @@ impl Tree {
         finite_number(width)?;
         finite_number(height)?;
         self.origin = (x, y);
-        self.viewport = Some((width.max(0.0), height.max(0.0)));
-        let next_width = width.max(0.0);
-        let next_height = height.max(0.0);
-        let window_changed = self.style_env.window_width != next_width
-            || self.style_env.window_height != next_height;
-        if window_changed {
-            let env = Rc::make_mut(&mut self.style_env);
-            env.window_width = next_width;
-            env.window_height = next_height;
-            for (_, entry) in self.style_envs.values_mut() {
-                let env = Rc::make_mut(entry);
-                env.window_width = next_width;
-                env.window_height = next_height;
-            }
-            self.invalidate_style_deps(crate::style::DepMask::WINDOW);
-        }
+        let previous = self.viewport.unwrap_or_default();
+        let next = (width.max(0.0), height.max(0.0));
+        self.viewport = Some(next);
+        use crate::style::tailwind::deps;
+        let changed = (u16::from(previous.0 != next.0) * deps::WIDTH)
+            | (u16::from(previous.1 != next.1) * deps::HEIGHT);
+        self.invalidate_style_deps(changed);
         self.note_layout(LayoutCause::Viewport);
         if let Some(root) = self.root {
             if let Some(taffy) = self.node(root)?.taffy {
@@ -83,6 +75,7 @@ impl Tree {
         let safe = (left.max(0.0), top.max(0.0), right.max(0.0), bottom.max(0.0));
         if self.window != window || self.safe != safe {
             self.safe = safe;
+            self.invalidate_style_insets();
             self.window = window;
             self.canvas_geometry_changed();
         }
@@ -100,7 +93,7 @@ impl Tree {
     }
 
     pub fn needs_paint(&self) -> bool {
-        self.needs_paint || !self.style_queue.is_empty()
+        self.needs_paint || !self.style_queue.is_empty() || !self.positional_parents.is_empty()
     }
 
     pub fn layout_passes(&self) -> u64 {
@@ -220,6 +213,7 @@ impl Tree {
     /// bit, so a canvas on the same node stays installed. The first transition
     /// dirties `id` and its parent owner so the parent run drops the old commands.
     /// A repeat call does not.
+    #[cfg(test)]
     pub(crate) fn set_picture_owner(&mut self, id: NodeId, on: bool) -> Result<(), Error> {
         self.set_picture_flag(id, PaintFlags::PICTURE_OWNER, on)
     }
@@ -344,27 +338,16 @@ impl Tree {
             return;
         };
         let _ = self.sweep_subtree_layers(root);
-        let ids: Vec<NodeId> = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(index, slot)| {
-                slot.node.as_ref()?;
-                Some(NodeId {
-                    index: crate::cast::u32_from_usize(index),
-                    generation: slot.generation,
-                })
-            })
-            .collect();
-        let owners: Vec<NodeId> = ids
-            .into_iter()
-            .filter(|id| {
-                self.get(*id).is_some_and(|node| node.parent.is_none())
-                    || self.renders_layer_node(*id)
-            })
-            .collect();
-        for id in owners {
-            self.mark_picture_dirty(id);
+        for index in 0..self.slots.len() {
+            let slot = &self.slots[index];
+            let Some(node) = &slot.node else { continue };
+            let id = NodeId {
+                index: crate::cast::u32_from_usize(index),
+                generation: slot.generation,
+            };
+            if node.parent.is_none() || self.renders_layer_node(id) {
+                self.mark_picture_dirty(id);
+            }
         }
     }
 
@@ -690,6 +673,7 @@ impl Tree {
         }
         self.mark_semantics_chain(id);
         self.dirty_picture(id);
+        self.canvas_geometry_changed();
         self.mark_paint();
         Ok(())
     }
@@ -990,6 +974,15 @@ impl Tree {
         source: &str,
         intrinsic: Option<(f32, f32)>,
     ) -> Result<(), Error> {
+        self.set_shared_image(id, Arc::from(source), intrinsic)
+    }
+
+    pub(super) fn set_shared_image(
+        &mut self,
+        id: NodeId,
+        source: Arc<str>,
+        intrinsic: Option<(f32, f32)>,
+    ) -> Result<(), Error> {
         if let Some((width, height)) = intrinsic {
             let _ = finite_positive(width)?;
             let _ = finite_positive(height)?;
@@ -1000,16 +993,16 @@ impl Tree {
                 return Err(Error::WrongKind);
             };
             let previous = Arc::clone(&image.source);
-            image.source = Arc::from(source);
+            image.source = Arc::clone(&source);
             if let Some((width, height)) = intrinsic {
                 image.width = width;
                 image.height = height;
             }
             previous
         };
-        if previous.as_ref() != source {
+        if previous != source {
             self.note_image(&previous, -1);
-            self.note_image(&Arc::from(source), 1);
+            self.note_image(&source, 1);
         }
         self.mark_repaint(id);
         self.touch_measure(id)
@@ -1057,7 +1050,7 @@ impl Tree {
             };
             let _ = self.apply_motion(motion.node, motion.prop, value, motion.color_endpoints);
             if motion.origin == super::MotionOrigin::Imperative {
-                self.settle_style_motion(motion.node, motion.prop, value, motion.color_endpoints);
+                self.settle_style_motion(motion.node, motion.prop);
             }
         }
     }
@@ -1131,7 +1124,7 @@ impl Tree {
             let stop = self.apply_motion(node, prop, value, color_endpoints) || finished;
             if stop {
                 if origin == super::MotionOrigin::Imperative {
-                    self.settle_style_motion(node, prop, value, color_endpoints);
+                    self.settle_style_motion(node, prop);
                 }
                 let ended = self.motions.remove(index);
                 self.motion_ends.push((ended.id, node, prop));
@@ -1541,10 +1534,180 @@ impl Tree {
 
     pub fn layout(&mut self) -> Result<(), Error> {
         self.layout_flow()?;
-        if !self.containers.is_empty() && self.commit_container_sizes() {
+        const MAX_CONTAINER_PASSES: usize = 32;
+        let mut seen: FxHashSet<Vec<(u64, Option<u32>)>> = FxHashSet::default();
+        for _ in 0..MAX_CONTAINER_PASSES {
+            if self.containers.is_empty() || !self.commit_container_sizes() {
+                return self.solve_post_layout_constraints();
+            }
+            let mut snapshot: Vec<_> = self
+                .containers
+                .iter()
+                .map(|(&id, &width)| (id.to_raw(), width.map(f32::to_bits)))
+                .collect();
+            snapshot.sort_unstable();
+            if !seen.insert(snapshot) {
+                self.flush_styles()?;
+                return self.solve_post_layout_constraints();
+            }
             self.layout_flow()?;
         }
+        if self.commit_container_sizes() {
+            self.flush_styles()?;
+        }
         self.solve_post_layout_constraints()
+    }
+
+    pub(super) fn prepare_list_layout(&mut self) -> Result<(), Error> {
+        if !self.changed_text.is_empty() {
+            self.open_measure();
+            self.check_changed_text()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn layout_list_cell(
+        &mut self,
+        cell: NodeId,
+        axis: super::list::ListAxis,
+        cross: f32,
+    ) -> Result<(f32, f32), Error> {
+        let percent = Dimension::percent(1.0);
+        let size = match axis {
+            super::list::ListAxis::Vertical => Size {
+                width: percent,
+                height: Dimension::AUTO,
+            },
+            super::list::ListAxis::Horizontal => Size {
+                width: Dimension::AUTO,
+                height: percent,
+            },
+        };
+        if self.node(cell)?.style.size != size {
+            let mut style = self.node(cell)?.style.as_ref().clone();
+            style.size = size;
+            self.write_style(cell, style)?;
+        }
+        let node = self.node(cell)?;
+        let taffy = node.taffy.ok_or(Error::UnknownNode)?;
+        let origin = (node.x, node.y);
+        let available = match axis {
+            super::list::ListAxis::Vertical => Size {
+                width: AvailableSpace::Definite(cross),
+                height: AvailableSpace::MaxContent,
+            },
+            super::list::ListAxis::Horizontal => Size {
+                width: AvailableSpace::MaxContent,
+                height: AvailableSpace::Definite(cross),
+            },
+        };
+        self.open_measure();
+        let mut measured = Vec::new();
+        let mut env = MeasureEnv {
+            slots: &self.slots,
+            shaper: &mut *self.shaper,
+            text_scale: self.text_scale,
+            text_reused: &self.text_reused,
+            text_shaped: &self.text_shaped,
+            provisional: FxHashMap::default(),
+        };
+        if self.taffy.compute_cell_layout(
+            taffy,
+            available,
+            |input, context, style, baseline, inline| {
+                leaf_output(input, style, |known, available| {
+                    measure_leaf(
+                        &mut env,
+                        known,
+                        available,
+                        context,
+                        &mut measured,
+                        baseline,
+                        inline,
+                    )
+                })
+            },
+        ) {
+            for id in measured {
+                self.note_text(id);
+            }
+            self.place_boundary_at(cell, Some(origin))?;
+            self.sync_metrics();
+            self.semantics_geometry_changed(Some(cell));
+            self.canvas_geometry_changed();
+            if !self.queue_list_cell_picture_patch(cell) {
+                self.mark_paint();
+            }
+        }
+        let node = self.node(cell)?;
+        Ok((node.w, node.h))
+    }
+
+    pub(super) fn set_cell_origin(&mut self, cell: NodeId, x: f32, y: f32) {
+        let Some(node) = self.node_mut(cell).ok() else {
+            return;
+        };
+        if (node.x, node.y) != (x, y) {
+            (node.x, node.y) = (x, y);
+            let parent = node.parent;
+            self.layout_geometry_epoch = self.layout_geometry_epoch.wrapping_add(1);
+            self.semantics_geometry_changed(Some(cell));
+            if parent.is_some_and(|id| self.has_nonzero_child_z_index(id))
+                || !self.queue_list_cell_origin_patch(cell, x, y)
+            {
+                if let Some(parent) = parent {
+                    self.dirty_picture(parent);
+                }
+                self.paint_layer_value();
+            } else {
+                self.canvas_geometry_changed();
+            }
+        }
+    }
+
+    pub(super) fn set_cell_spare(&mut self, cell: NodeId, spare: bool) {
+        let Some(node) = self.node_mut(cell).ok() else {
+            return;
+        };
+        if node.layout_flags.contains(LayoutFlags::LIST_SPARE) != spare {
+            node.layout_flags.set(LayoutFlags::LIST_SPARE, spare);
+            if spare {
+                self.conceal_list_cell_interactions(cell);
+            }
+            self.mark_semantics_chain(cell);
+            self.paint_layer_value();
+        }
+    }
+
+    pub(super) fn conceal_list_cell_interactions(&mut self, cell: NodeId) {
+        let gestures = self.conceal(cell);
+        self.style_gestures.extend(gestures);
+    }
+
+    pub(super) fn has_dirty_cells(&self) -> bool {
+        self.taffy.has_dirty_roots()
+    }
+
+    pub(super) fn is_cell_dirty(&self, cell: NodeId) -> bool {
+        self.get(cell)
+            .and_then(|node| node.taffy)
+            .is_some_and(|id| self.taffy.is_cell_dirty(id))
+    }
+
+    pub(super) fn is_cell_ready(&self, cell: NodeId) -> bool {
+        self.get(cell).is_some_and(|node| {
+            !node.layout_flags.contains(LayoutFlags::LIST_SPARE) && !self.is_cell_dirty(cell)
+        })
+    }
+
+    pub(super) fn list_cell_ancestor(&self, mut id: NodeId) -> Option<NodeId> {
+        loop {
+            let node = self.get(id)?;
+            if node.layout_flags.contains(LayoutFlags::LIST_CELL) {
+                return Some(id);
+            }
+            id = node.parent?;
+        }
     }
 
     fn layout_flow(&mut self) -> Result<(), Error> {
@@ -1583,7 +1746,7 @@ impl Tree {
                 text_scale: self.text_scale,
                 text_reused: &self.text_reused,
                 text_shaped: &self.text_shaped,
-                provisional: HashMap::new(),
+                provisional: FxHashMap::default(),
             };
             let mut measure = |inputs,
                                context,
@@ -1638,6 +1801,7 @@ impl Tree {
         }
         self.needs_layout = false;
         self.laid_out = true;
+        self.refresh_size_dependent_styles()?;
         self.pending_layout_cause = LayoutCause::None;
         {
             let _span = tracing::trace_span!(target: "impasto::layout", "sync_metrics").entered();
@@ -1663,7 +1827,9 @@ impl Tree {
         if !self.changed_text.contains(&id) {
             self.changed_text.push(id);
         }
-        self.mark_layout();
+        if self.list_cell_ancestor(id).is_none() {
+            self.mark_layout();
+        }
         self.mark_repaint(id);
     }
 
@@ -1674,6 +1840,8 @@ impl Tree {
         let started = self.trace_text_probes.then(Instant::now);
         let before = started.map(|_| self.shaper.measure_cache_counts());
         let mut measurements = Vec::new();
+        let mut provisional = FxHashMap::default();
+        let mut scratch_measured = Vec::new();
         for id in std::mem::take(&mut self.changed_text) {
             let Some(slot) = self
                 .slots
@@ -1694,13 +1862,14 @@ impl Tree {
                 && self.taffy.can_probe_text(taffy)
             {
                 let width = text.max_width.get();
+                provisional.clear();
                 let mut env = MeasureEnv {
                     slots: &self.slots,
                     shaper: &mut *self.shaper,
                     text_scale: self.text_scale,
                     text_reused: &self.text_reused,
                     text_shaped: &self.text_shaped,
-                    provisional: HashMap::new(),
+                    provisional: std::mem::take(&mut provisional),
                 };
                 measurements.clear();
                 let trace = &mut self.text_probes;
@@ -1709,7 +1878,8 @@ impl Tree {
                     |inputs, context, style, needs_baseline, inline| {
                         leaf_output(inputs, style, |known, available| {
                             let intrinsic = matches!(available.width, AvailableSpace::MinContent);
-                            let key = (line_limit(available.width).to_bits(), intrinsic);
+                            let limit = line_limit(available.width);
+                            let key = (limit.to_bits(), intrinsic);
                             if started.is_some() {
                                 trace.queries = trace.queries.saturating_add(1);
                                 if intrinsic {
@@ -1727,13 +1897,13 @@ impl Tree {
                                 *output
                             } else {
                                 let measure_started = started.map(|_| Instant::now());
-                                env.provisional.clear();
+                                scratch_measured.clear();
                                 let output = measure_leaf(
                                     &mut env,
                                     Size::NONE,
                                     available,
                                     context,
-                                    &mut Vec::new(),
+                                    &mut scratch_measured,
                                     needs_baseline,
                                     inline,
                                 );
@@ -1753,6 +1923,7 @@ impl Tree {
                         })
                     },
                 );
+                provisional = env.provisional;
                 text.max_width.set(width);
                 same
             } else {
@@ -1760,6 +1931,12 @@ impl Tree {
             };
             if reuse {
                 self.same_text_layouts = self.same_text_layouts.saturating_add(1);
+                // The previous width is still committed once every probe agrees.
+                if self.sync_metrics_one(id)
+                    && let Ok(node) = self.node_mut(id)
+                {
+                    node.layout_flags.remove(LayoutFlags::TEXT_DIRTY);
+                }
             } else {
                 self.taffy.mark_dirty(taffy)?;
                 self.mark_layout_from(id);
@@ -1834,8 +2011,8 @@ impl Tree {
     fn measure_subtree(
         &mut self,
         taffy_id: taffy::NodeId,
-        width: AvailableSpace,
-        height: AvailableSpace,
+        definite: Size<Option<f32>>,
+        available: Size<AvailableSpace>,
         measured: &mut Vec<NodeId>,
     ) -> Result<Size<f32>, Error> {
         let _trace = tracing::trace_span!(target: "impasto::layout", "measure_subtree").entered();
@@ -1846,11 +2023,12 @@ impl Tree {
             text_scale: self.text_scale,
             text_reused: &self.text_reused,
             text_shaped: &self.text_shaped,
-            provisional: HashMap::new(),
+            provisional: FxHashMap::default(),
         };
-        self.taffy.compute_layout_with_measure(
+        self.taffy.compute_panel_layout_with_measure(
             taffy_id,
-            Size { width, height },
+            definite,
+            available,
             |inputs, context, style, needs_baseline, inline| {
                 leaf_output(inputs, style, |known, available| {
                     measure_leaf(
@@ -1865,7 +2043,6 @@ impl Tree {
                 })
             },
         );
-        self.taffy.forget_parent_input(taffy_id);
         Ok(self.taffy.layout(taffy_id)?.size)
     }
 
@@ -1877,34 +2054,31 @@ impl Tree {
     /// and `Definite` lays out with the given width.
     pub fn measure_panel(&mut self, id: NodeId, space: SubtreeSpace) -> Result<(f32, f32), Error> {
         let taffy_id = self.node(id)?.taffy.ok_or(Error::NoRoot)?;
-        let (first_width, recheck_cap) = match space {
-            SubtreeSpace::MaxContent | SubtreeSpace::CappedMax(_) => {
-                (AvailableSpace::MaxContent, None)
-            }
-            SubtreeSpace::Definite { width, .. } => (AvailableSpace::Definite(width), Some(width)),
-        };
-        let first_height = match space {
-            SubtreeSpace::Definite {
-                height: Some(h), ..
-            } => AvailableSpace::Definite(h),
-            _ => AvailableSpace::MaxContent,
+        let definite = match space {
+            SubtreeSpace::Definite { width, height } => Size {
+                width: Some(width),
+                height,
+            },
+            SubtreeSpace::MaxContent | SubtreeSpace::CappedMax(_) => Size::NONE,
         };
         let started = Instant::now();
         let mut measured = Vec::new();
         self.open_measure();
-        let natural = self.measure_subtree(taffy_id, first_width, first_height, &mut measured)?;
-        let mut size = natural;
-        if let SubtreeSpace::CappedMax(cap) = space {
-            if natural.width > cap {
-                size = self.measure_subtree(
-                    taffy_id,
-                    AvailableSpace::Definite(cap),
-                    AvailableSpace::MaxContent,
-                    &mut measured,
-                )?;
-            }
-        } else if let Some(cap) = recheck_cap {
-            let _ = cap;
+        let available =
+            definite.map(|size| size.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite));
+        let mut size = self.measure_subtree(taffy_id, definite, available, &mut measured)?;
+        if let SubtreeSpace::CappedMax(cap) = space
+            && size.width > cap
+        {
+            size = self.measure_subtree(
+                taffy_id,
+                Size::NONE,
+                Size {
+                    width: AvailableSpace::Definite(cap),
+                    height: AvailableSpace::MaxContent,
+                },
+                &mut measured,
+            )?;
         }
         for id in measured {
             self.note_text(id);
@@ -1993,35 +2167,44 @@ impl Tree {
     }
 
     pub(super) fn write_shared_style(&mut self, id: NodeId, style: Rc<Style>) -> Result<(), Error> {
-        let taffy_id = self.node(id)?.taffy;
-        let kind = self.node(id)?.kind;
-        let is_root = self.root == Some(id);
-        {
-            let node = self.node_mut(id)?;
-            node.style = Rc::clone(&style);
-            let points = is_length(style.size.width) && is_length(style.size.height);
-            node.layout_flags.set(
-                LayoutFlags::RELAYOUT_BOUNDARY,
-                kind == Kind::Scroll || is_root || points, // scroll, root, or a definite box
-            );
-        }
-        if let Some(taffy_id) = taffy_id {
-            self.taffy.set_style(taffy_id, style)?;
-            if is_root {
-                self.taffy.dirty_root(taffy_id, "style");
+        let node = self.node(id)?;
+        let changed = !Rc::ptr_eq(&node.style, &style) && node.style != style;
+        if changed {
+            let taffy_id = node.taffy;
+            let kind = node.kind;
+            let is_root = self.root == Some(id);
+            {
+                let node = self.node_mut(id)?;
+                node.style = Rc::clone(&style);
+                let points = is_length(style.size.width) && is_length(style.size.height);
+                node.layout_flags.set(
+                    LayoutFlags::RELAYOUT_BOUNDARY,
+                    node.layout_flags.contains(LayoutFlags::LIST_CELL)
+                        || kind == Kind::Scroll
+                        || is_root
+                        || points,
+                );
+            }
+            if let Some(taffy_id) = taffy_id {
+                self.taffy.set_style(taffy_id, Rc::clone(&style))?;
+                if is_root {
+                    self.taffy.dirty_root(taffy_id, "style");
+                }
             }
         }
         if !self.style_applying {
-            let preset = Rc::clone(&self.node(id)?.style);
             let generation = id.generation;
-            if let Some(slot) = self.style_nodes.get_mut(&id.index)
+            if let Some(slot) = self.style_nodes.get_mut(id.index)
                 && slot.generation == generation
             {
-                slot.preset = preset;
+                slot.preset = Rc::clone(&style);
+                slot.preset_tag = 0;
             }
         }
-        self.note_layout(LayoutCause::Style);
-        self.mark_layout_from(id);
+        if changed {
+            self.note_layout(LayoutCause::Style);
+            self.mark_layout_from(id);
+        }
         Ok(())
     }
 
@@ -2049,13 +2232,27 @@ impl Tree {
     pub(super) fn mark_layout_from(&mut self, id: NodeId) {
         if let Ok(node) = self.node_mut(id) {
             node.layout_flags.insert(LayoutFlags::LAYOUT_DIRTY);
+            let parent = node.parent;
+            self.note_parent_placement(parent);
         }
         self.mark_boundary(id);
-        self.mark_layout();
+        if self.list_cell_ancestor(id).is_none() {
+            self.mark_layout();
+        }
         self.mark_repaint(id);
     }
 
-    pub(super) fn mark_boundary(&mut self, mut id: NodeId) {
+    fn note_parent_placement(&mut self, parent: Option<NodeId>) {
+        if let Some(taffy) = parent
+            .and_then(|parent| self.get(parent))
+            .and_then(|parent| parent.taffy)
+        {
+            self.taffy.set_child_placement_pending(taffy, true);
+        }
+    }
+
+    fn mark_boundary(&mut self, origin: NodeId) {
+        let mut id = origin;
         loop {
             let Ok(node) = self.node(id) else {
                 return;
@@ -2069,6 +2266,9 @@ impl Tree {
                     if is_root {
                         node.layout_flags.insert(LayoutFlags::RELAYOUT_BOUNDARY);
                     }
+                }
+                if origin != id {
+                    self.note_parent_placement(parent);
                 }
                 return;
             }
@@ -2084,28 +2284,33 @@ impl Tree {
     }
 
     fn place_boundary_at(&mut self, id: NodeId, origin: Option<(f32, f32)>) -> Result<(), Error> {
-        if origin.is_some() {
-            self.write_box_at(id, origin)?;
-        } else {
-            self.write_box_from_taffy(id)?;
-        }
-        if self.node(id)?.kind == Kind::Text {
+        self.write_box_at(id, origin)?;
+        let node = self.node(id)?;
+        let taffy = node.taffy.ok_or(Error::UnknownNode)?;
+        if node.kind == Kind::Text {
+            self.taffy.set_child_placement_pending(taffy, false);
             return self.place_inline_children(id);
         }
-        let mut child = self.node(id)?.first_child;
+        // A moved box can keep all of its descendants' scene-local geometry.
+        // Rounding, hoisted positioning and inline measurement report descendant changes.
+        let dirty = LayoutFlags::LAYOUT_DIRTY | LayoutFlags::BOUNDARY_DIRTY;
+        if !node.layout_flags.intersects(dirty) && !self.taffy.children_need_placement(taffy) {
+            return Ok(());
+        }
+        let mut child = node.first_child;
         while let Some(current) = child {
-            let next = self.node(current)?.next;
-            let flags = self.node(current)?.layout_flags;
-            let changed = self
-                .node(current)?
-                .taffy
-                .is_some_and(|taffy| self.taffy.subtree_changed(taffy));
-            if changed || flags.intersects(LayoutFlags::LAYOUT_DIRTY | LayoutFlags::BOUNDARY_DIRTY)
+            let node = self.node(current)?;
+            child = node.next;
+            if !node.layout_flags.contains(LayoutFlags::LIST_CELL)
+                && (node.layout_flags.intersects(dirty)
+                    || node
+                        .taffy
+                        .is_some_and(|taffy| self.taffy.subtree_changed(taffy)))
             {
                 self.place_boundary(current)?;
             }
-            child = next;
         }
+        self.taffy.set_child_placement_pending(taffy, false);
         self.clear_layout_flags(id);
         Ok(())
     }
@@ -2162,10 +2367,6 @@ impl Tree {
         self.laid_out
     }
 
-    pub(super) fn write_box_from_taffy(&mut self, id: NodeId) -> Result<(), Error> {
-        self.write_box_at(id, None)
-    }
-
     fn write_box_at(&mut self, id: NodeId, origin: Option<(f32, f32)>) -> Result<(), Error> {
         let scene_node = self.node(id)?;
         let taffy_id = scene_node.taffy.ok_or(Error::UnknownNode)?;
@@ -2195,6 +2396,29 @@ impl Tree {
                 content_h,
             )
         };
+        let (w, h, content_w, content_h) =
+            if scene_node.layout_flags.contains(LayoutFlags::LIST_CONTENT) {
+                (
+                    scene_node.w,
+                    scene_node.h,
+                    scene_node.content_w,
+                    scene_node.content_h,
+                )
+            } else {
+                (w, h, content_w, content_h)
+            };
+        // Relative descendants keep their scene-local coordinates when their
+        // parent moves. Hoisted boxes still go through the origin calculation.
+        if (scene_node.x, scene_node.y, scene_node.w, scene_node.h) == (x, y, w, h)
+            && (
+                scene_node.content_x,
+                scene_node.content_y,
+                scene_node.content_w,
+                scene_node.content_h,
+            ) == (content_x, content_y, content_w, content_h)
+        {
+            return Ok(());
+        }
         let node = self.node_mut(id)?;
         let resized_page = node
             .scroll_geom()
@@ -2206,13 +2430,6 @@ impl Tree {
                     )
             })
             .and_then(|s| s.page_anchor);
-        let changed = (node.x, node.y, node.w, node.h) != (x, y, w, h)
-            || (
-                node.content_x,
-                node.content_y,
-                node.content_w,
-                node.content_h,
-            ) != (content_x, content_y, content_w, content_h);
         let parent = node.parent;
         node.x = x;
         node.y = y;
@@ -2225,17 +2442,15 @@ impl Tree {
         if let Some(page) = resized_page {
             self.constraints.resized_pages.insert(id, page);
         }
-        if changed {
-            self.layout_geometry_epoch = self.layout_geometry_epoch.wrapping_add(1);
-            self.stage_repaint(id, super::RepaintReason::LAYOUT_GEOMETRY);
-            self.dirty_picture(id);
-            if (self.renders_layer_node(id) || self.is_picture_owner(id))
-                && let Some(parent) = parent
-            {
-                self.dirty_picture(parent);
-            }
-            self.layer_epoch = self.layer_epoch.wrapping_add(1);
+        self.layout_geometry_epoch = self.layout_geometry_epoch.wrapping_add(1);
+        self.stage_repaint(id, super::RepaintReason::LAYOUT_GEOMETRY);
+        self.dirty_picture(id);
+        if (self.renders_layer_node(id) || self.is_picture_owner(id))
+            && let Some(parent) = parent
+        {
+            self.dirty_picture(parent);
         }
+        self.layer_epoch = self.layer_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -2520,7 +2735,7 @@ fn reusable_text_metrics(
     let cached = text.cached.as_ref()?;
     let metrics = text.metrics.as_ref()?;
     let key = cached;
-    if key.font_size != font_size.to_bits() || key.text.as_ref() != text.utf8.as_ref() {
+    if key.font_size != font_size.to_bits() || key.text.as_ref() != text.display_text().as_ref() {
         return None;
     }
     if key.style.as_ref() != text.style.as_ref() {
@@ -2570,8 +2785,8 @@ struct MeasureEnv<'a> {
     text_scale: f32,
     text_reused: &'a Cell<u32>,
     text_shaped: &'a Cell<u32>,
-    /// Measurements already shaped in this Taffy pass, keyed by node index.
-    provisional: HashMap<usize, (f32, Arc<crate::text::ParagraphMetrics>)>,
+    /// Width, size, and first baseline already measured in this Taffy pass.
+    provisional: FxHashMap<usize, (f32, TextSize, f32)>,
 }
 
 fn leaf_output(
@@ -2626,52 +2841,52 @@ fn measure_leaf(
             let font_size = text.font_size * env.text_scale;
             let max_width = line_limit(available.width);
             let mut key = crate::text::metrics_key(
-                Arc::clone(&text.utf8),
+                Arc::clone(text.display_text()),
                 Arc::clone(&text.style),
                 &text.spans,
                 font_size,
                 max_width,
             );
             key.inline_boxes = Arc::from(inline);
-            let metrics = env.shaper.metrics(&key);
-            baseline = needs_baseline.then(|| metrics.first_baseline());
-            let width = if available.width == AvailableSpace::MinContent {
-                env.shaper.intrinsic_width(&key)
+            let (size, first_baseline) = if available.width == AvailableSpace::MinContent {
+                let (width, mut size, first_baseline) = env.shaper.measure_min_content(&key);
+                size.width = width;
+                (size, first_baseline)
             } else {
-                max_width
+                env.shaper.measure_size(&key)
             };
+            baseline = needs_baseline.then_some(first_baseline);
             text.max_width.set(max_width);
             measured.push(NodeId {
                 index: crate::cast::u32_from_usize(index),
                 generation: slot.generation,
             });
-            TextSize {
-                width: if available.width == AvailableSpace::MinContent {
-                    width
-                } else {
-                    metrics.size.width
-                },
-                height: metrics.size.height,
-            }
+            size
         } else if matches!(available.width, AvailableSpace::MinContent) {
             let font_size = text.font_size * env.text_scale;
             let key = crate::text::metrics_key(
-                Arc::clone(&text.utf8),
+                Arc::clone(text.display_text()),
                 Arc::clone(&text.style),
                 text.spans.as_ref(),
                 font_size,
                 SINGLE_LINE_MAX,
             );
-            let (width, metrics) = env.shaper.min_content_metrics(&key);
-            baseline = needs_baseline.then(|| metrics.first_baseline());
-            let size = TextSize {
-                width,
-                height: metrics.size.height,
-            };
-            env.provisional
-                .entry(index)
-                .or_insert((SINGLE_LINE_MAX, metrics));
-            size
+            if let Some(&(_, size, first_baseline)) = env
+                .provisional
+                .get(&index)
+                .filter(|(measured_width, size, _)| size.width + 0.5 < *measured_width)
+            {
+                let width = env.shaper.intrinsic_width(&key);
+                baseline = needs_baseline.then_some(first_baseline);
+                TextSize { width, ..size }
+            } else {
+                let (width, size, first_baseline) = env.shaper.measure_min_content(&key);
+                baseline = needs_baseline.then_some(first_baseline);
+                env.provisional
+                    .entry(index)
+                    .or_insert((SINGLE_LINE_MAX, size, first_baseline));
+                TextSize { width, ..size }
+            }
         } else {
             let max_width = line_limit(available.width);
             let font_size = text.font_size * env.text_scale;
@@ -2688,11 +2903,10 @@ fn measure_leaf(
                 }
                 baseline = needs_baseline.then(|| metrics.first_baseline());
                 metrics.size
-            } else if let Some((_, metrics)) =
-                env.provisional.get(&index).filter(|(width, metrics)| {
+            } else if let Some(&(_, size, first_baseline)) =
+                env.provisional.get(&index).filter(|(width, size, _)| {
                     *width == max_width
-                        || (metrics.size.width + 0.5 < *width
-                            && metrics.size.width <= max_width + 0.5)
+                        || (size.width + 0.5 < *width && size.width <= max_width + 0.5)
                 })
             {
                 env.text_reused.set(env.text_reused.get().saturating_add(1));
@@ -2702,8 +2916,8 @@ fn measure_leaf(
                         generation: slot.generation,
                     });
                 }
-                baseline = needs_baseline.then(|| metrics.first_baseline());
-                metrics.size
+                baseline = needs_baseline.then_some(first_baseline);
+                size
             } else {
                 let previous = text.max_width.get();
                 text.max_width.set(max_width);
@@ -2714,17 +2928,17 @@ fn measure_leaf(
                     });
                 }
                 let key = crate::text::metrics_key(
-                    Arc::clone(&text.utf8),
+                    Arc::clone(text.display_text()),
                     Arc::clone(&text.style),
                     text.spans.as_ref(),
                     font_size,
                     max_width,
                 );
                 env.text_shaped.set(env.text_shaped.get().saturating_add(1));
-                let metrics = env.shaper.metrics(&key);
-                baseline = needs_baseline.then(|| metrics.first_baseline());
-                let size = metrics.size;
-                env.provisional.insert(index, (max_width, metrics));
+                let (size, first_baseline) = env.shaper.measure_size(&key);
+                baseline = needs_baseline.then_some(first_baseline);
+                env.provisional
+                    .insert(index, (max_width, size, first_baseline));
                 size
             }
         }
@@ -2773,7 +2987,7 @@ fn mark_descendants_dirty(tree: &mut Tree, id: NodeId) {
 fn short_line_reuses_a_wider_constraint() {
     let mut text = super::node::TextPayload::new("Item 1", 16.0, [0, 0, 0, 255]);
     text.cached = Some(crate::text::metrics_key(
-        Arc::clone(&text.utf8),
+        Arc::clone(text.display_text()),
         Arc::clone(&text.style),
         &[],
         16.0,
@@ -2841,6 +3055,43 @@ fn relayout_boundary_moves_siblings_and_skips_a_clean_scroll() -> Result<(), Err
     let (scene_x, scene_y) = tree.layout_point(left)?;
     assert_eq!((tree.rect(left)?.x, tree.rect(left)?.y), (scene_x, scene_y));
     Ok(())
+}
+
+#[test]
+fn moving_clean_subtree_updates_scene_geometry() -> Result<(), Error> {
+    let mut tree = Tree::new(crate::text::MonoShaper::default());
+    let root = tree.column(0.0)?;
+    tree.set_size(root, 200.0, 150.0)?;
+    let spacer = tree.sized(200.0, 20.0)?;
+    let panel = tree.sized(200.0, 60.0)?;
+    tree.set_picture_owner(panel, true)?;
+    let label = tree.text("Moving label", 14.0, [0, 0, 0, 255])?;
+    tree.set_pointer_target(label)?;
+    tree.add_child(root, spacer)?;
+    tree.add_child(root, panel)?;
+    tree.add_child(panel, label)?;
+    tree.layout()?;
+    tree.record_layers()?;
+    let initial = tree.rect(label)?;
+    let local = (tree.node(label)?.x, tree.node(label)?.y);
+
+    tree.set_size(spacer, 200.0, 37.0)?;
+    tree.layout()?;
+    let moved = tree.rect(label)?;
+    assert_eq!(moved.y, initial.y + 17.0);
+    assert_eq!((tree.node(label)?.x, tree.node(label)?.y), local);
+    let mut path = crate::input::HitPath::default();
+    tree.hit_path(moved.x + 1.0, moved.y + 1.0, &mut path);
+    assert!(path.entries().iter().any(|entry| entry.id == label));
+    let semantics = tree.semantics().expect("laid out scene semantics");
+    let label_semantics = semantics
+        .nodes
+        .iter()
+        .find(|node| node.label == "Moving label")
+        .expect("label in semantics tree");
+    assert_eq!(label_semantics.rect, moved);
+    tree.record_layers()?;
+    tree.assert_full_scene_matches()
 }
 
 #[test]
@@ -2952,8 +3203,9 @@ fn same_output_text_reuses_layout_until_width_or_baseline_changes() -> Result<()
     assert_eq!((trace.same_text_layouts, trace.root_layouts), (1, 0));
     assert!(trace.text_probes.repeated > 0, "{trace:?}");
     assert_eq!(trace.text_probes.intrinsic, 1, "{trace:?}");
+    assert!(trace.text_shaped <= 1, "{trace:?}");
     assert_eq!(
-        trace.text_shaped,
+        trace.text_shaped + trace.text_reused,
         trace.text_probes.queries - trace.text_probes.repeated - trace.text_probes.intrinsic,
         "{trace:?}",
     );
@@ -3005,6 +3257,43 @@ fn fixed_text_keeps_layout_when_new_ink_stays_inside_its_box() -> Result<(), Err
     tree.set_text(quote, "9\n9\n9")?;
     tree.layout()?;
     assert_eq!(tree.take_layout_trace().root_layouts, 1);
+    Ok(())
+}
+
+#[test]
+fn scroll_button_same_width_text_reuses_layout_and_skips_sync() -> Result<(), Error> {
+    let mut tree = Tree::new(crate::text::MonoShaper::default());
+    tree.set_viewport(0.0, 0.0, 800.0, 600.0)?;
+    let scroll = tree.scroll()?;
+    tree.set_grow(scroll, 1.0)?;
+    let column = tree.column(8.0)?;
+    tree.set_padding(column, 16.0)?;
+    let button = tree.row(0.0)?;
+    let label = tree.text("Row 0 · 0", 16.0, [255; 4])?;
+    tree.add_child(button, label)?;
+    tree.add_child(column, button)?;
+    tree.add_child(scroll, column)?;
+    tree.layout()?;
+    let before = tree.rect(label)?;
+    let _ = tree.take_layout_trace();
+    tree.prepare_sync_stats();
+
+    tree.set_text(label, "Row 0 · 1")?;
+    tree.layout()?;
+    let trace = tree.take_layout_trace();
+    assert_eq!(
+        (
+            trace.same_text_layouts,
+            trace.root_layouts,
+            trace.local_layouts
+        ),
+        (1, 0, 0),
+        "{trace:?}"
+    );
+    assert_eq!(tree.sync_stats(), (0, 0));
+    assert_eq!(tree.rect(label)?, before);
+    let texts = crate::text::test_support::texts(&tree.record()?);
+    assert_eq!(texts, ["Row 0 · 1"]);
     Ok(())
 }
 
@@ -3133,11 +3422,12 @@ fn masonry_layout_places_items_into_shortest_columns_supports_rtl_and_clears() -
     assert_eq!((rd.x, rd.y, rd.w, rd.h), (10.0, 58.0, 100.0, 25.0));
 
     // Switch container to RTL and re-layout.
-    tree.set_style(
+    tree.set_inline_style(
         grid,
-        crate::style::Style::fragment(vec![crate::style::Declaration::set(
-            crate::style::Property::LayoutDirection(crate::style::DirectionMode::Rtl),
-        )])?,
+        Some(style::StylePatch::parse([(
+            "direction",
+            style::StyleValue::Str("rtl"),
+        )])?),
     )?;
     tree.layout()?;
     assert_eq!(tree.rect(a)?.x, 120.0);
@@ -3245,5 +3535,39 @@ fn masonry_lays_out_absolute_children_enforces_column_cap_and_persists_spec_acro
     assert_eq!(tree.rect(badge)?, rect);
     assert_eq!(tree.rect(nested_badge)?, nested);
     assert_eq!(tree.rect(fixed_badge)?, fixed);
+    Ok(())
+}
+
+#[test]
+fn stretched_fixed_height_row_replays_local_resize_and_escalates_overflow() -> Result<(), Error> {
+    let mut tree = Tree::new(crate::text::MonoShaper::default());
+    tree.set_viewport(0.0, 0.0, 400.0, 200.0)?;
+    let root = tree.column(4.0)?;
+    let row = tree.row(4.0)?;
+    tree.set_size_axis(row, 1, AxisSize::Points(48.0))?;
+    let tall = tree.sized(20.0, 48.0)?;
+    let badge = tree.sized(20.0, 12.0)?;
+    let next = tree.sized(20.0, 20.0)?;
+    tree.add_child(root, row)?;
+    tree.add_child(row, tall)?;
+    tree.add_child(row, badge)?;
+    tree.add_child(root, next)?;
+    tree.layout()?;
+    let next_before = tree.rect(next)?;
+    let _ = tree.take_layout_trace();
+
+    tree.set_size(badge, 20.0, 24.0)?;
+    tree.layout()?;
+    let inside = tree.take_layout_trace();
+    assert_eq!((inside.root_layouts, inside.local_layouts), (0, 1));
+    assert_eq!(tree.rect(badge)?.h, 24.0);
+    assert_eq!(tree.rect(next)?, next_before);
+
+    tree.set_size(badge, 20.0, 60.0)?;
+    tree.layout()?;
+    let outside = tree.take_layout_trace();
+    assert_eq!(outside.root_layouts, 1);
+    assert_eq!(tree.rect(badge)?.h, 60.0);
+    assert_eq!(tree.rect(next)?, next_before);
     Ok(())
 }

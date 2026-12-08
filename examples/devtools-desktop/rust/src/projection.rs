@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use devtools_protocol::FrameRecord;
 use impasto::{Bytes, ImpastoType};
 use serde_json::{Value, json};
 
@@ -55,10 +54,14 @@ pub struct Hit {
     pub fields: Vec<DetailField>,
 }
 
+/// Covers all indexed canvas palette bands (`0..=85`) defined in `src/theme/tokens.ts`.
+const FAST_COLOR_BUCKETS: usize = 96;
+
 struct Plot {
     width: f64,
     height: f64,
-    rects: BTreeMap<u16, Vec<u8>>,
+    rects: [Vec<u8>; FAST_COLOR_BUCKETS],
+    overflow: BTreeMap<u16, Vec<u8>>,
     canvas: ProjectedCanvas,
 }
 
@@ -67,7 +70,8 @@ impl Plot {
         Self {
             width: dimension(width),
             height: dimension(height),
-            rects: BTreeMap::new(),
+            rects: [const { Vec::new() }; FAST_COLOR_BUCKETS],
+            overflow: BTreeMap::new(),
             canvas: ProjectedCanvas::default(),
         }
     }
@@ -78,10 +82,15 @@ impl Plot {
         let w = (rect.x + rect.w).clamp(0., self.width) - x;
         let h = (rect.y + rect.h).clamp(0., self.height) - y;
         if w > 0. && h > 0. {
-            self.rects
-                .entry(color)
-                .or_default()
-                .extend([x, y, w, h].into_iter().flat_map(f64::to_le_bytes));
+            let bucket = if usize::from(color) < FAST_COLOR_BUCKETS {
+                &mut self.rects[usize::from(color)]
+            } else {
+                self.overflow.entry(color).or_default()
+            };
+            bucket.extend_from_slice(&x.to_le_bytes());
+            bucket.extend_from_slice(&y.to_le_bytes());
+            bucket.extend_from_slice(&w.to_le_bytes());
+            bucket.extend_from_slice(&h.to_le_bytes());
         }
     }
 
@@ -135,10 +144,16 @@ impl Plot {
         self.canvas.rect_buckets = self
             .rects
             .into_iter()
+            .enumerate()
+            .filter(|(_, rects)| !rects.is_empty())
             .map(|(color, rects)| RectBucket {
-                color,
+                color: color as u16,
                 rects: Bytes(rects),
             })
+            .chain(self.overflow.into_iter().map(|(color, rects)| RectBucket {
+                color,
+                rects: Bytes(rects),
+            }))
             .collect();
         self.canvas
     }
@@ -162,12 +177,13 @@ fn span(start: f64, end: f64, available: f64) -> (f64, f64) {
     (start, end)
 }
 
-fn frame_window(data: &Recording, start: u32, visible: u32) -> impl Iterator<Item = &FrameRecord> {
-    data.frames
-        .entries()
-        .iter()
-        .skip(start as usize)
-        .take(visible.clamp(1, 2400) as usize)
+fn frame_window_bounds(data: &Recording, start: u32, visible: u32) -> (usize, usize) {
+    let entries = data.frames.entries();
+    let start = (start as usize).min(entries.len());
+    let end = start
+        .saturating_add(visible.clamp(1, 2400) as usize)
+        .min(entries.len());
+    (start, end)
 }
 
 #[expect(
@@ -187,7 +203,10 @@ pub(crate) fn frame_strip(
     let mut plot = Plot::new(width, height);
     let pitch = plot.width / f64::from(visible.clamp(1, 2400));
     let fallback_budget = data.frame_budget();
-    let maximum = frame_window(data, start, visible)
+    let entries = data.frames.entries();
+    let (win_start, win_end) = frame_window_bounds(data, start, visible);
+    let maximum = (win_start..win_end)
+        .filter_map(|idx| entries.get(idx))
         .map(|frame| {
             frames::stage_duration(frame).max(frames::effective_budget(frame, fallback_budget))
         })
@@ -196,7 +215,11 @@ pub(crate) fn frame_strip(
     let height = (plot.height - 14.).max(0.);
     let scale = height / maximum;
     let mut outlines = Vec::new();
-    for (column, frame) in frame_window(data, start, visible).enumerate() {
+    let label_step = ((80. / pitch).ceil() as u64).max(1);
+    for (column, idx) in (win_start..win_end).enumerate() {
+        let Some(frame) = entries.get(idx) else {
+            continue;
+        };
         let x = column as f64 * pitch;
         let w = (pitch - 1.).max(pitch * 0.6);
         let bottom = height;
@@ -307,12 +330,13 @@ pub(crate) fn frame_strip(
         if selected == Some(frame.id) {
             outlines.extend([(x, 0.), (x, bottom), (x + w, 0.), (x + w, bottom)]);
         }
-        if pitch >= 5. && column % ((80. / pitch) as usize).max(1) == 0 {
+        if pitch >= 5. && frame.id % label_step == 0 {
             plot.label(format!("#{}", frame.id), x + 2., bottom + 7., 72.);
         }
     }
-    if let Some(budget) = frame_window(data, start, visible)
-        .last()
+    if let Some(budget) = win_end
+        .checked_sub(1)
+        .and_then(|idx| entries.get(idx))
         .map(|frame| frames::effective_budget(frame, fallback_budget))
         .filter(|budget| *budget > 0.)
     {
@@ -341,7 +365,11 @@ pub(crate) fn hit_frame_strip(
         return None;
     }
     let column = (x / width * f64::from(visible.clamp(1, 2400))) as usize;
-    let frame = frame_window(data, start, visible).nth(column)?;
+    let (win_start, win_end) = frame_window_bounds(data, start, visible);
+    let idx = win_start.checked_add(column)?;
+    let frame = (idx < win_end)
+        .then(|| data.frames.entries().get(idx))
+        .flatten()?;
     let fallback_budget = data.frame_budget();
     let mut detail = format!(
         "UI {:.1} · Raster {:.1} · GPU {:.1} · E2E {:.1} / {:.1} ms · {}",
@@ -410,7 +438,7 @@ pub(crate) fn gantt(
     let Some(frame) = data.frame(id) else {
         return (plot.finish(), None);
     };
-    let bars = gantt::bars(&frame, data.spans.get(&id));
+    let bars = gantt::bars_with_options(&frame, data.spans.get(&id), hit.is_some());
     viewport.width = plot.width;
     viewport.height = plot.height;
     (viewport.start, viewport.end) = span(
@@ -922,38 +950,43 @@ pub(crate) fn heap_values(value: &Value) -> [f64; 7] {
     amounts
 }
 
-pub(crate) fn resources(
+fn resource_time_bounds(data: &Recording) -> Option<(f64, f64)> {
+    let runtime_times = data.runtime.iter().filter_map(|entry| {
+        entry["value"]["detail"]["memory_used_size"].as_f64()?;
+        entry["at_ms"].as_f64()
+    });
+    let mut times = data
+        .resource_samples
+        .iter()
+        .map(|sample| sample.at_ms)
+        .chain(runtime_times);
+    let first = times.next()?;
+    let (min, max) = times.fold((first, first), |(min, max), at| (min.min(at), max.max(at)));
+    Some((min, max.max(min + 1.0)))
+}
+
+pub(crate) fn resource_track(
     data: &Recording,
+    track: u32,
     width: f64,
     height: f64,
     start: f64,
     end: f64,
-) -> Vec<ProjectedCanvas> {
-    let samples = &data.resource_samples;
+) -> Option<ProjectedCanvas> {
+    let series = resource_series(data, track);
+    let mut times = series
+        .iter()
+        .flat_map(|entry| entry.points.iter().map(|&(at, _)| at));
     let (start, end) = if end > start {
+        if !times.any(|at| (start..=end).contains(&at)) {
+            return None;
+        }
         (start, end)
     } else {
-        let start = samples.front().map_or(0., |sample| sample.at_ms);
-        (
-            start,
-            samples
-                .back()
-                .map_or(start, |sample| sample.at_ms)
-                .max(start + 1.),
-        )
+        times.next()?;
+        resource_time_bounds(data)?
     };
-    (0..3)
-        .map(|track| {
-            tracks(
-                width,
-                height,
-                start,
-                end,
-                &resource_series(data, track),
-                None,
-            )
-        })
-        .collect()
+    Some(tracks(width, height, start, end, &series, None))
 }
 
 fn resource_series(data: &Recording, track: u32) -> Vec<Series> {
@@ -980,11 +1013,11 @@ fn resource_series(data: &Recording, track: u32) -> Vec<Series> {
             ),
             series(
                 52,
-                data.runtime.iter().map(|entry| {
-                    (
-                        number(entry, "at_ms"),
-                        number(&entry["value"]["detail"], "memory_used_size") / 1048576.,
-                    )
+                data.runtime.iter().filter_map(|entry| {
+                    Some((
+                        entry["at_ms"].as_f64()?,
+                        entry["value"]["detail"]["memory_used_size"].as_f64()? / 1048576.,
+                    ))
                 }),
             ),
         ],
@@ -1077,6 +1110,8 @@ pub(crate) fn read_tracks(
 
 #[cfg(test)]
 mod tests {
+    use devtools_protocol::FrameRecord;
+
     use super::*;
 
     #[test]
@@ -1178,5 +1213,119 @@ mod tests {
             Some("9".to_owned())
         );
         assert!(hit_frame_strip(&data, 100., 100., 0, 2).is_none());
+    }
+
+    #[test]
+    fn strip_labels_stay_anchored_to_frame_ids_across_scroll() {
+        let mut data = Recording::default();
+        data.frames.update(
+            false,
+            (1_u64..=60)
+                .map(|id| FrameRecord {
+                    id,
+                    at_ms: id as f64 * 16.6,
+                    budget_ms: 16.6,
+                    ui_ms: 1.5,
+                    ..FrameRecord::default()
+                })
+                .collect(),
+        );
+        let plot0 = frame_strip(&data, 180., 100., 13, 30, None, None, None);
+        let plot1 = frame_strip(&data, 180., 100., 14, 30, None, None, None);
+        let texts0: Vec<_> = plot0.labels.iter().map(|l| l.text.as_str()).collect();
+        let texts1: Vec<_> = plot1.labels.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts0, ["#14", "#28", "#42"]);
+        assert_eq!(texts1, ["#28", "#42"]);
+    }
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use devtools_protocol::FrameRecord;
+
+    use super::*;
+    use crate::store::resources;
+
+    #[test]
+    fn empty_and_runtime_only_resources() {
+        let mut data = Recording::default();
+        for track in 0..3 {
+            assert!(resource_track(&data, track, 160., 60., 0., 0.).is_none());
+        }
+        for at_ms in [40., 90.] {
+            data.runtime.push_back(json!({
+                "at_ms": at_ms,
+                "value": { "detail": { "memory_used_size": 4_194_304 } }
+            }));
+        }
+        let plot = resource_track(&data, 0, 160., 60., 0., 0.).expect("heap plot");
+        assert!((plot.min_x - 40.).abs() < f64::EPSILON);
+        assert!((plot.max_x - 90.).abs() < f64::EPSILON);
+        assert!(plot.max_y > 4.);
+        for track in [1, 2] {
+            assert!(resource_track(&data, track, 160., 60., 0., 0.).is_none());
+        }
+        assert!(resource_track(&data, 0, 160., 60., 100., 200.).is_none());
+    }
+
+    #[test]
+    fn resource_only_tracks_include_single_sample() {
+        let mut data = Recording::default();
+        resources::note(
+            &mut data.resource_samples,
+            &[FrameRecord {
+                presented: true,
+                at_ms: 52.,
+                atlas_bytes: 2_097_152,
+                atlas_hits: 10,
+                textures: 3,
+                ..FrameRecord::default()
+            }],
+        );
+        for track in 0..3 {
+            let plot = resource_track(&data, track, 160., 60., 0., 0.).expect("resource plot");
+            assert!((plot.min_x - 52.).abs() < f64::EPSILON);
+            assert!((plot.max_x - 53.).abs() < f64::EPSILON);
+            assert!(resource_track(&data, track, 160., 60., 51., 53.).is_some());
+            assert!(resource_track(&data, track, 160., 60., 53., 54.).is_none());
+        }
+    }
+
+    #[test]
+    fn resource_tracks_share_time_bounds_across_series() {
+        let mut data = Recording::default();
+        resources::note(
+            &mut data.resource_samples,
+            &[
+                FrameRecord {
+                    presented: true,
+                    at_ms: 100.,
+                    atlas_bytes: 1_048_576,
+                    textures: 2,
+                    atlas_hits: 5,
+                    ..FrameRecord::default()
+                },
+                FrameRecord {
+                    presented: true,
+                    at_ms: 200.,
+                    atlas_bytes: 2_097_152,
+                    textures: 4,
+                    atlas_hits: 10,
+                    ..FrameRecord::default()
+                },
+            ],
+        );
+        for at_ms in [0., 300.] {
+            data.runtime.push_back(json!({
+                "at_ms": at_ms,
+                "value": { "detail": { "memory_used_size": 2_097_152 } }
+            }));
+        }
+        for track in 0..3 {
+            let plot = resource_track(&data, track, 160., 60., 0., 0.).expect("shared bounds");
+            assert!((plot.min_x - 0.).abs() < f64::EPSILON);
+            assert!((plot.max_x - 300.).abs() < f64::EPSILON);
+        }
+        assert!(resource_track(&data, 3, 160., 60., 0., 0.).is_none());
     }
 }

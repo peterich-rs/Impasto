@@ -49,7 +49,7 @@ pub(super) fn local_dependencies(
             "x86_64-apple-ios",
         ],
         "android" => &["aarch64-linux-android", "x86_64-linux-android"],
-        _ => bail!("未知 Cargo 目标 {target}"),
+        _ => bail!("Unknown Cargo target {target}"),
     };
     let mut roots = BTreeSet::new();
     for triple in targets {
@@ -80,10 +80,10 @@ fn cargo_graph(workspace: &Path, triple: &str) -> Result<CargoGraph> {
             triple,
         ])
         .output()
-        .context("解析插件 Cargo 依赖图")?;
+        .context("Resolve the plugin Cargo dependency graph")?;
     if !output.status.success() {
         bail!(
-            "读取 {triple} 插件依赖失败 {}",
+            "Could not read {triple} plugin dependencies: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -137,7 +137,10 @@ fn check_forbidden_dependency(
             .iter()
             .any(|prefix| name.starts_with(prefix))
     {
-        bail!("{owner} 不能依赖私有 crate {name} ({})", manifest.display());
+        bail!(
+            "{owner} cannot depend on private crate {name} ({})",
+            manifest.display()
+        );
     }
     Ok(())
 }
@@ -161,7 +164,7 @@ fn validate_cargo_graph(
         for package in graph.packages.iter().filter(|package| package.name == name) {
             if package.source.is_some() || package.manifest_path.canonicalize()? != expected {
                 bail!(
-                    "插件必须链接工具链提供的 {name} {}",
+                    "Plugins must link to the toolchain's copy of {name}: {}",
                     package.manifest_path.display()
                 );
             }
@@ -186,7 +189,7 @@ fn validate_cargo_graph(
             .packages
             .iter()
             .find(|pkg| pkg.manifest_path == manifest)
-            .with_context(|| format!("Cargo 未解析 {owner} ({triple})"))?;
+            .with_context(|| format!("Cargo did not resolve {owner} ({triple})"))?;
         let allowed = &input.allowed[owner];
         let mut seen = BTreeSet::new();
         let mut pending = edges[package.id.as_str()]
@@ -210,20 +213,20 @@ fn validate_cargo_graph(
                         != root.join("Cargo.toml").canonicalize()?
                 {
                     bail!(
-                        "{owner} 的 Rust 依赖 {} 必须来自 npm 解析的目录 {}",
+                        "The Rust dependency {} of {owner} must come from the directory resolved for its package: {}",
                         dependency.name,
                         root.display()
                     );
                 }
                 if !allowed.contains(&dependency.name) {
                     bail!(
-                        "{owner} 的 Rust 依赖 {} 缺少对应的 package.json dependencies 声明 ({triple})",
+                        "The Rust dependency {} of {owner} requires a corresponding entry in package.json dependencies ({triple})",
                         dependency.name
                     );
                 }
                 if !input.allowed.contains_key(&dependency.name) {
                     bail!(
-                        "{owner} 的 Rust 依赖 {} 未启用平台 {triple}",
+                        "The Rust dependency {} of {owner} does not enable platform {triple}",
                         dependency.name
                     );
                 }
@@ -231,7 +234,7 @@ fn validate_cargo_graph(
                 && package_is_native_plugin(&dependency.manifest_path)
             {
                 bail!(
-                    "{owner} 的 Rust 依赖 {} 缺少对应的 npm 插件 ({triple})",
+                    "The Rust dependency {} of {owner} has no corresponding package ({triple})",
                     dependency.name
                 );
             }

@@ -215,6 +215,10 @@ fn atom(ctx: &Ctx<'_>, table: &[TableAtom<'_>], encoded: u32) -> Result<String, 
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "The pinned engine owns all of its predefined atoms, including"
+)]
 fn predefined_atom(ctx: &Ctx<'_>, index: u32) -> Result<String, BytecodeError> {
     if !(1..qjs::JS_ATOM_END).contains(&index) {
         return Err(invalid());

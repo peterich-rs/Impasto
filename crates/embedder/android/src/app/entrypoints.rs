@@ -21,8 +21,8 @@ use ndk::asset::AssetManager;
 use ndk::native_window::NativeWindow;
 
 use super::{
-    Attach, IME_HIDE, IME_UPDATE, Viewport, attach, destroy_surface, detach, edit_event, host,
-    open_surface, pixel_size, publish_metrics, release_window,
+    AndroidAssets, Attach, IME_HIDE, IME_UPDATE, Viewport, attach, destroy_surface, detach,
+    edit_event, host, open_surface, pixel_size, publish_metrics, release_window,
 };
 use crate::insets::scene_point;
 use crate::motion::android_wheel;
@@ -67,14 +67,24 @@ fn java_string(env: &mut Env, value: &JString) -> Result<Option<String>, jni::er
     }
 }
 
-fn asset_manager(env: &mut Env, assets: &JObject<'_>) -> Result<Arc<AssetManager>, String> {
-    // SAFETY: NativeBridge supplies the Activity AssetManager. Its application owns the manager.
+fn asset_manager(env: &mut Env, assets: &JObject<'_>) -> Result<Arc<AndroidAssets>, String> {
+    if assets.is_null() {
+        return Err("asset manager was null".to_owned());
+    }
+    let java = env
+        .new_global_ref(assets)
+        .map_err(|error| error.to_string())?;
+    // SAFETY: NativeBridge supplies a Java AssetManager, retained by the global reference.
     let raw = unsafe { ndk_sys::AAssetManager_fromJava(env.get_raw().cast(), assets.as_raw()) };
     let Some(ptr) = NonNull::new(raw) else {
         return Err("asset manager was null".to_string());
     };
-    // SAFETY: `ptr` is non-null from `AAssetManager_fromJava` and backed by the Activity/Application `AssetManager`.
-    Ok(Arc::new(unsafe { AssetManager::from_ptr(ptr) }))
+    // SAFETY: ptr came from the AssetManager retained alongside the NDK handle.
+    let manager = unsafe { AssetManager::from_ptr(ptr) };
+    Ok(Arc::new(AndroidAssets {
+        manager,
+        _java: java,
+    }))
 }
 
 /// Logcat before the process subscriber is installed. Later logs go through `tracing`.
@@ -141,6 +151,7 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeAttach<'local>(
     window_session_id: jlong,
 ) -> jlong {
     with_env(&mut env, |env| {
+        let _ = embedder::mono_ns();
         let script = java_string(env, &script)?;
         let launch_url = crate::nonempty_url(java_string(env, &launch_url)?.as_deref());
         let saved_state = java_string(env, &saved_state)?;
@@ -743,6 +754,9 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeWindowDisplay<'l
     use engine::session::{DisplayFeature, DisplayFeatureKind, FoldPosture, WindowDisplay};
     let Some(host) = host(handle) else { return };
     let features = with_env(&mut env, |env| {
+        if features.is_null() {
+            return Ok(Vec::new());
+        }
         let length = features.len(env)?;
         if length > 224 || length % 7 != 0 || !density.is_finite() || density <= 0.0 {
             return Ok(Vec::new());
@@ -1044,7 +1058,7 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativePointer<'local>(
         let mut packed = [0.0; PointerHistory::CAPACITY * 3];
         let values = &mut packed[..count * 3];
         let read = with_env(&mut env, |env| {
-            if positions.len(env)? < values.len() {
+            if positions.is_null() || positions.len(env)? < values.len() {
                 return Ok(false);
             }
             positions.get_region(env, 0, values)?;

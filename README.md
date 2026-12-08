@@ -4,7 +4,7 @@
 
 # Impasto
 
-**Cross-platform UI framework powered by Rust, Solid 2.0, QuickJS, and wgpu**
+**Cross-platform UI framework powered by Rust, QuickJS, and wgpu**
 
 [![CI](https://github.com/peterich-rs/Impasto/actions/workflows/check.yml/badge.svg)](https://github.com/peterich-rs/Impasto/actions/workflows/check.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
@@ -14,50 +14,42 @@ English | [简体中文](README.zh-CN.md)
 
 </div>
 
-Impasto runs Solid 2.0 TSX applications inside an embedded QuickJS runtime backed by a Rust UI engine (`engine`), Taffy layout, Parley/Swash text shaping, and a wgpu renderer (`raster`). It targets native surfaces on **macOS 13+** (Metal), **iOS 15+** (UIKit / Metal), and **Android API 24+** (GLES / Vulkan).
+Impasto executes TSX application code in an embedded QuickJS runtime. A Rust UI engine (`engine`) uses Taffy for layout, Parley and Swash for text, and wgpu for rendering (`raster`). It targets native surfaces on **macOS 13+** (Metal), **iOS 15+** (UIKit / Metal), and **Android API 24+** (GLES / Vulkan).
 
 > **Status:** Impasto is pre-1.0 and under active development. APIs and crate internals are evolving alongside the examples and test suites.
 
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/assets/gallery-solid.png" alt="Impasto Gallery market watchlist and interactive chart example" /><br />
-      <sub><b>Gallery</b> — Virtualized lists, Canvas charts, and routing (<code>just host</code>)</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/assets/workflow-studio.png" alt="Impasto Workflow Studio node-graph canvas example" /><br />
-      <sub><b>Workflow Studio</b> — Interactive node graph and GPU canvas (<code>just studio-host</code>)</sub>
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <img src="docs/assets/gallery-solid.png" alt="Impasto Gallery market watchlist and interactive chart example" /><br />
+  <sub><b>Gallery</b> — Virtualized lists, Canvas charts, and routing (<code>just host</code>)</sub>
+</p>
 
 ```tsx
-import { createSignal } from "solid-js";
-import { boot } from "@impasto/solid-renderer";
-import { Button, Column, Text } from "@impasto/solid-ui";
+import { mount, signal, Text, View, windowMetrics } from "impasto";
 
-function Main() {
-  const [count, setCount] = createSignal(0);
-
+function Counter() {
+  const count = signal(0);
   return (
-    <Column style={{ width: "100%", height: "100%", padding: 24, gap: 12 }}>
-      <Text style={{ fontSize: 20 }}>Count: {count()}</Text>
-      <Button label="+1" variant="primary" onClick={() => setCount((n) => n + 1)} />
-    </Column>
+    <View class="gap-3 p-6" style={{ width: windowMetrics().width }}>
+      <Text class="text-xl">{count()}</Text>
+      <View class="self-start rounded-md bg-blue-600 px-4 py-2"
+        role="button" focusable onClick={() => count.update(n => n + 1)}>
+        <Text class="text-white">+1</Text>
+      </View>
+    </View>
   );
 }
 
-boot(Main);
+mount(Counter);
 ```
 
 ## Key Capabilities
 
-- **Native layout, styling, and primitives**: Taffy flexbox/grid layout, engine-evaluated interactive states (`_hover`, `_selected`, `_groupSelected`), compile-time theme tokens, and unstyled `@impasto/solid-ui/primitives` ([Styling & Theming](docs/guides/styling-and-theming.md)).
+- **Native layout and styling.** Taffy resolves flexbox and grid layout. The Rust style engine applies Tailwind v4 utilities, theme tokens, and interaction states. [Styling and theming](docs/guides/styling-and-theming.md)
 - **Dedicated raster & scroll compositor**: 4-stage wgpu rendering pipeline (`Prepare`, `Collect`, `Encode`, `Present`) with Swash bitmap glyph atlases and display-rate scroll sampling ([Scrolling & Gestures](docs/guides/scrolling-and-gestures.md), [Rendering Pipeline](docs/architecture/rendering-pipeline.md)).
 - **Native Rust modules & plugins**: `#[impasto::module]` / `#[impasto::export]` SDK with `PluginContext` host primitives, Android Gradle & permission pruning, and Apple SwiftPM integration ([Plugins & Rust](docs/guides/plugins-and-rust.md)).
 - **Native Rust toolchain (no Node.js required)**: Oxc TSX lowering, Rolldown linking, IQJS bytecode with route chunk splitting, pinned TypeScript 7 checking, in-memory live reload, and headless `impasto test` ([Toolchain](docs/architecture/toolchain.md)).
 - **Out-of-process DevTools & Perfetto profiling**: Standalone macOS desktop workbench and browser client with bounded telemetry rings and GPU timestamp capture ([DevTools & Profiling](docs/guides/devtools-and-profiling.md)).
-- **Built-in capability packages**: First-party plugins for HTTP, WebSocket, SQLite, camera, permissions, file system, storage, biometrics, geolocation, notifications, i18n, and routing under [`packages/`](packages).
+- **Built-in capability packages**: First-party plugins for HTTP, WebSocket, SQLite, camera, permissions, file system, storage, biometrics, geolocation, notifications, locale services under [`packages/`](packages).
 
 ## Quick Start
 
@@ -73,7 +65,6 @@ boot(Main);
 
 ```sh
 just host                                    # macOS desktop window (Gallery example)
-just studio-host                             # macOS desktop window (Workflow Studio example)
 just android                                 # Build Android debug APK
 just ios-sim-test --debug --udid <UDID>      # Build, boot, and verify first frame on iOS Simulator
 just solid                                   # Run framework TSX tests in headless QuickJS
@@ -98,7 +89,7 @@ See the [Getting Started Guide](docs/guides/getting-started.md) and [Examples In
 ## Architecture
 
 ```text
-Solid 2.0 TSX ─▶ Oxc + Rolldown (crates/bundler) ─▶ QuickJS (crates/javascript)
+Impasto TSX ─▶ Oxc + Rolldown (crates/bundler) ─▶ QuickJS (crates/javascript)
                                                           │ javascript::host
 Embedder (macOS / iOS / Android) ◀─ wgpu + Parley (crates/raster) ◀─ Engine (crates/engine)
 ```
@@ -106,22 +97,22 @@ Embedder (macOS / iOS / Android) ◀─ wgpu + Parley (crates/raster) ◀─ Eng
 | Directory | Contents |
 |---|---|
 | `crates/engine` | UI tree, state-aware styles, hit testing, gestures, Taffy layout, `LayerTree` recording |
+| `crates/style`, `crates/reactive` | Tailwind v4 and inline style resolution, theme tokens, and the signal dependency graph |
 | `crates/raster`, `crates/shader` | Parley/Swash glyph preparation, Lyon Canvas meshes, WGSL validation, wgpu renderer |
 | `crates/javascript` | Standalone QuickJS runtime, IQJS compiler, Web standard subset, pure-`std` `javascript::host` |
 | `crates/embedder/{common,macos,ios,android,bundled}` | Task runners, frame scheduling, platform windows, vsync, IME, accessibility, plugin hosting |
 | `crates/impasto`, `crates/impasto-macros` | Plugin SDK and `#[impasto::module]` / `#[impasto::export]` procedural macros |
 | `crates/cli`, `crates/bundler`, `crates/testing` | Host CLI driver, Oxc/Rolldown compiler, and headless test runner |
 | `crates/dev-protocol`, `crates/devtools-*` | Live-reload session protocol, DevTools RPC protocol, and symbolication sidecars |
-| `packages/` | `@impasto/solid-renderer`, `@impasto/reactive`, `@impasto/solid-ui`, `@impasto/solid-router`, `@impasto/devtools`, and platform capability plugins |
-| `examples/` | `gallery-solid`, `workflow-studio`, `devtools-desktop`, `native-order`, `native-camera`, `android-acceptance` |
+| `packages/` | `@impasto/devtools` and platform capability plugins |
+| `examples/` | `showcase`, `bench`, `gallery-solid`, `devtools-desktop`, `native-order`, `native-camera`, `media-webview-acceptance` |
 
 ## Documentation
 
 | Topic | Document |
 |---|---|
 | Getting Started & CLI | [docs/guides/getting-started.md](docs/guides/getting-started.md) |
-| Styling, Primitives, Tokens & i18n | [docs/guides/styling-and-theming.md](docs/guides/styling-and-theming.md) |
-| Native Style Utilities (generated) | [docs/style-utilities.gen.md](docs/style-utilities.gen.md) |
+| Styling and theming | [docs/guides/styling-and-theming.md](docs/guides/styling-and-theming.md) |
 | Scrolling & Gestures | [docs/guides/scrolling-and-gestures.md](docs/guides/scrolling-and-gestures.md) |
 | Plugins & Native Rust Modules | [docs/guides/plugins-and-rust.md](docs/guides/plugins-and-rust.md) |
 | DevTools & Profiling | [docs/guides/devtools-and-profiling.md](docs/guides/devtools-and-profiling.md) |

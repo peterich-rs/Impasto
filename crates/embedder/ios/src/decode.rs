@@ -74,7 +74,7 @@ impl ImageDecoder for Decoder {
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => {
                     return Some(Err(ImageError::Failed(format!(
-                        "读取 {} 失败。{error}",
+                        "failed to read {}: {error}",
                         path.display()
                     ))));
                 }
@@ -109,10 +109,10 @@ fn decode(
     let data = CFData::from_bytes(bytes);
     // SAFETY: data remains retained during source creation; no options are supplied.
     let image_source = unsafe { CGImageSource::with_data(&data, None) }
-        .ok_or_else(|| failed("ImageIO 无法识别图像"))?;
+        .ok_or_else(|| failed("ImageIO could not recognize the image"))?;
     // SAFETY: index 0 is the first image; no options are supplied.
     let properties = unsafe { image_source.properties_at_index(0, None) }
-        .ok_or_else(|| failed("图像没有像素信息"))?;
+        .ok_or_else(|| failed("image has no pixel information"))?;
     // SAFETY: ImageIO's properties dictionary has CFString keys and CF object values.
     let properties = unsafe { properties.cast_unchecked::<CFString, CFType>() };
     // SAFETY: ImageIO provides both initialized constant keys for the process lifetime.
@@ -123,7 +123,7 @@ fn decode(
         size_property(properties, height_key)?,
     ];
     if source_size.contains(&0) {
-        return Err(failed("图像没有尺寸"));
+        return Err(failed("image has no dimensions"));
     }
     // SAFETY: ImageIO provides the orientation key for the process lifetime.
     if size_property(properties, unsafe { kCGImagePropertyOrientation }).is_ok_and(|exif| exif >= 5)
@@ -147,15 +147,15 @@ fn decode(
     let options = CFDictionary::<CFString, CFType>::from_slices(&keys, &[flag, flag, &max_side]);
     // SAFETY: the ImageIO options have the documented Boolean and Number types.
     let image = unsafe { image_source.thumbnail_at_index(0, Some(options.as_opaque())) }
-        .ok_or_else(|| failed("ImageIO 图像解码失败"))?;
+        .ok_or_else(|| failed("ImageIO failed to decode the image"))?;
     let width = CGImage::width(Some(&image));
     let height = CGImage::height(Some(&image));
     let size = [
-        u32::try_from(width).map_err(|_| failed("图像宽度超出范围"))?,
-        u32::try_from(height).map_err(|_| failed("图像高度超出范围"))?,
+        u32::try_from(width).map_err(|_| failed("image width is out of range"))?,
+        u32::try_from(height).map_err(|_| failed("image height is out of range"))?,
     ];
     if size.contains(&0) {
-        return Err(failed("图像没有尺寸"));
+        return Err(failed("image has no dimensions"));
     }
     if !pixel_count_ok(size) {
         return Err(too_large(size));
@@ -165,8 +165,8 @@ fn decode(
     let mut pixels = vec![0; row * height];
     // SAFETY: Core Graphics initializes this color space name for the process lifetime.
     let srgb = unsafe { kCGColorSpaceSRGB };
-    let space =
-        CGColorSpace::with_name(Some(srgb)).ok_or_else(|| failed("无法创建 sRGB 色彩空间"))?;
+    let space = CGColorSpace::with_name(Some(srgb))
+        .ok_or_else(|| failed("could not create the sRGB color space"))?;
     let bitmap = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
     // SAFETY: the RGBA8 buffer has four bytes per pixel, and context drops before pixels.
     let context = unsafe {
@@ -180,7 +180,7 @@ fn decode(
             bitmap,
         )
     }
-    .ok_or_else(|| failed("无法创建图像位图上下文"))?;
+    .ok_or_else(|| failed("could not create the image bitmap context"))?;
     let rect = CGRect::new(
         CGPoint::new(0.0, 0.0),
         CGSize::new(f64::from(size[0]), f64::from(size[1])),
@@ -208,7 +208,7 @@ fn size_property(
         .get(key)
         .and_then(|value| value.downcast_ref::<CFNumber>()?.as_i64())
         .and_then(|number| u32::try_from(number).ok())
-        .ok_or_else(|| failed("图像像素尺寸无效"))
+        .ok_or_else(|| failed("invalid image pixel dimensions"))
 }
 
 fn failed(message: &str) -> ImageError {
@@ -218,6 +218,6 @@ fn failed(message: &str) -> ImageError {
 fn too_large([width, height]: [u32; 2]) -> ImageError {
     ImageError::coded(
         engine::session::ImageErrorCode::TooLarge,
-        format!("图像超过像素预算。{width}×{height}"),
+        format!("image exceeds pixel budget: {width}×{height}"),
     )
 }

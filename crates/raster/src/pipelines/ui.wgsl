@@ -376,7 +376,12 @@ fn fs_main_impl(in: VertexOut, unclipped: bool, output_dither: bool, reduced_col
             let coverage = clamp(0.5 - d / aa, 0.0, 1.0);
             var brush = data.color;
             if ((u32(data.shape.w) & 1u) != 0u) {
-                brush = paint_gradient(reduced_color_precision, extra, p, data.color);
+                let sampled = paint_gradient(reduced_color_precision, extra, p, data.color);
+                if (u32(extra.gradient.x) == 4u) {
+                    brush = sampled;
+                } else {
+                    brush = sampled + data.color * (1.0 - sampled.a);
+                }
             }
             color = brush * coverage;
         }

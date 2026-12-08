@@ -41,7 +41,10 @@ pub(crate) fn open(serial: &str, package: &str) -> Result<Stream> {
         write!(stream, "{length:04x}{request}")?;
         let mut response = [0; 4];
         stream.read_exact(&mut response)?;
-        ensure!(&response == b"OKAY", "ADB 无法连接 Android 调试服务");
+        ensure!(
+            &response == b"OKAY",
+            "ADB could not connect to the Android debug service"
+        );
     }
     Ok(Stream::Tcp(stream))
 }
@@ -75,7 +78,7 @@ fn send_input(mut command: Command, bytes: &[u8]) -> Result<Vec<u8>> {
     let output = child.wait_with_output()?;
     if !output.status.success() {
         bail!(
-            "ADB 文件调试命令失败: {}",
+            "ADB file debug command failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }

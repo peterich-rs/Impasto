@@ -1,7 +1,7 @@
-import { View as HostView } from "@impasto/solid-renderer/host";
+import { View, signal, Text } from "impasto";
+import { useTheme } from "../ui.tsx";
 /** Network page: request list with status, timing, and redacted headers. */
-import { createSignal, For, Show } from "solid-js";
-import { Text, useTheme } from "@impasto/solid-ui";
+
 import { network, type NetEntry } from "../store.ts";
 function statusColor(
   entry: NetEntry,
@@ -23,9 +23,9 @@ function statusColor(
 }
 export function NetworkPage() {
   const theme = useTheme();
-  const [selected, setSelected] = createSignal<number>(-1);
-  const [onlyFailures, setOnlyFailures] = createSignal(false);
-  const [onlyStream, setOnlyStream] = createSignal(false);
+  const selected = signal<number>(-1);
+  const onlyFailures = signal(false);
+  const onlyStream = signal(false);
   const current = () => network().find((entry) => entry.seq === selected());
   const visible = () =>
     network().filter((entry) => {
@@ -38,7 +38,7 @@ export function NetworkPage() {
       return true;
     });
   return (
-    <HostView
+    <View
       style={{
         width: "100%",
         height: "100%",
@@ -48,13 +48,13 @@ export function NetworkPage() {
         minHeight: 0,
       }}
     >
-      <HostView
+      <View
         style={{
           flexDirection: "row",
           gap: 8,
         }}
       >
-        <HostView onClick={() => setOnlyFailures((prev) => !prev)}>
+        <View onClick={() => onlyFailures.update((prev) => !prev)}>
           <Text
             style={{
               fontSize: 11,
@@ -65,8 +65,8 @@ export function NetworkPage() {
           >
             {onlyFailures() ? "只看失败" : "全部"}
           </Text>
-        </HostView>
-        <HostView onClick={() => setOnlyStream((prev) => !prev)}>
+        </View>
+        <View onClick={() => onlyStream.update((prev) => !prev)}>
           <Text
             style={{
               fontSize: 11,
@@ -77,7 +77,7 @@ export function NetworkPage() {
           >
             {onlyStream() ? "流/套接字" : "含 HTTP"}
           </Text>
-        </HostView>
+        </View>
         <Text
           style={{
             fontSize: 11,
@@ -86,23 +86,23 @@ export function NetworkPage() {
         >
           {network().length} 条
         </Text>
-      </HostView>
-      <HostView
+      </View>
+      <View
         style={{
           gap: 2,
           flex: 1,
         }}
       >
-        <For each={visible().slice(-50)}>
+        <Each of={visible().slice(-50)}>
           {(entry) => (
-            <HostView onClick={() => setSelected(entry.seq)}>
-              <HostView
+            <View onClick={() => selected.set(entry().seq)}>
+              <View
                 style={{
                   backgroundColor: theme().color.surface,
                   borderRadius: 4,
                 }}
               >
-                <HostView
+                <View
                   style={{
                     padding: 4,
                   }}
@@ -111,27 +111,27 @@ export function NetworkPage() {
                     style={{
                       fontSize: 10,
                       color: statusColor(
-                        entry,
+                        entry(),
                         theme().color.danger,
                         theme().color.success,
                         theme().color.textMuted,
                       ),
-                      maxLines: 1,
+                      numberOfLines: 1,
                       ellipsis: "…",
                     }}
                   >
-                    [{entry.kind}] {entry.method || "GET"} {entry.url}
-                    {entry.status !== null ? ` → ${entry.status}` : ""}
+                    [{entry().kind}] {entry().method || "GET"} {entry().url}
+                    {entry().status !== null ? ` → ${entry().status}` : ""}
                   </Text>
-                </HostView>
-              </HostView>
-            </HostView>
+                </View>
+              </View>
+            </View>
           )}
-        </For>
-      </HostView>
-      <Show when={current()} keyed>
+        </Each>
+      </View>
+      <If when={current()} >
         {(entry) => (
-          <HostView
+          <View
             style={{
               gap: 2,
             }}
@@ -142,7 +142,7 @@ export function NetworkPage() {
                 color: theme().color.text,
               }}
             >
-              {entry.method || "GET"} {entry.url}
+              {entry().method || "GET"} {entry().url}
             </Text>
             <Text
               style={{
@@ -150,13 +150,14 @@ export function NetworkPage() {
                 color: theme().color.textMuted,
               }}
             >
-              状态 {entry.status ?? "-"} ·{" "}
-              {entry.doneAt !== null
-                ? `${(entry.doneAt - entry.at).toFixed(0)}ms`
-                : "…"}
-              {entry.responseBytes !== null ? ` · ${entry.responseBytes}B` : ""}
+              状态 {entry().status ?? "-"} ·{" "}
+              {() => {
+                const { doneAt, at } = entry();
+                return doneAt === null ? "…" : `${(doneAt - at).toFixed(0)}ms`;
+              }}
+              {entry().responseBytes !== null ? ` · ${entry().responseBytes}B` : ""}
             </Text>
-            <For each={entry.requestHeaders.slice(0, 8)}>
+            <Each of={entry().requestHeaders.slice(0, 8)}>
               {(header) => (
                 <Text
                   style={{
@@ -164,23 +165,23 @@ export function NetworkPage() {
                     color: theme().color.textMuted,
                   }}
                 >
-                  {header[0]}: {header[1]}
+                  {header()[0]}: {header()[1]}
                 </Text>
               )}
-            </For>
-            <Show when={entry.requestBody !== null}>
+            </Each>
+            <If when={entry().requestBody !== null}>
               <Text
                 style={{
                   fontSize: 9,
                   color: theme().color.textMuted,
-                  maxLines: 3,
+                  numberOfLines: 3,
                   ellipsis: "…",
                 }}
               >
-                → {entry.requestBody}
+                → {entry().requestBody}
               </Text>
-            </Show>
-            <For each={entry.responseHeaders.slice(0, 8)}>
+            </If>
+            <Each of={entry().responseHeaders.slice(0, 8)}>
               {(header) => (
                 <Text
                   style={{
@@ -188,35 +189,35 @@ export function NetworkPage() {
                     color: theme().color.textMuted,
                   }}
                 >
-                  {header[0]}: {header[1]}
+                  {header()[0]}: {header()[1]}
                 </Text>
               )}
-            </For>
-            <Show when={entry.responsePreview !== null}>
+            </Each>
+            <If when={entry().responsePreview !== null}>
               <Text
                 style={{
                   fontSize: 9,
                   color: theme().color.textMuted,
-                  maxLines: 6,
+                  numberOfLines: 6,
                   ellipsis: "…",
                 }}
               >
-                ← {entry.responsePreview}
+                ← {entry().responsePreview}
               </Text>
-            </Show>
-            <Show when={entry.error !== null}>
+            </If>
+            <If when={entry().error !== null}>
               <Text
                 style={{
                   fontSize: 9,
                   color: theme().color.danger,
                 }}
               >
-                {entry.error}
+                {entry().error}
               </Text>
-            </Show>
-          </HostView>
+            </If>
+          </View>
         )}
-      </Show>
-    </HostView>
+      </If>
+    </View>
   );
 }

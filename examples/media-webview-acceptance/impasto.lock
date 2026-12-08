@@ -1,8 +1,6 @@
 version = 2
 roots = [
     "@impasto/audio",
-    "@impasto/solid-renderer",
-    "@impasto/solid-ui",
     "@impasto/video",
     "@impasto/webview",
 ]
@@ -10,8 +8,6 @@ roots = [
 [graph]
 "@impasto/audio" = ["@impasto/media-session"]
 "@impasto/media-session" = []
-"@impasto/solid-renderer" = []
-"@impasto/solid-ui" = []
 "@impasto/video" = ["@impasto/media-session"]
 "@impasto/webview" = []
 

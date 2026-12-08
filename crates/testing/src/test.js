@@ -1,10 +1,9 @@
-import { boot, scene } from "@impasto/solid-renderer";
-import { createSignal } from "reactive";
+import { debug, mount, signal } from "impasto";
 import { command, filter, report } from "impasto:test/driver";
 
 const cases = [];
 let scope = "";
-let setContent;
+let content;
 
 report("start");
 Promise.resolve().then(async () => {
@@ -15,8 +14,8 @@ Promise.resolve().then(async () => {
       report("case", name);
       await advanceFrames(1);
       await run();
-      if (setContent) {
-        setContent(() => null);
+      if (content) {
+        content.set(null);
         await advanceFrames(1);
       }
       await command("clockReset");
@@ -54,8 +53,8 @@ export function expect(actual) {
     toBeLessThan(expected) { check(actual < expected, `to be less than ${expected}`); },
     toBeGreaterThan(expected) { check(actual > expected, `to be greater than ${expected}`); },
     toBeVisible() {
-      const { w, h } = scene.rect(actual);
-      check(w > 0 && h > 0, "to be visible");
+      const rect = screen.rect(actual);
+      check(rect !== null && rect.width > 0 && rect.height > 0, "to be visible");
     },
   };
 }
@@ -124,20 +123,18 @@ export const clock = {
 
 export const screen = {
   async mount(render) {
-    if (!setContent) {
-      const [get, set] = createSignal(render);
-      setContent = set;
-      boot(get);
-    } else {
-      setContent(render);
+    if (!content) {
+      content = signal(null);
+      mount(() => () => content()?.());
     }
+    content.set(render);
     return advanceFrames(1);
   },
   byRole(role, { name } = {}) { return command("query", role, name ?? null); },
   byLabel(label) { return command("query", "", label); },
   byText(text) { return command("query", "text", text); },
   nodes(role = "", label = null) { return command("nodes", role, label); },
-  rect: scene.rect,
+  rect(node) { return typeof node === "number" ? debug.sceneRect(node) : node.sceneRect(); },
   async viewport(width, height, scale = 1, insets = {}) {
     const {
       safeLeft = 0, safeTop = 0, safeRight = 0, safeBottom = 0,
@@ -152,9 +149,17 @@ export const screen = {
   advanceFrames,
 };
 
+function focusTarget(node) {
+  if (typeof node === "number") return command("focus", node);
+  node.focus();
+}
+
 export const fire = {
   click(node) { return command("click", node); },
-  focus(node) { scene.focus(node); return advanceFrames(); },
+  async focus(node) {
+    await focusTarget(node);
+    await advanceFrames();
+  },
   wheel(node, dx, dy) { return command("wheel", node, dx, dy); },
   drag(node, dx, dy) { return command("drag", node, dx, dy); },
   swipe(node, dx, dy, durationMs = 40) { return command("swipe", node, dx, dy, durationMs); },
@@ -171,9 +176,9 @@ export const fire = {
     if (result.status === "failed") return command("image_status", target, "failed", result.code, result.message ?? null);
     return command("image_status", target, "missing");
   },
-  replaceText(node, text) { return this.imeCompose(node, text, -1, -1); },
-  imeCompose(node, text, start, end) {
-    scene.focus(node);
+  replaceText(node, text) { return fire.imeCompose(node, text, -1, -1); },
+  async imeCompose(node, text, start, end) {
+    await focusTarget(node);
     return command("replace", text, start, end);
   },
 };

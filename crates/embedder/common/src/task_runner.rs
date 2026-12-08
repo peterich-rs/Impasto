@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, ThreadId};
+use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 pub type Task = Box<dyn FnOnce() + Send + 'static>;
@@ -162,6 +162,7 @@ pub struct ThreadTaskRunner {
     owner: ThreadId,
     epoch: Instant,
     queue: Arc<ThreadQueue>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl ThreadTaskRunner {
@@ -188,6 +189,7 @@ impl ThreadTaskRunner {
             owner: worker.thread().id(),
             epoch,
             queue,
+            worker: Mutex::new(Some(worker)),
         }))
     }
 }
@@ -238,15 +240,16 @@ impl TaskRunner for ThreadTaskRunner {
 
     fn post_delayed(&self, delay: Duration, task: Task) -> TaskHandle {
         let handle = TaskHandle::new();
-        self.queue
-            .tasks
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .schedule(
-                self.epoch.elapsed().saturating_add(delay),
-                handle.clone(),
-                task,
-            );
+        let mut tasks = runner_lock(&self.queue.tasks);
+        if tasks.closed {
+            handle.cancel();
+            return handle;
+        }
+        tasks.schedule(
+            self.epoch.elapsed().saturating_add(delay),
+            handle.clone(),
+            task,
+        );
         self.queue.changed.notify_one();
         handle
     }
@@ -260,19 +263,30 @@ impl TaskRunner for ThreadTaskRunner {
     }
 }
 
-impl Drop for ThreadTaskRunner {
-    fn drop(&mut self) {
+impl ThreadTaskRunner {
+    pub(crate) fn shutdown_and_join(&self) -> thread::Result<()> {
+        self.close();
+        if self.runs_on_current_thread() {
+            return Ok(());
+        }
+        let worker = runner_lock(&self.worker).take();
+        worker.map_or(Ok(()), JoinHandle::join)
+    }
+
+    pub(crate) fn close(&self) {
         let delayed = {
-            let mut tasks = self
-                .queue
-                .tasks
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut tasks = runner_lock(&self.queue.tasks);
             tasks.closed = true;
             std::mem::take(&mut tasks.delayed)
         };
         self.queue.changed.notify_one();
         drop(delayed);
+    }
+}
+
+impl Drop for ThreadTaskRunner {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

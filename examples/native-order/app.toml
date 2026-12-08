@@ -10,5 +10,3 @@ permissions = ["android.permission.INTERNET"]
 
 [dependencies]
 "@impasto/http" = "builtin"
-"@impasto/solid-renderer" = "builtin"
-"@impasto/solid-ui" = "builtin"

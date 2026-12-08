@@ -154,10 +154,7 @@ pub(crate) fn attach(
         }
     }
     for entry in descriptions {
-        if matches!(
-            entry.specifier,
-            "scene" | "reactive" | "#reactive" | "settings"
-        ) {
+        if matches!(entry.specifier, "impasto" | "impasto:rt") {
             return Err(BootError::Platform(format!(
                 "native module {} uses a reserved name",
                 entry.specifier

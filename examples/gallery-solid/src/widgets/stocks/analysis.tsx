@@ -1,5 +1,5 @@
-import { createMemo } from "solid-js";
-import { Canvas, Column, Row } from "@impasto/solid-ui";
+import { computed, Canvas } from "impasto";
+import { Column, Row } from "../../ui/index.tsx";
 import { loc } from "../../copy.ts";
 import { fmtPrice } from "../../format.ts";
 import { blockSize, marketOpen, minute, type Analytics } from "../../engine/analytics.ts";
@@ -9,7 +9,7 @@ import { dot, stroke } from "./chart.tsx";
 
 export function Tape(props: { ticks: readonly Tick[]; rows: number; dayStart: number }) {
   const numberStyle = useLegendNumberStyle();
-  const totals = createMemo(() => {
+  const totals = computed(() => {
     const result = { buy: 0, sell: 0, blocks: 0 };
     for (const tick of props.ticks) {
       if (tick.side) result[tick.side] += tick.volume;

@@ -1,5 +1,8 @@
 declare module "impasto:test" {
-  type Node = number;
+  import type { Child, Node, Rect } from "impasto";
+
+  type NodeId = number;
+  type FocusTarget = NodeId | Node;
   export type TestInsets = {
     safeLeft?: number;
     safeTop?: number;
@@ -13,8 +16,7 @@ declare module "impasto:test" {
   export type TestImageStatus =
     | { status: "loaded"; width: number; height: number }
     | { status: "missing" }
-    | { status: "failed"; code: import("@impasto/solid-renderer").ImageErrorCode; message?: string };
-  type Rect = { x: number; y: number; w: number; h: number };
+    | { status: "failed"; code: "missing" | "network" | "decode" | "too-large" | "unsupported" | "unauthorized" | "cancelled" | "provider"; message?: string };
   type Role = "generic" | "text" | "button" | "image" | "scroll" | "switch" | "textbox" | "searchbox" | "textarea" | "tablist" | "tab" | "tabpanel" | "checkbox" | "radio" | "radiogroup" | "slider" | "listbox" | "option" | "tree" | "treeitem" | "table" | "combobox" | "menu" | "menuitem" | "separator";
   type Counters = {
     createdNodes: number;
@@ -59,24 +61,24 @@ declare module "impasto:test" {
     advance(milliseconds: number): Promise<void>;
   };
   export const screen: {
-    mount(render: () => unknown): Promise<void>;
-    byRole(role: Role, options?: { name?: string }): Promise<Node>;
-    byLabel(label: string): Promise<Node>;
-    byText(text: string): Promise<Node>;
-    nodes(role?: Role | "", label?: string | null): Promise<{ id: Node; label: string }[]>;
-    rect(node: Node): Rect;
+    mount(render: () => Child): Promise<void>;
+    byRole(role: Role, options?: { name?: string }): Promise<NodeId>;
+    byLabel(label: string): Promise<NodeId>;
+    byText(text: string): Promise<NodeId>;
+    nodes(role?: Role | "", label?: string | null): Promise<{ id: NodeId; label: string }[]>;
+    rect(node: FocusTarget): (Rect & { w: number; h: number }) | null;
     viewport(width: number, height: number, scale?: number, insets?: TestInsets): Promise<void>;
-    imageObservations(): Promise<readonly { node: Node; generation: number; source: string }[]>;
+    imageObservations(): Promise<readonly { node: NodeId; generation: number; source: string }[]>;
     snapshot(name: string): Promise<void>;
     advanceFrames: typeof advanceFrames;
   };
   export const fire: {
-    click(node: Node): Promise<void>;
-    focus(node: Node): Promise<void>;
-    wheel(node: Node, dx: number, dy: number): Promise<void>;
-    drag(node: Node, dx: number, dy: number): Promise<void>;
-    swipe(node: Node, dx: number, dy: number, durationMs?: number): Promise<void>;
-    rotate(node: Node, angleRad: number, steps?: number): Promise<void>;
+    click(node: NodeId): Promise<void>;
+    focus(node: FocusTarget): Promise<void>;
+    wheel(node: NodeId, dx: number, dy: number): Promise<void>;
+    drag(node: NodeId, dx: number, dy: number): Promise<void>;
+    swipe(node: NodeId, dx: number, dy: number, durationMs?: number): Promise<void>;
+    rotate(node: NodeId, angleRad: number, steps?: number): Promise<void>;
     selection(command: "copy" | "selectAll"): Promise<void>;
     readClipboard(): Promise<string | null>;
     pointer(phase: "down" | "move" | "up" | "cancel", sample: {
@@ -84,9 +86,9 @@ declare module "impasto:test" {
     }): Promise<void>;
     back(phase?: "start" | "progress" | "cancel" | "commit", value?: number): Promise<boolean>;
     imeAction(action: "none" | "done" | "next" | "search" | "go" | "send" | "previous" | "newline", client?: number): Promise<void>;
-    imageStatus(target: Node | string, status: TestImageStatus): Promise<number>;
-    replaceText(node: Node, text: string): Promise<void>;
-    imeCompose(node: Node, text: string, start: number, end: number): Promise<void>;
+    imageStatus(target: NodeId | string, status: TestImageStatus): Promise<number>;
+    replaceText(node: FocusTarget, text: string): Promise<void>;
+    imeCompose(node: FocusTarget, text: string, start: number, end: number): Promise<void>;
   };
   export function trace(work: () => unknown): Promise<Counters>;
 }

@@ -8,17 +8,13 @@ mod error;
 mod geometry;
 pub mod input;
 pub mod motion;
-pub mod reactive;
+pub use reactive;
 pub mod scene;
 pub mod semantics;
 pub mod session;
-pub mod style;
+pub use style;
 
 #[cfg(feature = "js")]
-#[allow(
-    unsafe_code,
-    reason = "JS extensions install native bindings into QuickJS"
-)]
 pub mod js;
 pub mod text;
 pub mod tree;
@@ -34,6 +30,3 @@ mod scroll_test;
 
 pub use error::Error;
 pub use geometry::{NodeId, Rect};
-
-#[cfg(test)]
-mod style_contract_test;

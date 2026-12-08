@@ -1,8 +1,7 @@
 //! QuickJS context, job drain, and the shared timer selection rule.
 //!
-//! A [`Vm`] is created on the thread that runs JavaScript and is never sent
-//! elsewhere. Interrupt and rejection hooks capture the address of that `Vm`
-//! only after it sits in its final allocation.
+//! A [`Vm`] runs on one owner thread at a time. Migration disarms its hooks
+//! until the new owner has refreshed the QuickJS stack limit.
 
 pub mod binder;
 pub(crate) mod buffer;
@@ -12,10 +11,16 @@ mod extension;
 pub(crate) use entry::TrustedArchive;
 pub use entry::TrustedBytecode;
 pub(crate) mod native_resource;
+mod opaque;
+pub(crate) mod reactive;
+pub mod reactive_api;
+mod resource;
+mod resource_state;
 mod sampling;
+mod sandbox;
 mod vm;
 
-pub use extension::{ExtensionContext, exception_text};
+pub use extension::{ExtensionContext, exception_text, is_uncatchable_error};
 pub use vm::JobReport;
 #[cfg(test)]
 pub(crate) use vm::acquires;

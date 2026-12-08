@@ -17,8 +17,12 @@ mod layout;
 mod layout_store;
 pub mod list;
 mod node;
+mod node_ids;
+pub(crate) use node_ids::NodeIds;
+#[cfg(feature = "js")]
+pub(crate) mod ops;
 pub(crate) mod picture_id;
-mod platform_view;
+pub(crate) mod platform_view;
 mod record;
 mod repaint;
 mod scroll;
@@ -27,13 +31,33 @@ mod semantics;
 mod shader;
 mod store;
 mod style;
-pub use style::InsetMode;
+mod style_presets;
+pub use self::style::{InsetMode, StateStyle, StyleDebug};
 mod text;
+pub(crate) mod topology;
 
 pub use crate::geometry::{NodeId, Rect};
-pub use crate::style::{NodeState, PointerEvents};
-#[cfg(feature = "js")]
-pub(crate) use debug::SourceLocation;
+pub use crate::style::PointerEvents;
+
+bitflags::bitflags! {
+    /// Runtime states consumed by styles, input and semantics.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct NodeState: u16 {
+        const HOVERED = ::style::tailwind::state::HOVERED;
+        const ACTIVE = ::style::tailwind::state::PRESSED;
+        const FOCUSED = ::style::tailwind::state::FOCUSED;
+        const FOCUS_VISIBLE = ::style::tailwind::state::FOCUS_VISIBLE;
+        const FOCUS_WITHIN = ::style::tailwind::state::FOCUS_WITHIN;
+        const DISABLED = ::style::tailwind::state::DISABLED;
+        const SELECTED = ::style::tailwind::state::SELECTED;
+        const CHECKED = ::style::tailwind::state::CHECKED;
+        const EXPANDED = ::style::tailwind::state::EXPANDED;
+        const INVALID = ::style::tailwind::state::INVALID;
+        const INDETERMINATE = ::style::tailwind::state::INDETERMINATE;
+        const ARIA_PRESSED = ::style::tailwind::state::ARIA_PRESSED;
+        const BUSY = ::style::tailwind::state::BUSY;
+    }
+}
 pub use debug::{DebugAxis, LayoutIssue};
 #[cfg(debug_assertions)]
 pub use dev_error::{DevErrorCategory, DevErrorOverlay};
@@ -93,7 +117,11 @@ use crate::text::Shaper;
 /// context stays on the UI thread, and so does the tree.
 pub struct Tree {
     slots: Vec<Slot>,
-    free: Vec<u32>,
+    #[cfg(feature = "js")]
+    inline_objects: HashMap<NodeId, (crate::text::InlineAlign, Option<Arc<str>>)>,
+    #[cfg(feature = "js")]
+    pub(crate) drivers: list::DriverSet,
+    ids: std::rc::Rc<NodeIds>,
     taffy: LayoutStore,
     shaper: Box<dyn Shaper>,
     /// [`Shaper::begin_frame`] stays open until [`Tree::record_layers`] closes it.
@@ -120,6 +148,7 @@ pub struct Tree {
     scroll_threshold_epoch: Option<(u64, u64)>,
     scroll_thresholds: std::collections::BTreeMap<u32, scroll_rules::ThresholdState>,
     motion_layers: HashMap<NodeId, compositor_motion::MotionLayers>,
+    list_child_order: rustc_hash::FxHashMap<NodeId, Vec<NodeId>>,
     list_compositor_windows: HashMap<NodeId, Option<compositor_motion::ListCompositorWindow>>,
     /// Motions that finished since the last [`Tree::take_motion_ends`].
     motion_ends: Vec<(crate::scene::CompositorTrackId, NodeId, AnimProp)>,
@@ -150,6 +179,7 @@ pub struct Tree {
     /// Bumps when a picture is rebuilt or a layer property changes.
     layer_epoch: u64,
     constraints: constraints::Constraints,
+    structure_epoch: u64,
     canvas_geometry_epoch: u64,
     layout_geometry_epoch: u64,
     layers: crate::scene::LayerTree,
@@ -228,21 +258,20 @@ pub struct Tree {
     containers: HashMap<NodeId, Option<f32>>,
     focus_groups: HashMap<NodeId, gesture::FocusGroup>,
     groups: HashMap<NodeId, Arc<str>>,
-    cursors: HashMap<NodeId, crate::style::CursorStyle>,
+    cursors: HashMap<NodeId, crate::style::Cursor>,
     cursor_pointer: Option<(f32, f32)>,
     cursor_hit: crate::input::HitPath,
-    cursor_sent: crate::style::CursorStyle,
-    style_nodes: HashMap<u32, style::NodeStyle>,
+    cursor_sent: crate::style::Cursor,
+    style_nodes: style::StyleNodes,
     style_queue: Vec<NodeId>,
-    style_source_owners: HashMap<crate::style::StyleSourceId, NodeId>,
-    next_style_source: u32,
+    positional_parents: Vec<NodeId>,
     style_applying: bool,
-    defer_style_writes: bool,
-    style_env: std::rc::Rc<crate::style::Environment>,
-    style_envs: HashMap<u32, (u64, std::rc::Rc<crate::style::Environment>)>,
-    next_style_env_id: u64,
-    resolved_classes: style::ResolvedClassCache,
-    class_cache: crate::style::ClassCache,
+    class_env: ::style::tailwind::ClassEnvironment,
+    style_theme_rev: u64,
+    style_keyboard_height: f32,
+    resolved_styles: ::style::ResolvedStyleCache,
+    tailwind: ::style::tailwind::Tailwind,
+    size_dependent_styles: HashSet<NodeId>,
     style_gestures: Vec<Gesture>,
     style_resolves: u32,
     repaint_boundaries_dirtied: u32,
@@ -321,7 +350,6 @@ mod slot_tests {
         let index = text.index;
         tree.slots[index as usize].generation = MAX_GENERATION;
         tree.retire(index);
-        assert!(tree.free.is_empty());
         let next = tree.text("Yo", 16.0, [0, 0, 0, 255])?;
         assert_ne!(next.index, index);
         Ok(())

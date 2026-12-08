@@ -1,21 +1,15 @@
 version = 2
 roots = [
-    "@impasto/app",
-    "@impasto/async-storage",
+    "@impasto/clipboard",
     "@impasto/devtools",
     "@impasto/linking",
-    "@impasto/solid-renderer",
-    "@impasto/solid-router",
-    "@impasto/solid-ui",
+    "@impasto/storage",
 ]
 
 [graph]
-"@impasto/app" = []
-"@impasto/async-storage" = []
-"@impasto/devtools" = []
+"@impasto/clipboard" = []
+"@impasto/devtools" = ["@impasto/clipboard"]
 "@impasto/linking" = []
-"@impasto/solid-renderer" = []
-"@impasto/solid-router" = []
-"@impasto/solid-ui" = []
+"@impasto/storage" = []
 
 [packages]

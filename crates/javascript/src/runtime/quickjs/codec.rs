@@ -10,6 +10,10 @@ const MAX_DEPTH: usize = 256;
 const MAX_ITEMS: usize = 65_536;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 
+#[expect(
+    unsafe_code,
+    reason = "no JavaScript executes before the borrowed bytes are copied"
+)]
 fn bytes<'js>(ctx: &Ctx<'js>, value: &Value<'js>, max: usize) -> rquickjs::Result<Option<Vec<u8>>> {
     let bounded = |bytes: Option<&[u8]>| {
         let bytes = bytes.ok_or_else(|| Exception::throw_type(ctx, "detached buffer"))?;
@@ -121,17 +125,23 @@ fn decode_value<'js>(
     }
     path.push(value.clone());
     let result = if let Some(array) = value.as_array() {
-        if array.len() > budget.items {
+        let length: f64 = array.as_object().get("length")?;
+        if !length.is_finite() || length < 0.0 || length > budget.items as f64 {
             return Err(Exception::throw_range(
                 ctx,
                 "module value exceeds item limit",
             ));
         }
-        array
-            .iter::<Value>()
-            .map(|item| decode_value(ctx, item?, budget, path, strict))
-            .collect::<rquickjs::Result<_>>()
-            .map(PluginValue::List)
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "length verified finite within [0, budget.items]"
+        )]
+        let len = length as usize;
+        let mut items = Vec::with_capacity(len);
+        for index in 0..len {
+            items.push(decode_value(ctx, array.get(index)?, budget, path, strict)?);
+        }
+        Ok(PluginValue::List(items))
     } else {
         object
             .keys::<rquickjs::Atom>()

@@ -465,7 +465,7 @@ pub(super) fn on_abort<'js>(
         .ok_or(rquickjs::Error::Unknown)
 }
 
-fn abort_signal<'js>(signal: &Object<'js>, reason: Option<Value<'js>>) -> Result<()> {
+pub(crate) fn abort_signal<'js>(signal: &Object<'js>, reason: Option<Value<'js>>) -> Result<()> {
     if abort_reason(signal)?.is_some() {
         return Ok(());
     }
@@ -668,7 +668,7 @@ pub(super) fn target_prototype<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     Class::<Target>::prototype(ctx)?.ok_or(rquickjs::Error::Unknown)
 }
 
-pub(super) fn new_signal<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+pub(crate) fn new_signal<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let prototype = Class::<SignalPrototype>::prototype(ctx)?.ok_or(rquickjs::Error::Unknown)?;
     Ok(Class::instance_proto(
         Target {
@@ -706,7 +706,8 @@ pub(super) fn named_error<'js>(ctx: &Ctx<'js>, name: &str, message: &str) -> Res
                 | "SyntaxError"
         )
     {
-        let constructor: Constructor = error_intrinsics(ctx)?.get("DOMException")?;
+        let intrinsics = error_intrinsics(ctx)?;
+        let constructor: Constructor = intrinsics.get("DOMException")?;
         return constructor.construct((message, name));
     }
     let error = Exception::from_message(ctx.clone(), message)?.into_object();
@@ -717,7 +718,7 @@ pub(super) fn named_error<'js>(ctx: &Ctx<'js>, name: &str, message: &str) -> Res
 fn event_kind<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Atom<'js>> {
     use rquickjs::FromJs;
     let text: rquickjs::String = if value.is_symbol() {
-        let string: Function = ctx.globals().get("String")?;
+        let string: Function = error_intrinsics(ctx)?.get("String")?;
         string.call((value,))?
     } else {
         Coerced::<rquickjs::String>::from_js(ctx, value)?.0
@@ -764,11 +765,21 @@ pub(super) fn constructor<'js>(
     Ok(function)
 }
 
+pub(super) fn install_error_intrinsics<'js>(ctx: &Ctx<'js>, globals: &Object<'js>) -> Result<()> {
+    let intrinsics = error_intrinsics(ctx)?;
+    intrinsics.set_prototype(None)?;
+    if !intrinsics.contains_key("DOMException")? {
+        intrinsics.set("String", globals.get::<_, Function>("String")?)?;
+        intrinsics.set(
+            "DOMException",
+            globals.get::<_, Constructor>("DOMException")?,
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn install<'js>(ctx: &Ctx<'js>, globals: &Object<'js>) -> Result<()> {
-    error_intrinsics(ctx)?.set(
-        "DOMException",
-        globals.get::<_, Constructor>("DOMException")?,
-    )?;
+    install_error_intrinsics(ctx, globals)?;
     let event_prototype = Class::<Event>::prototype(ctx)?.ok_or(rquickjs::Error::Unknown)?;
     globals.set(
         "Event",

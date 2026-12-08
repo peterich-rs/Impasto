@@ -18,14 +18,13 @@ fn release_archive_runs_a_lazy_chunk_only_after_dynamic_import() {
     fs::write(
         &entry,
         r#"
-        import { boot, scene, Text } from "@impasto/solid-renderer";
-        import { createSignal } from "solid-js";
-        const [label, setLabel] = createSignal("entry");
-        boot(() => <Text>{label()}</Text>);
+        import { mount, signal, Text } from "impasto";
+        const label = signal("entry");
+        mount(() => <Text>{label()}</Text>);
         setTimeout(async () => {
           globalThis.allowed = true;
           const lazy = await import("./lazy.ts");
-          setLabel(lazy.value);
+          label.set(lazy.value);
         }, 30);
     "#,
     )
@@ -84,95 +83,67 @@ fn release_archive_runs_a_lazy_chunk_only_after_dynamic_import() {
 }
 
 #[test]
-fn catalogs_validate_and_release_static_calls_drop_unused_messages() {
+fn released_tests_render_reactive_jsx_and_clear_the_screen_between_cases() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
-    let entry = root.join("main.tsx");
-    fs::create_dir(root.join("locales")).unwrap();
-    fs::write(
-        root.join("locales/en.json"),
-        r#"{"trade":{"title":"Buy {symbol}","unused":"UNUSED_MARKER"},"other":{"title":"OTHER_MARKER"}}"#,
-    )
-    .unwrap();
-    fs::write(
-        root.join("locales/zh.json"),
-        r#"{"trade":{"title":"买入 {symbol}","unused":"UNUSED_MARKER"},"other":{"title":"OTHER_MARKER"}}"#,
-    )
-    .unwrap();
-    assert!(
-        bundler::i18n::declarations(root)
-            .unwrap()
-            .contains("\"symbol\": string | number")
-    );
+    let entry = root.join("main.test.tsx");
     fs::write(
         &entry,
         r#"
-        import { test, assert, screen } from "impasto:test";
-        import { setLanguage, t as message } from "@impasto/i18n";
-        import { Text } from "@impasto/solid-ui";
-        test("locale updates text", async () => {
-          setLanguage("en");
-          await screen.mount(() => <Text>{message("trade.title", { symbol: "ABC" })}</Text>);
-          const id = await screen.byText("Buy ABC");
-          setLanguage("zh-CN");
+        import { cleanup, Input, signal, Text, View, type Node } from "impasto";
+        import { assert, expect, fire, screen, test } from "impasto:test";
+
+        let disposed = false;
+        test("mounts reactive JSX and drives an editor by ID and handle", async () => {
+          const items = signal(["A", "B"]);
+          const field = signal<Node | null>(null);
+          const value = signal("");
+          await screen.mount(() => {
+            cleanup(() => { disposed = true; });
+            return (
+              <View class="p-4">
+                <If when={items().length > 0} else={<Text>Empty</Text>}>
+                  <Each of={items()}>{item => <Text>{item()}</Text>}</Each>
+                </If>
+                <Input ref={field} class="w-32 h-12" accessibilityLabel="Editor"
+                  onChange={value.set} />
+              </View>
+            );
+          });
+          expect(await screen.byText("A")).toBeVisible();
+          const id = await screen.byRole("textbox", { name: "Editor" });
+          const node = field();
+          assert.ok(node);
+          assert.deepEqual(screen.rect(id), screen.rect(node));
+          assert.equal(screen.rect(id)?.width, 128);
+          await fire.replaceText(id, "one");
+          assert.equal(value(), "one");
+          node.blur();
+          await fire.imeCompose(node, "two", 0, 3);
+          assert.equal(value(), "two");
+
+          items.set([]);
           await screen.advanceFrames();
-          assert.equal(await screen.byText("买入 ABC"), id);
+          expect(await screen.byText("Empty")).toBeVisible();
+        });
+        test("disposes the previous render scope", async () => {
+          assert.ok(disposed);
+          assert.deepEqual(await screen.nodes("textbox"), []);
         });
     "#,
     )
     .unwrap();
-    let options = || {
-        let mut options = bundler::BundleOptions {
-            root: root.to_owned(),
-            entry: entry.clone(),
-            framework: framework(),
-            release: true,
-            ..Default::default()
-        };
-        testing::install(&mut options);
-        options
+    let mut options = bundler::BundleOptions {
+        root: root.to_owned(),
+        entry,
+        framework: framework(),
+        release: true,
+        ..Default::default()
     };
-    let bundle = bundler::bundle(options()).unwrap();
-    assert!(!bundle.code.contains("UNUSED_MARKER"));
-    assert_eq!(
-        testing::run(&bundle.code, "test.js", Vec::new(), None)
-            .unwrap()
-            .passed,
-        1
-    );
-    fs::write(
-        &entry,
-        r#"
-        import { test, assert } from "impasto:test";
-        import { setLanguage, t } from "@impasto/i18n";
-        function label(kind: "title") { return t(`trade.${kind}`, { symbol: "ABC" }); }
-        function concatenated(kind: "unused") { return t("trade." + kind); }
-        test("dynamic keys use only their namespace", () => {
-          setLanguage("en");
-          assert.equal(label("title"), "Buy ABC");
-          assert.equal(concatenated("unused"), "UNUSED_" + "MARKER");
-        });
-    "#,
-    )
-    .unwrap();
-    let bundle = bundler::bundle(options()).unwrap();
-    assert!(!bundle.code.contains("OTHER_MARKER"));
-    assert_eq!(
-        testing::run(&bundle.code, "test.js", Vec::new(), None)
-            .unwrap()
-            .passed,
-        1
-    );
-    fs::write(
-        root.join("locales/zh.json"),
-        r#"{"trade":{"title":"买入 {ticker}","unused":"unused"},"other":{"title":"OTHER_MARKER"}}"#,
-    )
-    .unwrap();
-    let error = bundler::bundle(options()).unwrap_err().to_string();
-    assert!(
-        error.contains("zh.json") && error.contains("trade.title"),
-        "{error}"
-    );
+    testing::install(&mut options);
+    let bundle = bundler::bundle(options).unwrap();
+    let report = testing::run(&bundle.code, "test.js", Vec::new(), None).unwrap();
+    assert_eq!(report.passed, 2);
 }
 
 #[test]
@@ -220,5 +191,36 @@ fn filtered_tests_and_virtual_clock_run_without_wall_clock_waits() {
         Some("matching / virtual".to_owned()),
     )
     .unwrap();
+    assert_eq!(report.passed, 1);
+}
+
+#[test]
+fn rotate_caps_the_number_of_pointer_moves() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let entry = root.join("test.tsx");
+    fs::write(
+        &entry,
+        r#"
+        import { View } from "impasto";
+        import { assert, fire, screen, test, trace } from "impasto:test";
+        test("rotate steps", async () => {
+          await screen.mount(() => <View class="w-32 h-32" accessibilityLabel="dial" />);
+          const dial = await screen.byLabel("dial");
+          const counts = await trace(() => fire.rotate(dial, Math.PI, 601));
+          assert.equal(counts.pointers, 1204);
+        });
+        "#,
+    )
+    .unwrap();
+    let mut options = bundler::BundleOptions {
+        root: root.to_owned(),
+        entry,
+        framework: framework(),
+        ..Default::default()
+    };
+    testing::install(&mut options);
+    let bundle = bundler::bundle(options).unwrap();
+    let report = testing::run(&bundle.code, "test.js", Vec::new(), None).unwrap();
     assert_eq!(report.passed, 1);
 }

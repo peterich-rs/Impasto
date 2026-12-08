@@ -1,20 +1,23 @@
 //! Storage and dispatch for Taffy's layout algorithms.
 
 use crate::text::InlineBoxKey;
-use std::collections::{HashMap, HashSet};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use rustc_hash::FxHashSet;
+
 use taffy::prelude::*;
-use taffy::style::{BoxSizing, Direction, Overflow};
+use taffy::style::{AlignContentKeyword, BoxSizing, Contain, Direction, Overflow};
 use taffy::{
-    AxisStaticEdge, AxisStaticPosition, BlockContext, Cache, CacheTree, DetailedGridInfo,
-    DetailedLayoutInfo, Layout, LayoutBlockContainer, LayoutContainingBlock,
+    AxisStaticEdge, AxisStaticPosition, Baselines, BlockContext, Cache, CacheTree, CalcHandle,
+    DetailedGridInfo, DetailedLayoutInfo, Layout, LayoutBlockContainer, LayoutContainingBlock,
     LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree,
     MaybeResolve, OofCandidate, OofCandidates, OofPositioningArea, Point, RequestedAxis,
-    ResolveOrZero, RoundTree, RunMode, SizingMode, TaffyError, TraversePartialTree, TraverseTree,
-    compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_layout,
-    compute_hidden_layout, compute_oof_layout, compute_root_layout, round_layout,
+    ResolveOrZero, RoundTree, RunMode, ScrollableOverflow, SizingMode, TaffyError,
+    TraversePartialTree, TraverseTree, compute_block_layout, compute_flexbox_layout,
+    compute_grid_layout, compute_hidden_layout, compute_oof_layout, compute_root_layout,
+    round_layout,
 };
 
 use super::layout::RootLayoutTrigger;
@@ -27,22 +30,33 @@ pub const MAX_MASONRY_COLUMNS: u32 = 64;
 
 const QUERY_LIMIT: usize = 8;
 const ROUND_PARENT: NodeId = NodeId::new(u64::MAX);
+// Even rounding epochs mark a box change. The low bit marks a descendant change.
+const DESCENDANT_ROUNDED: u64 = 1;
 
 #[derive(Default)]
 struct Queries {
-    entries: Vec<Query>,
+    first: Option<Query>,
+    rest: Vec<Query>,
     complete: bool,
 }
 
 impl Queries {
+    fn iter(&self) -> impl Iterator<Item = &Query> {
+        self.first.iter().chain(&self.rest)
+    }
+
     fn push(&mut self, input: LayoutInput, output: &LayoutOutput) {
-        if self.entries.is_empty() {
+        let Some((first_input, first_output)) = &mut self.first else {
+            self.first = Some((input, output.clone()));
             self.complete = true;
-        }
-        if let Some((_, previous)) = self.entries.iter_mut().find(|(key, _)| *key == input) {
+            return;
+        };
+        if *first_input == input {
+            first_output.clone_from(output);
+        } else if let Some((_, previous)) = self.rest.iter_mut().find(|(key, _)| *key == input) {
             previous.clone_from(output);
-        } else if self.entries.len() < QUERY_LIMIT {
-            self.entries.push((input, output.clone()));
+        } else if self.rest.len() + 1 < QUERY_LIMIT {
+            self.rest.push((input, output.clone()));
         } else {
             self.complete = false;
         }
@@ -58,15 +72,19 @@ pub enum LayoutSpec {
     },
 }
 
-#[derive(Default)]
 struct LayoutNode {
     style: Rc<Style>,
+    reads_parent: Size<bool>,
     owner: Option<super::NodeId>,
     measure: bool,
     needs_baseline: bool,
     baseline: Option<f32>,
     parent: Option<NodeId>,
     containing: Option<NodeId>,
+    inline: Option<Box<InlineChildren>>,
+    inline_owner: Option<NodeId>,
+    rounded_epoch: u64,
+    child_placement_pending: bool,
     children: Vec<NodeId>,
     hoisted: Vec<NodeId>,
     details: Option<DetailedLayoutInfo>,
@@ -75,6 +93,8 @@ struct LayoutNode {
     unrounded: Layout,
     rounded: Layout,
     latest_layout: Option<LayoutInput>,
+    independent_root: bool,
+    last_available: Option<Size<AvailableSpace>>,
     queries: Queries,
 }
 
@@ -96,15 +116,22 @@ struct InlineChildren {
 pub(super) struct LayoutStore {
     nodes: Vec<Option<LayoutNode>>,
     free: Vec<NodeId>,
-    inline: HashMap<NodeId, InlineChildren>,
-    inline_owner: HashMap<NodeId, NodeId>,
+    hoisted_count: u32,
+    had_inline: bool,
     // Count in reverse depth order during replay so a boundary sees the
     // results of any changed boundaries inside it.
-    pending: HashSet<NodeId>,
+    pending: FxHashSet<NodeId>,
+    dirty_roots: FxHashSet<NodeId>,
     root_dirty: Option<RootLayoutTrigger>,
-    rounded_changes: HashSet<NodeId>,
-    cache_hits: u32,
-    cache_misses: u32,
+    rounded_epoch: u64,
+    cache_hits: Cell<u32>,
+    cache_misses: Cell<u32>,
+    #[cfg(test)]
+    force_full_flex: bool,
+    #[cfg(test)]
+    linear_flex_root: bool,
+    #[cfg(test)]
+    linear_flex_layouts: usize,
 }
 
 impl LayoutStore {
@@ -151,10 +178,29 @@ impl LayoutStore {
         measure: bool,
     ) -> NodeId {
         let node = LayoutNode {
+            reads_parent: reads_parent(&style),
             style,
             owner: Some(owner),
             measure,
-            ..LayoutNode::default()
+            needs_baseline: false,
+            baseline: None,
+            parent: None,
+            containing: None,
+            inline: None,
+            inline_owner: None,
+            rounded_epoch: 0,
+            child_placement_pending: false,
+            children: Vec::new(),
+            hoisted: Vec::new(),
+            details: None,
+            layout_spec: None,
+            cache: Cache::new(),
+            unrounded: Layout::with_order(0),
+            rounded: Layout::with_order(0),
+            latest_layout: None,
+            independent_root: false,
+            last_available: None,
+            queries: Queries::default(),
         };
         if let Some(id) = self.free.pop() {
             self.nodes[usize::from(id)] = Some(node);
@@ -168,6 +214,11 @@ impl LayoutStore {
 
     pub(super) fn layout(&self, id: NodeId) -> Result<&Layout> {
         Ok(&self.get(id)?.rounded)
+    }
+
+    #[cfg(all(test, feature = "js"))]
+    pub(super) fn test_owner(&self, id: NodeId) -> Option<super::NodeId> {
+        self.get(id).ok()?.owner
     }
 
     pub(super) fn hoisted_owner(&self, id: NodeId) -> Option<super::NodeId> {
@@ -190,45 +241,52 @@ impl LayoutStore {
     }
 
     pub(super) fn set_inline(&mut self, paragraph: NodeId, anchors: Vec<(NodeId, InlineBoxKey)>) {
-        if let Some(old) = self.inline.remove(&paragraph) {
+        if let Some(old) = self.at_mut(paragraph).inline.take() {
             for &(child, _) in old.anchors.iter() {
-                self.inline_owner.remove(&child);
+                self.at_mut(child).inline_owner = None;
             }
         }
         if !anchors.is_empty() {
             for &(child, _) in &anchors {
-                self.inline_owner.insert(child, paragraph);
+                self.at_mut(child).inline_owner = Some(paragraph);
             }
-            self.inline.insert(
-                paragraph,
-                InlineChildren {
-                    anchors: anchors.into(),
-                    ..InlineChildren::default()
-                },
-            );
+            self.had_inline = true;
+            self.at_mut(paragraph).inline = Some(Box::new(InlineChildren {
+                anchors: anchors.into(),
+                ..InlineChildren::default()
+            }));
         }
         self.invalidate(paragraph, paragraph, "inline_objects");
     }
 
     pub(super) fn inline_metrics(&self, paragraph: NodeId) -> Arc<[InlineBoxKey]> {
-        self.inline
-            .get(&paragraph)
+        self.get(paragraph)
+            .ok()
+            .and_then(|node| node.inline.as_deref())
             .map_or_else(|| Arc::from([]), |inline| Arc::clone(&inline.measured))
     }
 
     fn layout_parent(&self, id: NodeId) -> Option<NodeId> {
-        self.at(id)
-            .parent
-            .or_else(|| self.inline_owner.get(&id).copied())
+        let node = self.at(id);
+        node.parent.or(node.inline_owner)
     }
 
     fn mark_rounded_change(&mut self, id: NodeId) {
-        let mut current = Some(id);
-        while let Some(id) = current {
-            if !self.rounded_changes.insert(id) {
+        if self.rounded_epoch == 0 {
+            self.begin_layout();
+        }
+        let epoch = self.rounded_epoch;
+        let node = self.at_mut(id);
+        node.rounded_epoch = node.rounded_epoch.max(epoch);
+        let descendant = epoch | DESCENDANT_ROUNDED;
+        let mut parent = self.layout_parent(id);
+        while let Some(id) = parent {
+            let node = self.at_mut(id);
+            if node.rounded_epoch == descendant {
                 break;
             }
-            current = self.layout_parent(id);
+            node.rounded_epoch = descendant;
+            parent = node.parent.or(node.inline_owner);
         }
     }
 
@@ -256,6 +314,7 @@ impl LayoutStore {
 
     fn detach_from_containing(&mut self, child: NodeId) -> Option<NodeId> {
         let containing = self.get_mut(child).ok()?.containing.take()?;
+        self.hoisted_count -= 1;
         if let Ok(owner) = self.get_mut(containing) {
             owner.hoisted.retain(|&id| id != child);
             Some(containing)
@@ -265,7 +324,10 @@ impl LayoutStore {
     }
 
     fn detach_subtree_from_ancestors(&mut self, root: NodeId, origin: NodeId) {
-        let mut subtree = HashSet::new();
+        if self.hoisted_count == 0 {
+            return;
+        }
+        let mut subtree = FxHashSet::default();
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
             if !subtree.insert(id) {
@@ -275,7 +337,7 @@ impl LayoutStore {
                 stack.extend_from_slice(&node.children);
             }
         }
-        let mut to_invalidate = HashSet::new();
+        let mut to_invalidate = FxHashSet::default();
         for &id in &subtree {
             let Some(containing) = self.get(id).ok().and_then(|node| node.containing) else {
                 continue;
@@ -342,8 +404,8 @@ impl LayoutStore {
         if let Some(parent) = self.get(id)?.parent {
             self.remove_child(parent, id)?;
         }
-        if let Some(owner) = self.inline_owner.remove(&id) {
-            if let Some(inline) = self.inline.get_mut(&owner) {
+        if let Some(owner) = self.at_mut(id).inline_owner.take() {
+            if let Some(inline) = self.at_mut(owner).inline.as_deref_mut() {
                 inline.anchors = inline
                     .anchors
                     .iter()
@@ -353,9 +415,9 @@ impl LayoutStore {
             }
             self.invalidate(owner, owner, "inline_objects");
         }
-        if let Some(inline) = self.inline.remove(&id) {
+        if let Some(inline) = self.at_mut(id).inline.take() {
             for &(child, _) in inline.anchors.iter() {
-                self.inline_owner.remove(&child);
+                self.at_mut(child).inline_owner = None;
             }
         }
         self.detach_from_containing(id);
@@ -378,10 +440,11 @@ impl LayoutStore {
                 && node.containing == Some(id)
             {
                 node.containing = None;
+                self.hoisted_count -= 1;
             }
         }
         self.pending.remove(&id);
-        self.rounded_changes.remove(&id);
+        self.dirty_roots.remove(&id);
         self.nodes[usize::from(id)] = None;
         self.free.push(id);
         Ok(())
@@ -393,14 +456,29 @@ impl LayoutStore {
             node.style = style;
             return Ok(());
         }
+        let old_containing = node.containing;
+        let detach = old_containing.is_some()
+            && (!matches!(style.position, Position::Absolute | Position::Fixed)
+                || style.display == Display::None);
+        node.reads_parent = reads_parent(&style);
         node.style = style;
         node.cache.clear();
         node.latest_layout = None;
         node.queries = Queries::default();
+        if detach {
+            self.detach_from_containing(id);
+        }
         self.pending.remove(&id);
         // Position, flex inputs, and inline dimensions are read by the owner.
-        if let Some(parent) = self.layout_parent(id) {
+        let parent = self.layout_parent(id);
+        if self.at(id).independent_root {
+            self.dirty_roots.insert(id);
+        }
+        if let Some(parent) = parent {
             self.invalidate(parent, id, "style");
+        }
+        if let Some(containing) = old_containing.filter(|&containing| Some(containing) != parent) {
+            self.invalidate(containing, id, "style");
         }
         Ok(())
     }
@@ -420,15 +498,22 @@ impl LayoutStore {
         }
     }
 
-    fn clear_to_root(&mut self, mut id: NodeId, cause: &'static str) {
-        self.note_root(id, cause);
+    fn clear_to_root(&mut self, id: NodeId, cause: &'static str) {
+        self.clear_ancestors(id, id, cause);
+    }
+
+    fn clear_ancestors(&mut self, mut id: NodeId, origin: NodeId, cause: &'static str) {
         loop {
-            let node = self.at_mut(id);
-            node.cache.clear();
+            self.at_mut(id).cache.clear();
+            if self.at(id).independent_root {
+                self.dirty_roots.insert(id);
+                return;
+            }
             if let Some(parent) = self.layout_parent(id) {
                 id = parent;
             } else {
-                break;
+                self.note_root(origin, cause);
+                return;
             }
         }
     }
@@ -436,7 +521,12 @@ impl LayoutStore {
     fn invalidate(&mut self, mut id: NodeId, origin: NodeId, cause: &'static str) {
         loop {
             self.at_mut(id).cache.clear();
-            if self.can_relayout(id) && !self.in_inline_subtree(id) {
+            if self.at(id).independent_root {
+                self.dirty_roots.insert(id);
+                return;
+            }
+            if self.can_relayout(id) && !self.in_inline_subtree(id) && !self.in_independent_root(id)
+            {
                 self.pending.insert(id);
                 return;
             }
@@ -450,12 +540,63 @@ impl LayoutStore {
         }
     }
 
+    pub(super) fn flow_child_count(&self, id: NodeId) -> usize {
+        self.at(id).children.len()
+    }
+
+    fn in_independent_root(&self, mut id: NodeId) -> bool {
+        while let Some(parent) = self.layout_parent(id) {
+            if self.at(parent).independent_root {
+                return true;
+            }
+            id = parent;
+        }
+        false
+    }
+
+    pub(super) fn set_independent_root(&mut self, id: NodeId) {
+        self.at_mut(id).independent_root = true;
+        self.dirty_roots.insert(id);
+    }
+
+    pub(super) fn has_dirty_roots(&self) -> bool {
+        !self.dirty_roots.is_empty()
+    }
+
+    pub(super) fn is_cell_dirty(&self, id: NodeId) -> bool {
+        self.dirty_roots.contains(&id)
+    }
+
+    fn take_dirty_cell(&mut self, id: NodeId) -> bool {
+        self.dirty_roots.remove(&id)
+    }
+
+    #[cfg(test)]
+    fn take_dirty_roots(&mut self) -> FxHashSet<NodeId> {
+        std::mem::take(&mut self.dirty_roots)
+    }
+
+    pub(super) fn compute_cell_layout(
+        &mut self,
+        id: NodeId,
+        available: Size<AvailableSpace>,
+        measure: impl FnMut(LayoutInput, Option<usize>, &Style, bool, &[InlineBoxKey]) -> LayoutOutput,
+    ) -> bool {
+        if !self.take_dirty_cell(id) && self.at(id).last_available == Some(available) {
+            return false;
+        }
+        self.begin_layout();
+        self.at_mut(id).last_available = Some(available);
+        self.compute_layout_with_measure(id, available, measure);
+        true
+    }
+
     fn in_inline_subtree(&self, mut id: NodeId) -> bool {
-        if self.inline_owner.is_empty() {
+        if !self.had_inline {
             return false;
         }
         loop {
-            if self.inline_owner.contains_key(&id) {
+            if self.at(id).inline_owner.is_some() {
                 return true;
             }
             let Some(parent) = self.at(id).parent else {
@@ -473,7 +614,6 @@ impl LayoutStore {
         let style = &node.style;
         let parent_style = &self.at(parent).style;
         let points = |dimension: Dimension| dimension.into_raw().tag() == CompactLength::LENGTH_TAG;
-        let absolute_size = points(style.size.width) && points(style.size.height);
         let definite = |dimension: Dimension| !dimension.is_auto();
         let specified_size = definite(style.size.width) && definite(style.size.height);
         let flex_size = style.flex_grow > 0.0
@@ -482,22 +622,32 @@ impl LayoutStore {
             && (!style.min_size.height.is_auto() || style.overflow.y != Overflow::Visible);
         let clipped =
             style.overflow.x != Overflow::Visible || style.overflow.y != Overflow::Visible;
-        if style.display == Display::None
-            || parent_style.display == Display::None
-            || !(specified_size || flex_size || clipped)
-        {
+        if style.display == Display::None || parent_style.display == Display::None {
             return false;
         }
         if style.position == Position::Absolute {
-            return true;
+            return specified_size || flex_size || clipped;
         }
+        if parent_style.display != Display::Flex || style.position != Position::Relative {
+            return false;
+        }
+        let main_size = if matches!(
+            parent_style.flex_direction,
+            FlexDirection::Row | FlexDirection::RowReverse
+        ) {
+            style.size.width
+        } else {
+            style.size.height
+        };
+        // A fixed main axis can form a boundary even when the cross axis
+        // gets its size from the parent's stretch alignment.
+        let fixed_main = points(main_size)
+            && style.flex_basis.is_auto()
+            && style.flex_grow == 0.0
+            && style.flex_shrink == 0.0
+            && !node.children.is_empty();
         let baseline = |align: AlignItems| align.keyword() == AlignItemsKeyword::Baseline;
-        parent_style.display == Display::Flex
-            && style.position == Position::Relative
-            && ((absolute_size && style.flex_shrink == 0.0 && style.flex_basis.is_auto())
-                || specified_size
-                || flex_size
-                || clipped)
+        (specified_size || flex_size || clipped || fixed_main)
             && !baseline(parent_style.align_items)
             && !style.align_self.is_some_and(baseline)
     }
@@ -512,10 +662,10 @@ impl LayoutStore {
                         && input.known_dimensions.height.is_some())
             })
             && node.queries.complete
-            && (node.style.position != Position::Absolute || node.containing == node.parent)
+            && (!matches!(node.style.position, Position::Absolute | Position::Fixed)
+                || (node.containing.is_some() && node.containing == node.parent))
             && node
                 .queries
-                .entries
                 .iter()
                 .all(|(_, output)| output.oof_candidates.is_empty())
     }
@@ -557,11 +707,30 @@ impl LayoutStore {
     }
 
     pub(super) fn begin_layout(&mut self) {
-        self.rounded_changes.clear();
+        self.rounded_epoch = self.rounded_epoch.wrapping_add(2);
+        if self.rounded_epoch == 0 {
+            for node in self.nodes.iter_mut().flatten() {
+                node.rounded_epoch = 0;
+            }
+            self.rounded_epoch = 2;
+        }
     }
 
     pub(super) fn subtree_changed(&self, id: NodeId) -> bool {
-        self.rounded_changes.contains(&id)
+        self.rounded_epoch != 0
+            && self
+                .get(id)
+                .is_ok_and(|node| node.rounded_epoch >= self.rounded_epoch)
+    }
+
+    pub(super) fn children_need_placement(&self, id: NodeId) -> bool {
+        let node = self.at(id);
+        node.child_placement_pending
+            || node.rounded_epoch == (self.rounded_epoch | DESCENDANT_ROUNDED)
+    }
+
+    pub(super) fn set_child_placement_pending(&mut self, id: NodeId, pending: bool) {
+        self.at_mut(id).child_placement_pending = pending;
     }
 
     pub(super) fn can_probe_text(&self, id: NodeId) -> bool {
@@ -585,7 +754,7 @@ impl LayoutStore {
         ) -> LayoutOutput,
     ) -> bool {
         let node = self.at(id);
-        node.queries.entries.iter().all(|(input, previous)| {
+        node.queries.iter().all(|(input, previous)| {
             if input.run_mode == RunMode::ComputeSize
                 && input.known_dimensions.width.is_some()
                 && input.known_dimensions.height.is_some()
@@ -600,6 +769,8 @@ impl LayoutStore {
                 &[],
             );
             if input.run_mode == RunMode::PerformLayout
+                && current.scrollable_overflow_rect.is_reversed()
+                    == previous.scrollable_overflow_rect.is_reversed()
                 && overflow_inside_box(&current)
                 && overflow_inside_box(previous)
             {
@@ -637,26 +808,46 @@ impl LayoutStore {
                 continue;
             };
             let previous = std::mem::take(&mut node.queries);
+            let clips_overflow = {
+                let style = &self.at(id).style;
+                style.overflow.x.is_scroll_container()
+                    || style.overflow.y.is_scroll_container()
+                    || style.contain.contains_scrollable_overflow()
+            };
+            let expected_key = self.normalize_cache_key(id, layout_input, false);
             let needs_baseline = self.ancestor_baseline(id);
             let mut view = View {
                 store: self,
                 measure: &mut measure,
                 needs_baseline,
                 rounding: None,
+                in_block: false,
+                root: None,
             };
-            let same = previous.entries.iter().all(|(input, output)| {
-                *input == layout_input
+            let same = previous.iter().all(|(input, output)| {
+                *input == expected_key
                     || same_output(*input, &view.compute_child_layout(id, *input), output)
-            }) && previous.entries.iter().any(|(input, output)| {
-                *input == layout_input && view.compute_child_layout(id, layout_input) == *output
+            }) && previous.iter().any(|(input, output)| {
+                *input == expected_key
+                    && same_boundary_output(
+                        &view.compute_child_layout(id, layout_input),
+                        output,
+                        clips_overflow,
+                    )
             });
             if same {
                 let parent = view.store.rounding_parent(id);
                 view.rounding = Some((id, parent));
                 round_layout(&mut view, ROUND_PARENT);
                 local.extend(view.store.at(id).owner);
-            } else {
+            } else if self.at(id).independent_root {
                 self.clear_to_root(id, "boundary_output_changed");
+            } else if let Some(parent) = self.layout_parent(id) {
+                // The boundary cache now contains fresh probes. The root pass
+                // can reuse them if the parent asks the same questions.
+                self.clear_ancestors(parent, id, "boundary_output_changed");
+            } else {
+                self.note_root(id, "boundary_output_changed");
             }
         }
         let root = self
@@ -670,15 +861,24 @@ impl LayoutStore {
     }
 
     fn rounding_parent(&self, id: NodeId) -> Point<f32> {
-        let mut ancestors = Vec::new();
+        let mut ancestors = [Point::ZERO; 32];
+        let mut len = 0;
+        let mut overflow = Vec::new();
         let mut current = id;
         while let Some(parent) = self.at(current).containing.or(self.at(current).parent) {
-            ancestors.push(self.at(parent).unrounded.location);
+            let point = self.at(parent).unrounded.location;
+            if let Some(slot) = ancestors.get_mut(len) {
+                *slot = point;
+                len += 1;
+            } else {
+                overflow.push(point);
+            }
             current = parent;
         }
-        ancestors
+        overflow
             .into_iter()
             .rev()
+            .chain(ancestors[..len].iter().rev().copied())
             .fold(Point::ZERO, |origin, point| Point {
                 x: origin.x + point.x,
                 y: origin.y + point.y,
@@ -703,9 +903,78 @@ impl LayoutStore {
             measure: &mut measure,
             needs_baseline,
             rounding: None,
+            in_block: false,
+            root: Some(id),
         };
         compute_root_layout(&mut view, id, available);
         round_layout(&mut view, id);
+    }
+
+    pub(super) fn compute_panel_layout_with_measure(
+        &mut self,
+        id: NodeId,
+        definite: Size<Option<f32>>,
+        available: Size<AvailableSpace>,
+        measure: impl FnMut(LayoutInput, Option<usize>, &Style, bool, &[InlineBoxKey]) -> LayoutOutput,
+    ) {
+        let original = if definite == Size::NONE {
+            None
+        } else {
+            let calc = |_: CalcHandle, _: f32| 0.0;
+            let parent_width = available.into_options().width;
+            let node = self.at_mut(id);
+            let original = Rc::clone(&node.style);
+            let original_reads = node.reads_parent;
+            let style = Rc::make_mut(&mut node.style);
+            let (extra_w, extra_h) = if style.box_sizing == BoxSizing::ContentBox {
+                let padding = style.padding.resolve_or_zero(parent_width, calc);
+                let border = style.border.resolve_or_zero(parent_width, calc);
+                (
+                    padding.left + padding.right + border.left + border.right,
+                    padding.top + padding.bottom + border.top + border.bottom,
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            if let Some(width) = definite.width {
+                style.size.width = Dimension::length((width - extra_w).max(0.0));
+            }
+            if let Some(height) = definite.height {
+                style.size.height = Dimension::length((height - extra_h).max(0.0));
+            }
+            node.reads_parent = reads_parent(style);
+            node.cache.clear();
+            Some((original, original_reads))
+        };
+        self.compute_layout_with_measure(id, available, measure);
+        if let Some((style, reads)) = original {
+            let node = self.at_mut(id);
+            node.style = style;
+            node.reads_parent = reads;
+            node.cache.clear();
+        }
+        self.forget_parent_input(id);
+    }
+
+    fn normalize_cache_key(
+        &self,
+        id: NodeId,
+        mut input: LayoutInput,
+        in_block: bool,
+    ) -> LayoutInput {
+        let node = self.at(id);
+        if !in_block && node.parent.is_some() {
+            if !node.reads_parent.width {
+                input.parent_size.width = None;
+            }
+            if !node.reads_parent.height {
+                input.parent_size.height = None;
+            }
+            if node.measure && node.children.is_empty() {
+                input.available_space.height = AvailableSpace::MaxContent;
+            }
+        }
+        input
     }
 
     pub(super) fn dirty_root(&mut self, id: NodeId, cause: &'static str) {
@@ -713,10 +982,7 @@ impl LayoutStore {
     }
 
     pub(super) fn take_cache_counts(&mut self) -> (u32, u32) {
-        (
-            std::mem::take(&mut self.cache_hits),
-            std::mem::take(&mut self.cache_misses),
-        )
+        (self.cache_hits.take(), self.cache_misses.take())
     }
 
     pub(super) fn forget_parent_input(&mut self, id: NodeId) {
@@ -725,8 +991,47 @@ impl LayoutStore {
     }
 }
 
+fn reads_parent(style: &Style) -> Size<bool> {
+    let percent = CompactLength::uses_percentage;
+    Size {
+        width: percent(style.size.width.into_raw())
+            || percent(style.min_size.width.into_raw())
+            || percent(style.max_size.width.into_raw())
+            || percent(style.inset.left.into_raw())
+            || percent(style.inset.right.into_raw())
+            || percent(style.flex_basis.into_raw())
+            || [
+                style.padding.left,
+                style.padding.right,
+                style.padding.top,
+                style.padding.bottom,
+                style.border.left,
+                style.border.right,
+                style.border.top,
+                style.border.bottom,
+            ]
+            .into_iter()
+            .any(|value| percent(value.into_raw()))
+            || [
+                style.margin.left,
+                style.margin.right,
+                style.margin.top,
+                style.margin.bottom,
+            ]
+            .into_iter()
+            .any(|value| percent(value.into_raw())),
+        // Flex basis is measured on the owning flex container's main axis.
+        height: percent(style.size.height.into_raw())
+            || percent(style.min_size.height.into_raw())
+            || percent(style.max_size.height.into_raw())
+            || percent(style.inset.top.into_raw())
+            || percent(style.inset.bottom.into_raw())
+            || percent(style.flex_basis.into_raw()),
+    }
+}
+
 fn overflow_inside_box(output: &LayoutOutput) -> bool {
-    let rect = output.scrollable_overflow_rect;
+    let rect = output.scrollable_overflow_rect.rect();
     rect.left >= 0.0
         && rect.top >= 0.0
         && rect.right <= output.size.width
@@ -742,10 +1047,448 @@ fn same_output(input: LayoutInput, current: &LayoutOutput, previous: &LayoutOutp
     }
 }
 
+fn same_boundary_output(
+    current: &LayoutOutput,
+    previous: &LayoutOutput,
+    clips_overflow: bool,
+) -> bool {
+    if !clips_overflow {
+        return current == previous;
+    }
+    current.size == previous.size
+        && current.baselines == previous.baselines
+        && current.top_margin == previous.top_margin
+        && current.bottom_margin == previous.bottom_margin
+        && current.margins_can_collapse_through == previous.margins_can_collapse_through
+        && current.oof_candidates == previous.oof_candidates
+        && current.oof_positioning_area == previous.oof_positioning_area
+}
+
+/// The single-line solver delegates wrapping, baseline alignment and min/max
+/// redistribution to Taffy.
+#[derive(Clone, Copy)]
+struct LinearFlex {
+    row: bool,
+    outer: Size<Option<f32>>,
+    inner: Size<Option<f32>>,
+    available: Size<AvailableSpace>,
+    definite_main: bool,
+    definite_cross_space: bool,
+    border: Rect<f32>,
+    inset: Rect<f32>,
+    align: AlignItems,
+    justify: JustifyContent,
+    gap: f32,
+}
+
+#[derive(Clone, Copy)]
+struct LinearItem {
+    basis: f32,
+    main: f32,
+    min_main: f32,
+    preferred_main: Option<f32>,
+    preferred_cross: Option<f32>,
+    min_cross: Option<f32>,
+    cross: f32,
+    basis_definite: bool,
+    automatic_min: bool,
+    align: AlignItems,
+    grow: f32,
+    shrink: f32,
+    padding: Rect<f32>,
+    border: Rect<f32>,
+    margin: Rect<f32>,
+}
+
+impl LinearItem {
+    const EMPTY: Self = Self {
+        basis: 0.0,
+        main: 0.0,
+        min_main: 0.0,
+        preferred_main: None,
+        preferred_cross: None,
+        min_cross: None,
+        cross: 0.0,
+        basis_definite: false,
+        automatic_min: false,
+        align: AlignItems::START,
+        grow: 0.0,
+        shrink: 0.0,
+        padding: Rect::ZERO,
+        border: Rect::ZERO,
+        margin: Rect::ZERO,
+    };
+
+    fn stretches(self) -> bool {
+        self.preferred_cross.is_none()
+            && (self.align == AlignItems::STRETCH
+                || self.align.keyword() == AlignItemsKeyword::Normal)
+    }
+}
+
+impl LinearFlex {
+    fn prepare(style: &Style, input: LayoutInput) -> Option<Self> {
+        if style.flex_wrap != FlexWrap::NoWrap
+            || !matches!(
+                style.flex_direction,
+                FlexDirection::Row | FlexDirection::Column
+            )
+            || !linear_box(style)
+            || !matches!(
+                style.align_content.keyword(),
+                AlignContentKeyword::Normal | AlignContentKeyword::Stretch
+            )
+        {
+            return None;
+        }
+        let row = style.flex_direction == FlexDirection::Row;
+        let border = linear_edges(style.border, input.parent_size.width)?;
+        let padding = linear_edges(style.padding, input.parent_size.width)?;
+        let inset = padding + border;
+        let inset_size = inset.sum_axes();
+        let padding_border = padding.sum_axes() + border.sum_axes();
+        let adjustment = if style.box_sizing == BoxSizing::ContentBox {
+            padding_border
+        } else {
+            Size::ZERO
+        };
+        let preferred = |known: Option<f32>, value, basis, additional, floor| {
+            if known.is_some() || input.sizing_mode != SizingMode::InherentSize {
+                return Some(known);
+            }
+            Some(linear_dimension(value, basis)?.map(|size| f32::max(size + additional, floor)))
+        };
+        let outer = Size {
+            width: preferred(
+                input.known_dimensions.width,
+                style.size.width,
+                input.parent_size.width,
+                adjustment.width,
+                padding_border.width,
+            )?,
+            height: preferred(
+                input.known_dimensions.height,
+                style.size.height,
+                input.parent_size.height,
+                adjustment.height,
+                padding_border.height,
+            )?,
+        };
+        let valid = |size: Option<f32>, inset| size.is_none_or(|v| v.is_finite() && v >= inset);
+        if !valid(outer.width, inset_size.width)
+            || !valid(outer.height, inset_size.height)
+            || row && outer.width.is_none()
+        {
+            return None;
+        }
+        let min_fits = |authored: LengthPercentageAuto, size: Option<f32>, inset, additional| {
+            authored.is_auto() || size.unwrap_or(inset) >= additional
+        };
+        if !min_fits(
+            style.min_size.width,
+            outer.width,
+            inset_size.width,
+            adjustment.width,
+        ) || !min_fits(
+            style.min_size.height,
+            outer.height,
+            inset_size.height,
+            adjustment.height,
+        ) {
+            return None;
+        }
+        let inner = outer.zip_map(inset_size, |size, inset| size.map(|size| size - inset));
+        let available = inner.zip_map(
+            input.available_space.zip_map(inset_size, |space, inset| {
+                space.map_definite_value(|size| (size - inset).max(0.0))
+            }),
+            |known, space| known.map_or(space, AvailableSpace::Definite),
+        );
+        let definite = input
+            .known_dimensions_are_definite
+            .zip_map(input.known_dimensions, |definite, known| {
+                definite || known.is_none()
+            });
+        let (gap, basis, definite_main, definite_cross_space) = if row {
+            (
+                style.gap.width,
+                inner.width,
+                definite.width && outer.width.is_some(),
+                definite.height && outer.height.is_some()
+                    || matches!(input.available_space.height, AvailableSpace::Definite(_)),
+            )
+        } else {
+            (
+                style.gap.height,
+                inner.height,
+                definite.height && outer.height.is_some(),
+                definite.width && outer.width.is_some()
+                    || matches!(input.available_space.width, AvailableSpace::Definite(_)),
+            )
+        };
+        // An intrinsic main size re-resolves percentage gaps after sizing.
+        let gap = linear_length(gap.into_raw(), basis)?;
+        Some(Self {
+            row,
+            outer,
+            inner,
+            available,
+            definite_main,
+            definite_cross_space,
+            border,
+            inset,
+            align: style.align_items,
+            justify: style.justify_content,
+            gap,
+        })
+    }
+
+    fn axes<T>(&self, size: Size<T>) -> (T, T) {
+        if self.row {
+            (size.width, size.height)
+        } else {
+            (size.height, size.width)
+        }
+    }
+
+    fn size<T>(&self, main: T, cross: T) -> Size<T> {
+        if self.row {
+            Size {
+                width: main,
+                height: cross,
+            }
+        } else {
+            Size {
+                width: cross,
+                height: main,
+            }
+        }
+    }
+
+    fn item(&self, style: &Style) -> Option<LinearItem> {
+        if !linear_box(style)
+            || style.display == Display::None
+            || style.position.is_out_of_flow()
+            || style.inset != Style::<String>::DEFAULT.inset
+            || style.item_is_replaced
+            || style.item_is_compressible_replaced
+            || !style.flex_grow.is_finite()
+            || style.flex_grow < 0.0
+            || !style.flex_shrink.is_finite()
+            || style.flex_shrink < 0.0
+        {
+            return None;
+        }
+        let align = style.align_self.unwrap_or(self.align);
+        if !matches!(
+            align.keyword(),
+            AlignItemsKeyword::Normal
+                | AlignItemsKeyword::Stretch
+                | AlignItemsKeyword::Start
+                | AlignItemsKeyword::FlexStart
+                | AlignItemsKeyword::End
+                | AlignItemsKeyword::FlexEnd
+                | AlignItemsKeyword::Center
+        ) {
+            return None;
+        }
+        let width = self.inner.width;
+        let padding = linear_edges(style.padding, width)?;
+        let border = linear_edges(style.border, width)?;
+        let margin = Rect {
+            left: linear_length(style.margin.left.into_raw(), width)?,
+            right: linear_length(style.margin.right.into_raw(), width)?,
+            top: linear_length(style.margin.top.into_raw(), width)?,
+            bottom: linear_length(style.margin.bottom.into_raw(), width)?,
+        };
+        let (inner_main, inner_cross) = self.axes(self.inner);
+        let (main_style, cross_style) = self.axes(style.size);
+        let main_basis = inner_main.filter(|_| self.definite_main);
+        let main_size = linear_dimension(main_style, main_basis)?;
+        let flex_basis = linear_dimension(style.flex_basis, main_basis)?;
+        let (inset_main, inset_cross) = self.axes((padding + border).sum_axes());
+        let (add_main, add_cross) = if style.box_sizing == BoxSizing::ContentBox {
+            (inset_main, inset_cross)
+        } else {
+            (0.0, 0.0)
+        };
+        let (main_min, cross_min) = self.axes(style.min_size);
+        let basis = flex_basis.or(main_size);
+        Some(LinearItem {
+            basis: basis.map_or(0.0, |size| size + add_main),
+            preferred_main: main_size.map(|size| size + add_main),
+            preferred_cross: linear_dimension(cross_style, inner_cross)?
+                .map(|size| size + add_cross),
+            min_main: if main_min.is_auto() { 0.0 } else { add_main },
+            min_cross: (!cross_min.is_auto()).then_some(add_cross),
+            basis_definite: basis.is_some(),
+            automatic_min: main_min.is_auto(),
+            align,
+            grow: style.flex_grow,
+            shrink: style.flex_shrink,
+            padding,
+            border,
+            margin,
+            ..LinearItem::EMPTY
+        })
+    }
+
+    fn flex_lengths(&self, items: &mut [LinearItem], inner: f32, gaps: f32) -> Option<f32> {
+        let used = |items: &[LinearItem]| {
+            gaps + items
+                .iter()
+                .map(|item| item.main + self.axes(item.margin.sum_axes()).0)
+                .sum::<f32>()
+        };
+        let free = inner - used(items);
+        if !free.is_finite() {
+            return None;
+        }
+        if free != 0.0 {
+            let (grow, shrink, scaled) = items
+                .iter()
+                .filter(|item| item.grow != 0.0 || item.shrink != 0.0)
+                .fold((0.0, 0.0, 0.0), |(grow, shrink, scaled), item| {
+                    (
+                        grow + item.grow,
+                        shrink + item.shrink,
+                        scaled + self.scaled_shrink(item),
+                    )
+                });
+            let (space, sum) = if free > 0.0 {
+                (
+                    if grow < 1.0 {
+                        (free * grow - gaps).min(free)
+                    } else {
+                        free
+                    },
+                    grow,
+                )
+            } else {
+                (
+                    if shrink < 1.0 {
+                        (free * shrink - gaps).max(free)
+                    } else {
+                        free
+                    },
+                    scaled,
+                )
+            };
+            if free > 0.0 && space < 0.0 {
+                return None;
+            }
+            if sum > 0.0 && sum.is_finite() && space.is_normal() {
+                for item in items.iter_mut() {
+                    let factor = if free > 0.0 {
+                        item.grow
+                    } else {
+                        self.scaled_shrink(item)
+                    };
+                    item.main = item.basis + space * (factor / sum);
+                    let (inset_main, _) = self.axes((item.padding + item.border).sum_axes());
+                    if item.main < inset_main.max(item.min_main) || !item.main.is_finite() {
+                        return None;
+                    }
+                }
+            } else if !sum.is_finite() {
+                return None;
+            }
+        }
+        Some(inner - used(items))
+    }
+
+    fn scaled_shrink(&self, item: &LinearItem) -> f32 {
+        let (padding, _) = self.axes(item.padding.sum_axes());
+        let (border, _) = self.axes(item.border.sum_axes());
+        (item.basis - (padding + border)) * item.shrink
+    }
+
+    fn justify_offsets(&self, free: f32, count: usize) -> (f32, f32) {
+        // Node IDs are u32. Round counts the same way as Taffy's alignment code.
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "Taffy represents item counts in f32 for alignment"
+        )]
+        let count = count as f32;
+        let keyword = self.justify.keyword();
+        let positional = match keyword {
+            AlignContentKeyword::End | AlignContentKeyword::FlexEnd => free,
+            AlignContentKeyword::Center => free / 2.0,
+            _ => 0.0,
+        };
+        if free <= 0.0 && self.justify.is_safe() {
+            return (0.0, self.gap);
+        }
+        match keyword {
+            AlignContentKeyword::SpaceAround | AlignContentKeyword::SpaceEvenly
+                if count <= 1.0 || free <= 0.0 =>
+            {
+                (free.max(0.0) / 2.0, self.gap)
+            }
+            AlignContentKeyword::SpaceAround => {
+                let space = free / count;
+                (space / 2.0, self.gap + space)
+            }
+            AlignContentKeyword::SpaceEvenly => {
+                let space = free / (count + 1.0);
+                (space, self.gap + space)
+            }
+            AlignContentKeyword::SpaceBetween if count > 1.0 && free > 0.0 => {
+                (0.0, self.gap + free / (count - 1.0))
+            }
+            _ => (positional, self.gap),
+        }
+    }
+}
+
+fn linear_box(style: &Style) -> bool {
+    let zero_or_auto = |length: LengthPercentageAuto| {
+        length.is_auto() || length == LengthPercentageAuto::length(0.0)
+    };
+    // Taffy 0.16.0 changes automatic minimum sizing and scrollable overflow
+    // propagation/containment when either axis uses Hidden, Clip, or Scroll.
+    style.direction == Direction::Ltr
+        && style.contain == Contain::NONE
+        && style.aspect_ratio.is_none()
+        && style.overflow.x == Overflow::Visible
+        && style.overflow.y == Overflow::Visible
+        && zero_or_auto(style.min_size.width)
+        && zero_or_auto(style.min_size.height)
+        && style.max_size.width.is_auto()
+        && style.max_size.height.is_auto()
+}
+
+fn linear_length(value: CompactLength, basis: Option<f32>) -> Option<f32> {
+    let length = match value.tag() {
+        CompactLength::LENGTH_TAG => value.value(),
+        CompactLength::PERCENT_TAG => value.value() * basis?,
+        _ => return None,
+    };
+    (length.is_finite() && length >= 0.0).then_some(length)
+}
+
+fn linear_edges(edges: Rect<LengthPercentage>, basis: Option<f32>) -> Option<Rect<f32>> {
+    Some(Rect {
+        left: linear_length(edges.left.into_raw(), basis)?,
+        right: linear_length(edges.right.into_raw(), basis)?,
+        top: linear_length(edges.top.into_raw(), basis)?,
+        bottom: linear_length(edges.bottom.into_raw(), basis)?,
+    })
+}
+
+fn linear_dimension(value: Dimension, basis: Option<f32>) -> Option<Option<f32>> {
+    if value.is_auto() {
+        return Some(None);
+    }
+    linear_length(value.into_raw(), basis).map(Some)
+}
+
 struct View<'a, M> {
     store: &'a mut LayoutStore,
     measure: &'a mut M,
     needs_baseline: bool,
+    in_block: bool,
+    root: Option<NodeId>,
     // Taffy's rounding starts at (0, 0). A synthetic parent supplies the
     // same cumulative origin as a full pass, including fractional offsets.
     rounding: Option<(NodeId, Point<f32>)>,
@@ -795,7 +1538,7 @@ where
     M: FnMut(LayoutInput, Option<usize>, &Style, bool, &[InlineBoxKey]) -> LayoutOutput,
 {
     fn measure_leaf(&mut self, id: NodeId, input: LayoutInput, baseline: bool) -> LayoutOutput {
-        let Some(inline) = self.store.inline.get(&id) else {
+        let Some(inline) = self.store.at(id).inline.as_deref() else {
             let node = self.store.at(id);
             return (self.measure)(input, node.measure_index(), &node.style, baseline, &[]);
         };
@@ -844,12 +1587,448 @@ where
         let node = self.store.at(id);
         let output = (self.measure)(input, node.measure_index(), &style, baseline, &boxes);
         if input.run_mode == RunMode::PerformLayout {
-            if let Some(inline) = self.store.inline.get_mut(&id) {
+            if let Some(inline) = self.store.at_mut(id).inline.as_deref_mut() {
                 inline.measured = boxes.into();
             }
             self.store.mark_rounded_change(id);
         }
         output
+    }
+
+    fn linear_basis(
+        &mut self,
+        child: NodeId,
+        flex: LinearFlex,
+        item: &mut LinearItem,
+    ) -> Option<()> {
+        let (main_space, cross_space) = flex.axes(flex.available);
+        let (_, parent_cross) = flex.axes(flex.inner);
+        let (_, cross_margin) = flex.axes(item.margin.sum_axes());
+        let cross_space = match cross_space {
+            AvailableSpace::Definite(space) => (parent_cross.unwrap_or(space) - cross_margin)
+                .max(item.min_cross.unwrap_or(0.0))
+                .into(),
+            AvailableSpace::MinContent => item.min_cross.map_or(cross_space, Into::into),
+            AvailableSpace::MaxContent => cross_space,
+        };
+        let known_cross = if item.stretches() {
+            cross_space.into_option()
+        } else {
+            item.preferred_cross
+                .map(|cross| cross.max(item.min_cross.unwrap_or(0.0)))
+        };
+        let axis = if flex.row {
+            RequestedAxis::Horizontal
+        } else {
+            RequestedAxis::Vertical
+        };
+        let probe = LayoutInput {
+            run_mode: RunMode::ComputeSize,
+            sizing_mode: SizingMode::ContentSize,
+            axis,
+            known_dimensions: flex.size(None, known_cross),
+            known_dimensions_are_definite: Size {
+                width: true,
+                height: true,
+            },
+            parent_size: flex.size(None, parent_cross),
+            available_space: flex.size(
+                if main_space == AvailableSpace::MinContent {
+                    AvailableSpace::MinContent
+                } else {
+                    AvailableSpace::MaxContent
+                },
+                cross_space,
+            ),
+            vertical_margins_are_collapsible: Line::FALSE,
+        };
+        let (inset, _) = flex.axes((item.padding + item.border).sum_axes());
+        let (padding, _) = flex.axes(item.padding.sum_axes());
+        let (border, _) = flex.axes(item.border.sum_axes());
+        if !item.basis_definite {
+            item.basis = flex.axes(self.compute_child_layout(child, probe).size).0;
+        }
+        item.basis = item.basis.max(padding + border);
+        if item.automatic_min {
+            // A preferred main size caps the automatic minimum. With a definite
+            // container and no shrinking it cannot affect a basis at least that large.
+            if flex.axes(flex.inner).0.is_some()
+                && item.shrink == 0.0
+                && item.preferred_main.is_some_and(|size| size <= item.basis)
+            {
+                item.min_main = inset;
+            } else {
+                let min_input = LayoutInput {
+                    available_space: flex.size(AvailableSpace::MinContent, cross_space),
+                    ..probe
+                };
+                let min_content = flex
+                    .axes(self.compute_child_layout(child, min_input).size)
+                    .0;
+                item.min_main = min_content
+                    .min(item.preferred_main.unwrap_or(f32::INFINITY))
+                    .max(inset);
+            }
+        }
+        // Delegate flex lines that require freezing and redistributing clamped items.
+        if !item.basis.is_finite() || item.basis < item.min_main.max(inset) {
+            return None;
+        }
+        item.main = item.basis;
+        Some(())
+    }
+
+    fn linear_main_size(flex: LinearFlex, items: &[LinearItem], gaps: f32) -> Option<(f32, f32)> {
+        let (inner, _) = flex.axes(flex.inner);
+        let (inset, _) = flex.axes(flex.inset.sum_axes());
+        if let Some(inner) = inner {
+            return Some((inner + inset, inner));
+        }
+        let (space, _) = flex.axes(flex.available);
+        // Under an intrinsic constraint, inflexible bases also serve as their
+        // own min/max contributions. Other items need Taffy's content fractions.
+        if !matches!(space, AvailableSpace::Definite(_))
+            && items.iter().any(|item| {
+                item.grow != 0.0
+                    || (item.shrink != 0.0
+                        && item.min_main < item.basis
+                        && item.preferred_main.is_none_or(|size| size < item.basis))
+            })
+        {
+            return None;
+        }
+        let used = items
+            .iter()
+            .map(|item| {
+                let (margin, _) = flex.axes(item.margin.sum_axes());
+                if matches!(space, AvailableSpace::Definite(_)) {
+                    return item.basis + margin;
+                }
+                // Preserve Taffy 0.16.0 intrinsic contribution arithmetic even when
+                // adding and removing the margin changes the last float bit.
+                let inset =
+                    flex.axes(item.padding.sum_axes()).0 + flex.axes(item.border.sum_axes()).0;
+                let scaled = item.basis - inset;
+                let delta = (item.basis + margin) - margin - item.basis;
+                let contribution = if delta < 0.0 && scaled > 0.0 {
+                    scaled * (delta / scaled)
+                } else {
+                    delta.max(0.0)
+                };
+                item.basis + contribution + margin
+            })
+            .sum::<f32>()
+            + gaps;
+        let outer = used + inset;
+        outer
+            .is_finite()
+            .then_some((outer, (outer - inset).max(0.0)))
+    }
+
+    fn compute_linear_flex(&mut self, id: NodeId, input: LayoutInput) -> Option<LayoutOutput> {
+        #[cfg(test)]
+        if self.store.force_full_flex {
+            return None;
+        }
+        let flex = LinearFlex::prepare(&self.store.at(id).style, input)?;
+        let (_, outer_cross) = flex.axes(flex.outer);
+        if input.run_mode == RunMode::ComputeSize {
+            if let (Some(width), Some(height)) = (flex.outer.width, flex.outer.height) {
+                return Some(LayoutOutput::from_outer_size(Size { width, height }));
+            }
+            if input.axis == RequestedAxis::Horizontal
+                && let Some(width) = flex.outer.width
+            {
+                return Some(LayoutOutput::from_outer_size(Size { width, height: 0.0 }));
+            }
+        }
+        let count = self.child_count(id);
+        let mut inline = [LinearItem::EMPTY; 8];
+        let mut heap;
+        let items = if let Some(items) = inline.get_mut(..count) {
+            items
+        } else {
+            heap = vec![LinearItem::EMPTY; count];
+            &mut heap
+        };
+        for (item, child) in items.iter_mut().zip(self.child_ids(id)) {
+            *item = flex.item(&self.store.at(child).style)?;
+        }
+        for (index, item) in items.iter_mut().enumerate() {
+            let child = self.get_child_id(id, index);
+            self.linear_basis(child, flex, item)?;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "follow Taffy's f32 gap arithmetic"
+        )]
+        let gaps = flex.gap * count.saturating_sub(1) as f32;
+        let (main_size, inner_main) = Self::linear_main_size(flex, items, gaps)?;
+        let (main_axis, cross_axis) = if flex.row {
+            (RequestedAxis::Horizontal, RequestedAxis::Vertical)
+        } else {
+            (RequestedAxis::Vertical, RequestedAxis::Horizontal)
+        };
+        if input.run_mode == RunMode::ComputeSize && input.axis == main_axis {
+            return Some(LayoutOutput::from_outer_size(flex.size(main_size, 0.0)));
+        }
+        let remaining = flex.flex_lengths(items, inner_main, gaps)?;
+        let (_, inner_cross) = flex.axes(flex.inner);
+        let (_, cross_space) = flex.axes(flex.available);
+        let (_, cross_inset) = flex.axes(flex.inset.sum_axes());
+        let parent_size = flex.size(Some(inner_main), inner_cross);
+        let mut line_cross = inner_cross.unwrap_or(0.0);
+        for (order, item) in items.iter_mut().enumerate() {
+            let (main_margin, cross_margin) = flex.axes(item.margin.sum_axes());
+            let (_, inset) = flex.axes((item.padding + item.border).sum_axes());
+            if !(item.stretches() && inner_cross.is_some()) {
+                item.cross = item
+                    .preferred_cross
+                    .unwrap_or_else(|| {
+                        let result = self.compute_child_layout(
+                            self.get_child_id(id, order),
+                            LayoutInput {
+                                run_mode: RunMode::ComputeSize,
+                                sizing_mode: SizingMode::ContentSize,
+                                axis: cross_axis,
+                                known_dimensions: flex.size(Some(item.main), None),
+                                known_dimensions_are_definite: flex.size(
+                                    flex.definite_main || item.basis_definite,
+                                    item.stretches() || (!flex.row && flex.definite_cross_space),
+                                ),
+                                parent_size,
+                                available_space: flex.size(
+                                    (main_size - main_margin).max(0.0).into(),
+                                    cross_space.map_definite_value(|space| {
+                                        (space - cross_margin).max(inset)
+                                    }),
+                                ),
+                                vertical_margins_are_collapsible: Line::FALSE,
+                            },
+                        );
+                        flex.axes(result.size).1
+                    })
+                    .max(inset);
+                if inner_cross.is_none() {
+                    line_cross = line_cross.max(item.cross + cross_margin);
+                }
+            }
+        }
+        let cross_size = outer_cross.unwrap_or(line_cross + cross_inset);
+        let size = flex.size(main_size, cross_size);
+        if !cross_size.is_finite() {
+            return None;
+        }
+        if input.run_mode == RunMode::ComputeSize {
+            return Some(LayoutOutput::from_outer_size(size));
+        }
+        for item in items.iter_mut().filter(|item| item.stretches()) {
+            let (_, cross_margin) = flex.axes(item.margin.sum_axes());
+            let (_, inset) = flex.axes((item.padding + item.border).sum_axes());
+            item.cross = (line_cross - cross_margin).max(item.min_cross.unwrap_or(0.0));
+            // The child may floor a smaller target to its padding and border.
+            if item.cross < inset {
+                return None;
+            }
+        }
+        let (first, step) = flex.justify_offsets(remaining, count);
+        let mut overflow = Rect::ZERO;
+        let mut baseline = None;
+        let mut candidates = OofCandidates::new();
+        let (mut cursor, cross_start) = flex.axes(Size {
+            width: flex.inset.left,
+            height: flex.inset.top,
+        });
+        for (order, item) in items.iter().enumerate() {
+            let child = self.get_child_id(id, order);
+            let (main_sum, cross_sum) = flex.axes(item.margin.sum_axes());
+            let (main_start, item_cross_start) = flex.axes(Size {
+                width: item.margin.left,
+                height: item.margin.top,
+            });
+            let cross_is_definite = item.preferred_cross.is_some()
+                || item.stretches()
+                || (!flex.row && flex.definite_cross_space);
+            let available = (size - item.margin.sum_axes()).map(|size| size.max(0.0).into());
+            let cross = item.cross;
+            let alignment_offset = if order == 0 { first } else { step };
+            let room = line_cross - (cross + cross_sum);
+            let cross_offset = match item.align.keyword() {
+                _ if item.align.is_safe() && room < 0.0 => 0.0,
+                AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd => room,
+                AlignItemsKeyword::Center => room / 2.0,
+                _ => 0.0,
+            };
+            let offsets = flex.size(
+                cursor + alignment_offset + main_start,
+                cross_start + cross_offset + item_cross_start,
+            );
+            let location = Point {
+                x: offsets.width,
+                y: offsets.height,
+            };
+            let mut child_output = self.compute_child_layout(
+                child,
+                LayoutInput {
+                    run_mode: RunMode::PerformLayout,
+                    sizing_mode: SizingMode::ContentSize,
+                    axis: RequestedAxis::Both,
+                    known_dimensions: flex.size(Some(item.main), Some(cross)),
+                    known_dimensions_are_definite: flex
+                        .size(flex.definite_main || item.basis_definite, cross_is_definite),
+                    parent_size,
+                    available_space: available,
+                    vertical_margins_are_collapsible: Line::FALSE,
+                },
+            );
+            let size = child_output.size;
+            self.set_unrounded_layout(
+                child,
+                &Layout {
+                    order: crate::cast::u32_from_usize(order),
+                    location,
+                    size,
+                    scrollable_overflow_rect: child_output.scrollable_overflow_rect,
+                    scrollbar_size: Size::ZERO,
+                    padding: item.padding,
+                    border: item.border,
+                    margin: item.margin,
+                },
+            );
+            if order == 0 {
+                baseline = Some(location.y + child_output.baselines.first.unwrap_or(size.height));
+            }
+            if !child_output.oof_candidates.is_empty() {
+                child_output.oof_candidates.translate(location);
+                candidates.append(&mut child_output.oof_candidates);
+            }
+            let rect = child_output.scrollable_overflow_rect.rect();
+            let end_x = size.width.max(rect.right + item.border.left);
+            let end_y = size.height.max(rect.bottom + item.border.top);
+            if end_x > 0.0 && end_y > 0.0 {
+                let left = location.x - flex.border.left;
+                let top = location.y - flex.border.top;
+                overflow = overflow.union(Rect {
+                    left: left + (rect.left + item.border.left).min(0.0),
+                    right: left + end_x,
+                    top: top + (rect.top + item.border.top).min(0.0),
+                    bottom: top + end_y,
+                });
+            }
+            cursor += alignment_offset + main_sum + flex.axes(size).0;
+        }
+        #[cfg(test)]
+        {
+            self.store.linear_flex_root |= self.root == Some(id);
+            self.store.linear_flex_layouts += 1;
+        }
+        Some(LayoutOutput {
+            size,
+            baselines: Baselines::from_first(baseline),
+            scrollable_overflow_rect: ScrollableOverflow::new(
+                overflow,
+                Point { x: false, y: false },
+            ),
+            oof_candidates: candidates,
+            oof_positioning_area: Some(OofPositioningArea {
+                size: size - flex.border.sum_axes(),
+                offset: Point {
+                    x: flex.border.left,
+                    y: flex.border.top,
+                },
+            }),
+            ..LayoutOutput::DEFAULT
+        })
+    }
+
+    fn column_probe_width(&self, id: NodeId, input: LayoutInput, space: f32) -> Option<f32> {
+        #[cfg(test)]
+        if self.store.force_full_flex {
+            return None;
+        }
+        let style = &self.store.at(id).style;
+        if !linear_box(style) || style.flex_wrap != FlexWrap::NoWrap {
+            return None;
+        }
+        let padding = linear_edges(style.padding, input.parent_size.width)?;
+        let border = linear_edges(style.border, input.parent_size.width)?;
+        let authored_inset = padding.sum_axes().width + border.sum_axes().width;
+        if input.sizing_mode == SizingMode::InherentSize
+            && let Some(width) = linear_dimension(style.size.width, input.parent_size.width)?
+        {
+            return Some(if style.box_sizing == BoxSizing::ContentBox {
+                width + authored_inset
+            } else {
+                width.max(authored_inset)
+            });
+        }
+        let parent_inset = (padding + border).sum_axes().width;
+        if !style.size.width.is_auto() || parent_inset > space {
+            return None;
+        }
+        // With no cross-axis intrinsic inputs, each item's authored width,
+        // its nonnegative margins and its box insets bound the line width.
+        let fits = self.child_ids(id).all(|child| {
+            let child = &self.store.at(child).style;
+            if !linear_box(child)
+                || child.position.is_out_of_flow()
+                || child.display == Display::None
+            {
+                return false;
+            }
+            let fixed_width = || {
+                let width = linear_dimension(child.size.width, None)??;
+                let padding = linear_edges(child.padding, None)?;
+                let border = linear_edges(child.border, None)?;
+                let inset = (padding + border).sum_axes().width;
+                let margin = linear_length(child.margin.left.into_raw(), None)?
+                    + linear_length(child.margin.right.into_raw(), None)?;
+                let width = if child.box_sizing == BoxSizing::ContentBox {
+                    width + inset
+                } else {
+                    width.max(inset)
+                };
+                Some((width + margin) + parent_inset)
+            };
+            fixed_width().is_some_and(|width| width <= space)
+        });
+        // The caller only observes widths greater than the constraint.
+        fits.then_some(space)
+    }
+
+    fn compute_flex_layout(&mut self, id: NodeId, mut input: LayoutInput) -> LayoutOutput {
+        let vertical = matches!(
+            self.store.at(id).style.flex_direction,
+            FlexDirection::Column | FlexDirection::ColumnReverse
+        );
+        if vertical
+            && input.axis != RequestedAxis::Horizontal
+            && input.known_dimensions.width.is_none()
+            && let AvailableSpace::Definite(space) = input.available_space.width
+        {
+            let width = self
+                .column_probe_width(id, input, space)
+                .unwrap_or_else(|| {
+                    self.compute(
+                        id,
+                        LayoutInput {
+                            run_mode: RunMode::ComputeSize,
+                            axis: RequestedAxis::Horizontal,
+                            ..input
+                        },
+                        None,
+                    )
+                    .size
+                    .width
+                });
+            if width > space {
+                input.known_dimensions.width = Some(width);
+            }
+        }
+        if let Some(output) = self.compute_linear_flex(id, input) {
+            return output;
+        }
+        compute_flexbox_layout(self, id, input)
     }
 
     fn compute(
@@ -880,27 +2059,32 @@ where
         // the detached roots' geometry.
         if input.run_mode == RunMode::PerformLayout
             && node.latest_layout != Some(input)
-            && self.store.inline.contains_key(&id)
+            && node.inline.is_some()
         {
             self.store.at_mut(id).cache.clear();
         }
         let node = self.store.at(id);
         let display = node.style.display;
         let layout_spec = node.layout_spec;
-        let track = block.is_none() && (self.store.at(id).measure || self.store.eligible(id));
-        let output = compute_cached_layout(self, id, input, |tree, id, input| {
-            let mut output = match (display, tree.child_count(id), layout_spec) {
+        let track = block.is_none() && (node.measure || self.store.eligible(id));
+        let key = self
+            .store
+            .normalize_cache_key(id, input, self.in_block || self.root == Some(id));
+        let output = if let Some(cached) = self.cached_output(id, &key) {
+            cached
+        } else {
+            let mut output = match (display, self.child_count(id), layout_spec) {
                 (Display::None, _, _) => {
                     if input.run_mode == RunMode::PerformLayout {
-                        tree.clear_hoisted_children(id);
+                        self.clear_hoisted_children(id);
                     }
-                    compute_hidden_layout(tree, id)
+                    compute_hidden_layout(self, id)
                 }
                 (_, 0, _) => {
                     if input.run_mode == RunMode::PerformLayout {
-                        tree.clear_hoisted_children(id);
+                        self.clear_hoisted_children(id);
                     }
-                    tree.measure_leaf(id, input, needs_baseline)
+                    self.measure_leaf(id, input, needs_baseline)
                 }
                 (
                     _,
@@ -910,24 +2094,25 @@ where
                         column_gap,
                         row_gap,
                     }),
-                ) => compute_masonry_layout(tree, id, input, columns, column_gap, row_gap),
-                (Display::Block, _, _) => compute_block_layout(tree, id, input, block),
-                (Display::FlowRoot, _, _) => compute_block_layout(tree, id, input, None),
-                (Display::Flex, _, _) => compute_flexbox_layout(tree, id, input),
-                (Display::Grid, _, _) => compute_grid_layout(tree, id, input),
+                ) => compute_masonry_layout(self, id, input, columns, column_gap, row_gap),
+                (Display::Block, _, _) => compute_block_layout(self, id, input, block),
+                (Display::FlowRoot, _, _) => compute_block_layout(self, id, input, None),
+                (Display::Flex, _, _) => self.compute_flex_layout(id, input),
+                (Display::Grid, _, _) => compute_grid_layout(self, id, input),
             };
             if input.run_mode == RunMode::PerformLayout {
-                compute_oof_layout(tree, id, &mut output);
+                compute_oof_layout(self, id, &mut output);
             }
+            self.store.at_mut(id).cache.store(&key, output.clone());
             output
-        });
+        };
         self.needs_baseline = inherited_baseline;
-        if input.run_mode == RunMode::PerformLayout && self.store.inline_owner.contains_key(&id) {
+        if input.run_mode == RunMode::PerformLayout && self.store.at(id).inline_owner.is_some() {
             self.store.at_mut(id).baseline = output.baselines.first;
         }
         if track && display != Display::None {
             let node = self.store.at_mut(id);
-            node.queries.push(input, &output);
+            node.queries.push(key, &output);
             if input.run_mode == RunMode::PerformLayout {
                 node.latest_layout = Some(input);
             }
@@ -959,20 +2144,32 @@ where
     }
 }
 
-impl<M> CacheTree for View<'_, M> {
-    fn cache_get(&mut self, id: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
-        let result = self.store.at_mut(id).cache.get(input);
+impl<M> View<'_, M> {
+    fn cached_output(&self, id: NodeId, key: &LayoutInput) -> Option<LayoutOutput> {
+        let result = self.store.at(id).cache.get(key);
         let count = if result.is_some() {
-            &mut self.store.cache_hits
+            &self.store.cache_hits
         } else {
-            &mut self.store.cache_misses
+            &self.store.cache_misses
         };
-        *count = count.saturating_add(1);
+        count.set(count.get().saturating_add(1));
         result
+    }
+}
+
+impl<M> CacheTree for View<'_, M> {
+    fn cache_get(&self, id: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
+        let key =
+            self.store
+                .normalize_cache_key(id, *input, self.in_block || self.root == Some(id));
+        self.cached_output(id, &key)
     }
 
     fn cache_store(&mut self, id: NodeId, input: &LayoutInput, output: LayoutOutput) {
-        self.store.at_mut(id).cache.store(input, output);
+        let key =
+            self.store
+                .normalize_cache_key(id, *input, self.in_block || self.root == Some(id));
+        self.store.at_mut(id).cache.store(&key, output);
     }
 
     fn cache_clear(&mut self, id: NodeId) {
@@ -1004,14 +2201,20 @@ where
                 .is_ok_and(|node| node.containing == Some(id))
             {
                 self.store.at_mut(child).containing = None;
+                self.store.hoisted_count -= 1;
             }
         }
     }
 
     fn add_hoisted_children(&mut self, id: NodeId, children: &[NodeId]) {
-        self.store.at_mut(id).hoisted.extend_from_slice(children);
         for &child in children {
+            if self.store.at(child).containing == Some(id) {
+                continue;
+            }
+            self.store.detach_from_containing(child);
             self.store.at_mut(child).containing = Some(id);
+            self.store.at_mut(id).hoisted.push(child);
+            self.store.hoisted_count += 1;
         }
     }
 
@@ -1050,7 +2253,10 @@ where
         input: LayoutInput,
         block: Option<&mut BlockContext<'_>>,
     ) -> LayoutOutput {
-        self.compute(id, input, block)
+        let previous = std::mem::replace(&mut self.in_block, true);
+        let output = self.compute(id, input, block);
+        self.in_block = previous;
+        output
     }
 }
 
@@ -1192,7 +2398,10 @@ where
         0.0
     };
     let rtl = style.direction == Direction::Rtl;
-    let calc = |_: *const (), _: f32| 0.0;
+    let is_scroll_container =
+        style.overflow.x.is_scroll_container() || style.overflow.y.is_scroll_container();
+    let reverse_x = is_scroll_container && rtl;
+    let calc = |_: CalcHandle, _: f32| 0.0;
     let padding = style.padding.resolve_or_zero(input.parent_size.width, calc);
     let border = style.border.resolve_or_zero(input.parent_size.width, calc);
     let padding_border = Size {
@@ -1278,7 +2487,8 @@ where
     let origin_x = padding.left + border.left;
     let origin_y = padding.top + border.top;
     let mut col_heights = vec![0.0f32; cols];
-    let mut max_child_right = 0.0f32;
+    let mut min_child_left = border.left;
+    let mut max_child_right = origin_x + content_w;
 
     for (order_idx, child, position) in children {
         if position.is_out_of_flow() {
@@ -1391,6 +2601,7 @@ where
         };
 
         col_heights[col] = best_y + gap_before + m_top + child_out.size.height + m_bottom;
+        min_child_left = min_child_left.min(x);
         max_child_right = max_child_right.max(x + child_out.size.width);
 
         if input.run_mode == RunMode::PerformLayout {
@@ -1426,13 +2637,15 @@ where
                 .map(|v| clamp_opt(v + box_adj.height, min_h, max_h))
         })
         .unwrap_or_else(|| clamp_opt(content_h + padding_border.height, min_h, max_h));
+    let client_width = (container_w - border.left - border.right).max(0.0);
+    let overflow_right = (max_child_right - border.left).max(0.0);
 
     LayoutOutput {
         oof_candidates,
         oof_positioning_area: (input.run_mode == RunMode::PerformLayout).then_some(
             OofPositioningArea {
                 size: Size {
-                    width: (container_w - border.left - border.right).max(0.0),
+                    width: client_width,
                     height: (container_h - border.top - border.bottom).max(0.0),
                 },
                 offset: Point {
@@ -1445,12 +2658,644 @@ where
             width: container_w,
             height: container_h,
         },
-        scrollable_overflow_rect: Rect {
-            left: 0.0,
-            right: max_child_right.max(content_w + origin_x),
-            top: 0.0,
-            bottom: content_h + origin_y + padding.bottom + border.bottom,
-        },
+        scrollable_overflow_rect: ScrollableOverflow::new(
+            Rect {
+                left: if is_scroll_container && !reverse_x {
+                    0.0
+                } else {
+                    min_child_left - border.left
+                },
+                right: if reverse_x {
+                    overflow_right.min(client_width)
+                } else {
+                    overflow_right
+                },
+                top: 0.0,
+                bottom: (content_h + padding.top + padding.bottom).max(0.0),
+            },
+            Point {
+                x: reverse_x,
+                y: false,
+            },
+        ),
         ..LayoutOutput::DEFAULT
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_flex_matches_taffy_for_nested_trees_and_fallbacks() -> Result<()> {
+        let mut seed = 0xb2d9_f034_u32;
+        let mut next = |limit| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 12) % limit
+        };
+        let points = |value| f32::from(u16::try_from(value).unwrap_or_default());
+        let mut eligible = 0;
+        for case in 0..768 {
+            let root_style = Style {
+                flex_direction: if case % 2 == 0 {
+                    FlexDirection::Row
+                } else {
+                    FlexDirection::Column
+                },
+                size: Size {
+                    width: length(96.5),
+                    height: length(108.25),
+                },
+                gap: Size {
+                    width: length(points(next(5)) / 4.0),
+                    height: length(points(next(5)) / 4.0),
+                },
+                padding: Rect::length(points(next(5)) / 4.0),
+                border: Rect::length(points(next(3)) / 4.0),
+                justify_content: [
+                    JustifyContent::START,
+                    JustifyContent::END,
+                    JustifyContent::CENTER,
+                    JustifyContent::SPACE_AROUND,
+                    JustifyContent::SPACE_BETWEEN,
+                    JustifyContent::SPACE_EVENLY,
+                ][case % 6],
+                align_items: [
+                    AlignItems::STRETCH,
+                    AlignItems::CENTER,
+                    AlignItems::START,
+                    AlignItems::END,
+                ][case / 3 % 4],
+                box_sizing: if case % 3 == 0 {
+                    BoxSizing::ContentBox
+                } else {
+                    BoxSizing::BorderBox
+                },
+                ..Style::default()
+            };
+            let mut styles = vec![root_style.clone()];
+            let mut children = Vec::new();
+            for _ in 0..(next(6) + 1) {
+                let mut leaf = Style {
+                    size: Size {
+                        width: length(14.0 + points(next(19)) / 2.0),
+                        height: length(14.0 + points(next(19)) / 2.0),
+                    },
+                    min_size: Size {
+                        width: length(0.0),
+                        height: length(0.0),
+                    },
+                    margin: Rect::length(points(next(6)) / 4.0),
+                    flex_grow: points(next(3)),
+                    flex_shrink: if case % 4 < 2 { points(next(3)) } else { 0.0 },
+                    ..Style::default()
+                };
+                if case % 4 >= 2 {
+                    leaf.padding = Rect::length(points(next(4)) / 4.0);
+                    leaf.border = Rect::length(points(next(3)) / 4.0);
+                }
+                if next(4) == 0 {
+                    if root_style.flex_direction == FlexDirection::Row {
+                        leaf.size.width = percent(0.125);
+                    } else {
+                        leaf.size.height = percent(0.125);
+                    }
+                }
+                if next(3) == 0 {
+                    if root_style.flex_direction == FlexDirection::Row {
+                        leaf.size.height = auto();
+                    } else {
+                        leaf.size.width = auto();
+                    }
+                }
+                let child = styles.len();
+                styles.push(leaf);
+                children.push(child);
+            }
+            let nested = styles.len();
+            styles.push(Style {
+                size: Size {
+                    width: length(8.5),
+                    height: length(11.25),
+                },
+                flex_shrink: 0.0,
+                ..Style::default()
+            });
+            if case >= 640 {
+                match case % 4 {
+                    0 => styles[0].flex_wrap = FlexWrap::Wrap,
+                    1 => styles[children[0]].position = Position::Absolute,
+                    2 => styles[children[0]].align_self = Some(AlignItems::BASELINE),
+                    _ => styles[children[0]].aspect_ratio = Some(2.0),
+                }
+            }
+            let make_store = |force_full_flex| -> Result<_> {
+                let mut store = LayoutStore {
+                    force_full_flex,
+                    ..LayoutStore::default()
+                };
+                let ids: Vec<_> = styles
+                    .iter()
+                    .enumerate()
+                    .map(|(index, style)| {
+                        store.new_node(
+                            Rc::new(style.clone()),
+                            owner(crate::cast::u32_from_usize(index)),
+                            index % 3 == 0,
+                        )
+                    })
+                    .collect();
+                let root_children: Vec<_> = children.iter().map(|&index| ids[index]).collect();
+                store.set_children(ids[0], &root_children)?;
+                store.set_children(ids[children[0]], &[ids[nested]])?;
+                store.begin_layout();
+                store.compute_layout_with_measure(
+                    ids[0],
+                    Size::MAX_CONTENT,
+                    |input, context, style, _, _| {
+                        taffy::compute_leaf_layout(
+                            input,
+                            style,
+                            |_, _| 0.0,
+                            |known, _| Size {
+                                width: known.width.unwrap_or(if context.is_some() {
+                                    7.5
+                                } else {
+                                    0.0
+                                }),
+                                height: known.height.unwrap_or(if context.is_some() {
+                                    9.25
+                                } else {
+                                    0.0
+                                }),
+                            },
+                        )
+                    },
+                );
+                Ok((store, ids))
+            };
+            let (fast, ids) = make_store(false)?;
+            let (full, full_ids) = make_store(true)?;
+            if case < 640 {
+                eligible += usize::from(fast.linear_flex_root);
+            } else {
+                assert!(!fast.linear_flex_root, "case {case} must use Taffy");
+            }
+            for (&id, &full_id) in ids.iter().zip(&full_ids) {
+                let actual = fast.at(id);
+                let expected = full.at(full_id);
+                assert_eq!(
+                    actual.unrounded, expected.unrounded,
+                    "case {case}, node {id:?}"
+                );
+                let geometry = |layout: &Layout| {
+                    [
+                        layout.location.x.to_bits(),
+                        layout.location.y.to_bits(),
+                        layout.size.width.to_bits(),
+                        layout.size.height.to_bits(),
+                    ]
+                };
+                assert_eq!(
+                    geometry(&actual.rounded),
+                    geometry(&expected.rounded),
+                    "case {case}, node {id:?}"
+                );
+            }
+        }
+        assert!(
+            eligible >= 500,
+            "only {eligible} trees reached the linear solver"
+        );
+        Ok(())
+    }
+
+    fn layout_bits(layout: &Layout) -> [u32; 22] {
+        let overflow = layout.scrollable_overflow_rect.rect();
+        [
+            layout.location.x,
+            layout.location.y,
+            layout.size.width,
+            layout.size.height,
+            layout.padding.left,
+            layout.padding.right,
+            layout.padding.top,
+            layout.padding.bottom,
+            layout.border.left,
+            layout.border.right,
+            layout.border.top,
+            layout.border.bottom,
+            layout.margin.left,
+            layout.margin.right,
+            layout.margin.top,
+            layout.margin.bottom,
+            overflow.left,
+            overflow.right,
+            overflow.top,
+            overflow.bottom,
+            layout.scrollbar_size.width,
+            layout.scrollbar_size.height,
+        ]
+        .map(f32::to_bits)
+    }
+
+    #[test]
+    fn linear_flex_auto_sizes_match_taffy_bit_for_bit() -> std::result::Result<(), crate::Error> {
+        use super::super::{Tree, node::Kind};
+        use crate::text::MonoShaper;
+
+        let mut seed = 0x0e28_76ed_u32;
+        let mut next = |limit| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 12) % limit
+        };
+        let points = |value| f32::from(u16::try_from(value).unwrap_or_default());
+        let align = [
+            AlignItems::STRETCH,
+            AlignItems::START,
+            AlignItems::CENTER,
+            AlignItems::END,
+        ];
+        let justify = [
+            JustifyContent::START,
+            JustifyContent::END,
+            JustifyContent::CENTER,
+            JustifyContent::SPACE_AROUND,
+            JustifyContent::SPACE_BETWEEN,
+            JustifyContent::SPACE_EVENLY,
+        ];
+        let zero = Size {
+            width: length(0.0),
+            height: length(0.0),
+        };
+        let (mut fast_rows, mut fast_columns, mut nested_passes, mut fallbacks) = (0, 0, 0, 0);
+        for case in 0..2048 {
+            let row = case % 2 == 0;
+            let unit = if case % 3 == 0 { 0.1 } else { 0.25 };
+            let root = Style {
+                flex_direction: if row {
+                    FlexDirection::Row
+                } else {
+                    FlexDirection::Column
+                },
+                size: Size {
+                    width: length(130.0 + points(next(190)) * unit),
+                    height: if case % 5 == 0 {
+                        length(104.0 + points(next(30)) * unit)
+                    } else {
+                        auto()
+                    },
+                },
+                gap: Size {
+                    width: length(points(next(13)) * unit),
+                    height: length(points(next(11)) * unit),
+                },
+                padding: Rect::length(points(next(7)) * unit),
+                border: Rect::length(points(next(5)) * unit),
+                align_items: align[case / 8 % align.len()],
+                justify_content: justify[case / 2 % justify.len()],
+                box_sizing: if case % 4 == 0 {
+                    BoxSizing::ContentBox
+                } else {
+                    BoxSizing::BorderBox
+                },
+                ..Style::default()
+            };
+            let nested = Style {
+                flex_direction: FlexDirection::Column,
+                padding: Rect::length(points(next(7)) * unit),
+                border: Rect::length(points(next(5)) * unit),
+                margin: Rect::length(points(next(5)) * unit),
+                gap: Size {
+                    width: length(0.0),
+                    height: length(points(next(9)) * unit),
+                },
+                flex_grow: if row { points(next(3)) } else { 0.0 },
+                flex_shrink: 0.0,
+                align_items: align[case / 11 % align.len()],
+                justify_content: justify[case / 19 % justify.len()],
+                min_size: if case % 7 == 0 { Size::auto() } else { zero },
+                ..Style::default()
+            };
+            let mut styles = vec![(None, root, None), (Some(0), nested, None)];
+            for index in 0..(1 + next(4)) {
+                let leaf = Style {
+                    size: Size {
+                        width: if next(3) == 0 {
+                            length(55.0 + points(next(40)) * unit)
+                        } else {
+                            auto()
+                        },
+                        height: if next(4) == 0 {
+                            length(12.0 + points(next(30)) * unit)
+                        } else {
+                            auto()
+                        },
+                    },
+                    padding: Rect::length(points(next(7)) * unit),
+                    border: Rect::length(points(next(3)) * unit),
+                    margin: Rect::length(points(next(5)) * unit),
+                    flex_shrink: 0.0,
+                    min_size: if next(3) == 0 { Size::auto() } else { zero },
+                    ..Style::default()
+                };
+                let text = [
+                    "A",
+                    "A wider title",
+                    "Line one\nLine two",
+                    "abcdefghijklmnop",
+                ][(case + usize::try_from(index).unwrap_or_default()) % 4];
+                styles.push((Some(1), leaf, Some(text)));
+            }
+            if case % 7 != 0 {
+                let sibling = Style {
+                    size: Size {
+                        width: if row && case % 3 == 0 {
+                            percent(0.18)
+                        } else {
+                            length(18.0)
+                        },
+                        height: if !row && case % 5 == 0 {
+                            percent(0.12)
+                        } else {
+                            length(14.0)
+                        },
+                    },
+                    flex_grow: points(next(3)),
+                    flex_shrink: 0.0,
+                    min_size: zero,
+                    ..Style::default()
+                };
+                styles.push((Some(0), sibling, None));
+                styles.push((
+                    Some(0),
+                    Style {
+                        size: Size {
+                            width: length(21.0),
+                            height: length(19.0),
+                        },
+                        flex_shrink: 0.0,
+                        min_size: zero,
+                        ..Style::default()
+                    },
+                    None,
+                ));
+            }
+            let unsupported = case % 16 == 15;
+            if unsupported {
+                match case / 16 % 4 {
+                    0 => styles[0].1.flex_wrap = FlexWrap::Wrap,
+                    1 => styles[1].1.margin.left = auto(),
+                    2 => styles[1].1.align_self = Some(AlignItems::BASELINE),
+                    _ => styles[1].1.aspect_ratio = Some(1.5),
+                }
+            }
+
+            let layout = |force_full_flex| -> std::result::Result<_, crate::Error> {
+                let mut tree = Tree::new(MonoShaper::default());
+                tree.taffy.force_full_flex = force_full_flex;
+                tree.set_viewport(0.0, 0.0, 220.0, 170.0)?;
+                let mut ids = Vec::new();
+                for (parent, style, text) in &styles {
+                    let id = if let Some(text) = text {
+                        let id = tree.text(*text, 13.0, [0, 0, 0, 255])?;
+                        tree.write_style(id, style.clone())?;
+                        id
+                    } else {
+                        tree.container(Kind::View, style.clone())?
+                    };
+                    if let Some(parent) = parent {
+                        tree.add_child(ids[*parent], id)?;
+                    }
+                    ids.push(id);
+                }
+                tree.layout()?;
+                Ok((tree, ids))
+            };
+            let (fast, ids) = layout(false)?;
+            let (full, full_ids) = layout(true)?;
+            if unsupported {
+                assert!(!fast.taffy.linear_flex_root, "unsupported case {case}");
+                fallbacks += 1;
+            } else if fast.taffy.linear_flex_root {
+                if row {
+                    fast_rows += 1;
+                } else {
+                    fast_columns += 1;
+                }
+                nested_passes += fast.taffy.linear_flex_layouts - 1;
+            }
+            for (index, (&id, &full_id)) in ids.iter().zip(&full_ids).enumerate() {
+                let actual = fast.taffy.at(fast.node(id)?.taffy.unwrap());
+                let expected = full.taffy.at(full.node(full_id)?.taffy.unwrap());
+                for (actual, expected) in [
+                    (&actual.unrounded, &expected.unrounded),
+                    (&actual.rounded, &expected.rounded),
+                ] {
+                    assert_eq!(
+                        actual, expected,
+                        "case {case}, node {index}, styles {styles:#?}"
+                    );
+                    assert_eq!(
+                        layout_bits(actual),
+                        layout_bits(expected),
+                        "case {case}, node {index}"
+                    );
+                }
+                assert_eq!(
+                    fast.rect(id)?,
+                    full.rect(full_id)?,
+                    "case {case}, node {index}"
+                );
+            }
+        }
+        println!(
+            "auto flex cases: {fast_rows} fast rows, {fast_columns} fast columns, {nested_passes} nested fast layouts, {fallbacks} explicit fallbacks"
+        );
+        assert!(fast_rows + fast_columns >= 1_000);
+        assert!(fast_rows >= 400 && fast_columns >= 400 && nested_passes >= 1_000);
+        Ok(())
+    }
+
+    #[test]
+    fn independent_cell_invalidations_do_not_dirty_the_main_root() -> Result<()> {
+        let mut store = LayoutStore::default();
+        let cell = store.new_node(Rc::new(Style::default()), owner(0), false);
+        let leaf = store.new_node(Rc::new(Style::default()), owner(1), false);
+        store.set_independent_root(cell);
+        store.set_children(cell, &[leaf])?;
+        assert_eq!(store.take_dirty_roots(), FxHashSet::from_iter([cell]));
+
+        store.mark_dirty(leaf)?;
+        assert!(store.root_dirty.is_none());
+        assert!(store.is_cell_dirty(cell));
+        store.take_dirty_roots();
+        store.clear_to_root(leaf, "test");
+        assert!(store.root_dirty.is_none());
+        assert!(store.is_cell_dirty(cell));
+
+        store.remove(cell)?;
+        assert!(!store.has_dirty_roots());
+        Ok(())
+    }
+
+    fn owner(index: u32) -> super::super::NodeId {
+        super::super::NodeId {
+            index,
+            generation: 1,
+        }
+    }
+
+    fn measure(
+        input: LayoutInput,
+        _: Option<usize>,
+        style: &Style,
+        _: bool,
+        _: &[InlineBoxKey],
+    ) -> LayoutOutput {
+        taffy::compute_leaf_layout(
+            input,
+            style,
+            |_, _| 0.,
+            |_, _| Size {
+                width: 20.,
+                height: 10.,
+            },
+        )
+    }
+
+    #[test]
+    fn repeated_root_layout_does_not_duplicate_fixed_children_and_reuses_removed_slots()
+    -> Result<()> {
+        let mut store = LayoutStore::default();
+        let root = store.new_node(Rc::new(Style::default()), owner(0), false);
+        let wrapper = store.new_node(Rc::new(Style::default()), owner(1), false);
+        let fixed_style = Rc::new(Style {
+            position: Position::Fixed,
+            size: Size {
+                width: Dimension::length(20.),
+                height: Dimension::length(10.),
+            },
+            ..Style::default()
+        });
+        let fixed = store.new_node(Rc::clone(&fixed_style), owner(2), false);
+        store.set_children(root, &[wrapper])?;
+        store.set_children(wrapper, &[fixed])?;
+        let available = Size {
+            width: AvailableSpace::Definite(200.),
+            height: AvailableSpace::Definite(100.),
+        };
+        for _ in 0..5 {
+            store.compute_layout_with_measure(root, available, measure);
+            assert_eq!(store.at(root).hoisted, [fixed]);
+            assert_eq!(store.hoisted_count, 1);
+        }
+        store.remove(fixed)?;
+        assert_eq!(store.hoisted_count, 0);
+        assert!(store.at(root).hoisted.is_empty());
+        let reused = store.new_node(fixed_style, owner(3), false);
+        assert_eq!(reused, fixed);
+        assert!(!store.can_relayout(reused));
+        store.set_children(wrapper, &[reused])?;
+        store.compute_layout_with_measure(root, available, measure);
+        assert_eq!(store.at(root).hoisted, [reused]);
+        assert_eq!(store.hoisted_count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn cache_keys_ignore_unused_parent_height_but_preserve_input_for_replay() -> Result<()> {
+        let mut store = LayoutStore::default();
+        let root = store.new_node(Rc::new(Style::default()), owner(0), false);
+        let leaf = store.new_node(Rc::new(Style::default()), owner(1), true);
+        store.set_children(root, &[leaf])?;
+        let mut calls = 0;
+        let mut counted = |input, id, style: &Style, baseline, inline: &[InlineBoxKey]| {
+            calls += 1;
+            measure(input, id, style, baseline, inline)
+        };
+        let mut view = View {
+            store: &mut store,
+            measure: &mut counted,
+            needs_baseline: false,
+            rounding: None,
+            in_block: false,
+            root: Some(root),
+        };
+        for height in [100., 200.] {
+            let input = LayoutInput {
+                parent_size: Size {
+                    width: Some(100.),
+                    height: Some(height),
+                },
+                run_mode: RunMode::PerformLayout,
+                ..LayoutInput::HIDDEN
+            };
+            view.compute_child_layout(leaf, input);
+            assert_eq!(view.store.at(leaf).latest_layout, Some(input));
+        }
+        assert_eq!(view.store.take_cache_counts(), (1, 1));
+        assert_eq!(calls, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn changes_to_hoisted_children_invalidate_the_containing_block() -> Result<()> {
+        for position in [Position::Absolute, Position::Fixed] {
+            let mut store = LayoutStore::default();
+            let root = store.new_node(
+                Rc::new(Style {
+                    position: Position::Relative,
+                    ..Style::default()
+                }),
+                owner(0),
+                false,
+            );
+            let wrapper = store.new_node(
+                Rc::new(Style {
+                    position: if position == Position::Absolute {
+                        Position::Static
+                    } else {
+                        Position::Relative
+                    },
+                    size: Size {
+                        width: Dimension::length(80.),
+                        height: Dimension::length(60.),
+                    },
+                    ..Style::default()
+                }),
+                owner(1),
+                false,
+            );
+            let mut item_style = Style {
+                position,
+                size: Size {
+                    width: Dimension::length(20.),
+                    height: Dimension::length(10.),
+                },
+                ..Style::default()
+            };
+            let item = store.new_node(Rc::new(item_style.clone()), owner(2), false);
+            store.set_children(root, &[wrapper])?;
+            store.set_children(wrapper, &[item])?;
+            let available = Size {
+                width: AvailableSpace::Definite(200.),
+                height: AvailableSpace::Definite(100.),
+            };
+            store.compute_layout_with_measure(root, available, measure);
+            assert_eq!(store.at(item).containing, Some(root), "{position:?}");
+            store.root_dirty = None;
+            item_style.inset.left = LengthPercentageAuto::length(35.);
+            store.set_style(item, Rc::new(item_style.clone()))?;
+            assert!(store.root_dirty.is_some(), "{position:?}");
+            assert!(!store.can_relayout(item));
+            store.compute_layout_with_measure(root, available, measure);
+            assert_eq!(store.layout(item)?.location.x, 35.);
+            item_style.display = Display::None;
+            store.set_style(item, Rc::new(item_style))?;
+            assert_eq!(store.at(item).containing, None);
+            assert_eq!(store.hoisted_count, 0);
+        }
+        Ok(())
     }
 }

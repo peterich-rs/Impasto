@@ -36,7 +36,27 @@ impl<'a> ExtensionContext<'a> {
             self.vm.owns(ctx),
             "extension context belongs to another runtime"
         );
+        if self.vm.is_active() {
+            return body();
+        }
         let _active = self.vm.enter(ctx);
+        body()
+    }
+
+    /// Enters on the context already on the native callback stack.
+    ///
+    /// # Safety
+    ///
+    /// The caller must supply this VM's live primary context with the runtime
+    /// locked for the duration of the call.
+    #[allow(unsafe_code, reason = "reuses the VM entry guard from a raw callback")]
+    pub unsafe fn with_current_raw<R>(
+        self,
+        raw: *mut rquickjs::qjs::JSContext,
+        body: impl FnOnce() -> R,
+    ) -> R {
+        // SAFETY: the caller guarantees the lock and the VM verifies the context.
+        let _active = unsafe { self.vm.enter_raw_callback(raw) };
         body()
     }
 
@@ -51,8 +71,38 @@ impl<'a> ExtensionContext<'a> {
         self.vm.entry.set((phase, id));
     }
 
+    /// Whether the VM allocator has refused an allocation.
+    pub fn exhausted(self) -> bool {
+        self.vm.exhausted()
+    }
+
     pub fn past_deadline(self) -> bool {
-        crate::runtime::monotonic_ms() > self.vm.deadline.get()
+        self.vm.past_deadline()
+    }
+
+    /// Polls execution in a native loop, sampling the CPU clock every 128 calls.
+    pub fn should_abort(self) -> bool {
+        self.vm.should_abort()
+    }
+
+    pub fn was_interrupted(self) -> bool {
+        self.vm.was_interrupted()
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "ctx and value belong to this thread's live QuickJS context, and"
+    )]
+    pub fn throw_interrupted(self, ctx: &Ctx<'_>) -> rquickjs::Error {
+        self.vm.mark_interrupted();
+        let _ = rquickjs::Exception::throw_internal(ctx, "interrupted");
+        let value = ctx.catch();
+        // SAFETY: `ctx` and `value` belong to this thread's live QuickJS context, and
+        // setting the uncatchable bit prevents JS try/catch from swallowing budget interrupts.
+        unsafe {
+            rquickjs::qjs::JS_SetUncatchableError(ctx.as_raw().as_ptr(), value.as_raw());
+        }
+        ctx.throw(value)
     }
 
     pub fn install_loader(
@@ -103,6 +153,16 @@ impl<'a> ExtensionContext<'a> {
             .map(|(_, reason)| reason)
             .collect()
     }
+}
+
+/// Reports whether a caught QuickJS exception is uncatchable (interrupt or out-of-memory).
+#[expect(
+    unsafe_code,
+    reason = "value is a live JSValue on the current thread; the C call inspects its tag and flags"
+)]
+pub fn is_uncatchable_error(value: &Value<'_>) -> bool {
+    // SAFETY: `value` is a live JSValue on the current thread; the C call inspects its tag and flags.
+    unsafe { rquickjs::qjs::JS_IsUncatchableError(value.as_raw()) }
 }
 
 /// Diagnostics may read throwing getters or call a custom toString. Keep the

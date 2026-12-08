@@ -28,7 +28,7 @@ pub(crate) fn android_has_generated_manifest(app: &App, inputs: &Platform) -> bo
 pub fn run(platform: Option<&str>, flavor: Option<&str>) -> Result<()> {
     let root = std::env::current_dir()?;
     if !root.join("app.toml").is_file() && root.join("plugin.toml").is_file() {
-        anyhow::ensure!(flavor.is_none(), "--flavor 只适用于应用");
+        anyhow::ensure!(flavor.is_none(), "--flavor applies only to applications");
         return sync(&App::for_plugin(root)?, platform);
     }
     let app = App::current_flavor(flavor)?;
@@ -108,40 +108,35 @@ pub(crate) fn typescript(
             }
         }
     }
-    paths.insert(
-        "solid-js".into(),
-        json!([packages.join("reactive/src/api.d.ts")]),
-    );
-    paths.insert(
-        "solid-js/jsx-runtime".into(),
-        json!([packages.join("solid-renderer/src/jsx.ts")]),
-    );
+    let generated = app.generated_dir();
+    let type_root = generated.join("types");
+    paths.extend(write_builtin_types(&type_root)?);
     paths.extend(
         entries
             .iter()
             .map(|(name, path)| (name.clone(), json!([path]))),
     );
-    let [token_types, i18n_types, shader_types, define_types] = development_types(app)?;
-    let generated = app.generated_dir();
-    let shader_root = generated.join("types/shaders");
+    for obsolete in ["tokens.d.ts", "i18n.d.ts"] {
+        match fs::remove_file(type_root.join(obsolete)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let shader_root = type_root.join("shaders");
     let files = types
         .iter()
         .cloned()
+        .chain(builtin_type_files(&type_root, framework))
         .chain([
-            packages.join("reactive/src/modules.d.ts"),
-            packages.join("solid-renderer/src/jsx.ts"),
-            framework.join("crates/testing/src/test.d.ts"),
-            framework.join("crates/bundler/assets.d.ts"),
-            shader_types,
-            token_types,
-            i18n_types,
-            define_types,
+            write_shader_types(&app.root, &type_root)?,
+            write_defines_dts(app, &type_root)?,
         ])
         .collect::<Vec<_>>();
     let config = json!({
         "compilerOptions": {
             "target": "ES2022", "module": "ESNext", "moduleResolution": "Bundler",
-            "jsx": "preserve", "jsxImportSource": "solid-js", "noEmit": true,
+            "jsx": "preserve", "noEmit": true,
             "allowImportingTsExtensions": true, "strict": true, "skipLibCheck": true,
             "types": [], "paths": paths,
             "allowArbitraryExtensions": true, "rootDirs": [&app.root, &shader_root],
@@ -160,48 +155,39 @@ pub(crate) fn typescript(
     )
 }
 
-pub(crate) fn refresh_development_types(app: &App, paths: &[PathBuf]) -> Result<()> {
-    let root = &app.root;
-    let types = app.generated_dir().join("types");
-    let theme = paths.iter().any(|path| path == &root.join("src/theme.ts"));
-    let locales = paths
-        .iter()
-        .any(|path| path.starts_with(root.join("locales")));
-    let shaders = paths.iter().any(|path| {
-        path.extension()
-            .is_some_and(|extension| extension == "wgsl")
-    });
-    if theme || locales || shaders {
-        fs::create_dir_all(&types)?;
+pub(crate) fn write_builtin_types(types: &Path) -> Result<Map<String, Value>> {
+    fs::create_dir_all(types.join("impasto"))?;
+    for (file, content) in engine::js::type_definitions() {
+        write(&types.join(file), &content)?;
     }
-    if theme {
-        write(&types.join("tokens.d.ts"), &theme_types(root)?)?;
-    }
-    if locales {
-        write(
-            &types.join("i18n.d.ts"),
-            &bundler::i18n::declarations(root)?,
-        )?;
-    }
-    if shaders {
-        write_shader_types(root, &types)?;
-    }
-    Ok(())
+    Ok(Map::from_iter([
+        (
+            "impasto".to_owned(),
+            json!([types.join("impasto/index.d.ts")]),
+        ),
+        ("impasto/*".to_owned(), json!([types.join("impasto/*")])),
+    ]))
 }
 
-fn development_types(app: &App) -> Result<[PathBuf; 4]> {
-    let types = app.generated_dir().join("types");
-    fs::create_dir_all(&types)?;
-    let token_types = types.join("tokens.d.ts");
-    let i18n_types = types.join("i18n.d.ts");
-    write(&token_types, &theme_types(&app.root)?)?;
-    write(&i18n_types, &bundler::i18n::declarations(&app.root)?)?;
-    Ok([
-        token_types,
-        i18n_types,
-        write_shader_types(&app.root, &types)?,
-        write_defines_dts(app, &types)?,
-    ])
+pub(crate) fn builtin_type_files(types: &Path, framework: &Path) -> [PathBuf; 4] {
+    [
+        types.join("impasto/globals.d.ts"),
+        types.join("impasto/jsx-runtime.d.ts"),
+        framework.join("crates/testing/src/test.d.ts"),
+        framework.join("crates/bundler/assets.d.ts"),
+    ]
+}
+
+pub(crate) fn refresh_development_types(app: &App, paths: &[PathBuf]) -> Result<()> {
+    if paths.iter().any(|path| {
+        path.extension()
+            .is_some_and(|extension| extension == "wgsl")
+    }) {
+        let types = app.generated_dir().join("types");
+        fs::create_dir_all(&types)?;
+        write_shader_types(&app.root, &types)?;
+    }
+    Ok(())
 }
 
 fn write_defines_dts(app: &App, dir: &Path) -> Result<PathBuf> {
@@ -247,34 +233,6 @@ fn write_shader_types(app: &Path, types: &Path) -> Result<PathBuf> {
     Ok(shader_types)
 }
 
-fn theme_types(app: &Path) -> Result<String> {
-    let tokens = bundler::ThemeTokens::load(app)?;
-    let mut output = r#"// Generated by Impasto.
-import type { Theme } from "@impasto/solid-ui";
-type Keys<T> = Extract<keyof T, string>;
-type ThemeColors = Record<Keys<Theme["color"]> | "foreground" | "white" | "black" | "transparent", true>;
-type ThemeLengths = Record<
-  `space.${Keys<Theme["space"]>}` | `shape.${Keys<Theme["shape"]>}`
-  | `typography.${Keys<Theme["typography"]>}.size`
-  | `radius.${"none" | "sm" | "md" | "lg" | "xl" | "2xl" | "full"}`
-  | `text.${"xs" | "sm" | "base" | "lg" | "xl" | "2xl" | "3xl" | "4xl"}`, true>;
-declare global {
-"#
-    .to_owned();
-    for (kind, base, names) in [
-        ("Color", "ThemeColors", tokens.colors),
-        ("Length", "ThemeLengths", tokens.lengths),
-    ] {
-        writeln!(output, "  interface Impasto{kind}Tokens extends {base} {{")?;
-        for name in names {
-            writeln!(output, "    {}: true;", serde_json::to_string(&name)?)?;
-        }
-        output.push_str("  }\n");
-    }
-    output.push_str("}\n");
-    Ok(output)
-}
-
 fn remove_stale_shader_types(
     shader_root: &Path,
     directory: &Path,
@@ -304,7 +262,7 @@ pub(crate) fn platform(app: &App, target: &str, framework: &Path, inputs: &Platf
     match target {
         "android" => android(app, framework, inputs),
         "ios" | "macos" => darwin(app, target, framework, inputs),
-        _ => anyhow::bail!("未知平台 {target}"),
+        _ => anyhow::bail!("Unknown platform {target}"),
     }
 }
 
@@ -320,7 +278,7 @@ fn android(app: &App, framework: &Path, inputs: &Platform) -> Result<()> {
             anyhow::ensure!(
                 fs::read_to_string(&gradle)?.contains("impastoLaunchTheme")
                     && fs::read_to_string(&manifest)?.contains("${impastoLaunchTheme}"),
-                "Android 壳需要在 app/build.gradle.kts 声明 impastoLaunchTheme placeholder，并在主 Activity 的 android:theme 引用"
+                "Declare the impastoLaunchTheme placeholder in app/build.gradle.kts and reference it in the main activity's android:theme"
             );
         }
     }
@@ -392,7 +350,10 @@ android {
     let props = [
         (
             "framework",
-            framework.to_str().context("SDK 路径需要 UTF-8")?.to_owned(),
+            framework
+                .to_str()
+                .context("SDK paths must be UTF-8")?
+                .to_owned(),
         ),
         ("plugin.modules", modules.join(",")),
         ("applicationId", app.android_id()),
@@ -548,7 +509,7 @@ fn darwin(app: &App, target: &str, framework: &Path, inputs: &Platform) -> Resul
         .join("crates/embedder")
         .join(target)
         .join("ImpastoHost");
-    let host_path = swift_string(host.to_str().context("SwiftPM 宿主路径需要 UTF-8")?);
+    let host_path = swift_string(host.to_str().context("SwiftPM host paths must be UTF-8")?);
     let mut packages = format!("        .package(path: {host_path}),\n");
     let mut products = String::from(
         "                .product(name: \"ImpastoHost\", package: \"ImpastoHost\"),\n",
@@ -559,7 +520,11 @@ fn darwin(app: &App, target: &str, framework: &Path, inputs: &Platform) -> Resul
     for plugin in &inputs.projects {
         let alias = aliases.join(&plugin.package);
         symlink(&plugin.path, &alias)?;
-        let path = swift_string(alias.to_str().context("SwiftPM 插件路径需要 UTF-8")?);
+        let path = swift_string(
+            alias
+                .to_str()
+                .context("SwiftPM plugin paths must be UTF-8")?,
+        );
         let identity = swift_string(&plugin.package);
         let product = swift_string(&plugin.package);
         writeln!(packages, "        .package(path: {path}),")?;
@@ -571,7 +536,7 @@ fn darwin(app: &App, target: &str, framework: &Path, inputs: &Platform) -> Resul
         let class = plugin
             .plugin_class
             .as_deref()
-            .context("缺少 Swift 插件注册类")?;
+            .context("Missing Swift plugin registrar class")?;
         if let Some(prepare) = &plugin.prepare {
             writeln!(startup, "        {}.{class}.{prepare}()", plugin.module)?;
         }

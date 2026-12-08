@@ -107,6 +107,10 @@ impl TextDecoder {
         self.ignore_bom
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "buffer_bytes rejects shared memory, and no JS can"
+    )]
     fn decode<'js>(
         This(this): This<Class<'js, Self>>,
         ctx: Ctx<'js>,
@@ -165,6 +169,10 @@ struct EncodedString<'a, 'js> {
 }
 
 impl Drop for EncodedString<'_, '_> {
+    #[expect(
+        unsafe_code,
+        reason = "JS_ToCStringLen2 allocated this reference for the same live context"
+    )]
     fn drop(&mut self) {
         // SAFETY: JS_ToCStringLen2 allocated this reference for the same live context.
         unsafe { qjs::JS_FreeCString(self.ctx.as_raw().as_ptr(), self.pointer.as_ptr()) };
@@ -173,6 +181,10 @@ impl Drop for EncodedString<'_, '_> {
 
 /// Web IDL USVString conversion. QuickJS combines paired surrogates in UTF-8
 /// mode but preserves unpaired surrogates as three-byte sequences.
+#[expect(
+    unsafe_code,
+    reason = "value is an owned string in ctx and length points to a valid output slot"
+)]
 pub(super) fn usv_string<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<String> {
     let Coerced(value) = Coerced::<JsString<'js>>::from_js(ctx, value)?;
     let mut length: qjs::size_t = 0;

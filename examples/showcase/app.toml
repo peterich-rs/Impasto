@@ -1,0 +1,15 @@
+name = "showcase"
+version = "0.1.0"
+targets = ["macos"]
+assets = "assets"
+
+[macos.window]
+title = "Impasto Showcase"
+width = 1120
+height = 760
+min_width = 760
+min_height = 520
+
+[dependencies]
+"@impasto/clipboard" = "builtin"
+"@impasto/linking" = "builtin"

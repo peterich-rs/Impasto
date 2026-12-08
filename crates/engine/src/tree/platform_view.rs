@@ -42,9 +42,24 @@ pub struct PlatformViewClip {
 }
 
 #[derive(PartialEq)]
-pub(super) struct PlatformViewSpec {
+pub(crate) struct PlatformViewSpec {
     kind: Arc<str>,
     path: Option<Arc<[PathVerb]>>,
+}
+
+impl PlatformViewSpec {
+    pub(crate) fn parse(kind: &str, svg: Option<&str>) -> Result<Option<Self>, crate::Error> {
+        if kind.is_empty() {
+            return Ok(None);
+        }
+        if kind.len() > 128 {
+            return Err(crate::Error::BadNumber);
+        }
+        Ok(Some(Self {
+            kind: Arc::from(kind),
+            path: svg.map(parse_path).transpose()?,
+        }))
+    }
 }
 
 impl PlatformViewPlacement {
@@ -84,23 +99,24 @@ impl Tree {
         svg: Option<&str>,
     ) -> Result<(), crate::Error> {
         self.node(node)?;
-        let changed = if kind.is_empty() {
-            self.node_mut(node)?.set_external(None);
-            self.platform_views.remove(&node)
-        } else if kind.len() <= 128 {
-            let path = svg.map(parse_path).transpose()?;
-            let spec = PlatformViewSpec {
-                kind: Arc::from(kind),
-                path,
-            };
-            if self.node(node)?.external() == Some(&spec) {
-                return Ok(());
-            }
-            self.node_mut(node)?.set_external(Some(spec));
+        self.install_platform_view(node, PlatformViewSpec::parse(kind, svg)?)
+    }
+
+    pub(super) fn install_platform_view(
+        &mut self,
+        node: NodeId,
+        spec: Option<PlatformViewSpec>,
+    ) -> Result<(), crate::Error> {
+        if self.node(node)?.external() == spec.as_ref() {
+            return Ok(());
+        }
+        let present = spec.is_some();
+        self.node_mut(node)?.set_external(spec);
+        let changed = if present {
             self.platform_views.insert(node);
             true
         } else {
-            return Err(crate::Error::BadNumber);
+            self.platform_views.remove(&node)
         };
         if changed {
             self.repaint_ancestors(node);
@@ -132,7 +148,7 @@ impl Tree {
         };
         if node
             .layout_flags
-            .intersects(LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN)
+            .intersects(LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN | LayoutFlags::LIST_SPARE)
             || node.paint_flags.contains(PaintFlags::CULL_PAINT)
         {
             return;
@@ -172,6 +188,10 @@ impl Tree {
         }
         if let Some(ordered) = self.ordered_children(id, false) {
             for child in ordered {
+                self.collect_platform_views(child, hidden, children_interactive, placements);
+            }
+        } else if let Some(order) = self.list_child_order.get(&id) {
+            for &child in order {
                 self.collect_platform_views(child, hidden, children_interactive, placements);
             }
         } else {
@@ -254,10 +274,9 @@ impl Tree {
             let node = self.get(current)?;
             // Filters blending UIKit's contents with the raster backdrop need
             // a producer texture. A view still supports transforms and masks.
-            if node
-                .layout_flags
-                .intersects(LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN)
-                || node.paint_flags.contains(PaintFlags::CULL_PAINT)
+            if node.layout_flags.intersects(
+                LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN | LayoutFlags::LIST_SPARE,
+            ) || node.paint_flags.contains(PaintFlags::CULL_PAINT)
                 || node.alpha() == Some(0)
                 || node.blur() > 0.0
                 || node.backdrop() > 0.0
@@ -435,9 +454,10 @@ mod tests {
         let non_pointer = tree.view()?;
         tree.set_size(non_pointer, 100.0, 100.0)?;
         tree.set_position(non_pointer, true)?;
-        let transparent = crate::style::Style::fragment(vec![crate::style::Declaration::set(
-            crate::style::Property::Opacity(0.0),
-        )])?;
+        let transparent = Some(style::StylePatch::parse([(
+            "opacity",
+            style::StyleValue::Number(0.0),
+        )])?);
         tree.set_inline_style(non_pointer, transparent.clone())?;
         tree.add_child(root, non_pointer)?;
 

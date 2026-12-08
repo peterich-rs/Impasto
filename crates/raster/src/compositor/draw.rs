@@ -8,7 +8,7 @@ use super::{Coverage, Frame, Image, ImageSource, canvas::Meshes};
 use crate::Status;
 use crate::arena::{Extra, FrameArena, PaintPage};
 use crate::batch::{self, ImageInstance, RectInstance, RectVertex};
-use crate::compiler::{self, Affine, Draw, IDENTITY, RectRun};
+use crate::compiler::{self, Affine, Draw, GlyphRun, IDENTITY, PictureBounds, RectRun};
 use crate::pipelines::{BlendKey, PipelineKind, ViewUniform};
 
 type Draws<'a> = Iter<'a, Draw>;
@@ -123,23 +123,35 @@ impl Frame<'_> {
         target: &Image,
         transform: Affine,
         clip: &Coverage,
-        glyphs: &[compiler::GlyphDraw],
+        run: &GlyphRun,
         draws: &mut Draws<'_>,
     ) -> Result<(), Status> {
+        let visible = self.local_scissor(target, transform, clip);
+        let unbounded = std::cell::Cell::new(0u32);
         let next = std::iter::from_fn(|| {
             let Draw::Glyphs(glyphs) = draws.as_slice().first()? else {
                 return None;
             };
             draws.next();
-            Some(glyphs.as_slice())
+            Some(glyphs)
         });
-        self.glyphs(
-            target,
-            transform,
-            clip,
-            glyphs.iter().chain(next.flatten()),
-            1.0,
-        )
+        let glyphs = std::iter::once(run)
+            .chain(next)
+            .filter(|run| {
+                let keep = visible.is_none_or(|clip| run.bounds.clip(clip) != PictureBounds::Empty);
+                if keep && matches!(run.bounds, PictureBounds::Unbounded) {
+                    unbounded.set(unbounded.get().saturating_add(1));
+                }
+                keep
+            })
+            .flat_map(|run| &run.glyphs);
+        let result = self.glyphs(target, transform, clip, glyphs, 1.0);
+        self.compositor.render_stats.unbounded_glyph_runs = self
+            .compositor
+            .render_stats
+            .unbounded_glyph_runs
+            .saturating_add(unbounded.get());
+        result
     }
 
     fn draw_rect_runs(
@@ -165,7 +177,37 @@ impl Frame<'_> {
             draws.next();
             Some(next)
         });
-        self.prepared_rects(target, transform, clip, blend, runs)
+        let visible = self.local_scissor(target, transform, clip);
+        self.prepared_rects(
+            target,
+            transform,
+            clip,
+            blend,
+            runs.filter(|run| {
+                visible.is_none_or(|clip| run.bounds.clip(clip) != PictureBounds::Empty)
+            }),
+        )
+    }
+
+    fn local_scissor(
+        &self,
+        target: &Image,
+        transform: Affine,
+        clip: &Coverage,
+    ) -> Option<[f32; 4]> {
+        if transform[..4] != IDENTITY[..4] {
+            return None;
+        }
+        let [x, y, w, h] = clip.scissor.unwrap_or_else(|| self.target_area(target));
+        let scale = self.scene.scale;
+        // Keep the antialiasing fringe and snapped glyph origins inside the test.
+        let margin = 2.0 / scale;
+        Some([
+            x as f32 / scale - transform[4] - margin,
+            y as f32 / scale - transform[5] - margin,
+            w as f32 / scale + 2.0 * margin,
+            h as f32 / scale + 2.0 * margin,
+        ])
     }
 
     fn draw_fill(
@@ -350,7 +392,7 @@ impl Frame<'_> {
             return self.rect_batch(target, clip, view, paint, &run.vertices, run.blend);
         };
         self.read_mask(target, clip);
-        let solid = self.compositor.specialize_paint && run.solid_only;
+        let solid = run.solid_only;
         let kind = self.rect_pipeline(target, clip, &[], run.blend, solid);
         let extra = if solid {
             Extra::None
@@ -455,10 +497,9 @@ impl Frame<'_> {
     ) -> Result<(), Status> {
         self.track_rects(target, clip, view, vertices);
         for run in batch::rect_pipeline_runs(vertices) {
-            let solid = self.compositor.specialize_paint
-                && run
-                    .iter()
-                    .all(|rect| rect.shape[2] == 0.0 && rect.paint == u32::MAX);
+            let solid = run
+                .iter()
+                .all(|rect| rect.shape[2] == 0.0 && rect.paint == u32::MAX);
             let kind = if batch::is_shadow(&run[0]) {
                 shadow_pipeline(run)
             } else {

@@ -1,6 +1,7 @@
 //! Construction and partial installation of an owner-thread Runtime.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::host::{ImmediateExec, MethodExec};
 
@@ -11,9 +12,9 @@ use crate::runtime::resources::Wake;
 use crate::standard::{EntropySource, StandardProfile, SystemEntropy};
 
 use super::{
-    Arc, Cell, CreditPool, Ctx, DrivePolicy, ErrorKind, HashMap, Inbox, JsError, Log,
-    ModuleBindings, ModuleTable, Phase, Rc, RefCell, Resources, Runtime, RuntimeKey, RuntimeLimits,
-    Scheduler, State, VecDeque, Vm,
+    Arc, Cell, CreditPool, Ctx, DrivePolicy, ErrorKind, Inbox, JsError, Log, ModuleBindings,
+    ModuleTable, Phase, Rc, RefCell, Resources, Runtime, RuntimeKey, RuntimeLimits, Scheduler,
+    State, VecDeque, Vm,
 };
 
 pub struct RuntimeBuilder {
@@ -239,18 +240,18 @@ impl RuntimeBuilder {
             instance,
             generation: self.generation,
         };
-        let mut runtime = Runtime {
-            state: Box::new(State {
+        let runtime = Runtime {
+            state: Rc::new(State {
                 vm,
                 key,
                 limits,
                 scheduler: Scheduler::default(),
                 transport_clock: self.transport_clock,
                 phase: Cell::new(Phase::Installing),
-                life: RefCell::new(Some(Rc::new(()))),
+                closed: Arc::new(AtomicBool::new(false)),
                 drive_policy: self.policy,
                 modules: Rc::new(modules),
-                tickets: RefCell::new(HashMap::new()),
+                tickets: RefCell::new(rustc_hash::FxHashMap::default()),
                 listeners: RefCell::new(Vec::new()),
                 ticket_peak: Cell::new(0),
                 listener_peak: Cell::new(0),
@@ -274,8 +275,7 @@ impl RuntimeBuilder {
                 )),
             }),
         };
-        // SAFETY: state is boxed and outlives all registered JavaScript functions.
-        unsafe { Vm::arm(&mut runtime.state.vm) };
+        runtime.state.vm.arm();
         let state = &runtime.state;
         let _budget = state.vm.budget("eval");
         state.vm.with(|ctx| {

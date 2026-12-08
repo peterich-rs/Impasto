@@ -1,30 +1,24 @@
-import { AppRoot } from "@impasto/app";
-import { createMemo } from "solid-js";
-import { boot } from "@impasto/solid-renderer";
-import { useTheme } from "@impasto/solid-ui";
+import { computed, effect, mount, platformSettings, setColorScheme } from "impasto";
 import { Workbench } from "./shell/Workbench";
 import { createWorkspace, Workspace } from "./state/workspace";
-import { palette, Tokens } from "./theme/tokens";
+import { applyDevtoolsTheme } from "./theme/tokens";
 
 function Desktop() {
-  const system = useTheme();
+  applyDevtoolsTheme();
   const workspace = createWorkspace();
-  const tokens = createMemo(() => {
-    const selected = workspace.theme();
-    return palette(selected === "system" ? system().brightness : selected);
+  const resolvedScheme = computed<"dark" | "light">(() => {
+    const preference = workspace.theme();
+    if (preference === "dark" || preference === "light") return preference;
+    return platformSettings().brightness;
+  });
+  effect(() => {
+    setColorScheme(resolvedScheme());
   });
   return (
-    <AppRoot
-      dismissKeyboardOnBackgroundTap={false}
-      theme={{ brightness: workspace.theme(), density: "desktop" }}
-    >
-      <Workspace value={workspace}>
-        <Tokens value={tokens}>
-          <Workbench />
-        </Tokens>
-      </Workspace>
-    </AppRoot>
+    <Workspace.Provider value={workspace}>
+      <Workbench />
+    </Workspace.Provider>
   );
 }
 
-boot(Desktop);
+mount(Desktop);

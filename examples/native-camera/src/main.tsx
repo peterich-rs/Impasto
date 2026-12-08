@@ -1,22 +1,29 @@
-import { Show, createSignal, onCleanup } from "solid-js";
+import { signal, cleanup, mount, Text, View, windowMetrics } from "impasto";
 import { Permission, openSystemSettings } from "@impasto/permissions";
-import { boot } from "@impasto/solid-renderer";
-import { Button, Text, View } from "@impasto/solid-ui";
+
 import { CameraPreview, openCamera, type CameraSession } from "@impasto/camera";
 
+function Button(props: { label: string; onClick: () => void; disabled?: boolean }) {
+  return <View class="rounded-md px-3 py-2 bg-slate-800" focusable={!props.disabled}
+    role="button" accessibilityLabel={props.label} state={{ disabled: !!props.disabled }}
+    onClick={() => { if (!props.disabled) props.onClick(); }}>
+    <Text class="text-white">{props.label}</Text>
+  </View>;
+}
+
 function Scanner() {
-  const [session, setSession] = createSignal<CameraSession | null>(null);
-  const [status, setStatus] = createSignal("Ready to scan");
+  const session = signal<CameraSession | null>(null);
+  const status = signal("Ready to scan");
   let scan: AbortController | undefined;
 
   function stop() {
     scan?.abort();
     scan = undefined;
     session()?.close();
-    setSession(null);
+    session.set(null);
   }
 
-  onCleanup(stop);
+  cleanup(stop);
 
   function start() {
     if (scan) return;
@@ -27,7 +34,7 @@ function Scanner() {
       const permission = await Permission.camera?.request();
       if (abort.signal.aborted) return;
       if (permission !== "granted") {
-        setStatus("Camera permission is required");
+        status.set("Camera permission is required");
         return;
       }
       const camera = await openCamera({ facing: "back" });
@@ -35,20 +42,20 @@ function Scanner() {
         camera.close();
         return;
       }
-      setSession(camera);
-      setStatus("Point the camera at a QR code");
+      session.set(camera);
+      status.set("Point the camera at a QR code");
       const reader = camera.watchQrCodes(abort.signal).getReader();
       try {
         while (!abort.signal.aborted) {
           const { value, done } = await reader.read();
           if (done) break;
-          if (!abort.signal.aborted) setStatus(value.text);
+          if (!abort.signal.aborted) status.set(value.text);
         }
       } finally {
         reader.releaseLock();
       }
     })().catch((error: unknown) => {
-      if (!abort.signal.aborted) setStatus(String(error));
+      if (!abort.signal.aborted) status.set(String(error));
     }).finally(() => {
       if (scan === abort) stop();
     });
@@ -58,27 +65,27 @@ function Scanner() {
     const camera = session();
     if (!camera) return;
     void camera.capturePhoto({ output: "file" }).then(
-      (data) => { if (session() === camera) setStatus(`${data.width} × ${data.height} JPEG · ${data.byteSize} bytes · ${data.filePath}`); },
-      (error: unknown) => { if (session() === camera) setStatus(String(error)); },
+      (data) => { if (session() === camera) status.set(`${data.width} × ${data.height} JPEG · ${data.byteSize} bytes · ${data.filePath}`); },
+      (error: unknown) => { if (session() === camera) status.set(String(error)); },
     );
   }
 
   return (
-    <View style={{ flex: 1, padding: 12, gap: 10 }}>
+    <View class="gap-2.5 p-3" style={{ width: windowMetrics().width, height: windowMetrics().height }}>
       <View style={{ flex: 1 }}>
-        <Show when={session()}>{(camera) => <View style={{ flex: 1, gap: 8 }}>
+        <If when={session()}>{(camera) => <View style={{ flex: 1, gap: 8 }}>
             <CameraPreview session={camera()} contentMode="cover" tapToFocus style={{ flex: 1 }}
-              onFocusError={error => setStatus(String(error))} />
+              onFocusError={error => status.set(String(error))} />
             <CameraPreview session={camera()} contentMode="contain" tapToFocus style={{ height: 120 }}
-              onFocusError={error => setStatus(String(error))} />
-          </View>}</Show>
+              onFocusError={error => status.set(String(error))} />
+          </View>}</If>
       </View>
       <Text>{status()}</Text>
       <View style={{ flexDirection: "row", gap: 8 }}>
         <Button label="Check permission" onClick={() => void Permission.camera.status.then(
-          value => setStatus(`Camera access · ${value}`), error => setStatus(String(error)))} />
+          value => status.set(`Camera access · ${value}`), error => status.set(String(error)))} />
         <Button label="Privacy settings" onClick={() => void openSystemSettings(Permission.camera).catch(
-          error => setStatus(String(error)))} />
+          error => status.set(String(error)))} />
       </View>
       <View style={{ flexDirection: "row", gap: 8 }}>
         <Button label="Open" onClick={start} />
@@ -89,4 +96,4 @@ function Scanner() {
   );
 }
 
-boot(Scanner);
+mount(Scanner);

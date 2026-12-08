@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak};
 
 use impasto::os::{NativeChannel, NativeEventChannel};
@@ -36,6 +37,7 @@ pub(crate) fn accessibility_view(
 
 pub(crate) struct Host {
     legacy_open: Option<crate::OpenUrl>,
+    closed: Rc<Cell<bool>>,
     callbacks: Option<Callbacks>,
     channel: Option<Arc<NativeChannel>>,
     events: Option<NativeEventChannel>,
@@ -82,6 +84,7 @@ impl Host {
             .unwrap_or_else(|error| error.into_inner()) = events.clone();
         Self {
             legacy_open,
+            closed: Rc::default(),
             callbacks,
             channel,
             events,
@@ -124,7 +127,11 @@ impl Host {
     pub(crate) fn url_handler(&self) -> impl FnOnce(&str) -> bool + use<> {
         let callbacks = self.callbacks;
         let legacy = self.legacy_open;
+        let closed = Rc::clone(&self.closed);
         move |url| {
+            if closed.get() {
+                return false;
+            }
             let Ok(url) = CString::new(url) else {
                 return false;
             };
@@ -137,27 +144,25 @@ impl Host {
         }
     }
 
-    pub(crate) fn close(&mut self) {
-        APPKIT_CALLBACKS.set(None);
-        ACTIVE_WINDOW
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+    pub(crate) fn close_channels(&mut self) {
+        if self.closed.replace(true) {
+            return;
+        }
+        if let Some(channel) = self.channel.take() {
+            channel.close();
+            *ACTIVE.lock().unwrap_or_else(|error| error.into_inner()) = Weak::new();
+        }
         if let Some(events) = self.events.take() {
             events.close();
             *ACTIVE_EVENTS
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()) = None;
         }
-        if let Some(callbacks) = self.callbacks.take()
-            && let Some(closed) = callbacks.closed
-        {
-            closed(callbacks.context);
-        }
-        if let Some(channel) = self.channel.take() {
-            channel.close();
-            *ACTIVE.lock().unwrap_or_else(|error| error.into_inner()) = Weak::new();
-        }
+        APPKIT_CALLBACKS.set(None);
+        ACTIVE_WINDOW
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
 }
 
@@ -187,7 +192,12 @@ unsafe extern "C" fn impasto_macos_service_event(
 
 impl Drop for Host {
     fn drop(&mut self) {
-        self.close();
+        self.close_channels();
+        if let Some(callbacks) = self.callbacks.take()
+            && let Some(closed) = callbacks.closed
+        {
+            closed(callbacks.context);
+        }
     }
 }
 

@@ -3,7 +3,7 @@ import "../src/quotes.tsx";
 
 async function shown(...labels: string[]) {
   const visible = new Set((await screen.nodes()).map(node => node.label));
-  for (const label of labels) assert.ok(visible.has(label), `Missing ${label}`);
+  for (const label of labels) assert.ok(visible.has(label), `Missing ${label} in ${JSON.stringify([...visible])}`);
 }
 
 async function absent(label: string) {
@@ -79,4 +79,26 @@ test("a position row survives market updates and opens the matching detail", asy
   await click("返回");
   await screen.advanceFrames(80);
   await shown("总资产");
+});
+
+test("selects across paragraphs in the rich text demo", async () => {
+  await screen.viewport(430, 1200);
+  await screen.advanceFrames(8);
+  await click("设置");
+  await click("富文本选区");
+  await shown("富文本选区");
+
+  const text = await screen.nodes();
+  const first = text.find(node => node.label.startsWith("报价更新后会显示"));
+  const second = text.find(node => node.label.startsWith("选区可以跨过标签"));
+  assert.ok(first && second, JSON.stringify(text.map(node => node.label)));
+  const start = screen.rect(first.id);
+  const end = screen.rect(second.id);
+  assert.ok(start && end);
+  await fire.pointer("down", { x: start.x + 8, y: start.y + 8 });
+  await fire.pointer("move", { x: end.x + 150, y: end.y + 8 });
+  await fire.pointer("up", { x: end.x + 150, y: end.y + 8 });
+  await screen.byRole("button", { name: "复制" });
+  await click("清除");
+  await absent("复制");
 });

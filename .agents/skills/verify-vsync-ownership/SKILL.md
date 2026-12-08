@@ -1,0 +1,88 @@
+---
+name: verify-vsync-ownership
+description: "Formally verify Impasto's cross-thread display-link/vsync ownership, FrameScheduler, CompositorMode handoff, frame scheduling, and surface retirement protocol with TLA+/TLC. Use whenever changing vsync routing, FrameScheduler, CompositorMode, FramePipeline, surface open/retire, or lifecycle pause/resume in crates/embedder."
+---
+
+# Verify vsync ownership
+
+This skill checks the cross-thread protocol that transfers display-link / vsync ownership between the UI thread (`FrameScheduler`, `UiHost`) and the Raster thread (`CompositorMode`, `RasterHost`) across the platform `Vsync` token gate.
+
+## Properties verified
+
+Each invariant states one promise and the user harm prevented when it breaks:
+
+- **`SingleVsyncOwner`**: `FrameScheduler` on UI and `CompositorMode` on Raster never hold armed/expected vsync tokens at the same time; breaking this lets both threads overwrite the platform clock's pending callback slot or race on frame production, causing double-paced renders or missed frames.
+- **`NoOrphanedUiToken`**: Whenever `FrameScheduler` considers a UI token armed, that exact token is still pending on the platform clock, in-flight in the vsync router, or queued in `Inbox`; breaking this leaves UI waiting indefinitely for a vsync callback that can never arrive, freezing input and UI updates until pause/resume.
+- **`NoOrphanedCompositorToken`**: Whenever `CompositorMode` expects a Raster token, that exact token is still pending on the platform clock, in-flight in the router, queued on Raster, or actively rendering; breaking this halts compositor-driven scrolling or animations mid-flight without handing ownership back to UI.
+- **`CompositorOwnershipConsistent`**: Whenever `CompositorMode` expects a token, `UiHost.compositor_generation` matches `CompositorMode.active.generation`, and once `CompositorMode` clears `expected` on handoff, a `CommitCompositorState` command for that generation sits in `Inbox`; breaking this leaves UI thinking Raster owns vsync after Raster stopped, permanently blocking UI rendering.
+- **`NoOrphanedPrefetch`**: A list window stays in `Preparing` only while its UI turn can publish or clear it. An early return clears the window while Raster retains vsync.
+- **`NoDeadlock`**: Except when the finite token budget is exhausted in an idle drained state (`BoundReached`), the protocol never reaches a state where no thread or vsync step can proceed; breaking this catches cross-thread stalls across surface retirement, pause/resume, and compositor handoff.
+
+## Coverage record & sync commit
+
+- **`sync_commit`**: `f2c6b34a3b7b383e468fc7819867575137c8f1d7`
+
+Covered files and symbols:
+
+- `crates/embedder/common/src/scheduler.rs`: `FrameScheduler` (`request`, `accept`, `finish`, `cancel`, `armed`, `token_armed`, `busy`)
+- `crates/embedder/common/src/host/compositor_animation.rs`: `CompositorMode` (`begin`, `cancel`, `cancel_callback`, `continue_callback`, `route`, `frame`, `handoff`, `activate`, `stop`)
+- `crates/embedder/common/src/host.rs`: vsync callback router (`boot.vsync.bind`), `Shell::retire_surface_on_raster`, `on_command`, `dispatch_command` (`Command::CommitCompositorState`), `end_frame`, `arm`, `UiHost::cancel_vsync`
+- `crates/embedder/common/src/host/frame_cmds.rs`: `wake`, `frame`
+- `crates/embedder/common/src/host/ui_frame.rs`: `on_frame`, `submit_frame`, `finish_raster_frame`
+- `crates/embedder/common/src/host/session_cmds.rs`: `lifecycle` (pause/resume)
+- `crates/embedder/common/src/host/surface_cmds.rs`: `retire`, `did_retire`, `ready`, `retry`, `open`, `apply`
+- `crates/embedder/common/src/queue.rs`: `Inbox` (`take_work`, `has_pending`, `discard_surface`, `admits_surface`)
+- `crates/embedder/android/src/vsync.rs`: `FrameClock` (`on_vsync`, `publish`, `request_frame_with_rate`, `cancel_if_token`)
+- `crates/embedder/macos/src/vsync.rs`: `WindowClock` / `WindowTarget` (`tick`, `request_frame_with_rate`, `cancel_if_token`)
+
+### Check whether a change touches covered code
+
+Run:
+
+```sh
+git diff f2c6b34a3b7b383e468fc7819867575137c8f1d7..HEAD -- \
+  crates/embedder/common/src/scheduler.rs \
+  crates/embedder/common/src/host/compositor_animation.rs \
+  crates/embedder/common/src/host.rs \
+  crates/embedder/common/src/host/frame_cmds.rs \
+  crates/embedder/common/src/host/ui_frame.rs \
+  crates/embedder/common/src/host/session_cmds.rs \
+  crates/embedder/common/src/host/surface_cmds.rs \
+  crates/embedder/common/src/queue.rs \
+  crates/embedder/android/src/vsync.rs \
+  crates/embedder/macos/src/vsync.rs
+```
+
+Also check for new callers or moved functions touching `FrameScheduler`, `CompositorMode`, `Vsync::request_frame_with_rate`, `Vsync::cancel_if_token`, or `UiHost::compositor_generation`.
+
+## How to run
+
+Run TLC against [VsyncOwnership.tla](../../../tools/vsync-ownership/VsyncOwnership.tla) and [VsyncOwnership.cfg](../../../tools/vsync-ownership/VsyncOwnership.cfg):
+
+```sh
+just vsync-check
+```
+
+[check.sh](../../../tools/vsync-ownership/check.sh) resolves a working Java 11+ binary (without failing on broken shims), caches and SHA-256-verifies `tla2tools.jar` `v1.7.4` (`936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`), and runs TLC in a temporary `metadir` so no `states/` directory stays in the tree.
+
+Read every TLC result with the pstack `/statechart` skill so any invariant violation is surfaced as its shortest path in plain words (and passing runs can be summarized or inspected cleanly).
+
+## Interpreting failures & updating the model
+
+When TLC fails:
+
+1. Walk every state transition in the counterexample against the current Rust code using the line/function comments in [VsyncOwnership.tla](../../../tools/vsync-ownership/VsyncOwnership.tla).
+2. **Real bug**: Every step in the trace can occur in the Rust implementation. Report the counterexample in the code's words (function names, threads, lock/atomic ordering) and fix the Rust code (or report the finding if read-only). **Never** weaken an invariant or add an unrealistic guard to silence a real bug.
+3. **Model drift**: An action in the trace is impossible in the current Rust code because a guard, lock scope, command path, or atomic step intentionally changed. Update [VsyncOwnership.tla](../../../tools/vsync-ownership/VsyncOwnership.tla) to describe the new code faithfully, re-run [check.sh](../../../tools/vsync-ownership/check.sh) to confirm it passes, AND temporarily break the new guard in a scratch variant to prove the check still fails on a real violation before reverting the scratch break.
+4. **Update `sync_commit`**: Advance `sync_commit` in this file to the verified commit SHA **only after** confirming that [VsyncOwnership.tla](../../../tools/vsync-ownership/VsyncOwnership.tla) accurately models every covered file at that commit and [check.sh](../../../tools/vsync-ownership/check.sh) passes cleanly.
+
+## Scope, bounds & exclusions
+
+- **Bounds**: `MaxUiTok = 3` (up to 3 UI tokens), `MaxRasterTok = 3` (up to 3 Raster compositor tokens), and `FramePipeline::MAX_DEPTH = 2` (up to 2 UI frames in flight to Raster).
+- **Baseline status at `f2c6b34a3b7b383e468fc7819867575137c8f1d7`**: Passing (`365,980` states generated, `61,600` distinct states, search depth `36`).
+- **Not covered**:
+  - Single-threaded `RasterPort::Local` rendering and `FrameScheduler::prepare_next`.
+  - Platform-specific Objective-C/Kotlin/Swift display-link internals below the Rust `Vsync` trait (`CADisplayLink`, `Choreographer`, iOS `DisplayLink`).
+  - Image-readiness retries and races between installing a ready list window and starting a replacement window. Preparation is bounded to one turn per Raster token.
+  - `SwitchableTaskRunner` UI/Platform boot-thread handoff (`MigratedUi`).
+  - Wall-clock timing, frame jitter, `WakeTimer` deadlines, and `FrameCadence` refresh-rate hints.

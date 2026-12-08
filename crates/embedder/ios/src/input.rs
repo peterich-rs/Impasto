@@ -43,7 +43,7 @@ pub unsafe extern "C" fn impasto_ios_pointer_move(
     history: *const ImpastoIOSPointerPoint,
     length: usize,
 ) {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         if !host.current_surface(surface) {
             return;
         }
@@ -93,7 +93,9 @@ pub unsafe extern "C" fn impasto_ios_pointer_move(
             }
         }
         host.link.post(Command::PointerMoves { event, history });
-    });
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
 }
 
 fn pointer_point(point: ImpastoIOSPointerPoint) -> Option<PointerSample> {
@@ -206,7 +208,7 @@ pub unsafe extern "C" fn impasto_ios_ime_replace(
     compose_start: i32,
     compose_end: i32,
 ) {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         if !host.current_surface(surface) || client == 0 || sequence == 0 {
             return;
         }
@@ -236,7 +238,9 @@ pub unsafe extern "C" fn impasto_ios_ime_replace(
                 compose_end,
             }));
         }
-    });
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
 }
 
 #[unsafe(no_mangle)]
@@ -245,12 +249,14 @@ pub unsafe extern "C" fn impasto_ios_ime_dismiss(
     surface: u64,
     client: u64,
 ) {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         if host.current_surface(surface) {
             host.link
                 .post(Command::Input(InputEvent::DismissIme(client)));
         }
-    });
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
 }
 
 /// # Safety
@@ -262,14 +268,16 @@ pub unsafe extern "C" fn impasto_ios_ime_action(
     client: u64,
     action: i32,
 ) {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         if host.current_surface(surface) {
             host.link.post(Command::Input(InputEvent::ImeAction {
                 client,
                 action: TextInputAction::from_code(action),
             }));
         }
-    });
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
 }
 
 #[unsafe(no_mangle)]
@@ -286,7 +294,7 @@ pub unsafe extern "C" fn impasto_ios_keyboard_geometry(
     duration_ms: u32,
     curve: i32,
 ) {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         if !host.current_surface(surface)
             || [bottom, x, y, w, h].iter().any(|value| !value.is_finite())
         {
@@ -310,7 +318,9 @@ pub unsafe extern "C" fn impasto_ios_keyboard_geometry(
             });
             host.update_viewport(surface, metrics);
         }
-    });
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
 }
 
 #[unsafe(no_mangle)]
@@ -320,7 +330,7 @@ pub unsafe extern "C" fn impasto_ios_key(
     key: *const c_char,
     modifiers: u32,
 ) {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         if !host.current_surface(surface) {
             return;
         }
@@ -352,7 +362,9 @@ pub unsafe extern "C" fn impasto_ios_key(
             }
         };
         host.link.post(Command::Input(key));
-    });
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
 }
 
 fn named_key(key: &str) -> Option<Key> {
@@ -389,10 +401,12 @@ pub unsafe extern "C" fn impasto_ios_semantics_enabled(
     enabled: bool,
     autofill: bool,
 ) {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         host.link.post(Command::SemanticsEnabled(enabled));
         host.link.post(Command::AutofillEnabled(autofill));
-    });
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
 }
 
 #[unsafe(no_mangle)]
@@ -408,7 +422,7 @@ pub unsafe extern "C" fn impasto_ios_semantics_action(
     text: *const u8,
     length: usize,
 ) {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         if !host.current_surface(surface) {
             return;
         }
@@ -432,7 +446,9 @@ pub unsafe extern "C" fn impasto_ios_semantics_action(
             _ => return,
         };
         host.link.post(Command::SemanticsAction(action));
-    });
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
 }
 
 #[unsafe(no_mangle)]
@@ -443,7 +459,7 @@ pub unsafe extern "C" fn impasto_ios_back(
     progress: f32,
     from_right: bool,
 ) {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         if !host.current_surface(surface) {
             return;
         }
@@ -455,7 +471,9 @@ pub unsafe extern "C" fn impasto_ios_back(
             _ => return,
         };
         host.link.post(Command::BackGesture(gesture));
-    });
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
 }
 
 #[unsafe(no_mangle)]
@@ -473,7 +491,7 @@ pub unsafe extern "C" fn impasto_ios_pen(
     azimuth: f32,
     modifiers: u32,
 ) {
-    with_host(host, |host| {
+    let work = |host: &ImpastoIOSHost| {
         if !host.current_surface(surface)
             || !seconds.is_finite()
             || [x, y, force, radius, altitude, azimuth]
@@ -504,5 +522,7 @@ pub unsafe extern "C" fn impasto_ios_pen(
             azimuth,
         });
         host.link.post(Command::Pointer(event));
-    });
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
 }

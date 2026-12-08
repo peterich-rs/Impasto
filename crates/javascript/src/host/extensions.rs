@@ -242,8 +242,13 @@ impl StreamSink {
 
 impl Drop for StreamSink {
     fn drop(&mut self) {
-        if self.finish_on_drop {
-            self.terminal(StreamEvent::Finished);
+        if self.finish_on_drop && !self.ended {
+            let event = if thread::panicking() {
+                StreamEvent::Failed("native stream producer panicked".into())
+            } else {
+                StreamEvent::Finished
+            };
+            self.terminal(event);
         }
     }
 }

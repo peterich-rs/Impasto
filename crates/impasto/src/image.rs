@@ -2,6 +2,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -11,6 +12,7 @@ use crate::{CancelToken, ExternalTexture, FrameGeometry, Subscription};
 /// Maximum compressed size of a plugin-provided image.
 pub const MAX_ENCODED_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
+#[derive(Debug)]
 pub struct ImageRequest {
     pub uri: Arc<str>,
     pub target_pixels: Option<[u32; 2]>,
@@ -18,7 +20,7 @@ pub struct ImageRequest {
     pub cancel: CancelToken,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct SharedExternalTexture(Arc<ExternalTexture>);
 
 impl From<ExternalTexture> for SharedExternalTexture {
@@ -34,6 +36,7 @@ impl std::ops::Deref for SharedExternalTexture {
     }
 }
 
+#[derive(Debug)]
 pub enum ImageOutput {
     Encoded {
         bytes: Arc<[u8]>,
@@ -72,6 +75,14 @@ struct Providers {
 pub struct ImageRegistry {
     state: Arc<Mutex<Providers>>,
     changed: Option<Changed>,
+}
+
+impl fmt::Debug for ImageRegistry {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("ImageRegistry")
+            .field("has_change_listener", &self.changed.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ImageRegistry {

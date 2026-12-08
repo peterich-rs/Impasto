@@ -19,9 +19,9 @@ impl Tree {
             return 0;
         };
         if node.paint_flags.contains(PaintFlags::CULL_PAINT)
-            || node
-                .layout_flags
-                .intersects(LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN)
+            || node.layout_flags.intersects(
+                LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN | LayoutFlags::LIST_SPARE,
+            )
             || node.alpha() == Some(0)
                 && !self
                     .motion_layers
@@ -35,7 +35,11 @@ impl Tree {
         let x = abs_x - at.offset.0 - at.space.0;
         let y = abs_y - at.offset.1 - at.space.1;
         let paint = paint_kind(node);
-        if !paint.transform && outside(at.clip, x, y, node.w, node.h) {
+        if !paint.transform
+            && outside(at.clip, x, y, node.w, node.h)
+            && pass::outline_bounds(node, x, y)
+                .is_none_or(|([ox, oy, ow, oh], _)| outside(at.clip, ox, oy, ow, oh))
+        {
             return 1;
         }
         let frame = RecordFrame::capture(node, x, y);
@@ -100,40 +104,22 @@ impl Tree {
         } else {
             at.clip
         };
-        let first = node.first_child;
-        let ordered = self.ordered_children(id, false);
+        let child_at = RecordAt {
+            parent: (abs_x, abs_y),
+            offset: child_offset,
+            space: at.space,
+            clip: child_clip,
+            descend: true,
+        };
         let mut visits = 1;
-        if let Some(list) = ordered {
-            for current in list {
-                visits += self.record_node(
-                    current,
-                    commands,
-                    RecordAt {
-                        parent: (abs_x, abs_y),
-                        offset: child_offset,
-                        space: at.space,
-                        clip: child_clip,
-                        descend: true,
-                    },
-                );
+        if let Some(children) = self.ordered_children(id, false) {
+            for child in children {
+                visits += self.record_node(child, commands, child_at);
             }
         } else {
-            let mut child = first;
-            while let Some(current) = child {
-                let next = self.get(current).and_then(|node| node.next);
-                visits += self.record_node(
-                    current,
-                    commands,
-                    RecordAt {
-                        parent: (abs_x, abs_y),
-                        offset: child_offset,
-                        space: at.space,
-                        clip: child_clip,
-                        descend: true,
-                    },
-                );
-                child = next;
-            }
+            self.for_each_logical_child_mut(id, |tree, child| {
+                visits += tree.record_node(child, commands, child_at);
+            });
         }
         frame.pop_content(commands);
         frame.pop_outer(commands);

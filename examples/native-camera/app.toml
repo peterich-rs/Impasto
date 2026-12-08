@@ -20,5 +20,3 @@ enabled = ["camera"]
 [dependencies]
 "@impasto/camera" = "builtin"
 "@impasto/permissions" = "builtin"
-"@impasto/solid-renderer" = "builtin"
-"@impasto/solid-ui" = "builtin"

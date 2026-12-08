@@ -84,7 +84,9 @@ impl Tree {
                 .paint_flags
                 .contains(super::node::PaintFlags::CULL_PAINT)
             || node.layout_flags.intersects(
-                super::node::LayoutFlags::HIDDEN | super::node::LayoutFlags::INLINE_HIDDEN,
+                super::node::LayoutFlags::HIDDEN
+                    | super::node::LayoutFlags::INLINE_HIDDEN
+                    | super::node::LayoutFlags::LIST_SPARE,
             )
             || self.effective_transform(id).is_some_and(|geom| {
                 geom.scale_x.abs() < SCALE_EPSILON || geom.scale_y.abs() < SCALE_EPSILON
@@ -104,7 +106,7 @@ impl Tree {
                     || self.cursors.contains_key(&id)
                     || self.has_pointer_style(
                         id,
-                        crate::style::DepMask::HOVER | crate::style::DepMask::ACTIVE,
+                        super::NodeState::HOVERED | super::NodeState::ACTIVE,
                     )),
         )
     }
@@ -191,7 +193,7 @@ impl Tree {
     }
 
     /// Returns a new cursor only when the pointer's resolved shape changes.
-    pub fn take_cursor(&mut self) -> Option<crate::style::CursorStyle> {
+    pub fn take_cursor(&mut self) -> Option<style::Cursor> {
         if self.arena.hit_dirty {
             let gestures = self.refresh_hover();
             self.arena.pending.extend(gestures);
@@ -203,7 +205,7 @@ impl Tree {
             .iter()
             .rev()
             .find_map(|entry| self.cursors.get(&entry.id).copied())
-            .unwrap_or_default();
+            .unwrap_or(style::Cursor::Default);
         if next == self.cursor_sent {
             return None;
         }
@@ -299,15 +301,20 @@ impl Tree {
             path.pop();
             return None;
         }
-        let fallback = node.last_child;
         if let Some(list) = self.ordered_children(id, true) {
             for current in list {
                 if let Some(hit) = self.hit(current, child_query, abs_x, abs_y, allow_slop, path) {
                     return Some(hit);
                 }
             }
+        } else if let Some(order) = self.list_child_order.get(&id) {
+            for &child in order.iter().rev() {
+                if let Some(hit) = self.hit(child, child_query, abs_x, abs_y, allow_slop, path) {
+                    return Some(hit);
+                }
+            }
         } else {
-            let mut child = fallback;
+            let mut child = node.last_child;
             while let Some(current) = child {
                 let prev = self.get(current)?.prev;
                 if let Some(hit) = self.hit(current, child_query, abs_x, abs_y, allow_slop, path) {
@@ -341,11 +348,26 @@ impl Tree {
     /// Maps a scene point into the canvas content box without applying the canvas CTM.
     pub fn canvas_local(&self, id: NodeId, scene_x: f32, scene_y: f32) -> Option<(f32, f32)> {
         let node = self.get(id)?;
-        if node
-            .layout_flags
-            .intersects(super::node::LayoutFlags::HIDDEN | super::node::LayoutFlags::INLINE_HIDDEN)
-        {
+        if node.layout_flags.intersects(
+            super::node::LayoutFlags::HIDDEN
+                | super::node::LayoutFlags::INLINE_HIDDEN
+                | super::node::LayoutFlags::LIST_SPARE,
+        ) {
             return None;
+        }
+        let mut ancestor = Some(id);
+        while let Some(id) = ancestor {
+            let node = self.get(id)?;
+            if node
+                .layout_flags
+                .contains(super::node::LayoutFlags::LIST_SPARE)
+                || node
+                    .paint_flags
+                    .contains(super::node::PaintFlags::CULL_PAINT)
+            {
+                return None;
+            }
+            ancestor = node.parent;
         }
         let (x, y) = self
             .ancestor_paint(id, true)?
@@ -392,6 +414,32 @@ impl Tree {
         let node = self.node(id)?;
         let (bx, by) = self.layout_point(id)?;
         let (w, h) = (node.w, node.h);
+        let mut scroll_x = 0.0;
+        let mut scroll_y = 0.0;
+        let mut current = Some(id);
+        while let Some(ancestor) = current {
+            let node = self.node(ancestor)?;
+            if self
+                .effective_transform(ancestor)
+                .is_some_and(|transform| !transform.is_identity())
+            {
+                break;
+            }
+            if ancestor != id && node.is_scroll() {
+                let (x, y) = node.scroll_paint();
+                scroll_x += x;
+                scroll_y += y;
+            }
+            current = node.parent;
+        }
+        if current.is_none() {
+            return Ok(super::Rect {
+                x: bx - scroll_x,
+                y: by - scroll_y,
+                w,
+                h,
+            });
+        }
         let corners = [(bx, by), (bx + w, by), (bx + w, by + h), (bx, by + h)];
         let mut min_x = f32::MAX;
         let mut min_y = f32::MAX;
@@ -418,10 +466,20 @@ impl Tree {
     /// The visible part of a projected scene box after ancestor viewport clips.
     pub fn visible_scene_rect(&self, id: NodeId) -> Result<super::Rect, crate::Error> {
         let mut rect = self.scene_rect(id)?;
-        let mut current = self.node(id)?.parent;
+        let mut current = Some(id);
         while let Some(ancestor) = current {
             let node = self.node(ancestor)?;
-            if node.is_scroll() || node.paint_flags.contains(super::node::PaintFlags::CLIP) {
+            if node
+                .layout_flags
+                .contains(super::node::LayoutFlags::LIST_SPARE)
+            {
+                rect.w = 0.0;
+                rect.h = 0.0;
+                return Ok(rect);
+            }
+            if ancestor != id
+                && (node.is_scroll() || node.paint_flags.contains(super::node::PaintFlags::CLIP))
+            {
                 let clip = self.scene_rect(ancestor)?;
                 let right = (rect.x + rect.w).min(clip.x + clip.w);
                 let bottom = (rect.y + rect.h).min(clip.y + clip.h);
@@ -575,8 +633,9 @@ impl Tree {
 
     pub(super) fn scroll_content(&self, id: NodeId) -> Option<(f32, f32)> {
         let node = self.get(id)?;
-        let mut width: f32 = 0.0;
-        let mut height: f32 = 0.0;
+        let (mut width, mut height) = node
+            .scroll_geom()
+            .map_or((0.0, 0.0), |geom| (geom.content_min_x, geom.content_min_y));
         let mut child = node.first_child;
         while let Some(current) = child {
             let next = self.get(current)?.next;
@@ -612,8 +671,7 @@ impl Tree {
         loop {
             let node = self.get(id)?;
             if node.pointer_events != super::PointerEvents::BoxNone
-                && (node.accepts_press()
-                    || self.has_pointer_style(id, crate::style::DepMask::ACTIVE))
+                && (node.accepts_press() || self.has_pointer_style(id, super::NodeState::ACTIVE))
             {
                 return Some(id);
             }

@@ -1,6 +1,4 @@
-import { createSignal, onCleanup, Show } from "solid-js";
-import { boot, scene } from "@impasto/solid-renderer";
-import { Button, Dialog, OverlayRoot, Text, View } from "@impasto/solid-ui";
+import { signal, cleanup, mount, compositionCapabilities, Overlay, Text, View, windowMetrics } from "impasto";
 import { createAudioPlayer, type AudioPlayer } from "@impasto/audio";
 import { createVideoPlayer, VideoView, type VideoPlayer } from "@impasto/video";
 import { createWebViewController, WebView } from "@impasto/webview";
@@ -12,20 +10,28 @@ const browserSource = { html: `<meta name="viewport" content="width=device-width
   <label>WebView input <input></label>
   <p>Scroll to compare the native view with the Impasto overlay.</p><p>WebView scroll end</p>` };
 
+function Button(props: { label: string; onClick: () => void; disabled?: boolean }) {
+  return <View class="rounded-md px-3 py-2 bg-slate-800" focusable={!props.disabled}
+    role="button" accessibilityLabel={props.label} state={{ disabled: !!props.disabled }}
+    onClick={() => { if (!props.disabled) props.onClick(); }}>
+    <Text class="text-white">{props.label}</Text>
+  </View>;
+}
+
 function MediaAcceptance() {
-  const [video, setVideo] = createSignal<VideoPlayer>();
-  const [status, setStatus] = createSignal("Choose a clip. The arrow should point up and the ring should be round.");
-  const [busy, setBusy] = createSignal(false);
-  const [dialog, setDialog] = createSignal(false);
-  const [composition, setComposition] = createSignal("Starting WebView");
+  const video = signal<VideoPlayer | undefined>(undefined);
+  const status = signal("Choose a clip. The arrow should point up and the ring should be round.");
+  const busy = signal(false);
+  const dialog = signal(false);
+  const composition = signal("Starting WebView");
   const browser = createWebViewController({ androidComposition: "scene" });
   void browser.ready.then(({ kind }) => {
-    setComposition(scene.compositionCapabilities?.(kind).sceneComposited
+    composition.set(compositionCapabilities(kind).sceneComposited
       ? "Scene-composited WebView" : "Native overlay WebView");
-  }, error => setComposition(String(error)));
+  }, error => composition.set(String(error)));
   let audio: AudioPlayer | undefined;
   let closed = false;
-  onCleanup(() => {
+  cleanup(() => {
     closed = true;
     video()?.close();
     audio?.close();
@@ -34,24 +40,24 @@ function MediaAcceptance() {
 
   async function run(action: () => Promise<void>) {
     if (busy()) return;
-    setBusy(true);
+    busy.set(true);
     try {
       await action();
     } catch (error) {
-      if (!closed) setStatus(String(error));
+      if (!closed) status.set(String(error));
     } finally {
-      if (!closed) setBusy(false);
+      if (!closed) busy.set(false);
     }
   }
 
   async function clip(name: string) {
     const player = video() ?? await createVideoPlayer({ focusPolicy: "none" });
     if (closed) { player.close(); return; }
-    setVideo(player);
+    video.set(player);
     const metadata = await player.setSource({ uri: `asset:${name}.mp4` });
     await player.setLooping(true);
     await player.play();
-    setStatus(`${name} · ${metadata.width ?? 0} × ${metadata.height ?? 0}`);
+    status.set(`${name} · ${metadata.width ?? 0} × ${metadata.height ?? 0}`);
   }
 
   async function tone() {
@@ -59,15 +65,14 @@ function MediaAcceptance() {
     if (closed) { audio.close(); return; }
     await audio.setSource({ uri: "asset:tone.wav" });
     await audio.play();
-    setStatus("Playing 440 Hz tone");
+    status.set("Playing 440 Hz tone");
   }
 
   return (
-    <OverlayRoot>
-      <View style={{ flex: 1, padding: 16, gap: 8, backgroundColor: "#f5f6f4" }}>
+    <View class="gap-2 p-4" style={{ width: windowMetrics().width, height: windowMetrics().height, backgroundColor: "#f5f6f4" }}>
       <Text style={{ fontSize: 22, color: "#192521" }}>Media playback</Text>
       <View style={{ flex: 1, backgroundColor: "#142533" }}>
-        <Show when={video()}>{(player) => <VideoView player={player()} style={{ width: "100%", height: "100%", objectFit: "contain" }} />}</Show>
+        <If when={video()}>{(player) => <VideoView player={player()} style={{ width: "100%", height: "100%", objectFit: "contain" }} />}</If>
       </View>
       <Text style={{ color: "#293831" }}>{status()}</Text>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
@@ -75,15 +80,19 @@ function MediaAcceptance() {
         <Button label="Pause video" disabled={!video() || busy()} onClick={() => void run(async () => { await video()?.pause(); })} />
         <Button label="Play tone" disabled={busy()} onClick={() => void run(tone)} />
       </View>
-        <Text style={{ color: "#293831" }}>{composition()}</Text>
-        <WebView controller={browser} style={{ height: 104 }} source={browserSource} />
-        <Button label="Open dialog over WebView" onClick={() => setDialog(true)} />
-        <Dialog open={dialog()} title="WebView overlay" onClose={() => setDialog(false)}>
-          <Button label="Close dialog" onClick={() => setDialog(false)} />
-        </Dialog>
-      </View>
-    </OverlayRoot>
+      <Text style={{ color: "#293831" }}>{composition()}</Text>
+      <WebView controller={browser} style={{ height: 104 }} source={browserSource} />
+      <Button label="Open dialog over WebView" onClick={() => dialog.set(true)} />
+      <If when={dialog()}>
+        <Overlay class="absolute inset-0 items-center justify-center bg-black/50" onCancel={() => dialog.set(false)}>
+          <View class="gap-3 rounded-lg bg-white p-5" role="dialog">
+            <Text>WebView overlay</Text>
+            <Button label="Close dialog" onClick={() => dialog.set(false)} />
+          </View>
+        </Overlay>
+      </If>
+    </View>
   );
 }
 
-boot(MediaAcceptance);
+mount(MediaAcceptance);

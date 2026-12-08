@@ -180,9 +180,9 @@ androidComponents {
         }
         val assets = tasks.register<StageApkAssets>("stageApkAssets$capital") {
             scriptFile.set(rootProject.file("../dist/quotes.js"))
-            font.set(repoRoot.resolve("crates/embedder/android/assets/fonts/Sans.ttf"))
+            font.set(repoRoot.resolve("crates/raster/assets/fonts/Sans.ttf"))
             logo.set(repoRoot.resolve("crates/embedder/macos/assets/logo.png"))
-            fontNotice.set(repoRoot.resolve("crates/embedder/android/assets/fonts/NOTICE"))
+            fontNotice.set(repoRoot.resolve("crates/raster/assets/fonts/NOTICE"))
             license.set(repoRoot.resolve("LICENSE"))
             notice.set(repoRoot.resolve("NOTICE"))
         }
@@ -251,9 +251,17 @@ abstract class CargoImpasto : DefaultTask() {
     private fun buildAbi(root: File, ndk: File, bin: File, target: String, output: File) {
         val api = minSdk.get()
         val linker = File(bin, "$target$api-clang")
+        val cxx = File(bin, "$target$api-clang++")
+        val ar = File(bin, "llvm-ar")
         val sysroot = bin.parentFile.resolve("sysroot").invariantSeparatorsPath
         if (!linker.isFile) {
             throw GradleException("missing Android linker ${linker.path}")
+        }
+        if (!cxx.isFile) {
+            throw GradleException("missing Android C++ compiler ${cxx.path}")
+        }
+        if (!ar.isFile) {
+            throw GradleException("missing Android archiver ${ar.path}")
         }
         val command = mutableListOf(
             "cargo",
@@ -271,12 +279,18 @@ abstract class CargoImpasto : DefaultTask() {
         if (release.get()) {
             command.add("--release")
         }
+        val targetKey = target.replace('-', '_')
         execOps.exec {
             commandLine(command)
             workingDir(root)
             environment("ANDROID_NDK_HOME", ndk.path)
+            environment("CC_$targetKey", linker.path)
+            environment("CXX_$targetKey", cxx.path)
+            environment("AR_$targetKey", ar.path)
+            environment("CARGO_NDK_PLATFORM", api.toString())
+            environment("CARGO_NDK_SYSROOT_PATH", sysroot)
             // Bindgen uses libclang directly. Keep host headers out of Android bindings.
-            environment("BINDGEN_EXTRA_CLANG_ARGS_${target.replace('-', '_')}", "--sysroot=\"$sysroot\"")
+            environment("BINDGEN_EXTRA_CLANG_ARGS_$targetKey", "--sysroot=\"$sysroot\"")
             if (release.get()) {
                 environment("CARGO_PROFILE_RELEASE_DEBUG", "line-tables-only")
             }

@@ -1,0 +1,188 @@
+import { signal, Text, View } from "impasto";
+import { ActionButton, Card, MonoLabel, PageHeader, Section, usePalette } from "../components/chrome";
+
+export function GesturesDemo() {
+  const palette = usePalette();
+  const puckX = signal(0);
+  const puckY = signal(0);
+  const wheelScale = signal(1);
+  const wheelOffset = signal({ x: 0, y: 0 });
+  const hovered = signal(false);
+  const hitSlopCount = signal(0);
+  const events = signal<readonly { id: number; text: string }[]>([]);
+  let nextId = 1;
+
+  const logEvent = (text: string) => {
+    const id = nextId++;
+    events.update((list) => [{ id, text }, ...list].slice(0, 8));
+  };
+
+  return (
+    <View style={{ gap: 18 }}>
+      <PageHeader
+        title="Gestures & Hit Testing"
+        subtitle="Multi-recognizer drag/tap/double-tap/long-press/swipe, hitSlop expansion, pointer hover/wheel, and accessibility labels."
+        badge="Interaction"
+      />
+
+      <Section title="Draggable Puck & Multi-Gesture Target">
+        <Card>
+          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+            <Text style={{ fontSize: 12, color: palette().muted }}>
+              Offset: ({Math.round(puckX())}, {Math.round(puckY())})
+            </Text>
+            <ActionButton
+              label="Center Puck"
+              onClick={() => {
+                puckX.set(0);
+                puckY.set(0);
+                logEvent("reset puck");
+              }}
+            />
+          </View>
+          <View
+            style={{
+              height: 180,
+              borderRadius: 10,
+              borderWidth: 1,
+              borderColor: palette().border,
+              backgroundColor: palette().surfaceAlt,
+              alignItems: "center",
+              justifyContent: "center",
+              overflow: "hidden",
+            }}
+          >
+            <View
+              role="button"
+              accessibilityLabel="Gesture Puck"
+              dragClaim="free"
+              recognizers={{
+                tap: true,
+                doubleTapMs: 300,
+                longPress: true,
+                drag: "free",
+                swipe: true,
+              }}
+              onClick={() => logEvent("tap")}
+              onDoubleTap={() => logEvent("doubleTap")}
+              onLongPress={() => logEvent("longPress")}
+              onSwipe={(e) => logEvent(`swipe ${e.direction} (vx=${Math.round(e.vx)})`)}
+              onDragBegin={() => logEvent("dragBegin")}
+              onDragBy={(dx, dy) => {
+                puckX.update((x) => Math.max(-110, Math.min(110, x + dx)));
+                puckY.update((y) => Math.max(-48, Math.min(48, y + dy)));
+              }}
+              onDragEnd={() => logEvent("dragEnd")}
+              style={{
+                width: 96,
+                height: 54,
+                borderRadius: 12,
+                backgroundColor: palette().accent,
+                alignItems: "center",
+                justifyContent: "center",
+                translate: `${puckX()}px ${puckY()}px`,
+              }}
+            >
+              <Text style={{ fontSize: 12, fontWeight: "700", color: palette().accentText }}>
+                Drag / Tap Me
+              </Text>
+            </View>
+          </View>
+        </Card>
+      </Section>
+
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
+        <Card style={{ flex: 1, minWidth: 260 }}>
+          <Text style={{ fontSize: 14, fontWeight: "600", color: palette().text }}>
+            hitSlop Target (+18pt Margin)
+          </Text>
+          <Text style={{ fontSize: 12, color: palette().muted }}>
+            Clicks within 18pt outside the visible pill still hit the button: {hitSlopCount()}
+          </Text>
+          <View
+            style={{
+              height: 92,
+              alignItems: "center",
+              justifyContent: "center",
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: palette().border,
+            }}
+          >
+            <View
+              role="button"
+              focusable
+              accessibilityLabel="Expanded Hit Target"
+              hitSlop={18}
+              onClick={() => {
+                hitSlopCount.update((n) => n + 1);
+                logEvent("hitSlop press");
+              }}
+              style={{
+                paddingHorizontal: 14,
+                paddingVertical: 6,
+                borderRadius: 6,
+                backgroundColor: palette().accent,
+              }}
+            >
+              <Text style={{ fontSize: 12, fontWeight: "600", color: palette().accentText }}>
+                Small Visual Pill
+              </Text>
+            </View>
+          </View>
+        </Card>
+
+        <Card style={{ flex: 1, minWidth: 260 }}>
+          <Text style={{ fontSize: 14, fontWeight: "600", color: palette().text }}>
+            Hover & Wheel Pad
+          </Text>
+          <Text style={{ fontSize: 12, color: palette().muted }}>
+            Hovered: {hovered() ? "yes" : "no"} · Scale: {wheelScale().toFixed(2)} · Pan: (
+            {Math.round(wheelOffset().x)}, {Math.round(wheelOffset().y)})
+          </Text>
+          <View
+            onHover={() => hovered.set(true)}
+            onLeave={() => hovered.set(false)}
+            onWheel={(dx, dy, e) => {
+              e.stopPropagation();
+              if ("ctrlKey" in e && e.ctrlKey) {
+                wheelScale.update((s) => Math.max(0.5, Math.min(2.5, s - dy * 0.01)));
+              } else {
+                wheelOffset.update((pos) => ({
+                  x: pos.x + dx * 0.4,
+                  y: pos.y + dy * 0.4,
+                }));
+              }
+            }}
+            style={{
+              height: 92,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: hovered() ? palette().accent : palette().border,
+              backgroundColor: hovered() ? palette().accentSoft : palette().surfaceAlt,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <Text style={{ fontSize: 12, color: palette().text }}>
+              Hover or Wheel (Ctrl+Wheel Zooms)
+            </Text>
+          </View>
+        </Card>
+      </View>
+
+      <Section title="Gesture Trace">
+        <Card>
+          <If
+            when={events().length > 0}
+            else={<Text style={{ fontSize: 12, color: palette().muted }}>No gestures yet.</Text>}
+          >
+            <Each of={events()} key={(item) => item.id}>
+              {(item) => <MonoLabel>{item().text}</MonoLabel>}
+            </Each>
+          </If>
+        </Card>
+      </Section>
+    </View>
+  );
+}

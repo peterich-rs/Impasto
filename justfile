@@ -10,20 +10,23 @@ default:
 
 fmt-check:
     cargo fmt --all -- --check
+    cargo fmt --manifest-path "{{root}}/packages/storage/rust/Cargo.toml" --all -- --check
 
 # Same gate as the Linux lint job in `.github/workflows/check.yml`.
 clippy:
     cargo clippy --locked --manifest-path "{{root}}/Cargo.toml" --workspace --exclude embedder-macos --all-targets -- -D warnings
+    cargo clippy --locked --manifest-path "{{root}}/Cargo.toml" -p engine --features gallery-tests --all-targets -- -D warnings
+    cargo clippy --locked --manifest-path "{{root}}/packages/storage/rust/Cargo.toml" --workspace --all-targets -- -D warnings
 
-gen:
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p engine --bin style-types -- --root "{{root}}"
-
-# Fail when generated style types or the utility list drift.
-style-check:
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p engine --bin style-types -- --check --root "{{root}}"
+declarations-check:
+    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p engine --features js declarations_match_native_exports
 
 boundaries:
     python3 "{{root}}/tools/check-javascript-boundaries.py"
+    python3 "{{root}}/tools/test-repo-invariants.py"
+
+vsync-check:
+    "{{root}}/tools/vsync-ownership/check.sh"
 
 standard-check:
     cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p javascript --test standard_contract
@@ -32,13 +35,14 @@ standard-check:
 typecheck:
     cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- analyze --framework
 
-check: fmt-check style-check boundaries clippy test solid standard-check typecheck
+check: fmt-check declarations-check boundaries clippy test solid standard-check typecheck
     @echo "check ok"
 
 # ---- Tests ----
 
 test:
     cargo test --locked --manifest-path "{{root}}/Cargo.toml" --workspace
+    cargo test --locked --manifest-path "{{root}}/packages/storage/rust/Cargo.toml" --workspace
 
 solid:
     cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- test --framework
@@ -68,11 +72,36 @@ gallery-dist:
 host: gallery-dist
     cargo run --manifest-path "{{root}}/Cargo.toml" -p embedder-macos -- --title "Impasto Gallery" --js "{{root}}/examples/gallery-solid/dist/quotes.js" "{{logo}}"
 
-studio-dist:
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- pack "{{root}}/examples/workflow-studio/src/main.tsx" "{{root}}/examples/workflow-studio/dist/main.js"
+# Build and run the unified Impasto Showcase app and tests.
+showcase-dist:
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/showcase" pack src/main.tsx dist/showcase.js
 
-studio-host: studio-dist
-    cargo run --manifest-path "{{root}}/Cargo.toml" -p embedder-macos -- --title "Kinetix Studio" --width 1440 --height 900 --js "{{root}}/examples/workflow-studio/dist/main.js" "{{root}}/examples/workflow-studio/assets"
+showcase: showcase-dist
+    cargo run --manifest-path "{{root}}/Cargo.toml" -p embedder-macos -- --title "Impasto Showcase" --width 1120 --height 760 --js "{{root}}/examples/showcase/dist/showcase.js" "{{root}}/examples/showcase/assets"
+
+showcase-test:
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/showcase" sync --platform macos
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/showcase" analyze --platform macos --deny-warnings
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/showcase" test
+
+# Unified benchmark suite and release microbenchmarks.
+bench-test:
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/bench" sync --platform macos
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/bench" analyze --platform macos --deny-warnings
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/bench" test
+
+bench-rust:
+    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p engine --features js --test bench -- --ignored --nocapture --test-threads=1
+    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p engine --features js --lib bench_list_rebuild_offsets -- --ignored --nocapture
+    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p reactive bench_reactive_updates -- --ignored --nocapture
+    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p style --test bench -- --ignored --nocapture
+    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p style --lib bench_gradient_oklab -- --ignored --nocapture
+    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p javascript --test bench -- --ignored --nocapture --test-threads=1
+    IMPASTO_TEST_GPU=1 cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p raster --test bench -- --ignored --nocapture --test-threads=1
+
+[positional-arguments]
+bench-jank *args:
+    python3 "{{root}}/examples/bench/jank/jank.py" "$@"
 
 # Check the standalone macOS DevTools client, navigation, and generated native bindings.
 devtools-desktop:

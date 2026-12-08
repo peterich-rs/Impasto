@@ -15,7 +15,7 @@ mod retained;
 
 use flat::translate_command;
 pub(super) use retained::RetainedLayers;
-use retained::{LayerKey, RecordedOwner};
+use retained::{LayerKey, OwnerCommands, RecordedOwner};
 
 /// One node in the iterative layer sweep. `expanded` means its children are already stacked.
 #[derive(Clone, Copy)]
@@ -119,6 +119,9 @@ impl Tree {
             let Some(node) = self.get(id) else {
                 return false;
             };
+            if node.hidden_from_paint() {
+                return true;
+            }
             path.push((id, node));
             current = node.parent;
         }
@@ -260,7 +263,7 @@ impl Tree {
     }
 
     fn hidden_image_demand(&self, id: NodeId) -> Option<crate::scene::HiddenImageDemand> {
-        use super::node::{LayoutFlags, PaintFlags};
+        use super::node::PaintFlags;
 
         let root = self.root?;
         let node = self.get(id)?;
@@ -272,11 +275,7 @@ impl Tree {
         let mut current = id;
         loop {
             let ancestor = self.get(current)?;
-            if ancestor
-                .layout_flags
-                .intersects(LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN)
-                || ancestor.paint_flags.contains(PaintFlags::CULL_PAINT)
-            {
+            if ancestor.hidden_from_paint() {
                 return None;
             }
             if current == root
@@ -367,19 +366,16 @@ impl Tree {
         self.begin_compositor_record();
         let root = self.root.ok_or(Error::NoRoot)?;
         let _ = self.sweep_subtree_layers(root);
-        self.run = RunState {
-            scope: Some(RunScope {
-                owner: root,
-                base: self.origin,
-                mirror: self.origin,
-                segment: 0,
-            }),
-            commands: Vec::new(),
-            first: None,
-        };
+        self.run.scope = Some(RunScope {
+            owner: root,
+            base: self.origin,
+            mirror: self.origin,
+            segment: 0,
+        });
         self.emit_node(root, &mut out, self.origin, (0.0, 0.0), None);
         self.close_run();
         self.leave_owner(root);
+        self.run.scope = None;
         self.finish_compositor_record();
         if self.debug.repaint.is_some() {
             let prior: std::collections::HashMap<_, _> = previous
@@ -863,15 +859,16 @@ impl Tree {
             .repaint
             .as_mut()
             .map(|tracker| std::mem::take(&mut tracker.run_members));
-        let captured = std::mem::take(&mut self.run.commands);
         let first = self.run.first.take();
-        if captured.is_empty() {
+        if self.run.commands.is_empty() {
             return;
         }
         let Some(first) = first else {
             debug_assert!(false, "run with commands has a first node");
+            self.run.commands.clear();
             return;
         };
+        let mut captured = std::mem::take(&mut self.run.commands);
         let index = scope.segment;
         if let Some(slot) = self.run.scope.as_mut() {
             slot.segment = index + 1;
@@ -885,6 +882,8 @@ impl Tree {
             && matched.commands().as_ref() == captured.as_slice()
         {
             self.adopt_picture(Arc::clone(matched));
+            captured.clear();
+            self.run.commands = captured;
             if let (Some(tracker), Some(mut members)) = (self.debug.repaint.as_mut(), members) {
                 members.clear();
                 tracker.run_members = members;
@@ -911,11 +910,13 @@ impl Tree {
             }
         }
         self.picture_writes = self.picture_writes.saturating_add(captured.len());
+        let commands = captured.drain(..).collect();
+        self.run.commands = captured;
         let picture = Arc::new(crate::scene::Picture::new(
             picture_id,
             self.layer_epoch,
             scope.base,
-            Arc::from(captured),
+            commands,
         ));
         self.store_run(scope.owner, index, Arc::clone(&picture));
         self.adopt_picture(picture);
@@ -942,46 +943,41 @@ impl Tree {
         self.clear_repaint(owner);
     }
 
-    fn fill_children(&mut self, id: NodeId, abs: (f32, f32)) {
-        let mut commands = Vec::new();
+    fn record_children(&mut self, id: NodeId, abs: (f32, f32)) -> Vec<Command> {
+        let mut commands = std::mem::take(&mut self.run.commands);
+        let at = RecordAt {
+            parent: abs,
+            offset: (0.0, 0.0),
+            space: abs,
+            clip: None,
+            descend: true,
+        };
         let mut child = self.get(id).and_then(|node| node.first_child);
         while let Some(current) = child {
             let next = self.get(current).and_then(|node| node.next);
-            let _ = self.record_node(
-                current,
-                &mut commands,
-                RecordAt {
-                    parent: abs,
-                    offset: (0.0, 0.0),
-                    space: abs,
-                    clip: None,
-                    descend: true,
-                },
-            );
+            self.record_node(current, &mut commands, at);
             child = next;
         }
-        #[cfg(debug_assertions)]
-        {
-            let mut again = Vec::new();
-            let mut child = self.get(id).and_then(|node| node.first_child);
-            while let Some(current) = child {
-                let next = self.get(current).and_then(|node| node.next);
-                let _ = self.record_node(
-                    current,
-                    &mut again,
-                    RecordAt {
-                        parent: abs,
-                        offset: (0.0, 0.0),
-                        space: abs,
-                        clip: None,
-                        descend: true,
-                    },
-                );
-                child = next;
-            }
-            debug_assert_eq!(commands, again);
+        commands
+    }
+
+    fn remember_owner(
+        &mut self,
+        id: NodeId,
+        commands: OwnerCommands,
+        picture: usize,
+        layer: usize,
+    ) {
+        if self.layers.pictures.len() > picture {
+            self.retained_layers.owners.insert(
+                id,
+                RecordedOwner {
+                    commands,
+                    picture,
+                    layer: crate::scene::LayerId(crate::cast::u32_from_usize(layer)),
+                },
+            );
         }
-        self.store_picture(id, commands, abs);
     }
 
     fn emit_picture_owner(
@@ -1001,24 +997,24 @@ impl Tree {
         // Scroll clips in scene space and only translates by the scroll offset.
         // `local_xy` is relative to that scroll, so using it parks the row above
         // the clip by whatever chrome sits over the list.
-        self.push_layer(id, crate::scene::LayerKind::Offset { x: abs.0, y: abs.1 });
+        let offset_layer =
+            self.push_layer(id, crate::scene::LayerKind::Offset { x: abs.0, y: abs.1 });
         let picture_index = self.layers.pictures.len();
         let layer_index = self.layers.layers.len();
         if !self.picture_fresh(id, (0.0, 0.0)) {
-            self.fill_owner(id, abs);
+            self.fill_owner(id);
         } else if let Some(picture) = self.pictures.get(&id).cloned() {
             self.adopt_picture(picture);
         }
-        if self.layers.pictures.len() > picture_index {
-            self.retained_layers.owners.insert(
-                id,
-                RecordedOwner {
-                    picture: picture_index,
-                    layer: crate::scene::LayerId(crate::cast::u32_from_usize(layer_index)),
-                    origin: abs,
-                },
-            );
-        }
+        self.remember_owner(
+            id,
+            OwnerCommands::Local {
+                parent_abs,
+                offset_layer,
+            },
+            picture_index,
+            layer_index,
+        );
         let dx = abs.0 - ancestor_scroll.0;
         let dy = abs.1 - ancestor_scroll.1;
         self.blit(id, out, dx, dy, clip);
@@ -1026,25 +1022,24 @@ impl Tree {
     }
 
     /// Row-local commands. The caller's `Offset` layer places the picture.
-    fn fill_owner(&mut self, id: NodeId, abs: (f32, f32)) {
-        let commands = self.record_owner(id, abs);
+    fn fill_owner(&mut self, id: NodeId) {
+        let commands = self.record_owner(id);
         // The offset layer places these commands in the scene.
         self.store_picture(id, commands, (0.0, 0.0));
     }
 
-    fn record_owner(&mut self, id: NodeId, abs: (f32, f32)) -> Vec<Command> {
+    fn record_owner(&mut self, id: NodeId) -> Vec<Command> {
         let Some((x, y)) = self.get(id).map(|node| (node.x, node.y)) else {
             return Vec::new();
         };
-        let parent = (abs.0 - x, abs.1 - y);
-        let mut commands = Vec::new();
+        let mut commands = std::mem::take(&mut self.run.commands);
         let visits = self.record_node(
             id,
             &mut commands,
             RecordAt {
-                parent,
+                parent: (-x, -y),
                 offset: (0.0, 0.0),
-                space: abs,
+                space: (0.0, 0.0),
                 clip: None,
                 descend: true,
             },
@@ -1055,13 +1050,15 @@ impl Tree {
         commands
     }
 
-    fn store_picture(&mut self, id: NodeId, commands: Vec<Command>, origin: (f32, f32)) {
+    fn store_picture(&mut self, id: NodeId, mut commands: Vec<Command>, origin: (f32, f32)) {
         if let Some(previous) = self.pictures.get(&id)
             && previous.origin == origin
             && previous.commands().as_ref() == commands.as_slice()
         {
             self.adopt_picture(Arc::clone(previous));
             self.clear_repaint(id);
+            commands.clear();
+            self.run.commands = commands;
             return;
         }
         self.picture_writes = self.picture_writes.saturating_add(commands.len());
@@ -1076,8 +1073,9 @@ impl Tree {
             picture_id,
             self.layer_epoch,
             origin,
-            Arc::from(commands),
+            commands.drain(..).collect(),
         ));
+        self.run.commands = commands;
         self.pictures.insert(id, Arc::clone(&picture));
         self.adopt_picture(picture);
         self.clear_repaint(id);
@@ -1259,17 +1257,33 @@ pub(super) fn prepared_gradient(gradient: &crate::scene::Gradient) -> PreparedGr
                 stops,
             })
         }
-        crate::scene::Gradient::Radial { center, radius, .. } => {
+        crate::scene::Gradient::Radial {
+            center,
+            radii,
+            repeat,
+            ..
+        } => {
             if !center[0].is_finite()
                 || !center[1].is_finite()
-                || !radius.is_finite()
-                || *radius <= 0.0
+                || !radii[0].is_finite()
+                || !radii[1].is_finite()
+                || radii[0] < 0.0
+                || radii[1] < 0.0
+                || repeat.is_some_and(|[first, period]| {
+                    !first.is_finite() || !period.is_finite() || period <= 0.0
+                })
             {
                 return PreparedGradient::Drop;
             }
+            if radii[0] == 0.0 || radii[1] == 0.0 {
+                return PreparedGradient::Solid(
+                    stops.last().map(|stop| stop.color).unwrap_or([0, 0, 0, 0]),
+                );
+            }
             PreparedGradient::Paint(crate::scene::Gradient::Radial {
                 center: *center,
-                radius: *radius,
+                radii: *radii,
+                repeat: *repeat,
                 stops,
             })
         }

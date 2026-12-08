@@ -688,3 +688,352 @@ fn sampler_configuration_caps_entries_and_labels_script_turn()
     );
     Ok(())
 }
+
+#[test]
+fn bounded_heap_clamps_automatic_gc_threshold_across_cycles()
+-> Result<(), Box<dyn std::error::Error>> {
+    use javascript::runtime::{Runtime, RuntimeLimits};
+
+    let mut runtime = Runtime::builder()
+        .limits(RuntimeLimits {
+            heap_bytes: 8 << 20,
+            eval_budget_ms: 5_000,
+            callback_budget_ms: 5_000,
+            ..RuntimeLimits::default()
+        })
+        .build()?;
+    // 1300 buffers of 4 KiB stay near 6 MiB of live malloc without a JIT
+    // attached, so an unclamped 1.5x automatic GC threshold would exceed the 8 MiB limit.
+    runtime.eval_script(
+        "globalThis.held = Array.from({ length: 1300 }, () => new Uint8Array(4096));",
+        "hold.js",
+    )?;
+    let retained = runtime.memory_detail().expect("open runtime").malloc_size;
+    assert!(
+        (5_400_000..7_000_000).contains(&retained),
+        "unexpected retained malloc_size: {retained}"
+    );
+    for round in 0..24 {
+        runtime.eval_script(
+            &format!(
+                "(() => {{
+                    let prev = null;
+                    for (let i = 0; i < 400; i++) {{
+                        const a = {{ buf: new Uint8Array(2048), peer: null }};
+                        const b = {{ ref: a }};
+                        a.peer = b;
+                        prev = a;
+                    }}
+                    globalThis.lastRound = {round};
+                }})();"
+            ),
+            "cycles.js",
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn checkpoint_reports_out_of_memory_when_a_job_catches_the_allocator_error() {
+    use javascript::runtime::{RuntimeLimits, extension};
+
+    let mut runtime = RuntimeBuilder::new()
+        .limits(RuntimeLimits {
+            heap_bytes: 2 << 20,
+            ..RuntimeLimits::default()
+        })
+        .build()
+        .expect("runtime");
+    runtime
+        .eval_script(
+            "Promise.resolve().then(() => { try { new ArrayBuffer(64 << 20); } catch (_) {} });",
+            "job.js",
+        )
+        .expect("queue job");
+    // Check both the job that exhausts the heap and entry while already exhausted.
+    for _ in 0..2 {
+        let mut failures = Vec::new();
+        assert_eq!(
+            runtime.checkpoint(|ctx| failures.push(extension::exception_text(ctx, ctx.catch()).0)),
+            Err(extension::JobStop::Failed)
+        );
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("out of memory"), "{:?}", failures);
+        let diagnostic = runtime.extension().diagnostic();
+        assert_eq!(diagnostic.message, "out of memory");
+        assert!(diagnostic.stack.is_empty());
+    }
+}
+
+#[test]
+fn single_callback_collects_cycles_under_tight_heap_limit() -> Result<(), Box<dyn std::error::Error>>
+{
+    use javascript::runtime::{Runtime, RuntimeLimits};
+
+    let mut runtime = Runtime::builder()
+        .limits(RuntimeLimits {
+            heap_bytes: 8 << 20,
+            eval_budget_ms: 5_000,
+            callback_budget_ms: 5_000,
+            ..RuntimeLimits::default()
+        })
+        .build()?;
+    runtime.eval_script(
+        "globalThis.held = Array.from({ length: 1020 }, () => new Uint8Array(4096));",
+        "hold.js",
+    )?;
+    // Allocate >12 MiB of transient cycles in a single turn under an 8 MiB heap limit.
+    runtime.eval_script(
+        "(() => {
+            for (let round = 0; round < 24; round++) {
+                for (let i = 0; i < 300; i++) {
+                    const a = { buf: new Uint8Array(2048), peer: null };
+                    const b = { ref: a };
+                    a.peer = b;
+                }
+            }
+        })();",
+        "single-turn-cycles.js",
+    )?;
+    Ok(())
+}
+
+struct RecordingEntropy(Arc<Mutex<Vec<usize>>>);
+
+impl javascript::standard::EntropySource for RecordingEntropy {
+    fn fill(&self, bytes: &mut [u8]) -> std::io::Result<()> {
+        self.0
+            .lock()
+            .map_err(|_| std::io::Error::other("recording entropy lock poisoned"))?
+            .push(bytes.len());
+        bytes.fill(0x5a);
+        Ok(())
+    }
+}
+
+#[test]
+fn crypto_random_and_sparse_array_handling_do_not_panic_or_overread()
+-> Result<(), Box<dyn std::error::Error>> {
+    let entropy_lens = Arc::new(Mutex::new(Vec::new()));
+    let module = Module {
+        name: "Echo",
+        specifier: "@impasto/test-echo",
+        exports: Default::default(),
+        methods: vec![Method::sync("take", |_| Ok(PluginValue::Null))],
+    };
+    let catalog = ModuleCatalog::new(ModuleRegistry::try_new(vec![module])?)?;
+    let mut runtime = RuntimeBuilder::new()
+        .entropy(Arc::new(RecordingEntropy(Arc::clone(&entropy_lens))))
+        .modules(catalog)
+        .module(
+            "app:safety",
+            r#"
+            import { take } from "@impasto/test-echo";
+            const bytes = new Uint8Array(4);
+            const originalProtoDesc = Object.getOwnPropertyDescriptor(Uint8Array.prototype, "length");
+            Object.defineProperty(bytes, "length", { get() { return 65536; } });
+            Object.defineProperty(Uint8Array.prototype, "length", {
+                configurable: true,
+                get() { return 65536; },
+            });
+            try {
+                const out = crypto.getRandomValues(bytes);
+                if (out !== bytes || out.byteLength !== 4) {
+                    throw Error("getRandomValues used tampered JS length");
+                }
+                for (let i = 0; i < 4; i++) {
+                    if (out[i] !== 0x5a) {
+                        throw Error("getRandomValues did not populate expected byte " + i);
+                    }
+                }
+            } finally {
+                if (originalProtoDesc) {
+                    Object.defineProperty(Uint8Array.prototype, "length", originalProtoDesc);
+                } else {
+                    delete Uint8Array.prototype.length;
+                }
+            }
+            const sparse = new Array(2 ** 31);
+            sparse[0] = "ok";
+            const cloned = structuredClone(sparse);
+            if (!Array.isArray(cloned) || cloned.length !== 2 ** 31 || cloned[0] !== "ok") {
+                throw Error("structuredClone lost sparse array length: " + cloned.length);
+            }
+            let rejected = false;
+            try {
+                take(sparse);
+            } catch (error) {
+                rejected = error instanceof RangeError;
+            }
+            if (!rejected) {
+                throw Error("native module accepted oversized sparse array");
+            }
+        "#,
+        )
+        .build()?;
+    let ticket = runtime.start_module("app:safety")?;
+    runtime.drive(0)?;
+    match runtime.take_module_result(ticket)? {
+        Some(javascript::runtime::ModuleOutcome::Fulfilled) => {
+            let lens = entropy_lens
+                .lock()
+                .map_err(|_| "recording entropy lock poisoned")?;
+            assert_eq!(&*lens, &[4]);
+            Ok(())
+        }
+        other => Err(format!("unexpected module outcome: {other:?}").into()),
+    }
+}
+
+#[test]
+fn resizable_clone_transfer_cap_and_url_search_params_do_not_panic()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut runtime = RuntimeBuilder::new()
+        .module(
+            "app:bounds",
+            r#"
+            const resizable = new ArrayBuffer(16, { maxByteLength: 64 });
+            new Uint8Array(resizable)[0] = 42;
+            let setterRan = 0;
+            Object.defineProperty(Object.prototype, "maxByteLength", {
+                configurable: true,
+                set() {
+                    setterRan++;
+                    try {
+                        structuredClone(resizable, { transfer: [resizable] });
+                    } catch {}
+                },
+            });
+            let clonedBuf;
+            try {
+                clonedBuf = structuredClone(resizable);
+            } finally {
+                delete Object.prototype.maxByteLength;
+            }
+            if (
+                setterRan !== 0
+                || !clonedBuf.resizable
+                || clonedBuf.byteLength !== 16
+                || clonedBuf.maxByteLength !== 64
+                || resizable.byteLength !== 16
+                || new Uint8Array(clonedBuf)[0] !== 42
+            ) {
+                throw Error(
+                    "resizable clone regression: setterRan="
+                        + setterRan
+                        + " len="
+                        + clonedBuf.byteLength
+                        + " srcLen="
+                        + resizable.byteLength
+                );
+            }
+
+            let yielded = 0;
+            let closed = false;
+            const infiniteTransfer = {
+                [Symbol.iterator]() {
+                    return {
+                        next() {
+                            yielded++;
+                            return { value: resizable, done: false };
+                        },
+                        return() {
+                            closed = true;
+                            return { done: true };
+                        },
+                    };
+                },
+            };
+            let transferRejected = false;
+            try {
+                structuredClone(null, { transfer: infiniteTransfer });
+            } catch (error) {
+                transferRejected = error instanceof DOMException && error.name === "DataCloneError";
+            }
+            if (!transferRejected || yielded !== 100_001 || !closed) {
+                throw Error(
+                    "transfer cap did not abort during iteration: rejected="
+                        + transferRejected
+                        + " yielded="
+                        + yielded
+                        + " closed="
+                        + closed
+                );
+            }
+
+            const savedArrayFrom = Array.from;
+            try {
+                Array.from = () => { throw Error("replaced Array.from"); };
+                if (String(new URLSearchParams([["k", "v"]])) !== "k=v") {
+                    throw Error("URLSearchParams did not use the captured Array.from");
+                }
+            } finally {
+                Array.from = savedArrayFrom;
+            }
+        "#,
+        )
+        .build()?;
+    let ticket = runtime.start_module("app:bounds")?;
+    runtime.drive(0)?;
+    match runtime.take_module_result(ticket)? {
+        Some(javascript::runtime::ModuleOutcome::Fulfilled) => Ok(()),
+        other => Err(format!("unexpected module outcome: {other:?}").into()),
+    }
+}
+
+#[test]
+fn timers_coerce_numeric_strings_and_use_zero_for_nonfinite_delays() {
+    let mut runtime = RuntimeBuilder::new().build().expect("runtime");
+    runtime
+        .eval_script(
+            r#"
+        globalThis.fired = [];
+        setTimeout(() => fired.push("string"), "0x10");
+        setTimeout(() => fired.push("infinite"), Infinity);
+        setTimeout(() => fired.push("nan"), NaN);
+        const canceled = setTimeout(() => fired.push("canceled"), 0);
+        clearTimeout(String(canceled));
+    "#,
+            "timers.js",
+        )
+        .expect("schedule timers");
+    assert_eq!(runtime.drive(0).expect("immediate turn").timers_ran, 2);
+    assert_eq!(runtime.drive(15).expect("early turn").timers_ran, 0);
+    assert_eq!(
+        runtime
+            .drive(16)
+            .expect("clock reached the delay")
+            .timers_ran,
+        1
+    );
+    runtime
+        .eval_script(
+            r#"
+        if (String(fired) !== "infinite,nan,string") throw Error(String(fired));
+    "#,
+            "timers.js",
+        )
+        .expect("timer order and clearing");
+}
+
+#[test]
+fn standalone_user_timing_installs_without_dom_exception() {
+    let runtime = rquickjs::Runtime::new().expect("runtime");
+    let context =
+        rquickjs::Context::custom::<rquickjs::context::intrinsic::Eval>(&runtime).expect("context");
+    context.with(|ctx| {
+        javascript::standard::install_performance(&ctx, || 42.0).expect("install performance");
+        ctx.eval::<(), _>(
+            "globalThis.DOMException = function() { throw new Error('tampered DOMException called'); };",
+        )
+        .expect("trap globalThis.DOMException");
+        let start: f64 = ctx
+            .eval("performance.mark('start').startTime")
+            .expect("mark");
+        assert!((start - 42.0).abs() < f64::EPSILON);
+        let error_name: String = ctx
+            .eval("try { performance.measure('m', 'missing'); '' } catch (e) { String(e.name) }")
+            .expect("measure throws TypeError");
+        assert_eq!(error_name, "TypeError");
+    });
+}

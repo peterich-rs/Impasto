@@ -11,8 +11,6 @@ use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(not(target_os = "ios"))]
 use std::thread;
-#[cfg(not(target_os = "ios"))]
-use std::time::Duration;
 
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -397,15 +395,6 @@ impl LogSink for XlogSink {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
-    }
-}
-
-#[cfg(not(target_os = "ios"))]
-impl Drop for XlogSink {
-    fn drop(&mut self) {
-        // Dropping `tx` closes the queue. The worker exits after the remaining lines.
-        // Detach: the render thread must not join or flush.
-        let _ = Duration::from_millis(0);
     }
 }
 

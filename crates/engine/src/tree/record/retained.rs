@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use super::{Node, NodeId, PaintFlags, Tree, rect_paint};
 
 impl Tree {
@@ -11,6 +13,19 @@ impl Tree {
     }
 
     pub(in crate::tree) fn invalidate_layer_delta(&mut self) {
+        // queue_text_measure enqueues the text before invalidating layout. Its
+        // probe can reuse the previous boxes. A dirtied boundary invalidates
+        // again after draining changed_text, forcing a full record.
+        if !self.retained_layers.invalid
+            && self.retained_layers.text_layout == TextLayout::None
+            && self.needs_layout()
+            && self.pending_layout_cause == super::super::layout::LayoutCause::Text
+            && let [text] = self.changed_text.as_slice()
+            && self.list_cell_ancestor(*text).is_none()
+        {
+            self.retained_layers.text_layout = TextLayout::AwaitingPicture;
+            return;
+        }
         self.retained_layers.invalidate();
     }
 
@@ -47,14 +62,21 @@ impl Tree {
                 return false;
             }
             let slot = rect_slot(node, bounds);
-            if node.paint_flags.contains(PaintFlags::CLIP)
-                && (previous.radius != slot.radius || previous.corners != slot.corners)
-            {
-                let Some((clip, shape)) = self.clip_slot(id) else {
+            if previous.radius != slot.radius || previous.corners != slot.corners {
+                if node
+                    .paint
+                    .as_deref()
+                    .is_some_and(|paint| paint.outline_width > 0.0)
+                {
                     return false;
-                };
-                if !self.queue_layer_patch(clip, shape) {
-                    return false;
+                }
+                if node.paint_flags.contains(PaintFlags::CLIP) {
+                    let Some((clip, shape)) = self.clip_slot(id) else {
+                        return false;
+                    };
+                    if !self.queue_layer_patch(clip, shape) {
+                        return false;
+                    }
                 }
             }
             return self.queue_layer_patch(layer, crate::scene::LayerKind::Paint(slot));
@@ -146,8 +168,16 @@ impl Tree {
     }
 
     pub(in crate::tree) fn queue_picture_patch(&mut self, owner: NodeId) -> bool {
-        if !self.can_patch_scene() || !self.retained_layers.owners.contains_key(&owner) {
+        if !self.can_patch_retained_values()
+            || !self.scroll_bindings.is_empty()
+            || (self.needs_layout()
+                && self.retained_layers.text_layout != TextLayout::AwaitingPicture)
+            || !self.retained_layers.owners.contains_key(&owner)
+        {
             return false;
+        }
+        if self.retained_layers.text_layout == TextLayout::AwaitingPicture {
+            self.retained_layers.text_layout = TextLayout::PictureQueued;
         }
         self.retained_layers.picture_patches.insert(owner);
         self.layer_epoch = self.layer_epoch.wrapping_add(1);
@@ -155,11 +185,80 @@ impl Tree {
         true
     }
 
+    pub(in crate::tree) fn queue_list_cell_picture_patch(&mut self, cell: NodeId) -> bool {
+        self.is_picture_owner(cell) && self.subtree_flat(cell) && self.queue_picture_patch(cell)
+    }
+
+    pub(in crate::tree) fn queue_list_cell_origin_patch(
+        &mut self,
+        cell: NodeId,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        if !self.can_patch_scene() {
+            return false;
+        }
+        let Some(OwnerCommands::Local {
+            parent_abs,
+            offset_layer,
+        }) = self
+            .retained_layers
+            .owners
+            .get(&cell)
+            .map(|owner| owner.commands)
+        else {
+            return false;
+        };
+        self.queue_layer_value(
+            offset_layer,
+            crate::scene::LayerKind::Offset {
+                x: parent_abs.0 + x,
+                y: parent_abs.1 + y,
+            },
+        );
+        true
+    }
+
+    pub(in crate::tree) fn queue_scroll_patch(&mut self, id: NodeId) -> bool {
+        if !self.can_patch_retained_geometry()
+            || self.pictures.contains_key(&id)
+            || self.has_scroll_bindings_for(id)
+        {
+            return false;
+        }
+        let Some(&layer) = self.retained_layers.scrolls.get(&id) else {
+            return false;
+        };
+        let Some(node) = self.get(id) else {
+            return false;
+        };
+        let (x, y) = node.scroll_paint();
+        self.queue_layer_value(layer, crate::scene::LayerKind::Offset { x: -x, y: -y });
+        true
+    }
+
+    fn has_scroll_bindings_for(&self, id: NodeId) -> bool {
+        self.scroll_bindings.contains_key(&id)
+            || self
+                .scroll_bindings
+                .values()
+                .any(|rules| rules.values().any(|rule| rule.source.on_node(id)))
+    }
+
     fn can_patch_scene(&self) -> bool {
+        self.can_patch_retained_geometry() && self.scroll_bindings.is_empty()
+    }
+
+    fn can_patch_retained_geometry(&self) -> bool {
+        !self.needs_layout()
+            && self.retained_layers.text_layout != TextLayout::AwaitingPicture
+            && self.can_patch_retained_values()
+    }
+
+    fn can_patch_retained_values(&self) -> bool {
         !self.retained_layers.invalid
-            && !self.needs_layout()
             && self.motions.is_empty()
-            && self.scroll_bindings.is_empty()
+            && self.layers.tracks.is_empty()
             && self.platform_views.is_empty()
     }
 
@@ -171,14 +270,18 @@ impl Tree {
         if !self.can_patch_scene() {
             return false;
         }
-        self.retained_layers.pending.insert(layer, value);
-        self.layer_epoch = self.layer_epoch.wrapping_add(1);
-        self.needs_paint = true;
+        self.queue_layer_value(layer, value);
         true
     }
 
+    fn queue_layer_value(&mut self, layer: crate::scene::LayerId, value: crate::scene::LayerKind) {
+        self.retained_layers.pending.insert(layer, value);
+        self.layer_epoch = self.layer_epoch.wrapping_add(1);
+        self.needs_paint = true;
+    }
+
     pub(super) fn apply_layer_patches(&mut self) -> bool {
-        if self.retained_layers.invalid
+        if !self.can_patch_retained_geometry()
             || (self.retained_layers.pending.is_empty()
                 && self.retained_layers.picture_patches.is_empty())
         {
@@ -186,29 +289,64 @@ impl Tree {
         }
         self.picture_writes = 0;
         self.layer_record_visits = 0;
+        self.retained_layers.text_layout = TextLayout::None;
         let mut updated = Vec::new();
         let mut changed_layers = Vec::with_capacity(
             self.retained_layers.pending.len() + self.retained_layers.picture_patches.len(),
         );
         let mut owners = std::mem::take(&mut self.retained_layers.picture_patches);
-        for node in owners.drain() {
+        let mut replacements = Vec::new();
+        for &node in &owners {
             let owner = self.retained_layers.owners[&node];
-            let commands = self.record_owner(node, owner.origin);
-            self.clear_repaint(node);
+            let mut commands = match owner.commands {
+                OwnerCommands::Local { .. } => self.record_owner(node),
+                OwnerCommands::Run { origin, segment } => {
+                    self.run.scope = Some(super::RunScope {
+                        owner: node,
+                        base: origin,
+                        mirror: origin,
+                        segment,
+                    });
+                    self.emit_children(node, &mut super::FlatList(None), origin, (0.0, 0.0), None);
+                    self.run.scope = None;
+                    if let Some(tracker) = self.debug.repaint.as_mut() {
+                        tracker.run_members.clear();
+                    }
+                    let first = self
+                        .run
+                        .first
+                        .take()
+                        .map(crate::tree::picture_id::self_picture_id);
+                    if first != Some(self.layers.pictures[owner.picture].id) {
+                        self.run.commands.clear();
+                        self.retained_layers.picture_patches = owners;
+                        return false;
+                    }
+                    std::mem::take(&mut self.run.commands)
+                }
+            };
             let prior = &self.layers.pictures[owner.picture];
-            if prior.commands().as_ref() == commands.as_slice() {
-                continue;
+            if prior.commands().as_ref() != commands.as_slice() {
+                let picture = Arc::new(crate::scene::Picture::new(
+                    prior.id,
+                    self.layer_epoch,
+                    prior.origin,
+                    commands.drain(..).collect(),
+                ));
+                replacements.push((node, owner, picture));
             }
-            self.picture_writes = self.picture_writes.saturating_add(commands.len());
-            let picture = Arc::new(crate::scene::Picture::new(
-                prior.id,
-                self.layer_epoch,
-                prior.origin,
-                Arc::from(commands),
-            ));
+            commands.clear();
+            self.run.commands = commands;
+        }
+        for node in owners.drain() {
+            self.clear_repaint(node);
+        }
+        self.retained_layers.picture_patches = owners;
+        for (node, owner, picture) in replacements {
+            self.picture_writes = self.picture_writes.saturating_add(picture.commands().len());
             updated.push(crate::scene::PictureUpdate {
                 index: owner.picture,
-                id: prior.id,
+                id: picture.id,
             });
             self.commit_picture_repaint(
                 node,
@@ -217,10 +355,16 @@ impl Tree {
                 picture.commands().len(),
             );
             self.layers.pictures[owner.picture] = Arc::clone(&picture);
-            self.pictures.insert(node, picture);
+            match owner.commands {
+                OwnerCommands::Local { .. } => {
+                    self.pictures.insert(node, picture);
+                }
+                OwnerCommands::Run { segment, .. } => {
+                    self.runs.entry(node).or_default()[segment] = picture;
+                }
+            }
             changed_layers.push(owner.layer);
         }
-        self.retained_layers.picture_patches = owners;
         let mut pending = std::mem::take(&mut self.retained_layers.pending);
         for (id, kind) in pending.drain() {
             let layer = &mut self.layers.layers[id.0 as usize];
@@ -235,6 +379,7 @@ impl Tree {
         }
         self.retained_layers.pending = pending;
         changed_layers.sort_unstable_by_key(|layer| layer.0);
+        changed_layers.dedup();
         let changed: Arc<[_]> = changed_layers.into();
         self.retained_layers.delta = Some(crate::scene::SceneDelta {
             base_epoch: self.layers.epoch,
@@ -255,29 +400,52 @@ impl Tree {
 #[derive(Default)]
 pub(in crate::tree) struct RetainedLayers {
     pub(super) invalid: bool,
-    paint_nodes: std::collections::HashSet<NodeId>,
-    pub(super) paint: std::collections::HashMap<NodeId, crate::scene::LayerId>,
-    pub(super) transforms: std::collections::HashMap<NodeId, (crate::scene::LayerId, [f32; 4])>,
-    pub(super) opacity: std::collections::HashMap<NodeId, crate::scene::LayerId>,
-    pub(super) clips: std::collections::HashMap<NodeId, (crate::scene::LayerId, [f32; 4])>,
-    pending: std::collections::HashMap<crate::scene::LayerId, crate::scene::LayerKind>,
+    paint_nodes: FxHashSet<NodeId>,
+    pub(super) paint: FxHashMap<NodeId, crate::scene::LayerId>,
+    pub(super) transforms: FxHashMap<NodeId, (crate::scene::LayerId, [f32; 4])>,
+    pub(super) opacity: FxHashMap<NodeId, crate::scene::LayerId>,
+    pub(super) clips: FxHashMap<NodeId, (crate::scene::LayerId, [f32; 4])>,
+    pub(super) scrolls: FxHashMap<NodeId, crate::scene::LayerId>,
+    pending: FxHashMap<crate::scene::LayerId, crate::scene::LayerKind>,
     pub(super) delta: Option<crate::scene::SceneDelta>,
     pub(super) keys: Vec<LayerKey>,
     pub(super) spare: RecordedScene,
-    pub(super) owners: std::collections::HashMap<NodeId, RecordedOwner>,
-    picture_patches: std::collections::HashSet<NodeId>,
+    pub(super) owners: FxHashMap<NodeId, RecordedOwner>,
+    picture_patches: FxHashSet<NodeId>,
+    text_layout: TextLayout,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum TextLayout {
+    #[default]
+    None,
+    AwaitingPicture,
+    PictureQueued,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct RecordedOwner {
-    pub(super) origin: (f32, f32),
+    pub(super) commands: OwnerCommands,
     pub(super) picture: usize,
     pub(super) layer: crate::scene::LayerId,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum OwnerCommands {
+    Local {
+        parent_abs: (f32, f32),
+        offset_layer: crate::scene::LayerId,
+    },
+    Run {
+        origin: (f32, f32),
+        segment: usize,
+    },
 }
 
 impl RetainedLayers {
     fn invalidate(&mut self) {
         self.invalid = true;
+        self.text_layout = TextLayout::None;
         self.pending.clear();
         self.picture_patches.clear();
     }
@@ -288,6 +456,7 @@ impl RetainedLayers {
         self.transforms.clear();
         self.opacity.clear();
         self.clips.clear();
+        self.scrolls.clear();
         self.owners.clear();
         self.delta = None;
     }
@@ -314,23 +483,22 @@ impl RecordedScene {
         keys: &[LayerKey],
     ) -> Option<crate::scene::SceneDelta> {
         use crate::scene::{Layer, LayerId};
-        use std::collections::HashMap;
 
         if self.layers.is_empty() {
             return None;
         }
-        let mut previous = HashMap::with_capacity(self.keys.len());
+        let mut previous = FxHashMap::with_capacity_and_hasher(self.keys.len(), Default::default());
         for (index, &key) in self.keys.iter().enumerate() {
             if previous.insert(key, index).is_some() {
                 return None;
             }
         }
-        let previous_pictures: HashMap<_, _> = self
+        let previous_pictures: FxHashMap<_, _> = self
             .pictures
             .drain(..)
             .map(|picture| (picture.id, picture))
             .collect();
-        let changed_pictures: std::collections::HashSet<_> = next
+        let changed_pictures: FxHashSet<_> = next
             .pictures
             .iter()
             .filter(|picture| {
@@ -433,9 +601,111 @@ pub(super) fn rect_slot(node: &Node, bounds: [f32; 4]) -> crate::scene::PaintSlo
 
 #[cfg(test)]
 mod retained_tests {
-    use crate::scene::SceneChanges;
+    use crate::motion::ScrollAxis;
+    use crate::scene::{LayerTree, SceneChanges, ScrollCurve, ScrollSource, ScrollTargetProp};
     use crate::text::MonoShaper;
     use crate::tree::Tree;
+
+    impl Tree {
+        pub(in crate::tree) fn assert_full_scene_matches(&mut self) -> Result<(), crate::Error> {
+            let mut patched = self.layer_tree();
+            self.invalidate_layer_delta();
+            self.pictures.clear();
+            self.record_layers()?;
+            let mut fresh = self.layer_tree();
+            let ignore_epochs = |tree: &mut LayerTree| {
+                tree.epoch = 0;
+                for picture in &mut tree.pictures {
+                    std::sync::Arc::make_mut(picture).generation = 0;
+                }
+            };
+            ignore_epochs(&mut fresh);
+            ignore_epochs(&mut patched);
+            assert_eq!(patched, fresh);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn scroll_offset_only_moves_layers_and_refreshes_hidden_image_demand()
+    -> Result<(), crate::Error> {
+        let mut tree = Tree::new(MonoShaper::new());
+        let viewport = tree.scroll_with(ScrollAxis::Vertical)?;
+        tree.set_viewport(0.0, 0.0, 80.0, 40.0)?;
+        tree.set_size(viewport, 80.0, 40.0)?;
+        let content = tree.column(0.0)?;
+        let layer = tree.opacity(128)?;
+        let spacer = tree.sized(80.0, 100.0)?;
+        let image = tree.image("hidden.png", 12.0, 12.0)?;
+        tree.set_class_str(image, "opacity-0")?;
+        tree.add_child(viewport, content)?;
+        tree.add_child(content, layer)?;
+        tree.add_child(layer, spacer)?;
+        tree.add_child(content, image)?;
+        tree.layout()?;
+        tree.record_layers()?;
+        let before = tree.layer_tree();
+        assert!(before.hidden_image_demands.is_empty());
+
+        tree.set_scroll_offset(viewport, 0.0, 80.0)?;
+        tree.record_layers()?;
+        let delta = tree.take_scene_delta().expect("scroll layer delta");
+        assert_eq!(delta.changes, SceneChanges::LayerValues);
+        assert_eq!(delta.inserted_or_changed.len(), 1);
+        assert_eq!(delta.base_epoch, before.epoch);
+        assert_eq!(tree.layer_record_visits(), 0);
+        assert_eq!(
+            tree.layer_tree().hidden_image_demands[0].source.as_ref(),
+            "hidden.png"
+        );
+        tree.assert_full_scene_matches()
+    }
+
+    #[test]
+    fn scroll_with_cached_content_or_a_scroll_binding_rebuilds_scene() -> Result<(), crate::Error> {
+        let mut tree = Tree::new(MonoShaper::new());
+        let viewport = tree.scroll_with(ScrollAxis::Vertical)?;
+        tree.set_viewport(0.0, 0.0, 80.0, 40.0)?;
+        tree.set_size(viewport, 80.0, 40.0)?;
+        let content = tree.sized(80.0, 100.0)?;
+        tree.set_class_str(content, "bg-blue-500")?;
+        tree.add_child(viewport, content)?;
+        tree.layout()?;
+        tree.record_layers()?;
+        tree.set_scroll_offset(viewport, 0.0, 10.0)?;
+        tree.record_layers()?;
+        assert!(tree.layer_record_visits() > 0);
+        tree.assert_full_scene_matches()?;
+
+        tree.add_scroll_binding(
+            viewport,
+            ScrollSource::Y,
+            content,
+            ScrollTargetProp::TranslateY,
+            ScrollCurve::Linear {
+                factor: -0.5,
+                offset: 0.0,
+                maximum: None,
+            },
+        )?;
+        tree.record_layers()?;
+        let before = tree.layer_tree();
+        tree.set_scroll_offset(viewport, 0.0, 20.0)?;
+        tree.record_layers()?;
+        assert!(tree.layer_record_visits() > 0);
+        let after = tree.layer_tree();
+        assert!(
+            before
+                .layers
+                .iter()
+                .zip(&after.layers)
+                .any(|(before, after)| {
+                    matches!(after.kind, crate::scene::LayerKind::Transform { .. })
+                        && before.kind != after.kind
+                })
+        );
+        tree.assert_full_scene_matches()
+    }
 
     #[test]
     fn changed_picture_owner_records_only_its_own_commands() -> Result<(), crate::Error> {
@@ -477,5 +747,56 @@ mod retained_tests {
         let delta = tree.take_scene_delta().expect("topology delta");
         assert_eq!(delta.changes, SceneChanges::Topology);
         Ok(())
+    }
+
+    #[test]
+    fn same_size_text_replaces_only_its_standalone_picture() -> Result<(), crate::Error> {
+        let mut tree = Tree::new(MonoShaper::new());
+        tree.set_viewport(0.0, 0.0, 200.0, 80.0)?;
+        let root = tree.column(0.0)?;
+        let card = tree.decorated([10, 20, 30, 255], 4.0)?;
+        let title = tree.text("One", 14.0, [255; 4])?;
+        tree.add_child(card, title)?;
+        tree.add_child(root, card)?;
+        for _ in 0..20 {
+            let sibling = tree.text("Sibling", 14.0, [255; 4])?;
+            tree.add_child(root, sibling)?;
+        }
+        tree.layout()?;
+        tree.record_layers()?;
+        tree.set_color(card, [30, 20, 10, 255])?;
+        tree.record_layers()?;
+        let before = tree.layer_tree();
+        let title_bounds = tree.rect(title)?;
+
+        tree.set_text(title, "Two")?;
+        tree.layout()?;
+        tree.record_layers()?;
+        let Some(delta) = tree.take_scene_delta() else {
+            panic!("same-size text produced no scene change");
+        };
+        let SceneChanges::Pictures(pictures) = delta.changes else {
+            panic!("same-size text must replace its picture");
+        };
+        assert_eq!(pictures.len(), 1);
+        assert_eq!(delta.base_epoch, before.epoch);
+        assert_eq!(tree.layer_record_visits(), 1);
+        assert_eq!(tree.rect(title)?, title_bounds);
+        tree.assert_full_scene_matches()?;
+
+        tree.set_text(title, "Six")?;
+        let inserted = tree.sized(24.0, 24.0)?;
+        tree.add_child(root, inserted)?;
+        tree.layout()?;
+        tree.record_layers()?;
+        assert!(tree.layer_record_visits() > 1);
+        tree.assert_full_scene_matches()?;
+
+        tree.set_text(title, "Text that wraps onto the next line")?;
+        tree.layout()?;
+        tree.record_layers()?;
+        assert_ne!(tree.rect(title)?, title_bounds);
+        assert!(tree.layer_record_visits() > 1);
+        tree.assert_full_scene_matches()
     }
 }

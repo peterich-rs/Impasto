@@ -29,15 +29,15 @@ cd my-app
 
 Pass `--with-rust` to scaffold an application-local Rust crate under `rust/`, or add one later with `impasto init-rust`.
 
-Choose `--template blank` for one screen with the renderer, or `--template tabs` for the standard application package, navigation, and form example. In the tabs template, pass an `AppServices` adapter to connect incoming URLs, app activity, or route restoration. `createAppRouter` reads the restoration adapter while it creates the router. `AppRoot` subscribes on mount and releases those subscriptions on teardown.
+The starter imports `mount`, `View`, and `Text` from `impasto`. Edit `src/App.tsx` to change the first screen. Import `signal` for local state and update it with `state.set(value)` or `state.update(fn)`. Use the built-in JSX tags `<If when={…}>` and `<Each of={…}>` for conditional content and collections. Each row receives an item accessor and an index accessor.
 
 ### Project Layout
 
 | Path | Purpose |
 |---|---|
-| `app.toml` | Application manifest, target platforms, `[dependencies]`, `[theme]`, `[i18n]`, and platform config |
+| `app.toml` | Application manifest, target platforms, `[dependencies]`, and platform config |
 | `impasto.lock` | Locked Git revisions and dependency resolution edges |
-| `src/` | TypeScript and Solid 2.0 TSX source (`src/main.tsx`, or `src/main.<platform>.tsx` per target) |
+| `src/` | TypeScript and Impasto TSX source (`src/main.tsx`, or `src/main.<platform>.tsx` per target) |
 | `assets/` | Images, fonts (`.ttf`/`.otf`), SVGs, and WGSL shaders |
 | `rust/` | Optional application-local Rust crate exposing `@app/*` modules |
 | `android/` | Editable Android Studio Gradle project |
@@ -45,7 +45,7 @@ Choose `--template blank` for one screen with the renderer, or `--template tabs`
 | `.impasto/` | CLI-generated Cargo workspace, platform manifests, TypeScript declarations, Gradle/SwiftPM glue (gitignored) |
 | `build/` | Compiled bundles, bytecode, symbols, and platform artifacts (gitignored) |
 
-Keep `src/`, `assets/`, `rust/`, `app.toml`, `impasto.lock`, and the platform shells (`android/`, `ios/`, `macos/`) in version control. Ignore `.impasto/`, `build/`, and generated `.cargo/config.toml`.
+Keep `src/`, `assets/`, `rust/`, `app.toml`, and the platform shells (`android/`, `ios/`, `macos/`) in version control. Commit `impasto.lock` when dependency resolution creates it. Ignore `.impasto/`, `build/`, and generated `.cargo/config.toml`.
 
 ## Development Workflow
 
@@ -93,7 +93,7 @@ impasto analyze --all-targets --deny-warnings
 
 `impasto analyze` uses a pinned native TypeScript 7 compiler (downloaded and SHA-512 verified on first use, or specified via `--tsc` / `IMPASTO_TSC`).
 
-New blank and tabs projects enable `strict_dependencies = true`. Declare each directly imported Impasto package in `[dependencies]`, including imports in tests. To migrate an existing app, declare its current imports and enable the same setting.
+Declare each directly imported `@impasto/*` package in `[dependencies]`, including imports in tests. The native `impasto` module is built in. Sync generates its TypeScript declarations under `.impasto/types/impasto/`.
 
 ## Building Artifacts
 
@@ -183,7 +183,7 @@ test("increments on click and advances timers", async () => {
   await clock.advance(16);
 
   await screen.byText("Count: 1");
-  assert.ok(screen.rect(button).w > 0);
+  assert.ok(screen.rect(button)?.width);
 });
 ```
 

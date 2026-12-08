@@ -1,5 +1,4 @@
-import { createSignal } from "solid-js";
-
+import { signal } from "impasto";
 export type NavigationIntent =
   | { kind: "overview" }
   | { kind: "frame"; frameId?: string; range?: [string, string]; tab?: "breakdown" | "repaints" | "js" }
@@ -16,23 +15,31 @@ export const pages: readonly { id: Page; label: string }[] = [
   { id: "network", label: "Network" }, { id: "resources", label: "Resources" },
 ];
 
-export function navigation(apply: (intent: NavigationIntent) => void) {
-  let entries: NavigationIntent[] = [{ kind: "overview" }];
+export function parsePage(value: string | null | undefined): Page | undefined {
+  const normalized = value?.trim().toLowerCase();
+  if (!normalized) return undefined;
+  if (normalized === "frames") return "frame";
+  if (normalized === "views") return "view";
+  return pages.some(page => page.id === normalized) ? normalized as Page : undefined;
+}
+
+export function navigation(apply: (intent: NavigationIntent) => void, initial: NavigationIntent = { kind: "overview" }) {
+  let entries: NavigationIntent[] = [initial];
   let index = 0;
-  const [position, setPosition] = createSignal({ index, total: 1 });
+  const position = signal({ index, total: 1 });
   return {
     position,
     go(intent: NavigationIntent) {
       entries = [...entries.slice(0, index + 1), intent].slice(-64);
       index = entries.length - 1;
-      setPosition({ index, total: entries.length });
+      position.set({ index, total: entries.length });
       apply(intent);
     },
     step(delta: number) {
       const next = Math.max(0, Math.min(entries.length - 1, index + delta));
       if (next === index) return;
       index = next;
-      setPosition({ index, total: entries.length });
+      position.set({ index, total: entries.length });
       apply(entries[index]);
     },
   };

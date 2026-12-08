@@ -137,7 +137,8 @@ fn commands(index: usize, shaper: &mut ParleyShaper) -> Vec<Command> {
                 },
                 6 => Gradient::Radial {
                     center: [0.30, 0.60],
-                    radius: 0.7,
+                    radii: [0.7 * 84.0 / 124.0, 0.7],
+                    repeat: None,
                     stops: stops(),
                 },
                 _ => Gradient::Sweep {

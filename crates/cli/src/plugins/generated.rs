@@ -300,19 +300,19 @@ fn export_descriptors(
         command.env("CARGO_ENCODED_RUSTFLAGS", flags);
     }
     if verbose {
-        eprintln!("导出 {target} 插件声明: {command:?}");
+        eprintln!("Export {target} plugin declarations: {command:?}");
     }
     let output = command
         .env_remove("IMPASTO_NATIVE_EXPORTS")
         .output()
-        .context("启动 Rust 插件描述导出器")?;
+        .context("Start the Rust plugin declaration exporter")?;
     if !output.status.success() {
         bail!(
-            "导出 {target} 插件声明失败\n{}",
+            "Exporting {target} plugin declarations failed\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    serde_json::from_slice(&output.stdout).context("解析原生模块描述")
+    serde_json::from_slice(&output.stdout).context("Parse native module descriptions")
 }
 
 fn validate_descriptors(
@@ -324,10 +324,13 @@ fn validate_descriptors(
     for module in modules {
         validate_specifier(&module.specifier)?;
         if !used.insert(&module.specifier) {
-            bail!("插件声明与其他模块冲突: {}", module.specifier);
+            bail!(
+                "Plugin declarations conflict with another module: {}",
+                module.specifier
+            );
         }
         if !names.insert(&module.name) {
-            bail!("重复的原生模块名称 {}", module.name);
+            bail!("Duplicate native module name {}", module.name);
         }
         module.export_abi = std::mem::take(&mut module.export_signatures)
             .into_iter()
@@ -357,7 +360,7 @@ fn intl_locales(app: &App) -> Result<Vec<String>> {
                     locales.insert(
                         path.file_stem()
                             .and_then(|name| name.to_str())
-                            .context("语种名称需要 UTF-8")?
+                            .context("Locale names must be UTF-8")?
                             .to_owned(),
                     );
                 }
@@ -374,7 +377,7 @@ fn write_blob(path: &Path, blob: &[u8]) -> Result<()> {
         return Ok(());
     }
     let mut temporary =
-        tempfile::NamedTempFile::new_in(path.parent().context("缺少 ICU 数据目录")?)?;
+        tempfile::NamedTempFile::new_in(path.parent().context("Missing ICU data directory")?)?;
     temporary.write_all(blob)?;
     temporary.persist(path)?;
     Ok(())
@@ -454,7 +457,7 @@ fn write_entry(
         "macos" => "[lib]\nname = \"impasto_app\"\ncrate-type = [\"staticlib\"]",
         "ios" => "[lib]\nname = \"impasto_app\"\ncrate-type = [\"staticlib\"]",
         "android" => "[lib]\nname = \"impasto\"\ncrate-type = [\"cdylib\"]",
-        _ => bail!("未知原生入口 {target}"),
+        _ => bail!("Unknown native entry for {target}"),
     };
     let config = format!(
         "[package]\nname = {package:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n{product}\n\n[dependencies]\nhost = {{ package = \"embedder-{target}\", path = {host}, default-features = false{extra} }}\nplugins = {{ package = {registry_name:?}, path = {registry} }}\n"
@@ -495,7 +498,7 @@ pub unsafe extern "C" fn impasto_macos_run_host(callbacks: *const host::Callback
             ),
         ),
         "android" => ("lib.rs", android_entry(&install)?),
-        _ => bail!("未知原生入口 {target}"),
+        _ => bail!("Unknown native entry for {target}"),
     };
     write(&entry.join("src").join(file), &source)
 }

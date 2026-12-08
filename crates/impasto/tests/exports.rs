@@ -253,3 +253,90 @@ fn event_payload_has_the_bound_schema_even_with_output_field_names() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+fn event_fields_use_variant_naming_and_explicit_renames() -> Result<(), String> {
+    use impasto::ImpastoEvents;
+
+    #[derive(ImpastoEvents)]
+    #[impasto(rename_all = "kebab-case")]
+    enum Events {
+        #[impasto(rename_all = "snake_case")]
+        NewData {
+            first_name: String,
+            #[impasto(rename = "data-id")]
+            data_id: u32,
+        },
+    }
+
+    let event = Events::NewData {
+        first_name: "Ada".into(),
+        data_id: 42,
+    };
+    let (name, value) = event.into_event()?;
+    assert_eq!(name, "new-data");
+    let impasto::abi::PluginValue::Map(fields) = value else {
+        return Err("expected a payload map".into());
+    };
+    assert_eq!(
+        fields
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect::<Vec<_>>(),
+        ["first_name", "data-id"]
+    );
+    let declaration = &Events::declarations()[0];
+    assert_eq!(declaration.name, name);
+    assert!(declaration.payload.contains("first_name: string"));
+    assert!(declaration.payload.contains("\"data-id\": number"));
+    Ok(())
+}
+
+#[test]
+fn typescript_definitions_distinguish_types_with_the_same_rust_name() {
+    let mut types = impasto::TsTypes::default();
+    let first_name = {
+        struct Payload;
+        types.define::<Payload>("Payload", |_| "export interface Payload {}".into());
+        types.define::<Payload>("Payload", |_| panic!("duplicate definition was rebuilt"));
+        std::any::type_name::<Payload>()
+    };
+    {
+        struct Payload;
+        assert_eq!(first_name, std::any::type_name::<Payload>());
+        types.define::<Payload>("Payload", |_| "export interface Payload {}".into());
+    }
+    assert!(types.render().is_err());
+}
+
+#[test]
+fn sdk_handles_and_payloads_implement_debug() {
+    use impasto::image::{ImageOutput, ImageRegistry, ImageRequest};
+    use impasto::os::{NativeChannel, NativeEventChannel, NativePlugin};
+
+    fn debug<T: std::fmt::Debug>() {}
+    debug::<impasto::AppPaths>();
+    debug::<impasto::PluginContext>();
+    debug::<impasto::EventEmitter<Changes>>();
+    debug::<impasto::Subscription>();
+    debug::<impasto::Runtime>();
+    debug::<impasto::Task<Order>>();
+    debug::<impasto::ExternalFrame>();
+    debug::<impasto::ExternalTexture>();
+    debug::<impasto::ExternalTextureRegistry>();
+    debug::<ImageOutput>();
+    debug::<ImageRegistry>();
+    debug::<ImageRequest>();
+    debug::<NativeChannel>();
+    debug::<NativeEventChannel>();
+    debug::<NativePlugin>();
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    {
+        debug::<impasto::MetalTexture>();
+        debug::<impasto::MetalNv12Chroma>();
+    }
+    assert_eq!(
+        impasto::TextureError::InvalidFrame.to_string(),
+        "invalid texture frame or geometry"
+    );
+}

@@ -40,7 +40,10 @@ pub(crate) fn configure(
             _ => Path::new(&name_key[..2]).join(&name_key[2..4]),
         };
         let file = index.join(dir).join(name_key);
-        fs::create_dir_all(file.parent().context("索引文件缺少目录")?)?;
+        fs::create_dir_all(
+            file.parent()
+                .context("The index file has no parent directory")?,
+        )?;
         write(&file, &(entry(path, framework, &url)?.to_string() + "\n"))?;
         entries.insert(file);
 
@@ -73,7 +76,7 @@ pub(crate) fn configure(
             ],
         )?;
     } else if !status.success() {
-        bail!("检查本地 Cargo 索引失败 ({status})");
+        bail!("Checking the local Cargo index failed ({status})");
     }
 
     let registry = format!("[registries.impasto]\nindex = {url:?}\n");
@@ -102,7 +105,7 @@ pub(crate) fn configure(
 fn file_url(path: &Path) -> Result<String> {
     Url::from_file_path(path)
         .map(|url| url.to_string())
-        .map_err(|()| anyhow::anyhow!("无法转换本地索引路径 {}", path.display()))
+        .map_err(|()| anyhow::anyhow!("Could not convert local index path {}", path.display()))
 }
 
 fn remove_stale(dir: &Path, entries: &BTreeSet<PathBuf>) -> Result<()> {
@@ -133,10 +136,10 @@ fn git(index: &Path, args: &[&str]) -> Result<()> {
     let output = git_command(index)
         .args(args)
         .output()
-        .context("启动 git 以生成 Cargo 索引")?;
+        .context("Start git to generate the Cargo index")?;
     if !output.status.success() {
         bail!(
-            "生成本地 Cargo 索引失败 {}",
+            "Generating the local Cargo index failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -145,28 +148,62 @@ fn git(index: &Path, args: &[&str]) -> Result<()> {
 
 fn manifest(path: &Path) -> Result<Table> {
     let path = path.join("Cargo.toml");
-    toml::from_str(&fs::read_to_string(&path)?).with_context(|| format!("解析 {}", path.display()))
+    toml::from_str(&fs::read_to_string(&path)?).with_context(|| format!("Parse {}", path.display()))
+}
+
+fn enclosing_workspace(path: &Path) -> Result<Option<Table>> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    for dir in abs.ancestors().skip(1) {
+        if dir.join("Cargo.toml").is_file() {
+            let table = manifest(dir)?;
+            if table.contains_key("workspace") {
+                return Ok(Some(table));
+            }
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn package_version(path: &Path) -> Result<String> {
     let config = manifest(path)?;
-    Ok(config
-        .get("package")
-        .and_then(|pkg| pkg.get("version"))
-        .and_then(toml::Value::as_str)
-        .with_context(|| format!("{} 缺少 Cargo 包版本", path.display()))?
-        .to_owned())
+    let version = config.get("package").and_then(|pkg| pkg.get("version"));
+    if let Some(version) = version.and_then(toml::Value::as_str) {
+        return Ok(version.to_owned());
+    }
+    if version
+        .and_then(|item| item.get("workspace"))
+        .and_then(toml::Value::as_bool)
+        .is_some_and(|inherited| inherited)
+        && let Some(workspace) = enclosing_workspace(path)?
+        && let Some(version) = workspace
+            .get("workspace")
+            .and_then(|table| table.get("package"))
+            .and_then(|pkg| pkg.get("version"))
+            .and_then(toml::Value::as_str)
+    {
+        return Ok(version.to_owned());
+    }
+    bail!("{} is missing a Cargo package version", path.display())
 }
 
 fn entry(path: &Path, framework: &Path, index: &str) -> Result<Value> {
     let config = manifest(path)?;
-    let package = config.get("package").context("缺少 Cargo package 表")?;
+    let package = config
+        .get("package")
+        .context("Missing Cargo package table")?;
     let name = package
         .get("name")
         .and_then(toml::Value::as_str)
-        .context("缺少 Cargo 包名")?;
+        .context("Missing Cargo package name")?;
     let version = package_version(path)?;
-    let workspace = manifest(framework)?;
+    let workspace = match enclosing_workspace(path)? {
+        Some(workspace) => workspace,
+        None => manifest(framework)?,
+    };
     let inherited = workspace
         .get("workspace")
         .and_then(|table| table.get("dependencies"))
@@ -202,6 +239,9 @@ fn entry(path: &Path, framework: &Path, index: &str) -> Result<Value> {
                     }
                     _ => None,
                 };
+                if get("path").is_some() && registry.is_none() {
+                    continue;
+                }
                 deps.push(json!({
                     "name": alias,
                     "req": source.as_str().or_else(|| get("version").and_then(toml::Value::as_str)).unwrap_or("*"),
@@ -261,7 +301,7 @@ pub(crate) fn check_registry_dependencies(
                         .unwrap_or(alias);
                     if !known.contains_key(name) {
                         bail!(
-                            "{} 依赖 Rust crate {name}，请将对应 npm 插件加入 package.json 的 dependencies",
+                            "{} depends on Rust crate {name}. Add the corresponding plugin to package.json dependencies",
                             root.display()
                         );
                     }
@@ -270,4 +310,51 @@ pub(crate) fn check_registry_dependencies(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_workspace_version_and_skips_private_subcrates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let framework = dir.path().join("framework");
+        fs::create_dir_all(&framework).expect("framework");
+        fs::write(framework.join("Cargo.toml"), "[workspace]\nmembers = []\n")
+            .expect("framework manifest");
+
+        let ws = dir.path().join("packages/storage/rust");
+        let sys = ws.join("mmkv-sys");
+        let entry_dir = ws.join("impasto-storage");
+        fs::create_dir_all(&sys).expect("sys dir");
+        fs::create_dir_all(&entry_dir).expect("entry dir");
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"mmkv-sys\", \"impasto-storage\"]\n[workspace.package]\nversion = \"0.2.3\"\n",
+        )
+        .expect("ws manifest");
+        fs::write(
+            sys.join("Cargo.toml"),
+            "[package]\nname = \"mmkv-sys\"\nversion.workspace = true\n",
+        )
+        .expect("sys manifest");
+        fs::write(
+            entry_dir.join("Cargo.toml"),
+            "[package]\nname = \"impasto-storage\"\nversion.workspace = true\n[dependencies]\nimpasto = { version = \"0.1.0\", path = \"../../../../crates/impasto\" }\nmmkv-sys = { path = \"../mmkv-sys\" }\nserde = \"1\"\n",
+        )
+        .expect("entry manifest");
+
+        assert_eq!(package_version(&entry_dir).expect("version"), "0.2.3");
+        let record = entry(&entry_dir, &framework, "file:///tmp/index").expect("index entry");
+        assert_eq!(record["vers"], "0.2.3");
+        let deps = record["deps"].as_array().expect("deps array");
+        let names = deps
+            .iter()
+            .filter_map(|dep| dep["name"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["impasto", "serde"]);
+        assert_eq!(deps[0]["registry"], "file:///tmp/index");
+        assert!(deps[1]["registry"].is_null());
+    }
 }

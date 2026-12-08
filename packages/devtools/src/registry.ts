@@ -1,5 +1,6 @@
 /** Page registry. Built-in pages first; third-party pages append. */
-import type { JSX } from "solid-js";
+
+import { signal, type Child } from "impasto";
 import { unseenErrors } from "./store.ts";
 import { ConsolePage } from "./pages/console.tsx";
 import { ErrorsPage } from "./pages/errors.tsx";
@@ -12,9 +13,9 @@ export type DevtoolPage = {
   id: string;
   title: string;
   badge?: () => number;
-  render: () => JSX.Element;
+  render: () => Child;
 };
-const pages: DevtoolPage[] = [
+const builtins: readonly DevtoolPage[] = [
   {
     id: "console",
     title: "日志",
@@ -53,21 +54,17 @@ const pages: DevtoolPage[] = [
   },
 ];
 
-/** Third-party pages append after the built-ins. */
+const pages = signal(builtins);
+
 export function registerDevtoolPage(page: DevtoolPage): () => void {
-  pages.push(page);
-  return () => {
-    const index = pages.indexOf(page);
-    if (index >= 0) {
-      pages.splice(index, 1);
-    }
-  };
-}
-export function devtoolPages(): readonly DevtoolPage[] {
-  return pages;
+  pages.update(current => [...current, page]);
+  return () => pages.update(current => current.filter(entry => entry !== page));
 }
 
-/** Test-only reset so page lists do not leak between cases. */
+export function devtoolPages(): readonly DevtoolPage[] {
+  return pages();
+}
+
 export function resetPagesForTests(): void {
-  pages.length = 7;
+  pages.set(builtins);
 }

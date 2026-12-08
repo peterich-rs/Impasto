@@ -38,16 +38,9 @@ struct Module<'a> {
     group: &'static str,
     rendered_bytes: usize,
     apportioned_bytecode_bytes: Option<usize>,
+    // Keep schema v1 readable by existing SDK bundle report consumers.
     retained_pool_bytes: usize,
     amortized_pool_bytes: usize,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Pool<'a> {
-    rendered_bytes: usize,
-    consumers: &'a std::collections::BTreeSet<String>,
-    dedup_saved_bytes: usize,
 }
 
 fn chunk<'a>(
@@ -74,9 +67,7 @@ fn chunk<'a>(
                 portion(used) - portion(previous)
             });
             let source = Path::new(path);
-            let group = if path.starts_with("impasto:pool/") {
-                "staticPool"
-            } else if source.extension().is_some_and(|ext| {
+            let group = if source.extension().is_some_and(|ext| {
                 matches!(
                     ext.to_str(),
                     Some("svg" | "wgsl" | "png" | "webp" | "jpg" | "jpeg" | "ttf" | "otf")
@@ -165,41 +156,6 @@ pub(crate) fn write(
         };
         pending.extend(imports.iter().map(String::as_str));
     }
-    let mut pools = BTreeMap::new();
-    let mut retained = BTreeMap::<_, usize>::new();
-    let mut amortized = BTreeMap::<_, usize>::new();
-    for module in chunks
-        .values()
-        .flat_map(|chunk| &chunk.modules)
-        .filter(|module| module.group == "staticPool")
-    {
-        let Some(consumers) = linked.pool_consumers.get(module.path) else {
-            continue;
-        };
-        let size = module.rendered_bytes;
-        let count = consumers.len();
-        if count == 1
-            && let Some(owner) = consumers.first()
-        {
-            *retained.entry(owner.as_str()).or_default() += size;
-        }
-        for (index, consumer) in consumers.iter().enumerate() {
-            *amortized.entry(consumer.as_str()).or_default() +=
-                size / count + usize::from(index < size % count);
-        }
-        pools.insert(
-            module.path,
-            Pool {
-                rendered_bytes: size,
-                consumers,
-                dedup_saved_bytes: size * count.saturating_sub(1),
-            },
-        );
-    }
-    for module in chunks.values_mut().flat_map(|chunk| &mut chunk.modules) {
-        module.retained_pool_bytes = retained.get(module.path).copied().unwrap_or(0);
-        module.amortized_pool_bytes = amortized.get(module.path).copied().unwrap_or(0);
-    }
     let mut assets = crate::watch::Snapshot::new();
     crate::watch::scan(assets_dir, &mut assets)?;
     let assets = assets
@@ -224,7 +180,7 @@ pub(crate) fn write(
             "artifactBytes": artifact_bytes,
             "startupBytes": startup_bytes,
             "chunks": chunks,
-            "pools": pools,
+            "pools": {},
             "externalAssets": assets,
         }))?,
     )?;
@@ -252,18 +208,9 @@ pub(crate) fn write(
             .flat_map(|chunk| &chunk.modules)
             .collect::<Vec<_>>();
         modules.sort_by_key(|module| std::cmp::Reverse(module.rendered_bytes));
-        println!(
-            "{:>10} {:>10} {:>10}  Module",
-            "Rendered", "Retained", "Amortized"
-        );
+        println!("{:>10}  Module", "Rendered");
         for module in modules.into_iter().take(20) {
-            println!(
-                "{:>10} {:>10} {:>10}  {}",
-                module.rendered_bytes,
-                module.retained_pool_bytes,
-                module.amortized_pool_bytes,
-                module.path
-            );
+            println!("{:>10}  {}", module.rendered_bytes, module.path);
         }
     }
     println!("{}", file.display());

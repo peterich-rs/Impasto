@@ -134,7 +134,7 @@ impl MetalSurface {
                     return;
                 }
                 let visible = Arc::clone(&visible);
-                let events = events.clone();
+                let events = std::sync::Weak::clone(&events);
                 let gate = Arc::clone(&gate);
                 let handler =
                     RcBlock::new(move |drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
@@ -172,11 +172,11 @@ impl MetalSurface {
                 .iter()
                 .zip(views)
                 .all(|(expected, view)| *expected == view.node.to_raw());
-        engine.prepare_metal_surface(&mut self.surface, pixels)?;
         let count = if interleaved { views.len() } else { 0 };
         let Some(targets) = self.compositor.targets(id.0, count, &self.events)? else {
             return self.draw(engine, pixels);
         };
+        engine.prepare_metal_surface(&mut self.surface, pixels)?;
         let acquire_started = std::time::Instant::now();
         let drawables = std::iter::once(self.target.layer)
             .chain(targets.layers.iter().map(|layer| layer.ptr()))

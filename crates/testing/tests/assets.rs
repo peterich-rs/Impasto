@@ -39,7 +39,7 @@ fn links_shader_uniforms_and_draws_build_time_svg_paths() {
         &entry,
         r#"
       import { assert, screen, test } from "impasto:test";
-      import { scene } from "@impasto/solid-renderer";
+      import { Canvas } from "impasto";
       import icon from "./icon.svg";
       import stroke from "./stroke.svg";
       import shader, { uniformIndex, packUniforms } from "./effect.wgsl";
@@ -53,15 +53,14 @@ fn links_shader_uniforms_and_draws_build_time_svg_paths() {
         assert.match(shader, /effect_main/);
         assert.equal(icon.width, 24);
         let draws = 0;
-        await screen.mount(() => {
-          const node = scene.createElement("view", { style: { width: 24, height: 24 } });
-          scene.bindCanvas(node, ctx => {
+        await screen.mount(() => Canvas({
+          style: { width: 24, height: 24 },
+          draw(ctx) {
             icon.draw(ctx, { color: [255, 0, 0, 255] });
             stroke.draw(ctx, { color: "red", opacity: 0.5 });
             draws++;
-          });
-          return node;
-        });
+          },
+        }));
         assert.ok(draws > 0);
       });
     "#,
@@ -79,8 +78,9 @@ fn links_shader_uniforms_and_draws_build_time_svg_paths() {
     assert!(bundle.code.contains("[\"#0197e3\"]"));
     assert!(bundle.code.contains("\"M17 0L19 0L19 2ZM5 5L8 5L8 8Z\""));
     assert!(bundle.code.contains("\"M6 5L9 5L9 8Z\""));
-    assert!(bundle.code.contains("createLinearGradient"));
-    assert!(bundle.code.contains("strokeAsset(24, 24"));
+    assert!(bundle.code.contains("rgba(255,0,0,1)"));
+    assert!(bundle.code.contains("rgba(0,0,255,1)"));
+    assert!(bundle.code.contains(r#"["M2 2L9 9", "M18 6L21 9"]"#));
     let report = testing::run(&bundle.code, "test.js", Vec::new(), None).unwrap();
     assert_eq!(report.passed, 1);
 }
@@ -94,7 +94,7 @@ fn imported_fonts_use_the_packaged_asset_reader() {
     let assets = root.join("assets");
     fs::create_dir_all(assets.join("fonts")).unwrap();
     fs::copy(
-        framework.join("crates/embedder/android/assets/fonts/Sans.ttf"),
+        framework.join("crates/raster/assets/fonts/Sans.ttf"),
         assets.join("fonts/Sans.ttf"),
     )
     .unwrap();
@@ -102,12 +102,12 @@ fn imported_fonts_use_the_packaged_asset_reader() {
         &entry,
         r#"
       import { assert, test } from "impasto:test";
-      import { scene } from "@impasto/solid-renderer";
+      import { font as registerFont } from "impasto:rt";
       import font from "./assets/fonts/Sans.ttf";
       test("uses a native font asset", () => {
         assert.ok(font.family.length > 0);
         assert.ok(font.weight > 0);
-        assert.throws(() => scene.registerFontAsset(font.family, "asset:../Sans.ttf"));
+        assert.throws(() => registerFont(font.family, "asset:../Sans.ttf"));
       });
     "#,
     )
@@ -128,7 +128,7 @@ fn imported_fonts_use_the_packaged_asset_reader() {
 }
 
 #[test]
-fn linked_constants_and_templates_are_shared_and_lazy() {
+fn resolves_reexported_style_constants_across_components() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
     let entry = root.join("main.tsx");
@@ -150,11 +150,11 @@ fn linked_constants_and_templates_are_shared_and_lazy() {
         fs::write(
             root.join(format!("{name}.tsx")),
             r#"
-          import { Column, Text } from "@impasto/solid-ui";
+          import { View, Text } from "impasto";
           import { palette, spacing } from "./theme";
-          export const render = () => <Column style={{ padding: spacing }}>
+          export const render = () => <View style={{ padding: spacing }} class="w-24">
             <Text style={{ color: palette.color.accent.ink }}>Shared</Text>
-          </Column>;
+          </View>;
         "#,
         )
         .unwrap();
@@ -162,27 +162,29 @@ fn linked_constants_and_templates_are_shared_and_lazy() {
     fs::write(
         &entry,
         r#"
-      import { render as one } from "./one.tsx";
-      import { render as two } from "./two.tsx";
-      console.log(one, two);
+      import { View } from "impasto";
+      import { assert, screen, test } from "impasto:test";
+      import { render as One } from "./one.tsx";
+      import { render as Two } from "./two.tsx";
+      test("both consumers render their text with the imported padding", async () => {
+        await screen.mount(() => <View><One /><Two /></View>);
+        const rows = await screen.nodes("text", "Shared");
+        assert.equal(rows.length, 2);
+        for (const { id } of rows) assert.equal(screen.rect(id)?.x, 4);
+      });
     "#,
     )
     .unwrap();
-    let bundle = bundler::bundle(bundler::BundleOptions {
+    let mut options = bundler::BundleOptions {
         root: root.to_path_buf(),
         entry,
         framework: Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
         ..Default::default()
-    })
-    .unwrap();
-    assert_eq!(
-        bundle.code.matches("impasto:pool/template/").count(),
-        1,
-        "{}",
-        bundle.code
-    );
-    assert_eq!(bundle.code.matches("impasto:pool/style/").count(), 2);
-    assert!(!bundle.code.contains("patchInlineStyle"));
+    };
+    testing::install(&mut options);
+    let bundle = bundler::bundle(options).unwrap();
+    let report = testing::run(&bundle.code, "test.js", Vec::new(), None).unwrap();
+    assert_eq!(report.passed, 1);
 }
 
 #[test]

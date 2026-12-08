@@ -98,6 +98,9 @@ pub(crate) fn apply(
     event: StreamEvent,
     credit: Option<Credit>,
 ) -> Result<()> {
+    if !installed(ctx) {
+        return Ok(());
+    }
     let Some(stream) = find(ctx, id)? else {
         return forget(ctx, id);
     };
@@ -134,15 +137,35 @@ pub(crate) fn apply(
     Ok(())
 }
 
-pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
+#[derive(JsLifetime)]
+struct Installed;
+
+fn installed(ctx: &Ctx<'_>) -> bool {
+    ctx.userdata::<Installed>().is_some()
+}
+
+pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
+    if installed(ctx) {
+        return Ok(());
+    }
+    let globals = ctx.globals();
+    events::install_error_intrinsics(ctx, &globals)?;
+    streams::install_anchors(ctx, &globals)?;
     let holder = holder(ctx)?;
-    let weak: Constructor = ctx.globals().get("WeakRef")?;
+    holder.set_prototype(None)?;
+    let weak: Constructor = globals.get("WeakRef")?;
     let prototype: Object = weak.get("prototype")?;
     holder.set("deref", prototype.get::<_, Function>("deref")?)?;
-    holder.set("weak", weak)
+    holder.set("weak", weak)?;
+    ctx.store_userdata(Installed)
+        .map_err(|_| rquickjs::Exception::throw_internal(ctx, "native stream state is in use"))?;
+    Ok(())
 }
 
 pub(crate) fn close(ctx: &Ctx<'_>) -> Result<()> {
+    if !installed(ctx) {
+        return Ok(());
+    }
     let ids = holder(ctx)?.keys::<String>().collect::<Result<Vec<_>>>()?;
     let reason = events::named_error(ctx, "AbortError", "Runtime closed")?;
     for id in ids
@@ -159,6 +182,9 @@ pub(crate) fn close(ctx: &Ctx<'_>) -> Result<()> {
 }
 
 pub(crate) fn reap(ctx: &Ctx<'_>, ids: Vec<u64>) {
+    if !installed(ctx) {
+        return;
+    }
     for id in ids {
         let _ = forget(ctx, id);
     }

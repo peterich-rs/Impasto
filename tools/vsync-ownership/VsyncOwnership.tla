@@ -1,0 +1,886 @@
+---- MODULE VsyncOwnership ----
+EXTENDS Naturals, FiniteSets
+
+\* Bounds for finite-state TLC verification.
+\* MaxUiTok bounds UI frame tokens (1..MaxUiTok); MaxRasterTok bounds Raster
+\* compositor tokens (101..100+MaxRasterTok).
+CONSTANTS MaxUiTok, MaxRasterTok
+
+NONE == 0
+UiToks == 1..MaxUiTok
+RasterToks == 101..(100 + MaxRasterTok)
+AllToks == {NONE} \cup UiToks \cup RasterToks
+
+VARIABLES
+    \* Platform Vsync trait state (crates/embedder/android/src/vsync.rs FrameClock,
+    \* crates/embedder/macos/src/vsync.rs WindowClock).
+    vsyncPending,      \* ClockState::pending / WindowState::pending
+    vsyncInFlight,     \* Token popped by on_vsync/tick before sink(token) posts/routes (host.rs:1367-1389)
+
+    \* FrameScheduler (crates/embedder/common/src/scheduler.rs:111-116)
+    schedNext,         \* FrameScheduler::next
+    schedArmed,        \* FrameScheduler::armed
+    schedInFlight,     \* FrameScheduler::in_flight
+    schedPending,      \* FrameScheduler::pending
+
+    \* UiHost & FramePipeline (crates/embedder/common/src/host.rs:958-1061)
+    uiCompGen,         \* UiHost::compositor_generation
+    uiFramesInFlight,  \* FramePipeline::in_flight (0..2)
+    uiPaused,          \* Input::is_paused()
+    uiSurfaceOpen,     \* UiHost::active_surface.is_some()
+
+    \* CompositorMode (crates/embedder/common/src/host/compositor_animation.rs:29-34)
+    compExpected,      \* CompositorMode::expected
+    compNext,          \* CompositorMode::next
+    compActiveGen,     \* CompositorMode::active.generation
+    prefetch,          \* ListWindow and its requested UI turn
+
+    \* Raster thread state (compositor_animation.rs:202-307, surface.rs)
+    rasterPc,          \* "idle" or "rendering" inside CompositorMode::frame
+    rasterTok,         \* Token argument to CompositorMode::frame
+    rasterGen,         \* Snapshot of run.generation read at compositor_animation.rs:213-218
+    rasterSurfaceOpen, \* RasterHost::surfaces.is_open()
+
+    \* Cross-thread queues (queue.rs Inbox, ui_frame.rs, compositor_animation.rs)
+    inboxFrames,       \* SUBSET UiToks: Command::Frame in Inbox::commands
+    inboxCommits,      \* SUBSET RasterToks: Command::CommitCompositorState in Inbox::commands
+    inboxWakes,        \* BOOLEAN: coalesced Command::Wake in Inbox::commands
+    inboxInterrupt,    \* BOOLEAN: coalesced interrupting Command (Pointer/Input/Invalidate)
+    inboxCompletions,  \* 0..2: finish_raster_frame closures in Inbox::completions
+    inboxRetire,       \* BOOLEAN: surface_cmds::did_retire closure in Inbox::completions
+    inboxOpen,         \* BOOLEAN: surface_cmds::apply(Opened) closure in Inbox::completions
+    rasterUiFrames,    \* 0..2: raster_frame closures queued on Raster runner
+    rasterCompQueue    \* SUBSET RasterToks: CompositorMode::frame closures queued on Raster runner
+
+coreVars == <<
+    vsyncPending, vsyncInFlight,
+    schedNext, schedArmed, schedInFlight, schedPending,
+    uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
+    compExpected, compNext, compActiveGen,
+    rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+    inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
+    inboxCompletions, inboxRetire, inboxOpen,
+    rasterUiFrames, rasterCompQueue
+>>
+
+vars == << coreVars, prefetch >>
+
+TypeOK ==
+    /\ vsyncPending \in AllToks
+    /\ vsyncInFlight \in AllToks
+    /\ schedNext \in 0..MaxUiTok
+    /\ schedArmed \in ({NONE} \cup UiToks)
+    /\ schedInFlight \in BOOLEAN
+    /\ schedPending \in BOOLEAN
+    /\ uiCompGen \in ({NONE} \cup RasterToks)
+    /\ uiFramesInFlight \in 0..2
+    /\ uiPaused \in BOOLEAN
+    /\ uiSurfaceOpen \in BOOLEAN
+    /\ compExpected \in ({NONE} \cup RasterToks)
+    /\ compNext \in 0..MaxRasterTok
+    /\ compActiveGen \in ({NONE} \cup RasterToks)
+    /\ prefetch \in [window: {"idle", "preparing", "ready"}, pending: BOOLEAN,
+                      lastToken: ({NONE} \cup RasterToks)]
+    /\ rasterPc \in {"idle", "rendering"}
+    /\ rasterTok \in ({NONE} \cup RasterToks)
+    /\ rasterGen \in ({NONE} \cup RasterToks)
+    /\ rasterSurfaceOpen \in BOOLEAN
+    /\ inboxFrames \subseteq UiToks
+    /\ inboxCommits \subseteq RasterToks
+    /\ inboxWakes \in BOOLEAN
+    /\ inboxInterrupt \in BOOLEAN
+    /\ inboxCompletions \in 0..2
+    /\ inboxRetire \in BOOLEAN
+    /\ inboxOpen \in BOOLEAN
+    /\ rasterUiFrames \in 0..2
+    /\ rasterCompQueue \subseteq RasterToks
+
+EmptyPrefetch == [window |-> "idle", pending |-> FALSE, lastToken |-> NONE]
+
+Init ==
+    /\ vsyncPending = NONE
+    /\ vsyncInFlight = NONE
+    /\ schedNext = 0
+    /\ schedArmed = NONE
+    /\ schedInFlight = FALSE
+    /\ schedPending = FALSE
+    /\ uiCompGen = NONE
+    /\ uiFramesInFlight = 0
+    /\ uiPaused = FALSE
+    /\ uiSurfaceOpen = FALSE
+    /\ compExpected = NONE
+    /\ compNext = 0
+    /\ compActiveGen = NONE
+    /\ prefetch = EmptyPrefetch
+    /\ rasterPc = "idle"
+    /\ rasterTok = NONE
+    /\ rasterGen = NONE
+    /\ rasterSurfaceOpen = FALSE
+    /\ inboxFrames = {}
+    /\ inboxCommits = {}
+    /\ inboxWakes = FALSE
+    /\ inboxInterrupt = FALSE
+    /\ inboxCompletions = 0
+    /\ inboxRetire = FALSE
+    /\ inboxOpen = FALSE
+    /\ rasterUiFrames = 0
+    /\ rasterCompQueue = {}
+
+\* ---------------------------------------------------------------------------
+\* Helper predicates for the two-step UI actions (on_command -> stop -> arm)
+\* ---------------------------------------------------------------------------
+
+\* Whether Inbox::has_pending() is FALSE after removing current completion/command.
+\* Checked by compositor_animation::activate (compositor_animation.rs:566).
+InboxEmpty(frames, commits, wakes, interrupt, comps, retire, open) ==
+    /\ frames = {}
+    /\ commits = {}
+    /\ ~wakes
+    /\ ~interrupt
+    /\ comps = 0
+    /\ ~retire
+    /\ ~open
+
+\* Can ArmUi run without exceeding MaxUiTok?
+CanArmUi(curUiCompGen, curArmed, curInFlight) ==
+    (curUiCompGen = NONE /\ curArmed = NONE /\ ~curInFlight) => schedNext < MaxUiTok
+
+\* Effect of host.rs::arm(runtime) given post-stop uiCompGen and current scheduler/vsync state.
+ArmUiStep(curUiCompGen, curArmed, curInFlight, curPending, curVsync) ==
+    IF curUiCompGen = NONE THEN
+        IF curArmed = NONE /\ ~curInFlight THEN
+            [ next |-> schedNext + 1,
+              armed |-> schedNext + 1,
+              pending |-> FALSE,
+              vsync |-> schedNext + 1 ]
+        ELSE
+            [ next |-> schedNext,
+              armed |-> curArmed,
+              pending |-> TRUE,
+              vsync |-> curVsync ]
+    ELSE
+        [ next |-> schedNext,
+          armed |-> curArmed,
+          pending |-> curPending,
+          vsync |-> curVsync ]
+
+\* Effect of host.rs::end_frame(runtime, again, FALSE) + scheduler.rs::finish(again)
+\* when schedInFlight is TRUE right after scheduler.accept(t).
+EndFrameFromInFlight(curArmed, curPending, curVsync, again) ==
+    IF curArmed /= NONE THEN
+        IF ~again /\ ~curPending THEN
+            [ next |-> schedNext,
+              armed |-> NONE,
+              inFlight |-> FALSE,
+              pending |-> FALSE,
+              vsync |-> IF curVsync = curArmed THEN NONE ELSE curVsync ]
+        ELSE
+            [ next |-> schedNext,
+              armed |-> curArmed,
+              inFlight |-> FALSE,
+              pending |-> FALSE,
+              vsync |-> curVsync ]
+    ELSE IF again \/ curPending THEN
+        [ next |-> schedNext + 1,
+          armed |-> schedNext + 1,
+          inFlight |-> FALSE,
+          pending |-> FALSE,
+          vsync |-> schedNext + 1 ]
+    ELSE
+        [ next |-> schedNext,
+          armed |-> NONE,
+          inFlight |-> FALSE,
+          pending |-> FALSE,
+          vsync |-> curVsync ]
+
+\* Whether EndFrameFromInFlight would allocate a new token.
+CanEndFrameFromInFlight(curArmed, curPending, again) ==
+    (curArmed = NONE /\ (again \/ curPending)) => schedNext < MaxUiTok
+
+\* Effect of compositor_animation::stop(runtime, snapshot) (compositor_animation.rs:609-641)
+\* plus CompositorMode::cancel(vsync) under callback_gate (compositor_animation.rs:151-157).
+StopCompositorStep(curVsync) ==
+    IF uiCompGen = NONE THEN
+        [ uiGen |-> NONE,
+          expected |-> compExpected,
+          activeGen |-> compActiveGen,
+          vsync |-> curVsync ]
+    ELSE
+        [ uiGen |-> NONE,
+          expected |-> NONE,
+          activeGen |-> NONE,
+          vsync |-> IF compExpected /= NONE /\ curVsync = compExpected THEN NONE ELSE curVsync ]
+
+\* Effect of UiHost::cancel_vsync (host.rs:1033-1037) + FrameScheduler::cancel (scheduler.rs:183-186).
+CancelUiVsyncStep(curVsync) ==
+    IF schedArmed /= NONE THEN
+        [ armed |-> NONE,
+          pending |-> FALSE,
+          vsync |-> IF curVsync = schedArmed THEN NONE ELSE curVsync ]
+    ELSE
+        [ armed |-> NONE,
+          pending |-> FALSE,
+          vsync |-> curVsync ]
+
+\* ---------------------------------------------------------------------------
+\* 1-3. Platform Vsync callback pop & routing (android/vsync.rs, macos/vsync.rs, host.rs:1367-1389)
+\* ---------------------------------------------------------------------------
+
+\* Platform display-link/Choreographer pops pending token before invoking sink(token) outside lock.
+PlatformTickPop ==
+    /\ vsyncPending /= NONE
+    /\ vsyncInFlight = NONE
+    /\ vsyncInFlight' = vsyncPending
+    /\ vsyncPending' = NONE
+    /\ UNCHANGED << schedNext, schedArmed, schedInFlight, schedPending,
+                    uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
+                    compExpected, compNext, compActiveGen,
+                    rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                    inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
+                    inboxCompletions, inboxRetire, inboxOpen,
+                    rasterUiFrames, rasterCompQueue >>
+
+\* sink(token) routes UI token to Inbox (host.rs:1375-1388).
+PlatformRouteUiToken ==
+    /\ vsyncInFlight \in UiToks
+    /\ inboxFrames' = inboxFrames \cup {vsyncInFlight}
+    /\ vsyncInFlight' = NONE
+    /\ UNCHANGED << vsyncPending,
+                    schedNext, schedArmed, schedInFlight, schedPending,
+                    uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
+                    compExpected, compNext, compActiveGen,
+                    rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                    inboxCommits, inboxWakes, inboxInterrupt,
+                    inboxCompletions, inboxRetire, inboxOpen,
+                    rasterUiFrames, rasterCompQueue >>
+
+\* sink(token) routes Raster token through CompositorMode::route (compositor_animation.rs:173-199).
+PlatformRouteRasterToken ==
+    /\ vsyncInFlight \in RasterToks
+    /\ rasterCompQueue' = IF compExpected = vsyncInFlight
+                          THEN rasterCompQueue \cup {vsyncInFlight}
+                          ELSE rasterCompQueue
+    /\ vsyncInFlight' = NONE
+    /\ UNCHANGED << vsyncPending,
+                    schedNext, schedArmed, schedInFlight, schedPending,
+                    uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
+                    compExpected, compNext, compActiveGen,
+                    rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                    inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
+                    inboxCompletions, inboxRetire, inboxOpen,
+                    rasterUiFrames >>
+
+\* ---------------------------------------------------------------------------
+\* 4. External / platform command producers (queue.rs Inbox)
+\* ---------------------------------------------------------------------------
+
+PostInterrupt ==
+    /\ ~inboxInterrupt
+    /\ inboxInterrupt' = TRUE
+    /\ UNCHANGED << vsyncPending, vsyncInFlight,
+                    schedNext, schedArmed, schedInFlight, schedPending,
+                    uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
+                    compExpected, compNext, compActiveGen,
+                    rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                    inboxFrames, inboxCommits, inboxWakes,
+                    inboxCompletions, inboxRetire, inboxOpen,
+                    rasterUiFrames, rasterCompQueue >>
+
+PostWake ==
+    /\ ~inboxWakes
+    /\ inboxWakes' = TRUE
+    /\ UNCHANGED << vsyncPending, vsyncInFlight,
+                    schedNext, schedArmed, schedInFlight, schedPending,
+                    uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
+                    compExpected, compNext, compActiveGen,
+                    rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                    inboxFrames, inboxCommits, inboxInterrupt,
+                    inboxCompletions, inboxRetire, inboxOpen,
+                    rasterUiFrames, rasterCompQueue >>
+
+\* ---------------------------------------------------------------------------
+\* 5. UiHandleFrame: Command::Frame (host.rs:1686, frame_cmds.rs:80-92, ui_frame.rs)
+\* ---------------------------------------------------------------------------
+
+UiHandleFrame ==
+    \E t \in inboxFrames :
+        /\ inboxFrames' = inboxFrames \ {t}
+        /\ IF schedInFlight \/ schedArmed /= t THEN
+               \* Stale token ignored (frame_cmds.rs:86-89)
+               UNCHANGED << vsyncPending, vsyncInFlight,
+                            schedNext, schedArmed, schedInFlight, schedPending,
+                            uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
+                            compExpected, compNext, compActiveGen,
+                            rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                            inboxCommits, inboxWakes, inboxInterrupt,
+                            inboxCompletions, inboxRetire, inboxOpen,
+                            rasterUiFrames, rasterCompQueue >>
+           ELSE
+               \* Accept t (schedArmed := NONE, schedInFlight := TRUE), then run on_frame -> end_frame
+               \/ /\ (uiPaused \/ ~uiSurfaceOpen \/ uiFramesInFlight >= 2)
+                  /\ CanEndFrameFromInFlight(NONE, schedPending, FALSE)
+                  /\ LET ef == EndFrameFromInFlight(NONE, schedPending, vsyncPending, FALSE) IN
+                     /\ schedNext' = ef.next
+                     /\ schedArmed' = ef.armed
+                     /\ schedInFlight' = ef.inFlight
+                     /\ schedPending' = ef.pending
+                     /\ vsyncPending' = ef.vsync
+                  /\ UNCHANGED << uiFramesInFlight, rasterUiFrames >>
+               \/ /\ ~uiPaused
+                  /\ uiSurfaceOpen
+                  /\ uiFramesInFlight < 2
+                  \* Either unchanged/not admitted (end_frame(FALSE)), or submitted to Raster
+                  /\ \E submitted \in BOOLEAN, wantAgain \in BOOLEAN :
+                        /\ (~submitted => ~wantAgain)
+                        /\ LET newInFlight == IF submitted THEN uiFramesInFlight + 1 ELSE uiFramesInFlight
+                               efAgain == submitted /\ wantAgain /\ newInFlight < 2
+                           IN
+                           /\ CanEndFrameFromInFlight(NONE, schedPending, efAgain)
+                           /\ LET ef == EndFrameFromInFlight(NONE, schedPending, vsyncPending, efAgain) IN
+                              /\ schedNext' = ef.next
+                              /\ schedArmed' = ef.armed
+                              /\ schedInFlight' = ef.inFlight
+                              /\ schedPending' = ef.pending
+                              /\ vsyncPending' = ef.vsync
+                           /\ uiFramesInFlight' = newInFlight
+                           /\ rasterUiFrames' = IF submitted THEN rasterUiFrames + 1 ELSE rasterUiFrames
+               /\ UNCHANGED << vsyncInFlight,
+                               uiCompGen, uiPaused, uiSurfaceOpen,
+                               compExpected, compNext, compActiveGen,
+                               rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                               inboxCommits, inboxWakes, inboxInterrupt,
+                               inboxCompletions, inboxRetire, inboxOpen,
+                               rasterCompQueue >>
+
+\* ---------------------------------------------------------------------------
+\* 6. UiHandleWake: Command::Wake (host.rs:1678-1695, frame_cmds.rs:21-60)
+\* ---------------------------------------------------------------------------
+
+UiHandleWake ==
+    /\ inboxWakes
+    /\ inboxWakes' = FALSE
+    /\ LET st == StopCompositorStep(vsyncPending) IN
+       /\ uiCompGen' = st.uiGen
+       /\ compExpected' = st.expected
+       /\ compActiveGen' = st.activeGen
+       /\ IF uiPaused THEN
+              /\ vsyncPending' = st.vsync
+              /\ UNCHANGED << schedNext, schedArmed, schedInFlight, schedPending,
+                              uiFramesInFlight, rasterUiFrames >>
+          ELSE IF schedInFlight THEN
+              /\ schedPending' = TRUE
+              /\ vsyncPending' = st.vsync
+              /\ UNCHANGED << schedNext, schedArmed, schedInFlight,
+                              uiFramesInFlight, rasterUiFrames >>
+          ELSE IF schedArmed /= NONE THEN
+              \* Wake must not steal an already armed platform token (frame_cmds.rs:33-36)
+              /\ vsyncPending' = st.vsync
+              /\ UNCHANGED << schedNext, schedArmed, schedInFlight, schedPending,
+                              uiFramesInFlight, rasterUiFrames >>
+          ELSE
+              \* Allocate & accept local token without posting to vsyncPending (frame_cmds.rs:47-59)
+              /\ schedNext < MaxUiTok
+              /\ LET nextAfterAccept == schedNext + 1 IN
+                 \E submitted \in BOOLEAN, wantAgain \in BOOLEAN :
+                    /\ (~submitted => ~wantAgain)
+                    /\ (submitted => (~uiPaused /\ uiSurfaceOpen /\ uiFramesInFlight < 2))
+                    /\ LET newInFlight == IF submitted THEN uiFramesInFlight + 1 ELSE uiFramesInFlight
+                           efAgain == submitted /\ wantAgain /\ newInFlight < 2
+                           needArm == efAgain \/ FALSE
+                       IN
+                       /\ (needArm => nextAfterAccept < MaxUiTok)
+                       /\ IF needArm THEN
+                              /\ schedNext' = nextAfterAccept + 1
+                              /\ schedArmed' = nextAfterAccept + 1
+                              /\ schedInFlight' = FALSE
+                              /\ schedPending' = FALSE
+                              /\ vsyncPending' = nextAfterAccept + 1
+                          ELSE
+                              /\ schedNext' = nextAfterAccept
+                              /\ schedArmed' = NONE
+                              /\ schedInFlight' = FALSE
+                              /\ schedPending' = FALSE
+                              /\ vsyncPending' = st.vsync
+                       /\ uiFramesInFlight' = newInFlight
+                       /\ rasterUiFrames' = IF submitted THEN rasterUiFrames + 1 ELSE rasterUiFrames
+    /\ UNCHANGED << vsyncInFlight, uiPaused, uiSurfaceOpen,
+                    compNext,
+                    rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                    inboxFrames, inboxCommits, inboxInterrupt,
+                    inboxCompletions, inboxRetire, inboxOpen,
+                    rasterCompQueue >>
+
+\* ---------------------------------------------------------------------------
+\* 7. UiHandleInterrupt: Pointer/Input/Invalidate (host.rs:1692-1703)
+\* ---------------------------------------------------------------------------
+
+UiHandleInterrupt ==
+    /\ inboxInterrupt
+    /\ inboxInterrupt' = FALSE
+    /\ LET st == StopCompositorStep(vsyncPending) IN
+       /\ uiCompGen' = st.uiGen
+       /\ compExpected' = st.expected
+       /\ compActiveGen' = st.activeGen
+       /\ IF ~uiPaused THEN
+              /\ CanArmUi(st.uiGen, schedArmed, schedInFlight)
+              /\ LET armRes == ArmUiStep(st.uiGen, schedArmed, schedInFlight, schedPending, st.vsync) IN
+                 /\ schedNext' = armRes.next
+                 /\ schedArmed' = armRes.armed
+                 /\ schedPending' = armRes.pending
+                 /\ vsyncPending' = armRes.vsync
+          ELSE
+              /\ vsyncPending' = st.vsync
+              /\ UNCHANGED << schedNext, schedArmed, schedPending >>
+    /\ UNCHANGED << vsyncInFlight, schedInFlight,
+                    uiFramesInFlight, uiPaused, uiSurfaceOpen,
+                    compNext,
+                    rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                    inboxFrames, inboxCommits, inboxWakes,
+                    inboxCompletions, inboxRetire, inboxOpen,
+                    rasterUiFrames, rasterCompQueue >>
+
+\* ---------------------------------------------------------------------------
+\* 8-9. Lifecycle Pause / Resume (host.rs:1692-1703, session_cmds.rs:166-228)
+\* ---------------------------------------------------------------------------
+
+UiLifecyclePause ==
+    /\ ~uiPaused
+    /\ LET st == StopCompositorStep(vsyncPending) IN
+       /\ uiCompGen' = st.uiGen
+       /\ compExpected' = st.expected
+       /\ compActiveGen' = st.activeGen
+       /\ vsyncPending' = st.vsync
+       /\ uiPaused' = TRUE
+    /\ UNCHANGED << vsyncInFlight,
+                    schedNext, schedArmed, schedInFlight, schedPending,
+                    uiFramesInFlight, uiSurfaceOpen,
+                    compNext,
+                    rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                    inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
+                    inboxCompletions, inboxRetire, inboxOpen,
+                    rasterUiFrames, rasterCompQueue >>
+
+UiLifecycleResume ==
+    /\ uiPaused
+    /\ LET st == StopCompositorStep(vsyncPending)
+           cv == CancelUiVsyncStep(st.vsync)
+       IN
+       /\ uiCompGen' = st.uiGen
+       /\ compExpected' = st.expected
+       /\ compActiveGen' = st.activeGen
+       /\ CanArmUi(st.uiGen, cv.armed, schedInFlight)
+       /\ LET armRes == ArmUiStep(st.uiGen, cv.armed, schedInFlight, cv.pending, cv.vsync) IN
+          /\ schedNext' = armRes.next
+          /\ schedArmed' = armRes.armed
+          /\ schedPending' = armRes.pending
+          /\ vsyncPending' = armRes.vsync
+       /\ uiPaused' = FALSE
+    /\ UNCHANGED << vsyncInFlight, schedInFlight,
+                    uiFramesInFlight, uiSurfaceOpen,
+                    compNext,
+                    rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                    inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
+                    inboxCompletions, inboxRetire, inboxOpen,
+                    rasterUiFrames, rasterCompQueue >>
+
+\* ---------------------------------------------------------------------------
+\* 10-11. Surface Retire & Open (host.rs:755-785, surface_cmds.rs:36-64, 84-212)
+\* ---------------------------------------------------------------------------
+
+RasterRetireSurface ==
+    /\ rasterSurfaceOpen
+    /\ rasterSurfaceOpen' = FALSE
+    /\ inboxRetire' = TRUE
+    /\ inboxOpen' = FALSE \* models Inbox::discard_surface / admits_surface rejecting stale open
+    /\ UNCHANGED << vsyncPending, vsyncInFlight,
+                    schedNext, schedArmed, schedInFlight, schedPending,
+                    uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
+                    compExpected, compNext, compActiveGen,
+                    rasterPc, rasterTok, rasterGen,
+                    inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
+                    inboxCompletions,
+                    rasterUiFrames, rasterCompQueue >>
+
+UiDidRetireSurface ==
+    /\ inboxRetire
+    /\ inboxRetire' = FALSE
+    /\ IF uiSurfaceOpen THEN
+           LET cv == CancelUiVsyncStep(vsyncPending) IN
+           /\ uiSurfaceOpen' = FALSE
+           /\ schedArmed' = cv.armed
+           /\ schedPending' = cv.pending
+           /\ vsyncPending' = cv.vsync
+       ELSE
+           UNCHANGED << uiSurfaceOpen, schedArmed, schedPending, vsyncPending >>
+    /\ UNCHANGED << vsyncInFlight, schedNext, schedInFlight,
+                    uiCompGen, uiFramesInFlight, uiPaused,
+                    compExpected, compNext, compActiveGen,
+                    rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                    inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
+                    inboxCompletions, inboxOpen,
+                    rasterUiFrames, rasterCompQueue >>
+
+RasterOpenSurface ==
+    /\ ~rasterSurfaceOpen
+    /\ ~inboxOpen
+    \* queue.rs:147-156: take_work drains completions (did_retire) before commands (SurfaceReady).
+    /\ ~inboxRetire
+    \* SurfaceReady arrived through on_command (stop compositor) before posting open to Raster.
+    /\ LET st == StopCompositorStep(vsyncPending) IN
+       /\ uiCompGen' = st.uiGen
+       /\ compExpected' = st.expected
+       /\ compActiveGen' = st.activeGen
+       /\ vsyncPending' = st.vsync
+       /\ rasterSurfaceOpen' = TRUE
+       /\ inboxOpen' = TRUE
+    /\ UNCHANGED << vsyncInFlight,
+                    schedNext, schedArmed, schedInFlight, schedPending,
+                    uiFramesInFlight, uiPaused, uiSurfaceOpen,
+                    compNext,
+                    rasterPc, rasterTok, rasterGen,
+                    inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
+                    inboxCompletions, inboxRetire,
+                    rasterUiFrames, rasterCompQueue >>
+
+UiApplySurfaceOpened ==
+    /\ inboxOpen
+    /\ inboxOpen' = FALSE
+    /\ CanArmUi(uiCompGen, schedArmed, schedInFlight)
+    /\ LET armRes == ArmUiStep(uiCompGen, schedArmed, schedInFlight, schedPending, vsyncPending) IN
+       /\ schedNext' = armRes.next
+       /\ schedArmed' = armRes.armed
+       /\ schedPending' = armRes.pending
+       /\ vsyncPending' = armRes.vsync
+    /\ uiSurfaceOpen' = TRUE
+    /\ UNCHANGED << vsyncInFlight, schedInFlight,
+                    uiCompGen, uiFramesInFlight, uiPaused,
+                    compExpected, compNext, compActiveGen,
+                    rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                    inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
+                    inboxCompletions, inboxRetire,
+                    rasterUiFrames, rasterCompQueue >>
+
+\* ---------------------------------------------------------------------------
+\* 12-13. Raster UI Frame & finish_raster_frame (ui_frame.rs:377-559, compositor_animation.rs:553-606)
+\* ---------------------------------------------------------------------------
+
+RasterRunUiFrame ==
+    /\ rasterUiFrames > 0
+    /\ inboxCompletions < 2
+    /\ rasterUiFrames' = rasterUiFrames - 1
+    /\ inboxCompletions' = inboxCompletions + 1
+    /\ UNCHANGED << vsyncPending, vsyncInFlight,
+                    schedNext, schedArmed, schedInFlight, schedPending,
+                    uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
+                    compExpected, compNext, compActiveGen,
+                    rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                    inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
+                    inboxRetire, inboxOpen,
+                    rasterCompQueue >>
+
+UiFinishRasterFrameActivate ==
+    /\ inboxCompletions > 0
+    /\ uiFramesInFlight > 0
+    /\ LET newInFlight == uiFramesInFlight - 1
+           newComps == inboxCompletions - 1
+       IN
+       /\ uiCompGen = NONE
+       /\ newInFlight = 0
+       /\ ~uiPaused
+       /\ uiSurfaceOpen
+       /\ InboxEmpty(inboxFrames, inboxCommits, inboxWakes, inboxInterrupt, newComps, inboxRetire, inboxOpen)
+       /\ compNext < MaxRasterTok
+       /\ LET cv == CancelUiVsyncStep(vsyncPending)
+              tok == 100 + compNext + 1
+          IN
+          /\ schedArmed' = cv.armed
+          /\ schedPending' = cv.pending
+          /\ uiFramesInFlight' = newInFlight
+          /\ inboxCompletions' = newComps
+          /\ compNext' = compNext + 1
+          /\ compExpected' = tok
+          /\ compActiveGen' = tok
+          /\ uiCompGen' = tok
+          /\ vsyncPending' = tok
+    /\ UNCHANGED << vsyncInFlight, schedNext, schedInFlight,
+                    uiPaused, uiSurfaceOpen,
+                    rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                    inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
+                    inboxRetire, inboxOpen,
+                    rasterUiFrames, rasterCompQueue >>
+
+UiFinishRasterFrameNormal ==
+    /\ inboxCompletions > 0
+    /\ uiFramesInFlight > 0
+    /\ uiFramesInFlight' = uiFramesInFlight - 1
+    /\ inboxCompletions' = inboxCompletions - 1
+    /\ \E again \in BOOLEAN :
+          IF again /\ ~uiPaused THEN
+              /\ CanArmUi(uiCompGen, schedArmed, schedInFlight)
+              /\ LET armRes == ArmUiStep(uiCompGen, schedArmed, schedInFlight, schedPending, vsyncPending) IN
+                 /\ schedNext' = armRes.next
+                 /\ schedArmed' = armRes.armed
+                 /\ schedPending' = armRes.pending
+                 /\ vsyncPending' = armRes.vsync
+          ELSE
+              UNCHANGED << schedNext, schedArmed, schedPending, vsyncPending >>
+    /\ UNCHANGED << vsyncInFlight, schedInFlight,
+                    uiCompGen, uiPaused, uiSurfaceOpen,
+                    compExpected, compNext, compActiveGen,
+                    rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                    inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
+                    inboxRetire, inboxOpen,
+                    rasterUiFrames, rasterCompQueue >>
+
+\* ---------------------------------------------------------------------------
+\* 14-16. Raster Compositor Frame, Continue, Handoff (compositor_animation.rs:202-307, 452-463)
+\* ---------------------------------------------------------------------------
+
+RasterStartCompositorFrame ==
+    /\ rasterPc = "idle"
+    /\ \E t \in rasterCompQueue :
+        /\ rasterCompQueue' = rasterCompQueue \ {t}
+        /\ IF compExpected = t /\ compActiveGen /= NONE THEN
+               /\ rasterPc' = "rendering"
+               /\ rasterTok' = t
+               /\ rasterGen' = compActiveGen
+           ELSE
+               /\ rasterPc' = "idle"
+               /\ rasterTok' = NONE
+               /\ rasterGen' = NONE
+    /\ UNCHANGED << vsyncPending, vsyncInFlight,
+                    schedNext, schedArmed, schedInFlight, schedPending,
+                    uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
+                    compExpected, compNext, compActiveGen,
+                    rasterSurfaceOpen,
+                    inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
+                    inboxCompletions, inboxRetire, inboxOpen,
+                    rasterUiFrames >>
+
+RasterCompositorContinue ==
+    /\ rasterPc = "rendering"
+    /\ rasterSurfaceOpen
+    /\ (compExpected = rasterTok => compNext < MaxRasterTok)
+    /\ IF compExpected = rasterTok THEN
+           LET nextTok == 100 + compNext + 1 IN
+           /\ compNext' = compNext + 1
+           /\ compExpected' = nextTok
+           /\ vsyncPending' = nextTok
+       ELSE
+           UNCHANGED << compNext, compExpected, vsyncPending >>
+    /\ rasterPc' = "idle"
+    /\ rasterTok' = NONE
+    /\ rasterGen' = NONE
+    /\ UNCHANGED << vsyncInFlight,
+                    schedNext, schedArmed, schedInFlight, schedPending,
+                    uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
+                    compActiveGen, rasterSurfaceOpen,
+                    inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
+                    inboxCompletions, inboxRetire, inboxOpen,
+                    rasterUiFrames, rasterCompQueue >>
+
+RasterCompositorHandoff ==
+    /\ rasterPc = "rendering"
+    /\ IF compExpected = rasterTok THEN
+           /\ compExpected' = NONE
+           /\ inboxCommits' = inboxCommits \cup {rasterGen}
+       ELSE
+           UNCHANGED << compExpected, inboxCommits >>
+    /\ rasterPc' = "idle"
+    /\ rasterTok' = NONE
+    /\ rasterGen' = NONE
+    /\ UNCHANGED << vsyncPending, vsyncInFlight,
+                    schedNext, schedArmed, schedInFlight, schedPending,
+                    uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
+                    compNext, compActiveGen, rasterSurfaceOpen,
+                    inboxFrames, inboxWakes, inboxInterrupt,
+                    inboxCompletions, inboxRetire, inboxOpen,
+                    rasterUiFrames, rasterCompQueue >>
+
+\* ---------------------------------------------------------------------------
+\* 17. UiHandleCommitCompositorState (host.rs:1769-1788)
+\* ---------------------------------------------------------------------------
+
+UiHandleCommitCompositorState ==
+    \E g \in inboxCommits :
+        /\ inboxCommits' = inboxCommits \ {g}
+        /\ IF uiCompGen /= g THEN
+               UNCHANGED << vsyncPending, vsyncInFlight,
+                            schedNext, schedArmed, schedInFlight, schedPending,
+                            uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
+                            compExpected, compNext, compActiveGen,
+                            rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                            inboxFrames, inboxWakes, inboxInterrupt,
+                            inboxCompletions, inboxRetire, inboxOpen,
+                            rasterUiFrames, rasterCompQueue >>
+           ELSE
+               LET st == StopCompositorStep(vsyncPending) IN
+               /\ uiCompGen' = st.uiGen
+               /\ compExpected' = st.expected
+               /\ compActiveGen' = st.activeGen
+               /\ IF uiPaused THEN
+                      /\ vsyncPending' = st.vsync
+                      /\ UNCHANGED << schedNext, schedArmed, schedInFlight, schedPending,
+                                      uiFramesInFlight, rasterUiFrames >>
+                  ELSE
+                      \* Either handoff(time=None) or request() returned None -> arm(runtime)
+                      \/ /\ CanArmUi(st.uiGen, schedArmed, schedInFlight)
+                         /\ LET armRes == ArmUiStep(st.uiGen, schedArmed, schedInFlight, schedPending, st.vsync) IN
+                            /\ schedNext' = armRes.next
+                            /\ schedArmed' = armRes.armed
+                            /\ schedPending' = armRes.pending
+                            /\ vsyncPending' = armRes.vsync
+                         /\ UNCHANGED << schedInFlight, uiFramesInFlight, rasterUiFrames >>
+                      \* Or handoff(time=Some) /\ schedArmed = NONE /\ ~schedInFlight -> local frame
+                      \/ /\ schedArmed = NONE
+                         /\ ~schedInFlight
+                         /\ schedNext < MaxUiTok
+                         /\ LET nextAfterAccept == schedNext + 1 IN
+                            \E submitted \in BOOLEAN, wantAgain \in BOOLEAN :
+                               /\ (~submitted => ~wantAgain)
+                               /\ (submitted => (~uiPaused /\ uiSurfaceOpen /\ uiFramesInFlight < 2))
+                               /\ LET newInFlight == IF submitted THEN uiFramesInFlight + 1 ELSE uiFramesInFlight
+                                      efAgain == submitted /\ wantAgain /\ newInFlight < 2
+                                  IN
+                                  /\ (efAgain => nextAfterAccept < MaxUiTok)
+                                  /\ IF efAgain THEN
+                                         /\ schedNext' = nextAfterAccept + 1
+                                         /\ schedArmed' = nextAfterAccept + 1
+                                         /\ schedInFlight' = FALSE
+                                         /\ schedPending' = FALSE
+                                         /\ vsyncPending' = nextAfterAccept + 1
+                                     ELSE
+                                         /\ schedNext' = nextAfterAccept
+                                         /\ schedArmed' = NONE
+                                         /\ schedInFlight' = FALSE
+                                         /\ schedPending' = FALSE
+                                         /\ vsyncPending' = st.vsync
+                                  /\ uiFramesInFlight' = newInFlight
+                                  /\ rasterUiFrames' = IF submitted THEN rasterUiFrames + 1 ELSE rasterUiFrames
+               /\ UNCHANGED << vsyncInFlight, uiPaused, uiSurfaceOpen,
+                               compNext,
+                               rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                               inboxFrames, inboxWakes, inboxInterrupt,
+                               inboxCompletions, inboxRetire, inboxOpen,
+                               rasterCompQueue >>
+
+\* ---------------------------------------------------------------------------
+\* 18. BoundReached: clean quiescence when finite token bounds are exhausted
+\* ---------------------------------------------------------------------------
+
+BoundReached ==
+    /\ schedNext = MaxUiTok
+    /\ compNext = MaxRasterTok
+    /\ vsyncPending = NONE
+    /\ vsyncInFlight = NONE
+    /\ schedArmed = NONE
+    /\ ~schedInFlight
+    /\ uiCompGen = NONE
+    /\ compExpected = NONE
+    /\ rasterPc = "idle"
+    /\ rasterUiFrames = 0
+    /\ rasterCompQueue = {}
+    /\ InboxEmpty(inboxFrames, inboxCommits, inboxWakes, inboxInterrupt, inboxCompletions, inboxRetire, inboxOpen)
+    /\ UNCHANGED coreVars
+
+CoreNext ==
+    \/ PlatformTickPop
+    \/ PlatformRouteUiToken
+    \/ PlatformRouteRasterToken
+    \/ PostInterrupt
+    \/ PostWake
+    \/ UiHandleFrame
+    \/ UiHandleWake
+    \/ UiHandleInterrupt
+    \/ UiLifecyclePause
+    \/ UiLifecycleResume
+    \/ RasterRetireSurface
+    \/ UiDidRetireSurface
+    \/ RasterOpenSurface
+    \/ UiApplySurfaceOpened
+    \/ RasterRunUiFrame
+    \/ UiFinishRasterFrameActivate
+    \/ UiFinishRasterFrameNormal
+    \/ RasterStartCompositorFrame
+    \/ RasterCompositorContinue
+    \/ RasterCompositorHandoff
+    \/ UiHandleCommitCompositorState
+    \/ BoundReached
+
+\* A timer deadline or a Raster request claims the idle window. Model one
+\* preparation per callback token to keep these extra turns bounded.
+UiPrepareContent ==
+    /\ compExpected /= NONE
+    /\ uiCompGen = compActiveGen
+    /\ ~uiPaused
+    /\ prefetch.window = "idle"
+    /\ prefetch.lastToken /= compExpected
+    /\ prefetch' = [window |-> "preparing", pending |-> TRUE, lastToken |-> compExpected]
+    /\ UNCHANGED coreVars
+
+\* on_frame can find no active surface or no frame output from run_session.
+\* Neither path finishes the scheduler's frame or changes the platform token.
+UiAbortPrefetch ==
+    /\ prefetch.pending
+    /\ prefetch' = [prefetch EXCEPT !.window = "idle", !.pending = FALSE]
+    /\ UNCHANGED coreVars
+
+UiPublishPrefetch ==
+    /\ prefetch.pending
+    /\ uiSurfaceOpen
+    /\ prefetch' = [prefetch EXCEPT !.window = "ready", !.pending = FALSE]
+    /\ UNCHANGED coreVars
+
+RasterInstallPrefetch ==
+    /\ prefetch.window = "ready"
+    /\ rasterPc = "rendering"
+    /\ rasterGen = compActiveGen
+    /\ prefetch' = [prefetch EXCEPT !.window = "idle"]
+    /\ UNCHANGED coreVars
+
+Next ==
+    \/ /\ CoreNext
+       /\ prefetch' = IF compExpected' = NONE \/ compActiveGen' /= compActiveGen
+                      THEN EmptyPrefetch ELSE prefetch
+    \/ UiPrepareContent
+    \/ UiAbortPrefetch
+    \/ UiPublishPrefetch
+    \/ RasterInstallPrefetch
+
+Spec == Init /\ [][Next]_vars
+
+\* ---------------------------------------------------------------------------
+\* Safety Invariants
+\* ---------------------------------------------------------------------------
+
+\* At most one owner (UI FrameScheduler or Raster CompositorMode) holds an active vsync token.
+SingleVsyncOwner ==
+    ~(schedArmed /= NONE /\ compExpected /= NONE)
+
+\* Every UI token that FrameScheduler believes is armed is still deliverable on the
+\* platform clock, in-flight in the router, or waiting in Inbox::commands.
+NoOrphanedUiToken ==
+    schedArmed /= NONE =>
+        (  vsyncPending = schedArmed
+        \/ vsyncInFlight = schedArmed
+        \/ schedArmed \in inboxFrames )
+
+\* Every Raster compositor token that CompositorMode expects is still deliverable on the
+\* platform clock, in-flight in the router, queued on Raster, or actively rendering.
+NoOrphanedCompositorToken ==
+    compExpected /= NONE =>
+        (  vsyncPending = compExpected
+        \/ vsyncInFlight = compExpected
+        \/ compExpected \in rasterCompQueue
+        \/ (rasterPc = "rendering" /\ rasterTok = compExpected) )
+
+\* UI compositor ownership matches CompositorMode generation or holds an undelivered handoff commit.
+CompositorOwnershipConsistent ==
+    /\ (compExpected /= NONE => uiCompGen /= NONE /\ uiCompGen = compActiveGen)
+    /\ (uiCompGen /= NONE /\ compExpected = NONE => uiCompGen \in inboxCommits)
+
+\* A window in Preparing has a live UI turn that can publish or clear it.
+NoOrphanedPrefetch ==
+    (prefetch.window = "preparing") = prefetch.pending
+
+====

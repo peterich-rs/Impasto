@@ -120,7 +120,9 @@ impl MainQueue {
                 }
             };
             let Some(task) = task else { break };
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).is_err() {
+                tracing::error!(target: "impasto::shell", "Android main queue task panicked");
+            }
         }
         let pending = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if !pending.immediate.is_empty() {
@@ -144,7 +146,7 @@ impl MainQueue {
             },
             it_value: libc::timespec {
                 tv_sec: after.as_secs().try_into().unwrap_or(libc::time_t::MAX),
-                tv_nsec: after.subsec_nanos().into(),
+                tv_nsec: after.subsec_nanos() as libc::c_long,
             },
         };
         // SAFETY: the timer fd is live and time is a fully initialized itimerspec.

@@ -1,208 +1,599 @@
+#![allow(clippy::expect_used, reason = "test fixture and runtime assertions")]
+
 use std::path::Path;
 
 use bundler::compile_module;
 
 #[test]
-fn rejects_lowercase_tags_with_an_import_hint() {
-    let result = compile_module(Path::new("app.tsx"), "export const root = <view />;");
-    assert!(
-        matches!(result, Err(error) if error.contains("Import View explicitly") && error.contains("app.tsx"))
+fn rejects_lowercase_and_namespaced_props() {
+    for (source, expected) in [
+        ("export default <view/>", "lowercase tag <view>"),
+        (
+            r#"import { View } from "impasto"; export default <View on:click={f} />"#,
+            "namespaced",
+        ),
+    ] {
+        let error = compile_module(Path::new("view.tsx"), source).expect_err("invalid JSX");
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn lowers_hosts_and_control_flow_without_primitive_imports() {
+    let output = compile_module(
+        Path::new("view.tsx"),
+        r#"
+        import { View as V, Input, List, signal } from "impasto";
+        const active = signal(true);
+        export const render = () => <V class="p-4" style={{ opacity: active() ? 1 : 0 }} testID="root">
+          <If when={active()}><Input /></If>
+          <Each of={[1,2]}>{n => <V>{n()}</V>}</Each>
+          <List items={[]} renderItem={() => <V/>} />
+        </V>;
+    "#,
+    )
+    .expect("compile");
+    for helper in ["element", "prop", "bindProp", "cond", "each", "list"] {
+        assert!(
+            output.code.contains(&format!("_${helper}")),
+            "{}",
+            output.code
+        );
+    }
+    assert!(output.code.contains("\"impasto:rt\""));
+    assert!(output.code.contains(r#"import { signal } from "impasto";"#));
+    assert!(output.code.contains("__impasto_h"));
+    assert!(!output.map.to_json_string().is_empty());
+}
+
+#[test]
+fn keeps_host_props_in_order_when_fusing_and_batching() {
+    let output = compile_module(
+        Path::new("view.tsx"),
+        r#"
+        import { View } from "impasto";
+        export const render = () => <View
+            role="button" focusable={false}
+            class={first()} style={second()} class="p-4"
+            ref={assign} testID={third()} testID={fourth()}
+        />;
+        export const spread = () => <View role="button" {...props()} class="p-4" />;
+        export const children = () => <View children="ignored"><View /></View>;
+        "#,
+    )
+    .expect("compile ordered props");
+    let mut remaining = output.code.as_str();
+    for statement in [
+        r#"_$element("view", "role", "button", "focusable", false)"#,
+        r#"_$bindProp(__impasto_hv0, "class", () => first(), "style", () => second())"#,
+        r#"_$prop(__impasto_hv0, "class", "p-4")"#,
+        "_$ref(assign, __impasto_hv0",
+        r#"_$bindProp(__impasto_hv0, "testID", () => third(), "testID", () => fourth())"#,
+        r#"_$element("view")"#,
+        "_$spread(",
+    ] {
+        (_, remaining) = remaining
+            .split_once(statement)
+            .unwrap_or_else(|| panic!("missing or out-of-order {statement}: {}", output.code));
+    }
+    assert!(!output.code.contains("ignored"), "{}", output.code);
+}
+
+#[test]
+fn tracks_dynamic_host_spreads_and_keeps_static_objects() {
+    let output = compile_module(
+        Path::new("view.tsx"),
+        r#"
+        import { View } from "impasto";
+        export const dynamic = () => <View {...options()} />;
+        export const dynamicObject = () => <View {...{ opacity: options().opacity }} />;
+        export const staticObject = () => <View {...{ opacity: 1, onClick }} />;
+    "#,
+    )
+    .expect("compile JSX spreads");
+    for expected in [
+        "_$spread(__impasto_hv0, () => options(), false)",
+        "_$spread(__impasto_hv1, () => ({",
+        "_$spread(__impasto_hv2, {",
+    ] {
+        assert!(
+            output.code.contains(expected),
+            "missing {expected}: {}",
+            output.code
+        );
+    }
+}
+
+#[test]
+fn validates_default_classes_only_on_host_primitives() {
+    let output = compile_module(
+        Path::new("view.tsx"),
+        r#"import { View, View as V, Scroll } from "impasto";
+const Card = () => <View />;
+const Text = Card;
+export const render = () => <>
+<V class="bg-primary text-foreground rounded-(--radius) font-mono" />
+<View class={"bad-a" || "p-2"} />
+<Card class="custom" />
+<Text class="custom-text" />
+<Scroll contentContainerClass="removed-class" />
+<View classList={({ bad: ok } as const)} />
+<View class="bad-x bad bad" />
+</>;
+"#,
+    )
+    .expect("compile classes");
+    assert_eq!(
+        output.warnings,
+        [
+            "view.tsx:6:15: unknown Tailwind class `bad-a`",
+            "view.tsx:10:21: unknown Tailwind class `bad`",
+            "view.tsx:11:14: unknown Tailwind class `bad-x`",
+            "view.tsx:11:20: unknown Tailwind class `bad`",
+            "view.tsx:11:24: unknown Tailwind class `bad`",
+        ]
     );
 }
 
 #[test]
-fn preserves_shadowed_components_and_hoists_known_host_subtrees() -> Result<(), String> {
-    let script = r#"
-import { View as Panel, Stack } from "@impasto/solid-renderer/host";
-enum Phase { Running = 2, Stopped }
-export const phase = Phase.Stopped;
-export const template = () => <Panel style={{ padding: 8 }}><Stack class="flex"><Panel /></Stack></Panel>;
-export function custom(Panel: (props: { title: string }) => number) {
-  return <Panel title="User component" />;
-}
-"#;
-    let output = compile_module(Path::new("app.tsx"), script)?;
-    assert!(!output.code.contains("enum Phase"));
-    assert!(output.code.contains("instantiateTemplate"));
-    assert!(output.code.matches("\"1:").count() >= 2);
-    assert!(output.code.contains("createComponent(Panel"));
-    assert!(
-        output
-            .map
-            .get_sources()
-            .any(|file| file.ends_with("app.tsx"))
-    );
-    Ok(())
-}
-
-#[test]
-fn diagnoses_invalid_static_host_styles() {
-    let script = r#"
-import { View } from "@impasto/solid-renderer/host";
-export const Main = () => <View style={{ width: "42nonsense" }} />;
-"#;
-    assert!(
-        matches!(compile_module(Path::new("app.tsx"), script), Err(error) if error.contains("width"))
-    );
+fn warns_about_owner_dependent_calls_after_await() {
+    let output = compile_module(
+        Path::new("view.ts"),
+        r#"
+        import { cleanup, computed, effect, resource } from "impasto";
+        export const run = async () => {
+            cleanup(() => {});
+            await ready();
+            effect(() => {});
+            computed(() => 1);
+            resource(async () => 1);
+        };
+    "#,
+    )
+    .expect("compile async callback");
+    assert_eq!(output.warnings.len(), 3, "{:?}", output.warnings);
+    for warning in output.warnings {
+        assert!(
+            warning.contains("the reactive owner is unavailable after await")
+                && warning.contains("before awaiting"),
+            "{warning}"
+        );
+    }
 }
 
 #[cfg(feature = "wgsl")]
 #[test]
-fn validates_literal_custom_effect_arguments() {
-    let script = r#"
-import { createShaderProgram as effect } from "@impasto/solid-ui";
-export const bad = effect("fn wrong() {}");
-"#;
-    assert!(
-        matches!(compile_module(Path::new("app.tsx"), script), Err(error) if error.contains("missing effect_main"))
-    );
+fn validates_static_wgsl_template_literals() {
+    let path = Path::new("shader.ts");
+    let import = r#"import { registerShaderProgram as register } from "impasto";"#;
+    let wgsl =
+        r"fn effect_main(uv: vec2<f32>, size: vec2<f32>) -> vec4<f32> {\nreturn vec4<f32>(1.0); }";
+    compile_module(path, &format!("{import} register('valid', `{wgsl}`);"))
+        .expect("cooked WGSL template compiles");
+
+    for source in [
+        format!("{import} register('invalid', `fn no_effect() {{}}`);"),
+        format!("{import} const shader = `fn no_effect() {{}}`; register('invalid', shader);"),
+    ] {
+        let error = compile_module(path, &source).expect_err("missing shader entry");
+        assert!(error.contains("missing effect_main"), "{error}");
+    }
+
+    compile_module(
+        path,
+        &format!("{import} function run(source: string) {{ register('dynamic', `${{source}}`); }}"),
+    )
+    .expect("interpolated shaders are checked at runtime");
 }
 
 #[test]
-fn diagnoses_styles_owned_by_the_virtual_list_driver() {
-    let invalid = compile_module(
-        Path::new("list.tsx"),
-        r#"
-      import { VirtualList as List } from "@impasto/solid-ui";
-      export const root = <List contentProps={{ style: { flexDirection: "row" } }} />;
-    "#,
-    );
+fn verifies_named_imports_and_keeps_type_only_uses_out_of_output() {
+    let invalid = r#"import { singal } from "impasto"; singal(1);"#;
+    let error = compile_module(Path::new("view.ts"), invalid).expect_err("typo");
     assert!(
-        matches!(invalid, Err(error) if error.contains("flexDirection") && error.contains("list-content"))
+        error.contains("has no export `singal`") && error.contains("did you mean `signal`"),
+        "{error}"
     );
-}
-
-#[test]
-fn emits_a_static_style_with_a_separate_opacity_binding() {
-    let compiled = compile_module(
-        Path::new("view.tsx"),
+    let code = compile_module(
+        Path::new("view.ts"),
         r#"
-      import { View } from "@impasto/solid-renderer/host";
-      export const make = () => <View style={{ padding: 16, opacity: opacity() }} />;
+        import { ImageAsset, Text } from "impasto";
+        export const a: ImageAsset | null = null;
     "#,
     )
-    .unwrap();
-    assert!(compiled.code.contains("defineStyle(\"1:"));
-    assert!(
-        compiled.code.contains("bindScalarStyle"),
-        "{}",
-        compiled.code
-    );
-    assert!(!compiled.code.contains("opacity: opacity()"));
+    .expect("elide unused imports")
+    .code;
+    assert!(!code.contains("impasto"), "{code}");
 }
 
 #[test]
-fn lowers_images_refs_and_direct_lists() -> Result<(), String> {
-    let compiled = compile_module(
+fn preserves_side_effects_of_unused_jsx_imports_while_dropping_framework_primitives() {
+    let jsx = compile_module(
+        Path::new("view.jsx"),
+        r#"
+        import { View } from "impasto";
+        import { install } from "./polyfill.js";
+        export const render = () => <View />;
+    "#,
+    )
+    .expect("compile jsx");
+    assert!(
+        jsx.code.contains(r#"import "./polyfill.js";"#),
+        "{}",
+        jsx.code
+    );
+    assert!(!jsx.code.contains(r#"from "impasto""#), "{}", jsx.code);
+    let tsx = compile_module(
         Path::new("view.tsx"),
         r#"
-        import { For as Each } from "solid-js";
-        import { View, Image, Text } from "@impasto/solid-ui";
-        export const card = () => <View ref={parent}>
-            <Image source="asset:icon.png" intrinsicSize={{ width: 24, height: 24 }} alt="Icon" ref={child} />
-            <View><Each each={items()}>{item => <Text>{item}</Text>}</Each></View>
-        </View>;
+        import { View } from "impasto";
+        import { TypeOnly } from "./types";
+        export type Local = TypeOnly;
+        export const render = () => <View />;
     "#,
-    )?;
-    assert!(compiled.code.contains("bindTemplate"), "{}", compiled.code);
-    assert!(
-        compiled.code.contains("asset:icon.png"),
-        "{}",
-        compiled.code
-    );
-    assert!(
-        !compiled.code.contains("bindImageSource"),
-        "{}",
-        compiled.code
-    );
-    assert!(
-        compiled.code.contains("insertKeyedList"),
-        "{}",
-        compiled.code
-    );
-    assert!(
-        compiled
-            .code
-            .find("=> child")
-            .zip(compiled.code.find("=> parent"))
-            .is_some_and(|(child, parent)| child < parent),
-        "{}",
-        compiled.code
-    );
-    Ok(())
+    )
+    .expect("compile tsx");
+    assert!(!tsx.code.contains("./types"), "{}", tsx.code);
 }
 
 #[test]
-fn pools_read_only_style_bindings_and_keeps_mutated_objects_live() -> Result<(), String> {
-    let compiled = compile_module(
-        Path::new("styles.tsx"),
-        r##"
-        import { Row, Text } from "@impasto/solid-ui";
-        const palette = { ink: "#224466" };
-        const spacing = 8;
-        const card = { width: 30 };
-        const mutable = { width: 20 };
-        mutable.width = 40;
-        export const Card = () => <Row style={card}>
-          <Text style={{ color: palette.ink, fontSize: spacing }}>Price: {price()}</Text>
-          <Row style={mutable} />
-        </Row>;
-    "##,
-    )?;
-    assert!(compiled.code.contains("void card"), "{}", compiled.code);
-    assert!(compiled.code.contains("void palette"), "{}", compiled.code);
-    assert!(compiled.code.contains("void spacing"), "{}", compiled.code);
-    assert!(!compiled.code.contains("void mutable"), "{}", compiled.code);
-    assert!(
-        compiled.code.contains("bindTextChildren"),
-        "{}",
-        compiled.code
-    );
-    assert!(!compiled.code.contains(".memo") && !compiled.code.contains("createComponent"));
-    Ok(())
+fn rejects_replaced_packages_in_type_imports_and_reexports() {
+    for name in [
+        "solid-js",
+        "solid-js/web",
+        "@solidjs/router",
+        "@impasto/solid-ui",
+        "@impasto/solid-router/subpath",
+        "@impasto/reactive",
+        "@impasto/app",
+        "@impasto/i18n",
+        "@impasto/form",
+        "@impasto/solid-renderer",
+    ] {
+        let source = format!("import type {{ Old }} from {name:?}; export type T = Old;");
+        let error = compile_module(Path::new("view.ts"), &source).expect_err("removed dependency");
+        assert!(
+            error.contains(name) && error.contains("Import from") && error.contains(r#""impasto""#),
+            "{error}"
+        );
+    }
 }
 
 #[test]
-fn reports_only_synchronous_component_reads_and_calls_after_await() -> Result<(), String> {
-    let compiled = compile_module(
-        Path::new("reactivity.tsx"),
+fn host_spreads_merge_overlapping_attributes_in_jsx_source_order() {
+    let output = compile_module(
+        Path::new("view.tsx"),
         r#"
-        import { Text } from "@impasto/solid-ui";
-        import { createSignal as signal, onCleanup as cleanup } from "solid-js";
-        const [read] = signal(0);
-        export function Label(props) {
-          const label = props.label ?? "default";
-          const value = read();
-          const callback = (props) => props.label;
-          return <Text>{props.label}{read()}{label + value}</Text>;
-        }
-        export async function watch(first) {
-          if (first) { await start(); }
-          else { cleanup(() => {}); }
-          cleanup(() => {});
-          await start();
-          cleanup(() => {});
-        }
+        import { Canvas, View } from "impasto";
+        export const trailing = (save: () => void, options: () => Record<string, unknown>) => (
+            <View {...options()} onClick={save} />
+        );
+        export const leading = (fallback: () => void, options: () => Record<string, unknown>) => (
+            <View onClick={fallback} {...options()} />
+        );
+        export const canvas = (paint: () => void, options: () => Record<string, unknown>) => (
+            <Canvas {...{ draw: () => paint() }} {...options()} />
+        );
     "#,
-    )?;
-    assert_eq!(compiled.warnings.len(), 3, "{:?}", compiled.warnings);
+    )
+    .expect("compile source-ordered spreads");
     assert!(
-        compiled
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("prop only once"))
+        output
+            .code
+            .contains("_$spread(__impasto_hv0, () => [options(), __impasto_hv1], false, true)")
+            && output
+                .code
+                .contains("_$spread(__impasto_hv2, () => [__impasto_hv3, options()], false, true)")
+            && output.code.contains("const __impasto_hv5 =")
+            && output
+                .code
+                .contains("_$spread(__impasto_hv4, () => [__impasto_hv5, options()], false, true)"),
+        "{}",
+        output.code
     );
+}
+
+#[test]
+fn ignores_classes_on_locally_shadowed_primitive_names() {
+    let shadowed = compile_module(
+        Path::new("shadow.tsx"),
+        r#"
+        import { View as V } from "impasto";
+        function Demo(V: (props: { class?: string }) => unknown) {
+            return <V class="custom-panel" />;
+        }
+        export const ok = (x: any) => <V class="p-2">{Demo(x)}</V>;
+    "#,
+    )
+    .expect("compile shadowed alias");
     assert!(
-        compiled
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("accessor only once"))
+        shadowed.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        shadowed.warnings
     );
-    assert!(
-        compiled
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("unavailable after await"))
+
+    let unshadowed = compile_module(
+        Path::new("unshadowed.tsx"),
+        r#"
+        import { View as V } from "impasto";
+        export const bad = () => <V class="custom-panel" />;
+    "#,
+    )
+    .expect("compile unshadowed alias");
+    assert_eq!(
+        unshadowed.warnings,
+        ["unshadowed.tsx:3:44: unknown Tailwind class `custom-panel`"]
     );
-    Ok(())
+}
+
+#[cfg(feature = "bundle")]
+mod linker {
+    use bundler::{BundleOptions, PluginManifest, WatchLinker, bundle};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    struct App(PathBuf);
+    impl App {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "impasto-bundler-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(root.join("src")).expect("create fixture");
+            Self(root)
+        }
+
+        fn write(&self, name: &str, content: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::create_dir_all(path.parent().expect("fixture parent")).expect("create parent");
+            fs::write(&path, content).expect("write fixture");
+            path
+        }
+
+        fn options(&self) -> BundleOptions {
+            BundleOptions {
+                root: self.0.clone(),
+                framework: Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+                entry: self.0.join("src/main.tsx"),
+                ..BundleOptions::default()
+            }
+        }
+    }
+
+    impl Drop for App {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn externals_and_native_plugin_imports_survive_linking_and_prune_unused_exports() {
+        let app = App::new();
+        app.write(
+            "src/main.tsx",
+            r#"
+            import { mount, Text } from "impasto";
+            import { show } from "@impasto/fixture";
+            import { label } from "@app/label";
+            import { setting } from "settings";
+            mount(() => <Text>{show() + label + setting}</Text>);
+        "#,
+        );
+        app.write("src/label.ts", "export const label = '!';");
+        let wrapper = app.write(
+            "plugin/index.ts",
+            r#"export { show, hidden } from "@impasto/fixture/native";"#,
+        );
+        let mut opts = app.options();
+        opts.externals.insert("settings".into());
+        opts.plugins = Some(PluginManifest::new(
+            "macos".into(),
+            [("@impasto/fixture".into(), wrapper)].into(),
+            Default::default(),
+            [(
+                "@impasto/fixture/native".into(),
+                vec!["show".into(), "hidden".into()],
+            )],
+        ));
+        let bundle = bundle(opts).expect("link");
+        assert_eq!(
+            bundle.native_use["@impasto/fixture/native"],
+            Some(["show".to_owned()].into())
+        );
+        assert!(
+            bundle.code.contains("impasto:rt") && bundle.code.contains("settings"),
+            "{}",
+            bundle.code
+        );
+        assert!(!bundle.code.contains("hidden"));
+    }
+
+    #[test]
+    fn links_vector_assets_and_lazy_modules() {
+        let app = App::new();
+        app.write("assets/icon.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M0 0 L24 0 L24 24 Z" fill="red"/></svg>"#);
+        app.write("src/lazy.ts", "export const value = 1;");
+        app.write(
+            "src/main.tsx",
+            r#"
+            import icon from "../assets/icon.svg";
+            export { icon };
+            export const lazy = () => import("./lazy");
+        "#,
+        );
+        let mut opts = app.options();
+        opts.split = true;
+        let output = bundle(opts).expect("link SVG and lazy module");
+        assert!(
+            output.code.contains("impasto:rt") && output.code.contains("vector"),
+            "{}",
+            output.code
+        );
+        assert!(!output.chunks.is_empty());
+    }
+
+    #[cfg(feature = "wgsl")]
+    #[test]
+    fn links_wgsl_uniform_packing_and_font_registration() {
+        let app = App::new();
+        app.write(
+            "assets/effect.wgsl",
+            r#"
+            struct EffectUniforms { intensity: f32, }
+            fn effect_main(uv: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
+                return vec4<f32>(uv.x, uv.y, effect_uniform(0u), 1.0);
+            }
+        "#,
+        );
+        let font = app.0.join("assets/font.ttf");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../raster/assets/fonts/Sans.ttf"),
+            font,
+        )
+        .expect("copy fixture font");
+        app.write(
+            "src/main.tsx",
+            r#"
+            import effect, { packUniforms } from "../assets/effect.wgsl";
+            import font from "../assets/font.ttf";
+            import { registerShaderProgram } from "impasto";
+            export { font };
+            export const shader = registerShaderProgram("gradient", effect);
+            export const uniforms = packUniforms({ intensity: 0.5 });
+        "#,
+        );
+        let output = bundle(app.options()).expect("link shader and font");
+        assert!(
+            output.code.contains("setFloat32") && output.code.contains("registerShaderProgram"),
+            "{}",
+            output.code
+        );
+        assert!(output.code.contains("asset:font.ttf") && output.code.contains("impasto:rt"));
+    }
+
+    #[test]
+    fn hot_linker_lowers_module_urls_and_only_wraps_sync_components() {
+        let app = App::new();
+        app.write(
+            "src/main.tsx",
+            r#"
+            import { View } from "impasto";
+            export { resourceUrl } from "./resource.js";
+            export const moduleUrl = import.meta.url;
+            export function SyncView() { return <View />; }
+            export const AsyncArrow = async () => <View />;
+            export const AsyncFunction = (async function () { return <View />; });
+        "#,
+        );
+        app.write(
+            "src/resource.js",
+            "export const resourceUrl = import.meta.url;",
+        );
+        let output = bundle(BundleOptions {
+            hot: true,
+            ..app.options()
+        })
+        .expect("link hot factories");
+        let (_, state) = output
+            .code
+            .split_once("// impasto:hot-state\n")
+            .expect("hot state");
+        let (state, _) = state
+            .split_once("\n// impasto:hot-state-end")
+            .expect("end of hot state");
+        let state: serde_json::Value = serde_json::from_str(state).expect("parse hot state");
+        let factories = state["factories"].as_object().expect("hot factories");
+        let entry = state["entry"].as_str().expect("entry factory");
+        let main = factories[entry]["body"].as_str().expect("entry body");
+        assert!(
+            main.contains("metaUrl") && main.contains("\"src/main.tsx\""),
+            "{main}"
+        );
+        assert!(main.contains("__impasto_hot.component"), "{main}");
+        assert_eq!(
+            factories[entry]["components"]
+                .as_object()
+                .expect("entry components")
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["SyncView"]
+        );
+        assert!(
+            main.contains("async () =>") && main.contains("async function"),
+            "{main}"
+        );
+        assert!(
+            factories.values().any(|factory| {
+                factory["body"].as_str().is_some_and(|body| {
+                    body.contains("metaUrl") && body.contains("\"src/resource.js\"")
+                })
+            }),
+            "{factories:?}"
+        );
+        assert!(
+            factories.values().all(|factory| {
+                factory["body"]
+                    .as_str()
+                    .is_some_and(|body| !body.contains("import.meta"))
+            }),
+            "{factories:?}"
+        );
+    }
+
+    #[test]
+    fn hot_linker_reuses_the_graph_after_a_view_change() {
+        let app = App::new();
+        let source = |label: &str| {
+            format!(
+                r#"
+            import {{ Text, mount }} from "impasto";
+            function Label() {{ return <Text>{label}</Text>; }}
+            mount(() => <Label/>);
+        "#
+            )
+        };
+        let main = app.write("src/main.tsx", &source("before"));
+        let options = || BundleOptions {
+            hot: true,
+            ..app.options()
+        };
+        let mut linker = WatchLinker::default();
+        let first = linker.bundle(options()).expect("first link");
+        app.write("src/main.tsx", &source("after"));
+        linker.set_changes(Some(vec![main]));
+        let next = linker.bundle(options()).expect("relink");
+        assert!(first.code.contains("compileHotFactory") && first.code.contains("impasto:rt"));
+        assert!(!first.code.eq(&next.code));
+    }
+
+    #[test]
+    fn classes_handle_multibyte_whitespace_before_interpolation() {
+        let output = super::compile_module(
+            Path::new("demo.tsx"),
+            &format!(
+                r#"
+                import {{ View }} from "impasto";
+                export function Demo({{ gap }}: {{ gap: string }}) {{
+                    return <View class={{`flex unknown-before{nb}${{gap}}`}} />;
+                }}
+                "#,
+                nb = '\u{00A0}'
+            ),
+        )
+        .expect("compiled");
+        assert!(
+            output
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("unknown-before")),
+            "{:?}",
+            output.warnings
+        );
+    }
 }

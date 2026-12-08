@@ -23,8 +23,9 @@ use engine::{
 
 #[cfg(feature = "headless-gpu")]
 mod snapshots;
+
 #[cfg(all(test, feature = "linker"))]
-mod workflow_studio;
+mod gallery_gpu;
 
 /// Where a test may compare rendered output with checked-in PNGs.
 #[derive(Debug, Clone)]
@@ -246,7 +247,8 @@ pub fn run_filtered(
     };
     #[cfg(not(feature = "headless-gpu"))]
     let mut session = JsSession::open_with(code, name, MonoShaper::default(), log, config)?;
-    session.metrics(&Metrics::new(360., 640., 2.));
+    let viewport = Metrics::new(360., 640., 2.);
+    session.metrics(&viewport);
     session.set_counters(true);
     let mut driver = Driver {
         session,
@@ -259,17 +261,23 @@ pub fn run_filtered(
         frames: FrameTrace::default(),
         #[cfg(feature = "headless-gpu")]
         snapshots,
+        #[cfg(feature = "headless-gpu")]
+        viewport: (
+            f64::from(viewport.width),
+            f64::from(viewport.height),
+            f64::from(viewport.device_pixel_ratio),
+        ),
     };
-    let start = Instant::now();
     let mut registered = false;
     let mut report = Report::default();
     let mut current = String::new();
     let mut trace = FrameTrace::default();
     let limit = Duration::from_secs(10);
+    let mut case_started = Instant::now();
     driver.frame(0.)?;
     let mut smoke_frames = 0;
     loop {
-        let remaining = limit.saturating_sub(start.elapsed());
+        let remaining = limit.saturating_sub(case_started.elapsed());
         if remaining.is_zero() {
             bail!("{current}: test timed out");
         }
@@ -307,7 +315,10 @@ pub fn run_filtered(
         match command {
             Command::Report { kind, value } => match kind.as_str() {
                 "start" => registered = true,
-                "case" => current = value,
+                "case" => {
+                    current = value;
+                    case_started = Instant::now();
+                }
                 "pass" => report.passed += 1,
                 "done" => break,
                 "fail" => bail!("{current}: {value}"),
@@ -409,6 +420,8 @@ struct Driver {
     frames: FrameTrace,
     #[cfg(feature = "headless-gpu")]
     snapshots: Option<snapshots::Snapshots>,
+    #[cfg(feature = "headless-gpu")]
+    viewport: (f64, f64, f64),
 }
 
 fn text(args: &[PluginValue], index: usize) -> Result<&str, String> {
@@ -649,6 +662,10 @@ impl Driver {
                     safe,
                     keyboard,
                 ));
+                #[cfg(feature = "headless-gpu")]
+                {
+                    self.viewport = (width, height, scale);
+                }
             }
             "ime_action" => {
                 let action = text(args, 1)?;
@@ -885,7 +902,7 @@ impl Driver {
                 let (cx, cy) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
                 let angle_rad = number(args, 2)? as f32;
                 let steps = match args.get(3) {
-                    Some(PluginValue::F64(v)) if v.is_finite() && *v >= 1.0 => *v as u32,
+                    Some(PluginValue::F64(v)) if v.is_finite() => v.clamp(1.0, 600.0) as u32,
                     _ => 4,
                 };
                 let radius = (rect.w.min(rect.h) * 0.25).max(16.0);
@@ -937,6 +954,12 @@ impl Driver {
                 self.session.pointer(u1);
                 self.session.pointer(u2);
             }
+            "focus" => {
+                let node = engine::NodeId::from_raw(unsigned(args, 1)?);
+                if !self.session.focus_node(node) {
+                    return Err("node cannot be focused".to_owned());
+                }
+            }
             "replace" => {
                 let value = text(args, 1)?.to_owned();
                 let len = engine::session::utf16_len(&value);
@@ -954,11 +977,24 @@ impl Driver {
         Ok(PluginValue::Null)
     }
 
+    #[cfg_attr(
+        feature = "headless-gpu",
+        expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "validated viewport bounds fit the raster scale and rounded pixel dimensions"
+        )
+    )]
     fn snapshot_image(&mut self, name: &Path) -> Result<(), String> {
         #[cfg(feature = "headless-gpu")]
         if let Some(snapshots) = &mut self.snapshots {
+            let (width, height, scale) = self.viewport;
+            let size = raster::PixelSize::new(
+                (width * scale).round() as u32,
+                (height * scale).round() as u32,
+            );
             return snapshots
-                .compare(name)
+                .compare(name, scale as f32, size)
                 .map_err(|error| format!("{error:#}"));
         }
         Err(format!(

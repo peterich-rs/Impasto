@@ -1,4 +1,4 @@
-import { createSignal } from "solid-js";
+import { signal } from "impasto";
 import type { QuoteEngine } from "../engine/engine.ts";
 import type { Order, OrderSide, OrderType, Position } from "../engine/types.ts";
 import { round2 } from "../engine/universe.ts";
@@ -27,9 +27,9 @@ export type SubmitResult =
  * limit orders sit in the book until a tick crosses them.
  */
 export function createAccount(engine: QuoteEngine) {
-  const [cash, setCash] = createSignal(SEED_CASH);
-  const [positions, setPositions] = createSignal<Position[]>(SEED_POSITIONS.map((position) => ({ ...position })));
-  const [orders, setOrders] = createSignal<Order[]>([]);
+  const cash = signal(SEED_CASH);
+  const positions = signal<Position[]>(SEED_POSITIONS.map((position) => ({ ...position })));
+  const orders = signal<Order[]>([]);
   const feeOf = (amount: number): number =>
     Math.max(MIN_FEE, round2(amount * FEE_RATE));
   function holding(symbol: string): number {
@@ -131,7 +131,7 @@ export function createAccount(engine: QuoteEngine) {
       createdAt: engine.simNow(),
     };
     const submitted = type === "market" ? applyFill(order, price, qty) : order;
-    setOrders((list) => [submitted, ...list]);
+    orders.update((list) => [submitted, ...list]);
     void persist();
     return {
       ok: true,
@@ -141,10 +141,10 @@ export function createAccount(engine: QuoteEngine) {
   function applyFill(live: Order, price: number, clip: number): Order {
     const amount = clip * price;
     const fee = feeOf(amount);
-    setCash((c) =>
+    cash.update((c) =>
       round2(c + (live.side === "buy" ? -amount - fee : amount - fee)),
     );
-    setPositions((list) => {
+    positions.update((list) => {
       const next = list.map((p) => ({
         ...p,
       }));
@@ -180,7 +180,7 @@ export function createAccount(engine: QuoteEngine) {
   function fill(order: Order, price: number): void {
     const clip = clipSize(order.qty - order.filled, engine.ins(order.symbol).lot);
     const filled = applyFill(order, price, clip);
-    setOrders((list) => list.map((item) => item.id === order.id ? filled : item));
+    orders.update((list) => list.map((item) => item.id === order.id ? filled : item));
     void persist();
   }
 
@@ -197,7 +197,7 @@ export function createAccount(engine: QuoteEngine) {
     }
   });
   function cancel(id: string): void {
-    setOrders((list) =>
+    orders.update((list) =>
       list.map((o) =>
         o.id === id && o.status === "pending"
           ? {
@@ -211,40 +211,40 @@ export function createAccount(engine: QuoteEngine) {
   }
   /** Back to the opening book. Watchlist and settings are untouched. */
   function reset(): void {
-    setCash(SEED_CASH);
-    setPositions(SEED_POSITIONS.map((position) => ({ ...position })));
-    setOrders([]);
+    cash.set(SEED_CASH);
+    positions.set(SEED_POSITIONS.map((position) => ({ ...position })));
+    orders.set([]);
     void persist();
   }
   async function persist(): Promise<void> {
     try {
-      const { AsyncStorage } = await import("@impasto/async-storage");
+      const { asyncStorage } = await import("@impasto/storage");
       const snap: Snapshot = {
         cash: cash(),
         positions: positions(),
         orders: orders(),
       };
-      await AsyncStorage.multiSet([[KEY, JSON.stringify(snap)]]);
+      await asyncStorage.setItem(KEY, JSON.stringify(snap));
     } catch {
       /* unlinked scene */
     }
   }
   async function hydrate(): Promise<void> {
     try {
-      const { AsyncStorage } = await import("@impasto/async-storage");
-      const [[, raw]] = await AsyncStorage.multiGet([KEY]);
+      const { asyncStorage } = await import("@impasto/storage");
+      const raw = await asyncStorage.getItem(KEY);
       if (!raw) {
         return;
       }
       const parsed = JSON.parse(raw) as Partial<Snapshot>;
       if (typeof parsed.cash === "number" && Number.isFinite(parsed.cash)) {
-        setCash(parsed.cash);
+        cash.set(parsed.cash);
       }
       if (Array.isArray(parsed.positions)) {
-        setPositions(parsed.positions.filter(isPosition));
+        positions.set(parsed.positions.filter(isPosition));
       }
       if (Array.isArray(parsed.orders)) {
-        setOrders(parsed.orders.filter(isOrder));
+        orders.set(parsed.orders.filter(isOrder));
       }
     } catch {
       /* unlinked scene */

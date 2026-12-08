@@ -2,9 +2,8 @@ use std::ffi::c_void;
 
 /// A platform object the render thread may use.
 ///
-/// The platform thread keeps the object alive until it has observed
-/// [`crate::Link::destroy_surface_and_wait`] return. Only the render thread
-/// dereferences the pointer.
+/// The platform must keep the object alive until the render thread releases
+/// its surface. Only the render thread dereferences the pointer.
 #[derive(Clone, Copy, Debug)]
 pub struct NativePtr(pub *mut c_void);
 
@@ -13,7 +12,7 @@ pub struct NativePtr(pub *mut c_void);
     reason = "Send is the pointer contract: only the render thread dereferences it"
 )]
 // SAFETY: the pointer is not dereferenced by this impl. Only the render thread
-// reads the object, and the platform thread keeps it alive until destroy returns.
+// reads the object, and the platform thread keeps it alive until surface retirement completes.
 unsafe impl Send for NativePtr {}
 
 #[allow(

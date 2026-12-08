@@ -1,6 +1,6 @@
 //! CPU jobs shared by picture compilation and glyph rasterization.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -63,12 +63,13 @@ fn segment_count(ops: &[CanvasOp]) -> usize {
 /// creation stay on the raster queue in the original picture order.
 pub(crate) fn pictures<'a>(
     pending: impl Iterator<Item = (&'a Picture, f32)>,
+    fonts: &crate::FontLibrary,
     dimensions: impl Fn(&str) -> Option<Load>,
 ) -> (
     Option<&'static ThreadPool>,
-    HashMap<PictureId, Result<PreparedPicture, Status>>,
+    FxHashMap<PictureId, Result<PreparedPicture, Status>>,
 ) {
-    let mut jobs = Vec::new();
+    let mut jobs = smallvec::SmallVec::<[_; PICTURE_THRESHOLD]>::new();
     let mut paths = 0;
     let mut segments = 0;
     for (picture, scale) in pending {
@@ -85,10 +86,10 @@ pub(crate) fn pictures<'a>(
     }
     let rebuilt = jobs.len();
     if rebuilt < PICTURE_THRESHOLD && paths < PATH_THRESHOLD && segments < SEGMENT_THRESHOLD {
-        return (None, HashMap::new());
+        return (None, FxHashMap::default());
     }
     let Some(pool) = pool() else {
-        return (None, HashMap::new());
+        return (None, FxHashMap::default());
     };
     let span = tracing::debug_span!(
         target: "impasto::compile",
@@ -115,12 +116,13 @@ pub(crate) fn pictures<'a>(
         eligible
             .into_par_iter()
             .map(|(picture, scale, sources)| {
-                let prepared = compiler::prepare(picture, scale, Some(pool), &mut |source| {
-                    sources
-                        .iter()
-                        .find(|(known, _)| known == source)
-                        .map_or(Load::Failed, |(_, dimensions)| *dimensions)
-                });
+                let prepared =
+                    compiler::prepare(picture, fonts, scale, Some(pool), &mut |source| {
+                        sources
+                            .iter()
+                            .find(|(known, _)| known == source)
+                            .map_or(Load::Failed, |(_, dimensions)| *dimensions)
+                    });
                 (picture.id, prepared)
             })
             .collect()

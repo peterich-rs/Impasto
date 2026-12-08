@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Text, size, width, color, and style that identify one measured paragraph.
 #[derive(Clone, Copy)]
@@ -151,6 +151,11 @@ pub struct ParagraphMetrics {
 }
 
 impl ParagraphMetrics {
+    fn empty_placements() -> Arc<[InlinePlacement]> {
+        static EMPTY: OnceLock<Arc<[InlinePlacement]>> = OnceLock::new();
+        Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+    }
+
     pub fn first_baseline(&self) -> f32 {
         self.first_baseline
     }
@@ -162,7 +167,7 @@ impl ParagraphMetrics {
             lines,
             shaped: None,
             first_baseline,
-            inline_placements: Arc::from([]),
+            inline_placements: Self::empty_placements(),
         }
     }
 
@@ -177,7 +182,7 @@ impl ParagraphMetrics {
             lines,
             shaped: Some(shaped),
             first_baseline,
-            inline_placements: Arc::from([]),
+            inline_placements: Self::empty_placements(),
         }
     }
 }
@@ -237,23 +242,29 @@ pub fn metrics_key(
     font_size: f32,
     max_width: f32,
 ) -> MetricsKey {
-    let span_metrics: Vec<SpanMetrics> = spans
-        .iter()
-        .map(|span| SpanMetrics {
-            utf8: Arc::from(span.utf8.as_str()),
-            family: Arc::from(span.family.as_deref().unwrap_or("")),
-            weight: span.weight,
-            underline: span.underline,
-            line_through: span.line_through,
-        })
-        .collect();
+    static EMPTY_SPANS: OnceLock<Arc<[SpanMetrics]>> = OnceLock::new();
+    static EMPTY_BOXES: OnceLock<Arc<[InlineBoxKey]>> = OnceLock::new();
+    let span_metrics = if spans.is_empty() {
+        Arc::clone(EMPTY_SPANS.get_or_init(|| Arc::from([])))
+    } else {
+        spans
+            .iter()
+            .map(|span| SpanMetrics {
+                utf8: Arc::from(span.utf8.as_str()),
+                family: Arc::from(span.family.as_deref().unwrap_or("")),
+                weight: span.weight,
+                underline: span.underline,
+                line_through: span.line_through,
+            })
+            .collect()
+    };
     MetricsKey {
         text,
         style,
-        spans: Arc::from(span_metrics),
+        spans: span_metrics,
         font_size: font_size.to_bits(),
         max_width: max_width.to_bits(),
-        inline_boxes: Arc::from([]),
+        inline_boxes: Arc::clone(EMPTY_BOXES.get_or_init(|| Arc::from([]))),
     }
 }
 
@@ -292,6 +303,16 @@ pub trait Shaper {
 
     /// Size, lines, and frozen glyphs at the key's constraint.
     fn metrics(&mut self, key: &MetricsKey) -> Arc<ParagraphMetrics>;
+    /// Size and first baseline for a layout probe.
+    fn measure_size(&mut self, key: &MetricsKey) -> (TextSize, f32) {
+        let metrics = self.metrics(key);
+        (metrics.size, metrics.first_baseline())
+    }
+    /// Intrinsic width, unbounded size, and first baseline for a layout probe.
+    fn measure_min_content(&mut self, key: &MetricsKey) -> (f32, TextSize, f32) {
+        let (width, metrics) = self.min_content_metrics(key);
+        (width, metrics.size, metrics.first_baseline())
+    }
     /// Intrinsic width for this geometry.
     fn intrinsic_width(&mut self, key: &MetricsKey) -> f32 {
         self.min_content_width(&key.text, f32::from_bits(key.font_size))
@@ -409,6 +430,12 @@ impl Shaper for Box<dyn Shaper> {
     fn metrics(&mut self, key: &MetricsKey) -> Arc<ParagraphMetrics> {
         (**self).metrics(key)
     }
+    fn measure_size(&mut self, key: &MetricsKey) -> (TextSize, f32) {
+        (**self).measure_size(key)
+    }
+    fn measure_min_content(&mut self, key: &MetricsKey) -> (f32, TextSize, f32) {
+        (**self).measure_min_content(key)
+    }
     fn intrinsic_width(&mut self, key: &MetricsKey) -> f32 {
         (**self).intrinsic_width(key)
     }
@@ -480,6 +507,12 @@ impl<S: Shaper> Shaper for std::rc::Rc<std::cell::RefCell<S>> {
     }
     fn metrics(&mut self, key: &MetricsKey) -> Arc<ParagraphMetrics> {
         self.borrow_mut().metrics(key)
+    }
+    fn measure_size(&mut self, key: &MetricsKey) -> (TextSize, f32) {
+        self.borrow_mut().measure_size(key)
+    }
+    fn measure_min_content(&mut self, key: &MetricsKey) -> (f32, TextSize, f32) {
+        self.borrow_mut().measure_min_content(key)
     }
     fn intrinsic_width(&mut self, key: &MetricsKey) -> f32 {
         self.borrow_mut().intrinsic_width(key)
@@ -612,6 +645,38 @@ impl Shaper for MonoShaper {
         Arc::new(metrics)
     }
 
+    fn measure_size(&mut self, key: &MetricsKey) -> (TextSize, f32) {
+        let font_size = f32::from_bits(key.font_size);
+        let max_width = f32::from_bits(key.max_width);
+        if key.inline_boxes.is_empty()
+            && !key.text.is_empty()
+            && font_size.is_finite()
+            && font_size > 0.0
+            && max_width > 0.0
+            && let Some(width) = mono_single_line_width(&key.text, font_size)
+            && width <= max_width
+        {
+            return (
+                TextSize {
+                    width,
+                    height: line_height(font_size, &key.style),
+                },
+                font_size * 0.8,
+            );
+        }
+        let laid = layout_key(key);
+        (
+            laid.size,
+            laid.lines.first().map_or(0.0, |line| line.baseline),
+        )
+    }
+
+    fn measure_min_content(&mut self, key: &MetricsKey) -> (f32, TextSize, f32) {
+        let width = self.intrinsic_width(key);
+        let (size, baseline) = self.measure_size(key);
+        (width, size, baseline)
+    }
+
     fn intrinsic_width(&mut self, key: &MetricsKey) -> f32 {
         if key.inline_boxes.is_empty() {
             return self.min_content_width(&key.text, f32::from_bits(key.font_size));
@@ -673,6 +738,25 @@ impl Shaper for MonoShaper {
             descent: size * 0.2,
         })
     }
+}
+
+/// A fitting line only needs the same cluster advances that `wrap_lines` sums.
+fn mono_single_line_width(text: &str, font_size: f32) -> Option<f32> {
+    let step = font_size * 0.5;
+    let mut width = 0.0;
+    let mut cluster = 0.0;
+    for ch in text.chars() {
+        if matches!(ch, '\r' | '\n') {
+            return None;
+        }
+        if is_mark(ch) {
+            cluster += step;
+        } else {
+            width += cluster;
+            cluster = step;
+        }
+    }
+    Some(width + cluster)
 }
 
 fn layout_key(key: &MetricsKey) -> MonoLayout {
@@ -1182,6 +1266,20 @@ mod tests {
             max_lines: Some(max_lines),
             overflow: crate::scene::TextOverflow::Ellipsis,
             ..crate::scene::TextStyle::default()
+        }
+    }
+
+    #[test]
+    fn mono_measurement_matches_the_painted_geometry() {
+        let mut shaper = MonoShaper::new();
+        for text in ["action label · 4", "a\u{301}\u{302} b🙂", "abc\r\ndef", ""] {
+            for width in [0.0, 20.0, SINGLE_LINE_MAX] {
+                let key = key(text, 13.37, width, style_ellipsis(2));
+                let (size, baseline) = shaper.measure_size(&key);
+                let painted = shaper.metrics(&key);
+                assert_eq!(size, painted.size, "{text:?} at {width}");
+                assert_eq!(baseline, painted.first_baseline(), "{text:?} at {width}");
+            }
         }
     }
 

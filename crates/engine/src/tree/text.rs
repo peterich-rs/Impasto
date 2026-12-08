@@ -6,7 +6,10 @@ use crate::scene::{TextAlign, TextStyle};
 
 use super::layout::{finite_number, finite_positive, live_node};
 use super::node::{Kind, LayoutFlags, TextPayload};
+#[cfg(feature = "js")]
+use super::ops::SelectionAction;
 use super::{NodeId, Rect, Tree};
+use crate::text::{Edit, InlineAlign};
 use crate::{Error, text::TextSize};
 
 enum RunDirty {
@@ -46,7 +49,7 @@ pub struct TextLink {
 pub struct InlineAnchor {
     pub node: NodeId,
     pub utf16_index: u32,
-    pub align: crate::text::InlineAlign,
+    pub align: InlineAlign,
     pub alt_text: String,
 }
 
@@ -79,7 +82,10 @@ impl Tree {
     /// Replaces the text and clears styled runs. The previous geometry stays
     /// valid for hit testing until the next `layout`.
     pub fn set_text(&mut self, id: NodeId, utf8: impl Into<String>) -> Result<(), Error> {
-        let next = utf8.into();
+        self.set_shared_text(id, Arc::from(utf8.into()))
+    }
+
+    pub(super) fn set_shared_text(&mut self, id: NodeId, next: Arc<str>) -> Result<(), Error> {
         let (text_changed, cleared_runs) = {
             let node = self.node_mut(id)?;
             let Some(text) = node.text_mut() else {
@@ -87,7 +93,7 @@ impl Tree {
             };
             // The editor borrow has to end before `utf8` is replaced.
             let pending = if let Some(editor) = text.editor.as_mut() {
-                let changed = editor.replace_keeping_composition(next);
+                let changed = editor.replace_keeping_composition(next.to_string());
                 Ok((changed, editor.value().text.clone()))
             } else {
                 Err(next)
@@ -98,13 +104,16 @@ impl Tree {
                     changed
                 }
                 Err(next) => {
-                    let changed = text.utf8.as_ref() != next;
+                    let changed = text.utf8 != next;
                     if changed {
-                        text.utf8 = Arc::from(next);
+                        text.utf8 = next;
                     }
                     changed
                 }
             };
+            if text_changed {
+                text.update_mask();
+            }
             let cleared_runs = !text.spans.is_empty() || !text.links.is_empty();
             if cleared_runs {
                 text.spans = Arc::from([]);
@@ -119,6 +128,89 @@ impl Tree {
         self.mark_semantics_text(id);
         self.queue_text_measure(id);
         Ok(())
+    }
+
+    /// Updates a `<Text>` node wrapping a single `Literal` child in one tree borrow.
+    ///
+    /// Returns `Ok(None)` when `literal` is no longer the sole child of `parent`.
+    /// Otherwise returns `Ok(Some((changed, parent_is_text)))`.
+    #[cfg(feature = "js")]
+    pub(crate) fn set_single_literal_text(
+        &mut self,
+        parent: NodeId,
+        literal: NodeId,
+        shared: Arc<str>,
+    ) -> Result<Option<(bool, bool)>, Error> {
+        if self.first_child(parent)? != Some(literal) || self.next_sibling(literal)?.is_some() {
+            return Ok(None);
+        }
+        let parent_of_parent = self.node(parent)?.parent;
+        let parent_is_text = parent_of_parent
+            .and_then(|ancestor| self.get(ancestor))
+            .is_some_and(|ancestor| ancestor.kind == Kind::Text);
+        let next = shared.as_ref();
+        let unchanged = {
+            let p_node = self.node(parent)?;
+            let l_node = self.node(literal)?;
+            let Some(p_text) = p_node.text() else {
+                return Err(Error::NotText);
+            };
+            let Some(l_text) = l_node.text() else {
+                return Err(Error::NotText);
+            };
+            p_text.editor.is_none()
+                && l_text.editor.is_none()
+                && p_text.spans.is_empty()
+                && p_text.links.is_empty()
+                && p_text.utf8.as_ref() == next
+                && l_text.utf8.as_ref() == next
+        };
+        if unchanged {
+            return Ok(Some((false, parent_is_text)));
+        }
+        {
+            let l_node = self.node_mut(literal)?;
+            let Some(l_text) = l_node.text_mut() else {
+                return Err(Error::NotText);
+            };
+            if l_text.editor.is_some() {
+                return self
+                    .set_shared_text(literal, Arc::clone(&shared))
+                    .and_then(|()| self.set_shared_text(parent, shared))
+                    .map(|()| Some((true, parent_is_text)));
+            }
+            if l_text.utf8.as_ref() != next {
+                l_text.utf8 = Arc::clone(&shared);
+                l_text.update_mask();
+            }
+            if !l_text.spans.is_empty() || !l_text.links.is_empty() {
+                l_text.spans = Arc::from([]);
+                l_text.links = Arc::from([]);
+            }
+        }
+        {
+            let p_node = self.node_mut(parent)?;
+            let Some(p_text) = p_node.text_mut() else {
+                return Err(Error::NotText);
+            };
+            if p_text.editor.is_some() {
+                return self
+                    .set_shared_text(parent, shared)
+                    .map(|()| Some((true, parent_is_text)));
+            }
+            if p_text.utf8.as_ref() != next {
+                p_text.utf8 = shared;
+                p_text.update_mask();
+            }
+            if !p_text.spans.is_empty() || !p_text.links.is_empty() {
+                p_text.spans = Arc::from([]);
+                p_text.links = Arc::from([]);
+            }
+        }
+        self.stage_repaint(parent, super::RepaintReason::TEXT_CONTENT);
+        self.mark_semantics_text(parent);
+        self.queue_text_measure(parent);
+        Ok(Some((true, parent_is_text)))
     }
 
     /// Sets the inline objects associated with existing logical children.
@@ -486,7 +578,7 @@ impl Tree {
     pub fn text_edit(
         &mut self,
         id: NodeId,
-        edit: crate::text::Edit,
+        edit: Edit,
     ) -> Result<crate::text::TextEditingValue, Error> {
         let lines = self.editor_lines(id);
         let mut editor = self
@@ -533,6 +625,7 @@ impl Tree {
                     })
             }
         }
+        let prior_selection = editor.value().selection;
         let mut query = Query { tree: self, id };
         editor.apply_in(edit, &lines, &mut query);
         let value = editor.value().clone();
@@ -542,13 +635,31 @@ impl Tree {
             text.editor = Some(editor);
             if changed {
                 text.utf8 = Arc::from(value.text.as_str());
+                text.update_mask();
             }
             changed
         };
         if changed {
             self.touch_measure(id)?;
         }
+        if changed || value.selection != prior_selection {
+            self.mark_semantics_text(id);
+        }
         Ok(value)
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn set_input_presentation(
+        &mut self,
+        id: NodeId,
+        placeholder: Arc<str>,
+        secure: bool,
+    ) -> Result<(), Error> {
+        let text = self.node_mut(id)?.text_mut().ok_or(Error::NotText)?;
+        if text.set_input_presentation(placeholder, secure) {
+            self.touch_measure(id)?;
+        }
+        Ok(())
     }
 
     /// Revision and value of the editor on `id`.
@@ -750,17 +861,14 @@ impl Tree {
             (
                 node.content_w,
                 node.content_h,
-                node.layout_flags
-                    .intersects(LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN),
+                node.hidden_from_paint(),
                 node.parent,
             )
         };
         let rtl = self.layout_direction_rtl(id)?;
         while let Some(parent) = cursor {
             let parent_node = self.get(parent)?;
-            hidden |= parent_node
-                .layout_flags
-                .intersects(LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN);
+            hidden |= parent_node.hidden_from_paint();
             cursor = parent_node.parent;
         }
         Some(crate::canvas::CanvasSurface {
@@ -786,7 +894,7 @@ impl Tree {
     /// when the frame has not laid out.
     pub fn prepare_canvas(
         &mut self,
-        recording: crate::canvas::Recording<'_>,
+        recording: crate::canvas::Recording,
         deadline: &crate::canvas::Deadline,
     ) -> Result<crate::scene::CanvasList, crate::canvas::CanvasError> {
         self.open_measure();
@@ -796,7 +904,7 @@ impl Tree {
     #[cfg(feature = "js")]
     pub(crate) fn prepare_reusable_canvas(
         &mut self,
-        recorder: &mut crate::canvas::Recorder<'_>,
+        recorder: &mut crate::canvas::Recorder,
         deadline: &crate::canvas::Deadline,
     ) -> Result<crate::scene::CanvasList, crate::canvas::CanvasError> {
         self.open_measure();
@@ -826,7 +934,7 @@ impl Tree {
         let node = live_node(&self.slots, id)?;
         let text = node.text().ok_or(Error::NotText)?;
         let mut key = crate::text::metrics_key(
-            Arc::clone(&text.utf8),
+            Arc::clone(text.display_text()),
             Arc::clone(&text.style),
             text.spans.as_ref(),
             text.font_size * self.text_scale,
@@ -938,15 +1046,17 @@ impl Tree {
     }
 
     pub(super) fn note_text_tree(&mut self, id: NodeId) {
-        self.note_text(id);
-        let mut child = self.get(id).and_then(|node| node.first_child);
-        let mut kids = Vec::new();
-        while let Some(current) = child {
-            kids.push(current);
-            child = self.get(current).and_then(|node| node.next);
-        }
-        for child in kids {
-            self.note_text_tree(child);
+        let mut stack = Vec::new();
+        let mut next = Some(id);
+        while let Some(current) = next {
+            self.note_text(current);
+            let Some(node) = self.get(current) else { break };
+            if current != id
+                && let Some(sibling) = node.next
+            {
+                stack.push(sibling);
+            }
+            next = node.first_child.or_else(|| stack.pop());
         }
     }
 
@@ -960,5 +1070,138 @@ impl Tree {
 
     pub fn sync_stats(&self) -> (u32, u32) {
         (self.sync_visited, self.sync_synced)
+    }
+}
+
+#[cfg(feature = "js")]
+impl Tree {
+    fn is_paragraph(&self, id: NodeId) -> bool {
+        self.get(id)
+            .and_then(super::node::Node::text)
+            .is_some_and(|text| text.paragraph)
+    }
+
+    pub(super) fn refresh_paragraphs(&mut self, from: NodeId) -> Result<(), Error> {
+        let mut cursor = Some(from);
+        while let Some(id) = cursor {
+            cursor = self.parent(id)?;
+            if self.is_paragraph(id) {
+                self.rebuild_paragraph(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn rebuild_paragraph(&mut self, paragraph: NodeId) -> Result<(), Error> {
+        let mut spans = Vec::new();
+        let mut boxes = Vec::new();
+        let mut offset = 0u32;
+        let base = self.resolve_text_style(paragraph, style::TextStyle::default())?;
+        let mut rich = false;
+        let mut child = self.first_child(paragraph)?;
+        while let Some(id) = child {
+            child = self.next_sibling(id)?;
+            let nested = self.is_paragraph(id);
+            rich |= nested;
+            let authored = if nested {
+                self.resolve_text_style(id, base)?
+            } else {
+                base
+            };
+            let decoration = authored.decoration.unwrap_or_default();
+            let utf8 = if let Some(text) = self.paragraph_contents(id) {
+                text
+            } else {
+                let (align, alt) = self
+                    .inline_objects
+                    .get(&id)
+                    .map_or((InlineAlign::Baseline, ""), |(align, alt)| {
+                        (*align, alt.as_deref().unwrap_or_default())
+                    });
+                boxes.push(InlineAnchor {
+                    node: id,
+                    utf16_index: offset,
+                    align,
+                    alt_text: alt.to_owned(),
+                });
+                "\u{fffc}".to_owned()
+            };
+            offset = offset
+                .saturating_add(u32::try_from(utf8.encode_utf16().count()).unwrap_or(u32::MAX));
+            spans.push(crate::scene::TextSpan {
+                utf8,
+                color: authored
+                    .color
+                    .map_or([24, 24, 27, 255], |color| color.0.to_be_bytes()),
+                gradient: None,
+                weight: authored.font_weight.unwrap_or(400),
+                underline: decoration.underline,
+                line_through: decoration.line_through,
+                family: authored.font_family.map(|family| family.name().to_string()),
+            });
+        }
+        if rich {
+            self.set_text_spans(paragraph, spans)?;
+        } else {
+            let text: String = spans.iter().map(|span| span.utf8.as_str()).collect();
+            self.set_text(paragraph, text)?;
+        }
+        self.set_text_inline_boxes(paragraph, boxes)
+    }
+
+    pub(crate) fn paragraph_contents(&self, id: NodeId) -> Option<String> {
+        self.plain_text(id)
+            .ok()
+            .flatten()
+            .map(str::to_owned)
+            .or_else(|| self.text_plain_copy(id, 0, self.text_len(id).ok()?).ok())
+    }
+
+    pub(super) fn edit_selection(
+        &mut self,
+        id: NodeId,
+        group: bool,
+        action: SelectionAction,
+    ) -> Result<Option<String>, Error> {
+        let mut visit = vec![id];
+        let mut selected = Vec::new();
+        while let Some(id) = visit.pop() {
+            if group && !self.is_text(id).unwrap_or(false) {
+                let start = visit.len();
+                let mut child = self.first_child(id).ok().flatten();
+                while let Some(id) = child {
+                    visit.push(id);
+                    child = self.next_sibling(id)?;
+                }
+                visit[start..].reverse();
+            }
+            let Some(text) = self.paragraph_contents(id) else {
+                continue;
+            };
+            let state = self.editor_snapshot(id);
+            match action {
+                SelectionAction::SelectAll => {
+                    if state.is_none() {
+                        self.text_edit(id, Edit::Load(text))?;
+                    }
+                    self.text_edit(id, Edit::SelectAll)?;
+                }
+                SelectionAction::Clear => {
+                    if let Some((_, state)) = state {
+                        self.text_edit(id, Edit::SetCaret(state.selection.extent))?;
+                    }
+                }
+                SelectionAction::Copy => {
+                    if let Some((_, state)) = state {
+                        let start = state.selection.base.min(state.selection.extent);
+                        let end = state.selection.base.max(state.selection.extent);
+                        if start < end {
+                            selected.push(self.text_plain_copy(id, start, end)?);
+                        }
+                    }
+                }
+            }
+        }
+        Ok((!selected.is_empty()).then(|| selected.join("\n")))
     }
 }

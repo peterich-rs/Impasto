@@ -43,6 +43,9 @@ pub use shaper::ParleyShaper;
 pub use status::{RasterBackend, RasterOptions, Status, ValidationMode};
 pub use wgpu;
 
+/// Bundled Apache-2.0 Roboto Regular face registered under the `"Sans"` family.
+pub const DEFAULT_SANS_FONT: &[u8] = include_bytes!("../assets/fonts/Sans.ttf");
+
 /// Drawable size in physical pixels. A zero axis means the size is unknown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PixelSize {
@@ -80,7 +83,8 @@ pub use metal::MetalSliceBatch;
 pub use surface::{HeadlessTarget, RawSurfaceHandle, WgpuSurface};
 pub use textures::{GpuImage, TextureFactory};
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::FxHashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -134,6 +138,7 @@ pub struct Rasterizer {
     first_render_ms: Option<f64>,
     device: Option<DeviceState>,
     frame: Option<Frame>,
+    submission_scratch: submission::SubmissionScratch,
     stats: SubmitStats,
     reuse_pictures: bool,
     parallel_prepare: bool,
@@ -194,14 +199,17 @@ struct Frame {
     tree: Arc<LayerTree>,
     order: Vec<LayerId>,
     sibling_tails: Vec<LayerId>,
-    sampled_layers: HashMap<LayerId, engine::scene::Layer>,
+    sampled_layers: FxHashMap<LayerId, engine::scene::Layer>,
     scale: f32,
-    pictures: HashMap<PictureId, Arc<CompiledPicture>>,
+    pictures: FxHashMap<PictureId, Arc<CompiledPicture>>,
     views: Arc<[u64]>,
     gpu_view_requests: gpu_view::Requests,
     shader_uniforms: runtime_effect::ShaderUniformOverrides,
     damage: DamageRect,
     complex_damage: bool,
+    // Layers that require a full replay disable partial redraw. Otherwise keep
+    // the number of pictures that block it so a replacement can update it in place.
+    partial_redraw_blockers: Option<usize>,
     has_images: bool,
     has_glyphs: bool,
     revision: u64,
@@ -221,6 +229,7 @@ impl Rasterizer {
             first_render_ms: None,
             device: None,
             frame: None,
+            submission_scratch: submission::SubmissionScratch::default(),
             stats: SubmitStats::default(),
             reuse_pictures: false,
             parallel_prepare: std::env::var("IMPASTO_PARALLEL_PREPARE").as_deref() != Ok("0"),
@@ -754,6 +763,8 @@ impl Frame {
             shader_uniforms: &self.shader_uniforms,
             scale: self.scale,
             slice,
+            may_read_root: self.complex_damage,
+            allows_partial_redraw: self.partial_redraw_blockers == Some(0),
         }
     }
 }

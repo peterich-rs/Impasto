@@ -1,21 +1,23 @@
-import { createSignal } from "solid-js";
+import { signal } from "impasto";
 export type Updown = "cn" | "intl";
 export type Settings = {
   updown: Updown;
   locale: "zh" | "en";
   timeScale: number;
+  brightness: "dark" | "light";
 };
 const KEY = "impasto.quotes.settings.v1";
-const [settings, setSettings] = createSignal<Settings>({
+const settings = signal<Settings>({
   updown: "intl",
   locale: "zh",
   timeScale: 60,
+  brightness: "dark",
 });
-const [loaded, setLoaded] = createSignal(false);
+const loaded = signal(false);
 export const settingsSig = settings;
 export const settingsLoaded = loaded;
 export function updateSettings(patch: Partial<Settings>): void {
-  setSettings((prev) => ({
+  settings.update((prev) => ({
     ...prev,
     ...patch,
   }));
@@ -23,8 +25,8 @@ export function updateSettings(patch: Partial<Settings>): void {
 }
 async function persist(): Promise<void> {
   try {
-    const { AsyncStorage } = await import("@impasto/async-storage");
-    await AsyncStorage.multiSet([[KEY, JSON.stringify(settings())]]);
+    const { asyncStorage } = await import("@impasto/storage");
+    await asyncStorage.setItem(KEY, JSON.stringify(settings()));
   } catch {
     /* unlinked scene: keep the in-memory copy */
   }
@@ -33,16 +35,17 @@ export async function loadSettings(): Promise<void> {
   if (loaded()) {
     return;
   }
-  setLoaded(true);
+  loaded.set(true);
   try {
-    const { AsyncStorage } = await import("@impasto/async-storage");
-    const [[, raw]] = await AsyncStorage.multiGet([KEY]);
+    const { asyncStorage } = await import("@impasto/storage");
+    const raw = await asyncStorage.getItem(KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<Settings>;
-      setSettings((prev) => ({
+      settings.update((prev) => ({
         ...prev,
         updown: parsed.updown === "intl" || parsed.updown === "cn" ? parsed.updown : prev.updown,
         locale: parsed.locale === "en" ? "en" : "zh",
+        brightness: parsed.brightness === "light" ? "light" : "dark",
         timeScale:
           parsed.timeScale && parsed.timeScale > 0
             ? parsed.timeScale

@@ -221,7 +221,7 @@ impl ClipboardPlugin {
         }
     }
 
-    pub fn set_string(&self, text: &str) {
+    pub fn set_string(&self, text: &str) -> Result<(), ClipboardError> {
         match &self.text {
             Clipboard::Memory(value) => {
                 *value.lock().unwrap_or_else(|error| error.into_inner()) = ClipboardContent {
@@ -230,10 +230,13 @@ impl ClipboardPlugin {
                 };
             }
             #[cfg(target_os = "android")]
-            Clipboard::Android(platform) => android::set(platform, text),
-            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            Clipboard::Android(platform) => android::set(platform, text)?,
+            #[cfg(target_os = "ios")]
             Clipboard::Apple => apple::set(text),
+            #[cfg(target_os = "macos")]
+            Clipboard::Apple => apple::set(text)?,
         }
+        Ok(())
     }
 
     pub async fn available_formats(&self) -> Result<Vec<ClipboardFormat>, ClipboardError> {

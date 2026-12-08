@@ -43,6 +43,16 @@ pub(super) struct Queue {
     changed: Condvar,
 }
 
+impl State {
+    fn enqueue(&mut self, jobs: Vec<Job>) {
+        for job in jobs {
+            if !self.pending.contains(&job) && !self.running.contains(&job) {
+                self.pending.push_back(job);
+            }
+        }
+    }
+}
+
 impl Queue {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -54,9 +64,7 @@ impl Queue {
         }
         let mut state = self.lock();
         if let Some(job) = requested {
-            if let Some(pos) = state.pending.iter().position(|&j| j == job) {
-                state.pending.remove(pos);
-            }
+            state.pending.retain(|&pending| pending != job);
             state = self
                 .changed
                 .wait_while(state, |s| s.running.contains(&job))
@@ -85,7 +93,7 @@ impl Queue {
             RasterBackend::Gles => 1,
         };
         let mut state = self.lock();
-        state.pending.extend(jobs);
+        state.enqueue(jobs);
         while state.workers < workers && state.workers < state.pending.len() {
             let queue = Arc::clone(self);
             let gpu = gpu.clone();
@@ -110,9 +118,15 @@ impl Queue {
                         }));
                         state = queue.lock();
                         state.running.remove(&job);
-                        if let Ok(Some(pipeline)) = result {
-                            state.ready.push(pipeline);
-                            queue.has_results.store(true, Ordering::Release);
+                        match result {
+                            Ok(Some(pipeline)) => {
+                                state.ready.push(pipeline);
+                                queue.has_results.store(true, Ordering::Release);
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                tracing::error!(target: "impasto::gpu", "pipeline warmer panicked")
+                            }
                         }
                         queue.changed.notify_all();
                     }
@@ -143,5 +157,26 @@ impl Queue {
                 .wait_while(state, |s| s.workers > 0)
                 .unwrap_or_else(PoisonError::into_inner),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_jobs_are_deduplicated_and_taken_by_the_frame() {
+        let queue = Queue::default();
+        let pending = Job::Blur(wgpu::TextureFormat::Rgba16Float);
+        let running = Job::Blur(wgpu::TextureFormat::Rgba8Unorm);
+        {
+            let mut state = queue.lock();
+            state.running.insert(running);
+            state.enqueue(vec![pending, running, pending]);
+            state.enqueue(vec![pending, running]);
+            assert_eq!(state.pending.len(), 1);
+        }
+        queue.take(Some(pending));
+        assert!(queue.lock().pending.is_empty());
     }
 }

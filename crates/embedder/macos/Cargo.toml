@@ -15,6 +15,7 @@ bundled-plugins = ["dep:impasto-bundled-plugins"]
 [dependencies]
 impasto-bundled-plugins = { path = "../bundled", optional = true }
 anyhow = "1"
+dispatch2 = "0.3.1"
 serde_json = "1"
 engine = { workspace = true, features = ["js"] }
 raster = { workspace = true }
@@ -38,6 +39,8 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSFont",
     "NSFontDescriptor",
     "NSGraphics",
+    "NSGraphicsContext",
+    "NSPasteboard",
     "NSResponder",
     "NSRunningApplication",
     "NSScreen",

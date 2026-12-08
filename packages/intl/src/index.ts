@@ -1,4 +1,3 @@
-import { setIntlBackend } from "@impasto/i18n";
 import { intlDriver as native } from "./driver";
 import type { CollatorOptions, DateTimeFormatOptions, NumberFormatOptions, ParsedLocale, PluralCategory, RelativeTimeOptions } from "./types";
 export type * from "./types";
@@ -19,10 +18,3 @@ export function compareStrings(locale: string, a: string, b: string, options?: C
 }
 export const sortStrings = (locale: string, items: readonly string[], options?: CollatorOptions) =>
   native.sortStrings(locale, [...items], options);
-export function enableI18nIntl(): void {
-  setIntlBackend({ pluralCategory, formatNumber,
-    formatCurrency: (locale, value, currency) => formatNumber(locale, value, { style: "currency", currency }),
-    formatDate: (locale, value) => formatDateTime(locale, value, { dateStyle: "medium", timeStyle: "short" }),
-    formatRelativeTime: (locale, value, unit) => formatRelativeTime(locale, value, { unit, numeric: "auto" }),
-  });
-}

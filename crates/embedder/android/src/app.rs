@@ -35,10 +35,23 @@ const IME_HIDE: i32 = 3;
 pub(crate) mod entrypoints;
 mod hardware_frame;
 
+struct AndroidAssets {
+    manager: AssetManager,
+    _java: Global<JObject<'static>>,
+}
+
+impl std::ops::Deref for AndroidAssets {
+    type Target = AssetManager;
+
+    fn deref(&self) -> &AssetManager {
+        &self.manager
+    }
+}
+
 struct Bridge {
     vm: jni::JavaVM,
     view: Mutex<Option<Arc<Global<JObject<'static>>>>>,
-    assets: Arc<AssetManager>,
+    assets: Arc<AndroidAssets>,
     document_dir: Option<String>,
     downloads_dir: Option<std::path::PathBuf>,
     font: OnceLock<Vec<u8>>,
@@ -190,8 +203,10 @@ impl Bridge {
             let mut clip_data = Vec::new();
             let mut clip_counts = Vec::with_capacity(count);
             for (index, slot) in placements.iter().enumerate() {
-                let kind = env.new_string(slot.kind.as_ref())?;
-                kinds.set_element(env, index, &kind)?;
+                env.with_local_frame(8, |env| {
+                    let kind = env.new_string(slot.kind.as_ref())?;
+                    kinds.set_element(env, index, &kind)
+                })?;
                 for rect in [slot.rect, slot.clip] {
                     rects.extend([rect.x, rect.y, rect.w, rect.h]);
                 }
@@ -323,6 +338,7 @@ impl Bridge {
             let autofill_hints = jni::objects::JObjectArray::<JString>::new(env, n, &empty)?;
             let autofill_values = jni::objects::JObjectArray::<JString>::new(env, n, &empty)?;
             for (index, node) in nodes.iter().enumerate() {
+                env.with_local_frame(8, |env| -> jni::errors::Result<()> {
                 if let Some(field) = &projected[index].autofill {
                     let hint = env.new_string(field.hint)?;
                     autofill_hints.set_element(env, index, &hint)?;
@@ -335,6 +351,8 @@ impl Bridge {
                 values.set_element(env, index, &value)?;
                 let description = env.new_string(&node.description)?;
                 descriptions.set_element(env, index, &description)?;
+                    Ok(())
+                })?;
             }
             env.call_method(
                 view,
@@ -809,7 +827,7 @@ fn ime_action(action: engine::session::TextInputAction) -> i32 {
 
 struct Attach {
     view: Global<JObject<'static>>,
-    assets: Arc<AssetManager>,
+    assets: Arc<AndroidAssets>,
     script: Option<String>,
     launch_url: Option<String>,
     saved_state: Option<String>,
@@ -1334,7 +1352,7 @@ fn load_asset(assets: &AssetManager, path: &CStr) -> Result<Vec<u8>, String> {
 }
 
 struct AssetDecoder {
-    assets: Arc<AssetManager>,
+    assets: Arc<AndroidAssets>,
 }
 
 impl embedder::ImageDecoder for AssetDecoder {

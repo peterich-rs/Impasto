@@ -3,7 +3,7 @@ pub(crate) mod network;
 pub(crate) mod resources;
 pub(crate) mod views;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -61,7 +61,10 @@ pub(crate) struct Recording {
     pub runtime: VecDeque<Value>,
     pub resources: VecDeque<Value>,
     pub resource_samples: VecDeque<resources::Sample>,
-    pub stacks: VecDeque<Value>,
+    #[serde(with = "serde_arc_deque")]
+    pub stacks: VecDeque<Arc<Value>>,
+    #[serde(skip)]
+    pub stacks_by_frame: HashMap<u64, VecDeque<Arc<Value>>>,
     pub spans: BTreeMap<u64, Value>,
     pub view: views::ViewIndex,
     pub layouts: Value,
@@ -134,8 +137,100 @@ impl Recording {
         trim(&mut self.resources, 300);
         trim(&mut self.resource_samples, 300);
         trim(&mut self.stacks, 8192);
+        self.rebuild_stack_index();
         trim(&mut self.gc, 16);
         self.view.reindex();
+    }
+
+    pub(crate) fn clear_stacks(&mut self) {
+        self.stacks.clear();
+        self.stacks_by_frame.clear();
+    }
+
+    pub(crate) fn push_stack(&mut self, entry: Value) {
+        let entry = Arc::new(entry);
+        if let Some(fid) = entry["value"]["frame_id"].as_u64() {
+            let bucket = self.stacks_by_frame.entry(fid).or_default();
+            if bucket.len() >= 4 {
+                bucket.pop_front();
+            }
+            bucket.push_back(Arc::clone(&entry));
+        }
+        self.stacks.push_back(entry);
+        while self.stacks.len() > 8192 {
+            if let Some(evicted) = self.stacks.pop_front()
+                && let Some(fid) = evicted["value"]["frame_id"].as_u64()
+                && let Some(bucket) = self.stacks_by_frame.get_mut(&fid)
+            {
+                if bucket
+                    .front()
+                    .is_some_and(|head| Arc::ptr_eq(head, &evicted))
+                {
+                    bucket.pop_front();
+                }
+                if bucket.is_empty() {
+                    self.stacks_by_frame.remove(&fid);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn rebuild_stack_index(&mut self) {
+        self.stacks_by_frame.clear();
+        for entry in &self.stacks {
+            if let Some(fid) = entry["value"]["frame_id"].as_u64() {
+                let bucket = self.stacks_by_frame.entry(fid).or_default();
+                if bucket.len() >= 4 {
+                    bucket.pop_front();
+                }
+                bucket.push_back(Arc::clone(entry));
+            }
+        }
+    }
+}
+
+mod serde_arc_deque {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    use serde::Serializer;
+    use serde::de::{Deserializer, SeqAccess, Visitor};
+    use serde::ser::SerializeSeq;
+    use serde_json::Value;
+
+    pub(super) fn serialize<S: Serializer>(
+        values: &VecDeque<Arc<Value>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(values.len()))?;
+        for value in values {
+            seq.serialize_element(value.as_ref())?;
+        }
+        seq.end()
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<VecDeque<Arc<Value>>, D::Error> {
+        struct ArcDequeVisitor;
+        impl<'de> Visitor<'de> for ArcDequeVisitor {
+            type Value = VecDeque<Arc<Value>>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a sequence of stack entries")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = seq
+                    .size_hint()
+                    .map_or_else(VecDeque::new, VecDeque::with_capacity);
+                while let Some(value) = seq.next_element::<Value>()? {
+                    out.push_back(Arc::new(value));
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_seq(ArcDequeVisitor)
     }
 }
 
@@ -271,26 +366,21 @@ impl Store {
     }
 
     fn frames_idle_at(&self, now: f64) -> bool {
-        let last_presented = self
-            .data
-            .frames
-            .entries()
-            .iter()
-            .filter(|frame| frame.presented)
-            .map(|frame| frame.at_ms)
-            .max_by(f64::total_cmp);
-        frames::is_idle(now, last_presented)
+        frames::is_idle(now, self.data.frames.last_presented_ms())
     }
 
     pub(crate) fn frame_window_key(&self) -> Option<FrameWindowKey> {
         let now = self.live_frame_now()?;
-        let count = self
-            .data
-            .frames
-            .entries()
-            .iter()
-            .filter(|frame| frame.at_ms >= now - frames::LIVE_WINDOW_MS)
-            .count();
+        let cutoff = now - frames::LIVE_WINDOW_MS;
+        let frames = &self.data.frames;
+        let count = match frames.start_index_since(cutoff) {
+            Some(start) => frames.entries().len().saturating_sub(start),
+            None => frames
+                .entries()
+                .iter()
+                .filter(|frame| frame.at_ms >= cutoff)
+                .count(),
+        };
         let window_step = (self.live_window_ms(now) / 250.) as u64;
         Some(FrameWindowKey {
             idle: self.frames_idle_at(now),
@@ -300,14 +390,7 @@ impl Store {
     }
 
     fn live_window_ms(&self, now: f64) -> f64 {
-        let first = self
-            .data
-            .frames
-            .entries()
-            .iter()
-            .map(|frame| frame.at_ms)
-            .min_by(f64::total_cmp)
-            .unwrap_or(now);
+        let first = self.data.frames.earliest_at_ms().unwrap_or(now);
         (now - first).clamp(250., frames::LIVE_WINDOW_MS)
     }
 
@@ -446,7 +529,7 @@ impl Store {
                 Channel::Runtime => data.runtime.clear(),
                 Channel::Resources => {
                     data.resources.clear();
-                    data.stacks.clear();
+                    data.clear_stacks();
                 }
                 Channel::Frames => {}
             }
@@ -488,7 +571,7 @@ impl Store {
                         data.async_resources = entry["value"]["detail"].clone();
                         data.resources.push_back(entry);
                     }
-                    "stack" | "js_stack_samples" => data.stacks.push_back(entry),
+                    "stack" | "js_stack_samples" => data.push_stack(entry),
                     _ => data.resources.push_back(entry),
                 },
                 Channel::Frames => {}
@@ -504,7 +587,6 @@ impl Store {
         }
         trim(&mut data.runtime, 300);
         trim(&mut data.resources, 300);
-        trim(&mut data.stacks, 8192);
     }
 
     pub(crate) fn install_symbols(&mut self, symbols: Arc<SymbolTable>) {
@@ -533,31 +615,42 @@ impl Store {
         ] = self.revisions.map(f64::from);
         let frames = data.frames.entries();
         let stats = if let Some(now) = self.live_frame_now() {
-            frames::live_stats(
-                frames
-                    .iter()
-                    .filter(|frame| frame.at_ms >= now - frames::LIVE_WINDOW_MS),
-                self.frames_idle_at(now),
-                self.live_window_ms(now),
-                data.frame_budget(),
-            )
+            let cutoff = now - frames::LIVE_WINDOW_MS;
+            if let Some(start) = data.frames.start_index_since(cutoff) {
+                frames::live_stats(
+                    (start..frames.len()).filter_map(|index| frames.get(index)),
+                    self.frames_idle_at(now),
+                    self.live_window_ms(now),
+                    data.frame_budget(),
+                )
+            } else {
+                frames::live_stats(
+                    frames.iter().filter(|frame| frame.at_ms >= cutoff),
+                    self.frames_idle_at(now),
+                    self.live_window_ms(now),
+                    data.frame_budget(),
+                )
+            }
         } else {
             let end = frames.iter().map(|frame| frame.at_ms).fold(0., f64::max);
-            frames::stats(
-                frames
-                    .iter()
-                    .filter(|frame| frame.at_ms >= end - frames::LIVE_WINDOW_MS),
-                data.frame_budget(),
-            )
+            let cutoff = end - frames::LIVE_WINDOW_MS;
+            if let Some(start) = data.frames.start_index_since(cutoff) {
+                frames::stats(
+                    (start..frames.len()).filter_map(|index| frames.get(index)),
+                    data.frame_budget(),
+                )
+            } else {
+                frames::stats(
+                    frames.iter().filter(|frame| frame.at_ms >= cutoff),
+                    data.frame_budget(),
+                )
+            }
         };
         let count = |len| u32::try_from(len).unwrap_or(u32::MAX);
         TickSummary {
             generation: self.generation.to_string(),
             state: self.state.name().to_owned(),
-            session: data.info.as_ref().map(Into::into),
-            targets: self.targets.clone(),
             target_id: self.target_id.clone(),
-            capabilities: self.capabilities.clone(),
             message: self.message.clone(),
             reconnect_attempt: self.reconnect_attempt,
             reconnected_new_pid: self.reconnected_new_pid,
@@ -708,5 +801,117 @@ mod tests {
             .filter_map(|entry| entry["seq"].as_u64())
             .collect::<Vec<_>>();
         assert_eq!(sequences, [1, 2, 3]);
+    }
+
+    #[test]
+    fn stack_index_tracks_cap_and_eviction_in_reverse_order() {
+        let mut rec = Recording::default();
+        for seq in 1_u64..=6 {
+            rec.push_stack(
+                json!({"seq": seq, "value": {"frame_id": 10, "stack": format!("f{seq}")}}),
+            );
+        }
+        let indexed: Vec<_> = rec
+            .stacks_by_frame
+            .get(&10)
+            .into_iter()
+            .flat_map(|q| q.iter().rev())
+            .map(|v| v["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(indexed, [6, 5, 4, 3]);
+        rec.clip();
+        assert_eq!(rec.stacks_by_frame.get(&10).map(VecDeque::len), Some(4));
+        for seq in 7_u64..=8200 {
+            rec.push_stack(json!({"seq": seq, "value": {"frame_id": 99, "stack": "other"}}));
+        }
+        assert!(!rec.stacks_by_frame.contains_key(&10));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_devtools_core_hotpaths() {
+        let mut store = Store {
+            state: ConnectionState::Connected,
+            ..Store::default()
+        };
+        let mut cursors = ChannelCursors::default();
+        let entries: Vec<_> = (1_u64..=2400)
+            .map(|id| FrameRecord {
+                id,
+                revision: 1,
+                at_ms: id as f64 * 8.33,
+                budget_ms: 8.33,
+                ui_ms: 2.1,
+                script_ms: 0.8,
+                layout_ms: 0.45,
+                record_ms: 0.35,
+                raster_ms: 1.4,
+                e2e_ms: 4.1,
+                presented: true,
+                trigger: "vsync".to_owned(),
+                ..FrameRecord::default()
+            })
+            .collect();
+        store.ingest(
+            vec![Incoming::Frames {
+                update: ChannelUpdate {
+                    revision: 1,
+                    reset: true,
+                    entries,
+                },
+                sampled_at_ms: 2400.0 * 8.33,
+            }],
+            &mut cursors,
+            BTreeMap::new(),
+        );
+        let t0 = Instant::now();
+        for _ in 0..200 {
+            let _ = std::hint::black_box((store.frame_window_key(), store.tick()));
+        }
+        let tick_us = t0.elapsed().as_secs_f64() * 1e6 / 200.0;
+
+        let t1 = Instant::now();
+        for _ in 0..200 {
+            let _ = std::hint::black_box(crate::projection::frame_strip(
+                &store.data,
+                900.,
+                110.,
+                2250,
+                150,
+                None,
+                None,
+                None,
+            ));
+        }
+        let strip_us = t1.elapsed().as_secs_f64() * 1e6 / 200.0;
+
+        let t2 = Instant::now();
+        for _ in 0..200 {
+            let _ = std::hint::black_box(crate::projection::gantt(
+                &store.data,
+                2400,
+                crate::projection::Viewport {
+                    width: 900.,
+                    height: 300.,
+                    start: 0.,
+                    end: 0.,
+                },
+                None,
+            ));
+        }
+        let gantt_us = t2.elapsed().as_secs_f64() * 1e6 / 200.0;
+
+        let t3 = Instant::now();
+        for _ in 0..200 {
+            let f = store.data.frame(2400).unwrap();
+            let s = crate::frame_fields::summarize(&f, 8.33, false);
+            let g0 = crate::frame_fields::group_fields(&f, 0, "", false);
+            let _ = std::hint::black_box((s, g0));
+        }
+        let fields_us = t3.elapsed().as_secs_f64() * 1e6 / 200.0;
+
+        eprintln!(
+            "devtools-core release bench: tick={tick_us:.1}us strip={strip_us:.1}us gantt={gantt_us:.1}us frame_summary+g0={fields_us:.1}us"
+        );
     }
 }

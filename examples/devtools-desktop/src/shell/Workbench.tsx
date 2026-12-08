@@ -1,13 +1,11 @@
-import { For, Show, createMemo, createSignal, createTrackedEffect } from "solid-js";
-import { Column, Dialog, Menu, Popover, Pressable, RepaintBoundary, Row, ScrollArea, View } from "@impasto/solid-ui";
-import { scene, type NodeHandle } from "@impasto/solid-renderer";
+import { cleanup, computed, signal, effect, Scroll, View, type Node, bindKeymap, focused, windowMetrics } from "impasto";
 import * as core from "@app/devtools-core";
-import { Bar, Divider, Empty, Label, Spacer, Tool, ms } from "../components/ui";
+import { Badge, Bar, Dialog, Divider, Empty, Label, Menu, Popover, Spacer, Tool, ms } from "../components/ui";
 import { Icon } from "../components/Icons";
 import { SplitHandle } from "../components/SplitPane";
 import { pages } from "../state/navigation";
 import { useWorkspace } from "../state/workspace";
-import { useTokens } from "../theme/tokens";
+import type { Tone } from "../theme/tokens";
 import { CommandPalette } from "./CommandPalette";
 import { ConsoleDrawer } from "./ConsoleDrawer";
 import { OverviewPage } from "../pages/OverviewPage";
@@ -20,38 +18,32 @@ import { ResourcesPage } from "../pages/ResourcesPage";
 const profiles = [{ id: "off", label: "Off" }, { id: "counters", label: "Counters" },
   { id: "gpu_timeline", label: "GPU timeline" }, { id: "deep_inspect", label: "Deep Inspect" }];
 
-
-
 export function Workbench() {
   const ws = useWorkspace();
-  const c = useTokens();
-  const [targets, showTargets] = createSignal(false);
-  const [shortcuts, showShortcuts] = createSignal(false);
-  const [targetAnchor, setTargetAnchor] = createSignal<NodeHandle | null>(null);
+  const targets = signal(false);
+  const shortcuts = signal(false);
+  const targetAnchor = signal<Node | null>(null);
   const state = ws.state;
-  const hasSession = createMemo(() => !!ws.session());
-  const name = createMemo(() => ws.session()?.appName || "");
-  const frameStatus = createMemo(() => {
-    const sample = ws.tick()?.stats;
+  const hasSession = computed(() => !!ws.session());
+  const name = computed(() => ws.session()?.appName || "");
+  const frameStatus = computed(() => {
+    const sample = ws.hudStats();
     const p95 = sample?.count ? ms(sample.p95Ms) : "—";
     const hitch = `${ws.hitchLabel()} hitch`;
     const cadence = ws.cadenceLabel();
     return sample?.idle ? `${cadence} · ${hitch} · P95 ${p95}` : `${hitch} · ${cadence} · P95 ${p95}`;
   });
-  const frameCount = createMemo(() => ws.tick()?.frameCount ?? 0);
-  const logCount = createMemo(() => ws.tick()?.logCount ?? 0);
-  const rtt = createMemo(() => ws.tick()?.rttMs);
-  const activeProfile = createMemo(() => profiles.find(item => item.id === ws.tick()?.profile) ?? profiles[1]);
-  const connection = () => state() === "connected" ? ws.tick()?.paused ? "Paused" : "Live"
+  const activeProfile = computed(() => profiles.find(item => item.id === ws.profile()) ?? profiles[1]);
+  const connection = () => state() === "connected" ? ws.paused() ? "Paused" : "Live"
     : state() === "connecting" ? "Connecting" : state() === "reconnecting" ? "Reconnecting"
     : state() === "offline_snapshot" ? "Offline playback" : "No session";
-  const color = () => state() === "connected" ? ws.tick()?.paused ? c().warn : c().ok
-    : state() === "reconnecting" || state() === "offline_snapshot" ? c().warn : c().muted;
-  const toggleCommands = () => { ws.dismissMenu(); showTargets(false); ws.setCommand(!ws.command()); };
+  const connectionTone = (): Tone => state() === "connected" ? ws.paused() ? "warn" : "ok"
+    : state() === "reconnecting" || state() === "offline_snapshot" ? "warn" : "muted";
+  const toggleCommands = () => { ws.dismissMenu(); targets.set(false); ws.setCommand(!ws.command()); };
   const actions = new Map<string, () => void>();
   const shortcut = (key: string, action: () => void) => actions.set(key, action);
   shortcut("mod+c", ws.copySelected);
-  shortcut("mod+/", () => showShortcuts(!shortcuts()));
+  shortcut("mod+/", () => shortcuts.set(!shortcuts()));
   shortcut("mod+k", toggleCommands);
   shortcut("mod+f", () => ws.focusSearch());
   shortcut("mod+o", () => void ws.openArtifact());
@@ -63,19 +55,20 @@ export function Workbench() {
   for (const [index, page] of pages.entries()) shortcut(`mod+${index + 1}`, () => ws.nav.go({ kind: page.id }));
   shortcut("escape", () => {
     if (ws.menu()) ws.dismissMenu();
-    else if (shortcuts()) showShortcuts(false);
+    else if (shortcuts()) shortcuts.set(false);
     else if (ws.command()) ws.setCommand(false);
-    else if (targets()) showTargets(false);
+    else if (targets()) targets.set(false);
     else if (ws.overlay().pickMode && ws.live()) void ws.updateOverlay({ pickMode: false });
     else ws.setNotice("");
   });
-  createTrackedEffect(() => { if (ws.busy()) showTargets(false); });
+  effect(() => { if (ws.busy()) targets.set(false); });
 
-  return <Column style={{ width: "100%", height: "100%", minHeight: 0, backgroundColor: c().canvas, position: "relative" }}
+  return <View class="relative flex-col min-h-0 bg-background text-foreground"
+    style={{ width: windowMetrics().width, height: windowMetrics().height }}
     focusable ref={node => {
       if (!node) return;
-      scene.bindKeymap(node, [...actions.keys()].map(key => ({key, action:key})), key => actions.get(key)?.());
-      if (!scene.focused()) scene.focus(node);
+      cleanup(bindKeymap(node, [...actions.keys()].map(key => ({ key, action: key })), key => actions.get(key)?.()));
+      if (!focused()) node.focus();
     }}
     onKey={key => {
       if (ws.command()) return;
@@ -83,136 +76,150 @@ export function Workbench() {
       if (ws.page() === "frame" && key === "Left") ws.stepFrame(-1);
       if (ws.page() === "frame" && key === "Right") ws.stepFrame(1);
     }}>
-    <Row style={{ height: 46, paddingLeft: 12, paddingRight: 10, flexShrink: 0, backgroundColor: c().panel, alignItems: "center", gap: 8 }}>
-      <Row style={{ alignItems: "center", gap: 7, flexShrink: 0 }}>
-        <Icon name="overview" color={c().accent} size={19} />
+    <View class="flex-row h-[46px] pl-3 pr-2.5 shrink-0 bg-card items-center gap-2">
+      <View class="flex-row items-center gap-2 shrink-0">
+        <Icon name="overview" tone="accent" size={19} />
         <Label size={14} weight={600}>Impasto DevTools</Label>
-      </Row>
-      <View style={{ height: 20, width: 1, backgroundColor: c().border }} />
-      <Tool ref={setTargetAnchor} label={name() || "Select target"} icon="target" active={targets()} disabled={ws.busy()}
-        onClick={() => { ws.setCommand(false); showTargets(!targets()); }} />
-      <Show when={ws.live()}>
-        <Tool label={ws.tick()?.paused ? "Resume" : "Pause"} icon={ws.tick()?.paused ? "play" : "pause"} onClick={() => void ws.togglePause()} />
+      </View>
+      <View class="h-5 w-px bg-border" />
+      <Tool ref={targetAnchor.set} label={name() || "Select target"} icon="target" active={targets()} disabled={ws.busy()}
+        onClick={() => { ws.setCommand(false); targets.set(!targets()); }} />
+      <If when={ws.live()}>
+        <Tool label={ws.paused() ? "Resume" : "Pause"} icon={ws.paused() ? "play" : "pause"} onClick={() => void ws.togglePause()} />
         <Tool label={ws.capture() ? "Stop" : "Record"} icon={ws.capture() ? "stop" : "record"}
-          tone={ws.capture() ? c().danger : undefined} active={!!ws.capture()} onClick={() => void ws.run(ws.record)} />
+          tone={ws.capture() ? "danger" : undefined} active={!!ws.capture()} onClick={() => void ws.run(ws.record)} />
         <Tool label={activeProfile().label} onClick={() => {
           const next = profiles[(profiles.indexOf(activeProfile()) + 1) % profiles.length];
           void ws.run(() => core.setProfile(next.id));
         }} />
-      </Show>
+      </If>
       <Spacer />
       <Tool label="Open artifact" icon="open" iconOnly onClick={() => void ws.openArtifact()} />
       <Tool label="Export session" icon="export" iconOnly disabled={!hasSession()} onClick={() => void ws.saveSession()} />
       <Tool label="Inspector" icon="panel" iconOnly active={ws.inspector()} onClick={() => ws.showInspector(!ws.inspector())} />
-      <Tool label="Shortcuts" onClick={() => showShortcuts(true)} />
+      <Tool label={ws.theme() === "system" ? "System" : ws.theme() === "dark" ? "Dark" : "Light"}
+        onClick={() => ws.setTheme(ws.theme() === "system" ? "dark" : ws.theme() === "dark" ? "light" : "system")} />
+      <Tool label="Shortcuts" onClick={() => shortcuts.set(true)} />
       <Tool label="Cmd K" icon="search" active={ws.command()} onClick={toggleCommands} />
-    </Row>
+    </View>
     <Divider />
-    <Show when={ws.inspectingSelf()}>
-      <Bar><Icon name="warning" color={c().warn} /><Label tone={c().warn}>Inspecting this DevTools window · telemetry updates can trigger new frames</Label></Bar>
+    <If when={ws.inspectingSelf()}>
+      <Bar><Icon name="warning" tone="warn" /><Label tone="warn">Inspecting this DevTools window · telemetry updates can trigger new frames</Label></Bar>
       <Divider />
-    </Show>
-    <Show when={state() === "reconnecting" || state() === "offline_snapshot" || ws.tick()?.reconnectedNewPid}>
-      <View style={{ backgroundColor: c().elevated, flexShrink: 0 }}>
+    </If>
+    <If when={state() === "reconnecting" || state() === "offline_snapshot" || ws.reconnectedNewPid()}>
+      <View class="bg-secondary shrink-0">
         <Bar>
-          <Icon name="warning" color={c().warn} />
-          <Label tone={c().warn}>{state() === "reconnecting" ? `Reconnecting · attempt ${ws.tick()?.reconnectAttempt} · viewing last snapshot`
+          <Icon name="warning" tone="warn" />
+          <Label tone="warn">{state() === "reconnecting" ? `Reconnecting · attempt ${ws.reconnectAttempt()} · viewing last snapshot`
             : state() === "offline_snapshot" ? "Read-only snapshot" : "Attached to a new target process"}</Label>
           <Spacer />
-          <Show when={!ws.live() && ws.current()}>
+          <If when={!ws.live() && ws.current()}>
             <Tool label="Reconnect now" onClick={() => void ws.run(core.reconnectNow)} />
-          </Show>
+          </If>
         </Bar>
         <Divider />
       </View>
-    </Show>
+    </If>
 
-    <Row style={{ flex: 1, minHeight: 0, minWidth: 0 }}>
-      <Column style={{ width: 72, flexShrink: 0, backgroundColor: c().panel, paddingTop: 6, alignItems: "center", gap: 3 }}>
-        <For each={pages}>{page => {
-          const active = () => ws.page() === page.id;
-          return <Pressable role={1} accessibilityLabel={page.label} onClick={() => ws.nav.go({ kind: page.id })}
-            state={{selected:active()}}
-            style={{ width: "100%", height: 48, alignItems: "center", justifyContent: "center", gap: 4,
-              position: "relative", backgroundColor: c().panel, _hover:{backgroundColor:active() ? c().selected : c().hover}, _selected:{backgroundColor:c().selected}, cursor: "pointer" }}>
-            <View style={{ position: "absolute", left: 0, top: 6, bottom: 6, width: 2, backgroundColor: active() ? c().accent : "#00000000" }} />
-            <Icon name={page.id} size={18} color={active() ? c().accent : c().secondary} />
-            <Label size={9} tone={active() ? c().accent : c().secondary}>{page.label}</Label>
-          </Pressable>;
-        }}</For>
+    <View class="flex-row flex-1 min-h-0 min-w-0">
+      <View class="w-[76px] shrink-0 overflow-hidden bg-sidebar pt-1.5 flex-col items-center gap-1">
+        <Each of={pages}>{page => {
+          const active = () => ws.page() === page().id;
+          return <View role="button" focusable accessibilityLabel={page().label} onClick={() => ws.nav.go({ kind: page().id })}
+            state={{ selected: active() }}
+            class="w-full h-12 items-center justify-center gap-1 relative bg-transparent cursor-pointer hover:bg-accent selected:bg-primary/15 focus-visible:ring-1 focus-visible:ring-ring">
+            <View class="absolute left-0 top-1.5 bottom-1.5 w-0.5" classList={{ "bg-primary": active(), "bg-transparent": !active() }} />
+            <Icon name={page().id} size={18} tone={active() ? "accent" : "muted"} />
+            <Label size={9} tone={active() ? "accent" : "muted"}>{page().label}</Label>
+          </View>;
+        }}</Each>
         <Spacer />
         <Tool label="Console" icon="terminal" active={ws.drawer()} iconOnly onClick={() => ws.showDrawer(!ws.drawer())} />
-        <Show when={(ws.tick()?.errorCount ?? 0) > 0}>
-          <Tool label={`${ws.tick()?.errorCount} errors`} tone={c().danger} onClick={() => ws.nav.go({ kind: "console", errorSeq: ws.tick()?.latestErrorSeq ?? undefined })} />
-        </Show>
-        <View style={{ height: 4 }} />
-      </Column>
+        <If when={ws.errorCount() > 0}>
+          <Tool label={`${ws.errorCount()} errors`} tone="danger" onClick={() => ws.nav.go({ kind: "console", errorSeq: ws.latestErrorSeq() })} />
+        </If>
+        <View class="h-1" />
+      </View>
       <Divider vertical />
-        <Show when={ws.page() === "overview"}><OverviewPage /></Show>
-        <Show when={ws.page() === "frame"}><FramesPage /></Show>
-        <Show when={ws.page() === "view"}><ViewsPage /></Show>
-        <Show when={ws.page() === "js"}><JsRuntimePage /></Show>
-        <Show when={ws.page() === "network"}><NetworkPage /></Show>
-        <Show when={ws.page() === "resources"}><ResourcesPage /></Show>
-    </Row>
-    <Show when={ws.drawer()}>
-      <SplitHandle resize={delta => ws.setConsoleHeight(height => Math.max(110, Math.min(360, height + delta)))} />
-      <ConsoleDrawer height={ws.consoleHeight()} />
-    </Show>
+      <View class="flex-col flex-1 min-w-0 min-h-0">
+        <If when={ws.page() === "overview"}><OverviewPage /></If>
+        <If when={ws.page() === "frame"}><FramesPage /></If>
+        <If when={ws.page() === "view"}><ViewsPage /></If>
+        <If when={ws.page() === "js"}><JsRuntimePage /></If>
+        <If when={ws.page() === "network"}><NetworkPage /></If>
+        <If when={ws.page() === "resources"}><ResourcesPage /></If>
+        <If when={ws.drawer()}>
+          <SplitHandle resize={delta => ws.setConsoleHeight(height => Math.max(110, Math.min(360, height + delta)))} />
+          <ConsoleDrawer height={ws.consoleHeight()} />
+        </If>
+      </View>
+    </View>
     <Divider />
-    <Row style={{ height: 27, flexShrink: 0, paddingLeft: 8, paddingRight: 9, backgroundColor: c().panel, alignItems: "center", gap: 9 }}>
+    <View class="h-7 shrink-0 px-2.5 bg-card flex-row items-center gap-2.5">
       <Tool label="Back" icon="left" iconOnly disabled={ws.nav.position().index === 0} onClick={() => ws.nav.step(-1)} />
       <Tool label="Forward" icon="chevron" iconOnly disabled={ws.nav.position().index + 1 === ws.nav.position().total} onClick={() => ws.nav.step(1)} />
-      <View style={{ width: 6, height: 6, borderRadius: 3, flexShrink: 0, backgroundColor: color() }} />
-      <Label size={11} tone={color()}>{connection()}</Label>
-      <Show when={rtt() != null}><Label mono subtle size={11}>{ms(rtt())} RTT</Label></Show>
-      <View style={{ flex: 1, minWidth: 0 }}><Label subtle size={11}>{ws.notice() || ws.tick()?.message || ""}</Label></View>
-      <Show when={hasSession()}>
-        <RepaintBoundary style={{ flexDirection: "row", alignItems: "center", gap: 9, flexShrink: 0 }}>
+      <View class="w-1.5 h-1.5 rounded-full shrink-0"
+        classList={{ "bg-emerald-500": connectionTone() === "ok", "bg-amber-500": connectionTone() === "warn", "bg-muted-foreground": connectionTone() === "muted" }} />
+      <Label size={11} tone={connectionTone()}>{connection()}</Label>
+      <If when={ws.hudRttMs() != null}><Label mono subtle size={11}>{ms(ws.hudRttMs())} RTT</Label></If>
+      <View class="flex-1 min-w-0"><Label subtle size={11}>{ws.notice() || ws.tickMessage()}</Label></View>
+      <If when={hasSession()}>
+        <View repaintBoundary class="flex-row items-center gap-2.5 shrink-0">
           <Label mono subtle size={11}>{frameStatus()}</Label>
-          <Label mono subtle size={11}>{frameCount()} frames · {logCount()} logs</Label>
-        </RepaintBoundary>
-      </Show>
-    </Row>
+          <Label mono subtle size={11}>{ws.hudFrameCount()} frames · {ws.hudLogCount()} logs</Label>
+        </View>
+      </If>
+    </View>
 
-    <Show when={ws.menu()}>{menu =>
-      <Menu open anchor={menu().point} onClose={ws.dismissMenu}
-        contentProps={{ style: { backgroundColor: c().panel, borderColor: c().strong, borderWidth: 1, borderRadius: 5, padding: 4 } }}>
-        <For each={menu().actions}>{action => <Tool label={action.label} onClick={() => { ws.dismissMenu(); action.run(); }} />}</For>
-      </Menu>}</Show>
-    <Dialog open={shortcuts()} onClose={() => showShortcuts(false)}
-      style={{width:420,backgroundColor:c().panel,borderRadius:6,padding:12,gap:5}}>
-        <Bar><Label weight={600}>Keyboard shortcuts</Label><Spacer /><Tool label="Close" onClick={() => showShortcuts(false)} /></Bar>
-        <For each={[
+    <If when={ws.menu()}>{menu =>
+      <Menu open anchor={menu().point} onClose={ws.dismissMenu}>
+        <Each of={menu().actions}>{action => <Tool label={action().label} onClick={() => { ws.dismissMenu(); action().run(); }} />}</Each>
+      </Menu>}</If>
+    <Dialog open={shortcuts()} onClose={() => shortcuts.set(false)} width={420}>
+      <View class="flex-col gap-1.5">
+        <View class="flex-row items-center pb-1">
+          <Label weight={600}>Keyboard shortcuts</Label>
+          <Spacer />
+          <Tool label="Close" onClick={() => shortcuts.set(false)} />
+        </View>
+        <Each of={[
           ["⌘K", "Command palette"], ["⌘F", "Focus search"], ["⌘O", "Open artifact"], ["⌘E", "Export session"],
           ["⌘J", "Toggle console"], ["⌘I", "Toggle inspector"], ["⌘1–6", "Switch panels"], ["⌘[ / ⌘]", "Navigate history"],
           ["⌘C", "Copy selection or inspected item"], ["← / →", "Step frames"], ["J / K", "Jump between problem frames"],
           ["W / S", "Zoom focused timeline"], ["A / D", "Pan focused timeline"], ["0", "Fit focused timeline"],
-        ]}>{([key, action]) => <Row style={{ justifyContent: "space-between", padding: 4 }}><Label mono>{key}</Label><Label>{action}</Label></Row>}</For>
+        ]}>{(item) => <View class="flex-row justify-between px-1 py-1"><Label mono>{item()[0]}</Label><Label>{item()[1]}</Label></View>}</Each>
+      </View>
     </Dialog>
-    <Popover open={targets()} anchor={targetAnchor() ?? 0} onClose={() => showTargets(false)}
-      style={{ width:380,maxHeight:340,backgroundColor:c().panel,borderWidth:1,borderRadius:6,borderColor:c().strong,overflow:"hidden" }}>
-        <Bar><Label weight={600}>Available targets</Label><Spacer />
-          <Show when={hasSession()}><Tool label="Disconnect" onClick={() => { showTargets(false); void ws.run(core.disconnect); }} /></Show>
+    <Popover open={targets()} anchor={targetAnchor() ?? null} onClose={() => targets.set(false)} width={400}>
+      <View class="flex-col max-h-[340px] overflow-hidden">
+        <Bar>
+          <Label weight={600}>Available targets</Label>
+          <Spacer />
+          <If when={hasSession()}><Tool label="Disconnect" onClick={() => { targets.set(false); void ws.run(core.disconnect); }} /></If>
         </Bar>
         <Divider />
-        <Show when={ws.sessions().length > 0} fallback={<Empty title="No running targets" hint="Start a local app with DevTools enabled, or attach an Android or iOS device using the CLI." />}>
-          <ScrollArea style={{ height: Math.min(ws.sessions().length * 34, 280), minHeight: 0 }}>
-            <For each={ws.sessions()} keyed={target => target.id}>{target => <Pressable role={1} accessibilityLabel={target().name}
-              onClick={() => { showTargets(false); void ws.attach(target().id); }}
-              style={{ height: 34, flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 12, paddingRight: 12,
-                backgroundColor: target().id === ws.current() ? c().selected : c().panel, cursor: "pointer" }}>
-              <Icon name="target" /><Label>{target().name}</Label><Spacer />
-              <Show when={target().isSelf}><Label subtle size={10}>This DevTools</Label></Show>
-              <Label mono subtle size={10}>{target().platform} · {target().pid == null ? target().id : `PID ${target().pid}`}</Label>
-              <Show when={target().hasSourceMap}><Label subtle size={10}>Symbols</Label></Show>
-            </Pressable>}</For>
-          </ScrollArea>
-        </Show>
+        <If when={ws.sessions().length > 0} else={<Empty title="No running targets" hint="Start a local app with DevTools enabled, or attach an Android or iOS device using the CLI." />}>
+          <Scroll style={{ height: Math.min(ws.sessions().length * 36, 288), minHeight: 0 }}>
+            <Each of={ws.sessions()} key={target => target.id}>{target =>
+              <View role="button" focusable accessibilityLabel={target().name}
+                state={{ selected: target().id === ws.current() }}
+                onClick={() => { targets.set(false); void ws.attach(target().id); }}
+                class="h-9 flex-row items-center gap-2 px-3 bg-popover hover:bg-accent/60 selected:bg-primary/15 cursor-pointer">
+                <Icon name="target" />
+                <Label>{target().name}</Label>
+                <Spacer />
+                <If when={target().id === ws.current()}><Badge label="Connected" tone="ok" /></If>
+                <If when={target().isSelf}><Label subtle size={10}>This DevTools</Label></If>
+                <Label mono subtle size={10}>{target().platform} · {target().pid == null ? target().id : `PID ${target().pid}`}</Label>
+                <If when={target().hasSourceMap}><Label subtle size={10}>Symbols</Label></If>
+              </View>}</Each>
+          </Scroll>
+        </If>
+      </View>
     </Popover>
-    <Dialog open={ws.command()} onClose={() => ws.setCommand(false)}
-      scrimProps={{style:{backgroundColor:"#00000060"}}} style={{padding:0,backgroundColor:c().panel}}>
+    <Dialog open={ws.command()} onClose={() => ws.setCommand(false)} borderless width={480}>
       <CommandPalette />
     </Dialog>
-  </Column>;
+  </View>;
 }

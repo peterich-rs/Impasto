@@ -1,5 +1,5 @@
-import { boot } from "@impasto/solid-renderer";
+import { mount } from "impasto";
 import { App } from "./App.tsx";
 
 export default App;
-boot(App);
+mount(App);

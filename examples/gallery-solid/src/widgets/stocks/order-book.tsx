@@ -1,6 +1,5 @@
-import { createMemo, createSignal, createTrackedEffect, For, untrack } from "solid-js";
-import { scene, type NodeHandle, type NodeRef } from "@impasto/solid-renderer";
-import { Canvas, Column, Pressable, Role, Row, View } from "@impasto/solid-ui";
+import { computed, signal, effect, untracked, type Node, type Ref, Canvas, View } from "impasto";
+import { Column, Pressable, Role, Row } from "../../ui/index.tsx";
 import { loc } from "../../copy.ts";
 import { fmtPrice } from "../../format.ts";
 import { type book, type Level } from "../../engine/analytics.ts";
@@ -10,20 +9,20 @@ import { stroke } from "./chart.tsx";
 type Book = ReturnType<typeof book>;
 type Levels = 5 | 10;
 const indices = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-function QuoteColumn(props: { ref?: NodeRef; value: string; height?: number; size?: number; color?: string }) {
+function QuoteColumn(props: { ref?: Ref; value: string; height?: number; size?: number; color?: string }) {
   return <Column style={{ width: 58, height: props.height ?? 24, justifyContent: "center" }}>
     <Label ref={props.ref} style={{ width: "100%", textAlign: "right" }} size={props.size} color={props.color}>{props.value}</Label>
   </Column>;
 }
 
 export function OrderBook(props: { book: Book; count: Levels; previous: number; onToggle: () => void; onLevel: (side: "buy" | "sell", price: number) => void }) {
-  const levels = createMemo(() => indices.slice(0, props.count));
-  const askLevels = createMemo(() => levels().slice().reverse());
-  const bids = createMemo(() => props.book.bids[props.count - 1]!.total);
-  const asks = createMemo(() => props.book.asks[props.count - 1]!.total);
-  const largest = createMemo(() => Math.max(1, bids(), asks()));
-  const share = createMemo(() => Math.round(bids() / (bids() + asks()) * 100));
-  const spread = createMemo(() => fmtPrice(props.book.asks[0]!.price - props.book.bids[0]!.price));
+  const levels = computed(() => indices.slice(0, props.count));
+  const askLevels = computed(() => levels().slice().reverse());
+  const bids = computed(() => props.book.bids[props.count - 1]!.total);
+  const asks = computed(() => props.book.asks[props.count - 1]!.total);
+  const largest = computed(() => Math.max(1, bids(), asks()));
+  const share = computed(() => Math.round(bids() / (bids() + asks()) * 100));
+  const spread = computed(() => fmtPrice(props.book.asks[0]!.price - props.book.bids[0]!.price));
   const levelRow = (read: () => Level, side: "bid" | "ask", number: number) => {
     const display = () => {
       const level = read();
@@ -35,17 +34,17 @@ export function OrderBook(props: { book: Book; count: Levels; previous: number; 
         scale: level.total / largest(),
       };
     };
-    const initial = untrack(display);
+    const initial = untracked(display);
     let current = initial;
-    const [color, setColor] = createSignal(initial.color);
-    const [scale, setScale] = createSignal(initial.scale);
-    let price: NodeHandle | null = null;
-    let size: NodeHandle | null = null;
-    let total: NodeHandle | null = null;
+    const color = signal(initial.color);
+    const scale = signal(initial.scale);
+    let price: Node | null = null;
+    let size: Node | null = null;
+    let total: Node | null = null;
     const row = <Pressable role={Role.Button} onClick={() => props.onLevel(side === "bid" ? "sell" : "buy", read().price)}
       style={{ height: 24, flexDirection: "row", alignItems: "center", gap: 8 }}>
       <View style={{ position: "absolute", top: 1, bottom: 1, right: 0,
-        width: "57%", scaleX: scale(), transformOriginX: "100%",
+        width: "57%", transform: `scaleX(${scale()})`, transformOrigin: "right center",
         backgroundColor: `${side === "bid" ? colors.up : colors.down}17` }} />
       <Label style={{ width: 28 }} size={11} color={colors.faint}>{`${side === "bid" ? "B" : "A"}${number}`}</Label>
       <Label ref={(node) => { price = node; }} style={{ flex: 1 }} color={color()}>{initial.price}</Label>
@@ -53,13 +52,13 @@ export function OrderBook(props: { book: Book; count: Levels; previous: number; 
       <QuoteColumn ref={(node) => { total = node; }} value={initial.total} size={11} color={colors.faint} />
     </Pressable>;
     // The fixed text nodes stay with the row, like the cells bound by QuoteBinder.
-    createTrackedEffect(() => {
+    effect(() => {
       const next = display();
-      if (price !== null && next.price !== current.price) scene.setText(price, next.price);
-      if (size !== null && next.size !== current.size) scene.setText(size, next.size);
-      if (total !== null && next.total !== current.total) scene.setText(total, next.total);
-      if (next.color !== current.color) setColor(next.color);
-      if (next.scale !== current.scale) setScale(next.scale);
+      if (price !== null && next.price !== current.price) price.setText(next.price);
+      if (size !== null && next.size !== current.size) size.setText(next.size);
+      if (total !== null && next.total !== current.total) total.setText(next.total);
+      if (next.color !== current.color) color.set(next.color);
+      if (next.scale !== current.scale) scale.set(next.scale);
       current = next;
     });
     return row;
@@ -68,7 +67,7 @@ export function OrderBook(props: { book: Book; count: Levels; previous: number; 
     title={props.count === 5 ? loc("显示十档", "Show ten levels") : loc("显示五档", "Show five levels")} onClick={props.onToggle} />}>
     <Column style={{ gap: 5 }}>
       <Row style={{ height: 6, backgroundColor: colors.down, borderRadius: 3, overflow: "hidden" }}>
-        <View style={{ width: "100%", height: 6, scaleX: share() / 100, transformOriginX: 0, backgroundColor: colors.up }} />
+        <View style={{ width: "100%", height: 6, transform: `scaleX(${share() / 100})`, transformOrigin: "left center", backgroundColor: colors.up }} />
       </Row>
       <Row style={{ justifyContent: "space-between", gap: 4 }}>
         <Label size={11} color={colors.up}>{loc(`委买 ${share()}%`, `BID ${share()}%`)}</Label>
@@ -83,9 +82,9 @@ export function OrderBook(props: { book: Book; count: Levels; previous: number; 
         <QuoteColumn value={loc("数量", "SIZE")} height={22} size={10} color={colors.faint} />
         <QuoteColumn value={loc("累计", "TOTAL")} height={22} size={10} color={colors.faint} />
       </Row>
-      <For each={askLevels()}>{(index) => levelRow(() => props.book.asks[index]!, "ask", index + 1)}</For>
+      <Each of={askLevels()}>{(index) => levelRow(() => props.book.asks[index()]!, "ask", index() + 1)}</Each>
       <Rule />
-      <For each={levels()}>{(index) => levelRow(() => props.book.bids[index]!, "bid", index + 1)}</For>
+      <Each of={levels()}>{(index) => levelRow(() => props.book.bids[index()]!, "bid", index() + 1)}</Each>
     </Column>
   </Section>;
 }

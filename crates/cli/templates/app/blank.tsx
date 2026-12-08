@@ -1,9 +1,8 @@
-import { Text } from "@impasto/solid-renderer";
-import { View } from "@impasto/solid-renderer/host";
+import { Text, View } from "impasto";
 
 export function App() {
   return (
-    <View style={{ flex: 1, padding: 16 }}>
+    <View class="flex-1 p-4">
       <Text>Welcome</Text>
     </View>
   );

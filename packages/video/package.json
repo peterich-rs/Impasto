@@ -9,7 +9,6 @@
     "./testing": "./src/testing.ts"
   },
   "dependencies": {
-    "@impasto/media-session": "workspace:*",
-    "@impasto/solid-ui": "workspace:*"
+    "@impasto/media-session": "workspace:*"
   }
 }

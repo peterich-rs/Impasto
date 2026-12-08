@@ -52,7 +52,7 @@ fn request(stream: &mut UnixStream, kind: &str, extra: Dictionary) -> Result<Val
             && version == PROTOCOL
             && id == PLIST_PACKET
             && tag == 1,
-        "无效的 usbmuxd 响应帧"
+        "Invalid usbmuxd response frame"
     );
     let mut data = vec![0; (len - HEADER) as usize];
     stream.read_exact(&mut data)?;
@@ -71,7 +71,7 @@ pub(crate) fn devices() -> Result<Vec<Device>> {
         .as_dictionary()
         .and_then(|reply| reply.get("DeviceList"))
         .and_then(Value::as_array)
-        .context("usbmuxd 未返回设备列表")?;
+        .context("usbmuxd did not return a device list")?;
     Ok(devices
         .iter()
         .filter_map(|entry| {
@@ -107,7 +107,10 @@ pub(crate) fn connect(device_id: u32, port: u16) -> Result<UnixStream> {
         .as_dictionary()
         .and_then(|value| value.get("Number"))
         .and_then(Value::as_unsigned_integer);
-    ensure!(code == Some(0), "usbmuxd 无法打开设备调试端口 ({code:?})");
+    ensure!(
+        code == Some(0),
+        "usbmuxd could not open the device debug port ({code:?})"
+    );
     Ok(stream)
 }
 

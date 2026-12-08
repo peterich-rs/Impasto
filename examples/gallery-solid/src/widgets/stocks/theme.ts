@@ -1,13 +1,38 @@
-import type { ViewStyle } from "@impasto/solid-renderer";
+import { type ViewStyle } from "impasto";
 import { loc } from "../../copy.ts";
 import { settingsSig } from "../../state/settings.ts";
 import type { Sector } from "../../engine/analytics.ts";
 import type { Quote } from "../../engine/types.ts";
 
-export const colors = {
+const dark = {
   bg: "#171A20", bar: "#1E2228", raised: "#32353B", line: "#30343B",
   ink: "#EEF0F4", dim: "#9DA2AA", faint: "#80858E",
   lime: "#C6EF71", up: "#43D3A0", down: "#FF6276", amber: "#FFB548", blue: "#7EAAFF",
+};
+
+const light: typeof dark = {
+  bg: "#f4f6f8", bar: "#ffffff", raised: "#e6ebf0", line: "#d1d8e0",
+  ink: "#172133", dim: "#475569", faint: "#526279",
+  lime: "#537919", up: "#067752", down: "#bd2843", amber: "#96520a", blue: "#225db3",
+};
+
+function color(token: keyof typeof dark): string {
+  return (settingsSig().brightness === "light" ? light : dark)[token];
+}
+
+export const colors = {
+  get bg() { return color("bg"); },
+  get bar() { return color("bar"); },
+  get raised() { return color("raised"); },
+  get line() { return color("line"); },
+  get ink() { return color("ink"); },
+  get dim() { return color("dim"); },
+  get faint() { return color("faint"); },
+  get lime() { return color("lime"); },
+  get up() { return color("up"); },
+  get down() { return color("down"); },
+  get amber() { return color("amber"); },
+  get blue() { return color("blue"); },
 };
 
 export const filling: ViewStyle = { flex: 1, minHeight: 0, minWidth: 0, gap: 0 };

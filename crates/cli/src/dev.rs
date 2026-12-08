@@ -47,7 +47,8 @@ pub(crate) fn events() -> Result<(mpsc::Sender<Event>, mpsc::Receiver<Event>)> {
 
 pub(crate) fn token() -> Result<String> {
     let mut bytes = [0_u8; 32];
-    getrandom::fill(&mut bytes).map_err(|error| anyhow!("生成调试会话令牌失败: {error}"))?;
+    getrandom::fill(&mut bytes)
+        .map_err(|error| anyhow!("Generate debug session token: {error}"))?;
     use std::fmt::Write as _;
     let mut token = String::with_capacity(64);
     for byte in bytes {
@@ -181,7 +182,7 @@ impl Channel {
                                     && hello.protocol == VERSION
                                     && dev_protocol::valid_token(hello.token)
                                     && bool::from(hello.token.as_bytes().ct_eq(token.as_bytes())),
-                                "反向开发连接认证失败"
+                                "Reverse development connection failed authentication"
                             );
                         }
                         Frame::json(
@@ -197,10 +198,13 @@ impl Channel {
                         let ack = Frame::read(&mut stream)?;
                         ensure!(
                             ack.kind == Kind::HelloAck && ack.seq == 0,
-                            "无效的开发通道握手"
+                            "Invalid development channel handshake"
                         );
                         let ack = ack.decode::<HelloAck>()?;
-                        ensure!(ack.ok && ack.app_id == app_id, "开发通道应用身份不匹配");
+                        ensure!(
+                            ack.ok && ack.app_id == app_id,
+                            "Development channel app identity mismatch"
+                        );
                         stream.timeout(Some(Duration::from_secs(20)), Duration::from_secs(3))?;
                         Ok((stream, ack))
                     });
@@ -298,7 +302,10 @@ impl Channel {
         let (tx, rx) = mpsc::sync_channel(1);
         let generation = {
             let mut guard = lock(&self.state);
-            let peer = guard.peer.as_mut().context("设备调试通道未连接")?;
+            let peer = guard
+                .peer
+                .as_mut()
+                .context("The device debug channel is disconnected")?;
             peer.receipt = Some((frame.seq, reply, tx));
             if let Err(error) = frame.write(&mut peer.stream) {
                 peer.stream.close();
@@ -314,7 +321,7 @@ impl Channel {
                 {
                     peer.stream.close();
                 }
-                Err(error).context("设备未确认调试请求")
+                Err(error).context("The device did not acknowledge the debug request")
             }
         }
     }
@@ -339,7 +346,11 @@ fn print_logs(batch: LogBatch, last: &mut u64) {
     let colors = stderr.is_terminal() && std::env::var_os("NO_COLOR").is_none();
     let mut stderr = stderr.lock();
     if batch.dropped != 0 {
-        let _ = writeln!(stderr, "impasto: 设备日志队列丢弃 {} 条记录", batch.dropped);
+        let _ = writeln!(
+            stderr,
+            "impasto: Device log queue dropped {} records",
+            batch.dropped
+        );
     }
     for entry in batch.entries {
         if entry.seq <= *last {
@@ -397,7 +408,7 @@ struct FileTransportUnavailable;
 
 impl std::fmt::Display for FileTransportUnavailable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("文件调试通道未确认请求")
+        formatter.write_str("The file debug channel did not acknowledge the request")
     }
 }
 
@@ -471,7 +482,7 @@ pub(crate) fn file_receipt(
             return decode_receipt(&frame).map_err(Into::into);
         }
     }
-    bail!("设备未返回调试请求 {seq} 的回执")
+    bail!("The device did not acknowledge debug request {seq}")
 }
 
 fn decode_receipt(frame: &Frame) -> io::Result<Receipt> {
@@ -511,7 +522,8 @@ impl Child {
                 }
                 Err(error) => {
                     *lock(&running) = false;
-                    let _ = events.send(Event::Warning(format!("等待应用退出: {error}")));
+                    let _ =
+                        events.send(Event::Warning(format!("Wait for the app to exit: {error}")));
                 }
             })?;
         Ok(Self { pid, alive })
@@ -566,7 +578,7 @@ pub(crate) fn run(
     let mut overlay = None;
     let mut retry = false;
     let mut retry_scheduled = false;
-    eprintln!("impasto: 正在监听应用文件。Ctrl-C 退出");
+    eprintln!("impasto: Watching application files. Press Ctrl+C to stop");
     while let Ok(event) = rx.recv() {
         let mut reconnected = false;
         match event {
@@ -574,7 +586,7 @@ pub(crate) fn run(
                 Ok(changes) if !changes.is_empty() => retry = true,
                 Ok(_) => continue,
                 Err(error) => {
-                    eprintln!("impasto: 读取文件变更失败。{error:#}");
+                    eprintln!("impasto: Could not read file changes: {error:#}");
                     continue;
                 }
             },
@@ -584,7 +596,7 @@ pub(crate) fn run(
             } if live.channel.generation() == Some(generation) => {
                 reconnected = fresh_host;
                 if connected_before {
-                    eprintln!("impasto: 调试通道已重连");
+                    eprintln!("impasto: Debug channel reconnected");
                 }
                 connected_before = true;
                 if fresh_host {
@@ -602,13 +614,13 @@ pub(crate) fn run(
             Event::Connected { .. } => continue,
             Event::Disconnected => {
                 if live.channel.generation().is_none() {
-                    eprintln!("impasto: 等待设备调试通道重新连接");
+                    eprintln!("impasto: Waiting for the device debug channel to reconnect");
                 }
                 continue;
             }
             Event::ChildExited(pid, status) => {
                 if live.child.as_ref().is_some_and(|child| child.pid == pid) {
-                    ensure!(status.success(), "应用退出 ({status})");
+                    ensure!(status.success(), "Application exited ({status})");
                     return Ok(());
                 }
                 continue;
@@ -671,7 +683,7 @@ pub(crate) fn run(
             }
             Err(error) if error.is::<FileTransportUnavailable>() => {
                 if !retry_scheduled {
-                    eprintln!("impasto: 等待文件调试通道。{error:#}");
+                    eprintln!("impasto: Waiting for the file debug channel: {error:#}");
                     retry_scheduled = true;
                     let sender = events.clone();
                     thread::spawn(move || {
@@ -681,7 +693,7 @@ pub(crate) fn run(
                 }
             }
             Err(error) => {
-                eprintln!("impasto: 更新失败。{error:#}");
+                eprintln!("impasto: Update failed: {error:#}");
                 if live.channel.generation().is_some()
                     && (!error.is::<DeviceRejected>() || tier == Some(Tier::AssetOnly))
                 {
@@ -764,7 +776,7 @@ fn update(
             let name = path
                 .strip_prefix(app.assets())?
                 .to_str()
-                .context("资产路径必须是 UTF-8")?
+                .context("Asset paths must be UTF-8")?
                 .replace('\\', "/");
             let bytes = match std::fs::read(path) {
                 Ok(bytes) => Some(bytes),
@@ -803,7 +815,7 @@ fn update(
         linker.borrow_mut().set_changes(Some(script));
     }
     let source = build::bundle_update(app, options, platform, live.manifest.as_deref())
-        .context("脚本编译或链接失败")?;
+        .context("Script compilation or linking failed")?;
     let build_ms = started
         .elapsed()
         .as_millis()
@@ -842,7 +854,9 @@ fn update(
                 revision,
                 build_ms,
                 bundler::ReloadReason::RuntimePatchRejected(
-                    receipt.error.unwrap_or_else(|| "设备拒绝补丁".to_owned()),
+                    receipt
+                        .error
+                        .unwrap_or_else(|| "The device rejected the patch".to_owned()),
                 ),
             )
         }
@@ -879,7 +893,7 @@ fn accepted(receipt: Receipt) -> Result<()> {
         Err(DeviceRejected(
             receipt
                 .error
-                .unwrap_or_else(|| "设备拒绝开发更新".to_owned()),
+                .unwrap_or_else(|| "The device rejected the development update".to_owned()),
         )
         .into())
     }

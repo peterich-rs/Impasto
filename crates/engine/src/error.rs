@@ -8,6 +8,8 @@ pub enum Error {
     Layout(#[from] taffy::TaffyError),
     #[error("node is not in this tree")]
     UnknownNode,
+    #[error("node identity space exhausted")]
+    NodeIdsExhausted,
     #[error("the tree has no root")]
     NoRoot,
     #[error("this node cannot have children")]
@@ -25,7 +27,7 @@ pub enum Error {
     #[error("numeric value is not usable")]
     BadNumber,
     #[error(transparent)]
-    Style(#[from] crate::style::StyleError),
+    Style(#[from] style::StyleError),
     #[error(transparent)]
     Canvas(#[from] crate::canvas::CanvasError),
     #[error(transparent)]

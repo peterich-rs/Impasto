@@ -19,20 +19,10 @@ Rust 的难处通常不在语法。一个 `borrow of moved value`、难以写出
 
 | 需要解决的问题 | 使用的资料 |
 | --- | --- |
-| 所有权、借用、领域类型、错误或生命周期 | [core.md](references/core.md) |
-| trait、泛型、`impl Trait`、`dyn Trait`、标准 trait | [traits.md](references/traits.md) |
-| async、任务、共享状态、channel、Axum 或协议解析 | [async-design.md](references/async-design.md) |
-| 长连接 TCP / WebSocket、framing、背压、半关闭 | [tokio-net.md](references/tokio-net.md) |
 | 生产路径上的 `unwrap` / `expect`、`unsafe`、密钥、锁、release profile | [strict.md](references/strict.md) |
-| 命名、serde、宏、集合、性能、文档等条文 | [rules-index.md](references/rules-index.md)，再打开 `rules/` |
 
-三层同时适用时：
-
-- 设计顺序以本文件为准。说得清新副本归谁用时，`.clone()` 是正当的所有权决定；[own-borrow-over-clone](rules/own-borrow-over-clone.md) 只检查这次复制是否必要。
+- 设计顺序以本文件为准。
 - 安全约束以 [strict.md](references/strict.md) 为准。
-- `rules/` 里的条文与上面两层冲突时，服从上面两层。
-
-普通的局部表达式、命名或 clippy 风格问题，直接查规则索引，不必把设计顺序走一遍。
 
 ## 从问题到代码
 
@@ -79,7 +69,7 @@ Rust 的难处通常不在语法。一个 `borrow of moved value`、难以写出
 - 实现方隐藏一种固定的具体返回类型，用返回位置的 `impl Trait`。
 - 需要运行时选择或异质集合，才用 `dyn Trait`；先验证对象安全和所有权（借用用 `&dyn Trait`，需要持有才用 `Box<dyn Trait>` 或 `Arc<dyn Trait>`）。
 
-trait 描述一项可替换的能力，不是带字段的父类。把构造、存储、网络和业务操作塞进同一个 trait，会让实现者被迫依赖无关能力，也使替换变难。关联类型适合“一个实现对应一个输出类型”；trait 类型参数适合“同一实现需要与多种右侧类型交互”。细节和例子见 [traits.md](references/traits.md)。
+trait 描述一项可替换的能力，不是带字段的父类。把构造、存储、网络和业务操作塞进同一个 trait，会让实现者被迫依赖无关能力，也使替换变难。关联类型适合“一个实现对应一个输出类型”；trait 类型参数适合“同一实现需要与多种右侧类型交互”。
 
 ### 4. 让错误沿着架构边界流动
 
@@ -93,7 +83,7 @@ trait 描述一项可替换的能力，不是带字段的父类。把构造、�
 
 跨 task 传递一个值，优先转移所有权；多个 task 共享只读数据用 `Arc<T>`；共享可变状态时，先问能否让一个 task 独占状态并通过 channel 接收命令。确实需要共享时，再选择合适的锁或原子类型。锁的临界区应短，并且不能不经思考地跨 `.await` 保存 guard。
 
-不要因为文件里出现 `async` 就引入 Tokio，也不要因为项目使用 Tokio 就把纯函数改成 `async fn`。沿用仓库已有的运行时和框架；新增运行时是架构选择，需要明确理由。详见 [async-design.md](references/async-design.md)。
+不要因为文件里出现 `async` 就引入 Tokio，也不要因为项目使用 Tokio 就把纯函数改成 `async fn`。沿用仓库已有的运行时和框架；新增运行时是架构选择，需要明确理由。
 
 ## 编译器报错时如何回到设计
 

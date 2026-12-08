@@ -1,6 +1,7 @@
 //! Fan-out of events from the native plugin attached to a window.
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
@@ -16,6 +17,14 @@ const STOP: &str = "@impasto/events/stop";
 /// Subscriptions and native listeners for one window session.
 #[derive(Clone)]
 pub struct NativeEventChannel(Arc<Channel>);
+
+impl fmt::Debug for NativeEventChannel {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("NativeEventChannel")
+            .field("native", &self.0.native)
+            .finish_non_exhaustive()
+    }
+}
 
 struct Channel {
     native: NativeChannel,
@@ -59,6 +68,15 @@ pub struct NativeEventStream {
     topic: String,
     id: u64,
     subscriber: Arc<Subscriber>,
+}
+
+impl fmt::Debug for NativeEventStream {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("NativeEventStream")
+            .field("topic", &self.topic)
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl NativeEventChannel {

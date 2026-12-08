@@ -6,8 +6,6 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@impasto/clipboard": "workspace:*",
-    "@impasto/solid-renderer": "workspace:*",
-    "@impasto/solid-ui": "workspace:*"
+    "@impasto/clipboard": "workspace:*"
   }
 }

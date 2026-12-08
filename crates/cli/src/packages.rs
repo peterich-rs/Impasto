@@ -68,14 +68,14 @@ impl Drop for Transaction {
         }
         for snapshot in self.files.iter().rev() {
             if let Err(error) = restore(snapshot) {
-                eprintln!("恢复 {} 失败。{error:#}", snapshot.path.display());
+                eprintln!("Could not restore {}: {error:#}", snapshot.path.display());
             }
         }
         for path in self.created_dirs.iter().rev() {
             if let Err(error) = fs::remove_dir_all(path)
                 && error.kind() != ErrorKind::NotFound
             {
-                eprintln!("清理 {} 失败。{error}", path.display());
+                eprintln!("Could not clean {}: {error}", path.display());
             }
         }
     }
@@ -87,7 +87,8 @@ fn restore(snapshot: &FileSnapshot) -> Result<()> {
         if fs::read(path).is_ok_and(|current| &current == bytes) {
             return Ok(());
         }
-        let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("缺少快照目录")?)?;
+        let mut temp =
+            tempfile::NamedTempFile::new_in(path.parent().context("Missing snapshot directory")?)?;
         temp.write_all(bytes)?;
         temp.persist(path)?;
     } else if let Err(error) = fs::remove_file(path)
@@ -112,10 +113,10 @@ pub(crate) fn remove(package: &str) -> Result<()> {
     let dependencies = document
         .get_mut("dependencies")
         .and_then(Item::as_table_like_mut)
-        .context("当前工程没有显式依赖")?;
+        .context("The project has no explicit dependencies")?;
     dependencies
         .remove(package)
-        .with_context(|| format!("未直接声明 {package}"))?;
+        .with_context(|| format!("{package} is not declared as a direct dependency"))?;
     let mut cargo = None;
     if let Some(dependency) = app.plugins.get(package)
         && let Some(native) = &app.native
@@ -155,7 +156,7 @@ pub(crate) fn update(package: Option<&str>, tag: Option<&str>) -> Result<()> {
     let (mut app, manifest) = project()?;
     tx.track_file(&manifest)?;
     if let Some(tag) = tag {
-        let package = package.context("--tag 需要一个直接 Git 依赖")?;
+        let package = package.context("--tag requires a direct Git dependency")?;
         let previous = fs::read_to_string(&manifest)?;
         let mut document = previous.parse::<DocumentMut>()?;
         let source = document
@@ -163,7 +164,7 @@ pub(crate) fn update(package: Option<&str>, tag: Option<&str>) -> Result<()> {
             .and_then(|item| item.get_mut(package))
             .and_then(Item::as_table_like_mut)
             .filter(|source| source.contains_key("git"))
-            .with_context(|| format!("{package} 不是直接 Git 依赖"))?;
+            .with_context(|| format!("{package} is not a direct Git dependency"))?;
         source.insert("tag", value(tag));
         crate::plugins::write(&manifest, &document.to_string())?;
     }
@@ -198,7 +199,7 @@ pub fn add_source(package: &str, source: Source<'_>) -> Result<()> {
     use toml_edit::{DocumentMut, InlineTable, Item, Value};
 
     if !crate::plugins::valid_package_name(package) {
-        bail!("无效的 Impasto 包名 {package:?}");
+        bail!("Invalid Impasto package name {package:?}");
     }
     let mut tx = Transaction::new(&std::env::current_dir()?)?;
     let (app, manifest) = project()?;
@@ -209,11 +210,14 @@ pub fn add_source(package: &str, source: Source<'_>) -> Result<()> {
         Source::Path(path) => {
             let resolved = app.root.join(path);
             if !resolved.is_dir() {
-                bail!("依赖目录不存在 {}", resolved.display());
+                bail!(
+                    "Dependency directory does not exist: {}",
+                    resolved.display()
+                );
             }
             spec.insert(
                 "path",
-                Value::from(path.to_str().context("依赖路径必须是 UTF-8")?),
+                Value::from(path.to_str().context("Dependency paths must be UTF-8")?),
             );
         }
         Source::Git { url, tag } => {
@@ -235,7 +239,7 @@ pub fn add(package: &str, rust: bool) -> Result<()> {
     use toml_edit::{DocumentMut, InlineTable, Item, Value};
 
     if !crate::plugins::valid_package_name(package) {
-        bail!("无效的 Impasto 包名 {package:?}");
+        bail!("Invalid Impasto package name {package:?}");
     }
     let cwd = std::env::current_dir()?;
     let mut tx = Transaction::new(&cwd)?;
@@ -248,7 +252,7 @@ pub fn add(package: &str, rust: bool) -> Result<()> {
     let framework = crate::toolchain::framework()?;
     let bundled = crate::dependencies::builtin(&framework, package)?;
     if rust && !bundled.join("plugin.toml").is_file() {
-        bail!("{package} 未提供 Impasto Rust 插件");
+        bail!("{package} does not provide an Impasto Rust plugin");
     }
     let manifest = app
         .root
@@ -261,7 +265,7 @@ pub fn add(package: &str, rust: bool) -> Result<()> {
         let dependencies = crate::plugins::discover(&app.root, None)?.plugins;
         let dependency = dependencies
             .get(package)
-            .with_context(|| format!("{package} 未提供 Impasto Rust 插件"))?;
+            .with_context(|| format!("{package} does not provide an Impasto Rust plugin"))?;
         let (local, _) = crate::plugins::plugin_crate(&dependency.path)?;
         let root = dependency.path.join(local.path);
         let (_, name) = crate::plugins::cargo_package(&root)?;

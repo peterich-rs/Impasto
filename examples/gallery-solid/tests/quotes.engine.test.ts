@@ -1,5 +1,6 @@
+import { mount } from "impasto";
 import { advanceFrames, assert, test } from "impasto:test";
-import { createRoot } from "solid-js";
+
 import { mulberry32, hashString, gauss } from "../src/engine/rng.ts";
 import { QuoteEngine } from "../src/engine/engine.ts";
 import { book, series } from "../src/engine/analytics.ts";
@@ -33,9 +34,9 @@ test("live quotes publish again after an interrupted market tick", async () => {
     return step.call(engine, dt);
   };
   const before = marketPulse();
-  const release = createRoot((dispose) => {
+  const release = mount(() => {
     useQuotes();
-    return dispose;
+    return null;
   });
   try {
     await advanceFrames(40);
@@ -200,6 +201,5 @@ test("reserves cash and lots until cancellation or fill", async () => {
   assert.equal(vals.every((v) => Number.isFinite(v)), true);
   assert.equal(hashString("00700.HK") > 0, true);
 }
-
 
 console.log("engine tests ok");

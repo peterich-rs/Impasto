@@ -2,8 +2,6 @@ use devtools_protocol::SessionInfo;
 use impasto::ImpastoType;
 use serde_json::Value;
 
-use crate::discovery::TargetSummary;
-
 #[derive(Clone, ImpastoType)]
 pub struct SessionOverview {
     pub app_name: String,
@@ -64,10 +62,7 @@ pub struct FrameStats {
 #[derive(Clone, ImpastoType)]
 pub struct TickSummary {
     pub state: String,
-    pub session: Option<SessionOverview>,
-    pub targets: Vec<TargetSummary>,
     pub target_id: Option<String>,
-    pub capabilities: Vec<String>,
     pub message: Option<String>,
     pub generation: String,
     pub reconnect_attempt: u32,

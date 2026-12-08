@@ -4,6 +4,8 @@ use std::{fs, path::Path};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 
+const MAX_APP_FONT_BYTES: usize = 4 * 1024 * 1024;
+
 pub(crate) fn module(assets: &Path, path: &Path) -> Result<Option<String>> {
     let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
         return Ok(None);
@@ -63,11 +65,11 @@ fn font(assets: &Path, path: &Path) -> Result<String> {
     let assets = assets.canonicalize().with_context(outside)?;
     let path = path.canonicalize()?;
     let relative = path.strip_prefix(&assets).with_context(outside)?;
-    if fs::metadata(&path)?.len() > engine::text::MAX_APP_FONT_BYTES as u64 {
+    if fs::metadata(&path)?.len() > MAX_APP_FONT_BYTES as u64 {
         bail!("{}: font exceeds the runtime size limit", path.display());
     }
     let bytes = fs::read(&path)?;
-    if bytes.len() > engine::text::MAX_APP_FONT_BYTES {
+    if bytes.len() > MAX_APP_FONT_BYTES {
         bail!("{}: font exceeds the runtime size limit", path.display());
     }
     let face = ttf_parser::Face::parse(&bytes, 0)
@@ -84,7 +86,7 @@ fn font(assets: &Path, path: &Path) -> Result<String> {
     let descriptor = json!({"family": family, "weight": face.weight().to_number()});
     let uri = format!("asset:{}", relative.to_string_lossy().replace('\\', "/"));
     Ok(format!(
-        "import {{ scene }} from 'scene'; scene.registerFontAsset({}, {}); export default {descriptor};",
+        "import {{ font as _$font }} from \"impasto:rt\"; _$font({}, {}); export default {descriptor};",
         serde_json::to_string(&family)?,
         serde_json::to_string(&uri)?,
     ))

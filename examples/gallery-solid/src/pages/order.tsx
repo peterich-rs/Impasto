@@ -1,7 +1,6 @@
-import { createSignal, For, Show, onCleanup, untrack } from "solid-js";
-import { onFrame, requestFrame } from "@impasto/solid-renderer";
-import { Column, Dialog, Row, Sheet, View, useToast } from "@impasto/solid-ui";
-import type { Router } from "@impasto/solid-router";
+import { signal, cleanup, untracked, onFrame, requestFrame, View } from "impasto";
+import { Column, Dialog, Row, Sheet, useToast } from "../ui/index.tsx";
+import { type Router } from "../ui/router.tsx";
 import { loc } from "../copy.ts";
 import { fmtPrice, fmtQty } from "../format.ts";
 import type { QuoteEngine } from "../engine/engine.ts";
@@ -19,32 +18,32 @@ const sideLabel = (side: OrderSide) => side === "buy" ? loc("买入", "Buy") : l
 const typeLabel = (type: OrderType) => type === "limit" ? loc("限价", "Limit") : loc("市价", "Market");
 
 function OrderTicket(props: { engine: QuoteEngine; symbol: string; seed: TicketSeed; onClose: () => void }) {
-  const [ready, setReady] = createSignal(0);
+  const ready = signal(0);
   let stage = 0;
   const stop = onFrame(() => {
-    setReady(++stage);
+    ready.set(++stage);
     if (stage === 4) stop();
     else requestFrame();
   });
-  onCleanup(stop);
+  cleanup(stop);
   requestFrame();
   const account = accountRef();
   // A mounted ticket keeps its instrument and seeds the editable draft once.
-  const { engine, symbol, seed } = untrack(() => ({
+  const { engine, symbol, seed } = untracked(() => ({
     engine: props.engine,
     symbol: props.symbol,
     seed: props.seed,
   }));
   const instrument = engine.ins(symbol);
-  const [side, setSide] = createSignal(seed.side);
-  const [type, setType] = createSignal<OrderType>("limit");
-  const [cents, setCents] = createSignal(Math.round(seed.price * 100));
+  const side = signal(seed.side);
+  const type = signal<OrderType>("limit");
+  const cents = signal(Math.round(seed.price * 100));
   const lotSize = (size: number) => Math.ceil(size / instrument.lot) * instrument.lot;
   const quantities = [...new Set(sizes.map(lotSize))];
-  const [qty, setQty] = createSignal(lotSize(500));
-  const [review, setReview] = createSignal(false);
-  const [reviewPrice, setReviewPrice] = createSignal(0);
-  const [error, setError] = createSignal("");
+  const qty = signal(lotSize(500));
+  const review = signal(false);
+  const reviewPrice = signal(0);
+  const error = signal("");
   const last = () => { marketPulse(); return engine.quote(symbol).last; };
   const price = () => type() === "market" ? last() : cents() / 100;
   const amount = () => (review() ? reviewPrice() : price()) * qty();
@@ -56,7 +55,7 @@ function OrderTicket(props: { engine: QuoteEngine; symbol: string; seed: TicketS
     const quote = price();
     const result = account.submit(symbol, side(), type(), quote, qty());
     if (!result.ok) {
-      setError(result.reason);
+      error.set(result.reason);
       return;
     }
     toast.show({ text: loc(`${sideLabel(side())} ${code(symbol)} · 已提交模拟订单`, `${sideLabel(side())} ${code(symbol)} · Paper order placed`) });
@@ -69,42 +68,42 @@ function OrderTicket(props: { engine: QuoteEngine; symbol: string; seed: TicketS
       <Label size={11} color={colors.faint}>{loc("模拟下单", "Paper order")}</Label>
       <Glyph name="close" title={loc("关闭", "Close")} onClick={props.onClose} size={18} color={colors.dim} style={{ backgroundColor: "#00000000" }} />
     </Row>
-    <Show when={!review()} fallback={<Column style={{ gap: 8 }}>
+    <If when={!review()} else={<Column style={{ gap: 8 }}>
       <Rule />
       <Label size={14} weight={600}>{loc("复核订单", "Review order")}</Label>
       <Label color={colors.dim}>{`${instrument.name} · ${typeLabel(type())}`}</Label>
       <Label>{`${fmtQty(qty())} × ${fmtPrice(reviewPrice())}`}</Label>
     </Column>}>
-      <Show when={ready() >= 1}><Row style={{ gap: 8, flexWrap: "wrap" }}>
-        <Segments options={sides} selected={side()} label={sideLabel} onSelect={(value) => { setSide(value); setError(""); }} />
-        <Segments options={types} selected={type()} label={typeLabel} onSelect={(value) => { setType(value); setError(""); }} />
-      </Row></Show>
-      <Show when={ready() >= 2}><Row style={{ justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+      <If when={ready() >= 1}><Row style={{ gap: 8, flexWrap: "wrap" }}>
+        <Segments options={sides} selected={side()} label={sideLabel} onSelect={(value) => { side.set(value); error.set(""); }} />
+        <Segments options={types} selected={type()} label={typeLabel} onSelect={(value) => { type.set(value); error.set(""); }} />
+      </Row></If>
+      <If when={ready() >= 2}><Row style={{ justifyContent: "space-between", alignItems: "center", gap: 6 }}>
         <Label color={colors.dim}>{type() === "limit" ? loc("限价", "Limit price") : loc("市价", "Market price")}</Label>
-        <Show when={type() === "limit"} fallback={<Label size={18} weight={600}>{fmtPrice(last())}</Label>}>
-          <Action label={loc(`用现价 ${fmtPrice(last())}`, `Use last ${fmtPrice(last())}`)} onClick={() => setCents(Math.round(last() * 100))} />
-        </Show>
+        <If when={type() === "limit"} else={<Label size={18} weight={600}>{fmtPrice(last())}</Label>}>
+          <Action label={loc(`用现价 ${fmtPrice(last())}`, `Use last ${fmtPrice(last())}`)} onClick={() => cents.set(Math.round(last() * 100))} />
+        </If>
       </Row>
-      <Show when={type() === "limit"}>
+      <If when={type() === "limit"}>
         <Row style={{ alignItems: "center", gap: 8 }}>
-          <Glyph name="minus" title={loc("降低价格", "Lower price")} onClick={() => setCents((value) => Math.max(1, value - 1))} style={{ width: 40, height: 40, borderRadius: 8 }} />
+          <Glyph name="minus" title={loc("降低价格", "Lower price")} onClick={() => cents.update((value) => Math.max(1, value - 1))} style={{ width: 40, height: 40, borderRadius: 8 }} />
           <View style={{ flex: 1, minHeight: 38, justifyContent: "center", alignItems: "center", borderWidth: 1, borderColor: colors.line, borderRadius: 7 }}>
             <Label size={18} weight={600}>{fmtPrice(price())}</Label>
           </View>
-          <Glyph name="plus" title={loc("提高价格", "Raise price")} onClick={() => setCents((value) => value + 1)} style={{ width: 40, height: 40, borderRadius: 8 }} />
+          <Glyph name="plus" title={loc("提高价格", "Raise price")} onClick={() => cents.update((value) => value + 1)} style={{ width: 40, height: 40, borderRadius: 8 }} />
         </Row>
-      </Show>
-      </Show>
-      <Show when={ready() >= 3}><Row style={{ justifyContent: "space-between" }}>
+      </If>
+      </If>
+      <If when={ready() >= 3}><Row style={{ justifyContent: "space-between" }}>
         <Label color={colors.dim}>{loc("数量", "Quantity")}</Label>
         <Label color={colors.dim}>{loc(`${fmtQty(qty())} 股`, `${fmtQty(qty())} sh`)}</Label>
       </Row>
       <Row style={{ gap: 8 }}>
-        <For each={quantities}>{(size) => <Action label={size >= 1000 ? `${size / 1000}K` : String(size)}
-          primary={qty() === size} onClick={() => setQty(size)} style={{ flex: 1, minHeight: 36, padding: 0 }} />}</For>
-      </Row></Show>
-    </Show>
-    <Show when={ready() >= 4}><Row style={{ justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
+        <Each of={quantities}>{(size) => <Action label={size() >= 1000 ? `${size() / 1000}K` : String(size())}
+          primary={qty() === size()} onClick={() => qty.set(size())} style={{ flex: 1, minHeight: 36, padding: 0 }} />}</Each>
+      </Row></If>
+    </If>
+    <If when={ready() >= 4}><Row style={{ justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
       <Label color={colors.dim}>{side() === "buy" ? loc("预估成本", "Estimated cost") : loc("预估收入", "Estimated proceeds")}</Label>
       <Label size={19} weight={600}>{fmtPrice(side() === "buy" ? amount() + fee() : amount() - fee())}</Label>
     </Row>
@@ -115,26 +114,26 @@ function OrderTicket(props: { engine: QuoteEngine; symbol: string; seed: TicketS
       <Label size={11} color={colors.faint}>{loc(`预估费用 ${fmtPrice(fee())}`, `Est. fee ${fmtPrice(fee())}`)}</Label>
       <Label size={11} color={colors.faint}>{side() === "buy" ? loc(`可用 ${fmtPrice(balance())}`, `Available ${fmtPrice(balance())}`) : loc(`可卖 ${fmtQty(balance())} 股`, `Available ${fmtQty(balance())} sh`)}</Label>
     </Row>
-    <Show when={review() && type() === "market"}>
-      <Label size={11} color={colors.dim} style={{ maxLines: 2 }}>{loc("市价单按提交时的最新模拟价成交", "Market orders fill at the simulated price when submitted.")}</Label>
-    </Show>
-    <Show when={error()}><Label color={colors.down} style={{ maxLines: 3 }}>{error()}</Label></Show>
+    <If when={review() && type() === "market"}>
+      <Label size={11} color={colors.dim} style={{ numberOfLines: 2 }}>{loc("市价单按提交时的最新模拟价成交", "Market orders fill at the simulated price when submitted.")}</Label>
+    </If>
+    <If when={error()}><Label color={colors.down} style={{ numberOfLines: 3 }}>{error()}</Label></If>
     <Row style={{ gap: 8 }}>
-      <Show when={review()}><Action label={loc("修改", "Edit")} onClick={() => { setReview(false); setError(""); }} style={{ minHeight: 40 }} /></Show>
+      <If when={review()}><Action label={loc("修改", "Edit")} onClick={() => { review.set(false); error.set(""); }} style={{ minHeight: 40 }} /></If>
       <Action label={review() ? loc("确认订单", "Confirm order") : loc("复核订单", "Review order")} primary onClick={() => {
         if (review()) submit();
-        else { setReviewPrice(price()); setReview(true); setError(""); }
+        else { reviewPrice.set(price()); review.set(true); error.set(""); }
       }} style={{ flex: 1, minHeight: 40 }} />
-    </Row></Show>
+    </Row></If>
   </Column>;
 }
 
 export function TicketOverlay(props: { engine: QuoteEngine; symbol: string; seed: TicketSeed; open: boolean; wide: boolean; onClose: () => void; onClosed?: () => void }) {
   const content = () => <OrderTicket engine={props.engine} symbol={props.symbol} seed={props.seed} onClose={props.onClose} />;
-  return <Show when={props.wide} fallback={<Sheet open={props.open} onClose={props.onClose} onClosed={props.onClosed}
+  return <If when={props.wide} else={<Sheet open={props.open} onClose={props.onClose} onClosed={props.onClosed}
     style={{ width: "100%", backgroundColor: colors.bar, padding: 0 }}>{content()}</Sheet>}>
     <Dialog open={props.open} onClose={props.onClose} onClosed={props.onClosed} style={{ width: 400, maxWidth: "92%", backgroundColor: colors.bar, padding: 0 }}>{content()}</Dialog>
-  </Show>;
+  </If>;
 }
 
 export function OrderSheetHost(props: { router: Router; symbol: string }) {

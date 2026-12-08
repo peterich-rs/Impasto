@@ -1,18 +1,20 @@
 //! List window, scroll clamp, and the driver state machines.
 //!
-//! Language bindings supply a key table and apply render ops. Measurement,
-//! chrome, and the pull threshold stay here.
+//! The VM supplies index diffs and binds the slots requested by the driver.
 
-mod controller;
-mod diff;
 mod driver;
 mod prefix;
 mod set;
 mod window;
 
-pub use diff::ListOp;
-pub use driver::{Chrome, ListAlign, ListAxis, ListConfigError, ListItem, ListLayout, ListNodes};
-pub use set::{DriverEvent, DriverId, DriverSet, ScrollConfig};
+#[cfg(feature = "js")]
+pub(crate) use driver::PIN_SLOT;
+pub use driver::{ListAlign, ListAxis, ListConfigError, ListDiff, ListLayout, ListNodes};
+#[cfg(feature = "js")]
+pub(crate) use set::DriverIds;
+pub use set::{DriverEvent, DriverId, DriverSet, ListBindBatch};
+#[cfg(feature = "js")]
+pub(super) use window::REFRESH_THRESHOLD;
 pub(crate) use window::pull_delta;
 
 #[cfg(test)]

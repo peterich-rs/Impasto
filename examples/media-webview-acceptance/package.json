@@ -5,8 +5,6 @@
   "dependencies": {
     "@impasto/audio": "workspace:*",
     "@impasto/video": "workspace:*",
-    "@impasto/webview": "workspace:*",
-    "@impasto/solid-renderer": "workspace:*",
-    "@impasto/solid-ui": "workspace:*"
+    "@impasto/webview": "workspace:*"
   }
 }

@@ -106,7 +106,7 @@ impl RuntimeEffects {
 }
 
 fn validate_source(source: &str) -> Result<String, String> {
-    shader::wrapped_effect(source, MAX_SHADER_SOURCE_BYTES)
+    shader::wrapped_effect(source, MAX_SHADER_SOURCE_BYTES).map_err(|error| error.to_string())
 }
 
 fn create_pipeline(

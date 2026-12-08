@@ -1,7 +1,6 @@
-import { For, Show, createMemo, createSignal, createTrackedEffect, onCleanup } from "solid-js";
-import { onFrame, requestFrame } from "@impasto/solid-renderer";
-import { Canvas, Column, RepaintBoundary, Row, ScrollArea, View, useTheme } from "@impasto/solid-ui";
-import { usePageActive, type Router } from "@impasto/solid-router";
+import { computed, signal, effect, cleanup, onFrame, requestFrame, Canvas, Scroll, View } from "impasto";
+import { Column, RepaintBoundary, Row, useTheme } from "../ui/index.tsx";
+import { usePageActive, type Router } from "../ui/router.tsx";
 import { loc } from "../copy.ts";
 import { fmtPrice, fmtSigned } from "../format.ts";
 import { marketOpen, minute, sectorOf } from "../engine/analytics.ts";
@@ -24,9 +23,9 @@ const replayFreeze = typeof __STOCK_REPLAY_FREEZE__ === "undefined" ? "" : __STO
 function QuoteHeader(props: { engine: QuoteEngine; data: StockSnapshot; time: string; wide: boolean }) {
   const theme = useTheme();
   const quote = () => props.data.quote;
-  const price = createMemo(() => fmtPrice(quote().last));
+  const price = computed(() => fmtPrice(quote().last));
   const priceSize = () => props.wide ? 38 : 36;
-  const priceStyle = createMemo(() => {
+  const priceStyle = computed(() => {
     const em = priceSize() * theme().textScale;
     return {
       width: priceSlotWidth(priceSize(), theme().textScale),
@@ -41,7 +40,7 @@ function QuoteHeader(props: { engine: QuoteEngine; data: StockSnapshot; time: st
   const stats = [0, 1, 2, 3, 4, 5, 6, 7];
   const labels = () => [loc("今开", "Open"), loc("昨收", "Prev close"), loc("均价", "Avg price"), loc("振幅", "Amplitude"),
     loc("成交量", "Volume"), loc("成交额", "Turnover"), loc("120 日高", "120d high"), loc("120 日低", "120d low")];
-  const values = createMemo(() => {
+  const values = computed(() => {
     const q = quote();
     const { turnover, history } = props.data;
     const [low, high] = historicalRange(history, q, 120);
@@ -49,12 +48,12 @@ function QuoteHeader(props: { engine: QuoteEngine; data: StockSnapshot; time: st
       `${((q.high - q.low) / q.prevClose * 100).toFixed(2)}%`, compact(q.volume), compact(turnover), fmtPrice(high), fmtPrice(low)];
   });
   return <Section>
-    <Show when={props.wide}>
+    <If when={props.wide}>
       <Row style={{ alignItems: "center", justifyContent: "space-between" }}>
         <Label size={23} weight={600}>{code(quote().symbol)}</Label>
         <Favorite symbol={quote().symbol} />
       </Row>
-    </Show>
+    </If>
     <Row style={{ gap: 9, alignItems: "center" }}>
       <Label size={15} color={colors.dim} style={{ flex: 1 }}>{instrument().name}</Label>
       <Label size={12} color={colors.faint}>{sectorLabel(sectorOf(instrument()))}</Label>
@@ -88,10 +87,10 @@ function QuoteHeader(props: { engine: QuoteEngine; data: StockSnapshot; time: st
       <Label size={11} color={colors.dim}>{`H ${fmtPrice(quote().high)}`}</Label>
     </Row>
     <View style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0px, 1fr))", columnGap: 8, rowGap: 9 }}>
-      <For each={stats}>{(index) => <Column style={{ gap: 4, minWidth: 0 }}>
-        <Label color={colors.dim} size={11}>{labels()[index]}</Label>
-        <Label size={14}>{values()[index]}</Label>
-      </Column>}</For>
+      <Each of={stats}>{(index) => <Column style={{ gap: 4, minWidth: 0 }}>
+        <Label color={colors.dim} size={11}>{labels()[index()]}</Label>
+        <Label size={14}>{values()[index()]}</Label>
+      </Column>}</Each>
     </View>
   </Section>;
 }
@@ -105,40 +104,42 @@ function Favorite(props: { symbol: string }) {
 
 export function StockView(props: { engine: QuoteEngine; symbol: string; wide?: boolean; split?: boolean; transitioning?: boolean }) {
   const sections = ["quote", "chart", "book", "tape", "depth", "flow", "ranges"] as const;
-  const [ready, setReady] = createSignal(0);
+  const ready = signal(0);
   const active = usePageActive();
-  const [ticket, setTicket] = createSignal<TicketSeed | null>(null);
+  const ticket = signal<TicketSeed | null>(null);
   // Mount the quote and chart on entry. Resume staging when the slide or ticket closes.
-  createTrackedEffect(() => {
+  effect(() => {
     const next = ready() + 1;
     if (!active() || next === sections.length) return;
     if (next > sections.indexOf("chart") && (props.transitioning || ticket() !== null)) return;
     const stop = onFrame(() => {
       stop();
-      setReady(next);
+      ready.set(next);
     });
-    onCleanup(stop);
+    cleanup(stop);
     requestFrame();
   });
   const mounted = (section: typeof sections[number]) => ready() >= sections.indexOf(section);
-  const [levels, setLevels] = createSignal<5 | 10>(5);
-  const [open, setOpen] = createSignal(false);
-  createTrackedEffect(() => {
+  const levels = signal<5 | 10>(5);
+  const open = signal(false);
+  effect(() => {
     props.symbol;
-    setOpen(false);
-    setTicket(null);
+    open.set(false);
+    ticket.set(null);
   });
   const revision = useMarketPulse(() => active() && ticket() === null && !props.transitioning);
-  const snapshot = createMemo((previous?: StockSnapshot) => {
+  let previous: StockSnapshot | undefined;
+  const snapshot = computed(() => {
     revision();
-    return stockSnapshot(props.engine, props.symbol, previous);
+    previous = stockSnapshot(props.engine, props.symbol, previous);
+    return previous;
   });
   const quote = () => snapshot().quote;
-  const time = createMemo(() => {
+  const time = computed(() => {
     revision();
     return clock(marketOpen * minute + props.engine.simNow() - quote().dayStart);
   });
-  const tapeCount = createMemo(() => snapshot().trades.length);
+  const tapeCount = computed(() => snapshot().trades.length);
   const main = trackStockSections();
   const side = trackStockSections();
   const chartSection = main.section();
@@ -149,8 +150,13 @@ export function StockView(props: { engine: QuoteEngine; symbol: string; wide?: b
   const tapeMain = main.section();
   const bookSide = side.section();
   const tapeSide = side.section();
-  const nearViewport = (visible: () => boolean, frozen = false) => createMemo((previous?: StockSnapshot) =>
-    previous?.quote.symbol === props.symbol && (frozen || !visible()) ? previous : snapshot());
+  const nearViewport = (visible: () => boolean, frozen = false) => {
+    let last: StockSnapshot | undefined;
+    return computed(() => {
+      if (last?.quote.symbol !== props.symbol || (!frozen && visible())) last = snapshot();
+      return last ?? snapshot();
+    });
+  };
   const chart = nearViewport(chartSection.visible, replayFreeze === "chart");
   const range = nearViewport(rangeSection.visible);
   const depth = nearViewport(depthSection.visible);
@@ -159,50 +165,54 @@ export function StockView(props: { engine: QuoteEngine; symbol: string; wide?: b
   const tape = nearViewport(() => props.split ? tapeSide.visible() : tapeMain.visible());
   const order = (side: OrderSide, price = quote().last) => {
     if (props.engine.ins(props.symbol).index) return;
-    setTicket({ side, price });
-    setOpen(true);
+    ticket.set({ side, price });
+    open.set(true);
   };
   const activity = (bookSection: typeof bookMain, tapeSection: typeof tapeMain) => <>
-    <Show when={mounted("book")}>
+    <If when={mounted("book")}>
       <Column ref={bookSection.ref}>
-        <OrderBook book={orderBook().book} count={levels()} previous={orderBook().quote.prevClose} onToggle={() => setLevels((value) => value === 5 ? 10 : 5)} onLevel={order} />
+        <OrderBook book={orderBook().book} count={levels()} previous={orderBook().quote.prevClose} onToggle={() => levels.update((value) => value === 5 ? 10 : 5)} onLevel={order} />
         <Rule />
       </Column>
-    </Show>
-    <Show when={mounted("tape")}>
+    </If>
+    <If when={mounted("tape")}>
       <Column ref={tapeSection.ref}>
         <Tape ticks={tape().trades} dayStart={tape().quote.dayStart} rows={tapeCount()} />
         <Rule />
       </Column>
-    </Show>
+    </If>
   </>;
   const ranges = () => <Column ref={rangeSection.ref}><Ranges bars={range().history} quote={range().quote} /><Rule /></Column>;
   const tradeable = () => !props.engine.ins(props.symbol).index;
   return <Column style={[filling, { backgroundColor: colors.bg }]}>
     <Row style={filling}>
-      <ScrollArea style={filling} controller={main.controller}>
-        <Show when={mounted("quote")}>
+      <Scroll style={filling} scrollController={main.controller}>
+        <Column style={{ width: "100%", flexShrink: 0 }}>
+        <If when={mounted("quote")}>
           <QuoteHeader engine={props.engine} data={snapshot()} time={time()} wide={!!props.wide} />
           <Rule />
-        </Show>
-        <Show when={mounted("chart")}>
+        </If>
+        <If when={mounted("chart")}>
           <Column ref={chartSection.ref}>
             <StockChart snapshot={chart()} height={props.split ? 320 : props.wide ? 270 : 204} />
             <Rule />
           </Column>
-        </Show>
-        <Show when={props.split && mounted("ranges")}>{ranges()}</Show>
-        <Show when={!props.split}>{activity(bookMain, tapeMain)}</Show>
-        <Show when={mounted("depth")}><Column ref={depthSection.ref}><Depth book={depth().book} /><Rule /></Column></Show>
-        <Show when={mounted("flow")}><Column ref={flowSection.ref}><Flow data={flow().flow} /><Rule /></Column></Show>
-        <Show when={!props.split && mounted("ranges")}>{ranges()}</Show>
-      </ScrollArea>
-      <Show when={props.split}>
+        </If>
+        <If when={props.split && mounted("ranges")}>{ranges()}</If>
+        <If when={!props.split}>{activity(bookMain, tapeMain)}</If>
+        <If when={mounted("depth")}><Column ref={depthSection.ref}><Depth book={depth().book} /><Rule /></Column></If>
+        <If when={mounted("flow")}><Column ref={flowSection.ref}><Flow data={flow().flow} /><Rule /></Column></If>
+        <If when={!props.split && mounted("ranges")}>{ranges()}</If>
+        </Column>
+      </Scroll>
+      <If when={props.split}>
         <Rule vertical />
-        <ScrollArea style={{ width: "39%", height: "100%", flex: 0, flexShrink: 0, minWidth: 290 }} controller={side.controller}>
-          {activity(bookSide, tapeSide)}
-        </ScrollArea>
-      </Show>
+        <Scroll style={{ width: "39%", height: "100%", flex: 0, flexShrink: 0, minWidth: 290 }} scrollController={side.controller}>
+          <Column style={{ width: "100%", flexShrink: 0 }}>
+            {activity(bookSide, tapeSide)}
+          </Column>
+        </Scroll>
+      </If>
     </Row>
     <Rule />
     <Row style={{ backgroundColor: colors.bar, paddingLeft: 16, paddingRight: 16, paddingTop: 8, paddingBottom: 8,
@@ -211,13 +221,13 @@ export function StockView(props: { engine: QuoteEngine; symbol: string; wide?: b
         <Label size={16} weight={600} style={{ fontFamily: "Monospace", textAlign: "right" }}>{fmtPrice(quote().last)}</Label>
         <Label size={12} color={tone(change(quote()))}>{`${sign(change(quote()))}%`}</Label>
       </RepaintBoundary>
-      <Show when={tradeable()} fallback={<Label color={colors.dim}>{loc("指数不可交易", "Index · not tradable")}</Label>}>
+      <If when={tradeable()} else={<Label color={colors.dim}>{loc("指数不可交易", "Index · not tradable")}</Label>}>
         <Action label={loc("卖出", "Sell")} onClick={() => order("sell")} style={{ flex: 1, minHeight: 36 }} />
         <Action label={loc("买入", "Buy")} onClick={() => order("buy")} style={{ flex: 1, minHeight: 36 }} primary />
-      </Show>
+      </If>
     </Row>
-    <Show when={ticket()} keyed>{(seed) => <TicketOverlay engine={props.engine} symbol={props.symbol} seed={seed} open={open()} wide={!!props.wide}
-      onClose={() => setOpen(false)} onClosed={() => { if (!open()) setTicket(null); }} />}</Show>
+    <If when={ticket()} >{(seed) => <TicketOverlay engine={props.engine} symbol={props.symbol} seed={seed()} open={open()} wide={!!props.wide}
+      onClose={() => open.set(false)} onClosed={() => { if (!open()) ticket.set(null); }} />}</If>
   </Column>;
 }
 

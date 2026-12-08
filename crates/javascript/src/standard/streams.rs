@@ -101,6 +101,26 @@ fn read_anchors<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     Class::<ReadAnchors>::prototype(ctx)?.ok_or(Error::Unknown)
 }
 
+pub(super) fn install_anchors<'js>(ctx: &Ctx<'js>, globals: &Object<'js>) -> Result<()> {
+    let anchors = read_anchors(ctx)?;
+    anchors.set_prototype(None)?;
+    if anchors.contains_key("native")? {
+        return Ok(());
+    }
+    // A script read keeps its stream alive while the read promise is reachable.
+    // Native I/O can complete an awaited read even when QuickJS no longer roots
+    // the promise itself. Retain those reads until they settle or are canceled.
+    for (kind, constructor) in [(ReadAnchor::Script, "WeakMap"), (ReadAnchor::Native, "Map")] {
+        let holder = Object::new(ctx.clone())?;
+        let map: Object = globals.get::<_, Constructor>(constructor)?.construct(())?;
+        holder.set("set", map.get::<_, Function>("set")?)?;
+        holder.set("delete", map.get::<_, Function>("delete")?)?;
+        holder.set("map", map)?;
+        anchors.set(kind.key(), holder)?;
+    }
+    Ok(())
+}
+
 #[derive(Trace, JsLifetime)]
 struct Chunk<'js> {
     value: Value<'js>,
@@ -274,6 +294,10 @@ fn handled_deferred<'js>(ctx: &Ctx<'js>) -> Result<Deferred<'js>> {
 }
 
 /// Attach an internal reaction without consulting user-overridable Promise properties.
+#[expect(
+    unsafe_code,
+    reason = "the promise, callback values and undefined live in the current context"
+)]
 pub(super) fn promise_then<'js>(
     ctx: &Ctx<'js>,
     promise: &Promise<'js>,
@@ -628,23 +652,15 @@ fn exception_value<'js>(ctx: &Ctx<'js>, error: Error) -> Result<Value<'js>> {
 }
 
 pub(super) fn install<'js>(ctx: &Ctx<'js>, globals: &Object<'js>) -> Result<()> {
-    let anchors = read_anchors(ctx)?;
-    // A script read keeps its stream alive while the read promise is reachable.
-    // Native I/O can complete an awaited read even when QuickJS no longer roots
-    // the promise itself. Retain those reads until they settle or are canceled.
-    for (kind, constructor) in [(ReadAnchor::Script, "WeakMap"), (ReadAnchor::Native, "Map")] {
-        let holder = Object::new(ctx.clone())?;
-        let map: Object = globals.get::<_, Constructor>(constructor)?.construct(())?;
-        holder.set("set", map.get::<_, Function>("set")?)?;
-        holder.set("delete", map.get::<_, Function>("delete")?)?;
-        holder.set("map", map)?;
-        anchors.set(kind.key(), holder)?;
-    }
-    globals.set(
-        "ReadableStream",
-        constructor::<ReadableStream<'js>, _, _>(ctx, source::construct)?,
-    )?;
-    ctx.eval::<(), _>(include_str!("streams/tee.js"))?;
+    install_anchors(ctx, globals)?;
+    let stream_ctor = constructor::<ReadableStream<'js>, _, _>(ctx, source::construct)?;
+    let stream_proto: Object = stream_ctor.get("prototype")?;
+    let get_reader: Function = stream_proto.get("getReader")?;
+    let promise: Constructor = globals.get("Promise")?;
+    let factory: Function = ctx.eval(include_str!("streams/tee.js"))?;
+    let tee: Function = factory.call((stream_ctor.clone(), get_reader, promise))?;
+    stream_proto.prop("tee", Property::from(tee).writable().configurable())?;
+    globals.set("ReadableStream", stream_ctor)?;
     globals.set(
         "ReadableStreamDefaultController",
         constructor::<source::Controller<'js>, _, _>(ctx, |ctx: Ctx<'js>| {

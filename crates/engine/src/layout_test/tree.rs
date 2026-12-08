@@ -424,3 +424,94 @@ fn clearing_absolute_children_from_relative_container_does_not_panic_on_layout()
     assert_eq!(tree.rect(content)?.h, 0.0);
     Ok(())
 }
+
+#[cfg(feature = "js")]
+#[test]
+fn reconcile_range_followed_by_regular_edits_keeps_native_child_order() -> Result<(), crate::Error>
+{
+    let mut tree = Tree::new(MonoShaper::default());
+    let root = tree.column(0.)?;
+    let first = tree.row(0.)?;
+    let second = tree.row(0.)?;
+    tree.add_child(root, first)?;
+    tree.add_child(root, second)?;
+    let [a, b, c, d] = [
+        tree.sized(10., 10.)?,
+        tree.sized(10., 10.)?,
+        tree.sized(10., 10.)?,
+        tree.sized(10., 10.)?,
+    ];
+    tree.reconcile_range(first, &[], &[a, b, c], None)?;
+    tree.add_child(first, d)?;
+    tree.reconcile_range(first, &[a, b, c, d], &[d, c, b, a], None)?;
+    tree.remove(first, c)?;
+    tree.add_child(second, b)?;
+    tree.add_child(second, c)?;
+    tree.layout()?;
+    assert_eq!(tree.first_child(first)?, Some(d));
+    assert_eq!(tree.first_child(second)?, Some(b));
+    assert_eq!(tree.rect(a)?.x - tree.rect(d)?.x, 10.);
+    assert_eq!(tree.rect(c)?.x - tree.rect(b)?.x, 10.);
+    Ok(())
+}
+
+#[test]
+fn incremental_inline_and_positioned_geometry_matches_a_forced_root_pass()
+-> Result<(), crate::Error> {
+    use crate::tree::InlineAnchor;
+    let mut tree = Tree::new(MonoShaper::default());
+    let root = tree.column(0.)?;
+    let first = tree.column(0.)?;
+    let second = tree.column(0.)?;
+    tree.set_viewport(0., 0., 180., 160.)?;
+    tree.set_size(first, 130., 60.)?;
+    tree.set_size(second, 100., 60.)?;
+    tree.set_class_str(first, "overflow-hidden")?;
+    tree.add_child(root, first)?;
+    tree.add_child(root, second)?;
+    let paragraph = tree.text("a \u{fffc} b", 10., [0, 0, 0, 255])?;
+    let inline = tree.sized(14., 12.)?;
+    tree.add_child(first, paragraph)?;
+    tree.add_child(paragraph, inline)?;
+    tree.set_text_inline_boxes(
+        paragraph,
+        vec![InlineAnchor {
+            node: inline,
+            utf16_index: 2,
+            align: crate::text::InlineAlign::Middle,
+            alt_text: String::new(),
+        }],
+    )?;
+    let fixed = tree.sized(12., 10.)?;
+    tree.set_class_str(fixed, "absolute left-[70px] top-[20px]")?;
+    tree.add_child(first, fixed)?;
+    tree.layout()?;
+    for step in 0..4 {
+        match step {
+            0 => tree.set_size(inline, 47., 15.)?,
+            1 => tree.set_class_str(fixed, "hidden absolute left-[90px] top-[30px]")?,
+            2 => {
+                tree.add_child(second, fixed)?;
+                tree.set_class_str(fixed, "absolute left-[90px] top-[30px]")?;
+            }
+            _ => tree.set_class_str(fixed, "absolute left-[30px] top-[10px]")?,
+        }
+        tree.layout()?;
+        let snapshot =
+            [first, second, paragraph, inline, fixed].map(|id| tree.scene_rect(id).unwrap());
+        tree.set_viewport(0., 0., 180., 160.)?;
+        tree.layout()?;
+        assert_eq!(
+            [first, second, paragraph, inline, fixed].map(|id| tree.scene_rect(id).unwrap()),
+            snapshot,
+            "step {step}"
+        );
+        if step == 3 {
+            assert_eq!(
+                (snapshot[4].x, snapshot[4].y),
+                (snapshot[1].x + 30., snapshot[1].y + 10.)
+            );
+        }
+    }
+    Ok(())
+}

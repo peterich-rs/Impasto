@@ -15,8 +15,8 @@ mod root_reads;
 mod runtime_effect;
 
 use crate::profiler::Capture;
-use rustc_hash::FxHashMap;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use engine::scene::{LayerId, LayerTree, PictureId};
@@ -74,13 +74,12 @@ pub(crate) struct Compositor {
     image_groups: FxHashMap<(Vec<wgpu::TextureView>, bool), wgpu::BindGroup>,
     composites: FxHashMap<(wgpu::TextureView, wgpu::TextureView), wgpu::BindGroup>,
     masks: FxHashMap<MaskKey, CachedMask>,
-    mask_views: rustc_hash::FxHashSet<Attachment>,
+    mask_views: FxHashSet<Attachment>,
     masks_pending_submission: bool,
     masks_full: bool,
     offscreen_live_bytes: u64,
     frame_active: bool,
     trim_pending: bool,
-    specialize_paint: bool,
     blur_groups: FxHashMap<(wgpu::TextureView, wgpu::TextureView, wgpu::Buffer), wgpu::BindGroup>,
     transient: bool,
 }
@@ -143,18 +142,21 @@ pub struct RenderStats {
     pub transient_bytes: u64,
     pub synchronous_pipeline_compiles: u32,
     pub occluded_siblings: u32,
+    pub unbounded_glyph_runs: u32,
 }
 
 pub(crate) struct Scene<'a> {
     pub tree: &'a LayerTree,
     pub sibling_tails: &'a [LayerId],
-    pub sampled_layers: &'a HashMap<LayerId, engine::scene::Layer>,
-    pub pictures: &'a HashMap<PictureId, Arc<CompiledPicture>>,
+    pub sampled_layers: &'a FxHashMap<LayerId, engine::scene::Layer>,
+    pub pictures: &'a FxHashMap<PictureId, Arc<CompiledPicture>>,
     pub fonts: &'a FontLibrary,
     pub textures: &'a TextureStore,
     pub shader_uniforms: &'a crate::runtime_effect::ShaderUniformOverrides,
     pub scale: f32,
     pub slice: Option<&'a HashSet<LayerId>>,
+    pub may_read_root: bool,
+    pub allows_partial_redraw: bool,
 }
 
 impl<'a> Scene<'a> {
@@ -313,11 +315,10 @@ impl Compositor {
             extent([1, 1]),
         );
         let mut pipelines = PipelineCache::new(gpu);
-        let specialize_paint = true;
         let mut warm_formats = Vec::new();
         if std::env::var("IMPASTO_PREWARM").as_deref() != Ok("0") {
             let format = surface_format.unwrap_or(wgpu::TextureFormat::Rgba8UnormSrgb);
-            pipelines.prewarm(gpu, format, specialize_paint, surface_format.is_some())?;
+            pipelines.prewarm(gpu, format, surface_format.is_some())?;
             warm_formats.push(format);
         }
         let linear = pipelines::linear_sampler(gpu);
@@ -355,13 +356,12 @@ impl Compositor {
             image_groups: FxHashMap::default(),
             composites: FxHashMap::default(),
             masks: FxHashMap::default(),
-            mask_views: rustc_hash::FxHashSet::default(),
+            mask_views: FxHashSet::default(),
             masks_pending_submission: false,
             masks_full: false,
             offscreen_live_bytes: 0,
             frame_active: false,
             trim_pending: false,
-            specialize_paint,
             blur_groups: FxHashMap::default(),
             transient: gpu.adapter.get_info().transient_saves_memory == Some(true),
         })
@@ -371,10 +371,7 @@ impl Compositor {
         if std::env::var("IMPASTO_PREWARM").as_deref() == Ok("0") {
             return;
         }
-        if let Err(error) = self
-            .pipelines
-            .prewarm(gpu, format, self.specialize_paint, true)
-        {
+        if let Err(error) = self.pipelines.prewarm(gpu, format, true) {
             tracing::debug!(target: "impasto::startup", ?error, "surface pipeline prewarm failed");
             return;
         }
@@ -489,8 +486,6 @@ impl Compositor {
         self.has_submitted = true;
         self.masks_pending_submission = false;
         self.arena.submitted(gpu, index);
-        // Drive StagingBelt recall callbacks even without strict frame validation.
-        let _ = gpu.device.poll(wgpu::PollType::Poll);
         if !self.warm_formats.is_empty() {
             // On native drivers pipeline creation may serialize across threads.
             // Start background effects when the first frame is already queued.
@@ -1037,7 +1032,7 @@ impl Frame<'_> {
                         (active, u32::MAX)
                     };
                 if key != binding || !active.same_bindings(page) {
-                    self.glyph_batch(target, clip, view, active, &batch, key)?;
+                    self.glyph_batch(target, clip, view, active, &batch, key, geometry.aligned)?;
                     batch.clear();
                 }
                 key = binding;
@@ -1045,7 +1040,7 @@ impl Frame<'_> {
                 vertex.paint = index;
                 batch.push(vertex);
             }
-            self.glyph_batch(target, clip, view, active, &batch, key)
+            self.glyph_batch(target, clip, view, active, &batch, key, geometry.aligned)
         })();
         batch.clear();
         self.compositor.glyph_scratch = batch;
@@ -1075,9 +1070,6 @@ impl Frame<'_> {
         } else {
             0
         };
-        if !placement.color && size <= 14.0 {
-            flags |= batch::GLYPH_GAMMA;
-        }
         if matches!(binding, AtlasBinding::Temporary { .. }) {
             flags |= batch::GLYPH_TEMPORARY_PAGE;
         }
@@ -1098,6 +1090,10 @@ impl Frame<'_> {
         )))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one glyph batch needs target, clip, view, paint, atlas binding, and sampler mode"
+    )]
     fn glyph_batch(
         &mut self,
         target: &Image,
@@ -1106,22 +1102,27 @@ impl Frame<'_> {
         page: PaintPage,
         glyphs: &[GlyphVertex],
         key: AtlasBinding,
+        nearest: bool,
     ) -> Result<(), Status> {
         if glyphs.is_empty() {
             return Ok(());
         }
+        let sampler = if nearest {
+            &self.compositor.nearest
+        } else {
+            &self.compositor.linear
+        };
         let (material, created) = self.compositor.atlas.material(
             self.gpu,
             &self.compositor.pipelines.layouts.atlas,
-            &self.compositor.linear,
+            sampler,
+            nearest,
             key,
         );
         self.compositor.render_stats.bind_groups_created += u32::from(created);
         self.read_mask(target, clip);
         let mask = self.mask_group(clip);
-        let kind = if self.compositor.specialize_paint
-            && glyphs.iter().all(|glyph| glyph.flags_and_layer & 7 == 0)
-        {
+        let kind = if glyphs.iter().all(|glyph| glyph.flags_and_layer & 7 == 0) {
             PipelineKind::TextMask
         } else if clip.count == 0 && clip.mask.is_none() {
             PipelineKind::TextUnclipped
@@ -1289,8 +1290,8 @@ impl Frame<'_> {
 #[derive(Default)]
 struct AttachmentPool {
     images: Vec<Image>,
-    views: rustc_hash::FxHashSet<wgpu::TextureView>,
-    leased: rustc_hash::FxHashSet<wgpu::TextureView>,
+    views: FxHashSet<wgpu::TextureView>,
+    leased: FxHashSet<wgpu::TextureView>,
     evicted: bool,
     bytes: u64,
     mask_bytes: u64,

@@ -75,8 +75,6 @@ impl GlyphRasterizer {
             .offset(offset);
         if key.embolden {
             render.embolden(ppem / 24.0);
-        } else if key.variant.darken_stem {
-            render.embolden(0.12);
         }
         if let Some(skew) = key.skew.map(f32::from_bits) {
             render.transform(Some(Transform::skew(

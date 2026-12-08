@@ -74,7 +74,7 @@ fn compile_source(source: &str) -> Result<String> {
                 .filter_map(|operation| operation.get(0))
                 .collect::<Vec<_>>();
             return Ok(format!(
-                "import{{strokeAsset as v}}from'@impasto/solid-renderer/vector';export default v({},{},{},{stroke});",
+                "import {{ vector as _$vector }} from \"impasto:rt\"; export default _$vector({},{},{},{stroke},true);",
                 size.width(),
                 size.height(),
                 json!(paths),
@@ -83,7 +83,7 @@ fn compile_source(source: &str) -> Result<String> {
         write!(shared, ",{stroke}")?;
     }
     Ok(format!(
-        "import{{vectorAsset as v}}from'@impasto/solid-renderer/vector';export default v({},{},{}{shared});",
+        "import {{ vector as _$vector }} from \"impasto:rt\"; export default _$vector({},{},{}{shared});",
         size.width(),
         size.height(),
         Value::Array(operations),

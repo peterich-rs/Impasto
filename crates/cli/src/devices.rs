@@ -14,10 +14,10 @@ pub(crate) fn android() -> Result<Vec<Android>> {
     let output = Command::new("adb")
         .args(["devices", "-l"])
         .output()
-        .context("启动 adb")?;
+        .context("Start adb")?;
     ensure!(
         output.status.success(),
-        "adb devices 失败: {}",
+        "adb devices failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     let text = String::from_utf8(output.stdout)?;
@@ -59,7 +59,7 @@ pub(crate) fn run() {
                 );
             }
         }
-        Err(error) => eprintln!("impasto: Android 设备不可用。{error:#}"),
+        Err(error) => eprintln!("impasto: Android devices unavailable: {error:#}"),
     }
     #[cfg(target_os = "macos")]
     {
@@ -73,10 +73,10 @@ pub(crate) fn run() {
                     );
                 }
             }
-            Err(error) => eprintln!("impasto: iOS 模拟器不可用。{error:#}"),
+            Err(error) => eprintln!("impasto: iOS simulators unavailable: {error:#}"),
         }
         let devices = crate::ios::physical_devices().unwrap_or_else(|error| {
-            eprintln!("impasto: devicectl 设备列表不可用。{error:#}");
+            eprintln!("impasto: devicectl device list unavailable: {error:#}");
             Vec::new()
         });
         for device in &devices {

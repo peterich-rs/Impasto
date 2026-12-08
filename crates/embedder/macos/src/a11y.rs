@@ -35,6 +35,14 @@ pub struct VisibleNode {
     pub selection: Option<(u32, u32)>,
 }
 
+impl Drop for A11yHost {
+    fn drop(&mut self) {
+        for node in self.elements.get_mut().values() {
+            node.detach();
+        }
+    }
+}
+
 /// AppKit role that a visible node maps to. Switch is CheckBox.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -354,6 +362,11 @@ impl A11yNode {
         self.ivars().selected.set(node.selection);
     }
 
+    fn detach(&self) {
+        self.ivars().host.set(std::ptr::null());
+        self.set_tree(std::ptr::null(), Vec::new());
+    }
+
     fn set_tree(&self, parent: *const AnyObject, children: Vec<Retained<A11yNode>>) {
         self.ivars().parent.set(parent);
         *self.ivars().children.borrow_mut() = children;
@@ -395,14 +408,14 @@ impl A11yHost {
         &self,
         mtm: MainThreadMarker,
         poster: &Poster,
-        host: *const NSView,
+        host: &NSView,
         nodes: &[embedder::ProjectedNode],
     ) {
+        let host = std::ptr::from_ref(host);
         let visible = visible_nodes(nodes);
         let live: HashSet<u64> = visible.iter().map(|node| node.id.0).collect();
         {
             let mut elements = self.elements.borrow_mut();
-            elements.retain(|id, _| live.contains(id));
             for node in &visible {
                 elements
                     .entry(node.id.0)
@@ -444,7 +457,13 @@ impl A11yHost {
                 roots.push(element.clone());
             }
         }
+        for (id, element) in elements.iter() {
+            if !live.contains(id) {
+                element.detach();
+            }
+        }
         drop(elements);
+        self.elements.borrow_mut().retain(|id, _| live.contains(id));
         *self.roots.borrow_mut() = roots;
     }
 

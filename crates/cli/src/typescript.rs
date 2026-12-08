@@ -101,7 +101,7 @@ pub(crate) fn executable() -> anyhow::Result<PathBuf> {
     let url = format!(
         "https://registry.npmjs.org/@typescript/typescript-{name}/-/typescript-{name}-{TYPESCRIPT}.tgz"
     );
-    eprintln!("impasto: 下载 TypeScript {TYPESCRIPT}");
+    eprintln!("impasto: Downloading TypeScript {TYPESCRIPT}");
     let mut tarball = Vec::new();
     let tls = ureq::tls::TlsConfig::builder()
         .unversioned_rustls_crypto_provider(rustls::crypto::aws_lc_rs::default_provider().into())

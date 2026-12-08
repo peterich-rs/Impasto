@@ -21,3 +21,88 @@ Parley and Fontique — https://github.com/linebender/parley
 Swash — https://github.com/dfrg/swash
 lyon — https://github.com/nical/lyon
 etagere — https://github.com/nical/etagere
+
+Impasto incorporates and modifies code from longbridge/nsh (Apache-2.0).
+https://github.com/longbridge/nsh
+
+- Reactive graph (crates/reactive).
+- QuickJS reactive and resource bindings and heap allocator (crates/javascript).
+- CSS and Tailwind CSS v4 style engine (crates/style).
+- JSX compiler, class and import passes, and DOM runtime contract (crates/bundler
+  and crates/engine).
+- Core benchmark workloads, comparison/jank harnesses, and showcase demos
+  (examples/bench, tools/engine-bench-compare.py, tools/bench.py, examples/showcase).
+
+The style engine also carries material from the following upstream projects.
+
+Zed GPUI (Apache-2.0) — https://github.com/zed-industries/zed
+Geometry and color primitives. The Apache-2.0 license text is in LICENSE.
+
+Tailwind CSS v4 (MIT) — https://github.com/tailwindlabs/tailwindcss
+Default theme and palette.
+Copyright (c) Tailwind Labs, Inc.
+
+shadcn/ui (MIT) — https://github.com/shadcn-ui/ui
+Theme tokens and CSS variable conventions.
+Copyright (c) 2023 shadcn
+
+color-name (MIT) — https://github.com/colorjs/color-name
+CSS named-color table.
+Copyright (c) 2015 Dmitry Ivanov
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+-------------------------------------------------------------------------------
+
+packages/storage/rust/mmkv-sys/mmkv vendors the C++ core engine from
+Tencent/MMKV v2.4.3 — https://github.com/Tencent/MMKV
+(including its embedded AES/MD5 subset derived from OpenSSL 1.1.0i and its
+embedded CRC-32 subset derived from zlib v1.2.11; see
+packages/storage/rust/mmkv-sys/mmkv/LICENSE.TXT for all component notices).
+
+Copyright (C) 2018 THL A29 Limited, a Tencent company. All rights reserved.
+
+BSD 3-Clause License
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

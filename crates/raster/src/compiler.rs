@@ -13,7 +13,7 @@ mod picture;
 pub use path::mesh_bounds;
 pub use picture::{CompileContext, PreparedPicture, compile, prepare};
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use engine::scene::{
     BlendMode, BoxShadow, CanvasComposite, Command, ContentMode, EdgeBorders, Gradient, Shadow,
@@ -29,6 +29,9 @@ use crate::color::linear_premultiplied;
 use crate::pipelines::BlendKey;
 use crate::status::Status;
 use crate::textures::Load;
+
+static DECORATION_FACE: LazyLock<Arc<engine::scene::FontFaceId>> =
+    LazyLock::new(|| Arc::new(engine::scene::FontFaceId(u64::MAX)));
 
 /// Column-major 3x3 affine in scene points: `[a, b, c, d, e, f]` as
 /// `x' = a*x + c*y + e`, `y' = b*x + d*y + f`.
@@ -233,7 +236,7 @@ pub enum Draw {
     Fill([f32; 4]),
     /// Glyph quads. Atlas pages are resolved when the frame is encoded, so
     /// a cache hit never re-rasterizes.
-    Glyphs(Vec<GlyphDraw>),
+    Glyphs(GlyphRun),
     Images {
         source: Arc<str>,
         instances: Vec<ImageInstance>,
@@ -256,6 +259,7 @@ pub enum Draw {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RectRun {
     pub rects: Vec<RectInstance>,
+    pub bounds: PictureBounds,
     pub draws: u32,
     pub stops: Option<Arc<[[f32; 4]]>>,
     pub blend: BlendKey,
@@ -267,11 +271,15 @@ pub struct RectRun {
 
 impl RectRun {
     fn prepare(&mut self) -> Result<(), Status> {
-        use std::collections::{HashMap, hash_map::Entry};
-        let mut indices = HashMap::<[u32; size_of::<batch::PaintExtra>() / 4], u32>::new();
+        use rustc_hash::FxHashMap;
+        use std::collections::hash_map::Entry;
+        let mut indices = None;
         self.vertices.reserve(self.rects.len());
         for rect in &self.rects {
             let index = if let Some(paint) = rect.extra(0.0) {
+                let indices = indices.get_or_insert_with(
+                    FxHashMap::<[u32; size_of::<batch::PaintExtra>() / 4], u32>::default,
+                );
                 match indices.entry(bytemuck::cast(paint)) {
                     Entry::Occupied(entry) => *entry.get(),
                     Entry::Vacant(entry) => {
@@ -320,13 +328,9 @@ impl Draw {
         use PictureBounds as B;
         let rect = B::rect;
         match self {
-            Self::Rects(run) => run.rects.iter().fold(B::Empty, |bounds, draw| {
-                bounds.union(rect(draw.rect).expand(1.0))
-            }),
+            Self::Rects(run) => run.bounds,
             Self::Fill(_) => B::Unbounded,
-            Self::Glyphs(glyphs) => glyphs
-                .iter()
-                .fold(B::Empty, |bounds, glyph| bounds.union(glyph.bounds())),
+            Self::Glyphs(run) => run.bounds,
             Self::Images { instances, .. } => instances
                 .iter()
                 .fold(B::Empty, |bounds, image| bounds.union(rect(image.rect))),
@@ -334,6 +338,21 @@ impl Draw {
             Self::Strokes { bounds, .. } => *bounds,
             Self::ShaderEffect { bounds, .. } => rect(*bounds),
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlyphRun {
+    pub glyphs: Vec<GlyphDraw>,
+    pub bounds: PictureBounds,
+}
+
+impl GlyphRun {
+    fn new(glyphs: Vec<GlyphDraw>) -> Self {
+        let bounds = glyphs.iter().fold(PictureBounds::Empty, |bounds, glyph| {
+            bounds.union(glyph.bounds())
+        });
+        Self { glyphs, bounds }
     }
 }
 
@@ -357,6 +376,7 @@ pub struct GlyphDraw {
     pub gradient: Option<Arc<PackedGradient>>,
     /// Span box for gradient coordinates, in scene points.
     pub decoration: Option<[f32; 4]>,
+    pub(crate) ink_extent: Option<crate::fonts::FaceInkExtent>,
 }
 
 impl GlyphDraw {
@@ -366,14 +386,12 @@ impl GlyphDraw {
     }
 
     pub(crate) fn local_bounds(&self) -> PictureBounds {
-        // Include the font box, overhang, synthetic paint and subpixel placement.
-        let pad = self.size * 2.0 + 1.0;
-        PictureBounds::rect(self.decoration.unwrap_or([
-            self.x - pad,
-            self.y - pad,
-            2.0 * pad,
-            2.0 * pad,
-        ]))
+        if let Some(rect) = self.decoration {
+            return PictureBounds::rect(rect);
+        }
+        self.ink_extent.map_or(PictureBounds::Unbounded, |extent| {
+            extent.expand_glyph(self.x, self.y, self.size, self.embolden, self.skew)
+        })
     }
 }
 
@@ -469,6 +487,9 @@ fn group_output(content: PictureBounds, group: Group, origin: Affine) -> Picture
 }
 
 struct Compiler<'a> {
+    fonts: &'a crate::FontLibrary,
+    face_extents: rustc_hash::FxHashMap<engine::scene::FontFaceId, crate::fonts::RunInkExtent>,
+    glyph_extents: Vec<Option<crate::fonts::FaceInkExtent>>,
     load: &'a mut dyn FnMut(&Arc<str>) -> Load,
     pool: Option<&'a rayon::ThreadPool>,
     point_scale: f32,
@@ -498,6 +519,61 @@ impl Compiler<'_> {
         &mut self.stack[count]
     }
 
+    pub(super) fn append_run_glyphs(
+        &mut self,
+        out: &mut Vec<GlyphDraw>,
+        run: &ShapedRun,
+        x: f32,
+        y: f32,
+        paint: &RunPaint,
+    ) {
+        let uniform = if run.normalized_coords.iter().all(|&c| c == 0) {
+            match self.face_extents.get(&run.face).copied() {
+                Some(crate::fonts::RunInkExtent::Uniform(extent)) => Some(extent),
+                Some(crate::fonts::RunInkExtent::PerGlyph) => {
+                    let _ = self.fonts.run_glyph_extents(
+                        &run.face,
+                        &[],
+                        &run.glyphs,
+                        &mut self.glyph_extents,
+                    );
+                    None
+                }
+                None => {
+                    let kind = self.fonts.run_glyph_extents(
+                        &run.face,
+                        &[],
+                        &run.glyphs,
+                        &mut self.glyph_extents,
+                    );
+                    self.face_extents.insert(*run.face, kind);
+                    match kind {
+                        crate::fonts::RunInkExtent::Uniform(extent) => Some(extent),
+                        crate::fonts::RunInkExtent::PerGlyph => None,
+                    }
+                }
+            }
+        } else {
+            match self.fonts.run_glyph_extents(
+                &run.face,
+                &run.normalized_coords,
+                &run.glyphs,
+                &mut self.glyph_extents,
+            ) {
+                crate::fonts::RunInkExtent::Uniform(extent) => Some(extent),
+                crate::fonts::RunInkExtent::PerGlyph => None,
+            }
+        };
+        if let Some(extent) = uniform {
+            append_glyphs(out, run, x, y, paint, |_| extent);
+        } else {
+            let extents = &self.glyph_extents;
+            append_glyphs(out, run, x, y, paint, |index| {
+                extents.get(index).copied().flatten()
+            });
+        }
+    }
+
     fn push_draw(&mut self, draw: Draw) {
         let state = self.current().clone();
         // Start a new scope when the state differs from the open one.
@@ -514,8 +590,9 @@ impl Compiler<'_> {
             scope.bounds = scope.bounds.union(draw.bounds());
             scope.has_rects |= matches!(draw, Draw::Rects(..));
             match (scope.draws.last_mut(), draw) {
-                (Some(Draw::Glyphs(previous)), Draw::Glyphs(mut glyphs)) => {
-                    previous.append(&mut glyphs);
+                (Some(Draw::Glyphs(previous)), Draw::Glyphs(mut run)) => {
+                    previous.bounds = previous.bounds.union(run.bounds);
+                    previous.glyphs.append(&mut run.glyphs);
                 }
                 (
                     Some(Draw::Strokes {
@@ -553,14 +630,19 @@ impl Compiler<'_> {
             && let Some(Draw::Rects(run)) = scope.draws.last_mut()
         {
             for rect in rects {
-                scope.bounds = scope
-                    .bounds
-                    .union(PictureBounds::rect(rect.rect).expand(1.0));
+                let bounds = PictureBounds::rect(rect.rect).expand(1.0);
+                scope.bounds = scope.bounds.union(bounds);
+                run.bounds = run.bounds.union(bounds);
                 run.rects.push(rect);
             }
         } else {
+            let rects: Vec<_> = rects.into_iter().collect();
+            let bounds = rects.iter().fold(PictureBounds::Empty, |bounds, rect| {
+                bounds.union(PictureBounds::rect(rect.rect).expand(1.0))
+            });
             self.push_draw(Draw::Rects(RectRun {
-                rects: rects.into_iter().collect(),
+                rects,
+                bounds,
                 draws: 0,
                 stops,
                 blend,
@@ -861,7 +943,10 @@ impl Compiler<'_> {
             instances.push(instance);
         }
         let stroke = stroke_width.is_finite() && stroke_width > 0.0;
-        let fill = color[3] > 0 || gradient.is_some();
+        let packed_gradient = gradient
+            .as_ref()
+            .and_then(|gradient| pack_gradient(gradient, x, y, w, h, 255));
+        let fill = color[3] > 0 || packed_gradient.is_some();
         let kind = match (fill, stroke) {
             (true, true) => RECT_FILL_STROKE,
             (false, true) => RECT_STROKE,
@@ -873,12 +958,12 @@ impl Compiler<'_> {
                 return Ok(());
             }
         };
-        let (flags, gradient_a, gradient_b, stops, inline) = match gradient {
-            Some(gradient) => {
-                let Some(packed) = pack_gradient(gradient, x, y, w, h, 255) else {
-                    return Ok(());
-                };
-                let inline = packed.inline_pair();
+        let base_color = linear_premultiplied(*color, 255).unwrap_or([0.0; 4]);
+        let (flags, gradient_a, gradient_b, gradient_radii, stops, inline) = match packed_gradient {
+            Some(packed) => {
+                let inline = packed
+                    .inline_pair()
+                    .filter(|[start, end]| color[3] == 0 || (start[3] == 1.0 && end[3] == 1.0));
                 (
                     RECT_GRADIENT,
                     packed.a,
@@ -892,24 +977,23 @@ impl Compiler<'_> {
                         },
                         1.0,
                     ],
+                    packed.radial_radii,
                     inline.is_none().then_some(packed.stops),
                     inline,
                 )
             }
-            None => (0, [0.0; 4], [0.0, 0.0, 0.0, 1.0], None, None),
+            None => (0, [0.0; 4], [0.0, 0.0, 0.0, 1.0], [0.0; 2], None, None),
         };
-        let fill_color = match gradient {
-            Some(gradient) => gradient_solid(gradient).unwrap_or([0.0; 4]),
-            None => linear_premultiplied(*color, 255).unwrap_or([0.0; 4]),
-        };
+        let fill_color = inline.map_or(base_color, |[start, _]| start);
         let opaque_fill = stops.as_ref().map_or(
             fill_color[3] == 1.0 && inline.is_none_or(|[_, end]| end[3] == 1.0),
             |stops| {
-                stops
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .all(|[color, _]| color[3] == 1.0)
+                base_color[3] == 1.0
+                    || stops
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .all(|[color, _]| color[3] == 1.0)
             },
         );
         if opaque_fill {
@@ -939,7 +1023,10 @@ impl Compiler<'_> {
             stroke_color,
             gradient_a,
             gradient_b,
-            shadow: inline.map_or([0.0; 4], |[_, end]| end),
+            shadow: inline.map_or(
+                [gradient_radii[0], gradient_radii[1], 0.0, 0.0],
+                |[_, end]| end,
+            ),
         };
         self.push_rects(
             instances.into_iter().chain([fill]),
@@ -1024,7 +1111,7 @@ impl Compiler<'_> {
             else {
                 continue;
             };
-            append_glyphs(&mut glyphs, run, x, y, &paint);
+            self.append_run_glyphs(&mut glyphs, run, x, y, &paint);
         }
         for line in &shaped.decorations {
             let Some(paint) =
@@ -1041,7 +1128,7 @@ impl Compiler<'_> {
             glyphs.push(GlyphDraw {
                 atlas_slot: Default::default(),
                 offset: [0.0; 2],
-                face: Arc::new(engine::scene::FontFaceId(u64::MAX)),
+                face: Arc::clone(&DECORATION_FACE),
                 glyph: 0,
                 x: rect[0],
                 y: rect[1],
@@ -1052,13 +1139,14 @@ impl Compiler<'_> {
                 color: pack_glyph_color(paint.solid),
                 gradient: paint.gradient,
                 decoration: Some(rect),
+                ink_extent: None,
             });
         }
         if !glyphs.is_empty() {
             for glyph in &mut glyphs {
                 glyph.offset = self.folded_offset;
             }
-            self.push_draw(Draw::Glyphs(glyphs));
+            self.push_draw(Draw::Glyphs(GlyphRun::new(glyphs)));
         }
         Ok(())
     }
@@ -1289,25 +1377,38 @@ pub(crate) fn pack_glyph_color(color: [f32; 4]) -> [u16; 4] {
     color.map(|component| half::f16::from_f32(component).to_bits())
 }
 
-fn append_glyphs(out: &mut Vec<GlyphDraw>, run: &ShapedRun, x: f32, y: f32, paint: &RunPaint) {
+fn append_glyphs(
+    out: &mut Vec<GlyphDraw>,
+    run: &ShapedRun,
+    x: f32,
+    y: f32,
+    paint: &RunPaint,
+    mut ink_extent: impl FnMut(usize) -> Option<crate::fonts::FaceInkExtent>,
+) {
     let coords =
         (!run.normalized_coords.is_empty()).then(|| Arc::from(run.normalized_coords.as_ref()));
     let color = pack_glyph_color(paint.solid);
-    out.extend(run.glyphs.iter().map(|glyph| GlyphDraw {
-        atlas_slot: Default::default(),
-        offset: [0.0; 2],
-        face: Arc::clone(&run.face),
-        glyph: glyph.id,
-        x: x + glyph.x,
-        y: y + glyph.y,
-        size: run.font_size,
-        coords: coords.clone(),
-        embolden: run.embolden,
-        skew: run.skew_degrees,
-        color,
-        gradient: paint.gradient.clone(),
-        decoration: None,
-    }));
+    out.extend(
+        run.glyphs
+            .iter()
+            .enumerate()
+            .map(|(index, glyph)| GlyphDraw {
+                atlas_slot: Default::default(),
+                offset: [0.0; 2],
+                face: Arc::clone(&run.face),
+                glyph: glyph.id,
+                x: x + glyph.x,
+                y: y + glyph.y,
+                size: run.font_size,
+                coords: coords.clone(),
+                embolden: run.embolden,
+                skew: run.skew_degrees,
+                color,
+                gradient: paint.gradient.clone(),
+                decoration: None,
+                ink_extent: ink_extent(index),
+            }),
+    );
 }
 
 /// Paint of a run: a solid premultiplied color and an optional gradient
@@ -1427,17 +1528,6 @@ fn material_shadow(
         gradient_b: [0.0, 0.0, 0.0, 1.0],
         shadow: [0.0, elevation * 0.25, 0.0, sigma],
     })
-}
-
-fn gradient_solid(gradient: &Gradient) -> Option<[f32; 4]> {
-    let stops = match gradient {
-        Gradient::Linear { stops, .. }
-        | Gradient::Radial { stops, .. }
-        | Gradient::Sweep { stops, .. } => stops,
-    };
-    stops
-        .first()
-        .map(|stop| crate::color::gradient_stop(stop, 255))
 }
 
 fn scale_color(color: [f32; 4], opacity: f32) -> [f32; 4] {

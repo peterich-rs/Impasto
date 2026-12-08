@@ -5,14 +5,15 @@ use crate::text::Shaper;
 use javascript::runtime::TrustedBytecode;
 
 mod compiler;
+mod declarations;
 mod error;
-mod text_runs;
 
 mod player;
 
 pub use player::JsSession;
 
 pub use compiler::{compile, compile_archive, compile_with_native_exports, compile_with_registry};
+pub use declarations::type_definitions;
 pub use error::Error;
 pub use javascript::compiler::CompiledBytecode;
 
@@ -88,6 +89,10 @@ pub fn open_compiled(
 /// such as `impasto build`. The envelope checks the pin, the mode tag, and that
 /// the payload is non-empty. It does not prove the payload is valid bytecode.
 /// Untrusted bytes may cause undefined behavior in `Module::load` and `JS_ReadObject`.
+#[expect(
+    unsafe_code,
+    reason = "the caller guarantees these bytes came from this toolchain's `compile`"
+)]
 pub unsafe fn open_trusted_bytecode(
     bytes: &[u8],
     name: &str,
@@ -103,22 +108,5 @@ pub unsafe fn open_trusted_bytecode(
 }
 
 #[cfg(test)]
-mod component_tests;
-
-#[cfg(test)]
 #[allow(clippy::expect_used, reason = "engine behavior assertions")]
 mod tests;
-
-#[cfg(test)]
-fn fixture_bundle(name: &str) -> String {
-    let framework = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let entry = framework.join("crates/engine/tests/fixtures/ui").join(name);
-    bundler::bundle(bundler::BundleOptions {
-        root: framework.clone(),
-        entry,
-        framework,
-        ..Default::default()
-    })
-    .unwrap_or_else(|error| panic!("compile fixture {name}: {error:#}"))
-    .code
-}

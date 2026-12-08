@@ -34,6 +34,20 @@ glue.resolve("plugins.properties").takeIf { it.isFile }?.reader()?.use { config.
 
 dependencies {
     implementation(project(":impasto-host"))
+    if (!config.containsKey("framework")) {
+        implementation(project(":impasto_biometrics"))
+        implementation(project(":impasto_image_picker"))
+        implementation(project(":impasto_geolocator"))
+        implementation(project(":impasto_notifications"))
+        implementation(project(":impasto_clipboard"))
+        implementation(project(":impasto_connectivity"))
+        implementation(project(":impasto_file_system"))
+        implementation(project(":impasto_haptics"))
+        implementation(project(":impasto_linking"))
+        implementation(project(":impasto_permissions"))
+        implementation(project(":impasto_share"))
+        implementation(project(":impasto_system_info"))
+    }
     config.getProperty("plugin.modules", "").split(',').filter(String::isNotBlank).forEach {
         implementation(project(it))
     }
@@ -55,9 +69,9 @@ val cargoGate = gradle.sharedServices.registerIfAbsent("impastoCargo", CargoGate
 val repoRoot: File = config.getProperty("framework")?.let(::file)
     ?: rootProject.projectDir.resolve("../../../..").canonicalFile
 val generatedApp = config.containsKey("framework")
-val profileGallery = providers.gradleProperty("impastoProfile").orNull == "true"
-val verificationGallery = providers.gradleProperty("impastoVerification").orNull == "true"
-val localSigning = profileGallery || providers.gradleProperty("impastoLocalSigning").orNull == "true"
+val profileBuild = providers.gradleProperty("impastoProfile").orNull == "true"
+val verificationBuild = providers.gradleProperty("impastoVerification").orNull == "true"
+val localSigning = profileBuild || providers.gradleProperty("impastoLocalSigning").orNull == "true"
 val signing = listOf(
     "IMPASTO_ANDROID_KEYSTORE", "IMPASTO_ANDROID_STORE_PASSWORD",
     "IMPASTO_ANDROID_KEY_ALIAS", "IMPASTO_ANDROID_KEY_PASSWORD",
@@ -98,7 +112,13 @@ android {
         applicationId = config.getProperty("applicationId", "dev.impasto.host")
         versionName = config.getProperty("versionName", "0.1.0")
         versionCode = config.getProperty("versionCode", "1").toInt()
-        manifestPlaceholders["impastoAppLabel"] = config.getProperty("appName", "Impasto")
+        manifestPlaceholders["impastoAppLabel"] = config.getProperty(
+            "appName",
+            "Impasto",
+        )
+        manifestPlaceholders["impastoLaunchTheme"] = config.getProperty(
+            "launchTheme", "@android:style/Theme.DeviceDefault.NoActionBar",
+        )
         // libvulkan.so requires 24. The Cargo linker uses this same API level.
         minSdk = 24
         targetSdk = 35
@@ -115,7 +135,7 @@ android {
 
     buildTypes {
         debug {
-            if (verificationGallery) applicationIdSuffix = ".verification"
+            if (verificationBuild) applicationIdSuffix = ".verification"
         }
         release {
             isMinifyEnabled = false
@@ -125,10 +145,7 @@ android {
                 else -> null
             }
             ndk.debugSymbolLevel = "FULL"
-            if (profileGallery) {
-                applicationIdSuffix = ".profile"
-                isProfileable = true
-            }
+            if (profileBuild) isProfileable = true
         }
     }
 
@@ -142,6 +159,9 @@ android {
 
 androidComponents {
     onVariants { variant ->
+        if (!generatedApp) {
+            variant.sources.manifests.addStaticManifestFile(file("src/standalone/AndroidManifest.xml").path)
+        }
         val cargoRelease = when (variant.buildType) {
             "debug" -> false
             "release" -> true
@@ -182,12 +202,14 @@ androidComponents {
             return@onVariants
         }
         val assets = tasks.register<StageApkAssets>("stageApkAssets$capital") {
-            quotes.set(repoRoot.resolve("examples/gallery-solid/dist/quotes.js"))
-            font.set(repoRoot.resolve("crates/embedder/android/assets/fonts/Sans.ttf"))
+            scriptFile.set(providers.gradleProperty("impastoScript").orNull?.let(::file)
+                ?: repoRoot.resolve("crates/testing/fixtures/frame-replay.js"))
+            font.set(repoRoot.resolve("crates/raster/assets/fonts/Sans.ttf"))
             logo.set(repoRoot.resolve("crates/embedder/macos/assets/logo.png"))
-            fontNotice.set(repoRoot.resolve("crates/embedder/android/assets/fonts/NOTICE"))
+            fontNotice.set(repoRoot.resolve("crates/raster/assets/fonts/NOTICE"))
             license.set(repoRoot.resolve("LICENSE"))
             notice.set(repoRoot.resolve("NOTICE"))
+            trace.set(profileBuild)
         }
         variant.sources.assets?.addGeneratedSourceDirectory(assets, StageApkAssets::output)
     }
@@ -254,9 +276,17 @@ abstract class CargoImpasto : DefaultTask() {
     private fun buildAbi(root: File, ndk: File, bin: File, target: String, output: File) {
         val api = minSdk.get()
         val linker = File(bin, "$target$api-clang")
+        val cxx = File(bin, "$target$api-clang++")
+        val ar = File(bin, "llvm-ar")
         val sysroot = bin.parentFile.resolve("sysroot").invariantSeparatorsPath
         if (!linker.isFile) {
             throw GradleException("missing Android linker ${linker.path}")
+        }
+        if (!cxx.isFile) {
+            throw GradleException("missing Android C++ compiler ${cxx.path}")
+        }
+        if (!ar.isFile) {
+            throw GradleException("missing Android archiver ${ar.path}")
         }
         val command = mutableListOf(
             "cargo",
@@ -274,12 +304,18 @@ abstract class CargoImpasto : DefaultTask() {
         if (release.get()) {
             command.add("--release")
         }
+        val targetKey = target.replace('-', '_')
         execOps.exec {
             commandLine(command)
             workingDir(root)
             environment("ANDROID_NDK_HOME", ndk.path)
+            environment("CC_$targetKey", linker.path)
+            environment("CXX_$targetKey", cxx.path)
+            environment("AR_$targetKey", ar.path)
+            environment("CARGO_NDK_PLATFORM", api.toString())
+            environment("CARGO_NDK_SYSROOT_PATH", sysroot)
             // Bindgen uses libclang directly. Keep host headers out of Android bindings.
-            environment("BINDGEN_EXTRA_CLANG_ARGS_${target.replace('-', '_')}", "--sysroot=\"$sysroot\"")
+            environment("BINDGEN_EXTRA_CLANG_ARGS_$targetKey", "--sysroot=\"$sysroot\"")
             if (release.get()) {
                 environment("CARGO_PROFILE_RELEASE_DEBUG", "line-tables-only")
             }
@@ -335,7 +371,7 @@ abstract class CargoImpasto : DefaultTask() {
 abstract class StageApkAssets : DefaultTask() {
     @get:InputFile
     @get:PathSensitive(PathSensitivity.NONE)
-    abstract val quotes: RegularFileProperty
+    abstract val scriptFile: RegularFileProperty
 
     @get:InputFile
     @get:PathSensitive(PathSensitivity.NONE)
@@ -358,15 +394,16 @@ abstract class StageApkAssets : DefaultTask() {
     abstract val notice: RegularFileProperty
 
     @get:Input
+    abstract val trace: Property<Boolean>
 
     @get:OutputDirectory
     abstract val output: DirectoryProperty
 
     @TaskAction
     fun stage() {
-        val script = quotes.get().asFile
+        val script = scriptFile.get().asFile
         if (!script.isFile) {
-            throw GradleException("missing ${script.path}; run just gallery-dist")
+            throw GradleException("missing app script ${script.path}")
         }
         val root = output.get().asFile
         val fonts = root.resolve("fonts")
@@ -378,7 +415,9 @@ abstract class StageApkAssets : DefaultTask() {
         license.get().asFile.copyTo(root.resolve("LICENSE"), overwrite = true)
         notice.get().asFile.copyTo(root.resolve("NOTICE"), overwrite = true)
         logo.get().asFile.copyTo(images.resolve("logo.png"), overwrite = true)
-        script.copyTo(root.resolve("quotes.js"), overwrite = true)
+        script.copyTo(root.resolve("app.js"), overwrite = true)
+        val traceAsset = root.resolve("app.trace")
+        if (trace.get()) traceAsset.writeText("1") else traceAsset.delete()
 
     }
 }

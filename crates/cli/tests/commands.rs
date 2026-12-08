@@ -48,6 +48,72 @@ mod tests {
     }
 
     #[test]
+    fn pack_accepts_an_output_in_the_working_directory() {
+        let sandbox = Sandbox::new();
+        fs::write(
+            sandbox.0.join("main.ts"),
+            "export const result = 'pack-fixture';",
+        )
+        .expect("entry");
+        success(sandbox.cli(&["pack", "main.ts", "out.js"]));
+        let output = fs::read_to_string(sandbox.0.join("out.js")).expect("packed output");
+        assert!(
+            output.contains("pack-fixture") && output.contains("result"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn removed_app_tables_provide_migration_errors() {
+        let sandbox = Sandbox::new();
+        fs::create_dir(sandbox.0.join("src")).expect("src");
+        fs::write(sandbox.0.join("src/main.tsx"), "export {};").expect("entry");
+        for (table, migration) in [("theme", "setTheme"), ("i18n", "Load translations")] {
+            fs::write(
+                sandbox.0.join("app.toml"),
+                format!("name = 'legacy'\nversion = '1.0.0'\ntargets = ['macos']\n[{table}]\n"),
+            )
+            .expect("manifest");
+            let output = sandbox.cli(&["pack", "src/main.tsx", "out.js"]);
+            assert!(!output.status.success(), "[{table}] was accepted");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                error.contains(&format!("[{table}] was removed")) && error.contains(migration),
+                "{error}"
+            );
+            assert!(!sandbox.0.join("out.js").exists());
+        }
+    }
+
+    #[test]
+    fn standalone_devtools_resolves_clipboard() {
+        let sandbox = Sandbox::new();
+        fs::create_dir(sandbox.0.join("src")).expect("src");
+        fs::write(
+            sandbox.0.join("src/main.tsx"),
+            "export { installDevtools } from '@impasto/devtools';",
+        )
+        .expect("entry");
+        fs::write(
+            sandbox.0.join("app.toml"),
+            "name = 'devtools-fixture'\nversion = '1.0.0'\ntargets = ['macos']\n[dependencies]\n'@impasto/devtools' = 'builtin'\n",
+        )
+        .expect("manifest");
+        success(sandbox.cli(&["pack", "src/main.tsx", "out.js"]));
+        let bundle = fs::read_to_string(sandbox.0.join("out.js")).expect("bundle");
+        assert!(bundle.contains("@impasto/clipboard/native"), "{bundle}");
+        let lock = fs::read_to_string(sandbox.0.join("impasto.lock")).expect("lockfile");
+        let lock = lock.parse::<toml::Table>().expect("lockfile syntax");
+        assert_eq!(
+            lock["graph"]["@impasto/devtools"]
+                .as_array()
+                .expect("dependencies")[0]
+                .as_str(),
+            Some("@impasto/clipboard")
+        );
+    }
+
+    #[test]
     fn concurrent_flavor_sync_uses_separate_native_inputs() {
         let sandbox = Sandbox::new();
         fs::create_dir(sandbox.0.join("src")).expect("src");
@@ -208,7 +274,7 @@ FLAVOR_VALUE = "'production'"
             "build/flavors/dev/plugins-manifest.json",
         ]);
         assert!(!wrong_flavor.status.success());
-        assert!(String::from_utf8_lossy(&wrong_flavor.stderr).contains("构建风味"));
+        assert!(String::from_utf8_lossy(&wrong_flavor.stderr).contains("flavor"));
         assert!(
             !sandbox
                 .cli(&["build", "bundle", "--flavor", "unknown"])
@@ -241,7 +307,7 @@ FLAVOR_VALUE = "'production'"
         .expect("manifest");
         fs::write(
             sandbox.0.join("src/main.tsx"),
-            "import { Text } from '@impasto/solid-ui'; console.log(Text);",
+            "import { createAudioPlayer } from '@impasto/audio'; console.log(createAudioPlayer);",
         )
         .expect("entry");
         let result = sandbox.cli(&["pack", "src/main.tsx", "out.js"]);
@@ -302,7 +368,7 @@ FLAVOR_VALUE = "'production'"
     #[test]
     fn external_app_builds_checks_and_runs_without_a_window() {
         let mut sandbox = Sandbox::new();
-        success(sandbox.cli(&["create", "sample", "--template", "blank"]));
+        success(sandbox.cli(&["create", "sample"]));
         sandbox.0.push("sample");
         let mut names = fs::read_dir(&sandbox.0)
             .expect("app")
@@ -323,7 +389,6 @@ FLAVOR_VALUE = "'production'"
                 "android",
                 "app.toml",
                 "assets",
-                "impasto.lock",
                 "ios",
                 "macos",
                 "src",
@@ -332,7 +397,7 @@ FLAVOR_VALUE = "'production'"
             ]
         );
         success(sandbox.cli(&["analyze"]));
-        fs::write(sandbox.0.join("src/probe.test.ts"),"import {createSignal,batch} from 'solid-js'; const [get,set]=createSignal(1); batch(()=>set(2)); if(get()!==2)throw new Error('signal');").expect("test source");
+        fs::write(sandbox.0.join("src/probe.test.ts"),"import {signal,flush} from 'impasto'; const value=signal(1); flush(()=>value.set(2)); if(value()!==2)throw new Error('signal');").expect("test source");
         success(sandbox.cli(&["build", "bundle", "--debug"]));
         assert!(sandbox.0.join("build/app.js").is_file());
         let native = sandbox.cli(&["test"]);
@@ -357,7 +422,7 @@ FLAVOR_VALUE = "'production'"
         let reason = if cfg!(target_os = "macos") {
             "ios.development_team"
         } else {
-            "macOS 与 Xcode"
+            "requires macOS and Xcode"
         };
         assert!(String::from_utf8_lossy(&ios.stderr).contains(reason));
         success(sandbox.cli(&["clean"]));
@@ -415,6 +480,46 @@ with zipfile.ZipFile(sys.argv[1]) as apk:
     }
 
     #[test]
+    fn android_host_scripts_load_in_the_native_runtime() {
+        let sandbox = Sandbox::new();
+        fs::write(
+            sandbox.0.join("app.toml"),
+            "name = 'host-script-fixture'\nversion = '1.0.0'\ntargets = ['android']\n",
+        )
+        .expect("manifest");
+        fs::create_dir(sandbox.0.join("src")).expect("src");
+        fs::write(sandbox.0.join("src/main.tsx"), "export {};").expect("entry");
+        let framework = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fixtures = framework.join("crates/embedder/android/apk/app/src/debug/assets/host-test");
+        for fixture in [
+            "autofill.js",
+            "back-fallback.js",
+            "canvas-path.js",
+            "composited-webview.js",
+            "composited-webview-matrix.js",
+            "editor.js",
+            "ime-resize.js",
+            "platform-views.js",
+            "restoration.js",
+            "window-state.js",
+        ]
+        .map(|name| fixtures.join(name))
+        .into_iter()
+        .chain([framework.join("crates/testing/fixtures/frame-replay.js")])
+        {
+            let result = sandbox.cli(&["test", fixture.to_str().expect("fixture path")]);
+            assert!(
+                result.status.success(),
+                "{}: {}\n{}",
+                fixture.display(),
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr),
+            );
+            print!("{}", String::from_utf8_lossy(&result.stdout));
+        }
+    }
+
+    #[test]
     fn native_ui_test_runs_real_pointer_hit_testing_and_layout() {
         let mut sandbox = Sandbox::new();
         success(sandbox.cli(&["create", "counter"]));
@@ -423,16 +528,14 @@ with zipfile.ZipFile(sys.argv[1]) as apk:
             sandbox.0.join("src/counter.test.tsx"),
             r#"
 import { test, expect, screen, fire, trace } from "impasto:test";
-import { Button, Text } from "@impasto/solid-ui";
-import { View } from "@impasto/solid-renderer/host";
-import { createSignal } from "solid-js";
+import { signal, Text, View } from "impasto";
 
 function Counter() {
-    const [count, setCount] = createSignal(0);
+    const count = signal(0);
     return <View style={{ padding: 12 }}>
-        <Button accessibilityLabel="increment" onClick={() => setCount(count() + 1)}>
+        <View role="button" accessibilityLabel="increment" onClick={() => count.update(value => value + 1)}>
             <Text>Increment</Text>
-        </Button>
+        </View>
         <Text>{`Count ${count()}`}</Text>
     </View>;
 }
@@ -440,7 +543,7 @@ function Counter() {
 test("click re-renders text", async () => {
     await screen.mount(() => <Counter />);
     const button = await screen.byLabel("increment");
-    expect(screen.rect(button).w).toBeGreaterThan(5);
+    expect(screen.rect(button)?.width).toBeGreaterThan(5);
     const stats = await trace(() => fire.click(button));
     expect(stats.pointers).toBe(2);
     expect(await screen.byText("Count 1")).toBeVisible();
@@ -460,26 +563,32 @@ test("click re-renders text", async () => {
             sandbox.0.join("src/main.tsx"),
             r#"
 import { AppState } from "@impasto/app-state";
-import { AsyncStorage } from "@impasto/async-storage";
 import { Clipboard, hasHtml, read, write } from "@impasto/clipboard";
 import { getStatus } from "@impasto/connectivity";
-import { store } from "@impasto/devtools";
 import { FileSystem } from "@impasto/file-system";
 import { isSupported } from "@impasto/haptics";
 import { Linking } from "@impasto/linking";
 import { Permission } from "@impasto/permissions";
 import { shareText } from "@impasto/share";
-import { boot } from "@impasto/solid-renderer";
-import { View } from "@impasto/solid-ui";
+import { asyncStorage, isSecureHostAvailable, keychain, storage } from "@impasto/storage";
+import { mount, View } from "impasto";
 import { getDeviceInfo } from "@impasto/system-info";
 
-boot(() => <View />);
+mount(() => <View />);
 Clipboard.setString("copied");
 const copied: string = Clipboard.getString();
-if (copied !== "copied" || AppState.currentState !== "active" || !store.available()) {
+storage.setString("sync-token", "ok");
+storage.setBytes("sync-bytes", new Uint8Array([1, 2, 3]));
+if (
+  copied !== "copied" ||
+  AppState.currentState !== "active" ||
+  storage.getString("sync-token") !== "ok" ||
+  storage.getBytes("sync-bytes")?.length !== 3 ||
+  isSecureHostAvailable()
+) {
   throw new Error("sync capability exports");
 }
-for (const plugin of [Clipboard, AsyncStorage, FileSystem]) {
+for (const plugin of [Clipboard, FileSystem]) {
   if ("addEventListener" in plugin || "removeEventListener" in plugin) {
     throw new Error("listener exposed on a module without events");
   }
@@ -498,8 +607,11 @@ const initialURL: string | null = Linking.getInitialURL();
 if (initialURL !== null) throw new Error("initial URL");
 
 async function check() {
-  const [[key, value]] = await AsyncStorage.multiGet(["missing"]);
+  const [[key, value]] = await asyncStorage.multiGet(["missing"]);
   if (key !== "missing" || value !== null) throw new Error("storage tuple");
+  let keychainError = "";
+  try { await keychain.get("missing"); } catch (error) { keychainError = String(error); }
+  if (!keychainError.includes("[storage:host-unavailable]")) throw new Error("keychain needs a host");
   if (receivedURL !== "demo://open" || receivedState !== "inactive" ||
       receivedFocus !== "false" || removedCalls !== 0) {
     throw new Error("declared module events");
@@ -538,15 +650,14 @@ void check().catch(error => console.error(error));
             .expect("app TOML");
         for name in [
             "app-state",
-            "async-storage",
             "clipboard",
             "connectivity",
-            "devtools",
             "file-system",
             "haptics",
             "linking",
             "permissions",
             "share",
+            "storage",
             "system-info",
         ] {
             document["dependencies"][format!("@impasto/{name}")] = toml_edit::value("builtin");

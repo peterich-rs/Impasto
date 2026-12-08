@@ -468,19 +468,17 @@ impl PipelineCache {
         &mut self,
         gpu: &Gpu,
         format: wgpu::TextureFormat,
-        specialize: bool,
         surface: bool,
     ) -> Result<(), Status> {
         let _trace = tracing::debug_span!(target: "impasto::startup", "pipeline_prewarm").entered();
         let started = Instant::now();
         let target = Target { format, samples: 1 };
         let count = self.targets.len();
-        let [rect, text] = if specialize {
-            [PipelineKind::RectSolidUnclipped, PipelineKind::TextMask]
-        } else {
-            [PipelineKind::RectUnclipped, PipelineKind::TextUnclipped]
-        };
-        for kind in [rect, text, PipelineKind::ImageUnclipped] {
+        for kind in [
+            PipelineKind::RectSolidUnclipped,
+            PipelineKind::TextMask,
+            PipelineKind::ImageUnclipped,
+        ] {
             self.get(gpu, target, kind, BlendKey::SrcOver)?;
         }
         if surface {

@@ -1,12 +1,11 @@
-import { For, Show, createMemo, createSignal } from "solid-js";
-import { Column, RepaintBoundary, Row, View } from "@impasto/solid-ui";
+import { computed, signal, View } from "impasto";
 import * as core from "@app/devtools-core";
 import { PageLayout } from "../shell/PageLayout";
-import { Bar, Divider, Empty, KeyValues, Label, Pane, Section, Tabs, Tool, bytes, ms } from "../components/ui";
+import { Badge, Bar, Divider, Empty, KeyValues, Label, MetricCard, Pane, Section, Tabs, Tool, bytes, ms } from "../components/ui";
 import { Tracks, type Track } from "../charts/Tracks";
 import { useWorkspace } from "../state/workspace";
-import { useTokens } from "../theme/tokens";
 import { Icon } from "../components/Icons";
+import type { Tone } from "../theme/tokens";
 
 const tracks: readonly Track[] = [
   { label: "Frame bottleneck", legend: [["Bottleneck", 84], ["Budget", 81]], unit: "ms" },
@@ -18,12 +17,11 @@ const windows = ["10", "30", "60"].map(id => ({ id, label: `${id}s` }));
 
 export function OverviewPage() {
   const ws = useWorkspace();
-  const c = useTokens();
   const [window, setWindow] = ws.preference("overview.window", "30");
-  const [selected, select] = createSignal("");
-  const audits = createMemo(() => { ws.audit(); return core.getLiveAudits(); });
-  const finding = () => audits().find(finding => finding.id === selected());
-  const evidence = createMemo(() => {
+  const selected = signal("");
+  const audits = computed(() => { ws.audit(); return core.getLiveAudits(); });
+  const finding = () => audits().find(item => item.id === selected());
+  const evidence = computed(() => {
     const issue = finding();
     if (!issue) return [];
     if (issue.page === "frame") ws.frame();
@@ -33,8 +31,8 @@ export function OverviewPage() {
     return core.auditEvidence(issue.id);
   });
   const session = ws.session;
-  const stats = () => ws.tick()?.stats;
-  const hitchNote = createMemo(() => {
+  const stats = ws.hudStats;
+  const hitchNote = computed(() => {
     const sample = stats();
     if (!sample?.count) return ws.cadenceLabel();
     if (sample.droppedFrames) {
@@ -47,7 +45,7 @@ export function OverviewPage() {
     const hz = session()?.refreshRate ?? (sample.budgetMs > 0 ? 1000 / sample.budgetMs : 0);
     return `${sample.onTimePct.toFixed(1).replace(/\.0$/, "")}% on-time · ${ws.cadenceLabel()}${hz ? ` · ${Math.round(hz)} Hz` : ""}`;
   });
-  const frameNote = createMemo(() => {
+  const frameNote = computed(() => {
     const sample = stats();
     if (!sample?.count) return "—";
     const budget = sample.budgetMs > 0 ? `${ms(sample.budgetMs)} budget · ` : "";
@@ -56,23 +54,24 @@ export function OverviewPage() {
   });
   const metrics = [
     { title: "Hitch", value: ws.hitchLabel, note: hitchNote,
-      tone: () => { const tone = ws.hitchTone(); return tone ? c()[tone] : undefined; } },
-    { title: "Frame P95", value: createMemo(() => stats()?.count ? ms(stats()?.p95Ms) : "—"),
-      note: frameNote },
-    { title: "Compositor only", value: createMemo(() => stats()?.count ? `${stats()!.compositorPct.toFixed(0)}%` : "—"),
+      tone: (): Tone => ws.hitchTone() ?? "default" },
+    { title: "Frame P95", value: computed(() => stats()?.count ? ms(stats()?.p95Ms) : "—"),
+      note: frameNote,
+      tone: (): Tone => (stats()?.jankCount ?? 0) > 0 ? "warn" : "default" },
+    { title: "Compositor only", value: computed(() => stats()?.count ? `${stats()!.compositorPct.toFixed(0)}%` : "—"),
       note: () => "Fast-path frames" },
-    { title: "JS heap", value: createMemo(() => ws.tick()?.jsHeapBytes ? bytes(ws.tick()!.jsHeapBytes) : "—"),
+    { title: "JS heap", value: computed(() => ws.jsHeapBytes() ? bytes(ws.jsHeapBytes()) : "—"),
       note: () => "Memory used" },
-    { title: "Network", value: createMemo(() => String(ws.tick()?.networkCount ?? 0)),
-      note: createMemo(() => `${ws.tick()?.activeNetCount ?? 0} active`) },
-    { title: "Issues", value: createMemo(() => String((ws.tick()?.errorCount ?? 0) + audits().length)),
-      note: createMemo(() => `${audits().length} active audits`) },
+    { title: "Network", value: computed(() => String(ws.networkCount())),
+      note: computed(() => `${ws.activeNetCount()} active`) },
+    { title: "Issues", value: computed(() => String(ws.errorCount() + audits().length)),
+      note: computed(() => `${audits().length} active audits`),
+      tone: (): Tone => ws.errorCount() + audits().length > 0 ? "warn" : "default" },
   ];
-  const frameEnd = createMemo(() => { ws.frame(); ws.generation(); return core.overviewWindowEnd(0); });
-  const heapEnd = createMemo(() => { ws.runtime(); ws.generation(); return core.overviewWindowEnd(2); });
-  const networkEnd = createMemo(() => { ws.networkRecords(); ws.generation(); return core.overviewWindowEnd(3); });
-  // Every track shares the same time axis. Move it in one-second steps.
-  const end = createMemo(() => Math.ceil(Math.max(frameEnd(), heapEnd(), networkEnd()) / 1000) * 1000);
+  const frameEnd = computed(() => { ws.frame(); ws.generation(); return core.overviewWindowEnd(0); });
+  const heapEnd = computed(() => { ws.runtime(); ws.generation(); return core.overviewWindowEnd(2); });
+  const networkEnd = computed(() => { ws.networkRecords(); ws.generation(); return core.overviewWindowEnd(3); });
+  const end = computed(() => Math.ceil(Math.max(frameEnd(), heapEnd(), networkEnd()) / 1000) * 1000);
   function inspect(issue: core.Finding) {
     if (issue.page === "frame") ws.nav.go({ kind: "frame", frameId: issue.selection, tab: "breakdown" });
     if (issue.page === "view") ws.nav.go({ kind: "view", nodeId: issue.selection || undefined,
@@ -82,7 +81,7 @@ export function OverviewPage() {
     if (issue.page === "js") ws.nav.go({ kind: "js", subTab: "resources" });
   }
   ws.bindCopy("overview", () => { const issue = finding(); return issue ? JSON.stringify({ ...issue, evidence: evidence() }, null, 2) : undefined; });
-  const environment = createMemo(() => {
+  const environment = computed(() => {
     const target = session();
     if (!target) return [];
     return [
@@ -95,45 +94,52 @@ export function OverviewPage() {
   });
   return <PageLayout title="Overview" actions={<Tabs items={windows} selected={window()} select={setWindow} />}
     inspectorTitle={finding() ? "Audit evidence" : "Session"}
-    inspector={<Pane>
-      <Show when={finding()} fallback={<>
+    inspector={() => <Pane>
+      <If when={finding()} else={<>
         <Section title="Target environment"><KeyValues fields={environment()} empty="Select a target to inspect its environment" /></Section>
-        <Show when={ws.capabilities().length > 0}>
+        <If when={ws.capabilities().length > 0}>
           <Divider />
           <Section title="Agent capabilities">
-            <For each={ws.capabilities()}>{value => <Label size={11} mono subtle>{value.replace(/_/g, " ")}</Label>}</For>
+            <View class="flex-row flex-wrap gap-1.5">
+              <Each of={ws.capabilities()}>{value => <Badge label={value().replace(/_/g, " ")} mono />}</Each>
+            </View>
           </Section>
-        </Show>
+        </If>
       </>}>{issue => <Section title={issue().title}>
-        <Label mono tone={c().warn}>{issue().metric}</Label>
+        <Label mono tone="warn">{issue().metric}</Label>
         <Label lines={5} subtle>{issue().summary}</Label>
-        <For each={evidence()} keyed={row => row.id}>{row =>
-          <Column style={{ gap: 3, paddingTop: 5, paddingBottom: 5 }}>
+        <Each of={evidence()} key={row => row.id}>{row =>
+          <View class="flex-col gap-0.5 py-1.5">
             <Label lines={2}>{row().name}</Label>
             <Label mono subtle>{row().detail}</Label>
-          </Column>
-        }</For>
+          </View>
+        }</Each>
         <Tool label="Inspect evidence" icon="chevron" onClick={() => inspect(issue())} />
-      </Section>}</Show>
+      </Section>}</If>
     </Pane>}>
     <Pane>
-      <Show when={session()} fallback={<Empty title="Waiting for a target"
+      <If when={session()} else={<Empty title="Waiting for a target"
         hint="Launch an Impasto app with DevTools enabled, or open a recording to inspect a previous session."
-        action={<Tool label="Open recording" icon="open" onClick={() => { void ws.openArtifact(); }} />} />}>
-        <RepaintBoundary>
-          <Row style={{ backgroundColor: c().panel, minHeight: 76, flexWrap: "wrap" }}>
-            <For each={metrics}>{(metric, i) => <>
-              <Show when={i() > 0}><Divider vertical /></Show>
-              <Column style={{ flex: 1, minWidth: 85, gap: 4, padding: 11 }}>
-                <Label size={11} subtle>{metric.title}</Label>
-                <Label size={20} weight={600} mono tone={metric.tone?.()}>{metric.value()}</Label>
-                <Label size={10} lines={3} subtle tone={metric.title === "Frame P95" && (stats()?.jankCount ?? 0) > 0 ? c().warn : undefined}>{metric.note()}</Label>
-              </Column>
-            </>}</For>
-          </Row>
-        </RepaintBoundary>
+        action={<View class="flex-row flex-wrap gap-2 justify-center">
+          <Each of={ws.sessions()} key={target => target.id}>{target =>
+            <Tool label={`Attach: ${target().name}`} icon="target" onClick={() => void ws.attach(target().id)} />
+          }</Each>
+          <Tool label="Open recording" icon="open" onClick={() => { void ws.openArtifact(); }} />
+        </View>} />}>
+        <View repaintBoundary class="flex-row flex-wrap gap-2 p-2.5 bg-background">
+          <Each of={metrics}>{metric =>
+            <View class="flex-1 min-w-[130px]">
+              <MetricCard
+                title={metric().title}
+                value={metric().value()}
+                note={metric().note()}
+                tone={metric().tone?.() ?? "default"}
+              />
+            </View>
+          }</Each>
+        </View>
         <Divider />
-      </Show>
+      </If>
       <Section title="Activity" detail={`Last ${window()} seconds`}>
         <Tracks tracks={tracks} overview reset={`${ws.generation()}|${window()}`} onRange={ws.framesInTime} projectTrack={(index, w, h, range) => {
           ws.generation();
@@ -151,19 +157,22 @@ export function OverviewPage() {
       </Section>
       <Divider />
       <Section title="Live audits" detail={String(audits().length)}>
-        <Show when={audits().length} fallback={<Label subtle>{session() ? "No issues in the retained telemetry" : "Audits appear as telemetry arrives"}</Label>}>
-          <For each={audits()} keyed={issue => issue.id}>{issue => <View style={{ backgroundColor: selected() === issue().id ? c().selected : c().panel, borderRadius: 4 }}>
-            <Bar><Icon name="warning" color={issue().severity === "critical" ? c().danger : issue().severity === "warning" ? c().warn : c().info} />
-              <Column style={{ flex: 1, minWidth: 0 }}>
-                <Label weight={600}>{issue().title}</Label>
-                <Label subtle>{issue().summary}</Label>
-              </Column>
-              <Label mono size={11} subtle>{issue().metric}</Label>
-              <Tool label="Evidence" onClick={() => { select(issue().id); ws.showInspector(true); }} />
-              <Tool label="Inspect" icon="chevron" onClick={() => inspect(issue())} />
-            </Bar>
-          </View>}</For>
-        </Show>
+        <If when={audits().length} else={<Label subtle>{session() ? "No issues in the retained telemetry" : "Audits appear as telemetry arrives"}</Label>}>
+          <Each of={audits()} key={issue => issue.id}>{issue =>
+            <View class="rounded bg-secondary" classList={{ "bg-primary/15": selected() === issue().id }}>
+              <Bar>
+                <Icon name="warning" tone={issue().severity === "critical" ? "danger" : issue().severity === "warning" ? "warn" : "accent"} />
+                <View class="flex-col flex-1 min-w-0">
+                  <Label weight={600}>{issue().title}</Label>
+                  <Label subtle>{issue().summary}</Label>
+                </View>
+                <Label mono size={11} subtle>{issue().metric}</Label>
+                <Tool label="Evidence" onClick={() => { selected.set(issue().id); ws.showInspector(true); }} />
+                <Tool label="Inspect" icon="chevron" onClick={() => inspect(issue())} />
+              </Bar>
+            </View>
+          }</Each>
+        </If>
       </Section>
     </Pane>
   </PageLayout>;

@@ -10,8 +10,8 @@ use engine::scene::{
 };
 
 use super::{
-    ClipMesh, ClipPathKey, ClipShape, Compiler, Draw, Effect, PictureBounds, RunPaint,
-    append_glyphs, compose, mesh_bounds, positive_box, scale_color, solid_rect,
+    ClipMesh, ClipPathKey, ClipShape, Compiler, Draw, Effect, PictureBounds, RunPaint, compose,
+    mesh_bounds, positive_box, scale_color, solid_rect,
 };
 use crate::batch::{
     self, Brush, ImageInstance, Mesh, MeshFringe, MeshVertex, StrokeInstance, pack_canvas_gradient,
@@ -490,10 +490,10 @@ impl Compiler<'_> {
                 } else {
                     (text.x, text.y)
                 };
-                append_glyphs(&mut glyphs, run, x, y, &paint);
+                self.append_run_glyphs(&mut glyphs, run, x, y, &paint);
             }
             if !glyphs.is_empty() {
-                self.push_draw(Draw::Glyphs(glyphs));
+                self.push_draw(Draw::Glyphs(super::GlyphRun::new(glyphs)));
             }
             if transformed {
                 self.pop();

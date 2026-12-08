@@ -1,8 +1,7 @@
-import { View as HostView } from "@impasto/solid-renderer/host";
+import { View, effect, signal, Text, windowMetrics, debug } from "impasto";
+import { useTheme } from "../ui.tsx";
 /** Info page: platform, versions, memory. */
-import { createRenderEffect, createSignal, For, Show } from "solid-js";
-import { Text, useTheme } from "@impasto/solid-ui";
-import { scene, readMetrics } from "@impasto/solid-renderer";
+
 import * as raw from "@impasto/devtools/native";
 type Row = [string, string];
 function readIfAvailable<T>(read: () => T): T | null {
@@ -14,14 +13,12 @@ function readIfAvailable<T>(read: () => T): T | null {
 }
 export function InfoPage() {
   const theme = useTheme();
-  const [rows, setRows] = createSignal<Row[]>([]);
-  createRenderEffect(
-    () => true,
-    () => {
-      const metrics = readMetrics();
+  const rows = signal<Row[]>([]);
+  effect(() => {
+      const metrics = windowMetrics();
       let memory = "-";
       try {
-        const text = scene.debugMemory?.() ?? null;
+        const text = debug.memory?.() ?? null;
         if (typeof text === "string") {
           const parsed = JSON.parse(text) as {
             mallocBytes?: number;
@@ -68,11 +65,11 @@ export function InfoPage() {
         ["memory", memory],
         ["sourcemap", "见错误页堆栈"],
       ];
-      setRows(out);
+      rows.set(out);
     },
   );
   return (
-    <HostView
+    <View
       style={{
         width: "100%",
         height: "100%",
@@ -83,7 +80,7 @@ export function InfoPage() {
         gap: 2,
       }}
     >
-      <For each={rows()}>
+      <Each of={rows()}>
         {(row) => (
           <Text
             style={{
@@ -91,11 +88,11 @@ export function InfoPage() {
               color: theme().color.text,
             }}
           >
-            {row[0]}: {row[1]}
+            {row()[0]}: {row()[1]}
           </Text>
         )}
-      </For>
-      <Show when={rows().length === 0}>
+      </Each>
+      <If when={rows().length === 0}>
         <Text
           style={{
             fontSize: 10,
@@ -104,7 +101,7 @@ export function InfoPage() {
         >
           读取中…
         </Text>
-      </Show>
-    </HostView>
+      </If>
+    </View>
   );
 }

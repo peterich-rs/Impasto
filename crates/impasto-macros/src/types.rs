@@ -445,7 +445,7 @@ pub fn derive_events(input: DeriveInput) -> Result<TokenStream> {
             ));
             value
         } else {
-            let fields = fields(&variant.fields, &naming, None)?;
+            let fields = fields(&variant.fields, &options, None)?;
             let types = fields.iter().map(Field::declaration).collect::<Vec<_>>();
             declarations.extend(types.iter().cloned());
             let pattern = if matches!(variant.fields, Fields::Unit) {

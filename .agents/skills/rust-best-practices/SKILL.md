@@ -12,7 +12,7 @@ description: >-
 
 # Rust best practices
 
-Distilled from five Rust style and design guides, with a digest of each in `references/`.
+Distilled from five Rust style and design guides.
 Where they disagree, this file says which to follow and why.
 
 ## 1. Mindset
@@ -492,20 +492,3 @@ Before returning Rust code, confirm:
 - Public items have docs with a one-line summary and `# Errors` / `# Panics` where relevant.
 - Application code stayed simple; library code followed the API rules.
 
-## References
-
-Read these when you need the reasoning behind a rule or a complete checklist for a task.
-Each is a condensed digest of one source.
-
-- `references/rust-api-guidelines.md` (https://rust-lang.github.io/api-guidelines/):
-  designing a public API or crate; all 54 checklist items with conventions.
-- `references/effective-rust.md` (https://www.lurklurk.org/effective-rust/): choosing
-  between alternatives: generics vs `dyn`, `Result` vs panic, iterators vs loops,
-  borrow-checker tactics, dependencies, CI.
-- `references/rust-design-patterns.md` (https://rust-unofficial.github.io/patterns/):
-  idioms, patterns, and anti-patterns with code.
-- `references/microsoft-rust-guidelines.md` (https://microsoft.github.io/rust-guidelines/):
-  error struct design, panic policy, unsafe policy, async, workspace layout, performance.
-- `references/google-rust-style-guide.md` (https://google.github.io/styleguide/rustguide.html):
-  formatting, imports, module layout, accessor naming, application vs library.
-- `references/bevy.md` (https://docs.rs/bevy/0.20.0): read first if the crate uses Bevy.

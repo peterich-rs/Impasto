@@ -30,6 +30,7 @@ use crate::{
 mod cache_cmds;
 mod compositor_animation;
 mod frame_cmds;
+mod idle_gc;
 mod image_loader;
 mod raster_host;
 use raster_host::{FrameSubmission, RasterCompletion, RasterHost, RasterPort, raster_frame};
@@ -234,14 +235,13 @@ impl Link {
 
     pub fn shutdown_and_join(&self) -> Result<(), BootError> {
         self.request_shutdown();
-        self.drain_inline();
         let shell = lock(&self.shell).clone();
+        if let Some(shell) = &shell {
+            shell.finish_pending_handoff();
+        }
+        self.drain_inline();
         if let Some(shell) = shell
-            && (shell.ui.runner().runs_on_current_thread()
-                || shell
-                    .handoff
-                    .as_ref()
-                    .is_some_and(|handoff| handoff.platform.runs_on_current_thread()))
+            && shell.ui.runner().runs_on_current_thread()
             && lock(&shell.exit).is_some()
         {
             return Err(BootError::Platform(
@@ -262,13 +262,21 @@ impl Link {
 
     fn join(&self) -> Result<(), BootError> {
         let receiver = lock(&self.done).take();
-        match receiver {
-            Some(receiver) => match receiver.recv() {
-                Ok(result) => result,
-                Err(_) => Err(BootError::Panicked),
-            },
-            None => Ok(()),
+        let Some(receiver) = receiver else {
+            return Ok(());
+        };
+        let result = receiver.recv().unwrap_or(Err(BootError::Panicked));
+        let shell = lock(&self.shell).clone();
+        if let Some(shell) = shell
+            && let Some((ui, raster)) = &shell.owned_threads
+        {
+            let ui = ui.shutdown_and_join();
+            let raster = raster.shutdown_and_join();
+            if ui.is_err() || raster.is_err() {
+                return Err(BootError::Panicked);
+            }
         }
+        result
     }
 }
 
@@ -370,7 +378,7 @@ fn write_inspect(
     match crate::diagnostics::write_frame(&dir, tree, timing, Some(phases), issues) {
         Ok(()) => {
             runtime.inspect_written = true;
-            runtime.services.borrow().inspect_finished();
+            runtime.services.inspect_finished();
         }
         Err(error) => {
             runtime.inspect_written = true;
@@ -503,15 +511,15 @@ fn launch_boot(
 ) {
     let initialized = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         boot.and_then(|boot| {
-            let (runners, handoff) = match runners {
-                Some(runners) => (runners, None),
+            let (runners, handoff, owned_threads) = match runners {
+                Some(runners) => (runners, None, None),
                 None => task_runners(&boot)?,
             };
-            Ok((boot, runners, handoff))
+            Ok((boot, runners, handoff, owned_threads))
         })
     }))
     .unwrap_or(Err(BootError::Panicked));
-    let (boot, runners, handoff) = match initialized {
+    let (boot, runners, handoff, owned_threads) = match initialized {
         Ok(pair) => pair,
         Err(error) => {
             guard.finish(Err(error.clone()));
@@ -527,6 +535,8 @@ fn launch_boot(
         ui: RunnerSlot::new(Arc::clone(&ui)),
         remote_raster: Mutex::default(),
         handoff,
+        owned_threads,
+        cancelled: Arc::clone(&startup.cancelled),
         queued: AtomicBool::new(false),
         draining: AtomicBool::new(false),
         exit: Mutex::new(Some((guard, on_exit))),
@@ -566,44 +576,52 @@ fn launch_boot(
     }
 }
 
-fn task_runners(boot: &Boot) -> Result<(TaskRunners, Option<PlatformHandoff>), BootError> {
+type OwnedThreads = (Arc<ThreadTaskRunner>, Arc<ThreadTaskRunner>);
+
+fn task_runners(
+    boot: &Boot,
+) -> Result<(TaskRunners, Option<PlatformHandoff>, Option<OwnedThreads>), BootError> {
     let thread = |name, role| {
         ThreadTaskRunner::start_with_role(name, role)
-            .map(|runner| runner as Arc<dyn TaskRunner>)
             .map_err(|error| BootError::Platform(error.to_string()))
     };
     let io = Arc::new(WorkerTaskRunner::new(
         crate::rt::handle().map_err(BootError::Platform)?,
     ));
     let background = thread("ui-boot", ThreadRole::UiBoot)?;
+    let raster = thread("raster", ThreadRole::Render)?;
+    let ui_runner = Arc::clone(&background) as Arc<dyn TaskRunner>;
     let platform = boot
         .platform_runner
         .clone()
-        .unwrap_or_else(|| Arc::clone(&background));
+        .unwrap_or_else(|| Arc::clone(&ui_runner));
     let handoff = match (&boot.launch, &boot.platform_runner) {
         (Launch::Migrating(_), Some(platform)) => Some(PlatformHandoff {
-            ui: Arc::new(SwitchableTaskRunner::new(Arc::clone(&background))),
+            ui: Arc::new(SwitchableTaskRunner::new(Arc::clone(&ui_runner))),
             platform: Arc::clone(platform),
+            pending: Mutex::default(),
         }),
         _ => None,
     };
-    let ui = handoff.as_ref().map_or(background, |handoff| {
+    let ui = handoff.as_ref().map_or(ui_runner, |handoff| {
         Arc::clone(&handoff.ui) as Arc<dyn TaskRunner>
     });
     Ok((
         TaskRunners {
             platform,
             ui,
-            raster: thread("raster", ThreadRole::Render)?,
+            raster: Arc::clone(&raster) as Arc<dyn TaskRunner>,
             io,
         },
         handoff,
+        Some((background, raster)),
     ))
 }
 
 struct PlatformHandoff {
     ui: Arc<SwitchableTaskRunner>,
     platform: Arc<dyn TaskRunner>,
+    pending: Mutex<Option<MigratedUi>>,
 }
 
 struct MigratedUi(UiHost);
@@ -637,6 +655,8 @@ struct Shell {
     ui: RunnerSlot<UiHost>,
     remote_raster: Mutex<Option<Arc<RunnerSlot<RasterHost>>>>,
     handoff: Option<PlatformHandoff>,
+    owned_threads: Option<OwnedThreads>,
+    cancelled: Arc<AtomicBool>,
     queued: AtomicBool,
     draining: AtomicBool,
     exit: Mutex<Option<(ExitGuard, StartupCallback)>>,
@@ -694,7 +714,7 @@ impl Shell {
                         Ok(false) => publish_back_ownership(runtime),
                         Err(error) => {
                             tracing::error!(target: "impasto::shell", %error, "UI host stopped");
-                            runtime.services.borrow().request_exit();
+                            runtime.services.request_exit();
                             return Err(error);
                         }
                     }
@@ -712,6 +732,10 @@ impl Shell {
         let Some(handoff) = &self.handoff else {
             return false;
         };
+        let mut pending = lock(&handoff.pending);
+        if self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
         let prepared = self.ui.with(|ui| {
             if !std::mem::take(&mut ui.handoff_ready) || ui.queue_placement != "ui-boot" {
                 return false;
@@ -731,22 +755,42 @@ impl Shell {
             self.finish(Err(BootError::Panicked));
             return true;
         };
-        let payload = MigratedUi(ui);
-        let shell = Arc::clone(self);
-        let platform = Arc::clone(&handoff.platform);
-        let target = Arc::clone(&platform);
-        if !platform.post(Box::new(move || {
-            let Some(handoff) = &shell.handoff else {
-                return;
-            };
-            payload.install(&shell, target.as_ref());
-            handoff.ui.complete_migration(target);
-            shell.schedule();
+        *pending = Some(MigratedUi(ui));
+        let shell = Arc::downgrade(self);
+        if !handoff.platform.post(Box::new(move || {
+            if let Some(shell) = shell.upgrade() {
+                shell.finish_pending_handoff();
+            }
         })) {
+            if let Some(MigratedUi(mut ui)) = pending.take() {
+                if let Some(session) = ui.session.as_mut() {
+                    session.finish_platform_handoff();
+                }
+                self.ui.install_migrated(source.as_ref(), ui);
+            }
             handoff.ui.complete_migration(source);
+            drop(pending);
             self.finish(Err(BootError::Cancelled));
         }
         true
+    }
+
+    fn finish_pending_handoff(self: &Arc<Self>) {
+        let Some(handoff) = &self.handoff else {
+            return;
+        };
+        if !handoff.platform.runs_on_current_thread() {
+            return;
+        }
+        let pending = lock(&handoff.pending).take();
+        if let Some(payload) = pending {
+            payload.install(self, handoff.platform.as_ref());
+            handoff.ui.complete_migration(Arc::clone(&handoff.platform));
+            if let Some((boot, _)) = &self.owned_threads {
+                boot.close();
+            }
+            self.schedule();
+        }
     }
 
     // UIKit/Android can synchronously retire a window from within a platform
@@ -792,6 +836,10 @@ impl Shell {
             result
         };
         lock(&self.remote_raster).take();
+        if let Some((ui, raster)) = &self.owned_threads {
+            ui.close();
+            raster.close();
+        }
         let exit = lock(&self.exit).take();
         if let Some((guard, on_exit)) = exit {
             guard.finish(result.clone());
@@ -937,7 +985,7 @@ pub(crate) struct UiHost {
     revision: u64,
     frames: FramePipeline,
     inbox: Arc<Inbox>,
-    services: Rc<RefCell<Box<dyn Services>>>,
+    services: Box<dyn Services>,
     session: Option<Box<dyn engine::session::Session>>,
     registry: Arc<engine::session::ModuleRegistry>,
     plugins: Option<crate::plugins::PluginSession>,
@@ -978,10 +1026,12 @@ pub(crate) struct UiHost {
     published_views: Option<(SurfaceId, Arc<[engine::tree::PlatformViewPlacement]>)>,
 
     wake: WakeTimer,
+    idle_gc: idle_gc::IdleGc,
     dump_list: bool,
     present_retry_at: Option<i64>,
     raster_dirty: bool,
     listeners: Vec<Box<dyn crate::timing::FrameListener>>,
+    fps: Option<Arc<Mutex<crate::timing::FpsReporter>>>,
     inspect: Option<std::path::PathBuf>,
     hub: Option<Arc<crate::diagnostics::DiagnosticsHub>>,
     inspect_dir: Option<std::path::PathBuf>,
@@ -1039,6 +1089,7 @@ impl UiHost {
 
 impl Drop for UiHost {
     fn drop(&mut self) {
+        self.idle_gc.cancel();
         self.compositor_mode.cancel(self.vsync.as_ref());
         self.cancel_vsync();
         self.session.take();
@@ -1178,7 +1229,7 @@ fn open_ui(
 ) -> Result<UiHost, BootError> {
     startup.checkpoint()?;
     let inbox = &shell.inbox;
-    let services = Rc::new(RefCell::new(boot.services));
+    let services = boot.services;
     let StartupFonts {
         family,
         primary,
@@ -1281,7 +1332,7 @@ fn open_ui(
         shaper: Box::new(Rc::clone(&shaper)),
         log: console_log(),
     };
-    let window_session = services.borrow().window_session();
+    let window_session = services.window_session();
     let window = Arc::new(Poster {
         inbox: Arc::clone(inbox),
     });
@@ -1290,7 +1341,7 @@ fn open_ui(
         images: links.registry,
         initial_url: engine::session::shared_read(&boot.launch_url),
         session: window_session,
-        restoration: services.borrow().restoration(),
+        restoration: services.restoration(),
         os_version: boot
             .devtools
             .as_ref()
@@ -1331,7 +1382,7 @@ fn open_ui(
             let decoder = Arc::clone(&boot.decoder);
             move |relative, limit| decoder.read_packaged_asset(relative, limit)
         })),
-        platform_view_capabilities: services.borrow().platform_view_capabilities_fn(),
+        platform_view_capabilities: services.platform_view_capabilities_fn(),
         script_execution: if runners.ui.queue_id() == runners.platform.queue_id()
             && boot.platform_runner.is_some()
         {
@@ -1453,10 +1504,12 @@ fn open_ui(
         platform_views: Arc::default(),
         published_views: None,
         wake: WakeTimer::new(runners.ui, Arc::clone(inbox)),
+        idle_gc: idle_gc::IdleGc::default(),
         dump_list: boot.dump_list,
         present_retry_at: None,
         raster_dirty: true,
         listeners: frame_listeners(),
+        fps: crate::timing::FpsReporter::from_env().map(|reporter| Arc::new(Mutex::new(reporter))),
         inspect: boot.inspect,
         hub: boot.devtools.clone(),
         inspect_dir: boot.inspect_dir,
@@ -1480,7 +1533,7 @@ fn update_source(runtime: &mut UiHost, patch: bool, source: &str) -> Result<&'st
         arm(runtime);
         return Ok("patched");
     }
-    let restoration = runtime.services.borrow().restoration();
+    let restoration = runtime.services.restoration();
     let staged = restoration.as_ref().map(crate::Restoration::stage_update);
     let now = runtime.wake.runner.monotonic_ms();
     let result = session.update_source(
@@ -1506,7 +1559,7 @@ fn update_source(runtime: &mut UiHost, patch: bool, source: &str) -> Result<&'st
         });
         runtime.semantics = None;
         runtime.diag_armed = false;
-        let services = runtime.services.borrow();
+        let services = &*runtime.services;
         services.apply_ime(&engine::session::ImeUpdate::Hide);
         services.semantics(&[]);
         runtime.platform_views = Arc::default();
@@ -1514,7 +1567,6 @@ fn update_source(runtime: &mut UiHost, patch: bool, source: &str) -> Result<&'st
         if let Some(surface) = runtime.active_surface {
             services.platform_views(surface, &[]);
         }
-        drop(services);
         arm(runtime);
     }
     result.map(|()| "reloaded")
@@ -1587,15 +1639,23 @@ fn publish_back_ownership(runtime: &mut UiHost) {
     if let Some(session) = runtime.session.as_mut() {
         session_call(|| {
             if let Some(enabled) = session.take_back_enabled() {
-                runtime.services.borrow().back_enabled(enabled);
+                runtime.services.back_enabled(enabled);
             }
         });
     }
 }
 
 pub(super) fn session_call(body: impl FnOnce()) {
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).is_err() {
-        tracing::error!(target: "impasto::script", "session call panicked");
+    session_call_result(body);
+}
+
+fn session_call_result<R>(body: impl FnOnce() -> R) -> Option<R> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            tracing::error!(target: "impasto::script", "session call panicked");
+            None
+        }
     }
 }
 
@@ -1645,13 +1705,15 @@ fn on_command(runtime: &mut UiHost, command: Command, acks: &Arc<Acks>) -> Resul
             use engine::session::ScriptInvalidation;
 
             let now = runtime.wake.runner.monotonic_ms();
-            match session.advance_script_deadline(crate::timing::ms_i64(now)) {
-                ScriptInvalidation::Unchanged => {
+            match session_call_result(|| {
+                session.advance_script_deadline(crate::timing::ms_i64(now))
+            }) {
+                Some(ScriptInvalidation::Unchanged) => {
                     refresh_wake(runtime);
                     runtime.busy.leave();
                     return Ok(false);
                 }
-                ScriptInvalidation::Content
+                Some(ScriptInvalidation::Content)
                     if runtime.compositor_mode.prepare_content(generation) =>
                 {
                     let time = frame_cmds::wake_time(now, runtime.last_vsync);
@@ -1665,15 +1727,23 @@ fn on_command(runtime: &mut UiHost, command: Command, acks: &Arc<Acks>) -> Resul
         runtime.busy.leave();
         return on_command(runtime, Command::Wake, acks);
     }
-    if matches!(&command, Command::Input(_) | Command::BackGesture(_))
-        || matches!(&command, Command::Pointer(event)
+    if matches!(
+        &command,
+        Command::Input(_) | Command::BackGesture(_) | Command::PointerMoves { .. }
+    ) || matches!(&command, Command::Pointer(event)
             if matches!(event.phase, engine::input::Phase::Down | engine::input::Phase::Wheel | engine::input::Phase::Zoom))
     {
-        static NEXT_INTERACTION: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT_INTERACTION.fetch_add(1, Ordering::Relaxed);
-        runtime.interaction = Some(id);
-        tracing::event!(name: "interaction_received", target: "impasto::frame", tracing::Level::DEBUG,
-            trace_event = true, interaction = id, surface = runtime.active_surface.map(|surface| surface.0));
+        idle_gc::note_input_activity(runtime, Instant::now());
+        if matches!(&command, Command::Input(_) | Command::BackGesture(_))
+            || matches!(&command, Command::Pointer(event)
+                if matches!(event.phase, engine::input::Phase::Down | engine::input::Phase::Wheel | engine::input::Phase::Zoom))
+        {
+            static NEXT_INTERACTION: AtomicU64 = AtomicU64::new(1);
+            let id = NEXT_INTERACTION.fetch_add(1, Ordering::Relaxed);
+            runtime.interaction = Some(id);
+            tracing::event!(name: "interaction_received", target: "impasto::frame", tracing::Level::DEBUG,
+                trace_event = true, interaction = id, surface = runtime.active_surface.map(|surface| surface.0));
+        }
     }
     let wake_command = matches!(command, Command::Wake);
     let prefetch_image = match &command {
@@ -1837,6 +1907,7 @@ fn end_frame(runtime: &mut UiHost, again: bool, stop: bool) -> bool {
     if stop {
         runtime.cancel_vsync();
         runtime.wake.set(None);
+        runtime.idle_gc.cancel();
         return true;
     }
     refresh_wake(runtime);

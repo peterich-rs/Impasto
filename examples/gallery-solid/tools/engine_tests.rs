@@ -1,5 +1,39 @@
 use super::*;
-use crate::js::JsSession;
+use crate::{
+    input::{Phase, PointerEvent},
+    js::JsSession,
+    session::InputEvent,
+};
+
+fn phone() -> Metrics {
+    Metrics::new(360.0, 640.0, 2.0)
+}
+
+fn text_spot(frame: &session::FrameOutput, utf8: &str) -> (f32, f32) {
+    let mut found = None;
+    visit_commands(frame, &mut |command, origin_x, origin_y| {
+        if let Command::Text {
+            shaped: Some(shaped),
+            x,
+            y,
+            ..
+        } = command
+            && mono_text(shaped) == utf8
+        {
+            found = Some((*x + origin_x + 1.0, *y + origin_y + 1.0));
+        }
+    });
+    found.unwrap_or_else(|| panic!("missing text {utf8}"))
+}
+
+fn redraws(frame: &session::FrameOutput) -> u32 {
+    frame.phases.expect("frame phases").trace.canvas_redraws
+}
+
+fn click(session: &mut dyn Session, x: f32, y: f32) {
+    session.pointer(PointerEvent::new(Phase::Down, x, y, 0.0));
+    session.pointer(PointerEvent::new(Phase::Up, x, y, 0.0));
+}
 
 /// The gallery bundle is a build artifact and not committed. Tests that
 /// need it fail with instructions when it has not been built.
@@ -141,15 +175,21 @@ fn gallery_host() -> ModuleConfig {
         asset_reader: None,
         registry: std::sync::Arc::new(ModuleRegistry::new(vec![
             Module {
-                name: "AsyncStorage",
-                exports: session::ModuleExports {
-                    object: true,
-                    ..Default::default()
-                },
-                specifier: "@impasto/async-storage/native",
+                name: "Storage",
+                exports: session::ModuleExports::default(),
+                specifier: "@impasto/storage/native",
                 methods: vec![
-                    Method::sync("multiGet", |_| Ok(PluginValue::List(Vec::new()))),
-                    Method::sync("multiSet", |_| Ok(PluginValue::Null)),
+                    Method::sync("openStorage", |_| Err("unlinked scene".into())),
+                    Method::sync("openSecureStorage", |_| Err("unlinked scene".into())),
+                    Method::sync("openTestStorage", |_| Err("unlinked scene".into())),
+                    Method::sync("deleteStorage", |_| Ok(PluginValue::Bool(false))),
+                    Method::sync("deleteSecureStorage", |_| Ok(PluginValue::Bool(false))),
+                    Method::sync("isSecureHostAvailable", |_| Ok(PluginValue::Bool(false))),
+                    Method::sync("secureGet", |_| Err("unlinked scene".into())),
+                    Method::sync("secureSet", |_| Err("unlinked scene".into())),
+                    Method::sync("secureRemove", |_| Err("unlinked scene".into())),
+                    Method::sync("secureContains", |_| Err("unlinked scene".into())),
+                    Method::sync("secureClear", |_| Err("unlinked scene".into())),
                 ],
             },
             Module {
@@ -226,14 +266,8 @@ fn watchlist_page_shows_prices() {
         return;
     };
     session.metrics(&phone());
-    // First-screen mount is heavy; pump frames until the page lands.
-    let mut first = session.frame(session::FrameTime::at(0.0));
-    for step in 0..16 {
-        if first.layers.is_some() {
-            break;
-        }
-        first = session.frame(session::FrameTime::at(f64::from(step) * 16.0));
-    }
+    let mut time = 0.0;
+    let first = wait_for_text(session.as_mut(), &mut time, "腾讯控股");
     let shown = texts(&first);
     assert!(
         shown.iter().any(|text| text == "综合指数"),
@@ -463,8 +497,11 @@ fn scrolled_watch_rows_stay_in_order() {
         return;
     };
     session.metrics(&phone());
-    let _first = pump_first(session.as_mut());
-    let mut shown = session.frame(session::FrameTime::at(16.0));
+    let mut shown = pump_first(session.as_mut());
+    let next = session.frame(session::FrameTime::at(16.0));
+    if next.layers.is_some() {
+        shown = next;
+    }
     for step in 0..6 {
         let next = session.frame(session::FrameTime::at(32.0 + f64::from(step) * 16.0));
         if next.layers.is_some() {
@@ -877,13 +914,9 @@ fn stocks_phone_reopens_during_exit_without_leaving_a_detail() {
     );
     click(session.as_mut(), other_x, other_y);
     let mut reopened = wait_for_text(session.as_mut(), &mut time, "价格区间");
-    assert_eq!(
-        texts(&reopened)
-            .iter()
-            .filter(|label| **label == "AAPL")
-            .count(),
-        2
-    );
+    let labels = texts(&reopened);
+    assert_eq!(labels.iter().filter(|label| **label == "AAPL").count(), 1);
+    assert!(!labels.iter().any(|label| label == "00700"), "{labels:?}");
     session.input(InputEvent::Back);
     for _ in 0..48 {
         time += 16.0;
@@ -921,5 +954,57 @@ fn stocks_phone_reopens_during_exit_without_leaving_a_detail() {
         texts(&landed).iter().any(|text| text == "综合指数"),
         "back from the detail should land on the watchlist: {:?}",
         texts(&landed).iter().take(20).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn repeated_stock_navigation_releases_reactive_nodes_and_quickjs_heap() {
+    let framework = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let source = bundler::bundle(bundler::BundleOptions {
+        entry: framework.join("examples/gallery-solid/tools/fixtures/paused-quotes.ts"),
+        root: framework.clone(),
+        framework,
+        ..Default::default()
+    })
+    .expect("bundle paused market fixture")
+    .code;
+    let mut session = open_gallery_source(&source).expect("open paused market");
+    session.metrics(&phone());
+    let mut time = 0.;
+    let home = wait_for_text(session.as_mut(), &mut time, "腾讯控股");
+    let (x, y) = text_spot(&home, "腾讯控股");
+
+    let mut round_trip = |session: &mut JsSession| {
+        click(session, x, y);
+        wait_for_text(session, &mut time, "价格区间");
+        click_label(session, "返回");
+        for _ in 0..60 {
+            time += 16.0;
+            session.frame(session::FrameTime::at(time));
+            let faults = session.take_faults();
+            assert!(faults.is_empty(), "{faults:?}");
+        }
+    };
+    round_trip(session.as_mut());
+    let before = session
+        .run_js_gc()
+        .expect("initial garbage collection")
+        .after;
+    let counts_before = session.test_live_counts();
+    for _ in 0..24 {
+        round_trip(session.as_mut());
+    }
+    let after = session.run_js_gc().expect("final garbage collection").after;
+    let counts_after = session.test_live_counts();
+    eprintln!(
+        "Gallery 24 stock round trips at paused market: malloc {} -> {} bytes, live {} -> {} bytes, graph/scene {counts_before:?} -> {counts_after:?}",
+        before.malloc_size, after.malloc_size, before.memory_used_size, after.memory_used_size,
+    );
+    assert_eq!(counts_after, counts_before);
+    assert!(
+        after.malloc_size <= before.malloc_size + (512 << 10),
+        "heap grew from {} to {} bytes",
+        before.malloc_size,
+        after.malloc_size,
     );
 }

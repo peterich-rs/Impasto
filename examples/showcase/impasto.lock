@@ -1,0 +1,11 @@
+version = 2
+roots = [
+    "@impasto/clipboard",
+    "@impasto/linking",
+]
+
+[graph]
+"@impasto/clipboard" = []
+"@impasto/linking" = []
+
+[packages]

@@ -19,8 +19,7 @@ pub(crate) struct Bar {
     pub fields: Value,
 }
 
-/// Mutually exclusive estimates used by both frame charts.
-pub(crate) fn ui_stages(frame: &FrameRecord) -> impl Iterator<Item = (&'static str, f64, u16)> {
+fn clamp_ui_stages(frame: &FrameRecord) -> [(&'static str, f64, u16); 29] {
     let scripted_sync = frame
         .script_sync_layout_ms
         .clamp(0., frame.script_ms.max(0.));
@@ -29,44 +28,51 @@ pub(crate) fn ui_stages(frame: &FrameRecord) -> impl Iterator<Item = (&'static s
         .job_checkpoints_ms
         .unwrap_or([0., 0., 0., frame.microtask_ms]);
     let mut scripted = [
-        ("Motion", frame.motion_ms, 0),
-        ("Dispatch", frame.dispatch_ms, 0),
-        ("Jobs after dispatch", dispatch_jobs, 0),
-        ("Local I/O", frame.io_ms, 0),
-        ("Timers", frame.timer_ms, 0),
-        ("Jobs after timers", timer_jobs, 0),
-        ("Animation callbacks", frame.raf_ms, 0),
-        ("Jobs and motion completion", raf_jobs, 0),
-        ("Reactive flush", frame.flush_before_callbacks_ms, 0),
-        ("Frame callbacks", frame.callback_ms, 0),
-        ("Jobs after frame callbacks", callback_jobs, 0),
+        ("Motion", frame.motion_ms),
+        ("Dispatch", frame.dispatch_ms),
+        ("Jobs after dispatch", dispatch_jobs),
+        ("Local I/O", frame.io_ms),
+        ("Timers", frame.timer_ms),
+        ("Jobs after timers", timer_jobs),
+        ("Animation callbacks", frame.raf_ms),
+        ("Jobs and motion completion", raf_jobs),
+        ("Reactive flush", frame.flush_before_callbacks_ms),
+        ("Frame callbacks", frame.callback_ms),
+        ("Jobs after frame callbacks", callback_jobs),
         (
             "Post-callback flush",
             (frame.flush_ms - frame.flush_before_callbacks_ms).max(0.),
-            0,
         ),
-        ("Detached node cleanup", frame.cleanup_ms, 0),
+        ("Detached node cleanup", frame.cleanup_ms),
     ];
-    let known = scripted.iter().map(|(_, ms, _)| ms.max(0.)).sum::<f64>();
+    let known = scripted.iter().map(|(_, ms)| ms.max(0.)).sum::<f64>();
     if known > script {
-        for (_, duration, _) in &mut scripted {
+        for (_, duration) in &mut scripted {
             *duration *= script / known;
         }
     }
     let layout = frame.laywork_ms.max(frame.layout_ms);
     let post_sync = (frame.sync_layout_ms - frame.input_sync_layout_ms - scripted_sync).max(0.);
-    let mut remaining = frame.ui_ms.max(0.);
-    [
+    let mut stages = [
         (
             "Gesture",
             (frame.gesture_ms - frame.input_sync_layout_ms).max(0.),
             0,
         ),
         ("Input sync layout", frame.input_sync_layout_ms, 1),
-    ]
-    .into_iter()
-    .chain(scripted)
-    .chain([
+        (scripted[0].0, scripted[0].1, 0),
+        (scripted[1].0, scripted[1].1, 0),
+        (scripted[2].0, scripted[2].1, 0),
+        (scripted[3].0, scripted[3].1, 0),
+        (scripted[4].0, scripted[4].1, 0),
+        (scripted[5].0, scripted[5].1, 0),
+        (scripted[6].0, scripted[6].1, 0),
+        (scripted[7].0, scripted[7].1, 0),
+        (scripted[8].0, scripted[8].1, 0),
+        (scripted[9].0, scripted[9].1, 0),
+        (scripted[10].0, scripted[10].1, 0),
+        (scripted[11].0, scripted[11].1, 0),
+        (scripted[12].0, scripted[12].1, 0),
         ("Script other", (script - known).max(0.), 0),
         ("Forced sync layout", scripted_sync, 1),
         ("Style flush", frame.style_flush_ms, 1),
@@ -85,17 +91,23 @@ pub(crate) fn ui_stages(frame: &FrameRecord) -> impl Iterator<Item = (&'static s
         ("Platform view geometry", frame.platform_views_ms, 2),
         ("Accessibility projection", frame.accessibility_ms, 2),
         ("Other UI / host overhead", frame.ui_ms, 3),
-    ])
-    .map(move |(name, duration, color)| {
-        let duration = duration.clamp(0., remaining);
-        remaining = (remaining - duration).max(0.);
-        (name, duration, color)
-    })
+    ];
+    let mut remaining = frame.ui_ms.max(0.);
+    for (_, duration, _) in &mut stages {
+        *duration = duration.clamp(0., remaining);
+        remaining = (remaining - *duration).max(0.);
+    }
+    stages
+}
+
+/// Mutually exclusive estimates used by both frame charts.
+pub(crate) fn ui_stages(frame: &FrameRecord) -> impl Iterator<Item = (&'static str, f64, u16)> {
+    clamp_ui_stages(frame).into_iter()
 }
 
 pub(crate) fn ui_totals(frame: &FrameRecord) -> [f64; 4] {
     let mut totals = [0.; 4];
-    for (_, duration, color) in ui_stages(frame) {
+    for (_, duration, color) in clamp_ui_stages(frame) {
         totals[usize::from(color)] += duration;
     }
     totals
@@ -140,6 +152,14 @@ fn span_color(span: &Value, lane: usize) -> u16 {
 }
 
 pub(crate) fn bars(frame: &FrameRecord, capture: Option<&Value>) -> Vec<Bar> {
+    bars_with_options(frame, capture, true)
+}
+
+pub(crate) fn bars_with_options(
+    frame: &FrameRecord,
+    capture: Option<&Value>,
+    include_fields: bool,
+) -> Vec<Bar> {
     let mut bars = Vec::new();
     if let Some(spans) = capture
         .and_then(|value| value["spans"].as_array())
@@ -167,7 +187,11 @@ pub(crate) fn bars(frame: &FrameRecord, capture: Option<&Value>) -> Vec<Bar> {
                 start: number(span, "offset_ns") / 1_000_000.,
                 duration: (number(span, "duration_ns") / 1_000_000.).max(0.001),
                 color: span_color(span, lane),
-                fields: span.clone(),
+                fields: if include_fields {
+                    span.clone()
+                } else {
+                    Value::Null
+                },
             });
         }
     } else {
@@ -181,7 +205,11 @@ pub(crate) fn bars(frame: &FrameRecord, capture: Option<&Value>) -> Vec<Bar> {
                     start,
                     duration,
                     color,
-                    fields: json!({"phase": name, "start_ms": start, "end_ms": start + duration, "duration_ms": duration}),
+                    fields: if include_fields {
+                        json!({"phase": name, "start_ms": start, "end_ms": start + duration, "duration_ms": duration})
+                    } else {
+                        Value::Null
+                    },
                 });
             }
             start + f64::max(duration, 0.0)
@@ -229,7 +257,11 @@ pub(crate) fn bars(frame: &FrameRecord, capture: Option<&Value>) -> Vec<Bar> {
                 start: raster,
                 duration: remaining,
                 color: 7,
-                fields: json!({"phase": "Present failed", "duration_ms": remaining, "reason": error}),
+                fields: if include_fields {
+                    json!({"phase": "Present failed", "duration_ms": remaining, "reason": error})
+                } else {
+                    Value::Null
+                },
             });
         } else {
             let label = if remaining == frame.present_ms {
@@ -253,7 +285,11 @@ pub(crate) fn bars(frame: &FrameRecord, capture: Option<&Value>) -> Vec<Bar> {
                 start: pass.start_us / 1000.,
                 duration: pass.duration_us / 1000.,
                 color: 5,
-                fields: serde_json::to_value(pass).unwrap_or_default(),
+                fields: if include_fields {
+                    serde_json::to_value(pass).unwrap_or_default()
+                } else {
+                    Value::Null
+                },
             });
         }
     }
@@ -349,5 +385,61 @@ mod tests {
                 .iter()
                 .any(|bar| bar.label == "Forced sync layout (×2 in frame)" && bar.duration == 6.)
         );
+    }
+
+    #[test]
+    fn ui_totals_matches_ui_stages_across_clamping_and_scaling_cases() {
+        let cases = [
+            FrameRecord::default(),
+            FrameRecord {
+                ui_ms: 0.4,
+                gesture_ms: 0.2,
+                input_sync_layout_ms: 0.1,
+                script_ms: 0.8,
+                motion_ms: 0.5,
+                dispatch_ms: 0.6,
+                flush_ms: 0.3,
+                layout_ms: 0.5,
+                record_ms: 0.4,
+                ..FrameRecord::default()
+            },
+            FrameRecord {
+                ui_ms: 12.5,
+                script_ms: 4.0,
+                script_sync_layout_ms: 1.5,
+                job_checkpoints_ms: Some([0.3, 0.2, 0.4, 0.5]),
+                motion_ms: 1.2,
+                dispatch_ms: 0.9,
+                flush_before_callbacks_ms: 0.6,
+                flush_ms: 1.1,
+                sync_layout_ms: 2.7,
+                sync_layout_work_ms: 1.8,
+                laywork_ms: 3.1,
+                layout_cb_ms: 0.8,
+                layout_cb_sync_ms: 0.2,
+                canvas_record_ms: 0.4,
+                canvas_prepare_ms: 0.3,
+                record_ms: 0.7,
+                semantics_ms: 0.1,
+                platform_views_ms: 0.2,
+                accessibility_ms: 0.1,
+                ..FrameRecord::default()
+            },
+        ];
+        for frame in &cases {
+            let mut expected = [0.; 4];
+            for (_, duration, color) in ui_stages(frame) {
+                expected[usize::from(color)] += duration;
+            }
+            let actual = ui_totals(frame);
+            for i in 0..4 {
+                assert!(
+                    (actual[i] - expected[i]).abs() < 1e-12,
+                    "channel {i}: actual={} expected={}",
+                    actual[i],
+                    expected[i]
+                );
+            }
+        }
     }
 }

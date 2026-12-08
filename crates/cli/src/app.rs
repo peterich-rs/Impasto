@@ -27,10 +27,8 @@ struct Manifest {
     dependencies: BTreeMap<String, toml::Value>,
     #[serde(default)]
     plugins: BTreeMap<String, PluginOptions>,
-    #[serde(default, rename = "theme")]
-    _theme: toml::Table,
-    #[serde(default, rename = "i18n")]
-    _i18n: toml::Table,
+    theme: Option<toml::Value>,
+    i18n: Option<toml::Value>,
 }
 
 #[derive(Default, Deserialize)]
@@ -50,7 +48,9 @@ impl Flavor {
         if self.display_name.as_ref().is_some_and(|name| {
             name.trim() != name || name.is_empty() || name.chars().any(char::is_control)
         }) {
-            bail!("display_name 需要非空名称且不能包含控制字符或首尾空白");
+            bail!(
+                "display_name must be nonempty and cannot contain control characters or leading or trailing whitespace"
+            );
         }
         validate_defines(&self.defines)?;
         self.branding.validate()
@@ -73,7 +73,7 @@ pub(crate) fn validate_define(key: &str, expression: &str) -> Result<()> {
             && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'$' | b'_'))
     }) || expression.trim().is_empty()
     {
-        bail!("无效的构建常量 {key:?}，需要 KEY=JS_EXPR");
+        bail!("Invalid build constant {key:?}. Use KEY=JS_EXPR");
     }
     Ok(())
 }
@@ -115,7 +115,7 @@ impl MacWindowConfig {
             ("min_height", self.min_height),
         ] {
             if size.is_some_and(|size| !(200.0..=8192.0).contains(&size)) {
-                bail!("macos.window.{key} 必须在 200 到 8192 点之间");
+                bail!("macos.window.{key} must be between 200 and 8192 points");
             }
         }
         if self
@@ -125,7 +125,7 @@ impl MacWindowConfig {
                 .min_height
                 .is_some_and(|size| size > self.height.unwrap_or(640.0))
         {
-            bail!("macos.window 的最小尺寸不能超过初始尺寸");
+            bail!("The minimum macos.window dimensions cannot exceed the initial dimensions");
         }
         if self.autosave_name.as_ref().is_some_and(|name| {
             name.is_empty()
@@ -133,14 +133,16 @@ impl MacWindowConfig {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
         }) {
-            bail!("macos.window.autosave_name 只能包含字母、数字、点、下划线和连字符");
+            bail!(
+                "macos.window.autosave_name accepts only letters, digits, periods, underscores, and hyphens"
+            );
         }
         if self
             .title
             .as_ref()
             .is_some_and(|title| title.contains('\0'))
         {
-            bail!("macos.window.title 不能包含 NUL");
+            bail!("macos.window.title cannot contain NUL");
         }
         Ok(())
     }
@@ -149,7 +151,7 @@ impl MacWindowConfig {
 impl MacConfig {
     fn validate(&self) -> Result<()> {
         crate::ios::validate_bundle_id(self.bundle_id.as_deref())
-            .context("验证 macos.bundle_id")?;
+            .context("Validate macos.bundle_id")?;
         if let Some(window) = &self.window {
             window.validate()?;
         }
@@ -160,7 +162,7 @@ impl MacConfig {
                 || value.trim().is_empty()
             {
                 bail!(
-                    "macos.usage_descriptions 的 {name} 需要有效的 UsageDescription 键和非空说明"
+                    "macos.usage_descriptions entry {name} requires a valid UsageDescription key and a nonempty description"
                 );
             }
         }
@@ -181,7 +183,7 @@ pub(crate) fn validate_entitlements(
                         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
             })
         {
-            bail!("无效的 {target} entitlement {name}");
+            bail!("Invalid {target} entitlement {name}");
         }
     }
     Ok(())
@@ -217,7 +219,7 @@ impl AndroidConfig {
                         && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                 }))
         {
-            bail!("android.application_id 必须是以点分隔的 Android 包名");
+            bail!("android.application_id must be a dot-separated Android package name");
         }
         Ok(())
     }
@@ -228,14 +230,14 @@ impl AndroidConfig {
             .version_code
             .is_some_and(|code| !(1..=2_100_000_000).contains(&code))
         {
-            bail!("android.version_code 必须在 1 到 2100000000 之间");
+            bail!("android.version_code must be between 1 and 2100000000");
         }
         if self
             .abis
             .iter()
             .any(|abi| !matches!(abi.as_str(), "arm64-v8a" | "x86_64"))
         {
-            bail!("android.abis 只能包含 arm64-v8a 和 x86_64");
+            bail!("android.abis accepts only arm64-v8a and x86_64");
         }
         for link in &self.deep_links {
             if !link.scheme.starts_with(|c: char| c.is_ascii_lowercase())
@@ -251,7 +253,9 @@ impl AndroidConfig {
                     !path.starts_with('/') || path.chars().any(char::is_control)
                 })
             {
-                bail!("android.deep_links 需要小写 scheme、host 和以 / 开头的可选 path_prefix");
+                bail!(
+                    "android.deep_links requires a lowercase scheme, a host, and an optional path_prefix that starts with /"
+                );
             }
         }
         for permission in &self.permissions {
@@ -261,7 +265,7 @@ impl AndroidConfig {
                         && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                 })
             {
-                bail!("android.permissions 需要完整的 Android 权限名称");
+                bail!("android.permissions requires fully qualified Android permission names");
             }
         }
         Ok(())
@@ -306,7 +310,7 @@ impl App {
         if cwd.join("app.toml").is_file() {
             return Self::load_flavor(&cwd, flavor);
         }
-        bail!("当前目录没有 app.toml。请进入应用目录或指定 --project <目录>");
+        bail!("No app.toml found. Run from an application directory or pass --project <directory>");
     }
     pub(crate) fn for_plugin(root: PathBuf) -> Result<Self> {
         let root = root.canonicalize()?;
@@ -314,7 +318,11 @@ impl App {
         let discovered = crate::plugins::discover(&root, None)?;
         let package: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("package.json"))?)?;
-        let entry = root.join(package["exports"]["."].as_str().context("插件缺少主导出")?);
+        let entry = root.join(
+            package["exports"]["."]
+                .as_str()
+                .context("Plugin has no main export")?,
+        );
         Ok(Self {
             assets: root.join("assets"),
             explicit_assets: false,
@@ -347,9 +355,17 @@ impl App {
         let root = root.canonicalize()?;
         let path = root.join("app.toml");
         let mut manifest: Manifest = toml::from_str(
-            &std::fs::read_to_string(&path).with_context(|| format!("读取 {}", path.display()))?,
+            &std::fs::read_to_string(&path).with_context(|| format!("Read {}", path.display()))?,
         )
-        .context("解析 app.toml")?;
+        .context("Parse app.toml")?;
+        if manifest.theme.is_some() {
+            bail!(
+                "[theme] was removed from app.toml. Define theme tokens with setTheme in your application code."
+            );
+        }
+        if manifest.i18n.is_some() {
+            bail!("[i18n] was removed from app.toml. Load translations in your application code.");
+        }
         validate_name(&manifest.name)?;
         manifest.android.validate()?;
         manifest.ios.validate()?;
@@ -358,19 +374,19 @@ impl App {
         manifest.branding.validate()?;
         for (name, config) in &manifest.flavors {
             if name == "default" {
-                bail!("flavors.default 为基础配置保留");
+                bail!("flavors.default is reserved for the base configuration");
             }
-            validate_name(name).with_context(|| format!("无效的 flavor {name:?}"))?;
+            validate_name(name).with_context(|| format!("Invalid flavor name {name:?}"))?;
             config
                 .validate()
-                .with_context(|| format!("验证 flavors.{name}"))?;
+                .with_context(|| format!("Validate flavors.{name}"))?;
         }
         let mut display_name = None;
         if let Some(name) = flavor {
             let selected = manifest
                 .flavors
                 .remove(name)
-                .with_context(|| format!("app.toml 未定义 flavor {name:?}"))?;
+                .with_context(|| format!("app.toml does not define flavor {name:?}"))?;
             if let Some(id) = selected.application_id {
                 manifest.android.application_id = Some(id);
             }
@@ -388,7 +404,7 @@ impl App {
                 .split('.')
                 .all(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
         {
-            bail!("version 必须是 major.minor.patch");
+            bail!("version must use major.minor.patch format");
         }
         if manifest.targets.is_empty()
             || manifest
@@ -396,16 +412,18 @@ impl App {
                 .iter()
                 .any(|t| !["macos", "android", "ios"].contains(&t.as_str()))
         {
-            bail!("targets 只能包含 macos、android、ios");
+            bail!("targets must contain one or more of macos, android, and ios");
         }
         let entry = root.join("src/main.tsx");
         if !entry.is_file() {
-            bail!("缺少 {}", entry.display());
+            bail!("Missing {}", entry.display());
         }
         let discovered = crate::plugins::discover(&root, None)?;
         for name in manifest.plugins.keys() {
             if !manifest.dependencies.contains_key(name) || !discovered.plugins.contains_key(name) {
-                bail!("[plugins.{name:?}] 需要在 [dependencies] 声明对应的原生插件");
+                bail!(
+                    "[plugins.{name:?}] requires the corresponding native plugin in [dependencies]"
+                );
             }
         }
         let native = root
@@ -441,7 +459,7 @@ impl App {
     }
     pub fn require(&self, target: &str) -> Result<()> {
         if !self.targets.iter().any(|t| t == target) {
-            bail!("app.toml 没有启用目标 {target}");
+            bail!("app.toml does not enable target {target}");
         }
         Ok(())
     }
@@ -516,13 +534,19 @@ fn validate_relative_dir(root: &Path, path: &Path, field: &str) -> Result<PathBu
             )
         })
     {
-        bail!("{field} 需要应用内的相对目录。{}", path.display());
+        bail!(
+            "{field} must be a relative directory within the application: {}",
+            path.display()
+        );
     }
     let joined = root.join(path);
     if let Some(ancestor) = joined.ancestors().find_map(|part| part.canonicalize().ok())
         && !ancestor.starts_with(root)
     {
-        bail!("{field} 不能指向应用目录外。{}", path.display());
+        bail!(
+            "{field} must resolve within the application directory: {}",
+            path.display()
+        );
     }
     Ok(joined)
 }
@@ -534,7 +558,9 @@ pub fn validate_name(name: &str) -> Result<()> {
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
     {
-        bail!("应用名必须以小写字母开头，且只含小写字母、数字、-、_");
+        bail!(
+            "The app name must start with a lowercase letter and contain only lowercase letters, digits, hyphens, and underscores"
+        );
     }
     Ok(())
 }

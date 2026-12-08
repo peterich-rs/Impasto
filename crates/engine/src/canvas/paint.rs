@@ -211,8 +211,8 @@ pub(crate) fn parse_color(input: &str) -> Option<[u8; 4]> {
     if let Some(cached) = cached_color(&lower) {
         return Some(cached);
     }
-    let parsed = csscolorparser::parse(trimmed).ok()?;
-    let color = parsed.to_rgba8();
+    let parsed = style::css::parse_color(trimmed)?;
+    let color = parsed.0.to_be_bytes();
     store_color(lower, color);
     Some(color)
 }
@@ -262,4 +262,17 @@ pub(crate) fn text_unavailable(api: &'static str) -> CanvasError {
         api,
         "text metrics are unavailable",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn canvas_colors_accept_css_color_mix_and_oklch() {
+        use super::parse_color;
+        assert_eq!(parse_color("oklch(1 0 0)"), Some([255, 255, 255, 255]));
+        assert_eq!(
+            parse_color("color-mix(in srgb, red 25%, blue)"),
+            Some([64, 0, 191, 255])
+        );
+    }
 }

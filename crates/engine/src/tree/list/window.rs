@@ -1,7 +1,8 @@
-//! Window, thumb, and pull arithmetic. Same inputs as the old list-window module.
+//! Window, thumb, and pull arithmetic.
 
 use super::prefix::PrefixHeights;
 
+#[cfg(any(test, feature = "js"))]
 pub const REFRESH_THRESHOLD: f32 = 64.0;
 pub const MIN_THUMB: f32 = 24.0;
 pub const FLING_VIEW_FACTOR: f32 = 3.0;
@@ -39,27 +40,6 @@ pub fn sticky_translate(next_start: Option<f32>, offset: f32, header_height: f32
     (-offset + (next_start - header_height)).min(0.0)
 }
 
-/// Finger position, including distance already past the edge.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "window arithmetic covered by list tests")
-)]
-pub fn drag_origin(
-    offset_x: f32,
-    offset_y: f32,
-    overscroll_x: f32,
-    overscroll_y: f32,
-    factor: f32,
-) -> (f32, f32) {
-    if factor <= 0.0 {
-        return (offset_x, offset_y);
-    }
-    (
-        offset_x + overscroll_x / factor,
-        offset_y + overscroll_y / factor,
-    )
-}
-
 /// Only the top edge adds `next_y - raw_y`.
 pub fn pull_delta(live_y: f32, raw_y: f32, next_y: f32) -> f32 {
     if live_y <= 0.0 && raw_y < 0.0 {
@@ -69,9 +49,9 @@ pub fn pull_delta(live_y: f32, raw_y: f32, next_y: f32) -> f32 {
     }
 }
 
-/// Window tail is within `overscan` of `length`.
+/// Window tail is within overscan of the end, or reaches it with no overscan.
 pub fn near_end(end: usize, length: usize, overscan: usize) -> bool {
-    length.saturating_sub(end) < overscan
+    length.saturating_sub(end) < overscan.max(1)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,18 +71,31 @@ impl WindowRange {
     };
 }
 
-/// Visible slice plus overscan. `end` is exclusive.
-pub fn window_range(
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "window spacer metrics use f64 deltas and convert to f32 layout coordinates"
+)]
+fn window_bounds(prefix: &PrefixHeights, start: usize, end: usize) -> WindowRange {
+    WindowRange {
+        start,
+        end,
+        top: prefix.sum_f64(start) as f32,
+        bottom: (prefix.total_f64() - prefix.sum_f64(end)).max(0.0) as f32,
+    }
+}
+
+fn window_range_f64(
     prefix: &PrefixHeights,
-    offset: f32,
-    view_height: f32,
+    offset: f64,
+    view_height: f64,
     overscan: usize,
 ) -> WindowRange {
     let count = prefix.len();
     if count == 0 {
         return WindowRange::EMPTY;
     }
-    let mut start = prefix.find_index(offset);
+    let offset = offset.max(0.0);
+    let mut start = prefix.find_index_f64(offset);
     if start == count {
         return WindowRange {
             start: count,
@@ -112,18 +105,18 @@ pub fn window_range(
         };
     }
     let mut end = start;
-    let limit = offset + view_height.max(0.0);
-    while end < count && prefix.item_start(end) < limit {
+    // Accumulate distance relative to row `start` in f64 so large leading
+    // offsets never swallow small subsequent row heights.
+    let row_start = prefix.sum_f64(start);
+    let span = (offset - row_start).max(0.0) + view_height.max(0.0);
+    let mut covered = 0.0f64;
+    while end < count && covered < span {
+        covered += f64::from(prefix.height_at(end));
         end += 1;
     }
     start = start.saturating_sub(overscan);
     end = (end + overscan).min(count);
-    WindowRange {
-        start,
-        end,
-        top: prefix.item_start(start),
-        bottom: prefix.total() - prefix.item_start(end),
-    }
+    window_bounds(prefix, start, end)
 }
 
 /// Expand immediately. Shrink only after the viewport has moved past `overscan` rows.
@@ -143,12 +136,7 @@ pub fn stabilize_window(
     } else {
         current.end.max(next.end)
     };
-    WindowRange {
-        start,
-        end,
-        top: prefix.item_start(start),
-        bottom: prefix.total() - prefix.item_start(end),
-    }
+    window_bounds(prefix, start, end)
 }
 
 /// Same window as [`window_range`], widened toward `fling_y` while a fling is in flight.
@@ -159,11 +147,12 @@ pub fn window_range_for_offset(
     overscan: usize,
     fling_y: Option<f32>,
 ) -> WindowRange {
-    let view = view_height.max(0.0);
-    let Some(fling_y) = fling_y.filter(|value| value.is_finite()) else {
-        return window_range(prefix, offset, view, overscan);
+    let offset = f64::from(offset);
+    let view = f64::from(view_height).max(0.0);
+    let Some(fling_y) = fling_y.filter(|value| value.is_finite()).map(f64::from) else {
+        return window_range_f64(prefix, offset, view, overscan);
     };
-    let cap = FLING_VIEW_FACTOR * view;
+    let cap = f64::from(FLING_VIEW_FACTOR) * view;
     let mut start = offset.min(fling_y);
     let mut end = (offset + view).max(fling_y);
     if end - start > cap {
@@ -175,7 +164,7 @@ pub fn window_range_for_offset(
             start = (end - cap).max(0.0);
         }
     }
-    window_range(prefix, start, (end - start).max(0.0), overscan)
+    window_range_f64(prefix, start, (end - start).max(0.0), overscan)
 }
 
 /// The current window still covers the viewport, with a slack band.
@@ -188,10 +177,11 @@ pub fn window_covers(
     if range.end <= range.start {
         return false;
     }
-    let top = prefix.item_start(range.start);
-    let bottom = prefix.item_start(range.end);
-    let view = view_height.max(0.0);
+    let top = prefix.sum_f64(range.start);
+    let bottom = prefix.sum_f64(range.end);
+    let view = f64::from(view_height).max(0.0);
     let slack = (view * 0.25).min(((bottom - top - view).max(0.0)) * 0.5);
+    let offset_y = f64::from(offset_y);
     let view_bottom = offset_y + view;
     offset_y >= top + slack && view_bottom <= bottom - slack
 }

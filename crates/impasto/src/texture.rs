@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -106,6 +107,7 @@ pub enum YuvMatrix {
 }
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
+#[derive(Debug)]
 pub struct MetalNv12Chroma {
     pub texture: MetalTexture,
     pub matrix: YuvMatrix,
@@ -113,6 +115,7 @@ pub struct MetalNv12Chroma {
 }
 
 #[doc(hidden)]
+#[derive(Debug)]
 pub enum ExternalTextureOp {
     Publish(TextureFrame),
     UpdateGeometry(FrameGeometry),
@@ -120,6 +123,7 @@ pub enum ExternalTextureOp {
 }
 
 /// Straight-alpha, tightly packed sRGB RGBA8 pixels.
+#[derive(Debug)]
 pub struct ExternalFrame {
     pub width: u32,
     pub height: u32,
@@ -128,6 +132,7 @@ pub struct ExternalFrame {
 }
 
 #[doc(hidden)]
+#[derive(Debug)]
 pub enum TextureFrame {
     Rgba(ExternalFrame),
     #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -186,12 +191,30 @@ impl MetalTexture {
     }
 }
 
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+impl fmt::Debug for MetalTexture {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("MetalTexture").finish_non_exhaustive()
+    }
+}
+
 type Post = Arc<dyn Fn(&str, ExternalTextureOp) -> bool + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct ExternalTextureRegistry {
     post: Option<Post>,
     closed: Arc<AtomicBool>,
+}
+
+impl fmt::Debug for ExternalTextureRegistry {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("ExternalTextureRegistry")
+            .field(
+                "available",
+                &(self.post.is_some() && !self.closed.load(Ordering::Acquire)),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl ExternalTextureRegistry {
@@ -223,6 +246,7 @@ impl ExternalTextureRegistry {
     }
 }
 
+#[derive(Debug)]
 pub struct ExternalTexture {
     name: String,
     registry: ExternalTextureRegistry,
@@ -330,11 +354,11 @@ pub enum TextureError {
     InvalidFrame,
 }
 
-impl std::fmt::Display for TextureError {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for TextureError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unavailable => out.write_str("the texture host is unavailable"),
-            Self::InvalidFrame => out.write_str("invalid RGBA frame geometry"),
+            Self::InvalidFrame => out.write_str("invalid texture frame or geometry"),
         }
     }
 }

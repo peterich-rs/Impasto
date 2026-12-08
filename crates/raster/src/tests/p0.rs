@@ -1902,3 +1902,569 @@ fn scrolling_backdrop_preserves_the_grid_at_odd_viewport_edges() {
         }
     }
 }
+
+#[test]
+fn elliptical_radial_gradient_scales_axes_independently() {
+    let Some(mut raster) = headless(FontLibrary::new()) else {
+        return;
+    };
+    let size = PixelSize::new(200, 80);
+    let paint_with = |radii, repeat| {
+        vec![
+            RectPaint {
+                color: [0, 0, 0, 255],
+                stroke_width: 0.0,
+                stroke_color: [0; 4],
+                gradient: Some(Gradient::Radial {
+                    center: [0.5, 0.5],
+                    radii,
+                    repeat,
+                    stops: vec![
+                        ColorStop::srgb(0.0, [255, 0, 0, 255]),
+                        ColorStop::srgb(1.0, [0, 0, 255, 255]),
+                    ],
+                }),
+                shadow: None,
+                box_shadows: [].into(),
+            }
+            .command([0.0, 0.0, 200.0, 80.0], 0.0, None),
+        ]
+    };
+
+    // Elliptical closest-side on 200x80 => rx = 100pt, ry = 40pt ([0.5, 0.5]).
+    let ellipse = capture(&mut raster, 1, paint_with([0.5, 0.5], None), size);
+    let half_x = pixel(&ellipse, 200, 150, 40);
+    let half_y = pixel(&ellipse, 200, 100, 60);
+    assert!(
+        half_x[0] > 80 && half_x[2] > 80 && half_y[0] > 80 && half_y[2] > 80,
+        "midpoint ellipse samples should blend red and blue: x={half_x:?} y={half_y:?}"
+    );
+    assert!(
+        half_x[0].abs_diff(half_y[0]) <= 4 && half_x[2].abs_diff(half_y[2]) <= 4,
+        "ellipse should progress equally along x/rx and y/ry: x={half_x:?} y={half_y:?}"
+    );
+
+    // Circular closest-side on 200x80 => rx = ry = 40pt ([0.2, 0.5]); x=150 is dx=50 > 40 -> pure blue.
+    let circle = capture(&mut raster, 2, paint_with([0.2, 0.5], None), size);
+    let outside_circle = pixel(&circle, 200, 150, 40);
+    assert!(
+        outside_circle[0] <= 4 && outside_circle[2] >= 250,
+        "circular control should reach end stop at dx=50 > r=40: {outside_circle:?}"
+    );
+
+    // Dense 1% repeating ellipse (`closest-side`, 2 authored stops) + visible border.
+    let dense = capture(
+        &mut raster,
+        3,
+        vec![
+            RectPaint {
+                color: [0, 0, 0, 255],
+                stroke_width: 4.0,
+                stroke_color: [0, 255, 0, 255],
+                gradient: Some(Gradient::Radial {
+                    center: [0.5, 0.5],
+                    radii: [0.5, 0.5],
+                    repeat: Some([0.0, 0.01]),
+                    stops: vec![
+                        ColorStop::srgb(0.0, [255, 0, 0, 255]),
+                        ColorStop::srgb(1.0, [0, 0, 255, 255]),
+                    ],
+                }),
+                shadow: None,
+                box_shadows: [].into(),
+            }
+            .command([0.0, 0.0, 200.0, 80.0], 0.0, None),
+        ],
+        size,
+    );
+    let border_px = pixel(&dense, 200, 1, 40);
+    assert!(
+        border_px[1] >= 200 && border_px[0] <= 10,
+        "expected visible green border with dense repeating ellipse: {border_px:?}"
+    );
+    let mut saw_red_phase = false;
+    let mut saw_blue_phase = false;
+    for y in 12..68 {
+        for x in 105..190 {
+            let px = pixel(&dense, 200, x, y);
+            if px[0] > 160 && px[2] < 100 {
+                saw_red_phase = true;
+            }
+            if px[2] > 160 && px[0] < 100 {
+                saw_blue_phase = true;
+            }
+        }
+    }
+    assert!(
+        saw_red_phase && saw_blue_phase,
+        "dense repeating rings must render both red and blue phases: red={saw_red_phase} blue={saw_blue_phase}"
+    );
+
+    // Repeating farthest-corner (`red 0%, blue 50%`) keeps red->blue transitions in the outer ring (75%).
+    let half_sqrt2 = 0.5 * std::f32::consts::SQRT_2;
+    let outer_ring = capture(
+        &mut raster,
+        4,
+        paint_with([half_sqrt2, half_sqrt2], Some([0.0, 0.5])),
+        size,
+    );
+    let ring_75 = pixel(&outer_ring, 200, 175, 70);
+    assert!(
+        ring_75[0] > 80 && ring_75[2] > 80,
+        "outer repeating ring at 75% should blend red and blue: {ring_75:?}"
+    );
+
+    // Non-repeating `closest-side` ending at 200% puts the closest-side boundary at 50% mix.
+    let over_100 = capture(&mut raster, 5, paint_with([1.0, 1.0], None), size);
+    let edge_x = pixel(&over_100, 200, 199, 40);
+    let edge_y = pixel(&over_100, 200, 100, 79);
+    assert!(
+        edge_x[0] > 80 && edge_x[2] > 80 && edge_y[0] > 80 && edge_y[2] > 80,
+        "stops >100% must still be midway at closest-side boundary: x={edge_x:?} y={edge_y:?}"
+    );
+
+    // Oversized gradient stop count (> MAX_STOPS) must fall back to base fill and border instead of dropping the rect.
+    let too_many_stops = (0..300)
+        .map(|i| ColorStop::srgb(i as f32 / 299.0, [255, 0, 0, 255]))
+        .collect();
+    let fallback = capture(
+        &mut raster,
+        6,
+        vec![
+            RectPaint {
+                color: [0, 255, 0, 255],
+                stroke_width: 4.0,
+                stroke_color: [255, 255, 0, 255],
+                gradient: Some(Gradient::Linear {
+                    start: [0.0, 0.0],
+                    end: [1.0, 0.0],
+                    stops: too_many_stops,
+                }),
+                shadow: None,
+                box_shadows: [].into(),
+            }
+            .command([0.0, 0.0, 200.0, 80.0], 0.0, None),
+        ],
+        size,
+    );
+    let fallback_fill = pixel(&fallback, 200, 100, 40);
+    let fallback_border = pixel(&fallback, 200, 1, 40);
+    assert!(
+        fallback_fill[1] >= 250 && fallback_fill[0] <= 4 && fallback_fill[2] <= 4,
+        "failed gradient packing must preserve base fill: {fallback_fill:?}"
+    );
+    assert!(
+        fallback_border[0] >= 240 && fallback_border[1] >= 240 && fallback_border[2] <= 10,
+        "failed gradient packing must preserve border: {fallback_border:?}"
+    );
+}
+
+#[test]
+fn translucent_gradients_preserve_base_fill_across_zero_and_positive_radius() {
+    use engine::text::MonoShaper;
+    use engine::tree::Tree;
+
+    let Some(mut raster) = headless(FontLibrary::new()) else {
+        return;
+    };
+    let size = PixelSize::new(200, 80);
+    let mut render_over_black_parent = |gradient| {
+        let mut tree = Tree::new(MonoShaper::default());
+        tree.set_viewport(0.0, 0.0, 200.0, 80.0).unwrap();
+        let parent = tree.decorated([0, 0, 0, 255], 0.0).unwrap();
+        tree.set_size(parent, 200.0, 80.0).unwrap();
+        let child = tree.decorated([255, 255, 255, 255], 0.0).unwrap();
+        tree.set_size(child, 200.0, 80.0).unwrap();
+        tree.set_gradient(child, Some(gradient)).unwrap();
+        tree.add_child(parent, child).unwrap();
+        tree.layout().unwrap();
+        tree.record_layers().unwrap();
+        raster
+            .submit_layers(&tree.layer_tree(), 1.0, |_| None)
+            .unwrap();
+        raster.render_rgba(size).unwrap()
+    };
+
+    let stops = vec![
+        ColorStop::srgb(0.0, [255, 0, 0, 255]),
+        ColorStop::srgb(1.0, [0, 0, 255, 128]),
+    ];
+
+    // Zero-radius collapsed path (`closest-side at 0% 50%`) composites in engine::tree::record::pass.
+    let collapsed = render_over_black_parent(Gradient::Radial {
+        center: [0.0, 0.5],
+        radii: [0.0, 0.5],
+        repeat: None,
+        stops: stops.clone(),
+    });
+    // Positive-radius GPU path (`closest-side at 1% 50%`) composites over white fill in compiler + ui.wgsl.
+    let positive = render_over_black_parent(Gradient::Radial {
+        center: [0.01, 0.5],
+        radii: [0.01, 0.5],
+        repeat: None,
+        stops,
+    });
+
+    let collapsed_edge = pixel(&collapsed, 200, 190, 40);
+    let positive_edge = pixel(&positive, 200, 190, 40);
+    assert_eq!(
+        collapsed_edge[3], 255,
+        "collapsed translucent stop over white must remain opaque: {collapsed_edge:?}"
+    );
+    assert_eq!(
+        positive_edge[3], 255,
+        "positive-radius translucent gradient over white must remain opaque: {positive_edge:?}"
+    );
+    assert!(
+        positive_edge[0] > 160 && positive_edge[1] > 160 && positive_edge[2] >= 250,
+        "far edge should show translucent blue over white (not black parent): {positive_edge:?}"
+    );
+    for ch in 0..4 {
+        assert!(
+            collapsed_edge[ch].abs_diff(positive_edge[ch]) <= 2,
+            "zero-radius and positive-radius far-edge color diverged on channel {ch}: collapsed={collapsed_edge:?} positive={positive_edge:?}"
+        );
+    }
+
+    // Two-stop translucent linear gradient over white must bypass inline shortcut and keep white base fill.
+    let linear_translucent = render_over_black_parent(Gradient::Linear {
+        start: [0.0, 0.5],
+        end: [1.0, 0.5],
+        stops: vec![
+            ColorStop::srgb(0.0, [255, 0, 0, 128]),
+            ColorStop::srgb(1.0, [0, 0, 255, 128]),
+        ],
+    });
+    let linear_mid = pixel(&linear_translucent, 200, 100, 40);
+    assert_eq!(
+        linear_mid[3], 255,
+        "translucent linear gradient over opaque white must remain opaque: {linear_mid:?}"
+    );
+    assert!(
+        linear_mid[1] > 150,
+        "expected preserved white base fill to contribute green channel: {linear_mid:?}"
+    );
+}
+
+fn wide_glyph_ttf(head_xmax: i16) -> Vec<u8> {
+    fn be16(buf: &mut Vec<u8>, v: u16) {
+        buf.extend_from_slice(&v.to_be_bytes());
+    }
+    fn be16i(buf: &mut Vec<u8>, v: i16) {
+        buf.extend_from_slice(&v.to_be_bytes());
+    }
+    fn be32(buf: &mut Vec<u8>, v: u32) {
+        buf.extend_from_slice(&v.to_be_bytes());
+    }
+    fn table_checksum(bytes: &[u8]) -> u32 {
+        let mut sum = 0u32;
+        for chunk in bytes.chunks(4) {
+            let mut word = [0u8; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            sum = sum.wrapping_add(u32::from_be_bytes(word));
+        }
+        sum
+    }
+
+    let mut head = Vec::with_capacity(54);
+    be32(&mut head, 0x0001_0000);
+    be32(&mut head, 0x0001_0000);
+    be32(&mut head, 0);
+    be32(&mut head, 0x5F0F_3CF5);
+    be16(&mut head, 0x000B);
+    be16(&mut head, 1000);
+    head.extend_from_slice(&[0u8; 16]);
+    be16i(&mut head, 0);
+    be16i(&mut head, 0);
+    be16i(&mut head, head_xmax);
+    be16i(&mut head, 800);
+    be16(&mut head, 0);
+    be16(&mut head, 8);
+    be16i(&mut head, 2);
+    be16i(&mut head, 0);
+    be16i(&mut head, 0);
+
+    let mut hhea = Vec::with_capacity(36);
+    be32(&mut hhea, 0x0001_0000);
+    be16i(&mut hhea, 800);
+    be16i(&mut hhea, -200);
+    be16i(&mut hhea, 0);
+    be16(&mut hhea, 3500);
+    be16i(&mut hhea, 0);
+    be16i(&mut hhea, 0);
+    be16i(&mut hhea, 3500);
+    be16i(&mut hhea, 1);
+    be16i(&mut hhea, 0);
+    be16i(&mut hhea, 0);
+    hhea.extend_from_slice(&[0u8; 10]);
+    be16(&mut hhea, 2);
+
+    let mut maxp = Vec::with_capacity(32);
+    be32(&mut maxp, 0x0001_0000);
+    be16(&mut maxp, 2);
+    be16(&mut maxp, 4);
+    be16(&mut maxp, 1);
+    maxp.extend_from_slice(&[0u8; 18]);
+    be16(&mut maxp, 1);
+    maxp.extend_from_slice(&[0u8; 4]);
+
+    let mut os2 = Vec::with_capacity(96);
+    be16(&mut os2, 4);
+    be16i(&mut os2, 1000);
+    be16(&mut os2, 400);
+    be16(&mut os2, 5);
+    os2.extend_from_slice(&[0u8; 26]);
+    be32(&mut os2, 1);
+    os2.extend_from_slice(&[0u8; 12]);
+    os2.extend_from_slice(b"IMPA");
+    be16(&mut os2, 0x0040);
+    be16(&mut os2, 0x0041);
+    be16(&mut os2, 0x0041);
+    be16i(&mut os2, 800);
+    be16i(&mut os2, -200);
+    be16i(&mut os2, 0);
+    be16(&mut os2, 800);
+    be16(&mut os2, 200);
+    be32(&mut os2, 1);
+    be32(&mut os2, 0);
+    be16i(&mut os2, 500);
+    be16i(&mut os2, 700);
+    be16(&mut os2, 0);
+    be16(&mut os2, 0x0020);
+    be16(&mut os2, 0);
+
+    let mut hmtx = Vec::with_capacity(8);
+    be16(&mut hmtx, 500);
+    be16i(&mut hmtx, 0);
+    be16(&mut hmtx, 3500);
+    be16i(&mut hmtx, 0);
+
+    let mut cmap = Vec::with_capacity(44);
+    be16(&mut cmap, 0);
+    be16(&mut cmap, 1);
+    be16(&mut cmap, 3);
+    be16(&mut cmap, 1);
+    be32(&mut cmap, 12);
+    be16(&mut cmap, 4);
+    be16(&mut cmap, 32);
+    be16(&mut cmap, 0);
+    be16(&mut cmap, 4);
+    be16(&mut cmap, 4);
+    be16(&mut cmap, 1);
+    be16(&mut cmap, 0);
+    be16(&mut cmap, 0x0041);
+    be16(&mut cmap, 0xFFFF);
+    be16(&mut cmap, 0);
+    be16(&mut cmap, 0x0041);
+    be16(&mut cmap, 0xFFFF);
+    be16i(&mut cmap, 1 - 0x0041);
+    be16i(&mut cmap, 1);
+    be16(&mut cmap, 0);
+    be16(&mut cmap, 0);
+
+    let mut glyf = Vec::with_capacity(34);
+    be16i(&mut glyf, 1);
+    be16i(&mut glyf, 0);
+    be16i(&mut glyf, 0);
+    be16i(&mut glyf, 3500);
+    be16i(&mut glyf, 800);
+    be16(&mut glyf, 3);
+    be16(&mut glyf, 0);
+    glyf.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+    for dx in [0i16, 0, 3500, 0] {
+        be16i(&mut glyf, dx);
+    }
+    for dy in [0i16, 800, 0, -800] {
+        be16i(&mut glyf, dy);
+    }
+
+    let mut loca = Vec::with_capacity(6);
+    be16(&mut loca, 0);
+    be16(&mut loca, 0);
+    be16(
+        &mut loca,
+        u16::try_from(glyf.len() / 2).expect("glyf length fits short loca"),
+    );
+
+    let mut name_strings = Vec::new();
+    let entries = [(1u16, "Sans"), (2, "Regular"), (4, "Sans"), (6, "Sans")];
+    let mut name = Vec::new();
+    be16(&mut name, 0);
+    be16(
+        &mut name,
+        u16::try_from(entries.len()).expect("name entries fit u16"),
+    );
+    be16(
+        &mut name,
+        u16::try_from(6 + entries.len() * 12).expect("name storage offset fits u16"),
+    );
+    for &(name_id, text) in &entries {
+        let offset = u16::try_from(name_strings.len()).expect("name offset fits u16");
+        for unit in text.encode_utf16() {
+            be16(&mut name_strings, unit);
+        }
+        let len = u16::try_from(name_strings.len()).expect("name end fits u16") - offset;
+        be16(&mut name, 3);
+        be16(&mut name, 1);
+        be16(&mut name, 0x0409);
+        be16(&mut name, name_id);
+        be16(&mut name, len);
+        be16(&mut name, offset);
+    }
+    name.extend_from_slice(&name_strings);
+
+    let mut post = vec![0u8; 32];
+    post[1] = 3;
+
+    let tables: [(&[u8; 4], Vec<u8>); 10] = [
+        (b"OS/2", os2),
+        (b"cmap", cmap),
+        (b"glyf", glyf),
+        (b"head", head),
+        (b"hhea", hhea),
+        (b"hmtx", hmtx),
+        (b"loca", loca),
+        (b"maxp", maxp),
+        (b"name", name),
+        (b"post", post),
+    ];
+
+    let table_count = u16::try_from(tables.len()).expect("table count fits u16");
+    let header_len = 12 + tables.len() * 16;
+    let mut out = vec![0u8; header_len];
+    out[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    out[4..6].copy_from_slice(&table_count.to_be_bytes());
+    out[6..8].copy_from_slice(&128u16.to_be_bytes());
+    out[8..10].copy_from_slice(&3u16.to_be_bytes());
+    out[10..12].copy_from_slice(&(table_count * 16 - 128).to_be_bytes());
+
+    let mut head_offset = 0usize;
+    for (index, (tag, data)) in tables.iter().enumerate() {
+        let offset = out.len();
+        if *tag == b"head" {
+            head_offset = offset;
+        }
+        out.extend_from_slice(data);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+        let record = 12 + index * 16;
+        out[record..record + 4].copy_from_slice(*tag);
+        out[record + 4..record + 8].copy_from_slice(&table_checksum(data).to_be_bytes());
+        out[record + 8..record + 12].copy_from_slice(
+            &u32::try_from(offset)
+                .expect("table offset fits u32")
+                .to_be_bytes(),
+        );
+        out[record + 12..record + 16].copy_from_slice(
+            &u32::try_from(data.len())
+                .expect("table length fits u32")
+                .to_be_bytes(),
+        );
+    }
+    let adjustment = 0xB1B0_AFBAu32.wrapping_sub(table_checksum(&out));
+    out[head_offset + 8..head_offset + 12].copy_from_slice(&adjustment.to_be_bytes());
+    out
+}
+
+#[test]
+fn wide_glyph_survives_horizontal_clip() {
+    let size = PixelSize::new(100, 40);
+    let marker = rect([58.0, 0.0, 1.0, 1.0], [255, 0, 0, 255]);
+    for head_xmax in [3500, 1000] {
+        let fonts = FontLibrary::new();
+        let mut shaper = ParleyShaper::new(fonts.clone());
+        assert!(shaper.register("Sans", &wide_glyph_ttf(head_xmax)));
+        let key = metrics_key(
+            Arc::from("A"),
+            Arc::new(TextStyle::default()),
+            &[],
+            20.0,
+            100.0,
+        );
+        let text = Command::Text {
+            x: 0.0,
+            y: 0.0,
+            shaped: shaper.metrics(&key).shaped.clone(),
+            color: [0, 0, 255, 255],
+            span_paints: Arc::from([]),
+        };
+        let Some(mut raster) = headless(fonts) else {
+            return;
+        };
+        let clipped = capture(
+            &mut raster,
+            1,
+            vec![
+                rounded([50.0, 0.0, 20.0, 40.0], 0.0),
+                marker.clone(),
+                text.clone(),
+                Command::Pop,
+            ],
+            size,
+        );
+        let unclipped = capture(&mut raster, 2, vec![marker.clone(), text], size);
+        assert_eq!(pixel(&unclipped, 100, 55, 12), [0, 0, 255, 255]);
+        assert_eq!(
+            pixel(&clipped, 100, 55, 12),
+            [0, 0, 255, 255],
+            "wide glyph ink inside clip must survive (head_xmax={head_xmax})"
+        );
+    }
+}
+
+#[test]
+fn synthetic_bold_italic_survives_edge_clip() {
+    let fonts = FontLibrary::new();
+    let mut shaper = ParleyShaper::new(fonts.clone());
+    assert!(shaper.register("Sans", ROBOTO));
+    let style = TextStyle {
+        weight: 700,
+        slant: engine::scene::FontSlant::Italic,
+        ..TextStyle::default()
+    };
+    let key = metrics_key(Arc::from("V"), Arc::new(style), &[], 120.0, 240.0);
+    let text = Command::Text {
+        x: 20.0,
+        y: 20.0,
+        shaped: shaper.metrics(&key).shaped.clone(),
+        color: [0, 0, 255, 255],
+        span_paints: Arc::from([]),
+    };
+    let Some(mut unclipped_raster) = headless(fonts.clone()) else {
+        return;
+    };
+    let size = PixelSize::new(240, 180);
+    let unclipped = capture(&mut unclipped_raster, 1, vec![text.clone()], size);
+    let mut rightmost: Option<(usize, usize, [u8; 4])> = None;
+    for y in 0..180usize {
+        for x in 0..240usize {
+            let px = pixel(&unclipped, 240, x, y);
+            if px[3] > 0 && px[2] > 0 && rightmost.is_none_or(|(best_x, _, _)| x > best_x) {
+                rightmost = Some((x, y, px));
+            }
+        }
+    }
+    let (max_x, row_y, expected_px) = rightmost.expect("rendered bold-italic glyph ink");
+    let clip_x = f32::from(u16::try_from(max_x).expect("x fits u16")) - 1.0;
+
+    let Some(mut cold_raster) = headless(fonts) else {
+        return;
+    };
+    let clipped = capture(
+        &mut cold_raster,
+        1,
+        vec![
+            rounded([clip_x, 0.0, 20.0, 180.0], 0.0),
+            rect([clip_x + 5.0, 179.0, 1.0, 1.0], [255, 0, 0, 255]),
+            text,
+            Command::Pop,
+        ],
+        size,
+    );
+    assert_eq!(
+        pixel(&clipped, 240, max_x, row_y),
+        expected_px,
+        "rightmost synthetic bold-italic ink at ({max_x}, {row_y}) must survive clip"
+    );
+}

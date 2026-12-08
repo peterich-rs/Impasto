@@ -1,11 +1,5 @@
 // Default streams share each chunk. Each branch owns its own bounded queue.
-(() => {
-  const Stream = ReadableStream;
-  const getReader = Stream.prototype.getReader;
-  Object.defineProperty(Stream.prototype, "tee", {
-    configurable: true,
-    writable: true,
-    value: function tee() {
+((Stream, getReader, Promise) => function tee() {
       const reader = getReader.call(this);
       const controllers = [];
       const cancelled = [false, false];
@@ -61,6 +55,4 @@
           return cancelResult;
         },
       }, { highWaterMark: 0 }));
-    },
-  });
-})();
+})
