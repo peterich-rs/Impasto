@@ -180,7 +180,9 @@ jobs:
           crates/embedder/android/apk/gradlew -p packages/camera/android :assembleDebug
           crates/embedder/android/apk/gradlew -p packages/storage/android :assembleDebug
       - name: Install Fontconfig for the host CLI
-        run: sudo apt-get install -y libfontconfig-dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig-dev
       - name: Link media acceptance apps and verify audio-only release pruning
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
