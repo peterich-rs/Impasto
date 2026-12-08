@@ -50,7 +50,9 @@ jobs:
   test-linux:
     name: test (linux)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # A green logic-test path still runs QuickJS, examples, and DevTools
+    # before lavapipe. 45 minutes cancelled that GPU step during raster compile.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
