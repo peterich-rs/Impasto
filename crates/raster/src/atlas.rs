@@ -64,7 +64,6 @@ struct GlyphVariant {
     size: u32,
     /// Horizontal subpixel bucket, `0..SUBPIXEL_BUCKETS`.
     subpixel: u32,
-    darken_stem: bool,
     hint: bool,
 }
 
@@ -203,7 +202,7 @@ enum PageBacking {
     },
     Temporary {
         texture: AtlasTexture,
-        material: Option<wgpu::BindGroup>,
+        material: [Option<wgpu::BindGroup>; 2],
     },
 }
 
@@ -338,10 +337,9 @@ pub struct Atlas {
     mask_channels: u32,
     epoch: u64,
     blank: AtlasTexture,
-    material: Option<wgpu::BindGroup>,
+    material: [Option<wgpu::BindGroup>; 2],
     stats: AtlasStats,
     scratch: Vec<u8>,
-    darken_small: bool,
     pinned: FxHashSet<(bool, usize)>,
 }
 
@@ -391,10 +389,9 @@ impl Atlas {
             mask_channels: 1,
             epoch: 0,
             blank: AtlasTexture::new(gpu, true, [1, 1], 1),
-            material: None,
+            material: [None, None],
             stats: AtlasStats::default(),
             scratch: Vec::new(),
-            darken_small: true,
             pinned: FxHashSet::default(),
         }
     }
@@ -403,7 +400,7 @@ impl Atlas {
         self.epoch = self.epoch.wrapping_add(1);
         self.mask = AtlasArray::default();
         self.color = AtlasArray::default();
-        self.material = None;
+        self.material = [None, None];
         self.entries.clear();
         self.slots.clear();
         self.rasterizer = None;
@@ -571,7 +568,6 @@ impl Atlas {
         Some(GlyphVariant {
             size,
             subpixel: position.map_or(0, |pos| horizontal_bucket(pos.point[0], pos.buckets)),
-            darken_stem: self.darken_small && position.is_some() && size <= 14 * 64,
             hint: position.is_some(),
         })
     }
@@ -820,6 +816,7 @@ impl Atlas {
         gpu: &Gpu,
         layout: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
+        nearest: bool,
         binding: AtlasBinding,
     ) -> (wgpu::BindGroup, bool) {
         let create = |mask: &wgpu::TextureView, color: &wgpu::TextureView| {
@@ -834,7 +831,7 @@ impl Atlas {
             )
         };
         let blank = &self.blank.view;
-        let (slot, mask, color) = match binding {
+        let (slots, mask, color) = match binding {
             AtlasBinding::Resident => (
                 &mut self.material,
                 self.mask
@@ -863,6 +860,7 @@ impl Atlas {
                 }
             }
         };
+        let slot = &mut slots[usize::from(nearest)];
         let created = slot.is_none();
         (
             slot.get_or_insert_with(|| create(mask, color)).clone(),
@@ -1003,7 +1001,6 @@ mod tests {
                     variant: GlyphVariant {
                         size: 1,
                         subpixel: 0,
-                        darken_stem: false,
                         hint: false,
                     },
                     coords: None,

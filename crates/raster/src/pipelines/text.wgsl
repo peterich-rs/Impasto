@@ -66,9 +66,8 @@ fn vs_mask(@builtin(vertex_index) vertex: u32, data: GlyphVertex) -> MaskOut {
 
 @fragment
 fn fs_mask(in: MaskOut) -> @location(0) vec4<f32> {
-    let flags = in.flags_and_layer & 255u;
     let layer = i32(in.flags_and_layer >> 8u);
-    return in.color * glyph_coverage(in.uv, layer, flags) * clip_coverage(in.position.xy);
+    return in.color * glyph_coverage(in.uv, layer, in.color) * clip_coverage(in.position.xy);
 }
 
 @vertex
@@ -88,12 +87,20 @@ fn vs_main(@builtin(vertex_index) vertex: u32, data: GlyphVertex) -> VertexOut {
     return out;
 }
 
-fn glyph_coverage(uv: vec2<f32>, layer: i32, flags: u32) -> f32 {
-    let coverage = textureSample(mask_atlas, atlas_sampler, uv, layer).r;
-    if (flags & 8u) != 0u {
-        return pow(coverage, 0.85);
+fn glyph_coverage(uv: vec2<f32>, layer: i32, brush: vec4<f32>) -> f32 {
+    let raw = textureSample(mask_atlas, atlas_sampler, uv, layer).r;
+    if raw <= 0.0 {
+        return 0.0;
     }
-    return coverage;
+    if raw >= 1.0 {
+        return 1.0;
+    }
+    let straight = clamp(brush.rgb / max(brush.a, 1e-4), vec3<f32>(0.0), vec3<f32>(1.0));
+    let lin_luma = dot(straight, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let luma = select(0.0, pow(lin_luma, 1.0 / 2.2), lin_luma > 0.0);
+    let dark = 1.0 - pow(1.0 - raw, 1.8);
+    let light = pow(raw, 1.8);
+    return mix(dark, light, luma);
 }
 
 fn glyph_gradient(reduced_color_precision: bool, in: VertexOut) -> vec4<f32> {
@@ -123,11 +130,11 @@ fn fs_main_impl(in: VertexOut, unclipped: bool, reduced_color_precision: bool) -
         let texel = textureSample(color_atlas, atlas_sampler, in.uv, layer);
         color = vec4<f32>(texel.rgb * texel.a * data.color.a, texel.a * data.color.a);
     } else {
-        let coverage = glyph_coverage(in.uv, layer, flags);
         var brush = data.color;
         if ((flags & 2u) != 0u) {
             brush = glyph_gradient(reduced_color_precision, in);
         }
+        let coverage = glyph_coverage(in.uv, layer, brush);
         color = brush * coverage;
     }
     if !unclipped {

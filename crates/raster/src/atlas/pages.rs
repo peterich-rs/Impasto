@@ -104,7 +104,7 @@ impl Atlas {
         let backing = if temporary {
             PageBacking::Temporary {
                 texture: AtlasTexture::new(gpu, color, size, 1),
-                material: None,
+                material: [None, None],
             }
         } else {
             let layer = atlas.pages.iter().filter(|page| !page.temporary()).count();
@@ -116,7 +116,7 @@ impl Atlas {
                 if let Some(old) = atlas.texture.replace(next) {
                     atlas.retired.push(old);
                 }
-                self.material = None;
+                self.material = [None, None];
                 self.epoch = self.epoch.wrapping_add(1);
             }
             PageBacking::Resident {

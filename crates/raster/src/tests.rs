@@ -1608,3 +1608,121 @@ fn shape_stats_and_render_stats_track_fast_ascii_and_unbounded_runs() {
         raster.submit_stats().render
     );
 }
+
+#[test]
+fn text_polarity_gamma_and_aligned_nearest_sampler_work_together() {
+    let fonts = FontLibrary::new();
+    let mut shaper = ParleyShaper::new(fonts.clone());
+    assert!(shaper.register("Sans", ROBOTO));
+    let key = metrics_key(
+        Arc::from("Il1"),
+        Arc::new(TextStyle::default()),
+        &[],
+        12.0,
+        100.0,
+    );
+    let shaped = shaper.metrics(&key).shaped.clone();
+    let Some(mut raster) = headless(fonts) else {
+        return;
+    };
+    let size = PixelSize::new(128, 96);
+
+    // Light-on-dark aligned text, dark-on-light aligned text, and rotated text
+    // share the atlas while binding nearest vs linear sampler variants cleanly.
+    let scene = LayerTree {
+        layers: vec![
+            Layer {
+                kind: LayerKind::Offset { x: 0.0, y: 0.0 },
+                parent: None,
+                first_child: Some(LayerId(1)),
+                next: None,
+            },
+            Layer {
+                kind: LayerKind::Picture {
+                    picture: PictureId(1),
+                },
+                parent: Some(LayerId(0)),
+                first_child: None,
+                next: Some(LayerId(2)),
+            },
+            Layer {
+                kind: LayerKind::Transform {
+                    translate_x: 8.0,
+                    translate_y: 24.0,
+                    rotate_rad: 0.2,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                },
+                parent: Some(LayerId(0)),
+                first_child: Some(LayerId(3)),
+                next: None,
+            },
+            Layer {
+                kind: LayerKind::Picture {
+                    picture: PictureId(2),
+                },
+                parent: Some(LayerId(2)),
+                first_child: None,
+                next: None,
+            },
+        ],
+        pictures: vec![
+            Arc::new(Picture::new(
+                PictureId(1),
+                1,
+                (0.0, 0.0),
+                Arc::from([
+                    rect([0.0, 0.0, 64.0, 24.0], [0, 0, 0, 255]),
+                    rect([0.0, 24.0, 64.0, 24.0], [255, 255, 255, 255]),
+                    Command::Text {
+                        x: 4.0,
+                        y: 4.0,
+                        shaped: shaped.clone(),
+                        color: [255, 255, 255, 255],
+                        span_paints: Arc::from([]),
+                    },
+                    Command::Text {
+                        x: 4.0,
+                        y: 28.0,
+                        shaped: shaped.clone(),
+                        color: [0, 0, 0, 255],
+                        span_paints: Arc::from([]),
+                    },
+                ]),
+            )),
+            Arc::new(Picture::new(
+                PictureId(2),
+                1,
+                (0.0, 0.0),
+                Arc::from([Command::Text {
+                    x: 0.0,
+                    y: 0.0,
+                    shaped,
+                    color: [255, 0, 0, 255],
+                    span_paints: Arc::from([]),
+                }]),
+            )),
+        ],
+        root: LayerId(0),
+        epoch: 1,
+        ..LayerTree::empty()
+    };
+
+    raster.submit_layers(&scene, 2.0, |_| None).expect("submit");
+    let rgba = raster.render_rgba(size).expect("render");
+    let stats = raster.submit_stats().render;
+    // Aligned + rotated text both use atlas bind groups without extra failures.
+    assert!(
+        stats.bind_groups_created >= 2,
+        "expected nearest+linear bind groups: {stats:?}"
+    );
+    let dark_fg_count = (48..96usize)
+        .flat_map(|y| (0..128usize).map(move |x| (x, y)))
+        .filter(|&(x, y)| pixel(&rgba, 128, x, y)[0] < 200)
+        .count();
+    let light_fg_count = (0..48usize)
+        .flat_map(|y| (0..128usize).map(move |x| (x, y)))
+        .filter(|&(x, y)| pixel(&rgba, 128, x, y)[0] > 40)
+        .count();
+    assert!(dark_fg_count > 5 && light_fg_count > 5);
+}

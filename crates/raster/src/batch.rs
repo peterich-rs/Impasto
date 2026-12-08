@@ -156,7 +156,6 @@ const _: () = assert!(size_of::<PaintExtra>() == PAINT_EXTRA_BYTES as usize);
 pub const GLYPH_COLOR: u32 = 1;
 pub const GLYPH_GRADIENT: u32 = 2;
 pub const GLYPH_DECORATION: u32 = 4;
-pub const GLYPH_GAMMA: u32 = 8;
 pub const GLYPH_TEMPORARY_PAGE: u32 = 32;
 
 #[derive(Clone, Debug, PartialEq)]

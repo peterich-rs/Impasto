@@ -4,7 +4,7 @@
     "sheet_canvas_2d": {
       "dpr": 1.0,
       "height": 480,
-      "sha256": "0119b54327d3709021e408bfa0ef1c907fc5c86b594c9a2df5e0bac5146db5f0",
+      "sha256": "73a966ece180565daebed8266ff9800f3510970cb2ae919d6e93817109f987f8",
       "thresholds": {
         "edge_outlier_ratio": 0.001,
         "edge_tol": 6,
@@ -41,8 +41,16 @@
       "width": 800
     },
     "sheet_core_ui": {
-      "width": 800,
+      "dpr": 1.0,
       "height": 600,
+      "sha256": "21f154434eb8e69f480f9aba2596576cd35a866de508c618ad7cde268996d31c",
+      "thresholds": {
+        "edge_outlier_ratio": 0.001,
+        "edge_tol": 6,
+        "flat_max_diff": 2,
+        "hard_max_diff": 16,
+        "psnr_db": 42.0
+      },
       "tile_grid": [
         5,
         5
@@ -74,15 +82,7 @@
         "nearest_and_linear",
         "inline_hashes"
       ],
-      "dpr": 1.0,
-      "sha256": "b2432a7fa8aca6b02b0f491c54a6cbb716f564f6914c4386ed7dce03139bbbd5",
-      "thresholds": {
-        "edge_outlier_ratio": 0.001,
-        "edge_tol": 6,
-        "flat_max_diff": 2,
-        "hard_max_diff": 16,
-        "psnr_db": 42.0
-      }
+      "width": 800
     },
     "sheet_effects_color": {
       "dpr": 2.0,
@@ -128,7 +128,7 @@
     "sheet_inline_objects": {
       "dpr": 1.0,
       "height": 120,
-      "sha256": "40720a6cafff13f66d40cfbcdfed33a2a0b394abcad05b8a7f809ea9fbe568e7",
+      "sha256": "05c3f2bf91241107f1286f0a4bac43dcb1ee03561104848c8ebefc24c305244a",
       "thresholds": {
         "edge_outlier_ratio": 0.001,
         "edge_tol": 6,

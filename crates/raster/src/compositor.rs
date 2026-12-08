@@ -1032,7 +1032,7 @@ impl Frame<'_> {
                         (active, u32::MAX)
                     };
                 if key != binding || !active.same_bindings(page) {
-                    self.glyph_batch(target, clip, view, active, &batch, key)?;
+                    self.glyph_batch(target, clip, view, active, &batch, key, geometry.aligned)?;
                     batch.clear();
                 }
                 key = binding;
@@ -1040,7 +1040,7 @@ impl Frame<'_> {
                 vertex.paint = index;
                 batch.push(vertex);
             }
-            self.glyph_batch(target, clip, view, active, &batch, key)
+            self.glyph_batch(target, clip, view, active, &batch, key, geometry.aligned)
         })();
         batch.clear();
         self.compositor.glyph_scratch = batch;
@@ -1070,9 +1070,6 @@ impl Frame<'_> {
         } else {
             0
         };
-        if !placement.color && size <= 14.0 {
-            flags |= batch::GLYPH_GAMMA;
-        }
         if matches!(binding, AtlasBinding::Temporary { .. }) {
             flags |= batch::GLYPH_TEMPORARY_PAGE;
         }
@@ -1093,6 +1090,10 @@ impl Frame<'_> {
         )))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one glyph batch needs target, clip, view, paint, atlas binding, and sampler mode"
+    )]
     fn glyph_batch(
         &mut self,
         target: &Image,
@@ -1101,14 +1102,21 @@ impl Frame<'_> {
         page: PaintPage,
         glyphs: &[GlyphVertex],
         key: AtlasBinding,
+        nearest: bool,
     ) -> Result<(), Status> {
         if glyphs.is_empty() {
             return Ok(());
         }
+        let sampler = if nearest {
+            &self.compositor.nearest
+        } else {
+            &self.compositor.linear
+        };
         let (material, created) = self.compositor.atlas.material(
             self.gpu,
             &self.compositor.pipelines.layouts.atlas,
-            &self.compositor.linear,
+            sampler,
+            nearest,
             key,
         );
         self.compositor.render_stats.bind_groups_created += u32::from(created);
