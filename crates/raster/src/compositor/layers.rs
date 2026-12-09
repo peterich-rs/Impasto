@@ -172,6 +172,9 @@ impl Frame<'_> {
                     && bounds[3] > 0.0
                 {
                     let coverage = self.coverage(target, clip)?;
+                    if coverage.empty {
+                        return Ok(());
+                    }
                     let instance = ImageInstance {
                         rect: bounds,
                         uv: [0.0, 0.0, 1.0, 1.0],
@@ -287,6 +290,9 @@ impl Frame<'_> {
     ) -> Result<(), Status> {
         if let Some(rect) = rect {
             let coverage = self.coverage(target, clip)?;
+            if coverage.empty {
+                return Ok(());
+            }
             self.rects(target, transform, &coverage, &[rect], &[])?;
         }
         Ok(())

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use engine::scene::{
     CanvasComposite, CanvasOp, CanvasPath, Command, ContentMode, FillRule, Layer, LayerId,
-    LayerKind, LayerTree, PathVerb, Picture, PictureId,
+    LayerKind, LayerTree, PaintSlot, PathVerb, Picture, PictureId,
 };
 
 use super::{
@@ -480,4 +480,78 @@ fn zero_ancestor_clip_avoids_glyph_work_and_opening_draws_the_text() {
             assert_eq!(stats.atlas.uploads, 0);
         }
     }
+}
+
+#[test]
+fn disjoint_ancestor_clip_culls_paint_and_fill_layers() {
+    let fonts = FontLibrary::new();
+    let Some(mut raster) = headless(fonts) else {
+        return;
+    };
+    let mut scene = LayerTree::empty();
+    scene.root = LayerId(0);
+    scene.layers = vec![
+        Layer {
+            kind: LayerKind::Clip {
+                x: 0.0,
+                y: 120.0,
+                w: 300.0,
+                h: 180.0,
+                corner_radius: 0.0,
+            },
+            parent: None,
+            first_child: Some(LayerId(1)),
+            next: None,
+        },
+        Layer {
+            kind: LayerKind::Offset { x: 0.0, y: -200.0 },
+            parent: Some(LayerId(0)),
+            first_child: Some(LayerId(2)),
+            next: None,
+        },
+        Layer {
+            kind: LayerKind::Clip {
+                x: 20.0,
+                y: 210.0,
+                w: 200.0,
+                h: 60.0,
+                corner_radius: 0.0,
+            },
+            parent: Some(LayerId(1)),
+            first_child: Some(LayerId(3)),
+            next: None,
+        },
+        Layer {
+            kind: LayerKind::Fill {
+                bounds: [20.0, 210.0, 200.0, 60.0],
+                radius: 0.0,
+                corners: None,
+                color: [0.2, 0.5, 1.0, 1.0],
+            },
+            parent: Some(LayerId(2)),
+            first_child: None,
+            next: Some(LayerId(4)),
+        },
+        Layer {
+            kind: LayerKind::Paint(PaintSlot {
+                bounds: [30.0, 220.0, 40.0, 40.0],
+                radius: 0.0,
+                corners: None,
+                color: [40, 120, 255, 255],
+                stroke_width: 0.0,
+                stroke_color: [0; 4],
+            }),
+            parent: Some(LayerId(2)),
+            first_child: None,
+            next: None,
+        },
+    ];
+    let size = PixelSize::new(320, 320);
+    raster.submit_layers(&scene, 1.0, |_| None).unwrap();
+    let pixels = raster.render_rgba(size).unwrap();
+    assert!(
+        pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0),
+        "disjoint clip leaked Paint/Fill pixels outside scroll viewport"
+    );
+    assert_eq!(raster.submit_stats().render.draws, 0);
 }
