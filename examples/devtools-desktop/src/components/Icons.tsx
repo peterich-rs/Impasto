@@ -24,6 +24,14 @@ const paths = {
   pick: "M12 2v5 M12 17v5 M2 12h5 M17 12h5 M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z",
   warning: "M12 4l9 16H3z M12 10v4 M12 17v.3",
   refresh: "M19 9a7 7 0 1 0 0 7 M19 4v5h-5",
+  check: "M5 12l5 5L20 7",
+  undo: "M9 14L4 9l5-5 M4 9h10a6 6 0 1 1 0 12h-3",
+  bolt: "M13 2L4 14h7l-1 8 9-12h-7z",
+  filter: "M4 6h16 M7 12h10 M10 18h4",
+  keyboard: "M3 6h18v12H3z M7 10h1 M11 10h1 M15 10h2 M7 14h10",
+  clock: "M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16z M12 8v4l3 2",
+  trash: "M4 7h16 M9 7V4h6v3 M7 7l1 13h8l1-13",
+  arrowRight: "M5 12h14 M13 6l6 6-6 6",
 };
 
 export type Glyph = keyof typeof paths;

@@ -10,7 +10,14 @@ import { canvasPalette } from "../theme/tokens";
 const inspectorTabs = [{ id: "timing", label: "Timing" }, { id: "headers", label: "Headers" },
   { id: "body", label: "Payload" }, { id: "ws", label: "WS frames" }];
 const kinds = [{ id: "", label: "All" }, { id: "http", label: "HTTP" }, { id: "socket", label: "WS" }, { id: "image", label: "Images" }];
-const statusFilters = ["all", "pending", "2xx", "3xx", "4xx", "5xx", "failed", "error"];
+const statusFilters = [
+  { id: "all", label: "All" },
+  { id: "error", label: "Errors" },
+  { id: "pending", label: "Pending" },
+  { id: "2xx", label: "2xx" },
+  { id: "4xx", label: "4xx" },
+  { id: "5xx", label: "5xx" },
+] as const;
 const columnSizes = [54, 42, 0, 64, 52, 56, 58, 76];
 const sortFields = ["status", "", "start", "", "", "size", "time", ""];
 
@@ -257,11 +264,25 @@ export function NetworkPage() {
       </View>
     </If>}>
     <Bar>
-      <Tool label="Clear" disabled={!ws.live()} onClick={() => { token.set(""); selectedUrl.set(""); void ws.run(() => core.clearSession("network")); }} />
-      <Tool label="Export HAR" onClick={() => void ws.saveFile(core.stageHarExport(Date.now()), "network.har", "har")} />
+      <Tool
+        label="Clear"
+        variant="outline"
+        disabled={!ws.live()}
+        onClick={() => {
+          const prevToken = token();
+          const prevUrl = selectedUrl();
+          token.set("");
+          selectedUrl.set("");
+          ws.clearScope("network", "Cleared network log", undefined, () => {
+            if (prevToken) token.set(prevToken);
+            if (prevUrl) selectedUrl.set(prevUrl);
+          });
+        }}
+      />
+      <Tool label="Export HAR" variant="outline" icon="export" onClick={() => void ws.saveFile(core.stageHarExport(Date.now()), "network.har", "har")} />
       <Search value={query()} change={setQuery} placeholder="Filter URL, headers or body" controller={ws.bindSearch} />
       <Tabs items={kinds} selected={kind()} select={setKind} />
-      <Tool label={status() === "all" ? "All statuses" : status()} onClick={() => setStatus(statusFilters[(statusFilters.indexOf(status()) + 1) % statusFilters.length])} />
+      <Tabs items={statusFilters} selected={status() as typeof statusFilters[number]["id"]} select={setStatus} />
       <Spacer />
       <Label mono size={11} subtle>Mean TTFB {ms(summary().ttfb || null)}</Label>
     </Bar>
@@ -284,7 +305,24 @@ export function NetworkPage() {
       }}</Each>
     </View>
     <Divider />
-    <SliceTable reset={`${query()}|${kind()}|${status()}|${sort()}`} query={(offset, limit) => {
+    <SliceTable
+      reset={`${query()}|${kind()}|${status()}|${sort()}`}
+      empty={query() || kind() || status() !== "all" ? "No requests match active filters" : "No network requests recorded"}
+      emptyHint={query() || kind() || status() !== "all" ? "Clear the URL query or status filter to see all traffic." : undefined}
+      emptyAction={query() || kind() || status() !== "all" ? (
+        <Tool
+          label="Reset filters"
+          variant="outline"
+          onClick={() => {
+            const prev = { query: query(), kind: kind(), status: status() };
+            setQuery(""); setKind(""); setStatus("all");
+            ws.pushUndo("Reset network filters", () => {
+              setQuery(prev.query); setKind(prev.kind); setStatus(prev.status);
+            });
+          }}
+        />
+      ) : undefined}
+      query={(offset, limit) => {
       ws.network();
       const result = core.queryNetworkSlice(query(), kind(), status(), sort(), offset, limit);
       queueMicrotask(() => {

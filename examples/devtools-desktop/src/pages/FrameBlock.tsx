@@ -25,18 +25,18 @@ export function FrameBlock(props: {
   const view = (nodeId: string) =>
     props.navigate({ kind: "view", nodeId, highlight: true, fromFrameId: props.frameId });
   return (
-    <View class="flex-col gap-1.5 rounded-md border border-amber-500/35 bg-amber-500/10 p-2.5">
+    <View class="flex-col gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3">
       <Label weight={600} tone="warn">{`Blocked · ${labels[props.row.name] ?? props.row.name}`}</Label>
       <If when={props.row.detail}>{detail => <Label subtle lines={2}>{detail()}</Label>}</If>
-      <View class="flex-row gap-1 flex-wrap">
+      <View class="flex-row gap-1.5 flex-wrap">
         <If when={props.row.nodeId}>{node => (
-          <Tool label="Blocking view" icon="chevron" onClick={() => view(node())} />
+          <Tool label="Blocking view" variant="outline" icon="chevron" onClick={() => view(node())} />
         )}</If>
         <If when={props.row.secondaryNodeId}>{node => (
-          <Tool label="Related motion" icon="chevron" onClick={() => view(node())} />
+          <Tool label="Related motion" variant="outline" icon="chevron" onClick={() => view(node())} />
         )}</If>
         <If when={props.row.name === "global_frame_hook"}>
-          <Tool label="JS & reactive" icon="chevron" onClick={props.showScript} />
+          <Tool label="JS & reactive" variant="outline" icon="chevron" onClick={props.showScript} />
         </If>
       </View>
     </View>

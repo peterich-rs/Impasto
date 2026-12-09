@@ -42,3 +42,26 @@ test("resolveStepAnchor uses latestFrame instead of stale 1Hz HUD frame when fol
   assert.equal(resolveStepAnchor("17", ws.latestFrame()), "17");
   assert.equal(resolveStepAnchor(undefined, undefined), null);
 });
+
+test("Follow Latest tracks ws.latestFrame in real time without waiting for 1Hz HUD sync", async () => {
+  const latestFrame = signal<string | undefined>("10");
+  const hudLatestFrame = signal<string | undefined>("10");
+  const frameCount = signal(10);
+  const ws = createMockWorkspace({ latestFrame, hudLatestFrame, frameCount });
+  await screen.viewport(1080, 720);
+  await screen.mount(() => (
+    <Workspace.Provider value={ws}>
+      <View style={{ width: 1080, height: 720 }}>
+        <FramesPage />
+      </View>
+    </Workspace.Provider>
+  ));
+  await screen.advanceFrames(2);
+  assert.ok((await screen.nodes("text", "Frame #10")).length > 0);
+
+  latestFrame.set("42");
+  frameCount.set(42);
+  await screen.advanceFrames(2);
+  assert.ok((await screen.nodes("text", "Frame #42")).length > 0);
+  assert.ok((await screen.nodes("text", "42 retained · Drag to compare range")).length > 0);
+});

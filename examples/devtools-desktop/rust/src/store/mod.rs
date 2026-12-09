@@ -13,6 +13,7 @@ use devtools_symbols::SymbolTable;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::DesktopError;
 use crate::analyzer::{audits, treemap::Bundle};
 use crate::discovery::TargetSummary;
 use crate::types::{TickSummary, id, string};
@@ -277,6 +278,26 @@ fn advance<T>(cursor: &mut Option<u64>, update: &ChannelUpdate<T>) -> Option<Opt
 
 pub(crate) type Shared = Arc<RwLock<Store>>;
 
+pub(crate) enum ClearedPayload {
+    Frames(frames::Frames),
+    Network {
+        network: BTreeMap<u64, Value>,
+        ws: BTreeMap<u64, VecDeque<Value>>,
+        bodies: network::Bodies,
+    },
+    Logs {
+        logs: VecDeque<Value>,
+        errors: VecDeque<Value>,
+        resolved_errors: BTreeMap<String, String>,
+    },
+    Repaints(BTreeMap<u64, Value>),
+}
+
+pub(crate) struct ClearedSnapshot {
+    pub generation: u64,
+    pub payload: ClearedPayload,
+}
+
 #[derive(Default)]
 pub(crate) struct Store {
     pub generation: u64,
@@ -303,6 +324,7 @@ pub(crate) struct Store {
     pub data: Recording,
     pub findings: Vec<audits::Finding>,
     pub bodies: network::Bodies,
+    pub last_clear: Option<ClearedSnapshot>,
     pub trace: Option<(u64, Arc<[u8]>)>,
     pub imported_trace: Option<Arc<[u8]>>,
     pub audits_rev: u32,
@@ -416,6 +438,139 @@ impl Store {
 
     pub(crate) fn touch(&mut self) {
         self.sequence = self.sequence.wrapping_add(1);
+    }
+
+    pub(crate) fn clear_scope(&mut self, scope: &str) {
+        let generation = self.generation;
+        match scope {
+            "frames" => {
+                let prev = std::mem::take(&mut self.data.frames);
+                self.last_clear = Some(ClearedSnapshot {
+                    generation,
+                    payload: ClearedPayload::Frames(prev),
+                });
+                self.clear_frame_clock();
+                self.changed(Channel::Frames);
+            }
+            "network" => {
+                let network = std::mem::take(&mut self.data.network);
+                let ws = std::mem::take(&mut self.data.ws);
+                let bodies = std::mem::take(&mut self.bodies);
+                self.last_clear = Some(ClearedSnapshot {
+                    generation,
+                    payload: ClearedPayload::Network {
+                        network,
+                        ws,
+                        bodies,
+                    },
+                });
+                self.changed(Channel::Network);
+            }
+            "logs" => {
+                let logs = std::mem::take(&mut self.data.logs);
+                let errors = std::mem::take(&mut self.data.errors);
+                let resolved_errors = std::mem::take(&mut self.data.resolved_errors);
+                self.last_clear = Some(ClearedSnapshot {
+                    generation,
+                    payload: ClearedPayload::Logs {
+                        logs,
+                        errors,
+                        resolved_errors,
+                    },
+                });
+                self.changed(Channel::Logs);
+                self.changed(Channel::Errors);
+            }
+            "repaints" => {
+                let repaints = std::mem::take(&mut self.data.repaints);
+                self.last_clear = Some(ClearedSnapshot {
+                    generation,
+                    payload: ClearedPayload::Repaints(repaints),
+                });
+                self.changed(Channel::Repaints);
+            }
+            "all" => {
+                let mut data = Recording::default();
+                data.info = self.data.info.take();
+                self.data = data;
+                self.clear_frame_clock();
+                self.bodies = Default::default();
+                self.last_clear = None;
+                self.trace = None;
+                for (channel, _) in CHANNELS {
+                    self.changed(channel);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn undo_clear(&mut self) -> Result<&'static str, DesktopError> {
+        if self.state == ConnectionState::Offline {
+            return Err(DesktopError::new("This recording is read-only"));
+        }
+        let Some(snapshot) = self
+            .last_clear
+            .take()
+            .filter(|snap| snap.generation == self.generation)
+        else {
+            return Err(DesktopError::new("Nothing to undo"));
+        };
+        match snapshot.payload {
+            ClearedPayload::Frames(older) => {
+                self.data.frames.merge_older(older);
+                self.changed(Channel::Frames);
+                Ok("frames")
+            }
+            ClearedPayload::Network {
+                network: older_net,
+                ws: older_ws,
+                bodies: older_bodies,
+            } => {
+                for (key, value) in older_net {
+                    self.data.network.entry(key).or_insert(value);
+                }
+                trim_map(&mut self.data.network, 2000);
+                for (token, mut older_frames) in older_ws {
+                    let entry = self.data.ws.entry(token).or_default();
+                    older_frames.append(entry);
+                    *entry = older_frames;
+                    trim(entry, 2000);
+                }
+                trim_map(&mut self.data.ws, 32);
+                self.bodies.merge_older(older_bodies);
+                self.changed(Channel::Network);
+                Ok("network")
+            }
+            ClearedPayload::Logs {
+                logs: mut older_logs,
+                errors: mut older_errors,
+                resolved_errors,
+            } => {
+                older_logs.append(&mut self.data.logs);
+                trim(&mut older_logs, 4000);
+                self.data.logs = older_logs;
+
+                older_errors.append(&mut self.data.errors);
+                trim(&mut older_errors, 500);
+                self.data.errors = older_errors;
+
+                for (seq, stack) in resolved_errors {
+                    self.data.resolved_errors.entry(seq).or_insert(stack);
+                }
+                self.changed(Channel::Logs);
+                self.changed(Channel::Errors);
+                Ok("logs")
+            }
+            ClearedPayload::Repaints(older) => {
+                for (frame, value) in older {
+                    self.data.repaints.entry(frame).or_insert(value);
+                }
+                trim_map(&mut self.data.repaints, 480);
+                self.changed(Channel::Repaints);
+                Ok("repaints")
+            }
+        }
     }
 
     pub(crate) fn changed(&mut self, channel: Channel) {
@@ -825,6 +980,98 @@ mod tests {
             rec.push_stack(json!({"seq": seq, "value": {"frame_id": 99, "stack": "other"}}));
         }
         assert!(!rec.stacks_by_frame.contains_key(&10));
+    }
+
+    #[test]
+    fn clear_scope_and_undo_clear_preserve_new_telemetry_and_scope_to_generation() {
+        let mut store = Store {
+            state: ConnectionState::Connected,
+            generation: 4,
+            ..Store::default()
+        };
+        let mut cursors = ChannelCursors::default();
+        store.ingest(
+            vec![Incoming::Frames {
+                update: ChannelUpdate {
+                    revision: 1,
+                    reset: true,
+                    entries: vec![FrameRecord {
+                        id: 1,
+                        at_ms: 100.,
+                        presented: true,
+                        ..FrameRecord::default()
+                    }],
+                },
+                sampled_at_ms: 100.,
+            }],
+            &mut cursors,
+            BTreeMap::new(),
+        );
+        store.clear_scope("frames");
+        assert!(store.data.frames.entries().is_empty());
+
+        store.ingest(
+            vec![Incoming::Frames {
+                update: ChannelUpdate {
+                    revision: 2,
+                    reset: false,
+                    entries: vec![FrameRecord {
+                        id: 2,
+                        at_ms: 116.,
+                        presented: true,
+                        ..FrameRecord::default()
+                    }],
+                },
+                sampled_at_ms: 116.,
+            }],
+            &mut cursors,
+            BTreeMap::new(),
+        );
+        assert_eq!(store.undo_clear().unwrap(), "frames");
+        let frame_ids: Vec<_> = store.data.frames.entries().iter().map(|f| f.id).collect();
+        assert_eq!(frame_ids, [1, 2]);
+        assert!(store.undo_clear().is_err());
+
+        store.ingest(
+            decode_batch(json!({
+                "network": {"revision": 1, "reset": true, "entries": [{"token": 10, "revision": 1, "url": "https://a.test"}]},
+                "logs": {"revision": 1, "reset": true, "entries": [{"seq": 1, "message": "old log"}]},
+            })),
+            &mut cursors,
+            BTreeMap::new(),
+        );
+        store.clear_scope("network");
+        store.ingest(
+            decode_batch(json!({
+                "network": {"revision": 2, "reset": false, "entries": [{"token": 11, "revision": 2, "url": "https://b.test"}]},
+            })),
+            &mut cursors,
+            BTreeMap::new(),
+        );
+        assert_eq!(store.undo_clear().unwrap(), "network");
+        assert!(store.data.network.contains_key(&10));
+        assert!(store.data.network.contains_key(&11));
+
+        store.clear_scope("logs");
+        store.ingest(
+            decode_batch(json!({
+                "logs": {"revision": 2, "reset": false, "entries": [{"seq": 2, "message": "new log"}]},
+            })),
+            &mut cursors,
+            BTreeMap::new(),
+        );
+        assert_eq!(store.undo_clear().unwrap(), "logs");
+        let seqs: Vec<_> = store
+            .data
+            .logs
+            .iter()
+            .filter_map(|e| e["seq"].as_u64())
+            .collect();
+        assert_eq!(seqs, [1, 2]);
+
+        store.clear_scope("logs");
+        store.generation = 5;
+        assert!(store.undo_clear().is_err());
     }
 
     #[test]

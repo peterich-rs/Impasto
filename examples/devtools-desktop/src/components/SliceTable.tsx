@@ -7,10 +7,39 @@ import { Badge, Empty, Label, Tool } from "./ui";
 const ROW = 26;
 const OVERSCAN = 5;
 
+function sameRecord<T>(a: T, b: T): boolean {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  if (keysA.length !== Object.keys(objB).length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const key = keysA[i]!;
+    const va = objA[key];
+    const vb = objB[key];
+    if (Object.is(va, vb)) continue;
+    if (Array.isArray(va) && Array.isArray(vb) && va.length === vb.length) {
+      let same = true;
+      for (let j = 0; j < va.length; j++) {
+        if (!Object.is(va[j], vb[j])) {
+          same = false;
+          break;
+        }
+      }
+      if (same) continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 export function SliceTable<T extends { id: string }>(props: {
   query: (offset: number, limit: number) => { total: number; rows: readonly T[] };
   render: (row: Accessor<T>) => Child;
   empty?: string;
+  emptyHint?: string;
+  emptyAction?: Child;
   locate?: number;
   follow?: boolean;
   reset?: string;
@@ -25,11 +54,16 @@ export function SliceTable<T extends { id: string }>(props: {
     props.query(range(), visibleRows() + (firstVisible() - range()) + OVERSCAN),
   );
   const total = computed(() => slice().total);
+  const poolSize = computed(() => Math.max(1, visibleRows() + OVERSCAN * 2));
+  const slots = computed(() => Array.from({ length: poolSize() }, (_, index) => index));
   const bottom = () => Math.max(0, total() * ROW - height());
   let programmatic = -1;
   const jump = (y: number) => {
+    const nextFirst = Math.max(0, Math.floor(y / ROW));
+    if (Math.abs(y - programmatic) <= 0.5 && firstVisible() === nextFirst) return;
     programmatic = y;
     scroll.scrollTo(0, y);
+    if (nextFirst !== firstVisible()) firstVisible.set(nextFirst);
   };
   effect(() => {
     const index = props.locate;
@@ -45,8 +79,8 @@ export function SliceTable<T extends { id: string }>(props: {
   effect(() => {
     if (props.reset !== reset) {
       reset = props.reset;
+      programmatic = -1;
       jump(0);
-      firstVisible.set(0);
     }
   });
 
@@ -67,26 +101,52 @@ export function SliceTable<T extends { id: string }>(props: {
         }}
       >
         <View class="relative w-full" style={{ minHeight: total() * ROW }}>
-          <Each of={slice().rows} key={row => row.id}>
-            {(item, index) => (
-              <View
-                class="absolute left-0 right-0"
-                style={{ top: (range() + index()) * ROW, height: ROW }}
-              >
-                {props.render(item)}
-              </View>
-            )}
+          <Each of={slots()} key={slot => slot}>
+            {slot => {
+              const mapped = computed(() => {
+                const r = range();
+                const pool = poolSize();
+                const data = slice();
+                const offset = (slot() - (r % pool) + pool) % pool;
+                const absIndex = r + offset;
+                return {
+                  absIndex,
+                  row: offset < data.rows.length ? data.rows[offset] : undefined,
+                };
+              });
+              const hasRow = computed(() => mapped().row !== undefined);
+              const top = computed(() => mapped().absIndex * ROW);
+              let lastRow: T | undefined;
+              const row = computed<T>(
+                () => {
+                  const next = mapped().row;
+                  if (next !== undefined) lastRow = next;
+                  return lastRow as T;
+                },
+                { equals: sameRecord },
+              );
+              return (
+                <If when={hasRow()}>
+                  <View
+                    class="absolute left-0 right-0"
+                    style={{ top: top(), height: ROW }}
+                  >
+                    {props.render(row)}
+                  </View>
+                </If>
+              );
+            }}
           </Each>
         </View>
       </Scroll>
       <If when={total() === 0}>
         <View class="absolute top-0 left-0 right-0">
-          <Empty title={props.empty ?? "No matching records"} />
+          <Empty title={props.empty ?? "No matching records"} hint={props.emptyHint} action={props.emptyAction} />
         </View>
       </If>
       <If when={props.follow && !following() && total() > 0}>
-        <View class="absolute bottom-1.5 right-2.5">
-          <Tool label="Jump to latest" active onClick={() => { following.set(true); jump(bottom()); }} />
+        <View class="absolute bottom-2 right-3 shadow-lg">
+          <Tool label="Jump to latest" variant="outline" active onClick={() => { following.set(true); jump(bottom()); }} />
         </View>
       </If>
     </View>

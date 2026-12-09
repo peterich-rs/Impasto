@@ -249,6 +249,13 @@ impl Bodies {
             }
         }
     }
+
+    pub(crate) fn merge_older(&mut self, mut older: Self) {
+        for (key, body) in self.entries.drain(..) {
+            older.insert(key, body);
+        }
+        *self = older;
+    }
 }
 
 pub(crate) fn active(record: &Value) -> bool {

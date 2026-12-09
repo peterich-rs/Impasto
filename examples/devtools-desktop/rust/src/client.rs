@@ -17,7 +17,7 @@ use tungstenite::{Message, WebSocket};
 
 use crate::DesktopError;
 use crate::discovery::{self, Target, Tunnel};
-use crate::store::{CHANNELS, ConnectionState, FrameWindowKey, Recording, Shared};
+use crate::store::{ConnectionState, FrameWindowKey, Recording, Shared};
 use crate::types::{SessionOverview, TickSummary};
 
 const READ_TIMEOUT: Duration = Duration::from_millis(25);
@@ -76,6 +76,7 @@ enum Command {
     Pause(bool),
     TrackLayout(u64, bool),
     Clear(String),
+    UndoClear(Reply<String>),
     Rpc(u64, &'static str, Value, Reply<Payload>),
     Watch(TypedSink<TickSummary>, CancelToken),
 }
@@ -164,6 +165,10 @@ impl Client {
 
     pub(crate) fn clear(&self, scope: String) -> Result<(), DesktopError> {
         self.enqueue(Command::Clear(scope))
+    }
+
+    pub(crate) async fn undo_clear(&self) -> Result<String, DesktopError> {
+        self.request(Command::UndoClear).await
     }
 
     pub(crate) async fn rpc(
@@ -670,6 +675,7 @@ impl Worker {
             .store
             .write()
             .unwrap_or_else(|error| error.into_inner());
+        store.last_clear = None;
         store.replace(data);
         if let Some(trace) = trace {
             store.trace = Some((store.data.capture["id"].as_u64().unwrap_or(0), trace.into()));
@@ -767,42 +773,16 @@ impl Worker {
                     .write()
                     .unwrap_or_else(|error| error.into_inner());
                 // Keep server cursors so the next increment does not repopulate cleared history.
-                match scope.as_str() {
-                    "frames" => {
-                        store.data.frames = Default::default();
-                        store.clear_frame_clock();
-                        store.changed(Channel::Frames);
-                    }
-                    "network" => {
-                        store.data.network.clear();
-                        store.data.ws.clear();
-                        store.bodies = Default::default();
-                        store.changed(Channel::Network);
-                    }
-                    "logs" => {
-                        store.data.logs.clear();
-                        store.data.errors.clear();
-                        store.data.resolved_errors.clear();
-                        store.changed(Channel::Logs);
-                        store.changed(Channel::Errors);
-                    }
-                    "repaints" => {
-                        store.data.repaints.clear();
-                        store.changed(Channel::Repaints);
-                    }
-                    "all" => {
-                        let mut data = Recording::default();
-                        data.info = store.data.info.take();
-                        store.data = data;
-                        store.clear_frame_clock();
-                        store.bodies = Default::default();
-                        store.trace = None;
-                        for (channel, _) in CHANNELS {
-                            store.changed(channel);
-                        }
-                    }
-                    _ => {}
-                }
+                store.clear_scope(&scope);
+            }
+            Command::UndoClear(reply) => {
+                let result = self
+                    .store
+                    .write()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .undo_clear()
+                    .map(str::to_owned);
+                let _ = reply.send(result);
             }
             Command::Rpc(generation, method, params, reply) => {
                 let result = self
@@ -1029,6 +1009,7 @@ mod tests {
     use devtools_protocol::LocalSessionEntry;
 
     use super::*;
+    use crate::store::CHANNELS;
 
     #[test]
     fn overdue_ticks_keep_their_phase_and_skip_missed_slots() {

@@ -1,12 +1,13 @@
-import { computed, signal, effect, untracked, View } from "impasto";
+import { colorScheme, computed, signal, effect, untracked, View } from "impasto";
 import * as core from "@app/devtools-core";
 import { panWindow, zoomWindow, type TimeWindow } from "../charts/viewport";
 import { InteractiveCanvas } from "../charts/InteractiveCanvas";
 import { Legend } from "../charts/Tracks";
-import { Badge, Bar, Divider, Empty, KeyValues, Label, MetricCard, Pane, Readable, Search, Section, Spacer, Tabs, Tool, ms } from "../components/ui";
+import { Badge, Bar, Card, Divider, Empty, KeyValues, Label, MetricCard, Pane, ProportionBar, Readable, Search, Section, Spacer, StatusPill, Tabs, Tool, ms } from "../components/ui";
 import { SliceTable, TableRow } from "../components/SliceTable";
 import { PageLayout } from "../shell/PageLayout";
 import { formatCadence, useWorkspace } from "../state/workspace";
+import { canvasPalette } from "../theme/tokens";
 import { FrameBlock } from "./FrameBlock";
 
 const inspectorTabs = [
@@ -49,6 +50,7 @@ export function FramesPage() {
   const timeline = signal<[number, number]>([0, 0]);
   const tip = signal("");
   const timelineTip = signal("");
+  const timelineCursor = signal<{ frac: number; ms: number } | undefined>(undefined);
   const timelineView = signal<TimeWindow>([0, 0]);
   const timelineFit = signal(0);
   const panStrip = signal(false);
@@ -68,7 +70,7 @@ export function FramesPage() {
   const capture = ws.latestCapture;
   const count = ws.frameCount;
   const hasFrames = computed(() => count() > 0);
-  const frame = computed(() => focus() ?? ws.hudLatestFrame());
+  const frame = computed(() => focus() ?? ws.latestFrame());
   const isFollowing = computed(() => !focus() && skip() === 0 && !range());
   const frameRevision = computed(() => {
     ws.frame(); ws.generation();
@@ -92,6 +94,7 @@ export function FramesPage() {
     timelineView.set([0, 0]);
     timelineFit.set(0);
     timelineTip.set("");
+    timelineCursor.set(undefined);
     ws.showInspector(true);
     ws.flushHud();
   }
@@ -129,6 +132,7 @@ export function FramesPage() {
     baseline.set(undefined);
     skip.set(0);
     timeline.set([0, 0]);
+    timelineCursor.set(undefined);
   });
   effect(() => {
     const id = frame();
@@ -312,30 +316,52 @@ export function FramesPage() {
                                 tone={info().overBudget ? "warn" : undefined}
                               />
                             </View>
+                            {() => {
+                              const pal = canvasPalette(colorScheme());
+                              const s = info();
+                              const segments = [
+                                { label: "Script", value: s.scriptMs, formatted: ms(s.scriptMs), color: pal.buckets[0] },
+                                { label: "Layout", value: s.layoutMs, formatted: ms(s.layoutMs), color: pal.buckets[1] },
+                                { label: "Record", value: s.recordMs, formatted: ms(s.recordMs), color: pal.buckets[2] },
+                                { label: "Raster", value: s.rasterMs, formatted: ms(s.rasterMs), color: pal.buckets[4] },
+                                { label: "GPU", value: s.gpuMs, formatted: ms(s.gpuMs), color: pal.buckets[5] },
+                              ].filter(seg => seg.value > 0);
+                              return segments.length > 0 ? (
+                                <Card class="p-2.5">
+                                  <ProportionBar segments={segments} height={7} />
+                                </Card>
+                              ) : null;
+                            }}
                           </View>
                         )}
                       </If>
                       <If when={blocker()}>
                         {row => <FrameBlock row={row()} frameId={id()} navigate={ws.nav.go} showScript={() => ws.setFrameTab("js")} />}
                       </If>
-                      <View class="flex-row gap-1 flex-wrap">
+                      <View class="flex-row gap-1.5 flex-wrap">
                         <Tool
                           label={baseline() === id() ? "Clear A" : "Pin as A"}
+                          variant="outline"
                           active={baseline() === id()}
                           onClick={() => baseline.set(baseline() === id() ? undefined : id())}
                         />
                         <Tool
                           label={hideZero() ? "Show zeros" : "Hide zeros"}
+                          variant="outline"
                           active={hideZero()}
                           onClick={() => hideZero.set(!hideZero())}
                         />
-                        <Tool label="Copy JSON" onClick={() => ws.copy(core.frameJson(id()), `Frame #${id()} JSON`)} />
+                        <Tool label="Copy JSON" variant="outline" onClick={() => ws.copy(core.frameJson(id()), `Frame #${id()} JSON`)} />
                       </View>
                       <Search flex value={fieldSearch()} change={fieldSearch.set} placeholder="Filter frame fields" />
                       <If when={baseline() && diff().length}>
-                        <Section title={`Compare A #${baseline()} → B #${id()}`}>
+                        <Card class="p-2.5 flex-col gap-1.5">
+                          <View class="flex-row items-center justify-between">
+                            <Label size={12} weight={600}>{`Compare A #${baseline()} → B #${id()}`}</Label>
+                            <Tool label="Clear A" icon="close" iconOnly onClick={() => baseline.set(undefined)} />
+                          </View>
                           <KeyValues fields={diff()} />
-                        </Section>
+                        </Card>
                       </If>
                       <Each of={FRAME_GROUPS}>
                         {(name, index) => {
@@ -350,7 +376,7 @@ export function FramesPage() {
                               ? fields().length
                               : summary()?.groupCounts[index()] ?? 0;
                           return (
-                            <View class="flex-col gap-1 rounded-md border border-border bg-background/50 p-1.5">
+                            <View class="flex-col gap-1 rounded-lg border border-border bg-background/50 p-1.5">
                               <View
                                 role="button"
                                 focusable
@@ -365,8 +391,11 @@ export function FramesPage() {
                                 <Label mono subtle size={10}>{String(badgeCount())}</Label>
                               </View>
                               <If when={expanded()}>
-                                <View repaintBoundary class="px-1 pt-0.5">
-                                  <KeyValues fields={fields()} empty="No matching fields" />
+                                <View repaintBoundary class="px-1 pt-0.5 flex-col gap-1">
+                                  <KeyValues fields={fields()} empty={fieldSearch().trim() ? "No fields match filter" : "No retained fields"} />
+                                  <If when={fieldSearch().trim() && fields().length === 0}>
+                                    <Tool label="Clear filter" variant="outline" onClick={() => fieldSearch.set("")} />
+                                  </If>
                                 </View>
                               </If>
                             </View>
@@ -453,16 +482,18 @@ export function FramesPage() {
       inspectorTitle="Frame inspector"
       actions={
         <View class="flex-row items-center gap-1.5 flex-wrap">
-          <Badge
+          <StatusPill
             label={isFollowing() ? "Live · Following" : focus() ? `Pinned · #${focus()}` : "Scrolled"}
             tone={isFollowing() ? "ok" : "warn"}
+            dot
             mono
           />
-          <Tool label="Worst frame" icon="warning" disabled={!hasFrames()} onClick={() => choose(core.worstFrame())} />
-          <Tool label="Prev jank" onClick={() => jumpJank(-1)} />
-          <Tool label="Next jank" onClick={() => jumpJank(1)} />
+          <Tool label="Worst frame" variant="outline" icon="warning" disabled={!hasFrames()} onClick={() => choose(core.worstFrame())} />
+          <Tool label="Prev jank" variant="outline" shortcut="J" disabled={!hasFrames()} onClick={() => jumpJank(-1)} />
+          <Tool label="Next jank" variant="outline" shortcut="K" disabled={!hasFrames()} onClick={() => jumpJank(1)} />
           <Tool
             label={`Jank · ${jank()}`}
+            variant="outline"
             onClick={() => {
               const modes = ["any", "script", "layout", "raster", "gpu", "dropped"];
               setJank(modes[(modes.indexOf(jank()) + 1) % modes.length]!);
@@ -470,154 +501,177 @@ export function FramesPage() {
           />
           <Tool
             label={ws.recordDetail() === "stages" ? "Stages" : "Detailed + JS"}
+            variant="outline"
             disabled={!!ws.capture()}
             onClick={() => ws.setRecordDetail(ws.recordDetail() === "stages" ? "detailed" : "stages")}
           />
           <Tool
             label="Clear"
+            variant="outline"
             disabled={!ws.live() || !hasFrames()}
             onClick={() => {
+              const prevFocus = focus();
+              const prevBaseline = baseline();
               followLatest();
               baseline.set(undefined);
-              void ws.run(() => core.clearSession("frames"));
+              ws.clearScope("frames", "Cleared retained frames", undefined, () => {
+                if (prevFocus) choose(prevFocus);
+                if (prevBaseline) baseline.set(prevBaseline);
+              });
             }}
           />
         </View>
       }
     >
-      <Section title="Frame strip" detail={`${ws.hudFrameCount()} retained`}>
-        <InteractiveCanvas
-          label="Frame strip"
-          height={110}
-          interactive
-          tip={tip()}
-          onSize={size => stripWidth.set(size.width)}
-          project={(width, height) => {
-            ws.frame();
-            const view = viewport(width);
-            return core.projectFrameStrip(
-              width, height, view.start, view.columns, frame(),
-              range()?.[0], range()?.[1], jank() === "any" ? null : jank(),
-            );
-          }}
-          onHover={point => tip.set(hit(point.x, point.width)?.detail ?? "")}
-          onContext={(point, scenePoint) => {
-            const selected = hit(point.x, point.width);
-            if (selected) ws.showMenu(frameActions(selected.id), scenePoint);
-          }}
-          onPress={point => { origin = hit(point.x, point.width)?.id; ranged = false; suppressClick = false; }}
-          onClick={point => { if (!suppressClick) choose(hit(point.x, point.width)?.id); }}
-          onDrag={(point, dx) => {
-            if (panStrip() || spaceHeld()) { ranged = true; panFrames(dx, point.width); return; }
-            const target = hit(Math.max(0, Math.min(point.width - 0.001, point.x)), point.width)?.id;
-            if (origin && target && (ranged || origin !== target)) {
-              ranged = true;
-              range.set([origin, target]);
-              ws.showInspector(true);
-            }
-          }}
-          onDragEnd={() => { suppressClick = ranged; }}
-          onWheel={(dx, dy, size) => {
-            const delta = Math.abs(dx) >= Math.abs(dy) ? dx : dy;
-            if (delta) panFrames(delta, size.width);
-          }}
-          onZoom={(scale, point) => zoomFrames(scale, point.x, point.width)}
-          onKey={key => {
-            if (key === "Left" || key === "Right") {
-              choose(core.stepFrame(stepAnchor(), key === "Left" ? -1 : 1));
-              return true;
-            }
-            if (key === "Escape") { range.set(undefined); return true; }
-            if (key === " " || key === "Space") { spaceHeld.set(true); return true; }
-            if (key.toLowerCase() === "j") { jumpJank(-1); return true; }
-            if (key.toLowerCase() === "k") { jumpJank(1); return true; }
-          }}
-          onKeyUp={key => { if (key === " " || key === "Space") spaceHeld.set(false); }}
-          onBlur={() => spaceHeld.set(false)}
-        />
-        <Legend entries={frameLegend} />
-      </Section>
-      <Divider />
+      <View class="p-2.5 pb-1.5 shrink-0">
+        <Card class="p-3 gap-2 flex-col">
+          <View class="flex-row items-center justify-between">
+            <Label size={13} weight={600}>Frame strip</Label>
+            <Label size={11} mono subtle>{count()} retained · Drag to compare range</Label>
+          </View>
+          <InteractiveCanvas
+            label="Frame strip"
+            height={110}
+            interactive
+            tip={tip()}
+            onSize={size => stripWidth.set(size.width)}
+            project={(width, height) => {
+              ws.frame();
+              const view = viewport(width);
+              return core.projectFrameStrip(
+                width, height, view.start, view.columns, frame(),
+                range()?.[0], range()?.[1], jank() === "any" ? null : jank(),
+              );
+            }}
+            onHover={point => tip.set(hit(point.x, point.width)?.detail ?? "")}
+            onContext={(point, scenePoint) => {
+              const selected = hit(point.x, point.width);
+              if (selected) ws.showMenu(frameActions(selected.id), scenePoint);
+            }}
+            onPress={point => { origin = hit(point.x, point.width)?.id; ranged = false; suppressClick = false; }}
+            onClick={point => { if (!suppressClick) choose(hit(point.x, point.width)?.id); }}
+            onDrag={(point, dx) => {
+              if (panStrip() || spaceHeld()) { ranged = true; panFrames(dx, point.width); return; }
+              const target = hit(Math.max(0, Math.min(point.width - 0.001, point.x)), point.width)?.id;
+              if (origin && target && (ranged || origin !== target)) {
+                ranged = true;
+                range.set([origin, target]);
+                ws.showInspector(true);
+              }
+            }}
+            onDragEnd={() => { suppressClick = ranged; }}
+            onWheel={(dx, dy, size) => {
+              const delta = Math.abs(dx) >= Math.abs(dy) ? dx : dy;
+              if (delta) panFrames(delta, size.width);
+            }}
+            onZoom={(scale, point) => zoomFrames(scale, point.x, point.width)}
+            onKey={key => {
+              if (key === "Left" || key === "Right") {
+                choose(core.stepFrame(stepAnchor(), key === "Left" ? -1 : 1));
+                return true;
+              }
+              if (key === "Escape") { range.set(undefined); return true; }
+              if (key === " " || key === "Space") { spaceHeld.set(true); return true; }
+              if (key.toLowerCase() === "j") { jumpJank(-1); return true; }
+              if (key.toLowerCase() === "k") { jumpJank(1); return true; }
+            }}
+            onKeyUp={key => { if (key === " " || key === "Space") spaceHeld.set(false); }}
+            onBlur={() => spaceHeld.set(false)}
+          />
+          <Legend entries={frameLegend} />
+        </Card>
+      </View>
       <Bar>
         <Tabs items={pageTabs} selected={mode()} select={mode.set} />
         <Spacer />
-        <Tool label="Follow latest" active={!isFollowing()} disabled={isFollowing()} onClick={followLatest} />
-        <Tool label="Pan frames" active={panStrip()} onClick={() => panStrip.set(!panStrip())} />
-        <Tool label="−" onClick={() => pitch.update(value => Math.max(0.5, value / 1.25))} />
-        <Tool label="+" onClick={() => pitch.update(value => Math.min(32, value * 1.25))} />
+        <Tool label="Follow latest" variant="outline" active={!isFollowing()} disabled={isFollowing()} onClick={followLatest} />
+        <Tool label="Pan frames" variant="outline" active={panStrip()} onClick={() => panStrip.set(!panStrip())} />
+        <Tool label="−" variant="outline" onClick={() => pitch.update(value => Math.max(0.5, value / 1.25))} />
+        <Tool label="+" variant="outline" onClick={() => pitch.update(value => Math.min(32, value * 1.25))} />
       </Bar>
       <Divider />
       <If when={mode() === "capture"} else={
         <If when={frame()} else={<Empty title="Frame timeline" hint="Frames appear here once a target presents to Screen." />}>
           {id => (
-            <View repaintBoundary class="flex-col flex-1 min-h-0 p-3 gap-2">
-              <View repaintBoundary class="flex-row gap-1.5 items-center flex-wrap">
-                <Label size={13} weight={600}>Frame #{id()}</Label>
-                <Spacer />
-                <Badge
-                  label={capturedSpans() ? `Exact spans · Capture #${capturedSpans()}` : "Estimated from counters"}
-                  tone={capturedSpans() ? "accent" : "muted"}
-                  mono
+            <View repaintBoundary class="flex-col flex-1 min-h-0 p-2.5">
+              <Card class="flex-col flex-1 min-h-0 p-3 gap-2">
+                <View repaintBoundary class="flex-row gap-1.5 items-center flex-wrap">
+                  <Label size={13} weight={600}>Frame #{id()}</Label>
+                  <Spacer />
+                  <Badge
+                    label={capturedSpans() ? `Exact spans · Capture #${capturedSpans()}` : "Estimated from counters"}
+                    tone={capturedSpans() ? "accent" : "muted"}
+                    mono
+                  />
+                  <If when={omittedSpans()}><Label subtle size={11}>{omittedSpans()} spans omitted</Label></If>
+                  <If when={!capturedSpans() && ws.live() && !ws.capture()}>
+                    <Tool label="Record exact spans" variant="primary" onClick={() => { ws.setRecordDetail("detailed"); void ws.record(); }} />
+                  </If>
+                </View>
+                <View repaintBoundary class="flex-row gap-1.5 items-center">
+                  <Label mono subtle>
+                    {`${timelineView()[0].toFixed(2)} – ${timelineView()[1].toFixed(2)} ms${timelineFit() && timelineView()[1] > timelineView()[0]
+                      ? ` · ${(timelineFit() / (timelineView()[1] - timelineView()[0])).toFixed(1)}×`
+                      : ""}`}
+                  </Label>
+                  <Spacer />
+                  <Tool label="−" variant="outline" onClick={() => zoomTimeline(0.8)} />
+                  <Tool label="+" variant="outline" onClick={() => zoomTimeline(1.25)} />
+                  <Tool label="Fit" variant="outline" shortcut="0" onClick={() => timeline.set([0, 0])} />
+                </View>
+                <InteractiveCanvas
+                  label="Five-lane frame timeline"
+                  interactive
+                  tip={timelineTip()}
+                  cursor={timelineCursor()?.frac}
+                  cursorLabel={timelineCursor() ? `${timelineCursor()!.ms.toFixed(2)} ms` : undefined}
+                  onViewport={(start, end) => {
+                    const [prevStart, prevEnd] = timelineView();
+                    if (prevStart !== start || prevEnd !== end) timelineView.set([start, end]);
+                    if (timeline()[0] === timeline()[1]) {
+                      const span = end - start;
+                      if (timelineFit() !== span) timelineFit.set(span);
+                    }
+                  }}
+                  project={(w, h) => { frameRevision(); return core.projectFrameGantt(id(), w, h, ...timeline()); }}
+                  onHover={point => {
+                    const hitSpan = core.hitTestFrameGantt(id(), point.x, point.y, point.width, point.height, ...timeline());
+                    timelineTip.set(hitSpan ? `${hitSpan.name} · ${hitSpan.detail}` : "");
+                    if (point.x >= 92 && point.width > 96) {
+                      const [start, end] = timelineView();
+                      const ratio = Math.max(0, Math.min(1, (point.x - 92) / (point.width - 96)));
+                      timelineCursor.set({ frac: point.x / point.width, ms: start + ratio * Math.max(0, end - start) });
+                    } else {
+                      timelineCursor.set(undefined);
+                    }
+                  }}
+                  onLeave={() => { timelineTip.set(""); timelineCursor.set(undefined); }}
+                  onContext={(point, scenePoint) => {
+                    const selected = core.hitTestFrameGantt(id(), point.x, point.y, point.width, point.height, ...timeline());
+                    if (selected) ws.showMenu(frameActions(id(), selected), scenePoint);
+                  }}
+                  onPress={() => { timelineDragged = false; }}
+                  onClick={point => {
+                    if (timelineDragged) return;
+                    span.set(core.hitTestFrameGantt(id(), point.x, point.y, point.width, point.height, ...timeline()) ?? undefined);
+                    ws.setFrameTab("breakdown");
+                    ws.showInspector(true);
+                  }}
+                  onDrag={(point, dx) => { timelineDragged = true; moveTimeline(-dx / Math.max(1, point.width - 96)); }}
+                  onWheel={(dx, dy, size) => moveTimeline((dx || dy) / Math.max(1, size.width - 96))}
+                  onZoom={(scale, point) => zoomTimeline(scale, (point.x - 92) / Math.max(1, point.width - 96))}
+                  onKey={key => {
+                    switch (key.toLowerCase()) {
+                      case "w": zoomTimeline(1.25); return true;
+                      case "s": zoomTimeline(0.8); return true;
+                      case "a": moveTimeline(-0.15); return true;
+                      case "d": moveTimeline(0.15); return true;
+                      case "0": timeline.set([0, 0]); return true;
+                    }
+                  }}
+                  onReset={() => timeline.set([0, 0])}
                 />
-                <If when={omittedSpans()}><Label subtle size={11}>{omittedSpans()} spans omitted</Label></If>
-                <If when={!capturedSpans() && ws.live() && !ws.capture()}>
-                  <Tool label="Record exact spans" onClick={() => { ws.setRecordDetail("detailed"); void ws.run(ws.record); }} />
-                </If>
-              </View>
-              <View repaintBoundary class="flex-row gap-1 items-center">
-                <Label mono subtle>
-                  {`${timelineView()[0].toFixed(2)} – ${timelineView()[1].toFixed(2)} ms${timelineFit() && timelineView()[1] > timelineView()[0]
-                    ? ` · ${(timelineFit() / (timelineView()[1] - timelineView()[0])).toFixed(1)}×`
-                    : ""}`}
-                </Label>
-                <Spacer />
-                <Tool label="−" onClick={() => zoomTimeline(0.8)} />
-                <Tool label="+" onClick={() => zoomTimeline(1.25)} />
-                <Tool label="Fit" onClick={() => timeline.set([0, 0])} />
-              </View>
-              <InteractiveCanvas
-                label="Five-lane frame timeline"
-                interactive
-                tip={timelineTip()}
-                onViewport={(start, end) => {
-                  const [prevStart, prevEnd] = timelineView();
-                  if (prevStart !== start || prevEnd !== end) timelineView.set([start, end]);
-                  if (timeline()[0] === timeline()[1]) {
-                    const span = end - start;
-                    if (timelineFit() !== span) timelineFit.set(span);
-                  }
-                }}
-                project={(w, h) => { frameRevision(); return core.projectFrameGantt(id(), w, h, ...timeline()); }}
-                onHover={point => {
-                  const hitSpan = core.hitTestFrameGantt(id(), point.x, point.y, point.width, point.height, ...timeline());
-                  timelineTip.set(hitSpan ? `${hitSpan.name} · ${hitSpan.detail}` : "");
-                }}
-                onLeave={() => timelineTip.set("")}
-                onContext={(point, scenePoint) => {
-                  const selected = core.hitTestFrameGantt(id(), point.x, point.y, point.width, point.height, ...timeline());
-                  if (selected) ws.showMenu(frameActions(id(), selected), scenePoint);
-                }}
-                onPress={() => { timelineDragged = false; }}
-                onClick={point => {
-                  if (timelineDragged) return;
-                  span.set(core.hitTestFrameGantt(id(), point.x, point.y, point.width, point.height, ...timeline()) ?? undefined);
-                  ws.setFrameTab("breakdown");
-                  ws.showInspector(true);
-                }}
-                onDrag={(point, dx) => { timelineDragged = true; moveTimeline(-dx / Math.max(1, point.width - 96)); }}
-                onWheel={(dx, dy, size) => moveTimeline((dx || dy) / Math.max(1, size.width - 96))}
-                onZoom={(scale, point) => zoomTimeline(scale, (point.x - 92) / Math.max(1, point.width - 96))}
-                onKey={key => {
-                  switch (key.toLowerCase()) {
-                    case "w": zoomTimeline(1.25); return true;
-                    case "s": zoomTimeline(0.8); return true;
-                    case "a": moveTimeline(-0.15); return true;
-                    case "d": moveTimeline(0.15); return true;
-                    case "0": timeline.set([0, 0]); return true;
-                  }
-                }}
-                onReset={() => timeline.set([0, 0])}
-              />
+              </Card>
             </View>
           )}
         </If>

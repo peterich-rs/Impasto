@@ -1,11 +1,11 @@
-import { computed, signal, View } from "impasto";
+import { colorScheme, computed, signal, View } from "impasto";
 import * as core from "@app/devtools-core";
 import { PageLayout } from "../shell/PageLayout";
-import { Badge, Bar, Divider, Empty, KeyValues, Label, MetricCard, Pane, Section, Tabs, Tool, bytes, ms } from "../components/ui";
+import { Badge, Bar, Card, Divider, Empty, KeyValues, Label, MetricCard, Pane, ProportionBar, Section, Spacer, StatusPill, Tabs, TileMatrix, Tool, bytes, ms } from "../components/ui";
 import { Tracks, type Track } from "../charts/Tracks";
 import { useWorkspace } from "../state/workspace";
 import { Icon } from "../components/Icons";
-import type { Tone } from "../theme/tokens";
+import { canvasPalette, type Tone } from "../theme/tokens";
 
 const tracks: readonly Track[] = [
   { label: "Frame bottleneck", legend: [["Bottleneck", 84], ["Budget", 81]], unit: "ms" },
@@ -14,12 +14,24 @@ const tracks: readonly Track[] = [
   { label: "Network", legend: [["Active requests", 22], ["Latency (s)", 23]], unit: "" },
 ];
 const windows = ["10", "30", "60"].map(id => ({ id, label: `${id}s` }));
+const auditFilters = [
+  { id: "all", label: "All" },
+  { id: "critical", label: "Critical" },
+  { id: "warning", label: "Warnings" },
+] as const;
 
 export function OverviewPage() {
   const ws = useWorkspace();
   const [window, setWindow] = ws.preference("overview.window", "30");
+  const auditFilter = signal<"all" | "critical" | "warning">("all");
   const selected = signal("");
   const audits = computed(() => { ws.audit(); return core.getLiveAudits(); });
+  const visibleAudits = computed(() => {
+    const f = auditFilter();
+    const all = audits();
+    if (f === "all") return all;
+    return all.filter(item => item.severity === f);
+  });
   const finding = () => audits().find(item => item.id === selected());
   const evidence = computed(() => {
     const issue = finding();
@@ -53,20 +65,50 @@ export function OverviewPage() {
     return `${budget}E2E ${ms(sample.p95E2eMs)}${over}`;
   });
   const metrics = [
-    { title: "Hitch", value: ws.hitchLabel, note: hitchNote,
-      tone: (): Tone => ws.hitchTone() ?? "default" },
-    { title: "Frame P95", value: computed(() => stats()?.count ? ms(stats()?.p95Ms) : "—"),
+    {
+      title: "Hitch",
+      value: ws.hitchLabel,
+      note: hitchNote,
+      tone: (): Tone => ws.hitchTone() ?? "default",
+      act: () => ws.nav.go({ kind: "frame", frameId: core.worstFrame() ?? ws.latestFrame(), tab: "breakdown" }),
+    },
+    {
+      title: "Frame P95",
+      value: computed(() => stats()?.count ? ms(stats()?.p95Ms) : "—"),
       note: frameNote,
-      tone: (): Tone => (stats()?.jankCount ?? 0) > 0 ? "warn" : "default" },
-    { title: "Compositor only", value: computed(() => stats()?.count ? `${stats()!.compositorPct.toFixed(0)}%` : "—"),
-      note: () => "Fast-path frames" },
-    { title: "JS heap", value: computed(() => ws.jsHeapBytes() ? bytes(ws.jsHeapBytes()) : "—"),
-      note: () => "Memory used" },
-    { title: "Network", value: computed(() => String(ws.networkCount())),
-      note: computed(() => `${ws.activeNetCount()} active`) },
-    { title: "Issues", value: computed(() => String(ws.errorCount() + audits().length)),
+      tone: (): Tone => (stats()?.jankCount ?? 0) > 0 ? "warn" : "default",
+      act: () => ws.nav.go({ kind: "frame", frameId: core.worstFrame() ?? ws.latestFrame(), tab: "breakdown" }),
+    },
+    {
+      title: "Compositor only",
+      value: computed(() => stats()?.count ? `${stats()!.compositorPct.toFixed(0)}%` : "—"),
+      note: () => "Fast-path frames",
+      act: () => ws.nav.go({ kind: "frame" }),
+    },
+    {
+      title: "JS heap",
+      value: computed(() => ws.jsHeapBytes() ? bytes(ws.jsHeapBytes()) : "—"),
+      note: () => "Memory used",
+      act: () => ws.nav.go({ kind: "js", subTab: "memory" }),
+    },
+    {
+      title: "Network",
+      value: computed(() => String(ws.networkCount())),
+      note: computed(() => `${ws.activeNetCount()} active`),
+      act: () => ws.nav.go({ kind: "network" }),
+    },
+    {
+      title: "Issues",
+      value: computed(() => String(ws.errorCount() + audits().length)),
       note: computed(() => `${audits().length} active audits`),
-      tone: (): Tone => ws.errorCount() + audits().length > 0 ? "warn" : "default" },
+      tone: (): Tone => ws.errorCount() + audits().length > 0 ? "warn" : "ok",
+      act: () => {
+        const firstAudit = audits()[0];
+        if (firstAudit) inspect(firstAudit);
+        else if (ws.errorCount() > 0) ws.nav.go({ kind: "console", errorSeq: ws.latestErrorSeq() });
+        else ws.nav.go({ kind: "console" });
+      },
+    },
   ];
   const frameEnd = computed(() => { ws.frame(); ws.generation(); return core.overviewWindowEnd(0); });
   const heapEnd = computed(() => { ws.runtime(); ws.generation(); return core.overviewWindowEnd(2); });
@@ -92,88 +134,258 @@ export function OverviewPage() {
       ["Thread topology", target.topology ?? "—"],
     ].map(([name, value]) => ({ name, value, depth: 0 }));
   });
-  return <PageLayout title="Overview" actions={<Tabs items={windows} selected={window()} select={setWindow} />}
-    inspectorTitle={finding() ? "Audit evidence" : "Session"}
-    inspector={() => <Pane>
-      <If when={finding()} else={<>
-        <Section title="Target environment"><KeyValues fields={environment()} empty="Select a target to inspect its environment" /></Section>
-        <If when={ws.capabilities().length > 0}>
-          <Divider />
-          <Section title="Agent capabilities">
-            <View class="flex-row flex-wrap gap-1.5">
-              <Each of={ws.capabilities()}>{value => <Badge label={value().replace(/_/g, " ")} mono />}</Each>
-            </View>
-          </Section>
+
+  const pipelineSegments = computed(() => {
+    const sample = stats();
+    const pal = canvasPalette(colorScheme());
+    if (!sample?.count) return [];
+    const budget = Math.max(0.1, sample.budgetMs || 16.67);
+    const mean = Math.max(0, sample.meanMs);
+    const tail = Math.max(0, sample.p95Ms - mean);
+    const headroom = Math.max(0, budget - Math.max(mean, sample.p95Ms));
+    return [
+      { label: "Mean", value: mean, formatted: ms(mean), color: pal.accent },
+      { label: "P95 tail", value: tail, formatted: ms(tail), color: sample.jankCount > 0 ? pal.warn : pal.buckets[1] },
+      { label: "Headroom", value: headroom, formatted: ms(headroom), color: pal.ok },
+    ];
+  });
+
+  const budgetMatrixBuckets = computed(() => {
+    const sample = stats();
+    const pal = canvasPalette(colorScheme());
+    if (!sample?.count) return [];
+    const onTime = Math.max(0, sample.count - sample.jankCount - sample.droppedFrames);
+    return [
+      { label: "On budget", value: onTime, formatted: String(onTime), color: pal.ok },
+      { label: "UI jank", value: sample.uiJankCount, formatted: String(sample.uiJankCount), color: pal.buckets[0] },
+      { label: "Raster jank", value: sample.rasterJankCount, formatted: String(sample.rasterJankCount), color: pal.buckets[4] },
+      { label: "GPU jank", value: sample.gpuJankCount, formatted: String(sample.gpuJankCount), color: pal.buckets[1] },
+      { label: "Dropped", value: sample.droppedFrames, formatted: String(sample.droppedFrames), color: pal.danger },
+    ];
+  });
+
+  return (
+    <PageLayout
+      title="Overview"
+      subtitle={session() ? `${session()!.appName} · ${session()!.platform}` : "Session telemetry"}
+      status={
+        <If when={session()}>
+          <StatusPill
+            label={ws.live() ? (ws.paused() ? "Paused" : "Completed & streaming") : "Session loaded"}
+            tone={ws.live() ? (ws.paused() ? "warn" : "ok") : "accent"}
+            icon="check"
+          />
         </If>
-      </>}>{issue => <Section title={issue().title}>
-        <Label mono tone="warn">{issue().metric}</Label>
-        <Label lines={5} subtle>{issue().summary}</Label>
-        <Each of={evidence()} key={row => row.id}>{row =>
-          <View class="flex-col gap-0.5 py-1.5">
-            <Label lines={2}>{row().name}</Label>
-            <Label mono subtle>{row().detail}</Label>
-          </View>
-        }</Each>
-        <Tool label="Inspect evidence" icon="chevron" onClick={() => inspect(issue())} />
-      </Section>}</If>
-    </Pane>}>
-    <Pane>
-      <If when={session()} else={<Empty title="Waiting for a target"
-        hint="Launch an Impasto app with DevTools enabled, or open a recording to inspect a previous session."
-        action={<View class="flex-row flex-wrap gap-2 justify-center">
-          <Each of={ws.sessions()} key={target => target.id}>{target =>
-            <Tool label={`Attach: ${target().name}`} icon="target" onClick={() => void ws.attach(target().id)} />
-          }</Each>
-          <Tool label="Open recording" icon="open" onClick={() => { void ws.openArtifact(); }} />
-        </View>} />}>
-        <View repaintBoundary class="flex-row flex-wrap gap-2 p-2.5 bg-background">
-          <Each of={metrics}>{metric =>
-            <View class="flex-1 min-w-[130px]">
-              <MetricCard
-                title={metric().title}
-                value={metric().value()}
-                note={metric().note()}
-                tone={metric().tone?.() ?? "default"}
-              />
-            </View>
-          }</Each>
-        </View>
-        <Divider />
-      </If>
-      <Section title="Activity" detail={`Last ${window()} seconds`}>
-        <Tracks tracks={tracks} overview reset={`${ws.generation()}|${window()}`} onRange={ws.framesInTime} projectTrack={(index, w, h, range) => {
-          ws.generation();
-          if (index < 2) ws.frame();
-          else if (index === 2) ws.runtime();
-          else ws.networkRecords();
-          return core.projectOverviewTrack(index, w, h, range?.[0] ?? end() - Number(window()) * 1000, range?.[1] ?? end()) ?? undefined;
-        }} onClick={(time, index) => {
-          if (index <= 1) {
-            const frameId = core.frameNearTime(time);
-            if (frameId) ws.nav.go({ kind: "frame", frameId });
-          } else if (index === 2) ws.nav.go({ kind: "js", subTab: "memory" });
-          else ws.nav.go({ kind: "network" });
-        }} />
-      </Section>
-      <Divider />
-      <Section title="Live audits" detail={String(audits().length)}>
-        <If when={audits().length} else={<Label subtle>{session() ? "No issues in the retained telemetry" : "Audits appear as telemetry arrives"}</Label>}>
-          <Each of={audits()} key={issue => issue.id}>{issue =>
-            <View class="rounded bg-secondary" classList={{ "bg-primary/15": selected() === issue().id }}>
-              <Bar>
-                <Icon name="warning" tone={issue().severity === "critical" ? "danger" : issue().severity === "warning" ? "warn" : "accent"} />
-                <View class="flex-col flex-1 min-w-0">
-                  <Label weight={600}>{issue().title}</Label>
-                  <Label subtle>{issue().summary}</Label>
+      }
+      actions={<Tabs items={windows} selected={window()} select={setWindow} />}
+      inspectorTitle={finding() ? "Audit evidence" : "Session"}
+      inspector={() => (
+        <Pane>
+          <If when={finding()} else={<>
+            <Section title="Target environment"><KeyValues fields={environment()} empty="Select a target to inspect its environment" /></Section>
+            <If when={ws.capabilities().length > 0}>
+              <Divider />
+              <Section title="Agent capabilities">
+                <View class="flex-row flex-wrap gap-1.5">
+                  <Each of={ws.capabilities()}>{value => <Badge label={value().replace(/_/g, " ")} mono />}</Each>
                 </View>
-                <Label mono size={11} subtle>{issue().metric}</Label>
-                <Tool label="Evidence" onClick={() => { selected.set(issue().id); ws.showInspector(true); }} />
-                <Tool label="Inspect" icon="chevron" onClick={() => inspect(issue())} />
-              </Bar>
+              </Section>
+            </If>
+          </>}>
+            {issue => (
+              <Section title={issue().title}>
+                <Label mono tone="warn">{issue().metric}</Label>
+                <Label lines={5} subtle>{issue().summary}</Label>
+                <Each of={evidence()} key={row => row.id}>{row => (
+                  <View class="flex-col gap-0.5 py-1.5">
+                    <Label lines={2}>{row().name}</Label>
+                    <Label mono subtle>{row().detail}</Label>
+                  </View>
+                )}</Each>
+                <Tool label="Inspect evidence" variant="primary" icon="chevron" onClick={() => inspect(issue())} />
+              </Section>
+            )}
+          </If>
+        </Pane>
+      )}
+    >
+      <Pane>
+        <If when={session()} else={
+          <View class="flex-col gap-3 p-3.5">
+            <Card class="p-5 gap-3 flex-col">
+              <View class="flex-row items-center gap-2">
+                <StatusPill label={ws.sessions().length > 0 ? `${ws.sessions().length} target(s) discovered` : "Scanning local & USB targets"} tone={ws.sessions().length > 0 ? "ok" : "accent"} dot />
+              </View>
+              <View class="flex-col gap-1">
+                <Label size={16} weight={600}>Connect to an Impasto app</Label>
+                <Label subtle lines={3}>Launch an Impasto app with DevTools enabled, or open a saved session archive (.impasto-session, .zip, .pftrace) to inspect offline.</Label>
+              </View>
+              <If when={ws.sessions().length > 0}>
+                <View class="flex-col gap-1.5 pt-1">
+                  <Each of={ws.sessions()} key={target => target.id}>{target => (
+                    <View class="flex-row items-center gap-2.5 p-2.5 rounded-lg border border-border bg-secondary/60">
+                      <Icon name="target" tone="accent" />
+                      <View class="flex-col flex-1 min-w-0">
+                        <Label weight={600}>{target().name}</Label>
+                        <Label mono size={10} subtle>{target().platform} · {target().pid == null ? target().id : `PID ${target().pid}`}</Label>
+                      </View>
+                      <If when={target().hasSourceMap}><Badge label="Symbols" mono /></If>
+                      <Tool label="Attach" variant="primary" icon="arrowRight" onClick={() => void ws.attach(target().id)} />
+                    </View>
+                  )}</Each>
+                </View>
+              </If>
+              <View class="flex-row items-center gap-2 pt-1 flex-wrap">
+                <Tool label="Open recording" variant={ws.sessions().length > 0 ? "outline" : "primary"} icon="open" onClick={() => void ws.openArtifact()} />
+                <Tool label="Command palette" variant="outline" icon="search" shortcut="⌘K" onClick={() => ws.setCommand(true)} />
+              </View>
+            </Card>
+            <Card class="p-4 gap-2 flex-col">
+              <Label size={13} weight={600}>Quick tips</Label>
+              <Label size={11} subtle lines={2}>• Run `impasto run` or set `IMPASTO_DEVTOOLS=1` when launching a local host to appear here automatically.</Label>
+              <Label size={11} subtle lines={2}>• Drag across any timeline track to compare a range of frames, or press ⌘K to jump anywhere.</Label>
+            </Card>
+          </View>
+        }>
+          <View class="flex-col gap-3 p-3">
+            <View repaintBoundary class="flex-row flex-wrap gap-2">
+              <Each of={metrics}>{metric => (
+                <View class="flex-1 min-w-[136px]">
+                  <MetricCard
+                    title={metric().title}
+                    value={metric().value()}
+                    note={metric().note()}
+                    tone={metric().tone?.() ?? "default"}
+                    onClick={metric().act}
+                  />
+                </View>
+              )}</Each>
             </View>
-          }</Each>
+            <Card class="p-3.5 gap-2 flex-col">
+              <View class="flex-row items-center justify-between gap-2">
+                <View class="flex-row items-center gap-2">
+                  <Label size={13} weight={600}>Activity</Label>
+                  <Badge label={`Last ${window()}s`} mono />
+                </View>
+                <Label size={11} subtle>Drag to select frame range · Click to inspect</Label>
+              </View>
+              <Tracks
+                tracks={tracks}
+                overview
+                reset={`${ws.generation()}|${window()}`}
+                onRange={ws.framesInTime}
+                projectTrack={(index, w, h, range) => {
+                  ws.generation();
+                  if (index < 2) ws.frame();
+                  else if (index === 2) ws.runtime();
+                  else ws.networkRecords();
+                  return core.projectOverviewTrack(index, w, h, range?.[0] ?? end() - Number(window()) * 1000, range?.[1] ?? end()) ?? undefined;
+                }}
+                onClick={(time, index) => {
+                  if (index <= 1) {
+                    const frameId = core.frameNearTime(time);
+                    if (frameId) ws.nav.go({ kind: "frame", frameId });
+                  } else if (index === 2) ws.nav.go({ kind: "js", subTab: "memory" });
+                  else ws.nav.go({ kind: "network" });
+                }}
+              />
+            </Card>
+            <View class="flex-row gap-3 items-start flex-wrap">
+              <Card class="flex-1 min-w-[340px] p-3.5 gap-2.5 flex-col">
+                <View class="flex-row items-center justify-between gap-2 flex-wrap">
+                  <View class="flex-row items-center gap-2">
+                    <Label size={13} weight={600}>Live audits</Label>
+                    <Badge label={String(audits().length)} tone={audits().length > 0 ? "warn" : "ok"} mono />
+                  </View>
+                  <Tabs items={auditFilters} selected={auditFilter()} select={auditFilter.set} />
+                </View>
+                <Divider />
+                <If when={visibleAudits().length > 0} else={
+                  <View class="flex-col gap-2 py-2 items-start">
+                    <StatusPill
+                      label={audits().length === 0 ? "All checks passing" : "No audits match this severity"}
+                      tone={audits().length === 0 ? "ok" : "muted"}
+                      icon={audits().length === 0 ? "check" : "filter"}
+                    />
+                    <Label subtle size={11}>
+                      {audits().length === 0
+                        ? "No frame hitches, layout overflows, or failing requests detected in the active window."
+                        : "Switch back to All to view other retained findings."}
+                    </Label>
+                  </View>
+                }>
+                  <View class="flex-col gap-1.5">
+                    <Each of={visibleAudits()} key={issue => issue.id}>{issue => (
+                      <View
+                        class="rounded-lg border border-border bg-secondary/50 p-2.5 flex-row items-center gap-2.5"
+                        classList={{ "bg-primary/15 border-primary/35": selected() === issue().id }}
+                      >
+                        <Icon name="warning" tone={issue().severity === "critical" ? "danger" : issue().severity === "warning" ? "warn" : "accent"} />
+                        <View class="flex-col flex-1 min-w-0 gap-0.5">
+                          <Label weight={600}>{issue().title}</Label>
+                          <Label size={11} subtle lines={2}>{issue().summary}</Label>
+                        </View>
+                        <Label mono size={11} tone={issue().severity === "critical" ? "danger" : "warn"}>{issue().metric}</Label>
+                        <Tool label="Evidence" variant="outline" onClick={() => { selected.set(issue().id); ws.showInspector(true); }} />
+                        <Tool label="Inspect" variant="primary" icon="chevron" onClick={() => inspect(issue())} />
+                      </View>
+                    )}</Each>
+                  </View>
+                </If>
+              </Card>
+              <View class="flex-col gap-3 flex-1 min-w-[300px]">
+                <If when={stats()?.count ? stats() : undefined}>
+                  {sample => (
+                    <View class="flex-col gap-3">
+                      <Card class="p-3.5 gap-3 flex-col">
+                        <View class="flex-row items-center justify-between">
+                          <Label size={13} weight={600}>Frame pipeline</Label>
+                          <Label size={11} mono subtle>Budget {ms(sample().budgetMs)}</Label>
+                        </View>
+                        <View class="flex-row gap-3">
+                          <View class="flex-col flex-1 gap-0.5">
+                            <Label size={10} subtle>Mean</Label>
+                            <Label size={14} weight={600} mono>{ms(sample().meanMs)}</Label>
+                          </View>
+                          <View class="flex-col flex-1 gap-0.5">
+                            <Label size={10} subtle>P95</Label>
+                            <Label size={14} weight={600} mono tone={sample().jankCount > 0 ? "warn" : "default"}>{ms(sample().p95Ms)}</Label>
+                          </View>
+                          <View class="flex-col flex-1 gap-0.5">
+                            <Label size={10} subtle>On-time</Label>
+                            <Label size={14} weight={600} mono tone="ok">{`${sample().onTimePct.toFixed(1).replace(/\.0$/, "")}%`}</Label>
+                          </View>
+                          <View class="flex-col flex-1 gap-0.5">
+                            <Label size={10} subtle>Dropped</Label>
+                            <Label size={14} weight={600} mono tone={sample().droppedFrames > 0 ? "danger" : "default"}>{String(sample().droppedFrames)}</Label>
+                          </View>
+                        </View>
+                        <ProportionBar segments={pipelineSegments()} />
+                      </Card>
+                      <TileMatrix
+                        title="Frame budget health"
+                        summary={`${sample().count} frames`}
+                        buckets={budgetMatrixBuckets()}
+                        capacity={sample().count}
+                        thresholdFraction={0.85}
+                        footerHint={sample().jankCount > 0 ? `${sample().jankCount} frame(s) exceeded ${ms(sample().budgetMs)} budget` : "All sampled frames met target cadence"}
+                        action={
+                          <Tool
+                            label={sample().jankCount > 0 ? "Inspect worst frame" : "Open Frames"}
+                            variant="outline"
+                            icon="arrowRight"
+                            onClick={() => ws.nav.go({ kind: "frame", frameId: core.worstFrame() ?? ws.latestFrame(), tab: "breakdown" })}
+                          />
+                        }
+                      />
+                    </View>
+                  )}
+                </If>
+              </View>
+            </View>
+          </View>
         </If>
-      </Section>
-    </Pane>
-  </PageLayout>;
+      </Pane>
+    </PageLayout>
+  );
 }

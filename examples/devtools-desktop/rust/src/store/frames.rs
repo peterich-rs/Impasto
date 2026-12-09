@@ -107,6 +107,12 @@ impl Frames {
         self.update(true, entries);
     }
 
+    pub(crate) fn merge_older(&mut self, mut older: Self) {
+        let newer: Vec<FrameRecord> = std::mem::take(&mut self.entries).into();
+        older.update(false, newer);
+        *self = older;
+    }
+
     pub(crate) fn start_index_since(&self, cutoff: f64) -> Option<usize> {
         if !self.monotonic_at {
             return None;

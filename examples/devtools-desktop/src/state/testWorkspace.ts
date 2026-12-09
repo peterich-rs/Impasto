@@ -2,7 +2,7 @@ import { signal } from "impasto";
 import * as core from "@app/devtools-core";
 
 import type { NavigationIntent, Page } from "./navigation";
-import type { MenuAction, WorkspaceState } from "./workspace";
+import type { MenuAction, ToastMessage, WorkspaceState } from "./workspace";
 
 const emptyStats: core.FrameStats = {
   count: 0,
@@ -43,6 +43,12 @@ export function createMockWorkspace(overrides: Partial<WorkspaceState> = {}): Wo
   const recordDetail = signal<"stages" | "detailed">("stages");
   const artifact = signal<core.ArtifactSummary | undefined>(undefined);
   const notice = signal("");
+  const toast = signal<ToastMessage | undefined>(undefined);
+  const canUndo = signal(false);
+  const lastUndoLabel = signal("");
+  const attachingTarget = signal<string | undefined>(undefined);
+  const capturePending = signal<"starting" | "stopping" | undefined>(undefined);
+  const recordingSeconds = signal(0);
   const busy = signal(false);
   const page = signal<Page>("overview");
   const intent = signal<NavigationIntent>({ kind: "frame" });
@@ -103,12 +109,33 @@ export function createMockWorkspace(overrides: Partial<WorkspaceState> = {}): Wo
     hudRttMs: signal<number | undefined>(undefined),
     flushHud: () => {},
     notice,
-    setNotice: next => notice.set(next),
+    setNotice: (next, options) => {
+      notice.set(next);
+      toast.set(next ? { id: 1, text: next, ...options } : undefined);
+    },
+    toast,
+    dismissToast: () => {
+      notice.set("");
+      toast.set(undefined);
+    },
+    canUndo,
+    lastUndoLabel,
+    pushUndo: () => {},
+    undoLast: async () => {},
+    clearScope: (_scope, _label, onCleared) => {
+      onCleared?.();
+    },
+    disconnectTarget: async () => {},
+    attachingTarget,
+    capturePending,
+    recordingSeconds,
     page,
     intent,
     consoleIntent,
     nav: {
       position: signal({ index: 0, total: 1 }),
+      current: signal<NavigationIntent>({ kind: "overview" }),
+      previous: signal<NavigationIntent | undefined>(undefined),
       go: () => {},
       step: () => {},
     },
@@ -130,6 +157,7 @@ export function createMockWorkspace(overrides: Partial<WorkspaceState> = {}): Wo
     updateOverlay: async () => {},
     sampling,
     setSampling: next => sampling.set(next),
+    setProfile: async () => {},
     recordDetail,
     setRecordDetail: next => recordDetail.set(next),
     record: async () => {},

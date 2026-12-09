@@ -492,6 +492,10 @@ impl Desktop {
         self.client.clear(scope)
     }
 
+    pub async fn undo_clear(&self) -> Result<String, DesktopError> {
+        self.client.undo_clear().await
+    }
+
     pub async fn set_active_channels(&self, channels: Vec<String>) -> Result<(), DesktopError> {
         let mut active = client::DEFAULT_CHANNELS.to_vec();
         for name in channels {
