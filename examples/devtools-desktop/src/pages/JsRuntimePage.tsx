@@ -1,14 +1,15 @@
-import { computed, signal, effect, untracked, View } from "impasto";
+import { colorScheme, computed, signal, effect, untracked, View } from "impasto";
 import * as core from "@app/devtools-core";
 import { InteractiveCanvas, type PlotSize } from "../charts/InteractiveCanvas";
 import { zoomWindow, panWindow, type TimeWindow } from "../charts/viewport";
 import { Legend } from "../charts/Tracks";
-import { Bar, Divider, Empty, KeyValues, Label, Pane, Search, Section, Spacer, Tabs, Tool, bytes } from "../components/ui";
+import { Bar, Card, Divider, Empty, KeyValues, Label, Pane, Search, Section, Spacer, Tabs, TileMatrix, Tool, bytes } from "../components/ui";
 import { TableRow, SliceTable, useAsyncSlice } from "../components/SliceTable";
 import { SourceLink } from "../components/SourceLink";
 import { ConsoleDrawer } from "../shell/ConsoleDrawer";
 import { PageLayout } from "../shell/PageLayout";
 import { useWorkspace } from "../state/workspace";
+import { canvasPalette } from "../theme/tokens";
 
 const tabs = [{ id: "flamegraph", label: "CPU profile" }, { id: "memory", label: "Memory & GC" },
   { id: "resources", label: "Timers & promises" }, { id: "console", label: "Console & errors" }];
@@ -91,9 +92,17 @@ export function JsRuntimePage() {
   });
 
   async function sampling(next: boolean, period = interval()) {
-    await core.setJsSampler(next, period, 32, 160);
+    const prevSampling = ws.sampling();
+    const prevInterval = interval();
     ws.setSampling(next);
     interval.set(period);
+    try {
+      await core.setJsSampler(next, period, 32, 160);
+    } catch (error) {
+      ws.setSampling(prevSampling);
+      interval.set(prevInterval);
+      ws.setNotice(String(error), { tone: "danger" });
+    }
   }
 
   const hitAt = (point: PlotSize & { x: number; y: number }) =>
@@ -144,15 +153,46 @@ export function JsRuntimePage() {
   ws.bindCopy("js", () => hit()?.path.join("\n") || hit()?.name);
   const heapDetail = computed(() => { ws.runtime(); return core.jsMemoryDetail(); });
   const currentMemory = (name: string) => Number(heapDetail().find(field => field.name === name)?.value) || 0;
+  const heapMatrixBuckets = computed(() => {
+    ws.runtime();
+    const pal = canvasPalette(colorScheme());
+    const latest = core.heapSample(heapHover() ?? null);
+    return heap.map(([label, colorIdx], idx) => {
+      const value = latest[idx] ?? 0;
+      return {
+        label,
+        value,
+        formatted: bytes(value),
+        color: pal.buckets[colorIdx] ?? pal.accent,
+      };
+    });
+  });
+  const heapTotalUsed = computed(() => {
+    const sum = heapMatrixBuckets().reduce((acc, item) => acc + item.value, 0);
+    return sum || currentMemory("memory used size");
+  });
+  const heapCapacity = computed(() => Math.max(heapTotalUsed(), currentMemory("malloc size"), 1024));
   return <PageLayout title="JS Runtime" inspectorTitle="Runtime inspector"
     actions={<>
-      <Tool label={ws.sampling() ? "Stop sampling" : "Start sampling"} active={ws.sampling()} disabled={!ws.live()} onClick={() => void ws.run(() => sampling(!ws.sampling()))} />
-      <Tool label={`${interval()} µs`} disabled={!ws.live()} onClick={() => {
-        const next = interval() === 500 ? 1000 : interval() === 1000 ? 2000 : 500;
-        if (ws.sampling()) void ws.run(() => sampling(true, next)); else interval.set(next);
-      }} />
-      <Tool label="Run GC" disabled={!ws.live()} onClick={() => void ws.run(async () => { gc.set(await core.runJsGc()); ws.showInspector(true); })} />
-      <Tool label={ws.symbolsLoaded() ? "Symbols loaded" : "Load symbols"} icon="open" onClick={() => void ws.openArtifact()} />
+      <Tool
+        label={ws.sampling() ? "Stop sampling" : "Start sampling"}
+        variant={ws.sampling() ? "outline" : "primary"}
+        icon={ws.sampling() ? "stop" : "play"}
+        active={ws.sampling()}
+        disabled={!ws.live()}
+        onClick={() => void sampling(!ws.sampling())}
+      />
+      <Tool
+        label={`${interval()} µs`}
+        variant="outline"
+        disabled={!ws.live()}
+        onClick={() => {
+          const next = interval() === 500 ? 1000 : interval() === 1000 ? 2000 : 500;
+          if (ws.sampling()) void sampling(true, next); else interval.set(next);
+        }}
+      />
+      <Tool label="Run GC" variant="outline" disabled={!ws.live()} onClick={() => void ws.run(async () => { gc.set(await core.runJsGc()); ws.showInspector(true); })} />
+      <Tool label={ws.symbolsLoaded() ? "Symbols loaded" : "Load symbols"} variant="outline" icon="open" onClick={() => void ws.openArtifact()} />
     </>}
     inspector={() => <Pane>
       <If when={hit()}>{selected => <><Section title="Selected function">
@@ -165,54 +205,83 @@ export function JsRuntimePage() {
       </Section><Divider /></>}</If>
       <Section title="Heap detail"><KeyValues fields={heapDetail()} empty="Waiting for runtime samples" /></Section>
     </Pane>}>
-    <Section title="Heap usage" detail={`${bytes(currentMemory("memory used size"))} used · ${bytes(currentMemory("malloc size"))} allocated`}>
-      <InteractiveCanvas label="Heap allocation categories" height={128}
-        interactive tip={heapTip()} onViewport={(start, end) => heapBounds.set([start, end])}
-        project={(width, height) => { ws.runtime(); return core.projectJsMemoryChart(width, height, ...(heapWindow() ?? [0, 0] as TimeWindow)); }}
-        onZoom={(scale, point) => { if (heapBounds()[1] > heapBounds()[0]) heapWindow.set(zoomWindow(heapBounds(), scale, point.x / point.width, 10, 600_000)); }}
-        onWheel={(dx, dy, size) => { if (Math.abs(dx) > Math.abs(dy)) heapWindow.set(panWindow(heapBounds(), dx / size.width)); }}
-        onHover={point => {
-          const [start, end] = heapBounds();
-          if (end <= start) return;
-          const time = start + (end - start) * point.x / point.width;
-          heapHover.set(time);
-          const amounts = core.heapSample(time);
-          const total = amounts.reduce((sum, value) => sum + value, 0);
-          heapTip.set(amounts.map((value, index) => heap[index] ? `${heap[index][0]} ${bytes(value)} (${(100 * value / Math.max(1, total)).toFixed(1)}%)` : "").filter(Boolean).join("\n"));
-        }}
-        onLeave={() => { heapHover.set(undefined); heapTip.set(""); }} onReset={() => heapWindow.set(undefined)} />
-      <Legend entries={heap} />
-    </Section>
-    <Divider />
+    <View class="p-2.5 pb-1.5 shrink-0">
+      <Card class="p-3 gap-2 flex-col">
+        <View class="flex-row items-center justify-between">
+          <Label size={13} weight={600}>Heap usage</Label>
+          <Label size={11} mono subtle>{`${bytes(currentMemory("memory used size"))} used · ${bytes(currentMemory("malloc size"))} allocated`}</Label>
+        </View>
+        <InteractiveCanvas label="Heap allocation categories" height={124}
+          interactive tip={heapTip()} onViewport={(start, end) => heapBounds.set([start, end])}
+          project={(width, height) => { ws.runtime(); return core.projectJsMemoryChart(width, height, ...(heapWindow() ?? [0, 0] as TimeWindow)); }}
+          onZoom={(scale, point) => { if (heapBounds()[1] > heapBounds()[0]) heapWindow.set(zoomWindow(heapBounds(), scale, point.x / point.width, 10, 600_000)); }}
+          onWheel={(dx, dy, size) => { if (Math.abs(dx) > Math.abs(dy)) heapWindow.set(panWindow(heapBounds(), dx / size.width)); }}
+          onHover={point => {
+            const [start, end] = heapBounds();
+            if (end <= start) return;
+            const time = start + (end - start) * point.x / point.width;
+            heapHover.set(time);
+            const amounts = core.heapSample(time);
+            const total = amounts.reduce((sum, value) => sum + value, 0);
+            heapTip.set(amounts.map((value, index) => heap[index] ? `${heap[index][0]} ${bytes(value)} (${(100 * value / Math.max(1, total)).toFixed(1)}%)` : "").filter(Boolean).join("\n"));
+          }}
+          onLeave={() => { heapHover.set(undefined); heapTip.set(""); }} onReset={() => heapWindow.set(undefined)} />
+        <Legend entries={heap} />
+      </Card>
+    </View>
     <Bar><Tabs items={tabs} selected={tab()} select={tab.set} /></Bar>
     <Divider />
     <If when={tab() === "flamegraph"} else={
       <If when={tab() === "console"} else={
         <If when={tab() === "resources"} else={<Pane>
-          <Section title="Heap snapshot comparison">
-            <Bar><Tool label="Capture A" onClick={() => void ws.run(() => captureMemory(memoryA.set))} />
-              <Tool label="Capture B" onClick={() => void ws.run(() => captureMemory(memoryB.set))} /></Bar>
-            <If when={memoryA().length || memoryB().length} else={<Label subtle>Capture two samples to compare the seven heap categories.</Label>}>
-              <Each of={heap}>{(item, index) => <View class="flex-row justify-between gap-2">
-                <Label>{item()[0]}</Label><Label mono>{memoryA().length ? bytes(memoryA()[index()]) : "—"}</Label>
-                <Label mono>{memoryB().length ? bytes(memoryB()[index()]) : "—"}</Label>
-                <Label mono>{memoryA().length && memoryB().length ? `${memoryB()[index()] - memoryA()[index()] >= 0 ? "+" : "−"}${bytes(Math.abs(memoryB()[index()] - memoryA()[index()]))}` : "—"}</Label>
+          <View class="flex-col gap-3 p-3">
+            <If when={heapTotalUsed() > 0}>
+              <TileMatrix
+                title="Heap allocation"
+                summary={`${bytes(heapTotalUsed())} of ${bytes(heapCapacity())}`}
+                buckets={heapMatrixBuckets()}
+                capacity={heapCapacity()}
+                thresholdFraction={0.8}
+                footerHint={`GC pressure threshold at ${bytes(heapCapacity() * 0.8)}`}
+                action={
+                  <Tool
+                    label="Run GC now"
+                    variant="outline"
+                    icon="bolt"
+                    disabled={!ws.live()}
+                    onClick={() => void ws.run(async () => { gc.set(await core.runJsGc()); ws.showInspector(true); })}
+                  />
+                }
+              />
+            </If>
+            <Card class="p-3.5 gap-2.5 flex-col">
+              <Label size={13} weight={600}>Heap snapshot comparison</Label>
+              <View class="flex-row gap-1.5 flex-wrap">
+                <Tool label="Capture A" variant="outline" onClick={() => void ws.run(() => captureMemory(memoryA.set))} />
+                <Tool label="Capture B" variant="outline" onClick={() => void ws.run(() => captureMemory(memoryB.set))} />
+              </View>
+              <If when={memoryA().length || memoryB().length} else={<Label subtle>Capture two samples to compare the seven heap categories.</Label>}>
+                <Each of={heap}>{(item, index) => <View class="flex-row justify-between gap-2 py-0.5">
+                  <Label>{item()[0]}</Label><Label mono>{memoryA().length ? bytes(memoryA()[index()]) : "—"}</Label>
+                  <Label mono>{memoryB().length ? bytes(memoryB()[index()]) : "—"}</Label>
+                  <Label mono>{memoryA().length && memoryB().length ? `${memoryB()[index()] - memoryA()[index()] >= 0 ? "+" : "−"}${bytes(Math.abs(memoryB()[index()] - memoryA()[index()]))}` : "—"}</Label>
+                </View>}</Each>
+              </If>
+              <Each of={snapshots()} key={snapshot => snapshot.id}>{snapshot => <View class="flex-row gap-1.5 items-center">
+                <Label mono>{`Snapshot #${snapshot().id}`}</Label><Spacer />
+                <Tool label="Use as A" variant="outline" active={memoryA() === snapshot().values} onClick={() => memoryA.set(snapshot().values)} />
+                <Tool label="Use as B" variant="outline" active={memoryB() === snapshot().values} onClick={() => memoryB.set(snapshot().values)} />
               </View>}</Each>
-            </If>
-            <Each of={snapshots()} key={snapshot => snapshot.id}>{snapshot => <View class="flex-row gap-1.5 items-center">
-              <Label mono>{`Snapshot #${snapshot().id}`}</Label><Spacer />
-              <Tool label="Use as A" active={memoryA() === snapshot().values} onClick={() => memoryA.set(snapshot().values)} />
-              <Tool label="Use as B" active={memoryB() === snapshot().values} onClick={() => memoryB.set(snapshot().values)} />
-            </View>}</Each>
-          </Section>
-          <Divider />
-          <Section title="GC history">
-            <If when={gcHistory().length > 0} else={<Label subtle>No GC measurements retained</Label>}>
-              <Each of={gcHistory()} key={row => row.id}>{row => <Tool label={`${row().name} · ${row().detail}`} onClick={() => {
-                gc.set(core.gcDetail(Number(row().id))); ws.showInspector(true);
-              }} />}</Each>
-            </If>
-          </Section>
+            </Card>
+            <Card class="p-3.5 gap-2 flex-col">
+              <Label size={13} weight={600}>GC history</Label>
+              <If when={gcHistory().length > 0} else={<Label subtle>No GC measurements retained</Label>}>
+                <Each of={gcHistory()} key={row => row.id}>{row => <Tool variant="outline" label={`${row().name} · ${row().detail}`} onClick={() => {
+                  gc.set(core.gcDetail(Number(row().id))); ws.showInspector(true);
+                }} />}</Each>
+              </If>
+            </Card>
+          </View>
         </Pane>}>
           <View class="flex-col flex-1 min-h-0">
             <View class="h-[145px]"><Pane>
@@ -266,7 +335,18 @@ export function JsRuntimePage() {
             })}
             onClick={point => { if (!dragging) inspect(point, true); }} onReset={resetZoom} />
           <If when={!plot()?.rectBuckets.length}>
-            <Empty title="No samples in this window" hint="Start sampling and interact with the target, or select a frame captured with detailed JS sampling." />
+            <View class="p-3">
+              <Empty
+                framed
+                icon="js"
+                tone="accent"
+                title="No samples in this window"
+                hint="Start CPU sampling and interact with the target, or select a frame captured with detailed JS sampling."
+                action={ws.live() && !ws.sampling() ? (
+                  <Tool label="Start sampling" variant="primary" icon="play" onClick={() => void sampling(true)} />
+                ) : undefined}
+              />
+            </View>
           </If>
         </Pane>
       </If>

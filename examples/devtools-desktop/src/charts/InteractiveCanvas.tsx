@@ -70,6 +70,7 @@ export function InteractiveCanvas(props: {
   onReset?: () => void;
   tip?: string;
   cursor?: number;
+  cursorLabel?: string;
   range?: [number, number];
   interactive?: boolean;
 }) {
@@ -181,23 +182,50 @@ export function InteractiveCanvas(props: {
       </If>
       <If when={props.cursor != null}>
         <View
-          repaintBoundary
-          class="absolute top-0 w-px bg-muted-foreground"
-          style={{ height: size().height, left: (props.cursor ?? 0) * size().width }}
+          class="absolute top-0 bottom-0 w-px bg-primary/65"
+          style={{ left: (props.cursor ?? 0) * size().width }}
         />
+        <If when={props.cursorLabel}>
+          {label => (
+            <View
+              class="absolute bottom-1 rounded bg-primary px-1.5 py-0.5 shrink-0"
+              style={{
+                left: Math.min(
+                  Math.max(4, (props.cursor ?? 0) * size().width + 6),
+                  Math.max(4, size().width - 68),
+                ),
+              }}
+            >
+              <Label size={10} mono inverse weight={500}>{label()}</Label>
+            </View>
+          )}
+        </If>
       </If>
       <If when={props.tip && position()}>
-        <View
-          repaintBoundary
-          class="absolute p-1.5 rounded bg-popover border border-input"
-          style={{
-            width: Math.min(300, size().width),
-            left: Math.min((position()?.x ?? 0) + 12, Math.max(0, size().width - 300)),
-            top: Math.min(Math.max(0, (position()?.y ?? 0) + 12), Math.max(0, size().height - 26)),
-          }}
-        >
-          <Label size={11} mono lines={8}>{props.tip}</Label>
-        </View>
+        {() => {
+          const raw = props.tip ?? "";
+          const lines = raw.split("\n").filter(Boolean);
+          const first = lines[0] ?? "";
+          const dotIdx = lines.length === 1 ? first.indexOf(" · ") : -1;
+          const title = dotIdx >= 0 ? first.slice(0, dotIdx) : first;
+          const body = dotIdx >= 0 ? first.slice(dotIdx + 3) : lines.slice(1).join("\n");
+          return (
+            <View
+              repaintBoundary
+              class="absolute px-3 py-2 rounded-xl bg-popover border border-input shadow-xl flex-col gap-1"
+              style={{
+                width: Math.min(320, Math.max(180, size().width - 16)),
+                left: Math.min((position()?.x ?? 0) + 12, Math.max(0, size().width - 328)),
+                top: Math.min(Math.max(0, (position()?.y ?? 0) + 12), Math.max(0, size().height - 54)),
+              }}
+            >
+              <Label size={12} weight={600} lines={2}>{title}</Label>
+              <If when={body}>
+                <Label size={11} mono subtle lines={6}>{body}</Label>
+              </If>
+            </View>
+          );
+        }}
       </If>
     </View>
   );

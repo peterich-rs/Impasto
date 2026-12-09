@@ -1,7 +1,7 @@
 import { computed, signal, effect, View } from "impasto";
 import { pickFiles } from "@impasto/file-system";
 import * as core from "@app/devtools-core";
-import { Bar, Divider, Empty, KeyValues, Label, Pane, Section, Tabs, Tool, bytes } from "../components/ui";
+import { Bar, Card, Divider, Empty, KeyValues, Label, Pane, Section, Tabs, Tool, bytes } from "../components/ui";
 import { TableRow, SliceTable } from "../components/SliceTable";
 import { InteractiveCanvas } from "../charts/InteractiveCanvas";
 import { Tracks, type Track } from "../charts/Tracks";
@@ -76,75 +76,103 @@ export function ResourcesPage() {
     <Divider />
     <If when={tab() === "trends"} else={
       <If when={tab() === "bundle"} else={<Pane>
-        <Section title="Session recording">
-          <Label subtle lines={3}>Export the retained telemetry for offline inspection. ZIP can include a staged Perfetto capture.</Label>
-          <View class="flex-row gap-1.5 flex-wrap">
-            <Tool label="Export session ZIP" icon="export" disabled={!ws.session()} onClick={() => void ws.saveSession("zip")} />
-            <Tool label="Export .impasto-session" disabled={!ws.session()} onClick={() => void ws.saveSession("gzip")} />
-            <Tool label="Open recording" icon="open" onClick={() => void ws.openArtifact()} />
-          </View>
-        </Section>
-        <Divider />
-        <Section title="Compare offline sessions">
-          <Tool label="Choose two recordings" disabled={comparing()} onClick={() => void ws.run(compare)} />
-          <If when={comparison()}>{result => <>
-            <Label mono lines={3}>{`A · ${result().a}   B · ${result().b}`}</Label>
-            <KeyValues fields={result().rows.map(row => ({ name: row.name, value: row.detail, depth: 0 }))} />
-          </>}</If>
-        </Section>
-        <Divider />
-        <Section title="Artifacts">
-          <If when={artifact()} else={<Label subtle>Open a bundle report, symbols, or a Perfetto trace from disk</Label>}>
-            {file => <>
-              <Label>{file().name}</Label>
-              <Label subtle>{file().kind} · {bytes(file().bytes)}</Label>
-              <If when={file().kind === "Perfetto trace"}>
-                <Tool label="Open in Perfetto" icon="open" onClick={() => void ws.run(() => core.openInPerfetto("0"))} />
-              </If>
-            </>}
-          </If>
-          <Tool label="Open artifact" icon="open" onClick={() => void ws.openArtifact()} />
-        </Section>
+        <View class="flex-col gap-3 p-3">
+          <Card class="p-3.5 gap-2.5 flex-col">
+            <Label size={13} weight={600}>Session recording</Label>
+            <Label subtle lines={3}>Export retained telemetry for offline inspection. ZIP archives can include a staged Perfetto capture.</Label>
+            <View class="flex-row gap-1.5 flex-wrap">
+              <Tool label="Export session ZIP" variant="primary" icon="export" disabled={!ws.session()} onClick={() => void ws.saveSession("zip")} />
+              <Tool label="Export .impasto-session" variant="outline" disabled={!ws.session()} onClick={() => void ws.saveSession("gzip")} />
+              <Tool label="Open recording" variant="outline" icon="open" onClick={() => void ws.openArtifact()} />
+            </View>
+          </Card>
+          <Card class="p-3.5 gap-2.5 flex-col">
+            <Label size={13} weight={600}>Compare offline sessions</Label>
+            <Label size={11} subtle>Pick a baseline and candidate recording to diff frame cadence, hitch, and heap budgets.</Label>
+            <View class="flex-row">
+              <Tool label="Choose two recordings" variant="outline" disabled={comparing()} onClick={() => void ws.run(compare)} />
+            </View>
+            <If when={comparison()}>{result => <>
+              <Label mono lines={3}>{`A · ${result().a}   B · ${result().b}`}</Label>
+              <KeyValues fields={result().rows.map(row => ({ name: row.name, value: row.detail, depth: 0 }))} />
+            </>}</If>
+          </Card>
+          <Card class="p-3.5 gap-2.5 flex-col">
+            <Label size={13} weight={600}>Artifacts</Label>
+            <If when={artifact()} else={<Label subtle>Open a bundle report, symbols, or a Perfetto trace from disk</Label>}>
+              {file => <>
+                <Label weight={500}>{file().name}</Label>
+                <Label subtle>{file().kind} · {bytes(file().bytes)}</Label>
+                <If when={file().kind === "Perfetto trace"}>
+                  <Tool label="Open in Perfetto" variant="outline" icon="open" onClick={() => void ws.run(() => core.openInPerfetto("0"))} />
+                </If>
+              </>}
+            </If>
+            <View class="flex-row">
+              <Tool label="Open artifact" variant="outline" icon="open" onClick={() => void ws.openArtifact()} />
+            </View>
+          </Card>
+        </View>
       </Pane>}>
-        <If when={bundle()} else={<Empty title="Open a bundle size report"
-          hint="Generate bundle-size.json with impasto build bundle --analyze-size."
-          action={<Tool label="Open bundle report" icon="open" onClick={() => void ws.openArtifact()} />} />}>
+        <If when={bundle()} else={
+          <View class="p-4">
+            <Empty
+              framed
+              icon="resources"
+              tone="accent"
+              title="Open a bundle size report"
+              hint="Generate bundle-size.json with impasto build bundle --analyze-size."
+              action={<Tool label="Open bundle report" variant="primary" icon="open" onClick={() => void ws.openArtifact()} />}
+            />
+          </View>
+        }>
           <Pane>
-            <Section title="Bundle size" detail={metric() === "bytecode" ? "Apportioned bytecode" : "Rendered JavaScript"}>
-              <KeyValues fields={(ws.resource(), core.bundleSummary())} />
-              <Tabs items={[{ id: "bytecode", label: "Apportioned bytecode" }, { id: "rendered", label: "Rendered JS" }]}
-                selected={metric()} select={value => { metric.set(value); hit.set(undefined); }} />
-              <View class="flex-row gap-1.5 flex-wrap">
-                <Tool label="All chunks" active={path().length === 0} onClick={() => { path.set([]); hit.set(undefined); }} />
-                <Each of={path()}>{(name, index) => <Tool label={name()} icon="chevron" active={index() === path().length - 1}
-                  onClick={() => { path.set(path().slice(0, index() + 1)); hit.set(undefined); }} />}</Each>
-              </View>
-              <InteractiveCanvas label="Squarified bundle treemap" height={380} interactive tip={tooltip()}
-                project={(width, height) => { ws.resource(); return core.projectBundleTreemap(width, height, path(), metric()); }}
-                onHover={point => {
-                  const found = core.hitTestBundleTreemap(point.x, point.y, point.width, point.height, path(), metric());
-                  tooltip.set(found ? `${found.id} · ${found.detail}` : "");
-                }}
-                onClick={point => {
-                  const found = core.hitTestBundleTreemap(point.x, point.y, point.width, point.height, path(), metric());
-                  if (!found) return;
-                  hit.set(found);
-                  ws.showInspector(true);
-                  if (found.path.length) path.set(found.path);
-                }} onReset={() => { path.set([]); hit.set(undefined); }} />
-            </Section>
+            <View class="p-3">
+              <Card class="p-3.5 gap-2.5 flex-col">
+                <View class="flex-row items-center justify-between">
+                  <Label size={13} weight={600}>Bundle size</Label>
+                  <Label size={11} mono subtle>{metric() === "bytecode" ? "Apportioned bytecode" : "Rendered JavaScript"}</Label>
+                </View>
+                <KeyValues fields={(ws.resource(), core.bundleSummary())} />
+                <Tabs items={[{ id: "bytecode", label: "Apportioned bytecode" }, { id: "rendered", label: "Rendered JS" }]}
+                  selected={metric()} select={value => { metric.set(value); hit.set(undefined); }} />
+                <View class="flex-row gap-1.5 flex-wrap">
+                  <Tool label="All chunks" variant="outline" active={path().length === 0} onClick={() => { path.set([]); hit.set(undefined); }} />
+                  <Each of={path()}>{(name, index) => <Tool label={name()} variant="outline" icon="chevron" active={index() === path().length - 1}
+                    onClick={() => { path.set(path().slice(0, index() + 1)); hit.set(undefined); }} />}</Each>
+                </View>
+                <InteractiveCanvas label="Squarified bundle treemap" height={380} interactive tip={tooltip()}
+                  project={(width, height) => { ws.resource(); return core.projectBundleTreemap(width, height, path(), metric()); }}
+                  onHover={point => {
+                    const found = core.hitTestBundleTreemap(point.x, point.y, point.width, point.height, path(), metric());
+                    tooltip.set(found ? `${found.id} · ${found.detail}` : "");
+                  }}
+                  onClick={point => {
+                    const found = core.hitTestBundleTreemap(point.x, point.y, point.width, point.height, path(), metric());
+                    if (!found) return;
+                    hit.set(found);
+                    ws.showInspector(true);
+                    if (found.path.length) path.set(found.path);
+                  }} onReset={() => { path.set([]); hit.set(undefined); }} />
+              </Card>
+            </View>
           </Pane>
         </If>
       </If>
     }>
-      <Pane><Section title="Resource trends">
-        <Tracks tracks={tracks} height={100} reset={ws.generation()} onRange={ws.framesInTime}
-          projectTrack={(track, width, height, window) => {
-            ws.frame();
-            ws.runtime();
-            return core.projectResourceTrack(track, width, height, window?.[0] ?? 0, window?.[1] ?? 0) ?? undefined;
-          }} />
-      </Section></Pane>
+      <Pane>
+        <View class="p-3">
+          <Card class="p-3.5 gap-2.5 flex-col">
+            <Label size={13} weight={600}>Resource trends</Label>
+            <Tracks tracks={tracks} height={100} reset={ws.generation()} onRange={ws.framesInTime}
+              projectTrack={(track, width, height, window) => {
+                ws.frame();
+                ws.runtime();
+                return core.projectResourceTrack(track, width, height, window?.[0] ?? 0, window?.[1] ?? 0) ?? undefined;
+              }} />
+          </Card>
+        </View>
+      </Pane>
     </If>
   </PageLayout>;
 }

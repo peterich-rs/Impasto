@@ -1,6 +1,6 @@
 import { assert, test } from "impasto:test";
 
-import { navigation, parsePage, type NavigationIntent } from "./navigation";
+import { navLabel, navigation, parsePage, type NavigationIntent } from "./navigation";
 
 test("parsePage normalizes aliases and rejects unknown pages", () => {
   assert.equal(parsePage("frame"), "frame");
@@ -30,4 +30,9 @@ test("navigation records history and steps back and forward", () => {
   nav.step(1);
   assert.deepEqual(nav.position(), { index: 2, total: 3 });
   assert.deepEqual(seen.at(-1), { kind: "network", token: "7" });
+  assert.deepEqual(nav.previous(), { kind: "view", nodeId: "42", highlight: true });
+  assert.equal(navLabel({ kind: "overview" }), "Overview");
+  assert.equal(navLabel({ kind: "frame", frameId: "42" }), "Frame #42");
+  assert.equal(navLabel({ kind: "view", nodeId: "10" }), "View #10");
+  assert.equal(navLabel({ kind: "network", token: "7" }), "Request #7");
 });

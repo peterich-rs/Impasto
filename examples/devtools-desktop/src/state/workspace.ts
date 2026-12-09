@@ -6,6 +6,7 @@ import { setString } from "@impasto/clipboard";
 import * as core from "@app/devtools-core";
 import { streamTicks } from "./core";
 import { navigation, parsePage, type NavigationIntent, type Page } from "./navigation";
+import type { Tone } from "../theme/tokens";
 
 export function formatCadence(stats: core.FrameStats | undefined): string {
   if (!stats) return "—";
@@ -21,6 +22,15 @@ type Preferences = {
   filters?: Record<string, string>;
 };
 export type MenuAction = { label: string; run: () => void };
+export type ToastMessage = {
+  id: number;
+  text: string;
+  detail?: string;
+  tone?: Tone;
+  actionLabel?: string;
+  onAction?: () => void | Promise<void>;
+};
+type UndoEntry = { label: string; detail?: string; undo: () => void | Promise<void> };
 
 export function createWorkspace() {
   let preferences: Preferences = {};
@@ -37,21 +47,61 @@ export function createWorkspace() {
   const copyTargets = new Map<string, () => string | undefined>();
   let activeCopyScope = "";
   const notice = signal("");
+  const toast = signal<ToastMessage | undefined>(undefined);
+  let toastSeq = 0;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
-  function setNotice(text: string) {
+  function clearNoticeTimer() {
     if (noticeTimer !== undefined) {
       clearTimeout(noticeTimer);
       noticeTimer = undefined;
     }
+  }
+  function setNotice(text: string, options?: Omit<ToastMessage, "id" | "text">) {
+    clearNoticeTimer();
     notice.set(text);
-    if (text) {
-      noticeTimer = setTimeout(() => {
-        noticeTimer = undefined;
-        notice.set("");
-      }, 4000);
+    if (!text) {
+      toast.set(undefined);
+      return;
+    }
+    const id = ++toastSeq;
+    toast.set({ id, text, ...options });
+    const timeoutMs = options?.actionLabel ? 5500 : 4000;
+    noticeTimer = setTimeout(() => {
+      noticeTimer = undefined;
+      notice.set("");
+      if (toast()?.id === id) toast.set(undefined);
+    }, timeoutMs);
+  }
+  function dismissToast() {
+    clearNoticeTimer();
+    notice.set("");
+    toast.set(undefined);
+  }
+  cleanup(clearNoticeTimer);
+  const undoStack = signal<UndoEntry[]>([]);
+  const canUndo = computed(() => undoStack().length > 0);
+  const lastUndoLabel = computed(() => undoStack().at(-1)?.label ?? "");
+  function pushUndo(label: string, undo: () => void | Promise<void>, detail?: string) {
+    undoStack.update(old => [...old.slice(-11), { label, detail, undo }]);
+    setNotice(label, {
+      detail,
+      tone: "default",
+      actionLabel: "Undo",
+      onAction: () => void undoLast(),
+    });
+  }
+  async function undoLast() {
+    const stack = undoStack();
+    const item = stack.at(-1);
+    if (!item) return;
+    undoStack.set(stack.slice(0, -1));
+    try {
+      await item.undo();
+      setNotice(`Restored: ${item.label}`, { tone: "ok" });
+    } catch (error) {
+      setNotice(String(error), { tone: "danger" });
     }
   }
-  cleanup(() => { if (noticeTimer !== undefined) clearTimeout(noticeTimer); });
   const initialPage = parsePage(core.preferredPage()) ?? "overview";
   const page = signal<Page>(initialPage);
   const intent = signal<NavigationIntent>({ kind: initialPage } as NavigationIntent);
@@ -69,17 +119,37 @@ export function createWorkspace() {
   const overlay = signal<core.Overlay>({ pickMode: false, repaintRainbow: false, layoutScan: false });
   const sampling = signal(false);
   const recordDetail = signal<"stages" | "detailed">("stages");
+  const capturePending = signal<"starting" | "stopping" | undefined>(undefined);
+  const recordingSeconds = signal(0);
   const artifact = signal<core.ArtifactSummary | undefined>(undefined);
   const busy = signal(false);
+  const attachingTarget = signal<string | undefined>(undefined);
   const search = signal<FieldController | undefined>(undefined);
   const frameStep = signal(0);
-  const stream = streamTicks(error => setNotice(String(error)));
+  const stream = streamTicks(error => setNotice(String(error), { tone: "danger" }));
   const state = stream.state;
   const live = computed(() => state() === "connected");
   const generation = stream.generation;
   const capture = stream.activeCapture;
-  const paused = stream.paused;
-  const profile = stream.profile;
+  const optimisticPaused = signal<boolean | undefined>(undefined);
+  const paused = computed(() => optimisticPaused() ?? stream.paused());
+  const optimisticProfile = signal<string | undefined>(undefined);
+  const profile = computed(() => optimisticProfile() ?? stream.profile());
+  effect(() => {
+    if (optimisticPaused() === stream.paused()) optimisticPaused.set(undefined);
+  });
+  effect(() => {
+    if (optimisticProfile() === stream.profile()) optimisticProfile.set(undefined);
+  });
+  effect(() => {
+    if (!capture()) {
+      recordingSeconds.set(0);
+      return;
+    }
+    recordingSeconds.set(0);
+    const timer = setInterval(() => recordingSeconds.update(sec => sec + 1), 1000);
+    cleanup(() => clearInterval(timer));
+  });
   const frameCount = stream.frameCount;
   const logCount = stream.logCount;
   const errorCount = stream.errorCount;
@@ -156,10 +226,15 @@ export function createWorkspace() {
 
   async function attach(id: string) {
     if (busy()) return;
+    const match = sessions().find(item => item.id === id);
+    attachingTarget.set(match?.name ?? id);
     busy.set(true);
     setNotice("");
     try { await run(() => core.attach(id)); }
-    finally { busy.set(false); }
+    finally {
+      busy.set(false);
+      attachingTarget.set(undefined);
+    }
   }
 
   const preferred = core.preferredTarget();
@@ -185,6 +260,9 @@ export function createWorkspace() {
     if (next === lastGeneration) return;
     lastGeneration = next;
     lastPick = "";
+    optimisticPaused.set(undefined);
+    optimisticProfile.set(undefined);
+    capturePending.set(undefined);
     overlay.set({ pickMode: false, repaintRainbow: false, layoutScan: false });
     sampling.set(false);
   });
@@ -260,8 +338,72 @@ export function createWorkspace() {
   }
 
   async function record() {
-    if (capture()) await core.traceStop();
-    else await core.traceStart(recordDetail(), true, recordDetail() === "detailed");
+    if (capturePending()) return;
+    const stopping = !!capture();
+    capturePending.set(stopping ? "stopping" : "starting");
+    try {
+      if (stopping) await core.traceStop();
+      else await core.traceStart(recordDetail(), true, recordDetail() === "detailed");
+    } catch (error) {
+      setNotice(String(error), { tone: "danger" });
+    } finally {
+      capturePending.set(undefined);
+    }
+  }
+
+  async function togglePause() {
+    const next = !paused();
+    optimisticPaused.set(next);
+    try {
+      await core.setPaused(next);
+    } catch (error) {
+      optimisticPaused.set(undefined);
+      setNotice(String(error), { tone: "danger" });
+    }
+  }
+
+  async function setProfile(next: string) {
+    if (next === profile()) return;
+    optimisticProfile.set(next);
+    try {
+      await core.setProfile(next);
+    } catch (error) {
+      optimisticProfile.set(undefined);
+      setNotice(String(error), { tone: "danger" });
+    }
+  }
+
+  function clearScope(
+    scope: "frames" | "network" | "logs",
+    label: string,
+    onCleared?: () => void,
+    onRestored?: () => void,
+  ) {
+    try {
+      core.clearSession(scope);
+      onCleared?.();
+      pushUndo(label, async () => {
+        await core.undoClear();
+        onRestored?.();
+      });
+    } catch (error) {
+      setNotice(String(error), { tone: "danger" });
+    }
+  }
+
+  async function disconnectTarget() {
+    const previousId = current();
+    const previousName = session()?.appName ?? "target";
+    try {
+      await core.disconnect();
+      if (previousId) {
+        pushUndo(`Disconnected from ${previousName}`, () => attach(previousId));
+      } else {
+        setNotice(`Disconnected from ${previousName}`);
+      }
+    } catch (error) {
+      setNotice(String(error), { tone: "danger" });
+    }
   }
 
   function bindCopy(scope: string, target: () => string | undefined) {
@@ -290,9 +432,11 @@ export function createWorkspace() {
     paused, profile, frameCount, logCount, errorCount, latestFrame, latestCapture, latestErrorSeq, bundleLoaded, symbolsLoaded,
     reconnectAttempt, reconnectedNewPid, tickMessage, rttMs, jsHeapBytes, networkCount, activeNetCount,
     hudStats, hudFrameCount, hudLogCount, hudLatestFrame, hudRttMs, flushHud: stream.flushHud,
-    notice, setNotice, page, intent, consoleIntent, nav, inspector, showInspector: inspector.set, drawer, showDrawer: drawer.set,
+    notice, setNotice, toast, dismissToast, canUndo, lastUndoLabel, pushUndo, undoLast,
+    clearScope, disconnectTarget, attachingTarget, capturePending, recordingSeconds,
+    page, intent, consoleIntent, nav, inspector, showInspector: inspector.set, drawer, showDrawer: drawer.set,
     inspectorWidth, setInspectorWidth: inspectorWidth.update, frameTab, setFrameTab: frameTab.set, theme, setTheme: theme.set, editor, setEditor: editor.set, command, setCommand: command.set,
-    overlay, updateOverlay, sampling, setSampling: sampling.set, recordDetail, setRecordDetail: recordDetail.set, record,
+    overlay, updateOverlay, sampling, setSampling: sampling.set, setProfile, recordDetail, setRecordDetail: recordDetail.set, record,
     busy, attach, artifact, bindSearch: search.set, focusSearch: () => search()?.focus(), frameStep,
     framesInTime: (start: number, end: number) => {
       const first = core.frameNearTime(start);
@@ -307,7 +451,7 @@ export function createWorkspace() {
     saveFile: (stage: Promise<string>, name: string, extension: string) => run(() => save(stage, name, extension)),
     copy, bindCopy, copySelected, setCopyScope: (scope: string) => { activeCopyScope = scope; },
     preference, consoleHeight, setConsoleHeight: consoleHeight.update, menu, showMenu, dismissMenu,
-    togglePause: () => run(() => core.setPaused(!paused())),
+    togglePause,
   };
 }
 

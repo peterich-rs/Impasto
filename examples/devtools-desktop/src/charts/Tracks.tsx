@@ -1,7 +1,7 @@
 import { colorScheme, computed, signal, View } from "impasto";
 import { trackReadings, type ProjectedCanvas } from "@app/devtools-core";
 import { InteractiveCanvas } from "./InteractiveCanvas";
-import { Bar, Divider, Label, Spacer, Tool } from "../components/ui";
+import { Bar, Divider, Label, Spacer, StatusPill, Tool } from "../components/ui";
 import { panWindow, zoomWindow, type TimeWindow } from "./viewport";
 import { canvasPalette } from "../theme/tokens";
 
@@ -29,6 +29,7 @@ export function Tracks(props: {
 )) {
   const width = signal(0);
   const cursor = signal<number | undefined>(undefined);
+  const hoveredTrack = signal<number | undefined>(undefined);
   const zoom = signal<{ reset?: string; window: TimeWindow } | undefined>(undefined);
   const window = () => zoom()?.reset === props.reset ? zoom()?.window : undefined;
   const setWindow = (range: TimeWindow) => zoom.set({ reset: props.reset, window: range });
@@ -39,8 +40,11 @@ export function Tracks(props: {
   const height = () => props.height ?? 63;
   const plots = computed(() => width() && props.project ? props.project(width(), height(), window()) : []);
   return <View class="flex-col w-full">
-    <If when={window()}>{range => <Bar><Label mono subtle>{`${(range()[0] / 1000).toFixed(2)} – ${(range()[1] / 1000).toFixed(2)} s`}</Label>
-      <Tool label="Fit" onClick={() => zoom.set(undefined)} /></Bar>}</If>
+    <If when={window()}>{range => <Bar>
+      <StatusPill label={`Zoomed · ${(range()[0] / 1000).toFixed(2)} – ${(range()[1] / 1000).toFixed(2)} s`} tone="accent" mono />
+      <Spacer />
+      <Tool label="Fit window" variant="outline" onClick={() => zoom.set(undefined)} />
+    </Bar>}</If>
     <Each of={props.tracks}>{(track, index) => {
       const plot = computed(() => {
         if (!props.projectTrack) return plots()[index()];
@@ -72,7 +76,9 @@ export function Tracks(props: {
         </View>
         <InteractiveCanvas label={track().label} height={height()} project={plot}
           onSize={size => { if (index() === 0) width.set(size.width); }}
-          cursor={cursor()} range={selection()}
+          cursor={cursor()}
+          cursorLabel={hoveredTrack() === index() && cursor() != null && bounds()[1] > bounds()[0] ? `${(time(cursor() ?? 0) / 1000).toFixed(2)}s` : undefined}
+          range={selection()}
           interactive
           onZoom={(scale, point) => { if (plot()) setWindow(zoomWindow(bounds(), scale, point.x / point.width, 50, 600_000)); }}
           onWheel={(dx, dy, size) => { if (plot() && Math.abs(dx) > Math.abs(dy)) setWindow(panWindow(bounds(), dx / size.width)); }}
@@ -101,8 +107,14 @@ export function Tracks(props: {
               props.onRange?.(time(range[0], activeWindow), time(range[1], activeWindow));
             }
           }}
-          onHover={point => cursor.set(Math.max(0, Math.min(1, point.x / Math.max(1, point.width))))}
-          onLeave={() => cursor.set(undefined)}
+          onHover={point => {
+            hoveredTrack.set(index());
+            cursor.set(Math.max(0, Math.min(1, point.x / Math.max(1, point.width))));
+          }}
+          onLeave={() => {
+            hoveredTrack.set(undefined);
+            cursor.set(undefined);
+          }}
           onClick={point => {
             const data = plot();
             if (!dragged && data && point.width > 0) props.onClick?.(data.minX + point.x / point.width * (data.maxX - data.minX), index());

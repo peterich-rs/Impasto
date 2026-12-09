@@ -136,9 +136,9 @@ export function ViewsPage() {
   const repaintFrames = computed(() => { ws.repaint(); return selected() ? core.nodeFrames(selected()) : []; });
   return <PageLayout title="Views" inspectorTitle={mode() === "layers" ? "Layer inspector" : "View inspector"}
     actions={<>
-      <Tool label="Pick" icon="pick" active={overlay().pickMode} disabled={!ws.live()} onClick={() => void ws.updateOverlay({ pickMode: !overlay().pickMode })} />
-      <Tool label="Rainbow" active={overlay().repaintRainbow} disabled={!ws.live()} onClick={() => void ws.updateOverlay({ repaintRainbow: !overlay().repaintRainbow })} />
-      <Tool label="Layout scan" active={overlay().layoutScan} disabled={!ws.live()} onClick={() => void ws.updateOverlay({ layoutScan: !overlay().layoutScan })} />
+      <Tool label="Pick" icon="pick" variant="outline" active={overlay().pickMode} disabled={!ws.live()} onClick={() => void ws.updateOverlay({ pickMode: !overlay().pickMode })} />
+      <Tool label="Rainbow" variant="outline" active={overlay().repaintRainbow} disabled={!ws.live()} onClick={() => void ws.updateOverlay({ repaintRainbow: !overlay().repaintRainbow })} />
+      <Tool label="Layout scan" variant="outline" active={overlay().layoutScan} disabled={!ws.live()} onClick={() => void ws.updateOverlay({ layoutScan: !overlay().layoutScan })} />
       <Tool label="Refresh inspection" icon="refresh" iconOnly disabled={!ws.live()} onClick={() => void ws.run(() => refresh(mode()))} />
     </>}
     inspector={() => <Pane>
@@ -199,8 +199,16 @@ export function ViewsPage() {
           } else selectedNode(row().id);
         }}><If when={row().count}><Label mono size={11} tone="warn">{mode() === "layout" ? `+${row().count.toFixed(1)} px` : row().count}</Label></If></TableRow>} />
       </>}>
-        <Empty title="Layer tree capture is off" hint="Enable Deep Inspect to retain layer and picture metadata."
-          action={<Tool label="Enable Deep Inspect" onClick={() => void ws.run(() => core.setProfile("deep_inspect"))} />} />
+        <View class="p-4">
+          <Empty
+            framed
+            icon="resources"
+            tone="accent"
+            title="Layer tree capture is off"
+            hint="Enable Deep Inspect to retain layer trees, offscreen surfaces, and picture command counts."
+            action={<Tool label="Enable Deep Inspect" variant="primary" icon="bolt" onClick={() => void ws.setProfile("deep_inspect")} />}
+          />
+        </View>
       </If>
     }>
       <Bar>
@@ -213,8 +221,27 @@ export function ViewsPage() {
       </Bar>
       <Divider />
       <View focusable ref={node => { treePanel = node; }} onKey={treeKey} class="flex-1 min-h-0">
-        <SliceTable reset={`${query()}|${filter()}`} locate={locate()}
-          empty={ws.live() ? "No views match the current snapshot" : "No view tree in this session"}
+        <SliceTable
+          reset={`${query()}|${filter()}`}
+          locate={locate()}
+          empty={query() || filter() ? "No views match the active filter" : ws.live() ? "No views match the current snapshot" : "No view tree in this session"}
+          emptyHint={query() || filter() ? "Try clearing the search query or repaint path filter." : undefined}
+          emptyAction={query() || filter() ? (
+            <Tool
+              label="Reset filters"
+              variant="outline"
+              onClick={() => {
+                const prevQuery = query();
+                const prevFilter = filter();
+                query.set("");
+                setFilter("");
+                ws.pushUndo("Reset view filters", () => {
+                  query.set(prevQuery);
+                  setFilter(prevFilter);
+                });
+              }}
+            />
+          ) : undefined}
           query={tree}
           render={row => <TableRow row={row()} selected={selected() === row().id}
             onClick={() => { selectedNode(row().id); if (treePanel !== null) treePanel.focus(); }}
@@ -255,9 +282,9 @@ function BoxModel(props: { model: Record<string, number[]>; copy: (layer: string
     const side = (sideIndex: number) => data()[sideIndex]?.toFixed(1) ?? "—";
     const color = () => canvasPalette(colorScheme()).buckets[index + 1];
     const title = name.charAt(0).toUpperCase() + name.slice(1);
-    return <View class="flex-col min-w-0 p-1 border rounded-sm bg-secondary" style={{ borderColor: color() }}>
+    return <View class="flex-col min-w-0 p-1 border rounded-md bg-secondary/70" style={{ borderColor: color() }}>
       <View role="button" focusable accessibilityLabel={`Copy ${name} geometry`} onClick={() => props.copy(name)}
-        class="items-center p-0.5 cursor-pointer hover:bg-accent/60 rounded-sm focus-visible:ring-1 focus-visible:ring-ring">
+        class="items-center p-0.5 cursor-pointer hover:bg-accent/60 rounded focus-visible:ring-1 focus-visible:ring-ring">
         <Label mono size={10}>{index === 3 ? `${title} ${side(0)} × ${side(1)}` : `${title} · ${side(0)}`}</Label>
       </View>
       <If when={index < 3}>

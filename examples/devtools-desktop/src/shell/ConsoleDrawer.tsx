@@ -87,13 +87,25 @@ export function ConsoleDrawer(props: { full?: boolean; height?: number }) {
               }} />}</Each>
           </If>
           <Tool label={source() || "Sources"} onClick={() => setSource(sources[(sources.indexOf(source()) + 1) % sources.length])} />
-          <If when={frame()}><Tool label={`Frame #${frame()} ×`} active onClick={() => frame.set("")} /></If>
+          <If when={frame()}>
+            <Tool label={`Frame #${frame()}`} variant="outline" onClick={() => ws.nav.go({ kind: "frame", frameId: frame() })} />
+            <Tool label={`Clear #${frame()} filter`} icon="close" iconOnly onClick={() => frame.set("")} />
+          </If>
           <Tool label="Export .log" onClick={() => void ws.saveFile(core.stageConsoleExport("log", errors()), "console.log", "log")} />
           <Tool label="Export JSON" onClick={() => void ws.saveFile(core.stageConsoleExport("json", errors()), "console.json", "json")} />
         </If>
       </View>
       <View class="flex-row items-center self-start mt-1 gap-1 shrink-0">
-        <Tool label="Clear" disabled={!ws.live()} onClick={() => { if (tab() === "eval") replies.set([]); else void ws.run(() => core.clearSession("logs")); selected.set(undefined); }} />
+        <Tool label="Clear" disabled={!ws.live()} onClick={() => {
+          if (tab() === "eval") {
+            const snapshot = replies();
+            if (!snapshot.length) return;
+            replies.set([]);
+            ws.pushUndo("Cleared console REPL history", () => replies.set(snapshot));
+            return;
+          }
+          ws.clearScope("logs", "Cleared console logs & errors", () => selected.set(undefined));
+        }} />
         <If when={!props.full}><Tool label="Close console" icon="close" iconOnly onClick={() => ws.showDrawer(false)} /></If>
       </View>
     </View>
@@ -116,7 +128,25 @@ export function ConsoleDrawer(props: { full?: boolean; height?: number }) {
       </Bar>
     </>}>
       <View class="flex-row flex-1 min-h-0 min-w-0">
-        <SliceTable reset={`${tab()}|${level()}|${source()}|${search()}|${frame()}`} follow={!errors()} query={(offset, limit) => {
+        <SliceTable
+          reset={`${tab()}|${level()}|${source()}|${search()}|${frame()}`}
+          follow={!errors()}
+          empty={search() || level() || source() || frame() ? "No matching console entries" : errors() ? "No errors recorded" : "No console logs yet"}
+          emptyHint={search() || level() || source() || frame() ? "Active filters hide matching entries." : undefined}
+          emptyAction={search() || level() || source() || frame() ? (
+            <Tool
+              label="Reset filters"
+              variant="outline"
+              onClick={() => {
+                const prev = { search: search(), level: level(), source: source(), frame: frame() };
+                search.set(""); setLevel(""); setSource(""); frame.set("");
+                ws.pushUndo("Reset console filters", () => {
+                  search.set(prev.search); setLevel(prev.level); setSource(prev.source); frame.set(prev.frame);
+                });
+              }}
+            />
+          ) : undefined}
+          query={(offset, limit) => {
           if (errors()) { ws.error(); return core.queryErrorsSlice(search(), source(), frame(), offset, limit); }
           ws.log(); return core.queryLogsSlice(level(), source(), search(), frame(), offset, limit);
         }} render={row => <TableRow row={row()} kindTone={!errors() ? levelTone(row().kind) : undefined} selected={selected()?.id === row().id} onClick={() => { selected.set(row()); ws.setCopyScope("console"); }}
