@@ -323,7 +323,20 @@ export interface ViewProps<S = ViewStyle> {
   onLink?: (link: number) => void;
 }
 export interface TextProps extends ViewProps<TextStyle> { value?: string | number; selectable?: boolean }
-export interface ScrollProps extends ViewProps<ScrollStyle> { axis?: "vertical" | "horizontal" | "both"; scrollController?: ScrollController }
+export interface ScrollSnapGrid { interval: number; align?: "start" | "center" | "end" }
+export interface ScrollPhysicsConfig {
+  decay?: { tau: number } | { rate: number };
+  band?: { linear: number } | { curve: number; maxDimension?: number };
+  overscroll?: "rubber" | "clamp";
+  spring?: { stiffness: number; damping: number };
+  snap?: { stiffness: number; damping: number };
+  snapX?: ScrollSnapGrid | null;
+  snapY?: ScrollSnapGrid | null;
+  chain?: boolean;
+  accept?: "content" | "always" | "never" | "overflow";
+}
+export type ScrollPhysics = "bouncing" | "clamping" | ScrollPhysicsConfig;
+export interface ScrollProps extends ViewProps<ScrollStyle> { axis?: "vertical" | "horizontal" | "both"; scrollController?: ScrollController; physics?: ScrollPhysics }
 export interface InputProps extends ViewProps<InputStyle> { value?: string; placeholder?: string; multiline?: boolean; secure?: boolean; readOnly?: boolean; keyboardType?: string; returnKeyType?: string; autofill?: string; onChange?: (text: string) => void; onSubmit?: () => void; onImeAction?: (action: ImeAction) => boolean | void; onSelectionChange?: (start: number, end: number) => void }
 export interface ImageAsset { uri: string; width: number; height: number; scales?: readonly number[] }
 export interface ImageLoad { source: string; width: number; height: number }
@@ -418,6 +431,6 @@ export interface DisplayFeature { x: number; y: number; width: number; height: n
 export interface KeyboardAnimation { durationMs: number; curve: "linear" | "ease-in-out" | "ease-in" | "ease-out" | "ios-keyboard" | "unknown" }
 export interface WindowMetrics { width: number; height: number; readonly pixelWidth: number; readonly pixelHeight: number; scale: number; safeAreaInsets: Insets; viewInsets: Insets; padding: Insets; devicePixelRatio: number; displayId: number; refreshRate: number; displayFeatures: readonly DisplayFeature[]; systemGestureInsets: Insets; keyboardAnimation?: KeyboardAnimation; keyboardOcclusion?: Rect }
 export interface PlatformSettings { colorScheme: ColorScheme; brightness: ColorScheme; boldText: boolean; highContrast: boolean; textScale: number; reduceMotion: boolean; locale: string; direction: "ltr" | "rtl" }
-export interface ScrollController { node(): Node | null; scrollTo(x: number, y: number, animated?: boolean): void; offset(): { x: number; y: number }; onThreshold(options: { axis?: "x" | "y"; value: number; fromEnd?: boolean; hysteresis?: number }, cb: (passed: boolean) => void): Dispose }
+export interface ScrollController { node(): Node | null; scrollTo(x: number, y: number, animated?: boolean): void; offset(): { x: number; y: number }; overscroll(): { x: number; y: number }; stopScroll(): void; onThreshold(options: { axis?: "x" | "y" | "overscrollX" | "overscrollY"; value: number; fromEnd?: boolean; hysteresis?: number }, cb: (passed: boolean) => void): Dispose }
 export interface Debug { snapshot(maxNodes?: number): string | null; layoutIssues(): string | null; memory(): string | null; sceneRect(id: number): Rect | null; rect(node: Node): Rect; setPointerTrace(enabled: boolean, consume: boolean): void; lastPointer(): string | null; probe(x: number, y: number): string; setDebugOwned(node: Node, owned: boolean): void; nodeDetail(id: number): string }
 "#;

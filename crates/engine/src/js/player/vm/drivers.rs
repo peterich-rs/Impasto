@@ -48,6 +48,8 @@ pub(super) fn install(host: &Host, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         (1, "offset"),
         (2, "scrollTo"),
         (3, "onThreshold"),
+        (4, "overscroll"),
+        (5, "stopScroll"),
     ] {
         let function = context.function(method, magic, &mut [])?;
         prototype.set(name, context.wrap(ctx, function.raw()))?;
@@ -109,7 +111,7 @@ unsafe extern "C" fn method(
     method: c_int,
     _captures: *mut qjs::JSValue,
 ) -> qjs::JSValue {
-    let enter = if matches!(method, 0 | 1) {
+    let enter = if matches!(method, 0 | 1 | 4) {
         raw::enter_query
     } else {
         raw::enter
@@ -125,11 +127,18 @@ unsafe extern "C" fn method(
             let bound_node = controller.as_ref().node.get();
             match method {
                 0 => Ok(bound_node.map_or(qjs::JS_NULL, |id| node::lookup_raw(host, context, id))),
-                1 => {
+                1 | 4 => {
                     host.commit_pending()
                         .map_err(|e| context.type_error(&e.to_string()))?;
                     let (x, y) = bound_node
-                        .and_then(|node| host.inner().tree.borrow().scroll_offset(node).ok())
+                        .and_then(|node| {
+                            let tree = host.inner().tree.borrow();
+                            if method == 1 {
+                                tree.scroll_offset(node).ok()
+                            } else {
+                                tree.overscroll(node).ok()
+                            }
+                        })
                         .unwrap_or_default();
                     context.local(|ctx| {
                         let output = Object::new(ctx.clone())?;
@@ -170,6 +179,13 @@ unsafe extern "C" fn method(
                     let dispose = on_threshold(host, ctx, bound_node, options, callback)?;
                     Ok(context.dup(dispose.as_raw()))
                 }),
+                5 => {
+                    if let Some(node) = bound_node {
+                        host.enqueue(Op::StopScroll(node));
+                        host.wants_frame.set(true);
+                    }
+                    Ok(qjs::JS_UNDEFINED)
+                }
                 _ => Ok(context.throw_type(c"invalid ScrollController method")),
             }
         })
@@ -187,6 +203,8 @@ fn on_threshold<'js>(
     let source = match options.get::<_, Option<String>>("axis")?.as_deref() {
         None | Some("y") => crate::scene::ScrollSource::Y,
         Some("x") => crate::scene::ScrollSource::X,
+        Some("overscrollX") => crate::scene::ScrollSource::OverscrollX,
+        Some("overscrollY") => crate::scene::ScrollSource::OverscrollY,
         _ => return Err(type_error(ctx, "unknown scroll threshold axis")),
     };
     let rule = crate::scene::ScrollThreshold {

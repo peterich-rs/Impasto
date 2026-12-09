@@ -253,6 +253,12 @@ pub(crate) enum Op {
         id: NodeId,
         axis: ScrollAxis,
     },
+    ScrollPhysics {
+        id: NodeId,
+        physics: Box<crate::motion::ScrollPhysics>,
+        chain: bool,
+    },
+    StopScroll(NodeId),
     ZoomTarget {
         id: NodeId,
         enabled: bool,
@@ -593,6 +599,11 @@ impl Tree {
                 pointers,
             } => self.set_drag_claim_for(id, claim, pointers)?,
             Op::ScrollAxis { id, axis } => self.set_scroll_axis(id, axis)?,
+            Op::ScrollPhysics { id, physics, chain } => {
+                self.set_scroll_physics(id, *physics)?;
+                self.set_scroll_chain(id, chain)?;
+            }
+            Op::StopScroll(id) => self.stop_scroll(id)?,
             Op::ZoomTarget { id, enabled } => self.set_zoom_target(id, enabled)?,
             Op::SetPlatformView { id, spec } => {
                 self.install_platform_view(id, spec.map(|spec| *spec))?
@@ -630,7 +641,14 @@ impl Tree {
                 )?;
             }
             CreateKind::Scroll(axis) => {
-                self.materialize_scroll(id, axis)?;
+                let id = self.materialize_scroll(id, axis)?;
+                self.set_scroll_physics(
+                    id,
+                    crate::motion::ScrollPhysics {
+                        accept: crate::motion::ScrollAccept::Overflow,
+                        ..crate::motion::ScrollPhysics::BOUNCING
+                    },
+                )?;
             }
             CreateKind::Image(image) => {
                 let [width, height] = image.intrinsic;

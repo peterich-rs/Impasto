@@ -295,6 +295,7 @@ pub(super) fn create<'js>(
                         | "stickyIndices"
                         | "controller"
                         | "scrollController"
+                        | "physics"
                         | "header"
                         | "footer"
                         | "empty"
@@ -302,6 +303,45 @@ pub(super) fn create<'js>(
                 ) {
                     projected.set(name.as_str(), props.get::<_, Value>(name.as_str())?)?;
                 }
+            }
+            let physics: Value = props.get("physics")?;
+            let has_refresh =
+                !horizontal && props.get::<_, Option<Function>>("onRefresh")?.is_some();
+            if has_refresh {
+                let projected_physics = if physics.is_undefined() || physics.is_null() {
+                    let obj = Object::new_proto(ctx.clone(), None)?;
+                    obj.set("accept", "always")?;
+                    obj.into_value()
+                } else if physics
+                    .as_string()
+                    .and_then(|s| s.to_string().ok())
+                    .as_deref()
+                    == Some("bouncing")
+                {
+                    let obj = Object::new_proto(ctx.clone(), None)?;
+                    obj.set("overscroll", "rubber")?;
+                    obj.set("accept", "always")?;
+                    obj.into_value()
+                } else if physics.is_object() && !physics.is_array() && !physics.is_function() {
+                    let source = Object::from_value(physics.clone())?;
+                    let accept: Value = source.get("accept")?;
+                    if accept.is_undefined() || accept.is_null() {
+                        let copy = Object::new_proto(ctx.clone(), None)?;
+                        for key in source.keys::<String>() {
+                            let key = key?;
+                            copy.set(key.as_str(), source.get::<_, Value>(key.as_str())?)?;
+                        }
+                        copy.set("accept", "always")?;
+                        copy.into_value()
+                    } else {
+                        physics
+                    }
+                } else {
+                    physics
+                };
+                projected.set("physics", projected_physics)?;
+            } else if !physics.is_undefined() {
+                projected.set("physics", physics)?;
             }
             let mut controller: Value = props.get("scrollController")?;
             if controller.is_undefined() {
