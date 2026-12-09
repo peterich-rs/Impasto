@@ -683,10 +683,48 @@ impl Tree {
         id: NodeId,
         physics: crate::motion::ScrollPhysics,
     ) -> Result<(), Error> {
-        let Some(geom) = self.node_mut(id)?.scroll_mut() else {
-            return Err(Error::WrongKind);
+        let cleared = {
+            let Some(geom) = self.node_mut(id)?.scroll_mut() else {
+                return Err(Error::WrongKind);
+            };
+            if geom.physics == physics {
+                return Ok(());
+            }
+            geom.physics = physics;
+            if physics.overscroll == crate::motion::OverscrollMode::Clamp {
+                let had_overscroll = geom.overscroll_x != 0.0 || geom.overscroll_y != 0.0;
+                geom.overscroll_x = 0.0;
+                geom.overscroll_y = 0.0;
+                had_overscroll
+            } else {
+                false
+            }
         };
-        geom.physics = physics;
+        if physics.overscroll == crate::motion::OverscrollMode::Clamp {
+            let had_motion = self.motions.iter().any(|motion| {
+                motion.node == id
+                    && matches!(
+                        motion.prop,
+                        crate::motion::AnimProp::OverscrollX | crate::motion::AnimProp::OverscrollY
+                    )
+            });
+            if had_motion {
+                self.motions.retain(|motion| {
+                    motion.node != id
+                        || !matches!(
+                            motion.prop,
+                            crate::motion::AnimProp::OverscrollX
+                                | crate::motion::AnimProp::OverscrollY
+                        )
+                });
+            }
+            if cleared {
+                self.mark_scroll_paint(id);
+            }
+            if cleared || had_motion {
+                self.sync_scroll_phase(id);
+            }
+        }
         Ok(())
     }
 
