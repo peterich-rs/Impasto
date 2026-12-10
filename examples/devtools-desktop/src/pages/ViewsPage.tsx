@@ -5,7 +5,6 @@ import { SourceLink } from "../components/SourceLink";
 import { SliceTable, TableRow } from "../components/SliceTable";
 import { PageLayout } from "../shell/PageLayout";
 import { useWorkspace } from "../state/workspace";
-import { canvasPalette } from "../theme/tokens";
 
 const modes = [{ id: "tree", label: "Tree" }, { id: "leaderboard", label: "Repaint leaderboard" },
   { id: "layout", label: "Layout issues" }, { id: "layers", label: "Layer tree" }];
@@ -135,11 +134,12 @@ export function ViewsPage() {
   ws.bindCopy("view", () => selected() ? core.viewNodeJson(selected(), null) ?? undefined : undefined);
   const repaintFrames = computed(() => { ws.repaint(); return selected() ? core.nodeFrames(selected()) : []; });
   return <PageLayout title="Views" inspectorTitle={mode() === "layers" ? "Layer inspector" : "View inspector"}
+    tabs={<Tabs variant="underline" items={modes} selected={mode()} select={next => { mode.set(next); locate.set(undefined); }} />}
     actions={<>
       <Tool label="Pick" icon="pick" variant="outline" active={overlay().pickMode} disabled={!ws.live()} onClick={() => void ws.updateOverlay({ pickMode: !overlay().pickMode })} />
-      <Tool label="Rainbow" variant="outline" active={overlay().repaintRainbow} disabled={!ws.live()} onClick={() => void ws.updateOverlay({ repaintRainbow: !overlay().repaintRainbow })} />
-      <Tool label="Layout scan" variant="outline" active={overlay().layoutScan} disabled={!ws.live()} onClick={() => void ws.updateOverlay({ layoutScan: !overlay().layoutScan })} />
-      <Tool label="Refresh inspection" icon="refresh" iconOnly disabled={!ws.live()} onClick={() => void ws.run(() => refresh(mode()))} />
+      <Tool label="Rainbow" icon="layers" variant="outline" active={overlay().repaintRainbow} disabled={!ws.live()} onClick={() => void ws.updateOverlay({ repaintRainbow: !overlay().repaintRainbow })} />
+      <Tool label="Layout scan" icon="scan" variant="outline" active={overlay().layoutScan} disabled={!ws.live()} onClick={() => void ws.updateOverlay({ layoutScan: !overlay().layoutScan })} />
+      <Tool label="Refresh inspection" icon="refresh" variant="outline" iconOnly disabled={!ws.live()} onClick={() => void ws.run(() => refresh(mode()))} />
     </>}
     inspector={() => <Pane>
       <If when={mode() === "layers" ? layer() : selected()} else={<Empty title="Select a view" hint="Inspect its layout, repaint history and original source." />}>
@@ -182,8 +182,6 @@ export function ViewsPage() {
         </If>
       </If>
     </Pane>}>
-    <Bar><Tabs items={modes} selected={mode()} select={next => { mode.set(next); locate.set(undefined); }} /></Bar>
-    <Divider />
     <If when={mode() === "tree"} else={
       <If when={mode() === "layers" && ws.live() && !deepInspect()} else={<>
         <If when={mode() === "layers"}>
@@ -211,14 +209,25 @@ export function ViewsPage() {
         </View>
       </If>
     }>
-      <Bar>
-        <If when={query()}><Label mono subtle>{`${hits()} matches`}</Label>
-          <Tool label="Previous match" onClick={() => jumpMatch(-1)} />
-          <Tool label="Next match" onClick={() => jumpMatch(1)} />
-        </If>
+      <View class="px-4 py-2 bg-muted/35 flex-row items-center gap-2 flex-wrap shrink-0">
         <Search value={query()} change={query.set} placeholder="Search views or source" controller={ws.bindSearch} />
-        <Tool label={filter() ? filter().replace(/_/g, " ") : "All repaint paths"} onClick={() => setFilter(paths[(paths.indexOf(filter()) + 1) % paths.length])} />
-      </Bar>
+        <If when={query()}>
+          <View class="rounded-md bg-secondary border border-border/80 px-2 py-0.5">
+            <Label mono subtle size={11}>{`${hits()} matches`}</Label>
+          </View>
+          <Tool size="sm" variant="outline" label="Previous match" icon="left" iconOnly onClick={() => jumpMatch(-1)} />
+          <Tool size="sm" variant="outline" label="Next match" icon="chevron" iconOnly onClick={() => jumpMatch(1)} />
+        </If>
+        <Spacer />
+        <Tool
+          size="sm"
+          variant="outline"
+          icon="filter"
+          active={!!filter()}
+          label={filter() ? filter().replace(/_/g, " ") : "All repaint paths"}
+          onClick={() => setFilter(paths[(paths.indexOf(filter()) + 1) % paths.length])}
+        />
+      </View>
       <Divider />
       <View focusable ref={node => { treePanel = node; }} onKey={treeKey} class="flex-1 min-h-0">
         <SliceTable
@@ -264,7 +273,7 @@ export function ViewsPage() {
             }}
             expanded={expanded().includes(row().id)}
             onExpand={() => expanded.update(current => current.includes(row().id) ? current.filter(id => id !== row().id) : [...current, row().id])}>
-            <If when={row().meta}><View class="w-[65px] bg-secondary px-1 py-0.5 rounded-sm"><Label subtle mono size={9}>{row().meta}</Label></View></If>
+            <If when={row().meta}><View class="w-[68px] bg-secondary border border-border/70 px-1.5 py-0.5 rounded-md"><Label subtle mono size={9}>{row().meta}</Label></View></If>
             <If when={row().count}><Label mono subtle size={10}>{row().count}</Label></If>
           </TableRow>}
         />
@@ -274,26 +283,31 @@ export function ViewsPage() {
 }
 
 const boxLayers = ["margin", "border", "padding", "content"] as const;
+const boxLayerClasses = [
+  "bg-amber-500/8 border-amber-500/40",
+  "bg-violet-500/8 border-violet-500/40",
+  "bg-emerald-500/8 border-emerald-500/40",
+  "bg-primary/10 border-primary/45",
+] as const;
 
 function BoxModel(props: { model: Record<string, number[]>; copy: (layer: string) => void }) {
   function layer(index: number): JSX.Element {
     const name = boxLayers[index];
     const data = () => props.model[name] ?? [];
     const side = (sideIndex: number) => data()[sideIndex]?.toFixed(1) ?? "—";
-    const color = () => canvasPalette(colorScheme()).buckets[index + 1];
     const title = name.charAt(0).toUpperCase() + name.slice(1);
-    return <View class="flex-col min-w-0 p-1 border rounded-md bg-secondary/70" style={{ borderColor: color() }}>
+    return <View class={`flex-col min-w-0 p-1.5 border rounded-lg ${boxLayerClasses[index]}`}>
       <View role="button" focusable accessibilityLabel={`Copy ${name} geometry`} onClick={() => props.copy(name)}
-        class="items-center p-0.5 cursor-pointer hover:bg-accent/60 rounded focus-visible:ring-1 focus-visible:ring-ring">
-        <Label mono size={10}>{index === 3 ? `${title} ${side(0)} × ${side(1)}` : `${title} · ${side(0)}`}</Label>
+        class="items-center py-0.5 px-1 cursor-pointer hover:bg-accent/50 rounded focus-visible:ring-1 focus-visible:ring-ring">
+        <Label mono size={10} weight={500}>{index === 3 ? `${title} ${side(0)} × ${side(1)}` : `${title} · ${side(0)}`}</Label>
       </View>
       <If when={index < 3}>
-        <View class="flex-row items-center justify-center gap-1">
-          <Label mono size={9}>{side(3)}</Label>
+        <View class="flex-row items-center justify-center gap-1.5">
+          <Label mono size={9} subtle>{side(3)}</Label>
           <View class="flex-1 min-w-0">{layer(index + 1)}</View>
-          <Label mono size={9}>{side(1)}</Label>
+          <Label mono size={9} subtle>{side(1)}</Label>
         </View>
-        <View class="flex-row justify-center p-0.5"><Label mono size={9}>{side(2)}</Label></View>
+        <View class="flex-row justify-center pt-0.5"><Label mono size={9} subtle>{side(2)}</Label></View>
       </If>
     </View>;
   }

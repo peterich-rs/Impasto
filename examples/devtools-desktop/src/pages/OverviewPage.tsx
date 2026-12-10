@@ -171,9 +171,9 @@ export function OverviewPage() {
       status={
         <If when={session()}>
           <StatusPill
-            label={ws.live() ? (ws.paused() ? "Paused" : "Completed & streaming") : "Session loaded"}
+            label={ws.live() ? (ws.paused() ? "Paused" : "Streaming") : "Session loaded"}
             tone={ws.live() ? (ws.paused() ? "warn" : "ok") : "accent"}
-            icon="check"
+            dot
           />
         </If>
       }
@@ -211,22 +211,25 @@ export function OverviewPage() {
     >
       <Pane>
         <If when={session()} else={
-          <View class="flex-col gap-3 p-3.5">
-            <Card class="p-5 gap-3 flex-col">
-              <View class="flex-row items-center gap-2">
+          <View class="max-w-[700px] w-full self-center flex-col gap-4 px-5 py-7">
+            <Card class="p-6 gap-4 flex-col">
+              <View class="flex-row items-center justify-between gap-2">
                 <StatusPill label={ws.sessions().length > 0 ? `${ws.sessions().length} target(s) discovered` : "Scanning local & USB targets"} tone={ws.sessions().length > 0 ? "ok" : "accent"} dot />
+                <Badge label="DevTools v2" mono />
               </View>
-              <View class="flex-col gap-1">
-                <Label size={16} weight={600}>Connect to an Impasto app</Label>
-                <Label subtle lines={3}>Launch an Impasto app with DevTools enabled, or open a saved session archive (.impasto-session, .zip, .pftrace) to inspect offline.</Label>
+              <View class="flex-col gap-1.5">
+                <Label size={18} weight={600}>Connect to an Impasto app</Label>
+                <Label size={12} subtle lines={3}>Launch an Impasto app with DevTools enabled, or open a saved session archive (.impasto-session, .zip, .pftrace) to inspect offline.</Label>
               </View>
               <If when={ws.sessions().length > 0}>
-                <View class="flex-col gap-1.5 pt-1">
+                <View class="flex-col gap-2 pt-1">
                   <Each of={ws.sessions()} key={target => target.id}>{target => (
-                    <View class="flex-row items-center gap-2.5 p-2.5 rounded-lg border border-border bg-secondary/60">
-                      <Icon name="target" tone="accent" />
-                      <View class="flex-col flex-1 min-w-0">
-                        <Label weight={600}>{target().name}</Label>
+                    <View class="flex-row items-center gap-3 p-3 rounded-xl border border-border bg-secondary/45 hover:bg-accent/40">
+                      <View class="w-8 h-8 rounded-lg bg-primary/12 border border-primary/25 items-center justify-center shrink-0">
+                        <Icon name="target" size={16} tone="accent" />
+                      </View>
+                      <View class="flex-col flex-1 min-w-0 gap-0.5">
+                        <Label size={13} weight={600}>{target().name}</Label>
                         <Label mono size={10} subtle>{target().platform} · {target().pid == null ? target().id : `PID ${target().pid}`}</Label>
                       </View>
                       <If when={target().hasSourceMap}><Badge label="Symbols" mono /></If>
@@ -235,22 +238,34 @@ export function OverviewPage() {
                   )}</Each>
                 </View>
               </If>
-              <View class="flex-row items-center gap-2 pt-1 flex-wrap">
+              <Divider />
+              <View class="flex-row items-center gap-2 flex-wrap">
                 <Tool label="Open recording" variant={ws.sessions().length > 0 ? "outline" : "primary"} icon="open" onClick={() => void ws.openArtifact()} />
                 <Tool label="Command palette" variant="outline" icon="search" shortcut="⌘K" onClick={() => ws.setCommand(true)} />
               </View>
             </Card>
-            <Card class="p-4 gap-2 flex-col">
-              <Label size={13} weight={600}>Quick tips</Label>
-              <Label size={11} subtle lines={2}>• Run `impasto run` or set `IMPASTO_DEVTOOLS=1` when launching a local host to appear here automatically.</Label>
-              <Label size={11} subtle lines={2}>• Drag across any timeline track to compare a range of frames, or press ⌘K to jump anywhere.</Label>
-            </Card>
+            <View class="flex-row gap-3 flex-wrap">
+              <Card class="flex-1 min-w-[240px] p-4 gap-2 flex-col">
+                <View class="flex-row items-center gap-2">
+                  <Icon name="terminal" size={14} tone="accent" />
+                  <Label size={12} weight={600}>Launch with telemetry</Label>
+                </View>
+                <Label size={11} subtle lines={3}>Run `impasto run` or set `IMPASTO_DEVTOOLS=1` when launching a local host to appear automatically.</Label>
+              </Card>
+              <Card class="flex-1 min-w-[240px] p-4 gap-2 flex-col">
+                <View class="flex-row items-center gap-2">
+                  <Icon name="keyboard" size={14} tone="accent" />
+                  <Label size={12} weight={600}>Fast navigation</Label>
+                </View>
+                <Label size={11} subtle lines={3}>Drag across any timeline track to compare a range of frames, or press ⌘K to jump anywhere.</Label>
+              </Card>
+            </View>
           </View>
         }>
-          <View class="flex-col gap-3 p-3">
-            <View repaintBoundary class="flex-row flex-wrap gap-2">
+          <View class="flex-col gap-3.5 p-4">
+            <View repaintBoundary class="flex-row flex-wrap gap-2.5">
               <Each of={metrics}>{metric => (
-                <View class="flex-1 min-w-[136px]">
+                <View class="flex-1 min-w-[140px]">
                   <MetricCard
                     title={metric().title}
                     value={metric().value()}
@@ -261,9 +276,10 @@ export function OverviewPage() {
                 </View>
               )}</Each>
             </View>
-            <Card class="p-3.5 gap-2 flex-col">
+            <Card class="p-4 gap-3 flex-col">
               <View class="flex-row items-center justify-between gap-2">
                 <View class="flex-row items-center gap-2">
+                  <Icon name="overview" size={15} tone="accent" />
                   <Label size={13} weight={600}>Activity</Label>
                   <Badge label={`Last ${window()}s`} mono />
                 </View>
@@ -271,6 +287,7 @@ export function OverviewPage() {
               </View>
               <Tracks
                 tracks={tracks}
+                columns={2}
                 overview
                 reset={`${ws.generation()}|${window()}`}
                 onRange={ws.framesInTime}
@@ -290,8 +307,8 @@ export function OverviewPage() {
                 }}
               />
             </Card>
-            <View class="flex-row gap-3 items-start flex-wrap">
-              <Card class="flex-1 min-w-[340px] p-3.5 gap-2.5 flex-col">
+            <View class="flex-row gap-3.5 items-start flex-wrap">
+              <Card class="flex-1 min-w-[340px] p-4 gap-3 flex-col">
                 <View class="flex-row items-center justify-between gap-2 flex-wrap">
                   <View class="flex-row items-center gap-2">
                     <Label size={13} weight={600}>Live audits</Label>
@@ -314,30 +331,36 @@ export function OverviewPage() {
                     </Label>
                   </View>
                 }>
-                  <View class="flex-col gap-1.5">
+                  <View class="flex-col gap-2">
                     <Each of={visibleAudits()} key={issue => issue.id}>{issue => (
                       <View
-                        class="rounded-lg border border-border bg-secondary/50 p-2.5 flex-row items-center gap-2.5"
-                        classList={{ "bg-primary/15 border-primary/35": selected() === issue().id }}
+                        class="rounded-xl border border-border bg-secondary/40 p-3 flex-col gap-2"
+                        classList={{
+                          "bg-accent/70 border-input": selected() === issue().id,
+                        }}
                       >
-                        <Icon name="warning" tone={issue().severity === "critical" ? "danger" : issue().severity === "warning" ? "warn" : "accent"} />
-                        <View class="flex-col flex-1 min-w-0 gap-0.5">
-                          <Label weight={600}>{issue().title}</Label>
-                          <Label size={11} subtle lines={2}>{issue().summary}</Label>
+                        <View class="flex-row items-center gap-2 min-w-0">
+                          <Icon name="warning" size={14} tone={issue().severity === "critical" ? "danger" : issue().severity === "warning" ? "warn" : "accent"} />
+                          <View class="flex-1 min-w-0">
+                            <Label size={12} weight={600}>{issue().title}</Label>
+                          </View>
+                          <Badge label={issue().metric} tone={issue().severity === "critical" ? "danger" : "warn"} mono />
                         </View>
-                        <Label mono size={11} tone={issue().severity === "critical" ? "danger" : "warn"}>{issue().metric}</Label>
-                        <Tool label="Evidence" variant="outline" onClick={() => { selected.set(issue().id); ws.showInspector(true); }} />
-                        <Tool label="Inspect" variant="primary" icon="chevron" onClick={() => inspect(issue())} />
+                        <Label size={11} subtle lines={2}>{issue().summary}</Label>
+                        <View class="flex-row items-center justify-end gap-1.5">
+                          <Tool size="sm" label="Evidence" variant="outline" onClick={() => { selected.set(issue().id); ws.showInspector(true); }} />
+                          <Tool size="sm" label="Inspect" variant="outline" icon="arrowRight" onClick={() => inspect(issue())} />
+                        </View>
                       </View>
                     )}</Each>
                   </View>
                 </If>
               </Card>
-              <View class="flex-col gap-3 flex-1 min-w-[300px]">
+              <View class="flex-col gap-3.5 flex-1 min-w-[300px]">
                 <If when={stats()?.count ? stats() : undefined}>
                   {sample => (
-                    <View class="flex-col gap-3">
-                      <Card class="p-3.5 gap-3 flex-col">
+                    <View class="flex-col gap-3.5">
+                      <Card class="p-4 gap-3 flex-col">
                         <View class="flex-row items-center justify-between">
                           <Label size={13} weight={600}>Frame pipeline</Label>
                           <Label size={11} mono subtle>Budget {ms(sample().budgetMs)}</Label>
@@ -345,19 +368,19 @@ export function OverviewPage() {
                         <View class="flex-row gap-3">
                           <View class="flex-col flex-1 gap-0.5">
                             <Label size={10} subtle>Mean</Label>
-                            <Label size={14} weight={600} mono>{ms(sample().meanMs)}</Label>
+                            <Label size={15} weight={600} mono>{ms(sample().meanMs)}</Label>
                           </View>
                           <View class="flex-col flex-1 gap-0.5">
                             <Label size={10} subtle>P95</Label>
-                            <Label size={14} weight={600} mono tone={sample().jankCount > 0 ? "warn" : "default"}>{ms(sample().p95Ms)}</Label>
+                            <Label size={15} weight={600} mono tone={sample().jankCount > 0 ? "warn" : "default"}>{ms(sample().p95Ms)}</Label>
                           </View>
                           <View class="flex-col flex-1 gap-0.5">
                             <Label size={10} subtle>On-time</Label>
-                            <Label size={14} weight={600} mono tone="ok">{`${sample().onTimePct.toFixed(1).replace(/\.0$/, "")}%`}</Label>
+                            <Label size={15} weight={600} mono tone="ok">{`${sample().onTimePct.toFixed(1).replace(/\.0$/, "")}%`}</Label>
                           </View>
                           <View class="flex-col flex-1 gap-0.5">
                             <Label size={10} subtle>Dropped</Label>
-                            <Label size={14} weight={600} mono tone={sample().droppedFrames > 0 ? "danger" : "default"}>{String(sample().droppedFrames)}</Label>
+                            <Label size={15} weight={600} mono tone={sample().droppedFrames > 0 ? "danger" : "default"}>{String(sample().droppedFrames)}</Label>
                           </View>
                         </View>
                         <ProportionBar segments={pipelineSegments()} />
@@ -371,6 +394,7 @@ export function OverviewPage() {
                         footerHint={sample().jankCount > 0 ? `${sample().jankCount} frame(s) exceeded ${ms(sample().budgetMs)} budget` : "All sampled frames met target cadence"}
                         action={
                           <Tool
+                            size="sm"
                             label={sample().jankCount > 0 ? "Inspect worst frame" : "Open Frames"}
                             variant="outline"
                             icon="arrowRight"

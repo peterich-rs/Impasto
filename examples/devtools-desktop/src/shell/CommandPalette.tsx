@@ -206,8 +206,8 @@ export function CommandPalette() {
   }
 
   return (
-    <View class="w-[520px] max-h-[420px] self-center bg-popover border border-input rounded-xl shadow-xl overflow-hidden flex-col">
-      <Bar>
+    <View class="w-[540px] max-h-[440px] self-center bg-popover border border-input/90 rounded-2xl shadow-2xl overflow-hidden flex-col">
+      <View class="px-3 py-2 flex-row items-center gap-2 shrink-0">
         <Search
           flex
           value={query()}
@@ -218,12 +218,12 @@ export function CommandPalette() {
           onKeyDown={move}
         />
         <Kbd>Esc</Kbd>
-        <Tool label="Close commands" icon="close" iconOnly onClick={() => ws.setCommand(false)} />
-      </Bar>
+        <Tool size="sm" label="Close commands" icon="close" iconOnly onClick={() => ws.setCommand(false)} />
+      </View>
       <Divider />
-      <If when={commands().length > 0} else={<Empty title="No matching commands" hint="Try searching for a panel, target name, or action like 'undo', 'record', or 'dark'." />}>
+      <If when={commands().length > 0} else={<Empty icon="search" title="No matching commands" hint="Try searching for a panel, target name, or action like 'undo', 'record', or 'dark'." />}>
         <Scroll style={{ height: Math.min(340, commands().length * 36), minHeight: 0 }}>
-          <View class="flex-col w-full">
+          <View class="flex-col w-full py-1">
             <Each of={commands()}>{(item, index) => (
               <View
                 role="button"
@@ -232,10 +232,10 @@ export function CommandPalette() {
                 state={{ selected: selected() === index() }}
                 onClick={() => execute(index())}
                 onHover={() => selected.set(index())}
-                class="h-[36px] px-3 cursor-pointer flex-row items-center gap-2 bg-popover hover:bg-accent/60 selected:bg-primary/15"
+                class="h-[36px] px-3 cursor-pointer flex-row items-center gap-2.5 bg-popover hover:bg-accent/60 selected:bg-accent"
               >
                 <Badge label={item().group} tone={item().group === "Undo" ? "warn" : item().group === "Suggested" ? "accent" : "muted"} />
-                <Label weight={selected() === index() ? 500 : 400}>{item().label}</Label>
+                <Label weight={selected() === index() ? 600 : 400}>{item().label}</Label>
                 <If when={item().detail}>{detail => <Label size={11} subtle>{detail()}</Label>}</If>
                 <Spacer />
                 <If when={item().hint}>{hint => <Kbd>{hint()}</Kbd>}</If>
@@ -244,6 +244,11 @@ export function CommandPalette() {
           </View>
         </Scroll>
       </If>
+      <Divider />
+      <View class="px-3 py-1.5 bg-sidebar/60 flex-row items-center justify-between shrink-0">
+        <Label size={10} subtle>↑↓ Navigate · ↵ Run · Esc Close</Label>
+        <Label size={10} mono subtle>{`${commands().length} commands`}</Label>
+      </View>
     </View>
   );
 }

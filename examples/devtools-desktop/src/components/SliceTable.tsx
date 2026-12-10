@@ -2,9 +2,10 @@ import { computed, signal, effect, cleanup, type Accessor, Scroll, View, createS
 import type { Row as Entry } from "@app/devtools-core";
 import { type MenuAction, useWorkspace } from "../state/workspace";
 import type { Tone } from "../theme/tokens";
+import { Icon } from "./Icons";
 import { Badge, Empty, Label, Tool } from "./ui";
 
-const ROW = 26;
+const ROW = 28;
 const OVERSCAN = 5;
 
 function sameRecord<T>(a: T, b: T): boolean {
@@ -176,7 +177,7 @@ export function TableRow(props: {
       onClick={props.onClick}
       onHover={props.onHover}
       onLeave={props.onLeave}
-      class="w-full min-w-0 flex-row items-center gap-2 pr-3 bg-transparent hover:bg-accent/60 selected:bg-primary/15 focus-visible:ring-1 focus-visible:ring-ring"
+      class="w-full min-w-0 flex-row items-center gap-2 pr-3 bg-transparent border-b border-border/30 hover:bg-accent/65 selected:bg-accent/90 focus-visible:ring-1 focus-visible:ring-ring"
       classList={{ "cursor-pointer": !!props.onClick }}
       style={{ height: ROW, paddingLeft: 10 + Math.min(props.row.depth, 16) * 12 }}
     >
@@ -189,9 +190,9 @@ export function TableRow(props: {
           }}
           role="button"
           accessibilityLabel={props.expanded ? "Collapse" : "Expand"}
-          class="w-4 h-[22px] items-center justify-center shrink-0 cursor-pointer"
+          class="w-4 h-[22px] items-center justify-center shrink-0 rounded hover:bg-accent/70 cursor-pointer"
         >
-          <Label mono tone="accent">{props.expanded ? "▾" : "▸"}</Label>
+          <Icon name={props.expanded ? "chevronDown" : "chevron"} size={11} tone={props.expanded ? "accent" : "muted"} />
         </View>
       </If>
       <View class="flex-1 min-w-0 flex-row gap-2.5 items-center">

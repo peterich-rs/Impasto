@@ -17,23 +17,23 @@ export interface CanvasPalette {
 }
 
 const THEME_COLORS = {
-  background: { light: "#F7F7F9", dark: "#0B0B0D" },
-  foreground: { light: "#111114", dark: "#F4F4F5" },
-  card: { light: "#FFFFFF", dark: "#131316" },
-  popover: { light: "#FFFFFF", dark: "#17171B" },
-  primary: { light: "#1D6FE8", dark: "#4E8EFF" },
+  background: { light: "#F4F6FA", dark: "#0B0D12" },
+  foreground: { light: "#111622", dark: "#F0F3F9" },
+  card: { light: "#FFFFFF", dark: "#171B24" },
+  popover: { light: "#FFFFFF", dark: "#1C212D" },
+  primary: { light: "#2563EB", dark: "#4C8BF5" },
   primaryForeground: { light: "#FFFFFF", dark: "#FFFFFF" },
-  secondary: { light: "#EFEFF3", dark: "#1A1A1F" },
-  muted: { light: "#F2F2F5", dark: "#151519" },
-  mutedForeground: { light: "#5A5A66", dark: "#8E8E98" },
-  accent: { light: "#E6E6EC", dark: "#222228" },
-  destructive: { light: "#D92D20", dark: "#F87171" },
-  border: { light: "#E1E1E8", dark: "#24242A" },
-  input: { light: "#C9C9D4", dark: "#303038" },
-  sidebar: { light: "#FAFAFC", dark: "#0E0E11" },
-  sidebarAccent: { light: "#E8E8EE", dark: "#1D1D23" },
-  ok: { light: "#12805C", dark: "#2DD48C" },
-  warn: { light: "#B4690E", dark: "#F5B041" },
+  secondary: { light: "#EDF0F6", dark: "#1E2430" },
+  muted: { light: "#E6EAF2", dark: "#131720" },
+  mutedForeground: { light: "#5B6478", dark: "#8B95A9" },
+  accent: { light: "#E1E6F0", dark: "#2A3142" },
+  destructive: { light: "#DC2626", dark: "#F87171" },
+  border: { light: "#DCE1EC", dark: "#232938" },
+  input: { light: "#C5CCDC", dark: "#323B4F" },
+  sidebar: { light: "#ECEFF5", dark: "#0F1218" },
+  sidebarAccent: { light: "#E2E6F0", dark: "#1E2433" },
+  ok: { light: "#0E9F6E", dark: "#34D399" },
+  warn: { light: "#C27803", dark: "#FBBF24" },
 } as const;
 
 export function applyDevtoolsTheme(): void {
@@ -86,19 +86,19 @@ function buildCanvasPalette(brightness: ColorScheme): CanvasPalette {
     for (let index = 0; index < entries.length; index++) buckets[first + index] = entries[index];
   };
   if (dark) {
-    put(0, ["#F59E0B", "#A855F7", "#2DD4BF", "#52525B", "#4E8EFF", "#10B981", "#38BDF8", danger]);
-    put(16, ["#52525B", "#94A3B8", "#22D3EE", "#FB923C", "#A855F7", "#60A5FA", "#2DD48C", "#4E8EFF", danger]);
-    put(32, ["#4E8EFF", "#F59E0B", danger, "#C084FC"]);
-    put(48, ["#4E8EFF", "#2DD48C", "#2DD4BF", "#A855F7", "#F59E0B", "#FB7185", "#52525B"]);
-    put(64, ["#4E8EFF", "#2DD4BF", "#A855F7", "#F59E0B", "#52525B"]);
+    put(0, ["#FBBF24", "#A855F7", "#2DD4BF", "#64748B", "#4C8BF5", "#34D399", "#38BDF8", danger]);
+    put(16, ["#64748B", "#94A3B8", "#22D3EE", "#FB923C", "#A855F7", "#60A5FA", "#34D399", "#4C8BF5", danger]);
+    put(32, ["#4C8BF5", "#FBBF24", danger, "#C084FC"]);
+    put(48, ["#4C8BF5", "#34D399", "#2DD4BF", "#A855F7", "#FBBF24", "#FB7185", "#64748B"]);
+    put(64, ["#4C8BF5", "#2DD4BF", "#A855F7", "#FBBF24", "#64748B"]);
   } else {
-    put(0, ["#BC6407", "#555CE0", "#0D9488", "#7C8EA3", "#2563EB", "#168743", "#0284C7", danger]);
+    put(0, ["#C27803", "#555CE0", "#0D9488", "#7C8EA3", "#2563EB", "#0E9F6E", "#0284C7", danger]);
     put(16, ["#64748B", "#94A3B8", "#0891B2", "#C44909", "#7C3AED", "#3B82F6", "#059669", "#1D4ED8", danger]);
-    put(32, ["#2563EB", "#B96D06", danger, "#9333EA"]);
-    put(48, ["#2563EB", "#168743", "#0D9488", "#7C3AED", "#B96D06", "#C93668", "#64748B"]);
-    put(64, ["#2563EB", "#0D9488", "#7439C3", "#B96D06", "#64748B"]);
+    put(32, ["#2563EB", "#C27803", danger, "#9333EA"]);
+    put(48, ["#2563EB", "#0E9F6E", "#0D9488", "#7C3AED", "#C27803", "#C93668", "#64748B"]);
+    put(64, ["#2563EB", "#0D9488", "#7439C3", "#C27803", "#64748B"]);
   }
-  put(80, [dark ? "#222228" : border, danger, secondary, dark ? "#4E8EFF2B" : "#1D6FE829", accent, secondary]);
+  put(80, [dark ? "#232938" : "#DCE1EC", danger, secondary, dark ? "#4C8BF52E" : "#2563EB24", accent, secondary]);
 
   return { buckets, background, panel, elevated, border, primary, secondary, accent, ok, warn, danger };
 }

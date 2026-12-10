@@ -4,6 +4,7 @@ import { panWindow, zoomWindow, type TimeWindow } from "../charts/viewport";
 import { InteractiveCanvas } from "../charts/InteractiveCanvas";
 import { Legend } from "../charts/Tracks";
 import { Badge, Bar, Card, Divider, Empty, KeyValues, Label, MetricCard, Pane, ProportionBar, Readable, Search, Section, Spacer, StatusPill, Tabs, Tool, ms } from "../components/ui";
+import { Icon } from "../components/Icons";
 import { SliceTable, TableRow } from "../components/SliceTable";
 import { PageLayout } from "../shell/PageLayout";
 import { formatCadence, useWorkspace } from "../state/workspace";
@@ -247,7 +248,9 @@ export function FramesPage() {
 
   const renderInspector = () => (
     <View repaintBoundary class="flex-col flex-1 min-h-0">
-      <Bar><Tabs items={inspectorTabs} selected={ws.frameTab()} select={ws.setFrameTab} /></Bar>
+      <View class="px-2 bg-sidebar/30 shrink-0">
+        <Tabs variant="underline" items={inspectorTabs} selected={ws.frameTab()} select={ws.setFrameTab} />
+      </View>
       <Divider />
       <If when={compare()} else={
         <If when={frame()} else={<Empty title="No frames retained" hint="Connect to a target and interact with its window to generate frames." />}>
@@ -382,13 +385,15 @@ export function FramesPage() {
                                 focusable
                                 accessibilityLabel={name()}
                                 onClick={() => toggleGroup(index())}
-                                class="h-6 flex-row items-center justify-between px-1.5 rounded cursor-pointer hover:bg-accent/70 focus-visible:ring-1 focus-visible:ring-ring"
+                                class="h-6 flex-row items-center justify-between px-1.5 rounded-md cursor-pointer hover:bg-accent/70 focus-visible:ring-1 focus-visible:ring-ring"
                               >
                                 <View class="flex-row items-center gap-1.5 min-w-0">
-                                  <Label mono size={11} tone="accent">{expanded() ? "▾" : "▸"}</Label>
+                                  <Icon name={expanded() ? "chevronDown" : "chevron"} size={11} tone={expanded() ? "accent" : "muted"} />
                                   <Label size={12} weight={600}>{name()}</Label>
                                 </View>
-                                <Label mono subtle size={10}>{String(badgeCount())}</Label>
+                                <View class="rounded-full bg-secondary px-1.5 py-0.5">
+                                  <Label mono subtle size={10}>{String(badgeCount())}</Label>
+                                </View>
                               </View>
                               <If when={expanded()}>
                                 <View repaintBoundary class="px-1 pt-0.5 flex-col gap-1">
@@ -507,6 +512,7 @@ export function FramesPage() {
           />
           <Tool
             label="Clear"
+            icon="trash"
             variant="outline"
             disabled={!ws.live() || !hasFrames()}
             onClick={() => {
@@ -523,8 +529,8 @@ export function FramesPage() {
         </View>
       }
     >
-      <View class="p-2.5 pb-1.5 shrink-0">
-        <Card class="p-3 gap-2 flex-col">
+      <View class="p-3 pb-2 shrink-0">
+        <Card class="p-3.5 gap-2.5 flex-col">
           <View class="flex-row items-center justify-between">
             <Label size={13} weight={600}>Frame strip</Label>
             <Label size={11} mono subtle>{count()} retained · Drag to compare range</Label>
@@ -533,6 +539,7 @@ export function FramesPage() {
             label="Frame strip"
             height={110}
             interactive
+            framed
             tip={tip()}
             onSize={size => stripWidth.set(size.width)}
             project={(width, height) => {
@@ -581,20 +588,23 @@ export function FramesPage() {
           <Legend entries={frameLegend} />
         </Card>
       </View>
-      <Bar>
-        <Tabs items={pageTabs} selected={mode()} select={mode.set} />
-        <Spacer />
-        <Tool label="Follow latest" variant="outline" active={!isFollowing()} disabled={isFollowing()} onClick={followLatest} />
-        <Tool label="Pan frames" variant="outline" active={panStrip()} onClick={() => panStrip.set(!panStrip())} />
-        <Tool label="−" variant="outline" onClick={() => pitch.update(value => Math.max(0.5, value / 1.25))} />
-        <Tool label="+" variant="outline" onClick={() => pitch.update(value => Math.min(32, value * 1.25))} />
-      </Bar>
+      <View class="px-4 bg-card/35 flex-row items-center justify-between gap-2 flex-wrap shrink-0">
+        <Tabs variant="underline" items={pageTabs} selected={mode()} select={mode.set} />
+        <View class="flex-row items-center gap-1.5 py-1.5">
+          <Tool size="sm" label="Follow latest" variant="outline" active={!isFollowing()} disabled={isFollowing()} onClick={followLatest} />
+          <Tool size="sm" label="Pan frames" variant="outline" active={panStrip()} onClick={() => panStrip.set(!panStrip())} />
+          <View class="flex-row items-center rounded-lg bg-muted border border-border/80 p-0.5 gap-0.5">
+            <Tool size="sm" label="−" onClick={() => pitch.update(value => Math.max(0.5, value / 1.25))} />
+            <Tool size="sm" label="+" onClick={() => pitch.update(value => Math.min(32, value * 1.25))} />
+          </View>
+        </View>
+      </View>
       <Divider />
       <If when={mode() === "capture"} else={
-        <If when={frame()} else={<Empty title="Frame timeline" hint="Frames appear here once a target presents to Screen." />}>
+        <If when={frame()} else={<View class="p-4"><Empty framed icon="frame" tone="accent" title="Frame timeline" hint="Frames appear here once a target presents to Screen." /></View>}>
           {id => (
-            <View repaintBoundary class="flex-col flex-1 min-h-0 p-2.5">
-              <Card class="flex-col flex-1 min-h-0 p-3 gap-2">
+            <View repaintBoundary class="flex-col flex-1 min-h-0 p-3">
+              <Card class="flex-col flex-1 min-h-0 p-3.5 gap-2.5">
                 <View repaintBoundary class="flex-row gap-1.5 items-center flex-wrap">
                   <Label size={13} weight={600}>Frame #{id()}</Label>
                   <Spacer />
@@ -605,7 +615,7 @@ export function FramesPage() {
                   />
                   <If when={omittedSpans()}><Label subtle size={11}>{omittedSpans()} spans omitted</Label></If>
                   <If when={!capturedSpans() && ws.live() && !ws.capture()}>
-                    <Tool label="Record exact spans" variant="primary" onClick={() => { ws.setRecordDetail("detailed"); void ws.record(); }} />
+                    <Tool size="sm" label="Record exact spans" variant="primary" onClick={() => { ws.setRecordDetail("detailed"); void ws.record(); }} />
                   </If>
                 </View>
                 <View repaintBoundary class="flex-row gap-1.5 items-center">
@@ -615,13 +625,16 @@ export function FramesPage() {
                       : ""}`}
                   </Label>
                   <Spacer />
-                  <Tool label="−" variant="outline" onClick={() => zoomTimeline(0.8)} />
-                  <Tool label="+" variant="outline" onClick={() => zoomTimeline(1.25)} />
-                  <Tool label="Fit" variant="outline" shortcut="0" onClick={() => timeline.set([0, 0])} />
+                  <View class="flex-row items-center rounded-lg bg-muted border border-border/80 p-0.5 gap-0.5">
+                    <Tool size="sm" label="−" onClick={() => zoomTimeline(0.8)} />
+                    <Tool size="sm" label="+" onClick={() => zoomTimeline(1.25)} />
+                  </View>
+                  <Tool size="sm" label="Fit" variant="outline" shortcut="0" onClick={() => timeline.set([0, 0])} />
                 </View>
                 <InteractiveCanvas
                   label="Five-lane frame timeline"
                   interactive
+                  framed
                   tip={timelineTip()}
                   cursor={timelineCursor()?.frac}
                   cursorLabel={timelineCursor() ? `${timelineCursor()!.ms.toFixed(2)} ms` : undefined}

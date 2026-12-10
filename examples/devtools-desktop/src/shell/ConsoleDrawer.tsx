@@ -72,31 +72,31 @@ export function ConsoleDrawer(props: { full?: boolean; height?: number }) {
   ws.bindCopy("console", () => selected() ? core.consoleEntryJson(selected()!.id, errors()) ?? undefined : undefined);
   return <View class="flex-col bg-card overflow-hidden min-h-0" classList={{ "flex-1": !!props.full }}
     style={props.height != null && !props.full ? { height: props.height } : undefined}>
-    <View class="flex-row items-center min-h-9 px-2.5 gap-1.5 shrink-0">
+    <View class="flex-row items-center min-h-[38px] px-3 bg-sidebar/45 gap-2 shrink-0">
+      <Tabs variant="underline" items={canEval() ? [...modes, { id: "eval", label: "Evaluate" }] : modes} selected={tab()} select={value => { tab.set(value); selected.set(undefined); raw.set(false); }} />
       <View class="flex-row flex-1 min-w-0 items-center gap-1 flex-wrap py-1">
-        <Tabs items={canEval() ? [...modes, { id: "eval", label: "Evaluate" }] : modes} selected={tab()} select={value => { tab.set(value); selected.set(undefined); raw.set(false); }} />
         <If when={tab() !== "eval"}>
-          <Search value={search()} change={search.set} placeholder="Search console" width={145} controller={ws.bindSearch} />
+          <Search value={search()} change={search.set} placeholder="Search console" width={150} controller={ws.bindSearch} />
           <If when={!errors()}>
-            <Tool label="All" active={!level()} onClick={() => setLevel("")} />
-            <Each of={levels}>{value => <Tool label={value()} tone={chosen().includes(value()) ? levelTone(value()) : undefined}
+            <Tool size="sm" label="All" active={!level()} onClick={() => setLevel("")} />
+            <Each of={levels}>{value => <Tool size="sm" label={value()} tone={chosen().includes(value()) ? levelTone(value()) : undefined}
               active={chosen().includes(value())} onClick={() => {
                 const current = chosen().filter(item => levels.includes(item));
                 const next = current.includes(value()) ? current.filter(item => item !== value()) : [...current, value()];
                 setLevel(next.length === levels.length ? "" : next.join(",") || "none");
               }} />}</Each>
           </If>
-          <Tool label={source() || "Sources"} onClick={() => setSource(sources[(sources.indexOf(source()) + 1) % sources.length])} />
+          <Tool size="sm" variant="outline" icon="filter" label={source() || "Sources"} onClick={() => setSource(sources[(sources.indexOf(source()) + 1) % sources.length])} />
           <If when={frame()}>
-            <Tool label={`Frame #${frame()}`} variant="outline" onClick={() => ws.nav.go({ kind: "frame", frameId: frame() })} />
-            <Tool label={`Clear #${frame()} filter`} icon="close" iconOnly onClick={() => frame.set("")} />
+            <Tool size="sm" label={`Frame #${frame()}`} variant="outline" onClick={() => ws.nav.go({ kind: "frame", frameId: frame() })} />
+            <Tool size="sm" label={`Clear #${frame()} filter`} icon="close" iconOnly onClick={() => frame.set("")} />
           </If>
-          <Tool label="Export .log" onClick={() => void ws.saveFile(core.stageConsoleExport("log", errors()), "console.log", "log")} />
-          <Tool label="Export JSON" onClick={() => void ws.saveFile(core.stageConsoleExport("json", errors()), "console.json", "json")} />
+          <Tool size="sm" label="Export .log" onClick={() => void ws.saveFile(core.stageConsoleExport("log", errors()), "console.log", "log")} />
+          <Tool size="sm" label="Export JSON" onClick={() => void ws.saveFile(core.stageConsoleExport("json", errors()), "console.json", "json")} />
         </If>
       </View>
-      <View class="flex-row items-center self-start mt-1 gap-1 shrink-0">
-        <Tool label="Clear" disabled={!ws.live()} onClick={() => {
+      <View class="flex-row items-center gap-1 shrink-0">
+        <Tool size="sm" label="Clear" icon="trash" disabled={!ws.live()} onClick={() => {
           if (tab() === "eval") {
             const snapshot = replies();
             if (!snapshot.length) return;
@@ -106,25 +106,26 @@ export function ConsoleDrawer(props: { full?: boolean; height?: number }) {
           }
           ws.clearScope("logs", "Cleared console logs & errors", () => selected.set(undefined));
         }} />
-        <If when={!props.full}><Tool label="Close console" icon="close" iconOnly onClick={() => ws.showDrawer(false)} /></If>
+        <If when={!props.full}><Tool size="sm" label="Close console" icon="close" iconOnly onClick={() => ws.showDrawer(false)} /></If>
       </View>
     </View>
     <Divider />
     <If when={tab() !== "eval"} else={<>
-      <Pane><View class="flex-col p-2.5 gap-1.5">
-        <Each of={replies()}>{entry => <View class="flex-col gap-1">
+      <Pane><View class="flex-col p-3 gap-2">
+        <Each of={replies()}>{entry => <View class="rounded-lg border border-border/80 bg-background/70 p-2.5 flex-col gap-1">
           <Label mono subtle>{`› ${entry().source}`}</Label>
           <If when={entry().error}><Label tone="danger">Evaluation failed</Label></If>
           <Readable mono>{entry().value}</Readable>
         </View>}</Each>
       </View></Pane>
+      <Divider />
       <Bar><Search flex value={input()} change={input.set} placeholder="JavaScript expression"
         submit={text => void evaluate(text)} onKeyDown={key => {
           if (key !== "Up" && key !== "Down") return false;
           const next = Math.max(0, Math.min(replies().length, historyOffset() + (key === "Up" ? 1 : -1)));
           historyOffset.set(next); input.set(next ? replies().at(-next)?.source ?? "" : ""); return true;
         }} />
-        <Tool label="Evaluate" disabled={!input().trim() || evaluating()} onClick={() => void evaluate(input())} />
+        <Tool variant="primary" size="sm" label="Evaluate" disabled={!input().trim() || evaluating()} onClick={() => void evaluate(input())} />
       </Bar>
     </>}>
       <View class="flex-row flex-1 min-h-0 min-w-0">

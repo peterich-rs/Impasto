@@ -14,7 +14,26 @@ function f64(input: Uint8Array | ArrayBuffer): Float64Array {
     : new Float64Array(bytes.slice().buffer);
 }
 
-export function paint(ctx: CanvasRenderingContext2D, plot: ProjectedCanvas, colors: readonly string[], fallback: string) {
+function withAlpha(color: string, alpha: number): string {
+  const hex = color.trim();
+  if (hex.startsWith("#") && (hex.length === 7 || hex.length === 9)) {
+    const r = Number.parseInt(hex.slice(1, 3), 16);
+    const g = Number.parseInt(hex.slice(3, 5), 16);
+    const b = Number.parseInt(hex.slice(5, 7), 16);
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    }
+  }
+  return color;
+}
+
+export function paint(
+  ctx: CanvasRenderingContext2D,
+  plot: ProjectedCanvas,
+  colors: readonly string[],
+  fallback: string,
+  height = 0,
+) {
   for (const { color, rects } of plot.rectBuckets) {
     if (rects.byteLength === 0) continue;
     ctx.fillStyle = colors[color] ?? fallback;
@@ -32,10 +51,29 @@ export function paint(ctx: CanvasRenderingContext2D, plot: ProjectedCanvas, colo
   ctx.setLineDash([]);
   for (const { color, width, points } of plot.polylines) {
     if (points.byteLength < 32) continue;
-    ctx.lineWidth = width;
-    ctx.strokeStyle = colors[color] ?? fallback;
+    const pts = f64(points);
+    const stroke = colors[color] ?? fallback;
+    if (pts.length >= 4 && height > 0) {
+      const grad = ctx.createLinearGradient(0, 0, 0, height);
+      grad.addColorStop(0, withAlpha(stroke, 0.22));
+      grad.addColorStop(1, withAlpha(stroke, 0.01));
+      ctx.beginPath();
+      ctx.moveTo(pts[0]!, pts[1]!);
+      for (let i = 2; i < pts.length; i += 2) {
+        ctx.lineTo(pts[i]!, pts[i + 1]!);
+      }
+      ctx.lineTo(pts[pts.length - 2]!, height);
+      ctx.lineTo(pts[0]!, height);
+      ctx.closePath();
+      ctx.fillStyle = grad;
+      ctx.fill();
+    }
+    ctx.lineWidth = Math.max(1.5, width);
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = stroke;
     ctx.beginPath();
-    ctx.polyline(f64(points));
+    ctx.polyline(pts);
     ctx.stroke();
   }
   ctx.font = "11px Monospace";
@@ -73,6 +111,7 @@ export function InteractiveCanvas(props: {
   cursorLabel?: string;
   range?: [number, number];
   interactive?: boolean;
+  framed?: boolean;
 }) {
   const size = signal<PlotSize>({ width: 0, height: 0 });
   const position = signal<Position | undefined>(undefined);
@@ -97,13 +136,20 @@ export function InteractiveCanvas(props: {
     if (!p) return;
     return { ...p, ...size() };
   };
+  const emitHover = (point?: Position) => {
+    if (!point) return;
+    if (props.tip !== undefined) position.set(point);
+    props.onHover?.(point);
+  };
   return (
     <View
       accessibilityLabel={props.label}
       focusable={!!props.onKey}
-      class="w-full min-h-0 relative shrink-0 bg-background overflow-hidden"
+      class="w-full min-h-0 relative shrink-0 overflow-hidden"
       classList={{
         "flex-1": props.height == null,
+        "bg-muted/55 rounded-lg border border-border/60": !!props.framed,
+        "bg-background": !props.framed,
         "cursor-grabbing": dragging(),
         "cursor-grab": !dragging() && !!props.interactive,
       }}
@@ -132,12 +178,11 @@ export function InteractiveCanvas(props: {
         if (point) props.onPress?.(point);
       }}
       onClick={() => { const p = pointer(); if (p) props.onClick?.(p); }}
-      onHover={() => {
-        const p = pointer();
-        if (p) {
-          if (props.tip !== undefined) position.set(p);
-          props.onHover?.(p);
-        }
+      onHover={() => emitHover(pointer())}
+      onPointerMove={event => {
+        if (dragging()) return;
+        const p = pointer({ x: event.sceneX, y: event.sceneY }) ?? { x: event.localX, y: event.localY, ...size() };
+        emitHover(p);
       }}
       onLeave={() => { position.set(undefined); props.onLeave?.(); }}
       onDragBegin={() => dragging.set(true)}
@@ -159,11 +204,11 @@ export function InteractiveCanvas(props: {
           onError={error => {
             console.error(`${props.label} · ${error.api ?? error.code} · ${error.message}`);
           }}
-          draw={ctx => {
+          draw={(ctx, dimensions) => {
             const plot = projected();
             if (!plot) return;
             const pal = canvasPalette(colorScheme());
-            paint(ctx, plot, pal.buckets, pal.primary);
+            paint(ctx, plot, pal.buckets, pal.primary, dimensions.height);
           }}
         />
       </View>
@@ -171,6 +216,7 @@ export function InteractiveCanvas(props: {
         {range => (
           <View
             repaintBoundary
+            pointerEvents="none"
             class="absolute top-0 bg-primary/20"
             style={{
               height: size().height,
@@ -182,12 +228,14 @@ export function InteractiveCanvas(props: {
       </If>
       <If when={props.cursor != null}>
         <View
+          pointerEvents="none"
           class="absolute top-0 bottom-0 w-px bg-primary/65"
           style={{ left: (props.cursor ?? 0) * size().width }}
         />
         <If when={props.cursorLabel}>
           {label => (
             <View
+              pointerEvents="none"
               class="absolute bottom-1 rounded bg-primary px-1.5 py-0.5 shrink-0"
               style={{
                 left: Math.min(
@@ -196,7 +244,7 @@ export function InteractiveCanvas(props: {
                 ),
               }}
             >
-              <Label size={10} mono inverse weight={500}>{label()}</Label>
+              <Label size={10} mono onPrimary weight={500}>{label()}</Label>
             </View>
           )}
         </If>
@@ -212,7 +260,8 @@ export function InteractiveCanvas(props: {
           return (
             <View
               repaintBoundary
-              class="absolute px-3 py-2 rounded-xl bg-popover border border-input shadow-xl flex-col gap-1"
+              pointerEvents="none"
+              class="absolute px-3 py-2 rounded-xl bg-popover border border-input/90 shadow-2xl flex-col gap-1"
               style={{
                 width: Math.min(320, Math.max(180, size().width - 16)),
                 left: Math.min((position()?.x ?? 0) + 12, Math.max(0, size().width - 328)),

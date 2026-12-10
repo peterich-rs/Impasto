@@ -28,7 +28,9 @@ const LABEL_SIZE_CLASS: Record<number, string> = {
   12: "text-xs",
   13: "text-[13px]",
   14: "text-sm",
+  15: "text-[15px]",
   16: "text-base",
+  18: "text-[18px]",
 };
 
 const READABLE_SIZE_CLASS: Record<number, string> = {
@@ -40,6 +42,7 @@ const WEIGHT_CLASS: Record<number, string> = {
   400: "font-normal",
   500: "font-medium",
   600: "font-semibold",
+  700: "font-bold",
 };
 
 const LABEL_LINES_CLASS: Record<number, string> = {
@@ -62,14 +65,21 @@ function labelClass(props: {
   mono?: boolean;
   tone?: Tone;
   inverse?: boolean;
+  onPrimary?: boolean;
+  uppercase?: boolean;
   lines?: number;
   weight?: number;
 }): string {
-  const toneClass = props.inverse ? "text-background" : TONE_CLASS[props.tone ?? (props.subtle ? "muted" : "default")];
+  const toneClass = props.onPrimary
+    ? "text-primary-foreground"
+    : props.inverse
+      ? "text-background"
+      : TONE_CLASS[props.tone ?? (props.subtle ? "muted" : "default")];
   const size = LABEL_SIZE_CLASS[props.size ?? 12] ?? "";
   const weight = WEIGHT_CLASS[props.weight ?? 400] ?? "";
   const lines = LABEL_LINES_CLASS[props.lines ?? 1] ?? "";
-  return `text-ellipsis ${toneClass} ${props.mono ? "font-mono" : ""} ${size} ${weight} ${lines}`;
+  const caps = props.uppercase ? "uppercase tracking-wider" : "";
+  return `text-ellipsis ${toneClass} ${props.mono ? "font-mono" : ""} ${size} ${weight} ${lines} ${caps}`;
 }
 
 function readableClass(props: {
@@ -91,6 +101,8 @@ export function Label(props: {
   mono?: boolean;
   tone?: Tone;
   inverse?: boolean;
+  onPrimary?: boolean;
+  uppercase?: boolean;
   lines?: number;
   weight?: number;
 }) {
@@ -124,11 +136,11 @@ export function Badge(props: { label: string; tone?: Tone; mono?: boolean }) {
     <View
       class="shrink-0 flex-row items-center rounded-md border px-1.5 py-0.5"
       classList={{
-        "bg-secondary border-border": !props.tone || props.tone === "default" || props.tone === "muted",
-        "bg-primary/15 border-primary/35": props.tone === "accent",
-        "bg-emerald-500/15 border-emerald-500/35": props.tone === "ok",
-        "bg-amber-500/15 border-amber-500/35": props.tone === "warn",
-        "bg-destructive/15 border-destructive/35": props.tone === "danger",
+        "bg-secondary/90 border-border": !props.tone || props.tone === "default" || props.tone === "muted",
+        "bg-primary/12 border-primary/30": props.tone === "accent",
+        "bg-emerald-500/12 border-emerald-500/30": props.tone === "ok",
+        "bg-amber-500/12 border-amber-500/30": props.tone === "warn",
+        "bg-destructive/12 border-destructive/30": props.tone === "danger",
       }}
     >
       <Label size={10} weight={500} mono={props.mono} tone={props.tone ?? "muted"}>
@@ -141,13 +153,13 @@ export function Badge(props: { label: string; tone?: Tone; mono?: boolean }) {
 export function StatusPill(props: { label: string; tone?: Tone; icon?: Glyph; dot?: boolean; mono?: boolean }) {
   return (
     <View
-      class="shrink-0 flex-row items-center gap-1.5 rounded-full border px-2 py-0.5"
+      class="shrink-0 flex-row items-center gap-1.5 rounded-full border px-2.5 py-0.5"
       classList={{
-        "bg-secondary border-border": !props.tone || props.tone === "default" || props.tone === "muted",
-        "bg-primary/15 border-primary/35": props.tone === "accent",
-        "bg-emerald-500/15 border-emerald-500/35": props.tone === "ok",
-        "bg-amber-500/15 border-amber-500/35": props.tone === "warn",
-        "bg-destructive/15 border-destructive/35": props.tone === "danger",
+        "bg-secondary/90 border-border": !props.tone || props.tone === "default" || props.tone === "muted",
+        "bg-primary/12 border-primary/30": props.tone === "accent",
+        "bg-emerald-500/12 border-emerald-500/30": props.tone === "ok",
+        "bg-amber-500/12 border-amber-500/30": props.tone === "warn",
+        "bg-destructive/12 border-destructive/30": props.tone === "danger",
       }}
     >
       <If when={props.dot}>
@@ -174,15 +186,15 @@ export function StatusPill(props: { label: string; tone?: Tone; icon?: Glyph; do
 
 export function Kbd(props: { children?: Child }) {
   return (
-    <View class="shrink-0 rounded border border-border bg-secondary px-1.5 py-0.5 items-center justify-center">
-      <Label size={10} mono subtle>{props.children}</Label>
+    <View class="shrink-0 rounded-md border border-border/90 bg-muted px-1.5 py-0.5 shadow-2xs items-center justify-center">
+      <Label size={10} weight={500} mono subtle>{props.children}</Label>
     </View>
   );
 }
 
 export function Card(props: { children?: Child; class?: string }) {
   return (
-    <View class={`rounded-xl border border-border bg-card overflow-hidden ${props.class ?? ""}`}>
+    <View class={`rounded-xl border border-border/90 bg-card shadow-xs overflow-hidden ${props.class ?? ""}`}>
       {props.children}
     </View>
   );
@@ -192,28 +204,48 @@ export function Tool(props: {
   ref?: (node: Node) => void;
   label: string;
   icon?: Glyph;
+  iconTone?: Tone;
+  trailingIcon?: Glyph;
   active?: boolean;
   disabled?: boolean;
   iconOnly?: boolean;
   tone?: Tone;
-  variant?: "ghost" | "outline" | "primary";
+  variant?: "ghost" | "outline" | "primary" | "danger";
+  size?: "sm" | "md";
   shortcut?: string;
   truncate?: boolean;
   style?: ViewStyle;
   onClick: () => void;
 }) {
   const isPrimary = () => props.variant === "primary";
+  const isDanger = () => props.variant === "danger";
   const isOutline = () => props.variant === "outline";
+  const isSmall = () => props.size === "sm";
+  const effectiveTone = (): Tone | undefined => {
+    if (isPrimary()) return undefined;
+    if (props.tone) return props.tone;
+    if (isDanger()) return "danger";
+    if (props.iconOnly && !isOutline()) return props.active ? "default" : "muted";
+    return props.active ? "accent" : undefined;
+  };
   return (
     <View
-      class="h-7 min-w-7 flex-row items-center gap-1.5 rounded-md px-2.5 disabled:opacity-45 focus-visible:ring-1 focus-visible:ring-ring transition-colors duration-150"
+      class="flex-row items-center gap-1.5 rounded-lg border border-transparent disabled:opacity-45 focus-visible:ring-1 focus-visible:ring-ring"
       classList={{
+        "h-6 min-w-6": isSmall(),
+        "h-7 min-w-7": !isSmall(),
+        "w-6 px-0": isSmall() && !!props.iconOnly,
+        "w-7 px-0": !isSmall() && !!props.iconOnly,
+        "px-2": isSmall() && !props.iconOnly,
+        "px-2.5": !isSmall() && !props.iconOnly,
         "shrink-0 justify-center": !props.truncate,
         "shrink min-w-0 max-w-full justify-start": !!props.truncate,
         "cursor-pointer": !props.disabled,
-        "bg-foreground hover:opacity-90": isPrimary(),
-        "bg-secondary/80 border border-border hover:bg-accent hover:border-input selected:bg-primary/15 selected:border-primary/35": isOutline(),
-        "hover:bg-accent selected:bg-primary/15": !isPrimary() && !isOutline(),
+        "bg-primary border-primary/80 hover:opacity-90 shadow-xs": isPrimary(),
+        "bg-destructive/15 border-destructive/40 hover:bg-destructive/22": isDanger(),
+        "bg-card border-border hover:bg-accent hover:border-input selected:bg-primary/14 selected:border-primary/40 shadow-2xs": isOutline(),
+        "hover:bg-accent selected:bg-accent selected:border-border/80": !isPrimary() && !isDanger() && !isOutline() && !!props.iconOnly,
+        "hover:bg-accent selected:bg-primary/14": !isPrimary() && !isDanger() && !isOutline() && !props.iconOnly,
       }}
       ref={props.ref}
       role="button"
@@ -229,21 +261,31 @@ export function Tool(props: {
         {icon => (
           <Icon
             name={icon()}
-            size={14}
-            color={isPrimary() ? canvasPalette(colorScheme()).background : undefined}
-            tone={isPrimary() ? undefined : props.tone ?? (props.active ? "accent" : "muted")}
+            size={isSmall() ? 13 : 14}
+            color={isPrimary() ? "#FFFFFF" : undefined}
+            tone={isPrimary() ? undefined : props.iconTone ?? effectiveTone() ?? "muted"}
           />
         )}
       </If>
       <If when={!props.iconOnly}>
         <Label
-          size={12}
-          weight={isPrimary() || props.active ? 500 : 400}
-          inverse={isPrimary()}
-          tone={isPrimary() ? undefined : props.tone ?? (props.active ? "accent" : "default")}
+          size={isSmall() ? 11 : 12}
+          weight={isPrimary() || isDanger() || props.active ? 500 : 400}
+          onPrimary={isPrimary()}
+          tone={isPrimary() ? undefined : effectiveTone() ?? "default"}
         >
           {props.label}
         </Label>
+      </If>
+      <If when={!props.iconOnly ? props.trailingIcon : undefined}>
+        {icon => (
+          <Icon
+            name={icon()}
+            size={11}
+            color={isPrimary() ? "#FFFFFF" : undefined}
+            tone={isPrimary() ? undefined : props.iconTone ?? effectiveTone() ?? "muted"}
+          />
+        )}
       </If>
       <If when={!props.iconOnly ? props.shortcut : undefined}>
         {shortcut => <Kbd>{shortcut()}</Kbd>}
@@ -253,13 +295,19 @@ export function Tool(props: {
 }
 
 export function Tabs<T extends string>(props: {
-  items: readonly { id: T; label: string }[];
+  items: readonly { id: T; label: string; icon?: Glyph; badge?: string | number }[];
   selected: T;
   select: (id: T) => void;
+  variant?: "segmented" | "underline";
 }) {
+  const isUnderline = () => props.variant === "underline";
   return (
     <View
-      class="flex-row items-center gap-0.5 rounded-lg bg-muted border border-border p-0.5 shrink-0"
+      class="flex-row items-center shrink-0"
+      classList={{
+        "gap-1": isUnderline(),
+        "gap-0.5 rounded-lg bg-muted border border-border/80 p-0.5": !isUnderline(),
+      }}
       role="tablist"
       focusGroup={{ orientation: "horizontal", loop: true }}
     >
@@ -272,16 +320,39 @@ export function Tabs<T extends string>(props: {
               focusable
               accessibilityLabel={item().label}
               state={{ selected: isSelected() }}
-              class="h-6 flex-row items-center justify-center rounded-md px-2.5 cursor-pointer hover:bg-accent/70 selected:bg-card focus-visible:ring-1 focus-visible:ring-ring transition-colors duration-150"
+              class="flex-row items-center justify-center gap-1.5 cursor-pointer focus-visible:ring-1 focus-visible:ring-ring"
+              classList={{
+                "h-9 px-3 relative rounded-t-md hover:bg-accent/40": isUnderline(),
+                "h-[26px] rounded-md px-2.5 border border-transparent hover:bg-accent/50 selected:bg-card selected:border-border/80 selected:shadow-xs": !isUnderline(),
+              }}
               onClick={() => props.select(item().id)}
             >
+              <If when={item().icon}>
+                {icon => <Icon name={icon()} size={13} tone={isSelected() ? "accent" : "muted"} />}
+              </If>
               <Label
-                size={11}
-                weight={isSelected() ? 600 : 400}
+                size={isUnderline() ? 12 : 11}
+                weight={isSelected() ? 600 : 500}
                 tone={isSelected() ? "default" : "muted"}
               >
                 {item().label}
               </Label>
+              <If when={item().badge != null}>
+                <View class="rounded-full bg-secondary px-1.5 py-0.5">
+                  <Label size={9} mono weight={600} tone={isSelected() ? "accent" : "muted"}>
+                    {String(item().badge)}
+                  </Label>
+                </View>
+              </If>
+              <If when={isUnderline()}>
+                <View
+                  class="absolute left-2 right-2 bottom-0 h-[2px] rounded-full"
+                  classList={{
+                    "bg-primary": isSelected(),
+                    "bg-transparent": !isSelected(),
+                  }}
+                />
+              </If>
             </View>
           );
         }}
@@ -298,6 +369,7 @@ export function MetricCard(props: {
   compact?: boolean;
   onClick?: () => void;
 }) {
+  const showDot = () => props.tone === "ok" || props.tone === "warn" || props.tone === "danger" || props.tone === "accent";
   return (
     <View
       repaintBoundary
@@ -305,16 +377,26 @@ export function MetricCard(props: {
       focusable={!!props.onClick}
       accessibilityLabel={props.onClick ? props.title : undefined}
       onClick={props.onClick}
-      class="rounded-xl border border-border bg-card flex-col justify-between transition-colors duration-150"
+      class="rounded-xl border border-border/90 bg-card shadow-xs flex-col justify-between"
       classList={{
-        "min-w-[138px] p-3 gap-1": !props.compact,
+        "min-w-[140px] p-3 gap-1": !props.compact,
         "min-w-[82px] flex-1 p-2.5 gap-0.5": !!props.compact,
-        "cursor-pointer hover:bg-accent/40 hover:border-input focus-visible:ring-1 focus-visible:ring-ring": !!props.onClick,
+        "cursor-pointer hover:bg-accent/55 hover:border-input focus-visible:ring-1 focus-visible:ring-ring": !!props.onClick,
       }}
     >
-      <View class="flex-row items-center justify-between gap-1">
+      <View class="flex-row items-center gap-1.5 min-w-0">
+        <If when={showDot()}>
+          <View
+            class="w-1.5 h-1.5 rounded-full shrink-0"
+            classList={{
+              "bg-emerald-500": props.tone === "ok",
+              "bg-amber-500": props.tone === "warn",
+              "bg-destructive": props.tone === "danger",
+              "bg-primary": props.tone === "accent",
+            }}
+          />
+        </If>
         <Label size={11} weight={500} subtle>{props.title}</Label>
-        <If when={props.onClick}><Icon name="chevron" size={11} tone="muted" /></If>
       </View>
       <Label size={props.compact ? 14 : 16} weight={600} mono tone={props.tone ?? "default"}>
         {props.value}
@@ -338,26 +420,42 @@ export function Search(props: {
   onKeyDown?: (key: string) => boolean;
 }) {
   return (
-    <Input
-      class="h-7 min-w-24 rounded-md border border-input bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring"
+    <View
+      class="h-7 min-w-28 flex-row items-center gap-1.5 rounded-lg border border-input/80 bg-background/90 px-2 focus-within:border-primary"
       classList={{ "flex-1": !!props.flex }}
       style={props.flex ? undefined : { width: props.width ?? 220 }}
-      ref={props.controller}
-      value={props.value}
-      placeholder={props.placeholder}
-      returnKeyType="search"
-      onChange={text => props.change(text.slice(0, 200))}
-      onSubmit={() => props.submit?.(props.value)}
-      onKeyDown={event => {
-        if (props.onKeyDown?.(event.key)) event.preventDefault();
-      }}
-    />
+    >
+      <Icon name="search" size={13} tone="muted" />
+      <Input
+        class="flex-1 min-w-0 h-full bg-transparent text-xs text-foreground placeholder:text-muted-foreground"
+        ref={props.controller}
+        value={props.value}
+        placeholder={props.placeholder}
+        returnKeyType="search"
+        onChange={text => props.change(text.slice(0, 200))}
+        onSubmit={() => props.submit?.(props.value)}
+        onKeyDown={event => {
+          if (props.onKeyDown?.(event.key)) event.preventDefault();
+        }}
+      />
+      <If when={props.value.length > 0}>
+        <View
+          role="button"
+          focusable
+          accessibilityLabel="Clear search"
+          onClick={() => props.change("")}
+          class="w-4 h-4 rounded items-center justify-center cursor-pointer hover:bg-accent"
+        >
+          <Icon name="close" size={10} tone="muted" />
+        </View>
+      </If>
+    </View>
   );
 }
 
 export function Bar(props: { children?: Child }) {
   return (
-    <View class="flex-row items-center min-h-9 px-2.5 py-1 gap-1.5 flex-wrap shrink-0">
+    <View class="flex-row items-center min-h-[38px] px-3 py-1.5 gap-1.5 flex-wrap shrink-0">
       {props.children}
     </View>
   );
@@ -372,15 +470,16 @@ export function Section(props: {
 }) {
   const ws = useWorkspace();
   return (
-    <View class="flex-col p-3 gap-2 shrink-0">
+    <View class="flex-col p-3.5 gap-2.5 shrink-0">
       <View repaintBoundary class="flex-row gap-2 items-center justify-between">
-        <Label weight={600} size={13}>{props.title}</Label>
-        <View class="flex-row items-center gap-1.5 shrink-0">
+        <Label weight={600} size={12}>{props.title}</Label>
+        <View class="flex-row items-center gap-1 shrink-0">
           <If when={props.detail}><Label subtle mono size={11}>{props.detail}</Label></If>
           {props.actions}
           <If when={props.fields?.length}>
-            <Tool label="Copy JSON" onClick={() => void ws.copy(JSON.stringify(props.fields, null, 2), props.title)} />
+            <Tool size="sm" label="Copy JSON" onClick={() => void ws.copy(JSON.stringify(props.fields, null, 2), props.title)} />
             <Tool
+              size="sm"
               label="Copy table"
               onClick={() =>
                 void ws.copy(
@@ -555,7 +654,7 @@ export function ActionToast(props: {
   return (
     <If when={props.toast}>
       {item => (
-        <View class="absolute bottom-9 right-3.5 z-50 rounded-xl border border-input bg-popover shadow-xl px-3 py-2 flex-row items-center gap-2.5 max-w-[440px]">
+        <View class="absolute bottom-9 right-3.5 z-50 rounded-xl border border-input/90 bg-popover shadow-2xl px-3.5 py-2.5 flex-row items-center gap-2.5 max-w-[440px]">
           <If when={item().tone === "ok"}>
             <Icon name="check" size={14} tone="ok" />
           </If>
@@ -565,7 +664,7 @@ export function ActionToast(props: {
           <If when={item().tone === "warn"}>
             <Icon name="warning" size={14} tone="warn" />
           </If>
-          <View class="flex-col min-w-0 flex-1">
+          <View class="flex-col min-w-0 flex-1 gap-0.5">
             <Label size={12} weight={500}>{item().text}</Label>
             <If when={item().detail}>{detail => <Label size={10} subtle>{detail()}</Label>}</If>
           </View>
@@ -574,11 +673,12 @@ export function ActionToast(props: {
               label={item().actionLabel!}
               icon="undo"
               variant="outline"
+              size="sm"
               shortcut="⌘Z"
               onClick={() => void item().onAction?.()}
             />
           </If>
-          <Tool label="Dismiss notification" icon="close" iconOnly onClick={props.onDismiss} />
+          <Tool label="Dismiss notification" icon="close" iconOnly size="sm" onClick={props.onDismiss} />
         </View>
       )}
     </If>
@@ -588,14 +688,22 @@ export function ActionToast(props: {
 export function Empty(props: { title: string; hint?: string; action?: Child; icon?: Glyph; tone?: Tone; framed?: boolean }) {
   return (
     <View
-      class="flex-col p-5 gap-2 items-start justify-center min-h-[88px]"
-      classList={{ "rounded-xl border border-border bg-card": !!props.framed }}
+      class="flex-col p-6 gap-2.5 items-start justify-center min-h-[96px]"
+      classList={{ "rounded-xl border border-border/90 bg-card shadow-xs": !!props.framed }}
     >
-      <View class="flex-row items-center gap-2">
-        <If when={props.icon}>{icon => <Icon name={icon()} size={16} tone={props.tone ?? "muted"} />}</If>
-        <Label size={14} weight={600}>{props.title}</Label>
+      <View class="flex-row items-center gap-2.5">
+        <If when={props.icon}>
+          {icon => (
+            <View class="w-9 h-9 rounded-xl bg-secondary border border-border/80 items-center justify-center shrink-0">
+              <Icon name={icon()} size={17} tone={props.tone ?? "muted"} />
+            </View>
+          )}
+        </If>
+        <View class="flex-col gap-0.5">
+          <Label size={14} weight={600}>{props.title}</Label>
+          <If when={props.hint}><Label subtle lines={3}>{props.hint}</Label></If>
+        </View>
       </View>
-      <If when={props.hint}><Label subtle lines={3}>{props.hint}</Label></If>
       {props.action}
     </View>
   );
@@ -607,9 +715,9 @@ export function KeyValues(props: { fields: readonly DetailField[]; empty?: strin
     <If when={props.fields.length > 0} else={<Label subtle>{props.empty ?? "No retained details"}</Label>}>
       <Each of={props.fields} key={field => `${field.depth}:${field.name}`}>
         {field => (
-          <View group="field" class="flex-row gap-2 py-0.5 min-h-[26px] items-start rounded hover:bg-accent/35">
+          <View group="field" class="flex-row gap-2 px-2 py-0.5 min-h-[24px] items-start rounded-md hover:bg-accent/45">
             <Text
-              class="w-[43%] shrink-0 text-[11px] text-muted-foreground line-clamp-2 text-ellipsis"
+              class="w-[42%] shrink-0 text-[11px] text-muted-foreground line-clamp-2 text-ellipsis"
               style={field().depth ? { paddingLeft: Math.min(field().depth, 3) * 6 } : undefined}
             >
               {field().name}
@@ -617,16 +725,17 @@ export function KeyValues(props: { fields: readonly DetailField[]; empty?: strin
             <View class="flex-1 min-w-0">
               <Readable mono size={11}>{field().value}</Readable>
             </View>
-            <View class="w-11 shrink-0 items-end">
+            <View class="w-12 shrink-0 items-end">
               <View class="hidden group-hover/field:flex">
                 <View
                   role="button"
                   focusable
                   accessibilityLabel={`Copy ${field().name}`}
                   onClick={() => void ws.copy(field().value, field().name)}
-                  class="h-[22px] px-1.5 rounded items-center justify-center cursor-pointer hover:bg-accent"
+                  class="h-[20px] px-1.5 rounded flex-row items-center gap-1 cursor-pointer bg-secondary border border-border/80 hover:bg-accent"
                 >
-                  <Text class="text-[11px] text-foreground">Copy</Text>
+                  <Icon name="copy" size={10} tone="muted" />
+                  <Text class="text-[10px] font-medium text-foreground">Copy</Text>
                 </View>
               </View>
             </View>
@@ -660,7 +769,7 @@ export const bytes = (value: number) =>
 
 export const ms = (value: number | null | undefined) => (value == null ? "—" : `${value.toFixed(2)} ms`);
 
-type DismissableProps = { open: boolean; onClose: () => void; children?: Child; style?: ViewProps["style"] };
+type DismissableProps = { open: boolean; onClose: () => void; children?: Child; style?: ViewStyle };
 
 export function Dialog(props: DismissableProps & { width?: number; borderless?: boolean }) {
   return (
@@ -668,9 +777,9 @@ export function Dialog(props: DismissableProps & { width?: number; borderless?: 
       <Overlay class="absolute inset-0 items-center justify-center bg-black/60" onCancel={props.onClose}>
         <View class="absolute inset-0" onClick={props.onClose} />
         <View
-          class="max-w-[94%] rounded-xl overflow-hidden shadow-xl"
+          class="max-w-[94%] rounded-2xl overflow-hidden shadow-2xl"
           classList={{
-            "bg-popover border border-input p-3.5 gap-2": !props.borderless,
+            "bg-popover border border-input/90 p-4 gap-2.5": !props.borderless,
           }}
           style={props.width ? [{ width: props.width }, props.style] : props.style}
         >
@@ -689,7 +798,7 @@ export function Popover(props: DismissableProps & { anchor: Node | null; width?:
         placement="bottom-start"
         onCancel={props.onClose}
         onPressOutside={props.onClose}
-        class="max-h-[360px] rounded-xl border border-input bg-popover shadow-xl overflow-hidden"
+        class="max-h-[380px] rounded-xl border border-input/90 bg-popover shadow-2xl overflow-hidden"
         style={props.width ? [{ width: props.width }, props.style] : props.style}
       >
         {props.children}
@@ -702,7 +811,7 @@ export function Menu(props: DismissableProps & { anchor: Point }) {
   return (
     <If when={props.open}>
       <Overlay
-        class="absolute rounded-xl border border-input bg-popover shadow-xl p-1 min-w-[172px]"
+        class="absolute rounded-xl border border-input/90 bg-popover shadow-2xl p-1 min-w-[184px] gap-0.5"
         style={[{ top: props.anchor.y, left: props.anchor.x }, props.style]}
         onCancel={props.onClose}
         onPressOutside={props.onClose}
@@ -717,6 +826,7 @@ export const SplitPane = {
   Handle(props: { orientation: "horizontal" | "vertical"; accessibilityLabel?: string; onResizeBy: (delta: number) => void; children?: Child }) {
     return (
       <View
+        group="split"
         class="shrink-0 items-center justify-center"
         classList={{
           "w-[5px] h-full cursor-col-resize": props.orientation === "horizontal",

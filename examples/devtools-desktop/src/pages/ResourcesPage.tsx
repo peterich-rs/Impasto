@@ -2,6 +2,7 @@ import { computed, signal, effect, View } from "impasto";
 import { pickFiles } from "@impasto/file-system";
 import * as core from "@app/devtools-core";
 import { Bar, Card, Divider, Empty, KeyValues, Label, Pane, Section, Tabs, Tool, bytes } from "../components/ui";
+import { Icon } from "../components/Icons";
 import { TableRow, SliceTable } from "../components/SliceTable";
 import { InteractiveCanvas } from "../charts/InteractiveCanvas";
 import { Tracks, type Track } from "../charts/Tracks";
@@ -50,7 +51,9 @@ export function ResourcesPage() {
     ws.frame();
     return core.resourceDetail();
   });
-  return <PageLayout title="Resources & Bundle" actions={<Tool label="Open artifact" icon="open" onClick={() => void ws.openArtifact()} />}
+  return <PageLayout title="Resources & Bundle"
+    tabs={<Tabs variant="underline" items={tabs} selected={tab()} select={tab.set} />}
+    actions={<Tool variant="outline" label="Open artifact" icon="open" onClick={() => void ws.openArtifact()} />}
     inspectorTitle={tab() === "bundle" ? "Bundle inspector" : "Resources inspector"}
     inspector={() => <If when={tab() === "bundle" && bundle()} else={<Pane>
       <Section title="Latest frame"><KeyValues fields={resourceFields()} empty="Connect to capture resource metrics" /></Section>
@@ -63,8 +66,10 @@ export function ResourcesPage() {
         <If when={hit()}>{item => <><Section title={item().name} detail={item().detail}>
           <KeyValues fields={item().fields} />
         </Section><Divider /></>}</If>
-        <Bar><Tabs items={[{ id: "modules", label: "Top modules" }, { id: "assets", label: "External assets" }]}
-          selected={assets() ? "assets" : "modules"} select={id => assets.set(id === "assets")} /></Bar>
+        <View class="px-2 bg-sidebar/30 shrink-0">
+          <Tabs variant="underline" items={[{ id: "modules", label: "Top modules" }, { id: "assets", label: "External assets" }]}
+            selected={assets() ? "assets" : "modules"} select={id => assets.set(id === "assets")} />
+        </View>
         <Divider />
         <SliceTable reset={String(assets())} query={(offset, limit) => {
           ws.resource(); return core.queryBundleRows(assets(), offset, limit);
@@ -72,22 +77,26 @@ export function ResourcesPage() {
           empty={assets() ? "No external assets in the report" : "No modules in the report"} />
       </View>
     </If>}>
-    <Bar><Tabs items={tabs} selected={tab()} select={tab.set} /></Bar>
-    <Divider />
     <If when={tab() === "trends"} else={
       <If when={tab() === "bundle"} else={<Pane>
-        <View class="flex-col gap-3 p-3">
-          <Card class="p-3.5 gap-2.5 flex-col">
-            <Label size={13} weight={600}>Session recording</Label>
+        <View class="flex-col gap-3.5 p-4">
+          <Card class="p-4 gap-3 flex-col">
+            <View class="flex-row items-center gap-2">
+              <Icon name="export" size={14} tone="accent" />
+              <Label size={13} weight={600}>Session recording</Label>
+            </View>
             <Label subtle lines={3}>Export retained telemetry for offline inspection. ZIP archives can include a staged Perfetto capture.</Label>
-            <View class="flex-row gap-1.5 flex-wrap">
+            <View class="flex-row gap-2 flex-wrap">
               <Tool label="Export session ZIP" variant="primary" icon="export" disabled={!ws.session()} onClick={() => void ws.saveSession("zip")} />
               <Tool label="Export .impasto-session" variant="outline" disabled={!ws.session()} onClick={() => void ws.saveSession("gzip")} />
               <Tool label="Open recording" variant="outline" icon="open" onClick={() => void ws.openArtifact()} />
             </View>
           </Card>
-          <Card class="p-3.5 gap-2.5 flex-col">
-            <Label size={13} weight={600}>Compare offline sessions</Label>
+          <Card class="p-4 gap-3 flex-col">
+            <View class="flex-row items-center gap-2">
+              <Icon name="layers" size={14} tone="accent" />
+              <Label size={13} weight={600}>Compare offline sessions</Label>
+            </View>
             <Label size={11} subtle>Pick a baseline and candidate recording to diff frame cadence, hitch, and heap budgets.</Label>
             <View class="flex-row">
               <Tool label="Choose two recordings" variant="outline" disabled={comparing()} onClick={() => void ws.run(compare)} />
@@ -97,8 +106,11 @@ export function ResourcesPage() {
               <KeyValues fields={result().rows.map(row => ({ name: row.name, value: row.detail, depth: 0 }))} />
             </>}</If>
           </Card>
-          <Card class="p-3.5 gap-2.5 flex-col">
-            <Label size={13} weight={600}>Artifacts</Label>
+          <Card class="p-4 gap-3 flex-col">
+            <View class="flex-row items-center gap-2">
+              <Icon name="open" size={14} tone="accent" />
+              <Label size={13} weight={600}>Artifacts</Label>
+            </View>
             <If when={artifact()} else={<Label subtle>Open a bundle report, symbols, or a Perfetto trace from disk</Label>}>
               {file => <>
                 <Label weight={500}>{file().name}</Label>
@@ -127,8 +139,8 @@ export function ResourcesPage() {
           </View>
         }>
           <Pane>
-            <View class="p-3">
-              <Card class="p-3.5 gap-2.5 flex-col">
+            <View class="p-4">
+              <Card class="p-4 gap-3 flex-col">
                 <View class="flex-row items-center justify-between">
                   <Label size={13} weight={600}>Bundle size</Label>
                   <Label size={11} mono subtle>{metric() === "bytecode" ? "Apportioned bytecode" : "Rendered JavaScript"}</Label>
@@ -137,11 +149,11 @@ export function ResourcesPage() {
                 <Tabs items={[{ id: "bytecode", label: "Apportioned bytecode" }, { id: "rendered", label: "Rendered JS" }]}
                   selected={metric()} select={value => { metric.set(value); hit.set(undefined); }} />
                 <View class="flex-row gap-1.5 flex-wrap">
-                  <Tool label="All chunks" variant="outline" active={path().length === 0} onClick={() => { path.set([]); hit.set(undefined); }} />
-                  <Each of={path()}>{(name, index) => <Tool label={name()} variant="outline" icon="chevron" active={index() === path().length - 1}
+                  <Tool size="sm" label="All chunks" variant="outline" active={path().length === 0} onClick={() => { path.set([]); hit.set(undefined); }} />
+                  <Each of={path()}>{(name, index) => <Tool size="sm" label={name()} variant="outline" icon="chevron" active={index() === path().length - 1}
                     onClick={() => { path.set(path().slice(0, index() + 1)); hit.set(undefined); }} />}</Each>
                 </View>
-                <InteractiveCanvas label="Squarified bundle treemap" height={380} interactive tip={tooltip()}
+                <InteractiveCanvas label="Squarified bundle treemap" height={380} interactive framed tip={tooltip()}
                   project={(width, height) => { ws.resource(); return core.projectBundleTreemap(width, height, path(), metric()); }}
                   onHover={point => {
                     const found = core.hitTestBundleTreemap(point.x, point.y, point.width, point.height, path(), metric());
@@ -161,8 +173,8 @@ export function ResourcesPage() {
       </If>
     }>
       <Pane>
-        <View class="p-3">
-          <Card class="p-3.5 gap-2.5 flex-col">
+        <View class="p-4">
+          <Card class="p-4 gap-3 flex-col">
             <Label size={13} weight={600}>Resource trends</Label>
             <Tracks tracks={tracks} height={100} reset={ws.generation()} onRange={ws.framesInTime}
               projectTrack={(track, width, height, window) => {

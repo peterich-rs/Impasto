@@ -2,7 +2,11 @@ import { View, signal } from "impasto";
 import { assert, fire, screen, test } from "impasto:test";
 
 import { createMockWorkspace } from "../state/testWorkspace";
+import { navigation, type NavigationIntent, type Page } from "../state/navigation";
+import { Workbench } from "../shell/Workbench";
 import { Workspace, type ToastMessage } from "../state/workspace";
+import { GLYPH_NAMES, Icon } from "./Icons";
+import { InteractiveCanvas } from "../charts/InteractiveCanvas";
 import { SliceTable, TableRow } from "./SliceTable";
 import { ActionToast, KeyValues, ProportionBar, StatusPill, Tabs, TileMatrix, Tool } from "./ui";
 
@@ -233,4 +237,112 @@ test("SliceTable recycles fixed row slots as sliding logs advance", async () => 
 
   assert.equal(renderCalls, initialRenders, "SliceTable should recycle row slots without recreating subtrees");
   assert.ok((await screen.nodes("text", "Log 48")).length > 0);
+});
+
+test("Tabs with underline variant renders horizontally and switches selection", async () => {
+  const selected = signal("tree");
+  await screen.viewport(640, 160);
+  await screen.mount(() => (
+    <Tabs
+      variant="underline"
+      items={[
+        { id: "tree", label: "Tree" },
+        { id: "leaderboard", label: "Repaint leaderboard" },
+        { id: "layers", label: "Layer tree" },
+      ]}
+      selected={selected()}
+      select={next => selected.set(next)}
+    />
+  ));
+  await screen.advanceFrames(2);
+
+  const t0 = await screen.byRole("button", { name: "Tree" });
+  const t1 = await screen.byRole("button", { name: "Repaint leaderboard" });
+  const r0 = await screen.rect(t0);
+  const r1 = await screen.rect(t1);
+  assert.ok(r0 && r1);
+  assert.equal(Math.round(r0.y), Math.round(r1.y));
+  assert.ok(r1.x > r0.x);
+
+  await fire.click(t1);
+  await screen.advanceFrames(2);
+  assert.equal(selected(), "leaderboard");
+});
+
+test("All GLYPH_NAMES mount and paint without canvas errors", async () => {
+  await screen.viewport(480, 320);
+  await screen.mount(() => (
+    <View class="flex-row flex-wrap gap-2 p-3" style={{ width: 480, height: 320 }}>
+      {GLYPH_NAMES.map(name => (
+        <Icon name={name} size={16} />
+      ))}
+    </View>
+  ));
+  await screen.advanceFrames(2);
+  assert.ok(GLYPH_NAMES.length >= 35);
+});
+
+test("Workbench renders redesigned shell and switches panels via sidebar", async () => {
+  const page = signal<Page>("overview");
+  const intent = signal<NavigationIntent>({ kind: "overview" });
+  const nav = navigation(next => {
+    intent.set(next);
+    if (next.kind !== "console") page.set(next.kind);
+  }, { kind: "overview" });
+  const ws = createMockWorkspace({ page, intent, nav });
+
+  await screen.viewport(1280, 800);
+  await screen.mount(() => (
+    <Workspace.Provider value={ws}>
+      <Workbench />
+    </Workspace.Provider>
+  ));
+  await screen.advanceFrames(3);
+
+  assert.ok((await screen.nodes("text", "Impasto")).length > 0);
+  assert.ok((await screen.nodes("text", "DevTools")).length > 0);
+  assert.ok((await screen.nodes("text", "Workspace")).length > 0);
+  assert.ok((await screen.nodes("button", "Select target")).length > 0);
+
+  await fire.click(await screen.byRole("button", { name: "Frames" }));
+  await screen.advanceFrames(3);
+  assert.equal(page(), "frame");
+  assert.ok((await screen.nodes("text", "Frame timeline")).length > 0);
+});
+
+test("InteractiveCanvas tracks continuous mouse movement across distinct X coordinates", async () => {
+  const seenX: number[] = [];
+  await screen.viewport(400, 120);
+  await screen.mount(() => (
+    <View style={{ width: 400, height: 120 }}>
+      <InteractiveCanvas
+        label="Hover chart"
+        height={100}
+        interactive
+        framed
+        tip="Hover tip"
+        project={() => ({
+          rectBuckets: [],
+          polylines: [],
+          segments: [],
+          labels: [],
+          minX: 0,
+          maxX: 100,
+          maxY: 10,
+        })}
+        onHover={point => {
+          seenX.push(Math.round(point.x));
+        }}
+      />
+    </View>
+  ));
+  await screen.advanceFrames(2);
+
+  await fire.pointer("move", { kind: "mouse", x: 40, y: 30 });
+  await screen.advanceFrames(1);
+  await fire.pointer("move", { kind: "mouse", x: 180, y: 30 });
+  await screen.advanceFrames(1);
+
+  assert.ok(seenX.some(x => Math.abs(x - 40) <= 2), `expected x near 40, got ${JSON.stringify(seenX)}`);
+  assert.ok(seenX.some(x => Math.abs(x - 180) <= 2), `expected x near 180, got ${JSON.stringify(seenX)}`);
 });
