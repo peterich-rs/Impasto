@@ -176,7 +176,7 @@ export function JsRuntimePage() {
     actions={<>
       <Tool
         label={ws.sampling() ? "Stop sampling" : "Start sampling"}
-        variant={ws.sampling() ? "outline" : "primary"}
+        variant={ws.sampling() ? "danger" : "primary"}
         icon={ws.sampling() ? "stop" : "play"}
         active={ws.sampling()}
         disabled={!ws.live()}
@@ -184,6 +184,7 @@ export function JsRuntimePage() {
       />
       <Tool
         label={`${interval()} µs`}
+        icon="clock"
         variant="outline"
         disabled={!ws.live()}
         onClick={() => {
@@ -191,8 +192,8 @@ export function JsRuntimePage() {
           if (ws.sampling()) void sampling(true, next); else interval.set(next);
         }}
       />
-      <Tool label="Run GC" variant="outline" disabled={!ws.live()} onClick={() => void ws.run(async () => { gc.set(await core.runJsGc()); ws.showInspector(true); })} />
-      <Tool label={ws.symbolsLoaded() ? "Symbols loaded" : "Load symbols"} variant="outline" icon="open" onClick={() => void ws.openArtifact()} />
+      <Tool label="Run GC" icon="bolt" variant="outline" disabled={!ws.live()} onClick={() => void ws.run(async () => { gc.set(await core.runJsGc()); ws.showInspector(true); })} />
+      <Tool label={ws.symbolsLoaded() ? "Symbols loaded" : "Load symbols"} tone={ws.symbolsLoaded() ? "ok" : undefined} variant="outline" icon={ws.symbolsLoaded() ? "check" : "open"} onClick={() => void ws.openArtifact()} />
     </>}
     inspector={() => <Pane>
       <If when={hit()}>{selected => <><Section title="Selected function">
@@ -201,18 +202,18 @@ export function JsRuntimePage() {
         <KeyValues fields={selected().fields} />
       </Section><Divider /></>}</If>
       <If when={gc()}>{selected => <><Section title="GC comparison">
-        <KeyValues fields={selected()} /><Tool label="Close comparison" onClick={() => gc.set(undefined)} />
+        <KeyValues fields={selected()} /><Tool size="sm" label="Close comparison" onClick={() => gc.set(undefined)} />
       </Section><Divider /></>}</If>
       <Section title="Heap detail"><KeyValues fields={heapDetail()} empty="Waiting for runtime samples" /></Section>
     </Pane>}>
-    <View class="p-2.5 pb-1.5 shrink-0">
-      <Card class="p-3 gap-2 flex-col">
+    <View class="p-3 pb-2 shrink-0">
+      <Card class="p-3.5 gap-2.5 flex-col">
         <View class="flex-row items-center justify-between">
           <Label size={13} weight={600}>Heap usage</Label>
           <Label size={11} mono subtle>{`${bytes(currentMemory("memory used size"))} used · ${bytes(currentMemory("malloc size"))} allocated`}</Label>
         </View>
         <InteractiveCanvas label="Heap allocation categories" height={124}
-          interactive tip={heapTip()} onViewport={(start, end) => heapBounds.set([start, end])}
+          interactive framed tip={heapTip()} onViewport={(start, end) => heapBounds.set([start, end])}
           project={(width, height) => { ws.runtime(); return core.projectJsMemoryChart(width, height, ...(heapWindow() ?? [0, 0] as TimeWindow)); }}
           onZoom={(scale, point) => { if (heapBounds()[1] > heapBounds()[0]) heapWindow.set(zoomWindow(heapBounds(), scale, point.x / point.width, 10, 600_000)); }}
           onWheel={(dx, dy, size) => { if (Math.abs(dx) > Math.abs(dy)) heapWindow.set(panWindow(heapBounds(), dx / size.width)); }}
@@ -229,12 +230,14 @@ export function JsRuntimePage() {
         <Legend entries={heap} />
       </Card>
     </View>
-    <Bar><Tabs items={tabs} selected={tab()} select={tab.set} /></Bar>
+    <View class="px-4 bg-card/35 shrink-0">
+      <Tabs variant="underline" items={tabs} selected={tab()} select={tab.set} />
+    </View>
     <Divider />
     <If when={tab() === "flamegraph"} else={
       <If when={tab() === "console"} else={
         <If when={tab() === "resources"} else={<Pane>
-          <View class="flex-col gap-3 p-3">
+          <View class="flex-col gap-3.5 p-3.5">
             <If when={heapTotalUsed() > 0}>
               <TileMatrix
                 title="Heap allocation"
@@ -245,6 +248,7 @@ export function JsRuntimePage() {
                 footerHint={`GC pressure threshold at ${bytes(heapCapacity() * 0.8)}`}
                 action={
                   <Tool
+                    size="sm"
                     label="Run GC now"
                     variant="outline"
                     icon="bolt"
@@ -254,31 +258,54 @@ export function JsRuntimePage() {
                 }
               />
             </If>
-            <Card class="p-3.5 gap-2.5 flex-col">
-              <Label size={13} weight={600}>Heap snapshot comparison</Label>
-              <View class="flex-row gap-1.5 flex-wrap">
-                <Tool label="Capture A" variant="outline" onClick={() => void ws.run(() => captureMemory(memoryA.set))} />
-                <Tool label="Capture B" variant="outline" onClick={() => void ws.run(() => captureMemory(memoryB.set))} />
+            <Card class="p-4 gap-3 flex-col">
+              <View class="flex-row items-center justify-between gap-2 flex-wrap">
+                <Label size={13} weight={600}>Heap snapshot comparison</Label>
+                <View class="flex-row gap-1.5 flex-wrap">
+                  <Tool size="sm" label="Capture A" variant="outline" onClick={() => void ws.run(() => captureMemory(memoryA.set))} />
+                  <Tool size="sm" label="Capture B" variant="outline" onClick={() => void ws.run(() => captureMemory(memoryB.set))} />
+                </View>
               </View>
               <If when={memoryA().length || memoryB().length} else={<Label subtle>Capture two samples to compare the seven heap categories.</Label>}>
-                <Each of={heap}>{(item, index) => <View class="flex-row justify-between gap-2 py-0.5">
-                  <Label>{item()[0]}</Label><Label mono>{memoryA().length ? bytes(memoryA()[index()]) : "—"}</Label>
-                  <Label mono>{memoryB().length ? bytes(memoryB()[index()]) : "—"}</Label>
-                  <Label mono>{memoryA().length && memoryB().length ? `${memoryB()[index()] - memoryA()[index()] >= 0 ? "+" : "−"}${bytes(Math.abs(memoryB()[index()] - memoryA()[index()]))}` : "—"}</Label>
-                </View>}</Each>
+                <View class="flex-col gap-1">
+                  <View class="flex-row items-center gap-2 pb-1 border-b border-border">
+                    <View class="flex-1 min-w-0"><Label size={10} weight={600} subtle uppercase>Category</Label></View>
+                    <View class="w-20 items-end"><Label size={10} weight={600} subtle uppercase>Snapshot A</Label></View>
+                    <View class="w-20 items-end"><Label size={10} weight={600} subtle uppercase>Snapshot B</Label></View>
+                    <View class="w-20 items-end"><Label size={10} weight={600} subtle uppercase>Delta</Label></View>
+                  </View>
+                  <Each of={heap}>{(item, index) => {
+                    const delta = () => memoryB()[index()] - memoryA()[index()];
+                    const hasBoth = () => memoryA().length > 0 && memoryB().length > 0;
+                    return (
+                      <View class="flex-row items-center gap-2 py-1 border-b border-border/35">
+                        <View class="flex-1 min-w-0"><Label size={12}>{item()[0]}</Label></View>
+                        <View class="w-20 items-end"><Label mono size={11}>{memoryA().length ? bytes(memoryA()[index()]) : "—"}</Label></View>
+                        <View class="w-20 items-end"><Label mono size={11}>{memoryB().length ? bytes(memoryB()[index()]) : "—"}</Label></View>
+                        <View class="w-20 items-end">
+                          <Label mono size={11} tone={hasBoth() ? (delta() > 0 ? "danger" : delta() < 0 ? "ok" : "muted") : "muted"}>
+                            {hasBoth() ? `${delta() >= 0 ? "+" : "−"}${bytes(Math.abs(delta()))}` : "—"}
+                          </Label>
+                        </View>
+                      </View>
+                    );
+                  }}</Each>
+                </View>
               </If>
               <Each of={snapshots()} key={snapshot => snapshot.id}>{snapshot => <View class="flex-row gap-1.5 items-center">
-                <Label mono>{`Snapshot #${snapshot().id}`}</Label><Spacer />
-                <Tool label="Use as A" variant="outline" active={memoryA() === snapshot().values} onClick={() => memoryA.set(snapshot().values)} />
-                <Tool label="Use as B" variant="outline" active={memoryB() === snapshot().values} onClick={() => memoryB.set(snapshot().values)} />
+                <Label mono size={11}>{`Snapshot #${snapshot().id}`}</Label><Spacer />
+                <Tool size="sm" label="Use as A" variant="outline" active={memoryA() === snapshot().values} onClick={() => memoryA.set(snapshot().values)} />
+                <Tool size="sm" label="Use as B" variant="outline" active={memoryB() === snapshot().values} onClick={() => memoryB.set(snapshot().values)} />
               </View>}</Each>
             </Card>
-            <Card class="p-3.5 gap-2 flex-col">
+            <Card class="p-4 gap-2.5 flex-col">
               <Label size={13} weight={600}>GC history</Label>
               <If when={gcHistory().length > 0} else={<Label subtle>No GC measurements retained</Label>}>
-                <Each of={gcHistory()} key={row => row.id}>{row => <Tool variant="outline" label={`${row().name} · ${row().detail}`} onClick={() => {
-                  gc.set(core.gcDetail(Number(row().id))); ws.showInspector(true);
-                }} />}</Each>
+                <View class="flex-row flex-wrap gap-1.5">
+                  <Each of={gcHistory()} key={row => row.id}>{row => <Tool size="sm" variant="outline" label={`${row().name} · ${row().detail}`} onClick={() => {
+                    gc.set(core.gcDetail(Number(row().id))); ws.showInspector(true);
+                  }} />}</Each>
+                </View>
               </If>
             </Card>
           </View>
@@ -288,35 +315,38 @@ export function JsRuntimePage() {
               <Section title="Async counters"><KeyValues fields={(ws.resource(), core.jsResourceDetail())} /></Section>
             </Pane></View>
             <Divider />
-            <Bar><Label weight={600}>Active timers</Label></Bar>
+            <Bar><Label size={12} weight={600}>Active timers</Label></Bar>
             <SliceTable query={(offset, limit) => { ws.resource(); return core.queryTimers(offset, limit); }}
               render={row => <TableRow row={row()} />} />
           </View>
         </If>
       }><ConsoleDrawer full /></If>
     }>
-      <Bar>
+      <View class="px-4 py-2 bg-muted/35 flex-row items-center gap-2 flex-wrap shrink-0">
         <Tabs items={modes} selected={mode()} select={mode.set} />
-        <Search value={query()} change={setQuery} placeholder="Find a function" controller={ws.bindSearch} width={160} />
+        <Search value={query()} change={setQuery} placeholder="Find a function" controller={ws.bindSearch} width={175} />
         <If when={query()}>
-          <Tool label="Previous match" onClick={() => void ws.run(() => findFunction(-1))} />
-          <Tool label="Next match" onClick={() => void ws.run(() => findFunction(1))} />
+          <Tool size="sm" variant="outline" label="Previous match" icon="left" iconOnly onClick={() => void ws.run(() => findFunction(-1))} />
+          <Tool size="sm" variant="outline" label="Next match" icon="chevron" iconOnly onClick={() => void ws.run(() => findFunction(1))} />
         </If>
-        <If when={frame()}><Tool label={`Frame #${frame()} ×`} onClick={() => { frame.set(undefined); resetZoom(); }} active /></If>
+        <If when={frame()}><Tool size="sm" variant="outline" label={`Frame #${frame()} ×`} onClick={() => { frame.set(undefined); resetZoom(); }} active /></If>
         <Spacer />
-        <If when={zoom() !== 0}><Tool label="Reset zoom" onClick={() => resetZoom()} /></If>
-      </Bar>
+        <If when={zoom() !== 0}><Tool size="sm" variant="outline" label="Reset zoom" onClick={() => resetZoom()} /></If>
+      </View>
+      <Divider />
       <If when={mode() === "flame"} else={<ProfileTable mode={mode()} search={query()} frame={frame() ?? null} selected={hit()?.name} pick={row => {
         hit.set({ id: row.id, name: row.name, detail: row.detail, fields: [], path: [] });
         ws.showInspector(true);
       }} />}>
         <Pane>
-          <Bar><Tool label="All stacks" onClick={resetZoom} />
-            <Each of={crumbs()}>{(crumb, index) => <Tool label={crumb().label.slice(0, 40)} icon="chevron" onClick={() => {
+          <View class="px-3.5 py-2 flex-row items-center gap-1 flex-wrap">
+            <Tool size="sm" variant="outline" label="All stacks" onClick={resetZoom} />
+            <Each of={crumbs()}>{(crumb, index) => <Tool size="sm" label={crumb().label.slice(0, 40)} icon="chevron" onClick={() => {
               crumbs.set(crumbs().slice(0, index() + 1)); window.set([0, 1]);
             }} />}</Each>
-          </Bar>
-          <InteractiveCanvas label="JavaScript CPU flamegraph" height={Math.max(260, plot()?.maxY ?? 0)} project={plot} onSize={size.set} tip={tip()}
+          </View>
+          <View class="px-3.5 pb-3">
+            <InteractiveCanvas label="JavaScript CPU flamegraph" height={Math.max(260, plot()?.maxY ?? 0)} project={plot} framed onSize={size.set} tip={tip()}
             onHover={point => { if (plot()?.rectBuckets.length) inspect(point, false); }} onLeave={() => { picked++; tip.set(""); }}
             interactive onPress={() => { dragging = false; }}
             onZoom={(scale, point) => setView(zoomWindow(window(), scale, point.x / point.width, 0.002, 1))}
@@ -334,6 +364,7 @@ export function JsRuntimePage() {
               ], scenePoint);
             })}
             onClick={point => { if (!dragging) inspect(point, true); }} onReset={resetZoom} />
+          </View>
           <If when={!plot()?.rectBuckets.length}>
             <View class="p-3">
               <Empty

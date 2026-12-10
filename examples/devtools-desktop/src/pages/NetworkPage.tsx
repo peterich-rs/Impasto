@@ -27,12 +27,25 @@ function statusTone(value: string) {
   return "warn" as const;
 }
 
+function methodTone(value: string) {
+  const upper = value.toUpperCase();
+  if (upper === "GET") return "accent" as const;
+  if (upper === "POST") return "ok" as const;
+  if (upper === "PUT" || upper === "PATCH") return "warn" as const;
+  if (upper === "DELETE") return "danger" as const;
+  return "muted" as const;
+}
+
 function Waterfall(props: { segments: readonly number[]; width: number }) {
-  return <Canvas class="shrink-0 bg-secondary rounded-sm" style={{ width: props.width, height: 12 }} draw={(ctx, size) => {
+  return <Canvas class="shrink-0 bg-secondary/80 rounded-md" style={{ width: props.width, height: 12 }} draw={(ctx, size) => {
     const palette = canvasPalette(colorScheme()).buckets;
     for (let i = 0; i < props.segments.length; i += 3) {
       ctx.fillStyle = palette[props.segments[i + 2]];
-      ctx.fillRect(props.segments[i] * size.width, 1, Math.max(1, props.segments[i + 1] * size.width), size.height - 2);
+      const x = props.segments[i] * size.width;
+      const w = Math.max(2, props.segments[i + 1] * size.width);
+      ctx.beginPath();
+      ctx.roundRect(x, 2, w, size.height - 4, 2);
+      ctx.fill();
     }
   }} />;
 }
@@ -229,20 +242,22 @@ export function NetworkPage() {
   }
   const responseState = computed(() => details("general").find(field => field.name === "state")?.value);
   return <PageLayout title="Network" inspectorTitle="Request inspector" actions={<Label mono subtle>{summary().total} requests · {bytes(summary().bytes)}</Label>}
-    inspector={() => <If when={token()} else={<Empty title="Select a request" hint="Inspect the connection, redirect hops, redacted headers and captured payload." />}>
+    inspector={() => <If when={token()} else={<Empty icon="network" tone="accent" title="Select a request" hint="Inspect the connection, redirect hops, redacted headers and captured payload." />}>
       <View class="flex-col flex-1 min-h-0">
-        <Bar><Tabs items={inspectorTabs.filter(item => item.id !== "ws" || isSocket())} selected={tab()} select={tab.set} /></Bar>
+        <View class="px-2 bg-sidebar/30 shrink-0">
+          <Tabs variant="underline" items={inspectorTabs.filter(item => item.id !== "ws" || isSocket())} selected={tab()} select={tab.set} />
+        </View>
         <Divider />
         <If when={tab() === "ws"} else={
           <If when={tab() === "body"} else={<Pane>
             <Section title={`Request #${token()}`}>
               <KeyValues fields={details("general")} />
-              <Tool label="Copy as cURL" onClick={() => void ws.run(() => ws.copy(core.formatCurl(token())))} />
+              <Tool size="sm" variant="outline" label="Copy as cURL" onClick={() => void ws.run(() => ws.copy(core.formatCurl(token())))} />
             </Section>
             <Divider />
             <If when={tab() === "headers"} else={<>
               <Section title="Timing" detail="Milliseconds">
-                <InteractiveCanvas label="Network waterfall" height={162} project={(w, h) => {
+                <InteractiveCanvas label="Network waterfall" height={162} framed project={(w, h) => {
                   ws.network(); return core.projectNetworkWaterfall(token(), hop() ?? null, w, h);
                 }} />
                 <Each of={(ws.network(), core.queryRedirects(token(), 0, 24).rows)} key={row => row.id}>{row =>
@@ -263,9 +278,11 @@ export function NetworkPage() {
         }><SocketFrames token={token()} /></If>
       </View>
     </If>}>
-    <Bar>
+    <View class="px-4 py-2 bg-muted/35 flex-row items-center gap-2 flex-wrap shrink-0">
       <Tool
+        size="sm"
         label="Clear"
+        icon="trash"
         variant="outline"
         disabled={!ws.live()}
         onClick={() => {
@@ -279,28 +296,30 @@ export function NetworkPage() {
           });
         }}
       />
-      <Tool label="Export HAR" variant="outline" icon="export" onClick={() => void ws.saveFile(core.stageHarExport(Date.now()), "network.har", "har")} />
+      <Tool size="sm" label="Export HAR" variant="outline" icon="export" onClick={() => void ws.saveFile(core.stageHarExport(Date.now()), "network.har", "har")} />
       <Search value={query()} change={setQuery} placeholder="Filter URL, headers or body" controller={ws.bindSearch} />
       <Tabs items={kinds} selected={kind()} select={setKind} />
       <Tabs items={statusFilters} selected={status() as typeof statusFilters[number]["id"]} select={setStatus} />
       <Spacer />
       <Label mono size={11} subtle>Mean TTFB {ms(summary().ttfb || null)}</Label>
-    </Bar>
+    </View>
     <Divider />
-    <View class="flex-row bg-card h-[30px] px-2 items-center gap-1">
+    <View class="flex-row bg-muted/75 h-[32px] px-2.5 items-center gap-1 shrink-0">
       <Each of={["Status", "Verb", "Name / Path", "Initiator", "Protocol", "Size", "Time", "Waterfall"]}>{(label, index) => {
         let header: Node | null = null;
         return <View ref={node => { header = node; }} class="flex-row items-center justify-between" style={column(index())}>
-          <If when={sortFields[index()]} else={<Label subtle size={11}>{label()}</Label>}>{field => {
+          <If when={sortFields[index()]} else={<Label subtle size={10} weight={600} uppercase>{label()}</Label>}>{field => {
             const active = () => sort().split(":")[0] === field();
             return <View class="flex-1 min-w-0 overflow-hidden flex-row items-center">
-              <Tool style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%", justifyContent: "flex-start" }}
+              <Tool size="sm" style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%", justifyContent: "flex-start" }}
                 label={`${label()}${active() ? sort().endsWith(":asc") ? " ↑" : " ↓" : ""}`}
                 active={active()} onClick={() => setSort(active() && !sort().endsWith(":asc") ? `${field()}:asc` : field())} />
             </View>;
           }}</If>
-          <View accessibilityLabel={`Resize ${label()}`} class="h-6 w-[5px] shrink-0 cursor-col-resize bg-border"
-            dragClaim="horizontal" onDragBy={dx => resize(index(), dx, header === null ? 160 : header.rect().width)} />
+          <View group="col" accessibilityLabel={`Resize ${label()}`} class="h-6 w-[7px] shrink-0 items-center justify-center cursor-col-resize"
+            dragClaim="horizontal" onDragBy={dx => resize(index(), dx, header === null ? 160 : header.rect().width)}>
+            <View class="w-px h-3.5 bg-border/80 group-hover/col:bg-primary transition-colors duration-150" />
+          </View>
         </View>;
       }}</Each>
     </View>
@@ -335,12 +354,22 @@ export function NetworkPage() {
     }} render={entry =>
       <View role="button" focusable state={{ selected: token() === entry().id }} accessibilityLabel={entry().url}
         onClick={() => pick(entry())} onSecondaryClick={() => ws.showMenu(requestActions(entry().id))}
-        class="h-[26px] px-2 flex-row items-center gap-1 bg-background hover:bg-accent/50 selected:bg-primary/15 cursor-pointer focus-visible:ring-1 focus-visible:ring-ring">
+        class="h-[28px] px-2.5 flex-row items-center gap-1 bg-background border-b border-border/35 hover:bg-accent/55 selected:bg-accent/85 cursor-pointer focus-visible:ring-1 focus-visible:ring-ring">
         <Each of={[
           entry().status, entry().method || "—", entry().url || "—", entry().initiator || "—", entry().protocol ? (entry().reused ? `${entry().protocol} ↻` : entry().protocol) : "—",
           bytes(entry().bytes), ms(entry().elapsedMs),
         ]} key={(_value, index) => index}>{(value, index) => <View style={column(index())}>
-          <If when={index() === 0} else={<Label size={11} mono={index() !== 2} subtle={index() > 2}>{value()}</Label>}>
+          <If when={index() === 0} else={
+            <Label
+              size={11}
+              weight={index() === 1 ? 600 : 400}
+              mono={index() !== 2}
+              tone={index() === 1 ? methodTone(value()) : undefined}
+              subtle={index() > 2}
+            >
+              {value()}
+            </Label>
+          }>
             <Badge label={value()} tone={statusTone(value())} mono />
           </If>
         </View>}</Each>

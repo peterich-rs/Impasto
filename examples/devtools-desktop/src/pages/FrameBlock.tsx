@@ -1,5 +1,6 @@
 import { View } from "impasto";
 import type { Row as FrameRow } from "@app/devtools-core";
+import { Icon } from "../components/Icons";
 import { Label, Tool } from "../components/ui";
 import type { NavigationIntent } from "../state/navigation";
 
@@ -25,18 +26,21 @@ export function FrameBlock(props: {
   const view = (nodeId: string) =>
     props.navigate({ kind: "view", nodeId, highlight: true, fromFrameId: props.frameId });
   return (
-    <View class="flex-col gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3">
-      <Label weight={600} tone="warn">{`Blocked · ${labels[props.row.name] ?? props.row.name}`}</Label>
+    <View class="flex-col gap-2 rounded-xl border border-amber-500/35 border-l-2 border-l-amber-500 bg-amber-500/10 p-3">
+      <View class="flex-row items-center gap-1.5">
+        <Icon name="warning" size={13} tone="warn" />
+        <Label weight={600} tone="warn">{`Blocked · ${labels[props.row.name] ?? props.row.name}`}</Label>
+      </View>
       <If when={props.row.detail}>{detail => <Label subtle lines={2}>{detail()}</Label>}</If>
       <View class="flex-row gap-1.5 flex-wrap">
         <If when={props.row.nodeId}>{node => (
-          <Tool label="Blocking view" variant="outline" icon="chevron" onClick={() => view(node())} />
+          <Tool size="sm" label="Blocking view" variant="outline" icon="chevron" onClick={() => view(node())} />
         )}</If>
         <If when={props.row.secondaryNodeId}>{node => (
-          <Tool label="Related motion" variant="outline" icon="chevron" onClick={() => view(node())} />
+          <Tool size="sm" label="Related motion" variant="outline" icon="chevron" onClick={() => view(node())} />
         )}</If>
         <If when={props.row.name === "global_frame_hook"}>
-          <Tool label="JS & reactive" variant="outline" icon="chevron" onClick={props.showScript} />
+          <Tool size="sm" label="JS & reactive" variant="outline" icon="chevron" onClick={props.showScript} />
         </If>
       </View>
     </View>

@@ -1,5 +1,6 @@
 import { type Child, View } from "impasto";
-import { Bar, Divider, Kbd, Label, Spacer, Tool } from "../components/ui";
+import { Icon } from "../components/Icons";
+import { Divider, Kbd, Label, Spacer, Tool } from "../components/ui";
 import { SplitHandle } from "../components/SplitPane";
 import { navLabel } from "../state/navigation";
 import { useWorkspace } from "../state/workspace";
@@ -9,6 +10,7 @@ export function PageLayout(props: {
   subtitle?: string;
   status?: Child;
   actions?: Child;
+  tabs?: Child;
   children?: Child;
   inspector?: Child | (() => Child);
   inspectorTitle?: string;
@@ -22,27 +24,33 @@ export function PageLayout(props: {
   return (
     <View class="flex-row flex-1 min-h-0 min-w-0 overflow-hidden">
       <View class="flex-col flex-1 min-h-0 min-w-0 bg-background overflow-hidden">
-        <Bar>
-          <If when={origin()}>
-            {prev => (
-              <Tool
-                variant="outline"
-                icon="left"
-                label={navLabel(prev())}
-                onClick={() => ws.nav.step(-1)}
-              />
-            )}
-          </If>
-          <View class="flex-row items-baseline gap-2 min-w-0">
-            <Label size={16} weight={600}>{props.title}</Label>
-            <If when={props.subtitle}>
-              {sub => <Label size={11} subtle>{sub()}</Label>}
+        <View class="flex-col bg-card/45 shrink-0">
+          <View class="flex-row items-center min-h-[44px] px-4 py-2 gap-2.5 flex-wrap">
+            <If when={origin()}>
+              {prev => (
+                <Tool
+                  variant="outline"
+                  size="sm"
+                  icon="left"
+                  label={navLabel(prev())}
+                  onClick={() => ws.nav.step(-1)}
+                />
+              )}
             </If>
+            <View class="flex-row items-baseline gap-2 min-w-0">
+              <Label size={15} weight={600}>{props.title}</Label>
+              <If when={props.subtitle}>
+                {sub => <Label size={11} subtle>{sub()}</Label>}
+              </If>
+            </View>
+            {props.status}
+            <Spacer />
+            {props.actions}
           </View>
-          {props.status}
-          <Spacer />
-          {props.actions}
-        </Bar>
+          <If when={props.tabs}>
+            <View class="px-3">{props.tabs}</View>
+          </If>
+        </View>
         <Divider />
         {props.children}
       </View>
@@ -56,12 +64,13 @@ export function PageLayout(props: {
           class="flex-col min-w-[256px] min-h-0 bg-card overflow-hidden"
           style={{ width: ws.inspectorWidth() }}
         >
-          <Bar>
-            <Label size={13} weight={600}>{props.inspectorTitle ?? "Inspector"}</Label>
+          <View class="h-[38px] px-3 bg-sidebar/55 flex-row items-center gap-2 shrink-0">
+            <Icon name="panel" size={14} tone="muted" />
+            <Label size={12} weight={600}>{props.inspectorTitle ?? "Inspector"}</Label>
             <Spacer />
             <Kbd>⌘I</Kbd>
-            <Tool label="Close inspector" icon="close" iconOnly onClick={() => ws.showInspector(false)} />
-          </Bar>
+            <Tool label="Close inspector" icon="close" iconOnly size="sm" onClick={() => ws.showInspector(false)} />
+          </View>
           <Divider />
           {typeof props.inspector === "function" ? props.inspector() : props.inspector}
         </View>
