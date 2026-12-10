@@ -1,0 +1,13 @@
+name = "glisse"
+version = "0.1.0"
+targets = ["macos"]
+
+[macos.window]
+title = "Glisse — Liquid Glass for Impasto"
+width = 1240
+height = 820
+min_width = 760
+min_height = 520
+
+[dependencies]
+"@impasto/glisse" = "builtin"

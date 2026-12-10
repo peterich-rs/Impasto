@@ -735,6 +735,7 @@ pub unsafe extern "C" fn impasto_ios_settings(
                 Brightness::Light
             },
             reduce_motion,
+            reduce_transparency: false,
             bold_text,
             high_contrast,
         }));
