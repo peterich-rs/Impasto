@@ -22,4 +22,4 @@ Both `Scroll` and `List` default to iOS-style rubber-band overscroll when conten
 
 Use `onClick` for activation. Raw pointer handlers such as `onPointerDown` and `onPointerMove` receive scene and local coordinates. `onDragBy` receives the movement delta and the event. Use `dragClaim="horizontal"` for a horizontal drag inside a vertical viewport. The `recognizers` prop can request a long press, drag, double tap, swipe, or rotation.
 
-See the [Gallery section visibility helper](../../examples/gallery-solid/src/widgets/stocks/section-visibility.ts) for an example that combines layout notifications with scroll thresholds.
+See the [Gallery section visibility helper](../../examples/gallery/src/widgets/stocks/section-visibility.ts) for an example that combines layout notifications with scroll thresholds.

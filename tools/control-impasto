@@ -81,9 +81,9 @@ def git_revision(root: Path) -> str:
 def app_preset(root: Path, app: str) -> dict[str, Any]:
     if app == "gallery":
         return {
-            "script": root / "examples" / "gallery-solid" / "dist" / "quotes.js",
+            "script": root / "examples" / "gallery" / "dist" / "quotes.js",
             "assets": root / "crates" / "embedder" / "macos" / "assets",
-            "project": root / "examples" / "gallery-solid",
+            "project": root / "examples" / "gallery",
             "title": "Impasto Gallery (verify)",
             "width": 430,
             "height": 932,
@@ -461,12 +461,13 @@ def cmd_build(args: argparse.Namespace) -> int:
     targets = [args.app]
     for target in targets:
         if target == "gallery":
-            entry = root / "examples" / "gallery-solid" / "src" / "quotes.tsx"
-            out = root / "examples" / "gallery-solid" / "dist" / "quotes.js"
+            preset = app_preset(root, target)
+            project = preset["project"]
+            out = preset["script"]
         else:
             raise ControlError(f"Unknown build target: {target}")
         pack_proc = subprocess.run(
-            [str(cli), "pack", str(entry), str(out)],
+            [str(cli), "--project", str(project), "pack", "src/quotes.tsx", str(out)],
             cwd=root,
             check=False,
         )

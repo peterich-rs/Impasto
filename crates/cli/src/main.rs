@@ -34,7 +34,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 #[cfg(test)]
-const GALLERY_DIR: &str = "examples/gallery-solid";
+const GALLERY_DIR: &str = "examples/gallery";
 
 #[derive(Parser)]
 #[command(name = "impasto", about = "Build and run an Impasto app")]

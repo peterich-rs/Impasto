@@ -39,6 +39,8 @@ members = [
     "packages/permissions/rust",
     "packages/share/rust",
     "packages/sqlite/rust",
+    "packages/storage/rust/impasto-storage",
+    "packages/storage/rust/mmkv-sys",
     "packages/system-info/rust",
     "packages/biometrics/rust",
     "packages/geolocator/rust",
@@ -49,7 +51,6 @@ members = [
 exclude = [
     "examples/native-order/rust",
     "examples/devtools-desktop/rust",
-    "packages/storage/rust",
 ]
 
 [workspace.package]

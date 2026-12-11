@@ -1,0 +1,426 @@
+use super::{
+    Arc, AvailableSpace, Cell, Error, FxHashMap, Instant, LayoutCause, LayoutFlags, NodeId,
+    SINGLE_LINE_MAX, Shaper, Size, Slot, Style, TextSize, Tree,
+};
+
+impl Tree {
+    pub(in crate::tree) fn queue_text_measure(&mut self, id: NodeId) {
+        self.note_layout(LayoutCause::Text);
+        if self
+            .get(id)
+            .and_then(|node| node.text())
+            .is_some_and(|text| !text.inline_anchors.is_empty())
+        {
+            let _ = self.refresh_inline_layout(id);
+        }
+        self.note_text(id);
+        if !self.changed_text.contains(&id) {
+            self.changed_text.push(id);
+        }
+        if self.list_cell_ancestor(id).is_none() {
+            self.mark_layout();
+        }
+        self.mark_repaint(id);
+    }
+
+    pub(super) fn check_changed_text(&mut self) -> Result<(), Error> {
+        if self.changed_text.is_empty() {
+            return Ok(());
+        }
+        let started = self.trace_text_probes.then(Instant::now);
+        let before = started.map(|_| self.shaper.measure_cache_counts());
+        let mut measurements = Vec::new();
+        let mut provisional = FxHashMap::default();
+        let mut scratch_measured = Vec::new();
+        for id in std::mem::take(&mut self.changed_text) {
+            let Some(slot) = self
+                .slots
+                .get(id.index as usize)
+                .filter(|slot| slot.generation == id.generation)
+            else {
+                continue;
+            };
+            let Some(node) = &slot.node else {
+                continue;
+            };
+            let Some(taffy) = node.taffy else {
+                continue;
+            };
+            let reuse = if let Some(text) = node.text()
+                && self.laid_out
+                && text.inline_anchors.is_empty()
+                && self.taffy.can_probe_text(taffy)
+            {
+                let width = text.max_width.get();
+                provisional.clear();
+                let mut env = MeasureEnv {
+                    slots: &self.slots,
+                    shaper: &mut *self.shaper,
+                    text_scale: self.text_scale,
+                    text_reused: &self.text_reused,
+                    text_shaped: &self.text_shaped,
+                    provisional: std::mem::take(&mut provisional),
+                };
+                measurements.clear();
+                let trace = &mut self.text_probes;
+                let same = self.taffy.text_outputs_match(
+                    taffy,
+                    |inputs, context, style, needs_baseline, inline| {
+                        leaf_output(inputs, style, |known, available| {
+                            let intrinsic = matches!(available.width, AvailableSpace::MinContent);
+                            let limit = line_limit(available.width);
+                            let key = (limit.to_bits(), intrinsic);
+                            if started.is_some() {
+                                trace.queries = trace.queries.saturating_add(1);
+                                if intrinsic {
+                                    trace.intrinsic = trace.intrinsic.saturating_add(1);
+                                }
+                            }
+                            // Only share the raw measurement of this node at the exact
+                            // width and mode. Taffy still applies each query's own box.
+                            let (size, baseline) = if let Some((_, output)) =
+                                measurements.iter().find(|(old, _)| *old == key)
+                            {
+                                if started.is_some() {
+                                    trace.repeated = trace.repeated.saturating_add(1);
+                                }
+                                *output
+                            } else {
+                                let measure_started = started.map(|_| Instant::now());
+                                scratch_measured.clear();
+                                let output = measure_leaf(
+                                    &mut env,
+                                    Size::NONE,
+                                    available,
+                                    context,
+                                    &mut scratch_measured,
+                                    needs_baseline,
+                                    inline,
+                                );
+                                if let Some(started) = measure_started {
+                                    trace.measure_time += started.elapsed();
+                                }
+                                measurements.push((key, output));
+                                output
+                            };
+                            (
+                                Size {
+                                    width: known.width.unwrap_or(size.width),
+                                    height: known.height.unwrap_or(size.height),
+                                },
+                                baseline,
+                            )
+                        })
+                    },
+                );
+                provisional = env.provisional;
+                text.max_width.set(width);
+                same
+            } else {
+                false
+            };
+            if reuse {
+                self.same_text_layouts = self.same_text_layouts.saturating_add(1);
+                // The previous width is still committed once every probe agrees.
+                if self.sync_metrics_one(id)
+                    && let Ok(node) = self.node_mut(id)
+                {
+                    node.layout_flags.remove(LayoutFlags::TEXT_DIRTY);
+                }
+            } else {
+                self.taffy.mark_dirty(taffy)?;
+                self.mark_layout_from(id);
+            }
+        }
+        if let (Some(started), Some((old_hits, old_misses))) = (started, before) {
+            let (hits, misses) = self.shaper.measure_cache_counts();
+            self.text_probes.check_time += started.elapsed();
+            let trace = &mut self.text_probes;
+            trace.cache_hits = trace
+                .cache_hits
+                .saturating_add(hits.saturating_sub(old_hits));
+            trace.cache_misses = trace
+                .cache_misses
+                .saturating_add(misses.saturating_sub(old_misses));
+        }
+        Ok(())
+    }
+}
+
+/// Size already laid out for this text, when `max_width` cannot change the lines.
+///
+/// Taffy asks once at max-content and again at the definite width. The max-content
+/// pass uses a million-point constraint, which misses the frozen glyphs and builds a
+/// paragraph that is thrown away. A result that already fits inside its old
+/// constraint is the same at any wider limit, including that probe.
+fn reusable_text_metrics(
+    text: &super::super::node::TextPayload,
+    font_size: f32,
+    max_width: f32,
+) -> Option<&crate::text::ParagraphMetrics> {
+    let cached = text.cached.as_ref()?;
+    let metrics = text.metrics.as_ref()?;
+    let key = cached;
+    if key.font_size != font_size.to_bits() || key.text.as_ref() != text.display_text().as_ref() {
+        return None;
+    }
+    if key.style.as_ref() != text.style.as_ref() {
+        return None;
+    }
+    if !spans_match(text, cached) {
+        return None;
+    }
+    let old = f32::from_bits(key.max_width);
+    let size = metrics.size;
+    if key.max_width == max_width.to_bits() {
+        return Some(metrics);
+    }
+    if size.width + 0.5 < old && size.width <= max_width + 0.5 {
+        return Some(metrics);
+    }
+    None
+}
+
+fn spans_match(text: &super::super::node::TextPayload, cached: &crate::text::MetricsKey) -> bool {
+    if text.spans.len() != cached.spans.len() {
+        return false;
+    }
+    text.spans
+        .iter()
+        .zip(cached.spans.iter())
+        .all(|(span, metric)| {
+            span.utf8 == metric.utf8.as_ref()
+                && span.weight == metric.weight
+                && span.underline == metric.underline
+                && span.line_through == metric.line_through
+                && span.family.as_deref().unwrap_or("") == metric.family.as_ref()
+        })
+}
+
+fn line_limit(space: AvailableSpace) -> f32 {
+    match space {
+        AvailableSpace::Definite(width) if width > 0.0 => width,
+        AvailableSpace::Definite(_) => 0.0,
+        AvailableSpace::MinContent | AvailableSpace::MaxContent => SINGLE_LINE_MAX,
+    }
+}
+
+pub(super) struct MeasureEnv<'a> {
+    pub(super) slots: &'a [Slot],
+    pub(super) shaper: &'a mut dyn Shaper,
+    pub(super) text_scale: f32,
+    pub(super) text_reused: &'a Cell<u32>,
+    pub(super) text_shaped: &'a Cell<u32>,
+    /// Width, size, and first baseline already measured in this Taffy pass.
+    pub(super) provisional: FxHashMap<usize, (f32, TextSize, f32)>,
+}
+
+pub(super) fn leaf_output(
+    inputs: taffy::LayoutInput,
+    style: &Style,
+    measure: impl FnOnce(Size<Option<f32>>, Size<AvailableSpace>) -> (Size<f32>, Option<f32>),
+) -> taffy::LayoutOutput {
+    let found = Cell::new(None);
+    let mut output = taffy::compute_leaf_layout(
+        inputs,
+        style,
+        |_, _| 0.0,
+        |known, available| {
+            let (size, baseline) = measure(known, available);
+            found.set(baseline);
+            size
+        },
+    );
+    if let Some(baseline) = found.get() {
+        use taffy::util::ResolveOrZero;
+        let width = inputs.parent_size.width;
+        let padding = style.padding.resolve_or_zero(width, |_, _| 0.0);
+        let border = style.border.resolve_or_zero(width, |_, _| 0.0);
+        output.baselines.first = Some(baseline + padding.top + border.top);
+    }
+    output
+}
+
+pub(super) fn measure_leaf(
+    env: &mut MeasureEnv<'_>,
+    known: Size<Option<f32>>,
+    available: Size<AvailableSpace>,
+    context: Option<usize>,
+    measured: &mut Vec<NodeId>,
+    needs_baseline: bool,
+    inline: &[crate::text::InlineBoxKey],
+) -> (Size<f32>, Option<f32>) {
+    let Some(index) = context else {
+        return (Size::ZERO, None);
+    };
+    let Some(slot) = env.slots.get(index) else {
+        return (Size::ZERO, None);
+    };
+    let Some(node) = slot.node.as_ref() else {
+        return (Size::ZERO, None);
+    };
+    let mut baseline = None;
+    let size = if let Some(text) = node.text() {
+        // A min-content query uses the shaper's intrinsic width for the full
+        // metrics key: family, weight, and runs, not a whitespace split alone.
+        if !inline.is_empty() {
+            let font_size = text.font_size * env.text_scale;
+            let max_width = line_limit(available.width);
+            let mut key = crate::text::metrics_key(
+                Arc::clone(text.display_text()),
+                Arc::clone(&text.style),
+                &text.spans,
+                font_size,
+                max_width,
+            );
+            key.inline_boxes = Arc::from(inline);
+            let (size, first_baseline) = if available.width == AvailableSpace::MinContent {
+                let (width, mut size, first_baseline) = env.shaper.measure_min_content(&key);
+                size.width = width;
+                (size, first_baseline)
+            } else {
+                env.shaper.measure_size(&key)
+            };
+            baseline = needs_baseline.then_some(first_baseline);
+            text.max_width.set(max_width);
+            measured.push(NodeId {
+                index: crate::cast::u32_from_usize(index),
+                generation: slot.generation,
+            });
+            size
+        } else if matches!(available.width, AvailableSpace::MinContent) {
+            let font_size = text.font_size * env.text_scale;
+            let key = crate::text::metrics_key(
+                Arc::clone(text.display_text()),
+                Arc::clone(&text.style),
+                text.spans.as_ref(),
+                font_size,
+                SINGLE_LINE_MAX,
+            );
+            if let Some(&(_, size, first_baseline)) = env
+                .provisional
+                .get(&index)
+                .filter(|(measured_width, size, _)| size.width + 0.5 < *measured_width)
+            {
+                let width = env.shaper.intrinsic_width(&key);
+                baseline = needs_baseline.then_some(first_baseline);
+                TextSize { width, ..size }
+            } else {
+                let (width, size, first_baseline) = env.shaper.measure_min_content(&key);
+                baseline = needs_baseline.then_some(first_baseline);
+                env.provisional
+                    .entry(index)
+                    .or_insert((SINGLE_LINE_MAX, size, first_baseline));
+                TextSize { width, ..size }
+            }
+        } else {
+            let max_width = line_limit(available.width);
+            let font_size = text.font_size * env.text_scale;
+            let width_bits = max_width.to_bits();
+            if let Some(metrics) = reusable_text_metrics(text, font_size, max_width) {
+                env.text_reused.set(env.text_reused.get().saturating_add(1));
+                let cached = text.cached.as_ref();
+                let paints_at = cached.map(|key| key.max_width).unwrap_or(0);
+                if paints_at == width_bits {
+                    text.max_width.set(max_width);
+                }
+                if let Some(cached) = cached {
+                    env.shaper.touch(cached);
+                }
+                baseline = needs_baseline.then(|| metrics.first_baseline());
+                metrics.size
+            } else if let Some(&(_, size, first_baseline)) =
+                env.provisional.get(&index).filter(|(width, size, _)| {
+                    *width == max_width
+                        || (size.width + 0.5 < *width && size.width <= max_width + 0.5)
+                })
+            {
+                env.text_reused.set(env.text_reused.get().saturating_add(1));
+                if max_width != SINGLE_LINE_MAX && text.max_width.replace(max_width) != max_width {
+                    measured.push(NodeId {
+                        index: crate::cast::u32_from_usize(index),
+                        generation: slot.generation,
+                    });
+                }
+                baseline = needs_baseline.then_some(first_baseline);
+                size
+            } else {
+                let previous = text.max_width.get();
+                text.max_width.set(max_width);
+                if previous != max_width {
+                    measured.push(NodeId {
+                        index: crate::cast::u32_from_usize(index),
+                        generation: slot.generation,
+                    });
+                }
+                let key = crate::text::metrics_key(
+                    Arc::clone(text.display_text()),
+                    Arc::clone(&text.style),
+                    text.spans.as_ref(),
+                    font_size,
+                    max_width,
+                );
+                env.text_shaped.set(env.text_shaped.get().saturating_add(1));
+                let (size, first_baseline) = env.shaper.measure_size(&key);
+                baseline = needs_baseline.then_some(first_baseline);
+                env.provisional
+                    .insert(index, (max_width, size, first_baseline));
+                size
+            }
+        }
+    } else if let Some(image) = node.image() {
+        TextSize {
+            width: image.width,
+            height: image.height,
+        }
+    } else {
+        TextSize {
+            width: 0.0,
+            height: 0.0,
+        }
+    };
+    (
+        Size {
+            width: known.width.unwrap_or(size.width),
+            height: known.height.unwrap_or(size.height),
+        },
+        baseline,
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn short_line_reuses_a_wider_constraint() {
+    let mut text = super::super::node::TextPayload::new("Item 1", 16.0, [0, 0, 0, 255]);
+    text.cached = Some(crate::text::metrics_key(
+        Arc::clone(text.display_text()),
+        Arc::clone(&text.style),
+        &[],
+        16.0,
+        200.0,
+    ));
+    text.metrics = Some(Arc::new(crate::text::ParagraphMetrics::with_baseline(
+        TextSize {
+            width: 48.0,
+            height: 16.0,
+        },
+        Arc::from([]),
+        12.0,
+    )));
+    let exact = reusable_text_metrics(&text, 16.0, 200.0).expect("same width");
+    assert_eq!(exact.size.width, 48.0);
+    let wider = reusable_text_metrics(&text, 16.0, SINGLE_LINE_MAX).expect("max content");
+    assert_eq!(wider.size.width, 48.0);
+    assert!(reusable_text_metrics(&text, 16.0, 20.0).is_none());
+
+    text.metrics = Some(Arc::new(crate::text::ParagraphMetrics::with_baseline(
+        TextSize {
+            width: 200.0,
+            height: 32.0,
+        },
+        Arc::from([]),
+        12.0,
+    )));
+    assert!(reusable_text_metrics(&text, 16.0, SINGLE_LINE_MAX).is_none());
+    assert!(reusable_text_metrics(&text, 16.0, 200.0).is_some());
+}

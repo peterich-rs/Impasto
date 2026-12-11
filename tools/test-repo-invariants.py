@@ -2,6 +2,7 @@
 """Unit tests verifying each repo invariant checker catches real violations and passes valid input."""
 
 import importlib.util
+import json
 import sys
 import tempfile
 import unittest
@@ -94,12 +95,10 @@ class RepoInvariantChecksTest(unittest.TestCase):
                 boundaries.check_plugin_conventions(root, {manifest: "impasto-sample-api"})
             self.assertIn('registry = "impasto"', str(ctx.exception))
 
-    def test_plugin_mini_workspace_conventions(self):
+    def test_plugin_subcrate_conventions(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "Cargo.toml").write_text(
-                '[workspace]\nmembers = []\nexclude = ["packages/storage/rust"]\n'
-            )
+            (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/a"]\n')
             plugin_root = root / "packages/storage"
             rust_ws = plugin_root / "rust"
             entry = rust_ws / "impasto-storage/Cargo.toml"
@@ -110,31 +109,26 @@ class RepoInvariantChecksTest(unittest.TestCase):
             (plugin_root / "plugin.toml").write_text(
                 '[plugin]\nplatforms = ["macos"]\n[rust]\npath = "rust/impasto-storage"\n'
             )
-            (rust_ws / "Cargo.toml").write_text(
-                '[workspace]\nmembers = ["mmkv-sys", "impasto-storage"]\n'
-            )
             sys_manifest.write_text('[package]\nname = "mmkv-sys"\n[lints]\nworkspace = true\n')
             entry.write_text(
                 '[package]\nname = "impasto-storage"\n[dependencies]\nmmkv-sys = { path = "../mmkv-sys" }\n[lints]\nworkspace = true\n'
             )
+            workspace_crates = {entry: "impasto-storage", sys_manifest: "mmkv-sys"}
 
-            boundaries.check_plugin_conventions(
-                root,
-                {entry: "impasto-storage", sys_manifest: "mmkv-sys"},
-                {(rust_ws / "Cargo.toml").resolve(): [entry, sys_manifest]},
-            )
+            boundaries.check_plugin_conventions(root, workspace_crates)
 
-            # Sub-crate using path instead of registry for impasto-* must fail.
+            # A plugin sibling crate using path instead of registry for impasto-* must fail.
             sys_manifest.write_text(
                 '[package]\nname = "mmkv-sys"\n[dependencies]\nimpasto-crypto = { path = "../../../crypto/rust" }\n'
             )
             with self.assertRaises(SystemExit) as ctx:
-                boundaries.check_plugin_conventions(
-                    root,
-                    {entry: "impasto-storage", sys_manifest: "mmkv-sys"},
-                    {(rust_ws / "Cargo.toml").resolve(): [entry, sys_manifest]},
-                )
+                boundaries.check_plugin_conventions(root, workspace_crates)
             self.assertIn('registry = "impasto"', str(ctx.exception))
+
+            # A plugin whose entry crate is not a workspace member must fail.
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_plugin_conventions(root, {sys_manifest: "mmkv-sys"})
+            self.assertIn("missing from the workspace", str(ctx.exception))
 
     def test_repo_hygiene(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -150,6 +144,37 @@ class RepoInvariantChecksTest(unittest.TestCase):
             (root / "Cargo.toml").write_text('foo = { path = "/Users/dev/foo" }\n')
             with self.assertRaises(SystemExit):
                 boundaries.check_repo_hygiene(root, ["Cargo.toml"])
+
+    def test_directory_shells_and_stale_generated_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "packages/kept/src").mkdir(parents=True)
+            (root / "packages/kept/src/index.ts").write_text("export {}\n")
+            working_files = ["packages/kept/src/index.ts"]
+            boundaries.check_no_directory_shells(root, working_files)
+
+            # A directory holding only untracked residue (`.DS_Store`, node_modules) is a shell.
+            (root / "packages/solid-ui").mkdir()
+            (root / "packages/solid-ui/.DS_Store").write_text("")
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_no_directory_shells(root, working_files)
+            self.assertIn("packages/solid-ui", str(ctx.exception))
+
+            (root / "examples/showcase/.impasto").mkdir(parents=True)
+            generated = root / "examples/showcase/.impasto/tsconfig.generated.json"
+            def write_paths(target):
+                generated.write_text(json.dumps({"compilerOptions": {"paths": {"@impasto/sample": [str(target)]}}}))
+
+            write_paths(root / "packages/kept/src/index.ts")
+            boundaries.check_generated_paths_exist(root)
+
+            write_paths("../../../../external/packages/removed-ui/src/index.ts")
+            boundaries.check_generated_paths_exist(root)
+
+            write_paths(root / "packages/removed-ui/src/index.ts")
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_generated_paths_exist(root)
+            self.assertIn("packages/removed-ui", str(ctx.exception))
 
     def test_vsync_token_api(self):
         with tempfile.TemporaryDirectory() as tmp:

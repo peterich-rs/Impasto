@@ -10,13 +10,11 @@ default:
 
 fmt-check:
     cargo fmt --all -- --check
-    cargo fmt --manifest-path "{{root}}/packages/storage/rust/Cargo.toml" --all -- --check
 
 # Same gate as the Linux lint job in `.github/workflows/check.yml`.
 clippy:
     cargo clippy --locked --manifest-path "{{root}}/Cargo.toml" --workspace --exclude embedder-macos --all-targets -- -D warnings
     cargo clippy --locked --manifest-path "{{root}}/Cargo.toml" -p engine --features gallery-tests --all-targets -- -D warnings
-    cargo clippy --locked --manifest-path "{{root}}/packages/storage/rust/Cargo.toml" --workspace --all-targets -- -D warnings
 
 declarations-check:
     cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p engine --features js declarations_match_native_exports
@@ -35,20 +33,20 @@ standard-check:
 typecheck:
     cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- analyze --framework
 
-check: fmt-check declarations-check boundaries clippy test solid standard-check typecheck
+check: fmt-check declarations-check boundaries clippy test test-ts standard-check typecheck
     @echo "check ok"
 
 # ---- Tests ----
 
 test:
     cargo test --locked --manifest-path "{{root}}/Cargo.toml" --workspace
-    cargo test --locked --manifest-path "{{root}}/packages/storage/rust/Cargo.toml" --workspace
 
-solid:
+# Framework TypeScript suite in headless QuickJS.
+test-ts:
     cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- test --framework
 
-solid-app: gallery-dist
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/gallery-solid" test
+gallery-test: gallery-dist
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/gallery" test
 
 gallery-tests: gallery-dist
     cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p engine --features gallery-tests js::tests::gallery_tests
@@ -67,10 +65,10 @@ coverage:
 
 # Build the standalone Gallery ESM for the example workflow.
 gallery-dist:
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- pack "{{root}}/examples/gallery-solid/src/quotes.tsx" "{{root}}/examples/gallery-solid/dist/quotes.js"
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/gallery" pack src/quotes.tsx dist/quotes.js
 
 host: gallery-dist
-    cargo run --manifest-path "{{root}}/Cargo.toml" -p embedder-macos -- --title "Impasto Gallery" --js "{{root}}/examples/gallery-solid/dist/quotes.js" "{{logo}}"
+    cargo run --manifest-path "{{root}}/Cargo.toml" -p embedder-macos -- --title "Impasto Gallery" --js "{{root}}/examples/gallery/dist/quotes.js" "{{logo}}"
 
 # Build and run the unified Impasto Showcase app and tests.
 showcase-dist:
@@ -133,7 +131,7 @@ cli-dist:
 # ---- Mobile ----
 
 ios-build-check:
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/gallery-solid" build ios --ios-simulator --debug
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/gallery" build ios --ios-simulator --debug
 
 [positional-arguments]
 ios-sim-test *args:

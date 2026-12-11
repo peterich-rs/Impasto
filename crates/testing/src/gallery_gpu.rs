@@ -17,7 +17,7 @@ fn open_gallery(shaper: impl Shaper + 'static) -> Result<JsSession> {
     let framework = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()?;
-    let root = framework.join("examples/gallery-solid");
+    let root = framework.join("examples/gallery");
     let modules = vec![
         Module {
             name: "Storage",

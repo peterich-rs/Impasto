@@ -19,7 +19,7 @@ Impasto 在内置 QuickJS 运行时中执行 TSX 应用代码，由 Rust 引擎�
 > **当前状态：** Impasto 处于 1.0 之前的活跃开发阶段，接口与内部 crate 仍在随示例与测试套件持续演进。
 
 <p align="center">
-  <img src="docs/assets/gallery-solid.png" alt="Impasto Gallery 行情自选与交互图表示例" /><br />
+  <img src="docs/assets/gallery.png" alt="Impasto Gallery 行情自选与交互图表示例" /><br />
   <sub><b>Gallery</b> — 虚拟列表、Canvas 图表与路由（<code>just host</code>）</sub>
 </p>
 
@@ -67,7 +67,7 @@ mount(Counter);
 just host                                    # macOS 桌面窗口（Gallery 示例）
 just android                                 # 构建 Android 调试 APK
 just ios-sim-test --debug --udid <UDID>      # 构建并在 iOS 模拟器校验首帧
-just solid                                   # 在无头 QuickJS 中运行框架包 TSX 测试
+just test-ts                                 # 在无头 QuickJS 中运行框架包 TSX 测试
 ```
 
 ### 创建并运行应用
@@ -105,7 +105,7 @@ Embedder (macOS / iOS / Android) ◀─ wgpu + Parley (crates/raster) ◀─ Eng
 | `crates/cli`, `crates/bundler`, `crates/testing` | CLI 驱动、Oxc/Rolldown 编译链与无头测试运行器 |
 | `crates/dev-protocol`, `crates/devtools-*` | 热更新协议、DevTools RPC 协议与符号还原侧车 |
 | `packages/` | `@impasto/devtools` 及平台能力包 |
-| `examples/` | `showcase`, `bench`, `gallery-solid`, `devtools-desktop`, `native-order`, `native-camera`, `media-webview-acceptance` |
+| `examples/` | `showcase`, `bench`, `gallery`, `devtools-desktop`, `native-order`, `native-camera`, `media-webview-acceptance` |
 
 ## 文档导航
 

@@ -39,7 +39,7 @@ fn click(session: &mut dyn Session, x: f32, y: f32) {
 /// need it fail with instructions when it has not been built.
 fn gallery_source() -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/gallery-solid/dist/quotes.js");
+        .join("../../examples/gallery/dist/quotes.js");
     std::fs::read_to_string(&path)
         .unwrap_or_else(|_| panic!("run `just gallery-dist` to build the gallery bundle"))
 }
@@ -961,7 +961,7 @@ fn stocks_phone_reopens_during_exit_without_leaving_a_detail() {
 fn repeated_stock_navigation_releases_reactive_nodes_and_quickjs_heap() {
     let framework = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let source = bundler::bundle(bundler::BundleOptions {
-        entry: framework.join("examples/gallery-solid/tools/fixtures/paused-quotes.ts"),
+        entry: framework.join("examples/gallery/tools/fixtures/paused-quotes.ts"),
         root: framework.clone(),
         framework,
         ..Default::default()

@@ -6,17 +6,17 @@ use std::time::Instant;
 use engine::scene::SceneDelta;
 use engine::session::{FrameOutput, FramePhases, FrameTime, RuntimeSample};
 
+use super::schedule_gpu_poll;
 use super::{
     Acks, FramePipeline, FrameSubmission, Inbox, RasterCompletion, RasterHost, RasterPort,
-    RunnerSlot, UiHost, arm, compositor_animation, elapsed_ms, end_frame, fault_followup,
-    layer_tree_line, ms_to_ns, next_frame_number, raster_frame, refresh_wake, session_call,
-    surface_cmds, target_present_ns,
+    RunnerSlot, UiHost, arm, compositor_animation, elapsed_ms, end_frame, layer_tree_line,
+    ms_to_ns, next_frame_number, raster_frame, refresh_wake, session_call, surface_cmds,
+    target_present_ns,
 };
-use super::{issue_list, schedule_gpu_poll, write_inspect};
 use crate::diagnostics::telemetry::{FrameTrigger, ScheduleTiming, mono_ns, mono_ns_at};
 use crate::error::BootError;
 use crate::input::FrameInput;
-use crate::timing::FrameListener;
+use crate::timing::{FrameListener, FrameTiming};
 
 pub(super) fn on_frame(
     runtime: &mut UiHost,
@@ -233,7 +233,7 @@ fn note_prefetch(submission: &FrameSubmission) {
     let measure = submission.measure;
     crate::timing::record_frame(
         hub,
-        &crate::FrameTiming {
+        &FrameTiming {
             number: submission.number,
             work_ms: submission.ui_work.as_secs_f64() * 1000.0,
             interval_ms: submission.time.interval_ms,
@@ -1055,6 +1055,75 @@ pub(super) fn complete_cache_clear(runtime: &mut UiHost, id: u64, memory: bool, 
         if let Some(session) = runtime.session.as_mut() {
             session_call(|| session.image_cache_cleared(scope));
             arm(runtime);
+        }
+    }
+}
+
+fn issue_list(report: &str) -> &str {
+    report
+        .strip_prefix("{\"issues\":")
+        .and_then(|rest| rest.strip_suffix('}'))
+        .unwrap_or("[]")
+}
+
+/// Writes `frame.json` once, then asks the host to leave. A missing directory
+/// or a failed write is logged and not retried.
+fn write_inspect(
+    runtime: &mut UiHost,
+    tree: &engine::scene::LayerTree,
+    timing: &FrameTiming,
+    phases: &FramePhases,
+    issues: &str,
+) {
+    if runtime.inspect_written {
+        return;
+    }
+    let Some(dir) = runtime.inspect_dir.clone() else {
+        return;
+    };
+    match crate::diagnostics::write_frame(&dir, tree, timing, Some(phases), issues) {
+        Ok(()) => {
+            runtime.inspect_written = true;
+            runtime.services.inspect_finished();
+        }
+        Err(error) => {
+            runtime.inspect_written = true;
+            tracing::error!(target: "impasto::shell", %error, "inspect write failed");
+        }
+    }
+}
+
+pub(super) struct FaultPlan {
+    pub(super) diag_armed: bool,
+    pub(super) arm_extra: bool,
+    pub(super) stop_again: bool,
+}
+
+pub(super) fn fault_followup(
+    diag_armed: bool,
+    faults: &[engine::session::ScriptFault],
+) -> FaultPlan {
+    if faults.is_empty() {
+        return FaultPlan {
+            diag_armed: false,
+            arm_extra: false,
+            stop_again: false,
+        };
+    }
+    let held = faults
+        .iter()
+        .any(|fault| fault.source != "listener" && fault.source != "rejection");
+    if !diag_armed {
+        FaultPlan {
+            diag_armed: true,
+            arm_extra: true,
+            stop_again: false,
+        }
+    } else {
+        FaultPlan {
+            diag_armed: true,
+            arm_extra: false,
+            stop_again: held,
         }
     }
 }

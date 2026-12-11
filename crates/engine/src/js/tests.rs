@@ -1118,7 +1118,7 @@ fn bytecode_links_registered_application_exports() {
 }
 
 #[cfg(feature = "gallery-tests")]
-#[path = "../../../../examples/gallery-solid/tools/engine_tests.rs"]
+#[path = "../../../../examples/gallery/tools/engine_tests.rs"]
 mod gallery_tests;
 
 fn tsx(source: &str) -> String {
