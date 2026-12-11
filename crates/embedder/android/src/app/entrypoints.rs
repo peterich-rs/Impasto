@@ -54,6 +54,7 @@ fn settings_from(
             engine::session::Brightness::Light
         },
         reduce_motion,
+        reduce_transparency: false,
         bold_text,
         high_contrast,
     }

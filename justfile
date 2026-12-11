@@ -84,6 +84,18 @@ showcase-test:
     cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/showcase" analyze --platform macos --deny-warnings
     cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/showcase" test
 
+# Build and run the Glisse Liquid Glass component library showcase and tests.
+glisse-dist:
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/glisse" pack src/main.tsx dist/glisse.js
+
+glisse: glisse-dist
+    cargo run --manifest-path "{{root}}/Cargo.toml" -p embedder-macos -- --title "Glisse — Liquid Glass for Impasto" --width 1240 --height 820 --js "{{root}}/examples/glisse/dist/glisse.js"
+
+glisse-test:
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/glisse" sync --platform macos
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/glisse" analyze --platform macos --deny-warnings
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/glisse" test
+
 # Unified benchmark suite and release microbenchmarks.
 bench-test:
     cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/bench" sync --platform macos

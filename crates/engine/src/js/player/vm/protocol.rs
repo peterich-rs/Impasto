@@ -1259,12 +1259,31 @@ fn semantics_raw(host: &Host, node: qjs::JSValue, id: NodeId, tag: Tag) {
     use crate::semantics::{SemanticsHint, SemanticsRole};
     let hint = node::with_semantics_raw(host, node, |flags: NodeFlags, s: &SemanticsProps| {
         let role = match s.role.as_deref() {
+            Some("generic") => Some(SemanticsRole::Generic),
+            Some("text") => Some(SemanticsRole::Text),
             Some("button") => Some(SemanticsRole::Button),
             Some("image") => Some(SemanticsRole::Image),
-            Some("checkbox") => Some(SemanticsRole::CheckBox),
-            Some("tab") => Some(SemanticsRole::Tab),
+            Some("scroll") => Some(SemanticsRole::Scroll),
+            Some("switch") => Some(SemanticsRole::Switch),
+            Some("textbox") => Some(SemanticsRole::TextField),
+            Some("searchbox") => Some(SemanticsRole::SearchField),
+            Some("textarea") => Some(SemanticsRole::TextArea),
             Some("tablist") => Some(SemanticsRole::TabList),
+            Some("tab") => Some(SemanticsRole::Tab),
             Some("tabpanel") => Some(SemanticsRole::TabPanel),
+            Some("checkbox") => Some(SemanticsRole::CheckBox),
+            Some("radio") => Some(SemanticsRole::Radio),
+            Some("radiogroup") => Some(SemanticsRole::RadioGroup),
+            Some("slider") => Some(SemanticsRole::Slider),
+            Some("listbox") => Some(SemanticsRole::ListBox),
+            Some("option") => Some(SemanticsRole::Option),
+            Some("tree") => Some(SemanticsRole::Tree),
+            Some("treeitem") => Some(SemanticsRole::TreeItem),
+            Some("table") => Some(SemanticsRole::Table),
+            Some("combobox") => Some(SemanticsRole::ComboBox),
+            Some("menu") => Some(SemanticsRole::Menu),
+            Some("menuitem") => Some(SemanticsRole::MenuItem),
+            Some("separator") => Some(SemanticsRole::Separator),
             _ if tag == Tag::Input => Some(if flags.contains(NodeFlags::MULTILINE) {
                 SemanticsRole::TextArea
             } else if s.return_key_type.as_deref() == Some("search") {

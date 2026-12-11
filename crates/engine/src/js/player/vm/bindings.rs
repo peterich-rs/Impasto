@@ -738,6 +738,7 @@ pub(super) fn settings<'js>(host: &Host, ctx: &Ctx<'js>) -> rquickjs::Result<Val
         },
     )?;
     object.set("reduceMotion", settings.reduce_motion)?;
+    object.set("reduceTransparency", settings.reduce_transparency)?;
     object.set("boldText", settings.bold_text)?;
     object.set("highContrast", settings.high_contrast)?;
     Ok(object.into_value())

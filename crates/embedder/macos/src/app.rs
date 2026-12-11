@@ -1126,6 +1126,7 @@ fn current_settings() -> engine::session::PlatformSettings {
     let mut text_scale = 1.0;
     let mut brightness = engine::session::Brightness::Light;
     let mut reduce_motion = false;
+    let mut reduce_transparency = false;
     let mut high_contrast = false;
     let mut bold_text = false;
     if let Some(mtm) = MainThreadMarker::new() {
@@ -1136,6 +1137,13 @@ fn current_settings() -> engine::session::PlatformSettings {
         brightness = appearance_brightness(&name);
         let workspace = NSWorkspace::sharedWorkspace();
         reduce_motion = workspace.accessibilityDisplayShouldReduceMotion();
+        let reduce_transparency_selector =
+            objc2::sel!(accessibilityDisplayShouldReduceTransparency);
+        if workspace.respondsToSelector(reduce_transparency_selector) {
+            // SAFETY: the runtime confirmed this optional selector is implemented.
+            reduce_transparency =
+                unsafe { msg_send![&*workspace, accessibilityDisplayShouldReduceTransparency] };
+        }
         high_contrast = workspace.accessibilityDisplayShouldIncreaseContrast();
         let bold_selector = objc2::sel!(accessibilityDisplayShouldPreferBoldText);
         if workspace.respondsToSelector(bold_selector) {
@@ -1155,6 +1163,7 @@ fn current_settings() -> engine::session::PlatformSettings {
         text_scale,
         brightness,
         reduce_motion,
+        reduce_transparency,
         bold_text,
         high_contrast,
     }

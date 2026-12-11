@@ -29,6 +29,7 @@ pub struct PlatformSettings {
     pub text_scale: f32,
     pub brightness: Brightness,
     pub reduce_motion: bool,
+    pub reduce_transparency: bool,
     pub bold_text: bool,
     pub high_contrast: bool,
 }
@@ -40,6 +41,7 @@ impl Default for PlatformSettings {
             text_scale: 1.0,
             brightness: Brightness::Light,
             reduce_motion: false,
+            reduce_transparency: false,
             bold_text: false,
             high_contrast: false,
         }
