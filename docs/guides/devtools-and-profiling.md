@@ -22,7 +22,7 @@ You can also pass `IMPASTO_DEVTOOLS_PORT` and a 32–128 char hex `IMPASTO_DEVTO
 
 ## In-app inspector
 
-Add `@impasto/devtools` as a built-in dependency in `app.toml`. Call `installDevtools()` from your app's `mount` callback on hosts with DevTools enabled. The launcher opens the console, network and performance pages, view inspector, and layout diagnostics. The Gallery uses `launcher: false` and opens the inspector from Settings. Run `just solid` for the in-app tests and `just devtools-desktop` for the macOS workbench checks.
+Add `@impasto/devtools` as a built-in dependency in `app.toml`. Call `installDevtools()` from your app's `mount` callback on hosts with DevTools enabled. The launcher opens the console, network and performance pages, view inspector, and layout diagnostics. The Gallery uses `launcher: false` and opens the inspector from Settings. Run `just test-ts` for the in-app tests and `just devtools-desktop` for the macOS workbench checks.
 
 ## Telemetry Architecture
 
@@ -77,7 +77,7 @@ Impasto separates performance measurement into three tiers:
 
 | Tier | What It Measures | How to Run |
 |---|---|---|
-| **L1 Structural** | Deterministic draw calls, render passes, buffer/bind-group creations, upload bytes, layout & shaping counts | Automated assertions in `cargo test -p raster` and `just solid` |
+| **L1 Structural** | Deterministic draw calls, render passes, buffer/bind-group creations, upload bytes, layout & shaping counts | Automated assertions in `cargo test -p raster` and `just test-ts` |
 | **L2 Paired A/B** | Headless CPU encode p50/p95 and draw counts for matched full and partial redraw | `python3 tools/bench-compare.py --rounds 5 --out /tmp/ab.json` |
 | **L3 Device Traces** | Cold start, 120 Hz scroll cadence, input-to-present latency, and mobile thermals | `tools/android-frame-trace.sh` (Perfetto) on Android; Xcode Instruments on macOS/iOS |
 

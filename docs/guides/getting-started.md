@@ -187,4 +187,4 @@ test("increments on click and advances timers", async () => {
 });
 ```
 
-From the Impasto repository root, `just solid` runs the framework package suite and `just solid-app` runs the Gallery test suite.
+From the Impasto repository root, `just test-ts` runs the framework package suite and `just gallery-test` runs the Gallery test suite.

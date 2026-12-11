@@ -321,27 +321,27 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let framework = dir.path().join("framework");
         fs::create_dir_all(&framework).expect("framework");
-        fs::write(framework.join("Cargo.toml"), "[workspace]\nmembers = []\n")
-            .expect("framework manifest");
+        fs::write(
+            framework.join("Cargo.toml"),
+            "[workspace]\nmembers = []\n[workspace.package]\nversion = \"0.2.3\"\n",
+        )
+        .expect("framework manifest");
 
-        let ws = dir.path().join("packages/storage/rust");
+        // In-tree plugins are root workspace members. Vendored `-sys` sibling
+        // crates are private to the plugin and must not enter the registry index.
+        let ws = framework.join("packages/storage/rust");
         let sys = ws.join("mmkv-sys");
         let entry_dir = ws.join("impasto-storage");
         fs::create_dir_all(&sys).expect("sys dir");
         fs::create_dir_all(&entry_dir).expect("entry dir");
         fs::write(
-            ws.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"mmkv-sys\", \"impasto-storage\"]\n[workspace.package]\nversion = \"0.2.3\"\n",
-        )
-        .expect("ws manifest");
-        fs::write(
             sys.join("Cargo.toml"),
-            "[package]\nname = \"mmkv-sys\"\nversion.workspace = true\n",
+            "[package]\nname = \"mmkv-sys\"\nversion = \"0.2.3\"\n",
         )
         .expect("sys manifest");
         fs::write(
             entry_dir.join("Cargo.toml"),
-            "[package]\nname = \"impasto-storage\"\nversion.workspace = true\n[dependencies]\nimpasto = { version = \"0.1.0\", path = \"../../../../crates/impasto\" }\nmmkv-sys = { path = \"../mmkv-sys\" }\nserde = \"1\"\n",
+            "[package]\nname = \"impasto-storage\"\nversion = \"0.2.3\"\n[dependencies]\nimpasto = { version = \"0.1.0\", path = \"../../../../crates/impasto\" }\nmmkv-sys = { path = \"../mmkv-sys\" }\nserde = \"1\"\n",
         )
         .expect("entry manifest");
 

@@ -19,7 +19,7 @@ Impasto executes TSX application code in an embedded QuickJS runtime. A Rust UI 
 > **Status:** Impasto is pre-1.0 and under active development. APIs and crate internals are evolving alongside the examples and test suites.
 
 <p align="center">
-  <img src="docs/assets/gallery-solid.png" alt="Impasto Gallery market watchlist and interactive chart example" /><br />
+  <img src="docs/assets/gallery.png" alt="Impasto Gallery market watchlist and interactive chart example" /><br />
   <sub><b>Gallery</b> — Virtualized lists, Canvas charts, and routing (<code>just host</code>)</sub>
 </p>
 
@@ -67,7 +67,7 @@ mount(Counter);
 just host                                    # macOS desktop window (Gallery example)
 just android                                 # Build Android debug APK
 just ios-sim-test --debug --udid <UDID>      # Build, boot, and verify first frame on iOS Simulator
-just solid                                   # Run framework TSX tests in headless QuickJS
+just test-ts                                 # Run framework TSX tests in headless QuickJS
 ```
 
 ### Create a New App
@@ -105,7 +105,7 @@ Embedder (macOS / iOS / Android) ◀─ wgpu + Parley (crates/raster) ◀─ Eng
 | `crates/cli`, `crates/bundler`, `crates/testing` | Host CLI driver, Oxc/Rolldown compiler, and headless test runner |
 | `crates/dev-protocol`, `crates/devtools-*` | Live-reload session protocol, DevTools RPC protocol, and symbolication sidecars |
 | `packages/` | `@impasto/devtools` and platform capability plugins |
-| `examples/` | `showcase`, `bench`, `gallery-solid`, `devtools-desktop`, `native-order`, `native-camera`, `media-webview-acceptance` |
+| `examples/` | `showcase`, `bench`, `gallery`, `devtools-desktop`, `native-order`, `native-camera`, `media-webview-acceptance` |
 
 ## Documentation
 

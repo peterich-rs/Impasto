@@ -137,12 +137,12 @@ Running `impasto sync` generates a local Cargo index under `.impasto/cargo/index
 Reference examples:
 - [`examples/native-order`](../../examples/native-order): app-local Rust calling `impasto-http`, resource objects, and streams.
 - [`examples/native-camera`](../../examples/native-camera): Swift and Kotlin camera bridges, QR scanning, JPEG capture, and `ExternalTexture`.
-- [`packages/storage`](../../packages/storage): standalone plugin mini-workspace wrapping a vendored C/C++ library (`mmkv-sys` via `cc` + `cxx-build`) paired with native Apple Keychain / Android Keystore master-key encryption.
+- [`packages/storage`](../../packages/storage): workspace plugin whose private `mmkv-sys` crate wraps a vendored C/C++ library (`cc` + `cxx-build`), paired with native Apple Keychain / Android Keystore master-key encryption.
 - `@impasto/permissions/testing`: permission mocking inside `impasto test`.
 
-## C/C++ Plugin Mini-Workspaces (`packages/storage`)
+## C/C++ Plugins (`packages/storage`)
 
-Plugins that wrap a C or C++ library can isolate their native `-sys` crate in a standalone workspace (`packages/<name>/rust/Cargo.toml` excluded from the root workspace) and point `[rust].path` in `plugin.toml` at the public entry crate (for example `rust/impasto-storage`):
+Plugins that wrap a C or C++ library keep the native `-sys` crate next to the public entry crate (`packages/<name>/rust/<name>-sys`, `packages/<name>/rust/impasto-<name>`) and point `[rust].path` in `plugin.toml` at the entry crate. In-tree, both are root workspace members so `cargo fmt`, `cargo clippy`, and `cargo test` cover them with one invocation and one `Cargo.lock`; the `-sys` crate stays out of the local registry because only the entry crate is indexed. The same layout works as an isolated workspace in a third-party repo.
 
 - **Fast host metadata extraction**: When `impasto sync` or host tooling runs with `--cfg impasto_metadata`, `build.rs` skips C/C++ compilation (`CARGO_CFG_IMPASTO_METADATA`) and the `-sys` crate compiles lightweight FFI stubs while preserving exact public Rust/TypeScript signatures.
 - **C++ runtime linking**: Use `link-cplusplus = { version = "1.0", features = ["nothing"] }` and `.cpp_link_stdlib(None)` so `-sys` crates control C++ runtime linkage uniformly:

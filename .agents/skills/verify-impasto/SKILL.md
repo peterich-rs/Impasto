@@ -1,6 +1,6 @@
 ---
 name: verify-impasto
-description: "Drive and verify Impasto end to end on macOS: launch the native Metal host (embedder-macos), drive authenticated DevTools v2 WebSocket telemetry/view inspection and one-shot frame captures, and exercise the impasto CLI and headless/GPU Solid test runner. Use when proving Impasto UI rendering, deep-link routing, DevTools traces, CLI scaffolding/bundling, or runtime regressions."
+description: "Drive and verify Impasto end to end on macOS: launch the native Metal host (embedder-macos), drive authenticated DevTools v2 WebSocket telemetry/view inspection and one-shot frame captures, and exercise the impasto CLI and headless/GPU test runner. Use when proving Impasto UI rendering, deep-link routing, DevTools traces, CLI scaffolding/bundling, or runtime regressions."
 ---
 
 # Verify Impasto
@@ -12,8 +12,8 @@ Read [`features/README.md`](features/README.md) before driving the app, then fol
 ## Surfaces
 
 - **Primary (macOS desktop host + DevTools v2 + `impasto` CLI):**
-  - Native desktop window host [`target/debug/macos`](../../../crates/embedder/macos/src/lib.rs) running packed TSX/JS apps (`examples/gallery-solid`) over Metal and AppKit, exposing DevTools v2 JSON-RPC + binary `IMDT` streams and one-shot `IMPASTO_INSPECT` captures (`frame.png` + `frame.json`).
-  - Developer CLI [`target/debug/impasto`](../../../crates/cli/src/main.rs) covering toolchain diagnostics (`doctor`, `devices`), project scaffolding (`create`, `sync`, `analyze`, `clean`), bundling & symbolication (`pack`, `build bundle`, `symbolicate`), and real QuickJS + Solid 2.0 + Taffy + Parley interactive/GPU tests (`impasto test`, `impasto test --gpu`; note `--gpu` requires building `cli` with `--features headless-gpu`, whereas `control-impasto build` builds default Cargo features matching `justfile`).
+  - Native desktop window host [`target/debug/macos`](../../../crates/embedder/macos/src/lib.rs) running packed TSX/JS apps (`examples/gallery`) over Metal and AppKit, exposing DevTools v2 JSON-RPC + binary `IMDT` streams and one-shot `IMPASTO_INSPECT` captures (`frame.png` + `frame.json`).
+  - Developer CLI [`target/debug/impasto`](../../../crates/cli/src/main.rs) covering toolchain diagnostics (`doctor`, `devices`), project scaffolding (`create`, `sync`, `analyze`, `clean`), bundling & symbolication (`pack`, `build bundle`, `symbolicate`), and real QuickJS + Taffy + Parley interactive/GPU tests (`impasto test`, `impasto test --gpu`; note `--gpu` requires building `cli` with `--features headless-gpu`, whereas `control-impasto build` builds default Cargo features matching `justfile`).
 - **Accessibility / synthetic mouse note:** Do **not** depend on macOS System Events / UI scripting to synthesize OS clicks when `AXIsProcessTrusted()` is `false` on headless or non-TCC-authorized agent runners. Real interactive UI journeys (clicks, drags, text input, route pushes/pops, keyboard/IME actions) run deterministically through `impasto test` (`impasto:test` runtime), while real AppKit/Metal rendering, deep links (`--url impasto://...`), live DevTools RPCs, and `.pftrace` captures run directly on `target/debug/macos`.
 - **Secondary surfaces (not driven by `control-impasto`):**
   - Out-of-process DevTools desktop client: `just devtools-desktop` or `impasto devtools`.
@@ -103,9 +103,9 @@ All driving uses `tools/control-impasto` and stable handles (route URLs `impasto
   tools/control-impasto capture --app gallery --width 430 --height 932 --out "/tmp/impasto-verify-evidence/$RUN_ID/<feature>/capture"
   ```
   Deep-link variant (note the two slashes after `impasto:`): `--url "impasto://stock/00700.HK"`.
-- **Interactive Solid/QuickJS test suite & CLI commands:**
+- **Interactive QuickJS test suite & CLI commands:**
   ```sh
-  tools/control-impasto cli --log "/tmp/impasto-verify-evidence/$RUN_ID/<feature>/cli.log" -- --project examples/gallery-solid test tests/quotes.interactions.test.ts
+  tools/control-impasto cli --log "/tmp/impasto-verify-evidence/$RUN_ID/<feature>/cli.log" -- --project examples/gallery test tests/quotes.interactions.test.ts
   ```
 
 ## Evidence

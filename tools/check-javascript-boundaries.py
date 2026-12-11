@@ -133,12 +133,12 @@ def _iter_dep_tables(manifest_data: dict):
                         yield target_cfg[key]
 
 
-def discover_plugin_rust_projects(root: Path) -> list[tuple[Path, Path, Path | None]]:
-    """Return `(plugin_dir, entry_manifest, mini_workspace_manifest)` for native Rust plugins."""
+def discover_plugin_rust_projects(root: Path) -> list[tuple[Path, Path]]:
+    """Return `(plugin_dir, entry_manifest)` for native Rust plugins."""
     packages_dir = root / "packages"
     if not packages_dir.is_dir():
         return []
-    projects: list[tuple[Path, Path, Path | None]] = []
+    projects: list[tuple[Path, Path]] = []
     for plugin_dir in sorted(p for p in packages_dir.iterdir() if p.is_dir()):
         plugin_toml = plugin_dir / "plugin.toml"
         rust_rel = Path("rust")
@@ -149,38 +149,22 @@ def discover_plugin_rust_projects(root: Path) -> list[tuple[Path, Path, Path | N
                 continue
             rust_rel = Path(rust_cfg.get("path", "rust"))
         entry_manifest = plugin_dir / rust_rel / "Cargo.toml"
-        if not entry_manifest.is_file():
-            continue
-        rust_root_manifest = plugin_dir / "rust/Cargo.toml"
-        mini_ws: Path | None = None
-        if rust_root_manifest.is_file():
-            rust_root_data = tomllib.loads(rust_root_manifest.read_text())
-            if isinstance(rust_root_data.get("workspace"), dict):
-                mini_ws = rust_root_manifest
-        projects.append((plugin_dir, entry_manifest, mini_ws))
+        if entry_manifest.is_file():
+            projects.append((plugin_dir, entry_manifest))
     return projects
 
 
 def check_plugin_conventions(
     root: Path,
     workspace_crates: dict[Path, str],
-    mini_workspace_members: dict[Path, list[Path]] | None = None,
 ) -> None:
     """Enforce impasto-<name> crate naming and registry = 'impasto' for cross-plugin deps."""
     resolved_crates = {path.resolve(): name for path, name in workspace_crates.items()}
-    root_data = tomllib.loads((root / "Cargo.toml").read_text()) if (root / "Cargo.toml").is_file() else {}
-    excluded = set(root_data.get("workspace", {}).get("exclude", []))
 
-    for plugin_dir, manifest, mini_ws in discover_plugin_rust_projects(root):
+    for plugin_dir, manifest in discover_plugin_rust_projects(root):
         resolved_manifest = manifest.resolve()
         if resolved_manifest not in resolved_crates:
             raise SystemExit(f"{manifest.relative_to(root)} is missing from the workspace")
-        if mini_ws is not None:
-            ws_rel = str(mini_ws.parent.relative_to(root).as_posix())
-            if ws_rel not in excluded:
-                raise SystemExit(
-                    f"mini-workspace {ws_rel} must be listed in root Cargo.toml workspace.exclude"
-                )
         plugin_name = plugin_dir.name
         expected_name = f"impasto-{plugin_name}"
         data = tomllib.loads(manifest.read_text())
@@ -190,11 +174,13 @@ def check_plugin_conventions(
                 f"{manifest.relative_to(root)} crate name '{actual_name}' must be '{expected_name}'"
             )
 
+        # The entry crate plus any sibling crates under the plugin's `rust/` root
+        # (for example a vendored C/C++ `-sys` crate) share the registry convention.
+        rust_root = manifest.parent.parent
         manifests_to_check = [manifest]
-        if mini_ws is not None and mini_workspace_members and mini_ws.resolve() in mini_workspace_members:
-            for member_manifest in mini_workspace_members[mini_ws.resolve()]:
-                if member_manifest.resolve() != resolved_manifest:
-                    manifests_to_check.append(member_manifest)
+        for candidate in sorted(rust_root.glob("*/Cargo.toml")):
+            if candidate.resolve() in resolved_crates and candidate.resolve() != resolved_manifest:
+                manifests_to_check.append(candidate)
 
         for checked_manifest in manifests_to_check:
             member_data = tomllib.loads(checked_manifest.read_text())
@@ -227,6 +213,40 @@ def check_repo_hygiene(root: Path, tracked_files: list[str]) -> None:
                     raise SystemExit(
                         f"{rel_str}:{lineno} contains an absolute local path dependency; use relative or registry paths"
                     )
+
+
+SHELL_PARENTS = ("packages", "examples")
+
+
+def check_no_directory_shells(root: Path, working_files: list[str]) -> None:
+    """Reject package or example directories containing only ignored artifacts."""
+    source_dirs = {Path(f).parts[:2] for f in working_files}
+    for parent in SHELL_PARENTS:
+        parent_dir = root / parent
+        if not parent_dir.is_dir():
+            continue
+        for child in sorted(p for p in parent_dir.iterdir() if p.is_dir() and not p.name.startswith(".")):
+            if (parent, child.name) not in source_dirs:
+                raise SystemExit(
+                    f"{parent}/{child.name} has no source files; remove the leftover directory"
+                )
+
+
+def check_generated_paths_exist(root: Path) -> None:
+    """Find stale package aliases in ignored configs produced by impasto sync."""
+    packages = (root / "packages").resolve()
+    for config in sorted(root.glob("examples/*/.impasto/tsconfig.generated.json")):
+        paths = json.loads(config.read_text())["compilerOptions"].get("paths", {})
+        for targets in paths.values():
+            for target in targets:
+                path = (config.parent / target).resolve()
+                if path.is_relative_to(packages):
+                    name = path.relative_to(packages).parts
+                    if name and not (packages / name[0]).is_dir():
+                        raise SystemExit(
+                            f"{config.relative_to(root)} references missing packages/{name[0]}; "
+                            "rerun `impasto sync`"
+                        )
 
 
 def check_vsync_token_api(root: Path) -> None:
@@ -376,11 +396,9 @@ def check_vsync_tla_spec_integrity(root: Path) -> None:
                 )
 
 
-def dependencies(package, *features, default_features=False, manifest_path=None):
+def dependencies(package, *features, default_features=False):
     flags = [] if default_features else ["--no-default-features"]
     cmd = ["cargo", "tree", "--locked"]
-    if manifest_path is not None:
-        cmd.extend(["--manifest-path", str(manifest_path)])
     cmd.extend([
         "-p",
         package,
@@ -462,56 +480,19 @@ def main():
     )
     packages_meta = json.loads(metadata_raw)["packages"]
     crates = {Path(p["manifest_path"]).resolve(): p["name"] for p in packages_meta}
-    manifest_to_workspace: dict[Path, Path | None] = {p: None for p in crates}
-    mini_workspace_members: dict[Path, list[Path]] = {}
-    all_packages_meta = list(packages_meta)
 
-    for _, _, mini_ws in discover_plugin_rust_projects(ROOT):
-        if mini_ws is None:
-            continue
-        ws_resolved = mini_ws.resolve()
-        if ws_resolved in mini_workspace_members:
-            continue
-        ws_meta_raw = subprocess.check_output(
-            [
-                "cargo",
-                "metadata",
-                "--locked",
-                "--no-deps",
-                "--format-version",
-                "1",
-                "--manifest-path",
-                str(ws_resolved),
-            ],
-            cwd=ROOT,
-            text=True,
-        )
-        ws_packages = json.loads(ws_meta_raw)["packages"]
-        members = []
-        for pkg in ws_packages:
-            resolved_pkg = Path(pkg["manifest_path"]).resolve()
-            crates[resolved_pkg] = pkg["name"]
-            manifest_to_workspace[resolved_pkg] = ws_resolved
-            members.append(resolved_pkg)
-            all_packages_meta.append(pkg)
-        mini_workspace_members[ws_resolved] = members
-
-    for _, manifest, mini_ws in discover_plugin_rust_projects(ROOT):
+    for plugin_dir, manifest in discover_plugin_rust_projects(ROOT):
         resolved_manifest = manifest.resolve()
         if resolved_manifest not in crates:
             raise SystemExit(f"{manifest.relative_to(ROOT)} is missing from the workspace")
         name = crates[resolved_manifest]
         if forbidden := {
             dep
-            for dep in dependencies(
-                name,
-                default_features=True,
-                manifest_path=mini_ws.resolve() if mini_ws is not None else None,
-            )
+            for dep in dependencies(name, default_features=True)
             if dep in UI_CRATES or dep.startswith(("embedder-", "rquickjs", "quickjs-jit", *RASTER_PREFIXES))
         }:
             raise SystemExit(f"{name} reaches VM, renderer or host crates: {sorted(forbidden)}")
-    check_plugin_conventions(ROOT, crates, mini_workspace_members)
+    check_plugin_conventions(ROOT, crates)
 
     toolchain_crates = {"bundler", "testing"}
     runtime_crates = UI_CRATES | {
@@ -524,8 +505,7 @@ def main():
     }
     for pkg_manifest, package in sorted(crates.items()):
         if package in runtime_crates or package.startswith(("embedder-", "impasto-")):
-            ws_manifest = manifest_to_workspace.get(pkg_manifest)
-            if forbidden := dependencies(package, default_features=True, manifest_path=ws_manifest) & toolchain_crates:
+            if forbidden := dependencies(package, default_features=True) & toolchain_crates:
                 raise SystemExit(f"{package} reaches host-only tools: {sorted(forbidden)}")
 
     source = ROOT / "crates/javascript/src"
@@ -554,10 +534,12 @@ def main():
         if f.endswith(".rs") and f.startswith(("crates/", "packages/", "examples/"))
     ]
     check_workspace_lints_and_no_deny_warnings(
-        ROOT, [Path(p["manifest_path"]).resolve() for p in all_packages_meta], rs_files
+        ROOT, list(crates), rs_files
     )
     untracked_manifests = {f for f in working_files if Path(f).name == "Cargo.toml"}
     check_repo_hygiene(ROOT, sorted(set(tracked_files) | untracked_manifests))
+    check_no_directory_shells(ROOT, working_files)
+    check_generated_paths_exist(ROOT)
     check_vsync_token_api(ROOT)
     check_vsync_tla_spec_integrity(ROOT)
     check_markdown_links(ROOT, working_files)

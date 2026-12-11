@@ -1496,16 +1496,15 @@ pub(crate) fn shared(effects: Effects) -> Option<Arc<Effects>> {
 pub struct Spring {
     /// Stiffness `k`.
     pub stiffness: f32,
-    /// Damping coefficient `c` (not a ratio: the ratio is `c / (2 √(k m))`,
-    /// [`Spring::damping_ratio`] sets it).
+    /// Damping coefficient `c`. The damping ratio is `c / (2 √(k m))`.
     pub damping: f32,
     /// Mass `m`.
     pub mass: f32,
     /// The velocity it starts with (per second); `None` keeps the current
     /// one.
     pub velocity: Option<f32>,
-    /// The highest frame rate it needs, in Hz (TS's `frameRate`); `None`:
-    /// the screen's highest ([`Driver::frame_rate`]).
+    /// The highest frame rate it needs in Hz (TS's `frameRate`).
+    /// `None` uses the screen's highest frame rate.
     pub frame_rate: Option<f32>,
 }
 
