@@ -1,10 +1,10 @@
 use std::{collections::BTreeMap, fs, path::Path};
 
 use engine::{
-    js::{compile_archive, open_compiled},
     session::{FrameTime, Metrics, ModuleConfig, ModuleRegistry},
     text::MonoShaper,
 };
+use runtime_js::{compile_archive, open_compiled};
 
 fn framework() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")

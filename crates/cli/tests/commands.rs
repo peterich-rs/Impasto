@@ -700,7 +700,7 @@ void check().catch(error => console.error(error));
                 ..engine::session::ModuleConfig::disconnected()
             };
             let completed = Arc::new(AtomicBool::new(false));
-            let log: engine::js::ConsoleLog = Box::new({
+            let log: runtime_js::ConsoleLog = Box::new({
                 let completed = Arc::clone(&completed);
                 move |level, line| {
                     if line == "capabilities passed" {
@@ -715,15 +715,14 @@ void check().catch(error => console.error(error));
             let mut session = if debug {
                 let source = fs::read(sandbox.0.join("build/macos/bundle/debug/app.js"))
                     .expect("ESM bundle");
-                engine::js::open_program(&source, "app.js", shaper, log, config)
+                runtime_js::open_program(&source, "app.js", shaper, log, config)
             } else {
                 let source = fs::read(sandbox.0.join("build/macos/bundle/release/app.bin"))
                     .expect("bytecode bundle");
                 // SAFETY: this test loads only the artifact built above by the pinned CLI.
                 #[expect(unsafe_code, reason = "loads this test's own compiled artifact")]
-                unsafe {
-                    engine::js::open_trusted_bytecode(&source, "app.bin", shaper, log, config)
-                }
+                let trusted = unsafe { javascript::runtime::TrustedBytecode::from_bytes(&source) };
+                runtime_js::open_trusted_bytecode(trusted, "app.bin", shaper, log, config)
             }
             .expect("link capability imports");
             session.metrics(&engine::session::Metrics::new(360.0, 640.0, 1.0));

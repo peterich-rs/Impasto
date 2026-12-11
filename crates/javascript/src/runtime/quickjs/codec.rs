@@ -10,29 +10,21 @@ const MAX_DEPTH: usize = 256;
 const MAX_ITEMS: usize = 65_536;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 
-#[expect(
-    unsafe_code,
-    reason = "no JavaScript executes before the borrowed bytes are copied"
-)]
 fn bytes<'js>(ctx: &Ctx<'js>, value: &Value<'js>, max: usize) -> rquickjs::Result<Option<Vec<u8>>> {
-    let bounded = |bytes: Option<&[u8]>| {
-        let bytes = bytes.ok_or_else(|| Exception::throw_type(ctx, "detached buffer"))?;
+    match buffer::read_source_bytes_pure(ctx, value, false, |bytes| {
         if bytes.len() > max {
-            return Err(Exception::throw_range(ctx, "byte limit exceeded"));
+            Err(())
+        } else {
+            Ok(bytes.to_vec())
         }
-        Ok(Some(bytes.to_vec()))
-    };
-    if let Some(buffer) = buffer::array_buffer(value)? {
-        // SAFETY: no JavaScript executes before the borrowed bytes are copied.
-        return bounded(unsafe { buffer.as_bytes() });
+    })? {
+        Ok(Ok(copied)) => Ok(Some(copied)),
+        Ok(Err(())) => Err(Exception::throw_range(ctx, "byte limit exceeded")),
+        Err(buffer::BufferError::NotABuffer) => Ok(None),
+        Err(buffer::BufferError::DetachedOrOob | buffer::BufferError::SharedMemory) => {
+            Err(Exception::throw_type(ctx, "detached buffer"))
+        }
     }
-    if buffer::is_typed_array(value) {
-        let view = buffer::view(ctx, value.clone())?;
-        // SAFETY: the view came from fixed geometry over a non-shared buffer.
-        // No JavaScript runs while the bytes are copied.
-        return bounded(unsafe { view.as_bytes() });
-    }
-    Ok(None)
 }
 
 struct Budget {

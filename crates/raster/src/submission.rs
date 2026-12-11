@@ -71,6 +71,14 @@ impl Rasterizer {
         if device.gpu.is_lost() {
             return Err(Status::DeviceLost);
         }
+        if let Some(prev) = device.textures.take_pending(device.generation) {
+            let gpu = &device.gpu;
+            gpu.hot_validation(|| {
+                gpu.submit([prev.command]);
+                Ok(())
+            })?;
+            device.textures.publish_pending_data(prev.data);
+        }
         let mut textures = device.textures.begin_frame();
         let previous = self.frame.as_ref().filter(|_| self.reuse_pictures);
         let previous_revision = self.frame.as_ref().map_or(0, |frame| frame.revision);
@@ -240,7 +248,7 @@ impl Rasterizer {
                 }
                 _ => damage::between(previous, &frame, &textures),
             };
-            let upload = textures.commit(gpu)?;
+            let upload = textures.into_pending(gpu)?;
             (damage, upload)
         };
         let glyph_changes = match (previous, delta) {
@@ -324,6 +332,9 @@ impl Rasterizer {
         let device = self.device.as_mut().ok_or(Status::NotReady)?;
         if device.gpu.is_lost() {
             return Err(Status::DeviceLost);
+        }
+        if device.textures.has_pending() {
+            return Ok(None);
         }
         let Some(frame) = self.frame.as_mut().filter(|frame| {
             self.reuse_pictures

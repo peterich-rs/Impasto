@@ -12,7 +12,8 @@ headless-gpu = ["dep:raster", "dep:png"]
 [dependencies]
 anyhow = "1"
 bundler = { path = "../bundler", optional = true }
-engine = { workspace = true, features = ["js"] }
+engine = { workspace = true }
+runtime-js = { workspace = true }
 raster = { workspace = true, optional = true }
 png = { version = "0.18", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }

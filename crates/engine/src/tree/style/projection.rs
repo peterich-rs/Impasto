@@ -13,7 +13,7 @@ use taffy::style::{ExpandedLengthPercentage, ExpandedLengthPercentageAuto};
 use crate::{cast::f32_from_f64, motion::AnimProp, scene};
 
 use super::{InsetMode, NodeStyle};
-use crate::tree::node::{Node, PaintProps, TransformGeom};
+use crate::tree::node::{NodeRef, PaintProps, TransformGeom};
 
 /// The authored declarations and resolved values available to the inspector.
 #[derive(Debug)]
@@ -40,16 +40,93 @@ pub(super) struct Presentation {
     pub image: Option<scene::ContentMode>,
 }
 
-pub(super) fn live_paint(node: &Node) -> &PaintProps {
+pub(super) fn live_paint(node: NodeRef<'_>) -> &PaintProps {
     static DEFAULT_PAINT: LazyLock<PaintProps> = LazyLock::new(PaintProps::default);
-    node.paint.as_deref().unwrap_or(&DEFAULT_PAINT)
+    node.paint_props().unwrap_or(&DEFAULT_PAINT)
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) enum InitialStyle {
+    Plain,
+    Text(Box<TextPresentation>),
+    Full(Box<Presentation>),
+}
+
+impl InitialStyle {
+    pub(super) fn capture(node: NodeRef<'_>) -> Self {
+        if node.paint_props().is_none() && node.transform_geom().is_none() && node.image().is_none()
+        {
+            if let Some(text) = node.text() {
+                return Self::Text(Box::new(TextPresentation {
+                    size: text.font_size,
+                    color: text.color,
+                    style: Arc::clone(&text.style),
+                }));
+            }
+            return Self::Plain;
+        }
+        Self::Full(Box::new(Presentation::capture(node)))
+    }
+
+    pub(super) fn to_presentation(&self) -> Presentation {
+        match self {
+            Self::Plain => Presentation::plain(),
+            Self::Text(text) => Presentation {
+                paint: PaintProps::default(),
+                transform: None,
+                text: Some((**text).clone()),
+                image: None,
+            },
+            Self::Full(full) => (**full).clone(),
+        }
+    }
+
+    pub(super) fn text(&self) -> Option<&TextPresentation> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Full(full) => full.text.as_ref(),
+            Self::Plain => None,
+        }
+    }
+
+    pub(super) fn transform(&self) -> Option<TransformGeom> {
+        match self {
+            Self::Full(full) => full.transform,
+            Self::Plain | Self::Text(_) => None,
+        }
+    }
+
+    pub(super) fn gradient(&self) -> Option<scene::Gradient> {
+        match self {
+            Self::Full(full) => full.paint.gradient.clone(),
+            Self::Plain | Self::Text(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Plain => 0,
+            Self::Text(_) => size_of::<TextPresentation>(),
+            Self::Full(_) => size_of::<Presentation>(),
+        }
+    }
 }
 
 impl Presentation {
-    pub(super) fn capture(node: &Node) -> Self {
+    pub(super) fn plain() -> Self {
+        Self {
+            paint: PaintProps::default(),
+            transform: None,
+            text: None,
+            image: None,
+        }
+    }
+
+    pub(super) fn capture(node: NodeRef<'_>) -> Self {
         Self {
             paint: live_paint(node).clone(),
-            transform: node.transform.as_deref().copied(),
+            transform: node.transform_geom().copied(),
             text: node.text().map(|text| TextPresentation {
                 size: text.font_size,
                 color: text.color,
@@ -210,7 +287,7 @@ pub(super) fn measurement_font(
     resolved: &ResolvedClassStyle,
     inherited: InheritedText,
 ) -> (f32, scene::TextStyle) {
-    let base = slot.initial.text.as_ref();
+    let base = slot.initial.text();
     let base_size = base.map_or(16.0, |text| text.size);
     let text = resolved.text.as_deref().copied().unwrap_or_default();
     let inherited = inherited.with_style(&text, resolved.props.as_deref(), base_size);
@@ -225,12 +302,12 @@ pub(super) fn measurement_font(
 }
 
 pub(super) fn project(
-    node: &Node,
+    node: NodeRef<'_>,
     slot: &NodeStyle,
     resolved: &ResolvedClassStyle,
     inherited: InheritedText,
 ) -> (Presentation, InheritedText) {
-    let mut next = slot.initial.clone();
+    let mut next = slot.initial.to_presentation();
     next.paint.backdrop_material = node.backdrop_material().map(Arc::clone);
     let base_size = next.text.as_ref().map_or(16.0, |text| text.size);
     let rtl = resolved.layout.direction == taffy::Direction::Rtl;
@@ -381,13 +458,16 @@ fn first_gradient(view: &ViewStyle) -> Option<&effects::Gradient> {
 pub(super) fn project_geometry(
     next: &mut Presentation,
     style: &ResolvedClassStyle,
-    node: &Node,
+    node: NodeRef<'_>,
     slot: &NodeStyle,
 ) {
     use StyleKey as K;
     let defaults = ViewStyle::default();
     let view = style.view.as_deref().unwrap_or(&defaults);
-    let bounds = size(px(node.w.max(f32::EPSILON)), px(node.h.max(f32::EPSILON)));
+    let bounds = size(
+        px(node.w().max(f32::EPSILON)),
+        px(node.h().max(f32::EPSILON)),
+    );
     if !view.transform.is_identity()
         || [K::Transform, K::Translate, K::Rotate, K::Scale]
             .into_iter()
@@ -395,19 +475,19 @@ pub(super) fn project_geometry(
     {
         next.transform = project_transform(view, bounds);
     } else {
-        next.transform = slot.initial.transform;
+        next.transform = slot.initial.transform();
     }
     apply_translation_inset(next, slot);
     let gradient = first_gradient(view);
     next.paint.gradient = if style.was_set(K::BackgroundImage) || gradient.is_some() {
         gradient.map(|gradient| project_gradient(gradient, bounds))
     } else {
-        slot.initial.paint.gradient.clone()
+        slot.initial.gradient()
     };
 }
 
 fn apply_translation_inset(next: &mut Presentation, slot: &NodeStyle) {
-    if let Some(([top, right, bottom, left], InsetMode::Translate)) = slot.layout_inset {
+    if let Some(([top, right, bottom, left], InsetMode::Translate)) = slot.layout_inset() {
         let transform = next.transform_mut();
         transform.translate_x += left - right;
         transform.translate_y += top - bottom;

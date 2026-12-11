@@ -1,24 +1,43 @@
 //! VM-owned state shared by native callbacks and runtime GC hooks.
 
-use std::any::TypeId;
-use std::cell::Cell;
-use std::ffi::c_void;
+use std::any::{Any, TypeId};
+use std::cell::{Cell, RefCell};
 use std::ptr::{self, NonNull};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 
 use rquickjs::{Ctx, qjs};
 use rustc_hash::FxHashMap;
 
+use super::kernel::{HandleRegistry, NativeModuleEntry};
 use super::reactive::{self, JsHost};
 
-static RUNTIME_STATES: LazyLock<RwLock<FxHashMap<usize, usize>>> =
+#[derive(Clone, Copy)]
+struct Registration {
+    context: usize,
+    state: usize,
+}
+
+impl Registration {
+    fn state(self) -> *mut VmOpaque {
+        ptr::with_exposed_provenance_mut(self.state)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CachedRuntime {
+    runtime: usize,
+    registration: Registration,
+    epoch: u64,
+}
+
+static RUNTIME_STATES: LazyLock<RwLock<FxHashMap<usize, Registration>>> =
     LazyLock::new(|| RwLock::new(FxHashMap::default()));
 static UNINSTALL_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
-    static OWNED_CACHE: Cell<(usize, usize, u64)> = const { Cell::new((0, 0, 0)) };
+    static RUNTIME_CACHE: Cell<Option<CachedRuntime>> = const { Cell::new(None) };
 }
 
 pub(super) struct Execution {
@@ -76,9 +95,14 @@ impl Execution {
     }
 }
 
+pub(super) type ClassRecord = (qjs::JSClassID, Option<Rc<dyn Any>>);
+
 pub(super) struct VmOpaque {
     pub graph: ::reactive::Graph<JsHost>,
-    pub host_slot: Option<(TypeId, *mut c_void)>,
+    pub host_slot: Option<(TypeId, Weak<dyn Any>)>,
+    pub handles: Rc<HandleRegistry>,
+    pub classes: RefCell<FxHashMap<TypeId, ClassRecord>>,
+    pub native_modules: RefCell<FxHashMap<String, NativeModuleEntry>>,
     pub identity: u64,
     pub execution: Rc<Execution>,
 }
@@ -92,10 +116,16 @@ impl VmOpaque {
         let identity = crate::runtime::resources::next_id().ok_or(rquickjs::Error::Allocation)?;
         let cx = ctx.as_raw().as_ptr();
         // SAFETY: the VM owns this live context and has installed no context opaque yet.
+        let rt = unsafe { qjs::JS_GetRuntime(cx) };
+        let handles = Rc::new(HandleRegistry::new(identity, rt));
+        // SAFETY: the VM owns this live context and has installed no context opaque yet.
         let graph = unsafe { reactive::new_graph(cx)? };
         let state_ptr = Box::into_raw(Box::new(Self {
             graph,
             host_slot: None,
+            handles,
+            classes: RefCell::new(FxHashMap::default()),
+            native_modules: RefCell::new(FxHashMap::default()),
             identity,
             execution,
         }));
@@ -103,11 +133,16 @@ impl VmOpaque {
         let state = unsafe { NonNull::new_unchecked(state_ptr) };
         // SAFETY: the allocation remains at this address until uninstall on the VM's owning thread.
         unsafe {
-            let rt = qjs::JS_GetRuntime(cx);
             RUNTIME_STATES
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(rt as usize, state_ptr.expose_provenance());
+                .insert(
+                    rt.addr(),
+                    Registration {
+                        context: cx.addr(),
+                        state: state_ptr.expose_provenance(),
+                    },
+                );
             qjs::JS_SetContextOpaque(cx, state_ptr.cast());
         }
         Ok(state)
@@ -130,12 +165,15 @@ impl VmOpaque {
             RUNTIME_STATES
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&(rt as usize));
+                .remove(&rt.addr());
             qjs::JS_SetContextOpaque(cx, ptr::null_mut());
             UNINSTALL_EPOCH.fetch_add(1, Ordering::Release);
-            OWNED_CACHE.set((0, 0, 0));
+            RUNTIME_CACHE.set(None);
             let state = &mut *state.as_ptr();
             state.host_slot = None;
+            state.native_modules.borrow_mut().clear();
+            state.classes.borrow_mut().clear();
+            state.handles.revoke_all();
             reactive::free_all(&mut state.graph, cx);
         }
     }
@@ -155,15 +193,36 @@ pub(super) unsafe fn of_context(cx: *mut qjs::JSContext) -> *mut VmOpaque {
     unsafe { qjs::JS_GetContextOpaque(cx) }.cast()
 }
 
-/// Copies the pointer under the lock. GC can use it after releasing the guard
-/// because the owning thread runs GC and uninstalls this runtime serially.
-pub(super) fn of_runtime(rt: *mut qjs::JSRuntime) -> Option<*mut VmOpaque> {
-    let address = RUNTIME_STATES
+fn cached_runtime(epoch: u64) -> Option<CachedRuntime> {
+    RUNTIME_CACHE.get().filter(|cached| cached.epoch == epoch)
+}
+
+fn registered_runtime(runtime: usize, epoch: u64) -> Option<Registration> {
+    let registration = RUNTIME_STATES
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&(rt as usize))
-        .copied();
-    address.map(ptr::with_exposed_provenance_mut)
+        .get(&runtime)
+        .copied()?;
+    // An uninstall can invalidate caches even on a former owner thread after a handoff.
+    if UNINSTALL_EPOCH.load(Ordering::Acquire) == epoch {
+        RUNTIME_CACHE.set(Some(CachedRuntime {
+            runtime,
+            registration,
+            epoch,
+        }));
+    }
+    Some(registration)
+}
+
+/// Finds the registration for a live runtime. GC and uninstall of that runtime run
+/// serially, and consecutive mark and finalizer calls share the thread-local cache.
+pub(super) fn of_runtime(rt: *mut qjs::JSRuntime) -> Option<*mut VmOpaque> {
+    let runtime = rt.addr();
+    let epoch = UNINSTALL_EPOCH.load(Ordering::Acquire);
+    if let Some(cached) = cached_runtime(epoch).filter(|cached| cached.runtime == runtime) {
+        return Some(cached.registration.state());
+    }
+    registered_runtime(runtime, epoch).map(Registration::state)
 }
 
 /// Looks up this runtime's primary context through the registry. Foreign
@@ -187,21 +246,56 @@ pub(super) fn owned_context(ctx: &Ctx<'_>) -> Option<*mut VmOpaque> {
     reason = "QuickJS FFI operates on values owned by the live context"
 )]
 pub(super) unsafe fn owned_raw_context(raw: *mut qjs::JSContext) -> Option<*mut VmOpaque> {
-    let cx_addr = raw as usize;
+    let context = raw.addr();
     let epoch = UNINSTALL_EPOCH.load(Ordering::Acquire);
-    let (cached_cx, cached_ptr, cached_epoch) = OWNED_CACHE.get();
-    if cached_cx == cx_addr && cached_epoch == epoch && cached_ptr != 0 {
-        return Some(ptr::with_exposed_provenance_mut(cached_ptr));
+    if let Some(cached) =
+        cached_runtime(epoch).filter(|cached| cached.registration.context == context)
+    {
+        return Some(cached.registration.state());
     }
     // SAFETY: the context remains live for the duration of the call.
-    let registered = of_runtime(unsafe { qjs::JS_GetRuntime(raw) })?;
-    // SAFETY: only the primary context has this runtime's registered pointer.
-    let is_primary = unsafe { of_context(raw) } == registered;
-    if !is_primary {
-        return None;
+    let runtime = unsafe { qjs::JS_GetRuntime(raw) }.addr();
+    let registration = registered_runtime(runtime, epoch)?;
+    (registration.context == context).then(|| registration.state())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{RuntimeLimits, quickjs::Vm};
+
+    #[test]
+    #[expect(unsafe_code, reason = "the test reads the runtime of a live context")]
+    fn runtime_cache_isolates_contexts_and_forgets_closed_vms()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let limits = RuntimeLimits::default();
+        let first = Vm::configured(&limits, None, None)?;
+        let second = Vm::configured(&limits, None, None)?;
+        let foreign = {
+            let runtime = first.runtime().ok_or("missing runtime")?;
+            rquickjs::Context::full(&runtime)?
+        };
+        let registration = |vm: &Vm| {
+            vm.with(|ctx| {
+                // SAFETY: the VM owns this live context while the closure runs.
+                let runtime = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+                let state = of_runtime(runtime);
+                assert!(state.is_some());
+                assert_eq!(owned_context(&ctx), state);
+                (runtime, state)
+            })
+        };
+
+        let (first_runtime, first_state) = registration(&first);
+        foreign.with(|ctx| assert!(owned_context(&ctx).is_none()));
+        let (second_runtime, second_state) = registration(&second);
+        assert_ne!(first_state, second_state);
+        assert_eq!(of_runtime(first_runtime), first_state);
+
+        first.close();
+        assert!(of_runtime(first_runtime).is_none());
+        foreign.with(|ctx| assert!(owned_context(&ctx).is_none()));
+        assert_eq!(of_runtime(second_runtime), second_state);
+        Ok(())
     }
-    if UNINSTALL_EPOCH.load(Ordering::Acquire) == epoch {
-        OWNED_CACHE.set((cx_addr, registered.expose_provenance(), epoch));
-    }
-    Some(registered)
 }

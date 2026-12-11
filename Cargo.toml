@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/engine",
+    "crates/runtime-js",
     "crates/impasto-api",
     "crates/style",
     "crates/dev-protocol",
@@ -65,6 +66,7 @@ rolldown_common = "=1.2.13"
 thiserror = "2"
 impasto = { path = "crates/impasto" }
 engine = { path = "crates/engine" }
+runtime-js = { path = "crates/runtime-js" }
 impasto-api = { path = "crates/impasto-api" }
 style = { path = "crates/style" }
 devtools-protocol = { path = "crates/devtools-protocol" }

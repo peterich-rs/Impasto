@@ -7,8 +7,10 @@ pub(crate) const MAX_GENERATION: u32 = (1 << 21) - 1;
 /// the slot is recycled, so a stale id cannot address the node that replaced it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NodeId {
-    pub(crate) index: u32,
-    pub(crate) generation: u32,
+    #[doc(hidden)]
+    pub index: u32,
+    #[doc(hidden)]
+    pub generation: u32,
 }
 
 impl NodeId {
@@ -23,7 +25,8 @@ impl NodeId {
         }
     }
 
-    pub(crate) fn slot(self) -> usize {
+    #[doc(hidden)]
+    pub fn slot(self) -> usize {
         self.index as usize
     }
 }

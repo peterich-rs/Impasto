@@ -250,7 +250,7 @@ fn write_bundle(
             .map(|(module, names)| (*module, names.as_slice()))
             .collect::<Vec<_>>();
         let bytes = if linked.chunks.is_empty() {
-            engine::js::compile_with_native_exports(
+            runtime_js::compile_with_native_exports(
                 &linked.code,
                 "app.js",
                 true,
@@ -266,7 +266,7 @@ fn write_bundle(
                         .map(|(name, chunk)| (name.clone(), chunk.code.clone())),
                 )
                 .collect();
-            engine::js::compile_archive("app.js", sources, registry, &exports)?
+            runtime_js::compile_archive("app.js", sources, registry, &exports)?
         };
         if report.is_some() {
             sizes.clone_from(bytes.module_sizes());

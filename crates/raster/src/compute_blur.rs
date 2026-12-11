@@ -110,6 +110,7 @@ impl ComputeBlur {
                         cache: gpu.pipeline_cache(),
                     })
             });
+            gpu.pipelines_updated();
             Ok(Self {
                 pipelines,
                 layout,

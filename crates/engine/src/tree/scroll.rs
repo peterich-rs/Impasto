@@ -1,7 +1,7 @@
 //! Scroll offset, overscroll, fling, and snap.
 
 use super::layout::{finite_number, nearest_offset, rubber_band};
-use super::node::{Kind, LayoutFlags, Node, PaintFlags};
+use super::node::{Kind, LayoutFlags, NodeMut, PaintFlags};
 use super::{Gesture, NodeId, Tree};
 use crate::Error;
 use crate::motion::Band;
@@ -46,7 +46,7 @@ impl Tree {
 
     pub fn overscroll(&self, id: NodeId) -> Result<(f32, f32), Error> {
         let node = self.node(id)?;
-        if node.kind != Kind::Scroll {
+        if node.kind() != Kind::Scroll {
             return Err(Error::WrongKind);
         }
         Ok(node.overscroll())
@@ -64,8 +64,8 @@ impl Tree {
         let (ox, oy) = node.scroll_offset();
         let (sx, sy) = node.overscroll();
         (
-            ox + band.unstretch(sx, node.w),
-            oy + band.unstretch(sy, node.h),
+            ox + band.unstretch(sx, node.w()),
+            oy + band.unstretch(sy, node.h()),
         )
     }
 
@@ -120,7 +120,7 @@ impl Tree {
     ) -> Result<ScrollSample, Error> {
         finite_number(desired_x)?;
         finite_number(desired_y)?;
-        if self.node(id)?.kind != Kind::Scroll {
+        if self.node(id)?.kind() != Kind::Scroll {
             return Err(Error::WrongKind);
         }
         let axis = self.axis_of(id);
@@ -130,7 +130,7 @@ impl Tree {
         let applying = self.applying_motion;
         let (view_w, view_h) = {
             let node = self.node(id)?;
-            (node.w, node.h)
+            (node.w(), node.h())
         };
         let stretch = |over: f32, dimension: f32, limit: f32| -> f32 {
             if physics.accept == crate::motion::ScrollAccept::Overflow && limit <= 0.5 {
@@ -148,7 +148,7 @@ impl Tree {
             ))
         };
         let wrote = {
-            let node = self.node_mut(id)?;
+            let mut node = self.node_mut(id)?;
             let Some(geom) = node.scroll_mut() else {
                 return Err(Error::WrongKind);
             };
@@ -305,7 +305,7 @@ impl Tree {
     ) -> Result<ScrollSample, Error> {
         finite_number(dx)?;
         finite_number(dy)?;
-        if self.node(id)?.kind != Kind::Scroll {
+        if self.node(id)?.kind() != Kind::Scroll {
             return Err(Error::WrongKind);
         }
         let chain = self.chained_scroll_targets(id);
@@ -423,9 +423,10 @@ impl Tree {
     /// Floor used by `Tree::scroll_limits`. Does not run layout.
     pub fn set_content_min(&mut self, id: NodeId, min: f32) -> Result<(), Error> {
         finite_number(min)?;
-        let Some(geom) = self.node_mut(id)?.scroll_mut() else {
-            return Err(Error::WrongKind);
-        };
+        let geom = self
+            .node_mut(id)?
+            .into_scroll_mut()
+            .ok_or(Error::WrongKind)?;
         let min = min.max(0.0);
         if geom.content_min_y != min {
             geom.content_min_y = min;
@@ -442,7 +443,10 @@ impl Tree {
         w: f32,
         h: f32,
     ) {
-        if let Some(geom) = self.node_mut(viewport).ok().and_then(Node::scroll_mut)
+        if let Some(geom) = self
+            .node_mut(viewport)
+            .ok()
+            .and_then(NodeMut::into_scroll_mut)
             && (geom.content_min_x, geom.content_min_y) != (w, h)
         {
             (geom.content_min_x, geom.content_min_y) = (w, h);
@@ -458,18 +462,29 @@ impl Tree {
     }
 
     pub(super) fn set_list_container_extent(&mut self, id: NodeId, w: f32, h: f32) {
-        let Some(node) = self.node_mut(id).ok() else {
-            return;
+        let changed = {
+            let Ok(mut node) = self.node_mut(id) else {
+                return;
+            };
+            node.layout_flags_mut().insert(LayoutFlags::LIST_CONTENT);
+            let geom = node.geom_mut();
+            if (geom.w, geom.h) == (w, h) {
+                false
+            } else {
+                (geom.w, geom.h) = (w, h);
+                (geom.content_w, geom.content_h) = (w, h);
+                true
+            }
         };
-        node.layout_flags.insert(LayoutFlags::LIST_CONTENT);
-        if (node.w, node.h) != (w, h) {
-            (node.w, node.h) = (w, h);
-            (node.content_w, node.content_h) = (w, h);
-            let sized_paint = !matches!(node.kind, Kind::View | Kind::Stack)
-                || node.paint_flags.contains(PaintFlags::CLIP)
+        if changed {
+            let Ok(node) = self.node(id) else {
+                return;
+            };
+            let sized_paint = !matches!(node.kind(), Kind::View | Kind::Stack)
+                || node.paint_flags().contains(PaintFlags::CLIP)
                 || node.composites()
                 || node.canvas().is_some()
-                || node.paint.as_ref().is_some_and(|paint| {
+                || node.paint_props().is_some_and(|paint| {
                     paint.fill.is_some()
                         || !paint.borders.is_empty()
                         || paint.gradient.is_some()
@@ -494,7 +509,6 @@ impl Tree {
         }
     }
 
-    #[cfg(feature = "js")]
     pub(super) fn configure_list_pull(
         &mut self,
         viewport: NodeId,
@@ -522,9 +536,10 @@ impl Tree {
         if !threshold.is_finite() || threshold < 0.0 {
             return Err(Error::BadNumber);
         }
-        let Some(geom) = self.node_mut(id)?.scroll_mut() else {
-            return Err(Error::WrongKind);
-        };
+        let geom = self
+            .node_mut(id)?
+            .into_scroll_mut()
+            .ok_or(Error::WrongKind)?;
         geom.pull_mode = mode;
         geom.pull_threshold = threshold;
         Ok(())
@@ -550,7 +565,7 @@ impl Tree {
         if delta <= 0.0 {
             return;
         }
-        let Some(geom) = self.node_mut(id).ok().and_then(|node| node.scroll_mut()) else {
+        let Some(geom) = self.node_mut(id).ok().and_then(NodeMut::into_scroll_mut) else {
             return;
         };
         geom.pull += delta;
@@ -560,7 +575,7 @@ impl Tree {
         let Ok((_, oy)) = self.overscroll(id) else {
             return;
         };
-        let Some(geom) = self.node_mut(id).ok().and_then(|node| node.scroll_mut()) else {
+        let Some(geom) = self.node_mut(id).ok().and_then(NodeMut::into_scroll_mut) else {
             return;
         };
         if geom.pull_mode != crate::motion::PullMode::Overscroll {
@@ -582,7 +597,7 @@ impl Tree {
             };
             geom.pull_mode == crate::motion::PullMode::Edge && geom.pull > geom.pull_threshold
         };
-        if let Some(geom) = self.node_mut(id).ok().and_then(|node| node.scroll_mut()) {
+        if let Some(geom) = self.node_mut(id).ok().and_then(NodeMut::into_scroll_mut) {
             geom.pull = 0.0;
         }
         if fire {
@@ -600,7 +615,7 @@ impl Tree {
             };
             geom.pull_armed && geom.pull_mode == crate::motion::PullMode::Overscroll
         };
-        if let Some(geom) = self.node_mut(id).ok().and_then(|node| node.scroll_mut())
+        if let Some(geom) = self.node_mut(id).ok().and_then(NodeMut::into_scroll_mut)
             && geom.pull_mode == crate::motion::PullMode::Overscroll
         {
             geom.pull_armed = false;
@@ -615,7 +630,7 @@ impl Tree {
     /// The finger velocity is negated: a positive drag speed decreases the offset,
     /// matching the previous step. A slow release stops.
     pub fn arm_fling(&mut self, id: NodeId, vx: f32, vy: f32) -> Result<(), Error> {
-        if self.node(id)?.kind != Kind::Scroll {
+        if self.node(id)?.kind() != Kind::Scroll {
             return Err(Error::WrongKind);
         }
         let axis = self.axis_of(id);
@@ -642,15 +657,16 @@ impl Tree {
         id: NodeId,
         axis: crate::motion::ScrollAxis,
     ) -> Result<(), Error> {
-        if self.node(id)?.kind != Kind::Scroll {
+        if self.node(id)?.kind() != Kind::Scroll {
             return Err(Error::WrongKind);
         }
         if self.axis_of(id) == axis {
             return Ok(());
         }
-        let Some(geom) = self.node_mut(id)?.scroll_mut() else {
-            return Err(Error::WrongKind);
-        };
+        let geom = self
+            .node_mut(id)?
+            .into_scroll_mut()
+            .ok_or(Error::WrongKind)?;
         geom.axis = axis;
         self.motions
             .retain(|motion| motion.node != id || axis.allows(motion.prop));
@@ -662,7 +678,7 @@ impl Tree {
     /// Match the grid tracks to the axis. See [`super::layout::scroll_style_for`].
     fn sync_scroll_tracks(&mut self, id: NodeId) -> Result<(), Error> {
         let next = super::layout::scroll_style_for(self.axis_of(id));
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         style.grid_template_columns = next.grid_template_columns;
         style.grid_template_rows = next.grid_template_rows;
         style.align_items = next.align_items;
@@ -684,9 +700,10 @@ impl Tree {
         physics: crate::motion::ScrollPhysics,
     ) -> Result<(), Error> {
         let cleared = {
-            let Some(geom) = self.node_mut(id)?.scroll_mut() else {
-                return Err(Error::WrongKind);
-            };
+            let geom = self
+                .node_mut(id)?
+                .into_scroll_mut()
+                .ok_or(Error::WrongKind)?;
             if geom.physics == physics {
                 return Ok(());
             }
@@ -731,9 +748,10 @@ impl Tree {
     /// `false` keeps a coast that hits the edge on this scroll.
     /// The default is `true`.
     pub fn set_scroll_chain(&mut self, id: NodeId, chain: bool) -> Result<(), Error> {
-        let Some(geom) = self.node_mut(id)?.scroll_mut() else {
-            return Err(Error::WrongKind);
-        };
+        let geom = self
+            .node_mut(id)?
+            .into_scroll_mut()
+            .ok_or(Error::WrongKind)?;
         geom.chain = chain;
         geom.chain_mode = if chain {
             super::ScrollChainMode::Default
@@ -753,9 +771,10 @@ impl Tree {
         {
             return Err(Error::BadNumber);
         }
-        let Some(geom) = self.node_mut(id)?.scroll_mut() else {
-            return Err(Error::WrongKind);
-        };
+        let geom = self
+            .node_mut(id)?
+            .into_scroll_mut()
+            .ok_or(Error::WrongKind)?;
         geom.chain_mode = mode;
         geom.chain = !matches!(mode, super::ScrollChainMode::None);
         geom.pre_scroll_child = None;
@@ -764,7 +783,7 @@ impl Tree {
 
     /// Stops coast, snap, and overscroll springs on `id` only.
     pub fn stop_scroll(&mut self, id: NodeId) -> Result<(), Error> {
-        if self.node(id)?.kind != Kind::Scroll {
+        if self.node(id)?.kind() != Kind::Scroll {
             return Err(Error::WrongKind);
         }
         self.motions
@@ -792,7 +811,7 @@ impl Tree {
     ) -> Result<(), Error> {
         finite_number(x)?;
         finite_number(y)?;
-        if self.node(id)?.kind != Kind::Scroll {
+        if self.node(id)?.kind() != Kind::Scroll {
             return Err(Error::WrongKind);
         }
         let (max_x, max_y) = self.scroll_limits(id);
@@ -837,7 +856,7 @@ impl Tree {
     /// Friction asymptote clamped to the scroll limits. `None` when this scroll
     /// is not coasting. Callers treat the pair as an upper bound on the offset.
     pub fn fling_target(&self, id: NodeId) -> Option<(f32, f32)> {
-        if self.node(id).ok()?.kind != Kind::Scroll {
+        if self.node(id).ok()?.kind() != Kind::Scroll {
             return None;
         }
         let (mut x, mut y) = self.scroll_offset(id).ok()?;
@@ -870,12 +889,12 @@ impl Tree {
     pub fn scroll_into_view(&mut self, id: NodeId, edge: super::ScrollEdge) -> Result<bool, Error> {
         self.node(id)?;
         let mut scrolls = Vec::new();
-        let mut parent = self.node(id)?.parent;
+        let mut parent = self.node(id)?.parent();
         while let Some(current) = parent {
-            if self.node(current)?.kind == Kind::Scroll {
+            if self.node(current)?.kind() == Kind::Scroll {
                 scrolls.push(current);
             }
-            parent = self.node(current)?.parent;
+            parent = self.node(current)?.parent();
         }
         if scrolls.is_empty() {
             return Ok(false);
@@ -1013,16 +1032,27 @@ impl Tree {
         } else {
             y
         };
-        self.motions[index].started_ms = self.clock_ms;
         let tau = self.scroll_tau(id);
-        self.motions[index].simulation = Box::new(crate::motion::Friction {
-            x0,
-            v0: velocity,
-            tau_ms: tau,
-        });
+        if let Some(motion) = self.motions.get_mut(index) {
+            motion.started_ms = self.clock_ms;
+            motion.simulation = Box::new(crate::motion::Friction {
+                x0,
+                v0: velocity,
+                tau_ms: tau,
+            });
+        }
     }
 
     pub(super) fn rebase_scroll(&mut self, id: NodeId, x: f32, y: f32) {
+        if !self.motions.iter().any(|motion| {
+            motion.node == id
+                && matches!(
+                    motion.prop,
+                    crate::motion::AnimProp::ScrollX | crate::motion::AnimProp::ScrollY
+                )
+        }) {
+            return;
+        }
         let clock = self.clock_ms;
         let tau = self.scroll_tau(id);
         for motion in &mut self.motions {
@@ -1107,7 +1137,7 @@ impl Tree {
             return true;
         }
         {
-            let Ok(node) = self.node_mut(id) else {
+            let Ok(mut node) = self.node_mut(id) else {
                 return true;
             };
             let Some(geom) = node.scroll_mut() else {
@@ -1153,7 +1183,7 @@ impl Tree {
             return;
         };
         let (x, y) = node.overscroll();
-        let (view_w, view_h) = (node.w, node.h);
+        let (view_w, view_h) = (node.w(), node.h());
         let axis = self.axis_of(id);
         if axis.allows_x() && x.abs() > f32::EPSILON {
             self.arm_overscroll_axis(
@@ -1211,13 +1241,15 @@ impl Tree {
         let Ok(node) = self.node(id) else {
             return (0.0, 0.0);
         };
-        let (width, height) = (node.w, node.h);
-        let taffy_id = node.taffy;
+        let (width, height) = (node.w(), node.h());
+        let has_layout = node.has_layout();
+        let idx = node.idx;
         let (min_x, min_y) = node
             .scroll_geom()
             .map_or((0.0, 0.0), |geom| (geom.content_min_x, geom.content_min_y));
-        let (scroll_x, scroll_y) = taffy_id
-            .and_then(|taffy_id| self.taffy.layout(taffy_id).ok())
+        let (scroll_x, scroll_y) = has_layout
+            .then_some(idx)
+            .and_then(|idx| self.layout_arena.layout(idx).ok())
             .map(|layout| (layout.scroll_width(), layout.scroll_height()))
             .unwrap_or((0.0, 0.0));
         // `scroll_width` / `scroll_height` are already the maximum offsets.
@@ -1236,7 +1268,7 @@ impl Tree {
 
     pub fn scroll_offset(&self, id: NodeId) -> Result<(f32, f32), Error> {
         let node = self.node(id)?;
-        if node.kind != Kind::Scroll {
+        if node.kind() != Kind::Scroll {
             return Err(Error::WrongKind);
         }
         Ok(node.scroll_offset())
@@ -1275,7 +1307,7 @@ impl Tree {
         let sim_v = -finger_v;
         let owner = if sim_v > 0.0 {
             if let Some(anc) = self.pre_scroll_ancestor_for_fling(id, prop, sim_v) {
-                if let Some(geom) = self.node_mut(anc).ok().and_then(|n| n.scroll_mut()) {
+                if let Some(geom) = self.node_mut(anc).ok().and_then(NodeMut::into_scroll_mut) {
                     geom.pre_scroll_child = Some(id);
                 }
                 anc
@@ -1381,12 +1413,12 @@ impl Tree {
     }
 
     fn scroll_parent(&self, id: NodeId) -> Option<NodeId> {
-        let mut parent = self.node(id).ok()?.parent;
+        let mut parent = self.node(id).ok()?.parent();
         while let Some(current) = parent {
-            if self.node(current).ok()?.kind == Kind::Scroll {
+            if self.node(current).ok()?.kind() == Kind::Scroll {
                 return Some(current);
             }
-            parent = self.node(current).ok()?.parent;
+            parent = self.node(current).ok()?.parent();
         }
         None
     }
@@ -1399,7 +1431,7 @@ impl Tree {
         let Ok(node) = self.node(id) else {
             return false;
         };
-        if node.kind != Kind::Scroll {
+        if node.kind() != Kind::Scroll {
             return false;
         }
         let (offset_x, offset_y) = node.scroll_offset();
@@ -1501,9 +1533,9 @@ impl Tree {
         let (ox, oy) = node.overscroll();
         let (max_x, max_y) = self.scroll_limits(id);
         let (over_prop, x0, dimension, limit) = if prop == crate::motion::AnimProp::ScrollX {
-            (crate::motion::AnimProp::OverscrollX, ox, node.w, max_x)
+            (crate::motion::AnimProp::OverscrollX, ox, node.w(), max_x)
         } else {
-            (crate::motion::AnimProp::OverscrollY, oy, node.h, max_y)
+            (crate::motion::AnimProp::OverscrollY, oy, node.h(), max_y)
         };
         if physics.accept == crate::motion::ScrollAccept::Overflow && limit <= 0.5 {
             return false;
@@ -1609,9 +1641,9 @@ impl Tree {
         let (offset_x, offset_y) = self.scroll_offset(id).ok()?;
         let node = self.node(id).ok()?;
         let (offset, view) = if prop == crate::motion::AnimProp::ScrollX {
-            (offset_x, node.w)
+            (offset_x, node.w())
         } else {
-            (offset_y, node.h)
+            (offset_y, node.h())
         };
         let (max_x, max_y) = self.scroll_limits(id);
         let limit = if prop == crate::motion::AnimProp::ScrollX {
@@ -1669,7 +1701,7 @@ impl Tree {
         vy: f32,
     ) {
         let (ox, oy, changed) = {
-            let Ok(node) = self.node_mut(id) else {
+            let Ok(mut node) = self.node_mut(id) else {
                 return;
             };
             let Some(geom) = node.scroll_mut() else {
@@ -1746,7 +1778,7 @@ impl Tree {
         if (nx - x).abs() <= f32::EPSILON && (ny - y).abs() <= f32::EPSILON {
             return;
         }
-        let Some(geom) = self.node_mut(id).ok().and_then(|node| node.scroll_mut()) else {
+        let Some(geom) = self.node_mut(id).ok().and_then(NodeMut::into_scroll_mut) else {
             return;
         };
         geom.offset_x = nx;

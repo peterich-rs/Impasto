@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::scene::{Command, DrawList};
 
-use super::node::{Node, PaintFlags};
+use super::node::{NodeRef, PaintFlags};
 use super::{NodeId, Tree};
 use crate::Error;
 
@@ -104,8 +104,7 @@ impl Tree {
     }
 
     /// Includes a small scroll buffer and the full range of active compositor tracks.
-    #[cfg(feature = "js")]
-    pub(crate) fn canvas_should_defer(&self, id: NodeId) -> bool {
+    pub fn canvas_should_defer(&self, id: NodeId) -> bool {
         self.canvas_outside(id, true)
     }
 
@@ -123,7 +122,7 @@ impl Tree {
                 return true;
             }
             path.push((id, node));
-            current = node.parent;
+            current = node.parent();
         }
         if path.last().map(|(id, _)| *id) != self.root {
             return true;
@@ -184,14 +183,14 @@ impl Tree {
                 }
             }
             let effect = paint_kind(ancestor);
-            x += ancestor.x;
-            y += ancestor.y;
+            x += ancestor.x();
+            y += ancestor.y();
             if effect.transform {
                 let transform = ancestor.transform();
                 x += transform.translate_x;
                 y += transform.translate_y;
             }
-            if std::ptr::eq(ancestor, node) {
+            if ancestor.idx == node.idx {
                 break;
             }
             if effect.clip || effect.scroll {
@@ -199,8 +198,8 @@ impl Tree {
                     PaintClip {
                         x,
                         y,
-                        w: ancestor.w,
-                        h: ancestor.h,
+                        w: ancestor.w(),
+                        h: ancestor.h(),
                     },
                     reach,
                     prepare_scroll && effect.scroll,
@@ -242,10 +241,10 @@ impl Tree {
             let bottom = reach[3] - prefix[3] + edge + margin_y;
             outside(
                 Some(clip),
-                x + node.content_x + left,
-                y + node.content_y + top,
-                node.content_w + right - left,
-                node.content_h + bottom - top,
+                x + node.content_x() + left,
+                y + node.content_y() + top,
+                node.content_w() + right - left,
+                node.content_h() + bottom - top,
             )
         })
     }
@@ -280,7 +279,7 @@ impl Tree {
             }
             if current == root
                 || ancestor.is_scroll()
-                || ancestor.paint_flags.contains(PaintFlags::CLIP)
+                || ancestor.paint_flags().contains(PaintFlags::CLIP)
             {
                 let clip = self.scene_rect(current).ok()?;
                 if bounds.x + bounds.w <= clip.x
@@ -294,22 +293,22 @@ impl Tree {
             if current == root {
                 break;
             }
-            current = ancestor.parent?;
+            current = ancestor.parent()?;
         }
-        let width = if node.content_w > 0.0 {
-            node.content_w
+        let width = if node.content_w() > 0.0 {
+            node.content_w()
         } else {
-            node.w
+            node.w()
         };
-        let height = if node.content_h > 0.0 {
-            node.content_h
+        let height = if node.content_h() > 0.0 {
+            node.content_h()
         } else {
-            node.h
+            node.h()
         };
         let extent = (!image.mode.needs_natural_size() && width > 0.0 && height > 0.0).then(|| {
             [
-                width * (bounds.w / node.w).max(1.0),
-                height * (bounds.h / node.h).max(1.0),
+                width * (bounds.w / node.w()).max(1.0),
+                height * (bounds.h / node.h()).max(1.0),
             ]
         });
         Some(crate::scene::HiddenImageDemand {
@@ -519,7 +518,7 @@ impl Tree {
         }
         let was_identity = self.node(id)?.transform().is_identity();
         {
-            let node = self.node_mut(id)?;
+            let mut node = self.node_mut(id)?;
             let Some(geom) = node.transform_mut() else {
                 return Err(Error::WrongKind);
             };
@@ -540,7 +539,7 @@ impl Tree {
     /// Center stroke on this node's fill rectangle. Non-positive width clears it.
     pub fn set_stroke(&mut self, id: NodeId, width: f32, color: [u8; 4]) -> Result<(), Error> {
         {
-            let node = self.node_mut(id)?;
+            let mut node = self.node_mut(id)?;
             node.write_paint(|paint| {
                 paint.borders = crate::scene::EdgeBorders {
                     widths: [if width.is_finite() && width > 0.0 {
@@ -712,10 +711,10 @@ impl Tree {
                     expanded: true,
                 });
                 self.sweep_children.clear();
-                let mut child = self.get(frame.id).and_then(|node| node.first_child);
+                let mut child = self.get(frame.id).and_then(|node| node.first_child());
                 while let Some(current) = child {
                     self.sweep_children.push(current);
-                    child = self.get(current).and_then(|node| node.next);
+                    child = self.get(current).and_then(|node| node.next());
                 }
                 for child in self.sweep_children.iter().rev() {
                     self.sweep_stack.push(SweepFrame {
@@ -727,7 +726,7 @@ impl Tree {
             }
             let mut any = false;
             let mut owners = false;
-            let mut child = self.get(frame.id).and_then(|node| node.first_child);
+            let mut child = self.get(frame.id).and_then(|node| node.first_child());
             while let Some(current) = child {
                 let stored = self
                     .subtree_layers
@@ -743,7 +742,7 @@ impl Tree {
                     || self.scroll_bindings.contains_key(&current)
                     || self.uses_paint_slot(current);
                 owners |= stored.picture_owners || self.is_picture_owner(current);
-                child = self.get(current).and_then(|node| node.next);
+                child = self.get(current).and_then(|node| node.next());
             }
             self.subtree_layers.insert(
                 frame.id,
@@ -762,7 +761,7 @@ impl Tree {
             if self.subtree_layers.remove(&id).is_none() {
                 break;
             }
-            current = self.get(id).and_then(|node| node.parent);
+            current = self.get(id).and_then(|node| node.parent());
         }
     }
 
@@ -952,9 +951,9 @@ impl Tree {
             clip: None,
             descend: true,
         };
-        let mut child = self.get(id).and_then(|node| node.first_child);
+        let mut child = self.get(id).and_then(|node| node.first_child());
         while let Some(current) = child {
-            let next = self.get(current).and_then(|node| node.next);
+            let next = self.get(current).and_then(|node| node.next());
             self.record_node(current, &mut commands, at);
             child = next;
         }
@@ -988,7 +987,7 @@ impl Tree {
         ancestor_scroll: (f32, f32),
         clip: Option<PaintClip>,
     ) {
-        let Some((x, y)) = self.get(id).map(|node| (node.x, node.y)) else {
+        let Some((x, y)) = self.get(id).map(|node| (node.x(), node.y())) else {
             return;
         };
         let abs = (parent_abs.0 + x, parent_abs.1 + y);
@@ -1029,7 +1028,7 @@ impl Tree {
     }
 
     fn record_owner(&mut self, id: NodeId) -> Vec<Command> {
-        let Some((x, y)) = self.get(id).map(|node| (node.x, node.y)) else {
+        let Some((x, y)) = self.get(id).map(|node| (node.x(), node.y())) else {
             return Vec::new();
         };
         let mut commands = std::mem::take(&mut self.run.commands);
@@ -1092,7 +1091,7 @@ impl Tree {
 
     fn emit_platform_view(&mut self, id: NodeId, abs: (f32, f32)) {
         if self.records_platform_view(id)
-            && let Some((w, h)) = self.get(id).map(|node| (node.w, node.h))
+            && let Some((w, h)) = self.get(id).map(|node| (node.w(), node.h()))
         {
             self.close_run();
             self.note_layer(
@@ -1106,8 +1105,8 @@ impl Tree {
     }
 
     fn clear_repaint(&mut self, id: NodeId) {
-        if let Ok(node) = self.node_mut(id) {
-            node.paint_flags.remove(PaintFlags::REPAINT_DIRTY);
+        if let Ok(mut node) = self.node_mut(id) {
+            node.paint_flags_mut().remove(PaintFlags::REPAINT_DIRTY);
         }
     }
 
@@ -1174,10 +1173,10 @@ struct PaintKind {
     transform: bool,
 }
 
-fn paint_kind(node: &Node) -> PaintKind {
+fn paint_kind(node: NodeRef<'_>) -> PaintKind {
     PaintKind {
         scroll: node.is_scroll(),
-        clip: node.paint_flags.contains(PaintFlags::CLIP),
+        clip: node.paint_flags().contains(PaintFlags::CLIP),
         opacity: node.pushes_opacity(),
         transform: node.paints_transform(),
     }
@@ -1199,7 +1198,7 @@ pub(super) struct RectPaint {
     box_shadows: Arc<[crate::scene::BoxShadow]>,
 }
 
-pub(super) fn rect_paint(node: &Node) -> RectPaint {
+pub(super) fn rect_paint(node: NodeRef<'_>) -> RectPaint {
     let shadow = node
         .shadow()
         .filter(|shadow| shadow.elevation.is_finite() && shadow.elevation > 0.0);

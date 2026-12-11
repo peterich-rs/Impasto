@@ -4,12 +4,12 @@ use std::sync::Arc;
 
 use crate::scene::{Command, RectPaint as SceneRectPaint};
 
-use super::super::node::{Node, PaintFlags};
+use super::super::node::{NodeRef, PaintFlags};
 use super::{PreparedGradient, RectPaint, positive_sigma, prepared_gradient, rect_paint};
 
 pub(super) fn emit_rect(
     commands: &mut Vec<Command>,
-    node: &Node,
+    node: NodeRef<'_>,
     x: f32,
     y: f32,
     replace_background: bool,
@@ -27,8 +27,8 @@ pub(super) fn emit_rect(
     }
     let uniform_border = borders.uniform();
     let has_border = !borders.is_empty();
-    if node.w <= 0.0
-        || node.h <= 0.0
+    if node.w() <= 0.0
+        || node.h() <= 0.0
         || (fill.is_none()
             && !has_border
             && gradient.is_none()
@@ -50,7 +50,7 @@ pub(super) fn emit_rect(
         }
         None | Some(PreparedGradient::Drop) => None,
     };
-    let bounds = [x, y, node.w, node.h];
+    let bounds = [x, y, node.w(), node.h()];
     let radius = node.corner_radius();
     let corners = node.corners();
     if let Some((stroke_width, stroke_color)) = uniform_border {
@@ -148,25 +148,25 @@ fn composite_srgb_over(src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
     ]
 }
 
-pub(super) fn outline_bounds(node: &Node, x: f32, y: f32) -> Option<([f32; 4], f32)> {
-    let paint = node.paint.as_deref()?;
+pub(super) fn outline_bounds(node: NodeRef<'_>, x: f32, y: f32) -> Option<([f32; 4], f32)> {
+    let paint = node.paint_props()?;
     let width = paint.outline_width;
     if !width.is_finite()
         || width <= 0.0
         || !x.is_finite()
         || !y.is_finite()
-        || !node.w.is_finite()
-        || !node.h.is_finite()
-        || node.w <= 0.0
-        || node.h <= 0.0
+        || !node.w().is_finite()
+        || !node.h().is_finite()
+        || node.w() <= 0.0
+        || node.h() <= 0.0
     {
         return None;
     }
     let delta = width;
     let bx = x - delta;
     let by = y - delta;
-    let bw = node.w + 2.0 * delta;
-    let bh = node.h + 2.0 * delta;
+    let bw = node.w() + 2.0 * delta;
+    let bh = node.h() + 2.0 * delta;
     if !bx.is_finite()
         || !by.is_finite()
         || !bw.is_finite()
@@ -181,11 +181,11 @@ pub(super) fn outline_bounds(node: &Node, x: f32, y: f32) -> Option<([f32; 4], f
     Some(([bx, by, bw, bh], delta))
 }
 
-pub(super) fn emit_outline(commands: &mut Vec<Command>, node: &Node, x: f32, y: f32) {
+pub(super) fn emit_outline(commands: &mut Vec<Command>, node: NodeRef<'_>, x: f32, y: f32) {
     let Some((bounds, delta)) = outline_bounds(node, x, y) else {
         return;
     };
-    let Some(paint) = node.paint.as_deref() else {
+    let Some(paint) = node.paint_props() else {
         return;
     };
     let width = paint.outline_width;
@@ -216,7 +216,7 @@ pub(super) fn emit_outline(commands: &mut Vec<Command>, node: &Node, x: f32, y: 
 
 pub(super) fn emit_text(
     commands: &mut Vec<Command>,
-    node: &Node,
+    node: NodeRef<'_>,
     x: f32,
     y: f32,
     marks: &[(super::super::Rect, [u8; 4])],
@@ -229,14 +229,14 @@ pub(super) fn emit_text(
     }
     let clip_overflow = text.style.overflow == crate::scene::TextOverflow::Clip
         && !text.style.soft_wrap
-        && node.w > 0.0
-        && node.h > 0.0;
+        && node.w() > 0.0
+        && node.h() > 0.0;
     if clip_overflow {
         commands.push(Command::PushClip {
             x,
             y,
-            w: node.w,
-            h: node.h,
+            w: node.w(),
+            h: node.h(),
             corner_radius: 0.0,
         });
     }
@@ -249,8 +249,8 @@ pub(super) fn emit_text(
         .is_none_or(|order| order != std::cmp::Ordering::Greater);
     let draws = !(text.style.soft_wrap && collapsed);
     commands.push(Command::Text {
-        x: x + node.content_x,
-        y: y + node.content_y,
+        x: x + node.content_x(),
+        y: y + node.content_y(),
         shaped: if draws {
             text.metrics
                 .as_ref()
@@ -281,28 +281,28 @@ pub(super) fn emit_text(
     }
 }
 
-pub(super) fn emit_image(commands: &mut Vec<Command>, node: &Node, x: f32, y: f32) {
+pub(super) fn emit_image(commands: &mut Vec<Command>, node: NodeRef<'_>, x: f32, y: f32) {
     let Some(image) = node.image() else {
         return;
     };
     commands.push(Command::Image {
-        x: x + node.content_x,
-        y: y + node.content_y,
-        w: if node.content_w > 0.0 {
-            node.content_w
+        x: x + node.content_x(),
+        y: y + node.content_y(),
+        w: if node.content_w() > 0.0 {
+            node.content_w()
         } else {
-            node.w
+            node.w()
         },
-        h: if node.content_h > 0.0 {
-            node.content_h
+        h: if node.content_h() > 0.0 {
+            node.content_h()
         } else {
-            node.h
+            node.h()
         },
         source: Arc::clone(&image.source),
         mode: image.mode,
         natural_size: (image.width > 0.0 && image.height > 0.0)
             .then_some([image.width, image.height]),
-        tint: node.paint.as_deref().and_then(|paint| paint.tint),
+        tint: node.paint_props().and_then(|paint| paint.tint),
         required: image.required,
     });
 }
@@ -328,17 +328,17 @@ pub(super) struct RecordFrame {
 }
 
 impl RecordFrame {
-    pub(super) fn capture(node: &Node, x: f32, y: f32) -> Self {
-        let geom = node.transform().placed(x, y, node.w, node.h);
+    pub(super) fn capture(node: NodeRef<'_>, x: f32, y: f32) -> Self {
+        let geom = node.transform().placed(x, y, node.w(), node.h());
         let alpha = node.alpha();
-        let transformed = node.paint_flags.contains(PaintFlags::TRANSFORM);
-        let clip = node.paint_flags.contains(PaintFlags::CLIP);
+        let transformed = node.paint_flags().contains(PaintFlags::TRANSFORM);
+        let clip = node.paint_flags().contains(PaintFlags::CLIP);
         let blend = node.blend();
         Self {
             x,
             y,
-            w: node.w,
-            h: node.h,
+            w: node.w(),
+            h: node.h(),
             corner_radius: if node.is_scroll() {
                 0.0
             } else {

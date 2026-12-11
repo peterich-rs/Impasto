@@ -212,8 +212,8 @@ pub fn resolved_line_height(
 }
 
 /// Builds the keys a text node retains. Empty span slices are a single run.
-#[cfg(test)]
-pub(crate) mod test_support {
+#[doc(hidden)]
+pub mod test_support {
     use crate::scene::{Command, DrawList};
 
     /// Source text of one text command frozen by the [`super::MonoShaper`].
@@ -584,7 +584,7 @@ impl MonoShaper {
 
     /// Source text of a paragraph the [`MonoShaper`] froze. Each glyph ID is
     /// one UTF-16 unit of the original text. `None` for any other shaper.
-    #[cfg(test)]
+    #[doc(hidden)]
     pub fn text_of(shaped: &crate::scene::ShapedParagraph) -> Option<String> {
         let units: Vec<u16> = shaped
             .runs

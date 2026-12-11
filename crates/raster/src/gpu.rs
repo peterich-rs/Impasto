@@ -107,6 +107,8 @@ pub(crate) struct Gpu {
     pipeline_cache: Option<crate::pipeline_disk_cache::PipelineDiskCache>,
     #[cfg(target_os = "android")]
     pub external_queue: Option<crate::android_vulkan::ExternalQueue>,
+    #[cfg(test)]
+    submit_count: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[cfg(any(
@@ -389,6 +391,8 @@ impl Gpu {
             render_pass_warmed: Arc::default(),
             #[cfg(target_os = "android")]
             external_queue,
+            #[cfg(test)]
+            submit_count: Arc::default(),
             pipeline_cache,
             instance,
             adapter,
@@ -457,7 +461,19 @@ impl Gpu {
             .external_queue
             .as_ref()
             .map(crate::android_vulkan::ExternalQueue::lock);
+        #[cfg(test)]
+        self.submit_count.fetch_add(1, Ordering::Relaxed);
         self.queue.submit(commands)
+    }
+
+    #[cfg(test)]
+    pub fn submit_count(&self) -> u64 {
+        self.submit_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn force_device_lost(&self) {
+        self.lost.store(true, Ordering::Release);
     }
 
     pub fn present(&self, texture: wgpu::SurfaceTexture) {
@@ -476,6 +492,12 @@ impl Gpu {
     pub fn pipelines_updated(&self) {
         if let Some(cache) = &self.pipeline_cache {
             cache.updated();
+        }
+    }
+
+    pub fn flush_pipeline_cache(&self) {
+        if let Some(cache) = &self.pipeline_cache {
+            cache.flush_async();
         }
     }
 

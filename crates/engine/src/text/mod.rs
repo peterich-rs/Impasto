@@ -4,6 +4,8 @@ mod editor;
 pub(crate) mod shaper;
 
 pub use editor::*;
+#[doc(hidden)]
+pub use shaper::test_support;
 pub use shaper::*;
 
 /// Maximum size of one application-registered font resource.

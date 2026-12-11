@@ -41,12 +41,26 @@ pub use modules::NativeFactory;
 pub use quickjs::{ExtensionContext, JsDiagnostic, Saved, TrustedBytecode};
 pub use scheduler::{DrivePolicy, RuntimeLimits};
 
+/// Safe value/object/function types re-exported for trusted UI extensions
+/// without exposing `rquickjs::qjs`, `JsLifetime`, `Class`, `Trace`, or raw `Module`/`Runtime`.
+pub mod js {
+    pub use rquickjs::context::EvalOptions;
+    pub use rquickjs::function::{Args, Opt, Rest, This};
+    pub use rquickjs::{
+        Array, Coerced, Ctx, Error, Exception, FromJs, Function, IntoJs, Object, Result, String,
+        TypedArray, Value,
+    };
+}
+
+/// Safe QuickJS kernel primitives for trusted extensions.
+pub use quickjs::kernel;
+
 /// QuickJS capabilities available to trusted native extensions.
 pub mod extension {
     pub use super::quickjs::binder::{ModuleBindings, declare_host_module};
     pub use super::quickjs::buffer::{
         array_buffer, copy_buffer_or_typed_array, copy_buffer_or_typed_array_bounded,
-        fixed_byte_view,
+        copy_bytes_into, copy_f64_typed_array_into, fixed_byte_view,
     };
     pub use super::quickjs::reactive_api as reactive;
     pub use super::quickjs::{
@@ -414,6 +428,29 @@ impl Runtime {
             Ok(Persistent::save(&ctx, value.into_value()))
         })?;
         Ok(self.track_module(id, saved, name))
+    }
+
+    /// Execute trusted bytecode and return any top-level module promise as a revocable [`kernel::GcRoot`].
+    pub fn load_trusted_root(
+        &self,
+        bytecode: TrustedBytecode<'_>,
+    ) -> Result<Option<kernel::GcRoot>, crate::compiler::BytecodeError> {
+        let Some(persistent) = self.load_trusted(bytecode)? else {
+            return Ok(None);
+        };
+        self.state.vm.with(|ctx| {
+            let promise = persistent.restore(&ctx).map_err(|error| {
+                crate::compiler::BytecodeError::Script(
+                    self.state.script_error(&ctx, error).to_string(),
+                )
+            })?;
+            let root = kernel::GcRoot::new(&ctx, promise.into_value()).map_err(|error| {
+                crate::compiler::BytecodeError::Script(
+                    self.state.script_error(&ctx, error).to_string(),
+                )
+            })?;
+            Ok(Some(root))
+        })
     }
 
     /// Execute trusted bytecode. Archive modules are declared only when imported.

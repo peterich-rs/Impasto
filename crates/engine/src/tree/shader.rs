@@ -84,7 +84,7 @@ impl Tree {
         }
         let was_owner = self.is_picture_owner(id);
         self.node_mut(id)?
-            .paint_flags
+            .paint_flags_mut()
             .set(PaintFlags::PICTURE_FROM_SHADER, effect.is_some());
         self.motions.retain(|motion| {
             !(motion.node == id && matches!(motion.prop, AnimProp::ShaderUniform(_)))

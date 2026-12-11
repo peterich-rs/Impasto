@@ -17,7 +17,7 @@ impl Tree {
     pub fn set_color(&mut self, id: NodeId, color: [u8; 4]) -> Result<(), Error> {
         if self.node(id)?.is_text() {
             {
-                let node = self.node_mut(id)?;
+                let mut node = self.node_mut(id)?;
                 let Some(text) = node.text_mut() else {
                     return Err(Error::NotText);
                 };
@@ -49,7 +49,7 @@ impl Tree {
         if !self.node(id)?.is_flex_line() || !self.node(id)?.is_box() {
             return Err(Error::WrongKind);
         }
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         style.gap = Size {
             width: length(gap),
             height: length(gap),
@@ -78,10 +78,11 @@ impl Tree {
         {
             return Err(Error::BadNumber);
         }
-        let node = self.node_mut(id)?;
-        node.layout_spec = spec;
-        if let Some(taffy_id) = node.taffy {
-            self.taffy.set_layout_spec(taffy_id, spec)?;
+        let mut node = self.node_mut(id)?;
+        node.set_layout_spec(spec);
+        let idx = node.idx;
+        if self.nodes.topo[idx.slot()].is_layout_active() {
+            self.layout_arena.invalidate_spec(&self.nodes, idx);
         }
         self.mark_layout_from(id);
         self.dirty_every_picture();
@@ -97,7 +98,7 @@ impl Tree {
         if grow < 0.0 || grow.is_nan() {
             return Err(Error::NegativeGrow);
         }
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         style.flex_grow = grow;
         self.write_style(id, style)
     }
@@ -112,7 +113,7 @@ impl Tree {
         if !self.node(id)?.is_box() {
             return Err(Error::WrongKind);
         }
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         style.padding = padding;
         self.write_style(id, style)
     }
@@ -125,7 +126,7 @@ impl Tree {
         value: f32,
     ) -> Result<(), Error> {
         finite_number(value)?;
-        let current = self.node(id)?.style.padding;
+        let current = self.node(id)?.style().padding;
         let mut edges = Edges {
             top: points_of(current.top),
             right: points_of(current.right),
@@ -148,7 +149,7 @@ impl Tree {
         edge: super::super::BoxEdge,
         value: Option<f32>,
     ) -> Result<(), Error> {
-        let current = self.node(id)?.style.inset;
+        let current = self.node(id)?.style().inset;
         let mut inset = Inset {
             top: auto_points(current.top),
             right: auto_points(current.right),
@@ -204,7 +205,7 @@ impl Tree {
     /// Margin on any node, in scene points.
     pub fn set_margin(&mut self, id: NodeId, edges: Edges) -> Result<(), Error> {
         let margin = margin_rect(edges)?;
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         style.margin = margin;
         self.write_style(id, style)
     }
@@ -213,12 +214,12 @@ impl Tree {
         let width = finite_positive(width)?;
         let height = finite_positive(height)?;
         {
-            let style = &self.node(id)?.style;
+            let style = self.node(id)?.style();
             if style.min_size.width == length(width) && style.min_size.height == length(height) {
                 return Ok(());
             }
         }
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         style.min_size = Size {
             width: length(width),
             height: length(height),
@@ -234,7 +235,7 @@ impl Tree {
         width: AxisSize,
         height: AxisSize,
     ) -> Result<(), Error> {
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         if width != AxisSize::Auto {
             style.min_size.width = axis_dimension(width)?;
         }
@@ -252,7 +253,7 @@ impl Tree {
         width: AxisSize,
         height: AxisSize,
     ) -> Result<(), Error> {
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         if width != AxisSize::Auto {
             style.max_size.width = axis_dimension(width)?;
         }
@@ -266,7 +267,7 @@ impl Tree {
     pub fn set_max_size(&mut self, id: NodeId, width: f32, height: f32) -> Result<(), Error> {
         let width = finite_positive(width)?;
         let height = finite_positive(height)?;
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         style.max_size = Size {
             width: length(width),
             height: length(height),
@@ -280,20 +281,20 @@ impl Tree {
         if shrink < 0.0 {
             return Err(Error::BadNumber);
         }
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         style.flex_shrink = shrink;
         self.write_style(id, style)
     }
 
     pub fn set_basis(&mut self, id: NodeId, basis: f32) -> Result<(), Error> {
         let basis = finite_positive(basis)?;
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         style.flex_basis = length(basis);
         self.write_style(id, style)
     }
 
     pub fn set_align_self(&mut self, id: NodeId, alignment: Alignment) -> Result<(), Error> {
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         style.align_self = Some(align_self(alignment));
         self.write_style(id, style)
     }
@@ -301,8 +302,8 @@ impl Tree {
     /// Corner radius of a decorated box or a clip, in scene points.
     pub fn set_radius(&mut self, id: NodeId, radius: f32) -> Result<(), Error> {
         let radius = finite_positive(radius)?;
-        let node = self.node_mut(id)?;
-        if !node.is_box() {
+        let mut node = self.node_mut(id)?;
+        if !node.as_ref().is_box() {
             return Err(Error::WrongKind);
         }
         node.write_paint(|paint| paint.corner_radius = radius);
@@ -317,11 +318,11 @@ impl Tree {
     /// The laid-out box does not change.
     pub fn set_cull_paint(&mut self, id: NodeId, cull: bool) -> Result<(), Error> {
         {
-            let node = self.node_mut(id)?;
-            if node.paint_flags.contains(PaintFlags::CULL_PAINT) == cull {
+            let mut node = self.node_mut(id)?;
+            if node.as_ref().paint_flags().contains(PaintFlags::CULL_PAINT) == cull {
                 return Ok(());
             }
-            node.paint_flags.set(PaintFlags::CULL_PAINT, cull);
+            node.paint_flags_mut().set(PaintFlags::CULL_PAINT, cull);
         }
         self.mark_semantics_chain(id);
         self.dirty_picture(id);
@@ -368,7 +369,7 @@ impl Tree {
             return Err(Error::WrongKind);
         }
         let (cross, main) = align_axes(alignment);
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         style.align_items = cross;
         style.justify_content = main;
         self.write_style(id, style)
@@ -381,7 +382,7 @@ impl Tree {
             return Err(Error::WrongKind);
         }
         let column = node.is_column_flex();
-        let mut style = node.style.as_ref().clone();
+        let mut style = node.style().as_ref().clone();
         style.flex_direction = match (column, reverse) {
             (true, true) => FlexDirection::ColumnReverse,
             (true, false) => FlexDirection::Column,
@@ -421,7 +422,7 @@ impl Tree {
             super::super::RowCrossAlign::End => AlignItems::END,
             super::super::RowCrossAlign::Stretch => AlignItems::STRETCH,
         };
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         style.align_items = cross;
         self.write_style(id, style)
     }
@@ -431,7 +432,7 @@ impl Tree {
         if !self.node(id)?.is_box() || !self.node(id)?.is_flex_line() {
             return Err(Error::WrongKind);
         }
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         style.justify_content = justify_content(justify);
         self.write_style(id, style)
     }
@@ -441,7 +442,7 @@ impl Tree {
         if !self.node(id)?.is_box() || !self.node(id)?.is_flex_line() {
             return Err(Error::WrongKind);
         }
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         style.flex_wrap = if wrap {
             FlexWrap::Wrap
         } else {
@@ -460,7 +461,7 @@ impl Tree {
     /// stack, clip, opacity, or transform uses `minmax(0, 1fr)`. A plain `1fr`
     /// track is `minmax(auto, 1fr)` and grows with the child past the box.
     pub fn set_fill(&mut self, id: NodeId) -> Result<(), Error> {
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         style.size = Size {
             width: percent(1.0_f32),
             height: percent(1.0_f32),
@@ -487,12 +488,12 @@ impl Tree {
         let width = length(width);
         let height = length(height);
         {
-            let style = &self.node(id)?.style;
+            let style = self.node(id)?.style();
             if style.size.width == width && style.size.height == height {
                 return Ok(());
             }
         }
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         style.size = Size { width, height };
         self.write_style(id, style)
     }
@@ -507,19 +508,19 @@ impl Tree {
         let width = axis_dimension(width)?;
         let height = axis_dimension(height)?;
         {
-            let style = &self.node(id)?.style;
+            let style = self.node(id)?.style();
             if style.size.width == width && style.size.height == height {
                 return Ok(());
             }
         }
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         style.size = Size { width, height };
         self.write_style(id, style)
     }
 
     /// Replaces one size axis. The other axis stays as stored on the node.
     pub fn set_size_axis(&mut self, id: NodeId, axis: u8, size: AxisSize) -> Result<(), Error> {
-        let current = self.node(id)?.style.size;
+        let current = self.node(id)?.style().size;
         let width = if axis == 0 {
             size
         } else {
@@ -540,14 +541,14 @@ impl Tree {
         {
             return Err(Error::BadNumber);
         }
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         style.aspect_ratio = ratio;
         self.write_style(id, style)
     }
 
     /// `true` writes `Position::Absolute`. `false` restores `Relative`.
     pub fn set_position(&mut self, id: NodeId, absolute: bool) -> Result<(), Error> {
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         style.position = if absolute {
             Position::Absolute
         } else {
@@ -562,7 +563,7 @@ impl Tree {
         let right = inset_edge(inset.right)?;
         let bottom = inset_edge(inset.bottom)?;
         let left = inset_edge(inset.left)?;
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         style.inset = taffy::Rect {
             top,
             right,
@@ -581,7 +582,7 @@ impl Tree {
         row_start: GridLine,
         row_end: GridLine,
     ) -> Result<(), Error> {
-        let Some(parent) = self.node(id)?.parent else {
+        let Some(parent) = self.node(id)?.parent() else {
             return Err(Error::WrongKind);
         };
         if !self.node(parent)?.is_author_grid() {
@@ -591,7 +592,7 @@ impl Tree {
         let end_column = grid_placement(column_end)?;
         let start_row = grid_placement(row_start)?;
         let end_row = grid_placement(row_end)?;
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         style.grid_column = Line {
             start: start_column,
             end: end_column,
@@ -605,7 +606,7 @@ impl Tree {
 
     /// Replaces one grid line. The other three stay as stored on the node.
     pub fn set_grid_line(&mut self, id: NodeId, edge: u8, line: GridLine) -> Result<(), Error> {
-        let style = Rc::clone(&self.node(id)?.style);
+        let style = Rc::clone(self.node(id)?.style());
         let mut column_start = grid_line_of(style.grid_column.start.clone());
         let mut column_end = grid_line_of(style.grid_column.end.clone());
         let mut row_start = grid_line_of(style.grid_row.start.clone());
@@ -644,7 +645,7 @@ impl Tree {
             let _ = finite_positive(height)?;
         }
         let previous = {
-            let node = self.node_mut(id)?;
+            let mut node = self.node_mut(id)?;
             let Some(image) = node.image_mut() else {
                 return Err(Error::WrongKind);
             };
@@ -671,7 +672,7 @@ impl Tree {
         mode: crate::scene::ContentMode,
         required: bool,
     ) -> Result<(), Error> {
-        let node = self.node_mut(id)?;
+        let mut node = self.node_mut(id)?;
         let Some(image) = node.image_mut() else {
             return Err(Error::WrongKind);
         };

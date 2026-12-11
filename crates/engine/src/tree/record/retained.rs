@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{Node, NodeId, PaintFlags, Tree, rect_paint};
+use super::{NodeId, NodeRef, PaintFlags, Tree, rect_paint};
 
 impl Tree {
     /// The last retained scene changes, relative to the preceding layer snapshot.
@@ -41,6 +41,9 @@ impl Tree {
 
     pub(in crate::tree) fn update_rect_slot(&mut self, id: NodeId) -> bool {
         self.stage_repaint(id, super::super::RepaintReason::STYLE_PAINT);
+        if self.platform_views.contains(&id) {
+            return false;
+        }
         let Some(node) = self.get(id) else {
             return false;
         };
@@ -62,24 +65,38 @@ impl Tree {
                 return false;
             }
             let slot = rect_slot(node, bounds);
+            let mut clip_patch = None;
             if previous.radius != slot.radius || previous.corners != slot.corners {
                 if node
-                    .paint
-                    .as_deref()
+                    .paint_props()
                     .is_some_and(|paint| paint.outline_width > 0.0)
                 {
                     return false;
                 }
-                if node.paint_flags.contains(PaintFlags::CLIP) {
+                if node.paint_flags().contains(PaintFlags::CLIP) {
+                    if self.subtree_has_platform_view(id)
+                        || self.retained_layers.tracked_layers.contains(&layer)
+                    {
+                        return false;
+                    }
                     let Some((clip, shape)) = self.clip_slot(id) else {
                         return false;
                     };
-                    if !self.queue_layer_patch(clip, shape) {
+                    if !self.can_patch_scene()
+                        || self.retained_layers.tracked_layers.contains(&clip)
+                    {
                         return false;
                     }
+                    clip_patch = Some((clip, shape));
                 }
             }
-            return self.queue_layer_patch(layer, crate::scene::LayerKind::Paint(slot));
+            if !self.queue_layer_patch(layer, crate::scene::LayerKind::Paint(slot)) {
+                return false;
+            }
+            if let Some((clip, shape)) = clip_patch {
+                self.queue_layer_value(clip, shape);
+            }
+            return true;
         }
         if node.fill().is_none() && !node.has_border() {
             return false;
@@ -93,6 +110,9 @@ impl Tree {
 
     pub(in crate::tree) fn update_clip_radius(&mut self, id: NodeId) -> bool {
         self.stage_repaint(id, super::super::RepaintReason::CLIP_OR_RADIUS);
+        if self.subtree_has_platform_view(id) {
+            return false;
+        }
         self.get(id).is_some_and(|node| {
             node.fill().is_none()
                 && !node.has_border()
@@ -100,8 +120,7 @@ impl Tree {
                 && node.shadow().is_none()
                 && node.box_shadows().is_empty()
                 && node
-                    .paint
-                    .as_ref()
+                    .paint_props()
                     .is_none_or(|paint| paint.outline_width <= 0.0)
         }) && self
             .clip_slot(id)
@@ -128,6 +147,9 @@ impl Tree {
 
     pub(in crate::tree) fn update_transform_slot(&mut self, id: NodeId) -> bool {
         self.stage_repaint(id, super::super::RepaintReason::TRANSFORM_OR_OPACITY);
+        if self.subtree_has_platform_view(id) {
+            return false;
+        }
         let Some(&(layer, [x, y, w, h])) = self.retained_layers.transforms.get(&id) else {
             return false;
         };
@@ -150,6 +172,9 @@ impl Tree {
 
     pub(in crate::tree) fn update_opacity_slot(&mut self, id: NodeId, alpha: u8) -> bool {
         self.stage_repaint(id, super::super::RepaintReason::TRANSFORM_OR_OPACITY);
+        if self.subtree_has_platform_view(id) {
+            return false;
+        }
         let Some(&layer) = self.retained_layers.opacity.get(&id) else {
             return false;
         };
@@ -168,11 +193,23 @@ impl Tree {
     }
 
     pub(in crate::tree) fn queue_picture_patch(&mut self, owner: NodeId) -> bool {
+        let Some(owner_rec) = self.retained_layers.owners.get(&owner).copied() else {
+            return false;
+        };
         if !self.can_patch_retained_values()
             || !self.scroll_bindings.is_empty()
             || (self.needs_layout()
                 && self.retained_layers.text_layout != TextLayout::AwaitingPicture)
-            || !self.retained_layers.owners.contains_key(&owner)
+            || self.subtree_has_platform_view(owner)
+            || self
+                .retained_layers
+                .tracked_layers
+                .contains(&owner_rec.layer)
+            || matches!(
+                owner_rec.commands,
+                OwnerCommands::Local { offset_layer, .. }
+                    if self.retained_layers.tracked_layers.contains(&offset_layer)
+            )
         {
             return false;
         }
@@ -195,7 +232,7 @@ impl Tree {
         x: f32,
         y: f32,
     ) -> bool {
-        if !self.can_patch_scene() {
+        if !self.can_patch_scene() || self.subtree_has_platform_view(cell) {
             return false;
         }
         let Some(OwnerCommands::Local {
@@ -209,6 +246,9 @@ impl Tree {
         else {
             return false;
         };
+        if self.retained_layers.tracked_layers.contains(&offset_layer) {
+            return false;
+        }
         self.queue_layer_value(
             offset_layer,
             crate::scene::LayerKind::Offset {
@@ -223,12 +263,16 @@ impl Tree {
         if !self.can_patch_retained_geometry()
             || self.pictures.contains_key(&id)
             || self.has_scroll_bindings_for(id)
+            || self.subtree_has_platform_view(id)
         {
             return false;
         }
         let Some(&layer) = self.retained_layers.scrolls.get(&id) else {
             return false;
         };
+        if self.retained_layers.tracked_layers.contains(&layer) {
+            return false;
+        }
         let Some(node) = self.get(id) else {
             return false;
         };
@@ -245,6 +289,14 @@ impl Tree {
                 .any(|rules| rules.values().any(|rule| rule.source.on_node(id)))
     }
 
+    pub(in crate::tree) fn subtree_has_platform_view(&self, id: NodeId) -> bool {
+        !self.platform_views.is_empty()
+            && self
+                .platform_views
+                .iter()
+                .any(|&pv| pv == id || self.contains(id, pv))
+    }
+
     fn can_patch_scene(&self) -> bool {
         self.can_patch_retained_geometry() && self.scroll_bindings.is_empty()
     }
@@ -256,10 +308,7 @@ impl Tree {
     }
 
     fn can_patch_retained_values(&self) -> bool {
-        !self.retained_layers.invalid
-            && self.motions.is_empty()
-            && self.layers.tracks.is_empty()
-            && self.platform_views.is_empty()
+        !self.retained_layers.invalid && !self.motions.tracks_stale()
     }
 
     fn queue_layer_patch(
@@ -267,7 +316,7 @@ impl Tree {
         layer: crate::scene::LayerId,
         value: crate::scene::LayerKind,
     ) -> bool {
-        if !self.can_patch_scene() {
+        if !self.can_patch_scene() || self.retained_layers.tracked_layers.contains(&layer) {
             return false;
         }
         self.queue_layer_value(layer, value);
@@ -406,6 +455,7 @@ pub(in crate::tree) struct RetainedLayers {
     pub(super) opacity: FxHashMap<NodeId, crate::scene::LayerId>,
     pub(super) clips: FxHashMap<NodeId, (crate::scene::LayerId, [f32; 4])>,
     pub(super) scrolls: FxHashMap<NodeId, crate::scene::LayerId>,
+    pub(in crate::tree) tracked_layers: FxHashSet<crate::scene::LayerId>,
     pending: FxHashMap<crate::scene::LayerId, crate::scene::LayerKind>,
     pub(super) delta: Option<crate::scene::SceneDelta>,
     pub(super) keys: Vec<LayerKey>,
@@ -457,6 +507,7 @@ impl RetainedLayers {
         self.opacity.clear();
         self.clips.clear();
         self.scrolls.clear();
+        self.tracked_layers.clear();
         self.owners.clear();
         self.delta = None;
     }
@@ -578,7 +629,7 @@ pub(super) fn clip_kind(
     }
 }
 
-fn slot_compatible(node: &Node) -> bool {
+fn slot_compatible(node: NodeRef<'_>) -> bool {
     let borders = node.borders();
     node.gradient().is_none()
         && node.shadow().is_none()
@@ -586,7 +637,7 @@ fn slot_compatible(node: &Node) -> bool {
         && (borders.is_empty() || borders.uniform().is_some())
 }
 
-pub(super) fn rect_slot(node: &Node, bounds: [f32; 4]) -> crate::scene::PaintSlot {
+pub(super) fn rect_slot(node: NodeRef<'_>, bounds: [f32; 4]) -> crate::scene::PaintSlot {
     let paint = rect_paint(node);
     let (stroke_width, stroke_color) = paint.borders.uniform().unwrap_or((0.0, [0; 4]));
     crate::scene::PaintSlot {
@@ -797,6 +848,250 @@ mod retained_tests {
         tree.record_layers()?;
         assert_ne!(tree.rect(title)?, title_bounds);
         assert!(tree.layer_record_visits() > 1);
+        tree.assert_full_scene_matches()
+    }
+
+    #[test]
+    fn unrelated_node_fast_patches_while_compositor_track_active() -> Result<(), crate::Error> {
+        use crate::motion::{AnimProp, Easing, Tween};
+
+        let mut tree = Tree::new(MonoShaper::new());
+        let root = tree.column(8.0)?;
+        let animated = tree.sized(60.0, 40.0)?;
+        tree.set_class_str(animated, "opacity-50")?;
+        let sibling = tree.sized(60.0, 40.0)?;
+        tree.set_class_str(sibling, "bg-red-500")?;
+        tree.add_child(root, animated)?;
+        tree.add_child(root, sibling)?;
+        tree.layout()?;
+        tree.animate(
+            animated,
+            AnimProp::Opacity,
+            Box::new(Tween {
+                from: 0.5,
+                to: 1.0,
+                duration_ms: 300.0,
+                easing: Easing::Linear,
+            }),
+        );
+        tree.record_layers()?;
+        tree.set_color(sibling, [10, 20, 30, 255])?;
+        tree.record_layers()?;
+        let before = tree.layer_tree();
+        assert!(!before.tracks.is_empty());
+
+        tree.set_color(sibling, [0, 0, 255, 255])?;
+        tree.record_layers()?;
+        let delta = tree.take_scene_delta().expect("sibling fast patch delta");
+        assert_eq!(delta.changes, SceneChanges::LayerValues);
+        assert_eq!(tree.layer_record_visits(), 0);
+        assert_eq!(delta.base_epoch, before.epoch);
+        tree.assert_full_scene_matches()
+    }
+
+    #[test]
+    fn tracked_layer_and_binding_target_fall_back_to_full_record() -> Result<(), crate::Error> {
+        use crate::motion::{AnimProp, Easing, Tween};
+        use crate::tree::compositor_motion::{ListCompositorLink, ListCompositorWindow};
+
+        let mut tree = Tree::new(MonoShaper::new());
+        let root = tree.column(8.0)?;
+        let animated = tree.sized(60.0, 40.0)?;
+        tree.set_class_str(animated, "opacity-50")?;
+        let scroll = tree.scroll_with(ScrollAxis::Vertical)?;
+        tree.set_size(scroll, 80.0, 40.0)?;
+        let content = tree.sized(80.0, 200.0)?;
+        let thumb = tree.sized(6.0, 20.0)?;
+        tree.add_child(root, animated)?;
+        tree.add_child(root, scroll)?;
+        tree.add_child(scroll, content)?;
+        tree.add_child(root, thumb)?;
+        tree.layout()?;
+        tree.set_scroll_offset(scroll, 0.0, 10.0)?;
+        tree.set_transform(thumb, 1.0, 0.0, 0.0, 1.0)?;
+
+        tree.list_compositor_windows.insert(
+            scroll,
+            Some(ListCompositorWindow {
+                bounds: [0.0, 160.0],
+                prefetch_edges: [None; 2],
+                horizontal_thumb: None,
+                vertical_thumb: Some(ListCompositorLink {
+                    node: thumb,
+                    factor: 0.25,
+                    offset: 0.0,
+                    maximum: Some(20.0),
+                }),
+                sticky: None,
+            }),
+        );
+        tree.animate(
+            animated,
+            AnimProp::Opacity,
+            Box::new(Tween {
+                from: 0.5,
+                to: 1.0,
+                duration_ms: 300.0,
+                easing: Easing::Linear,
+            }),
+        );
+        tree.animate(
+            scroll,
+            AnimProp::ScrollY,
+            Box::new(Tween {
+                from: 10.0,
+                to: 120.0,
+                duration_ms: 400.0,
+                easing: Easing::Linear,
+            }),
+        );
+        tree.record_layers()?;
+        let scene = tree.layer_tree();
+        assert_eq!(scene.tracks.len(), 2);
+        let binding_layer = scene
+            .tracks
+            .iter()
+            .find_map(|track| track.scroll_bindings.first().map(|b| b.layer))
+            .expect("list compositor thumb binding");
+        assert!(tree.retained_layers.tracked_layers.contains(&binding_layer));
+
+        // Mutating the node whose own layer is tracked must fall back to full rebuild.
+        tree.set_alpha(animated, 190)?;
+        tree.record_layers()?;
+        assert!(tree.layer_record_visits() > 0);
+        tree.assert_full_scene_matches()?;
+
+        // Mutating the scroll_bindings target node must also fall back to full rebuild.
+        tree.set_transform(thumb, 12.0, 0.0, 0.0, 1.0)?;
+        tree.record_layers()?;
+        assert!(tree.layer_record_visits() > 0);
+        tree.assert_full_scene_matches()
+    }
+
+    #[test]
+    fn platform_view_allows_unrelated_fast_patch_but_blocks_ancestor_clip_or_transform()
+    -> Result<(), crate::Error> {
+        let mut tree = Tree::new(MonoShaper::new());
+        let root = tree.column(8.0)?;
+        let container = tree.decorated([20, 40, 60, 255], 4.0)?;
+        tree.set_class_str(container, "overflow-hidden")?;
+        tree.set_size(container, 80.0, 40.0)?;
+        let view = tree.sized(60.0, 20.0)?;
+        let sibling = tree.sized(80.0, 40.0)?;
+        tree.set_class_str(sibling, "bg-red-500")?;
+        tree.add_child(root, container)?;
+        tree.add_child(container, view)?;
+        tree.add_child(root, sibling)?;
+        tree.set_platform_view(view, "native")?;
+        tree.layout()?;
+        tree.record_layers()?;
+        tree.set_color(sibling, [10, 20, 30, 255])?;
+        tree.record_layers()?;
+
+        // Unrelated sibling uses fast patch despite the PlatformView elsewhere in the tree.
+        tree.set_color(sibling, [0, 255, 0, 255])?;
+        tree.record_layers()?;
+        let delta = tree.take_scene_delta().expect("sibling fast patch delta");
+        assert_eq!(delta.changes, SceneChanges::LayerValues);
+        assert_eq!(tree.layer_record_visits(), 0);
+        tree.assert_full_scene_matches()?;
+
+        // Ancestor clip-radius change containing the PlatformView must fall back to full rebuild.
+        tree.set_radius(container, 12.0)?;
+        tree.record_layers()?;
+        assert!(tree.layer_record_visits() > 0);
+        tree.assert_full_scene_matches()?;
+
+        // Ancestor transform change containing the PlatformView must fall back to full rebuild.
+        tree.set_transform(container, 10.0, 0.0, 0.0, 1.0)?;
+        tree.record_layers()?;
+        assert!(tree.layer_record_visits() > 0);
+        tree.set_transform(container, 20.0, 0.0, 0.0, 1.0)?;
+        tree.record_layers()?;
+        assert!(tree.layer_record_visits() > 0);
+        tree.assert_full_scene_matches()
+    }
+
+    #[test]
+    fn removing_motion_mid_frame_invalidates_pending_patch_and_rebuilds_tracks()
+    -> Result<(), crate::Error> {
+        use crate::motion::{AnimProp, Easing, Tween};
+
+        let mut tree = Tree::new(MonoShaper::new());
+        let root = tree.column(8.0)?;
+        let scroll = tree.scroll_with(ScrollAxis::Vertical)?;
+        tree.set_size(scroll, 80.0, 40.0)?;
+        let content = tree.sized(80.0, 200.0)?;
+        let sibling = tree.sized(80.0, 40.0)?;
+        tree.set_class_str(sibling, "bg-blue-500")?;
+        tree.add_child(root, scroll)?;
+        tree.add_child(scroll, content)?;
+        tree.add_child(root, sibling)?;
+        tree.layout()?;
+        tree.record_layers()?;
+        tree.set_color(sibling, [10, 20, 30, 255])?;
+        tree.record_layers()?;
+        tree.animate(
+            scroll,
+            AnimProp::ScrollY,
+            Box::new(Tween {
+                from: 0.0,
+                to: 100.0,
+                duration_ms: 400.0,
+                easing: Easing::Linear,
+            }),
+        );
+        tree.record_layers()?;
+        assert!(!tree.layer_tree().tracks.is_empty());
+
+        // Queue a valid fast patch for sibling, then remove the scroll motion before recording.
+        tree.set_color(sibling, [255, 0, 0, 255])?;
+        assert!(!tree.retained_layers.pending.is_empty());
+        tree.clear_fling();
+        tree.record_layers()?;
+        assert!(tree.layer_record_visits() > 0);
+        assert!(tree.layer_tree().tracks.is_empty());
+        tree.assert_full_scene_matches()
+    }
+
+    #[test]
+    fn scroll_picture_cache_localized_around_platform_views() -> Result<(), crate::Error> {
+        let mut tree = Tree::new(MonoShaper::new());
+        tree.set_viewport(0.0, 0.0, 200.0, 100.0)?;
+        let root = tree.column(0.0)?;
+
+        let cached_scroll = tree.scroll_with(ScrollAxis::Vertical)?;
+        tree.set_size(cached_scroll, 80.0, 40.0)?;
+        let cached_content = tree.sized(80.0, 120.0)?;
+        tree.set_class_str(cached_content, "bg-blue-500")?;
+        tree.add_child(cached_scroll, cached_content)?;
+
+        let pv_scroll = tree.scroll_with(ScrollAxis::Vertical)?;
+        tree.set_size(pv_scroll, 80.0, 40.0)?;
+        let pv_content = tree.column(0.0)?;
+        let pv = tree.sized(80.0, 40.0)?;
+        let pv_child = tree.sized(80.0, 80.0)?;
+        tree.set_class_str(pv_child, "bg-red-500")?;
+        tree.add_child(pv_content, pv)?;
+        tree.add_child(pv_content, pv_child)?;
+        tree.add_child(pv_scroll, pv_content)?;
+        tree.set_platform_view(pv, "native")?;
+
+        tree.add_child(root, cached_scroll)?;
+        tree.add_child(root, pv_scroll)?;
+        tree.layout()?;
+        tree.record_layers()?;
+        assert!(tree.pictures.contains_key(&cached_scroll));
+        assert!(!tree.pictures.contains_key(&pv_scroll));
+
+        // Seed a stale picture entry to prove `fresh` alone does not bypass the platform-view check.
+        if let Some(picture) = tree.pictures.get(&cached_scroll).cloned() {
+            tree.pictures.insert(pv_scroll, picture);
+        }
+        tree.set_scroll_offset(cached_scroll, 0.0, 12.0)?;
+        tree.record_layers()?;
+        assert!(tree.pictures.contains_key(&cached_scroll));
+        assert!(!tree.pictures.contains_key(&pv_scroll));
         tree.assert_full_scene_matches()
     }
 }

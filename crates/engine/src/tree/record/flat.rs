@@ -18,8 +18,8 @@ impl Tree {
         let Some(node) = self.get(id) else {
             return 0;
         };
-        if node.paint_flags.contains(PaintFlags::CULL_PAINT)
-            || node.layout_flags.intersects(
+        if node.paint_flags().contains(PaintFlags::CULL_PAINT)
+            || node.layout_flags().intersects(
                 LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN | LayoutFlags::LIST_SPARE,
             )
             || node.alpha() == Some(0)
@@ -30,13 +30,13 @@ impl Tree {
         {
             return 1;
         }
-        let abs_x = at.parent.0 + node.x;
-        let abs_y = at.parent.1 + node.y;
+        let abs_x = at.parent.0 + node.x();
+        let abs_y = at.parent.1 + node.y();
         let x = abs_x - at.offset.0 - at.space.0;
         let y = abs_y - at.offset.1 - at.space.1;
         let paint = paint_kind(node);
         if !paint.transform
-            && outside(at.clip, x, y, node.w, node.h)
+            && outside(at.clip, x, y, node.w(), node.h())
             && pass::outline_bounds(node, x, y)
                 .is_none_or(|([ox, oy, ow, oh], _)| outside(at.clip, ox, oy, ow, oh))
         {
@@ -58,28 +58,28 @@ impl Tree {
         if at.descend {
             frame.push_content(commands);
         }
-        if node.content_w > 0.0
-            && node.content_h > 0.0
+        if node.content_w() > 0.0
+            && node.content_h() > 0.0
             && let Some(list) = node.canvas().cloned()
         {
             commands.push(Command::Canvas {
-                x: x + node.content_x,
-                y: y + node.content_y,
-                width: node.content_w,
-                height: node.content_h,
+                x: x + node.content_x(),
+                y: y + node.content_y(),
+                width: node.content_w(),
+                height: node.content_h(),
                 list,
             });
         }
-        if node.content_w > 0.0
-            && node.content_h > 0.0
+        if node.content_w() > 0.0
+            && node.content_h() > 0.0
             && let Some(effect) = self.shader_effects.get(&id)
         {
             commands.push(Command::ShaderEffect {
                 bounds: [
-                    x + node.content_x,
-                    y + node.content_y,
-                    node.content_w,
-                    node.content_h,
+                    x + node.content_x(),
+                    y + node.content_y(),
+                    node.content_w(),
+                    node.content_h(),
                 ],
                 shader: effect.shader,
                 uniforms: Arc::clone(&effect.uniforms),
@@ -98,7 +98,7 @@ impl Tree {
             at.offset
         };
         let child_clip = if paint.scroll || paint.clip {
-            intersect(at.clip, x, y, node.w, node.h)
+            intersect(at.clip, x, y, node.w(), node.h())
         } else if paint.transform {
             None
         } else {

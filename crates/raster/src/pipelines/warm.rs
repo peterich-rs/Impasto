@@ -131,10 +131,15 @@ impl Queue {
                         queue.changed.notify_all();
                     }
                     state.workers -= 1;
-                    if state.workers == 0 {
+                    let drained = state.workers == 0;
+                    if drained {
                         state.pending.clear();
                     }
                     queue.changed.notify_all();
+                    drop(state);
+                    if drained {
+                        gpu.flush_pipeline_cache();
+                    }
                 });
             if let Err(error) = worker {
                 tracing::debug!(%error, "pipeline prewarm unavailable");

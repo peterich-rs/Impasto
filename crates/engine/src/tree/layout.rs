@@ -10,7 +10,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use taffy::prelude::*;
 use taffy::style::{ExpandedDimension, ExpandedLengthPercentage, ExpandedLengthPercentageAuto};
 
-use super::node::{Kind, LayoutFlags, PaintFlags, Slot, SubtreeSpace};
+use super::node::{Kind, LayoutFlags, PaintFlags, SubtreeSpace, TopoFlags};
 use super::{Alignment, AxisSize, Edges, GridLine, Inset, Justify, NodeId, Rect, TrackSize, Tree};
 use crate::{
     Error,
@@ -52,8 +52,10 @@ impl Tree {
         self.invalidate_style_deps(changed);
         self.note_layout(LayoutCause::Viewport);
         if let Some(root) = self.root {
-            if let Some(taffy) = self.node(root)?.taffy {
-                self.taffy.dirty_root(taffy, "viewport");
+            if let Ok(idx) = self.nodes.idx(root)
+                && self.nodes.topo[idx.slot()].is_layout_active()
+            {
+                self.layout_arena.dirty_root(&self.nodes, idx, "viewport");
             }
             self.mark_layout_from(root);
             self.dirty_every_picture();
@@ -125,7 +127,7 @@ impl Tree {
 
     /// Layout counters since the previous take. The next frame starts at zero.
     pub fn take_layout_trace(&mut self) -> LayoutTrace {
-        let (cache_hits, cache_misses) = self.taffy.take_cache_counts();
+        let (cache_hits, cache_misses) = self.layout_arena.take_cache_counts();
         let trace = LayoutTrace {
             laywork_ms: self.layout_work_ms,
             passes: self.layout_entries,
@@ -200,14 +202,19 @@ impl Tree {
                 height: percent,
             },
         };
-        if self.node(cell)?.style.size != size {
-            let mut style = self.node(cell)?.style.as_ref().clone();
+        if self.node(cell)?.style().size != size {
+            let mut style = self.node(cell)?.style().as_ref().clone();
             style.size = size;
             self.write_style(cell, style)?;
         }
-        let node = self.node(cell)?;
-        let taffy = node.taffy.ok_or(Error::UnknownNode)?;
-        let origin = (node.x, node.y);
+        let cell_idx = self.nodes.idx(cell)?;
+        if !self.nodes.topo[cell_idx.slot()].is_layout_active() {
+            return Err(Error::UnknownNode);
+        }
+        let origin = (
+            self.nodes.geom[cell_idx.slot()].x,
+            self.nodes.geom[cell_idx.slot()].y,
+        );
         let available = match axis {
             super::list::ListAxis::Vertical => Size {
                 width: AvailableSpace::Definite(cross),
@@ -221,15 +228,17 @@ impl Tree {
         self.open_measure();
         let mut measured = Vec::new();
         let mut env = MeasureEnv {
-            slots: &self.slots,
+            topo: &self.nodes.topo,
+            contents: &self.nodes.contents,
             shaper: &mut *self.shaper,
             text_scale: self.text_scale,
             text_reused: &self.text_reused,
             text_shaped: &self.text_shaped,
             provisional: FxHashMap::default(),
         };
-        if self.taffy.compute_cell_layout(
-            taffy,
+        if self.layout_arena.compute_cell_layout(
+            &self.nodes,
+            cell_idx,
             available,
             |input, context, style, baseline, inline| {
                 leaf_output(input, style, |known, available| {
@@ -256,17 +265,20 @@ impl Tree {
                 self.mark_paint();
             }
         }
-        let node = self.node(cell)?;
-        Ok((node.w, node.h))
+        let geom = &self.nodes.geom[cell_idx.slot()];
+        Ok((geom.w, geom.h))
     }
 
     pub(super) fn set_cell_origin(&mut self, cell: NodeId, x: f32, y: f32) {
-        let Some(node) = self.node_mut(cell).ok() else {
+        let Ok(idx) = self.nodes.idx(cell) else {
             return;
         };
-        if (node.x, node.y) != (x, y) {
-            (node.x, node.y) = (x, y);
-            let parent = node.parent;
+        let geom = &mut self.nodes.geom[idx.slot()];
+        if (geom.x, geom.y) != (x, y) {
+            (geom.x, geom.y) = (x, y);
+            let parent = self.nodes.topo[idx.slot()]
+                .parent
+                .map(|p| self.nodes.id_of(p));
             self.layout_geometry_epoch = self.layout_geometry_epoch.wrapping_add(1);
             self.semantics_geometry_changed(Some(cell));
             if parent.is_some_and(|id| self.has_nonzero_child_z_index(id))
@@ -283,11 +295,16 @@ impl Tree {
     }
 
     pub(super) fn set_cell_spare(&mut self, cell: NodeId, spare: bool) {
-        let Some(node) = self.node_mut(cell).ok() else {
+        let Ok(mut node) = self.node_mut(cell) else {
             return;
         };
-        if node.layout_flags.contains(LayoutFlags::LIST_SPARE) != spare {
-            node.layout_flags.set(LayoutFlags::LIST_SPARE, spare);
+        if node
+            .as_ref()
+            .layout_flags()
+            .contains(LayoutFlags::LIST_SPARE)
+            != spare
+        {
+            node.layout_flags_mut().set(LayoutFlags::LIST_SPARE, spare);
             if spare {
                 self.conceal_list_cell_interactions(cell);
             }
@@ -302,28 +319,29 @@ impl Tree {
     }
 
     pub(super) fn has_dirty_cells(&self) -> bool {
-        self.taffy.has_dirty_roots()
+        self.layout_arena.has_dirty_roots()
     }
 
     pub(super) fn is_cell_dirty(&self, cell: NodeId) -> bool {
-        self.get(cell)
-            .and_then(|node| node.taffy)
-            .is_some_and(|id| self.taffy.is_cell_dirty(id))
+        self.nodes
+            .opt_idx(cell)
+            .filter(|idx| self.nodes.topo[idx.slot()].is_layout_active())
+            .is_some_and(|idx| self.layout_arena.is_cell_dirty(idx))
     }
 
     pub(super) fn is_cell_ready(&self, cell: NodeId) -> bool {
         self.get(cell).is_some_and(|node| {
-            !node.layout_flags.contains(LayoutFlags::LIST_SPARE) && !self.is_cell_dirty(cell)
+            !node.layout_flags().contains(LayoutFlags::LIST_SPARE) && !self.is_cell_dirty(cell)
         })
     }
 
     pub(super) fn list_cell_ancestor(&self, mut id: NodeId) -> Option<NodeId> {
         loop {
             let node = self.get(id)?;
-            if node.layout_flags.contains(LayoutFlags::LIST_CELL) {
+            if node.layout_flags().contains(LayoutFlags::LIST_CELL) {
                 return Some(id);
             }
-            id = node.parent?;
+            id = node.parent()?;
         }
     }
 
@@ -337,7 +355,11 @@ impl Tree {
             pass, cause = self.pending_layout_cause.name())
         .entered();
         let root = self.root.ok_or(Error::NoRoot)?;
-        let root_taffy = self.node(root)?.taffy.ok_or(Error::NoRoot)?;
+        let root_idx = self
+            .nodes
+            .opt_idx(root)
+            .filter(|idx| self.nodes.topo[idx.slot()].is_layout_active())
+            .ok_or(Error::NoRoot)?;
         let available = match self.viewport {
             Some((width, height)) => Size {
                 width: AvailableSpace::Definite(width),
@@ -353,12 +375,13 @@ impl Tree {
                 tracing::trace_span!(target: "impasto::layout", "check_changed_text").entered();
             self.check_changed_text()?;
         }
-        self.taffy.begin_layout();
+        self.layout_arena.begin_layout();
         let taffy_started = Instant::now();
         let (root_trigger, local) = {
             let _span = tracing::debug_span!(target: "impasto::layout", "taffy_compute").entered();
             let mut env = MeasureEnv {
-                slots: &self.slots,
+                topo: &self.nodes.topo,
+                contents: &self.nodes.contents,
                 shaper: &mut *self.shaper,
                 text_scale: self.text_scale,
                 text_reused: &self.text_reused,
@@ -382,10 +405,16 @@ impl Tree {
                     )
                 })
             };
-            let (root_trigger, local) = self.taffy.relayout(!self.laid_out, &mut measure);
+            let (root_trigger, local) =
+                self.layout_arena
+                    .relayout(&self.nodes, !self.laid_out, &mut measure);
             if root_trigger.is_some() {
-                self.taffy
-                    .compute_layout_with_measure(root_taffy, available, &mut measure);
+                self.layout_arena.compute_layout_with_measure(
+                    &self.nodes,
+                    root_idx,
+                    available,
+                    &mut measure,
+                );
             }
             (root_trigger, local)
         };
@@ -435,29 +464,47 @@ impl Tree {
         self.write_shared_style(id, Rc::new(style))
     }
 
-    pub(super) fn write_shared_style(&mut self, id: NodeId, style: Rc<Style>) -> Result<(), Error> {
-        let node = self.node(id)?;
-        let changed = !Rc::ptr_eq(&node.style, &style) && node.style != style;
-        if changed {
-            let taffy_id = node.taffy;
-            let kind = node.kind;
-            let is_root = self.root == Some(id);
+    pub(super) fn write_shared_style(
+        &mut self,
+        id: NodeId,
+        mut style: Rc<Style>,
+    ) -> Result<(), Error> {
+        let idx = self.nodes.idx(id)?;
+        let topo = self.nodes.topo[idx.slot()];
+        if let Some(parent_idx) = topo.parent {
+            let parent_topo = self.nodes.topo[parent_idx.slot()];
+            if super::store::pins_children(parent_topo.kind())
+                && !topo.layout_flags.contains(LayoutFlags::LIST_CELL)
+                && (style.grid_row != line(1) || style.grid_column != line(1))
             {
-                let node = self.node_mut(id)?;
-                node.style = Rc::clone(&style);
-                let points = is_length(style.size.width) && is_length(style.size.height);
-                node.layout_flags.set(
-                    LayoutFlags::RELAYOUT_BOUNDARY,
-                    node.layout_flags.contains(LayoutFlags::LIST_CELL)
-                        || kind == Kind::Scroll
-                        || is_root
-                        || points,
-                );
+                let mut pinned = (*style).clone();
+                pinned.grid_row = line(1);
+                pinned.grid_column = line(1);
+                style = Rc::new(pinned);
             }
-            if let Some(taffy_id) = taffy_id {
-                self.taffy.set_style(taffy_id, Rc::clone(&style))?;
+        }
+        let changed = !Rc::ptr_eq(&self.nodes.styles[idx.slot()], &style)
+            && self.nodes.styles[idx.slot()] != style;
+        if changed {
+            let kind = topo.kind();
+            let is_root = self.root == Some(id);
+            let rp = super::layout_arena::reads_parent(&style);
+            self.nodes.topo[idx.slot()].set_flag(TopoFlags::READS_PARENT_W, rp.width);
+            self.nodes.topo[idx.slot()].set_flag(TopoFlags::READS_PARENT_H, rp.height);
+            self.nodes.styles[idx.slot()] = Rc::clone(&style);
+            let points = is_length(style.size.width) && is_length(style.size.height);
+            let slot_topo = &mut self.nodes.topo[idx.slot()];
+            slot_topo.layout_flags.set(
+                LayoutFlags::RELAYOUT_BOUNDARY,
+                slot_topo.layout_flags.contains(LayoutFlags::LIST_CELL)
+                    || kind == Kind::Scroll
+                    || is_root
+                    || points,
+            );
+            if slot_topo.is_layout_active() {
+                self.layout_arena.on_style_changed(&self.nodes, idx, &style);
                 if is_root {
-                    self.taffy.dirty_root(taffy_id, "style");
+                    self.layout_arena.dirty_root(&self.nodes, idx, "style");
                 }
             }
         }
@@ -480,8 +527,9 @@ impl Tree {
     pub(super) fn touch_measure(&mut self, id: NodeId) -> Result<(), Error> {
         self.note_layout(LayoutCause::Text);
         self.note_text(id);
-        if let Some(taffy_id) = self.node(id)?.taffy {
-            self.taffy.mark_dirty(taffy_id)?;
+        let idx = self.nodes.idx(id)?;
+        if self.nodes.topo[idx.slot()].is_layout_active() {
+            self.layout_arena.invalidate_node(&self.nodes, idx, "text");
         }
         self.mark_layout_from(id);
         Ok(())
@@ -491,8 +539,7 @@ impl Tree {
         (self.taffy_ms, self.sync_ms)
     }
 
-    #[cfg(feature = "js")]
-    pub(crate) fn layout_work_ms(&self) -> f64 {
+    pub fn layout_work_ms(&self) -> f64 {
         self.layout_work_ms
     }
 
@@ -506,41 +553,43 @@ impl Tree {
         origin: Option<(f32, f32)>,
     ) -> Result<(), Error> {
         self.write_box_at(id, origin)?;
-        let node = self.node(id)?;
-        let taffy = node.taffy.ok_or(Error::UnknownNode)?;
-        if node.kind == Kind::Text {
-            self.taffy.set_child_placement_pending(taffy, false);
+        let idx = self.nodes.idx(id)?;
+        let topo = self.nodes.topo[idx.slot()];
+        if !topo.is_layout_active() {
+            return Err(Error::UnknownNode);
+        }
+        if topo.kind() == Kind::Text {
+            self.layout_arena.set_child_placement_pending(idx, false);
             return self.place_inline_children(id);
         }
         // A moved box can keep all of its descendants' scene-local geometry.
         // Rounding, hoisted positioning and inline measurement report descendant changes.
         let dirty = LayoutFlags::LAYOUT_DIRTY | LayoutFlags::BOUNDARY_DIRTY;
-        if !node.layout_flags.intersects(dirty) && !self.taffy.children_need_placement(taffy) {
+        if !topo.layout_flags.intersects(dirty) && !self.layout_arena.children_need_placement(idx) {
             return Ok(());
         }
-        let mut child = node.first_child;
-        while let Some(current) = child {
-            let node = self.node(current)?;
-            child = node.next;
-            if !node.layout_flags.contains(LayoutFlags::LIST_CELL)
-                && (node.layout_flags.intersects(dirty)
-                    || node
-                        .taffy
-                        .is_some_and(|taffy| self.taffy.subtree_changed(taffy)))
+        let mut child = topo.first_child;
+        while let Some(c_idx) = child {
+            let c_topo = self.nodes.topo[c_idx.slot()];
+            child = c_topo.next;
+            if !c_topo.layout_flags.contains(LayoutFlags::LIST_CELL)
+                && (c_topo.layout_flags.intersects(dirty)
+                    || (c_topo.is_layout_active() && self.layout_arena.subtree_changed(c_idx)))
             {
-                self.place_boundary(current)?;
+                let c_id = self.nodes.id_of(c_idx);
+                self.place_boundary(c_id)?;
             }
         }
-        self.taffy.set_child_placement_pending(taffy, false);
+        self.layout_arena.set_child_placement_pending(idx, false);
         self.clear_layout_flags(id);
         Ok(())
     }
 
     fn place_inline_children(&mut self, id: NodeId) -> Result<(), Error> {
-        if self.node(id)?.first_child.is_some() {
+        if self.node(id)?.first_child().is_some() {
             self.sync_metrics_one(id);
             let node = self.node(id)?;
-            let content = (node.content_x, node.content_y);
+            let content = (node.content_x(), node.content_y());
             let placements = node
                 .text()
                 .and_then(|text| text.metrics.as_ref())
@@ -548,16 +597,19 @@ impl Tree {
                     || Arc::from([]),
                     |metrics| Arc::clone(&metrics.inline_placements),
                 );
-            let mut child = node.first_child;
+            let mut child = node.first_child();
             while let Some(current) = child {
                 let placed = placements
                     .iter()
                     .find(|placement| placement.id == current.to_raw() && !placement.hidden);
-                let node = self.node_mut(current)?;
-                let hidden = node.layout_flags.contains(LayoutFlags::INLINE_HIDDEN);
-                node.layout_flags
+                let mut node = self.node_mut(current)?;
+                let hidden = node
+                    .as_ref()
+                    .layout_flags()
+                    .contains(LayoutFlags::INLINE_HIDDEN);
+                node.layout_flags_mut()
                     .set(LayoutFlags::INLINE_HIDDEN, placed.is_none());
-                child = node.next;
+                child = node.as_ref().next();
                 if hidden != placed.is_none() {
                     self.invalidate_subtree_layers(current);
                     self.mark_semantics_chain(current);
@@ -578,24 +630,26 @@ impl Tree {
         Ok(())
     }
 
-    #[cfg(feature = "js")]
-    pub(crate) fn layout_geometry_epoch(&self) -> u64 {
+    pub fn layout_geometry_epoch(&self) -> u64 {
         self.layout_geometry_epoch
     }
 
-    #[cfg(feature = "js")]
-    pub(crate) fn has_layout(&self) -> bool {
+    pub fn has_layout(&self) -> bool {
         self.laid_out
     }
 
     fn write_box_at(&mut self, id: NodeId, origin: Option<(f32, f32)>) -> Result<(), Error> {
-        let scene_node = self.node(id)?;
-        let taffy_id = scene_node.taffy.ok_or(Error::UnknownNode)?;
+        let idx = self.nodes.idx(id)?;
+        let topo = self.nodes.topo[idx.slot()];
+        if !topo.is_layout_active() {
+            return Err(Error::UnknownNode);
+        }
         let origin = if origin.is_none()
-            && let Some(parent) = scene_node.parent
-            && let Some(owner) = self.taffy.hoisted_owner(taffy_id)
+            && let Some(parent_idx) = topo.parent
+            && let Some(owner) = self.layout_arena.hoisted_owner(&self.nodes, idx)
         {
-            let location = self.taffy.layout(taffy_id)?.location;
+            let location = self.layout_arena.layout(idx)?.location;
+            let parent = self.nodes.id_of(parent_idx);
             let (px, py) = self.layout_point(parent)?;
             let (ox, oy) = self.layout_point(owner)?;
             Some((location.x + ox - px, location.y + oy - py))
@@ -603,7 +657,7 @@ impl Tree {
             origin
         };
         let (x, y, w, h, content_x, content_y, content_w, content_h) = {
-            let layout = self.taffy.layout(taffy_id)?;
+            let layout = self.layout_arena.layout(idx)?;
             let (content_x, content_y, content_w, content_h) = super::geometry::content_box(layout);
             let (x, y) = origin.unwrap_or((layout.location.x, layout.location.y));
             (
@@ -617,49 +671,51 @@ impl Tree {
                 content_h,
             )
         };
-        let (w, h, content_w, content_h) =
-            if scene_node.layout_flags.contains(LayoutFlags::LIST_CONTENT) {
-                (
-                    scene_node.w,
-                    scene_node.h,
-                    scene_node.content_w,
-                    scene_node.content_h,
-                )
-            } else {
-                (w, h, content_w, content_h)
-            };
+        let prev_geom = self.nodes.geom[idx.slot()];
+        let (w, h, content_w, content_h) = if topo.layout_flags.contains(LayoutFlags::LIST_CONTENT)
+        {
+            (
+                prev_geom.w,
+                prev_geom.h,
+                prev_geom.content_w,
+                prev_geom.content_h,
+            )
+        } else {
+            (w, h, content_w, content_h)
+        };
         // Relative descendants keep their scene-local coordinates when their
         // parent moves. Hoisted boxes still go through the origin calculation.
-        if (scene_node.x, scene_node.y, scene_node.w, scene_node.h) == (x, y, w, h)
+        if (prev_geom.x, prev_geom.y, prev_geom.w, prev_geom.h) == (x, y, w, h)
             && (
-                scene_node.content_x,
-                scene_node.content_y,
-                scene_node.content_w,
-                scene_node.content_h,
+                prev_geom.content_x,
+                prev_geom.content_y,
+                prev_geom.content_w,
+                prev_geom.content_h,
             ) == (content_x, content_y, content_w, content_h)
         {
             return Ok(());
         }
-        let node = self.node_mut(id)?;
-        let resized_page = node
+        let resized_page = self
+            .node(id)?
             .scroll_geom()
             .filter(|s| {
-                node.w != w
+                prev_geom.w != w
                     && matches!(
                         s.phase,
                         crate::motion::ScrollPhase::Idle | crate::motion::ScrollPhase::Settling
                     )
             })
             .and_then(|s| s.page_anchor);
-        let parent = node.parent;
-        node.x = x;
-        node.y = y;
-        node.w = w;
-        node.h = h;
-        node.content_x = content_x;
-        node.content_y = content_y;
-        node.content_w = content_w;
-        node.content_h = content_h;
+        let parent = topo.parent.map(|p| self.nodes.id_of(p));
+        let geom = &mut self.nodes.geom[idx.slot()];
+        geom.x = x;
+        geom.y = y;
+        geom.w = w;
+        geom.h = h;
+        geom.content_x = content_x;
+        geom.content_y = content_y;
+        geom.content_w = content_w;
+        geom.content_h = content_h;
         if let Some(page) = resized_page {
             self.constraints.resized_pages.insert(id, page);
         }
@@ -698,14 +754,6 @@ pub(super) fn nearest_offset(current: f32, start: f32, end: f32, view: f32) -> f
 
 fn is_length(size: Dimension) -> bool {
     matches!(size.expand(), ExpandedDimension::Length(_))
-}
-
-pub(super) fn live_node(slots: &[Slot], id: NodeId) -> Result<&super::node::Node, Error> {
-    let slot = slots.get(id.slot()).ok_or(Error::UnknownNode)?;
-    if slot.generation != id.generation {
-        return Err(Error::UnknownNode);
-    }
-    slot.node.as_ref().ok_or(Error::UnknownNode)
 }
 
 /// 0 hides the subtree, 1 is an opacity layer, 2 draws into the parent run.

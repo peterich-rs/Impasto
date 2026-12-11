@@ -17,7 +17,9 @@ impasto-bundled-plugins = { path = "../bundled", optional = true }
 anyhow = "1"
 dispatch2 = "0.3.1"
 serde_json = "1"
-engine = { workspace = true, features = ["js"] }
+engine = { workspace = true }
+javascript = { workspace = true, features = ["runtime"] }
+runtime-js = { workspace = true }
 raster = { workspace = true }
 embedder = { workspace = true }
 impasto = { workspace = true }

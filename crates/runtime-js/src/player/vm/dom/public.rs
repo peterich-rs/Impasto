@@ -1,0 +1,589 @@
+//! Public native application APIs and the host component fallbacks.
+
+use super::js::{self, FromJs, Rest};
+use super::kernel::bound_fn;
+use super::*;
+use crate::player::bridge;
+use style::{AdaptiveColor, tokens::Token};
+
+pub(in crate::player::vm) fn populate_public<'js>(
+    ctx: &Ctx<'js>,
+    api: &Object<'js>,
+) -> js::Result<()> {
+    let host = host_from_ctx(ctx)?;
+    let path = host.dom.path_constructor.borrow().clone();
+    if let Some(path) = path {
+        api.set("Path2D", path.restore(ctx)?)?;
+    } else {
+        canvas::install_exports(ctx, api)?;
+        api.remove("bindCanvas")?;
+        let path: Value = api.get("Path2D")?;
+        *host.dom.path_constructor.borrow_mut() = Some(GcRoot::new(ctx, path)?);
+    }
+    for &name in impasto_api::IMPASTO_EXPORTS {
+        if api.contains_key(name)? {
+            continue;
+        }
+        if name == "debug" {
+            api.set(name, debug(ctx)?)?;
+            continue;
+        }
+        if name == "mount" {
+            let func = Function::new(ctx.clone(), |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+                let host = host_from_ctx(&ctx)?;
+                host.with_current(&ctx, || {
+                    let app = value(&ctx, &args.0, 0);
+                    if !app.is_function() {
+                        return Err(type_error(&ctx, "mount requires a function"));
+                    }
+                    mount_value(&host, &ctx, &app)
+                })
+            })?;
+            func.set_name("mount")?;
+            api.set(name, func)?;
+            continue;
+        }
+        if let Some(&(_, tag)) = PRIMITIVES.iter().find(|&&(primitive, _)| primitive == name) {
+            let func = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+                let host = host_from_ctx(&ctx)?;
+                host.with_current(&ctx, || {
+                    let node = create_element(&host, &ctx, tag)?;
+                    let props = value(&ctx, &args.0, 0);
+                    if props.is_object() {
+                        let _spread = spread::create(
+                            &host,
+                            &ctx,
+                            [
+                                node.clone(),
+                                props.clone(),
+                                Value::new_bool(ctx.clone(), true),
+                                Value::new_undefined(ctx.clone()),
+                            ],
+                        )?;
+                        let children_atom = host.dom.fixed_atom(&ctx, "children")?;
+                        if kernel::has_atom(&ctx, &props, &children_atom)? {
+                            let read = spread::read_children_fn(&host, &ctx, &props)?;
+                            insert(
+                                &host,
+                                &ctx,
+                                node.clone(),
+                                read.into_value(),
+                                Value::new_undefined(ctx.clone()),
+                            )?;
+                        }
+                    }
+                    Ok::<Value<'_>, js::Error>(node)
+                })
+            })?;
+            func.set_name(name)?;
+            api.set(name, func)?;
+            continue;
+        }
+        let direct = match name {
+            "List" => Some({
+                let f = Function::new(ctx.clone(), |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+                    let host = host_from_ctx(&ctx)?;
+                    host.with_current(&ctx, || list(&host, &ctx, value(&ctx, &args.0, 0)))
+                })?;
+                f.set_name("List")?;
+                f
+            }),
+            "focused" => Some({
+                let f = Function::new(ctx.clone(), |ctx: Ctx<'js>| {
+                    let host = host_from_ctx(&ctx)?;
+                    host.with_current(&ctx, || {
+                        host.commit_pending()
+                            .map_err(|e| type_error(&ctx, &e.to_string()))?;
+                        let focused = host.inner().tree.borrow().focused();
+                        match focused {
+                            Some(id) => lookup(&host, &ctx, id),
+                            None => Ok(Value::new_null(ctx.clone())),
+                        }
+                    })
+                })?;
+                f.set_name("focused")?;
+                f
+            }),
+            "dismissKeyboard" => Some({
+                let f = Function::new(ctx.clone(), |ctx: Ctx<'js>| {
+                    let host = host_from_ctx(&ctx)?;
+                    host.with_current(&ctx, || {
+                        bridge::hide_ime(host.inner());
+                        Ok::<Value<'_>, js::Error>(Value::new_undefined(ctx.clone()))
+                    })
+                })?;
+                f.set_name("dismissKeyboard")?;
+                f
+            }),
+            "split" => Some({
+                let f = Function::new(ctx.clone(), |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+                    let host = host_from_ctx(&ctx)?;
+                    host.with_current(&ctx, || {
+                        let source = value(&ctx, &args.0, 0);
+                        if !source.is_object() {
+                            return Err(type_error(&ctx, "split expects a props object"));
+                        }
+                        let groups = Array::new(ctx.clone())?;
+                        for (index, group) in args.0.iter().skip(1).enumerate() {
+                            groups.set(index, group.clone())?;
+                        }
+                        let read = cached_function(&ctx, &host.dom.split, SPLIT_FACTORY)?;
+                        read.call::<_, Value<'js>>((source, groups))
+                    })
+                })?;
+                f.set_name("split")?;
+                f
+            }),
+            _ => None,
+        };
+        if let Some(function) = direct {
+            api.set(name, function)?;
+            continue;
+        }
+        let function = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let host = host_from_ctx(&ctx)?;
+            host.with_current(&ctx, || {
+                if !matches!(
+                    name,
+                    "colorScheme" | "windowMetrics" | "platformSettings" | "token"
+                ) {
+                    canvas::check_side_effect(&host, &ctx)?;
+                }
+                call(&host, &ctx, name, &args.0)
+            })
+        })?;
+        function.set_name(name)?;
+        api.set(name, function)?;
+    }
+    Ok(())
+}
+
+const PRIMITIVES: &[(&str, Tag)] = &[
+    ("View", Tag::View),
+    ("Stack", Tag::Stack),
+    ("Text", Tag::Text),
+    ("Scroll", Tag::Scroll),
+    ("Image", Tag::Image),
+    ("Overlay", Tag::Overlay),
+    ("Input", Tag::Input),
+    ("Canvas", Tag::Canvas),
+    ("ShaderEffect", Tag::ShaderEffect),
+    ("PlatformView", Tag::PlatformView),
+];
+
+const SPLIT_FACTORY: &str = r#"(source, groups) => {
+              const result = groups.map(() => ({}));
+              result.push({});
+              const used = new Set();
+              for (const [index, keys] of groups.entries()) {
+                for (const key of keys) {
+                  Object.defineProperty(result[index], key, { enumerable: true, get: () => source[key] });
+                  used.add(key);
+                }
+              }
+              for (const key of Reflect.ownKeys(source)) {
+                if (!used.has(key)) Object.defineProperty(result.at(-1), key, {
+                  enumerable: Object.prototype.propertyIsEnumerable.call(source, key), get: () => source[key],
+                });
+              }
+              return result;
+            }"#;
+
+fn call<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    name: &'static str,
+    args: &[Value<'js>],
+) -> js::Result<Value<'js>> {
+    let arg = |i| value(ctx, args, i);
+    let undefined = || Value::new_undefined(ctx.clone());
+    match name {
+        "setTheme" => {
+            let theme = Object::from_js(ctx, arg(0))?;
+            let mut tokens = style::theme_vars::tokens_of(None)
+                .map_err(|error| type_error(ctx, &error.to_string()))?;
+            for token in theme.props::<String, Value>() {
+                let (key, value) = token?;
+                if value.is_number() {
+                    tokens.set_number(&key, f32::from_js(ctx, value)?);
+                } else if let Some(value) = value.as_string() {
+                    let value = value.to_string()?;
+                    if let Some(color) = style::css::parse_color(&value) {
+                        let color = color_hsla(color);
+                        tokens.set_color(&key, AdaptiveColor::new(color, color));
+                    } else {
+                        tokens.set_font(&key, value);
+                    }
+                } else if let Some(pair) = value.as_object() {
+                    let color = |key| -> js::Result<style::Hsla> {
+                        let value: String = pair.get(key)?;
+                        style::css::parse_color(&value)
+                            .map(color_hsla)
+                            .ok_or_else(|| type_error(ctx, "invalid theme color"))
+                    };
+                    tokens.set_color(&key, AdaptiveColor::new(color("light")?, color("dark")?));
+                }
+            }
+            host.enqueue(Op::SetTheme {
+                tokens: Arc::new(tokens.clone()),
+            });
+            *host.dom.tokens.borrow_mut() = tokens;
+            host.refresh_native_signals(ctx)?;
+            Ok(undefined())
+        }
+        "setColorScheme" => {
+            let dark = match string(ctx, args, 0)?.as_str() {
+                "dark" => true,
+                "light" => false,
+                _ => return Err(type_error(ctx, "expected light or dark")),
+            };
+            host.dom.dark.set(Some(dark));
+            host.enqueue(Op::SetDark { dark });
+            host.refresh_native_signals(ctx)?;
+            Ok(undefined())
+        }
+        "windowMetrics" | "platformSettings" | "colorScheme" => {
+            Function::from_value(signal(host, ctx, name.to_owned())?)?.call(())
+        }
+        "token" => signal(host, ctx, format!("token:{}", string(ctx, args, 0)?)),
+        "onFrame" | "onLayout" | "onBackGesture" => {
+            subscribe(host, ctx, name, Function::from_value(arg(0))?)
+        }
+        "onBack" | "bindKeymap" => {
+            let native_args = if name == "bindKeymap" {
+                vec![node::number(ctx, id(host, ctx, &arg(0))?), arg(1), arg(2)]
+            } else {
+                args.to_vec()
+            };
+            let token = dispatch(host, ctx, name, &native_args)?;
+            let off = if name == "onBack" {
+                "offBack"
+            } else {
+                "unbindKeymap"
+            };
+            let dispose = bound_fn(ctx, &[token], move |ctx, _this, _args, data| {
+                let host = host_from_ctx(ctx)?;
+                let token = data.first().cloned().ok_or(js::Error::Unknown)?;
+                dispatch(&host, ctx, off, &[token])
+            })?;
+            if reactive::owner_handle(ctx)?.is_some() {
+                reactive::on_cleanup(ctx, &dispose)?;
+            }
+            Ok(dispose.into_value())
+        }
+        "createScrollController" => drivers::scroll(host, ctx),
+        "requestFrame" | "setBackEnabled" | "pointerPosition" | "compositionCapabilities" => {
+            dispatch(host, ctx, name, args)
+        }
+        "animate" => {
+            let mut args = args.to_vec();
+            let node = id(host, ctx, &arg(0))?;
+            args[0] = node::number(ctx, node);
+            dispatch(host, ctx, name, &args)
+        }
+        "stopAnimation" => {
+            let raw = bindings::handle(ctx, args, 0)?;
+            host.enqueue(Op::StopAnimation(engine::scene::CompositorTrackId(raw)));
+            Ok(undefined())
+        }
+        "registerShaderProgram" => {
+            let label = string(ctx, args, 0)?;
+            let shader = dispatch(host, ctx, name, &[arg(1), arg(2)])?;
+            host.dom
+                .shaders
+                .borrow_mut()
+                .insert(label, GcRoot::new(ctx, shader.clone())?);
+            Ok(shader)
+        }
+        "registerTopLayer" => {
+            let host_root = host
+                .dom
+                .overlay
+                .borrow()
+                .clone()
+                .ok_or_else(|| type_error(ctx, "mount the UI before registering a top layer"))?
+                .restore(ctx)?;
+            if arg(0).is_function() {
+                let dispose = mount_range(
+                    host,
+                    ctx,
+                    &host_root,
+                    &Value::new_undefined(ctx.clone()),
+                    &arg(0),
+                )?;
+                if reactive::owner_handle(ctx)?.is_some() {
+                    reactive::on_cleanup_value(ctx, &dispose)?;
+                }
+                Ok(dispose)
+            } else {
+                let id = id(host, ctx, &arg(0))?;
+                let node = lookup(host, ctx, id)?;
+                reconcile(host, ctx, &host_root, &[], &[node], None)?;
+                let dispose = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+                    let host = host_from_ctx(&ctx)?;
+                    detach_overlay(&host, &ctx, id)
+                })?;
+                if reactive::owner_handle(ctx)?.is_some() {
+                    reactive::on_cleanup(ctx, &dispose)?;
+                }
+                Ok(dispose.into_value())
+            }
+        }
+        "prefetchImage" | "clearImageCache" => {
+            let (promise, resolve, reject) = ctx.promise()?;
+            let callback = bound_fn(
+                ctx,
+                &[resolve.into_value(), reject.into_value()],
+                |ctx, _this, args, data| {
+                    if value(ctx, args, 0).as_bool() == Some(false) {
+                        let error = Object::new(ctx.clone())?;
+                        error.set("code", value(ctx, args, 1))?;
+                        error.set("message", value(ctx, args, 2))?;
+                        Function::from_value(data[1].clone())?.call((error,))
+                    } else {
+                        Function::from_value(data[0].clone())?.call(())
+                    }
+                },
+            )?;
+            let mut args = vec![if name == "clearImageCache" && arg(0).is_undefined() {
+                "all".into_js(ctx)?
+            } else {
+                arg(0)
+            }];
+            if name == "prefetchImage" {
+                args.push(
+                    host.runtime
+                        .allocate_timer_id()
+                        .ok_or_else(|| type_error(ctx, "prefetch IDs exhausted"))?
+                        .into_js(ctx)?,
+                );
+            }
+            args.push(callback.into_value());
+            dispatch(host, ctx, name, &args)?;
+            Ok(promise.into_value())
+        }
+        _ => Err(type_error(ctx, "unknown public export")),
+    }
+}
+
+fn subscribe<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    name: &'static str,
+    callback: Function<'js>,
+) -> js::Result<Value<'js>> {
+    let token = host
+        .runtime
+        .allocate_timer_id()
+        .ok_or_else(|| type_error(ctx, "subscription IDs exhausted"))?;
+    if !host.dom.subscribers.borrow().contains_key(name) {
+        let dispatcher =
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+                let host = host_from_ctx(&ctx)?;
+                let listeners = host
+                    .dom
+                    .subscribers
+                    .borrow()
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut result = Value::new_undefined(ctx.clone());
+                for (_, listener) in listeners {
+                    let args = if name == "onFrame" {
+                        args.0.get(1).cloned().into_iter().collect()
+                    } else {
+                        args.0.clone()
+                    };
+                    result = host.call(&ctx, &listener, args)?;
+                }
+                Ok::<_, js::Error>(result)
+            })?;
+        dispatch(host, ctx, name, &[dispatcher.into_value()])?;
+    }
+    host.dom
+        .subscribers
+        .borrow_mut()
+        .entry(name)
+        .or_default()
+        .push((token, GcRoot::new(ctx, callback.into_value())?));
+    let dispose = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+        let host = host_from_ctx(&ctx)?;
+        let mut subscribers = host.dom.subscribers.borrow_mut();
+        if let Some(items) = subscribers.get_mut(name) {
+            items.retain(|(id, _)| *id != token);
+            if items.is_empty() {
+                subscribers.remove(name);
+                let hook = match name {
+                    "onFrame" => "frame",
+                    "onLayout" => "layout",
+                    _ => "backGesture",
+                };
+                host.refs.borrow_mut().hooks.remove(hook);
+            }
+        }
+        Ok::<_, js::Error>(())
+    })?;
+    if reactive::owner_handle(ctx)?.is_some() {
+        reactive::on_cleanup(ctx, &dispose)?;
+    }
+    Ok(dispose.into_value())
+}
+
+fn color_hsla(color: style::Color) -> style::Hsla {
+    style::color::Rgba::from(color).to_hsla()
+}
+
+fn scheme(host: &Host) -> &'static str {
+    if host.effective_dark() {
+        "dark"
+    } else {
+        "light"
+    }
+}
+
+fn read_signal<'js>(host: &Host, ctx: &Ctx<'js>, name: &str) -> js::Result<Value<'js>> {
+    match name {
+        "windowMetrics" => bindings::window_metrics(host, ctx),
+        "platformSettings" => {
+            let settings = Object::from_js(ctx, bindings::settings(host, ctx)?)?;
+            settings.set("colorScheme", scheme(host))?;
+            settings.set(
+                "direction",
+                match host
+                    .inner()
+                    .platform
+                    .borrow()
+                    .locale
+                    .split(['-', '_'])
+                    .next()
+                {
+                    Some("ar" | "fa" | "he" | "ur") => "rtl",
+                    _ => "ltr",
+                },
+            )?;
+            Ok(settings.into_value())
+        }
+        "colorScheme" => scheme(host).into_js(ctx),
+        token => match host
+            .dom
+            .tokens
+            .borrow()
+            .get(token.trim_start_matches("token:"))
+        {
+            Some(Token::Number(number)) => number.into_js(ctx),
+            Some(Token::Font(family)) => family.as_ref().into_js(ctx),
+            Some(Token::Color(color)) => {
+                let color = if scheme(host) == "dark" {
+                    color.dark
+                } else {
+                    color.light
+                };
+                {
+                    let color = style::color::Rgba::from(color);
+                    format!("#{:#010x}", u32::from(color))
+                        .replace("0x", "")
+                        .into_js(ctx)
+                }
+            }
+            None => ().into_js(ctx),
+        },
+    }
+}
+
+fn signal<'js>(host: &Host, ctx: &Ctx<'js>, name: String) -> js::Result<Value<'js>> {
+    if let Some(saved) = host.dom.signals.borrow().get(&name).cloned() {
+        return saved.restore(ctx);
+    }
+    let signal = reactive::signal(ctx, &read_signal(host, ctx, &name)?)?;
+    host.dom
+        .signals
+        .borrow_mut()
+        .insert(name, GcRoot::new(ctx, signal.clone())?);
+    Ok(signal)
+}
+
+impl Host {
+    pub(in crate::player::vm) fn refresh_native_signals(&self, ctx: &Ctx<'_>) -> js::Result<()> {
+        let signals = self.dom.signals.borrow().clone();
+        for (name, saved) in signals {
+            reactive::write(ctx, &saved.restore(ctx)?, &read_signal(self, ctx, &name)?)?;
+        }
+        Ok(())
+    }
+}
+
+fn debug<'js>(ctx: &Ctx<'js>) -> js::Result<Object<'js>> {
+    let debug = Object::new(ctx.clone())?;
+    for (name, target) in [
+        ("snapshot", "debugSnapshot"),
+        ("layoutIssues", "debugLayoutIssues"),
+        ("memory", "debugMemory"),
+        ("sceneRect", "sceneRect"),
+        ("rect", "rect"),
+        ("setPointerTrace", "debugSetPointerTrace"),
+        ("lastPointer", "debugLastPointer"),
+        ("probe", "debugProbe"),
+        ("setDebugOwned", "debugSetOwned"),
+        ("nodeDetail", "debugNodeDetail"),
+    ] {
+        debug.set(
+            name,
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+                let host = host_from_ctx(&ctx)?;
+                host.with_current(&ctx, || {
+                    let mut args = args.0;
+                    if matches!(name, "rect" | "setDebugOwned") {
+                        let node = id(&host, &ctx, &value(&ctx, &args, 0))?;
+                        args[0] = node::number(&ctx, node);
+                    }
+                    if name == "nodeDetail" {
+                        let node = bindings::node_id(&ctx, &args, 0)?;
+                        commit_read(&host, &ctx)?;
+                        let tree = host.inner().tree.borrow();
+                        return tree.debug_inspector_node(node).into_js(&ctx);
+                    }
+                    dispatch(&host, &ctx, target, &args)
+                })
+            })?,
+        )?;
+    }
+    Ok(debug)
+}
+
+fn cached_function<'js>(
+    ctx: &Ctx<'js>,
+    cache: &RefCell<Option<Saved>>,
+    source: &str,
+) -> js::Result<Function<'js>> {
+    let saved = cache.borrow().clone();
+    if let Some(saved) = saved {
+        return saved.restore(ctx).and_then(Function::from_value);
+    }
+    let function: Function = ctx.eval(source)?;
+    *cache.borrow_mut() = Some(GcRoot::new(ctx, function.clone().into_value())?);
+    Ok(function)
+}
+
+pub(super) fn vector<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    args: &[Value<'js>],
+) -> js::Result<Value<'js>> {
+    let factory = cached_function(ctx, &host.dom.vector_factory, include_str!("vector.js"))?;
+    let path = host.dom.path_constructor.borrow().clone();
+    let path = match path {
+        Some(path) => path.restore(ctx)?,
+        None => {
+            let exports = Object::new(ctx.clone())?;
+            canvas::install_exports(ctx, &exports)?;
+            let path: Value = exports.get("Path2D")?;
+            *host.dom.path_constructor.borrow_mut() = Some(GcRoot::new(ctx, path.clone())?);
+            path
+        }
+    };
+    factory.call((path, args.to_vec()))
+}
+
+pub(super) fn list<'js>(host: &Host, ctx: &Ctx<'js>, props: Value<'js>) -> js::Result<Value<'js>> {
+    list::create(host, ctx, props)
+}

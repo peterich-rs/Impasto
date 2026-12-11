@@ -7,19 +7,12 @@ publish.workspace = true
 [lib]
 doctest = false
 
-[features]
-gallery-tests = ["js"]
-default = []
-js = ["dep:rquickjs", "javascript/runtime", "tracing/attributes"]
-
 [dependencies]
 javascript = { workspace = true }
 style = { workspace = true }
-reactive = { workspace = true }
 impasto-api = { workspace = true }
-rquickjs = { workspace = true, optional = true }
 bitflags = "2"
-taffy = { version = "=0.16.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
+taffy = { version = "=0.16.0", default-features = false, features = ["std", "flexbox", "grid", "block_layout", "content_size"] }
 rustc-hash = "2"
 thiserror = { workspace = true }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
@@ -28,10 +21,6 @@ kurbo = { version = "=0.13.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 bundler = { path = "../bundler" }
-
-[[test]]
-name = "bench"
-required-features = ["js"]
 
 [lints]
 workspace = true

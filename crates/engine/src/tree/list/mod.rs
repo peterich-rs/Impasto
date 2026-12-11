@@ -7,13 +7,12 @@ mod prefix;
 mod set;
 mod window;
 
-#[cfg(feature = "js")]
-pub(crate) use driver::PIN_SLOT;
+#[doc(hidden)]
+pub use driver::PIN_SLOT;
 pub use driver::{ListAlign, ListAxis, ListConfigError, ListDiff, ListLayout, ListNodes};
-#[cfg(feature = "js")]
-pub(crate) use set::DriverIds;
+#[doc(hidden)]
+pub use set::DriverIds;
 pub use set::{DriverEvent, DriverId, DriverSet, ListBindBatch};
-#[cfg(feature = "js")]
 pub(super) use window::REFRESH_THRESHOLD;
 pub(crate) use window::pull_delta;
 

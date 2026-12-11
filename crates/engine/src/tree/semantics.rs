@@ -32,7 +32,7 @@ impl SemanticsGeometry {
     }
 
     fn before(tree: &Tree, id: NodeId) -> Option<Self> {
-        let parent = tree.get(id)?.parent;
+        let parent = tree.get(id)?.parent();
         match parent {
             Some(parent) => {
                 let (rect, next) = Self::before(tree, parent)?.enter(tree, parent)?;
@@ -45,13 +45,13 @@ impl SemanticsGeometry {
 
     fn enter(mut self, tree: &Tree, id: NodeId) -> Option<(Rect, Self)> {
         let node = tree.get(id).filter(|node| !node.hidden_from_semantics())?;
-        self.origin.0 += node.x;
-        self.origin.1 += node.y;
+        self.origin.0 += node.x();
+        self.origin.1 += node.y();
         if let Some(geom) = tree
             .effective_transform(id)
             .filter(|geom| !geom.is_identity())
         {
-            let geom = geom.placed(self.origin.0, self.origin.1, node.w, node.h);
+            let geom = geom.placed(self.origin.0, self.origin.1, node.w(), node.h());
             let matrix = Affine::paint(
                 geom.translate_x,
                 geom.translate_y,
@@ -66,7 +66,11 @@ impl SemanticsGeometry {
         let raw = if let Some(matrix) = self.transform {
             let (mut left, mut top) = matrix.apply(x, y);
             let (mut right, mut bottom) = (left, top);
-            for (x, y) in [(x + node.w, y), (x, y + node.h), (x + node.w, y + node.h)] {
+            for (x, y) in [
+                (x + node.w(), y),
+                (x, y + node.h()),
+                (x + node.w(), y + node.h()),
+            ] {
                 let (x, y) = matrix.apply(x, y);
                 left = left.min(x);
                 top = top.min(y);
@@ -83,8 +87,8 @@ impl SemanticsGeometry {
             Rect {
                 x,
                 y,
-                w: node.w,
-                h: node.h,
+                w: node.w(),
+                h: node.h(),
             }
         };
         let visible = self.clip.map_or(raw, |clip| {
@@ -97,7 +101,7 @@ impl SemanticsGeometry {
                 h: ((raw.y + raw.h).min(clip.y + clip.h) - y).max(0.0),
             }
         });
-        if node.is_scroll() || node.paint_flags.contains(PaintFlags::CLIP) {
+        if node.is_scroll() || node.paint_flags().contains(PaintFlags::CLIP) {
             self.clip = Some(visible);
         }
         if node.is_scroll() {
@@ -110,8 +114,7 @@ impl SemanticsGeometry {
 }
 
 impl Tree {
-    #[cfg(feature = "js")]
-    pub(crate) fn semantics_pending(&self) -> bool {
+    pub fn semantics_pending(&self) -> bool {
         self.semantics_mode_seen != self.semantics_mode()
             || (self.publish_semantics()
                 && (self.semantics_full
@@ -163,13 +166,15 @@ impl Tree {
             return None;
         }
         let hint = node.semantics();
-        let role = hint.and_then(|hint| hint.role).unwrap_or(match node.kind {
-            Kind::Text => SemanticsRole::Text,
-            Kind::Image => SemanticsRole::Image,
-            Kind::Scroll => SemanticsRole::Scroll,
-            Kind::View | Kind::Stack => SemanticsRole::Generic,
-        });
-        let disabled = node.state.contains(super::NodeState::DISABLED);
+        let role = hint
+            .and_then(|hint| hint.role)
+            .unwrap_or(match node.kind() {
+                Kind::Text => SemanticsRole::Text,
+                Kind::Image => SemanticsRole::Image,
+                Kind::Scroll => SemanticsRole::Scroll,
+                Kind::View | Kind::Stack => SemanticsRole::Generic,
+            });
+        let disabled = node.state().contains(super::NodeState::DISABLED);
         let read_only = hint.is_some_and(|hint| hint.read_only == Some(true));
         let mut actions = SemanticsActions(0);
         if node.is_pointer() && !disabled {
@@ -201,7 +206,7 @@ impl Tree {
             (super::NodeState::EXPANDED, SemanticsFlags::EXPANDED),
             (super::NodeState::INVALID, SemanticsFlags::INVALID),
         ] {
-            if node.state.contains(state) {
+            if node.state().contains(state) {
                 flags.0 |= flag;
             }
         }
@@ -318,8 +323,8 @@ struct Snapshot<'a> {
 
 impl Tree {
     pub fn set_semantics_hidden(&mut self, id: NodeId, hidden: bool) -> Result<(), crate::Error> {
-        let node = self.node_mut(id)?;
-        if node.behavior.as_ref().is_some_and(|b| b.semantics_hidden) != hidden {
+        let mut node = self.node_mut(id)?;
+        if node.as_ref().behavior().is_some_and(|b| b.semantics_hidden) != hidden {
             node.behavior_mut().semantics_hidden = hidden;
             self.mark_semantics_chain(id);
         }
@@ -332,12 +337,15 @@ impl Tree {
         hint: crate::semantics::SemanticsHint,
     ) -> Result<(), crate::Error> {
         let supports_autofill = hint.autofill.is_some();
-        let node = self.node_mut(id)?;
-        let was_password = node.semantics().is_some_and(|prior| prior.password);
+        let mut node = self.node_mut(id)?;
+        let was_password = node
+            .as_ref()
+            .semantics()
+            .is_some_and(|prior| prior.password);
         let structural = was_password != hint.password;
         let component = node
-            .behavior
             .as_ref()
+            .behavior()
             .map(|b| b.component_state)
             .unwrap_or_default();
         let disabled =
@@ -362,16 +370,17 @@ impl Tree {
 
     /// Updates `label` in place when semantics metadata is already attached.
     /// Returns `Ok(true)` if updated in place, or `Ok(false)` if full initialization is needed.
-    #[cfg(feature = "js")]
-    pub(crate) fn update_semantics_label(
+    pub fn update_semantics_label(
         &mut self,
         id: NodeId,
         label: Option<String>,
     ) -> Result<bool, crate::Error> {
-        let Some(hint) = self
-            .node_mut(id)?
+        let node = self.node_mut(id)?;
+        let idx = node.idx;
+        let Some(hint) = node
+            .arena
             .behavior
-            .as_mut()
+            .get_mut(&idx)
             .and_then(|behavior| behavior.semantics.as_mut())
         else {
             return Ok(false);
@@ -399,10 +408,10 @@ impl Tree {
         }
         self.queue_semantics(id);
         if self.semantics_enabled {
-            let mut ancestor = self.get(id).and_then(|node| node.parent);
+            let mut ancestor = self.get(id).and_then(|node| node.parent());
             while let Some(id) = ancestor {
                 let Some(node) = self.get(id) else { break };
-                ancestor = node.parent;
+                ancestor = node.parent();
                 if node.is_pointer() && node.semantics().is_none_or(|hint| hint.label.is_none()) {
                     self.queue_semantics(id);
                 }
@@ -411,10 +420,10 @@ impl Tree {
     }
 
     fn queue_semantics(&mut self, id: NodeId) {
-        if let Ok(node) = self.node_mut(id)
-            && !node.semantics_dirty
+        if let Ok(mut node) = self.node_mut(id)
+            && !node.as_ref().semantics_dirty()
         {
-            node.semantics_dirty = true;
+            node.set_semantics_dirty(true);
             self.semantics_dirty.push(id);
         }
     }
@@ -444,12 +453,12 @@ impl Tree {
         }
     }
 
-    #[cfg(feature = "js")]
-    pub(crate) fn semantics_count(&self) -> u32 {
+    pub fn semantics_count(&self) -> u32 {
         crate::cast::u32_from_usize(self.semantics_cache.len())
     }
 
-    pub(crate) fn semantics_mode(&self) -> SemanticsMode {
+    #[doc(hidden)]
+    pub fn semantics_mode(&self) -> SemanticsMode {
         if self.semantics_enabled {
             SemanticsMode::Full
         } else if self.autofill_enabled && !self.autofill_nodes.is_empty() {
@@ -533,8 +542,8 @@ impl Tree {
             }
         }
         for id in dirty.drain(..) {
-            if let Ok(node) = self.node_mut(id) {
-                node.semantics_dirty = false;
+            if let Ok(mut node) = self.node_mut(id) {
+                node.set_semantics_dirty(false);
             }
         }
         subtrees.clear();
@@ -645,7 +654,7 @@ impl Tree {
             return;
         };
         let sid = SemanticsId::from_node(id);
-        let dirty = rebuild || self.get(id).is_some_and(|node| node.semantics_dirty);
+        let dirty = rebuild || self.get(id).is_some_and(|node| node.semantics_dirty());
         if !dirty && self.semantics_cache.contains_key(&sid) {
             self.refresh_cached_geometry(id, sid, rect, parent, ops);
         } else if let Some(next) = self.build_semantics_at(id, parent, rect, false) {
@@ -692,11 +701,11 @@ impl Tree {
     fn semantics_first_child(&self, id: NodeId, rect: Rect) -> Option<NodeId> {
         let node = self.get(id)?;
         if node.semantics().is_some_and(|hint| hint.password)
-            || (node.paint_flags.contains(PaintFlags::CLIP) && (rect.w == 0.0 || rect.h == 0.0))
+            || (node.paint_flags().contains(PaintFlags::CLIP) && (rect.w == 0.0 || rect.h == 0.0))
         {
             return None;
         }
-        node.first_child
+        node.first_child()
     }
 
     fn semantics_membership_changed(&self, id: NodeId, geometry: SemanticsGeometry) -> bool {
@@ -904,7 +913,7 @@ impl Tree {
             if Some(ancestor) == self.root {
                 return Some(node);
             }
-            current = entry.parent;
+            current = entry.parent();
         }
         None
     }
@@ -1012,7 +1021,7 @@ mod tests {
         assert!(tree.semantics_patch().is_some());
 
         tree.node_mut(panel)?
-            .layout_flags
+            .layout_flags_mut()
             .insert(super::super::node::LayoutFlags::HIDDEN);
         tree.mark_semantics_chain(panel);
         let patch = tree

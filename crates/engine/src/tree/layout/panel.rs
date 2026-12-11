@@ -20,7 +20,8 @@ impl Tree {
         claim: super::super::DragClaim,
         pointers: crate::input::PointerMask,
     ) -> Result<(), Error> {
-        let behavior = self.node_mut(id)?.behavior_mut();
+        let mut node = self.node_mut(id)?;
+        let behavior = node.behavior_mut();
         behavior.drag_claim = claim;
         behavior.recognizers.drag_pointers = pointers;
         Ok(())
@@ -30,7 +31,7 @@ impl Tree {
     /// Popovers and dropdowns declare this before [`Tree::measure_panel`] so
     /// the measurement does not dirty the rest of the tree.
     pub fn set_panel(&mut self, id: NodeId) -> Result<(), Error> {
-        let mut style = self.node(id)?.style.as_ref().clone();
+        let mut style = self.node(id)?.style().as_ref().clone();
         // A boundary needs definite inputs on the panel itself; pin its own
         // size so the subtree resolves against a stable box.
         style.overflow = taffy::Point {
@@ -38,8 +39,9 @@ impl Tree {
             y: taffy::Overflow::Visible,
         };
         self.write_style(id, style)?;
-        if let Ok(node) = self.node_mut(id) {
-            node.layout_flags.insert(LayoutFlags::RELAYOUT_BOUNDARY);
+        if let Ok(mut node) = self.node_mut(id) {
+            node.layout_flags_mut()
+                .insert(LayoutFlags::RELAYOUT_BOUNDARY);
         }
         Ok(())
     }
@@ -62,24 +64,27 @@ impl Tree {
 
     fn measure_subtree(
         &mut self,
-        taffy_id: taffy::NodeId,
+        idx: super::super::node::SlotIdx,
         definite: Size<Option<f32>>,
         available: Size<AvailableSpace>,
         measured: &mut Vec<NodeId>,
     ) -> Result<Size<f32>, Error> {
         let _trace = tracing::trace_span!(target: "impasto::layout", "measure_subtree").entered();
-        let shaper = &mut *self.shaper;
+        let saved = self
+            .layout_arena
+            .begin_panel(&mut self.nodes, idx, definite, available);
         let mut env = MeasureEnv {
-            slots: &self.slots,
-            shaper,
+            topo: &self.nodes.topo,
+            contents: &self.nodes.contents,
+            shaper: &mut *self.shaper,
             text_scale: self.text_scale,
             text_reused: &self.text_reused,
             text_shaped: &self.text_shaped,
             provisional: FxHashMap::default(),
         };
-        self.taffy.compute_panel_layout_with_measure(
-            taffy_id,
-            definite,
+        self.layout_arena.compute_layout_with_measure(
+            &self.nodes,
+            idx,
             available,
             |inputs, context, style, needs_baseline, inline| {
                 leaf_output(inputs, style, |known, available| {
@@ -95,7 +100,8 @@ impl Tree {
                 })
             },
         );
-        Ok(self.taffy.layout(taffy_id)?.size)
+        self.layout_arena.end_panel(&mut self.nodes, idx, saved);
+        Ok(self.layout_arena.layout(idx)?.size)
     }
 
     /// Lay out `id`'s subtree under `space` and return the content size.
@@ -105,7 +111,11 @@ impl Tree {
     /// `CappedMax` re-lays out with the cap when the natural size exceeds it,
     /// and `Definite` lays out with the given width.
     pub fn measure_panel(&mut self, id: NodeId, space: SubtreeSpace) -> Result<(f32, f32), Error> {
-        let taffy_id = self.node(id)?.taffy.ok_or(Error::NoRoot)?;
+        let idx = self
+            .nodes
+            .opt_idx(id)
+            .filter(|idx| self.nodes.topo[idx.slot()].is_layout_active())
+            .ok_or(Error::NoRoot)?;
         let definite = match space {
             SubtreeSpace::Definite { width, height } => Size {
                 width: Some(width),
@@ -118,12 +128,12 @@ impl Tree {
         self.open_measure();
         let available =
             definite.map(|size| size.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite));
-        let mut size = self.measure_subtree(taffy_id, definite, available, &mut measured)?;
+        let mut size = self.measure_subtree(idx, definite, available, &mut measured)?;
         if let SubtreeSpace::CappedMax(cap) = space
             && size.width > cap
         {
             size = self.measure_subtree(
-                taffy_id,
+                idx,
                 Size::NONE,
                 Size {
                     width: AvailableSpace::Definite(cap),
@@ -135,8 +145,8 @@ impl Tree {
         for id in measured {
             self.note_text(id);
         }
-        if let Ok(node) = self.node_mut(id) {
-            node.layout_flags.insert(LayoutFlags::BOUNDARY_DIRTY);
+        if let Ok(mut node) = self.node_mut(id) {
+            node.layout_flags_mut().insert(LayoutFlags::BOUNDARY_DIRTY);
         }
         self.place_boundary(id)?;
         self.canvas_geometry_changed();
@@ -150,8 +160,8 @@ impl Tree {
         Ok(Rect {
             x,
             y,
-            w: node.w,
-            h: node.h,
+            w: node.w(),
+            h: node.h(),
         })
     }
 
@@ -174,7 +184,7 @@ impl Tree {
         };
         let cap = (win_w - safe_l - safe_r).max(1.0);
         let (_, ph) = self.measure_panel(panel, SubtreeSpace::CappedMax(cap))?;
-        let pw = self.node(panel)?.w;
+        let pw = self.node(panel)?.w();
         let anchor_box = self.scene_rect(anchor)?;
         let (mut x, mut y) = match align {
             super::super::PanelAlign::BelowStart => (anchor_box.x, anchor_box.y + anchor_box.h),
@@ -207,9 +217,9 @@ impl Tree {
         let mut current = Some(id);
         while let Some(cid) = current {
             let node = self.node(cid)?;
-            x += node.x;
-            y += node.y;
-            current = node.parent;
+            x += node.x();
+            y += node.y();
+            current = node.parent();
         }
         Ok((x + self.origin.0, y + self.origin.1))
     }

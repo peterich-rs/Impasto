@@ -42,11 +42,10 @@ pub(super) fn install<'js>(
                     "Expected an integer typed array",
                 )?));
             }
-            let view = buffer::view(&ctx, input.clone())?;
-            let byte_len = view
-                .as_raw()
-                .ok_or_else(|| Exception::throw_type(&ctx, "Detached typed array"))?
-                .len();
+            let byte_len = match buffer::typed_array_byte_len(&ctx, &input)? {
+                Ok(len) => len,
+                Err(_) => return Err(Exception::throw_type(&ctx, "Detached typed array")),
+            };
             if byte_len > 65_536 {
                 return Err(ctx.throw(super::events::named_error(
                     &ctx,
@@ -58,21 +57,12 @@ pub(super) fn install<'js>(
             random
                 .fill(&mut bytes)
                 .map_err(|error| Exception::throw_internal(&ctx, &error.to_string()))?;
-            let target = view
-                .as_raw()
-                .ok_or_else(|| Exception::throw_type(&ctx, "Detached typed array"))?;
-            if target.len() < bytes.len() {
+            if !matches!(
+                buffer::write_typed_bytes_pure(&ctx, &input, &bytes)?,
+                Ok(())
+            ) {
                 return Err(Exception::throw_type(&ctx, "Detached typed array"));
             }
-            // SAFETY: the view is rooted in this context and `target.len() >= bytes.len()`.
-            // No JavaScript runs while the pointer is live.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    target.as_ptr().cast::<u8>(),
-                    bytes.len(),
-                )
-            };
             Ok(input)
         })?
         .with_name("getRandomValues")?,

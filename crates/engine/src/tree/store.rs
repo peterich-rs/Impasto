@@ -12,29 +12,27 @@ use super::layout::{
     align_axes, content_box, finite_number, flex_style, scroll_style_for, stack_style, tracks,
 };
 use super::node::{
-    Content, ImagePayload, Kind, LayoutFlags, Node, PaintFlags, Slot, TextPayload, TransformGeom,
+    Content, ImagePayload, Kind, LayoutFlags, NodeArena, NodeMut, NodeRef, PaintFlags, SlotIdx,
+    TextPayload, TopoFlags, TransformGeom,
 };
-use super::node_ids::ReservedNodeId;
-#[cfg(feature = "js")]
+use super::ops::CreateKind;
 use super::topology::RangePlan;
 use super::topology::{InsertPlan, Links, Topology};
 use super::{Alignment, Discarded, Gesture, NodeId, TextProbeTrace, TrackSize, Tree};
-use crate::{Error, text::Shaper};
+use crate::{Error, text::InlineAlign, text::Shaper};
 
-fn taffy_attached(parent: &Node, child: &Node) -> bool {
-    !parent.is_text() && !child.layout_flags.contains(LayoutFlags::LIST_CELL)
+fn is_flow_attachment(parent_text: bool, child_list_cell: bool, child_active: bool) -> bool {
+    !parent_text && !child_list_cell && child_active
 }
 
 impl Tree {
     pub fn new(shaper: impl Shaper + 'static) -> Self {
         Self {
-            slots: Vec::new(),
-            #[cfg(feature = "js")]
+            nodes: NodeArena::default(),
             inline_objects: HashMap::new(),
-            #[cfg(feature = "js")]
             drivers: super::list::DriverSet::new(),
-            ids: Rc::default(),
-            taffy: super::LayoutStore::default(),
+            free_slots: Vec::new(),
+            layout_arena: super::LayoutArena::default(),
             shaper: Box::new(shaper),
             measure_open: false,
             root: None,
@@ -44,7 +42,7 @@ impl Tree {
             focused: None,
             blur_on_outside_tap: false,
             scopes: Vec::new(),
-            motions: Vec::new(),
+            motions: super::MotionList::default(),
             next_motion_id: 0,
             next_scroll_rule: 0,
             back_progress: 0.0,
@@ -245,29 +243,21 @@ impl Tree {
     }
 
     pub fn create_list_cell(&mut self, axis: super::list::ListAxis) -> Result<NodeId, Error> {
-        self.materialize_list_cell(self.ids.reserve()?, axis)
-    }
-
-    pub(super) fn materialize_list_cell(
-        &mut self,
-        reserved: ReservedNodeId,
-        axis: super::list::ListAxis,
-    ) -> Result<NodeId, Error> {
         let mut style = super::style_presets::view_style();
         let cross = Dimension::percent(1.0);
         match axis {
             super::list::ListAxis::Vertical => style.size.width = cross,
             super::list::ListAxis::Horizontal => style.size.height = cross,
         }
-        let id = self.materialize_reserved(reserved, Kind::View, style, Content::Container)?;
-        let node = self.node_mut(id)?;
-        node.layout_flags.insert(
+        let id = self.allocate_node(Kind::View, style, Content::Container)?;
+        let mut node = self.node_mut(id)?;
+        node.layout_flags_mut().insert(
             LayoutFlags::LIST_CELL | LayoutFlags::LIST_SPARE | LayoutFlags::RELAYOUT_BOUNDARY,
         );
-        node.paint_flags
+        node.paint_flags_mut()
             .insert(PaintFlags::PICTURE_OWNER | PaintFlags::REPAINT_BOUNDARY);
-        let layout = node.taffy.ok_or(Error::UnknownNode)?;
-        self.taffy.set_independent_root(layout);
+        let idx = node.idx;
+        self.layout_arena.set_independent_root(&mut self.nodes, idx);
         Ok(id)
     }
 
@@ -283,17 +273,17 @@ impl Tree {
         if let Some(order) = self.list_child_order.get(&parent) {
             return order
                 .iter()
-                .any(|&child| self.get(child).is_some_and(|node| node.z_index != 0));
+                .any(|&child| self.get(child).is_some_and(|node| node.z_index() != 0));
         }
-        let mut cursor = self.get(parent).and_then(|node| node.first_child);
+        let mut cursor = self.get(parent).and_then(|node| node.first_child());
         while let Some(id) = cursor {
             let Some(node) = self.get(id) else {
                 break;
             };
-            if node.z_index != 0 {
+            if node.z_index() != 0 {
                 return true;
             }
-            cursor = node.next;
+            cursor = node.next();
         }
         false
     }
@@ -302,10 +292,10 @@ impl Tree {
         if let Some(order) = self.list_child_order.get(&parent) {
             order.iter().copied().for_each(visit);
         } else {
-            let mut child = self.get(parent).and_then(|node| node.first_child);
+            let mut child = self.get(parent).and_then(|node| node.first_child());
             while let Some(id) = child {
                 visit(id);
-                child = self.get(id).and_then(|node| node.next);
+                child = self.get(id).and_then(|node| node.next());
             }
         }
     }
@@ -327,9 +317,9 @@ impl Tree {
                 index += 1;
             }
         } else {
-            let mut child = self.get(parent).and_then(|node| node.first_child);
+            let mut child = self.get(parent).and_then(|node| node.first_child());
             while let Some(id) = child {
-                child = self.get(id).and_then(|node| node.next);
+                child = self.get(id).and_then(|node| node.next());
                 visit(self, id);
             }
         }
@@ -349,7 +339,7 @@ impl Tree {
             },
         )?;
         self.node_mut(id)?
-            .layout_flags
+            .layout_flags_mut()
             .insert(LayoutFlags::RELAYOUT_BOUNDARY);
         Ok(id)
     }
@@ -363,9 +353,9 @@ impl Tree {
     /// Hit testing uses the rounded outline. A point in the corner does not reach a child.
     pub fn clip(&mut self, corner_radius: f32) -> Result<NodeId, Error> {
         let id = self.container(Kind::Stack, stack_style())?;
-        let node = self.node_mut(id)?;
-        node.paint_flags.insert(PaintFlags::CLIP);
-        node.paint_flags.insert(PaintFlags::REPAINT_BOUNDARY);
+        let mut node = self.node_mut(id)?;
+        node.paint_flags_mut().insert(PaintFlags::CLIP);
+        node.paint_flags_mut().insert(PaintFlags::REPAINT_BOUNDARY);
         node.write_paint(|paint| paint.corner_radius = corner_radius);
         Ok(id)
     }
@@ -373,8 +363,8 @@ impl Tree {
     /// Composites descendants as one layer. `alpha` is 0–255.
     pub fn opacity(&mut self, alpha: u8) -> Result<NodeId, Error> {
         let id = self.container(Kind::Stack, stack_style())?;
-        let node = self.node_mut(id)?;
-        node.paint_flags.insert(PaintFlags::REPAINT_BOUNDARY);
+        let mut node = self.node_mut(id)?;
+        node.paint_flags_mut().insert(PaintFlags::REPAINT_BOUNDARY);
         node.write_paint(|paint| paint.alpha = Some(alpha));
         Ok(id)
     }
@@ -390,20 +380,7 @@ impl Tree {
 
     /// [`Tree::scroll`] locked to `axis` from the start.
     pub fn scroll_with(&mut self, axis: crate::motion::ScrollAxis) -> Result<NodeId, Error> {
-        self.materialize_scroll(self.ids.reserve()?, axis)
-    }
-
-    pub(super) fn materialize_scroll(
-        &mut self,
-        reserved: ReservedNodeId,
-        axis: crate::motion::ScrollAxis,
-    ) -> Result<NodeId, Error> {
-        let id = self.materialize_reserved(
-            reserved,
-            Kind::Scroll,
-            scroll_style_for(axis),
-            Content::Container,
-        )?;
+        let id = self.allocate_node(Kind::Scroll, scroll_style_for(axis), Content::Container)?;
         if let Some(geom) = self.node_mut(id)?.scroll_mut() {
             geom.axis = axis;
         }
@@ -418,10 +395,10 @@ impl Tree {
     /// The initial transform is identity: no translation, no rotation, scale 1.
     pub fn transform(&mut self) -> Result<NodeId, Error> {
         let id = self.container(Kind::Stack, stack_style())?;
-        let node = self.node_mut(id)?;
-        node.paint_flags.insert(PaintFlags::TRANSFORM);
-        node.paint_flags.insert(PaintFlags::REPAINT_BOUNDARY);
-        node.transform = Some(Box::new(TransformGeom::identity()));
+        let mut node = self.node_mut(id)?;
+        node.paint_flags_mut().insert(PaintFlags::TRANSFORM);
+        node.paint_flags_mut().insert(PaintFlags::REPAINT_BOUNDARY);
+        node.set_transform(Some(TransformGeom::identity()));
         Ok(id)
     }
 
@@ -431,19 +408,16 @@ impl Tree {
         font_size: f32,
         color: [u8; 4],
     ) -> Result<NodeId, Error> {
-        let reserved = self.ids.reserve()?;
-        self.materialize_text(reserved, Arc::from(utf8.into()), font_size, color)
+        self.create_text_node(Arc::from(utf8.into()), font_size, color)
     }
 
-    pub(super) fn materialize_text(
+    fn create_text_node(
         &mut self,
-        reserved: ReservedNodeId,
         utf8: Arc<str>,
         font_size: f32,
         color: [u8; 4],
     ) -> Result<NodeId, Error> {
-        let id = self.materialize_reserved(
-            reserved,
+        let id = self.allocate_node(
             Kind::Text,
             content_box(),
             Content::Text(Box::new(TextPayload::new(utf8, font_size, color))),
@@ -458,29 +432,26 @@ impl Tree {
         width: f32,
         height: f32,
     ) -> Result<NodeId, Error> {
-        let reserved = self.ids.reserve()?;
-        self.materialize_image(reserved, Arc::from(source.into()), width, height, false)
+        self.create_image_node(Arc::from(source.into()), width, height, false)
     }
 
-    pub(super) fn materialize_image(
+    fn create_image_node(
         &mut self,
-        reserved: ReservedNodeId,
         source: Arc<str>,
         width: f32,
         height: f32,
         required: bool,
     ) -> Result<NodeId, Error> {
-        let id = self.materialize_reserved(
-            reserved,
+        let id = self.allocate_node(
             Kind::Image,
             content_box(),
-            Content::Image(ImagePayload {
+            Content::Image(Box::new(ImagePayload {
                 source: Arc::clone(&source),
                 width,
                 height,
                 mode: crate::scene::ContentMode::Fill,
                 required,
-            }),
+            })),
         )?;
         self.note_image(&source, 1);
         Ok(id)
@@ -492,7 +463,7 @@ impl Tree {
     /// change hit testing.
     pub fn decorated(&mut self, color: [u8; 4], corner_radius: f32) -> Result<NodeId, Error> {
         let id = self.container(Kind::View, flex_style(FlexDirection::Column, 0.0))?;
-        let node = self.node_mut(id)?;
+        let mut node = self.node_mut(id)?;
         node.write_paint(|paint| {
             paint.fill = Some(color);
             paint.corner_radius = corner_radius;
@@ -501,22 +472,21 @@ impl Tree {
     }
 
     /// A view with pointer listeners participates in target selection.
-    #[cfg(feature = "js")]
-    pub(crate) fn set_event_listener(
+    pub fn set_event_listener(
         &mut self,
         id: NodeId,
         kind: u32,
         enabled: bool,
     ) -> Result<(), Error> {
-        let node = self.node_mut(id)?;
-        let before = node.is_pointer();
         let mask = 1u64.checked_shl(kind).ok_or(Error::BadNumber)?;
+        let mut node = self.node_mut(id)?;
+        let before = node.as_ref().is_pointer();
         if enabled {
             node.behavior_mut().event_mask |= mask;
-        } else if let Some(b) = &mut node.behavior {
+        } else if let Some(b) = node.arena.behavior.get_mut(&node.idx) {
             b.event_mask &= !mask;
         }
-        if before != node.is_pointer() {
+        if before != node.as_ref().is_pointer() {
             self.arena.hit_dirty = true;
             self.mark_semantics_text(id);
         }
@@ -532,8 +502,11 @@ impl Tree {
     pub fn set_zoom_target(&mut self, id: NodeId, enabled: bool) -> Result<(), Error> {
         if enabled {
             self.node_mut(id)?.behavior_mut().zoom = true;
-        } else if let Some(behavior) = self.node_mut(id)?.behavior.as_mut() {
-            behavior.zoom = false;
+        } else {
+            let idx = self.nodes.idx(id)?;
+            if let Some(behavior) = self.nodes.behavior.get_mut(&idx) {
+                behavior.zoom = false;
+            }
         }
         Ok(())
     }
@@ -556,7 +529,9 @@ impl Tree {
 
     fn grid_with_style(&mut self, style: Style) -> Result<NodeId, Error> {
         let id = self.container(Kind::View, style)?;
-        self.node_mut(id)?.layout_flags.insert(LayoutFlags::GRID);
+        self.node_mut(id)?
+            .layout_flags_mut()
+            .insert(LayoutFlags::GRID);
         Ok(id)
     }
 
@@ -564,11 +539,11 @@ impl Tree {
     pub fn reparent_children(&mut self, from: NodeId, to: NodeId) -> Result<(), Error> {
         self.node(from)?;
         self.node(to)?;
-        let mut child = self.node(from)?.first_child;
+        let mut child = self.node(from)?.first_child();
         let mut kids = Vec::new();
         while let Some(current) = child {
             kids.push(current);
-            child = self.node(current)?.next;
+            child = self.node(current)?.next();
         }
         let (mut changed_from, mut changed_to) = (false, false);
         let result = kids.into_iter().try_for_each(|id| {
@@ -631,13 +606,13 @@ impl Tree {
         };
 
         let previous_root = self.root;
-        if self.node(parent)?.taffy.is_none() {
+        if !self.node(parent)?.has_layout() {
             self.revive(parent)?;
         }
-        if self.node(child)?.taffy.is_none() {
+        if !self.node(child)?.has_layout() {
             self.revive(child)?;
         }
-        if self.node(child)?.parent.is_some() {
+        if self.node(child)?.parent().is_some() {
             self.unlink(child, &mut changed_parent)?;
         } else if self.root == Some(child) {
             self.root = None;
@@ -645,38 +620,32 @@ impl Tree {
 
         let cell = self
             .node(child)?
-            .layout_flags
+            .layout_flags()
             .contains(LayoutFlags::LIST_CELL);
         if !cell {
             self.pin_stack_child(parent, child)?;
         }
-        let inline = self.node(parent)?.is_text();
-        if taffy_attached(self.node(parent)?, self.node(child)?) {
-            let parent_node = self.node(parent)?;
-            let parent_taffy = parent_node.taffy.ok_or(Error::UnknownNode)?;
-            let index = if let Some(anchor) = before {
-                let mut index = 0;
-                let mut current = parent_node.first_child;
-                while current != Some(anchor) {
-                    let sibling = self.node(current.ok_or(Error::NotAChild)?)?;
-                    index += usize::from(taffy_attached(parent_node, sibling));
-                    current = sibling.next;
-                }
-                index
-            } else {
-                self.taffy.flow_child_count(parent_taffy)
-            };
-            let child_taffy = self.node(child)?.taffy.ok_or(Error::UnknownNode)?;
-            self.taffy
-                .insert_child_at_index(parent_taffy, index, child_taffy)?;
-        }
+        let parent_idx = self.nodes.idx(parent)?;
+        let child_idx = self.nodes.idx(child)?;
+        let inline = self.nodes.topo[parent_idx.slot()].is_text();
+        let flow = is_flow_attachment(
+            inline,
+            self.nodes.topo[child_idx.slot()]
+                .layout_flags
+                .contains(LayoutFlags::LIST_CELL),
+            self.nodes.topo[child_idx.slot()].is_layout_active(),
+        );
         self.attach_links(parent, child, before)?;
+        if flow {
+            self.layout_arena
+                .on_attach(&self.nodes, parent_idx, child_idx);
+        }
         if !cell {
             changed_parent(parent);
         }
         if inline {
             self.node_mut(child)?
-                .layout_flags
+                .layout_flags_mut()
                 .insert(LayoutFlags::INLINE_HIDDEN);
             self.refresh_inline_layout(parent)?;
         }
@@ -685,8 +654,8 @@ impl Tree {
         self.stage_repaint(child, super::RepaintReason::TREE_STRUCTURE);
 
         self.invalidate_subtree_layers(parent);
-        if let Ok(node) = self.node_mut(child) {
-            node.layout_flags.insert(LayoutFlags::LAYOUT_DIRTY);
+        if let Ok(mut node) = self.node_mut(child) {
+            node.layout_flags_mut().insert(LayoutFlags::LAYOUT_DIRTY);
         }
         self.note_text_tree(child);
         if !cell {
@@ -702,8 +671,7 @@ impl Tree {
     }
 
     /// Batch a range within one parent. Cross-parent moves use the general insertion path.
-    #[cfg(feature = "js")]
-    pub(crate) fn reconcile_range(
+    pub fn reconcile_range(
         &mut self,
         parent: NodeId,
         previous: &[NodeId],
@@ -750,30 +718,50 @@ impl Tree {
             self.revive(child)?;
             self.pin_stack_child(parent, child)?;
         }
-        let parent_node = self.node(parent)?;
-        let layout_id = |id| {
-            self.get(id)
-                .filter(|node| taffy_attached(parent_node, node))
-                .and_then(|node| node.taffy)
+        let parent_idx = self.nodes.idx(parent)?;
+        let parent_topo = self.nodes.topo[parent_idx.slot()];
+        let inline = parent_topo.is_text();
+        let is_flow = |id| {
+            self.nodes.opt_idx(id).and_then(|c_idx| {
+                let c_topo = &self.nodes.topo[c_idx.slot()];
+                is_flow_attachment(
+                    inline,
+                    c_topo.layout_flags.contains(LayoutFlags::LIST_CELL),
+                    c_topo.is_layout_active(),
+                )
+                .then_some(c_idx)
+            })
         };
-        let children_layout: Vec<_> = desired.iter().copied().filter_map(layout_id).collect();
-        let removed_layout: Vec<_> = removed.iter().copied().filter_map(layout_id).collect();
-        let inline = parent_node.is_text();
-        let mut current = parent_node.first_child;
+        let desired_flow: Vec<_> = desired.iter().copied().filter_map(is_flow).collect();
+        let mut current = parent_topo.first_child;
         let previous_layout = std::iter::from_fn(|| {
-            let id = current?;
-            current = self.get(id)?.next;
-            Some(id)
+            let cur = current?;
+            current = self.nodes.topo[cur.slot()].next;
+            let c_topo = &self.nodes.topo[cur.slot()];
+            is_flow_attachment(
+                inline,
+                c_topo.layout_flags.contains(LayoutFlags::LIST_CELL),
+                c_topo.is_layout_active(),
+            )
+            .then_some(cur)
         });
-        let layout_changed = inline
-            || previous_layout
-                .filter_map(layout_id)
-                .ne(children_layout.iter().copied());
-        if layout_changed && !inline {
-            let parent_layout = parent_node.taffy.ok_or(Error::UnknownNode)?;
-            self.taffy
-                .reconcile_children(parent_layout, children_layout, &removed_layout)?;
-        }
+        let layout_changed = inline || previous_layout.ne(desired_flow.iter().copied());
+        let attached_idxs: Vec<_> = attached
+            .iter()
+            .filter_map(|&id| self.nodes.opt_idx(id))
+            .collect();
+        let removed_idxs: Vec<_> = removed
+            .iter()
+            .filter_map(|&id| self.nodes.opt_idx(id))
+            .collect();
+        self.layout_arena.on_reconcile_range(
+            &self.nodes,
+            parent_idx,
+            &attached_idxs,
+            &removed_idxs,
+            inline,
+            layout_changed,
+        );
 
         let mut gestures = Vec::new();
         for child in removed {
@@ -783,28 +771,51 @@ impl Tree {
                 order.retain(|&entry| entry != child);
             }
             self.node_mut(child)?
-                .layout_flags
+                .layout_flags_mut()
                 .remove(LayoutFlags::INLINE_HIDDEN);
             self.refresh_ancestor_style_deps(child);
         }
-        let node = self.node_mut(parent)?;
-        node.first_child = desired.first().copied();
-        node.last_child = desired.last().copied();
-        node.child_count = crate::cast::u32_from_usize(desired.len());
-        let mut prev = None;
-        for (index, &child) in desired.iter().enumerate() {
-            let node = self.node_mut(child)?;
-            node.parent = Some(parent);
-            node.prev = prev;
-            node.next = desired.get(index + 1).copied();
-            prev = Some(child);
+        let mut desired_idxs = Vec::with_capacity(desired.len());
+        for &child in &desired {
+            desired_idxs.push(self.nodes.idx(child)?);
+        }
+        let mut flow_count = 0u32;
+        let mut prev_idx = None;
+        for (index, &child_idx) in desired_idxs.iter().enumerate() {
+            let next_idx = desired_idxs.get(index + 1).copied();
+            let topo = &mut self.nodes.topo[child_idx.slot()];
+            topo.parent = Some(parent_idx);
+            topo.prev = prev_idx;
+            topo.next = next_idx;
+            if is_flow_attachment(
+                inline,
+                topo.layout_flags.contains(LayoutFlags::LIST_CELL),
+                topo.is_layout_active(),
+            ) {
+                flow_count += 1;
+            }
+            prev_idx = Some(child_idx);
+        }
+        let p_topo = &mut self.nodes.topo[parent_idx.slot()];
+        p_topo.first_child = desired_idxs.first().copied();
+        p_topo.last_child = desired_idxs.last().copied();
+        p_topo.child_count = crate::cast::u32_from_usize(desired_idxs.len());
+        p_topo.flow_child_count = flow_count;
+        // `detach_links` already subtracted every removed child's count; only add the
+        // newly attached subtrees that bypassed `attach_links`.
+        let attached_slop: u32 = attached_idxs
+            .iter()
+            .map(|idx| self.nodes.topo[idx.slot()].subtree_hit_slop)
+            .sum();
+        if attached_slop > 0 {
+            self.add_subtree_hit_slop(parent_idx, attached_slop);
         }
         if layout_changed {
             self.queue_positional_parent(parent);
         }
         if inline {
-            for &child in &desired {
-                self.node_mut(child)?
+            for &child_idx in &desired_idxs {
+                self.nodes.topo[child_idx.slot()]
                     .layout_flags
                     .insert(LayoutFlags::INLINE_HIDDEN);
             }
@@ -816,7 +827,7 @@ impl Tree {
                 self.root = None;
             }
             self.node_mut(child)?
-                .layout_flags
+                .layout_flags_mut()
                 .insert(LayoutFlags::LAYOUT_DIRTY);
             self.note_text_tree(child);
         }
@@ -847,7 +858,7 @@ impl Tree {
         if self.pending_discard.contains(&child) {
             return Ok(Vec::new());
         }
-        if self.node(child)?.parent != Some(parent) {
+        if self.node(child)?.parent() != Some(parent) {
             return Err(Error::NotAChild);
         }
         let mut changed = false;
@@ -880,9 +891,9 @@ impl Tree {
         child: NodeId,
         changed_parent: impl FnMut(NodeId),
     ) -> Result<Vec<Gesture>, Error> {
-        let gestures = if self.node(child)?.parent == Some(parent) {
+        let gestures = if self.node(child)?.parent() == Some(parent) {
             self.unlink_kept(parent, child, changed_parent)?
-        } else if self.node(child)?.parent.is_none() {
+        } else if self.node(child)?.parent().is_none() {
             Vec::new()
         } else {
             return Err(Error::NotAChild);
@@ -903,7 +914,7 @@ impl Tree {
         self.refresh_ancestor_style_deps(child);
         let cell = self
             .node(child)?
-            .layout_flags
+            .layout_flags()
             .contains(LayoutFlags::LIST_CELL);
         if !cell {
             self.mark_layout_from(parent);
@@ -935,7 +946,7 @@ impl Tree {
     /// that were retired, children before their parent. A focused node in the
     /// subtree also produces [`Gesture::Blur`].
     pub fn discard(&mut self, id: NodeId) -> Result<Discarded, Error> {
-        if self.node(id)?.parent.is_some() {
+        if self.node(id)?.parent().is_some() {
             return Err(Error::NotAChild);
         }
         let was_root = self.root == Some(id);
@@ -943,7 +954,7 @@ impl Tree {
         self.drop_scopes_under(id);
         let gestures = self.blur_contained(id);
         self.drop_routes_in(id);
-        if self.node(id)?.taffy.is_some() {
+        if self.node(id)?.has_layout() {
             self.release_taffy(id)?;
         }
         let mut ids = Vec::new();
@@ -969,8 +980,7 @@ impl Tree {
         Ok(Discarded { ids, gestures })
     }
 
-    #[cfg(feature = "js")]
-    pub(crate) fn has_pending_discard(&self) -> bool {
+    pub fn has_pending_discard(&self) -> bool {
         !self.pending_discard.is_empty()
     }
 
@@ -983,7 +993,10 @@ impl Tree {
         let mut ids = Vec::new();
         let mut gestures = Vec::new();
         for id in pending {
-            let parentless = self.node(id).ok().is_some_and(|node| node.parent.is_none());
+            let parentless = self
+                .node(id)
+                .ok()
+                .is_some_and(|node| node.parent().is_none());
             if !parentless {
                 continue;
             }
@@ -998,7 +1011,7 @@ impl Tree {
 
     /// Queues a parentless non-root node for retirement unless it is inserted again.
     pub fn discard_if_unattached(&mut self, id: NodeId) {
-        if self.root != Some(id) && self.node(id).is_ok_and(|node| node.parent.is_none()) {
+        if self.root != Some(id) && self.node(id).is_ok_and(|node| node.parent().is_none()) {
             self.pending_discard.push(id);
         }
     }
@@ -1008,9 +1021,9 @@ impl Tree {
         id: NodeId,
         retired: &mut Vec<NodeId>,
     ) -> Result<(), Error> {
-        let mut child = self.node(id)?.first_child;
+        let mut child = self.node(id)?.first_child();
         while let Some(current) = child {
-            let next = self.node(current)?.next;
+            let next = self.node(current)?.next();
             self.retire_postorder(current, retired)?;
             child = next;
         }
@@ -1020,167 +1033,204 @@ impl Tree {
     }
 
     pub fn parent(&self, id: NodeId) -> Result<Option<NodeId>, Error> {
-        Ok(self.node(id)?.parent)
+        Ok(self.node(id)?.parent())
     }
 
     pub fn first_child(&self, id: NodeId) -> Result<Option<NodeId>, Error> {
-        Ok(self.node(id)?.first_child)
+        Ok(self.node(id)?.first_child())
     }
 
-    #[cfg(all(test, feature = "gallery-tests"))]
-    pub(crate) fn live_node_count(&self) -> usize {
-        self.slots.iter().filter(|slot| slot.node.is_some()).count()
+    #[doc(hidden)]
+    pub fn live_node_count(&self) -> usize {
+        self.nodes.topo.iter().filter(|slot| slot.is_live()).count()
     }
 
-    #[cfg(all(test, feature = "js"))]
-    pub(crate) fn test_text_spans(&self) -> Vec<crate::scene::TextSpan> {
-        self.slots
+    #[doc(hidden)]
+    pub fn test_text_spans(&self) -> Vec<crate::scene::TextSpan> {
+        self.nodes
+            .contents
             .iter()
-            .filter_map(|slot| slot.node.as_ref()?.text())
+            .enumerate()
+            .filter_map(|(i, c)| self.nodes.topo[i].is_live().then_some(c)?.text())
             .flat_map(|text| text.spans.iter().cloned())
             .collect()
     }
 
     pub fn next_sibling(&self, id: NodeId) -> Result<Option<NodeId>, Error> {
-        Ok(self.node(id)?.next)
+        Ok(self.node(id)?.next())
     }
 
     pub(super) fn container(&mut self, kind: Kind, style: Style) -> Result<NodeId, Error> {
-        self.materialize_reserved(self.ids.reserve()?, kind, style, Content::Container)
+        self.allocate_node(kind, style, Content::Container)
     }
 
-    #[cfg(feature = "js")]
-    pub(crate) fn node_ids(&self) -> Rc<super::NodeIds> {
-        Rc::clone(&self.ids)
+    #[doc(hidden)]
+    pub fn is_live(&self, id: NodeId) -> bool {
+        self.node(id).is_ok()
     }
 
-    pub(super) fn materialize_reserved(
+    #[doc(hidden)]
+    pub fn create_node(&mut self, kind: CreateKind) -> Result<NodeId, Error> {
+        match kind {
+            CreateKind::View => self.container(Kind::View, super::style_presets::view_style()),
+            CreateKind::ListCell(axis) => self.create_list_cell(axis),
+            CreateKind::Stack => self.container(Kind::Stack, stack_style()),
+            CreateKind::Scroll(axis) => {
+                let id = self.scroll_with(axis)?;
+                self.set_scroll_physics(
+                    id,
+                    crate::motion::ScrollPhysics {
+                        accept: crate::motion::ScrollAccept::Overflow,
+                        ..crate::motion::ScrollPhysics::BOUNCING
+                    },
+                )?;
+                Ok(id)
+            }
+            CreateKind::Image(image) => {
+                let [width, height] = image.intrinsic;
+                self.create_image_node(image.source, width, height, image.required)
+            }
+            CreateKind::Paragraph(text) => {
+                let id = self.create_text_node(text, 16.0, [24, 24, 27, 255])?;
+                self.node_mut(id)?
+                    .text_mut()
+                    .ok_or(Error::NotText)?
+                    .paragraph = true;
+                Ok(id)
+            }
+            CreateKind::Literal(text) => self.create_text_node(text, 16.0, [24, 24, 27, 255]),
+            CreateKind::Input => {
+                let id = self.create_text_node(Arc::from(""), 16.0, [24, 24, 27, 255])?;
+                self.text_edit(id, crate::text::Edit::Load(String::new()))?;
+                self.set_focusable(id, true)?;
+                Ok(id)
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn set_inline_object(
         &mut self,
-        reserved: ReservedNodeId,
+        id: NodeId,
+        align: InlineAlign,
+        alt: Option<Arc<str>>,
+    ) -> Result<(), Error> {
+        self.node(id)?;
+        if align == InlineAlign::Baseline && alt.is_none() {
+            self.inline_objects.remove(&id);
+        } else {
+            self.inline_objects.insert(id, (align, alt));
+        }
+        Ok(())
+    }
+
+    fn allocate_node(
+        &mut self,
         kind: Kind,
         style: Style,
         content: Content,
     ) -> Result<NodeId, Error> {
-        let id = reserved.id();
-        if self
-            .slots
-            .get(id.slot())
-            .is_some_and(|slot| slot.generation != id.generation || slot.node.is_some())
+        let (id, idx) = if let Some(id) = self.free_slots.pop()
+            && let Some(idx) = SlotIdx::from_node(id)
         {
-            return Err(Error::UnknownNode);
-        }
-        let id = reserved.consume(&self.ids)?;
-        self.slots
-            .resize_with(self.slots.len().max(id.slot() + 1), || Slot {
-                generation: 1,
-                node: None,
-            });
+            (id, idx)
+        } else {
+            let idx = self.nodes.allocate_slot()?;
+            (
+                NodeId {
+                    index: idx.index(),
+                    generation: 1,
+                },
+                idx,
+            )
+        };
         let style = Rc::new(style);
-        let measured = matches!(kind, Kind::Text | Kind::Image);
-        let taffy = self.taffy.new_node(Rc::clone(&style), id, measured);
-        let mut node = Node::new(kind, style, taffy, content);
+        let mut extra_layout = LayoutFlags::empty();
+        let mut extra_paint = PaintFlags::empty();
         if self.root.is_none() {
             self.root = Some(id);
-            node.layout_flags.insert(LayoutFlags::RELAYOUT_BOUNDARY);
-            node.paint_flags.insert(PaintFlags::REPAINT_BOUNDARY);
+            extra_layout.insert(LayoutFlags::RELAYOUT_BOUNDARY);
+            extra_paint.insert(PaintFlags::REPAINT_BOUNDARY);
         }
-        self.slots[id.slot()].node = Some(node);
+        self.nodes
+            .init_slot(idx, kind, style, content, extra_layout, extra_paint);
+        self.layout_arena.ensure_slot(idx);
         Ok(id)
     }
 
     /// Drops whatever occupies `index` and recycles it until the generation cap.
     pub(super) fn retire(&mut self, index: u32) {
-        if let Some(slot) = self.slots.get(index as usize) {
-            self.groups.remove(&NodeId {
-                index,
-                generation: slot.generation,
-            });
-            self.cursors.remove(&NodeId {
-                index,
-                generation: slot.generation,
-            });
-        }
+        let Some(idx) = SlotIdx::try_from_index(index) else {
+            return;
+        };
+        let Some(generation) = self
+            .nodes
+            .topo
+            .get(idx.slot())
+            .filter(|slot| slot.is_live())
+            .map(|slot| slot.generation)
+        else {
+            return;
+        };
+        let id = NodeId { index, generation };
+        self.groups.remove(&id);
+        self.cursors.remove(&id);
         if let Some(tracker) = self.debug.repaint.as_mut() {
             tracker.retire(index);
         }
-        if let Some(slot) = self.slots.get_mut(index as usize)
-            && let Some(node) = slot.node.as_mut()
-            && let Some(text) = node.text_mut()
-        {
+        if let Some(text) = self.nodes.contents[idx.slot()].text_mut() {
             text.metrics = None;
             text.cached = None;
             text.painted = None;
         }
-        if let Some(source) = self
-            .slots
-            .get(index as usize)
-            .and_then(|slot| slot.node.as_ref())
-            .and_then(|node| node.image())
+        if let Some(source) = self.nodes.contents[idx.slot()]
+            .image()
             .map(|image| Arc::clone(&image.source))
         {
             self.note_image(&source, -1);
         }
-        if let Some(list) = self
-            .slots
-            .get_mut(index as usize)
-            .and_then(|slot| slot.node.as_mut())
-            .and_then(|node| node.replace_canvas(None))
-        {
+        if let Some(list) = self.nodes.mut_at(idx).replace_canvas(None) {
             self.note_canvas_images(&list, -1);
         }
         if self.root.is_some_and(|root| root.index == index) {
             self.root = None;
         }
         self.drop_style(index);
-        let generation = self.slots.get(index as usize).map(|slot| slot.generation);
-        if let Some(generation) = generation {
-            let id = NodeId { index, generation };
-            #[cfg(feature = "js")]
-            self.inline_objects.remove(&id);
-            self.remove_shader_effect(id);
-            self.forget_paint_slot(id);
-            self.forget_scroll_rules(id);
-            self.zero_alpha_images.remove(&id);
-            self.pictures.remove(&id);
-            self.runs.remove(&id);
-            self.subtree_layers.remove(&id);
-        }
+        self.inline_objects.remove(&id);
+        self.remove_shader_effect(id);
+        self.forget_paint_slot(id);
+        self.forget_scroll_rules(id);
+        self.zero_alpha_images.remove(&id);
+        self.pictures.remove(&id);
+        self.runs.remove(&id);
+        self.subtree_layers.remove(&id);
         self.arena.clear_index(index);
         if self.focused.is_some_and(|focused| focused.index == index) {
             self.focused = None;
         }
-        let Some(slot) = self.slots.get_mut(index as usize) else {
-            return;
-        };
-        slot.node = None;
-        if slot.generation >= MAX_GENERATION {
+        self.layout_arena.release_slot(idx);
+        self.nodes.clear_slot(idx);
+        if generation >= MAX_GENERATION {
             return;
         }
-        slot.generation += 1;
-        self.ids.recycle(NodeId {
+        let next_gen = generation + 1;
+        self.nodes.topo[idx.slot()].generation = next_gen;
+        self.free_slots.push(NodeId {
             index,
-            generation: slot.generation,
+            generation: next_gen,
         });
     }
 
-    pub(super) fn node(&self, id: NodeId) -> Result<&Node, Error> {
-        let slot = self.slots.get(id.slot()).ok_or(Error::UnknownNode)?;
-        if slot.generation != id.generation {
-            return Err(Error::UnknownNode);
-        }
-        slot.node.as_ref().ok_or(Error::UnknownNode)
+    pub(super) fn node(&self, id: NodeId) -> Result<NodeRef<'_>, Error> {
+        self.nodes.node(id)
     }
 
-    pub(super) fn node_mut(&mut self, id: NodeId) -> Result<&mut Node, Error> {
-        let slot = self.slots.get_mut(id.slot()).ok_or(Error::UnknownNode)?;
-        if slot.generation != id.generation {
-            return Err(Error::UnknownNode);
-        }
-        slot.node.as_mut().ok_or(Error::UnknownNode)
+    pub(super) fn node_mut(&mut self, id: NodeId) -> Result<NodeMut<'_>, Error> {
+        self.nodes.node_mut(id)
     }
 
-    pub(super) fn get(&self, id: NodeId) -> Option<&Node> {
-        self.node(id).ok()
+    pub(super) fn get(&self, id: NodeId) -> Option<NodeRef<'_>> {
+        self.nodes.get(id)
     }
 
     /// Every image still attached to the tree, including children of a zero-size clip.
@@ -1235,28 +1285,28 @@ impl Tree {
         if let Some(order) = self.list_child_order.get(&id) {
             let children = order
                 .iter()
-                .filter_map(|&id| self.get(id).map(|node| (node.z_index, id)));
+                .filter_map(|&id| self.get(id).map(|node| (node.z_index(), id)));
             if !children.clone().any(|(z, _)| z != 0) {
                 return None;
             }
             rows.extend(children);
         } else {
-            let first = self.get(id).and_then(|node| node.first_child);
+            let first = self.get(id).and_then(|node| node.first_child());
             let mut cursor = first;
             loop {
                 let current = self.get(cursor?)?;
-                if current.z_index != 0 {
+                if current.z_index() != 0 {
                     break;
                 }
-                cursor = current.next;
+                cursor = current.next();
             }
             let mut child = first;
             while let Some(current) = child {
                 let Some(node) = self.get(current) else {
                     break;
                 };
-                rows.push((node.z_index, current));
-                child = node.next;
+                rows.push((node.z_index(), current));
+                child = node.next();
             }
         }
         rows.sort_by_key(|(z, _)| *z);
@@ -1268,7 +1318,7 @@ impl Tree {
     }
 
     pub(super) fn is_under(&self, mut node: NodeId, ancestor: NodeId) -> Result<bool, Error> {
-        let mut guard = self.slots.len() + 1;
+        let mut guard = self.nodes.topo.len() + 1;
         loop {
             if node == ancestor {
                 return Ok(true);
@@ -1277,7 +1327,7 @@ impl Tree {
                 return Err(Error::NotAChild);
             }
             guard -= 1;
-            let Some(parent) = self.node(node)?.parent else {
+            let Some(parent) = self.node(node)?.parent() else {
                 return Ok(false);
             };
             node = parent;
@@ -1289,22 +1339,20 @@ impl Tree {
         child: NodeId,
         mut changed_parent: impl FnMut(NodeId),
     ) -> Result<(), Error> {
-        let Some(parent) = self.node(child)?.parent else {
+        let Some(parent) = self.node(child)?.parent() else {
             return Ok(());
         };
-        let parent_taffy = self.node(parent)?.taffy;
-        let child_taffy = self.node(child)?.taffy;
-        let inline = self.node(parent)?.is_text();
-        let cell = self
-            .node(child)?
-            .layout_flags
-            .contains(LayoutFlags::LIST_CELL);
-        if taffy_attached(self.node(parent)?, self.node(child)?)
-            && let (Some(parent_taffy), Some(child_taffy)) = (parent_taffy, child_taffy)
-        {
-            self.taffy.remove_child(parent_taffy, child_taffy)?;
-        }
+        let parent_idx = self.nodes.idx(parent)?;
+        let child_idx = self.nodes.idx(child)?;
+        let inline = self.nodes.topo[parent_idx.slot()].is_text();
+        let child_topo = self.nodes.topo[child_idx.slot()];
+        let cell = child_topo.layout_flags.contains(LayoutFlags::LIST_CELL);
+        let flow = is_flow_attachment(inline, cell, child_topo.is_layout_active());
         self.detach_links(child)?;
+        if flow {
+            self.layout_arena
+                .on_detach(&self.nodes, parent_idx, child_idx);
+        }
         if cell {
             if let Some(order) = self.list_child_order.get_mut(&parent) {
                 order.retain(|&entry| entry != child);
@@ -1314,7 +1362,7 @@ impl Tree {
         }
         if inline {
             self.node_mut(child)?
-                .layout_flags
+                .layout_flags_mut()
                 .remove(LayoutFlags::INLINE_HIDDEN);
             self.refresh_inline_layout(parent)?;
         }
@@ -1323,18 +1371,18 @@ impl Tree {
     }
 
     pub fn child_count(&self, id: NodeId) -> Result<usize, Error> {
-        Ok(self.node(id)?.child_count as usize)
+        Ok(self.node(id)?.child_count() as usize)
     }
 
     pub(super) fn child_index(&self, parent: NodeId, child: NodeId) -> Result<usize, Error> {
         let mut index = 0;
-        let mut current = self.node(parent)?.first_child;
+        let mut current = self.node(parent)?.first_child();
         while let Some(id) = current {
             if id == child {
                 return Ok(index);
             }
             index += 1;
-            current = self.node(id)?.next;
+            current = self.node(id)?.next();
         }
         Err(Error::NotAChild)
     }
@@ -1346,105 +1394,167 @@ impl Tree {
         child: NodeId,
         before: Option<NodeId>,
     ) -> Result<(), Error> {
-        let prev = match before {
-            Some(anchor) => self.node(anchor)?.prev,
-            None => self.node(parent)?.last_child,
+        let parent_idx = self.nodes.idx(parent)?;
+        let child_idx = self.nodes.idx(child)?;
+        let before_idx = match before {
+            Some(anchor) => Some(self.nodes.idx(anchor)?),
+            None => None,
+        };
+        let prev = match before_idx {
+            Some(anchor) => self.nodes.topo[anchor.slot()].prev,
+            None => self.nodes.topo[parent_idx.slot()].last_child,
         };
         {
-            let node = self.node_mut(child)?;
-            node.parent = Some(parent);
+            let node = &mut self.nodes.topo[child_idx.slot()];
+            node.parent = Some(parent_idx);
             node.prev = prev;
-            node.next = before;
+            node.next = before_idx;
         }
         if let Some(prev) = prev {
-            self.node_mut(prev)?.next = Some(child);
+            self.nodes.topo[prev.slot()].next = Some(child_idx);
         } else {
-            self.node_mut(parent)?.first_child = Some(child);
+            self.nodes.topo[parent_idx.slot()].first_child = Some(child_idx);
         }
-        if let Some(anchor) = before {
-            self.node_mut(anchor)?.prev = Some(child);
+        if let Some(anchor) = before_idx {
+            self.nodes.topo[anchor.slot()].prev = Some(child_idx);
         } else {
-            self.node_mut(parent)?.last_child = Some(child);
+            self.nodes.topo[parent_idx.slot()].last_child = Some(child_idx);
         }
-        self.node_mut(parent)?.child_count += 1;
+        let child_topo = self.nodes.topo[child_idx.slot()];
+        let parent_topo = &mut self.nodes.topo[parent_idx.slot()];
+        parent_topo.child_count += 1;
+        if is_flow_attachment(
+            parent_topo.is_text(),
+            child_topo.layout_flags.contains(LayoutFlags::LIST_CELL),
+            child_topo.is_layout_active(),
+        ) {
+            parent_topo.flow_child_count += 1;
+        }
+        if child_topo.subtree_hit_slop > 0 {
+            self.add_subtree_hit_slop(parent_idx, child_topo.subtree_hit_slop);
+        }
         self.mark_semantics_chain(parent);
         Ok(())
     }
 
     fn detach_links(&mut self, child: NodeId) -> Result<(), Error> {
-        let (parent, prev, next) = {
-            let node = self.node(child)?;
-            (node.parent, node.prev, node.next)
-        };
+        let child_idx = self.nodes.idx(child)?;
+        let child_topo = self.nodes.topo[child_idx.slot()];
+        let (parent, prev, next) = (child_topo.parent, child_topo.prev, child_topo.next);
         if let Some(prev) = prev {
-            self.node_mut(prev)?.next = next;
+            self.nodes.topo[prev.slot()].next = next;
         } else if let Some(parent) = parent {
-            self.node_mut(parent)?.first_child = next;
+            self.nodes.topo[parent.slot()].first_child = next;
         }
         if let Some(next) = next {
-            self.node_mut(next)?.prev = prev;
+            self.nodes.topo[next.slot()].prev = prev;
         } else if let Some(parent) = parent {
-            self.node_mut(parent)?.last_child = prev;
+            self.nodes.topo[parent.slot()].last_child = prev;
         }
-        let node = self.node_mut(child)?;
-        node.parent = None;
-        node.prev = None;
-        node.next = None;
-        if let Some(parent) = parent {
-            self.node_mut(parent)?.child_count -= 1;
-            self.mark_semantics_chain(parent);
+        {
+            let node = &mut self.nodes.topo[child_idx.slot()];
+            node.parent = None;
+            node.prev = None;
+            node.next = None;
+        }
+        if let Some(parent_idx) = parent {
+            let parent_topo = &mut self.nodes.topo[parent_idx.slot()];
+            parent_topo.child_count -= 1;
+            if is_flow_attachment(
+                parent_topo.is_text(),
+                child_topo.layout_flags.contains(LayoutFlags::LIST_CELL),
+                child_topo.is_layout_active(),
+            ) {
+                parent_topo.flow_child_count -= 1;
+            }
+            if child_topo.subtree_hit_slop > 0 {
+                self.sub_subtree_hit_slop(parent_idx, child_topo.subtree_hit_slop);
+            }
+            let parent_id = self.nodes.id_of(parent_idx);
+            self.mark_semantics_chain(parent_id);
         }
         Ok(())
     }
 
+    pub(super) fn add_subtree_hit_slop(&mut self, start: SlotIdx, delta: u32) {
+        let mut cur = Some(start);
+        while let Some(idx) = cur {
+            let topo = &mut self.nodes.topo[idx.slot()];
+            debug_assert!(
+                topo.subtree_hit_slop.checked_add(delta).is_some(),
+                "subtree_hit_slop overflow"
+            );
+            topo.subtree_hit_slop += delta;
+            cur = topo.parent;
+        }
+    }
+
+    pub(super) fn sub_subtree_hit_slop(&mut self, start: SlotIdx, delta: u32) {
+        let mut cur = Some(start);
+        while let Some(idx) = cur {
+            let topo = &mut self.nodes.topo[idx.slot()];
+            debug_assert!(
+                topo.subtree_hit_slop >= delta,
+                "subtree_hit_slop underflow: {} < {}",
+                topo.subtree_hit_slop,
+                delta
+            );
+            topo.subtree_hit_slop -= delta;
+            cur = topo.parent;
+        }
+    }
+
     pub(super) fn pin_stack_child(&mut self, parent: NodeId, child: NodeId) -> Result<(), Error> {
-        if !pins_children(self.node(parent)?.kind) {
+        if !pins_children(self.node(parent)?.kind()) {
             return Ok(());
         }
-        let mut style = self.node(child)?.style.as_ref().clone();
+        let mut style = self.node(child)?.style().as_ref().clone();
         style.grid_row = line(1);
         style.grid_column = line(1);
         self.write_style(child, style)
     }
 
     pub(super) fn revive(&mut self, id: NodeId) -> Result<(), Error> {
-        if self.node(id)?.taffy.is_some() {
+        let idx = self.nodes.idx(id)?;
+        if self.nodes.topo[idx.slot()].is_layout_active() {
             return Ok(());
         }
-        let mut child = self.node(id)?.first_child;
+        let mut child = self.nodes.topo[idx.slot()].first_child;
         let mut children = Vec::new();
-        while let Some(current) = child {
-            children.push(current);
-            child = self.node(current)?.next;
+        while let Some(c_idx) = child {
+            children.push(c_idx);
+            child = self.nodes.topo[c_idx.slot()].next;
         }
-        for child in &children {
-            self.revive(*child)?;
+        for c_idx in &children {
+            let c_id = self.nodes.id_of(*c_idx);
+            self.revive(c_id)?;
         }
-        let node = self.node(id)?;
-        let style = Rc::clone(&node.style);
-        let kind = node.kind;
-        let spec = node.layout_spec;
-        let cell = node.layout_flags.contains(LayoutFlags::LIST_CELL);
-        let taffy_id = self
-            .taffy
-            .new_node(style, id, matches!(kind, Kind::Text | Kind::Image));
-        if spec.is_some() {
-            self.taffy.set_layout_spec(taffy_id, spec)?;
-        }
+        let topo = self.nodes.topo[idx.slot()];
+        let kind = topo.kind();
+        let cell = topo.layout_flags.contains(LayoutFlags::LIST_CELL);
+        self.layout_arena.ensure_slot(idx);
+        self.nodes.topo[idx.slot()].insert_flags(TopoFlags::LAYOUT_ACTIVE);
         if cell {
-            self.taffy.set_independent_root(taffy_id);
+            self.layout_arena.set_independent_root(&mut self.nodes, idx);
         }
-        if kind != Kind::Text && !children.is_empty() {
-            let mut child_ids = Vec::with_capacity(children.len());
-            for child in &children {
-                let child = self.node(*child)?;
-                if taffy_attached(self.node(id)?, child) {
-                    child_ids.push(child.taffy.ok_or(Error::UnknownNode)?);
+        let mut flow_count = 0u32;
+        if kind != Kind::Text {
+            for &c_idx in &children {
+                let c_topo = self.nodes.topo[c_idx.slot()];
+                if !c_topo.layout_flags.contains(LayoutFlags::LIST_CELL)
+                    && c_topo.is_layout_active()
+                {
+                    flow_count += 1;
                 }
             }
-            self.taffy.set_children(taffy_id, &child_ids)?;
         }
-        self.node_mut(id)?.taffy = Some(taffy_id);
+        self.nodes.topo[idx.slot()].flow_child_count = flow_count;
+        if let Some(parent_idx) = self.nodes.topo[idx.slot()].parent {
+            let p_topo = self.nodes.topo[parent_idx.slot()];
+            if is_flow_attachment(p_topo.is_text(), cell, p_topo.is_layout_active()) {
+                self.nodes.topo[parent_idx.slot()].flow_child_count += 1;
+            }
+        }
         if kind == Kind::Text {
             self.refresh_inline_layout(id)?;
         }
@@ -1452,16 +1562,30 @@ impl Tree {
     }
 
     pub(super) fn release_taffy(&mut self, id: NodeId) -> Result<(), Error> {
-        let mut child = self.node(id)?.first_child;
-        while let Some(current) = child {
-            let next = self.node(current)?.next;
-            self.release_taffy(current)?;
+        let idx = self.nodes.idx(id)?;
+        let mut child = self.nodes.topo[idx.slot()].first_child;
+        while let Some(c_idx) = child {
+            let next = self.nodes.topo[c_idx.slot()].next;
+            let c_id = self.nodes.id_of(c_idx);
+            self.release_taffy(c_id)?;
             child = next;
         }
-        let taffy_id = self.node_mut(id)?.taffy.take();
-        if let Some(taffy_id) = taffy_id {
-            self.taffy.remove(taffy_id)?;
+        let child_topo = self.nodes.topo[idx.slot()];
+        if let Some(parent_idx) = child_topo.parent {
+            let p_topo = self.nodes.topo[parent_idx.slot()];
+            if is_flow_attachment(
+                p_topo.is_text(),
+                child_topo.layout_flags.contains(LayoutFlags::LIST_CELL),
+                child_topo.is_layout_active(),
+            ) && p_topo.is_layout_active()
+            {
+                self.nodes.topo[parent_idx.slot()].flow_child_count -= 1;
+                self.layout_arena.on_detach(&self.nodes, parent_idx, idx);
+            }
         }
+        self.nodes.topo[idx.slot()].remove_flags(TopoFlags::LAYOUT_ACTIVE);
+        self.nodes.topo[idx.slot()].flow_child_count = 0;
+        self.layout_arena.release_slot(idx);
         Ok(())
     }
 
@@ -1473,7 +1597,7 @@ impl Tree {
                 let rooted = self
                     .node(root)
                     .ok()
-                    .is_some_and(|node| node.parent.is_some());
+                    .is_some_and(|node| node.parent().is_some());
                 if rooted {
                     self.root = Some(top);
                 }
@@ -1482,7 +1606,7 @@ impl Tree {
     }
 
     pub(super) fn top(&self, mut id: NodeId) -> NodeId {
-        while let Some(parent) = self.get(id).and_then(|node| node.parent) {
+        while let Some(parent) = self.get(id).and_then(|node| node.parent()) {
             id = parent;
         }
         id
@@ -1510,16 +1634,16 @@ impl Topology for Tree {
     fn links(&self, id: NodeId) -> Result<Links, Error> {
         let node = self.node(id)?;
         Ok(Links {
-            parent: node.parent,
-            first: node.first_child,
-            last: node.last_child,
-            prev: node.prev,
-            next: node.next,
+            parent: node.parent(),
+            first: node.first_child(),
+            last: node.last_child(),
+            prev: node.prev(),
+            next: node.next(),
         })
     }
 
     fn can_parent(&self, id: NodeId) -> Result<bool, Error> {
-        Ok(can_parent(self.node(id)?.kind))
+        Ok(can_parent(self.node(id)?.kind()))
     }
 
     fn pending_discard(&self, id: NodeId) -> bool {
@@ -1531,6 +1655,6 @@ fn can_parent(kind: Kind) -> bool {
     kind != Kind::Image
 }
 
-fn pins_children(kind: Kind) -> bool {
+pub(super) fn pins_children(kind: Kind) -> bool {
     matches!(kind, Kind::Stack | Kind::Scroll)
 }

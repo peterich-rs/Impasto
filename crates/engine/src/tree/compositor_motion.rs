@@ -71,9 +71,9 @@ impl Tree {
 
         if self.platform_view_conflict().is_none() {
             for motion in &self.motions {
-                let freeze = self
-                    .get(motion.node)
-                    .is_some_and(|node| node.paint_flags.contains(PaintFlags::TRANSITION_SNAPSHOT));
+                let freeze = self.get(motion.node).is_some_and(|node| {
+                    node.paint_flags().contains(PaintFlags::TRANSITION_SNAPSHOT)
+                });
                 let layers = self.motion_layers.entry(motion.node).or_default();
                 if freeze {
                     match motion.prop {
@@ -118,6 +118,14 @@ impl Tree {
             tracks.push(track);
         }
         tracks.sort_by_key(|track| track.layer.0);
+        self.retained_layers.tracked_layers.clear();
+        for track in &tracks {
+            self.retained_layers.tracked_layers.insert(track.layer);
+            for binding in track.scroll_bindings.iter() {
+                self.retained_layers.tracked_layers.insert(binding.layer);
+            }
+        }
+        self.motions.mark_tracks_fresh();
         self.layers.tracks = if tracks.is_empty() {
             Arc::default()
         } else {
@@ -166,7 +174,7 @@ impl Tree {
                 (layer, prop, None, Some(base))
             }
             AnimProp::ShaderUniform(index) => {
-                if self.node(motion.node).ok()?.first_child.is_some() {
+                if self.node(motion.node).ok()?.first_child().is_some() {
                     return None;
                 }
                 let picture = self.pictures.get(&motion.node)?;
@@ -237,7 +245,7 @@ impl Tree {
         ) && self
             .node(motion.node)
             .ok()?
-            .paint_flags
+            .paint_flags()
             .contains(PaintFlags::TRANSITION_SNAPSHOT);
         let window = self.list_compositor_windows.get(&motion.node);
         let mut bindings = Vec::new();
@@ -429,8 +437,7 @@ impl Tree {
         std::iter::once((node, scroll)).chain(list).chain(bindings)
     }
 
-    #[cfg(feature = "js")]
-    pub(crate) fn observes_compositor_motion(&self, node: NodeId) -> bool {
+    pub fn observes_compositor_motion(&self, node: NodeId) -> bool {
         self.motions.iter().any(|motion| {
             self.motion_targets(motion)
                 .any(|(target, _)| self.contains(target, node))
@@ -455,10 +462,10 @@ impl Tree {
             } else if let Some(order) = self.list_child_order.get(&id) {
                 pending.extend(order.iter().rev().copied());
             } else if let Some(node) = self.get(id) {
-                let mut child = node.last_child;
+                let mut child = node.last_child();
                 while let Some(id) = child {
                     pending.push(id);
-                    child = self.get(id).and_then(|node| node.prev);
+                    child = self.get(id).and_then(|node| node.prev());
                 }
             }
         }
@@ -506,11 +513,11 @@ impl Tree {
         let mut clip = if scroll && node.is_scroll() {
             Some(target)
         } else {
-            node.parent
+            node.parent()
         };
         while let Some(id) = clip {
             let node = self.get(id)?;
-            if (node.is_scroll() || node.paint_flags.contains(PaintFlags::CLIP))
+            if (node.is_scroll() || node.paint_flags().contains(PaintFlags::CLIP))
                 && targets.iter().all(|&(moving, scroll, _)| {
                     !self.contains(moving, id) || moving == id && scroll
                 })
@@ -521,7 +528,7 @@ impl Tree {
                         .all(f32::is_finite)
                 });
             }
-            clip = node.parent;
+            clip = node.parent();
         }
         None
     }

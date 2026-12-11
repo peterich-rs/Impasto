@@ -11,13 +11,14 @@ default:
 fmt-check:
     cargo fmt --all -- --check
 
-# Same gate as the Linux lint job in `.github/workflows/check.yml`.
+# Match CI lint gates: Linux checks workspace minus embedder-macos; macOS also checks embedder-macos.
 clippy:
     cargo clippy --locked --manifest-path "{{root}}/Cargo.toml" --workspace --exclude embedder-macos --all-targets -- -D warnings
-    cargo clippy --locked --manifest-path "{{root}}/Cargo.toml" -p engine --features gallery-tests --all-targets -- -D warnings
+    cargo clippy --locked --manifest-path "{{root}}/Cargo.toml" -p runtime-js --features gallery-tests --all-targets -- -D warnings
+    @if [ "{{os()}}" = "macos" ]; then cargo clippy --locked --manifest-path "{{root}}/Cargo.toml" -p embedder-macos --all-targets -- -D warnings; fi
 
 declarations-check:
-    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p engine --features js declarations_match_native_exports
+    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p runtime-js declarations_match_native_exports
 
 boundaries:
     python3 "{{root}}/tools/check-javascript-boundaries.py"
@@ -49,7 +50,7 @@ gallery-test: gallery-dist
     cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/gallery" test
 
 gallery-tests: gallery-dist
-    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p engine --features gallery-tests js::tests::gallery_tests
+    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p runtime-js --features gallery-tests tests::gallery_tests
     cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p cli --bin impasto gallery_patch -- --ignored
 
 raster-golden:
@@ -101,8 +102,8 @@ bench-test:
     cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/bench" test
 
 bench-rust:
-    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p engine --features js --test bench -- --ignored --nocapture --test-threads=1
-    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p engine --features js --lib bench_list_rebuild_offsets -- --ignored --nocapture
+    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p runtime-js --test bench -- --ignored --nocapture --test-threads=1
+    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p engine --lib bench_list_rebuild_offsets -- --ignored --nocapture
     cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p reactive bench_reactive_updates -- --ignored --nocapture
     cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p style --test bench -- --ignored --nocapture
     cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p style --lib bench_gradient_oklab -- --ignored --nocapture

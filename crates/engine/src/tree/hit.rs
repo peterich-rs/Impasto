@@ -78,12 +78,12 @@ impl Tree {
         let Some(node) = self.get(id) else {
             return SubtreeHitPolicy::SkipSubtree;
         };
-        let policy = node.pointer_events;
+        let policy = node.pointer_events();
         if policy == PointerEvents::None
             || node
-                .paint_flags
+                .paint_flags()
                 .contains(super::node::PaintFlags::CULL_PAINT)
-            || node.layout_flags.intersects(
+            || node.layout_flags().intersects(
                 super::node::LayoutFlags::HIDDEN
                     | super::node::LayoutFlags::INLINE_HIDDEN
                     | super::node::LayoutFlags::LIST_SPARE,
@@ -117,10 +117,20 @@ impl Tree {
         if edges.iter().any(|edge| !edge.is_finite() || *edge < 0.0) {
             return Err(crate::Error::BadNumber);
         }
-        if edges == [0.0; 4] {
-            self.hit_slop.remove(&id);
-        } else {
+        let had_slop = self.hit_slop.contains_key(&id);
+        let has_slop = edges != [0.0; 4];
+        if has_slop {
             self.hit_slop.insert(id, edges);
+        } else {
+            self.hit_slop.remove(&id);
+        }
+        if had_slop != has_slop {
+            let idx = self.nodes.idx(id)?;
+            if has_slop {
+                self.add_subtree_hit_slop(idx, 1);
+            } else {
+                self.sub_subtree_hit_slop(idx, 1);
+            }
         }
         self.arena.hit_dirty = true;
         Ok(())
@@ -142,8 +152,8 @@ impl Tree {
                 (
                     !geom.is_identity(),
                     radius_shapes_hit(node),
-                    node.w,
-                    node.h,
+                    node.w(),
+                    node.h(),
                     node.corner_radius(),
                     node.corners(),
                     geom.scale_x,
@@ -176,14 +186,25 @@ impl Tree {
 
     /// Fills `out` from the root to the leaf under the scene point. The buffer is cleared first.
     pub fn hit_path(&self, x: f32, y: f32, out: &mut crate::input::HitPath) {
+        self.hit_path_with::<true>(x, y, out);
+    }
+
+    fn hit_path_with<const PRUNE: bool>(&self, x: f32, y: f32, out: &mut crate::input::HitPath) {
         out.clear();
         let (origin_x, origin_y) = self.origin;
         if let Some(root) = self.root {
             let query = HitQuery { x, y };
-            let direct = self.hit(root, query, origin_x, origin_y, false, out);
-            if !self.hit_slop.is_empty() {
+            let direct = self.hit::<PRUNE>(root, query, origin_x, origin_y, false, out);
+            let try_slop = if PRUNE {
+                self.get(root)
+                    .is_some_and(|node| node.topo().subtree_hit_slop > 0)
+            } else {
+                !self.hit_slop.is_empty()
+            };
+            if try_slop {
                 let mut expanded = crate::input::HitPath::default();
-                if let Some(leaf) = self.hit(root, query, origin_x, origin_y, true, &mut expanded)
+                if let Some(leaf) =
+                    self.hit::<PRUNE>(root, query, origin_x, origin_y, true, &mut expanded)
                     && direct.is_none_or(|id| id != leaf && expanded.contains(id))
                 {
                     *out = expanded;
@@ -219,7 +240,7 @@ impl Tree {
         path.leaf()
     }
 
-    fn hit(
+    fn hit<const PRUNE: bool>(
         &self,
         id: NodeId,
         query: HitQuery,
@@ -229,18 +250,21 @@ impl Tree {
         path: &mut crate::input::HitPath,
     ) -> Option<NodeId> {
         let node = self.get(id)?;
+        if PRUNE && allow_slop && node.topo().subtree_hit_slop == 0 {
+            return None;
+        }
         let policy = self.node_hit_policy(id);
         if matches!(policy, SubtreeHitPolicy::SkipSubtree) {
             return None;
         }
-        let abs_x = parent_x + node.x;
-        let abs_y = parent_y + node.y;
+        let abs_x = parent_x + node.x();
+        let abs_y = parent_y + node.y();
         let mut child_query = query;
         if let Some(geom) = self
             .effective_transform(id)
             .filter(|geom| !geom.is_identity())
         {
-            let geom = geom.placed(abs_x, abs_y, node.w, node.h);
+            let geom = geom.placed(abs_x, abs_y, node.w(), node.h());
             if geom.scale_x.abs() < SCALE_EPSILON || geom.scale_y.abs() < SCALE_EPSILON {
                 return None;
             }
@@ -257,32 +281,43 @@ impl Tree {
             child_query.y = y;
         }
         let (x, y) = (child_query.x, child_query.y);
-        let inside = node.w > 0.0
-            && node.h > 0.0
+        let inside = node.w() > 0.0
+            && node.h() > 0.0
             && x >= abs_x
             && y >= abs_y
-            && x < abs_x + node.w
-            && y < abs_y + node.h
+            && x < abs_x + node.w()
+            && y < abs_y + node.h()
             && (!radius_shapes_hit(node)
                 || node.corners().map_or_else(
-                    || rounded_contains(abs_x, abs_y, node.w, node.h, node.corner_radius(), x, y),
-                    |shape| shape.contains([node.w, node.h], [x - abs_x, y - abs_y]),
+                    || {
+                        rounded_contains(
+                            abs_x,
+                            abs_y,
+                            node.w(),
+                            node.h(),
+                            node.corner_radius(),
+                            x,
+                            y,
+                        )
+                    },
+                    |shape| shape.contains([node.w(), node.h()], [x - abs_x, y - abs_y]),
                 ));
-        if !inside && (node.is_scroll() || node.paint_flags.contains(super::node::PaintFlags::CLIP))
+        if !inside
+            && (node.is_scroll() || node.paint_flags().contains(super::node::PaintFlags::CLIP))
         {
             return None;
         }
         let expanded = allow_slop
-            && node.w > 0.0
-            && node.h > 0.0
+            && node.w() > 0.0
+            && node.h() > 0.0
             && self
                 .hit_slop
                 .get(&id)
                 .is_some_and(|[top, right, bottom, left]| {
                     x >= abs_x - left
                         && y >= abs_y - top
-                        && x < abs_x + node.w + right
-                        && y < abs_y + node.h + bottom
+                        && x < abs_x + node.w() + right
+                        && y < abs_y + node.h() + bottom
                 });
         path.push(crate::input::HitEntry {
             id,
@@ -303,21 +338,27 @@ impl Tree {
         }
         if let Some(list) = self.ordered_children(id, true) {
             for current in list {
-                if let Some(hit) = self.hit(current, child_query, abs_x, abs_y, allow_slop, path) {
+                if let Some(hit) =
+                    self.hit::<PRUNE>(current, child_query, abs_x, abs_y, allow_slop, path)
+                {
                     return Some(hit);
                 }
             }
         } else if let Some(order) = self.list_child_order.get(&id) {
             for &child in order.iter().rev() {
-                if let Some(hit) = self.hit(child, child_query, abs_x, abs_y, allow_slop, path) {
+                if let Some(hit) =
+                    self.hit::<PRUNE>(child, child_query, abs_x, abs_y, allow_slop, path)
+                {
                     return Some(hit);
                 }
             }
         } else {
-            let mut child = node.last_child;
+            let mut child = node.last_child();
             while let Some(current) = child {
-                let prev = self.get(current)?.prev;
-                if let Some(hit) = self.hit(current, child_query, abs_x, abs_y, allow_slop, path) {
+                let prev = self.get(current)?.prev();
+                if let Some(hit) =
+                    self.hit::<PRUNE>(current, child_query, abs_x, abs_y, allow_slop, path)
+                {
                     return Some(hit);
                 }
                 child = prev;
@@ -348,7 +389,7 @@ impl Tree {
     /// Maps a scene point into the canvas content box without applying the canvas CTM.
     pub fn canvas_local(&self, id: NodeId, scene_x: f32, scene_y: f32) -> Option<(f32, f32)> {
         let node = self.get(id)?;
-        if node.layout_flags.intersects(
+        if node.layout_flags().intersects(
             super::node::LayoutFlags::HIDDEN
                 | super::node::LayoutFlags::INLINE_HIDDEN
                 | super::node::LayoutFlags::LIST_SPARE,
@@ -359,27 +400,30 @@ impl Tree {
         while let Some(id) = ancestor {
             let node = self.get(id)?;
             if node
-                .layout_flags
+                .layout_flags()
                 .contains(super::node::LayoutFlags::LIST_SPARE)
                 || node
-                    .paint_flags
+                    .paint_flags()
                     .contains(super::node::PaintFlags::CULL_PAINT)
             {
                 return None;
             }
-            ancestor = node.parent;
+            ancestor = node.parent();
         }
         let (x, y) = self
             .ancestor_paint(id, true)?
             .scene_to_layout(scene_x, scene_y)?;
         let (origin_x, origin_y) = self.layout_point(id).ok()?;
-        Some((x - origin_x - node.content_x, y - origin_y - node.content_y))
+        Some((
+            x - origin_x - node.content_x(),
+            y - origin_y - node.content_y(),
+        ))
     }
 
     pub fn pointer_local(&self, id: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
         let node = self.get(id)?;
         let (cx, cy) = self.canvas_local(id, x, y)?;
-        Some((cx + node.content_x, cy + node.content_y))
+        Some((cx + node.content_x(), cy + node.content_y()))
     }
 
     fn ancestor_paint(&self, id: NodeId, include_self: bool) -> Option<AncestorPaint> {
@@ -399,9 +443,9 @@ impl Tree {
                     .filter(|geom| !geom.is_identity())
             {
                 let (x, y) = self.layout_point(node_id).ok()?;
-                steps.push(PaintStep::Transform(geom.placed(x, y, node.w, node.h)));
+                steps.push(PaintStep::Transform(geom.placed(x, y, node.w(), node.h())));
             }
-            current = node.parent;
+            current = node.parent();
         }
         Some(AncestorPaint { steps })
     }
@@ -413,7 +457,7 @@ impl Tree {
     pub fn scene_rect(&self, id: NodeId) -> Result<super::Rect, crate::Error> {
         let node = self.node(id)?;
         let (bx, by) = self.layout_point(id)?;
-        let (w, h) = (node.w, node.h);
+        let (w, h) = (node.w(), node.h());
         let mut scroll_x = 0.0;
         let mut scroll_y = 0.0;
         let mut current = Some(id);
@@ -430,7 +474,7 @@ impl Tree {
                 scroll_x += x;
                 scroll_y += y;
             }
-            current = node.parent;
+            current = node.parent();
         }
         if current.is_none() {
             return Ok(super::Rect {
@@ -470,7 +514,7 @@ impl Tree {
         while let Some(ancestor) = current {
             let node = self.node(ancestor)?;
             if node
-                .layout_flags
+                .layout_flags()
                 .contains(super::node::LayoutFlags::LIST_SPARE)
             {
                 rect.w = 0.0;
@@ -478,7 +522,7 @@ impl Tree {
                 return Ok(rect);
             }
             if ancestor != id
-                && (node.is_scroll() || node.paint_flags.contains(super::node::PaintFlags::CLIP))
+                && (node.is_scroll() || node.paint_flags().contains(super::node::PaintFlags::CLIP))
             {
                 let clip = self.scene_rect(ancestor)?;
                 let right = (rect.x + rect.w).min(clip.x + clip.w);
@@ -488,7 +532,7 @@ impl Tree {
                 rect.w = (right - rect.x).max(0.0);
                 rect.h = (bottom - rect.y).max(0.0);
             }
-            current = node.parent;
+            current = node.parent();
         }
         Ok(rect)
     }
@@ -514,7 +558,7 @@ impl Tree {
             if node.is_scroll() {
                 return Some(id);
             }
-            id = node.parent?;
+            id = node.parent()?;
         }
     }
 
@@ -572,7 +616,7 @@ impl Tree {
                     }
                 }
             }
-            let Some(parent) = node.parent else {
+            let Some(parent) = node.parent() else {
                 break;
             };
             id = parent;
@@ -636,12 +680,12 @@ impl Tree {
         let (mut width, mut height) = node
             .scroll_geom()
             .map_or((0.0, 0.0), |geom| (geom.content_min_x, geom.content_min_y));
-        let mut child = node.first_child;
+        let mut child = node.first_child();
         while let Some(current) = child {
-            let next = self.get(current)?.next;
+            let next = self.get(current)?.next();
             let child_node = self.get(current)?;
-            width = width.max(child_node.w);
-            height = height.max(child_node.h);
+            width = width.max(child_node.w());
+            height = height.max(child_node.h());
             child = next;
         }
         Some((width, height))
@@ -656,7 +700,7 @@ impl Tree {
             if node.is_focusable() {
                 return Some(id);
             }
-            id = node.parent?;
+            id = node.parent()?;
         }
     }
 
@@ -670,12 +714,12 @@ impl Tree {
     pub(super) fn region_of(&self, mut id: NodeId) -> Option<NodeId> {
         loop {
             let node = self.get(id)?;
-            if node.pointer_events != super::PointerEvents::BoxNone
+            if node.pointer_events() != super::PointerEvents::BoxNone
                 && (node.accepts_press() || self.has_pointer_style(id, super::NodeState::ACTIVE))
             {
                 return Some(id);
             }
-            id = node.parent?;
+            id = node.parent()?;
         }
     }
 
@@ -687,7 +731,7 @@ impl Tree {
             let Some(node) = self.get(hit) else {
                 return false;
             };
-            let Some(parent) = node.parent else {
+            let Some(parent) = node.parent() else {
                 return false;
             };
             hit = parent;
@@ -767,8 +811,8 @@ pub(super) enum SubtreeHitPolicy {
     SelfOnly,
 }
 
-fn radius_shapes_hit(node: &super::node::Node) -> bool {
-    node.paint_flags.contains(super::node::PaintFlags::CLIP)
+fn radius_shapes_hit(node: super::node::NodeRef<'_>) -> bool {
+    node.paint_flags().contains(super::node::PaintFlags::CLIP)
         || node.is_text()
         || node.is_image()
         || node.is_pointer()
@@ -841,4 +885,235 @@ pub(super) fn inverse_transform(
     let unrotated_x = x * cos + y * sin;
     let unrotated_y = -x * sin + y * cos;
     Some((unrotated_x / scale_x, unrotated_y / scale_y))
+}
+
+#[cfg(test)]
+mod hit_slop_tests {
+    use super::super::{Inset, PointerEvents, node::SlotIdx};
+    use super::*;
+    use crate::Error;
+    use crate::input::HitPath;
+    use crate::motion::ScrollAxis;
+    use crate::text::MonoShaper;
+
+    fn pressable_box(tree: &mut Tree, w: f32, h: f32) -> Result<NodeId, Error> {
+        let id = tree.sized(w, h)?;
+        tree.set_pointer_target(id)?;
+        Ok(id)
+    }
+
+    fn place_at(tree: &mut Tree, id: NodeId, left: f32, top: f32) -> Result<(), Error> {
+        tree.set_position(id, true)?;
+        tree.set_inset(
+            id,
+            Inset {
+                left: Some(left),
+                top: Some(top),
+                right: None,
+                bottom: None,
+            },
+        )
+    }
+
+    fn subtree_slop_count(tree: &Tree, id: NodeId) -> Result<u32, Error> {
+        Ok(tree.node(id)?.topo().subtree_hit_slop)
+    }
+
+    fn assert_subtree_hit_slop_invariants(tree: &Tree) {
+        fn verify_node(tree: &Tree, id: NodeId) -> u32 {
+            let Some(node) = tree.get(id) else {
+                panic!("missing live child {id:?}");
+            };
+            let mut sum = u32::from(tree.hit_slop.contains_key(&id));
+            let mut child = node.first_child();
+            while let Some(c) = child {
+                sum += verify_node(tree, c);
+                child = tree.get(c).and_then(|n| n.next());
+            }
+            assert_eq!(
+                node.topo().subtree_hit_slop,
+                sum,
+                "subtree_hit_slop mismatch on {id:?}"
+            );
+            sum
+        }
+        for slot in 1..tree.nodes.topo.len() {
+            if !tree.nodes.topo[slot].is_live() {
+                continue;
+            }
+            if let Some(idx) = SlotIdx::try_from_index(crate::cast::u32_from_usize(slot)) {
+                let id = tree.nodes.id_of(idx);
+                if tree.get(id).is_some_and(|node| node.parent().is_none()) {
+                    let _ = verify_node(tree, id);
+                }
+            }
+        }
+    }
+
+    fn assert_grid_matches_reference(tree: &Tree, width: usize, height: usize, step: usize) {
+        assert_subtree_hit_slop_invariants(tree);
+        let mut pruned = HitPath::default();
+        let mut reference = HitPath::default();
+        for y in (0..=height).step_by(step) {
+            for x in (0..=width).step_by(step) {
+                let fx = x as f32 + 0.5;
+                let fy = y as f32 + 0.5;
+                tree.hit_path(fx, fy, &mut pruned);
+                tree.hit_path_with::<false>(fx, fy, &mut reference);
+                assert_eq!(
+                    pruned.entries(),
+                    reference.entries(),
+                    "hit_path mismatch at ({fx}, {fy})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reconcile_replace_with_single_slop_node_never_underflows() -> Result<(), Error> {
+        let mut tree = Tree::new(MonoShaper::new());
+        let root = tree.column(0.0)?;
+        let parent = tree.column(0.0)?;
+        tree.set_size(parent, 100.0, 100.0)?;
+        let slop_child = pressable_box(&mut tree, 20.0, 20.0)?;
+        tree.set_hit_slop(slop_child, [10.0; 4])?;
+        let replacement = pressable_box(&mut tree, 20.0, 20.0)?;
+
+        tree.add_child(root, parent)?;
+        tree.add_child(parent, slop_child)?;
+        tree.layout()?;
+        assert_subtree_hit_slop_invariants(&tree);
+        assert_eq!(subtree_slop_count(&tree, root)?, 1);
+
+        // Replace `slop_child` with `replacement`: must decrement by 1 without underflow.
+        tree.reconcile_range(parent, &[slop_child], &[replacement], None)?;
+        tree.layout()?;
+        assert_subtree_hit_slop_invariants(&tree);
+        assert_eq!(subtree_slop_count(&tree, root)?, 0);
+        assert_grid_matches_reference(&tree, 120, 120, 5);
+
+        // Re-attaching a slop subtree via `reconcile_range` `Replace` must restore the ancestor count.
+        let slop_subtree = tree.column(0.0)?;
+        let deep_slop = pressable_box(&mut tree, 16.0, 16.0)?;
+        tree.set_hit_slop(deep_slop, [8.0; 4])?;
+        tree.add_child(slop_subtree, deep_slop)?;
+        tree.reconcile_range(parent, &[replacement], &[slop_subtree], None)?;
+        tree.layout()?;
+        assert_subtree_hit_slop_invariants(&tree);
+        assert_eq!(subtree_slop_count(&tree, root)?, 1);
+        assert_eq!(subtree_slop_count(&tree, slop_subtree)?, 1);
+        assert_grid_matches_reference(&tree, 120, 120, 5);
+
+        // Detaching `parent` leaves `hit_slop` non-empty globally while root count == 0.
+        tree.remove(root, parent)?;
+        tree.layout()?;
+        assert_eq!(subtree_slop_count(&tree, root)?, 0);
+        assert!(!tree.hit_slop.is_empty());
+        assert_grid_matches_reference(&tree, 120, 120, 10);
+        Ok(())
+    }
+
+    #[test]
+    fn pruned_hit_path_matches_unpruned_reference_across_mutations() -> Result<(), Error> {
+        let mut tree = Tree::new(MonoShaper::new());
+        let root = tree.stack()?;
+        tree.set_size(root, 200.0, 200.0)?;
+        tree.node_mut(root)?
+            .set_pointer_events(PointerEvents::BoxNone);
+
+        // Branch A: clipped scroll container holding a slop child.
+        let clipped = tree.scroll_with(ScrollAxis::Vertical)?;
+        tree.set_size(clipped, 80.0, 80.0)?;
+        place_at(&mut tree, clipped, 0.0, 0.0)?;
+        let clip_btn = pressable_box(&mut tree, 40.0, 40.0)?;
+        tree.set_hit_slop(clip_btn, [15.0; 4])?;
+        tree.add_child(clipped, clip_btn)?;
+
+        // Branch B & C: overlapping z-index siblings testing occlusion and expanded.contains(direct).
+        let base_press = pressable_box(&mut tree, 100.0, 100.0)?;
+        place_at(&mut tree, base_press, 40.0, 40.0)?;
+
+        let high_z_slop = pressable_box(&mut tree, 30.0, 30.0)?;
+        place_at(&mut tree, high_z_slop, 50.0, 10.0)?;
+        tree.set_hit_slop(high_z_slop, [25.0; 4])?;
+        tree.set_class_str(high_z_slop, "z-10")?;
+
+        let occluder_no_slop = pressable_box(&mut tree, 30.0, 30.0)?;
+        place_at(&mut tree, occluder_no_slop, 45.0, 45.0)?;
+        tree.set_class_str(occluder_no_slop, "z-20")?;
+
+        // Branch D: container with list_child_order and PointerEvents::Opaque / None.
+        let list_parent = tree.stack()?;
+        tree.set_size(list_parent, 80.0, 80.0)?;
+        place_at(&mut tree, list_parent, 110.0, 110.0)?;
+        let list_a = pressable_box(&mut tree, 30.0, 30.0)?;
+        tree.set_hit_slop(list_a, [12.0; 4])?;
+        let list_b = pressable_box(&mut tree, 30.0, 30.0)?;
+        tree.node_mut(list_b)?
+            .set_pointer_events(PointerEvents::Opaque);
+        let skipped = pressable_box(&mut tree, 30.0, 30.0)?;
+        tree.node_mut(skipped)?
+            .set_pointer_events(PointerEvents::None);
+        tree.set_hit_slop(skipped, [20.0; 4])?;
+        tree.add_child(list_parent, list_a)?;
+        tree.add_child(list_parent, list_b)?;
+        tree.add_child(list_parent, skipped)?;
+        tree.set_list_child_order(list_parent, vec![list_b, list_a, skipped]);
+
+        // Attach children and include a BoxOnly parent holding a slop descendant.
+        let box_only = pressable_box(&mut tree, 40.0, 40.0)?;
+        place_at(&mut tree, box_only, 10.0, 130.0)?;
+        tree.node_mut(box_only)?
+            .set_pointer_events(PointerEvents::BoxOnly);
+        let hidden_slop = pressable_box(&mut tree, 10.0, 10.0)?;
+        tree.set_hit_slop(hidden_slop, [10.0; 4])?;
+        tree.add_child(box_only, hidden_slop)?;
+
+        tree.add_child(root, clipped)?;
+        tree.add_child(root, base_press)?;
+        tree.add_child(root, high_z_slop)?;
+        tree.add_child(root, occluder_no_slop)?;
+        tree.add_child(root, list_parent)?;
+        tree.add_child(root, box_only)?;
+        tree.layout()?;
+        assert_grid_matches_reference(&tree, 200, 200, 5);
+
+        // Order swap under root via reconcile_range.
+        tree.reconcile_range(
+            root,
+            &[
+                clipped,
+                base_press,
+                high_z_slop,
+                occluder_no_slop,
+                list_parent,
+                box_only,
+            ],
+            &[
+                box_only,
+                list_parent,
+                occluder_no_slop,
+                high_z_slop,
+                base_press,
+                clipped,
+            ],
+            None,
+        )?;
+        tree.layout()?;
+        assert_grid_matches_reference(&tree, 200, 200, 5);
+
+        // Cross-parent move via reconcile_range (triggers RangePlan::Fallback).
+        tree.reconcile_range(clipped, &[clip_btn], &[clip_btn, list_a], None)?;
+        tree.set_list_child_order(list_parent, vec![list_b, skipped]);
+        tree.layout()?;
+        assert_grid_matches_reference(&tree, 200, 200, 5);
+
+        // Toggle hit_slop off and back on.
+        tree.set_hit_slop(high_z_slop, [0.0; 4])?;
+        assert_grid_matches_reference(&tree, 200, 200, 5);
+        tree.set_hit_slop(high_z_slop, [18.0, 18.0, 18.0, 18.0])?;
+        assert_grid_matches_reference(&tree, 200, 200, 5);
+
+        Ok(())
+    }
 }

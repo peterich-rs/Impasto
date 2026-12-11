@@ -425,7 +425,6 @@ fn clearing_absolute_children_from_relative_container_does_not_panic_on_layout()
     Ok(())
 }
 
-#[cfg(feature = "js")]
 #[test]
 fn reconcile_range_followed_by_regular_edits_keeps_native_child_order() -> Result<(), crate::Error>
 {

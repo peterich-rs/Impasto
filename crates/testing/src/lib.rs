@@ -10,7 +10,6 @@ use std::{
 use anyhow::{Context as _, Result, bail};
 use engine::{
     input::{Button, Buttons, Phase, PointerEvent, PointerKind},
-    js::JsSession,
     semantics::{SemanticsRole, SemanticsUpdate},
     session::{
         AssetReader, BackGesture, Delivery, FrameTime, FrameTrace, HostFuture, ImageErrorCode,
@@ -20,6 +19,7 @@ use engine::{
     },
     text::MonoShaper,
 };
+use runtime_js::JsSession;
 
 #[cfg(feature = "headless-gpu")]
 mod snapshots;

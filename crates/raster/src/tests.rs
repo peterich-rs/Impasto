@@ -659,6 +659,121 @@ fn staged_texture_replacements_are_published_only_after_valid_submission() {
     );
 }
 
+#[test]
+fn frame_texture_conversions_coalesce_with_frame_submit_and_roll_back_on_failure() {
+    let Some(mut raster) = headless(FontLibrary::new()) else {
+        return;
+    };
+    let pixels_a = vec![255u8; 128 * 128 * 4];
+    let pixels_b = vec![128u8; 128 * 128 * 4];
+    let scene1 = tree(
+        1,
+        [
+            Command::Image {
+                x: 0.0,
+                y: 0.0,
+                w: 16.0,
+                h: 16.0,
+                source: Arc::from("img_a"),
+                mode: ContentMode::Fill,
+                natural_size: None,
+                tint: None,
+                required: true,
+            },
+            Command::Image {
+                x: 16.0,
+                y: 0.0,
+                w: 16.0,
+                h: 16.0,
+                source: Arc::from("img_b"),
+                mode: ContentMode::Fill,
+                natural_size: None,
+                tint: None,
+                required: true,
+            },
+        ],
+    );
+    let gpu = raster.device.as_ref().unwrap().gpu.clone();
+    let base_submits = gpu.submit_count();
+
+    raster
+        .submit_layers(&scene1, 1.0, |src| {
+            let rgba = match src {
+                "img_a" => &pixels_a[..],
+                "img_b" => &pixels_b[..],
+                _ => return None,
+            };
+            Some(ImagePixels {
+                original_size: None,
+                geometry: Default::default(),
+                width: 128,
+                height: 128,
+                rgba,
+            })
+        })
+        .unwrap();
+
+    // Deferred transaction must perform 0 queue.submits during submit_layers and not publish yet.
+    assert_eq!(gpu.submit_count(), base_submits);
+    {
+        let device = raster.device.as_ref().unwrap();
+        assert!(device.textures.has_pending());
+        assert_eq!(device.textures.len(), 0);
+        assert!(device.textures.get("img_a").is_some());
+    }
+
+    let mut target = None;
+    raster
+        .render_offscreen(&mut target, PixelSize::new(32, 32), false)
+        .unwrap();
+    assert_eq!(
+        gpu.submit_count() - base_submits,
+        1,
+        "frame texture conversions and frame render must coalesce into 1 queue.submit"
+    );
+    {
+        let device = raster.device.as_ref().unwrap();
+        assert!(!device.textures.has_pending());
+        assert_eq!(device.textures.len(), 2);
+    }
+
+    // Pending third texture must NOT publish if frame submission fails.
+    let scene2 = tree(
+        2,
+        [Command::Image {
+            x: 0.0,
+            y: 0.0,
+            w: 16.0,
+            h: 16.0,
+            source: Arc::from("img_c"),
+            mode: ContentMode::Fill,
+            natural_size: None,
+            tint: None,
+            required: true,
+        }],
+    );
+    raster
+        .submit_layers(&scene2, 1.0, |_| {
+            Some(ImagePixels {
+                original_size: None,
+                geometry: Default::default(),
+                width: 128,
+                height: 128,
+                rgba: &pixels_a,
+            })
+        })
+        .unwrap();
+    assert!(raster.device.as_ref().unwrap().textures.has_pending());
+    gpu.force_device_lost();
+    assert_eq!(
+        raster
+            .render_offscreen(&mut target, PixelSize::new(32, 32), false)
+            .unwrap_err(),
+        Status::DeviceLost
+    );
+    assert_eq!(raster.device.as_ref().unwrap().textures.len(), 2);
+}
+
 mod gpu_extensions;
 
 #[test]

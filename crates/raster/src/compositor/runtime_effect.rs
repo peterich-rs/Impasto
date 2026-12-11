@@ -12,7 +12,7 @@ use crate::compiler::{Affine, PictureBounds};
 use crate::runtime_effect::EffectParams;
 
 pub(super) struct TextureGroup {
-    group: wgpu::BindGroup,
+    pub group: wgpu::BindGroup,
     pub backdrops: [bool; MAX_SHADER_TEXTURES],
 }
 

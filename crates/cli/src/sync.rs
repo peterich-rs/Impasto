@@ -157,7 +157,7 @@ pub(crate) fn typescript(
 
 pub(crate) fn write_builtin_types(types: &Path) -> Result<Map<String, Value>> {
     fs::create_dir_all(types.join("impasto"))?;
-    for (file, content) in engine::js::type_definitions() {
+    for (file, content) in runtime_js::type_definitions() {
         write(&types.join(file), &content)?;
     }
     Ok(Map::from_iter([

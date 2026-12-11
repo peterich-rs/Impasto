@@ -1,11 +1,17 @@
 use thiserror::Error;
 
 #[derive(Debug, Error)]
+pub enum LayoutError {
+    #[error("invalid layout node {0}")]
+    InvalidNode(u32),
+}
+
+#[derive(Debug, Error)]
 pub enum Error {
     #[error("layout must complete before recording")]
     LayoutRequired,
     #[error(transparent)]
-    Layout(#[from] taffy::TaffyError),
+    Layout(#[from] LayoutError),
     #[error("node is not in this tree")]
     UnknownNode,
     #[error("node identity space exhausted")]

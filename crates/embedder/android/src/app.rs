@@ -1041,15 +1041,14 @@ fn android_boot(
             // that file from `impasto build`, which writes this toolchain's
             // `compile` output. It is not network input. The envelope does
             // not prove the payload is valid bytecode.
-            unsafe {
-                engine::js::open_trusted_bytecode(&script, &name, open.shaper, open.log, host)
-            }
+            let trusted = unsafe { javascript::runtime::TrustedBytecode::from_bytes(&script) };
+            runtime_js::open_trusted_bytecode(trusted, &name, open.shaper, open.log, host)
         } else {
-            engine::js::open_program(&script, &name, open.shaper, open.log, host)
+            runtime_js::open_program(&script, &name, open.shaper, open.log, host)
         }
         .map_err(|error| match error {
-            engine::js::Error::Runtime => SessionError::Runtime,
-            engine::js::Error::Script(text) => {
+            runtime_js::Error::Runtime => SessionError::Runtime,
+            runtime_js::Error::Script(text) => {
                 tracing::error!(target: "impasto::script", "{text}");
                 SessionError::Script(text)
             }

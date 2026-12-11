@@ -138,11 +138,12 @@ fn thumbhash(hash: &str) -> Option<ImageFactors> {
     })
 }
 
-pub(crate) fn prepare(
+pub(crate) fn encode_into(
     gpu: &Gpu,
+    encoder: &mut Option<wgpu::CommandEncoder>,
     device: u64,
     source: &str,
-) -> Option<(GpuImage, wgpu::CommandBuffer)> {
+) -> Option<GpuImage> {
     let ImageFactors { size, data } = if let Some(hash) = source.strip_prefix(BLURHASH_PREFIX) {
         blurhash(hash)?
     } else {
@@ -179,13 +180,14 @@ pub(crate) fn prepare(
         &pipeline.get_bind_group_layout(0),
         &[buffer.as_entire_binding()],
     );
-    let mut command = gpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("impasto inline image reconstruction"),
-        });
+    let encoder = encoder.get_or_insert_with(|| {
+        gpu.device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("impasto image upload batch"),
+            })
+    });
     {
-        let mut pass = command.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("impasto inline image"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: image.view(),
@@ -202,7 +204,7 @@ pub(crate) fn prepare(
         pass.set_bind_group(0, &group, &[]);
         pass.draw(0..3, 0..1);
     }
-    Some((image, command.finish()))
+    Some(image)
 }
 
 fn create_pipeline(gpu: &Gpu) -> wgpu::RenderPipeline {
@@ -215,7 +217,8 @@ fn create_pipeline(gpu: &Gpu) -> wgpu::RenderPipeline {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-    gpu.device
+    let pipeline = gpu
+        .device
         .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("impasto inline image"),
             layout: Some(&layout),
@@ -236,5 +239,7 @@ fn create_pipeline(gpu: &Gpu) -> wgpu::RenderPipeline {
             multisample: Default::default(),
             multiview_mask: None,
             cache: gpu.pipeline_cache(),
-        })
+        });
+    gpu.pipelines_updated();
+    pipeline
 }

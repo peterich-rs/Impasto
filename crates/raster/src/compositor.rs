@@ -43,7 +43,9 @@ type Attachment = wgpu::TextureView;
 const POOL_LIMIT: usize = 96;
 const MASK_LIMIT: usize = 192;
 const MASK_BYTES: u64 = 8 * 1024 * 1024;
-const POOL_BYTES: u64 = 64 * 1024 * 1024;
+const MIN_POOL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_POOL_BYTES: u64 = 512 * 1024 * 1024;
+const POOL_VIEWPORT_MULTIPLIER: u64 = 6;
 
 pub(crate) struct Compositor {
     atlas: Atlas,
@@ -1287,7 +1289,6 @@ impl Frame<'_> {
     }
 }
 
-#[derive(Default)]
 struct AttachmentPool {
     images: Vec<Image>,
     views: FxHashSet<wgpu::TextureView>,
@@ -1295,9 +1296,44 @@ struct AttachmentPool {
     evicted: bool,
     bytes: u64,
     mask_bytes: u64,
+    budget_bytes: u64,
+}
+
+impl Default for AttachmentPool {
+    fn default() -> Self {
+        Self {
+            images: Vec::new(),
+            views: FxHashSet::default(),
+            leased: FxHashSet::default(),
+            evicted: false,
+            bytes: 0,
+            mask_bytes: 0,
+            budget_bytes: MIN_POOL_BYTES,
+        }
+    }
 }
 
 impl AttachmentPool {
+    pub(super) fn configure_budget(&mut self, viewport: [u32; 2], working: wgpu::TextureFormat) {
+        let channels = match working {
+            wgpu::TextureFormat::R8Unorm => 1,
+            wgpu::TextureFormat::Rgba16Float => 8,
+            _ => 4,
+        };
+        let w = u64::from(passes::bucket_side(viewport[0].max(1)));
+        let h = u64::from(passes::bucket_side(viewport[1].max(1)));
+        let frame_bytes = w.saturating_mul(h).saturating_mul(channels);
+        self.budget_bytes = frame_bytes
+            .saturating_mul(POOL_VIEWPORT_MULTIPLIER)
+            .clamp(MIN_POOL_BYTES, MAX_POOL_BYTES);
+        while !self.images.is_empty()
+            && self.bytes.saturating_add(self.mask_bytes) > self.budget_bytes
+        {
+            self.remove(0);
+            self.evicted = true;
+        }
+    }
+
     fn take(
         &mut self,
         size: [u32; 2],
@@ -1334,11 +1370,19 @@ impl AttachmentPool {
     fn recycle(&mut self, image: Image) {
         let bytes = image.bytes();
         self.leased.remove(&image.view);
-        if bytes > POOL_BYTES - self.mask_bytes {
+        let available = self.budget_bytes.saturating_sub(self.mask_bytes);
+        if bytes > available {
             self.evicted = true;
             return;
         }
-        while self.images.len() >= POOL_LIMIT || self.bytes + self.mask_bytes + bytes > POOL_BYTES {
+        while !self.images.is_empty()
+            && (self.images.len() >= POOL_LIMIT
+                || self
+                    .bytes
+                    .saturating_add(self.mask_bytes)
+                    .saturating_add(bytes)
+                    > self.budget_bytes)
+        {
             self.remove(0);
             self.evicted = true;
         }
@@ -1351,8 +1395,10 @@ impl AttachmentPool {
     }
 
     fn keep_mask(&mut self, bytes: u64) {
-        self.mask_bytes += bytes;
-        while self.bytes + self.mask_bytes > POOL_BYTES {
+        self.mask_bytes = self.mask_bytes.saturating_add(bytes);
+        while !self.images.is_empty()
+            && self.bytes.saturating_add(self.mask_bytes) > self.budget_bytes
+        {
             self.remove(0);
             self.evicted = true;
         }
@@ -1461,5 +1507,98 @@ fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 fn set_scissor(pass: &mut wgpu::RenderPass<'_>, bounds: Option<[u32; 4]>) {
     if let Some([x, y, w, h]) = bounds {
         pass.set_scissor_rect(x, y, w, h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FontLibrary;
+
+    fn test_compositor() -> Option<(Gpu, Compositor)> {
+        let raster = crate::tests::headless(FontLibrary::default())?;
+        let state = raster.device.as_ref()?;
+        let gpu = state.gpu.clone();
+        let compositor = Compositor::new(&gpu, None).expect("compositor");
+        Some((gpu, compositor))
+    }
+
+    #[test]
+    fn attachment_pool_reuses_4k_hdr_target_and_purges_bind_groups_on_shrink() {
+        let Some((gpu, mut compositor)) = test_compositor() else {
+            return;
+        };
+
+        // 1. keep_mask on empty pool must not panic.
+        compositor.pool.keep_mask(1024);
+        compositor.pool.mask_bytes = 0;
+
+        // 2. 4K (3840x2160) aligned by bucket_side -> 3840x2304 Rgba16Float = 67.5 MiB;
+        //    6x budget = 405 MiB, so pooling & reuse must succeed without eviction.
+        let hdr_format = wgpu::TextureFormat::Rgba16Float;
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        compositor.pool.configure_budget([3840, 2160], hdr_format);
+        assert_eq!(compositor.pool.budget_bytes, 405 * 1024 * 1024);
+
+        let aligned_4k = [passes::bucket_side(3840), passes::bucket_side(2160)];
+        assert_eq!(aligned_4k, [3840, 2304]);
+        let img1 = Image::with_usage(&gpu, aligned_4k, hdr_format, 1, usage);
+        assert_eq!(img1.bytes(), 3840 * 2304 * 8); // 70_778_880 B = 67.5 MiB
+        let view1 = img1.view.clone();
+        compositor.pool.recycle(img1);
+        assert!(!compositor.pool.finish_frame());
+        assert_eq!(compositor.pool.images.len(), 1);
+
+        let reused = compositor
+            .pool
+            .take(aligned_4k, hdr_format, 1, usage)
+            .expect("4K HDR target should stay pooled");
+        assert_eq!(reused.view, view1);
+        compositor.pool.recycle(reused);
+        assert!(!compositor.pool.finish_frame());
+
+        // Populate bind group caches referencing the 4K pooled view to verify shrink eviction.
+        let dummy_group = pipelines::bind_group(
+            &gpu,
+            &compositor.pipelines.layouts.material,
+            &[
+                wgpu::BindingResource::TextureView(&view1),
+                wgpu::BindingResource::Sampler(&compositor.linear),
+            ],
+        );
+        let dummy_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test blur uniform"),
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
+        compositor.composites.insert(
+            (view1.clone(), compositor.white.clone()),
+            dummy_group.clone(),
+        );
+        let mut rt_views = std::array::from_fn(|_| compositor.white.clone());
+        rt_views[0] = view1.clone();
+        compositor.runtime_texture_groups.insert(
+            rt_views,
+            runtime_effect::TextureGroup {
+                group: dummy_group.clone(),
+                backdrops: [true, false, false, false],
+            },
+        );
+        compositor
+            .blur_groups
+            .insert((view1, compositor.white.clone(), dummy_buffer), dummy_group);
+
+        // 3. Shrink viewport to 1080p SDR (budget clamps to 64 MiB < 67.5 MiB 4K HDR texture).
+        compositor
+            .pool
+            .configure_budget([1920, 1080], wgpu::TextureFormat::Rgba8UnormSrgb);
+        assert_eq!(compositor.pool.budget_bytes, MIN_POOL_BYTES);
+        assert!(compositor.pool.images.is_empty());
+
+        let _ = compositor.flush(&gpu).expect("flush");
+        assert!(compositor.composites.is_empty());
+        assert!(compositor.runtime_texture_groups.is_empty());
+        assert!(compositor.blur_groups.is_empty());
     }
 }

@@ -109,24 +109,29 @@ impl ImageUpload {
                 });
             UploadPipeline { pipeline, layout }
         };
+        let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("impasto image downsample"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let convert = pipeline("fs_premultiply");
+        let downsample = pipeline("fs_downsample");
+        gpu.pipelines_updated();
         Self {
-            convert: pipeline("fs_premultiply"),
-            downsample: pipeline("fs_downsample"),
-            sampler: gpu.device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("impasto image downsample"),
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
-            }),
+            convert,
+            downsample,
+            sampler,
         }
     }
 
-    pub fn prepare(
+    pub fn encode_into(
         &self,
         gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
         size: [u32; 2],
         pixels: &[u8],
-    ) -> (wgpu::TextureView, ImageUploadStats, wgpu::CommandBuffer) {
+    ) -> (wgpu::TextureView, ImageUploadStats) {
         use wgpu::TextureUsages as U;
         let levels = size[0].max(size[1]).ilog2() + 1;
         let source = gpu.device.create_texture(&descriptor(
@@ -151,11 +156,6 @@ impl ImageUpload {
                 ..Default::default()
             })
         };
-        let mut encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("premultiply and mip uploaded image"),
-            });
         let mut stats = ImageUploadStats {
             source_bytes: pixels.len() as u64,
             temporary_bytes: pixels.len() as u64,
@@ -169,7 +169,7 @@ impl ImageUpload {
             } else {
                 (&self.downsample, Some(&self.sampler))
             };
-            pipeline.encode(gpu, &mut encoder, &source, &target, sampler);
+            pipeline.encode(gpu, encoder, &source, &target, sampler);
             source = target;
         }
         stats.render_passes = levels;
@@ -179,11 +179,7 @@ impl ImageUpload {
                 u64::from(w) * u64::from(h) * 4
             })
             .sum();
-        (
-            dest.create_view(&Default::default()),
-            stats,
-            encoder.finish(),
-        )
+        (dest.create_view(&Default::default()), stats)
     }
 }
 

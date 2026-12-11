@@ -4,7 +4,6 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result, ensure};
 use engine::{
-    js::JsSession,
     semantics::{SemanticsAction, SemanticsRole},
     session::{
         FrameOutput, FrameTime, Method, Metrics, Module, ModuleConfig, ModuleExports,
@@ -12,6 +11,7 @@ use engine::{
     },
     text::{MonoShaper, Shaper},
 };
+use runtime_js::JsSession;
 
 fn open_gallery(shaper: impl Shaper + 'static) -> Result<JsSession> {
     let framework = Path::new(env!("CARGO_MANIFEST_DIR"))
