@@ -34,7 +34,7 @@ impl Tree {
                 })
             };
             let set = node.recognizers();
-            if node.pointer_events != super::super::PointerEvents::BoxNone
+            if node.pointer_events() != super::super::PointerEvents::BoxNone
                 && (node.accepts_press() || self.has_pointer_style(id, NodeState::ACTIVE))
             {
                 enter(Recognizer::Tap);
@@ -60,7 +60,7 @@ impl Tree {
                 scroll.get_or_insert(id);
                 enter(Recognizer::Scroll);
             }
-            ancestor = node.parent;
+            ancestor = node.parent();
         }
         let pressed = route
             .contenders
@@ -395,7 +395,7 @@ impl Tree {
                 );
             }
             if let Some(id) = scroll {
-                if self.get(id).is_some_and(|node| node.kind == Kind::Scroll) {
+                if self.get(id).is_some_and(|node| node.kind() == Kind::Scroll) {
                     self.commit_edge_pull(id);
                     if self.overscroll_target(id).is_none() {
                         let _ = self.arm_fling(id, speed.0, speed.1);

@@ -473,7 +473,7 @@ fn a_pinned_header_is_not_painted_twice_and_keeps_its_height() -> Result<(), cra
     assert!(
         tree.get(pool.cells[&0].0)
             .unwrap()
-            .paint_flags
+            .paint_flags()
             .contains(super::super::node::PaintFlags::CULL_PAINT)
     );
     assert!(tree.is_cell_ready(pinned));
@@ -846,7 +846,6 @@ fn repeating_an_invalid_list_estimate_does_not_request_more_frames() -> Result<(
     Ok(())
 }
 
-#[cfg(feature = "js")]
 #[test]
 fn overlapping_cells_paint_and_hit_in_logical_order_after_range_removal() -> Result<(), crate::Error>
 {

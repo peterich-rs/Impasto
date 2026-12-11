@@ -103,31 +103,14 @@ impl GpuImage {
     }
 
     /// Copies straight-alpha RGBA8 sRGB pixels into a new texture.
-    pub(crate) fn upload(
+    fn prepare_into(
         gpu: &Gpu,
         device: u64,
+        encoder: &mut Option<wgpu::CommandEncoder>,
         width: u32,
         height: u32,
         rgba: &[u8],
     ) -> Option<Self> {
-        let (image, command) = Self::prepare(gpu, device, width, height, rgba)?;
-        if let Some(command) = command {
-            gpu.upload_validation(|| {
-                gpu.submit([command]);
-                Ok(())
-            })
-            .ok()?;
-        }
-        Some(image)
-    }
-
-    fn prepare(
-        gpu: &Gpu,
-        device: u64,
-        width: u32,
-        height: u32,
-        rgba: &[u8],
-    ) -> Option<(Self, Option<wgpu::CommandBuffer>)> {
         if gpu.is_lost() || width == 0 || height == 0 || width.max(height) > gpu.max_texture_size()
         {
             return None;
@@ -143,7 +126,15 @@ impl GpuImage {
         let converted = if width.max(height) >= 128
             && let Some(upload) = gpu.image_upload()
         {
-            match gpu.upload_validation(|| Ok(upload.prepare(gpu, size, rgba))) {
+            match gpu.upload_validation(|| {
+                let enc = encoder.get_or_insert_with(|| {
+                    gpu.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("impasto image upload batch"),
+                        })
+                });
+                Ok(upload.encode_into(gpu, enc, size, rgba))
+            }) {
                 Ok(prepared) => Some(prepared),
                 Err(crate::Status::PresentFailed) => None,
                 Err(_) => return None,
@@ -151,52 +142,46 @@ impl GpuImage {
         } else {
             None
         };
-        let (view, upload, conversion) = converted
-            .map(|(image, stats, command)| (image, stats, Some(command)))
-            .unwrap_or_else(|| {
-                let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("impasto image"),
-                    size: crate::compositor::extent(size),
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_DST
-                        | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                });
-                let pixels = crate::color::premultiply_rgba(rgba);
-                crate::image_upload::upload_rgba(gpu, &texture, size, &pixels);
-                (
-                    texture.create_view(&Default::default()),
-                    ImageUploadStats {
-                        source_bytes: bytes as u64,
-                        resident_bytes: bytes as u64,
-                        ..Default::default()
-                    },
-                    None,
-                )
+        let (view, upload) = converted.unwrap_or_else(|| {
+            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("impasto image"),
+                size: crate::compositor::extent(size),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
             });
+            let pixels = crate::color::premultiply_rgba(rgba);
+            crate::image_upload::upload_rgba(gpu, &texture, size, &pixels);
+            (
+                texture.create_view(&Default::default()),
+                ImageUploadStats {
+                    source_bytes: bytes as u64,
+                    resident_bytes: bytes as u64,
+                    ..Default::default()
+                },
+            )
+        });
         if gpu.is_lost() {
             return None;
         }
-        Some((
-            Self {
-                view: Arc::new(view),
-                nv12: None,
-                material: Arc::default(),
-                geometry: Default::default(),
-                width,
-                height,
-                original_size: None,
-                device,
-                revision: NEXT_UPLOAD.fetch_add(1, Ordering::Relaxed),
-                premultiplied_srgb: false,
-                upload,
-            },
-            conversion,
-        ))
+        Some(Self {
+            view: Arc::new(view),
+            nv12: None,
+            material: Arc::default(),
+            geometry: Default::default(),
+            width,
+            height,
+            original_size: None,
+            device,
+            revision: NEXT_UPLOAD.fetch_add(1, Ordering::Relaxed),
+            premultiplied_srgb: false,
+            upload,
+        })
     }
 
     #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -315,6 +300,48 @@ impl GpuImage {
     }
 }
 
+pub struct StagedUpload<T> {
+    pub key: T,
+    pub image: GpuImage,
+}
+
+/// Coalesces multiple background RGBA texture uploads into a single command buffer submission.
+pub struct UploadBatch<'a, T> {
+    factory: &'a TextureFactory,
+    encoder: Option<wgpu::CommandEncoder>,
+    staged: Vec<StagedUpload<T>>,
+}
+
+impl<T> UploadBatch<'_, T> {
+    pub fn stage_rgba(&mut self, key: T, width: u32, height: u32, rgba: &[u8]) -> bool {
+        let Some(image) = GpuImage::prepare_into(
+            &self.factory.gpu,
+            self.factory.device_generation,
+            &mut self.encoder,
+            width,
+            height,
+            rgba,
+        ) else {
+            return false;
+        };
+        self.staged.push(StagedUpload { key, image });
+        true
+    }
+
+    pub fn submit(self) -> Result<Vec<StagedUpload<T>>, crate::Status> {
+        if let Some(encoder) = self.encoder {
+            let command = encoder.finish();
+            self.factory.gpu.upload_validation(|| {
+                self.factory.gpu.submit([command]);
+                Ok(())
+            })?;
+        } else {
+            self.factory.gpu.check_async_health()?;
+        }
+        Ok(self.staged)
+    }
+}
+
 /// Device access for background uploads. `Send + Sync`.
 #[derive(Clone)]
 pub struct TextureFactory {
@@ -330,9 +357,26 @@ impl TextureFactory {
         }
     }
 
+    pub fn begin_batch<T>(&self) -> UploadBatch<'_, T> {
+        UploadBatch {
+            factory: self,
+            encoder: None,
+            staged: Vec::new(),
+        }
+    }
+
     /// Copies straight-alpha RGBA8 sRGB pixels into a new texture.
     pub fn upload_rgba(&self, width: u32, height: u32, rgba: &[u8]) -> Option<GpuImage> {
-        GpuImage::upload(&self.gpu, self.device_generation, width, height, rgba)
+        let mut batch = self.begin_batch::<()>();
+        if !batch.stage_rgba((), width, height, rgba) {
+            return None;
+        }
+        batch
+            .submit()
+            .ok()?
+            .into_iter()
+            .next()
+            .map(|entry| entry.image)
     }
 
     pub fn device_generation(&self) -> u64 {
@@ -358,6 +402,7 @@ struct Cached {
     image: GpuImage,
     used: u64,
     touched: u64,
+    staged_at: u64,
     bytes: u64,
 }
 
@@ -366,7 +411,7 @@ pub(crate) struct EvictedImage {
 }
 
 impl Cached {
-    fn new(image: GpuImage, touched: u64) -> Self {
+    fn new(image: GpuImage, touched: u64, staged_at: u64) -> Self {
         let base_bytes = u64::from(image.width)
             .saturating_mul(u64::from(image.height))
             .saturating_mul(4);
@@ -375,6 +420,7 @@ impl Cached {
             image,
             used: 0,
             touched,
+            staged_at,
         }
     }
 
@@ -385,11 +431,23 @@ impl Cached {
     }
 }
 
+pub(crate) struct PendingTextureData {
+    device_generation: u64,
+    attempt: u64,
+    added: HashMap<Arc<str>, Cached>,
+}
+
+pub(crate) struct PendingTextureCommit {
+    pub command: wgpu::CommandBuffer,
+    pub data: PendingTextureData,
+}
+
 /// Keeps textures for the installed scene and recently used images.
 pub struct TextureStore {
     active: HashMap<Arc<str>, Cached>,
     gpu_views: HashMap<Arc<str>, GpuImage>,
     staged: HashMap<Arc<str>, Option<Cached>>,
+    pending: Option<PendingTextureCommit>,
     generation: u64,
     attempt: u64,
     inactive_budget: u64,
@@ -405,6 +463,7 @@ impl TextureStore {
             active: HashMap::new(),
             gpu_views: HashMap::new(),
             staged: HashMap::new(),
+            pending: None,
             generation: 0,
             attempt: 0,
             inactive_budget: DEFAULT_INACTIVE_MIB * MIB,
@@ -422,9 +481,33 @@ impl TextureStore {
     pub fn get(&self, source: &str) -> Option<&GpuImage> {
         if source.starts_with(engine::scene::image::GPU_VIEW_TEXTURE_PREFIX) {
             self.gpu_views.get(source)
+        } else if let Some(pending) = &self.pending
+            && let Some(cached) = pending.data.added.get(source)
+        {
+            Some(&cached.image)
         } else {
             self.active.get(source).map(|cached| &cached.image)
         }
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(crate) fn take_pending(&mut self, device_generation: u64) -> Option<PendingTextureCommit> {
+        let pending = self.pending.take()?;
+        (pending.data.device_generation == device_generation).then_some(pending)
+    }
+
+    pub(crate) fn discard_pending(&mut self) {
+        self.pending = None;
+    }
+
+    pub(crate) fn publish_pending_data(&mut self, data: PendingTextureData) {
+        if data.device_generation != self.device {
+            return;
+        }
+        self.apply_committed_added(data.added, data.attempt, false);
     }
 
     pub(crate) fn set_gpu_views(&mut self, views: HashMap<Arc<str>, GpuImage>) {
@@ -454,7 +537,7 @@ impl TextureStore {
             return;
         }
         self.uploads.add(image.upload);
-        let entry = Some(Cached::new(image, self.attempt));
+        let entry = Some(Cached::new(image, 0, self.attempt));
         if let Some(slot) = self.staged.get_mut(source) {
             *slot = entry;
         } else {
@@ -482,6 +565,9 @@ impl TextureStore {
     }
 
     pub fn forget(&mut self, source: &str) {
+        if let Some(pending) = self.pending.as_mut() {
+            pending.data.added.remove(source);
+        }
         if self
             .active
             .get(source)
@@ -515,11 +601,69 @@ impl TextureStore {
 
     pub fn begin_frame(&mut self) -> TextureTransaction<'_> {
         self.attempt = self.attempt.wrapping_add(1);
+        if self.attempt == 0 {
+            self.attempt = 1;
+        }
         TextureTransaction {
             store: self,
             added: HashMap::new(),
-            conversions: Vec::new(),
+            encoder: None,
         }
+    }
+
+    fn apply_committed_added(
+        &mut self,
+        added: HashMap<Arc<str>, Cached>,
+        attempt: u64,
+        record_added_stats: bool,
+    ) -> ImageUploadStats {
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        if self.invalidated {
+            self.evicted
+                .extend(self.active.drain().map(|(_, cached)| cached.eviction()));
+        } else {
+            for cached in self.active.values_mut() {
+                if cached.touched == attempt {
+                    cached.used = generation;
+                }
+            }
+        }
+        let mut remaining_staged = HashMap::new();
+        for (source, entry) in self.staged.drain() {
+            if let Some(cached) = &entry
+                && cached.staged_at >= attempt
+                && cached.touched != attempt
+            {
+                // Staged after `attempt` began; keep pending for the next transaction.
+                remaining_staged.insert(source, entry);
+                continue;
+            }
+            let previous = if let Some(mut cached) = entry
+                && cached.touched == attempt
+            {
+                cached.used = generation;
+                self.active.insert(source, cached)
+            } else {
+                self.active.remove(&source)
+            };
+            if let Some(previous) = previous {
+                self.evicted.push(previous.eviction());
+            }
+        }
+        self.staged = remaining_staged;
+        for (source, mut cached) in added {
+            cached.used = generation;
+            if record_added_stats {
+                self.uploads.add(cached.image.upload);
+            }
+            if let Some(previous) = self.active.insert(source, cached) {
+                self.evicted.push(previous.eviction());
+            }
+        }
+        self.invalidated = false;
+        self.prune_inactive();
+        std::mem::take(&mut self.uploads)
     }
 
     fn prune_inactive(&mut self) {
@@ -562,7 +706,7 @@ impl TextureStore {
 pub struct TextureTransaction<'a> {
     store: &'a mut TextureStore,
     added: HashMap<Arc<str>, Cached>,
-    conversions: Vec<wgpu::CommandBuffer>,
+    encoder: Option<wgpu::CommandEncoder>,
 }
 
 impl TextureTransaction<'_> {
@@ -609,13 +753,13 @@ impl TextureTransaction<'_> {
             self.touch(source);
             return result;
         }
-        let (image, conversion) = if engine::scene::image::is_inline_source(source) {
-            let Some((image, conversion)) =
-                crate::inline_image::prepare(gpu, self.store.device, source)
+        let image = if engine::scene::image::is_inline_source(source) {
+            let Some(image) =
+                crate::inline_image::encode_into(gpu, &mut self.encoder, self.store.device, source)
             else {
                 return Load::Empty;
             };
-            (image, Some(conversion))
+            image
         } else {
             let Some(image) = resolve(source) else {
                 return if source.starts_with(engine::scene::image::EXTERNAL_TEXTURE_PREFIX) {
@@ -627,73 +771,69 @@ impl TextureTransaction<'_> {
             if image.width == 0 || image.height == 0 {
                 return Load::Empty;
             }
-            let Some(upload) = GpuImage::prepare(
+            let Some(mut texture) = GpuImage::prepare_into(
                 gpu,
                 self.store.device,
+                &mut self.encoder,
                 image.width,
                 image.height,
                 image.rgba,
             ) else {
                 return Load::Failed;
             };
-            let (mut texture, command) = upload;
             texture.geometry = image.geometry;
             texture.original_size = image.original_size;
-            (texture, command)
+            texture
         };
-        self.conversions.extend(conversion);
         let result = image.load();
-        self.added
-            .insert(Arc::clone(source), Cached::new(image, self.store.attempt));
+        self.added.insert(
+            Arc::clone(source),
+            Cached::new(image, self.store.attempt, 0),
+        );
         result
     }
 
+    /// Defers GPU upload submission and `active` publication until frame submission succeeds.
+    pub(crate) fn into_pending(self, gpu: &Gpu) -> Result<ImageUploadStats, crate::Status> {
+        gpu.check_async_health()?;
+        let attempt = self.store.attempt;
+        let Some(encoder) = self.encoder else {
+            return Ok(self.store.apply_committed_added(self.added, attempt, true));
+        };
+        for cached in self.added.values() {
+            self.store.uploads.add(cached.image.upload);
+        }
+        let stats = std::mem::take(&mut self.store.uploads);
+        self.store.pending = Some(PendingTextureCommit {
+            command: encoder.finish(),
+            data: PendingTextureData {
+                device_generation: self.store.device,
+                attempt,
+                added: self.added,
+            },
+        });
+        Ok(stats)
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "direct commit helper retained for isolated transaction tests"
+        )
+    )]
     pub fn commit(self, gpu: &Gpu) -> Result<ImageUploadStats, crate::Status> {
-        if !self.conversions.is_empty() {
+        if let Some(encoder) = self.encoder {
+            let command = encoder.finish();
             gpu.hot_validation(|| {
-                gpu.submit(self.conversions);
+                gpu.submit([command]);
                 Ok(())
             })?;
         } else {
             gpu.check_async_health()?;
         }
-        let store = self.store;
-        store.generation = store.generation.wrapping_add(1);
-        let generation = store.generation;
-        if store.invalidated {
-            store
-                .evicted
-                .extend(store.active.drain().map(|(_, cached)| cached.eviction()));
-        } else {
-            for cached in store.active.values_mut() {
-                if cached.touched == store.attempt {
-                    cached.used = generation;
-                }
-            }
-        }
-        for (source, entry) in store.staged.drain() {
-            let previous = if let Some(mut cached) = entry
-                && cached.touched == store.attempt
-            {
-                cached.used = generation;
-                store.active.insert(source, cached)
-            } else {
-                store.active.remove(&source)
-            };
-            if let Some(previous) = previous {
-                store.evicted.push(previous.eviction());
-            }
-        }
-        for (source, mut cached) in self.added {
-            cached.used = generation;
-            store.uploads.add(cached.image.upload);
-            if let Some(previous) = store.active.insert(source, cached) {
-                store.evicted.push(previous.eviction());
-            }
-        }
-        store.invalidated = false;
-        store.prune_inactive();
-        Ok(std::mem::take(&mut store.uploads))
+        let attempt = self.store.attempt;
+        Ok(self.store.apply_committed_added(self.added, attempt, true))
     }
 }
 
@@ -728,5 +868,33 @@ mod tests {
         assert!(store.get("presented").is_some());
         store.begin_frame().commit(&device.gpu).unwrap();
         assert!(store.get("presented").is_none());
+    }
+
+    #[test]
+    fn upload_batch_coalesces_into_single_submit_and_fails_cleanly_on_device_lost() {
+        let Some(raster) = headless(FontLibrary::new()) else {
+            return;
+        };
+        let device = raster.device.as_ref().unwrap();
+        let factory = raster.texture_factory().unwrap();
+        let pixels = vec![200u8; 128 * 128 * 4];
+        let before = device.gpu.submit_count();
+
+        let mut batch = factory.begin_batch::<usize>();
+        for i in 0..5 {
+            assert!(batch.stage_rgba(i, 128, 128, &pixels));
+        }
+        let uploaded = batch.submit().expect("coalesced batch upload");
+        assert_eq!(uploaded.len(), 5);
+        assert_eq!(
+            device.gpu.submit_count() - before,
+            1,
+            "5 background >=128px uploads must coalesce into 1 queue.submit"
+        );
+
+        let mut failing = factory.begin_batch::<usize>();
+        assert!(failing.stage_rgba(0, 128, 128, &pixels));
+        device.gpu.force_device_lost();
+        assert_eq!(failing.submit().err(), Some(crate::Status::DeviceLost));
     }
 }

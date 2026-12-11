@@ -179,6 +179,7 @@ impl Compositor {
         self.last_viewport = Some(size);
         self.pipelines.install_warmed();
         let working = output_format.working();
+        self.pool.configure_budget(size, working);
         let command = frame_encoder(gpu);
         let full = [0, 0, size[0], size[1]];
         let (mut visible_root, mut occluded) = opaque_tail(&scene, full);

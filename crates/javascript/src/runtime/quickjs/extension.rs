@@ -43,23 +43,6 @@ impl<'a> ExtensionContext<'a> {
         body()
     }
 
-    /// Enters on the context already on the native callback stack.
-    ///
-    /// # Safety
-    ///
-    /// The caller must supply this VM's live primary context with the runtime
-    /// locked for the duration of the call.
-    #[allow(unsafe_code, reason = "reuses the VM entry guard from a raw callback")]
-    pub unsafe fn with_current_raw<R>(
-        self,
-        raw: *mut rquickjs::qjs::JSContext,
-        body: impl FnOnce() -> R,
-    ) -> R {
-        // SAFETY: the caller guarantees the lock and the VM verifies the context.
-        let _active = unsafe { self.vm.enter_raw_callback(raw) };
-        body()
-    }
-
     pub fn budget(self, phase: &'static str, id: u64) -> Budget<'a> {
         let budget = self.vm.budget(phase);
         self.retarget(phase, id);
@@ -152,6 +135,25 @@ impl<'a> ExtensionContext<'a> {
             .into_iter()
             .map(|(_, reason)| reason)
             .collect()
+    }
+
+    /// Restores and clears pending unhandled rejection reasons onto `ctx`.
+    pub fn take_rejection_values<'js>(self, ctx: &Ctx<'js>) -> Vec<Value<'js>> {
+        if !self.vm.owns(ctx) {
+            return Vec::new();
+        }
+        std::mem::take(&mut *self.vm.rejections.borrow_mut())
+            .into_iter()
+            .filter_map(|(_, reason)| reason.restore(ctx).ok())
+            .collect()
+    }
+
+    /// Computes live QuickJS memory statistics on `ctx`, even inside an active callback.
+    pub fn memory_detail(self, ctx: &Ctx<'_>) -> Option<crate::runtime::JsMemoryDetail> {
+        if !self.vm.owns(ctx) {
+            return None;
+        }
+        super::kernel::memory_detail(ctx, self.vm.memory_limit())
     }
 }
 

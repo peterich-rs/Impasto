@@ -13,14 +13,19 @@ use std::{
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU8, Ordering},
-        mpsc::{self, Sender},
     },
+    time::Duration,
 };
 
 use ash::{android::external_memory_android_hardware_buffer as ahb, ext::queue_family_foreign, vk};
 use wgpu::hal::{self, api::Vulkan, vulkan::TextureMemory};
 
+use crate::android_vulkan_retirement::{
+    ConvertedOps, DirectOps, FenceOutcome, LeaseOnce, PendingRetirement, RetirementManager,
+};
 use crate::{GpuImage, PixelSize, Rasterizer, gpu::Gpu};
+
+const ACQUIRE_WAIT_TIMEOUT: Duration = Duration::from_millis(16);
 
 fn sampler_conversion_feature(hal: &hal::vulkan::Adapter) -> bool {
     let instance = hal.shared_instance();
@@ -88,7 +93,7 @@ pub fn open(
 #[derive(Clone)]
 pub struct ExternalQueue {
     gate: Arc<Mutex<()>>,
-    retired: Sender<Retired>,
+    retirement: RetirementManager<DirectResource, yuv::SubmittedFrame>,
     yuv: Option<Arc<Mutex<yuv::Cache>>>,
     imported: Arc<AtomicU8>,
 }
@@ -106,19 +111,11 @@ impl ExternalQueue {
             .then(|| Arc::new(Mutex::new(yuv::Cache::new(&adapter))));
         tracing::debug!(target: "impasto::gpu", ycbcr = yuv.is_some(), "Vulkan HardwareBuffer extensions enabled");
         let gate = Arc::new(Mutex::new(()));
-        let (retired, releases) = mpsc::channel::<Retired>();
-        let queue = Arc::clone(&gate);
-        std::thread::Builder::new()
-            .name("impasto Android texture release".into())
-            .spawn(move || {
-                while let Ok(item) = releases.recv() {
-                    item.release(&queue);
-                }
-            })
-            .ok()?;
+        let retirement =
+            RetirementManager::spawn(Arc::clone(&gate), "impasto Android texture release")?;
         Some(Self {
             gate,
-            retired,
+            retirement,
             yuv,
             imported: Arc::default(),
         })
@@ -150,35 +147,55 @@ impl Drop for ImageAllocation {
     }
 }
 
-enum Retired {
-    Direct {
-        allocation: ImageAllocation,
-        device: wgpu::Device,
-        lease: Box<dyn FnOnce() + Send + Sync>,
-    },
-    Converted(yuv::SubmittedFrame),
+struct VulkanTransfer {
+    fence: vk::Fence,
+    command: vk::CommandBuffer,
 }
 
-impl Retired {
-    fn release(self, gate: &Mutex<()>) {
-        match self {
-            Self::Direct {
-                allocation,
-                device,
-                lease,
-            } => {
-                // The Vulkan image is unused by wgpu when its HAL callback runs.
-                if let Err(TransferError::InFlight) = allocation.transfer(gate, false) {
-                    // The GPU may still access this image and its producer lease.
-                    std::mem::forget((allocation, device, lease));
-                    return;
-                }
-                drop(allocation);
-                lease();
-                drop(device);
-            }
-            Self::Converted(frame) => frame.release(),
+struct DirectResource {
+    allocation: ImageAllocation,
+    _device: wgpu::Device,
+}
+
+impl DirectOps for DirectResource {
+    type Transfer = VulkanTransfer;
+
+    fn submit_release(&self, gate: &Mutex<()>) -> Result<Self::Transfer, FenceOutcome> {
+        self.allocation
+            .submit_transfer(gate, false)
+            .map_err(outcome_from_vk)
+    }
+
+    fn poll_transfer(&self, transfer: &Self::Transfer) -> FenceOutcome {
+        poll_vk_fence(&self.allocation.device, transfer.fence)
+    }
+
+    fn wait_transfer_bounded(&self, transfer: &Self::Transfer, timeout: Duration) -> FenceOutcome {
+        wait_vk_fence_bounded(&self.allocation.device, transfer.fence, timeout)
+    }
+
+    fn destroy_transfer(&self, transfer: Self::Transfer) {
+        // SAFETY: the transfer has completed or the device is lost.
+        unsafe {
+            self.allocation.device.destroy_fence(transfer.fence, None);
+            self.allocation
+                .device
+                .free_command_buffers(self.allocation.pool, &[transfer.command]);
         }
+    }
+}
+
+impl ConvertedOps for yuv::SubmittedFrame {
+    fn poll(&self) -> FenceOutcome {
+        poll_vk_fence(self.device(), self.fence())
+    }
+
+    fn wait_bounded(&self, timeout: Duration) -> FenceOutcome {
+        wait_vk_fence_bounded(self.device(), self.fence(), timeout)
+    }
+
+    fn finish(self) {
+        self.destroy_and_drop();
     }
 }
 
@@ -274,43 +291,84 @@ impl ImageAllocation {
         }
     }
 
-    fn transfer(&self, gate: &Mutex<()>, acquire: bool) -> Result<(), TransferError> {
-        let command = self.begin_commands().map_err(TransferError::Vulkan)?;
+    fn submit_transfer(
+        &self,
+        gate: &Mutex<()>,
+        acquire: bool,
+    ) -> Result<VulkanTransfer, vk::Result> {
+        let command = self.begin_commands()?;
         self.record_transfer(command, acquire);
-        let fence = self.submit(command, gate).map_err(TransferError::Vulkan)?;
-        let outcome = wait_for_transfer(&self.device, fence);
-        if !matches!(outcome, Err(TransferError::InFlight)) {
-            // SAFETY: the transfer has completed or the device is lost.
-            unsafe {
-                self.device.destroy_fence(fence, None);
-                self.device.free_command_buffers(self.pool, &[command]);
+        match self.submit(command, gate) {
+            Ok(fence) => Ok(VulkanTransfer { fence, command }),
+            Err(error) => {
+                // SAFETY: `submit` failed before queueing `command`, so this command buffer is unused.
+                unsafe { self.device.free_command_buffers(self.pool, &[command]) };
+                Err(error)
             }
         }
-        outcome
+    }
+
+    fn acquire_bounded(&self, gate: &Mutex<()>, timeout: Duration) -> Result<(), AcquireError> {
+        let transfer = self
+            .submit_transfer(gate, true)
+            .map_err(AcquireError::Vulkan)?;
+        match wait_vk_fence_bounded(&self.device, transfer.fence, timeout) {
+            FenceOutcome::Signaled => {
+                // SAFETY: the acquire fence signaled; command buffer and fence are idle.
+                unsafe {
+                    self.device.destroy_fence(transfer.fence, None);
+                    self.device
+                        .free_command_buffers(self.pool, &[transfer.command]);
+                }
+                Ok(())
+            }
+            FenceOutcome::DeviceLost => {
+                // SAFETY: the device is lost so no further GPU work executes.
+                unsafe {
+                    self.device.destroy_fence(transfer.fence, None);
+                    self.device
+                        .free_command_buffers(self.pool, &[transfer.command]);
+                }
+                Err(AcquireError::Vulkan(vk::Result::ERROR_DEVICE_LOST))
+            }
+            FenceOutcome::Pending | FenceOutcome::Error => Err(AcquireError::InFlight(transfer)),
+        }
     }
 }
 
-enum TransferError {
+enum AcquireError {
     Vulkan(vk::Result),
-    InFlight,
+    InFlight(VulkanTransfer),
 }
 
-fn wait_for_transfer(device: &ash::Device, fence: vk::Fence) -> Result<(), TransferError> {
-    // SAFETY: the submitting caller retains this fence and its resources until we return.
-    let wait = || unsafe { device.wait_for_fences(&[fence], true, u64::MAX) };
-    match wait().or_else(|error| {
-        if error == vk::Result::ERROR_DEVICE_LOST {
-            Err(error)
-        } else {
-            wait()
-        }
-    }) {
-        Ok(()) => Ok(()),
-        Err(error @ vk::Result::ERROR_DEVICE_LOST) => Err(TransferError::Vulkan(error)),
-        Err(error) => {
-            tracing::error!(target: "impasto::gpu", ?error, "Vulkan transfer did not retire");
-            Err(TransferError::InFlight)
-        }
+fn outcome_from_vk(result: vk::Result) -> FenceOutcome {
+    if result == vk::Result::ERROR_DEVICE_LOST {
+        FenceOutcome::DeviceLost
+    } else {
+        FenceOutcome::Error
+    }
+}
+
+fn poll_vk_fence(device: &ash::Device, fence: vk::Fence) -> FenceOutcome {
+    // SAFETY: caller owns the live fence on `device`.
+    match unsafe { device.get_fence_status(fence) } {
+        Ok(true) => FenceOutcome::Signaled,
+        Ok(false) => FenceOutcome::Pending,
+        Err(error) => outcome_from_vk(error),
+    }
+}
+
+fn wait_vk_fence_bounded(
+    device: &ash::Device,
+    fence: vk::Fence,
+    timeout: Duration,
+) -> FenceOutcome {
+    let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+    // SAFETY: caller owns the live fence on `device`.
+    match unsafe { device.wait_for_fences(&[fence], true, nanos) } {
+        Ok(()) => FenceOutcome::Signaled,
+        Err(vk::Result::TIMEOUT) => FenceOutcome::Pending,
+        Err(error) => outcome_from_vk(error),
     }
 }
 
@@ -493,14 +551,23 @@ unsafe fn import(
         converted.upload.external_gpu_convert = 1;
         return Some(converted);
     };
-    match allocation.transfer(&external.gate, true) {
+    match allocation.acquire_bounded(&external.gate, ACQUIRE_WAIT_TIMEOUT) {
         Ok(()) => {}
-        Err(TransferError::Vulkan(error)) => {
+        Err(AcquireError::Vulkan(error)) => {
             tracing::debug!(target: "impasto::gpu", ?error, "Vulkan HardwareBuffer acquire failed");
             return None;
         }
-        Err(TransferError::InFlight) => {
-            std::mem::forget((allocation, gpu.device.clone(), lease));
+        Err(AcquireError::InFlight(transfer)) => {
+            external
+                .retirement
+                .enqueue(PendingRetirement::AcquirePending {
+                    direct: DirectResource {
+                        allocation,
+                        _device: gpu.device.clone(),
+                    },
+                    transfer,
+                    lease: LeaseOnce::new(lease),
+                });
             return None;
         }
     }
@@ -525,12 +592,13 @@ unsafe fn import(
         memory_flags: hal::MemoryFlags::empty(),
         view_formats: Vec::new(),
     };
-    let send = external.retired.clone();
-    let guard = Retired::Direct {
+    let retirement = external.retirement.clone();
+    let direct = DirectResource {
         allocation,
-        device: gpu.device.clone(),
-        lease,
+        _device: gpu.device.clone(),
     };
+    let mut lease_opt = Some(LeaseOnce::new(lease));
+    let mut direct_opt = Some(direct);
     // SAFETY: this exact VkDevice allocated the accepted image, whose layout
     // and family were set by the completed acquire. The retire queue owns the
     // image and its allocation until the final GPU use is complete.
@@ -539,7 +607,9 @@ unsafe fn import(
             image,
             &raw_descriptor,
             Some(Box::new(move || {
-                let _ = send.send(guard);
+                if let (Some(direct), Some(lease)) = (direct_opt.take(), lease_opt.take()) {
+                    retirement.enqueue(PendingRetirement::ReleaseStart { direct, lease });
+                }
             })),
             TextureMemory::External,
         )

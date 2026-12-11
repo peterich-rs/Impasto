@@ -116,9 +116,9 @@ impl Tree {
             .get(&id)
             .is_some_and(|layers| layers.transition_opacity);
         if node
-            .paint_flags
+            .paint_flags()
             .contains(crate::tree::node::PaintFlags::CULL_PAINT)
-            || node.layout_flags.intersects(
+            || node.layout_flags().intersects(
                 crate::tree::node::LayoutFlags::HIDDEN
                     | crate::tree::node::LayoutFlags::INLINE_HIDDEN
                     | crate::tree::node::LayoutFlags::LIST_SPARE,
@@ -129,8 +129,8 @@ impl Tree {
         }
         let paint = paint_kind(node);
         let alpha = node.alpha();
-        let abs = (parent_abs.0 + node.x, parent_abs.1 + node.y);
-        let child = node.first_child;
+        let abs = (parent_abs.0 + node.x(), parent_abs.1 + node.y());
+        let child = node.first_child();
         if paint.opacity && alpha == Some(0) && !transition_opacity {
             self.capture(id, parent_abs, out, clip);
             return;
@@ -143,7 +143,8 @@ impl Tree {
             self.emit_layer(id, out, parent_abs, ancestor_scroll, clip);
             return;
         }
-        if self.platform_views.is_empty() && self.is_picture_owner(id) && self.subtree_flat(id) {
+        if !self.subtree_has_platform_view(id) && self.is_picture_owner(id) && self.subtree_flat(id)
+        {
             self.emit_picture_owner(id, out, parent_abs, ancestor_scroll, clip);
             return;
         }
@@ -183,10 +184,10 @@ impl Tree {
         let Some(node) = self.get(id) else {
             return;
         };
-        let (w, h) = (node.w, node.h);
+        let (w, h) = (node.w(), node.h());
         let radius = node.corner_radius();
         let corners = node.corners();
-        let abs = (parent_abs.0 + node.x, parent_abs.1 + node.y);
+        let abs = (parent_abs.0 + node.x(), parent_abs.1 + node.y());
         self.capture(id, parent_abs, out, clip);
         self.emit_platform_view(id, abs);
         let paint = (abs.0 - ancestor_scroll.0, abs.1 - ancestor_scroll.1);
@@ -375,7 +376,7 @@ impl Tree {
             .get(&id)
             .is_some_and(|value| value.picture_owners);
         let fresh = self.picture_fresh(id, abs);
-        if self.platform_views.is_empty()
+        if !self.subtree_has_platform_view(id)
             && caches
             && !hosts_rows
             && (fresh || self.subtree_flat(id))
@@ -400,7 +401,7 @@ impl Tree {
             // A standalone paint slot can replace a single flat child run
             // while preserving the run's picture ID and paint order.
             if uses_paint_slot
-                && self.platform_views.is_empty()
+                && !self.subtree_has_platform_view(id)
                 && !hosts_rows
                 && self.subtree_flat(id)
                 && self.layers.pictures.len() == picture + 1
@@ -439,9 +440,9 @@ impl Tree {
         ancestor_scroll: (f32, f32),
     ) -> Option<LayerPaint> {
         let node = self.get(id)?;
-        let abs = (parent_abs.0 + node.x, parent_abs.1 + node.y);
+        let abs = (parent_abs.0 + node.x(), parent_abs.1 + node.y());
         let at = (abs.0 - ancestor_scroll.0, abs.1 - ancestor_scroll.1);
-        let (w, h) = (node.w, node.h);
+        let (w, h) = (node.w(), node.h());
         let mut effect = paint_kind(node);
         let radius = node.corner_radius();
         let corners = node.corners();

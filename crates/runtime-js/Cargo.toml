@@ -1,0 +1,26 @@
+[package]
+name = "runtime-js"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+gallery-tests = []
+
+[dependencies]
+bitflags = "2"
+engine = { workspace = true }
+impasto-api = { workspace = true }
+javascript = { workspace = true, features = ["runtime"] }
+kurbo = { version = "=0.13.1", default-features = false, features = ["std"] }
+rustc-hash = "2"
+style = { workspace = true }
+thiserror = { workspace = true }
+tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
+
+[dev-dependencies]
+bundler = { path = "../bundler" }
+
+[lints]
+workspace = true

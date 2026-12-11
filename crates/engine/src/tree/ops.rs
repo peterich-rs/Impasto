@@ -17,15 +17,13 @@ use crate::semantics::SemanticsHint;
 use crate::text::{Edit, InlineAlign, TextEditingValue};
 
 use super::list::{DriverId, DriverSet, ListAxis, ListDiff, ListLayout, ListNodes};
-use super::node::{Content, Kind};
-use super::node_ids::ReservedNodeId;
 use super::platform_view::PlatformViewSpec;
 use super::{
     Constraint, DragClaim, FocusOrientation, Gesture, InsetMode, NodeId, NodeState, StateStyle,
     Tree,
 };
 
-pub(crate) enum CreateKind {
+pub enum CreateKind {
     View,
     ListCell(ListAxis),
     Stack,
@@ -36,56 +34,35 @@ pub(crate) enum CreateKind {
     Image(Box<ImageCreation>),
 }
 
-pub(crate) struct ImageCreation {
-    pub(crate) source: Arc<str>,
-    pub(crate) intrinsic: [f32; 2],
-    pub(crate) required: bool,
+pub struct ImageCreation {
+    pub source: Arc<str>,
+    pub intrinsic: [f32; 2],
+    pub required: bool,
 }
 
-pub(crate) struct RangeReconciliation {
-    pub(crate) parent: NodeId,
-    pub(crate) previous: Vec<NodeId>,
-    pub(crate) next: Vec<NodeId>,
-    pub(crate) before: Option<NodeId>,
+pub struct ImageUpdate {
+    pub source: Arc<str>,
+    pub intrinsic: Option<(f32, f32)>,
+    pub required: Option<bool>,
 }
 
-pub(crate) struct ImageUpdate {
-    pub(crate) source: Arc<str>,
-    pub(crate) intrinsic: Option<(f32, f32)>,
-    pub(crate) required: Option<bool>,
+pub struct InputPresentation {
+    pub placeholder: Arc<str>,
+    pub secure: bool,
 }
 
-pub(crate) struct InputPresentation {
-    pub(crate) placeholder: Arc<str>,
-    pub(crate) secure: bool,
+pub struct ListConfiguration {
+    pub estimate: f32,
+    pub overscan: i32,
+    pub blocked: bool,
 }
 
-pub(crate) struct ListConfiguration {
-    pub(crate) estimate: f32,
-    pub(crate) overscan: i32,
-    pub(crate) blocked: bool,
-}
-
-pub(crate) enum FocusNotice {
+pub enum FocusNotice {
     Dispatch,
     Silent,
 }
 
-pub(crate) enum Op {
-    Create {
-        reserved: ReservedNodeId,
-        kind: CreateKind,
-    },
-    Insert {
-        parent: NodeId,
-        child: NodeId,
-        before: Option<NodeId>,
-    },
-    ReconcileRange(Box<RangeReconciliation>),
-    Detach {
-        parent: NodeId,
-        child: NodeId,
-    },
+pub enum Op {
     SweepDetached {
         released: Vec<NodeId>,
     },
@@ -284,7 +261,7 @@ pub(crate) enum Op {
     },
 }
 
-pub(crate) enum SelectionAction {
+pub enum SelectionAction {
     SelectAll,
     Clear,
     Copy,
@@ -296,7 +273,7 @@ fn op_fits_in_forty_bytes() {
     assert!(size_of::<Op>() <= 40);
 }
 
-pub(crate) enum SyncOp {
+pub enum SyncOp {
     Focus(NodeId),
     Blur {
         only_if: Option<NodeId>,
@@ -343,7 +320,7 @@ pub(crate) enum SyncOp {
     },
 }
 
-pub(crate) enum Reply {
+pub enum Reply {
     Done,
     Gestures(Vec<Gesture>),
     Motion(CompositorTrackId),
@@ -354,36 +331,33 @@ pub(crate) enum Reply {
 }
 
 #[derive(Default)]
-pub(crate) struct Batch {
-    pub(crate) calls: u32,
-    pub(crate) equal: u32,
-    pub(crate) text_writes: u32,
-    pub(crate) created: u32,
-    pub(crate) sets: u32,
-    pub(crate) structural: bool,
-    pub(crate) gestures: Vec<Gesture>,
-    pub(crate) retired: Vec<NodeId>,
-    pub(crate) input_baselines: Vec<(NodeId, String)>,
-    pub(crate) refresh_ime: bool,
-    pub(crate) error: Option<Error>,
+pub struct Batch {
+    pub calls: u32,
+    pub equal: u32,
+    pub text_writes: u32,
+    pub created: u32,
+    pub sets: u32,
+    pub structural: bool,
+    pub gestures: Vec<Gesture>,
+    pub retired: Vec<NodeId>,
+    pub input_baselines: Vec<(NodeId, String)>,
+    pub refresh_ime: bool,
+    pub error: Option<Error>,
 }
 
 impl Tree {
-    pub(crate) fn with_drivers<R>(
-        &mut self,
-        run: impl FnOnce(&mut DriverSet, &mut Self) -> R,
-    ) -> R {
+    pub fn with_drivers<R>(&mut self, run: impl FnOnce(&mut DriverSet, &mut Self) -> R) -> R {
         let mut drivers = std::mem::take(&mut self.drivers);
         let result = run(&mut drivers, self);
         self.drivers = drivers;
         result
     }
 
-    pub(crate) fn layout_and_measure_lists(&mut self) -> Result<bool, Error> {
+    pub fn layout_and_measure_lists(&mut self) -> Result<bool, Error> {
         self.with_drivers(|drivers, tree| drivers.layout_and_measure_lists(tree))
     }
 
-    pub(crate) fn apply_ops(&mut self, ops: &mut Vec<Op>) -> Batch {
+    pub fn apply_ops(&mut self, ops: &mut Vec<Op>) -> Batch {
         let mut batch = Batch::default();
         for op in ops.drain(..) {
             if let Err(error) = self.apply_op(op, &mut batch) {
@@ -397,32 +371,6 @@ impl Tree {
     fn apply_op(&mut self, op: Op, batch: &mut Batch) -> Result<(), Error> {
         batch.calls += 1;
         match op {
-            Op::Create { reserved, kind } => {
-                self.create_reserved(reserved, kind)?;
-                batch.created += 1;
-                batch.structural = true;
-            }
-            Op::Insert {
-                parent,
-                child,
-                before,
-            } => {
-                self.insert(parent, child, before)?;
-                batch.structural = true;
-            }
-            Op::Detach { parent, child } => {
-                batch.gestures.extend(self.detach(parent, child)?);
-                batch.structural = true;
-            }
-            Op::ReconcileRange(range) => {
-                batch.gestures.extend(self.reconcile_range(
-                    range.parent,
-                    &range.previous,
-                    &range.next,
-                    range.before,
-                )?);
-                batch.structural = true;
-            }
             Op::SweepDetached { released } => {
                 for id in released {
                     self.discard_if_unattached(id);
@@ -460,17 +408,11 @@ impl Tree {
                 }
             }
             Op::RefreshParagraphs { from } => self.refresh_paragraphs(from)?,
-            Op::SetInlineObject { id, align, alt } => {
-                self.node(id)?;
-                if align == InlineAlign::Baseline && alt.is_none() {
-                    self.inline_objects.remove(&id);
-                } else {
-                    self.inline_objects.insert(id, (align, alt));
-                }
-            }
+            Op::SetInlineObject { id, align, alt } => self.set_inline_object(id, align, alt)?,
             Op::SetInputValue { id, text } => {
                 if self.editor_text(id).as_deref() != Some(&text) {
-                    let input = self.node_mut(id)?.text_mut().ok_or(Error::NotText)?;
+                    let mut node = self.node_mut(id)?;
+                    let input = node.text_mut().ok_or(Error::NotText)?;
                     let edit = if input.input_value_set {
                         Edit::Replace {
                             text,
@@ -619,61 +561,7 @@ impl Tree {
         Ok(())
     }
 
-    fn create_reserved(&mut self, id: ReservedNodeId, kind: CreateKind) -> Result<(), Error> {
-        match kind {
-            CreateKind::View => {
-                self.materialize_reserved(
-                    id,
-                    Kind::View,
-                    super::style_presets::view_style(),
-                    Content::Container,
-                )?;
-            }
-            CreateKind::ListCell(axis) => {
-                self.materialize_list_cell(id, axis)?;
-            }
-            CreateKind::Stack => {
-                self.materialize_reserved(
-                    id,
-                    Kind::Stack,
-                    super::layout::stack_style(),
-                    Content::Container,
-                )?;
-            }
-            CreateKind::Scroll(axis) => {
-                let id = self.materialize_scroll(id, axis)?;
-                self.set_scroll_physics(
-                    id,
-                    crate::motion::ScrollPhysics {
-                        accept: crate::motion::ScrollAccept::Overflow,
-                        ..crate::motion::ScrollPhysics::BOUNCING
-                    },
-                )?;
-            }
-            CreateKind::Image(image) => {
-                let [width, height] = image.intrinsic;
-                self.materialize_image(id, image.source, width, height, image.required)?;
-            }
-            CreateKind::Paragraph(text) => {
-                let id = self.materialize_text(id, text, 16.0, [24, 24, 27, 255])?;
-                self.node_mut(id)?
-                    .text_mut()
-                    .ok_or(Error::NotText)?
-                    .paragraph = true;
-            }
-            CreateKind::Literal(text) => {
-                self.materialize_text(id, text, 16.0, [24, 24, 27, 255])?;
-            }
-            CreateKind::Input => {
-                let id = self.materialize_text(id, Arc::from(""), 16.0, [24, 24, 27, 255])?;
-                self.text_edit(id, Edit::Load(String::new()))?;
-                self.set_focusable(id, true)?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn apply_sync(&mut self, op: SyncOp) -> Result<Reply, Error> {
+    pub fn apply_sync(&mut self, op: SyncOp) -> Result<Reply, Error> {
         Ok(match op {
             SyncOp::Focus(id) => Reply::Gestures(self.focus(id)?),
             SyncOp::Blur { only_if } => {
@@ -744,65 +632,21 @@ impl Tree {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-pub(crate) struct InteractionTargets {
-    pub(crate) focus: Option<NodeId>,
-    targets: [Option<NodeId>; 16],
-    count: usize,
-}
-
-impl InteractionTargets {
-    pub(super) fn push(&mut self, id: NodeId) {
-        if let Some(slot) = self.targets.get_mut(self.count) {
-            *slot = Some(id);
-        }
-        self.count += 1;
-    }
-
-    pub(crate) fn touches(self, under: impl Fn(NodeId) -> bool) -> bool {
-        self.count > self.targets.len()
-            || self
-                .focus
-                .into_iter()
-                .chain(self.targets.into_iter().flatten())
-                .any(under)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::text::MonoShaper;
 
     #[test]
-    fn reservations_interleave_with_native_nodes_and_reuse_only_unpublished_or_retired_ids() {
+    fn retired_slots_reuse_with_incremented_generation_and_reject_stale_ops() {
         let mut tree = Tree::new(MonoShaper::default());
-        let ids = tree.node_ids();
-        let pending = ids.reserve().unwrap();
-        let id = pending.id();
-        let native = tree.view().unwrap();
-        assert_ne!(native.index, id.index);
+        let first = tree.view().unwrap();
+        let id = tree.create_node(CreateKind::View).unwrap();
+        assert_ne!(first.index, id.index);
         assert_eq!(NodeId::from_raw(id.to_raw()), id);
-        assert!(matches!(tree.node(id), Err(Error::UnknownNode)));
-
-        let unused = ids.reserve().unwrap();
-        let unused_id = unused.id();
-        drop(unused);
-        let reused = ids.reserve().unwrap();
-        assert_eq!(reused.id(), unused_id);
-
-        let mut ops = vec![Op::Create {
-            reserved: pending,
-            kind: CreateKind::View,
-        }];
-        let capacity = ops.capacity();
-        let batch = tree.apply_ops(&mut ops);
-        assert_eq!(batch.created, 1);
-        assert_eq!(ops.capacity(), capacity);
-        assert!(batch.error.is_none());
-        let layout = tree.node(id).unwrap().taffy.unwrap();
-        assert_eq!(tree.taffy.test_owner(layout), Some(id));
-        assert_eq!(tree.root, Some(native));
+        assert!(tree.node(id).unwrap().has_layout());
+        assert_eq!(tree.node(id).unwrap().id(), id);
+        assert_eq!(tree.root, Some(first));
 
         let batch = tree.apply_ops(&mut vec![Op::SweepDetached { released: vec![id] }]);
         assert_eq!(batch.retired, [id]);
@@ -820,16 +664,19 @@ mod tests {
     }
 
     #[test]
-    fn a_foreign_reservation_returns_to_its_owner() {
-        let mut first = Tree::new(MonoShaper::default());
-        let mut second = Tree::new(MonoShaper::default());
-        let reserved = first.node_ids().reserve().unwrap();
-        let id = reserved.id();
-        let error = second
-            .create_reserved(reserved, CreateKind::View)
-            .unwrap_err();
-        assert!(matches!(error, Error::UnknownNode));
-        assert_eq!(first.view().unwrap(), id);
-        assert!(second.root.is_none());
+    fn stack_child_pinning_survives_deferred_style_writes() -> Result<(), Error> {
+        let mut tree = Tree::new(MonoShaper::default());
+        let stack = tree.create_node(CreateKind::Stack)?;
+        let child = tree.create_node(CreateKind::View)?;
+        tree.insert(stack, child, None)?;
+        let batch = tree.apply_ops(&mut vec![Op::SetClass {
+            id: child,
+            class: Arc::from("w-20"),
+        }]);
+        assert!(batch.error.is_none());
+        let style = tree.node(child)?.style();
+        assert_eq!(style.grid_row, taffy::prelude::line(1));
+        assert_eq!(style.grid_column, taffy::prelude::line(1));
+        Ok(())
     }
 }

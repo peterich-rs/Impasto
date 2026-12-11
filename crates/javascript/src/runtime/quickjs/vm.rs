@@ -81,6 +81,10 @@ pub struct Vm {
 }
 
 impl Vm {
+    pub(crate) fn memory_limit(&self) -> usize {
+        self.memory_limit
+    }
+
     pub(crate) fn heap_bytes(&self) -> Option<usize> {
         usize::try_from(self.runtime()?.memory_usage().memory_used_size).ok()
     }

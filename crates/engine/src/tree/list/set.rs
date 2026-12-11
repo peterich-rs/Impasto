@@ -61,12 +61,13 @@ impl DriverSlots {
 }
 
 #[derive(Default)]
-pub(crate) struct DriverIds {
+#[doc(hidden)]
+pub struct DriverIds {
     lists: DriverSlots,
 }
 
 impl DriverIds {
-    pub(crate) fn reserve_list(&self) -> DriverId {
+    pub fn reserve_list(&self) -> DriverId {
         self.lists.reserve()
     }
 }
@@ -106,8 +107,7 @@ impl DriverSet {
         install(&mut self.lists, id, ListDriver::new(overscan, estimate));
     }
 
-    #[cfg(feature = "js")]
-    pub(crate) fn ids(&self) -> Rc<DriverIds> {
+    pub fn ids(&self) -> Rc<DriverIds> {
         Rc::clone(self.ids.get_or_init(Rc::default))
     }
 
@@ -161,8 +161,7 @@ impl DriverSet {
         }
     }
 
-    #[cfg(feature = "js")]
-    pub(crate) fn set_list_pin(&mut self, id: DriverId, pin: NodeId) {
+    pub fn set_list_pin(&mut self, id: DriverId, pin: NodeId) {
         if let Some(driver) = get_mut(&mut self.lists, id) {
             driver.set_pin(pin);
             self.dirty = true;
@@ -208,8 +207,7 @@ impl DriverSet {
         batches
     }
 
-    #[cfg(feature = "js")]
-    pub(crate) fn hide_failed_list_binds(&mut self, tree: &mut Tree, batches: &[ListBindBatch]) {
+    pub fn hide_failed_list_binds(&mut self, tree: &mut Tree, batches: &[ListBindBatch]) {
         for batch in batches {
             if let Some(driver) = get_mut(&mut self.lists, batch.id) {
                 for &(slot, _) in &batch.binds {

@@ -3,11 +3,11 @@ use std::{fs, path::Path};
 use anyhow::{Context, Result, ensure};
 use engine::{
     input::PointerEvent,
-    js::JsSession,
     semantics::{SemanticsAction, SemanticsFlags, SemanticsNode, SemanticsRole},
     session::{FrameTime, Metrics, ModuleConfig, ModuleRegistry, Session},
     text::MonoShaper,
 };
+use runtime_js::JsSession;
 
 #[test]
 #[ignore = "run through just gallery-tests"]

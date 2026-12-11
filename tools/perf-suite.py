@@ -43,8 +43,8 @@ def run_cmd(cmd: list[str], cwd: Path, extra_env: dict[str, str] | None = None) 
 def build_test_binaries(repo: Path, include_raster: bool = True) -> dict[str, Path]:
     specs: list[tuple[str, list[str]]] = [
         ("javascript_bench", ["cargo", "test", "--release", "-p", "javascript", "--test", "bench", "--no-run", "--message-format=json"]),
-        ("engine_bench", ["cargo", "test", "--release", "-p", "engine", "--features", "js", "--test", "bench", "--no-run", "--message-format=json"]),
-        ("engine_lib", ["cargo", "test", "--release", "-p", "engine", "--features", "js", "--lib", "--no-run", "--message-format=json"]),
+        ("engine_bench", ["cargo", "test", "--release", "-p", "runtime-js", "--test", "bench", "--no-run", "--message-format=json"]),
+        ("engine_lib", ["cargo", "test", "--release", "-p", "engine", "--lib", "--no-run", "--message-format=json"]),
         ("style_bench", ["cargo", "test", "--release", "-p", "style", "--test", "bench", "--no-run", "--message-format=json"]),
         ("reactive_lib", ["cargo", "test", "--release", "-p", "reactive", "--lib", "--no-run", "--message-format=json"]),
     ]

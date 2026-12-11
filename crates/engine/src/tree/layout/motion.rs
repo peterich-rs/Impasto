@@ -7,7 +7,7 @@ impl Tree {
     /// the scroll limits. Overscroll lands on zero.
     pub fn finish_motions(&mut self) {
         self.constraints.finish_motions();
-        let motions = std::mem::take(&mut self.motions);
+        let motions = self.motions.take_all();
         for motion in motions {
             self.motion_ends.push((motion.id, motion.node, motion.prop));
             let value = match motion.prop {
@@ -133,7 +133,8 @@ impl Tree {
             .collect()
     }
 
-    pub(crate) fn take_motion_end_ids(
+    #[doc(hidden)]
+    pub fn take_motion_end_ids(
         &mut self,
     ) -> Vec<(
         crate::scene::CompositorTrackId,
@@ -386,7 +387,7 @@ impl Tree {
         ]);
         match prop {
             crate::motion::AnimProp::BackgroundColor => {
-                let Ok(node) = self.node_mut(id) else {
+                let Ok(mut node) = self.node_mut(id) else {
                     return true;
                 };
                 node.write_paint(|paint| paint.fill = Some(rgba));
@@ -396,7 +397,7 @@ impl Tree {
                 false
             }
             crate::motion::AnimProp::BorderColor => {
-                let Ok(node) = self.node_mut(id) else {
+                let Ok(mut node) = self.node_mut(id) else {
                     return true;
                 };
                 node.write_paint(|paint| paint.borders.colors = [rgba; 4]);
@@ -464,7 +465,7 @@ impl Tree {
         finite_number(rotate_rad)?;
         finite_number(scale[0])?;
         finite_number(scale[1])?;
-        if self.node(id)?.paint_flags.contains(PaintFlags::TRANSFORM) {
+        if self.node(id)?.paint_flags().contains(PaintFlags::TRANSFORM) {
             let geom = self.node(id)?.transform();
             if geom.translate_x == translate_x
                 && geom.translate_y == translate_y
@@ -477,8 +478,8 @@ impl Tree {
         }
         let was_identity = self.node(id)?.transform().is_identity();
         {
-            let node = self.node_mut(id)?;
-            if node.transform.is_none()
+            let mut node = self.node_mut(id)?;
+            if node.as_ref().transform_geom().is_none()
                 && translate_x == 0.0
                 && translate_y == 0.0
                 && rotate_rad == 0.0
@@ -486,14 +487,12 @@ impl Tree {
             {
                 return Ok(());
             }
-            let geom = node
-                .transform
-                .get_or_insert_with(|| Box::new(super::super::node::TransformGeom::centered()));
+            let geom = node.ensure_transform(super::super::node::TransformGeom::centered);
             geom.translate_x = translate_x;
             geom.translate_y = translate_y;
             geom.rotate_rad = rotate_rad;
             [geom.scale_x, geom.scale_y] = scale;
-            node.paint_flags.insert(PaintFlags::TRANSFORM);
+            node.paint_flags_mut().insert(PaintFlags::TRANSFORM);
         }
         self.semantics_geometry_changed(Some(id));
         let is_identity = self.node(id)?.transform().is_identity();

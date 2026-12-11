@@ -27,7 +27,7 @@ use std::{
 use ::reactive::{self as r, Equals, Kind, UNOWNED};
 use rquickjs::{Ctx, Object, Value, qjs};
 
-use super::reactive_api::ApplyBinding;
+use super::kernel::SafeApplyBinding;
 use super::{opaque, resource};
 
 type JsValue = qjs::JSValue;
@@ -39,7 +39,7 @@ pub(crate) struct Binding {
     target: JsValue,
     getter: JsValue,
     name: qjs::JSAtom,
-    apply: ApplyBinding,
+    apply: SafeApplyBinding,
 }
 
 pub(crate) enum JsFunc {
@@ -224,9 +224,13 @@ unsafe impl r::Host for JsHost {
                 JsFunc::Script(script) => {
                     qjs::JS_Call(cx, *script, UNDEFINED, 1, args.as_mut_ptr())
                 }
-                JsFunc::Binding(binding) => {
-                    (binding.apply)(cx, binding.target, binding.name, binding.getter)
-                }
+                JsFunc::Binding(binding) => call_safe_binding(
+                    cx,
+                    binding.target,
+                    binding.name,
+                    binding.getter,
+                    binding.apply,
+                ),
             };
             graph(cx).data.running -= 1;
             qjs::JS_FreeValue(cx, prev);
@@ -1824,17 +1828,61 @@ fn run_render_effect(cx: *mut JsContext, run: JsValue) -> (u32, u32) {
 
 #[expect(
     unsafe_code,
-    reason = "the renderer supplies three live borrowed inputs"
+    reason = "bridges a live QuickJS binding callback onto checked safe wrappers"
 )]
-pub(crate) fn bind(
+unsafe fn call_safe_binding(
     cx: *mut JsContext,
     target: JsValue,
     name: qjs::JSAtom,
     getter: JsValue,
-    apply: ApplyBinding,
+    apply: SafeApplyBinding,
+) -> JsValue {
+    let Some(non_null) = ptr::NonNull::new(cx) else {
+        return qjs::JS_EXCEPTION;
+    };
+    // SAFETY: `cx` is the live primary QuickJS context on its owning thread.
+    let ctx = unsafe { Ctx::from_raw(non_null) };
+    let Some(state) = opaque::owned_context(&ctx) else {
+        return qjs::JS_EXCEPTION;
+    };
+    // SAFETY: `state` is the live `VmOpaque` validating this primary context.
+    let registry = unsafe { std::rc::Rc::clone(&(*state).handles) };
+    // SAFETY: `target` is a live borrowed JSValue on `cx`; `JS_DupValue` acquires an owned
+    // wrapper dropped before returning to QuickJS.
+    let target_val = unsafe { Value::from_raw(ctx.clone(), qjs::JS_DupValue(cx, target)) };
+    // SAFETY: `getter` is a live borrowed JSValue on `cx`; `JS_DupValue` acquires an owned
+    // wrapper dropped before returning to QuickJS.
+    let getter_val = unsafe { Value::from_raw(ctx.clone(), qjs::JS_DupValue(cx, getter)) };
+    // SAFETY: `name` is live for the duration of this binding call; `JS_DupAtom` acquires an
+    // owned reference tracked inside `GcAtom`.
+    let duped_atom = unsafe { qjs::JS_DupAtom(cx, name) };
+    let outcome = super::kernel::GcAtom::from_owned_raw(registry, cx, duped_atom)
+        .and_then(|atom| apply(&ctx, target_val, atom, getter_val));
+    match outcome {
+        Ok(()) => UNDEFINED,
+        Err(error) => {
+            // SAFETY: check whether QuickJS already has a pending exception on `cx`.
+            if !unsafe { qjs::JS_HasException(cx) } {
+                let message = error.to_string();
+                let _ = rquickjs::Exception::throw_type(&ctx, &message);
+            }
+            qjs::JS_EXCEPTION
+        }
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "registers a safe property binding under the active reactive owner"
+)]
+pub(crate) fn bind_safe(
+    cx: *mut JsContext,
+    target: JsValue,
+    name: qjs::JSAtom,
+    getter: JsValue,
+    apply: SafeApplyBinding,
 ) {
-    // SAFETY: the renderer supplies a live context, two borrowed values, and
-    // a borrowed atom. The graph takes ownership of independent references.
+    // SAFETY: `cx` is live, `target`/`getter`/`name` belong to `cx`, and the graph owns duplicates.
     let func = unsafe {
         JsFunc::Binding(Binding {
             target: qjs::JS_DupValue(cx, target),

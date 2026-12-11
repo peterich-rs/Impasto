@@ -39,7 +39,8 @@ pub struct ListLayout {
 }
 
 impl ListLayout {
-    pub(crate) fn validate(self) -> Result<(), ListConfigError> {
+    #[doc(hidden)]
+    pub fn validate(self) -> Result<(), ListConfigError> {
         if !self.main_gap.is_finite()
             || self.main_gap < 0.0
             || !self.cross_gap.is_finite()
@@ -121,7 +122,7 @@ pub enum ListDiff {
 }
 
 const SCROLL_TO_PASSES: u8 = 8;
-pub(crate) const PIN_SLOT: u32 = u32::MAX;
+pub const PIN_SLOT: u32 = u32::MAX;
 
 #[derive(Default)]
 struct Slot {
@@ -253,7 +254,6 @@ impl ListDriver {
         Ok(())
     }
 
-    #[cfg(feature = "js")]
     pub(super) fn set_pin(&mut self, pin: NodeId) {
         self.nodes.pin = Some(pin);
         self.force = true;
@@ -402,7 +402,6 @@ impl ListDriver {
         }
     }
 
-    #[cfg(feature = "js")]
     pub(super) fn hide_failed_bind(&self, tree: &mut Tree, id: u32) {
         if let Some(slot) = self.slots.get(id as usize)
             && slot.bound().is_none()
@@ -1057,8 +1056,8 @@ impl ListDriver {
             let (_, node) = self.slots[*slot as usize].bound()?;
             let rect = tree.node(node).ok()?;
             if !tree.is_cell_ready(node)
-                || rect.h <= 0.0
-                || (rect.y - self.sticky_start(index)).abs() > HEIGHT_EPS
+                || rect.h() <= 0.0
+                || (rect.y() - self.sticky_start(index)).abs() > HEIGHT_EPS
             {
                 return None;
             }

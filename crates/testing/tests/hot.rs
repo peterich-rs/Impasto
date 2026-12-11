@@ -2,10 +2,10 @@ use std::{fs, path::Path};
 
 use bundler::DeltaOutcome;
 use engine::{
-    js::JsSession,
     session::{FrameTime, Metrics, ModuleConfig, Session},
     text::MonoShaper,
 };
+use runtime_js::JsSession;
 
 #[test]
 fn edits_a_component_in_the_running_session() {

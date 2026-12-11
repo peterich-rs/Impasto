@@ -1,7 +1,7 @@
 use super::*;
-use crate::{
+use crate::JsSession;
+use engine::{
     input::{Phase, PointerEvent},
-    js::JsSession,
     session::InputEvent,
 };
 
@@ -100,7 +100,7 @@ fn chart_recorded_volume(frame: &session::FrameOutput, height: f32) -> bool {
             && (canvas_height - height).abs() < 0.5
         {
             found |= list.ops().iter().any(
-                |op| matches!(op, crate::scene::CanvasOp::Text(text) if text.utf8.contains("成交量")),
+                |op| matches!(op, engine::scene::CanvasOp::Text(text) if text.utf8.contains("成交量")),
             );
         }
     });
@@ -117,7 +117,7 @@ fn label_spot(session: &mut JsSession, label: &str) -> Option<(f32, f32)> {
         .find(|node| {
             matches!(
                 node.role,
-                crate::semantics::SemanticsRole::Button | crate::semantics::SemanticsRole::Tab
+                engine::semantics::SemanticsRole::Button | engine::semantics::SemanticsRole::Tab
             ) && node.label == label
         })
         .map(|node| {
@@ -250,7 +250,7 @@ fn open_gallery_source(source: &str) -> Option<Box<JsSession>> {
         match JsSession::open_with(
             source,
             "test.js",
-            crate::text::MonoShaper::default(),
+            engine::text::MonoShaper::default(),
             Box::new(|level, line| eprintln!("[js {level}] {line}")),
             gallery_host(),
         ) {
@@ -839,7 +839,7 @@ fn stock_detail_coasts_between_live_market_updates() {
             continue;
         };
         if scene.tracks.iter().any(|track| {
-            track.prop == crate::scene::CompositorProp::ScrollY && track.threshold_window.is_some()
+            track.prop == engine::scene::CompositorProp::ScrollY && track.threshold_window.is_some()
         }) {
             let result = session.compositor_eligibility(&scene.tracks);
             if result.is_ok() {

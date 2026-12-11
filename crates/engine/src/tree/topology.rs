@@ -3,15 +3,15 @@
 use crate::{Error, NodeId};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Links {
-    pub(crate) parent: Option<NodeId>,
-    pub(crate) first: Option<NodeId>,
-    pub(crate) last: Option<NodeId>,
-    pub(crate) prev: Option<NodeId>,
-    pub(crate) next: Option<NodeId>,
+pub struct Links {
+    pub parent: Option<NodeId>,
+    pub first: Option<NodeId>,
+    pub last: Option<NodeId>,
+    pub prev: Option<NodeId>,
+    pub next: Option<NodeId>,
 }
 
-pub(crate) trait Topology {
+pub trait Topology {
     fn links(&self, id: NodeId) -> Result<Links, Error>;
     fn can_parent(&self, id: NodeId) -> Result<bool, Error>;
 
@@ -66,7 +66,6 @@ pub(crate) trait Topology {
         Ok(InsertPlan::Place { before })
     }
 
-    #[cfg(feature = "js")]
     fn plan_range(
         &self,
         parent: NodeId,
@@ -145,13 +144,12 @@ pub(crate) trait Topology {
     }
 }
 
-pub(crate) enum InsertPlan {
+pub enum InsertPlan {
     AlreadyHere,
     Place { before: Option<NodeId> },
 }
 
-#[cfg(feature = "js")]
-pub(crate) enum RangePlan {
+pub enum RangePlan {
     AlreadyHere,
     Fallback {
         removed: Vec<NodeId>,

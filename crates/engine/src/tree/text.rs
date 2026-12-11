@@ -4,9 +4,8 @@ use std::sync::Arc;
 
 use crate::scene::{TextAlign, TextStyle};
 
-use super::layout::{finite_number, finite_positive, live_node};
+use super::layout::{finite_number, finite_positive};
 use super::node::{Kind, LayoutFlags, TextPayload};
-#[cfg(feature = "js")]
 use super::ops::SelectionAction;
 use super::{NodeId, Rect, Tree};
 use crate::text::{Edit, InlineAlign};
@@ -69,7 +68,7 @@ fn utf16_byte(text: &str, unit: u32) -> Option<usize> {
 
 impl Tree {
     pub fn is_text(&self, id: NodeId) -> Result<bool, Error> {
-        Ok(self.node(id)?.kind == Kind::Text)
+        Ok(self.node(id)?.kind() == Kind::Text)
     }
 
     /// Current plain text, borrowed from this tree. Styled text has no plain
@@ -87,7 +86,7 @@ impl Tree {
 
     pub(super) fn set_shared_text(&mut self, id: NodeId, next: Arc<str>) -> Result<(), Error> {
         let (text_changed, cleared_runs) = {
-            let node = self.node_mut(id)?;
+            let mut node = self.node_mut(id)?;
             let Some(text) = node.text_mut() else {
                 return Err(Error::NotText);
             };
@@ -134,8 +133,7 @@ impl Tree {
     ///
     /// Returns `Ok(None)` when `literal` is no longer the sole child of `parent`.
     /// Otherwise returns `Ok(Some((changed, parent_is_text)))`.
-    #[cfg(feature = "js")]
-    pub(crate) fn set_single_literal_text(
+    pub fn set_single_literal_text(
         &mut self,
         parent: NodeId,
         literal: NodeId,
@@ -144,10 +142,10 @@ impl Tree {
         if self.first_child(parent)? != Some(literal) || self.next_sibling(literal)?.is_some() {
             return Ok(None);
         }
-        let parent_of_parent = self.node(parent)?.parent;
+        let parent_of_parent = self.node(parent)?.parent();
         let parent_is_text = parent_of_parent
             .and_then(|ancestor| self.get(ancestor))
-            .is_some_and(|ancestor| ancestor.kind == Kind::Text);
+            .is_some_and(|ancestor| ancestor.kind() == Kind::Text);
         let next = shared.as_ref();
         let unchanged = {
             let p_node = self.node(parent)?;
@@ -169,7 +167,7 @@ impl Tree {
             return Ok(Some((false, parent_is_text)));
         }
         {
-            let l_node = self.node_mut(literal)?;
+            let mut l_node = self.node_mut(literal)?;
             let Some(l_text) = l_node.text_mut() else {
                 return Err(Error::NotText);
             };
@@ -189,7 +187,7 @@ impl Tree {
             }
         }
         {
-            let p_node = self.node_mut(parent)?;
+            let mut p_node = self.node_mut(parent)?;
             let Some(p_text) = p_node.text_mut() else {
                 return Err(Error::NotText);
             };
@@ -227,7 +225,7 @@ impl Tree {
         let mut nodes = std::collections::HashSet::new();
         let mut previous = None;
         for anchor in &anchors {
-            if self.node(anchor.node)?.parent != Some(id) {
+            if self.node(anchor.node)?.parent() != Some(id) {
                 return Err(Error::NotAChild);
             }
             if previous == Some(anchor.utf16_index)
@@ -253,8 +251,8 @@ impl Tree {
     }
 
     pub(super) fn refresh_inline_layout(&mut self, id: NodeId) -> Result<(), Error> {
-        let node = self.node(id)?;
-        let Some(paragraph) = node.taffy else {
+        let node = self.nodes.node(id)?;
+        let Some(paragraph) = node.has_layout().then_some(node.idx) else {
             return Ok(());
         };
         let text = node.text().ok_or(Error::NotText)?;
@@ -262,14 +260,15 @@ impl Tree {
             .inline_anchors
             .iter()
             .filter_map(|anchor| {
-                let child = self.get(anchor.node)?;
+                let child = self.nodes.get(anchor.node)?;
                 let byte_index = utf16_byte(&text.utf8, anchor.utf16_index)?;
-                if child.parent != Some(id) || !text.utf8.get(byte_index..)?.starts_with('\u{fffc}')
+                if child.parent() != Some(id)
+                    || !text.utf8.get(byte_index..)?.starts_with('\u{fffc}')
                 {
                     return None;
                 }
                 Some((
-                    child.taffy?,
+                    child.has_layout().then_some(child.idx)?,
                     crate::text::InlineBoxKey {
                         id: anchor.node.to_raw(),
                         byte_index,
@@ -281,7 +280,8 @@ impl Tree {
                 ))
             })
             .collect();
-        self.taffy.set_inline(paragraph, children);
+        self.layout_arena
+            .set_inline(&self.nodes, paragraph, children);
         Ok(())
     }
 
@@ -307,7 +307,7 @@ impl Tree {
             (start..end).contains(&anchor.utf16_index)
                 && self
                     .get(anchor.node)
-                    .is_some_and(|node| node.parent == Some(id))
+                    .is_some_and(|node| node.parent() == Some(id))
         }) {
             if let Some(index) = utf16_byte(&text.utf8, anchor.utf16_index)
                 && text
@@ -346,7 +346,7 @@ impl Tree {
     pub fn set_font_size(&mut self, id: NodeId, font_size: f32) -> Result<(), Error> {
         finite_number(font_size)?;
         {
-            let node = self.node_mut(id)?;
+            let mut node = self.node_mut(id)?;
             let Some(text) = node.text_mut() else {
                 return Err(Error::NotText);
             };
@@ -369,7 +369,7 @@ impl Tree {
         links: Vec<TextLink>,
     ) -> Result<(), Error> {
         let dirty = {
-            let node = self.node_mut(id)?;
+            let mut node = self.node_mut(id)?;
             let Some(text) = node.text_mut() else {
                 return Err(Error::NotText);
             };
@@ -502,15 +502,14 @@ impl Tree {
     /// Reflows existing text after a change to font selection or scale.
     pub fn mark_text_dirty(&mut self) {
         let ids: Vec<NodeId> = self
-            .slots
+            .nodes
+            .topo
             .iter()
             .enumerate()
-            .filter_map(|(index, slot)| {
-                let node = slot.node.as_ref()?;
-                node.text()?;
-                Some(NodeId {
+            .filter_map(|(index, topo)| {
+                (topo.is_live() && self.nodes.contents[index].text().is_some()).then_some(NodeId {
                     index: crate::cast::u32_from_usize(index),
-                    generation: slot.generation,
+                    generation: topo.generation,
                 })
             })
             .collect();
@@ -564,7 +563,8 @@ impl Tree {
 
     /// UTF-16 cap for later edits. `None` clears it. An over-limit edit is rejected.
     pub fn set_text_limit(&mut self, id: NodeId, limit: Option<u32>) -> Result<(), Error> {
-        let text = self.node_mut(id)?.text_mut().ok_or(Error::NotText)?;
+        let mut node = self.node_mut(id)?;
+        let text = node.text_mut().ok_or(Error::NotText)?;
         text.editor
             .get_or_insert_with(|| crate::text::TextEditor::new(""))
             .set_max_length(limit);
@@ -630,7 +630,8 @@ impl Tree {
         editor.apply_in(edit, &lines, &mut query);
         let value = editor.value().clone();
         let changed = {
-            let text = self.node_mut(id)?.text_mut().ok_or(Error::NotText)?;
+            let mut node = self.node_mut(id)?;
+            let text = node.text_mut().ok_or(Error::NotText)?;
             let changed = text.utf8.as_ref() != value.text;
             text.editor = Some(editor);
             if changed {
@@ -648,15 +649,17 @@ impl Tree {
         Ok(value)
     }
 
-    #[cfg(feature = "js")]
-    pub(crate) fn set_input_presentation(
+    pub fn set_input_presentation(
         &mut self,
         id: NodeId,
         placeholder: Arc<str>,
         secure: bool,
     ) -> Result<(), Error> {
-        let text = self.node_mut(id)?.text_mut().ok_or(Error::NotText)?;
-        if text.set_input_presentation(placeholder, secure) {
+        let mut node = self.node_mut(id)?;
+        let text = node.text_mut().ok_or(Error::NotText)?;
+        let changed = text.set_input_presentation(placeholder, secure);
+        let _ = node;
+        if changed {
             self.touch_measure(id)?;
         }
         Ok(())
@@ -698,7 +701,7 @@ impl Tree {
     }
 
     pub(super) fn editor_lines(&mut self, id: NodeId) -> Vec<crate::text::TextLine> {
-        let matches = live_node(&self.slots, id).ok().is_some_and(|node| {
+        let matches = self.node(id).ok().is_some_and(|node| {
             node.text().is_some_and(|text| {
                 text.editor
                     .as_ref()
@@ -766,7 +769,7 @@ impl Tree {
         edit: impl FnOnce(&mut TextPayload),
     ) -> Result<(), Error> {
         let same = {
-            let node = self.node_mut(id)?;
+            let mut node = self.node_mut(id)?;
             let Some(text) = node.text_mut() else {
                 return Err(Error::NotText);
             };
@@ -797,7 +800,7 @@ impl Tree {
     pub fn text_origin(&self, id: NodeId) -> Result<(f32, f32), Error> {
         let (x, y) = self.layout_point(id)?;
         let node = self.node(id)?;
-        Ok((x + node.content_x, y + node.content_y))
+        Ok((x + node.content_x(), y + node.content_y()))
     }
 
     /// A caret rectangle projected through the paragraph's scroll and transform chain.
@@ -859,17 +862,17 @@ impl Tree {
         let (width, height, mut hidden, mut cursor) = {
             let node = self.get(id)?;
             (
-                node.content_w,
-                node.content_h,
+                node.content_w(),
+                node.content_h(),
                 node.hidden_from_paint(),
-                node.parent,
+                node.parent(),
             )
         };
         let rtl = self.layout_direction_rtl(id)?;
         while let Some(parent) = cursor {
             let parent_node = self.get(parent)?;
             hidden |= parent_node.hidden_from_paint();
-            cursor = parent_node.parent;
+            cursor = parent_node.parent();
         }
         Some(crate::canvas::CanvasSurface {
             width,
@@ -901,8 +904,7 @@ impl Tree {
         crate::canvas::prepare(recording, &mut *self.shaper, deadline)
     }
 
-    #[cfg(feature = "js")]
-    pub(crate) fn prepare_reusable_canvas(
+    pub fn prepare_reusable_canvas(
         &mut self,
         recorder: &mut crate::canvas::Recorder,
         deadline: &crate::canvas::Deadline,
@@ -931,7 +933,7 @@ impl Tree {
     }
 
     pub(super) fn text_key(&self, id: NodeId) -> Result<crate::text::MetricsKey, Error> {
-        let node = live_node(&self.slots, id)?;
+        let node = self.node(id)?;
         let text = node.text().ok_or(Error::NotText)?;
         let mut key = crate::text::metrics_key(
             Arc::clone(text.display_text()),
@@ -940,10 +942,8 @@ impl Tree {
             text.font_size * self.text_scale,
             text.max_width.get(),
         );
-        if !text.inline_anchors.is_empty()
-            && let Some(taffy) = node.taffy
-        {
-            key.inline_boxes = self.taffy.inline_metrics(taffy);
+        if !text.inline_anchors.is_empty() && node.has_layout() {
+            key.inline_boxes = self.layout_arena.inline_metrics(node.idx);
         }
         Ok(key)
     }
@@ -966,8 +966,8 @@ impl Tree {
         registered
     }
 
-    #[cfg(all(debug_assertions, feature = "js"))]
-    pub(crate) fn unregister_dev_font(&mut self, family: &str) {
+    #[cfg(debug_assertions)]
+    pub fn unregister_dev_font(&mut self, family: &str) {
         self.shaper.unregister_dev_font(family);
         self.mark_text_dirty();
     }
@@ -976,10 +976,13 @@ impl Tree {
         let started = std::time::Instant::now();
         let ids = std::mem::take(&mut self.pending_text);
         for id in ids {
-            let flagged = self.node_mut(id).ok().is_some_and(|node| {
-                let flagged = node.layout_flags.contains(LayoutFlags::TEXT_DIRTY);
-                node.layout_flags.remove(LayoutFlags::TEXT_DIRTY);
-                flagged && node.text().is_some()
+            let flagged = self.node_mut(id).ok().is_some_and(|mut node| {
+                let flagged = node
+                    .as_ref()
+                    .layout_flags()
+                    .contains(LayoutFlags::TEXT_DIRTY);
+                node.layout_flags_mut().remove(LayoutFlags::TEXT_DIRTY);
+                flagged && node.as_ref().text().is_some()
             });
             if !flagged {
                 continue;
@@ -1013,7 +1016,7 @@ impl Tree {
         // lines Taffy committed to. A wider intrinsic or provisional probe
         // may have reused its size, but it did not shape at this width.
         let metrics = self.shaper.metrics(&key);
-        let Ok(node) = self.node_mut(id) else {
+        let Ok(mut node) = self.node_mut(id) else {
             return false;
         };
         let Some(text) = node.text_mut() else {
@@ -1025,7 +1028,7 @@ impl Tree {
     }
 
     pub(super) fn clear_metrics(&mut self, id: NodeId) {
-        if let Ok(node) = self.node_mut(id)
+        if let Ok(mut node) = self.node_mut(id)
             && let Some(text) = node.text_mut()
         {
             text.metrics = None;
@@ -1035,13 +1038,18 @@ impl Tree {
     }
 
     pub(super) fn note_text(&mut self, id: NodeId) {
-        let Ok(node) = self.node_mut(id) else {
+        let Ok(mut node) = self.node_mut(id) else {
             return;
         };
-        if node.text().is_none() || node.layout_flags.contains(LayoutFlags::TEXT_DIRTY) {
+        if node.as_ref().text().is_none()
+            || node
+                .as_ref()
+                .layout_flags()
+                .contains(LayoutFlags::TEXT_DIRTY)
+        {
             return;
         }
-        node.layout_flags.insert(LayoutFlags::TEXT_DIRTY);
+        node.layout_flags_mut().insert(LayoutFlags::TEXT_DIRTY);
         self.pending_text.push(id);
     }
 
@@ -1052,11 +1060,11 @@ impl Tree {
             self.note_text(current);
             let Some(node) = self.get(current) else { break };
             if current != id
-                && let Some(sibling) = node.next
+                && let Some(sibling) = node.next()
             {
                 stack.push(sibling);
             }
-            next = node.first_child.or_else(|| stack.pop());
+            next = node.first_child().or_else(|| stack.pop());
         }
     }
 
@@ -1073,11 +1081,10 @@ impl Tree {
     }
 }
 
-#[cfg(feature = "js")]
 impl Tree {
     fn is_paragraph(&self, id: NodeId) -> bool {
         self.get(id)
-            .and_then(super::node::Node::text)
+            .and_then(|node| node.text())
             .is_some_and(|text| text.paragraph)
     }
 
@@ -1149,7 +1156,8 @@ impl Tree {
         self.set_text_inline_boxes(paragraph, boxes)
     }
 
-    pub(crate) fn paragraph_contents(&self, id: NodeId) -> Option<String> {
+    #[doc(hidden)]
+    pub fn paragraph_contents(&self, id: NodeId) -> Option<String> {
         self.plain_text(id)
             .ok()
             .flatten()

@@ -107,7 +107,7 @@ impl Tree {
         stack.clear();
         stack.push(WalkFrame {
             tolerant: false,
-            next: self.node(root).map(|n| n.first_child).unwrap_or(None),
+            next: self.node(root).map(|n| n.first_child()).unwrap_or(None),
         });
         while let Some(frame) = stack.last_mut() {
             let Some(child_id) = frame.next else {
@@ -121,14 +121,15 @@ impl Tree {
                     continue;
                 }
             };
-            frame.next = child.next;
+            frame.next = child.next();
             let tolerant = frame.tolerant || self.subtree_is_tolerant(child_id);
+            let child_first = child.first_child();
             if !tolerant && let Some(issue) = self.main_axis_overflow(child_id) {
                 found.push(issue);
             }
             stack.push(WalkFrame {
                 tolerant,
-                next: child.first_child,
+                next: child_first,
             });
         }
         self.debug.walk_stack = stack;
@@ -147,7 +148,7 @@ impl Tree {
         let Ok(node) = self.node(id) else {
             return false;
         };
-        if node.is_scroll() || node.paint_flags.contains(super::node::PaintFlags::CLIP) {
+        if node.is_scroll() || node.paint_flags().contains(super::node::PaintFlags::CLIP) {
             return true;
         }
         node.is_text()
@@ -170,8 +171,8 @@ impl Tree {
             return None;
         };
         let (limit, used) = match axis {
-            DebugAxis::Horizontal => (parent.w, self.extent(id, true)),
-            DebugAxis::Vertical => (parent.h, self.extent(id, false)),
+            DebugAxis::Horizontal => (parent.w(), self.extent(id, true)),
+            DebugAxis::Vertical => (parent.h(), self.extent(id, false)),
         };
         let excess = used - limit;
         if excess <= EPSILON {
@@ -191,16 +192,16 @@ impl Tree {
     /// start in parent-relative coordinates.
     fn extent(&self, id: NodeId, horizontal: bool) -> f32 {
         let mut used = 0.0f32;
-        let mut child = self.node(id).ok().and_then(|n| n.first_child);
+        let mut child = self.node(id).ok().and_then(|n| n.first_child());
         while let Some(cid) = child {
             if let Ok(node) = self.node(cid) {
                 let edge = if horizontal {
-                    node.x + node.w
+                    node.x() + node.w()
                 } else {
-                    node.y + node.h
+                    node.y() + node.h()
                 };
                 used = used.max(edge.max(0.0));
-                child = node.next;
+                child = node.next();
             } else {
                 break;
             }
@@ -211,18 +212,18 @@ impl Tree {
     fn worst_child(&self, id: NodeId, axis: DebugAxis) -> NodeId {
         let mut worst = id;
         let mut worst_edge = f32::MIN;
-        let mut child = self.node(id).ok().and_then(|n| n.first_child);
+        let mut child = self.node(id).ok().and_then(|n| n.first_child());
         while let Some(cid) = child {
             if let Ok(node) = self.node(cid) {
                 let edge = match axis {
-                    DebugAxis::Horizontal => node.x + node.w,
-                    DebugAxis::Vertical => node.y + node.h,
+                    DebugAxis::Horizontal => node.x() + node.w(),
+                    DebugAxis::Vertical => node.y() + node.h(),
                 };
                 if edge > worst_edge {
                     worst_edge = edge;
                     worst = cid;
                 }
-                child = node.next;
+                child = node.next();
             } else {
                 break;
             }
@@ -292,7 +293,7 @@ impl Tree {
             if self.debug.debug_owned.contains(&node) {
                 return true;
             }
-            current = self.node(node).ok().and_then(|n| n.parent);
+            current = self.node(node).ok().and_then(|n| n.parent());
         }
         false
     }
@@ -325,12 +326,12 @@ impl Tree {
         self.debug_snapshot_limited(usize::MAX)
     }
 
-    pub(crate) fn debug_snapshot_limited(&self, remaining: usize) -> String {
+    #[doc(hidden)]
+    pub fn debug_snapshot_limited(&self, remaining: usize) -> String {
         self.write_snapshot(remaining, false)
     }
 
-    #[cfg(feature = "js")]
-    pub(crate) fn debug_inspector_snapshot(&self, remaining: usize) -> String {
+    pub fn debug_inspector_snapshot(&self, remaining: usize) -> String {
         self.write_snapshot(remaining, true)
     }
 
@@ -346,12 +347,7 @@ impl Tree {
         out
     }
 
-    #[cfg(feature = "js")]
-    pub(crate) fn set_test_id(
-        &mut self,
-        id: NodeId,
-        value: Option<String>,
-    ) -> Result<(), crate::Error> {
+    pub fn set_test_id(&mut self, id: NodeId, value: Option<String>) -> Result<(), crate::Error> {
         self.node(id)?;
         if let Some(value) = value {
             self.debug.test_ids.insert(id, value);
@@ -361,8 +357,7 @@ impl Tree {
         Ok(())
     }
 
-    #[cfg(feature = "js")]
-    pub(crate) fn debug_inspector_node(&self, id: NodeId) -> String {
+    pub fn debug_inspector_node(&self, id: NodeId) -> String {
         let mut out = String::new();
         let mut remaining = 1;
         self.write_snapshot_node(id, &mut out, &mut remaining, true);
@@ -404,7 +399,9 @@ impl Tree {
             push_escaped(out, test_id);
             out.push('"');
         }
-        if let Some(layout) = node.taffy.and_then(|taffy| self.taffy.layout(taffy).ok()) {
+        if node.has_layout()
+            && let Ok(layout) = self.layout_arena.layout(node.idx)
+        {
             out.push_str(",\"box_model\":{");
             for (index, (name, sides)) in [
                 ("margin", layout.margin),
@@ -430,9 +427,9 @@ impl Tree {
                 out.push(']');
             }
             out.push_str(",\"content\":[");
-            push_f32(out, node.content_w);
+            push_f32(out, node.content_w());
             out.push(',');
-            push_f32(out, node.content_h);
+            push_f32(out, node.content_h());
             out.push_str("]}");
         }
         if inspect_styles && let Ok(Some(style)) = self.inspect_style_debug(id) {
@@ -479,7 +476,7 @@ impl Tree {
             "false"
         });
         out.push_str(",\"children\":[");
-        let mut child = node.first_child;
+        let mut child = node.first_child();
         let mut first = true;
         while let Some(cid) = child {
             if *remaining == 0 {
@@ -492,13 +489,14 @@ impl Tree {
                 out.push(',');
             }
             first = false;
+            let next_child = child_node.next();
             if self.is_debug_owned(cid) {
                 // Skip the devtool layer itself but keep walking siblings.
                 out.push_str("null");
             } else {
                 self.write_snapshot_node(cid, out, remaining, inspect_styles);
             }
-            child = child_node.next;
+            child = next_child;
         }
         out.push_str("]}");
     }
@@ -569,12 +567,12 @@ impl Tree {
             }
             return true;
         }
-        let mut child = node.last_child;
+        let mut child = node.last_child();
         while let Some(cid) = child {
             if self.probe_walk(cid, x, y, chain) {
                 return true;
             }
-            child = self.node(cid).ok().and_then(|n| n.prev);
+            child = self.node(cid).ok().and_then(|n| n.prev());
         }
         true
     }

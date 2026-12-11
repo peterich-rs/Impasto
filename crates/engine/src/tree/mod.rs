@@ -14,15 +14,14 @@ mod gesture;
 pub use gesture::FocusOrientation;
 mod hit;
 mod layout;
-mod layout_store;
+mod layout_arena;
 pub mod list;
 mod node;
-mod node_ids;
-pub(crate) use node_ids::NodeIds;
-#[cfg(feature = "js")]
-pub(crate) mod ops;
+#[doc(hidden)]
+pub mod ops;
 pub(crate) mod picture_id;
-pub(crate) mod platform_view;
+#[doc(hidden)]
+pub mod platform_view;
 mod record;
 mod repaint;
 mod scroll;
@@ -34,7 +33,8 @@ mod style;
 mod style_presets;
 pub use self::style::{InsetMode, StateStyle, StyleDebug};
 mod text;
-pub(crate) mod topology;
+#[doc(hidden)]
+pub mod topology;
 
 pub use crate::geometry::{NodeId, Rect};
 pub use crate::style::PointerEvents;
@@ -64,7 +64,7 @@ pub use dev_error::{DevErrorCategory, DevErrorOverlay};
 #[cfg(test)]
 pub(crate) use hit::Affine;
 pub use layout::{LayoutCause, LayoutTrace, RootLayoutTrigger, TextProbeTrace};
-pub use layout_store::{LayoutSpec, MAX_MASONRY_COLUMNS};
+pub use layout_arena::{LayoutSpec, MAX_MASONRY_COLUMNS};
 pub use node::{
     Alignment, AxisSize, BoxEdge, Discarded, DragClaim, Edges, FocusDirection, Gesture, GridLine,
     Inset, Justify, PanelAlign, RowCrossAlign, ScrollChainMode, ScrollEdge, SubtreeSpace,
@@ -98,12 +98,114 @@ struct ActiveMotion {
     color_endpoints: Option<([f32; 4], [f32; 4])>,
 }
 
+/// Active motions plus a stale bit set on every mutating operation until the
+/// next compositor track rebuild.
+#[derive(Default)]
+struct MotionList {
+    items: Vec<ActiveMotion>,
+    tracks_stale: bool,
+}
+
+impl MotionList {
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn tracks_stale(&self) -> bool {
+        self.tracks_stale
+    }
+
+    fn mark_tracks_fresh(&mut self) {
+        self.tracks_stale = false;
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, ActiveMotion> {
+        self.items.iter()
+    }
+
+    fn iter_mut(&mut self) -> std::slice::IterMut<'_, ActiveMotion> {
+        if !self.items.is_empty() {
+            self.tracks_stale = true;
+        }
+        self.items.iter_mut()
+    }
+
+    fn get_mut(&mut self, index: usize) -> Option<&mut ActiveMotion> {
+        let item = self.items.get_mut(index)?;
+        self.tracks_stale = true;
+        Some(item)
+    }
+
+    fn push(&mut self, motion: ActiveMotion) {
+        self.tracks_stale = true;
+        self.items.push(motion);
+    }
+
+    fn remove(&mut self, index: usize) -> ActiveMotion {
+        self.tracks_stale = true;
+        self.items.remove(index)
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&ActiveMotion) -> bool) {
+        let before = self.items.len();
+        self.items.retain(&mut keep);
+        if self.items.len() != before {
+            self.tracks_stale = true;
+        }
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        if !self.items.is_empty() {
+            self.items.clear();
+            self.tracks_stale = true;
+        }
+    }
+
+    fn take_all(&mut self) -> Vec<ActiveMotion> {
+        if !self.items.is_empty() {
+            self.tracks_stale = true;
+        }
+        std::mem::take(&mut self.items)
+    }
+}
+
+impl<'a> IntoIterator for &'a MotionList {
+    type Item = &'a ActiveMotion;
+    type IntoIter = std::slice::Iter<'a, ActiveMotion>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut MotionList {
+    type Item = &'a mut ActiveMotion;
+    type IntoIter = std::slice::IterMut<'a, ActiveMotion>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+impl std::ops::Index<usize> for MotionList {
+    type Output = ActiveMotion;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.items[index]
+    }
+}
+
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use layout_store::LayoutStore;
-use node::Slot;
+use layout_arena::LayoutArena;
+use node::NodeArena;
 
 #[cfg(test)]
 use crate::geometry::MAX_GENERATION;
@@ -116,13 +218,12 @@ use crate::text::Shaper;
 /// host's Parley shaper. The trait is not `Send`: the typography
 /// context stays on the UI thread, and so does the tree.
 pub struct Tree {
-    slots: Vec<Slot>,
-    #[cfg(feature = "js")]
+    nodes: NodeArena,
     inline_objects: HashMap<NodeId, (crate::text::InlineAlign, Option<Arc<str>>)>,
-    #[cfg(feature = "js")]
-    pub(crate) drivers: list::DriverSet,
-    ids: std::rc::Rc<NodeIds>,
-    taffy: LayoutStore,
+    #[doc(hidden)]
+    pub drivers: list::DriverSet,
+    free_slots: Vec<NodeId>,
+    layout_arena: LayoutArena,
     shaper: Box<dyn Shaper>,
     /// [`Shaper::begin_frame`] stays open until [`Tree::record_layers`] closes it.
     pub(super) measure_open: bool,
@@ -138,7 +239,7 @@ pub struct Tree {
     /// Innermost focus scope. Empty means the whole tree.
     scopes: Vec<NodeId>,
     /// Scroll friction and property springs, sampled by [`Tree::tick_motions`].
-    motions: Vec<ActiveMotion>,
+    motions: MotionList,
     next_motion_id: u64,
     next_scroll_rule: u32,
     back_progress: f32,
@@ -332,11 +433,11 @@ mod slot_tests {
         tree.layout()?;
         tree.remove(parent, child)?;
         let node = tree.node(child)?;
-        assert!(node.taffy.is_some());
+        assert!(node.has_layout());
         assert!(node.text().and_then(|text| text.metrics.as_ref()).is_some());
         assert!(tree.detach(parent, child)?.is_empty());
         assert!(tree.pending_discard.is_empty());
-        assert!(tree.node(child)?.taffy.is_some());
+        assert!(tree.node(child)?.has_layout());
         let retired = tree.discard(child)?;
         assert!(retired.ids.contains(&child));
         assert!(matches!(tree.node(child), Err(Error::UnknownNode)));
@@ -348,7 +449,7 @@ mod slot_tests {
         let mut tree = Tree::new(MonoShaper::default());
         let text = tree.text("Hi", 16.0, [0, 0, 0, 255])?;
         let index = text.index;
-        tree.slots[index as usize].generation = MAX_GENERATION;
+        tree.nodes.topo[index as usize].generation = MAX_GENERATION;
         tree.retire(index);
         let next = tree.text("Yo", 16.0, [0, 0, 0, 255])?;
         assert_ne!(next.index, index);
@@ -364,9 +465,9 @@ mod slot_tests {
         tree.layout()?;
         tree.detach(parent, child)?;
         tree.release_taffy(child)?;
-        assert!(tree.node(child)?.taffy.is_none());
+        assert!(!tree.node(child)?.has_layout());
         tree.add_child(parent, child)?;
-        assert!(tree.node(child)?.taffy.is_some());
+        assert!(tree.node(child)?.has_layout());
         tree.layout()?;
         assert!(tree.rect(child)?.w > 0.0);
         Ok(())
@@ -414,39 +515,39 @@ mod canvas_tests {
         tree.layout()?;
         let passes = tree.layout_passes();
         tree.node_mut(parent)?
-            .paint_flags
+            .paint_flags_mut()
             .remove(PaintFlags::REPAINT_DIRTY);
         tree.node_mut(row)?
-            .paint_flags
+            .paint_flags_mut()
             .remove(PaintFlags::REPAINT_DIRTY);
 
         tree.set_canvas(row, Some(crate::scene::CanvasList::empty()))?;
         assert!(
             tree.node(row)?
-                .paint_flags
+                .paint_flags()
                 .contains(PaintFlags::PICTURE_FROM_CANVAS)
         );
         assert!(
             !tree
                 .node(row)?
-                .paint_flags
+                .paint_flags()
                 .contains(PaintFlags::PICTURE_OWNER)
         );
         assert!(tree.is_picture_owner(row));
         assert!(
             tree.node(row)?
-                .paint_flags
+                .paint_flags()
                 .contains(PaintFlags::REPAINT_DIRTY)
         );
         assert!(
             tree.node(parent)?
-                .paint_flags
+                .paint_flags()
                 .contains(PaintFlags::REPAINT_DIRTY)
         );
         assert!(
             !tree
                 .node(row)?
-                .layout_flags
+                .layout_flags()
                 .contains(LayoutFlags::LAYOUT_DIRTY)
         );
         assert!(!tree.needs_layout());
@@ -464,23 +565,23 @@ mod canvas_tests {
         // again: this node was already a picture owner.
         tree.set_picture_owner(row, true)?;
         tree.node_mut(parent)?
-            .paint_flags
+            .paint_flags_mut()
             .remove(PaintFlags::REPAINT_DIRTY);
         tree.set_canvas(row, Some(crate::scene::CanvasList::empty()))?;
         assert!(
             tree.node(row)?
-                .paint_flags
+                .paint_flags()
                 .contains(PaintFlags::PICTURE_OWNER)
         );
         assert!(
             tree.node(row)?
-                .paint_flags
+                .paint_flags()
                 .contains(PaintFlags::PICTURE_FROM_CANVAS)
         );
         assert!(
             !tree
                 .node(parent)?
-                .paint_flags
+                .paint_flags()
                 .contains(PaintFlags::REPAINT_DIRTY)
         );
         assert!(!tree.needs_layout());
@@ -489,12 +590,12 @@ mod canvas_tests {
         assert!(
             !tree
                 .node(row)?
-                .paint_flags
+                .paint_flags()
                 .contains(PaintFlags::PICTURE_OWNER)
         );
         assert!(
             tree.node(row)?
-                .paint_flags
+                .paint_flags()
                 .contains(PaintFlags::PICTURE_FROM_CANVAS)
         );
         assert!(tree.node(row)?.canvas().is_some());
@@ -504,13 +605,13 @@ mod canvas_tests {
         tree.set_canvas(row, None)?;
         assert!(
             tree.node(row)?
-                .paint_flags
+                .paint_flags()
                 .contains(PaintFlags::PICTURE_OWNER)
         );
         assert!(
             !tree
                 .node(row)?
-                .paint_flags
+                .paint_flags()
                 .contains(PaintFlags::PICTURE_FROM_CANVAS)
         );
         assert!(tree.node(row)?.canvas().is_none());
@@ -584,11 +685,11 @@ mod canvas_tests {
         tree.set_canvas(host, Some(crate::scene::CanvasList::empty()))?;
         assert!(!tree.needs_layout());
 
-        let stored_x = tree.node(host)?.x + tree.node(host)?.content_x;
-        let stored_y = tree.node(host)?.y + tree.node(host)?.content_y;
-        let content_w = tree.node(host)?.content_w;
-        let content_h = tree.node(host)?.content_h;
-        assert!(tree.node(host)?.content_x > 0.0 && tree.node(host)?.content_y > 0.0);
+        let stored_x = tree.node(host)?.x() + tree.node(host)?.content_x();
+        let stored_y = tree.node(host)?.y() + tree.node(host)?.content_y();
+        let content_w = tree.node(host)?.content_w();
+        let content_h = tree.node(host)?.content_h();
+        assert!(tree.node(host)?.content_x() > 0.0 && tree.node(host)?.content_y() > 0.0);
         assert!(content_w > 0.0 && content_h > 0.0);
 
         let list = tree.record()?;
@@ -630,8 +731,8 @@ mod canvas_tests {
         let mut empty = Tree::new(MonoShaper::default());
         let blank = empty.column(0.0)?;
         empty.layout()?;
-        assert_eq!(empty.node(blank)?.content_w, 0.0);
-        assert_eq!(empty.node(blank)?.content_h, 0.0);
+        assert_eq!(empty.node(blank)?.content_w(), 0.0);
+        assert_eq!(empty.node(blank)?.content_h(), 0.0);
         empty.set_canvas(blank, Some(crate::scene::CanvasList::empty()))?;
         let hidden = empty.record()?;
         assert!(
@@ -692,8 +793,8 @@ mod canvas_tests {
         tree.set_scroll_offset(scroll, 30.0, 40.0)?;
 
         let (bx, by) = tree.layout_point(node)?;
-        let content_x = tree.node(node)?.content_x;
-        let content_y = tree.node(node)?.content_y;
+        let content_x = tree.node(node)?.content_x();
+        let content_y = tree.node(node)?.content_y();
         let (scroll_x, scroll_y) = tree.node(scroll)?.scroll_paint();
         assert!(content_x > 0.0 && content_y > 0.0);
         assert_ne!((scroll_x, scroll_y), (0.0, 0.0));
@@ -718,7 +819,7 @@ mod canvas_tests {
 
         tree.set_transform(node, 12.0, 18.0, 0.0, 1.0)?;
         tree.node_mut(node)?
-            .layout_flags
+            .layout_flags_mut()
             .insert(LayoutFlags::HIDDEN);
         assert!(tree.canvas_local(node, scene_x, scene_y).is_none());
         assert!(
@@ -791,8 +892,9 @@ mod canvas_tests {
     fn canvas_surface_uses_the_content_box_and_inherited_direction() -> Result<(), Error> {
         let mut tree = Tree::new(MonoShaper::default());
         let parent = tree.sized(100.0, 80.0)?;
-        std::rc::Rc::make_mut(&mut tree.node_mut(parent)?.style).direction =
-            taffy::style::Direction::Rtl;
+        let mut style = tree.node(parent)?.style().as_ref().clone();
+        style.direction = taffy::style::Direction::Rtl;
+        tree.write_shared_style(parent, std::rc::Rc::new(style))?;
         let child = tree.sized(40.0, 30.0)?;
         tree.set_padding(child, 4.0)?;
         tree.add_child(parent, child)?;
@@ -802,21 +904,23 @@ mod canvas_tests {
         };
         assert!(!surface.hidden);
         assert!(surface.rtl);
-        assert_eq!(surface.width, tree.node(child)?.content_w);
-        assert_eq!(surface.height, tree.node(child)?.content_h);
+        assert_eq!(surface.width, tree.node(child)?.content_w());
+        assert_eq!(surface.height, tree.node(child)?.content_h());
         assert!(surface.width < 40.0 && surface.height < 30.0);
 
-        std::rc::Rc::make_mut(&mut tree.node_mut(parent)?.style).direction =
-            taffy::style::Direction::Ltr;
+        let mut ltr_style = tree.node(parent)?.style().as_ref().clone();
+        ltr_style.direction = taffy::style::Direction::Ltr;
+        tree.write_shared_style(parent, std::rc::Rc::new(ltr_style))?;
         let Some(ltr) = tree.canvas_surface(child) else {
             panic!("missing ltr surface");
         };
         assert!(!ltr.rtl);
-        std::rc::Rc::make_mut(&mut tree.node_mut(parent)?.style).direction =
-            taffy::style::Direction::Rtl;
+        let mut rtl_style = tree.node(parent)?.style().as_ref().clone();
+        rtl_style.direction = taffy::style::Direction::Rtl;
+        tree.write_shared_style(parent, std::rc::Rc::new(rtl_style))?;
 
         tree.node_mut(parent)?
-            .layout_flags
+            .layout_flags_mut()
             .insert(LayoutFlags::HIDDEN);
         let Some(hidden) = tree.canvas_surface(child) else {
             panic!("missing hidden surface");
@@ -844,6 +948,126 @@ mod canvas_tests {
         let empty = tree.canvas_text_metrics("", &crate::canvas::CanvasFont::default(), false)?;
         assert_eq!(empty.width, 0.0);
         assert!((empty.font_bounding_box_ascent - 8.0).abs() < 0.01);
+        Ok(())
+    }
+
+    #[test]
+    fn plain_node_retains_backdrop_material_and_color_filter() -> Result<(), Error> {
+        let mut tree = Tree::new(MonoShaper::default());
+
+        let material_node = tree.sized(40.0, 40.0)?;
+        let material = Arc::new(crate::scene::BackdropMaterial {
+            sigma: 12.0,
+            saturation: 1.0,
+            brightness: 1.0,
+            tint: [0.0, 0.0, 0.0, 0.0],
+            taper: 0.0,
+        });
+        tree.set_backdrop_material(material_node, Some(Arc::clone(&material)))?;
+        assert_eq!(
+            tree.node(material_node)?.backdrop_material(),
+            Some(&material)
+        );
+        assert!(tree.node(material_node)?.paint_props().is_some());
+        tree.set_backdrop_material(material_node, None)?;
+        assert!(tree.node(material_node)?.backdrop_material().is_none());
+        assert!(tree.node(material_node)?.paint_props().is_none());
+
+        let filter_node = tree.sized(40.0, 40.0)?;
+        let matrix = Arc::new([
+            [1.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.5, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0, 0.0],
+        ]);
+        tree.set_color_filter(filter_node, Some(Arc::clone(&matrix)))?;
+        assert_eq!(tree.node(filter_node)?.color_filter(), Some(&matrix));
+        assert!(tree.node(filter_node)?.paint_props().is_some());
+        tree.set_color_filter(filter_node, None)?;
+        assert!(tree.node(filter_node)?.color_filter().is_none());
+        assert!(tree.node(filter_node)?.paint_props().is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "baseline P1.4a memory measurement across 10k laid-out UI nodes"]
+    fn bench_memory_10k_nodes() -> Result<(), Error> {
+        let mut tree = Tree::new(MonoShaper::default());
+        let root = tree.view()?;
+        tree.set_viewport(0.0, 0.0, 390.0, 844.0)?;
+
+        let mut total_nodes = 1usize;
+        for row_idx in 0..500 {
+            let row = tree.view()?;
+            tree.set_class_str(row, "flex-row items-center gap-2 p-2")?;
+            tree.add_child(root, row)?;
+            total_nodes += 1;
+
+            let wrap1 = tree.view()?;
+            let wrap2 = tree.view()?;
+            tree.add_child(row, wrap1)?;
+            tree.add_child(wrap1, wrap2)?;
+            total_nodes += 2;
+
+            for i in 0..17 {
+                if total_nodes >= 10_000 {
+                    break;
+                }
+                if i % 3 == 0 {
+                    let txt = tree.text(format!("Item {row_idx}.{i}"), 14.0, [20, 20, 20, 255])?;
+                    tree.set_class_str(txt, "text-sm")?;
+                    tree.add_child(wrap2, txt)?;
+                } else if i % 3 == 1 {
+                    let cell = tree.view()?;
+                    tree.set_class_str(cell, "w-4 h-4 bg-white")?;
+                    tree.add_child(wrap2, cell)?;
+                } else {
+                    let plain = tree.view()?;
+                    tree.add_child(wrap2, plain)?;
+                }
+                total_nodes += 1;
+            }
+            if total_nodes >= 10_000 {
+                break;
+            }
+        }
+        tree.flush_styles()?;
+        tree.layout()?;
+
+        let (dense_bytes, cold_map_bytes, content_heap, topo_sz, geom_sz, content_sz) =
+            tree.nodes.memory_stats();
+        let (taffy_live, live_caches, taffy_node_sz, cache_sz, taffy_vec_bytes, taffy_extra_bytes) =
+            tree.layout_arena.memory_stats();
+        let taffy_cache_total = live_caches * cache_sz;
+        let (style_occupied, style_node_sz, style_bytes) = tree.style_nodes.memory_stats();
+
+        let total_bytes = dense_bytes
+            + cold_map_bytes
+            + content_heap
+            + taffy_vec_bytes
+            + taffy_extra_bytes
+            + style_bytes;
+        #[expect(clippy::cast_precision_loss, reason = "benchmark byte summary")]
+        let bytes_per_node = total_bytes as f64 / total_nodes as f64;
+        #[expect(clippy::cast_precision_loss, reason = "benchmark percentage summary")]
+        let cache_pct = (taffy_cache_total as f64 / total_bytes as f64) * 100.0;
+        #[expect(clippy::cast_precision_loss, reason = "benchmark MiB summary")]
+        let total_mib = total_bytes as f64 / (1024.0 * 1024.0);
+
+        println!("=== P1.4 10k-Node SoA Memory ===");
+        println!(
+            "nodes={total_nodes}, live_taffy={taffy_live}, live_caches={live_caches}, style_nodes={style_occupied}"
+        );
+        println!(
+            "sizeof(TopoSlot)={topo_sz}, sizeof(GeomSlot)={geom_sz}, sizeof(Content)={content_sz}, sizeof(LayoutNodeState)={taffy_node_sz}, sizeof(taffy::Cache)={cache_sz}, sizeof(NodeStyle)={style_node_sz}, sizeof(taffy::Style)={}",
+            size_of::<taffy::Style>(),
+        );
+        println!(
+            "soa_dense={dense_bytes} B, cold_maps={cold_map_bytes} B, taffy_vec={taffy_vec_bytes} B, taffy_extra={taffy_extra_bytes} B, styles={style_bytes} B, content_heap={content_heap} B"
+        );
+        println!(
+            "TOTAL={total_bytes} B ({total_mib:.2} MiB), {bytes_per_node:.1} B/node, taffy::Cache={taffy_cache_total} B ({cache_pct:.1}%)"
+        );
         Ok(())
     }
 }

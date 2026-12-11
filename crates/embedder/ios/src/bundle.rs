@@ -54,25 +54,25 @@ pub(crate) fn prepare(
             let host = host.restrict(&enabled);
             match program {
                 Program::Source(bytes) => {
-                    engine::js::open_program(&bytes, "app.js", open.shaper, open.log, host)
+                    runtime_js::open_program(&bytes, "app.js", open.shaper, open.log, host)
                 }
                 Program::Bytecode(bytes) => {
                     // SAFETY: load_program accepts bytecode only from the installed
                     // app bundle, where the packaging tool stores its compiler output.
-                    unsafe {
-                        engine::js::open_trusted_bytecode(
-                            &bytes,
-                            "app.js",
-                            open.shaper,
-                            open.log,
-                            host,
-                        )
-                    }
+                    let trusted =
+                        unsafe { javascript::runtime::TrustedBytecode::from_bytes(&bytes) };
+                    runtime_js::open_trusted_bytecode(
+                        trusted,
+                        "app.js",
+                        open.shaper,
+                        open.log,
+                        host,
+                    )
                 }
             }
             .map_err(|error| match error {
-                engine::js::Error::Runtime => SessionError::Runtime,
-                engine::js::Error::Script(text) => SessionError::Script(text),
+                runtime_js::Error::Runtime => SessionError::Runtime,
+                runtime_js::Error::Script(text) => SessionError::Script(text),
             })
         });
         // SAFETY: The factory keeps the shaper, VM and log callback in the JS session.

@@ -129,7 +129,7 @@ fn create_pipeline(
         ],
         immediate_size: 0,
     });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("impasto runtime effect"),
         layout: Some(&layout),
         vertex: wgpu::VertexState {
@@ -157,7 +157,9 @@ fn create_pipeline(
         multisample: Default::default(),
         multiview_mask: None,
         cache: gpu.pipeline_cache(),
-    })
+    });
+    gpu.pipelines_updated();
+    pipeline
 }
 
 #[cfg(test)]

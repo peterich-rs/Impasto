@@ -9,7 +9,7 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-UI_CRATES = {"engine", "raster", "embedder"}
+UI_CRATES = {"engine", "raster", "embedder", "runtime-js", "runtime_js"}
 RASTER_PREFIXES = ("wgpu", "naga", "parley", "fontique", "swash", "lyon", "etagere")
 UI_IMPORT = re.compile(
     r"\b(?:(?:crate|super)::(?:ui|js|session)|embedder_\w+|" + "|".join(sorted(UI_CRATES)) + r")::"
@@ -447,6 +447,26 @@ def main():
         raise SystemExit(f"standalone style reaches VM, renderer or host crates: {sorted(forbidden)}")
 
     engine_deps = dependencies("engine")
+    if forbidden := {name for name in engine_deps if name in {"reactive", "runtime-js"}}:
+        raise SystemExit(f"engine reaches JavaScript runtime/adapter crates: {sorted(forbidden)}")
+    engine_manifest = tomllib.loads((ROOT / "crates/engine/Cargo.toml").read_text())
+    engine_js_dep = engine_manifest.get("dependencies", {}).get("javascript", {})
+    if isinstance(engine_js_dep, dict) and "runtime" in engine_js_dep.get("features", []):
+        raise SystemExit("engine must not enable the 'runtime' feature on javascript")
+
+    runtime_js_manifest = tomllib.loads((ROOT / "crates/runtime-js/Cargo.toml").read_text())
+    direct_runtime_js_deps = set()
+    for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+        direct_runtime_js_deps.update(runtime_js_manifest.get(section, {}).keys())
+    if forbidden := {
+        name for name in direct_runtime_js_deps if name.startswith(("rquickjs", "quickjs-jit"))
+    }:
+        raise SystemExit(f"runtime-js directly depends on raw QuickJS bindings: {sorted(forbidden)}")
+
+    for forbid_target in ("crates/engine/src/lib.rs", "crates/runtime-js/src/lib.rs"):
+        if "#![forbid(unsafe_code)]" not in (ROOT / forbid_target).read_text():
+            raise SystemExit(f"{forbid_target} must declare #![forbid(unsafe_code)]")
+
     raster_deps = dependencies("raster")
     check_raster_architecture(raster_deps, ROOT)
     for package, package_deps in (("engine", engine_deps), ("raster", raster_deps)):

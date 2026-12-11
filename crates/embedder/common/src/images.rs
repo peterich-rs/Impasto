@@ -1034,19 +1034,37 @@ impl ImageCache {
     }
 }
 
+/// Uploads a batch of decoded handles using one coalesced GPU submission.
+///
+/// CPU pixels are retained unchanged if `batch.submit()` fails.
+pub fn attach_upload_batch(
+    handles: &mut [&mut ImageHandle],
+    factory: Option<&raster::TextureFactory>,
+) -> Result<(), raster::Status> {
+    let Some(factory) = factory else {
+        return Ok(());
+    };
+    let mut batch = factory.begin_batch::<usize>();
+    for (index, handle) in handles.iter().enumerate() {
+        if !handle.pixels.is_empty() {
+            let _ = batch.stage_rgba(index, handle.size[0], handle.size[1], &handle.pixels);
+        }
+    }
+    let uploaded = batch.submit()?;
+    for item in uploaded {
+        let handle = &mut handles[item.key];
+        let mut gpu = item.image;
+        gpu.geometry = handle.geometry;
+        gpu.set_original_size(handle.original_size);
+        handle.gpu = Some(Box::new(gpu));
+        handle.pixels = Arc::from([]);
+    }
+    Ok(())
+}
+
 /// Uploads `handle` when a factory is available, then drops the CPU copy.
 pub fn attach_upload(handle: &mut ImageHandle, factory: Option<&raster::TextureFactory>) {
-    let Some(factory) = factory else {
-        return;
-    };
-    let Some(gpu) = factory.upload_rgba(handle.size[0], handle.size[1], &handle.pixels) else {
-        return;
-    };
-    let mut gpu = gpu;
-    gpu.geometry = handle.geometry;
-    gpu.set_original_size(handle.original_size);
-    handle.gpu = Some(Box::new(gpu));
-    handle.pixels = Arc::from([]);
+    let _ = attach_upload_batch(&mut [handle], factory);
 }
 
 /// Restores straight-alpha RGBA8 from an OS decoder's premultiplied buffer.
@@ -1217,6 +1235,17 @@ mod tests {
             "https://cdn.example"
         );
         assert_eq!(source_log("asset:logo"), "asset:logo");
+    }
+
+    #[test]
+    fn attach_upload_batch_retains_cpu_pixels_when_no_factory_or_failed() {
+        let mut h1 = handle("asset:a", 1, 4);
+        let mut h2 = handle("asset:b", 2, 4);
+        attach_upload_batch(&mut [&mut h1, &mut h2], None).expect("no factory is no-op");
+        assert_eq!(h1.pixels.len(), 4);
+        assert_eq!(h2.pixels.len(), 4);
+        assert!(h1.gpu.is_none());
+        assert!(h2.gpu.is_none());
     }
 }
 

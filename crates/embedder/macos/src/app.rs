@@ -593,15 +593,14 @@ pub fn run(
             // launch is `app.bin` written by `impasto build` with this
             // toolchain's `compile`. It is not network input. The envelope
             // does not prove the payload is valid bytecode.
-            unsafe {
-                engine::js::open_trusted_bytecode(&source, &name, open.shaper, open.log, host)
-            }
+            let trusted = unsafe { javascript::runtime::TrustedBytecode::from_bytes(&source) };
+            runtime_js::open_trusted_bytecode(trusted, &name, open.shaper, open.log, host)
         } else {
-            engine::js::open_program(&source, &name, open.shaper, open.log, host)
+            runtime_js::open_program(&source, &name, open.shaper, open.log, host)
         }
         .map_err(|error| match error {
-            engine::js::Error::Runtime => SessionError::Runtime,
-            engine::js::Error::Script(text) => SessionError::Script(text),
+            runtime_js::Error::Runtime => SessionError::Runtime,
+            runtime_js::Error::Script(text) => SessionError::Script(text),
         })
     });
     // SAFETY: The factory keeps the shaper, VM and log callback in the JS session.

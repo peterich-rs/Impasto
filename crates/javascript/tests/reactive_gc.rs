@@ -1087,19 +1087,19 @@ fn bound_methods_of_a_collected_signal_ignore_reused_slots() {
 
 #[test]
 fn host_slot_checks_the_pointee_type_and_clears() {
+    use javascript::runtime::kernel;
+    use std::rc::Rc;
     let runtime = boot(RuntimeLimits::default());
-    let mut state = 17_u32;
-    let pointer = std::ptr::from_mut(&mut state);
+    let state = Rc::new(17_u32);
     runtime
         .extension()
         .with(|ctx| -> rquickjs::Result<()> {
-            assert!(r::host_slot::<u32>(&ctx).is_null());
-            // SAFETY: state lives until after this context clears the slot.
-            unsafe { r::set_host_slot(&ctx, pointer)? };
-            assert_eq!(r::host_slot::<u32>(&ctx), pointer);
-            assert!(r::host_slot::<i32>(&ctx).is_null());
-            r::clear_host_slot(&ctx)?;
-            assert!(r::host_slot::<u32>(&ctx).is_null());
+            assert!(kernel::try_host::<u32>(&ctx).is_none());
+            kernel::install_host(&ctx, &state)?;
+            assert_eq!(kernel::host::<u32>(&ctx)?.as_ref(), &17);
+            assert!(kernel::try_host::<i32>(&ctx).is_none());
+            kernel::clear_host(&ctx)?;
+            assert!(kernel::try_host::<u32>(&ctx).is_none());
             Ok(())
         })
         .expect("typed host slot");

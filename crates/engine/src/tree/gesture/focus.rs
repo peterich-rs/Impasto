@@ -83,7 +83,7 @@ impl Tree {
                     break;
                 }
                 self.set_state_bit(node, NodeState::FOCUS_WITHIN, false);
-                current = self.get(node).and_then(|n| n.parent);
+                current = self.get(node).and_then(|n| n.parent());
             }
             self.mark_semantics_text(old);
             gestures.push(Gesture::Blur(old));
@@ -101,12 +101,12 @@ impl Tree {
             while let Some(node) = current {
                 if self
                     .get(node)
-                    .is_some_and(|n| n.state.contains(NodeState::FOCUS_WITHIN))
+                    .is_some_and(|n| n.state().contains(NodeState::FOCUS_WITHIN))
                 {
                     break;
                 }
                 self.set_state_bit(node, NodeState::FOCUS_WITHIN, true);
-                current = self.get(node).and_then(|n| n.parent);
+                current = self.get(node).and_then(|n| n.parent());
             }
             self.mark_semantics_text(id);
             gestures.push(Gesture::Focus(id));
@@ -174,7 +174,7 @@ impl Tree {
         if self.focus_groups.is_empty() {
             return None;
         }
-        let mut parent = self.get(id)?.parent;
+        let mut parent = self.get(id)?.parent();
         while let Some(id) = parent {
             if !self.inside_scope(id) {
                 return None;
@@ -182,7 +182,7 @@ impl Tree {
             if self.focus_groups.contains_key(&id) {
                 return Some(id);
             }
-            parent = self.get(id)?.parent;
+            parent = self.get(id)?.parent();
         }
         None
     }
@@ -313,27 +313,27 @@ impl Tree {
         let Some(node) = self.get(id) else {
             return;
         };
-        if node.layout_flags.intersects(
+        if node.layout_flags().intersects(
             super::super::node::LayoutFlags::HIDDEN
                 | super::super::node::LayoutFlags::INLINE_HIDDEN
                 | super::super::node::LayoutFlags::LIST_SPARE,
         ) || node
-            .paint_flags
+            .paint_flags()
             .contains(super::super::node::PaintFlags::CULL_PAINT)
         {
             return;
         }
-        if !node.state.contains(NodeState::DISABLED)
+        if !node.state().contains(NodeState::DISABLED)
             && node.is_focusable()
-            && node.w > 0.0
-            && node.h > 0.0
+            && node.w() > 0.0
+            && node.h() > 0.0
         {
             out.push(id);
         }
         if node
-            .paint_flags
+            .paint_flags()
             .contains(super::super::node::PaintFlags::CLIP)
-            && (node.w == 0.0 || node.h == 0.0)
+            && (node.w() == 0.0 || node.h() == 0.0)
         {
             return;
         }

@@ -169,23 +169,37 @@ impl Rasterizer {
             })
         }
         .ok_or(Status::PresentFailed)?;
-        let (atlas, flush, (submit_done, submit_elapsed)) = gpu.hot_validation(|| {
-            let stage = Instant::now();
-            let (atlas, prelude) = device.compositor.flush(gpu)?;
-            let flush = stage.elapsed();
-            let stage = Instant::now();
-            let index = gpu.submit(
-                batch
-                    .producers
-                    .into_iter()
-                    .chain(prelude)
-                    .chain(batch.commands)
-                    .chain([tail.finish()]),
-            );
-            device.compositor.submitted(gpu, index);
-            let done = Instant::now();
-            Ok((atlas, flush, (done, done.duration_since(stage))))
-        })?;
+        let (atlas, flush, (submit_done, submit_elapsed), pending_data) =
+            gpu.hot_validation(|| {
+                let stage = Instant::now();
+                let (atlas, prelude) = device.compositor.flush(gpu)?;
+                let flush = stage.elapsed();
+                let pending = device.textures.take_pending(device.generation);
+                let (pending_cmd, pending_data) = match pending {
+                    Some(pending) => (Some(pending.command), Some(pending.data)),
+                    None => (None, None),
+                };
+                let stage = Instant::now();
+                let index = gpu.submit(
+                    pending_cmd
+                        .into_iter()
+                        .chain(batch.producers)
+                        .chain(prelude)
+                        .chain(batch.commands)
+                        .chain([tail.finish()]),
+                );
+                device.compositor.submitted(gpu, index);
+                let done = Instant::now();
+                Ok((
+                    atlas,
+                    flush,
+                    (done, done.duration_since(stage)),
+                    pending_data,
+                ))
+            })?;
+        if let Some(data) = pending_data {
+            device.textures.publish_pending_data(data);
+        }
         if let (Some(profiler), Some(capture)) = (&mut device.profiler, batch.capture) {
             self.gpu_sample = profiler.submitted(gpu, capture);
         }

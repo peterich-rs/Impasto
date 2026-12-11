@@ -218,7 +218,7 @@ impl Tree {
 
     fn recording_owner(&self, mut node: NodeId) -> Option<NodeId> {
         loop {
-            let parent = self.get(node)?.parent;
+            let parent = self.get(node)?.parent();
             if parent.is_none() || self.renders_layer_node(node) || self.is_picture_owner(node) {
                 return Some(node);
             }
@@ -377,12 +377,12 @@ impl Tree {
     }
 
     /// True while diagnostic marks need a new opacity or removal frame.
-    #[cfg(feature = "js")]
-    pub(crate) fn overlay_animating(&self) -> bool {
+    pub fn overlay_animating(&self) -> bool {
         !self.debug.overlay.rainbow.is_empty()
     }
 
-    pub(crate) fn overlay_visible(&self) -> bool {
+    #[doc(hidden)]
+    pub fn overlay_visible(&self) -> bool {
         #[cfg(debug_assertions)]
         if self.debug.dev_error.is_some() {
             return true;
@@ -390,8 +390,7 @@ impl Tree {
         self.debug.overlay.config.highlight.is_some() || self.debug.overlay.config.repaint_rainbow
     }
 
-    #[cfg(feature = "js")]
-    pub(crate) fn advance_overlay(&mut self) {
+    pub fn advance_overlay(&mut self) {
         if self.overlay_animating() {
             self.paint_layer_value();
         }

@@ -626,7 +626,7 @@ impl Frame<'_> {
     }
 }
 
-fn bucket_side(side: u32) -> u32 {
+pub(super) fn bucket_side(side: u32) -> u32 {
     [64, 96, 128, 192, 256, 384, 512]
         .into_iter()
         .find(|&bucket| side <= bucket)

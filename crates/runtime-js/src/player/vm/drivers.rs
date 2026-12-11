@@ -1,0 +1,316 @@
+//! Native scroll controllers and their attachment to live nodes.
+
+use super::dom::node;
+use super::js::{self, FromJs};
+use super::kernel::{ClassBuilder, ClassToken, InstanceHandle};
+use super::*;
+use engine::tree::NodeId;
+use engine::tree::ops::{Op, Reply, SyncOp};
+
+pub(super) struct ScrollControllerData {
+    node: Cell<Option<NodeId>>,
+    binding: Cell<Option<NodeId>>,
+}
+
+fn bound_node(
+    ctx: &Ctx<'_>,
+    instance: &InstanceHandle<ScrollControllerData>,
+) -> js::Result<Option<NodeId>> {
+    instance.borrow(ctx, |state, _| Ok(state.node.get()))
+}
+
+pub(super) fn install(_host: &Host, ctx: &Ctx<'_>) -> js::Result<()> {
+    ClassBuilder::<ScrollControllerData>::new("ScrollController")
+        .method("node", |ctx, instance, _| {
+            let host = host_from_ctx(ctx)?;
+            host.with_current(ctx, || {
+                let bound = bound_node(ctx, &instance)?;
+                match bound {
+                    Some(id) => node::lookup(&host, ctx, id),
+                    None => Ok(Value::new_null(ctx.clone())),
+                }
+            })
+        })
+        .method("offset", |ctx, instance, _| {
+            scroll_metric(ctx, &instance, false)
+        })
+        .method("overscroll", |ctx, instance, _| {
+            scroll_metric(ctx, &instance, true)
+        })
+        .method("scrollTo", |ctx, instance, args| {
+            let host = host_from_ctx(ctx)?;
+            host.with_current(ctx, || {
+                canvas::side_effect(ctx)?;
+                let bound = bound_node(ctx, &instance)?;
+                let x = args.first().filter(|v| v.is_number()).ok_or_else(|| {
+                    type_error(ctx, "invalid ScrollController.scrollTo arguments")
+                })?;
+                let y = args.get(1).filter(|v| v.is_number()).ok_or_else(|| {
+                    type_error(ctx, "invalid ScrollController.scrollTo arguments")
+                })?;
+                let animate = match args.get(2) {
+                    None => false,
+                    Some(v) if v.is_null() || v.is_undefined() => false,
+                    Some(v) => v.as_bool().ok_or_else(|| {
+                        type_error(ctx, "invalid ScrollController.scrollTo arguments")
+                    })?,
+                };
+                let x = engine::cast::f32_from_f64(kernel::to_number(ctx, x)?);
+                let y = engine::cast::f32_from_f64(kernel::to_number(ctx, y)?);
+                if let Some(node) = bound {
+                    host.execute_sync(SyncOp::ScrollTo {
+                        id: node,
+                        target: [x, y],
+                        stiffness: Some(if animate { 250.0 } else { 0.0 }),
+                        damping: Some(if animate { 30.0 } else { 0.0 }),
+                    })
+                    .map_err(|error| type_error(ctx, &error.to_string()))?;
+                    host.wants_frame.set(true);
+                }
+                Ok(Value::new_undefined(ctx.clone()))
+            })
+        })
+        .method("onThreshold", |ctx, instance, args| {
+            let host = host_from_ctx(ctx)?;
+            host.with_current(ctx, || {
+                canvas::side_effect(ctx)?;
+                let bound = bound_node(ctx, &instance)?;
+                let options = args
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+                let callback = args
+                    .get(1)
+                    .cloned()
+                    .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+                let options = Object::from_js(ctx, options)?;
+                let callback = Function::from_value(callback)?;
+                let dispose = on_threshold(&host, ctx, bound, options, callback)?;
+                Ok(dispose.into_value())
+            })
+        })
+        .method("stopScroll", |ctx, instance, _| {
+            let host = host_from_ctx(ctx)?;
+            host.with_current(ctx, || {
+                canvas::side_effect(ctx)?;
+                if let Some(node) = bound_node(ctx, &instance)? {
+                    host.enqueue(Op::StopScroll(node));
+                    host.wants_frame.set(true);
+                }
+                Ok(Value::new_undefined(ctx.clone()))
+            })
+        })
+        .build(ctx)?;
+    Ok(())
+}
+
+fn scroll_metric<'js>(
+    ctx: &Ctx<'js>,
+    instance: &InstanceHandle<ScrollControllerData>,
+    read_overscroll: bool,
+) -> js::Result<Value<'js>> {
+    let host = host_from_ctx(ctx)?;
+    host.with_current(ctx, || {
+        let bound = bound_node(ctx, instance)?;
+        host.commit_pending()
+            .map_err(|e| type_error(ctx, &e.to_string()))?;
+        let (x, y) = bound
+            .and_then(|node| {
+                let tree = host.inner().tree.borrow();
+                if read_overscroll {
+                    tree.overscroll(node).ok()
+                } else {
+                    tree.scroll_offset(node).ok()
+                }
+            })
+            .unwrap_or_default();
+        let output = Object::new(ctx.clone())?;
+        output.set("x", x)?;
+        output.set("y", y)?;
+        Ok(output.into_value())
+    })
+}
+
+pub(super) fn scroll<'js>(_host: &Host, ctx: &Ctx<'js>) -> js::Result<Value<'js>> {
+    let token = ClassToken::<ScrollControllerData>::of(ctx)?;
+    token.instantiate(
+        ctx,
+        ScrollControllerData {
+            node: Cell::new(None),
+            binding: Cell::new(None),
+        },
+    )
+}
+
+fn on_threshold<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    node: Option<NodeId>,
+    options: Object<'js>,
+    callback: Function<'js>,
+) -> js::Result<Function<'js>> {
+    let node = node.ok_or_else(|| type_error(ctx, "scroll controller is not bound"))?;
+    let source = match options.get::<_, Option<String>>("axis")?.as_deref() {
+        None | Some("y") => engine::scene::ScrollSource::Y,
+        Some("x") => engine::scene::ScrollSource::X,
+        Some("overscrollX") => engine::scene::ScrollSource::OverscrollX,
+        Some("overscrollY") => engine::scene::ScrollSource::OverscrollY,
+        _ => return Err(type_error(ctx, "unknown scroll threshold axis")),
+    };
+    let rule = engine::scene::ScrollThreshold {
+        source,
+        value: options.get("value")?,
+        from_end: options.get::<_, Option<bool>>("fromEnd")?.unwrap_or(false),
+        hysteresis: options
+            .get::<_, Option<f32>>("hysteresis")?
+            .unwrap_or_default(),
+    };
+    let Reply::Threshold(id) = host
+        .execute_sync(SyncOp::AddScrollThreshold { id: node, rule })
+        .map_err(|error| type_error(ctx, &error.to_string()))?
+    else {
+        return Err(type_error(ctx, "scroll threshold registration failed"));
+    };
+    let node_value = node::lookup(host, ctx, node)?;
+    node::replace_handler(
+        host,
+        ctx,
+        &node_value,
+        node::HandlerId::Threshold(id),
+        callback.as_value(),
+    )?;
+    host.refs.borrow_mut().scroll_thresholds.insert(id, node);
+    host.wants_frame.set(true);
+    let dispose = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+        let host = host_from_ctx(&ctx)?;
+        let previous = host.refs.borrow_mut().scroll_thresholds.remove(&id);
+        if let Some(previous) = previous {
+            let node = node::lookup(&host, &ctx, previous)?;
+            node::replace_handler(
+                &host,
+                &ctx,
+                &node,
+                node::HandlerId::Threshold(id),
+                &Value::new_undefined(ctx.clone()),
+            )?;
+        }
+        host.enqueue(Op::RemoveScrollThreshold { id });
+        Ok::<_, js::Error>(())
+    })?;
+    if reactive::owner_handle(ctx)?.is_some() {
+        reactive::on_cleanup(ctx, &dispose)?;
+    }
+    Ok(dispose)
+}
+
+pub(super) fn bind_node<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    node: NodeId,
+) -> js::Result<()> {
+    let token = ClassToken::<ScrollControllerData>::of(ctx)?;
+    let next = if value.is_null() || value.is_undefined() {
+        None
+    } else {
+        canvas::side_effect(ctx)?;
+        Some(
+            token
+                .instance(ctx, value)
+                .ok_or_else(|| type_error(ctx, "expected a ScrollController"))?,
+        )
+    };
+    if let Some(old) = node::scroll_controller(host, ctx, node) {
+        if kernel::strict_eq(ctx, &old, value) {
+            return Ok(());
+        }
+        if let Some(old_data) = token.instance(ctx, &old) {
+            old_data.borrow(ctx, |state, _| {
+                state.binding.set(None);
+                state.node.set(None);
+                Ok(())
+            })?;
+        }
+    }
+    if let Some(next) = next {
+        let previous = next.borrow(ctx, |state, _| {
+            let previous = state.binding.replace(Some(node));
+            state.node.set(Some(node));
+            Ok(previous)
+        })?;
+        if let Some(previous) = previous
+            && previous != node
+        {
+            host.dom.scroll_controllers.borrow_mut().remove(&previous);
+            let undefined = Value::new_undefined(ctx.clone());
+            node::set_scroll_controller(host, ctx, previous, &undefined)?;
+        }
+        host.dom.scroll_controllers.borrow_mut().insert(node);
+        node::set_scroll_controller(host, ctx, node, value)?;
+    } else {
+        host.dom.scroll_controllers.borrow_mut().remove(&node);
+        let undefined = Value::new_undefined(ctx.clone());
+        node::set_scroll_controller(host, ctx, node, &undefined)?;
+    }
+    Ok(())
+}
+
+pub(super) fn set_attached(
+    host: &Host,
+    ctx: &Ctx<'_>,
+    roots: &[NodeId],
+    attached: bool,
+) -> js::Result<()> {
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let token = ClassToken::<ScrollControllerData>::of(ctx)?;
+    let controllers = {
+        let bindings = host.dom.scroll_controllers.borrow();
+        bindings
+            .iter()
+            .filter_map(|&node| {
+                let mut ancestor = Some(node);
+                while let Some(id) = ancestor {
+                    if roots.contains(&id) {
+                        return Some(node);
+                    }
+                    ancestor = node::parent(host, id);
+                }
+                None
+            })
+            .collect::<Vec<_>>()
+    };
+    for node in controllers {
+        if let Some(value) = node::scroll_controller(host, ctx, node)
+            && let Some(controller) = token.instance(ctx, &value)
+        {
+            controller.borrow(ctx, |state, _| {
+                state.node.set(attached.then_some(node));
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn forget_node(host: &Host, node: NodeId) {
+    if host.dom.scroll_controllers.borrow_mut().remove(&node) {
+        host.with(|ctx| {
+            let Ok(token) = ClassToken::<ScrollControllerData>::of(&ctx) else {
+                return;
+            };
+            if let Some(value) = node::scroll_controller(host, &ctx, node)
+                && let Some(controller) = token.instance(&ctx, &value)
+            {
+                let _ = controller.borrow(&ctx, |state, _| {
+                    state.binding.set(None);
+                    state.node.set(None);
+                    Ok(())
+                });
+                let undefined = Value::new_undefined(ctx.clone());
+                let _ = node::set_scroll_controller(host, &ctx, node, &undefined);
+            }
+        });
+    }
+}

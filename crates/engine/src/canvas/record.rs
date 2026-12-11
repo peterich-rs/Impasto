@@ -356,8 +356,7 @@ impl Recorder {
         self.take_recording()
     }
 
-    #[cfg(feature = "js")]
-    pub(crate) fn prepare(
+    pub fn prepare(
         &mut self,
         shaper: &mut dyn crate::text::Shaper,
         deadline: &Deadline,
@@ -369,8 +368,7 @@ impl Recorder {
         result
     }
 
-    #[cfg(feature = "js")]
-    pub(crate) fn reset(&mut self, size: CanvasSize, env: PaintEnv) {
+    pub fn reset(&mut self, size: CanvasSize, env: PaintEnv) {
         self.budget.refund(std::mem::take(&mut self.charged));
         self.begin_path();
         self.stack.clear();

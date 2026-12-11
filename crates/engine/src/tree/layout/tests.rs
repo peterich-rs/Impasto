@@ -3,18 +3,18 @@ use super::*;
 #[cfg(test)]
 fn child_ids(tree: &Tree, id: NodeId) -> Vec<NodeId> {
     let mut ids = Vec::new();
-    let mut child = tree.node(id).ok().and_then(|node| node.first_child);
+    let mut child = tree.node(id).ok().and_then(|node| node.first_child());
     while let Some(current) = child {
         ids.push(current);
-        child = tree.node(current).ok().and_then(|node| node.next);
+        child = tree.node(current).ok().and_then(|node| node.next());
     }
     ids
 }
 
 #[cfg(test)]
 fn mark_descendants_dirty(tree: &mut Tree, id: NodeId) {
-    if let Ok(node) = tree.node_mut(id) {
-        node.layout_flags.insert(LayoutFlags::LAYOUT_DIRTY);
+    if let Ok(mut node) = tree.node_mut(id) {
+        node.layout_flags_mut().insert(LayoutFlags::LAYOUT_DIRTY);
     }
     for child in child_ids(tree, id) {
         mark_descendants_dirty(tree, child);
@@ -40,20 +40,20 @@ fn relayout_boundary_moves_siblings_and_skips_a_clean_scroll() -> Result<(), Err
 
     let left_scene = tree.rect(left)?;
     let right_before = tree.rect(right)?.x;
-    tree.node_mut(inner)?.x = 12_345.0;
+    tree.node_mut(inner)?.geom_mut().x = 12_345.0;
     tree.set_text(middle, "BBBB")?;
     tree.layout()?;
 
-    assert_eq!(tree.node(inner)?.x, 12_345.0);
+    assert_eq!(tree.node(inner)?.x(), 12_345.0);
     assert_eq!(tree.rect(left)?.x, left_scene.x);
     assert!(tree.rect(right)?.x > right_before);
 
-    let left_local = tree.node(left)?.x;
-    let right_local = tree.node(right)?.x;
+    let left_local = tree.node(left)?.x();
+    let right_local = tree.node(right)?.x();
     mark_descendants_dirty(&mut tree, row);
     tree.place_boundary(row)?;
-    assert_eq!(tree.node(left)?.x, left_local);
-    assert_eq!(tree.node(right)?.x, right_local);
+    assert_eq!(tree.node(left)?.x(), left_local);
+    assert_eq!(tree.node(right)?.x(), right_local);
     let (scene_x, scene_y) = tree.layout_point(left)?;
     assert_eq!((tree.rect(left)?.x, tree.rect(left)?.y), (scene_x, scene_y));
     Ok(())
@@ -75,13 +75,13 @@ fn moving_clean_subtree_updates_scene_geometry() -> Result<(), Error> {
     tree.layout()?;
     tree.record_layers()?;
     let initial = tree.rect(label)?;
-    let local = (tree.node(label)?.x, tree.node(label)?.y);
+    let local = (tree.node(label)?.x(), tree.node(label)?.y());
 
     tree.set_size(spacer, 200.0, 37.0)?;
     tree.layout()?;
     let moved = tree.rect(label)?;
     assert_eq!(moved.y, initial.y + 17.0);
-    assert_eq!((tree.node(label)?.x, tree.node(label)?.y), local);
+    assert_eq!((tree.node(label)?.x(), tree.node(label)?.y()), local);
     let mut path = crate::input::HitPath::default();
     tree.hit_path(moved.x + 1.0, moved.y + 1.0, &mut path);
     assert!(path.entries().iter().any(|entry| entry.id == label));
@@ -145,8 +145,14 @@ fn fixed_boxes_relayout_with_their_parent_input_and_match_a_root_pass() -> Resul
                 },
             )?;
         }
-        let root_taffy = reference.node(ids[0])?.taffy.ok_or(Error::NoRoot)?;
-        reference.taffy.dirty_root(root_taffy, "reference");
+        let root_idx = reference
+            .nodes
+            .opt_idx(ids[0])
+            .filter(|idx| reference.nodes.topo[idx.slot()].is_layout_active())
+            .ok_or(Error::NoRoot)?;
+        reference
+            .layout_arena
+            .dirty_root(&reference.nodes, root_idx, "reference");
         for tree in [&mut local, &mut reference] {
             tree.layout()?;
             tree.record_layers()?;
@@ -160,12 +166,8 @@ fn fixed_boxes_relayout_with_their_parent_input_and_match_a_root_pass() -> Resul
         assert_eq!(reference.take_layout_trace().root_layouts, 1);
         for id in ids {
             assert_eq!(local.rect(id)?, reference.rect(id)?);
-            let local_layout = local
-                .taffy
-                .layout(local.node(id)?.taffy.ok_or(Error::UnknownNode)?)?;
-            let reference_layout = reference
-                .taffy
-                .layout(reference.node(id)?.taffy.ok_or(Error::UnknownNode)?)?;
+            let local_layout = local.layout_arena.layout(local.nodes.idx(id)?)?;
+            let reference_layout = reference.layout_arena.layout(reference.nodes.idx(id)?)?;
             assert_eq!(local_layout, reference_layout);
         }
         assert_eq!(local.record()?, reference.record()?);
@@ -175,7 +177,9 @@ fn fixed_boxes_relayout_with_their_parent_input_and_match_a_root_pass() -> Resul
         for tree in [&mut local, &mut reference] {
             tree.set_size(ids[3], 233.0, 24.0)?;
         }
-        reference.taffy.dirty_root(root_taffy, "reference");
+        reference
+            .layout_arena
+            .dirty_root(&reference.nodes, root_idx, "reference");
         local.layout()?;
         reference.layout()?;
         assert_eq!(local.take_layout_trace().root_layouts, 1);
@@ -478,14 +482,14 @@ fn masonry_lays_out_absolute_children_enforces_column_cap_and_persists_spec_acro
     let second = tree.sized(10.0, 20.0)?;
     let badge = tree.sized(31.0, 17.0)?;
     let static_parent = tree.sized(10.0, 20.0)?;
-    let mut style = tree.node(static_parent)?.style.as_ref().clone();
+    let mut style = tree.node(static_parent)?.style().as_ref().clone();
     style.position = Position::Static;
     tree.write_style(static_parent, style)?;
     let nested_badge = tree.sized(11.0, 13.0)?;
     tree.set_position(nested_badge, true)?;
     tree.add_child(static_parent, nested_badge)?;
     let fixed_badge = tree.sized(12.0, 14.0)?;
-    let mut style = tree.node(fixed_badge)?.style.as_ref().clone();
+    let mut style = tree.node(fixed_badge)?.style().as_ref().clone();
     style.position = Position::Fixed;
     tree.write_style(fixed_badge, style)?;
     tree.set_inset(
@@ -530,7 +534,7 @@ fn masonry_lays_out_absolute_children_enforces_column_cap_and_persists_spec_acro
 
     tree.detach(root, masonry)?;
     tree.release_taffy(masonry)?;
-    assert!(tree.node(masonry)?.taffy.is_none());
+    assert!(!tree.node(masonry)?.has_layout());
     tree.add_child(root, masonry)?;
     tree.layout()?;
     assert_eq!(tree.rect(second)?.x, 120.0);

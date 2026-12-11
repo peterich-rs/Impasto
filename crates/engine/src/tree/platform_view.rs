@@ -42,13 +42,14 @@ pub struct PlatformViewClip {
 }
 
 #[derive(PartialEq)]
-pub(crate) struct PlatformViewSpec {
+#[doc(hidden)]
+pub struct PlatformViewSpec {
     kind: Arc<str>,
     path: Option<Arc<[PathVerb]>>,
 }
 
 impl PlatformViewSpec {
-    pub(crate) fn parse(kind: &str, svg: Option<&str>) -> Result<Option<Self>, crate::Error> {
+    pub fn parse(kind: &str, svg: Option<&str>) -> Result<Option<Self>, crate::Error> {
         if kind.is_empty() {
             return Ok(None);
         }
@@ -147,9 +148,9 @@ impl Tree {
             return;
         };
         if node
-            .layout_flags
+            .layout_flags()
             .intersects(LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN | LayoutFlags::LIST_SPARE)
-            || node.paint_flags.contains(PaintFlags::CULL_PAINT)
+            || node.paint_flags().contains(PaintFlags::CULL_PAINT)
         {
             return;
         }
@@ -195,10 +196,10 @@ impl Tree {
                 self.collect_platform_views(child, hidden, children_interactive, placements);
             }
         } else {
-            let mut child = node.first_child;
+            let mut child = node.first_child();
             while let Some(id) = child {
                 self.collect_platform_views(id, hidden, children_interactive, placements);
-                child = self.get(id).and_then(|node| node.next);
+                child = self.get(id).and_then(|node| node.next());
             }
         }
     }
@@ -206,7 +207,7 @@ impl Tree {
     fn platform_hit_bounds(&self, id: NodeId) -> Option<Rect> {
         let [top, right, bottom, left] = *self.hit_slop.get(&id)?;
         let node = self.get(id)?;
-        if node.is_scroll() || node.paint_flags.contains(PaintFlags::CLIP) {
+        if node.is_scroll() || node.paint_flags().contains(PaintFlags::CLIP) {
             return None;
         }
         let (x, y) = self.layout_point(id).ok()?;
@@ -218,9 +219,9 @@ impl Tree {
         ];
         for point in [
             (x - left, y - top),
-            (x + node.w + right, y - top),
-            (x - left, y + node.h + bottom),
-            (x + node.w + right, y + node.h + bottom),
+            (x + node.w() + right, y - top),
+            (x - left, y + node.h() + bottom),
+            (x + node.w() + right, y + node.h() + bottom),
         ] {
             let (px, py) = self.layout_to_scene(id, point.0, point.1)?;
             bounds[0] = bounds[0].min(px);
@@ -234,13 +235,13 @@ impl Tree {
             w: bounds[2] - bounds[0],
             h: bounds[3] - bounds[1],
         };
-        let mut parent = node.parent;
+        let mut parent = node.parent();
         while let Some(id) = parent {
             let node = self.get(id)?;
-            if node.is_scroll() || node.paint_flags.contains(PaintFlags::CLIP) {
+            if node.is_scroll() || node.paint_flags().contains(PaintFlags::CLIP) {
                 rect = intersection(rect, self.scene_rect(id).ok()?)?;
             }
-            parent = node.parent;
+            parent = node.parent();
         }
         Some(rect)
     }
@@ -254,16 +255,16 @@ impl Tree {
         }
         let node = self.get(id)?;
         let mut geometry = PlatformViewGeometry {
-            width: node.w,
-            height: node.h,
+            width: node.w(),
+            height: node.h(),
             transform: self.platform_transform(id)?,
             opacity: 1.0,
             clips: Vec::new(),
         };
         if let Some(path) = &spec.path {
             geometry.clips.push(PlatformViewClip {
-                width: node.w,
-                height: node.h,
+                width: node.w(),
+                height: node.h(),
                 radius: 0.0,
                 transform: geometry.transform,
                 path: Some(Arc::clone(path)),
@@ -274,9 +275,9 @@ impl Tree {
             let node = self.get(current)?;
             // Filters blending UIKit's contents with the raster backdrop need
             // a producer texture. A view still supports transforms and masks.
-            if node.layout_flags.intersects(
+            if node.layout_flags().intersects(
                 LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN | LayoutFlags::LIST_SPARE,
-            ) || node.paint_flags.contains(PaintFlags::CULL_PAINT)
+            ) || node.paint_flags().contains(PaintFlags::CULL_PAINT)
                 || node.alpha() == Some(0)
                 || node.blur() > 0.0
                 || node.backdrop() > 0.0
@@ -285,7 +286,7 @@ impl Tree {
                 return None;
             }
             geometry.opacity *= f32::from(node.alpha().unwrap_or(255)) / 255.0;
-            if node.is_scroll() || node.paint_flags.contains(PaintFlags::CLIP) {
+            if node.is_scroll() || node.paint_flags().contains(PaintFlags::CLIP) {
                 let (radius, path) = node
                     .corners()
                     .map_or((node.corner_radius(), None), |shape| {
@@ -294,18 +295,18 @@ impl Tree {
                         {
                             (shape.radii[0], None)
                         } else {
-                            (0.0, corner_path(shape, node.w, node.h))
+                            (0.0, corner_path(shape, node.w(), node.h()))
                         }
                     });
                 geometry.clips.push(PlatformViewClip {
-                    width: node.w,
-                    height: node.h,
+                    width: node.w(),
+                    height: node.h(),
                     radius,
                     transform: self.platform_transform(current)?,
                     path,
                 });
             }
-            next = node.parent;
+            next = node.parent();
         }
         Some(PlatformViewPlacement {
             node: id,
@@ -327,8 +328,8 @@ impl Tree {
     fn platform_transform(&self, id: NodeId) -> Option<[f32; 6]> {
         let (x, y) = self.layout_point(id).ok()?;
         let node = self.get(id)?;
-        let w = node.w.max(1.0);
-        let h = node.h.max(1.0);
+        let w = node.w().max(1.0);
+        let h = node.h().max(1.0);
         let (tx, ty) = self.layout_to_scene(id, x, y)?;
         let (ax, ay) = self.layout_to_scene(id, x + w, y)?;
         let (bx, by) = self.layout_to_scene(id, x, y + h)?;

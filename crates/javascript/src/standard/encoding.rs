@@ -9,7 +9,7 @@ use rquickjs::{
     TypedArray, Value, qjs,
 };
 
-use crate::runtime::quickjs::buffer::view as buffer_bytes;
+use crate::runtime::quickjs::buffer::{BufferError, read_source_bytes_pure};
 
 use super::web::constructor;
 
@@ -107,10 +107,6 @@ impl TextDecoder {
         self.ignore_bom
     }
 
-    #[expect(
-        unsafe_code,
-        reason = "buffer_bytes rejects shared memory, and no JS can"
-    )]
     fn decode<'js>(
         This(this): This<Class<'js, Self>>,
         ctx: Ctx<'js>,
@@ -118,21 +114,28 @@ impl TextDecoder {
         Opt(options): Opt<Value<'js>>,
     ) -> Result<String> {
         let streaming = option_flag(options.as_ref(), "stream")?;
-        let view = input
-            .filter(|value| !value.is_undefined())
-            .map(|value| buffer_bytes(&ctx, value))
-            .transpose()?;
         let mut state = this.try_borrow_mut()?;
-        let bytes = match &view {
-            Some(view) => {
-                // SAFETY: buffer_bytes rejects shared memory, and no JS can
-                // resize, detach or write the buffer before decoding finishes.
-                unsafe { view.as_bytes() }
-                    .ok_or_else(|| Exception::throw_type(&ctx, "Detached buffer"))?
-            }
-            None => &[],
+        let outcome = match input.filter(|value| !value.is_undefined()) {
+            Some(value) => read_source_bytes_pure(&ctx, &value, true, |bytes| {
+                decode_chunk(&state.pending, bytes, state.fatal, streaming)
+            })?,
+            None => Ok(decode_chunk(&state.pending, &[], state.fatal, streaming)),
         };
-        let result = decode_chunk(&state.pending, bytes, state.fatal, streaming);
+        let result = match outcome {
+            Ok(decoded) => decoded,
+            Err(BufferError::NotABuffer) => {
+                return Err(Exception::throw_type(&ctx, "Expected a buffer or view"));
+            }
+            Err(BufferError::SharedMemory) => {
+                return Err(Exception::throw_type(
+                    &ctx,
+                    "Expected a non-shared ArrayBuffer",
+                ));
+            }
+            Err(BufferError::DetachedOrOob) => {
+                return Err(Exception::throw_type(&ctx, "Detached buffer"));
+            }
+        };
         let Some((mut text, pending)) = result else {
             state.pending.clear();
             state.bom_seen = false;

@@ -321,3 +321,204 @@ fn copy_buffer_or_typed_array_handles_tampered_prototypes_and_rejects_dataview()
         assert_eq!(fixed_empty.as_raw().expect("empty raw").len(), 0);
     });
 }
+
+#[test]
+fn copy_bytes_and_f64_into_handle_views_rab_oob_detach_and_shared() {
+    use javascript::standard::StandardProfile;
+
+    let runtime = Runtime::builder()
+        .standard(StandardProfile)
+        .build()
+        .expect("runtime");
+    let extension = runtime.extension();
+    let _budget = extension.budget("eval", 0);
+    extension.with(|ctx| {
+        let mut bytes = Vec::new();
+        let mut floats = Vec::new();
+
+        // 1. Fixed ArrayBuffer & non-zero byteOffset TypedArray
+        let ab: rquickjs::Value = ctx
+            .eval("new Uint8Array([5, 6, 7, 8]).buffer")
+            .expect("ab");
+        assert!(
+            javascript::runtime::extension::copy_bytes_into(&ctx, &ab, 16, "limit", &mut bytes)
+                .expect("copy ab")
+        );
+        assert_eq!(bytes, vec![5, 6, 7, 8]);
+
+        let sub: rquickjs::Value = ctx
+            .eval("new Uint8Array([10, 20, 30, 40, 50]).subarray(2, 4)")
+            .expect("sub");
+        assert!(
+            javascript::runtime::extension::copy_bytes_into(&ctx, &sub, 16, "limit", &mut bytes)
+                .expect("copy sub")
+        );
+        assert_eq!(bytes, vec![30, 40]);
+
+        let f64_sub: rquickjs::TypedArray<'_, f64> = ctx
+            .eval("new Float64Array([1.5, 2.5, 3.5, 4.5]).subarray(1, 3)")
+            .expect("f64 sub");
+        javascript::runtime::extension::copy_f64_typed_array_into(&ctx, &f64_sub, &mut floats)
+            .expect("copy f64 sub");
+        assert_eq!(floats, vec![2.5, 3.5]);
+
+        // Unaligned Float64Array view over non-multiple-of-8 offset via RAB / byteOffset=4?
+        // JS Float64Array enforces byteOffset % 8 == 0, so also test empty 0-len Float64Array.
+        let f64_empty: rquickjs::TypedArray<'_, f64> =
+            ctx.eval("new Float64Array(0)").expect("f64 empty");
+        javascript::runtime::extension::copy_f64_typed_array_into(&ctx, &f64_empty, &mut floats)
+            .expect("copy f64 empty");
+        assert!(floats.is_empty());
+
+        // 2. DataView: rejected by copy_bytes_into, accepted by TextDecoder
+        let dv: rquickjs::Value = ctx
+            .eval("new DataView(new Uint8Array([104, 105, 33]).buffer, 1, 2)")
+            .expect("dv");
+        assert!(
+            !javascript::runtime::extension::copy_bytes_into(&ctx, &dv, 16, "limit", &mut bytes)
+                .expect("reject dv")
+        );
+        let decoded: String = ctx
+            .eval("new TextDecoder().decode(new DataView(new Uint8Array([104, 105, 33]).buffer, 1, 2))")
+            .expect("decode dataview");
+        assert_eq!(decoded, "i!");
+
+        // 3. Length-tracking Resizable ArrayBuffer: grow, shrink, and OOB
+        let rab_view: rquickjs::Value = ctx
+            .eval(
+                r#"(() => {
+                    const ab = new ArrayBuffer(2, { maxByteLength: 16 });
+                    new Uint8Array(ab).set([65, 66]);
+                    globalThis.__rab = ab;
+                    return new Uint8Array(ab);
+                })()"#,
+            )
+            .expect("rab tracking view");
+        assert!(
+            javascript::runtime::extension::copy_bytes_into(
+                &ctx,
+                &rab_view,
+                16,
+                "limit",
+                &mut bytes,
+            )
+            .expect("copy initial rab")
+        );
+        assert_eq!(bytes, vec![65, 66]);
+
+        // Grow RAB: length-tracking view must see the grown bytes (`[65, 66, 67, 68, 69, 70]`)
+        ctx.eval::<(), _>(
+            "__rab.resize(6); new Uint8Array(__rab).set([67, 68, 69, 70], 2); globalThis.__rabFixed = new Uint8Array(__rab, 4, 2);",
+        )
+        .expect("grow rab");
+        assert!(
+            javascript::runtime::extension::copy_bytes_into(
+                &ctx,
+                &rab_view,
+                16,
+                "limit",
+                &mut bytes,
+            )
+            .expect("copy grown rab")
+        );
+        assert_eq!(bytes, vec![65, 66, 67, 68, 69, 70]);
+        let decoded_rab: String = ctx
+            .eval("new TextDecoder().decode(new Uint8Array(__rab))")
+            .expect("decode grown rab");
+        assert_eq!(decoded_rab, "ABCDEF");
+
+        // Shrink RAB: length-tracking view shrinks; fixed offset-4 view goes OOB!
+        ctx.eval::<(), _>("__rab.resize(3);").expect("shrink rab");
+        assert!(
+            javascript::runtime::extension::copy_bytes_into(
+                &ctx,
+                &rab_view,
+                16,
+                "limit",
+                &mut bytes,
+            )
+            .expect("copy shrunk rab")
+        );
+        assert_eq!(bytes, vec![65, 66, 67]);
+        let fixed_oob: rquickjs::Value = ctx.eval("__rabFixed").expect("oob view");
+        assert!(
+            javascript::runtime::extension::copy_bytes_into(
+                &ctx,
+                &fixed_oob,
+                16,
+                "limit",
+                &mut bytes,
+            )
+            .is_err()
+        );
+        assert!(
+            ctx.eval::<String, _>("new TextDecoder().decode(__rabFixed)")
+                .is_err()
+        );
+
+        // 4. Detached ArrayBuffer & TypedArray
+        let detached: rquickjs::Value = ctx
+            .eval(
+                r#"(() => {
+                    const ab = new ArrayBuffer(4);
+                    const ta = new Uint8Array(ab);
+                    structuredClone(ab, { transfer: [ab] });
+                    return ta;
+                })()"#,
+            )
+            .expect("detached ta");
+        assert!(
+            javascript::runtime::extension::copy_bytes_into(
+                &ctx,
+                &detached,
+                16,
+                "limit",
+                &mut bytes,
+            )
+            .is_err()
+        );
+        assert!(
+            ctx.eval::<String, _>(
+                "(() => { const ab = new ArrayBuffer(4); const ta = new Uint8Array(ab); structuredClone(ab, { transfer: [ab] }); return new TextDecoder().decode(ta); })()"
+            )
+            .is_err()
+        );
+
+        // 5. SharedArrayBuffer rejection (if SharedArrayBuffer is enabled in QuickJS)
+        let has_sab: bool = ctx
+            .eval("typeof SharedArrayBuffer === 'function'")
+            .expect("check sab");
+        if has_sab {
+            let sab_view: rquickjs::Value = ctx
+                .eval("new Uint8Array(new SharedArrayBuffer(4))")
+                .expect("sab view");
+            assert!(
+                javascript::runtime::extension::copy_bytes_into(
+                    &ctx,
+                    &sab_view,
+                    16,
+                    "limit",
+                    &mut bytes,
+                )
+                .is_err()
+            );
+            assert!(
+                ctx.eval::<String, _>("new TextDecoder().decode(new SharedArrayBuffer(4))")
+                    .is_err()
+            );
+        }
+
+        // 6. crypto.getRandomValues on resizable ArrayBuffer
+        let grv_len: usize = ctx
+            .eval(
+                r#"(() => {
+                    const ab = new ArrayBuffer(4, { maxByteLength: 16 });
+                    const ta = new Uint8Array(ab);
+                    ab.resize(8);
+                    return crypto.getRandomValues(ta).byteLength;
+                })()"#,
+            )
+            .expect("grv rab");
+        assert_eq!(grv_len, 8);
+    });
+}

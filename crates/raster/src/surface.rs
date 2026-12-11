@@ -233,9 +233,19 @@ impl Rasterizer {
         if !matches!(&acquired, Frame::Success(_) | Frame::Suboptimal(_))
             && let Some(discarded) = prepared.take()
         {
-            // Atlas entries already reference these uploads. Commit the copies even
-            // when there is no drawable, and release the staging pages after submission.
-            let index = gpu.submit(discarded.uploads.prelude);
+            // Atlas entries (and any pending frame textures) already reference these uploads.
+            // Commit the copies together before discarding the frame, and publish only while healthy.
+            let pending = state.textures.take_pending(state.generation);
+            let (pending_cmd, pending_data) = match pending {
+                Some(pending) => (Some(pending.command), Some(pending.data)),
+                None => (None, None),
+            };
+            let index = gpu.submit(pending_cmd.into_iter().chain(discarded.uploads.prelude));
+            if let Some(data) = pending_data
+                && !gpu.is_lost()
+            {
+                state.textures.publish_pending_data(data);
+            }
             state.compositor.submitted(gpu, index);
             state.compositor.discard_frame();
         }

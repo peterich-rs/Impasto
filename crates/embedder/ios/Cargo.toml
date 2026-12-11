@@ -16,7 +16,9 @@ impasto-bundled-plugins = { path = "../bundled", optional = true }
 embedder.workspace = true
 impasto.workspace = true
 raster = { workspace = true }
-engine = { workspace = true, features = ["js"] }
+engine = { workspace = true }
+javascript = { workspace = true, features = ["runtime"] }
+runtime-js = { workspace = true }
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
 objc2 = "0.6.5"

@@ -1,12 +1,9 @@
 //! Scoped reactive operations for trusted native extensions.
 
-use std::any::TypeId;
-use std::marker::PhantomData;
-use std::ptr;
-
 use ::reactive as graph;
 use rquickjs::{Ctx, Exception, Function, Object, Result, Value, module::Exports, qjs};
 
+use super::kernel::{GcAtom, SafeApplyBinding};
 use super::opaque::{self, VmOpaque};
 pub use super::reactive::FlushMode;
 use super::reactive::{self, JsHost};
@@ -19,246 +16,6 @@ pub struct Owner {
     generation: u32,
 }
 
-/// Runs a native binding with its target, property atom, and tracked getter.
-///
-/// # Safety
-/// Callers must supply borrowed references on the live locked context. The
-/// result transfers a reference or signals a pending QuickJS exception.
-pub type ApplyBinding =
-    unsafe fn(*mut qjs::JSContext, qjs::JSValue, qjs::JSAtom, qjs::JSValue) -> qjs::JSValue;
-
-/// Renderer operations scoped to a native callback on the primary context.
-///
-/// Raw values passed to this interface are borrowed. A successful value
-/// result transfers one reference to the caller. On failure QuickJS's
-/// original exception is pending on the context.
-pub struct RawRenderer<'frame> {
-    cx: *mut qjs::JSContext,
-    state: *mut VmOpaque,
-    frame: PhantomData<&'frame mut ()>,
-}
-
-/// Validates the primary context once for the entire callback.
-///
-/// # Safety
-///
-/// The caller must hold the QuickJS runtime lock and keep the context and
-/// installed state alive until `run` returns.
-#[allow(
-    unsafe_code,
-    reason = "validates the native callback context through the registry"
-)]
-pub unsafe fn with_raw_renderer<R>(
-    cx: *mut qjs::JSContext,
-    run: impl for<'frame> FnOnce(RawRenderer<'frame>) -> R,
-) -> Option<R> {
-    // SAFETY: the caller holds the context and its runtime lock for this call.
-    let state = unsafe { opaque::owned_raw_context(cx) }?;
-    Some(run(RawRenderer {
-        cx,
-        state,
-        frame: PhantomData,
-    }))
-}
-
-impl RawRenderer<'_> {
-    /// Reports whether a paint callback is active.
-    #[allow(unsafe_code, reason = "queries the graph without entering JavaScript")]
-    pub fn is_painting(&self) -> bool {
-        // SAFETY: the renderer frame holds the runtime lock and the state is valid.
-        unsafe { (*self.state).graph.is_painting() }
-    }
-
-    /// Reads a typed non-owning pointer installed by the host.
-    #[allow(
-        unsafe_code,
-        reason = "reads a type-checked slot on the validated context"
-    )]
-    pub fn host_slot<T: 'static>(&self) -> *mut T {
-        // SAFETY: the renderer frame keeps the registered state live.
-        match unsafe { (*self.state).host_slot } {
-            Some((kind, pointer)) if kind == TypeId::of::<T>() => pointer.cast(),
-            _ => ptr::null_mut(),
-        }
-    }
-
-    /// Creates a signal from a borrowed initial value.
-    ///
-    /// # Safety
-    ///
-    /// `initial` is live in the renderer context for this call.
-    #[allow(unsafe_code, reason = "accepts a borrowed QuickJS argument")]
-    pub unsafe fn signal(&self, initial: qjs::JSValue) -> qjs::JSValue {
-        reactive::finish(self.cx, reactive::new_signal(self.cx, initial))
-    }
-
-    /// Writes a borrowed value to a signal and checks for round errors.
-    ///
-    /// # Safety
-    ///
-    /// Both values are live in the renderer context for this call.
-    #[allow(unsafe_code, reason = "retains the caller's borrowed QuickJS value")]
-    pub unsafe fn write(&self, signal: qjs::JSValue, value: qjs::JSValue) -> Result<()> {
-        // SAFETY: value belongs to this context. write_signal consumes the duplicate on all paths.
-        let owned = unsafe { qjs::JS_DupValue(self.cx, value) };
-        reactive::write_signal(self.cx, signal, owned)?;
-        self.finish_scope()
-    }
-
-    /// Initializes a memo under the current owner.
-    ///
-    /// # Safety
-    ///
-    /// `compute` is a callable live in the renderer context for this call.
-    #[allow(unsafe_code, reason = "retains the caller's borrowed memo callback")]
-    pub unsafe fn memo(&self, compute: qjs::JSValue, equals_truthy: bool) -> qjs::JSValue {
-        // SAFETY: compute belongs to this context and memo consumes the duplicate.
-        let owned = unsafe { qjs::JS_DupValue(self.cx, compute) };
-        reactive::finish(self.cx, reactive::memo(self.cx, owned, equals_truthy))
-    }
-
-    /// Initializes a render effect under the current owner.
-    ///
-    /// # Safety
-    ///
-    /// `compute` is a callable live in the renderer context for this call.
-    #[allow(unsafe_code, reason = "retains the caller's borrowed render callback")]
-    pub unsafe fn render_effect(&self, compute: qjs::JSValue) -> qjs::JSValue {
-        // SAFETY: compute belongs to this context and render_effect consumes the duplicate.
-        let owned = unsafe { qjs::JS_DupValue(self.cx, compute) };
-        reactive::finish(self.cx, reactive::render_effect(self.cx, owned))
-    }
-
-    /// Runs a native binding and retains the values if it tracks dependencies.
-    ///
-    /// # Safety
-    /// `target`, `name`, and `getter` must be live on this renderer context.
-    /// `apply` runs with the runtime locked and must honor [`ApplyBinding`].
-    #[expect(
-        unsafe_code,
-        reason = "accepts borrowed values and an internal callback"
-    )]
-    pub unsafe fn bind(
-        &self,
-        target: qjs::JSValue,
-        name: qjs::JSAtom,
-        getter: qjs::JSValue,
-        apply: ApplyBinding,
-    ) -> qjs::JSValue {
-        reactive::bind(self.cx, target, name, getter, apply);
-        reactive::finish(self.cx, qjs::JS_UNDEFINED)
-    }
-
-    /// Registers a cleanup under the current owner.
-    ///
-    /// # Safety
-    ///
-    /// `cleanup` is a callable live in the renderer context for this call.
-    #[allow(unsafe_code, reason = "retains the caller's borrowed cleanup callback")]
-    pub unsafe fn on_cleanup(&self, cleanup: qjs::JSValue) {
-        // SAFETY: cleanup belongs to this context and add_cleanup consumes the duplicate.
-        let owned = unsafe { qjs::JS_DupValue(self.cx, cleanup) };
-        reactive::add_cleanup(self.cx, owned);
-    }
-
-    pub fn flush_with<R>(&self, run: impl FnOnce() -> R) -> Result<R> {
-        let result = reactive::flush_with(self.cx, run);
-        self.finish_scope()?;
-        Ok(result)
-    }
-
-    pub fn untracked<R>(&self, run: impl FnOnce() -> R) -> R {
-        reactive::untracked_with(self.cx, run)
-    }
-
-    #[allow(
-        unsafe_code,
-        reason = "copies an owner handle from the validated graph"
-    )]
-    pub fn owner_handle(&self) -> Option<Owner> {
-        // SAFETY: no JS runs while copying the current owner index.
-        let id = unsafe { (*self.state).graph.export_owner() };
-        owner_from_state(self.state, id)
-    }
-
-    pub fn is_owner_live(&self, owner: Owner) -> bool {
-        owner_from_state(self.state, owner.id) == Some(owner)
-    }
-
-    pub fn with_root<R>(&self, run: impl FnOnce() -> R) -> Result<(Option<Owner>, R)> {
-        let (id, result) = reactive::with_root(self.cx, run);
-        self.finish_scope()?;
-        Ok((owner_from_state(self.state, id), result))
-    }
-
-    pub fn with_root_under<R>(
-        &self,
-        parent: Owner,
-        run: impl FnOnce() -> R,
-    ) -> Result<(Option<Owner>, R)> {
-        let parent = self.live_owner(parent)?;
-        let (id, result) = reactive::with_root_under(self.cx, parent, run);
-        self.finish_scope()?;
-        Ok((owner_from_state(self.state, id), result))
-    }
-
-    pub fn with_owner<R>(&self, owner: Owner, run: impl FnOnce() -> R) -> Result<R> {
-        let result = reactive::with_owner(self.cx, self.live_owner(owner)?, run);
-        self.finish_scope()?;
-        Ok(result)
-    }
-
-    pub fn dispose_owner(&self, owner: Owner) -> Result<()> {
-        let result = reactive::dispose_owner(self.cx, self.live_owner(owner)?);
-        self.release_result(result)
-    }
-
-    pub fn dispose_with(&self, root: Owner, owner: Owner) -> Result<()> {
-        graph::dispose_with(
-            JsHost(self.cx),
-            self.live_owner(root)?,
-            self.live_owner(owner)?,
-        );
-        Ok(())
-    }
-
-    #[allow(
-        unsafe_code,
-        reason = "raises an owner brand error on the frame context"
-    )]
-    fn live_owner(&self, owner: Owner) -> Result<u32> {
-        if self.is_owner_live(owner) {
-            return Ok(owner.id);
-        }
-        // SAFETY: the frame keeps the context live and the format string is static.
-        unsafe { qjs::JS_ThrowTypeError(self.cx, c"reactive owner is no longer live".as_ptr()) };
-        Err(rquickjs::Error::Exception)
-    }
-
-    fn finish_scope(&self) -> Result<()> {
-        self.finish_unit(qjs::JS_UNDEFINED)
-    }
-
-    fn finish_unit(&self, value: qjs::JSValue) -> Result<()> {
-        self.release_result(reactive::finish(self.cx, value))
-    }
-
-    #[expect(
-        unsafe_code,
-        reason = "finish returns an owned result or the exception sentinel on this context"
-    )]
-    fn release_result(&self, result: qjs::JSValue) -> Result<()> {
-        // SAFETY: finish returns an owned result or the exception sentinel on this context.
-        unsafe {
-            if qjs::JS_IsException(result) {
-                return Err(rquickjs::Error::Exception);
-            }
-            qjs::JS_FreeValue(self.cx, result);
-        }
-        Ok(())
-    }
-}
-
 fn state(ctx: &Ctx<'_>) -> Result<*mut VmOpaque> {
     opaque::owned_context(ctx)
         .ok_or_else(|| Exception::throw_internal(ctx, "reactive state is unavailable"))
@@ -267,50 +24,6 @@ fn state(ctx: &Ctx<'_>) -> Result<*mut VmOpaque> {
 fn host(ctx: &Ctx<'_>) -> Result<JsHost> {
     state(ctx)?;
     Ok(JsHost(ctx.as_raw().as_ptr()))
-}
-
-/// Stores a non-owning, type-checked host pointer.
-///
-/// # Safety
-///
-/// `pointer` must point to a valid, aligned `T` that outlives the slot until it
-/// is cleared or replaced, or the context shuts down.
-#[expect(
-    unsafe_code,
-    reason = "stores the caller's pointer in the QuickJS context"
-)]
-pub unsafe fn set_host_slot<T: 'static>(ctx: &Ctx<'_>, pointer: *mut T) -> Result<()> {
-    let vm = state(ctx)?;
-    // SAFETY: the registry confirmed this is the primary context on its owning thread.
-    unsafe { (*vm).host_slot = Some((TypeId::of::<T>(), pointer.cast())) };
-    Ok(())
-}
-
-/// Clears the host pointer.
-#[expect(
-    unsafe_code,
-    reason = "the registry confirmed this is the primary context on its owning thread"
-)]
-pub fn clear_host_slot(ctx: &Ctx<'_>) -> Result<()> {
-    let vm = state(ctx)?;
-    // SAFETY: the registry confirmed this is the primary context on its owning thread.
-    unsafe { (*vm).host_slot = None };
-    Ok(())
-}
-
-/// Reads the host pointer if its type matches, or returns null.
-#[expect(
-    unsafe_code,
-    reason = "the registry confirmed this is the primary context on its owning thread"
-)]
-pub fn host_slot<T: 'static>(ctx: &Ctx<'_>) -> *mut T {
-    opaque::owned_context(ctx).map_or(ptr::null_mut(), |vm| {
-        // SAFETY: the registry confirmed this is the primary context on its owning thread.
-        match unsafe { (*vm).host_slot } {
-            Some((kind, pointer)) if kind == TypeId::of::<T>() => pointer.cast(),
-            _ => ptr::null_mut(),
-        }
-    })
 }
 
 /// Builds an object containing the JavaScript reactive functions.
@@ -391,6 +104,47 @@ pub fn memo<'js>(ctx: &Ctx<'js>, compute: &Function<'js>) -> Result<Value<'js>> 
         ctx,
         reactive::memo(host.0, dup(ctx, compute.as_value())?, false),
     )
+}
+
+/// Creates and initializes a memo from any callable [`Value`], with optional boolean equality.
+pub fn memo_value<'js>(
+    ctx: &Ctx<'js>,
+    compute: &Value<'js>,
+    equals_truthy: bool,
+) -> Result<Value<'js>> {
+    let host = host(ctx)?;
+    finish(
+        ctx,
+        reactive::memo(host.0, dup(ctx, compute)?, equals_truthy),
+    )
+}
+
+/// Runs a reactive property binding and tracks its dependencies under the active owner.
+pub fn bind<'js>(
+    ctx: &Ctx<'js>,
+    target: &Value<'js>,
+    name: &GcAtom,
+    getter: &Value<'js>,
+    apply: SafeApplyBinding,
+) -> Result<()> {
+    let host = host(ctx)?;
+    same_context(ctx, target)?;
+    same_context(ctx, getter)?;
+    let atom = name.raw_for(ctx)?;
+    reactive::bind_safe(host.0, target.as_raw(), atom, getter.as_raw(), apply);
+    finish(ctx, qjs::JS_UNDEFINED).map(drop)
+}
+
+/// Registers a cleanup callback under the current owner from any callable [`Value`].
+pub fn on_cleanup_value<'js>(ctx: &Ctx<'js>, callback: &Value<'js>) -> Result<()> {
+    reactive::add_cleanup(host(ctx)?.0, dup(ctx, callback)?);
+    Ok(())
+}
+
+/// Initializes a render effect under the current owner from any callable [`Value`].
+pub fn render_effect_value<'js>(ctx: &Ctx<'js>, callback: &Value<'js>) -> Result<Value<'js>> {
+    let host = host(ctx)?;
+    finish(ctx, reactive::render_effect(host.0, dup(ctx, callback)?))
 }
 
 /// Queues a user effect. A function returned by the effect becomes its cleanup.

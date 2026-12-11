@@ -32,8 +32,7 @@ pub struct DevErrorOverlay {
 }
 
 impl Tree {
-    #[cfg(feature = "js")]
-    pub(crate) fn set_dev_error(&mut self, mut overlay: Option<DevErrorOverlay>) -> bool {
+    pub fn set_dev_error(&mut self, mut overlay: Option<DevErrorOverlay>) -> bool {
         if let Some(next) = &mut overlay
             && let Some(current) = &self.debug.dev_error
         {
@@ -226,7 +225,7 @@ fn draw(
     metrics.size.height.max(size)
 }
 
-#[cfg(all(test, feature = "js"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::text::MonoShaper;

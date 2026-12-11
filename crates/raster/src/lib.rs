@@ -2,6 +2,9 @@
 
 #[cfg(target_os = "android")]
 mod android_vulkan;
+#[cfg(any(target_os = "android", test))]
+#[path = "android_vulkan/retirement.rs"]
+mod android_vulkan_retirement;
 mod arena;
 mod atlas;
 mod batch;
@@ -81,7 +84,7 @@ pub use atlas::AtlasStats;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 pub use metal::MetalSliceBatch;
 pub use surface::{HeadlessTarget, RawSurfaceHandle, WgpuSurface};
-pub use textures::{GpuImage, TextureFactory};
+pub use textures::{GpuImage, StagedUpload, TextureFactory, UploadBatch};
 
 use rustc_hash::FxHashMap;
 use std::collections::HashSet;
@@ -552,6 +555,7 @@ impl Rasterizer {
     pub fn trim(&mut self) {
         self.invalidate_pictures();
         if let Some(device) = self.device.as_mut() {
+            device.textures.discard_pending();
             device.textures.clear();
             drop(device.textures.evictions());
             device.compositor.trim();
@@ -695,14 +699,16 @@ impl Rasterizer {
         let _compose = tracing::debug_span!(target: "impasto::render", "compose").entered();
         let device = self.device.as_mut().ok_or(Status::NotReady)?;
         let gpu = &device.gpu;
+        let generation = device.generation;
         let compositor = &mut device.compositor;
-        let (atlas, encode, flush, submit_done, queue_submit) = gpu
+        let textures = &mut device.textures;
+        let (atlas, encode, flush, submit_done, queue_submit, pending_data) = gpu
             .hot_validation(|| {
                 let stage = Instant::now();
                 let command = {
                     let _span = tracing::debug_span!(target: "impasto::render", "encode").entered();
                     let frame = self.frame.as_ref().ok_or(Status::NotReady)?;
-                    let scene = frame.scene(&self.fonts, &device.textures, None);
+                    let scene = frame.scene(&self.fonts, textures, None);
                     let mut tail = encode(compositor, gpu, scene, capture.as_mut())?;
                     if gpu.backend != RasterBackend::Metal
                         && let Some(capture) = &capture
@@ -720,17 +726,41 @@ impl Rasterizer {
                     Some(uploads) => uploads,
                     None => FrameUploads::flush(compositor, gpu)?,
                 };
+                let pending = textures.take_pending(generation);
+                let (pending_cmd, pending_data) = match pending {
+                    Some(pending) => (Some(pending.command), Some(pending.data)),
+                    None => (None, None),
+                };
                 let stage = Instant::now();
                 {
                     let _span =
                         tracing::debug_span!(target: "impasto::render", "queue_submit").entered();
-                    let index = gpu.submit(producers.into_iter().chain(prelude).chain([command]));
+                    let index = gpu.submit(
+                        pending_cmd
+                            .into_iter()
+                            .chain(producers)
+                            .chain(prelude)
+                            .chain([command]),
+                    );
                     compositor.submitted(gpu, index);
                 }
                 let done = Instant::now();
-                Ok((atlas, encode, flush, done, done.duration_since(stage)))
+                Ok((
+                    atlas,
+                    encode,
+                    flush,
+                    done,
+                    done.duration_since(stage),
+                    pending_data,
+                ))
             })
-            .inspect_err(|_| compositor.discard_frame())?;
+            .inspect_err(|_| {
+                compositor.discard_frame();
+                textures.discard_pending();
+            })?;
+        if let Some(data) = pending_data {
+            textures.publish_pending_data(data);
+        }
         if let (Some(profiler), Some(capture)) = (&mut device.profiler, capture) {
             self.gpu_sample = profiler.submitted(gpu, capture);
         }

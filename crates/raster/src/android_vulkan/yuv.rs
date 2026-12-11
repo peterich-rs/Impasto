@@ -5,7 +5,8 @@ use std::{collections::HashMap, io::Cursor, sync::Arc};
 use ash::{util::read_spv, vk};
 use wgpu::hal::{self, api::Vulkan, vulkan::TextureMemory};
 
-use super::{ExternalQueue, ImageAllocation, Retired, color_subresource};
+use super::{ExternalQueue, ImageAllocation, color_subresource};
+use crate::android_vulkan_retirement::{LeaseOnce, PendingRetirement};
 use crate::{PixelSize, gpu::Gpu};
 
 const SAMPLED_RGBA: vk::Format = vk::Format::R8G8B8A8_SRGB;
@@ -503,29 +504,22 @@ impl Frame {
 pub(super) struct SubmittedFrame {
     frame: Frame,
     fence: vk::Fence,
-    lease: Box<dyn FnOnce() + Send + Sync>,
 }
 
 impl SubmittedFrame {
-    pub(super) fn release(self) {
-        let Self {
-            frame,
-            fence,
-            lease,
-        } = self;
-        let raw = &frame.input.device;
-        if matches!(
-            super::wait_for_transfer(raw, fence),
-            Err(super::TransferError::InFlight)
-        ) {
-            // The frame retains the imported image, command pool and destination device.
-            std::mem::forget((frame, lease));
-            return;
-        }
+    pub(super) fn device(&self) -> &ash::Device {
+        &self.frame.input.device
+    }
+
+    pub(super) fn fence(&self) -> vk::Fence {
+        self.fence
+    }
+
+    pub(super) fn destroy_and_drop(self) {
+        let Self { frame, fence } = self;
         // SAFETY: the transfer has completed or the device is lost.
-        unsafe { raw.destroy_fence(fence, None) };
+        unsafe { frame.input.device.destroy_fence(fence, None) };
         drop(frame);
-        lease();
     }
 }
 
@@ -560,13 +554,12 @@ pub(super) fn convert(
     let hal = unsafe { gpu.device.as_hal::<Vulkan>() }.ok_or(vk::Result::ERROR_DEVICE_LOST)?;
     let command = frame.record(size, max_descriptors)?;
     let fence = frame.input.submit(command, &queue.gate)?;
-    if let Err(error) = queue.retired.send(Retired::Converted(SubmittedFrame {
-        frame,
-        fence,
-        lease,
-    })) {
-        error.0.release(&queue.gate);
-    }
+    queue
+        .retirement
+        .enqueue(PendingRetirement::ConvertedPending {
+            converted: SubmittedFrame { frame, fence },
+            lease: LeaseOnce::new(lease),
+        });
     let desc = wgpu::TextureDescriptor {
         label: Some("impasto converted Android YUV"),
         size: crate::compositor::extent([size.width, size.height]),

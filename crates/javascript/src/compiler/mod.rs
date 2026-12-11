@@ -210,3 +210,93 @@ impl Loader for CatalogLoader {
         Err(unresolved(ctx, name))
     }
 }
+
+/// Compiles `source` against static native module export lists and an optional
+/// bare-host prefix (e.g., `"@impasto/"`) without exposing QuickJS `Runtime`.
+pub fn compile_with_declarations(
+    source: &str,
+    name: &str,
+    module: bool,
+    modules: &[(&str, &[&str])],
+    host_prefix: Option<&str>,
+) -> Result<CompiledBytecode, BytecodeError> {
+    let modules: Vec<(String, Vec<String>)> = modules
+        .iter()
+        .map(|&(spec, exports)| {
+            (
+                spec.to_owned(),
+                exports.iter().map(|&name| name.to_owned()).collect(),
+            )
+        })
+        .collect();
+    let host_prefix = host_prefix.map(str::to_owned);
+    struct DeclEnv {
+        modules: Vec<(String, Vec<String>)>,
+        host_prefix: Option<String>,
+    }
+    struct DeclResolver;
+    impl Resolver for DeclResolver {
+        fn resolve<'js>(
+            &mut self,
+            _ctx: &Ctx<'js>,
+            _base: &str,
+            name: &str,
+            _attributes: Option<ImportAttributes<'js>>,
+        ) -> rquickjs::Result<String> {
+            Ok(name.to_owned())
+        }
+    }
+    struct DeclLoader {
+        modules: Vec<(String, Vec<String>)>,
+        host_prefix: Option<String>,
+    }
+    impl Loader for DeclLoader {
+        fn load<'js>(
+            &mut self,
+            ctx: &Ctx<'js>,
+            name: &str,
+            _attributes: Option<ImportAttributes<'js>>,
+        ) -> rquickjs::Result<Module<'js>> {
+            if let Some((_, exports)) = self.modules.iter().find(|(spec, _)| spec == name) {
+                let mut src = String::new();
+                for export in exports {
+                    src.push_str("export let ");
+                    src.push_str(export);
+                    src.push_str(";\n");
+                }
+                return Module::declare(ctx.clone(), name, src);
+            }
+            if let Some(prefix) = &self.host_prefix
+                && let Some(rest) = name.strip_prefix(prefix.as_str())
+                && !rest.is_empty()
+                && !rest.contains(['/', '\\'])
+            {
+                return Module::declare(ctx.clone(), name, "export {};");
+            }
+            Err(rquickjs::Exception::throw_reference(
+                ctx,
+                &format!("bundle has an unresolved module: {name}"),
+            ))
+        }
+    }
+    impl CompileEnvironment for DeclEnv {
+        fn prepare(&self, runtime: &Runtime) {
+            runtime.set_loader(
+                DeclResolver,
+                DeclLoader {
+                    modules: self.modules.clone(),
+                    host_prefix: self.host_prefix.clone(),
+                },
+            );
+        }
+    }
+    bytecode::compile(
+        source,
+        name,
+        module,
+        &DeclEnv {
+            modules,
+            host_prefix,
+        },
+    )
+}

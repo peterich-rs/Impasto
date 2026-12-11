@@ -18,4 +18,4 @@ The style engine supports native flexbox and grid properties, responsive variant
 
 `setTheme` binds theme tokens for the window. Use a color token named `accent` as `bg-accent`. A `{ light, dark }` pair resolves according to the active color scheme. Use `setColorScheme("dark")` or `setColorScheme("light")` to override the platform scheme. Read `token(name)()` when JavaScript or a Canvas draw function needs a token value.
 
-Run `impasto sync` to generate the app's TypeScript declarations for supported inline properties and component props. The declarations come from the [native style source](../../crates/style/src/ts_types.rs) and the [engine API](../../crates/engine/src/js/declarations.rs).
+Run `impasto sync` to generate the app's TypeScript declarations for supported inline properties and component props. The declarations come from the [native style source](../../crates/style/src/ts_types.rs) and the [runtime API](../../crates/runtime-js/src/declarations.rs).

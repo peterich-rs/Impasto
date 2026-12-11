@@ -10,6 +10,7 @@ mod entry;
 mod extension;
 pub(crate) use entry::TrustedArchive;
 pub use entry::TrustedBytecode;
+pub mod kernel;
 pub(crate) mod native_resource;
 mod opaque;
 pub(crate) mod reactive;

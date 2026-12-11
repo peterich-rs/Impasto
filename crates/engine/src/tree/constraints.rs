@@ -236,7 +236,7 @@ impl Tree {
         parent: NodeId,
     ) -> Result<Option<(Rect, bool)>, Error> {
         if let Some((pager, targets)) = self.constraints.pagers.get(&marker) {
-            let width = self.node(*pager)?.w;
+            let width = self.node(*pager)?.w();
             if width > 0. && !targets.is_empty() {
                 let page =
                     (self.scroll_offset(*pager)?.0 / width).clamp(0., (targets.len() - 1) as f32);
@@ -318,7 +318,7 @@ impl Tree {
                             .target
                             .map(|target| motion.position_velocity(target, self.clock_ms))
                     })
-                    .unwrap_or(([node.x, node.y, node.w, node.h], [0.0; 4]));
+                    .unwrap_or(([node.x(), node.y(), node.w(), node.h()], [0.0; 4]));
                 next.animate
                     .filter(|(k, d)| k.is_finite() && *k > 0. && d.is_finite() && *d > 0.)
                     .map(|(stiffness, damping)| BoundsMotion {
@@ -342,7 +342,7 @@ impl Tree {
         self.constraints.measured.remove(&id);
         self.constraints.epoch = None;
         self.node_mut(id)?
-            .layout_flags
+            .layout_flags_mut()
             .insert(super::node::LayoutFlags::BOUNDARY_DIRTY);
         self.mark_layout_from(id);
         Ok(())
@@ -416,7 +416,7 @@ impl Tree {
 
     pub fn solve_post_layout_constraints(&mut self) -> Result<(), Error> {
         for (id, page) in std::mem::take(&mut self.constraints.resized_pages) {
-            let width = self.node(id)?.w;
+            let width = self.node(id)?.w();
             let (_, y) = self.scroll_offset(id)?;
             self.stop_scroll(id)?;
             self.set_scroll_offset(id, page as f32 * width, y)?;
@@ -438,7 +438,7 @@ impl Tree {
         }
         for i in 0..self.constraints.entries.len() {
             let (id, constraint) = self.constraints.entries[i];
-            let Some(parent) = self.node(id)?.parent else {
+            let Some(parent) = self.node(id)?.parent() else {
                 self.constraints.bounds_motion.remove(&id);
                 continue;
             };
@@ -473,8 +473,8 @@ impl Tree {
                         spec,
                         anchor,
                         boundary,
-                        if spec.match_width { width } else { panel.w },
-                        panel.h,
+                        if spec.match_width { width } else { panel.w() },
+                        panel.h(),
                     );
                     (
                         self.pointer_local(parent, scene.x, scene.y)
@@ -526,11 +526,13 @@ impl Tree {
                 }
             }
             let rect = (rect[0], rect[1], rect[2].max(0.), rect[3].max(0.));
-            let node = self.node_mut(id)?;
-            if (node.x, node.y, node.w, node.h) != rect {
-                node.content_w = (node.content_w + rect.2 - node.w).max(0.0);
-                node.content_h = (node.content_h + rect.3 - node.h).max(0.0);
-                (node.x, node.y, node.w, node.h) = rect;
+            let mut node = self.node_mut(id)?;
+            let prev = *node.as_ref().geom();
+            if (prev.x, prev.y, prev.w, prev.h) != rect {
+                let geom = node.geom_mut();
+                geom.content_w = (geom.content_w + rect.2 - geom.w).max(0.0);
+                geom.content_h = (geom.content_h + rect.3 - geom.h).max(0.0);
+                (geom.x, geom.y, geom.w, geom.h) = rect;
                 self.layout_geometry_epoch = self.layout_geometry_epoch.wrapping_add(1);
                 self.repaint_ancestors(id);
                 self.semantics_geometry_changed(Some(id));
@@ -549,9 +551,9 @@ impl Tree {
         let mut bottom = f32::NEG_INFINITY;
         for (cx, cy) in [
             (x, y),
-            (x + node.w, y),
-            (x, y + node.h),
-            (x + node.w, y + node.h),
+            (x + node.w(), y),
+            (x, y + node.h()),
+            (x + node.w(), y + node.h()),
         ] {
             let Some((lx, ly)) = self
                 .layout_to_scene(target, cx, cy)
@@ -647,14 +649,14 @@ impl Tree {
                 continue;
             };
             let next = NodeRectChange {
-                x: node.x,
-                y: node.y,
-                w: node.w,
-                h: node.h,
+                x: node.x(),
+                y: node.y(),
+                w: node.w(),
+                h: node.h(),
                 scene_x: rect.x,
                 scene_y: rect.y,
-                content_w: node.content_w,
-                content_h: node.content_h,
+                content_w: node.content_w(),
+                content_h: node.content_h(),
             };
             if Some(next) != *previous {
                 changes.push((id, next));

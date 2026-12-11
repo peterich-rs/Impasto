@@ -512,7 +512,6 @@ fn hiding_and_removing_a_scroller_end_its_locked_drag() -> Result<(), crate::Err
     Ok(())
 }
 
-#[cfg(feature = "js")]
 #[test]
 fn a_locked_scroll_does_not_resolve_hover_or_active_styles() -> Result<(), crate::Error> {
     let mut tree = Tree::new(MonoShaper::default());

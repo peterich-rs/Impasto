@@ -75,17 +75,17 @@ impl Tree {
     fn zoom_target(&self, mut id: NodeId) -> Option<NodeId> {
         let mut transform = None;
         while let Some(node) = self.get(id) {
-            if node.behavior.as_ref().is_some_and(|b| b.zoom) {
+            if node.behavior().is_some_and(|b| b.zoom) {
                 return Some(id);
             }
             if transform.is_none()
                 && node
-                    .paint_flags
+                    .paint_flags()
                     .contains(super::super::node::PaintFlags::TRANSFORM)
             {
                 transform = Some(id);
             }
-            let Some(parent) = node.parent else {
+            let Some(parent) = node.parent() else {
                 break;
             };
             id = parent;
@@ -100,7 +100,7 @@ impl Tree {
             if node.recognizers().rotate || node.has_listener(30) {
                 return Some(id);
             }
-            current = node.parent;
+            current = node.parent();
         }
         None
     }

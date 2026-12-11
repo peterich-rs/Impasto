@@ -458,21 +458,20 @@ fn run_bytecode(bundle: &Path) -> Result<()> {
         ..engine::session::ModuleConfig::disconnected()
     };
     let name = bundle.to_string_lossy();
-    let log: engine::js::ConsoleLog = Box::new(|level, line| {
+    let log: runtime_js::ConsoleLog = Box::new(|level, line| {
         if level >= 3 {
             eprintln!("{line}");
         }
     });
     // SAFETY: the caller supplies an unmodified locally compiled IQJS file.
-    let mut session = unsafe {
-        engine::js::open_trusted_bytecode(
-            &bytes,
-            &name,
-            engine::text::MonoShaper::default(),
-            log,
-            config,
-        )
-    }?;
+    let trusted = unsafe { javascript::runtime::TrustedBytecode::from_bytes(&bytes) };
+    let mut session = runtime_js::open_trusted_bytecode(
+        trusted,
+        &name,
+        engine::text::MonoShaper::default(),
+        log,
+        config,
+    )?;
     session.metrics(&engine::session::Metrics::new(360.0, 640.0, 2.0));
     for step in 0..4 {
         session.frame(engine::session::FrameTime::at(f64::from(step) * 16.0));

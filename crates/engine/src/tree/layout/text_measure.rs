@@ -1,6 +1,7 @@
+use super::super::node::{Content, TopoSlot};
 use super::{
     Arc, AvailableSpace, Cell, Error, FxHashMap, Instant, LayoutCause, LayoutFlags, NodeId,
-    SINGLE_LINE_MAX, Shaper, Size, Slot, Style, TextSize, Tree,
+    SINGLE_LINE_MAX, Shaper, Size, Style, TextSize, Tree,
 };
 
 impl Tree {
@@ -33,28 +34,22 @@ impl Tree {
         let mut provisional = FxHashMap::default();
         let mut scratch_measured = Vec::new();
         for id in std::mem::take(&mut self.changed_text) {
-            let Some(slot) = self
-                .slots
-                .get(id.index as usize)
-                .filter(|slot| slot.generation == id.generation)
-            else {
+            let Some(idx) = self.nodes.opt_idx(id) else {
                 continue;
             };
-            let Some(node) = &slot.node else {
+            if !self.nodes.topo[idx.slot()].is_layout_active() {
                 continue;
-            };
-            let Some(taffy) = node.taffy else {
-                continue;
-            };
-            let reuse = if let Some(text) = node.text()
+            }
+            let reuse = if let Some(text) = self.nodes.contents[idx.slot()].text()
                 && self.laid_out
                 && text.inline_anchors.is_empty()
-                && self.taffy.can_probe_text(taffy)
+                && self.layout_arena.can_probe_text(&self.nodes, idx)
             {
                 let width = text.max_width.get();
                 provisional.clear();
                 let mut env = MeasureEnv {
-                    slots: &self.slots,
+                    topo: &self.nodes.topo,
+                    contents: &self.nodes.contents,
                     shaper: &mut *self.shaper,
                     text_scale: self.text_scale,
                     text_reused: &self.text_reused,
@@ -63,8 +58,9 @@ impl Tree {
                 };
                 measurements.clear();
                 let trace = &mut self.text_probes;
-                let same = self.taffy.text_outputs_match(
-                    taffy,
+                let same = self.layout_arena.text_outputs_match(
+                    &self.nodes,
+                    idx,
                     |inputs, context, style, needs_baseline, inline| {
                         leaf_output(inputs, style, |known, available| {
                             let intrinsic = matches!(available.width, AvailableSpace::MinContent);
@@ -114,7 +110,9 @@ impl Tree {
                     },
                 );
                 provisional = env.provisional;
-                text.max_width.set(width);
+                if let Some(text) = self.nodes.contents[idx.slot()].text() {
+                    text.max_width.set(width);
+                }
                 same
             } else {
                 false
@@ -123,12 +121,12 @@ impl Tree {
                 self.same_text_layouts = self.same_text_layouts.saturating_add(1);
                 // The previous width is still committed once every probe agrees.
                 if self.sync_metrics_one(id)
-                    && let Ok(node) = self.node_mut(id)
+                    && let Ok(mut node) = self.node_mut(id)
                 {
-                    node.layout_flags.remove(LayoutFlags::TEXT_DIRTY);
+                    node.layout_flags_mut().remove(LayoutFlags::TEXT_DIRTY);
                 }
             } else {
-                self.taffy.mark_dirty(taffy)?;
+                self.layout_arena.invalidate_node(&self.nodes, idx, "text");
                 self.mark_layout_from(id);
             }
         }
@@ -206,7 +204,8 @@ fn line_limit(space: AvailableSpace) -> f32 {
 }
 
 pub(super) struct MeasureEnv<'a> {
-    pub(super) slots: &'a [Slot],
+    pub(super) topo: &'a [TopoSlot],
+    pub(super) contents: &'a [Content],
     pub(super) shaper: &'a mut dyn Shaper,
     pub(super) text_scale: f32,
     pub(super) text_reused: &'a Cell<u32>,
@@ -253,14 +252,14 @@ pub(super) fn measure_leaf(
     let Some(index) = context else {
         return (Size::ZERO, None);
     };
-    let Some(slot) = env.slots.get(index) else {
+    let Some(slot) = env.topo.get(index).filter(|t| t.is_live()) else {
         return (Size::ZERO, None);
     };
-    let Some(node) = slot.node.as_ref() else {
+    let Some(content) = env.contents.get(index) else {
         return (Size::ZERO, None);
     };
     let mut baseline = None;
-    let size = if let Some(text) = node.text() {
+    let size = if let Some(text) = content.text() {
         // A min-content query uses the shaper's intrinsic width for the full
         // metrics key: family, weight, and runs, not a whitespace split alone.
         if !inline.is_empty() {
@@ -368,7 +367,7 @@ pub(super) fn measure_leaf(
                 size
             }
         }
-    } else if let Some(image) = node.image() {
+    } else if let Some(image) = content.image() {
         TextSize {
             width: image.width,
             height: image.height,

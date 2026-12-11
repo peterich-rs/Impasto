@@ -46,7 +46,6 @@ pub(super) struct PointerTable {
     pub(super) pending_tap: Option<PendingTap>,
     /// Scene point of the pointer event currently being dispatched.
     pub(super) pointer: Option<PointerEvent>,
-    #[cfg(feature = "js")]
     pub(crate) dispatch_pointer: Option<PointerEvent>,
 }
 
@@ -67,7 +66,6 @@ impl Default for PointerTable {
             pending: Vec::new(),
             pending_tap: None,
             pointer: None,
-            #[cfg(feature = "js")]
             dispatch_pointer: None,
         }
     }
@@ -663,7 +661,7 @@ impl Tree {
         let (dx, dy) = note_move(drag, event);
         let scroll_kind = self
             .get(scroll)
-            .is_some_and(|node| node.kind == Kind::Scroll);
+            .is_some_and(|node| node.kind() == Kind::Scroll);
         if scroll_kind {
             if self.has_pre_scroll_ancestor(scroll) {
                 if let Ok(sample) = self.apply_chained_delta(scroll, -dx, -dy) {
@@ -1003,7 +1001,7 @@ impl Tree {
                     .is_some_and(|pressed| self.contains(node, pressed))
             });
             self.set_state_bit(node, NodeState::ACTIVE, active);
-            current = self.get(node).and_then(|n| n.parent);
+            current = self.get(node).and_then(|n| n.parent());
         }
     }
 
@@ -1029,8 +1027,7 @@ impl Tree {
         }
     }
 
-    #[cfg(feature = "js")]
-    pub(crate) fn pressed_target(&self, pointer: PointerId) -> Option<NodeId> {
+    pub fn pressed_target(&self, pointer: PointerId) -> Option<NodeId> {
         self.arena
             .routes
             .get(&pointer)
@@ -1041,8 +1038,7 @@ impl Tree {
         self.arena.captures.get(&pointer).copied()
     }
 
-    #[cfg(feature = "js")]
-    pub(crate) fn pointer_locked(&self, pointer: PointerId) -> bool {
+    pub fn pointer_locked(&self, pointer: PointerId) -> bool {
         self.pointer_capture(pointer).is_some()
             || self
                 .arena
@@ -1148,18 +1144,13 @@ impl Tree {
 
     /// Physical pointer associated with the active gesture, or the latest input sample.
     pub fn pointer_sample(&self) -> Option<PointerEvent> {
-        #[cfg(feature = "js")]
         if self.arena.dispatch_pointer.is_some() {
             return self.arena.dispatch_pointer;
         }
         self.arena.pointer
     }
 
-    #[cfg(feature = "js")]
-    pub(crate) fn set_dispatch_pointer(
-        &mut self,
-        sample: Option<PointerEvent>,
-    ) -> Option<PointerEvent> {
+    pub fn set_dispatch_pointer(&mut self, sample: Option<PointerEvent>) -> Option<PointerEvent> {
         std::mem::replace(&mut self.arena.dispatch_pointer, sample)
     }
 }
@@ -1218,34 +1209,5 @@ fn phase_name(phase: Phase) -> &'static str {
         Phase::Cancel => "cancel",
         Phase::Wheel => "wheel",
         Phase::Zoom => "zoom",
-    }
-}
-
-#[cfg(feature = "js")]
-impl Tree {
-    pub(crate) fn interaction_targets(&self) -> super::ops::InteractionTargets {
-        let mut targets = super::ops::InteractionTargets::default();
-        targets.focus = self.focused;
-        for id in self
-            .arena
-            .hover_path
-            .entries()
-            .iter()
-            .map(|entry| entry.id)
-            .chain(self.arena.routes.values().flat_map(|route| {
-                [
-                    route.pressed,
-                    route
-                        .drag
-                        .as_ref()
-                        .and_then(|drag| drag.scroll.or(drag.hit)),
-                ]
-                .into_iter()
-                .flatten()
-            }))
-        {
-            targets.push(id);
-        }
-        targets
     }
 }
