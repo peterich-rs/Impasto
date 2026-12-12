@@ -554,8 +554,30 @@ pub(crate) fn build_rust(
         bail!("Cargo returned invalid iOS static linker flags");
     }
     // This is diagnostic output from our Cargo invocation. Xcode accepts the
-    // space-separated -l flags and -framework NAME pairs reported by rustc.
-    Ok(flags.to_owned())
+    // space-separated -l flags and -framework NAME pairs reported by rustc, while
+    // Xcode's own clang driver already supplies libclang_rt.<platform>.a without -L.
+    Ok(filter_darwin_static_libs(flags))
+}
+
+fn filter_darwin_static_libs(flags: &str) -> String {
+    let mut kept = Vec::new();
+    let mut tokens = flags.split_whitespace();
+    while let Some(token) = tokens.next() {
+        if token.starts_with("-lclang_rt.") {
+            continue;
+        }
+        if token == "-l" {
+            if let Some(next) = tokens.next()
+                && !next.starts_with("clang_rt.")
+            {
+                kept.push(token);
+                kept.push(next);
+            }
+            continue;
+        }
+        kept.push(token);
+    }
+    kept.join(" ")
 }
 
 pub(crate) fn bundle_id(app: &App) -> String {
@@ -1099,4 +1121,19 @@ fn require_output(output: Output, action: &str) -> Result<String> {
         );
     }
     String::from_utf8(output.stdout).with_context(|| format!("{action} returned invalid UTF-8"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::filter_darwin_static_libs;
+
+    #[test]
+    fn filter_darwin_static_libs_strips_clang_rt_entries() {
+        let input =
+            "-framework Metal -lc++ -lclang_rt.osx -l clang_rt.iossim -lobjc -lclang_rt.ios";
+        assert_eq!(
+            filter_darwin_static_libs(input),
+            "-framework Metal -lc++ -lobjc"
+        );
+    }
 }
