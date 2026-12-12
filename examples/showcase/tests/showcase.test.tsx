@@ -79,7 +79,7 @@ test("all 12 showcase demos switch cleanly and handle core interactions", async 
   await hasText("Active toasts: 0 · Undo actions triggered: 1");
 
   // Shaders demo uniform preset toggle
-  await clickButton("WGSL Shaders");
+  await clickButton("SkSL Shaders");
   await hasText("Cosine Plasma");
   await clickButton("2.2x");
   await clickButton("Freq 9");
@@ -111,11 +111,11 @@ test("narrow viewport switches between index and detail and supports back", asyn
   await screen.advanceFrames(4);
 
   // Index list shown first
-  await screen.byRole("button", { name: "WGSL Shaders" });
+  await screen.byRole("button", { name: "SkSL Shaders" });
   assert.equal((await screen.nodes("button", "Back")).length, 0);
 
   // Opening a demo shows Back button
-  await clickButton("WGSL Shaders");
+  await clickButton("SkSL Shaders");
   await screen.byRole("button", { name: "Back" });
 
   // Hardware/software back returns to index

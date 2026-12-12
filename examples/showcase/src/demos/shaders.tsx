@@ -8,57 +8,76 @@ import {
 } from "impasto";
 import { Card, Chip, PageHeader, Section, usePalette } from "../components/chrome";
 
-const PLASMA_WGSL = `
-fn cosine_palette(t: f32) -> vec3<f32> {
-  let a = vec3<f32>(0.45, 0.50, 0.58);
-  let b = vec3<f32>(0.38, 0.34, 0.36);
-  let c = vec3<f32>(1.0, 1.0, 1.0);
-  let d = vec3<f32>(0.05, 0.18, 0.36);
+const PLASMA_SKSL = `
+uniform float2 iResolution;
+uniform float iTime;
+uniform float speed;
+uniform float freq;
+
+float3 cosine_palette(float t) {
+  float3 a = float3(0.45, 0.50, 0.58);
+  float3 b = float3(0.38, 0.34, 0.36);
+  float3 c = float3(1.0, 1.0, 1.0);
+  float3 d = float3(0.05, 0.18, 0.36);
   return a + b * cos(6.2831853 * (c * t + d));
 }
 
-fn effect_main(pos: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
-  let uv = pos / max(size, vec2<f32>(1.0));
-  let aspect = size.x / max(size.y, 1.0);
-  let p = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5);
-  let t = (effect_time() + 1.5) * max(effect_uniform(0u), 0.1);
-  let freq = max(effect_uniform(1u), 1.0);
-  let wave = sin(p.x * freq + t) + sin(p.y * freq - t * 0.8) + sin((p.x + p.y) * freq * 0.7 + t * 0.5);
-  let rgb = clamp(cosine_palette(wave * 0.18 + t * 0.04), vec3<f32>(0.0), vec3<f32>(1.0));
-  return vec4<f32>(rgb, 1.0);
+half4 main(float2 pos) {
+  float2 size = max(iResolution, float2(1.0));
+  float2 uv = pos / size;
+  float aspect = size.x / size.y;
+  float2 p = float2((uv.x - 0.5) * aspect, uv.y - 0.5);
+  float t = (iTime + 1.5) * max(speed, 0.1);
+  float f = max(freq, 1.0);
+  float wave = sin(p.x * f + t) + sin(p.y * f - t * 0.8) + sin((p.x + p.y) * f * 0.7 + t * 0.5);
+  float3 rgb = clamp(cosine_palette(wave * 0.18 + t * 0.04), float3(0.0), float3(1.0));
+  return half4(half3(rgb), 1.0);
 }
 `;
 
-const ORBS_WGSL = `
-fn effect_main(pos: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
-  let uv = pos / max(size, vec2<f32>(1.0));
-  let aspect = size.x / max(size.y, 1.0);
-  let p = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5);
-  let t = (effect_time() + 1.1) * max(effect_uniform(0u), 0.1);
-  let c1 = vec2<f32>(cos(t * 0.9) * 0.35, sin(t * 0.7) * 0.22);
-  let c2 = vec2<f32>(sin(t * 0.6) * 0.32, cos(t * 1.1) * 0.24);
-  let d1 = exp(-10.0 * dot(p - c1, p - c1));
-  let d2 = exp(-12.0 * dot(p - c2, p - c2));
-  let bg = vec3<f32>(0.07, 0.11, 0.18);
-  let orb1 = vec3<f32>(0.15, 0.58, 0.98) * d1;
-  let orb2 = vec3<f32>(0.18, 0.82, 0.56) * d2;
-  return vec4<f32>(clamp(bg + orb1 + orb2, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+const ORBS_SKSL = `
+uniform float2 iResolution;
+uniform float iTime;
+uniform float speed;
+uniform float freq;
+
+half4 main(float2 pos) {
+  float2 size = max(iResolution, float2(1.0));
+  float2 uv = pos / size;
+  float aspect = size.x / size.y;
+  float2 p = float2((uv.x - 0.5) * aspect, uv.y - 0.5);
+  float t = (iTime + 1.1) * max(speed, 0.1);
+  float spread = 0.0 * freq;
+  float2 c1 = float2(cos(t * 0.9) * 0.35 + spread, sin(t * 0.7) * 0.22);
+  float2 c2 = float2(sin(t * 0.6) * 0.32, cos(t * 1.1) * 0.24);
+  float d1 = exp(-10.0 * dot(p - c1, p - c1));
+  float d2 = exp(-12.0 * dot(p - c2, p - c2));
+  float3 bg = float3(0.07, 0.11, 0.18);
+  float3 orb1 = float3(0.15, 0.58, 0.98) * d1;
+  float3 orb2 = float3(0.18, 0.82, 0.56) * d2;
+  return half4(half3(clamp(bg + orb1 + orb2, float3(0.0), float3(1.0))), 1.0);
 }
 `;
 
-const RIPPLE_WGSL = `
-fn effect_main(pos: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
-  let uv = pos / max(size, vec2<f32>(1.0));
-  let aspect = size.x / max(size.y, 1.0);
-  let p = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5);
-  let t = (effect_time() + 1.0) * max(effect_uniform(0u), 0.1);
-  let dist = length(p);
-  let freq = max(effect_uniform(1u), 2.0);
-  let ring = 0.5 + 0.5 * cos(dist * freq * 4.5 - t * 3.0);
-  let fade = exp(-2.0 * dist);
-  let base = vec3<f32>(0.08, 0.12, 0.20);
-  let tint = vec3<f32>(0.24, 0.66, 0.98) * ring * fade;
-  return vec4<f32>(clamp(base + tint, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+const RIPPLE_SKSL = `
+uniform float2 iResolution;
+uniform float iTime;
+uniform float speed;
+uniform float freq;
+
+half4 main(float2 pos) {
+  float2 size = max(iResolution, float2(1.0));
+  float2 uv = pos / size;
+  float aspect = size.x / size.y;
+  float2 p = float2((uv.x - 0.5) * aspect, uv.y - 0.5);
+  float t = (iTime + 1.0) * max(speed, 0.1);
+  float dist = length(p);
+  float f = max(freq, 2.0);
+  float ring = 0.5 + 0.5 * cos(dist * f * 4.5 - t * 3.0);
+  float fade = exp(-2.0 * dist);
+  float3 base = float3(0.08, 0.12, 0.20);
+  float3 tint = float3(0.24, 0.66, 0.98) * ring * fade;
+  return half4(half3(clamp(base + tint, float3(0.0), float3(1.0))), 1.0);
 }
 `;
 
@@ -66,9 +85,9 @@ let cachedPrograms: { plasma: number; orbs: number; ripple: number } | null = nu
 function shaderPrograms() {
   if (!cachedPrograms) {
     cachedPrograms = {
-      plasma: registerShaderProgram("showcase-plasma", PLASMA_WGSL, true),
-      orbs: registerShaderProgram("showcase-orbs", ORBS_WGSL, true),
-      ripple: registerShaderProgram("showcase-ripple", RIPPLE_WGSL, true),
+      plasma: registerShaderProgram("showcase-plasma", PLASMA_SKSL, true),
+      orbs: registerShaderProgram("showcase-orbs", ORBS_SKSL, true),
+      ripple: registerShaderProgram("showcase-ripple", RIPPLE_SKSL, true),
     };
   }
   return cachedPrograms;
@@ -93,8 +112,8 @@ export function ShadersDemo() {
   return (
     <View style={{ gap: 18 }}>
       <PageHeader
-        title="WGSL Shaders"
-        subtitle="Naga-validated GPU ShaderEffect fragments driven by frame clock and packed Float32 uniforms."
+        title="SkSL Shaders"
+        subtitle="Skia RuntimeEffect SkSL fragments driven by frame clock and packed Float32 uniforms."
         badge="Graphics"
       />
 

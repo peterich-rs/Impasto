@@ -567,7 +567,7 @@ pub(crate) fn script(
                 .extension()
                 .and_then(|extension| extension.to_str())
                 .is_some_and(|extension| {
-                    matches!(extension, "png" | "jpg" | "jpeg" | "webp" | "wgsl" | "svg")
+                    matches!(extension, "png" | "jpg" | "jpeg" | "webp" | "sksl" | "svg")
                 })
         });
         let dependencies = chunk
@@ -798,7 +798,7 @@ fn plan_delta(
             }
             let factory = &after[importer];
             if factory.replay.is_none()
-                || (id.ends_with(".wgsl")
+                || (id.ends_with(".sksl")
                     && factory.replay.is_some_and(|effects| !effects.is_empty()))
             {
                 // A top-level shader handle retains the registered program.

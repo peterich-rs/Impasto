@@ -251,12 +251,14 @@ struct Frame {
     has_gpu_views: bool,
     damage: DamageRect,
     compositor_overrides: HashMap<LayerId, Layer>,
+    shader_uniform_overrides: HashMap<LayerId, Vec<(u8, f32)>>,
 }
 
 pub struct Rasterizer {
     options: RasterOptions,
     fonts: FontLibrary,
     gpu_views: gpu_view::GpuViews,
+    effects: runtime_effect::RuntimeEffectCache,
     device: Option<DeviceState>,
     frame: Option<Frame>,
     stats: SubmitStats,
@@ -285,6 +287,7 @@ impl Rasterizer {
             options,
             fonts,
             gpu_views: gpu_view::GpuViews::default(),
+            effects: runtime_effect::RuntimeEffectCache::default(),
             device: None,
             frame: None,
             stats: SubmitStats::default(),
@@ -364,6 +367,16 @@ impl Rasterizer {
 
     pub fn take_effect_failures(&mut self) -> Vec<EffectFailure> {
         std::mem::take(&mut self.effect_failures)
+    }
+
+    pub(crate) fn elapsed_shader_time_secs(&self) -> f32 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "elapsed seconds since first frame fit within f32 precision for shader animation"
+        )]
+        self.first_render_ms.map_or(0.0, |first| {
+            ((self.render_time_ms - first).max(0.0) / 1000.0) as f32
+        })
     }
 
     fn discard_device(&mut self) {
@@ -589,6 +602,7 @@ impl Rasterizer {
             has_gpu_views,
             damage: DamageRect::Full,
             compositor_overrides: HashMap::new(),
+            shader_uniform_overrides: HashMap::default(),
         });
         self.stats = stats;
         Ok(SubmitInfo {
@@ -629,6 +643,7 @@ impl Rasterizer {
         frame.tree = Arc::clone(tree);
         frame.scale = scale;
         frame.compositor_overrides.clear();
+        frame.shader_uniform_overrides.clear();
         frame.damage = DamageRect::Full;
 
         let stats = SubmitStats {
@@ -684,6 +699,16 @@ impl Rasterizer {
                 compositor_layer_samples(&frame.tree.layers, &frame.tree.tracks, &samples)
             {
                 frame.compositor_overrides = overrides;
+            }
+            frame.shader_uniform_overrides.clear();
+            for (track, sample) in frame.tree.tracks.iter().zip(&samples) {
+                if let engine::scene::CompositorProp::ShaderUniform(slot) = track.prop {
+                    frame
+                        .shader_uniform_overrides
+                        .entry(track.layer)
+                        .or_default()
+                        .push((slot, sample.value));
+                }
             }
             frame.damage = DamageRect::Full;
             frame.previous_revision = frame.revision;

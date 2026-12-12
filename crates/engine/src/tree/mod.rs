@@ -113,7 +113,7 @@ impl Default for TreeConfig {
 /// Render tree. `layout` writes positions. `pointer` updates click and drag.
 ///
 /// The shaper is erased here so one tree type serves the test shaper and the
-/// host's Parley shaper. The trait is not `Send`: the typography
+/// host's Skia shaper. The trait is not `Send`: the typography
 /// context stays on the UI thread, and so does the tree.
 pub struct Tree {
     store: store::NodeStore,

@@ -86,7 +86,7 @@ export const DEMOS: readonly DemoSpec[] = [
   },
   {
     id: "shaders",
-    title: "WGSL Shaders",
+    title: "SkSL Shaders",
     category: "Graphics & Motion",
     summary: "Live GPU ShaderEffect programs with Float32 uniforms",
     render: () => <ShadersDemo />,

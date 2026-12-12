@@ -4,7 +4,7 @@
 
 # Impasto
 
-**Cross-platform UI framework powered by Rust, QuickJS, and wgpu**
+**Cross-platform UI framework powered by Rust, QuickJS, and Skia**
 
 [![CI](https://github.com/peterich-rs/Impasto/actions/workflows/check.yml/badge.svg)](https://github.com/peterich-rs/Impasto/actions/workflows/check.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
@@ -14,7 +14,7 @@ English | [简体中文](README.zh-CN.md)
 
 </div>
 
-Impasto executes TSX application code in an embedded QuickJS runtime. A Rust UI engine (`engine`) uses Taffy for layout, Parley and Swash for text, and wgpu for rendering (`raster`). It targets native surfaces on **macOS 13+** (Metal), **iOS 15+** (UIKit / Metal), and **Android API 24+** (GLES / Vulkan).
+Impasto executes TSX application code in an embedded QuickJS runtime. A Rust UI engine (`engine`) uses Taffy for layout and Skia (`skia-safe`) for text shaping and GPU rendering (`raster`). It targets native surfaces on **macOS 13+** (Metal), **iOS 15+** (UIKit / Metal), and **Android API 24+** (GLES / Vulkan).
 
 > **Status:** Impasto is pre-1.0 and under active development. APIs and crate internals are evolving alongside the examples and test suites.
 
@@ -45,7 +45,7 @@ mount(Counter);
 ## Key Capabilities
 
 - **Native layout and styling.** Taffy resolves flexbox and grid layout. The Rust style engine applies Tailwind v4 utilities, theme tokens, and interaction states. [Styling and theming](docs/guides/styling-and-theming.md)
-- **Dedicated raster & scroll compositor**: 4-stage wgpu rendering pipeline (`Prepare`, `Collect`, `Encode`, `Present`) with Swash bitmap glyph atlases and display-rate scroll sampling ([Scrolling & Gestures](docs/guides/scrolling-and-gestures.md), [Rendering Pipeline](docs/architecture/rendering-pipeline.md)).
+- **Dedicated raster & scroll compositor**: Skia Ganesh rendering (`Metal` / `Vulkan` / `GLES`), `SkParagraph` typography, SkSL `RuntimeEffect` shaders, and display-rate scroll sampling ([Scrolling & Gestures](docs/guides/scrolling-and-gestures.md), [Rendering Pipeline](docs/architecture/rendering-pipeline.md)).
 - **Native Rust modules & plugins**: `#[impasto::module]` / `#[impasto::export]` SDK with `PluginContext` host primitives, Android Gradle & permission pruning, and Apple SwiftPM integration ([Plugins & Rust](docs/guides/plugins-and-rust.md)).
 - **Native Rust toolchain (no Node.js required)**: Oxc TSX lowering, Rolldown linking, IQJS bytecode with route chunk splitting, pinned TypeScript 7 checking, in-memory live reload, and headless `impasto test` ([Toolchain](docs/architecture/toolchain.md)).
 - **Out-of-process DevTools & Perfetto profiling**: Standalone macOS desktop workbench and browser client with bounded telemetry rings and GPU timestamp capture ([DevTools & Profiling](docs/guides/devtools-and-profiling.md)).
@@ -91,14 +91,14 @@ See the [Getting Started Guide](docs/guides/getting-started.md) and [Examples In
 ```text
 Impasto TSX ─▶ Oxc + Rolldown (crates/bundler) ─▶ QuickJS (crates/javascript)
                                                           │ javascript::host
-Embedder (macOS / iOS / Android) ◀─ wgpu + Parley (crates/raster) ◀─ Engine (crates/engine)
+Embedder (macOS / iOS / Android) ◀─ Skia (crates/raster) ◀─ Engine (crates/engine)
 ```
 
 | Directory | Contents |
 |---|---|
 | `crates/engine` | UI tree, state-aware styles, hit testing, gestures, Taffy layout, `LayerTree` recording |
 | `crates/style`, `crates/reactive` | Tailwind v4 and inline style resolution, theme tokens, and the signal dependency graph |
-| `crates/raster`, `crates/shader` | Parley/Swash glyph preparation, Lyon Canvas meshes, WGSL validation, wgpu renderer |
+| `crates/raster`, `crates/shader` | Skia Ganesh & `SkParagraph` text/2D rendering, SkSL validation and uniform reflection |
 | `crates/javascript` | Standalone QuickJS runtime, IQJS compiler, Web standard subset, pure-`std` `javascript::host` |
 | `crates/embedder/{common,macos,ios,android,bundled}` | Task runners, frame scheduling, platform windows, vsync, IME, accessibility, plugin hosting |
 | `crates/impasto`, `crates/impasto-macros` | Plugin SDK and `#[impasto::module]` / `#[impasto::export]` procedural macros |

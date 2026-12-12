@@ -403,6 +403,7 @@ impl Rasterizer {
         let target = slot.as_mut().ok_or(Status::NotReady)?;
         self.render_gpu_views_for_frame(pixels);
 
+        let elapsed_secs = self.elapsed_shader_time_secs();
         let started = std::time::Instant::now();
         let mut clear_only = true;
         if let (Some(device), Some(frame)) = (self.device.as_ref(), self.frame.as_ref()) {
@@ -412,9 +413,12 @@ impl Rasterizer {
                 &frame.tree,
                 &self.fonts,
                 &device.textures.entries,
+                &mut self.effects,
                 &frame.compositor_overrides,
+                &frame.shader_uniform_overrides,
                 frame.scale,
                 pixels,
+                elapsed_secs,
             );
             target.revision = Some(frame.revision);
             self.stats.render = out.stats;

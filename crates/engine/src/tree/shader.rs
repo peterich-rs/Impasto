@@ -20,7 +20,7 @@ const MAX_SHADER_ID: u64 = (1 << 53) - 1;
 static NEXT_SHADER_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Tree {
-    /// Registers WGSL for this session and reuses an ID for identical registrations.
+    /// Registers SkSL for this session and reuses an ID for identical registrations.
     ///
     /// # Errors
     /// Returns a [`ShaderError`] for invalid sizes or exhausted registration capacity.

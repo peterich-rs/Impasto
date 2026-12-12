@@ -341,6 +341,7 @@ impl Rasterizer {
         let texture = drawable.texture();
         let (playback_out, flush_elapsed, queue_submit_elapsed, submit_done) = {
             let device = self.device.as_ref().ok_or(Status::NotReady)?;
+            let elapsed_secs = self.elapsed_shader_time_secs();
             let mut gpu_ref = device.gpu.borrow_mut();
             let metal = match gpu_ref.as_mut() {
                 Some(crate::GpuBackend::Metal(metal)) => metal,
@@ -356,10 +357,13 @@ impl Rasterizer {
                     &frame.tree,
                     &self.fonts,
                     &device.textures.entries,
+                    &mut self.effects,
                     &frame.compositor_overrides,
+                    &frame.shader_uniform_overrides,
                     None,
                     frame.scale,
                     pixels,
+                    elapsed_secs,
                 )
             } else {
                 PlaybackOutput::default()
@@ -475,6 +479,7 @@ impl Rasterizer {
             .map(|index| frame.slices.get(index).ok_or(Status::BadScene))
             .transpose()?;
 
+        let elapsed_secs = self.elapsed_shader_time_secs();
         let mut gpu_ref = device.gpu.borrow_mut();
         let metal = match gpu_ref.as_mut() {
             Some(crate::GpuBackend::Metal(metal)) => metal,
@@ -492,10 +497,13 @@ impl Rasterizer {
             &frame.tree,
             &self.fonts,
             &device.textures.entries,
+            &mut self.effects,
             &frame.compositor_overrides,
+            &frame.shader_uniform_overrides,
             subset,
             frame.scale,
             pixels,
+            elapsed_secs,
         );
         metal
             .direct_context

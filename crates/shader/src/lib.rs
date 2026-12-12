@@ -1,338 +1,502 @@
-//! WGSL contract shared by the application compiler and the raster backend.
+//! Pure-Rust SkSL contract validation and uniform reflection shared by bundler and raster.
 
+use std::collections::HashSet;
 use std::fmt;
 
-use naga::{Block, Handle, Statement, TypeInner};
+/// Reserved uniform name for the element's logical dimensions `(width, height)`.
+pub const BUILTIN_RESOLUTION: &str = "iResolution";
+/// Reserved uniform name for elapsed shader time in seconds.
+pub const BUILTIN_TIME: &str = "iTime";
+/// Reserved child shader name for sampling the behind-layer backdrop.
+pub const BUILTIN_BACKDROP: &str = "iBackdrop";
 
-#[cfg(feature = "portability")]
-mod portability;
-#[cfg(feature = "portability")]
-pub use portability::validate_portability;
+const MAX_SHADER_TEXTURES: usize = 4;
 
-const MAX_FUNCTIONS: usize = 32;
-const MAX_OPERATIONS: usize = 1024;
-const MAX_LOCAL_BYTES: u32 = 4096;
-const MAX_TEXTURE_SAMPLES: usize = 16;
-const MAX_BLOCK_DEPTH: usize = 32;
-// Matching signatures let validation resolve public helpers while keeping
-// framework globals and entry points invisible to the application.
-const HELPERS: &str = "
-fn effect_uniform(index: u32) -> f32 { return 0.0; }
-fn effect_time() -> f32 { return 0.0; }
-fn effect_sample(index: u32, uv: vec2<f32>) -> vec4<f32> { return vec4(0.0); }
-";
-
-/// A runtime effect failed validation, uniform reflection, or backend lowering.
+/// A runtime effect failed contract validation or uniform reflection.
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ShaderError {
-    Parse(String),
-    Validation(String),
     Budget {
         resource: &'static str,
         limit: usize,
     },
-    ForbiddenDeclarations,
+    Syntax(String),
     MissingEntryPoint,
     EntryPointSignature,
-    ForbiddenControlFlow,
-    UnresolvedFunction,
-    UniformsNotStruct,
+    DuplicateUniform(String),
+    UnsupportedUniform(String),
+    ReservedUniformType {
+        name: String,
+        expected: &'static str,
+    },
     UniformsTooLarge {
         bytes: u32,
         limit: usize,
     },
-    UnnamedUniform,
-    UnsupportedUniform(String),
-    PipelineConstants(String),
-    Backend {
-        name: &'static str,
-        diagnostic: String,
+    TooManyTextures {
+        count: usize,
+        limit: usize,
     },
 }
 
 impl fmt::Display for ShaderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Parse(diagnostic) | Self::Validation(diagnostic) => f.write_str(diagnostic),
             Self::Budget { resource, .. } => {
                 write!(f, "runtime effect exceeds its {resource} budget")
             }
-            Self::ForbiddenDeclarations => f.write_str(
-                "runtime effects cannot declare global variables, entry points, or overrides",
-            ),
-            Self::MissingEntryPoint => f.write_str("missing effect_main"),
+            Self::Syntax(detail) => f.write_str(detail),
+            Self::MissingEntryPoint => f.write_str("missing main(float2)"),
             Self::EntryPointSignature => {
-                f.write_str("expected fn effect_main(vec2<f32>, vec2<f32>) -> vec4<f32>")
+                f.write_str("expected half4 main(float2 coord) or vec4 main(vec2 coord)")
             }
-            Self::ForbiddenControlFlow => {
-                f.write_str("runtime effects cannot loop or discard fragments")
+            Self::DuplicateUniform(name) => write!(f, "duplicate uniform {name}"),
+            Self::UnsupportedUniform(name) => {
+                write!(
+                    f,
+                    "uniform {name} must be float/half, float2..4/vec2..4/half2..4, or shader"
+                )
             }
-            Self::UnresolvedFunction => {
-                f.write_str("runtime effect has an unresolved function dependency")
+            Self::ReservedUniformType { name, expected } => {
+                write!(f, "built-in uniform {name} must have type {expected}")
             }
-            Self::UniformsNotStruct => f.write_str("EffectUniforms must be a WGSL struct"),
             Self::UniformsTooLarge { bytes, limit } => {
                 write!(
                     f,
-                    "EffectUniforms uses {bytes} bytes, exceeding the {limit}-byte limit"
+                    "uniforms use {bytes} bytes, exceeding the {limit}-byte limit"
                 )
             }
-            Self::UnnamedUniform => f.write_str("expected a named EffectUniforms field"),
-            Self::UnsupportedUniform(name) => {
-                write!(f, "EffectUniforms.{name} must be f32 or a vector of f32")
+            Self::TooManyTextures { count, limit } => {
+                write!(
+                    f,
+                    "effect declares {count} shader children, exceeding the {limit}-child limit"
+                )
             }
-            Self::PipelineConstants(diagnostic) => {
-                write!(f, "renderer pipeline constants: {diagnostic}")
-            }
-            Self::Backend { name, diagnostic } => write!(f, "{name}: {diagnostic}"),
         }
     }
 }
 
 impl std::error::Error for ShaderError {}
 
-/// Validate the application portion of a runtime effect against its drawing contract.
-///
-/// # Errors
-///
-/// Reports WGSL diagnostics and violations of the runtime effect resource budgets.
-pub fn validate_effect(source: &str, byte_budget: usize) -> Result<(), ShaderError> {
-    validate(source, byte_budget).map(|_| ())
-}
-
-/// One reflected field in a shader's packed f32 uniform region.
+/// One reflected user uniform field in a shader's packed f32 uniform region.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UniformField {
     pub name: String,
-    /// First index accepted by `effect_uniform`.
+    /// First f32 slot index in the packed uniform buffer.
     pub index: u32,
     /// Number of consecutive f32 components.
     pub components: u32,
 }
 
-/// Reflects an optional `EffectUniforms` structure from a runtime effect.
+/// Validates an SkSL runtime effect against the Impasto drawing contract.
 ///
 /// # Errors
 ///
-/// Reports invalid shaders, unsupported member types, or a layout larger than
-/// the renderer's packed uniform region.
+/// Reports budget violations, syntax errors, invalid built-in uniform types,
+/// unsupported user uniform types, or missing/invalid `main` entry point.
+pub fn validate_effect(source: &str, byte_budget: usize) -> Result<(), ShaderError> {
+    parse_contract(source, byte_budget, None).map(|_| ())
+}
+
+/// Reflects user float uniforms from an SkSL shader in declaration order.
+///
+/// # Errors
+///
+/// Reports contract violations or uniform layouts exceeding `uniform_limit` bytes.
 pub fn uniform_fields(
     source: &str,
     source_limit: usize,
     uniform_limit: usize,
 ) -> Result<Vec<UniformField>, ShaderError> {
-    let module = validate(source, source_limit)?;
-    let Some((_, ty)) = module
-        .types
-        .iter()
-        .find(|(_, ty)| ty.name.as_deref() == Some("EffectUniforms"))
-    else {
-        return Ok(Vec::new());
-    };
-    let TypeInner::Struct { members, span } = &ty.inner else {
-        return Err(ShaderError::UniformsNotStruct);
-    };
-    if *span as usize > uniform_limit {
-        return Err(ShaderError::UniformsTooLarge {
-            bytes: *span,
-            limit: uniform_limit,
-        });
-    }
-    members
-        .iter()
-        .map(|member| {
-            let name = member.name.clone().ok_or(ShaderError::UnnamedUniform)?;
-            let components = match module.types[member.ty].inner {
-                TypeInner::Scalar(naga::Scalar::F32) => 1,
-                TypeInner::Vector {
-                    size,
-                    scalar: naga::Scalar::F32,
-                } => u32::from(size as u8),
-                _ => {
-                    return Err(ShaderError::UnsupportedUniform(name));
-                }
-            };
-            Ok(UniformField {
-                name,
-                index: member.offset / 4,
-                components,
-            })
-        })
-        .collect()
+    parse_contract(source, source_limit, Some(uniform_limit))
 }
 
-/// Validates the application code and supplies the renderer's bindings and entry points.
-///
-/// # Errors
-///
-/// Reports invalid effect code or a collision with symbols from the renderer.
-pub fn wrapped_effect(source: &str, byte_budget: usize) -> Result<String, ShaderError> {
-    validate_effect(source, byte_budget)?;
-    let wgsl = wrap(source);
-    naga::front::wgsl::parse_str(&wgsl)
-        .map_err(|error| ShaderError::Parse(error.emit_to_string(&wgsl)))?;
-    Ok(wgsl)
-}
-
-fn wrap(source: &str) -> String {
-    let view = include_str!("../wgsl/view.wgsl");
-    let clip = include_str!("../wgsl/clip.wgsl");
-    let color = include_str!("../wgsl/color_precision.wgsl");
-    let wrapper = include_str!("../wgsl/runtime_effect.wgsl");
-    format!(
-        "{source}\nalias ReducedColor = vec4<f32>;\nalias ReducedScalar = f32;\n{color}\n{view}\n{clip}\n{wrapper}"
-    )
-}
-
-fn validate(source: &str, byte_budget: usize) -> Result<naga::Module, ShaderError> {
-    if source.is_empty() || source.len() > byte_budget {
+fn parse_contract(
+    source: &str,
+    byte_budget: usize,
+    uniform_limit: Option<usize>,
+) -> Result<Vec<UniformField>, ShaderError> {
+    if source.trim().is_empty() || source.len() > byte_budget {
         return Err(ShaderError::Budget {
             resource: "byte",
             limit: byte_budget,
         });
     }
-    let sandbox = format!("{source}\n{HELPERS}");
-    let module = naga::front::wgsl::parse_str(&sandbox)
-        .map_err(|error| ShaderError::Parse(error.emit_to_string(&sandbox)))?;
-    if !module.global_variables.is_empty()
-        || !module.entry_points.is_empty()
-        || !module.overrides.is_empty()
-    {
-        return Err(ShaderError::ForbiddenDeclarations);
-    }
-    if module.functions.len() > MAX_FUNCTIONS {
-        return Err(ShaderError::Budget {
-            resource: "function",
-            limit: MAX_FUNCTIONS,
-        });
-    }
-    let (_, entry) = module
-        .functions
-        .iter()
-        .find(|(_, f)| f.name.as_deref() == Some("effect_main"))
-        .ok_or(ShaderError::MissingEntryPoint)?;
-    let vec_type = |ty: Handle<naga::Type>, expected| {
-        matches!(
-            module.types[ty].inner,
-            TypeInner::Vector { size, scalar: naga::Scalar::F32 } if size == expected
-        )
-    };
-    if entry.arguments.len() != 2
-        || !entry
-            .arguments
-            .iter()
-            .all(|arg| vec_type(arg.ty, naga::VectorSize::Bi))
-        || !entry
-            .result
-            .as_ref()
-            .is_some_and(|result| vec_type(result.ty, naga::VectorSize::Quad))
-    {
-        return Err(ShaderError::EntryPointSignature);
-    }
-    let mut layouter = naga::proc::Layouter::default();
-    layouter
-        .update(module.to_ctx())
-        .map_err(|error| ShaderError::Validation(error.to_string()))?;
-    if module
-        .types
-        .iter()
-        .any(|(id, _)| layouter[id].size > MAX_LOCAL_BYTES)
-    {
-        return Err(ShaderError::Budget {
-            resource: "type size",
-            limit: MAX_LOCAL_BYTES as usize,
-        });
-    }
-    // Naga orders WGSL declarations by dependency and rejects cycles before
-    // lowering. Its function handles therefore index already accumulated costs.
-    let mut costs = Vec::with_capacity(module.functions.len());
-    for (_, function) in module.functions.iter() {
-        let bytes = function
-            .local_variables
-            .iter()
-            .fold(0_u32, |bytes, (_, variable)| {
-                bytes.saturating_add(layouter[variable.ty].size)
-            });
-        if bytes > MAX_LOCAL_BYTES {
-            return Err(ShaderError::Budget {
-                resource: "local memory",
-                limit: MAX_LOCAL_BYTES as usize,
-            });
-        }
-        let mut cost = Cost {
-            operations: function.expressions.len(),
-            texture_samples: usize::from(function.name.as_deref() == Some("effect_sample")),
-        };
-        visit_block(&function.body, &costs, &mut cost, 0)?;
-        costs.push(cost);
-    }
-    naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::empty(),
-    )
-    .validate(&module)
-    .map_err(|error| ShaderError::Validation(error.emit_to_string(&sandbox)))?;
-    Ok(module)
-}
 
-#[derive(Clone, Copy)]
-struct Cost {
-    operations: usize,
-    texture_samples: usize,
-}
+    let stripped = strip_comments(source)?;
+    let tokens = tokenize(&stripped)?;
 
-fn visit_block(
-    block: &Block,
-    costs: &[Cost],
-    cost: &mut Cost,
-    depth: usize,
-) -> Result<(), ShaderError> {
-    if depth > MAX_BLOCK_DEPTH {
-        return Err(ShaderError::Budget {
-            resource: "block nesting",
-            limit: MAX_BLOCK_DEPTH,
-        });
-    }
-    for statement in block {
-        cost.operations = cost.operations.saturating_add(1);
-        match statement {
-            Statement::Loop { .. } | Statement::Kill => {
-                return Err(ShaderError::ForbiddenControlFlow);
+    let mut seen_uniforms = HashSet::new();
+    let mut fields = Vec::new();
+    let mut slot_cursor: u32 = 0;
+    let mut texture_children: usize = 0;
+    let mut found_main_name = false;
+    let mut found_valid_main = false;
+
+    let mut i = 0;
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        match tok.as_str() {
+            "{" => {
+                brace_depth += 1;
+                i += 1;
+                continue;
             }
-            Statement::Block(block) => visit_block(block, costs, cost, depth + 1)?,
-            Statement::If { accept, reject, .. } => {
-                visit_block(accept, costs, cost, depth + 1)?;
-                visit_block(reject, costs, cost, depth + 1)?;
+            "}" => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+                continue;
             }
-            Statement::Switch { cases, .. } => {
-                for case in cases {
-                    visit_block(&case.body, costs, cost, depth + 1)?;
-                }
+            "(" => {
+                paren_depth += 1;
+                i += 1;
+                continue;
             }
-            Statement::Call { function, .. } => {
-                let target = costs
-                    .get(function.index())
-                    .ok_or(ShaderError::UnresolvedFunction)?;
-                cost.operations = cost.operations.saturating_add(target.operations);
-                cost.texture_samples = cost.texture_samples.saturating_add(target.texture_samples);
+            ")" => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+                continue;
             }
             _ => {}
         }
-        if cost.operations > MAX_OPERATIONS {
-            return Err(ShaderError::Budget {
-                resource: "expanded instruction",
-                limit: MAX_OPERATIONS,
-            });
+
+        if brace_depth == 0 && paren_depth == 0 {
+            // Skip optional `layout(...)` qualifiers before a uniform declaration.
+            if tok == "layout" && tokens.get(i + 1).is_some_and(|t| t == "(") {
+                i = skip_parens(&tokens, i + 1);
+                continue;
+            }
+
+            if tok == "uniform" {
+                i = parse_uniform_decl(
+                    &tokens,
+                    i + 1,
+                    &mut seen_uniforms,
+                    &mut fields,
+                    &mut slot_cursor,
+                    &mut texture_children,
+                )?;
+                continue;
+            }
+
+            // Detect top-level function `RET main(...)`
+            if is_ident(tok)
+                && tokens.get(i + 1).is_some_and(|t| t == "main")
+                && tokens.get(i + 2).is_some_and(|t| t == "(")
+            {
+                found_main_name = true;
+                if !is_return_vec4(tok) {
+                    return Err(ShaderError::EntryPointSignature);
+                }
+                let close = skip_parens(&tokens, i + 2);
+                let params = &tokens[i + 3..close.saturating_sub(1)];
+                if !is_main_params(params) {
+                    return Err(ShaderError::EntryPointSignature);
+                }
+                if tokens.get(close).is_some_and(|t| t == "{") {
+                    found_valid_main = true;
+                } else {
+                    return Err(ShaderError::EntryPointSignature);
+                }
+                i = close;
+                continue;
+            }
         }
-        if cost.texture_samples > MAX_TEXTURE_SAMPLES {
-            return Err(ShaderError::Budget {
-                resource: "texture sample",
-                limit: MAX_TEXTURE_SAMPLES,
-            });
+
+        i += 1;
+    }
+
+    if !found_main_name {
+        return Err(ShaderError::MissingEntryPoint);
+    }
+    if !found_valid_main {
+        return Err(ShaderError::EntryPointSignature);
+    }
+
+    if texture_children > MAX_SHADER_TEXTURES {
+        return Err(ShaderError::TooManyTextures {
+            count: texture_children,
+            limit: MAX_SHADER_TEXTURES,
+        });
+    }
+
+    if let Some(limit) = uniform_limit {
+        let bytes = slot_cursor.saturating_mul(4);
+        if bytes as usize > limit {
+            return Err(ShaderError::UniformsTooLarge { bytes, limit });
         }
     }
-    Ok(())
+
+    Ok(fields)
+}
+
+fn parse_uniform_decl(
+    tokens: &[String],
+    mut i: usize,
+    seen_uniforms: &mut HashSet<String>,
+    fields: &mut Vec<UniformField>,
+    slot_cursor: &mut u32,
+    texture_children: &mut usize,
+) -> Result<usize, ShaderError> {
+    let Some(ty) = tokens.get(i) else {
+        return Err(ShaderError::Syntax(
+            "incomplete uniform declaration".to_owned(),
+        ));
+    };
+    if !is_ident(ty) {
+        return Err(ShaderError::Syntax(format!(
+            "expected uniform type, found `{ty}`"
+        )));
+    }
+    i += 1;
+
+    // Parse comma-separated uniform names until `;`.
+    let mut expect_name = true;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok == ";" {
+            if expect_name {
+                return Err(ShaderError::Syntax(
+                    "expected uniform name before `;`".to_owned(),
+                ));
+            }
+            return Ok(i + 1);
+        }
+        if tok == "," {
+            if expect_name {
+                return Err(ShaderError::Syntax("unexpected `,` in uniform".to_owned()));
+            }
+            expect_name = true;
+            i += 1;
+            continue;
+        }
+        if !expect_name {
+            if tok == "[" {
+                return Err(ShaderError::Syntax(
+                    "uniform arrays are not supported in Impasto shader contracts".to_owned(),
+                ));
+            }
+            return Err(ShaderError::Syntax(format!(
+                "expected `;` or `,` in uniform declaration, found `{tok}`"
+            )));
+        }
+
+        if !is_ident(tok) {
+            return Err(ShaderError::Syntax(format!(
+                "expected uniform identifier, found `{tok}`"
+            )));
+        }
+        let name = tok.clone();
+        if !seen_uniforms.insert(name.clone()) {
+            return Err(ShaderError::DuplicateUniform(name));
+        }
+
+        if tokens.get(i + 1).is_some_and(|next| next == "[") {
+            return Err(ShaderError::UnsupportedUniform(name));
+        }
+
+        match name.as_str() {
+            BUILTIN_RESOLUTION => {
+                if float_components(ty) != Some(2) {
+                    return Err(ShaderError::ReservedUniformType {
+                        name,
+                        expected: "float2",
+                    });
+                }
+            }
+            BUILTIN_TIME => {
+                if float_components(ty) != Some(1) {
+                    return Err(ShaderError::ReservedUniformType {
+                        name,
+                        expected: "float",
+                    });
+                }
+            }
+            BUILTIN_BACKDROP => {
+                if ty != "shader" {
+                    return Err(ShaderError::ReservedUniformType {
+                        name,
+                        expected: "shader",
+                    });
+                }
+                *texture_children += 1;
+            }
+            _ if ty == "shader" => {
+                *texture_children += 1;
+            }
+            _ => {
+                let Some(components) = float_components(ty) else {
+                    return Err(ShaderError::UnsupportedUniform(name));
+                };
+                fields.push(UniformField {
+                    name,
+                    index: *slot_cursor,
+                    components,
+                });
+                *slot_cursor = slot_cursor.saturating_add(components);
+            }
+        }
+
+        expect_name = false;
+        i += 1;
+    }
+
+    Err(ShaderError::Syntax(
+        "unterminated uniform declaration (missing `;`)".to_owned(),
+    ))
+}
+
+fn float_components(ty: &str) -> Option<u32> {
+    match ty {
+        "float" | "half" => Some(1),
+        "float2" | "vec2" | "half2" => Some(2),
+        "float3" | "vec3" | "half3" => Some(3),
+        "float4" | "vec4" | "half4" => Some(4),
+        _ => None,
+    }
+}
+
+fn is_return_vec4(ty: &str) -> bool {
+    matches!(ty, "half4" | "float4" | "vec4")
+}
+
+fn is_main_params(params: &[String]) -> bool {
+    params.len() == 2 && matches!(params[0].as_str(), "float2" | "vec2") && is_ident(&params[1])
+}
+
+fn is_ident(tok: &str) -> bool {
+    let mut chars = tok.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn skip_parens(tokens: &[String], open_idx: usize) -> usize {
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < tokens.len() {
+        if tokens[i] == "(" {
+            depth += 1;
+        } else if tokens[i] == ")" {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return i + 1;
+            }
+        }
+        i += 1;
+    }
+    tokens.len()
+}
+
+fn strip_comments(source: &str) -> Result<String, ShaderError> {
+    let mut out = String::with_capacity(source.len());
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(ShaderError::Syntax(
+                    "unterminated block comment in SkSL".to_owned(),
+                ));
+            }
+            out.push(' ');
+            continue;
+        }
+        let ch = source[i..]
+            .chars()
+            .next()
+            .ok_or_else(|| ShaderError::Syntax("invalid UTF-8".to_owned()))?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Ok(out)
+}
+
+fn tokenize(source: &str) -> Result<Vec<String>, ShaderError> {
+    let mut tokens = Vec::new();
+    let mut brace_depth = 0i32;
+    let mut paren_depth = 0i32;
+    let chars: Vec<char> = source.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            i += 1;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            tokens.push(chars[start..i].iter().collect());
+            continue;
+        }
+        if c.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || chars[i] == '.' || chars[i] == '_')
+            {
+                i += 1;
+            }
+            tokens.push(chars[start..i].iter().collect());
+            continue;
+        }
+        match c {
+            '{' => brace_depth += 1,
+            '}' => {
+                brace_depth -= 1;
+                if brace_depth < 0 {
+                    return Err(ShaderError::Syntax("unmatched `}`".to_owned()));
+                }
+            }
+            '(' => paren_depth += 1,
+            ')' => {
+                paren_depth -= 1;
+                if paren_depth < 0 {
+                    return Err(ShaderError::Syntax("unmatched `)`".to_owned()));
+                }
+            }
+            _ => {}
+        }
+        tokens.push(c.to_string());
+        i += 1;
+    }
+
+    if brace_depth != 0 {
+        return Err(ShaderError::Syntax("unclosed `{`".to_owned()));
+    }
+    if paren_depth != 0 {
+        return Err(ShaderError::Syntax("unclosed `(`".to_owned()));
+    }
+
+    Ok(tokens)
 }
 
 #[cfg(test)]
@@ -349,28 +513,111 @@ mod tests {
             })
         );
         assert!(matches!(
-            validate_effect("fn", 4096),
-            Err(ShaderError::Parse(_))
+            validate_effect("half4 main(float2 p) {", 4096),
+            Err(ShaderError::Syntax(_))
         ));
         assert_eq!(
-            validate_effect("fn helper() {}", 4096),
+            validate_effect("half4 helper() { return half4(1.0); }", 4096),
             Err(ShaderError::MissingEntryPoint)
+        );
+        assert_eq!(
+            validate_effect("half4 main() { return half4(1.0); }", 4096),
+            Err(ShaderError::EntryPointSignature)
         );
     }
 
     #[test]
-    fn uniform_errors_include_the_field_name() {
-        let source = "
-            struct EffectUniforms { count: u32 }
-            fn effect_main(p: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
-                return vec4(p, size);
+    fn reflects_user_uniforms_and_ignores_builtins() {
+        let source = r#"
+            // Built-ins in arbitrary positions
+            uniform float2 iResolution;
+            uniform float iTime;
+            uniform shader iBackdrop;
+            layout(color) uniform float4 tint;
+            uniform float radius, gain;
+            uniform vec3 accent;
+            uniform shader overlayTex;
+
+            half4 main(float2 coord) {
+                return iBackdrop.eval(coord) * half4(tint);
             }
-        ";
-        let error = uniform_fields(source, 4096, 64).unwrap_err();
-        assert_eq!(error, ShaderError::UnsupportedUniform("count".to_owned()));
+        "#;
+        let fields = uniform_fields(source, 4096, 128).unwrap();
         assert_eq!(
-            error.to_string(),
-            "EffectUniforms.count must be f32 or a vector of f32"
+            fields,
+            vec![
+                UniformField {
+                    name: "tint".to_owned(),
+                    index: 0,
+                    components: 4,
+                },
+                UniformField {
+                    name: "radius".to_owned(),
+                    index: 4,
+                    components: 1,
+                },
+                UniformField {
+                    name: "gain".to_owned(),
+                    index: 5,
+                    components: 1,
+                },
+                UniformField {
+                    name: "accent".to_owned(),
+                    index: 6,
+                    components: 3,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_builtin_or_unsupported_uniforms() {
+        let bad_res = "
+            uniform float3 iResolution;
+            half4 main(float2 coord) { return half4(1.0); }
+        ";
+        assert_eq!(
+            uniform_fields(bad_res, 4096, 128).unwrap_err(),
+            ShaderError::ReservedUniformType {
+                name: "iResolution".to_owned(),
+                expected: "float2"
+            }
+        );
+
+        let bad_int = "
+            uniform int count;
+            half4 main(float2 coord) { return half4(1.0); }
+        ";
+        let err = uniform_fields(bad_int, 4096, 128).unwrap_err();
+        assert_eq!(err, ShaderError::UnsupportedUniform("count".to_owned()));
+    }
+
+    #[test]
+    fn rejects_excessive_uniforms_and_textures() {
+        let too_large = "
+            uniform float4 a;
+            uniform float4 b;
+            half4 main(float2 coord) { return half4(1.0); }
+        ";
+        assert_eq!(
+            uniform_fields(too_large, 4096, 16).unwrap_err(),
+            ShaderError::UniformsTooLarge {
+                bytes: 32,
+                limit: 16
+            }
+        );
+
+        let too_many_tex = "
+            uniform shader iBackdrop;
+            uniform shader t1;
+            uniform shader t2;
+            uniform shader t3;
+            uniform shader t4;
+            half4 main(float2 coord) { return half4(1.0); }
+        ";
+        assert_eq!(
+            uniform_fields(too_many_tex, 4096, 128).unwrap_err(),
+            ShaderError::TooManyTextures { count: 5, limit: 4 }
         );
     }
 }

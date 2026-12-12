@@ -161,22 +161,23 @@ fn warns_about_owner_dependent_calls_after_await() {
     }
 }
 
-#[cfg(feature = "wgsl")]
+#[cfg(feature = "sksl")]
 #[test]
-fn validates_static_wgsl_template_literals() {
+fn validates_static_sksl_template_literals() {
     let path = Path::new("shader.ts");
     let import = r#"import { registerShaderProgram as register } from "impasto";"#;
-    let wgsl =
-        r"fn effect_main(uv: vec2<f32>, size: vec2<f32>) -> vec4<f32> {\nreturn vec4<f32>(1.0); }";
-    compile_module(path, &format!("{import} register('valid', `{wgsl}`);"))
-        .expect("cooked WGSL template compiles");
+    let sksl = r"half4 main(float2 coord) {\nreturn half4(1.0); }";
+    compile_module(path, &format!("{import} register('valid', `{sksl}`);"))
+        .expect("cooked SkSL template compiles");
 
     for source in [
-        format!("{import} register('invalid', `fn no_effect() {{}}`);"),
-        format!("{import} const shader = `fn no_effect() {{}}`; register('invalid', shader);"),
+        format!("{import} register('invalid', `half4 no_effect() {{ return half4(1.0); }}`);"),
+        format!(
+            "{import} const shader = `half4 no_effect() {{ return half4(1.0); }}`; register('invalid', shader);"
+        ),
     ] {
         let error = compile_module(path, &source).expect_err("missing shader entry");
-        assert!(error.contains("missing effect_main"), "{error}");
+        assert!(error.contains("missing main"), "{error}");
     }
 
     compile_module(
@@ -437,16 +438,18 @@ mod linker {
         assert!(!output.chunks.is_empty());
     }
 
-    #[cfg(feature = "wgsl")]
+    #[cfg(feature = "sksl")]
     #[test]
-    fn links_wgsl_uniform_packing_and_font_registration() {
+    fn links_sksl_uniform_packing_and_font_registration() {
         let app = App::new();
         app.write(
-            "assets/effect.wgsl",
+            "assets/effect.sksl",
             r#"
-            struct EffectUniforms { intensity: f32, }
-            fn effect_main(uv: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
-                return vec4<f32>(uv.x, uv.y, effect_uniform(0u), 1.0);
+            uniform float2 iResolution;
+            uniform float intensity;
+            half4 main(float2 coord) {
+                float2 uv = coord / max(iResolution, float2(1.0));
+                return half4(uv.x, uv.y, intensity, 1.0);
             }
         "#,
         );
@@ -459,7 +462,7 @@ mod linker {
         app.write(
             "src/main.tsx",
             r#"
-            import effect, { packUniforms } from "../assets/effect.wgsl";
+            import effect, { packUniforms } from "../assets/effect.sksl";
             import font from "../assets/font.ttf";
             import { registerShaderProgram } from "impasto";
             export { font };

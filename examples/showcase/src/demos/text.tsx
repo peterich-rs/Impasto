@@ -11,7 +11,7 @@ export function TextDemo() {
   const overflowMode = signal<"ellipsis" | "clip">("ellipsis");
   const align = signal<"left" | "center" | "right" | "start" | "end">("left");
 
-  const copySample = "Impasto renders Parley shaped paragraphs onto GPU glyph atlases.";
+  const copySample = "Impasto renders Skia shaped paragraphs onto native surfaces.";
 
   return (
     <View style={{ gap: 18 }}>
@@ -49,14 +49,14 @@ export function TextDemo() {
             Tap inline links like{" "}
             <Text
               role="button"
-              accessibilityLabel="Parley Shaping"
+              accessibilityLabel="Skia Shaping"
               onClick={() => {
                 linkHits.update((n) => n + 1);
-                lastLink.set("Parley Shaping");
+                lastLink.set("Skia Shaping");
               }}
               style={{ color: palette().accent, textDecorationLine: "underline", fontWeight: "600" }}
             >
-              Parley Shaping
+              Skia Shaping
             </Text>{" "}
             or embed a{" "}
             <View

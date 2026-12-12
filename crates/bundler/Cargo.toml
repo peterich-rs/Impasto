@@ -5,9 +5,9 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["bundle", "wgsl"]
+default = ["bundle", "sksl"]
 bundle = ["dep:anyhow", "dep:rolldown", "dep:rolldown_common", "dep:tokio", "dep:serde", "dep:imagesize", "dep:ttf-parser", "dep:usvg", "dep:tiny-skia-path", "dep:roxmltree"]
-wgsl = ["dep:shader"]
+sksl = ["dep:shader"]
 wasm = ["dep:wasm-bindgen"]
 
 [dependencies]
@@ -19,7 +19,7 @@ rolldown = { workspace = true, optional = true, features = ["experimental"] }
 rolldown_common = { workspace = true, optional = true }
 tokio = { version = "1", features = ["rt", "rt-multi-thread"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
-shader = { path = "../shader", features = ["portability"], optional = true }
+shader = { path = "../shader", optional = true }
 style = { workspace = true }
 impasto-api = { workspace = true }
 imagesize = { version = "0.15", optional = true }

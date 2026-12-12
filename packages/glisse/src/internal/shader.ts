@@ -98,111 +98,117 @@ export function buildFeatherCssGradient(config?: FeatherGradientConfig, stops = 
   return `linear-gradient(to bottom, ${list.join(", ")})`;
 }
 
-export const LIQUID_GLASS_WGSL = `
-fn effect_main(pos: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
-  let radius = effect_uniform(0u);
-  let curve = max(effect_uniform(1u), 2.0);
-  let depth = max(effect_uniform(2u), 0.001);
-  let bend = effect_uniform(3u);
-  let split = effect_uniform(4u);
-  let zoom = max(effect_uniform(5u), 0.2);
-  let saturation = effect_uniform(6u);
-  let gain = effect_uniform(7u);
+export const LIQUID_GLASS_SKSL = `
+uniform float2 iResolution;
+uniform shader iBackdrop;
 
-  let tint = vec4<f32>(
-    effect_uniform(8u),
-    effect_uniform(9u),
-    effect_uniform(10u),
-    effect_uniform(11u)
-  );
-  let rim_width = max(effect_uniform(12u), 0.5);
-  let rim_shine = effect_uniform(13u);
-  let glow_reach = max(effect_uniform(14u), 1.0);
-  let rim_mode = effect_uniform(15u);
+uniform float radius;
+uniform float curve;
+uniform float depth;
+uniform float bend;
+uniform float split;
+uniform float zoom;
+uniform float saturation;
+uniform float gain;
+uniform float4 tint;
+uniform float rim_width;
+uniform float rim_shine;
+uniform float glow_reach;
+uniform float rim_mode;
+uniform float4 edge_col;
+uniform float2 ptr;
+uniform float press_glow;
+uniform float dark_mode;
+uniform float top_shade;
+uniform float refract_enabled;
+uniform float feather_start;
+uniform float feather_floor;
+uniform float feather_anchor;
+uniform float feather_len;
+uniform float feather_steep;
+uniform float packed31;
 
-  let edge_col = vec4<f32>(
-    effect_uniform(16u),
-    effect_uniform(17u),
-    effect_uniform(18u),
-    effect_uniform(19u)
-  );
+half4 sample_backdrop(float2 uv, float2 sz) {
+  float2 c = clamp(uv * sz, float2(0.5), max(sz - float2(0.5), float2(0.5)));
+  half4 s = iBackdrop.eval(c);
+  float a = float(s.a);
+  return half4(half3(float3(s.rgb) / max(a, 1e-5)), s.a);
+}
 
-  let ptr = vec2<f32>(effect_uniform(20u), effect_uniform(21u));
-  let press_glow = effect_uniform(22u);
+half4 main(float2 pos) {
+  float2 size = max(iResolution, float2(1.0));
+  float curve_v = max(curve, 2.0);
+  float depth_v = max(depth, 0.001);
+  float zoom_v = max(zoom, 0.2);
+  float rim_w = max(rim_width, 0.5);
+  float glow_r = max(glow_reach, 1.0);
 
-  let feather_start = effect_uniform(26u);
-  let feather_floor = effect_uniform(27u);
-  let feather_anchor = effect_uniform(28u);
-  let feather_len = effect_uniform(29u);
-  let feather_steep = effect_uniform(30u);
+  bool separates_tint = packed31 >= 1.5;
+  float sheen = max(0.0, packed31 - (separates_tint ? 2.0 : 0.0));
 
-  let packed31 = effect_uniform(31u);
-  let separates_tint = packed31 >= 1.5;
-  let sheen = max(0.0, packed31 - select(0.0, 2.0, separates_tint));
+  float2 eps2 = float2(1e-5);
+  float3 one3 = float3(1.0);
+  float2 half_size = size * 0.5;
+  float max_r = max(0.5, min(half_size.x, half_size.y));
+  float r = min(radius, max_r);
+  float2 offset = pos - half_size;
 
-  let eps2 = vec2<f32>(1e-5);
-  let one3 = vec3<f32>(1.0);
-  let half_size = size * 0.5;
-  let max_r = max(0.5, min(half_size.x, half_size.y));
-  let r = min(radius, max_r);
-  let offset = pos - half_size;
-
-  let sx = select(-1.0, 1.0, offset.x >= 0.0);
-  let sy = select(-1.0, 1.0, offset.y >= 0.0);
-  let corner = abs(offset) - half_size + vec2<f32>(r);
-  var edge: f32;
-  var rim_n: vec2<f32>;
-  if (curve <= 2.01 || r <= 0.5 || corner.x <= 0.0 || corner.y <= 0.0) {
-    edge = length(max(corner, vec2<f32>(0.0))) + min(max(corner.x, corner.y), 0.0) - r;
+  float sx = offset.x >= 0.0 ? 1.0 : -1.0;
+  float sy = offset.y >= 0.0 ? 1.0 : -1.0;
+  float2 corner = abs(offset) - half_size + float2(r);
+  float edge;
+  float2 rim_n;
+  if (curve_v <= 2.01 || r <= 0.5 || corner.x <= 0.0 || corner.y <= 0.0) {
+    edge = length(max(corner, float2(0.0))) + min(max(corner.x, corner.y), 0.0) - r;
     if (corner.x > 0.0 && corner.y > 0.0) {
       rim_n = normalize(corner);
     } else {
-      rim_n = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), corner.x > corner.y);
+      rim_n = corner.x > corner.y ? float2(1.0, 0.0) : float2(0.0, 1.0);
     }
   } else {
-    let at = max(corner / r, eps2);
-    let m = max(at.x, at.y);
-    let s = at / m;
-    let p = pow(max(s, eps2), vec2<f32>(curve));
-    let k = pow(p.x + p.y, 1.0 / curve);
-    let g = pow(max(s / k, eps2), vec2<f32>(curve - 1.0));
+    float2 at = max(corner / r, eps2);
+    float m = max(at.x, at.y);
+    float2 s = at / m;
+    float2 p = pow(max(s, eps2), float2(curve_v));
+    float k = pow(p.x + p.y, 1.0 / curve_v);
+    float2 g = pow(max(s / k, eps2), float2(curve_v - 1.0));
     edge = (m * k - 1.0) / max(length(g), 1e-5) * r;
     rim_n = normalize(max(g, eps2));
   }
-  let rim_dir = vec2<f32>(sx, sy) * rim_n;
+  float2 rim_dir = float2(sx, sy) * rim_n;
 
-  let turn = clamp(max(r, depth), 0.5, max_r);
-  let rc = abs(offset) - half_size + vec2<f32>(turn);
-  var out_dir: vec2<f32>;
+  float turn = clamp(max(r, depth_v), 0.5, max_r);
+  float2 rc = abs(offset) - half_size + float2(turn);
+  float2 out_dir;
   if (rc.x > 0.0 && rc.y > 0.0) {
-    if (curve <= 2.01) {
-      out_dir = vec2<f32>(sx, sy) * normalize(rc);
+    if (curve_v <= 2.01) {
+      out_dir = float2(sx, sy) * normalize(rc);
     } else {
-      let rm = max(max(rc.x, rc.y), 1e-5);
-      let np = pow(max(rc / rm, eps2), vec2<f32>(curve - 1.0));
-      out_dir = vec2<f32>(sx, sy) * normalize(max(np, eps2));
+      float rm = max(max(rc.x, rc.y), 1e-5);
+      float2 np = pow(max(rc / rm, eps2), float2(curve_v - 1.0));
+      out_dir = float2(sx, sy) * normalize(max(np, eps2));
     }
   } else if (rc.x > rc.y) {
-    out_dir = vec2<f32>(sx, 0.0);
+    out_dir = float2(sx, 0.0);
   } else {
-    out_dir = vec2<f32>(0.0, sy);
+    out_dir = float2(0.0, sy);
   }
 
-  let inv_size = 1.0 / max(size, vec2<f32>(1.0));
-  let x = saturate(-edge / depth);
-  let pull = bend * (1.0 - sqrt(max(0.0, (2.0 - x) * x)));
-  let uv0 = (half_size + offset / zoom - out_dir * pull) * inv_size;
-  let spread_px = pull * split;
+  float2 inv_size = 1.0 / size;
+  float x = clamp(-edge / depth_v, 0.0, 1.0);
+  float pull = bend * (1.0 - sqrt(max(0.0, (2.0 - x) * x)));
+  float2 uv0 = (half_size + offset / zoom_v - out_dir * pull) * inv_size;
+  float spread_px = pull * split;
 
-  var shown: vec4<f32>;
+  float4 shown;
   if (abs(spread_px) < 0.2) {
-    shown = effect_sample(0u, saturate(uv0));
+    shown = float4(sample_backdrop(clamp(uv0, 0.0, 1.0), size));
   } else {
-    let duv = out_dir * spread_px * inv_size;
-    let t0 = effect_sample(0u, saturate(uv0 + duv));
-    let t1 = effect_sample(0u, saturate(uv0));
-    let t2 = effect_sample(0u, saturate(uv0 - duv));
-    shown = vec4<f32>(
+    float2 duv = out_dir * spread_px * inv_size;
+    float4 t0 = float4(sample_backdrop(clamp(uv0 + duv, 0.0, 1.0), size));
+    float4 t1 = float4(sample_backdrop(clamp(uv0, 0.0, 1.0), size));
+    float4 t2 = float4(sample_backdrop(clamp(uv0 - duv, 0.0, 1.0), size));
+    shown = float4(
       t0.r * 0.65 + t1.r * 0.35,
       t1.g,
       t1.b * 0.35 + t2.b * 0.65,
@@ -210,152 +216,156 @@ fn effect_main(pos: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
     );
   }
 
-  var rgb = pow(max(shown.rgb, vec3<f32>(1e-6)), vec3<f32>(1.0 / 2.2));
-  let scaled = saturate(rgb * gain);
-  let luma = dot(scaled, vec3<f32>(0.2126, 0.7152, 0.0722));
-  rgb = saturate(mix(vec3<f32>(luma), scaled, saturation));
+  float3 rgb = shown.rgb;
+  float3 scaled = clamp(rgb * gain, 0.0, 1.0);
+  float luma = dot(scaled, float3(0.2126, 0.7152, 0.0722));
+  rgb = clamp(mix(float3(luma), scaled, saturation), 0.0, 1.0);
 
-  let tint_a = saturate(tint.a);
-  var out_a = saturate(shown.a + (1.0 - shown.a) * tint_a);
-  rgb = mix(rgb * select(1.0, 0.94, separates_tint), tint.rgb, tint_a);
+  float tint_a = clamp(tint.a, 0.0, 1.0);
+  float out_a = clamp(shown.a + (1.0 - shown.a) * tint_a, 0.0, 1.0);
+  rgb = mix(rgb * (separates_tint ? 0.94 : 1.0), tint.rgb, tint_a);
 
-  let yn = saturate(pos.y * inv_size.y);
+  float yn = clamp(pos.y * inv_size.y, 0.0, 1.0);
   if (sheen > 0.001) {
-    let top_glaze = min(0.16, sheen * pow(max(1.0 - yn, 1e-5), 2.1));
+    float top_glaze = min(0.16, sheen * pow(max(1.0 - yn, 1e-5), 2.1));
     rgb = mix(rgb, one3, top_glaze);
   }
 
   if (press_glow > 0.0005) {
-    let uv = pos * inv_size;
-    let d_ptr = length((uv - ptr) * vec2<f32>(size.x * inv_size.y, 1.0));
+    float2 uv = pos * inv_size;
+    float d_ptr = length((uv - ptr) * float2(size.x * inv_size.y, 1.0));
     rgb = mix(rgb, one3, min(0.24, exp(-3.4 * d_ptr * d_ptr) * press_glow));
   }
 
-  let inside = max(0.0, -edge);
-  let cover = saturate(0.5 - edge);
+  float inside = max(0.0, -edge);
+  float cover = clamp(0.5 - edge, 0.0, 1.0);
 
-  var rim_t = 0.0;
+  float rim_t = 0.0;
   if (rim_shine > 0.001) {
     if (rim_mode < 0.5) {
-      let diag_x = abs(rim_dir.x + rim_dir.y);
-      let rw = rim_width * sqrt(max(1.0, diag_x));
+      float diag_x = abs(rim_dir.x + rim_dir.y);
+      float rw = rim_w * sqrt(max(1.0, diag_x));
       if (inside < rw) {
-        let sr = inside / max(rw, 0.5);
-        rim_t = rim_shine * pow(max(saturate(diag_x), 1e-5), 1.5) * (1.0 - pow(max(sr, 1e-5), 1.5));
+        float sr = inside / max(rw, 0.5);
+        rim_t = rim_shine * pow(max(clamp(diag_x, 0.0, 1.0), 1e-5), 1.5) * (1.0 - pow(max(sr, 1e-5), 1.5));
       }
     } else if (rim_mode < 1.5) {
-      let yf = abs(rim_dir.y);
-      let line_a = select(0.0, 1.0 - pow(max(inside / rim_width, 1e-5), 1.5), inside < rim_width);
-      let soft_a = 0.31 * exp(-inside / 2.1) * saturate(1.0 - inside / 7.0);
+      float yf = abs(rim_dir.y);
+      float line_a = inside < rim_w ? 1.0 - pow(max(inside / rim_w, 1e-5), 1.5) : 0.0;
+      float soft_a = 0.31 * exp(-inside / 2.1) * clamp(1.0 - inside / 7.0, 0.0, 1.0);
       rim_t = rim_shine * (yf * yf * yf) * max(line_a, soft_a);
     } else {
-      let line_a = saturate(1.0 - inside / rim_width);
-      let glow_a = saturate(1.0 - inside / glow_reach);
-      let key_l = saturate(dot(rim_dir, vec2<f32>(-0.7071, -0.7071)));
-      let fill_l = saturate(dot(rim_dir, vec2<f32>(0.7071, 0.7071)));
+      float line_a = clamp(1.0 - inside / rim_w, 0.0, 1.0);
+      float glow_a = clamp(1.0 - inside / glow_r, 0.0, 1.0);
+      float key_l = clamp(dot(rim_dir, float2(-0.7071, -0.7071)), 0.0, 1.0);
+      float fill_l = clamp(dot(rim_dir, float2(0.7071, 0.7071)), 0.0, 1.0);
       rim_t = rim_shine * (0.3 + 0.7 * max(key_l, 0.6 * fill_l)) * max(line_a * line_a, 0.45 * glow_a * glow_a);
     }
   }
 
-  let edge_w = select(0.0, saturate(1.0 - inside / 0.75) * edge_col.a, edge_col.a > 0.001 && inside < 0.75);
-  let rim_cov = saturate(rim_t);
-  let ea = edge_w * (1.0 - rim_cov);
+  float edge_w = (edge_col.a > 0.001 && inside < 0.75) ? clamp(1.0 - inside / 0.75, 0.0, 1.0) * edge_col.a : 0.0;
+  float rim_cov = clamp(rim_t, 0.0, 1.0);
+  float ea = edge_w * (1.0 - rim_cov);
   if (rim_cov + ea > 0.001) {
     rgb = rgb * (1.0 - rim_cov - ea) + one3 * rim_cov + edge_col.rgb * ea;
-    out_a = saturate(out_a + (1.0 - out_a) * (rim_cov + ea));
+    out_a = clamp(out_a + (1.0 - out_a) * (rim_cov + ea), 0.0, 1.0);
   }
 
   if (feather_start > 0.001 || feather_floor > 0.001) {
-    let smooth_t = smoothstep(0.0, 1.0, (yn - feather_anchor) / max(feather_len, 0.001));
-    let keep = pow(max(1.0 - smooth_t, 1e-5), max(feather_steep, 0.25));
-    let feather_a = saturate(mix(feather_floor, feather_start, keep));
+    float smooth_t = smoothstep(0.0, 1.0, (yn - feather_anchor) / max(feather_len, 0.001));
+    float keep = pow(max(1.0 - smooth_t, 1e-5), max(feather_steep, 0.25));
+    float feather_a = clamp(mix(feather_floor, feather_start, keep), 0.0, 1.0);
     rgb = rgb * (1.0 - feather_a);
-    out_a = saturate(out_a + (1.0 - out_a) * feather_a);
+    out_a = clamp(out_a + (1.0 - out_a) * feather_a, 0.0, 1.0);
   }
 
-  let out_lin = pow(max(saturate(rgb), vec3<f32>(1e-6)), vec3<f32>(2.2));
-  return vec4<f32>(out_lin, out_a * cover);
+  float final_a = clamp(out_a * cover, 0.0, 1.0);
+  return half4(half3(clamp(rgb, float3(0.0), float3(1.0)) * final_a), half(final_a));
 }
 `;
 
-export const AURORA_WGSL = `
-fn effect_main(pos: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
-  let stop0 = vec3<f32>(effect_uniform(0u), effect_uniform(1u), effect_uniform(2u));
-  let stop1 = vec3<f32>(effect_uniform(3u), effect_uniform(4u), effect_uniform(5u));
-  let stop2 = vec3<f32>(effect_uniform(6u), effect_uniform(7u), effect_uniform(8u));
-  let radial_rgb = vec3<f32>(effect_uniform(9u), effect_uniform(10u), effect_uniform(11u));
-  let radial_opacity = effect_uniform(12u);
+export const AURORA_SKSL = `
+uniform float2 iResolution;
+uniform float iTime;
 
-  let scrim_top = vec2<f32>(effect_uniform(13u), effect_uniform(14u));
-  let scrim_bot = vec2<f32>(effect_uniform(15u), effect_uniform(16u));
+uniform float3 stop0;
+uniform float3 stop1;
+uniform float3 stop2;
+uniform float3 radial_rgb;
+uniform float radial_opacity;
+uniform float2 scrim_top;
+uniform float2 scrim_bot;
+uniform float radius;
+uniform float curve;
+uniform float border_w;
+uniform float border_top_a;
+uniform float border_mid_a;
+uniform float border_bot_a;
+uniform float animate;
+uniform float aurora_intensity;
 
-  let radius = effect_uniform(17u);
-  let curve = max(effect_uniform(18u), 2.0);
-  let border_w = effect_uniform(19u);
-  let border_top_a = effect_uniform(20u);
-  let border_mid_a = effect_uniform(21u);
-  let border_bot_a = effect_uniform(22u);
-  let animate = effect_uniform(23u);
-  let aurora_intensity = effect_uniform(24u);
+half4 main(float2 pos) {
+  float2 size = max(iResolution, float2(1.0));
+  float curve_v = max(curve, 2.0);
+  float2 inv_size = float2(1.0) / size;
+  float2 uv = pos * inv_size;
 
-  let inv_size = vec2<f32>(1.0) / max(size, vec2<f32>(1.0));
-  let uv = pos * inv_size;
-
-  var cover = 1.0;
-  var inside = 100.0;
+  float cover = 1.0;
+  float inside = 100.0;
   if (radius > 0.5) {
-    let half_size = size * 0.5;
-    let max_r = max(0.5, min(half_size.x, half_size.y));
-    let r = min(radius, max_r);
-    let offset = pos - half_size;
-    let z2 = vec2<f32>(0.0);
-    let corner = abs(offset) - half_size + vec2<f32>(r);
-    var edge: f32;
-    if (curve <= 2.01 || r <= 0.5 || corner.x <= 0.0 || corner.y <= 0.0) {
+    float2 half_size = size * 0.5;
+    float max_r = max(0.5, min(half_size.x, half_size.y));
+    float r = min(radius, max_r);
+    float2 offset = pos - half_size;
+    float2 z2 = float2(0.0);
+    float2 corner = abs(offset) - half_size + float2(r);
+    float edge;
+    if (curve_v <= 2.01 || r <= 0.5 || corner.x <= 0.0 || corner.y <= 0.0) {
       edge = length(max(corner, z2)) + min(max(corner.x, corner.y), 0.0) - r;
     } else {
-      let at = max(corner / r, vec2<f32>(1e-5));
-      let m = max(at.x, at.y);
-      let s = at / m;
-      let p = pow(max(s, vec2<f32>(1e-5)), vec2<f32>(curve));
-      let k = pow(p.x + p.y, 1.0 / curve);
-      let g = pow(max(s / k, vec2<f32>(1e-5)), vec2<f32>(curve - 1.0));
+      float2 at = max(corner / r, float2(1e-5));
+      float m = max(at.x, at.y);
+      float2 s = at / m;
+      float2 p = pow(max(s, float2(1e-5)), float2(curve_v));
+      float k = pow(p.x + p.y, 1.0 / curve_v);
+      float2 g = pow(max(s / k, float2(1e-5)), float2(curve_v - 1.0));
       edge = (m * k - 1.0) / max(length(g), 1e-5) * r;
     }
     cover = clamp(0.5 - edge, 0.0, 1.0);
     inside = max(0.0, -edge);
   }
 
-  let base_luma = mix(scrim_top.x, scrim_bot.x, uv.y);
-  var rgb = vec3<f32>(base_luma);
-  var out_a = mix(scrim_top.y, scrim_bot.y, uv.y);
+  float base_luma = mix(scrim_top.x, scrim_bot.x, uv.y);
+  float3 rgb = float3(base_luma);
+  float out_a = mix(scrim_top.y, scrim_bot.y, uv.y);
 
   if (aurora_intensity > 0.001) {
-    let t = effect_time() * 0.35 * animate;
-    let w1 = 0.5 + 0.5 * sin(uv.x * 3.1 - uv.y * 2.4 + t * 0.8);
-    let w2 = 0.5 + 0.5 * cos(uv.x * 2.2 + uv.y * 3.7 - t * 0.55);
-    let ribbon = exp(-3.4 * pow(uv.y - (0.28 + 0.14 * (w1 - 0.5)), 2.0));
-    let plume = exp(-2.8 * pow(uv.x - (0.52 + 0.18 * (w2 - 0.5)), 2.0)) * (1.0 - uv.y * 0.65);
+    float t = iTime * 0.35 * animate;
+    float w1 = 0.5 + 0.5 * sin(uv.x * 3.1 - uv.y * 2.4 + t * 0.8);
+    float w2 = 0.5 + 0.5 * cos(uv.x * 2.2 + uv.y * 3.7 - t * 0.55);
+    float ribbon = exp(-3.4 * pow(uv.y - (0.28 + 0.14 * (w1 - 0.5)), 2.0));
+    float plume = exp(-2.8 * pow(uv.x - (0.52 + 0.18 * (w2 - 0.5)), 2.0)) * (1.0 - uv.y * 0.65);
 
-    let aurora_col = mix(stop0, stop1, w1 * 0.72) * ribbon * 0.24
+    float3 aurora_col = mix(stop0, stop1, w1 * 0.72) * ribbon * 0.24
       + mix(stop2, stop1, w2 * 0.5) * plume * 0.16;
 
-    let aspect = size.x / max(size.y, 1.0);
-    let d_top = length((uv - vec2<f32>(0.5, 0.02)) * vec2<f32>(aspect, 1.0));
-    let halo = exp(-4.5 * d_top * d_top) * radial_opacity;
+    float aspect = size.x / size.y;
+    float d_top = length((uv - float2(0.5, 0.02)) * float2(aspect, 1.0));
+    float halo = exp(-4.5 * d_top * d_top) * radial_opacity;
 
     rgb = rgb + (aurora_col + radial_rgb * halo) * aurora_intensity;
   }
 
   if (border_w > 0.01 && inside < border_w + 0.5) {
-    let b_cov = clamp(1.0 - inside / max(border_w, 0.5), 0.0, 1.0);
-    let b_top_mid = mix(border_top_a, border_mid_a, smoothstep(0.0, 0.42, uv.y));
-    let b_alpha = mix(b_top_mid, border_bot_a, smoothstep(0.42, 1.0, uv.y)) * b_cov;
-    rgb = mix(rgb, vec3<f32>(1.0), b_alpha);
+    float b_cov = clamp(1.0 - inside / max(border_w, 0.5), 0.0, 1.0);
+    float b_top_mid = mix(border_top_a, border_mid_a, smoothstep(0.0, 0.42, uv.y));
+    float b_alpha = mix(b_top_mid, border_bot_a, smoothstep(0.42, 1.0, uv.y)) * b_cov;
+    rgb = mix(rgb, float3(1.0), b_alpha);
     out_a = max(out_a, b_alpha);
   }
 
-  return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(out_a, 0.0, 1.0) * cover);
+  float final_a = clamp(out_a, 0.0, 1.0) * cover;
+  return half4(half3(clamp(rgb, float3(0.0), float3(1.0)) * final_a), half(final_a));
 }
 `;
 
@@ -363,11 +373,11 @@ let cachedProgramId: number | null = null;
 let cachedAuroraStaticId: number | null = null;
 let cachedAuroraAnimatedId: number | null = null;
 
-/** Lazily registers the Naga-validated WGSL Liquid Glass shader program. */
+/** Lazily registers the SkSL Liquid Glass shader program. */
 export function getLiquidGlassShader(): number {
   if (cachedProgramId === null) {
     try {
-      cachedProgramId = registerShaderProgram("glisse-liquid-glass", LIQUID_GLASS_WGSL, false);
+      cachedProgramId = registerShaderProgram("glisse-liquid-glass", LIQUID_GLASS_SKSL, false);
     } catch {
       cachedProgramId = -1;
     }
@@ -375,12 +385,12 @@ export function getLiquidGlassShader(): number {
   return cachedProgramId;
 }
 
-/** Lazily registers the Naga-validated dark micro-aurora WGSL shader program. */
+/** Lazily registers the dark micro-aurora SkSL shader program. */
 export function getAuroraShader(animated = true): number {
   if (animated) {
     if (cachedAuroraAnimatedId === null) {
       try {
-        cachedAuroraAnimatedId = registerShaderProgram("glisse-aurora-live", AURORA_WGSL, true);
+        cachedAuroraAnimatedId = registerShaderProgram("glisse-aurora-live", AURORA_SKSL, true);
       } catch {
         cachedAuroraAnimatedId = -1;
       }
@@ -389,7 +399,7 @@ export function getAuroraShader(animated = true): number {
   }
   if (cachedAuroraStaticId === null) {
     try {
-      cachedAuroraStaticId = registerShaderProgram("glisse-aurora-static", AURORA_WGSL, false);
+      cachedAuroraStaticId = registerShaderProgram("glisse-aurora-static", AURORA_SKSL, false);
     } catch {
       cachedAuroraStaticId = -1;
     }
@@ -485,11 +495,6 @@ export interface AuroraUniformInput {
   scrimOpacityScale?: number;
 }
 
-function srgbFloatToLinear(c: number): number {
-  const clamped = Math.max(0, Math.min(1, c));
-  return clamped <= 0.04045 ? clamped / 12.92 : Math.pow((clamped + 0.055) / 1.055, 2.4);
-}
-
 /** Packs dark micro-aurora & top-lit window border uniforms into 128 bytes. */
 export function packAuroraUniforms(input: AuroraUniformInput): Uint8Array {
   const buf = new ArrayBuffer(128);
@@ -499,23 +504,23 @@ export function packAuroraUniforms(input: AuroraUniformInput): Uint8Array {
   const hc = Boolean(input.highContrast);
   const scrimScale = input.scrimOpacityScale ?? 1.0;
 
-  f32[0] = srgbFloatToLinear(p.stop0[0]);
-  f32[1] = srgbFloatToLinear(p.stop0[1]);
-  f32[2] = srgbFloatToLinear(p.stop0[2]);
-  f32[3] = srgbFloatToLinear(p.stop1[0]);
-  f32[4] = srgbFloatToLinear(p.stop1[1]);
-  f32[5] = srgbFloatToLinear(p.stop1[2]);
-  f32[6] = srgbFloatToLinear(p.stop2[0]);
-  f32[7] = srgbFloatToLinear(p.stop2[1]);
-  f32[8] = srgbFloatToLinear(p.stop2[2]);
-  f32[9] = srgbFloatToLinear(p.radialRgb[0]);
-  f32[10] = srgbFloatToLinear(p.radialRgb[1]);
-  f32[11] = srgbFloatToLinear(p.radialRgb[2]);
+  f32[0] = p.stop0[0];
+  f32[1] = p.stop0[1];
+  f32[2] = p.stop0[2];
+  f32[3] = p.stop1[0];
+  f32[4] = p.stop1[1];
+  f32[5] = p.stop1[2];
+  f32[6] = p.stop2[0];
+  f32[7] = p.stop2[1];
+  f32[8] = p.stop2[2];
+  f32[9] = p.radialRgb[0];
+  f32[10] = p.radialRgb[1];
+  f32[11] = p.radialRgb[2];
   f32[12] = p.radialOpacity;
 
-  f32[13] = srgbFloatToLinear(0.062);
+  f32[13] = 0.062;
   f32[14] = reduceT ? 0.98 : Math.min(1, 0.84 * scrimScale);
-  f32[15] = srgbFloatToLinear(0.080);
+  f32[15] = 0.080;
   f32[16] = reduceT ? 0.98 : Math.min(1, 0.90 * scrimScale);
 
   f32[17] = input.radius ?? 0;

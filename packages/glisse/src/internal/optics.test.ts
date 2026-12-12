@@ -1,9 +1,9 @@
 import { registerShaderProgram } from "impasto";
 import { assert, test } from "impasto:test";
 import {
-  AURORA_WGSL,
+  AURORA_SKSL,
   buildFeatherCssGradient,
-  LIQUID_GLASS_WGSL,
+  LIQUID_GLASS_SKSL,
   packAuroraUniforms,
   packGlassUniforms,
   resolveFeatherGradient,
@@ -99,7 +99,7 @@ test("resolveFeatherGradient interpolates spec presets and clamps bounds cleanly
   assert.ok(buildFeatherCssGradient(custom).startsWith("linear-gradient("));
 });
 
-test("packGlassUniforms & AURORA_WGSL pass finite byte packing and Naga validation", () => {
+test("packGlassUniforms & AURORA_SKSL pass finite byte packing and shader registration", () => {
   const feather = resolveFeatherGradient({ degree: 0.45 });
   const bytes = packGlassUniforms({
     radius: 16,
@@ -141,8 +141,8 @@ test("packGlassUniforms & AURORA_WGSL pass finite byte packing and Naga validati
   assert.equal(auroraBytes.byteLength, 128);
 
   assert.doesNotThrow(() => {
-    const glassId = registerShaderProgram("test-glisse-liquid-glass", LIQUID_GLASS_WGSL, false);
-    const auroraId = registerShaderProgram("test-glisse-aurora", AURORA_WGSL, true);
+    const glassId = registerShaderProgram("test-glisse-liquid-glass", LIQUID_GLASS_SKSL, false);
+    const auroraId = registerShaderProgram("test-glisse-aurora", AURORA_SKSL, true);
     assert.ok(glassId > 0, `expected positive glass shader id, got ${glassId}`);
     assert.ok(auroraId > 0, `expected positive aurora shader id, got ${auroraId}`);
   });

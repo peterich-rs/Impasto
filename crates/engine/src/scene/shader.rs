@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 /// The reserved texture input containing the pixels already drawn into the target.
 pub const BACKDROP_TEXTURE: &str = "backdrop:";
-/// Maximum WGSL source size for one program.
+/// Maximum SkSL source size for one program.
 pub use impasto_api::MAX_SHADER_SOURCE_BYTES;
 /// Maximum byte size of the packed, little-endian f32 uniform array.
 pub use impasto_api::MAX_SHADER_UNIFORM_BYTES;
@@ -66,7 +66,7 @@ impl ShaderEffect {
     }
 }
 
-/// Failures at the scene boundary. WGSL compilation diagnostics come from Raster.
+/// Failures at the scene boundary. SkSL compilation diagnostics come from Raster.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ShaderError {
     #[error("this session does not support shader effects")]

@@ -12,16 +12,17 @@ use impasto::Rotation;
 use rustc_hash::{FxHashMap, FxHashSet};
 use skia_safe::canvas::SaveLayerRec;
 use skia_safe::gradient::{Colors, Gradient as SkGradient, Interpolation, shaders};
+use skia_safe::runtime_effect::RuntimeShaderBuilder;
 use skia_safe::{
-    BlendMode as SkBlendMode, Canvas, ClipOp, Color4f, ColorSpace, Data, FilterMode, Font,
-    FontHinting, MipmapMode, Paint, PaintStyle, PathBuilder, Point, Rect, RuntimeEffect,
-    SamplingOptions, TileMode, color_filters, font, image_filters,
+    BlendMode as SkBlendMode, Canvas, ClipOp, Color, Color4f, ColorSpace, FilterMode, Font,
+    FontHinting, Matrix, MipmapMode, Paint, PaintStyle, PathBuilder, Point, Rect, SamplingOptions,
+    TileMode, color_filters, font, image_filters, shaders as sk_shaders,
 };
 
 use crate::color::{build_gradient_shader, premul_linear_to_color4f, srgb_u8_to_color};
 use crate::fonts::FontLibrary;
 use crate::geometry::{RectShape, clamped_radius, rect_from_array};
-use crate::runtime_effect::EffectFailure;
+use crate::runtime_effect::{EffectFailure, RuntimeEffectCache};
 use crate::{GpuImage, PixelSize, RenderStats};
 
 const LAYER_FLAG_MASK: u32 = 0;
@@ -31,10 +32,13 @@ struct Playback<'a> {
     tree: &'a LayerTree,
     fonts: &'a FontLibrary,
     textures: &'a FxHashMap<Arc<str>, GpuImage>,
+    effects: &'a mut RuntimeEffectCache,
     overrides: &'a HashMap<LayerId, Layer>,
+    shader_uniform_overrides: &'a HashMap<LayerId, Vec<(u8, f32)>>,
     subset: Option<&'a FxHashSet<LayerId>>,
     point_scale: f32,
     pixels: PixelSize,
+    elapsed_secs: f32,
     stats: RenderStats,
     effect_failures: Vec<EffectFailure>,
 }
@@ -120,41 +124,54 @@ pub(crate) fn compute_platform_view_slices(tree: &LayerTree) -> Vec<FxHashSet<La
 }
 
 /// Renders `tree` into `canvas` at logical pixel dimensions `pixels` and `point_scale`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal playback entry carries pre-resolved font, texture, effect cache, and timing state"
+)]
 pub(crate) fn render_tree(
     canvas: &Canvas,
     tree: &LayerTree,
     fonts: &FontLibrary,
     textures: &FxHashMap<Arc<str>, GpuImage>,
+    effects: &mut RuntimeEffectCache,
     overrides: &HashMap<LayerId, Layer>,
+    shader_uniform_overrides: &HashMap<LayerId, Vec<(u8, f32)>>,
     point_scale: f32,
     pixels: PixelSize,
+    elapsed_secs: f32,
 ) -> PlaybackOutput {
     render_tree_slice(
         canvas,
         tree,
         fonts,
         textures,
+        effects,
         overrides,
+        shader_uniform_overrides,
         None,
         point_scale,
         pixels,
+        elapsed_secs,
     )
 }
 
 /// Renders an optional `subset` of `tree` into `canvas` at logical pixel dimensions `pixels`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal playback entry carries pre-resolved font and texture tables"
+    reason = "internal playback entry carries pre-resolved font, texture, effect cache, and timing state"
 )]
 pub(crate) fn render_tree_slice(
     canvas: &Canvas,
     tree: &LayerTree,
     fonts: &FontLibrary,
     textures: &FxHashMap<Arc<str>, GpuImage>,
+    effects: &mut RuntimeEffectCache,
     overrides: &HashMap<LayerId, Layer>,
+    shader_uniform_overrides: &HashMap<LayerId, Vec<(u8, f32)>>,
     subset: Option<&FxHashSet<LayerId>>,
     point_scale: f32,
     pixels: PixelSize,
+    elapsed_secs: f32,
 ) -> PlaybackOutput {
     let root_save = canvas.save();
     canvas.scale((point_scale, point_scale));
@@ -164,10 +181,13 @@ pub(crate) fn render_tree_slice(
         tree,
         fonts,
         textures,
+        effects,
         overrides,
+        shader_uniform_overrides,
         subset,
         point_scale,
         pixels,
+        elapsed_secs,
         stats: RenderStats {
             passes: 1,
             main_passes: 1,
@@ -413,7 +433,8 @@ impl<'a> Playback<'a> {
                 if let Some(pic) = self.tree.picture(*picture) {
                     let saved = self.canvas.save();
                     self.canvas.translate(pic.origin);
-                    self.replay_commands(pic.commands());
+                    let layer_uniforms = self.shader_uniform_overrides.get(&id).map(Vec::as_slice);
+                    self.replay_commands(pic.commands(), layer_uniforms);
                     self.canvas.restore_to_count(saved);
                 }
                 self.render_children(layer);
@@ -456,7 +477,7 @@ impl<'a> Playback<'a> {
         );
     }
 
-    fn replay_commands(&mut self, commands: &[Command]) {
+    fn replay_commands(&mut self, commands: &[Command], layer_uniforms: Option<&[(u8, f32)]>) {
         let mut stack: Vec<PushEntry> = Vec::new();
         let mut skip_depth = 0usize;
 
@@ -465,7 +486,7 @@ impl<'a> Playback<'a> {
                 self.skip_command(&mut stack, &mut skip_depth, command);
                 continue;
             }
-            self.replay_command(&mut stack, &mut skip_depth, command);
+            self.replay_command(&mut stack, &mut skip_depth, command, layer_uniforms);
         }
 
         while let Some(entry) = stack.pop() {
@@ -555,6 +576,7 @@ impl<'a> Playback<'a> {
         stack: &mut Vec<PushEntry>,
         skip_depth: &mut usize,
         command: &Command,
+        layer_uniforms: Option<&[(u8, f32)]>,
     ) {
         match command {
             Command::Fill { color } => {
@@ -817,10 +839,10 @@ impl<'a> Playback<'a> {
             Command::ShaderEffect {
                 bounds,
                 shader,
-                uniforms: _,
-                textures: _,
+                uniforms,
+                textures,
             } => {
-                self.draw_shader_effect(*bounds, *shader);
+                self.draw_shader_effect(*bounds, *shader, uniforms, textures, layer_uniforms);
             }
         }
     }
@@ -1113,8 +1135,15 @@ impl<'a> Playback<'a> {
         self.canvas.restore_to_count(saved);
     }
 
-    fn draw_shader_effect(&mut self, bounds: [f32; 4], shader_id: ShaderProgramId) {
-        let Some(program) = self.tree.shader_program(shader_id) else {
+    fn draw_shader_effect(
+        &mut self,
+        bounds: [f32; 4],
+        shader_id: ShaderProgramId,
+        uniforms: &[u8],
+        textures: &[Arc<str>],
+        layer_uniforms: Option<&[(u8, f32)]>,
+    ) {
+        let Some(program) = self.tree.shader_program(shader_id).cloned() else {
             self.effect_failures.push(EffectFailure {
                 shader: shader_id,
                 reason: "unknown shader program".to_owned(),
@@ -1124,23 +1153,143 @@ impl<'a> Playback<'a> {
         let Some(rect) = rect_from_array(bounds) else {
             return;
         };
-        match RuntimeEffect::make_for_shader(program.source.as_ref(), None) {
-            Ok(effect) => {
-                if let Some(shader) = effect.make_shader(Data::new_empty(), &[], None) {
-                    let mut paint = Paint::default();
-                    paint.set_shader(shader);
-                    self.canvas.draw_rect(rect, &paint);
-                    self.stats.shader_effect_passes =
-                        self.stats.shader_effect_passes.saturating_add(1);
-                    self.stats.draws = self.stats.draws.saturating_add(1);
-                }
-            }
+        let compiled = match self.effects.get_or_compile(&program) {
+            Ok(compiled) => compiled.clone(),
             Err(reason) => {
                 self.effect_failures.push(EffectFailure {
                     shader: shader_id,
-                    reason,
+                    reason: reason.to_owned(),
+                });
+                return;
+            }
+        };
+
+        const MAX_SLOTS: usize = engine::scene::MAX_SHADER_UNIFORM_BYTES / size_of::<f32>();
+        let mut packed = [0.0_f32; MAX_SLOTS];
+        for (slot, chunk) in uniforms
+            .as_chunks::<{ size_of::<f32>() }>()
+            .0
+            .iter()
+            .take(MAX_SLOTS)
+            .enumerate()
+        {
+            let value = f32::from_le_bytes(*chunk);
+            if value.is_finite() {
+                packed[slot] = value;
+            }
+        }
+        if let Some(overrides) = layer_uniforms {
+            for &(slot, value) in overrides {
+                if let Some(dst) = packed.get_mut(usize::from(slot))
+                    && value.is_finite()
+                {
+                    *dst = value;
+                }
+            }
+        }
+
+        let mut builder = RuntimeShaderBuilder::new(compiled.effect.clone());
+        if compiled.has_resolution
+            && let Err(err) = builder.set_uniform_float(
+                crate::runtime_effect::BUILTIN_RESOLUTION,
+                &[rect.width(), rect.height()],
+            )
+        {
+            self.effect_failures.push(EffectFailure {
+                shader: shader_id,
+                reason: err.to_string(),
+            });
+            return;
+        }
+        if compiled.has_time
+            && let Err(err) =
+                builder.set_uniform_float(crate::runtime_effect::BUILTIN_TIME, &[self.elapsed_secs])
+        {
+            self.effect_failures.push(EffectFailure {
+                shader: shader_id,
+                reason: err.to_string(),
+            });
+            return;
+        }
+        for u in &compiled.user_uniforms {
+            if let Some(slice) = packed.get(u.slot..u.slot + u.components)
+                && let Err(err) = builder.set_uniform_float(&u.name, slice)
+            {
+                self.effect_failures.push(EffectFailure {
+                    shader: shader_id,
+                    reason: err.to_string(),
+                });
+                return;
+            }
+        }
+
+        let image_sources: Vec<&Arc<str>> = textures
+            .iter()
+            .filter(|source| source.as_ref() != engine::scene::BACKDROP_TEXTURE)
+            .collect();
+        let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
+        for (idx, child_name) in compiled.texture_children.iter().enumerate() {
+            let child_shader = image_sources
+                .get(idx)
+                .and_then(|source| self.textures.get(source.as_ref()))
+                .filter(|img| img.width > 0 && img.height > 0)
+                .and_then(|img| {
+                    let sx = rect.width() / img.width as f32;
+                    let sy = rect.height() / img.height as f32;
+                    let local_matrix = Matrix::scale((sx, sy));
+                    img.image().to_shader(
+                        (TileMode::Clamp, TileMode::Clamp),
+                        sampling,
+                        &local_matrix,
+                    )
+                })
+                .unwrap_or_else(|| sk_shaders::color(Color::TRANSPARENT));
+            if let Err(err) = builder.set_child(child_name, child_shader) {
+                self.effect_failures.push(EffectFailure {
+                    shader: shader_id,
+                    reason: err.to_string(),
+                });
+                return;
+            }
+        }
+
+        if let Some(backdrop_name) = &compiled.backdrop_child {
+            let saved = self.canvas.save();
+            self.canvas.translate((rect.left, rect.top));
+            let local_rect = Rect::from_wh(rect.width(), rect.height());
+            self.canvas.clip_rect(local_rect, ClipOp::Intersect, true);
+            if let Some(filter) = image_filters::runtime_shader(&builder, backdrop_name, None) {
+                let rec = SaveLayerRec::default()
+                    .bounds(&local_rect)
+                    .backdrop(&filter);
+                let layer_saved = self.canvas.save_layer(&rec);
+                self.canvas.restore_to_count(layer_saved);
+                self.stats.backdrop_passes = self.stats.backdrop_passes.saturating_add(1);
+                self.stats.shader_effect_passes = self.stats.shader_effect_passes.saturating_add(1);
+                self.stats.passes = self.stats.passes.saturating_add(1);
+                self.stats.draws = self.stats.draws.saturating_add(1);
+            } else {
+                self.effect_failures.push(EffectFailure {
+                    shader: shader_id,
+                    reason: "failed to construct Skia backdrop runtime shader filter".to_owned(),
                 });
             }
+            self.canvas.restore_to_count(saved);
+            return;
+        }
+
+        let local_matrix = Matrix::translate((rect.left, rect.top));
+        if let Some(shader) = builder.make_shader(&local_matrix) {
+            let mut paint = Paint::default();
+            paint.set_shader(shader);
+            self.canvas.draw_rect(rect, &paint);
+            self.stats.shader_effect_passes = self.stats.shader_effect_passes.saturating_add(1);
+            self.stats.draws = self.stats.draws.saturating_add(1);
+        } else {
+            self.effect_failures.push(EffectFailure {
+                shader: shader_id,
+                reason: "failed to instantiate Skia runtime shader".to_owned(),
+            });
         }
     }
 }
@@ -1233,7 +1382,7 @@ fn paint_shaped(
     emit_shaped(canvas, shaped, fonts, &ink, stats, grid);
 }
 
-fn glyphs_follow_device_grid(matrix: &skia_safe::Matrix, point_scale: f32) -> bool {
+fn glyphs_follow_device_grid(matrix: &Matrix, point_scale: f32) -> bool {
     let tolerance = 0.001 * point_scale.abs().max(1.0);
     matrix.skew_x().abs() <= 1e-3
         && matrix.skew_y().abs() <= 1e-3
@@ -1342,7 +1491,7 @@ fn draw_glyph_run(
 }
 
 /// Horizontal buckets and integer device Y, matching the previous atlas phase.
-fn snap_device_glyph(matrix: &skia_safe::Matrix, x: f32, y: f32) -> Point {
+fn snap_device_glyph(matrix: &Matrix, x: f32, y: f32) -> Point {
     let scale = matrix.scale_x().abs().max(0.001);
     let buckets = if scale < 2.0 {
         4.0

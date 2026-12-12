@@ -88,7 +88,7 @@ pub fn exports(module: &str) -> Option<&'static [&'static str]> {
         .map(|(_, names)| *names)
 }
 
-/// Maximum length of a WGSL program accepted by the linker and player.
+/// Maximum length of an SkSL program accepted by the linker and player.
 pub const MAX_SHADER_SOURCE_BYTES: usize = 64 * 1024;
 /// Maximum length of a packed shader uniform buffer.
 pub const MAX_SHADER_UNIFORM_BYTES: usize = 32 * size_of::<f32>();

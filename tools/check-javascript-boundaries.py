@@ -70,7 +70,7 @@ def check_raster_single_path(root: Path) -> None:
         if match := RASTER_FORBIDDEN_PATH.search(path.read_text()):
             raise SystemExit(
                 f"{path.relative_to(root)} introduces competing raster path '{match[0]}'; "
-                "use sequential instanced batching and Swash bitmap glyph atlases"
+                "use the single Skia playback pipeline"
             )
 
 

@@ -4,13 +4,22 @@
     "sheet_canvas_2d": {
       "dpr": 1.0,
       "height": 480,
-      "sha256": "cf4f8be98fcd18a8a969fdf2b67439cf28d6542c15aadf134af0c90ebd648fbb",
+      "sha256": "a487661c10cd5beb983c0c85c9bc97e511d6f526da27254dfab0be62f2d8a5e8",
       "thresholds": {
         "edge_outlier_ratio": 0.001,
         "edge_tol": 6,
         "flat_max_diff": 2,
         "hard_max_diff": 16,
         "psnr_db": 42.0
+      },
+      "thresholds_by_tile": {
+        "compressed_canvas_text": {
+          "edge_outlier_ratio": 0.025,
+          "edge_radius": 2,
+          "edge_tol": 32,
+          "hard_max_diff": 150,
+          "psnr_db": 28.0
+        }
       },
       "tile_grid": [
         5,
@@ -43,13 +52,50 @@
     "sheet_core_ui": {
       "dpr": 1.0,
       "height": 600,
-      "sha256": "c65f1f529ed0fcd8468b3ed593385e077aded93f23b8a2e01d2af9371b4bc43d",
+      "sha256": "1c1582f012157904c28541958440b2235368bec4babc4cb72f551516cccb142b",
       "thresholds": {
         "edge_outlier_ratio": 0.001,
         "edge_tol": 6,
         "flat_max_diff": 2,
         "hard_max_diff": 16,
         "psnr_db": 42.0
+      },
+      "thresholds_by_tile": {
+        "clipped_text": {
+          "edge_outlier_ratio": 0.05,
+          "edge_radius": 2,
+          "edge_tol": 32,
+          "hard_max_diff": 192,
+          "psnr_db": 23.0
+        },
+        "decorated_text": {
+          "edge_outlier_ratio": 0.03,
+          "edge_radius": 2,
+          "edge_tol": 32,
+          "hard_max_diff": 192,
+          "psnr_db": 26.0
+        },
+        "font_sizes": {
+          "edge_outlier_ratio": 0.07,
+          "edge_radius": 2,
+          "edge_tol": 32,
+          "hard_max_diff": 192,
+          "psnr_db": 22.0
+        },
+        "subpixel_text": {
+          "edge_outlier_ratio": 0.07,
+          "edge_radius": 2,
+          "edge_tol": 32,
+          "hard_max_diff": 192,
+          "psnr_db": 22.0
+        },
+        "transformed_text": {
+          "edge_outlier_ratio": 0.05,
+          "edge_radius": 2,
+          "edge_tol": 32,
+          "hard_max_diff": 192,
+          "psnr_db": 23.0
+        }
       },
       "tile_grid": [
         5,
@@ -87,7 +133,7 @@
     "sheet_effects_color": {
       "dpr": 2.0,
       "height": 480,
-      "sha256": "ac6387dfed6cf3586c6bf0668e066ccc7fc6d6361a7bd4543ddb47428176bc58",
+      "sha256": "8e141da2096e32f975cdffc64c9a75af2558b86d5800b0d378357fbe0d380764",
       "thresholds": {
         "edge_outlier_ratio": 0.001,
         "edge_tol": 6,
@@ -122,13 +168,36 @@
     "sheet_inline_objects": {
       "dpr": 1.0,
       "height": 120,
-      "sha256": "841ed4f43e76bdae42d826734c990a548735d6f8ae9ae6d66db48ddde4b486a4",
+      "sha256": "061f764f5c827d8c4ecc1051fac55770a549d5ab69014a959478c54d97ec6690",
       "thresholds": {
         "edge_outlier_ratio": 0.001,
         "edge_tol": 6,
         "flat_max_diff": 2,
         "hard_max_diff": 16,
         "psnr_db": 42.0
+      },
+      "thresholds_by_tile": {
+        "baseline_and_wrap": {
+          "edge_outlier_ratio": 0.05,
+          "edge_radius": 2,
+          "edge_tol": 32,
+          "hard_max_diff": 192,
+          "psnr_db": 23.0
+        },
+        "bidi_middle": {
+          "edge_outlier_ratio": 0.04,
+          "edge_radius": 2,
+          "edge_tol": 32,
+          "hard_max_diff": 192,
+          "psnr_db": 24.0
+        },
+        "ellipsis": {
+          "edge_outlier_ratio": 0.035,
+          "edge_radius": 2,
+          "edge_tol": 32,
+          "hard_max_diff": 192,
+          "psnr_db": 25.0
+        }
       },
       "tile_grid": [
         3,

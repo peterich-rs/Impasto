@@ -566,7 +566,7 @@ impl<S: Shaper> Shaper for std::rc::Rc<std::cell::RefCell<S>> {
 ///
 /// Hard breaks are `\n`, `\r`, and `\r\n`. Soft wrap keeps at least one cluster
 /// on a line and prefers to break after whitespace. This is not a font metric.
-/// The host measures with Parley.
+/// The host measures with Skia SkParagraph.
 #[derive(Debug, Default)]
 pub struct MonoShaper {
     /// True between [`Shaper::begin_frame`] and [`Shaper::end_frame`].
@@ -905,7 +905,7 @@ fn layout_mono(
 }
 
 fn line_height(font_size: f32, style: &crate::scene::TextStyle) -> f32 {
-    // The mono font's own line box is one em. Parley applies the line height
+    // The mono font's own line box is one em. SkParagraph applies the line height
     // itself, so this multiplier is only for the test shaper.
     resolved_line_height(style, font_size, font_size)
 }

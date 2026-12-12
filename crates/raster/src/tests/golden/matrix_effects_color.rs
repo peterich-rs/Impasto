@@ -4,8 +4,8 @@ use engine::scene::{BlendMode, ColorSpace, ColorStop, Command, Gradient};
 
 use super::{
     super::harness::scene_builder::{
-        SKSL_PROCEDURAL_SHADER, SWAP_RED_BLUE, blend_mode, effect, group, material, shader,
-        transform,
+        SKSL_BACKDROP_SHADER, SKSL_PROCEDURAL_SHADER, SWAP_RED_BLUE, blend_mode, effect, group,
+        material, shader, transform,
     },
     super::rect,
     CORAL, GOLD, Sheet, TEAL, Tile, render_sheet,
@@ -134,19 +134,25 @@ fn tile(index: usize) -> Tile {
             blur(29.0, 20.0, 22.0, 20.0, 5.0),
             [rect([29.0, 20.0, 22.0, 20.0], TEAL)],
         ),
-        8..=10 => {
+        8 => {
             programs.push(shader(1, SKSL_PROCEDURAL_SHADER, false));
-            let fx = effect(1, bounds, &[], &[]);
-            if index == 10 {
-                group(
-                    transform(13.0, -3.0, 0.21, 1.0, 1.0),
-                    group(Command::clip(bounds, 10.0, None), [fx]),
-                )
-            } else {
-                let mut cmds = split();
-                cmds.push(fx);
-                cmds
-            }
+            let mut cmds = split();
+            cmds.push(effect(1, bounds, &[0.5], &[]));
+            cmds
+        }
+        9 => {
+            programs.push(shader(2, SKSL_BACKDROP_SHADER, false));
+            let mut cmds = split();
+            cmds.push(effect(2, bounds, &[12.0], &["backdrop:"]));
+            cmds
+        }
+        10 => {
+            programs.push(shader(1, SKSL_PROCEDURAL_SHADER, false));
+            let fx = effect(1, bounds, &[0.5], &[]);
+            group(
+                transform(13.0, -3.0, 0.21, 1.0, 1.0),
+                group(Command::clip(bounds, 10.0, None), [fx]),
+            )
         }
         11 => {
             programs.push(shader(3, "fn effect_main( invalid sksl", false));

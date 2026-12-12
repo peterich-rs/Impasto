@@ -332,7 +332,7 @@ fn inv_zero_work_culling_and_invalid_shader_failure() {
 
     // Invalid runtime shader reports failure gracefully.
     let mut bad_scene = SceneBuilder::new(2);
-    bad_scene.tree.shader_programs = [shader(7, "fn invalid_wgsl() {}", false)].into();
+    bad_scene.tree.shader_programs = [shader(7, "fn invalid_sksl() {}", false)].into();
     bad_scene.picture(
         LayerId(0),
         [Command::ShaderEffect {
@@ -349,4 +349,100 @@ fn inv_zero_work_culling_and_invalid_shader_failure() {
     let failures = raster.take_effect_failures();
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].shader.0, 7);
+}
+
+#[test]
+fn runtime_effect_binds_builtins_uniforms_backdrop_and_textures() {
+    use crate::tests::harness::scene_builder::{effect, shader};
+    use engine::motion::{Easing, MotionCurve};
+    use engine::scene::{CompositorProp, CompositorTrack, CompositorTrackId};
+
+    let mut raster = headless(crate::FontLibrary::new());
+    let tex_rgba: Vec<u8> = [0, 255, 0, 255].repeat(4 * 4);
+    let factory = raster.texture_factory().unwrap();
+    let tex = factory.upload_rgba(4, 4, &tex_rgba).unwrap();
+    raster.install_texture_alias("asset:green", &tex);
+
+    let mut scene = SceneBuilder::new(1);
+    let proc_sksl = r#"
+        uniform float2 iResolution;
+        uniform float iTime;
+        uniform float gain;
+        uniform shader iTex;
+        half4 main(float2 coord) {
+            float2 uv = coord / max(iResolution, float2(1.0));
+            half4 tex = iTex.eval(coord);
+            float pulse = clamp(iTime * 0.5, 0.0, 1.0);
+            return half4(uv.x * gain, tex.g, pulse, 1.0);
+        }
+    "#;
+    let backdrop_sksl = r#"
+        uniform float2 iResolution;
+        uniform shader iBackdrop;
+        uniform float shift;
+        half4 main(float2 coord) {
+            float2 p = clamp(coord + float2(shift, 0.0), float2(0.5), iResolution - float2(0.5));
+            half4 bg = iBackdrop.eval(p);
+            return half4(bg.b, bg.g, bg.r, bg.a);
+        }
+    "#;
+    scene.tree.shader_programs = [
+        shader(10, proc_sksl, true),
+        shader(11, backdrop_sksl, false),
+    ]
+    .into();
+    scene.picture(
+        LayerId(0),
+        [
+            rect([0.0, 0.0, 50.0, 100.0], [255, 0, 0, 255]),
+            rect([50.0, 0.0, 50.0, 100.0], [0, 0, 255, 255]),
+            effect(11, [30.0, 10.0, 40.0, 40.0], &[25.0], &["backdrop:"]),
+        ],
+    );
+    let pic2 = scene.picture(
+        LayerId(0),
+        [effect(
+            10,
+            [60.0, 60.0, 30.0, 30.0],
+            &[0.1],
+            &["asset:green"],
+        )],
+    );
+    scene.tree.tracks = [CompositorTrack::new(
+        CompositorTrackId(1),
+        pic2,
+        CompositorProp::ShaderUniform(0),
+        1000.0,
+        MotionCurve::Tween {
+            from: 0.0,
+            to: 1.0,
+            duration_ms: 1000.0,
+            easing: Easing::Linear,
+        },
+        None,
+        None,
+    )]
+    .into();
+
+    raster.set_render_time_ms(1000.0);
+    raster.set_render_time_ms(1500.0);
+    raster.submit_layers(&scene.tree, 1.0, |_| None).unwrap();
+    raster.sample_compositor_tracks(1, 1990.0);
+    let rgba = raster.render_rgba(SIZE).unwrap();
+    assert!(raster.take_effect_failures().is_empty());
+
+    // Backdrop shader at canvas (40, 20) -> local (10, 10), shifted +25 -> local (35, 10) -> canvas (65, 20) blue [0,0,255],
+    // swapped R/B -> red [255, 0, 0].
+    let bd_px = pixel(&rgba, SIZE.width as usize, 40, 20);
+    assert!(
+        bd_px[0] > 200 && bd_px[2] < 20,
+        "backdrop swap blue->red failed: {bd_px:?}"
+    );
+
+    // Procedural shader at canvas (75, 75) -> local (15, 15) on 30x30 => uv.x = 0.5, gain overridden to ~0.99, tex.g = 1.0, iTime=0.5 -> pulse=0.25.
+    let proc_px = pixel(&rgba, SIZE.width as usize, 75, 75);
+    assert!(
+        proc_px[0] > 100 && proc_px[1] > 200 && proc_px[2] > 40,
+        "procedural pixel: {proc_px:?}"
+    );
 }

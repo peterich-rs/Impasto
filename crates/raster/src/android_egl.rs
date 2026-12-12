@@ -520,6 +520,7 @@ impl Rasterizer {
             )
             .ok_or(Status::PresentFailed)?;
 
+            let elapsed_secs = self.elapsed_shader_time_secs();
             let encode_start = Instant::now();
             skia_surface.canvas().clear(Color::TRANSPARENT);
             let out = if let Some(frame) = self.frame.as_ref() {
@@ -528,10 +529,13 @@ impl Rasterizer {
                     &frame.tree,
                     &self.fonts,
                     &device.textures.entries,
+                    &mut self.effects,
                     &frame.compositor_overrides,
+                    &frame.shader_uniform_overrides,
                     None,
                     frame.scale,
                     pixels,
+                    elapsed_secs,
                 )
             } else {
                 PlaybackOutput::default()
