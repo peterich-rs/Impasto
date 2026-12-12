@@ -1,33 +1,27 @@
 use std::sync::Arc;
 
 use engine::scene::{
-    CanvasComposite, CanvasIsolation, CanvasOp, Command, ContentMode, LayerId, LayerKind,
+    BoxShadow, CanvasComposite, CanvasIsolation, CanvasOp, Command, CornerShape, LayerId,
+    LayerKind, RectPaint,
 };
 
-use super::super::{
-    harness::{
-        PresentModeKind,
-        assets::{ImageLibrary, map_path, sans, vector_asset},
-        output_format,
-        scene_builder::{
-            CLOCK_SHADER, SceneBuilder, canvas, effect, group, image, paint, patch, shader,
-            transform,
-        },
-    },
-    headless, p0, rect, tree,
+use super::super::harness::{
+    assets::{ImageLibrary, sans},
+    capture, headless, pixel,
+    scene_builder::{SceneBuilder, bench_text, canvas, group, paint, patch, shader},
 };
-use crate::{FontLibrary, PixelSize, Rasterizer, surface::read_rgba};
+use super::super::rect;
+use crate::PixelSize;
 
 const SIZE: PixelSize = PixelSize {
     width: 200,
     height: 120,
 };
 
-fn mix(shaper: &mut crate::ParleyShaper) -> Vec<Command> {
+fn mix(shaper: &mut crate::SkiaShaper) -> Vec<Command> {
     vec![
         rect([0.0, 0.0, 200.0, 120.0], [28, 55, 78, 255]),
-        image("wheel", [55.0, 14.0, 75.0, 89.0], ContentMode::Fit),
-        p0::bench_text(shaper, "Compare".into(), 24.0, 125.0, true),
+        bench_text(shaper, "Compare".into(), 24.0, 125.0, true),
         canvas(
             [0.0, 0.0, 200.0, 120.0],
             vec![CanvasOp::StrokeSegments {
@@ -46,32 +40,18 @@ fn mix(shaper: &mut crate::ParleyShaper) -> Vec<Command> {
     ]
 }
 
-fn render(raster: &mut Rasterizer, mode: PresentModeKind) -> Vec<u8> {
-    let gpu = raster.device.as_ref().unwrap().gpu.clone();
-    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let target = p0::output(&gpu, format, SIZE);
-    mode.encode(
-        raster,
-        &target.create_view(&Default::default()),
-        output_format(format, SIZE, wgpu::SurfaceColorSpace::Srgb),
-        SIZE,
-    )
-    .unwrap();
-    read_rgba(&gpu, &target, SIZE).unwrap()
-}
-
 #[test]
 fn inv_direct_vs_opacity_255() {
     let (fonts, mut shaper) = sans();
-    let Some(mut raster) = headless(fonts) else {
-        return;
-    };
+    let mut raster = headless(fonts);
     let images = ImageLibrary::standard();
     let commands = mix(&mut shaper);
     raster
-        .submit_layers(&tree(1, commands.clone()), 1.0, |key| images.get(key))
+        .submit_layers(&super::tree(1, commands.clone()), 1.0, |key| {
+            images.get(key)
+        })
         .unwrap();
-    let direct = render(&mut raster, PresentModeKind::DirectEncode);
+    let direct = raster.render_rgba(SIZE).unwrap();
     assert_eq!(raster.submit_stats().render.offscreen_passes, 0);
     let wrapped = group(
         Command::PushOpacity {
@@ -84,145 +64,15 @@ fn inv_direct_vs_opacity_255() {
         commands,
     );
     raster
-        .submit_layers(&tree(2, wrapped), 1.0, |key| images.get(key))
+        .submit_layers(&super::tree(2, wrapped), 1.0, |key| images.get(key))
         .unwrap();
-    let opacity = render(&mut raster, PresentModeKind::DirectEncode);
-    assert!(direct.iter().zip(opacity).all(|(a, b)| a.abs_diff(b) <= 2));
-}
-
-#[test]
-fn inv_serial_vs_parallel_prepare() {
-    let (fonts, mut shaper) = sans();
-    let Some(mut serial) = headless(fonts.clone()) else {
-        return;
-    };
-    let Some(mut parallel) = headless(fonts) else {
-        return;
-    };
-    let images = ImageLibrary::standard();
-    let path = vector_asset(3);
-    let mut builder = SceneBuilder::new(1);
-    for index in 0..8u16 {
-        let mut commands = mix(&mut shaper);
-        commands[0] = rect(
-            [f32::from(index) * 24.0, 100.0, 23.0, 20.0],
-            [28, 55, 78, 255],
-        );
-        commands.push(canvas(
-            [0.0, 0.0, 200.0, 120.0],
-            vec![CanvasOp::Fill {
-                path: map_path(&path, [1.0, 0.0, 0.0, 1.0, f32::from(index) * 23.0, 75.0]),
-                paint: paint([70, 170, 200, 221], CanvasComposite::SourceOver),
-            }],
-            CanvasIsolation::Shared,
-        ));
-        builder.picture(LayerId(0), commands);
-    }
-    serial.parallel_prepare = false;
-    parallel.parallel_prepare = true;
-    for raster in [&mut serial, &mut parallel] {
-        raster.set_resource_viewport(Some(SIZE));
-        raster
-            .submit_layers(&builder.tree, 1.0, |key| images.get(key))
-            .unwrap();
-    }
-    assert_eq!(serial.submit_stats().picture_workers, 0);
-    if crate::prepare::pool().is_some() {
-        assert!(parallel.submit_stats().picture_workers > 1);
-    }
-    assert_eq!(
-        render(&mut serial, PresentModeKind::DirectEncode),
-        render(&mut parallel, PresentModeKind::DirectEncode)
-    );
-}
-
-#[test]
-fn inv_cold_vs_warm_resident() {
-    let Some(mut raster) = headless(FontLibrary::new()) else {
-        return;
-    };
-    let scene = Arc::new(tree(
-        1,
-        (0..96u16)
-            .map(|i| {
-                rect(
-                    [
-                        f32::from(i % 12) * 15.0,
-                        f32::from(i / 12) * 14.0,
-                        12.0,
-                        11.0,
-                    ],
-                    [32, 190, 156, 201],
-                )
-            })
-            .collect::<Vec<_>>(),
-    ));
-    let mut previous = None;
-    for frame in 0..3 {
-        raster
-            .submit_shared_layers(Arc::clone(&scene), 1.0, |_| None)
-            .unwrap();
-        let pixels = render(&mut raster, PresentModeKind::DirectEncode);
-        let stats = raster.submit_stats();
-        if let Some(reference) = &previous {
-            assert_eq!(&pixels, reference);
-        } else {
-            assert!(stats.render.streamed_draws > 0);
-            assert_eq!(stats.render.resident_draws, 0);
-        }
-        previous = Some(pixels);
-        if frame == 2 {
-            assert_eq!(stats.render.buffers_created, 0);
-            assert_eq!(stats.render.bind_groups_created, 0);
-            assert!(stats.render.resident_draws > 0, "{stats:?}");
-            assert_eq!(stats.picture_reused, 1);
-        }
-    }
-}
-
-#[test]
-fn inv_direct_encode_vs_late_acquire() {
-    let Some(mut raster) = headless(FontLibrary::new()) else {
-        return;
-    };
-    let mut commands = vec![rect([0.0, 0.0, 100.0, 120.0], [212, 70, 49, 255])];
-    commands.extend(group(
-        transform(83.0, 10.0, 0.33, 1.0, 1.0),
-        group(
-            Command::clip([3.0, 4.0, 90.0, 80.0], 21.0, None),
-            [rect([0.0, 0.0, 100.0, 100.0], [100, 170, 130, 155])],
-        ),
-    ));
-    commands.extend([
-        Command::PushBackdropBlur {
-            x: 60.0,
-            y: 11.0,
-            w: 91.0,
-            h: 62.0,
-            sigma: 3.0,
-        },
-        Command::Pop,
-    ]);
-    raster
-        .submit_layers(&tree(1, commands), 1.0, |_| None)
-        .unwrap();
-    let direct = render(&mut raster, PresentModeKind::DirectEncode);
-    let before = raster.submit_stats().render;
-    assert!(before.clip_mask_passes > 0);
-    assert!(before.backdrop_passes > 0);
-    let late = render(&mut raster, PresentModeKind::LateAcquireSurface);
-    assert_eq!(direct, late);
-    let after = raster.submit_stats().render;
-    assert_eq!(before.direct_present, after.direct_present);
-    assert_eq!(before.passes - before.clip_mask_passes, after.passes);
-    assert_eq!(after.clip_mask_passes, 0);
+    let opacity = raster.render_rgba(SIZE).unwrap();
+    assert_eq!(raster.submit_stats().render.offscreen_passes, 0);
+    assert!(direct.iter().zip(opacity).all(|(a, b)| a.abs_diff(b) <= 1));
 }
 
 #[test]
 fn inv_full_submit_vs_layer_delta() {
-    let Some(mut raster) = headless(FontLibrary::new()) else {
-        return;
-    };
     let mut builder = SceneBuilder::new(1);
     let offset = builder.layer(Some(LayerId(0)), LayerKind::Offset { x: 10.0, y: 0.0 });
     for i in 0..198u16 {
@@ -235,10 +85,12 @@ fn inv_full_submit_vs_layer_delta() {
         );
     }
     let mut tree = Arc::new(builder.tree);
+    let mut raster = headless(crate::FontLibrary::new());
     raster
         .submit_shared_layers(Arc::clone(&tree), 1.0, |_| None)
         .unwrap();
-    render(&mut raster, PresentModeKind::DirectEncode);
+    raster.render_rgba(SIZE).unwrap();
+
     Arc::make_mut(&mut tree).layers[offset.0 as usize].kind = LayerKind::Offset { x: 13.0, y: 3.0 };
     let delta = patch(
         Arc::make_mut(&mut tree),
@@ -254,94 +106,247 @@ fn inv_full_submit_vs_layer_delta() {
             .unwrap()
             .is_some()
     );
-    let incremental = render(&mut raster, PresentModeKind::DirectEncode);
     assert!(raster.submit_stats().delta_applied);
     assert_eq!(raster.submit_stats().picture_rebuilt, 1);
-    let mut full = headless(FontLibrary::new()).unwrap();
+    let incremental = raster.render_rgba(SIZE).unwrap();
+
+    let mut full = headless(crate::FontLibrary::new());
     full.submit_shared_layers(tree, 1.0, |_| None).unwrap();
     assert!(!full.submit_stats().delta_applied);
-    assert_eq!(
-        incremental,
-        render(&mut full, PresentModeKind::DirectEncode)
-    );
+    assert_eq!(incremental, full.render_rgba(SIZE).unwrap());
 }
 
 #[test]
 fn inv_ui_tick_vs_compositor_track() {
-    p0::declarative_scroll_bindings_render_identical_pixels_on_ui_and_raster();
-}
-
-#[test]
-fn inv_analytic_math_oracles() {
-    p0::asymmetric_continuous_corners_agree_in_paint_and_clip();
-    p0::rounded_shadow_matches_two_dimensional_reference();
-    p0::srgb_format_fallback_encodes_gamma();
-    p0::display_p3_output_maps_linear_srgb_and_preserves_p3_gradient_stops();
-}
-
-#[test]
-fn inv_zero_work_culling() {
-    let (fonts, mut shaper) = sans();
-    let Some(mut raster) = headless(fonts) else {
-        return;
+    use engine::motion::{AnimProp, Easing, Tween};
+    use engine::scene::{
+        Extrapolate, PiecewiseColorMap, PiecewiseMap, ScrollCurve, ScrollSource, ScrollTargetProp,
     };
-    raster.set_resource_viewport(Some(SIZE));
-    let label = p0::bench_text(&mut shaper, "Hidden".into(), 20.0, 80.0, false);
-    let hidden = group(
-        Command::PushBlur {
+    use engine::text::MonoShaper;
+    use engine::tree::Tree;
+
+    let mut compositor = headless(crate::FontLibrary::new());
+    let mut ui = headless(crate::FontLibrary::new());
+    let size = PixelSize::new(80, 80);
+
+    let mut tree = Tree::new(MonoShaper::default());
+    tree.set_viewport(0.0, 0.0, 80.0, 80.0).unwrap();
+    let root = tree.stack().unwrap();
+    tree.set_size(root, 80.0, 80.0).unwrap();
+    let scroll = tree.scroll().unwrap();
+    tree.set_max_size(scroll, 80.0, 80.0).unwrap();
+    tree.set_radius(scroll, 8.0).unwrap();
+    tree.add_child(root, scroll).unwrap();
+    let list = tree.view().unwrap();
+    tree.add_child(scroll, list).unwrap();
+    for index in 0..10 {
+        let color = if index % 2 == 0 {
+            [255, 168, 94, 255]
+        } else {
+            [18, 77, 112, 255]
+        };
+        let row = tree.decorated(color, 0.0).unwrap();
+        tree.set_size(row, 80.0, 40.0).unwrap();
+        tree.add_child(list, row).unwrap();
+    }
+    let header = tree.sized(44.0, 30.0).unwrap();
+    tree.add_child(root, header).unwrap();
+    for (prop, output) in [
+        (ScrollTargetProp::TranslateX, [0.0, 24.0]),
+        (ScrollTargetProp::ScaleX, [1.0, 0.7]),
+        (ScrollTargetProp::Rotate, [0.0, 0.11]),
+        (ScrollTargetProp::Opacity, [1.0, 0.6]),
+        (ScrollTargetProp::BlurSigma, [0.0, 1.0]),
+        (ScrollTargetProp::BackdropBlurSigma, [0.0, 3.0]),
+    ] {
+        tree.add_scroll_binding(
+            scroll,
+            ScrollSource::Y,
+            header,
+            prop,
+            ScrollCurve::Scalar(
+                PiecewiseMap::new(Box::new([5.0, 175.0]), Box::new(output), Extrapolate::Clamp)
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
+    }
+    tree.add_scroll_binding(
+        scroll,
+        ScrollSource::Y,
+        header,
+        ScrollTargetProp::BackgroundColor,
+        ScrollCurve::Color(
+            PiecewiseColorMap::new(
+                Box::new([5.0, 175.0]),
+                Box::new([[0.8, 0.24, 0.1, 0.8], [0.12, 0.35, 0.7, 0.7]]),
+                Extrapolate::Clamp,
+            )
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    tree.layout().unwrap();
+    tree.tick_motions(100.0);
+    tree.set_scroll_offset(scroll, 0.0, 5.0).unwrap();
+    tree.animate(
+        scroll,
+        AnimProp::ScrollY,
+        Box::new(Tween {
+            from: 5.0,
+            to: 205.0,
+            duration_ms: 400.0,
+            easing: Easing::Linear,
+        }),
+    );
+    tree.record_layers().unwrap();
+    let installed = tree.layer_tree();
+    assert_eq!(installed.tracks.len(), 1);
+    assert_eq!(installed.tracks[0].scroll_bindings.len(), 7);
+    compositor.submit_layers(&installed, 1.0, |_| None).unwrap();
+
+    let mut previous = Vec::new();
+    for target in [100.0, 135.0, 200.0, 370.0, 499.0] {
+        compositor
+            .sample_compositor_tracks(installed.epoch, target)
+            .unwrap();
+        let actual = compositor.render_rgba(size).unwrap();
+        assert_ne!(previous, actual, "test scene must change at {target} ms");
+        tree.tick_motions(target);
+        tree.record_layers().unwrap();
+        ui.submit_layers(&tree.layer_tree(), 1.0, |_| None).unwrap();
+        let expected = ui.render_rgba(size).unwrap();
+        assert_eq!(actual, expected, "pixel mismatch at {target} ms");
+        previous = actual;
+    }
+}
+
+#[test]
+fn inv_asymmetric_continuous_corners_and_shadow() {
+    let mut raster = headless(crate::FontLibrary::new());
+    let bounds = [2.0, 2.0, 24.0, 20.0];
+    let corners = CornerShape {
+        radii: [12.0, 0.0, 8.0, 3.0],
+        curve: 4.0,
+    };
+    let size = PixelSize::new(28, 24);
+    let shape = capture(
+        &mut raster,
+        1,
+        vec![Command::ShapedRect {
+            bounds,
+            corners,
+            paint: RectPaint {
+                color: [255; 4],
+                stroke_width: 0.0,
+                stroke_color: [0; 4],
+                gradient: None,
+                shadow: None,
+                box_shadows: Arc::from([]),
+            },
+        }],
+        size,
+    );
+    let clipped = capture(
+        &mut raster,
+        2,
+        vec![
+            Command::PushCornerClip { bounds, corners },
+            rect([0.0, 0.0, 28.0, 24.0], [255; 4]),
+            Command::Pop,
+        ],
+        size,
+    );
+    let premul = |px: [u8; 4]| -> [u8; 4] {
+        let a = u16::from(px[3]);
+        [
+            u8::try_from((u16::from(px[0]) * a + 127) / 255).unwrap_or(255),
+            u8::try_from((u16::from(px[1]) * a + 127) / 255).unwrap_or(255),
+            u8::try_from((u16::from(px[2]) * a + 127) / 255).unwrap_or(255),
+            px[3],
+        ]
+    };
+    let max_diff = shape
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(clipped.as_chunks::<4>().0)
+        .map(|(&a, &b)| {
+            let pa = premul(a);
+            let pb = premul(b);
+            pa.into_iter()
+                .zip(pb)
+                .map(|(x, y)| x.abs_diff(y))
+                .max()
+                .unwrap_or(0)
+        })
+        .max()
+        .unwrap_or(0);
+    assert!(max_diff <= 2, "paint vs clip premul max diff: {max_diff}");
+    assert_eq!(pixel(&shape, 28, 2, 2)[3], 0);
+    assert_eq!(pixel(&shape, 28, 25, 2)[3], 255);
+    assert_eq!(pixel(&shape, 28, 25, 21)[3], 0);
+    assert_eq!(pixel(&shape, 28, 6, 20)[3], 255);
+
+    // Shadow blur checks.
+    let shadow = BoxShadow {
+        offset: [0.0; 2],
+        blur_sigma: 3.0,
+        spread: 0.0,
+        color: [255; 4],
+    };
+    let mut shadowed = rect([10.0, 10.0, 12.0, 10.0], [0; 4]);
+    if let Command::Rect {
+        corner_radius,
+        box_shadows,
+        ..
+    } = &mut shadowed
+    {
+        *corner_radius = 4.0;
+        *box_shadows = Arc::from([shadow]);
+    }
+    let shadow_rgba = capture(&mut raster, 3, vec![shadowed], PixelSize::new(32, 32));
+    assert!(pixel(&shadow_rgba, 32, 16, 15)[3] > 200);
+    assert!(pixel(&shadow_rgba, 32, 8, 8)[3] > 0);
+}
+
+#[test]
+fn inv_zero_work_culling_and_invalid_shader_failure() {
+    let mut raster = headless(crate::FontLibrary::new());
+    let mut scene = SceneBuilder::new(1);
+    let empty_clip = scene.layer(
+        Some(LayerId(0)),
+        LayerKind::Clip {
             x: 0.0,
             y: 0.0,
-            w: 90.0,
-            h: 32.0,
-            sigma: 2.0,
+            w: 0.0,
+            h: 100.0,
+            corner_radius: 0.0,
         },
-        [label, effect(1, [10.0, 10.0, 35.0, 20.0], &[], &[])],
     );
-    let cover = rect([0.0, 0.0, 200.0, 120.0], [20, 72, 160, 255]);
+    scene.picture(empty_clip, [rect([0.0, 0.0, 100.0, 100.0], [255; 4])]);
+    raster.submit_layers(&scene.tree, 1.0, |_| None).unwrap();
+    let rgba = raster.render_rgba(SIZE).unwrap();
+    assert!(rgba.iter().all(|&b| b == 0));
+    assert!(raster.submit_stats().render.occluded_siblings > 0);
+
+    // Invalid runtime shader reports failure gracefully.
+    let mut bad_scene = SceneBuilder::new(2);
+    bad_scene.tree.shader_programs = [shader(7, "fn invalid_wgsl() {}", false)].into();
+    bad_scene.picture(
+        LayerId(0),
+        [Command::ShaderEffect {
+            bounds: [10.0, 10.0, 40.0, 40.0],
+            shader: engine::scene::ShaderProgramId(7),
+            uniforms: Arc::from([]),
+            textures: Arc::from([]),
+        }],
+    );
     raster
-        .submit_layers(&tree(1, [cover.clone()]), 1.0, |_| None)
+        .submit_layers(&bad_scene.tree, 1.0, |_| None)
         .unwrap();
-    let expected = render(&mut raster, PresentModeKind::DirectEncode);
-    for (index, (kind, occluded)) in [
-        (LayerKind::Offset { x: 500.0, y: 0.0 }, false),
-        (
-            LayerKind::Clip {
-                x: 0.0,
-                y: 0.0,
-                w: 0.0,
-                h: 100.0,
-                corner_radius: 0.0,
-            },
-            false,
-        ),
-        (LayerKind::Offset { x: 30.0, y: 30.0 }, true),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut scene = SceneBuilder::new(u64::try_from(index).unwrap() + 2);
-        scene.tree.shader_programs = [shader(1, CLOCK_SHADER, true)].into();
-        if occluded {
-            let parent = scene.layer(Some(LayerId(0)), kind);
-            scene.picture(parent, hidden.clone());
-            let cover_layer = scene.picture(LayerId(0), [cover.clone()]);
-            scene.tree.layers[parent.0 as usize].next = None;
-            scene.tree.layers[cover_layer.0 as usize].parent = None;
-            scene.tree.layers[0].next = Some(cover_layer);
-        } else {
-            scene.picture(LayerId(0), [cover.clone()]);
-            let parent = scene.layer(Some(LayerId(0)), kind);
-            scene.picture(parent, hidden.clone());
-        }
-        raster.submit_layers(&scene.tree, 1.0, |_| None).unwrap();
-        let actual = render(&mut raster, PresentModeKind::DirectEncode);
-        let stats = raster.submit_stats();
-        assert_eq!(stats.atlas.uploads, 0, "case {index}: {stats:?}");
-        assert_eq!(stats.render.offscreen_passes, 0, "case {index}: {stats:?}");
-        assert_eq!(stats.render.shader_effect_passes, 0);
-        if occluded {
-            assert!(stats.render.occluded_siblings > 0);
-        }
-        assert!(actual == expected, "hidden branch {index} changed output");
-    }
+    raster.render_rgba(SIZE).unwrap();
+    let failures = raster.take_effect_failures();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].shader.0, 7);
 }

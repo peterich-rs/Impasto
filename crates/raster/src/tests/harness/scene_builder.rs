@@ -1,10 +1,14 @@
 use std::sync::Arc;
 
 use engine::scene::{
-    CanvasBody, CanvasBrush, CanvasComposite, CanvasImageRef, CanvasIsolation, CanvasList,
-    CanvasOp, CanvasPaint, Command, ContentMode, Layer, LayerId, LayerKind, LayerTree, Picture,
-    PictureId, PictureUpdate, SceneChanges, SceneDelta, ShaderProgram, ShaderProgramId,
+    BackdropMaterial, BlendMode, CanvasBody, CanvasBrush, CanvasComposite, CanvasImageRef,
+    CanvasIsolation, CanvasList, CanvasOp, CanvasPaint, ColorMatrix, Command, ContentMode,
+    CornerShape, Layer, LayerId, LayerKind, LayerTree, Picture, PictureId, PictureUpdate,
+    SceneChanges, SceneDelta, ShaderProgram, ShaderProgramId, TextSpan, TextStyle,
 };
+use engine::text::{Shaper as _, metrics_key, span_paints};
+
+use crate::SkiaShaper;
 
 pub(in crate::tests) struct SceneBuilder {
     pub tree: LayerTree,
@@ -185,43 +189,76 @@ pub(in crate::tests) fn effect(
     uniforms: &[f32],
     textures: &[&str],
 ) -> Command {
+    let bytes: Vec<u8> = uniforms.iter().flat_map(|v| v.to_le_bytes()).collect();
     Command::ShaderEffect {
         bounds,
         shader: ShaderProgramId(id),
-        uniforms: Arc::from(bytemuck::cast_slice(uniforms)),
+        uniforms: Arc::from(bytes),
         textures: textures.iter().map(|name| Arc::from(*name)).collect(),
     }
 }
 
-pub(in crate::tests) const SAMPLE_SHADER: &str = "
-fn effect_main(p: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
-    let uv = p / size;
-    let a = effect_sample(0, uv);
-    let b = effect_sample(1, uv);
-    let c = effect_sample(2, uv);
-    let d = effect_sample(3, uv);
-    return vec4(mix(a.rgb, (b.rgb+c.rgb+d.rgb)/3.0, effect_uniform(0)), a.a);
-}";
+pub(in crate::tests) fn bench_text(
+    shaper: &mut SkiaShaper,
+    utf8: Arc<str>,
+    font_size: f32,
+    max_width: f32,
+    decorated: bool,
+) -> Command {
+    let style = Arc::new(TextStyle {
+        family: Some("Sans".to_owned()),
+        underline: decorated,
+        line_through: false,
+        ..TextStyle::default()
+    });
+    let (spans, span_paint) = if decorated {
+        let gradient = engine::scene::Gradient::Linear {
+            start: [0.0, 0.0],
+            end: [1.0, 1.0],
+            stops: vec![
+                engine::scene::ColorStop::srgb(0.0, [59, 204, 185, 255]),
+                engine::scene::ColorStop::srgb(0.5, [245, 209, 111, 255]),
+                engine::scene::ColorStop::srgb(1.0, [230, 110, 67, 255]),
+            ],
+        };
+        let span = TextSpan {
+            utf8: utf8.to_string(),
+            color: [245, 209, 111, 255],
+            gradient: Some(gradient),
+            weight: 400,
+            underline: true,
+            line_through: false,
+            family: Some("Sans".to_owned()),
+        };
+        (vec![span.clone()], span_paints(&[span]))
+    } else {
+        (Vec::new(), Arc::default())
+    };
+    let key = metrics_key(utf8, style, &spans, font_size, max_width);
+    let metrics = shaper.metrics(&key);
+    Command::Text {
+        x: 0.0,
+        y: 0.0,
+        shaped: metrics.shaped.clone(),
+        color: [240, 245, 255, 255],
+        span_paints: span_paint,
+    }
+}
 
-pub(in crate::tests) const BACKDROP_SHADER: &str = "
-fn effect_main(p: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
-    return effect_sample(0, p / size).bgra;
-}";
-
-pub(in crate::tests) const CLOCK_SHADER: &str = "
-fn effect_main(p: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
-    let uv = p / size;
-    return vec4(uv.x, 0.35 + 0.25 * sin(effect_time() * 5.0), uv.y, 1.0);
+pub(in crate::tests) const SKSL_PROCEDURAL_SHADER: &str = "
+half4 main(float2 coord) {
+    float2 uv = coord / float2(56.0, 37.0);
+    return half4(uv.x, 0.5, uv.y, 1.0);
 }";
 
 pub(in crate::tests) fn material(bounds: [f32; 4], sigma: f32, taper: f32) -> Command {
     Command::PushBackdropMaterial {
         bounds,
-        corners: Some(engine::scene::CornerShape {
+        corners: Some(CornerShape {
             radii: [12.0; 4],
             curve: 4.0,
         }),
-        material: Arc::new(engine::scene::BackdropMaterial {
+        material: Arc::new(BackdropMaterial {
             sigma,
             saturation: 0.7,
             brightness: 1.12,
@@ -231,7 +268,17 @@ pub(in crate::tests) fn material(bounds: [f32; 4], sigma: f32, taper: f32) -> Co
     }
 }
 
-pub(in crate::tests) const SWAP_RED_BLUE: engine::scene::ColorMatrix = [
+pub(in crate::tests) fn blend_mode(mode: BlendMode, bounds: [f32; 4]) -> Command {
+    Command::PushBlend {
+        x: bounds[0],
+        y: bounds[1],
+        w: bounds[2],
+        h: bounds[3],
+        mode,
+    }
+}
+
+pub(in crate::tests) const SWAP_RED_BLUE: ColorMatrix = [
     [0.0, 0.0, 1.0, 0.0, 0.0],
     [0.0, 0.72, 0.0, 0.0, 0.05],
     [1.0, 0.0, 0.0, 0.0, 0.0],

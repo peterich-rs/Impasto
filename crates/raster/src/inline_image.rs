@@ -1,20 +1,19 @@
-//! Reconstructs compact image placeholders into textures owned by the image cache.
+//! CPU-side BlurHash and ThumbHash placeholder reconstruction into Skia [`GpuImage`]s.
 
-use base64::Engine as _;
 use engine::scene::image::{BLURHASH_PREFIX, THUMBHASH_PREFIX};
 
-use crate::{GpuImage, compositor::extent, gpu::Gpu, pipelines};
+use crate::GpuImage;
 
 const ALPHABET: &[u8] =
     b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz#$%*+,-.:;=?@[]^_{|}~";
 const MAX_FACTORS: usize = 9 * 9;
 const MAX_SIDE: u32 = 32;
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
 struct ImageFactors {
     size: [u32; 2],
-    // First vector is the coefficient grid dimensions and the encoded-color flag.
-    data: [[f32; 4]; 1 + MAX_FACTORS],
+    grid: [usize; 2],
+    is_thumbhash: bool,
+    channels: [[f32; 4]; MAX_FACTORS],
 }
 
 fn base83(digits: &[u8]) -> Option<u32> {
@@ -24,8 +23,37 @@ fn base83(digits: &[u8]) -> Option<u32> {
     })
 }
 
-fn blurhash(hash: &str) -> Option<ImageFactors> {
-    // https://github.com/woltapp/blurhash/blob/master/Algorithm.md
+fn srgb_to_linear(channel: u8) -> f32 {
+    crate::color::srgb_to_linear(channel)
+}
+
+fn linear_to_srgb_byte(value: f32) -> u8 {
+    let clamped = value.clamp(0.0, 1.0);
+    let encoded = if clamped <= 0.003_130_8 {
+        clamped * 12.92
+    } else {
+        1.055 * clamped.powf(1.0 / 2.4) - 0.055
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped and scaled linear-to-sRGB channel fits cleanly in u8"
+    )]
+    {
+        (encoded * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+    }
+}
+
+fn norm_to_byte(value: f32) -> u8 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped normalized channel fits cleanly in u8"
+    )]
+    {
+        (value.clamp(0.0, 1.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+    }
+}
+
+fn decode_blurhash(hash: &str) -> Option<ImageFactors> {
     let hash = hash.as_bytes();
     let size = base83(hash.get(..1)?)?;
     let width = usize::try_from(1 + size % 9).ok()?;
@@ -39,18 +67,17 @@ fn blurhash(hash: &str) -> Option<ImageFactors> {
     if dc > 0x00ff_ffff {
         return None;
     }
-    let [r, g, b] =
-        [16, 8, 0].map(|shift| crate::color::srgb_to_linear(dc.to_le_bytes()[shift / 8]));
-    let mut factors = [[0.0; 4]; 1 + MAX_FACTORS];
-    factors[0] = [width as f32, height as f32, 0.0, 0.0];
-    factors[1] = [r, g, b, 1.0];
+    let bytes = dc.to_le_bytes();
+    let [r, g, b] = [2, 1, 0].map(|idx| srgb_to_linear(bytes[idx]));
+    let mut channels = [[0.0; 4]; MAX_FACTORS];
+    channels[0] = [r, g, b, 1.0];
     let (pairs, _) = hash[6..].as_chunks::<2>();
-    for (slot, pair) in factors[2..].iter_mut().zip(pairs) {
+    for (slot, pair) in channels[1..].iter_mut().zip(pairs) {
         let ac = base83(pair)?;
         if ac >= 19 * 19 * 19 {
             return None;
         }
-        let [r, g, b] = [(ac / (19 * 19)), (ac / 19) % 19, ac % 19].map(|channel| {
+        let [r, g, b] = [ac / (19 * 19), (ac / 19) % 19, ac % 19].map(|channel| {
             let normalized = (channel as f32 - 9.0) / 9.0;
             normalized * normalized.abs() * peak
         });
@@ -58,12 +85,14 @@ fn blurhash(hash: &str) -> Option<ImageFactors> {
     }
     Some(ImageFactors {
         size: [MAX_SIDE; 2],
-        data: factors,
+        grid: [width, height],
+        is_thumbhash: false,
+        channels,
     })
 }
 
-fn thumbhash(hash: &str) -> Option<ImageFactors> {
-    // https://evanw.github.io/thumbhash/
+fn decode_thumbhash(hash: &str) -> Option<ImageFactors> {
+    use base64::Engine as _;
     use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 
     if hash.len() > 40 {
@@ -100,16 +129,15 @@ fn thumbhash(hash: &str) -> Option<ImageFactors> {
         [width, height].map(|side| (MAX_SIDE * u32::from(side) + long / 2) / long);
     let (lx, ly) = (usize::from(width.max(3)), usize::from(height.max(3)));
     let alpha_grid = if has_alpha { 5 } else { 0 };
-    let grid = (lx.max(alpha_grid), ly.max(alpha_grid));
-    let mut factors = [[0.0; 4]; 1 + MAX_FACTORS];
-    factors[0] = [grid.0 as f32, grid.1 as f32, 1.0, 0.0];
-    factors[1] = [
+    let grid = [lx.max(alpha_grid), ly.max(alpha_grid)];
+    let mut channels = [[0.0; 4]; MAX_FACTORS];
+    channels[0] = [
         (color & 63) as f32 / 63.0,
         ((color >> 6) & 63) as f32 / 31.5 - 1.0,
         ((color >> 12) & 63) as f32 / 31.5 - 1.0,
         f32::from(alpha & 15) / 15.0,
     ];
-    let channels = [
+    let defs = [
         (lx, ly, ((color >> 18) & 31) as f32 / 31.0),
         (3, 3, f32::from((chroma >> 3) & 63) * 1.25 / 63.0),
         (3, 3, f32::from((chroma >> 9) & 63) * 1.25 / 63.0),
@@ -117,14 +145,14 @@ fn thumbhash(hash: &str) -> Option<ImageFactors> {
     ];
     let mut nibbles = ac.iter().flat_map(|byte| [byte & 15, byte >> 4]);
     let mut read = 0usize;
-    for (channel, (nx, ny, scale)) in channels.into_iter().enumerate() {
+    for (channel, (nx, ny, scale)) in defs.into_iter().enumerate() {
         for y in 0..ny {
             for x in usize::from(y == 0)..nx {
                 if x * ny >= nx * (ny - y) {
                     break;
                 }
                 let value = (f32::from(nibbles.next()?) / 7.5 - 1.0) * 2.0 * scale;
-                factors[1 + y * grid.0 + x][channel] = value;
+                channels[y * grid[0] + x][channel] = value;
                 read += 1;
             }
         }
@@ -134,112 +162,77 @@ fn thumbhash(hash: &str) -> Option<ImageFactors> {
     }
     Some(ImageFactors {
         size: [width_px, height_px],
-        data: factors,
+        grid,
+        is_thumbhash: true,
+        channels,
     })
 }
 
-pub(crate) fn encode_into(
-    gpu: &Gpu,
-    encoder: &mut Option<wgpu::CommandEncoder>,
-    device: u64,
-    source: &str,
-) -> Option<GpuImage> {
-    let ImageFactors { size, data } = if let Some(hash) = source.strip_prefix(BLURHASH_PREFIX) {
-        blurhash(hash)?
+/// Decodes a `blurhash:` or `thumbhash:` source string into a CPU-synthesized [`GpuImage`].
+pub(crate) fn decode(device: u64, source: &str) -> Option<GpuImage> {
+    let factors = if let Some(hash) = source.strip_prefix(BLURHASH_PREFIX) {
+        decode_blurhash(hash)?
     } else {
-        thumbhash(source.strip_prefix(THUMBHASH_PREFIX)?)?
+        decode_thumbhash(source.strip_prefix(THUMBHASH_PREFIX)?)?
     };
-    let pipeline = gpu
-        .inline_image_pipeline
-        .get_or_init(|| gpu.validation(|| Ok(create_pipeline(gpu))).ok())
-        .as_ref()?;
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("impasto inline image texture"),
-        size: extent(size),
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let mut image = GpuImage::from_rendered(texture, device);
-    image.upload.render_passes = 1;
-    image.upload.resident_bytes = u64::from(size[0] * size[1] * 4);
-    let buffer = pipelines::buffer_from(
-        gpu,
-        "impasto inline image factors",
-        bytemuck::cast_slice(&data),
-        wgpu::BufferUsages::UNIFORM,
-    )
-    .ok()?;
-    let group = pipelines::bind_group(
-        gpu,
-        &pipeline.get_bind_group_layout(0),
-        &[buffer.as_entire_binding()],
-    );
-    let encoder = encoder.get_or_insert_with(|| {
-        gpu.device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("impasto image upload batch"),
-            })
-    });
-    {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("impasto inline image"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: image.view(),
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.draw(0..3, 0..1);
-    }
-    Some(image)
-}
 
-fn create_pipeline(gpu: &Gpu) -> wgpu::RenderPipeline {
-    let shader = pipelines::INLINE_IMAGE_SOURCES[0].load(gpu, "impasto inline image shader");
-    let layout = pipelines::inline_layout(gpu, size_of::<[[f32; 4]; 1 + MAX_FACTORS]>() as u64);
-    let layout = gpu
-        .device
-        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-    let pipeline = gpu
-        .device
-        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("impasto inline image"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(FORMAT.into())],
-                compilation_options: Default::default(),
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: gpu.pipeline_cache(),
-        });
-    gpu.pipelines_updated();
-    pipeline
+    let [width, height] = factors.size;
+    let [gx, gy] = factors.grid;
+    let mut rgba = vec![
+        0u8;
+        usize::try_from(width)
+            .ok()?
+            .checked_mul(usize::try_from(height).ok()?)?
+            * 4
+    ];
+
+    for py in 0..height {
+        let v = (py as f32 + 0.5) / height as f32;
+        let mut row_cos = [0.0_f32; 9];
+        for (y_idx, slot) in row_cos[..gy].iter_mut().enumerate() {
+            *slot = (std::f32::consts::PI * v * y_idx as f32).cos();
+        }
+        for px in 0..width {
+            let u = (px as f32 + 0.5) / width as f32;
+            let mut col_cos = [0.0_f32; 9];
+            for (x_idx, slot) in col_cos[..gx].iter_mut().enumerate() {
+                *slot = (std::f32::consts::PI * u * x_idx as f32).cos();
+            }
+            let mut accum = [0.0_f32; 4];
+            for (y_idx, &wy) in row_cos[..gy].iter().enumerate() {
+                for (x_idx, &wx) in col_cos[..gx].iter().enumerate() {
+                    let w = wx * wy;
+                    let c = factors.channels[y_idx * gx + x_idx];
+                    accum[0] += c[0] * w;
+                    accum[1] += c[1] * w;
+                    accum[2] += c[2] * w;
+                    accum[3] += c[3] * w;
+                }
+            }
+            let pixel = if !factors.is_thumbhash {
+                [
+                    linear_to_srgb_byte(accum[0]),
+                    linear_to_srgb_byte(accum[1]),
+                    linear_to_srgb_byte(accum[2]),
+                    255,
+                ]
+            } else {
+                let l = accum[0];
+                let p = accum[1] / 3.0;
+                let q = accum[2] * 0.5;
+                [
+                    norm_to_byte(l + p + q),
+                    norm_to_byte(l + p - q),
+                    norm_to_byte(l - 2.0 * p),
+                    norm_to_byte(accum[3]),
+                ]
+            };
+            let idx = (py as usize * width as usize + px as usize) * 4;
+            rgba[idx..idx + 4].copy_from_slice(&pixel);
+        }
+    }
+
+    let mut image = GpuImage::from_rgba(device, width, height, &rgba)?;
+    image.upload.render_passes = 1;
+    Some(image)
 }

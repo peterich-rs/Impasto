@@ -1,60 +1,72 @@
-use std::time::Duration;
-
-use super::PixelSize;
-use crate::compositor::OutputFormat;
-
 pub(super) mod assets;
 pub(super) mod golden;
 pub(super) mod scene_builder;
 
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) enum PresentModeKind {
-    #[default]
-    DirectEncode,
-    LateAcquireSurface,
+use std::sync::Arc;
+
+use engine::scene::{Command, Layer, LayerId, LayerKind, LayerTree, Picture, PictureId};
+
+use crate::{FontLibrary, PixelSize, RasterOptions, Rasterizer};
+
+pub(in crate::tests) fn headless(fonts: FontLibrary) -> Rasterizer {
+    Rasterizer::headless(RasterOptions::default(), fonts).unwrap()
 }
 
-impl PresentModeKind {
-    pub fn encode(
-        self,
-        raster: &mut crate::Rasterizer,
-        view: &wgpu::TextureView,
-        format: OutputFormat,
-        size: PixelSize,
-    ) -> Result<(), crate::Status> {
-        match self {
-            Self::DirectEncode => raster.encode_and_submit(view, format, size),
-            Self::LateAcquireSurface => {
-                let prepared = raster.prepare_surface_frame(format, size, None)?;
-                raster.submit_surface_frame(view, prepared)
-            }
-        }
+pub(in crate::tests) fn rect(bounds: [f32; 4], color: [u8; 4]) -> Command {
+    Command::Rect {
+        x: bounds[0],
+        y: bounds[1],
+        w: bounds[2],
+        h: bounds[3],
+        corner_radius: 0.0,
+        color,
+        stroke_width: 0.0,
+        stroke_color: [0; 4],
+        gradient: None,
+        shadow: None,
+        box_shadows: Arc::from([]),
     }
 }
 
-pub(super) fn output_format(
-    format: wgpu::TextureFormat,
-    size: PixelSize,
-    color_space: wgpu::SurfaceColorSpace,
-) -> OutputFormat {
-    OutputFormat::surface(&wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format,
-        width: size.width,
-        height: size.height,
-        present_mode: wgpu::PresentMode::Fifo,
-        desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
-        view_formats: Vec::new(),
-        color_space,
-    })
+pub(in crate::tests) fn tree(epoch: u64, commands: impl IntoIterator<Item = Command>) -> LayerTree {
+    let picture = PictureId(1);
+    LayerTree {
+        layers: vec![Layer {
+            kind: LayerKind::Picture { picture },
+            parent: None,
+            first_child: None,
+            next: None,
+        }],
+        pictures: vec![Arc::new(Picture::new(
+            picture,
+            epoch,
+            (0.0, 0.0),
+            commands.into_iter().collect(),
+        ))],
+        root: LayerId(0),
+        epoch,
+        ..LayerTree::empty()
+    }
 }
 
-pub(super) fn wait_for_gpu(gpu: &crate::Gpu) {
-    gpu.device
-        .poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(Duration::from_secs(30)),
-        })
+pub(in crate::tests) fn capture(
+    raster: &mut Rasterizer,
+    epoch: u64,
+    commands: Vec<Command>,
+    size: PixelSize,
+) -> Vec<u8> {
+    raster
+        .submit_layers(&tree(epoch, commands), 1.0, |_| None)
         .unwrap();
+    raster.render_rgba(size).unwrap()
+}
+
+pub(in crate::tests) fn pixel(pixels: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
+    let offset = (y * width + x) * 4;
+    [
+        pixels[offset],
+        pixels[offset + 1],
+        pixels[offset + 2],
+        pixels[offset + 3],
+    ]
 }

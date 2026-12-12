@@ -10,7 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 UI_CRATES = {"engine", "raster", "embedder", "runtime-js", "runtime_js"}
-RASTER_PREFIXES = ("wgpu", "naga", "parley", "fontique", "swash", "lyon", "etagere")
+RASTER_PREFIXES = ("skia",)
 UI_IMPORT = re.compile(
     r"\b(?:(?:crate|super)::(?:ui|js|session)|embedder_\w+|" + "|".join(sorted(UI_CRATES)) + r")::"
 )

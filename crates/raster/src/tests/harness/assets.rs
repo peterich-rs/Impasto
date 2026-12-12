@@ -1,9 +1,9 @@
 use std::{collections::HashMap, sync::Arc};
 
 use engine::scene::{CanvasPath, FillRule, PathVerb};
+use engine::text::Shaper as _;
 
-use super::super::ROBOTO;
-use crate::{FontLibrary, ImagePixels, ParleyShaper};
+use crate::{DEFAULT_SANS_FONT, FontLibrary, ImagePixels, SkiaShaper};
 
 pub(in crate::tests) const BLURHASH: &str = "blurhash:LEHV6nWB2yk8pyo0adR*.7kCMdnj";
 pub(in crate::tests) const THUMBHASH: &str = "thumbhash:XWmGEooooIeSiIigkgjad3B3hoiHeHg=";
@@ -44,7 +44,7 @@ impl ImageLibrary {
         let (width, height, rgba) = self.0.get(source)?;
         Some(ImagePixels {
             original_size: None,
-            geometry: Default::default(),
+            geometry: impasto::FrameGeometry::default(),
             width: *width,
             height: *height,
             rgba,
@@ -94,10 +94,10 @@ fn byte(value: u32) -> u8 {
     u8::try_from(value.min(255)).unwrap()
 }
 
-pub(in crate::tests) fn sans() -> (FontLibrary, ParleyShaper) {
+pub(in crate::tests) fn sans() -> (FontLibrary, SkiaShaper) {
     let fonts = FontLibrary::new();
-    let mut shaper = ParleyShaper::new(fonts.clone());
-    assert!(shaper.register("Sans", ROBOTO));
+    let mut shaper = SkiaShaper::new(fonts.clone());
+    assert!(shaper.register_font("Sans", DEFAULT_SANS_FONT));
     (fonts, shaper)
 }
 
