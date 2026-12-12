@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 use engine::session::{FrameOutput, FrameTime, IoEvent, Metrics};
 
 use super::{
-    Acks, DropWait, ExitGuard, FramePipeline, Inbox, Installed, RasterHost, RasterPort, UiHost,
-    WakeTimer, fault_followup, lock, on_command, on_frame, start_async,
+    AccessibilityState, Acks, CompositorCoordinator, DiagnosticsBridge, DropWait, ExitGuard,
+    FramePipeline, ImageCoordinator, Inbox, Installed, RasterHost, RasterPort, SurfaceCoordinator,
+    UiHost, WakeTimer, fault_followup, lock, on_command, on_frame, start_async,
 };
 use crate::command::{Command, FrameToken, SurfaceId, SurfaceTarget};
 use crate::images::{ImageHandle, ImageReady};
@@ -199,13 +200,6 @@ impl TestHarness {
         let shaper = Rc::new(RefCell::new(raster::SkiaShaper::new(library)));
         let aliases = Arc::default();
         let runtime = UiHost {
-            #[cfg(any(debug_assertions, feature = "devtools-server"))]
-            overlay_owner: None,
-            #[cfg(any(debug_assertions, feature = "devtools-server"))]
-            sampler_owner: None,
-            last_runtime_sample: None,
-            #[cfg(any(debug_assertions, feature = "devtools-server"))]
-            inspector_refresh_pending: false,
             shaper,
             graphics: RasterPort::Local(Box::new(RasterHost {
                 raster,
@@ -231,9 +225,6 @@ impl TestHarness {
                 gpu: Gpu::Live,
                 last_step: None,
             })),
-            active_surface: None,
-            try_surface: false,
-            revision: 0,
             frames: FramePipeline::default(),
             inbox: Arc::new(Inbox::new()),
             services: Box::new(NullServices),
@@ -246,54 +237,24 @@ impl TestHarness {
                 inbox: Arc::new(Inbox::new()),
             }),
             latest: None,
-            aliases,
-            image_requirements: Arc::default(),
-            image_observations: Default::default(),
-            image_status_dirty: false,
-            next_cache_clear_id: 0,
-            pending_cache_clears: Default::default(),
             input: crate::input::Input::new(),
             scheduler: FrameScheduler::new(),
             vsync: Arc::clone(&vsync) as Arc<dyn Vsync>,
             last_vsync: None,
-            frame_cadence: Default::default(),
-            compositor_mode: Arc::default(),
-            compositor_enabled: false,
-            compositor_epoch: 0,
-            compositor_generation: None,
-            animated_effects: false,
-            gpu_views: false,
-            point_scale: 1.0,
             frame_number: 0,
             interaction: None,
             queue_placement: "shared",
-            handoff_ready: false,
-            telemetry: None,
-            #[cfg(any(debug_assertions, feature = "devtools-server"))]
-            _remote: None,
-            image_service: None,
-            gpu_poll: false,
-            semantics: None,
-            semantics_enabled: true,
-            autofill_enabled: false,
-            platform_views: Arc::default(),
-            published_views: None,
             wake: WakeTimer::new(
                 Arc::new(crate::ManualTaskRunner::default()),
                 Arc::new(Inbox::new()),
             ),
             idle_gc: Default::default(),
-            dump_list: false,
-            present_retry_at: None,
-            raster_dirty: true,
-            listeners: Vec::new(),
-            fps: None,
-            inspect: None,
-            hub: None,
-            inspect_dir: None,
-            inspect_written: false,
             busy: Arc::new(crate::watchdog::Busy::new()),
-            diag_armed: false,
+            images: ImageCoordinator::new(aliases, None),
+            compositor: CompositorCoordinator::new(Arc::default(), false),
+            surface: SurfaceCoordinator::new(),
+            accessibility: AccessibilityState::new(true),
+            diagnostics: DiagnosticsBridge::new(None, None, None, None, false, Vec::new(), None),
         };
         Self {
             runtime,
@@ -515,11 +476,11 @@ fn resumed_clears_present_backoff_and_rearms() {
     );
     harness.runtime.graphics.local().needs_present = false;
     harness.runtime.graphics.local().present_failures = 3;
-    harness.runtime.present_retry_at = Some(1);
+    harness.runtime.surface.present_retry_at = Some(1);
     assert!(!harness.command(Command::Lifecycle(engine::session::Lifecycle::Resumed)));
     assert!(harness.runtime.graphics.local().needs_present);
     assert_eq!(harness.runtime.graphics.local().present_failures, 0);
-    assert!(harness.runtime.present_retry_at.is_none());
+    assert!(harness.runtime.surface.present_retry_at.is_none());
     assert!(
         harness
             .runtime
@@ -641,7 +602,7 @@ fn present_passes_the_pixels_the_host_posted() {
     harness.open_dummy();
     harness.runtime.latest = Some(Arc::new(engine::scene::LayerTree::empty()));
     harness.runtime.graphics.local().installed = Some(Installed { scale: 2.0 });
-    harness.runtime.point_scale = 2.0;
+    harness.runtime.surface.point_scale = 2.0;
     harness.runtime.graphics.local().needs_present = true;
     assert!(!on_frame(&mut harness.runtime, now(), false, None, &harness.acks).unwrap());
     assert_eq!(*lock(&seen), raster::PixelSize::new(720, 1280));
@@ -679,7 +640,7 @@ fn device_loss_keeps_the_latest_layers_and_requests_a_fresh_submission() {
     let latest = Arc::new(engine::scene::LayerTree::empty());
     harness.runtime.latest = Some(Arc::clone(&latest));
     harness.runtime.graphics.local().installed = Some(Installed { scale: 2.0 });
-    harness.runtime.point_scale = 2.0;
+    harness.runtime.surface.point_scale = 2.0;
     harness.runtime.graphics.local().needs_present = true;
 
     let token = harness.vsync.last_token().expect("initial vsync");
@@ -908,7 +869,7 @@ fn platform_shutdown_joins_ui_boot_and_raster_with_or_without_pending_handoff() 
             runtime.graphics = RasterPort::Remote(slot);
             runtime.inbox = Arc::clone(&shell.inbox);
             runtime.queue_placement = "ui-boot";
-            runtime.handoff_ready = pending;
+            runtime.compositor.handoff_ready = pending;
             shell.ui.install(runtime);
             if pending {
                 assert!(shell.migrate());
@@ -1165,7 +1126,7 @@ fn noop_pointer_move_does_not_record_telemetry_frame_or_present() {
     let counted = Arc::clone(&presents);
     let mut harness = TestHarness::new();
     let telemetry = Arc::new(crate::diagnostics::TelemetryHub::new());
-    harness.runtime.telemetry = Some(Arc::clone(&telemetry));
+    harness.runtime.diagnostics.telemetry = Some(Arc::clone(&telemetry));
     harness.runtime.graphics.local().open_surface = Box::new(move |_, _| {
         Ok(Box::new(CountSurface {
             presents: Arc::clone(&counted),
@@ -1230,22 +1191,22 @@ fn prepared_resources_present_an_unchanged_scene_without_waiting_for_retry() {
     harness.open_dummy();
     harness.runtime.cancel_vsync();
     harness.runtime.latest = Some(Arc::new(engine::scene::LayerTree::empty()));
-    harness.runtime.raster_dirty = false;
-    harness.runtime.present_retry_at = Some(i64::MAX);
+    harness.runtime.surface.raster_dirty = false;
+    harness.runtime.surface.present_retry_at = Some(i64::MAX);
     let graphics = harness.runtime.graphics.local();
     graphics.installed = Some(Installed { scale: 2.0 });
     // This is the raster-side result of collecting a completed resource.
     graphics.needs_present = true;
 
     super::resource_ready(&mut harness.runtime, true);
-    assert!(harness.runtime.present_retry_at.is_none());
+    assert!(harness.runtime.surface.present_retry_at.is_none());
     let token = harness
         .vsync
         .last_token()
         .expect("resource completion arms vsync");
     assert!(!harness.command(Command::Frame { token, time: now() }));
     assert_eq!(presents.load(Ordering::Relaxed), 1);
-    assert!(!harness.runtime.raster_dirty);
+    assert!(!harness.runtime.surface.raster_dirty);
 }
 
 #[test]
@@ -1263,7 +1224,7 @@ fn resource_wait_retries_without_counting_drawable_failures() {
 
     let mut harness = TestHarness::new();
     let telemetry = Arc::new(crate::diagnostics::TelemetryHub::new());
-    harness.runtime.telemetry = Some(Arc::clone(&telemetry));
+    harness.runtime.diagnostics.telemetry = Some(Arc::clone(&telemetry));
     let clock = Arc::new(crate::ManualTaskRunner::default());
     let graphics = harness.runtime.graphics.local();
     graphics.clock = Arc::clone(&clock) as Arc<dyn crate::TaskRunner>;
@@ -1347,23 +1308,23 @@ fn external_aliases_keep_shared_producer_updates_live_until_unregister() {
         }));
     }
     assert_eq!(Arc::strong_count(&owner), 3);
-    harness.runtime.image_requirements = Arc::from([(Arc::from("cache:b"), false)]);
+    harness.runtime.images.requirements = Arc::from([(Arc::from("cache:b"), false)]);
     harness.command(Command::ReloadImage("cache:a".into()));
     assert_eq!(Arc::strong_count(&owner), 2);
     for _ in 0..2 {
-        harness.runtime.raster_dirty = false;
+        harness.runtime.surface.raster_dirty = false;
         harness.command(Command::ExternalGpuTexture {
             source: target.to_string(),
             frame: Some(Box::new(|_| None)),
         });
-        assert!(harness.runtime.raster_dirty);
+        assert!(harness.runtime.surface.raster_dirty);
     }
-    harness.runtime.raster_dirty = false;
+    harness.runtime.surface.raster_dirty = false;
     harness.command(Command::ExternalTextureGeometry {
         source: target.to_string(),
         geometry: Default::default(),
     });
-    assert!(harness.runtime.raster_dirty);
+    assert!(harness.runtime.surface.raster_dirty);
     harness.command(Command::ExternalGpuTexture {
         source: target.to_string(),
         frame: None,
@@ -1371,12 +1332,12 @@ fn external_aliases_keep_shared_producer_updates_live_until_unregister() {
     assert_eq!(Arc::strong_count(&owner), 2);
     harness.command(Command::ImageSchemeChanged("cache".into()));
     assert_eq!(Arc::strong_count(&owner), 1);
-    harness.runtime.raster_dirty = false;
+    harness.runtime.surface.raster_dirty = false;
     harness.command(Command::ExternalGpuTexture {
         source: target.to_string(),
         frame: None,
     });
-    assert!(!harness.runtime.raster_dirty);
+    assert!(!harness.runtime.surface.raster_dirty);
 }
 
 mod external_images;

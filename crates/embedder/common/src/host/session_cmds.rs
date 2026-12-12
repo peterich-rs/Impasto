@@ -91,10 +91,7 @@ fn session(runtime: &mut UiHost, command: Command) -> Result<bool, BootError> {
             }
         }
         Command::WindowDisplay(display) => {
-            #[cfg(any(debug_assertions, feature = "devtools-server"))]
-            if let Some(hub) = &runtime.telemetry {
-                hub.note_refresh_rate(display.refresh_rate);
-            }
+            runtime.diagnostics.note_refresh_rate(display.refresh_rate);
             if let Some(session) = runtime.session.as_mut() {
                 session_call(|| session.window_display(display));
                 arm(runtime);
@@ -125,7 +122,7 @@ fn session(runtime: &mut UiHost, command: Command) -> Result<bool, BootError> {
             }
         }
         Command::SemanticsEnabled(enabled) => {
-            if std::mem::replace(&mut runtime.semantics_enabled, enabled) != enabled {
+            if std::mem::replace(&mut runtime.accessibility.semantics_enabled, enabled) != enabled {
                 if let Some(session) = runtime.session.as_mut() {
                     session_call(|| session.set_semantics_enabled(enabled));
                 }
@@ -133,7 +130,7 @@ fn session(runtime: &mut UiHost, command: Command) -> Result<bool, BootError> {
             }
         }
         Command::AutofillEnabled(enabled) => {
-            if std::mem::replace(&mut runtime.autofill_enabled, enabled) != enabled {
+            if std::mem::replace(&mut runtime.accessibility.autofill_enabled, enabled) != enabled {
                 if let Some(session) = runtime.session.as_mut() {
                     session_call(|| session.set_autofill_enabled(enabled));
                 }
@@ -154,11 +151,11 @@ fn session(runtime: &mut UiHost, command: Command) -> Result<bool, BootError> {
 
 fn metrics_cmd(runtime: &mut UiHost, metrics: Metrics) {
     super::note_scale(runtime, metrics.device_pixel_ratio);
-    if let Some(hub) = runtime.hub.as_ref() {
+    if let Some(hub) = runtime.diagnostics.hub.as_ref() {
         hub.note_metrics(metrics);
     }
     if runtime.input.set_metrics(metrics) {
-        runtime.raster_dirty = true;
+        runtime.surface.raster_dirty = true;
         arm(runtime);
     }
 }
@@ -172,7 +169,7 @@ fn lifecycle(runtime: &mut UiHost, state: engine::session::Lifecycle) {
     }
     let arm_frame = match (state, runtime.input.is_paused()) {
         (engine::session::Lifecycle::Hidden | engine::session::Lifecycle::Paused, _) => {
-            if let Some(service) = runtime.image_service.as_ref() {
+            if let Some(service) = runtime.images.service.as_ref() {
                 service.pause_animations();
             }
             flush_gpu(runtime, "trim");
@@ -181,12 +178,13 @@ fn lifecycle(runtime: &mut UiHost, state: engine::session::Lifecycle) {
         }
         (engine::session::Lifecycle::Resumed, _) | (engine::session::Lifecycle::Inactive, true) => {
             let resumed_animations = runtime
-                .image_service
+                .images
+                .service
                 .as_ref()
                 .map(|service| service.take_paused_animations())
                 .unwrap_or_default();
             if !resumed_animations.is_empty() {
-                let reqs = Arc::clone(&runtime.image_requirements);
+                let reqs = Arc::clone(&runtime.images.requirements);
                 runtime.graphics.post(move |graphics| {
                     for source in resumed_animations {
                         if reqs.iter().any(|(req, _)| req == &source) {
@@ -195,8 +193,8 @@ fn lifecycle(runtime: &mut UiHost, state: engine::session::Lifecycle) {
                     }
                 });
             }
-            runtime.revision = runtime.revision.wrapping_add(1);
-            runtime.raster_dirty = true;
+            runtime.surface.revision = runtime.surface.revision.wrapping_add(1);
+            runtime.surface.raster_dirty = true;
             runtime.update_raster(
                 |graphics| {
                     graphics.needs_present = true;
@@ -206,14 +204,14 @@ fn lifecycle(runtime: &mut UiHost, state: engine::session::Lifecycle) {
                 },
                 |ui, rearmed| {
                     if rearmed {
-                        ui.try_surface = true;
+                        ui.surface.try_open = true;
                         if !ui.input.is_paused() {
                             arm(ui);
                         }
                     }
                 },
             );
-            runtime.present_retry_at = None;
+            runtime.surface.present_retry_at = None;
             // A stuck armed token cannot be replaced by `arm`. Drop it so resume
             // can post a fresh vsync even if the surface never went away.
             runtime.cancel_vsync();
@@ -302,7 +300,7 @@ fn devtools(runtime: &mut UiHost, query: crate::command::DevtoolsQuery) -> Resul
             let mut applied = false;
             session_call(|| applied = session.set_js_sampler_config(config));
             if applied {
-                runtime.sampler_owner = Some(owner);
+                runtime.diagnostics.set_sampler_owner(owner);
             }
             return if applied {
                 Ok(b"true".to_vec())
@@ -311,8 +309,7 @@ fn devtools(runtime: &mut UiHost, query: crate::command::DevtoolsQuery) -> Resul
             };
         }
         DevtoolsQuery::ClearSampler { owner } => {
-            if runtime.sampler_owner == Some(owner) {
-                runtime.sampler_owner = None;
+            if runtime.diagnostics.clear_sampler_owner(owner) {
                 session_call(|| {
                     session.set_js_sampler_config(engine::session::SamplerConfig::default());
                 });
@@ -341,13 +338,12 @@ fn devtools(runtime: &mut UiHost, query: crate::command::DevtoolsQuery) -> Resul
                     layout_scan: config.layout_scan,
                 })
             });
-            runtime.overlay_owner = Some(owner);
+            runtime.diagnostics.set_overlay_owner(owner);
             arm(runtime);
             return Ok(b"true".to_vec());
         }
         DevtoolsQuery::ClearOverlay { owner } => {
-            if runtime.overlay_owner == Some(owner) {
-                runtime.overlay_owner = None;
+            if runtime.diagnostics.clear_overlay_owner(owner) {
                 session_call(|| {
                     session.set_remote_overlay(engine::tree::RemoteOverlayConfig::default())
                 });

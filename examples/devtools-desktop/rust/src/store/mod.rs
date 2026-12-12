@@ -873,7 +873,10 @@ mod tests {
         let frame = |id, at_ms| FrameRecord {
             id,
             at_ms,
-            presented: true,
+            timing: devtools_protocol::FrameTimingRecord {
+                presented: true,
+                ..Default::default()
+            },
             ..FrameRecord::default()
         };
         let mut cursors = ChannelCursors::default();
@@ -911,7 +914,10 @@ mod tests {
                     entries: vec![FrameRecord {
                         id: 1,
                         at_ms: 500.,
-                        presented: true,
+                        timing: devtools_protocol::FrameTimingRecord {
+                            presented: true,
+                            ..Default::default()
+                        },
                         ..FrameRecord::default()
                     }],
                 },
@@ -998,7 +1004,10 @@ mod tests {
                     entries: vec![FrameRecord {
                         id: 1,
                         at_ms: 100.,
-                        presented: true,
+                        timing: devtools_protocol::FrameTimingRecord {
+                            presented: true,
+                            ..Default::default()
+                        },
                         ..FrameRecord::default()
                     }],
                 },
@@ -1018,7 +1027,10 @@ mod tests {
                     entries: vec![FrameRecord {
                         id: 2,
                         at_ms: 116.,
-                        presented: true,
+                        timing: devtools_protocol::FrameTimingRecord {
+                            presented: true,
+                            ..Default::default()
+                        },
                         ..FrameRecord::default()
                     }],
                 },
@@ -1087,15 +1099,18 @@ mod tests {
                 id,
                 revision: 1,
                 at_ms: id as f64 * 8.33,
-                budget_ms: 8.33,
-                ui_ms: 2.1,
-                script_ms: 0.8,
-                layout_ms: 0.45,
-                record_ms: 0.35,
-                raster_ms: 1.4,
-                e2e_ms: 4.1,
-                presented: true,
-                trigger: "vsync".to_owned(),
+                timing: devtools_protocol::FrameTimingRecord {
+                    budget_ms: 8.33,
+                    ui_ms: 2.1,
+                    script_ms: 0.8,
+                    layout_ms: 0.45,
+                    record_ms: 0.35,
+                    raster_ms: 1.4,
+                    e2e_ms: 4.1,
+                    presented: true,
+                    trigger: "vsync".to_owned(),
+                    ..Default::default()
+                },
                 ..FrameRecord::default()
             })
             .collect();

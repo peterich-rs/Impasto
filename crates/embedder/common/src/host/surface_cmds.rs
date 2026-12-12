@@ -54,11 +54,11 @@ pub(super) fn retire(graphics: &mut RasterHost, id: SurfaceId) -> bool {
 }
 
 pub(super) fn did_retire(runtime: &mut UiHost, id: SurfaceId, _dropped: bool) {
-    if runtime.active_surface == Some(id) {
+    if runtime.surface.active == Some(id) {
         tracing::info!(target: "impasto::render::surface", surface = id.0, "surface destroyed");
-        runtime.active_surface = None;
-        runtime.present_retry_at = None;
-        runtime.revision = runtime.revision.wrapping_add(1);
+        runtime.surface.active = None;
+        runtime.surface.present_retry_at = None;
+        runtime.surface.revision = runtime.surface.revision.wrapping_add(1);
         runtime.cancel_vsync();
     }
 }
@@ -97,7 +97,7 @@ fn ready(runtime: &mut UiHost, target: SurfaceTarget, acks: &Arc<Acks>) -> Resul
 }
 
 pub(super) fn retry(runtime: &mut UiHost, acks: &Arc<Acks>) -> Result<(), BootError> {
-    runtime.try_surface = false;
+    runtime.surface.try_open = false;
     let acks = Arc::clone(acks);
     runtime.update_raster_checked(
         |graphics| {
@@ -170,7 +170,7 @@ fn apply(runtime: &mut UiHost, result: OpenOutcome, acks: &Arc<Acks>) -> Result<
         OpenOutcome::Stale => return Ok(()),
     };
     if !runtime.inbox.admits_surface(id)
-        || runtime.active_surface.is_some_and(|active| active.0 > id.0)
+        || runtime.surface.active.is_some_and(|active| active.0 > id.0)
     {
         return Ok(());
     }
@@ -182,12 +182,12 @@ fn apply(runtime: &mut UiHost, result: OpenOutcome, acks: &Arc<Acks>) -> Result<
                 acks.signal(old);
             }
             runtime.services.surface_attached(id);
-            runtime.active_surface = Some(id);
-            runtime.try_surface = false;
-            runtime.raster_dirty = true;
-            runtime.revision = runtime.revision.wrapping_add(1);
+            runtime.surface.active = Some(id);
+            runtime.surface.try_open = false;
+            runtime.surface.raster_dirty = true;
+            runtime.surface.revision = runtime.surface.revision.wrapping_add(1);
             note_scale(runtime, metrics.device_pixel_ratio);
-            if let Some(hub) = &runtime.hub {
+            if let Some(hub) = &runtime.diagnostics.hub {
                 hub.note_metrics(metrics);
             }
             runtime.input.set_metrics(metrics);
@@ -197,8 +197,8 @@ fn apply(runtime: &mut UiHost, result: OpenOutcome, acks: &Arc<Acks>) -> Result<
         OpenOutcome::Retry {
             attempts, retry, ..
         } => {
-            runtime.try_surface = matches!(retry, OpenRetry::Again);
-            if runtime.try_surface {
+            runtime.surface.try_open = matches!(retry, OpenRetry::Again);
+            if runtime.surface.try_open {
                 tracing::warn!(target: "impasto::render::surface", surface = id.0, attempts, "surface open not ready");
                 arm(runtime);
             } else {
@@ -235,14 +235,14 @@ fn changed(
             (changed, pending)
         },
         move |runtime, (changed, pending)| match (changed, pending) {
-            (Changed::Staged { resized }, _) if runtime.active_surface == Some(id) => {
+            (Changed::Staged { resized }, _) if runtime.surface.active == Some(id) => {
                 note_scale(runtime, metrics.device_pixel_ratio);
-                if let Some(hub) = &runtime.hub {
+                if let Some(hub) = &runtime.diagnostics.hub {
                     hub.note_metrics(metrics);
                 }
                 let metrics_changed = runtime.input.set_metrics(metrics);
                 if resized || metrics_changed {
-                    runtime.raster_dirty = true;
+                    runtime.surface.raster_dirty = true;
                 }
                 if metrics_changed || (resized && !runtime.input.is_paused()) {
                     arm(runtime);
@@ -250,7 +250,7 @@ fn changed(
             }
             (_, PendingMetrics::Updated) => note_scale(runtime, metrics.device_pixel_ratio),
             (_, PendingMetrics::Rearm) => {
-                runtime.try_surface = true;
+                runtime.surface.try_open = true;
                 note_scale(runtime, metrics.device_pixel_ratio);
                 arm(runtime);
             }

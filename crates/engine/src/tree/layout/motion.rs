@@ -7,9 +7,11 @@ impl Tree {
     /// the scroll limits. Overscroll lands on zero.
     pub fn finish_motions(&mut self) {
         self.constraints.finish_motions();
-        let motions = self.motions.take_all();
+        let motions = self.motion.motions.take_all();
         for motion in motions {
-            self.motion_ends.push((motion.id, motion.node, motion.prop));
+            self.motion
+                .motion_ends
+                .push((motion.id, motion.node, motion.prop));
             let value = match motion.prop {
                 crate::motion::AnimProp::OverscrollX | crate::motion::AnimProp::OverscrollY => 0.0,
                 crate::motion::AnimProp::ScrollX | crate::motion::AnimProp::ScrollY => {
@@ -35,48 +37,49 @@ impl Tree {
     /// The session asks for another frame while this is true. Scroll coast is
     /// not the only motion that has to keep moving on a static page.
     pub fn motion_active(&self) -> bool {
-        !self.motions.is_empty() || self.constraints.animating()
+        !self.motion.motions.is_empty() || self.constraints.animating()
     }
 
     /// Current sample of the motion on this property, if it is still running.
     pub fn motion_position(&self, id: NodeId, prop: crate::motion::AnimProp) -> Option<f32> {
         let motion = self
+            .motion
             .motions
             .iter()
             .find(|motion| motion.node == id && motion.prop == prop)?;
-        let time_ms = (self.clock_ms - motion.started_ms).max(0.0);
+        let time_ms = (self.motion.clock_ms - motion.started_ms).max(0.0);
         Some(motion.simulation.x(time_ms))
     }
 
     /// Updates the time base for new motions without sampling existing ones.
     pub fn set_motion_clock(&mut self, target_ms: f64) {
         if target_ms.is_finite() {
-            self.clock_ms = target_ms;
+            self.motion.clock_ms = target_ms;
         }
     }
 
     /// Samples every active motion at `target_ms`. Returns whether any remain.
     pub fn tick_motions(&mut self, target_ms: f64) -> bool {
         if !target_ms.is_finite() {
-            return !self.motions.is_empty() || self.constraints.animating();
+            return !self.motion.motions.is_empty() || self.constraints.animating();
         }
-        self.clock_ms = target_ms;
+        self.motion.clock_ms = target_ms;
         let mut index = 0;
-        while index < self.motions.len() {
-            let started = self.motions[index].started_ms;
+        while index < self.motion.motions.len() {
+            let started = self.motion.motions[index].started_ms;
             if target_ms < started {
                 index += 1;
                 continue;
             }
             let t = (target_ms - started).max(0.0);
-            let mut value = self.motions[index].simulation.x(t);
-            let mut finished = self.motions[index].simulation.done(t);
-            let velocity = self.motions[index].simulation.dx(t);
-            let node = self.motions[index].node;
-            let prop = self.motions[index].prop;
-            let snap = self.motions[index].snap;
-            let color_endpoints = self.motions[index].color_endpoints;
-            let origin = self.motions[index].origin;
+            let mut value = self.motion.motions[index].simulation.x(t);
+            let mut finished = self.motion.motions[index].simulation.done(t);
+            let velocity = self.motion.motions[index].simulation.dx(t);
+            let node = self.motion.motions[index].node;
+            let prop = self.motion.motions[index].prop;
+            let snap = self.motion.motions[index].snap;
+            let color_endpoints = self.motion.motions[index].color_endpoints;
+            let origin = self.motion.motions[index].origin;
             if matches!(
                 prop,
                 crate::motion::AnimProp::OverscrollX | crate::motion::AnimProp::OverscrollY
@@ -101,8 +104,8 @@ impl Tree {
                 if origin == super::super::MotionOrigin::Imperative {
                     self.settle_style_motion(node, prop);
                 }
-                let ended = self.motions.remove(index);
-                self.motion_ends.push((ended.id, node, prop));
+                let ended = self.motion.motions.remove(index);
+                self.motion.motion_ends.push((ended.id, node, prop));
                 if matches!(
                     prop,
                     crate::motion::AnimProp::ScrollX | crate::motion::AnimProp::ScrollY
@@ -122,7 +125,7 @@ impl Tree {
                 index += 1;
             }
         }
-        !self.motions.is_empty() || self.constraints.animating()
+        !self.motion.motions.is_empty() || self.constraints.animating()
     }
 
     /// Motions removed by [`Tree::tick_motions`] or [`Tree::finish_motions`] since the last take.
@@ -141,7 +144,7 @@ impl Tree {
         NodeId,
         crate::motion::AnimProp,
     )> {
-        std::mem::take(&mut self.motion_ends)
+        std::mem::take(&mut self.motion.motion_ends)
     }
 
     /// Replaces any motion of `prop` on `id`, starting at the current motion clock.
@@ -180,20 +183,24 @@ impl Tree {
         origin: super::super::MotionOrigin,
         color_endpoints: Option<([f32; 4], [f32; 4])>,
     ) -> crate::scene::CompositorTrackId {
-        self.motions
+        self.motion
+            .motions
             .retain(|motion| !(motion.node == id && motion.prop.conflicts(prop)));
-        self.next_motion_id = self.next_motion_id.wrapping_add(1).max(1);
-        let track = crate::scene::CompositorTrackId(self.next_motion_id);
-        self.motions.push(super::super::ActiveMotion {
-            id: track,
-            started_ms: self.clock_ms + delay_ms,
-            node: id,
-            prop,
-            simulation,
-            snap: false,
-            origin,
-            color_endpoints,
-        });
+        self.motion.next_motion_id = self.motion.next_motion_id.wrapping_add(1).max(1);
+        let track = crate::scene::CompositorTrackId(self.motion.next_motion_id);
+        let started_ms = self.motion.clock_ms + delay_ms;
+        self.motion
+            .motions
+            .push(super::super::scroll::ActiveMotion {
+                id: track,
+                started_ms,
+                node: id,
+                prop,
+                simulation,
+                snap: false,
+                origin,
+                color_endpoints,
+            });
         track
     }
 
@@ -299,17 +306,22 @@ impl Tree {
     }
 
     pub fn cancel_motion(&mut self, id: crate::scene::CompositorTrackId) {
-        let Some(position) = self.motions.iter().position(|motion| motion.id == id) else {
+        let Some(position) = self
+            .motion
+            .motions
+            .iter()
+            .position(|motion| motion.id == id)
+        else {
             return;
         };
-        let removed = self.motions.remove(position);
+        let removed = self.motion.motions.remove(position);
         if removed.origin == super::super::MotionOrigin::Transition {
             self.restore_authored_motion_prop(removed.node, removed.prop);
         }
     }
 
     pub fn has_motion(&self, id: crate::scene::CompositorTrackId) -> bool {
-        self.motions.iter().any(|motion| motion.id == id)
+        self.motion.motions.iter().any(|motion| motion.id == id)
     }
 
     pub(in crate::tree) fn animate_snap(
@@ -320,6 +332,7 @@ impl Tree {
     ) {
         self.animate(id, prop, simulation);
         if let Some(motion) = self
+            .motion
             .motions
             .iter_mut()
             .rev()
@@ -336,7 +349,7 @@ impl Tree {
         value: f32,
         color_endpoints: Option<([f32; 4], [f32; 4])>,
     ) -> bool {
-        self.applying_motion = true;
+        self.motion.applying_motion = true;
         let stop = match prop {
             crate::motion::AnimProp::ScrollX | crate::motion::AnimProp::ScrollY => {
                 self.apply_scroll(id, prop, value)
@@ -364,7 +377,7 @@ impl Tree {
                 self.apply_shader_uniform(id, index, value)
             }
         };
-        self.applying_motion = false;
+        self.motion.applying_motion = false;
         stop
     }
 

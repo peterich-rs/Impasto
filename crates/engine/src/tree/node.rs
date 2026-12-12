@@ -924,6 +924,21 @@ impl NodeArena {
         NodeMut { arena: self, idx }
     }
 
+    pub(super) fn contains(&self, target: NodeId, mut hit: NodeId) -> bool {
+        loop {
+            if hit == target {
+                return true;
+            }
+            let Some(node) = self.get(hit) else {
+                return false;
+            };
+            let Some(parent) = node.parent() else {
+                return false;
+            };
+            hit = parent;
+        }
+    }
+
     pub(super) fn allocate_slot(&mut self) -> Result<SlotIdx, crate::Error> {
         let index = u32::try_from(self.topo.len()).map_err(|_| crate::Error::NodeIdsExhausted)?;
         let idx = SlotIdx::try_from_index(index).ok_or(crate::Error::NodeIdsExhausted)?;

@@ -9,99 +9,117 @@ use super::{NodeId, NodeRef, PaintFlags, Tree, rect_paint};
 impl Tree {
     /// The last retained scene changes, relative to the preceding layer snapshot.
     pub fn take_scene_delta(&mut self) -> Option<crate::scene::SceneDelta> {
-        self.retained_layers.delta.take()
+        self.scene.retained.delta.take()
     }
 
     pub(in crate::tree) fn invalidate_layer_delta(&mut self) {
         // queue_text_measure enqueues the text before invalidating layout. Its
         // probe can reuse the previous boxes. A dirtied boundary invalidates
         // again after draining changed_text, forcing a full record.
-        if !self.retained_layers.invalid
-            && self.retained_layers.text_layout == TextLayout::None
+        if !self.scene.retained.invalid
+            && self.scene.retained.text_layout == TextLayout::None
             && self.needs_layout()
-            && self.pending_layout_cause == super::super::layout::LayoutCause::Text
-            && let [text] = self.changed_text.as_slice()
+            && self.layout.metrics.pending_layout_cause == super::super::layout::LayoutCause::Text
+            && let [text] = self.layout.changed_text.as_slice()
             && self.list_cell_ancestor(*text).is_none()
         {
-            self.retained_layers.text_layout = TextLayout::AwaitingPicture;
+            self.scene.retained.text_layout = TextLayout::AwaitingPicture;
             return;
         }
-        self.retained_layers.invalidate();
+        self.scene.retained.invalidate();
     }
 
     pub(in crate::tree) fn uses_paint_slot(&self, id: NodeId) -> bool {
-        self.retained_layers.paint_nodes.contains(&id)
+        self.scene.retained.paint_nodes.contains(&id)
             && self.get(id).is_some_and(slot_compatible)
-            && !self.scroll_bindings.contains_key(&id)
+            && !self.motion.scroll_bindings.contains_key(&id)
     }
 
     pub(in crate::tree) fn forget_paint_slot(&mut self, id: NodeId) {
-        self.retained_layers.paint_nodes.remove(&id);
+        self.scene.retained.paint_nodes.remove(&id);
     }
 
     pub(in crate::tree) fn update_rect_slot(&mut self, id: NodeId) -> bool {
         self.stage_repaint(id, super::super::RepaintReason::STYLE_PAINT);
-        if self.platform_views.contains(&id) {
+        if self.store.platform_views.contains(&id) {
             return false;
         }
         let Some(node) = self.get(id) else {
             return false;
         };
-        if !slot_compatible(node) || self.scroll_bindings.contains_key(&id) {
+        if !slot_compatible(node) || self.motion.scroll_bindings.contains_key(&id) {
             return false;
         }
-        if let Some(&layer) = self.retained_layers.paint.get(&id)
-            && let Some(crate::scene::LayerKind::Paint(previous)) = self
-                .layers
-                .layers
-                .get(layer.0 as usize)
-                .map(|layer| &layer.kind)
-        {
-            let Ok(rect) = self.rect(id) else {
-                return false;
-            };
-            let bounds = [rect.x, rect.y, rect.w, rect.h];
-            if previous.bounds != bounds {
-                return false;
-            }
-            let slot = rect_slot(node, bounds);
-            let mut clip_patch = None;
-            if previous.radius != slot.radius || previous.corners != slot.corners {
-                if node
-                    .paint_props()
-                    .is_some_and(|paint| paint.outline_width > 0.0)
-                {
-                    return false;
-                }
-                if node.paint_flags().contains(PaintFlags::CLIP) {
-                    if self.subtree_has_platform_view(id)
-                        || self.retained_layers.tracked_layers.contains(&layer)
-                    {
-                        return false;
-                    }
-                    let Some((clip, shape)) = self.clip_slot(id) else {
-                        return false;
-                    };
-                    if !self.can_patch_scene()
-                        || self.retained_layers.tracked_layers.contains(&clip)
-                    {
-                        return false;
-                    }
-                    clip_patch = Some((clip, shape));
-                }
-            }
-            if !self.queue_layer_patch(layer, crate::scene::LayerKind::Paint(slot)) {
-                return false;
-            }
-            if let Some((clip, shape)) = clip_patch {
-                self.queue_layer_value(clip, shape);
-            }
-            return true;
+        if let Some(patched) = self.try_patch_existing_rect_slot(id) {
+            return patched;
         }
+        self.try_register_rect_slot(id)
+    }
+
+    fn try_patch_existing_rect_slot(&mut self, id: NodeId) -> Option<bool> {
+        let &layer = self.scene.retained.paint.get(&id)?;
+        let crate::scene::LayerKind::Paint(previous) = self
+            .scene
+            .layers
+            .layers
+            .get(layer.0 as usize)
+            .map(|entry| &entry.kind)?
+        else {
+            return None;
+        };
+        let prev_bounds = previous.bounds;
+        let prev_radius = previous.radius;
+        let prev_corners = previous.corners;
+        let Ok(rect) = self.rect(id) else {
+            return Some(false);
+        };
+        let bounds = [rect.x, rect.y, rect.w, rect.h];
+        if prev_bounds != bounds {
+            return Some(false);
+        }
+        let node = self.get(id)?;
+        let slot = rect_slot(node, bounds);
+        let radius_changed = prev_radius != slot.radius || prev_corners != slot.corners;
+        let mut clip_patch = None;
+        if radius_changed {
+            if node
+                .paint_props()
+                .is_some_and(|paint| paint.outline_width > 0.0)
+            {
+                return Some(false);
+            }
+            if node.paint_flags().contains(PaintFlags::CLIP) {
+                if self.subtree_has_platform_view(id)
+                    || self.scene.retained.tracked_layers.contains(&layer)
+                {
+                    return Some(false);
+                }
+                let Some((clip, shape)) = self.clip_slot(id) else {
+                    return Some(false);
+                };
+                if !self.can_patch_scene() || self.scene.retained.tracked_layers.contains(&clip) {
+                    return Some(false);
+                }
+                clip_patch = Some((clip, shape));
+            }
+        }
+        if !self.queue_layer_patch(layer, crate::scene::LayerKind::Paint(slot)) {
+            return Some(false);
+        }
+        if let Some((clip, shape)) = clip_patch {
+            self.queue_layer_value(clip, shape);
+        }
+        Some(true)
+    }
+
+    fn try_register_rect_slot(&mut self, id: NodeId) -> bool {
+        let Some(node) = self.get(id) else {
+            return false;
+        };
         if node.fill().is_none() && !node.has_border() {
             return false;
         }
-        if self.laid_out && self.retained_layers.paint_nodes.insert(id) {
+        if self.layout.laid_out && self.scene.retained.paint_nodes.insert(id) {
             self.repaint_ancestors(id);
             return true;
         }
@@ -128,16 +146,16 @@ impl Tree {
     }
 
     pub(in crate::tree) fn arm_paint_slot_for_motion(&mut self, id: NodeId) {
-        if self.laid_out
+        if self.layout.laid_out
             && self.get(id).is_some_and(slot_compatible)
-            && self.retained_layers.paint_nodes.insert(id)
+            && self.scene.retained.paint_nodes.insert(id)
         {
             self.repaint_ancestors(id);
         }
     }
 
     fn clip_slot(&self, id: NodeId) -> Option<(crate::scene::LayerId, crate::scene::LayerKind)> {
-        let &(layer, bounds) = self.retained_layers.clips.get(&id)?;
+        let &(layer, bounds) = self.scene.retained.clips.get(&id)?;
         let node = self.get(id)?;
         Some((
             layer,
@@ -150,7 +168,7 @@ impl Tree {
         if self.subtree_has_platform_view(id) {
             return false;
         }
-        let Some(&(layer, [x, y, w, h])) = self.retained_layers.transforms.get(&id) else {
+        let Some(&(layer, [x, y, w, h])) = self.scene.retained.transforms.get(&id) else {
             return false;
         };
         let Some(node) = self.get(id) else {
@@ -175,10 +193,11 @@ impl Tree {
         if self.subtree_has_platform_view(id) {
             return false;
         }
-        let Some(&layer) = self.retained_layers.opacity.get(&id) else {
+        let Some(&layer) = self.scene.retained.opacity.get(&id) else {
             return false;
         };
         let Some(crate::scene::LayerKind::Opacity { x, y, w, h, .. }) = self
+            .scene
             .layers
             .layers
             .get(layer.0 as usize)
@@ -193,32 +212,33 @@ impl Tree {
     }
 
     pub(in crate::tree) fn queue_picture_patch(&mut self, owner: NodeId) -> bool {
-        let Some(owner_rec) = self.retained_layers.owners.get(&owner).copied() else {
+        let Some(owner_rec) = self.scene.retained.owners.get(&owner).copied() else {
             return false;
         };
         if !self.can_patch_retained_values()
-            || !self.scroll_bindings.is_empty()
+            || !self.motion.scroll_bindings.is_empty()
             || (self.needs_layout()
-                && self.retained_layers.text_layout != TextLayout::AwaitingPicture)
+                && self.scene.retained.text_layout != TextLayout::AwaitingPicture)
             || self.subtree_has_platform_view(owner)
             || self
-                .retained_layers
+                .scene
+                .retained
                 .tracked_layers
                 .contains(&owner_rec.layer)
             || matches!(
                 owner_rec.commands,
                 OwnerCommands::Local { offset_layer, .. }
-                    if self.retained_layers.tracked_layers.contains(&offset_layer)
+                    if self.scene.retained.tracked_layers.contains(&offset_layer)
             )
         {
             return false;
         }
-        if self.retained_layers.text_layout == TextLayout::AwaitingPicture {
-            self.retained_layers.text_layout = TextLayout::PictureQueued;
+        if self.scene.retained.text_layout == TextLayout::AwaitingPicture {
+            self.scene.retained.text_layout = TextLayout::PictureQueued;
         }
-        self.retained_layers.picture_patches.insert(owner);
-        self.layer_epoch = self.layer_epoch.wrapping_add(1);
-        self.needs_paint = true;
+        self.scene.retained.picture_patches.insert(owner);
+        self.scene.bump_layer_epoch();
+        self.scene.needs_paint = true;
         true
     }
 
@@ -239,14 +259,15 @@ impl Tree {
             parent_abs,
             offset_layer,
         }) = self
-            .retained_layers
+            .scene
+            .retained
             .owners
             .get(&cell)
             .map(|owner| owner.commands)
         else {
             return false;
         };
-        if self.retained_layers.tracked_layers.contains(&offset_layer) {
+        if self.scene.retained.tracked_layers.contains(&offset_layer) {
             return false;
         }
         self.queue_layer_value(
@@ -261,16 +282,16 @@ impl Tree {
 
     pub(in crate::tree) fn queue_scroll_patch(&mut self, id: NodeId) -> bool {
         if !self.can_patch_retained_geometry()
-            || self.pictures.contains_key(&id)
+            || self.scene.pictures.contains_key(&id)
             || self.has_scroll_bindings_for(id)
             || self.subtree_has_platform_view(id)
         {
             return false;
         }
-        let Some(&layer) = self.retained_layers.scrolls.get(&id) else {
+        let Some(&layer) = self.scene.retained.scrolls.get(&id) else {
             return false;
         };
-        if self.retained_layers.tracked_layers.contains(&layer) {
+        if self.scene.retained.tracked_layers.contains(&layer) {
             return false;
         }
         let Some(node) = self.get(id) else {
@@ -282,33 +303,35 @@ impl Tree {
     }
 
     fn has_scroll_bindings_for(&self, id: NodeId) -> bool {
-        self.scroll_bindings.contains_key(&id)
+        self.motion.scroll_bindings.contains_key(&id)
             || self
+                .motion
                 .scroll_bindings
                 .values()
                 .any(|rules| rules.values().any(|rule| rule.source.on_node(id)))
     }
 
     pub(in crate::tree) fn subtree_has_platform_view(&self, id: NodeId) -> bool {
-        !self.platform_views.is_empty()
+        !self.store.platform_views.is_empty()
             && self
+                .store
                 .platform_views
                 .iter()
                 .any(|&pv| pv == id || self.contains(id, pv))
     }
 
     fn can_patch_scene(&self) -> bool {
-        self.can_patch_retained_geometry() && self.scroll_bindings.is_empty()
+        self.can_patch_retained_geometry() && self.motion.scroll_bindings.is_empty()
     }
 
     fn can_patch_retained_geometry(&self) -> bool {
         !self.needs_layout()
-            && self.retained_layers.text_layout != TextLayout::AwaitingPicture
+            && self.scene.retained.text_layout != TextLayout::AwaitingPicture
             && self.can_patch_retained_values()
     }
 
     fn can_patch_retained_values(&self) -> bool {
-        !self.retained_layers.invalid && !self.motions.tracks_stale()
+        !self.scene.retained.invalid && !self.motion.motions.tracks_stale()
     }
 
     fn queue_layer_patch(
@@ -316,7 +339,7 @@ impl Tree {
         layer: crate::scene::LayerId,
         value: crate::scene::LayerKind,
     ) -> bool {
-        if !self.can_patch_scene() || self.retained_layers.tracked_layers.contains(&layer) {
+        if !self.can_patch_scene() || self.scene.retained.tracked_layers.contains(&layer) {
             return false;
         }
         self.queue_layer_value(layer, value);
@@ -324,75 +347,80 @@ impl Tree {
     }
 
     fn queue_layer_value(&mut self, layer: crate::scene::LayerId, value: crate::scene::LayerKind) {
-        self.retained_layers.pending.insert(layer, value);
-        self.layer_epoch = self.layer_epoch.wrapping_add(1);
-        self.needs_paint = true;
+        self.scene.retained.pending.insert(layer, value);
+        self.scene.bump_layer_epoch();
+        self.scene.needs_paint = true;
     }
 
     pub(super) fn apply_layer_patches(&mut self) -> bool {
         if !self.can_patch_retained_geometry()
-            || (self.retained_layers.pending.is_empty()
-                && self.retained_layers.picture_patches.is_empty())
+            || (self.scene.retained.pending.is_empty()
+                && self.scene.retained.picture_patches.is_empty())
         {
             return false;
         }
-        self.picture_writes = 0;
-        self.layer_record_visits = 0;
-        self.retained_layers.text_layout = TextLayout::None;
+        self.scene.picture_writes = 0;
+        self.scene.layer_record_visits = 0;
+        self.scene.retained.text_layout = TextLayout::None;
         let mut updated = Vec::new();
         let mut changed_layers = Vec::with_capacity(
-            self.retained_layers.pending.len() + self.retained_layers.picture_patches.len(),
+            self.scene.retained.pending.len() + self.scene.retained.picture_patches.len(),
         );
-        let mut owners = std::mem::take(&mut self.retained_layers.picture_patches);
+        let mut owners = std::mem::take(&mut self.scene.retained.picture_patches);
         let mut replacements = Vec::new();
         for &node in &owners {
-            let owner = self.retained_layers.owners[&node];
+            let owner = self.scene.retained.owners[&node];
             let mut commands = match owner.commands {
                 OwnerCommands::Local { .. } => self.record_owner(node),
                 OwnerCommands::Run { origin, segment } => {
-                    self.run.scope = Some(super::RunScope {
+                    self.scene.scratch.run.scope = Some(super::RunScope {
                         owner: node,
                         base: origin,
                         mirror: origin,
                         segment,
                     });
                     self.emit_children(node, &mut super::FlatList(None), origin, (0.0, 0.0), None);
-                    self.run.scope = None;
+                    self.scene.scratch.run.scope = None;
                     if let Some(tracker) = self.debug.repaint.as_mut() {
                         tracker.run_members.clear();
                     }
                     let first = self
+                        .scene
+                        .scratch
                         .run
                         .first
                         .take()
                         .map(crate::tree::picture_id::self_picture_id);
-                    if first != Some(self.layers.pictures[owner.picture].id) {
-                        self.run.commands.clear();
-                        self.retained_layers.picture_patches = owners;
+                    if first != Some(self.scene.layers.pictures[owner.picture].id) {
+                        self.scene.scratch.run.commands.clear();
+                        self.scene.retained.picture_patches = owners;
                         return false;
                     }
-                    std::mem::take(&mut self.run.commands)
+                    std::mem::take(&mut self.scene.scratch.run.commands)
                 }
             };
-            let prior = &self.layers.pictures[owner.picture];
+            let prior = &self.scene.layers.pictures[owner.picture];
             if prior.commands().as_ref() != commands.as_slice() {
                 let picture = Arc::new(crate::scene::Picture::new(
                     prior.id,
-                    self.layer_epoch,
+                    self.scene.layer_epoch,
                     prior.origin,
                     commands.drain(..).collect(),
                 ));
                 replacements.push((node, owner, picture));
             }
             commands.clear();
-            self.run.commands = commands;
+            self.scene.scratch.run.commands = commands;
         }
         for node in owners.drain() {
             self.clear_repaint(node);
         }
-        self.retained_layers.picture_patches = owners;
+        self.scene.retained.picture_patches = owners;
         for (node, owner, picture) in replacements {
-            self.picture_writes = self.picture_writes.saturating_add(picture.commands().len());
+            self.scene.picture_writes = self
+                .scene
+                .picture_writes
+                .saturating_add(picture.commands().len());
             updated.push(crate::scene::PictureUpdate {
                 index: owner.picture,
                 id: picture.id,
@@ -403,35 +431,34 @@ impl Tree {
                 picture.id,
                 picture.commands().len(),
             );
-            self.layers.pictures[owner.picture] = Arc::clone(&picture);
+            self.scene.layers.pictures[owner.picture] = Arc::clone(&picture);
             match owner.commands {
                 OwnerCommands::Local { .. } => {
-                    self.pictures.insert(node, picture);
+                    self.scene.pictures.insert(node, picture);
                 }
                 OwnerCommands::Run { segment, .. } => {
-                    self.runs.entry(node).or_default()[segment] = picture;
+                    self.scene.runs.entry(node).or_default()[segment] = picture;
                 }
             }
             changed_layers.push(owner.layer);
         }
-        let mut pending = std::mem::take(&mut self.retained_layers.pending);
+        let mut pending = std::mem::take(&mut self.scene.retained.pending);
         for (id, kind) in pending.drain() {
-            let layer = &mut self.layers.layers[id.0 as usize];
+            let layer = &mut self.scene.layers.layers[id.0 as usize];
             if layer.kind != kind {
                 layer.kind = kind;
                 changed_layers.push(id);
-                if let Some(LayerKey::Node(node, _)) = self.retained_layers.keys.get(id.0 as usize)
-                {
+                if let Some(LayerKey::Node(node, _)) = self.scene.retained.keys.get(id.0 as usize) {
                     self.commit_repaint(*node, super::super::PaintPath::FastLayerPatch, None, 0);
                 }
             }
         }
-        self.retained_layers.pending = pending;
+        self.scene.retained.pending = pending;
         changed_layers.sort_unstable_by_key(|layer| layer.0);
         changed_layers.dedup();
         let changed: Arc<[_]> = changed_layers.into();
-        self.retained_layers.delta = Some(crate::scene::SceneDelta {
-            base_epoch: self.layers.epoch,
+        self.scene.retained.delta = Some(crate::scene::SceneDelta {
+            base_epoch: self.scene.layers.epoch,
             removed_or_changed: Arc::clone(&changed),
             inserted_or_changed: changed,
             changes: if updated.is_empty() {
@@ -441,7 +468,7 @@ impl Tree {
                 crate::scene::SceneChanges::Pictures(updated.into())
             },
         });
-        self.layers.epoch = self.layer_epoch;
+        self.scene.layers.epoch = self.scene.layer_epoch;
         true
     }
 }
@@ -661,7 +688,7 @@ mod retained_tests {
         pub(in crate::tree) fn assert_full_scene_matches(&mut self) -> Result<(), crate::Error> {
             let mut patched = self.layer_tree();
             self.invalidate_layer_delta();
-            self.pictures.clear();
+            self.scene.pictures.clear();
             self.record_layers()?;
             let mut fresh = self.layer_tree();
             let ignore_epochs = |tree: &mut LayerTree| {
@@ -910,7 +937,7 @@ mod retained_tests {
         tree.set_scroll_offset(scroll, 0.0, 10.0)?;
         tree.set_transform(thumb, 1.0, 0.0, 0.0, 1.0)?;
 
-        tree.list_compositor_windows.insert(
+        tree.motion.list_compositor_windows.insert(
             scroll,
             Some(ListCompositorWindow {
                 bounds: [0.0, 160.0],
@@ -953,7 +980,7 @@ mod retained_tests {
             .iter()
             .find_map(|track| track.scroll_bindings.first().map(|b| b.layer))
             .expect("list compositor thumb binding");
-        assert!(tree.retained_layers.tracked_layers.contains(&binding_layer));
+        assert!(tree.scene.retained.tracked_layers.contains(&binding_layer));
 
         // Mutating the node whose own layer is tracked must fall back to full rebuild.
         tree.set_alpha(animated, 190)?;
@@ -1046,7 +1073,7 @@ mod retained_tests {
 
         // Queue a valid fast patch for sibling, then remove the scroll motion before recording.
         tree.set_color(sibling, [255, 0, 0, 255])?;
-        assert!(!tree.retained_layers.pending.is_empty());
+        assert!(!tree.scene.retained.pending.is_empty());
         tree.clear_fling();
         tree.record_layers()?;
         assert!(tree.layer_record_visits() > 0);
@@ -1081,17 +1108,17 @@ mod retained_tests {
         tree.add_child(root, pv_scroll)?;
         tree.layout()?;
         tree.record_layers()?;
-        assert!(tree.pictures.contains_key(&cached_scroll));
-        assert!(!tree.pictures.contains_key(&pv_scroll));
+        assert!(tree.scene.pictures.contains_key(&cached_scroll));
+        assert!(!tree.scene.pictures.contains_key(&pv_scroll));
 
         // Seed a stale picture entry to prove `fresh` alone does not bypass the platform-view check.
-        if let Some(picture) = tree.pictures.get(&cached_scroll).cloned() {
-            tree.pictures.insert(pv_scroll, picture);
+        if let Some(picture) = tree.scene.pictures.get(&cached_scroll).cloned() {
+            tree.scene.pictures.insert(pv_scroll, picture);
         }
         tree.set_scroll_offset(cached_scroll, 0.0, 12.0)?;
         tree.record_layers()?;
-        assert!(tree.pictures.contains_key(&cached_scroll));
-        assert!(!tree.pictures.contains_key(&pv_scroll));
+        assert!(tree.scene.pictures.contains_key(&cached_scroll));
+        assert!(!tree.scene.pictures.contains_key(&pv_scroll));
         tree.assert_full_scene_matches()
     }
 }

@@ -22,6 +22,7 @@ pub(super) use super::style_presets::{
 };
 
 mod invalidation;
+mod metrics;
 mod motion;
 mod panel;
 mod style_writes;
@@ -29,7 +30,47 @@ mod style_writes;
 mod tests;
 mod text_measure;
 
+pub(super) use metrics::LayoutMetrics;
+
 use text_measure::{MeasureEnv, leaf_output, measure_leaf};
+
+/// Core layout arena, shaper handle, dirty/laid-out flags, text queues, and layout metrics.
+pub(super) struct LayoutEngine {
+    pub(super) arena: super::layout_arena::LayoutArena,
+    pub(super) shaper: Box<dyn Shaper>,
+    /// [`Shaper::begin_frame`] stays open until [`Tree::record_layers`] closes it.
+    pub(super) measure_open: bool,
+    /// Style or structure must run Taffy again.
+    pub(super) needs_layout: bool,
+    /// Laid out since the last `add` or `remove`. Applies to newly created list
+    /// children when no layout pass has run yet.
+    pub(super) laid_out: bool,
+    pub(super) geometry_epoch: u64,
+    /// Text nodes whose paint key must be retained before the next record.
+    pub(super) pending_text: Vec<NodeId>,
+    pub(super) changed_text: Vec<NodeId>,
+    pub(super) metrics: LayoutMetrics,
+}
+
+impl LayoutEngine {
+    pub(super) fn new(shaper: Box<dyn Shaper>) -> Self {
+        Self {
+            arena: super::layout_arena::LayoutArena::default(),
+            shaper,
+            measure_open: false,
+            needs_layout: false,
+            laid_out: false,
+            geometry_epoch: 0,
+            pending_text: Vec::new(),
+            changed_text: Vec::new(),
+            metrics: LayoutMetrics::new(),
+        }
+    }
+
+    pub(super) fn bump_geometry_epoch(&mut self) {
+        self.geometry_epoch = self.geometry_epoch.wrapping_add(1);
+    }
+}
 
 impl Tree {
     /// Content box for the next `layout`, in scene points.
@@ -42,20 +83,16 @@ impl Tree {
         finite_number(y)?;
         finite_number(width)?;
         finite_number(height)?;
-        self.origin = (x, y);
-        let previous = self.viewport.unwrap_or_default();
-        let next = (width.max(0.0), height.max(0.0));
-        self.viewport = Some(next);
-        use crate::style::tailwind::deps;
-        let changed = (u16::from(previous.0 != next.0) * deps::WIDTH)
-            | (u16::from(previous.1 != next.1) * deps::HEIGHT);
+        let changed = self.viewport.set_viewport(x, y, width, height);
         self.invalidate_style_deps(changed);
         self.note_layout(LayoutCause::Viewport);
-        if let Some(root) = self.root {
-            if let Ok(idx) = self.nodes.idx(root)
-                && self.nodes.topo[idx.slot()].is_layout_active()
+        if let Some(root) = self.store.root {
+            if let Ok(idx) = self.store.nodes.idx(root)
+                && self.store.nodes.topo[idx.slot()].is_layout_active()
             {
-                self.layout_arena.dirty_root(&self.nodes, idx, "viewport");
+                self.layout
+                    .arena
+                    .dirty_root(&self.store.nodes, idx, "viewport");
             }
             self.mark_layout_from(root);
             self.dirty_every_picture();
@@ -83,12 +120,9 @@ impl Tree {
         finite_number(top)?;
         finite_number(right)?;
         finite_number(bottom)?;
-        let window = (window_w.max(0.0), window_h.max(0.0));
-        let safe = (left.max(0.0), top.max(0.0), right.max(0.0), bottom.max(0.0));
-        if self.window != window || self.safe != safe {
-            self.safe = safe;
+        let safe = super::viewport::SafeArea::new(left, top, right, bottom);
+        if self.viewport.set_safe_area(window_w, window_h, safe) {
             self.invalidate_style_insets();
-            self.window = window;
             self.canvas_geometry_changed();
         }
 
@@ -97,58 +131,33 @@ impl Tree {
 
     /// True when the next `layout` must run Taffy.
     pub fn is_dirty(&self) -> bool {
-        self.needs_layout
+        self.layout.needs_layout
     }
 
     pub fn needs_layout(&self) -> bool {
-        self.needs_layout
+        self.layout.needs_layout
     }
 
     pub fn needs_paint(&self) -> bool {
-        self.needs_paint || !self.style_queue.is_empty() || !self.positional_parents.is_empty()
+        self.scene.needs_paint || self.style.has_pending_work()
     }
 
     pub fn layout_passes(&self) -> u64 {
-        self.layout_passes
+        self.layout.metrics.layout_passes
     }
 
     pub(super) fn note_layout(&mut self, cause: LayoutCause) {
-        if self.layout_cause == LayoutCause::None {
-            self.layout_cause = cause;
-        }
-        if self.pending_layout_cause == LayoutCause::None {
-            self.pending_layout_cause = cause;
-        }
+        self.layout.metrics.note_cause(cause);
     }
 
     pub fn trace_text_probes(&mut self, enabled: bool) {
-        self.trace_text_probes = enabled;
+        self.layout.metrics.trace_text_probes = enabled;
     }
 
     /// Layout counters since the previous take. The next frame starts at zero.
     pub fn take_layout_trace(&mut self) -> LayoutTrace {
-        let (cache_hits, cache_misses) = self.layout_arena.take_cache_counts();
-        let trace = LayoutTrace {
-            laywork_ms: self.layout_work_ms,
-            passes: self.layout_entries,
-            root_layouts: self.root_layouts,
-            local_layouts: self.local_layouts,
-            same_text_layouts: self.same_text_layouts,
-            text_reused: self.text_reused.take(),
-            text_shaped: self.text_shaped.take(),
-            text_probes: std::mem::take(&mut self.text_probes),
-            cause: self.layout_cause,
-            root_trigger: self.root_layout_trigger.take(),
-            cache_hits,
-            cache_misses,
-        };
-        self.layout_work_ms = 0.0;
-        self.layout_entries = 0;
-        self.root_layouts = 0;
-        self.local_layouts = 0;
-        self.same_text_layouts = 0;
-        self.layout_cause = LayoutCause::None;
-        trace
+        let (cache_hits, cache_misses) = self.layout.arena.take_cache_counts();
+        self.layout.metrics.take_trace(cache_hits, cache_misses)
     }
 
     pub fn layout(&mut self) -> Result<(), Error> {
@@ -156,10 +165,11 @@ impl Tree {
         const MAX_CONTAINER_PASSES: usize = 32;
         let mut seen: FxHashSet<Vec<(u64, Option<u32>)>> = FxHashSet::default();
         for _ in 0..MAX_CONTAINER_PASSES {
-            if self.containers.is_empty() || !self.commit_container_sizes() {
+            if !self.style.has_containers() || !self.commit_container_sizes() {
                 return self.solve_post_layout_constraints();
             }
             let mut snapshot: Vec<_> = self
+                .style
                 .containers
                 .iter()
                 .map(|(&id, &width)| (id.to_raw(), width.map(f32::to_bits)))
@@ -178,7 +188,7 @@ impl Tree {
     }
 
     pub(super) fn prepare_list_layout(&mut self) -> Result<(), Error> {
-        if !self.changed_text.is_empty() {
+        if !self.layout.changed_text.is_empty() {
             self.open_measure();
             self.check_changed_text()?;
         }
@@ -207,13 +217,13 @@ impl Tree {
             style.size = size;
             self.write_style(cell, style)?;
         }
-        let cell_idx = self.nodes.idx(cell)?;
-        if !self.nodes.topo[cell_idx.slot()].is_layout_active() {
+        let cell_idx = self.store.nodes.idx(cell)?;
+        if !self.store.nodes.topo[cell_idx.slot()].is_layout_active() {
             return Err(Error::UnknownNode);
         }
         let origin = (
-            self.nodes.geom[cell_idx.slot()].x,
-            self.nodes.geom[cell_idx.slot()].y,
+            self.store.nodes.geom[cell_idx.slot()].x,
+            self.store.nodes.geom[cell_idx.slot()].y,
         );
         let available = match axis {
             super::list::ListAxis::Vertical => Size {
@@ -228,16 +238,16 @@ impl Tree {
         self.open_measure();
         let mut measured = Vec::new();
         let mut env = MeasureEnv {
-            topo: &self.nodes.topo,
-            contents: &self.nodes.contents,
-            shaper: &mut *self.shaper,
-            text_scale: self.text_scale,
-            text_reused: &self.text_reused,
-            text_shaped: &self.text_shaped,
+            topo: &self.store.nodes.topo,
+            contents: &self.store.nodes.contents,
+            shaper: &mut *self.layout.shaper,
+            text_scale: self.viewport.text_scale(),
+            text_reused: &self.layout.metrics.text_reused,
+            text_shaped: &self.layout.metrics.text_shaped,
             provisional: FxHashMap::default(),
         };
-        if self.layout_arena.compute_cell_layout(
-            &self.nodes,
+        if self.layout.arena.compute_cell_layout(
+            &self.store.nodes,
             cell_idx,
             available,
             |input, context, style, baseline, inline| {
@@ -265,21 +275,21 @@ impl Tree {
                 self.mark_paint();
             }
         }
-        let geom = &self.nodes.geom[cell_idx.slot()];
+        let geom = &self.store.nodes.geom[cell_idx.slot()];
         Ok((geom.w, geom.h))
     }
 
     pub(super) fn set_cell_origin(&mut self, cell: NodeId, x: f32, y: f32) {
-        let Ok(idx) = self.nodes.idx(cell) else {
+        let Ok(idx) = self.store.nodes.idx(cell) else {
             return;
         };
-        let geom = &mut self.nodes.geom[idx.slot()];
+        let geom = &mut self.store.nodes.geom[idx.slot()];
         if (geom.x, geom.y) != (x, y) {
             (geom.x, geom.y) = (x, y);
-            let parent = self.nodes.topo[idx.slot()]
+            let parent = self.store.nodes.topo[idx.slot()]
                 .parent
-                .map(|p| self.nodes.id_of(p));
-            self.layout_geometry_epoch = self.layout_geometry_epoch.wrapping_add(1);
+                .map(|p| self.store.nodes.id_of(p));
+            self.layout.bump_geometry_epoch();
             self.semantics_geometry_changed(Some(cell));
             if parent.is_some_and(|id| self.has_nonzero_child_z_index(id))
                 || !self.queue_list_cell_origin_patch(cell, x, y)
@@ -315,18 +325,19 @@ impl Tree {
 
     pub(super) fn conceal_list_cell_interactions(&mut self, cell: NodeId) {
         let gestures = self.conceal(cell);
-        self.style_gestures.extend(gestures);
+        self.style.push_gestures(gestures);
     }
 
     pub(super) fn has_dirty_cells(&self) -> bool {
-        self.layout_arena.has_dirty_roots()
+        self.layout.arena.has_dirty_roots()
     }
 
     pub(super) fn is_cell_dirty(&self, cell: NodeId) -> bool {
-        self.nodes
+        self.store
+            .nodes
             .opt_idx(cell)
-            .filter(|idx| self.nodes.topo[idx.slot()].is_layout_active())
-            .is_some_and(|idx| self.layout_arena.is_cell_dirty(idx))
+            .filter(|idx| self.store.nodes.topo[idx.slot()].is_layout_active())
+            .is_some_and(|idx| self.layout.arena.is_cell_dirty(idx))
     }
 
     pub(super) fn is_cell_ready(&self, cell: NodeId) -> bool {
@@ -347,26 +358,21 @@ impl Tree {
 
     fn layout_flow(&mut self) -> Result<(), Error> {
         self.flush_styles()?;
-        if !self.needs_layout && self.laid_out {
+        if !self.layout.needs_layout && self.layout.laid_out {
             return Ok(());
         }
-        let pass = self.layout_passes.saturating_add(1);
+        let pass = self.layout.metrics.layout_passes.saturating_add(1);
         let _trace = tracing::debug_span!(target: "impasto::layout", "layout_pass",
-            pass, cause = self.pending_layout_cause.name())
+            pass, cause = self.layout.metrics.pending_layout_cause.name())
         .entered();
-        let root = self.root.ok_or(Error::NoRoot)?;
+        let root = self.store.root.ok_or(Error::NoRoot)?;
         let root_idx = self
+            .store
             .nodes
             .opt_idx(root)
-            .filter(|idx| self.nodes.topo[idx.slot()].is_layout_active())
+            .filter(|idx| self.store.nodes.topo[idx.slot()].is_layout_active())
             .ok_or(Error::NoRoot)?;
-        let available = match self.viewport {
-            Some((width, height)) => Size {
-                width: AvailableSpace::Definite(width),
-                height: AvailableSpace::Definite(height),
-            },
-            None => Size::MAX_CONTENT,
-        };
+        let available = self.viewport.available_space();
         let started = Instant::now();
         let mut measured = Vec::new();
         self.open_measure();
@@ -375,17 +381,17 @@ impl Tree {
                 tracing::trace_span!(target: "impasto::layout", "check_changed_text").entered();
             self.check_changed_text()?;
         }
-        self.layout_arena.begin_layout();
+        self.layout.arena.begin_layout();
         let taffy_started = Instant::now();
         let (root_trigger, local) = {
             let _span = tracing::debug_span!(target: "impasto::layout", "taffy_compute").entered();
             let mut env = MeasureEnv {
-                topo: &self.nodes.topo,
-                contents: &self.nodes.contents,
-                shaper: &mut *self.shaper,
-                text_scale: self.text_scale,
-                text_reused: &self.text_reused,
-                text_shaped: &self.text_shaped,
+                topo: &self.store.nodes.topo,
+                contents: &self.store.nodes.contents,
+                shaper: &mut *self.layout.shaper,
+                text_scale: self.viewport.text_scale(),
+                text_reused: &self.layout.metrics.text_reused,
+                text_shaped: &self.layout.metrics.text_shaped,
                 provisional: FxHashMap::default(),
             };
             let mut measure = |inputs,
@@ -406,11 +412,12 @@ impl Tree {
                 })
             };
             let (root_trigger, local) =
-                self.layout_arena
-                    .relayout(&self.nodes, !self.laid_out, &mut measure);
+                self.layout
+                    .arena
+                    .relayout(&self.store.nodes, !self.layout.laid_out, &mut measure);
             if root_trigger.is_some() {
-                self.layout_arena.compute_layout_with_measure(
-                    &self.nodes,
+                self.layout.arena.compute_layout_with_measure(
+                    &self.store.nodes,
                     root_idx,
                     available,
                     &mut measure,
@@ -418,7 +425,9 @@ impl Tree {
             }
             (root_trigger, local)
         };
-        self.taffy_ms += taffy_started.elapsed().as_secs_f64() * 1000.0;
+        self.layout
+            .metrics
+            .add_taffy_ms(taffy_started.elapsed().as_secs_f64() * 1000.0);
         for id in measured {
             self.note_text(id);
         }
@@ -427,8 +436,7 @@ impl Tree {
             if let Some(trigger) = root_trigger {
                 self.place_boundary(root)?;
                 self.semantics_geometry_changed(None);
-                self.root_layout_trigger.get_or_insert(trigger);
-                self.root_layouts = self.root_layouts.saturating_add(1);
+                self.layout.metrics.record_root_layout(trigger);
             } else {
                 for &id in &local {
                     self.place_boundary(id)?;
@@ -436,24 +444,23 @@ impl Tree {
                 }
             }
         }
-        self.local_layouts = self
-            .local_layouts
-            .saturating_add(crate::cast::u32_from_usize(local.len()));
+        self.layout.metrics.record_local_layouts(local.len());
         if root_trigger.is_some() || !local.is_empty() {
-            self.layout_passes = self.layout_passes.saturating_add(1);
-            self.layout_entries = self.layout_entries.saturating_add(1);
+            self.layout.metrics.record_pass();
             self.canvas_geometry_changed();
             self.mark_paint();
         }
-        self.needs_layout = false;
-        self.laid_out = true;
+        self.layout.needs_layout = false;
+        self.layout.laid_out = true;
         self.refresh_size_dependent_styles()?;
-        self.pending_layout_cause = LayoutCause::None;
+        self.layout.metrics.clear_pending_cause();
         {
             let _span = tracing::trace_span!(target: "impasto::layout", "sync_metrics").entered();
             self.sync_metrics();
         }
-        self.layout_work_ms += started.elapsed().as_secs_f64() * 1000.0;
+        self.layout
+            .metrics
+            .add_layout_work_ms(started.elapsed().as_secs_f64() * 1000.0);
         if self.debug_scan_enabled() {
             self.scan_overflow();
         }
@@ -469,10 +476,10 @@ impl Tree {
         id: NodeId,
         mut style: Rc<Style>,
     ) -> Result<(), Error> {
-        let idx = self.nodes.idx(id)?;
-        let topo = self.nodes.topo[idx.slot()];
+        let idx = self.store.nodes.idx(id)?;
+        let topo = self.store.nodes.topo[idx.slot()];
         if let Some(parent_idx) = topo.parent {
-            let parent_topo = self.nodes.topo[parent_idx.slot()];
+            let parent_topo = self.store.nodes.topo[parent_idx.slot()];
             if super::store::pins_children(parent_topo.kind())
                 && !topo.layout_flags.contains(LayoutFlags::LIST_CELL)
                 && (style.grid_row != line(1) || style.grid_column != line(1))
@@ -483,17 +490,17 @@ impl Tree {
                 style = Rc::new(pinned);
             }
         }
-        let changed = !Rc::ptr_eq(&self.nodes.styles[idx.slot()], &style)
-            && self.nodes.styles[idx.slot()] != style;
+        let changed = !Rc::ptr_eq(&self.store.nodes.styles[idx.slot()], &style)
+            && self.store.nodes.styles[idx.slot()] != style;
         if changed {
             let kind = topo.kind();
-            let is_root = self.root == Some(id);
+            let is_root = self.store.root == Some(id);
             let rp = super::layout_arena::reads_parent(&style);
-            self.nodes.topo[idx.slot()].set_flag(TopoFlags::READS_PARENT_W, rp.width);
-            self.nodes.topo[idx.slot()].set_flag(TopoFlags::READS_PARENT_H, rp.height);
-            self.nodes.styles[idx.slot()] = Rc::clone(&style);
+            self.store.nodes.topo[idx.slot()].set_flag(TopoFlags::READS_PARENT_W, rp.width);
+            self.store.nodes.topo[idx.slot()].set_flag(TopoFlags::READS_PARENT_H, rp.height);
+            self.store.nodes.styles[idx.slot()] = Rc::clone(&style);
             let points = is_length(style.size.width) && is_length(style.size.height);
-            let slot_topo = &mut self.nodes.topo[idx.slot()];
+            let slot_topo = &mut self.store.nodes.topo[idx.slot()];
             slot_topo.layout_flags.set(
                 LayoutFlags::RELAYOUT_BOUNDARY,
                 slot_topo.layout_flags.contains(LayoutFlags::LIST_CELL)
@@ -502,15 +509,19 @@ impl Tree {
                     || points,
             );
             if slot_topo.is_layout_active() {
-                self.layout_arena.on_style_changed(&self.nodes, idx, &style);
+                self.layout
+                    .arena
+                    .on_style_changed(&self.store.nodes, idx, &style);
                 if is_root {
-                    self.layout_arena.dirty_root(&self.nodes, idx, "style");
+                    self.layout
+                        .arena
+                        .dirty_root(&self.store.nodes, idx, "style");
                 }
             }
         }
-        if !self.style_applying {
+        if !self.style.applying {
             let generation = id.generation;
-            if let Some(slot) = self.style_nodes.get_mut(id.index)
+            if let Some(slot) = self.style.nodes.get_mut(id.index)
                 && slot.generation == generation
             {
                 slot.preset = Rc::clone(&style);
@@ -527,20 +538,22 @@ impl Tree {
     pub(super) fn touch_measure(&mut self, id: NodeId) -> Result<(), Error> {
         self.note_layout(LayoutCause::Text);
         self.note_text(id);
-        let idx = self.nodes.idx(id)?;
-        if self.nodes.topo[idx.slot()].is_layout_active() {
-            self.layout_arena.invalidate_node(&self.nodes, idx, "text");
+        let idx = self.store.nodes.idx(id)?;
+        if self.store.nodes.topo[idx.slot()].is_layout_active() {
+            self.layout
+                .arena
+                .invalidate_node(&self.store.nodes, idx, "text");
         }
         self.mark_layout_from(id);
         Ok(())
     }
 
     pub fn layout_timing(&self) -> (f64, f64) {
-        (self.taffy_ms, self.sync_ms)
+        self.layout.metrics.timing_ms()
     }
 
     pub fn layout_work_ms(&self) -> f64 {
-        self.layout_work_ms
+        self.layout.metrics.work_ms()
     }
 
     pub(super) fn place_boundary(&mut self, id: NodeId) -> Result<(), Error> {
@@ -553,34 +566,34 @@ impl Tree {
         origin: Option<(f32, f32)>,
     ) -> Result<(), Error> {
         self.write_box_at(id, origin)?;
-        let idx = self.nodes.idx(id)?;
-        let topo = self.nodes.topo[idx.slot()];
+        let idx = self.store.nodes.idx(id)?;
+        let topo = self.store.nodes.topo[idx.slot()];
         if !topo.is_layout_active() {
             return Err(Error::UnknownNode);
         }
         if topo.kind() == Kind::Text {
-            self.layout_arena.set_child_placement_pending(idx, false);
+            self.layout.arena.set_child_placement_pending(idx, false);
             return self.place_inline_children(id);
         }
         // A moved box can keep all of its descendants' scene-local geometry.
         // Rounding, hoisted positioning and inline measurement report descendant changes.
         let dirty = LayoutFlags::LAYOUT_DIRTY | LayoutFlags::BOUNDARY_DIRTY;
-        if !topo.layout_flags.intersects(dirty) && !self.layout_arena.children_need_placement(idx) {
+        if !topo.layout_flags.intersects(dirty) && !self.layout.arena.children_need_placement(idx) {
             return Ok(());
         }
         let mut child = topo.first_child;
         while let Some(c_idx) = child {
-            let c_topo = self.nodes.topo[c_idx.slot()];
+            let c_topo = self.store.nodes.topo[c_idx.slot()];
             child = c_topo.next;
             if !c_topo.layout_flags.contains(LayoutFlags::LIST_CELL)
                 && (c_topo.layout_flags.intersects(dirty)
-                    || (c_topo.is_layout_active() && self.layout_arena.subtree_changed(c_idx)))
+                    || (c_topo.is_layout_active() && self.layout.arena.subtree_changed(c_idx)))
             {
-                let c_id = self.nodes.id_of(c_idx);
+                let c_id = self.store.nodes.id_of(c_idx);
                 self.place_boundary(c_id)?;
             }
         }
-        self.layout_arena.set_child_placement_pending(idx, false);
+        self.layout.arena.set_child_placement_pending(idx, false);
         self.clear_layout_flags(id);
         Ok(())
     }
@@ -615,7 +628,7 @@ impl Tree {
                     self.mark_semantics_chain(current);
                     if placed.is_none() {
                         let gestures = self.conceal(current);
-                        self.arena.pending.extend(gestures);
+                        self.interaction.push_pending(gestures);
                     }
                 }
                 if let Some(placement) = placed {
@@ -631,25 +644,25 @@ impl Tree {
     }
 
     pub fn layout_geometry_epoch(&self) -> u64 {
-        self.layout_geometry_epoch
+        self.layout.geometry_epoch
     }
 
     pub fn has_layout(&self) -> bool {
-        self.laid_out
+        self.layout.laid_out
     }
 
     fn write_box_at(&mut self, id: NodeId, origin: Option<(f32, f32)>) -> Result<(), Error> {
-        let idx = self.nodes.idx(id)?;
-        let topo = self.nodes.topo[idx.slot()];
+        let idx = self.store.nodes.idx(id)?;
+        let topo = self.store.nodes.topo[idx.slot()];
         if !topo.is_layout_active() {
             return Err(Error::UnknownNode);
         }
         let origin = if origin.is_none()
             && let Some(parent_idx) = topo.parent
-            && let Some(owner) = self.layout_arena.hoisted_owner(&self.nodes, idx)
+            && let Some(owner) = self.layout.arena.hoisted_owner(&self.store.nodes, idx)
         {
-            let location = self.layout_arena.layout(idx)?.location;
-            let parent = self.nodes.id_of(parent_idx);
+            let location = self.layout.arena.layout(idx)?.location;
+            let parent = self.store.nodes.id_of(parent_idx);
             let (px, py) = self.layout_point(parent)?;
             let (ox, oy) = self.layout_point(owner)?;
             Some((location.x + ox - px, location.y + oy - py))
@@ -657,7 +670,7 @@ impl Tree {
             origin
         };
         let (x, y, w, h, content_x, content_y, content_w, content_h) = {
-            let layout = self.layout_arena.layout(idx)?;
+            let layout = self.layout.arena.layout(idx)?;
             let (content_x, content_y, content_w, content_h) = super::geometry::content_box(layout);
             let (x, y) = origin.unwrap_or((layout.location.x, layout.location.y));
             (
@@ -671,7 +684,7 @@ impl Tree {
                 content_h,
             )
         };
-        let prev_geom = self.nodes.geom[idx.slot()];
+        let prev_geom = self.store.nodes.geom[idx.slot()];
         let (w, h, content_w, content_h) = if topo.layout_flags.contains(LayoutFlags::LIST_CONTENT)
         {
             (
@@ -706,8 +719,8 @@ impl Tree {
                     )
             })
             .and_then(|s| s.page_anchor);
-        let parent = topo.parent.map(|p| self.nodes.id_of(p));
-        let geom = &mut self.nodes.geom[idx.slot()];
+        let parent = topo.parent.map(|p| self.store.nodes.id_of(p));
+        let geom = &mut self.store.nodes.geom[idx.slot()];
         geom.x = x;
         geom.y = y;
         geom.w = w;
@@ -719,7 +732,7 @@ impl Tree {
         if let Some(page) = resized_page {
             self.constraints.resized_pages.insert(id, page);
         }
-        self.layout_geometry_epoch = self.layout_geometry_epoch.wrapping_add(1);
+        self.layout.bump_geometry_epoch();
         self.stage_repaint(id, super::RepaintReason::LAYOUT_GEOMETRY);
         self.dirty_picture(id);
         if (self.renders_layer_node(id) || self.is_picture_owner(id))
@@ -727,7 +740,7 @@ impl Tree {
         {
             self.dirty_picture(parent);
         }
-        self.layer_epoch = self.layer_epoch.wrapping_add(1);
+        self.scene.bump_layer_epoch();
         Ok(())
     }
 }

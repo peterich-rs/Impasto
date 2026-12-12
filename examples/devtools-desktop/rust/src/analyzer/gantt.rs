@@ -21,29 +21,31 @@ pub(crate) struct Bar {
 
 fn clamp_ui_stages(frame: &FrameRecord) -> [(&'static str, f64, u16); 29] {
     let scripted_sync = frame
+        .script
         .script_sync_layout_ms
-        .clamp(0., frame.script_ms.max(0.));
-    let script = (frame.script_ms - scripted_sync).max(0.);
+        .clamp(0., frame.timing.script_ms.max(0.));
+    let script = (frame.timing.script_ms - scripted_sync).max(0.);
     let [dispatch_jobs, timer_jobs, raf_jobs, callback_jobs] = frame
+        .script
         .job_checkpoints_ms
-        .unwrap_or([0., 0., 0., frame.microtask_ms]);
+        .unwrap_or([0., 0., 0., frame.script.microtask_ms]);
     let mut scripted = [
-        ("Motion", frame.motion_ms),
-        ("Dispatch", frame.dispatch_ms),
+        ("Motion", frame.script.motion_ms),
+        ("Dispatch", frame.script.dispatch_ms),
         ("Jobs after dispatch", dispatch_jobs),
-        ("Local I/O", frame.io_ms),
-        ("Timers", frame.timer_ms),
+        ("Local I/O", frame.script.io_ms),
+        ("Timers", frame.script.timer_ms),
         ("Jobs after timers", timer_jobs),
-        ("Animation callbacks", frame.raf_ms),
+        ("Animation callbacks", frame.script.raf_ms),
         ("Jobs and motion completion", raf_jobs),
-        ("Reactive flush", frame.flush_before_callbacks_ms),
-        ("Frame callbacks", frame.callback_ms),
+        ("Reactive flush", frame.script.flush_before_callbacks_ms),
+        ("Frame callbacks", frame.script.callback_ms),
         ("Jobs after frame callbacks", callback_jobs),
         (
             "Post-callback flush",
-            (frame.flush_ms - frame.flush_before_callbacks_ms).max(0.),
+            (frame.script.flush_ms - frame.script.flush_before_callbacks_ms).max(0.),
         ),
-        ("Detached node cleanup", frame.cleanup_ms),
+        ("Detached node cleanup", frame.script.cleanup_ms),
     ];
     let known = scripted.iter().map(|(_, ms)| ms.max(0.)).sum::<f64>();
     if known > script {
@@ -51,15 +53,16 @@ fn clamp_ui_stages(frame: &FrameRecord) -> [(&'static str, f64, u16); 29] {
             *duration *= script / known;
         }
     }
-    let layout = frame.laywork_ms.max(frame.layout_ms);
-    let post_sync = (frame.sync_layout_ms - frame.input_sync_layout_ms - scripted_sync).max(0.);
+    let layout = frame.layout.laywork_ms.max(frame.timing.layout_ms);
+    let post_sync =
+        (frame.script.sync_layout_ms - frame.script.input_sync_layout_ms - scripted_sync).max(0.);
     let mut stages = [
         (
             "Gesture",
-            (frame.gesture_ms - frame.input_sync_layout_ms).max(0.),
+            (frame.timing.gesture_ms - frame.script.input_sync_layout_ms).max(0.),
             0,
         ),
-        ("Input sync layout", frame.input_sync_layout_ms, 1),
+        ("Input sync layout", frame.script.input_sync_layout_ms, 1),
         (scripted[0].0, scripted[0].1, 0),
         (scripted[1].0, scripted[1].1, 0),
         (scripted[2].0, scripted[2].1, 0),
@@ -75,24 +78,40 @@ fn clamp_ui_stages(frame: &FrameRecord) -> [(&'static str, f64, u16); 29] {
         (scripted[12].0, scripted[12].1, 0),
         ("Script other", (script - known).max(0.), 0),
         ("Forced sync layout", scripted_sync, 1),
-        ("Style flush", frame.style_flush_ms, 1),
-        ("Layout", (layout - frame.sync_layout_work_ms).max(0.), 1),
-        ("List drivers and input follow-up", frame.driver_ms, 0),
+        ("Style flush", frame.script.style_flush_ms, 1),
+        (
+            "Layout",
+            (layout - frame.script.sync_layout_work_ms).max(0.),
+            1,
+        ),
+        (
+            "List drivers and input follow-up",
+            frame.script.driver_ms,
+            0,
+        ),
         (
             "Layout callbacks",
-            (frame.layout_cb_ms - frame.layout_cb_sync_ms).max(0.),
+            (frame.script.layout_cb_ms - frame.script.layout_cb_sync_ms).max(0.),
             0,
         ),
         ("Post-script sync layout", post_sync, 1),
-        ("Canvas record", frame.canvas_record_ms, 2),
-        ("Canvas prepare", frame.canvas_prepare_ms, 2),
-        ("Record", frame.record_ms, 2),
-        ("Semantics", frame.semantics_ms, 2),
-        ("Platform view geometry", frame.platform_views_ms, 2),
-        ("Accessibility projection", frame.accessibility_ms, 2),
-        ("Other UI / host overhead", frame.ui_ms, 3),
+        ("Canvas record", frame.layout.canvas_record_ms, 2),
+        ("Canvas prepare", frame.layout.canvas_prepare_ms, 2),
+        ("Record", frame.timing.record_ms, 2),
+        ("Semantics", frame.semantics.semantics_ms, 2),
+        (
+            "Platform view geometry",
+            frame.semantics.platform_views_ms,
+            2,
+        ),
+        (
+            "Accessibility projection",
+            frame.semantics.accessibility_ms,
+            2,
+        ),
+        ("Other UI / host overhead", frame.timing.ui_ms, 3),
     ];
-    let mut remaining = frame.ui_ms.max(0.);
+    let mut remaining = frame.timing.ui_ms.max(0.);
     for (_, duration, _) in &mut stages {
         *duration = duration.clamp(0., remaining);
         remaining = (remaining - *duration).max(0.);
@@ -123,8 +142,8 @@ pub(crate) fn matches_problem(frame: &FrameRecord, budget: f64, kind: &str) -> b
         }
         "raster" => flags.raster,
         "gpu" => flags.gpu,
-        "dropped" => frames::failed_or_skipped(frame) || frame.missed_vsync,
-        _ => flags.any() || frames::failed_or_skipped(frame) || frame.missed_vsync,
+        "dropped" => frames::failed_or_skipped(frame) || frame.timing.missed_vsync,
+        _ => flags.any() || frames::failed_or_skipped(frame) || frame.timing.missed_vsync,
     }
 }
 
@@ -216,17 +235,23 @@ pub(crate) fn bars_with_options(
         };
         let mut cursor = 0.0;
         for (name, duration, color) in ui_stages(frame) {
-            let label = if name == "Forced sync layout" && frame.sync_layout_count > 0 {
-                format!("{name} (×{} in frame)", frame.sync_layout_count)
+            let label = if name == "Forced sync layout" && frame.script.sync_layout_count > 0 {
+                format!("{name} (×{} in frame)", frame.script.sync_layout_count)
             } else {
                 name.to_owned()
             };
             cursor = stage(1, cursor, &label, duration, color);
         }
-        let mut raster = stage(0, frame.ui_ms.max(0.), "Raster queue", frame.queue_ms, 3);
+        let mut raster = stage(
+            0,
+            frame.timing.ui_ms.max(0.),
+            "Raster queue",
+            frame.timing.queue_ms,
+            3,
+        );
         let raster_start = raster;
-        let picture_prepare = frame.picture_prepare_ms.max(0.);
-        let glyph_prepare = frame.glyph_prepare_ms.clamp(0., picture_prepare);
+        let picture_prepare = frame.raster.picture_prepare_ms.max(0.);
+        let glyph_prepare = frame.raster.glyph_prepare_ms.clamp(0., picture_prepare);
         raster = stage(
             2,
             raster,
@@ -235,20 +260,20 @@ pub(crate) fn bars_with_options(
             4,
         );
         raster = stage(2, raster, "Prepare glyphs", glyph_prepare, 4);
-        let mut remaining = frame.present_ms.max(0.);
+        let mut remaining = frame.timing.present_ms.max(0.);
         for (name, duration) in [
-            ("Encode", frame.encode_ms),
-            ("Acquire surface", frame.acquire_ms),
-            ("Raster flush", frame.raster_flush_ms),
-            ("Queue submit", frame.queue_submit_ms),
-            ("Surface present", frame.surface_present_ms),
+            ("Encode", frame.raster.encode_ms),
+            ("Acquire surface", frame.raster.acquire_ms),
+            ("Raster flush", frame.raster.raster_flush_ms),
+            ("Queue submit", frame.raster.queue_submit_ms),
+            ("Surface present", frame.timing.surface_present_ms),
         ] {
             // Encode combines the work done on both sides of late acquire.
             let duration = duration.clamp(0., remaining);
             raster = stage(2, raster, name, duration, 4);
             remaining -= duration;
         }
-        if let Some(error) = frame.present_error.as_deref() {
+        if let Some(error) = frame.timing.present_error.as_deref() {
             bars.push(Bar {
                 id: "Present failed".to_owned(),
                 label: "Present failed".to_owned(),
@@ -264,14 +289,14 @@ pub(crate) fn bars_with_options(
                 },
             });
         } else {
-            let label = if remaining == frame.present_ms {
+            let label = if remaining == frame.timing.present_ms {
                 "Present"
             } else {
                 "Present overhead"
             };
             raster = stage(2, raster, label, remaining, 4);
-            if raster <= raster_start && frame.present_ms == 0.0 {
-                stage(2, raster_start, "Raster work", frame.raster_ms, 4);
+            if raster <= raster_start && frame.timing.present_ms == 0.0 {
+                stage(2, raster_start, "Raster work", frame.timing.raster_ms, 4);
             }
         }
     }
@@ -303,19 +328,25 @@ mod tests {
     #[test]
     fn raster_breakdown_does_not_add_parent_spans_to_their_stages() {
         let mut frame = FrameRecord {
-            picture_prepare_ms: 2.,
-            glyph_prepare_ms: 0.5,
-            compose_ms: 3.5,
-            encode_ms: 2.,
-            acquire_ms: 0.5,
-            raster_flush_ms: 0.5,
-            queue_submit_ms: 0.5,
-            surface_present_ms: 0.25,
-            present_ms: 5.,
+            timing: devtools_protocol::FrameTimingRecord {
+                surface_present_ms: 0.25,
+                present_ms: 5.,
+                ..Default::default()
+            },
+            raster: devtools_protocol::RasterBreakdownRecord {
+                picture_prepare_ms: 2.,
+                glyph_prepare_ms: 0.5,
+                compose_ms: 3.5,
+                encode_ms: 2.,
+                acquire_ms: 0.5,
+                raster_flush_ms: 0.5,
+                queue_submit_ms: 0.5,
+                ..Default::default()
+            },
             ..FrameRecord::default()
         };
         for error in [None, Some("acquire missed".to_owned())] {
-            frame.present_error = error;
+            frame.timing.present_error = error;
             let stages = bars(&frame, None);
             let raster: Vec<_> = stages.iter().filter(|stage| stage.lane == 2).collect();
             assert_eq!(raster.iter().map(|stage| stage.duration).sum::<f64>(), 7.);
@@ -328,7 +359,7 @@ mod tests {
             );
             assert_eq!(
                 raster.iter().any(|stage| stage.label == "Present failed"),
-                frame.present_error.is_some(),
+                frame.timing.present_error.is_some(),
             );
         }
     }
@@ -336,14 +367,23 @@ mod tests {
     #[test]
     fn legacy_script_residual_keeps_layout_and_raster_queue_in_place() {
         let frame = FrameRecord {
-            ui_ms: 18.2,
-            script_ms: 10.,
-            motion_ms: 0.4,
-            layout_ms: 4.,
-            layout_cb_ms: 1.1,
-            record_ms: 1.,
-            canvas_prepare_ms: 0.6,
-            queue_ms: 0.3,
+            timing: devtools_protocol::FrameTimingRecord {
+                ui_ms: 18.2,
+                script_ms: 10.,
+                layout_ms: 4.,
+                record_ms: 1.,
+                queue_ms: 0.3,
+                ..Default::default()
+            },
+            script: devtools_protocol::ScriptBreakdownRecord {
+                motion_ms: 0.4,
+                layout_cb_ms: 1.1,
+                ..Default::default()
+            },
+            layout: devtools_protocol::LayoutMetricsRecord {
+                canvas_prepare_ms: 0.6,
+                ..Default::default()
+            },
             ..FrameRecord::default()
         };
         let bars = bars(&frame, None);
@@ -358,16 +398,25 @@ mod tests {
     #[test]
     fn forced_work_is_charged_once_and_both_charts_share_totals() {
         let frame = FrameRecord {
-            ui_ms: 18.,
-            script_ms: 10.,
-            callback_ms: 4.,
-            script_sync_layout_ms: 6.,
-            sync_layout_ms: 6.,
-            sync_layout_work_ms: 5.,
-            sync_layout_count: 2,
-            layout_ms: 7.,
-            laywork_ms: 8.,
-            record_ms: 2.,
+            timing: devtools_protocol::FrameTimingRecord {
+                ui_ms: 18.,
+                script_ms: 10.,
+                layout_ms: 7.,
+                record_ms: 2.,
+                ..Default::default()
+            },
+            script: devtools_protocol::ScriptBreakdownRecord {
+                callback_ms: 4.,
+                script_sync_layout_ms: 6.,
+                sync_layout_ms: 6.,
+                sync_layout_work_ms: 5.,
+                sync_layout_count: 2,
+                ..Default::default()
+            },
+            layout: devtools_protocol::LayoutMetricsRecord {
+                laywork_ms: 8.,
+                ..Default::default()
+            },
             ..FrameRecord::default()
         };
         assert_eq!(ui_totals(&frame), [4., 9., 2., 3.]);
@@ -392,37 +441,55 @@ mod tests {
         let cases = [
             FrameRecord::default(),
             FrameRecord {
-                ui_ms: 0.4,
-                gesture_ms: 0.2,
-                input_sync_layout_ms: 0.1,
-                script_ms: 0.8,
-                motion_ms: 0.5,
-                dispatch_ms: 0.6,
-                flush_ms: 0.3,
-                layout_ms: 0.5,
-                record_ms: 0.4,
+                timing: devtools_protocol::FrameTimingRecord {
+                    ui_ms: 0.4,
+                    gesture_ms: 0.2,
+                    script_ms: 0.8,
+                    layout_ms: 0.5,
+                    record_ms: 0.4,
+                    ..Default::default()
+                },
+                script: devtools_protocol::ScriptBreakdownRecord {
+                    input_sync_layout_ms: 0.1,
+                    motion_ms: 0.5,
+                    dispatch_ms: 0.6,
+                    flush_ms: 0.3,
+                    ..Default::default()
+                },
                 ..FrameRecord::default()
             },
             FrameRecord {
-                ui_ms: 12.5,
-                script_ms: 4.0,
-                script_sync_layout_ms: 1.5,
-                job_checkpoints_ms: Some([0.3, 0.2, 0.4, 0.5]),
-                motion_ms: 1.2,
-                dispatch_ms: 0.9,
-                flush_before_callbacks_ms: 0.6,
-                flush_ms: 1.1,
-                sync_layout_ms: 2.7,
-                sync_layout_work_ms: 1.8,
-                laywork_ms: 3.1,
-                layout_cb_ms: 0.8,
-                layout_cb_sync_ms: 0.2,
-                canvas_record_ms: 0.4,
-                canvas_prepare_ms: 0.3,
-                record_ms: 0.7,
-                semantics_ms: 0.1,
-                platform_views_ms: 0.2,
-                accessibility_ms: 0.1,
+                timing: devtools_protocol::FrameTimingRecord {
+                    ui_ms: 12.5,
+                    script_ms: 4.0,
+                    record_ms: 0.7,
+                    ..Default::default()
+                },
+                script: devtools_protocol::ScriptBreakdownRecord {
+                    script_sync_layout_ms: 1.5,
+                    job_checkpoints_ms: Some([0.3, 0.2, 0.4, 0.5]),
+                    motion_ms: 1.2,
+                    dispatch_ms: 0.9,
+                    flush_before_callbacks_ms: 0.6,
+                    flush_ms: 1.1,
+                    sync_layout_ms: 2.7,
+                    sync_layout_work_ms: 1.8,
+                    layout_cb_ms: 0.8,
+                    layout_cb_sync_ms: 0.2,
+                    ..Default::default()
+                },
+                semantics: devtools_protocol::SemanticsRecord {
+                    semantics_ms: 0.1,
+                    platform_views_ms: 0.2,
+                    accessibility_ms: 0.1,
+                    ..Default::default()
+                },
+                layout: devtools_protocol::LayoutMetricsRecord {
+                    laywork_ms: 3.1,
+                    canvas_record_ms: 0.4,
+                    canvas_prepare_ms: 0.3,
+                    ..Default::default()
+                },
                 ..FrameRecord::default()
             },
         ];

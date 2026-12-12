@@ -18,6 +18,15 @@ use crate::error::BootError;
 use crate::input::FrameInput;
 use crate::timing::{FrameListener, FrameTiming};
 
+fn on_inspector_refresh(runtime: &mut UiHost, raster_admitted: bool) {
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    if raster_admitted {
+        refresh_inspector(runtime);
+    }
+    #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
+    let _ = (runtime, raster_admitted);
+}
+
 pub(super) fn on_frame(
     runtime: &mut UiHost,
     time: FrameTime,
@@ -26,10 +35,7 @@ pub(super) fn on_frame(
     acks: &Arc<Acks>,
 ) -> Result<bool, BootError> {
     let frame_started = Instant::now();
-    let counters = runtime
-        .telemetry
-        .as_ref()
-        .is_some_and(|hub| hub.collects_frames());
+    let counters = runtime.diagnostics.collects_frames();
     let mut schedule = frame_schedule(runtime, time, frame_started, counters, from_vsync);
     if let Some(schedule) = schedule.as_mut()
         && prefetch_generation.is_some()
@@ -43,16 +49,17 @@ pub(super) fn on_frame(
         note_admission_failure(runtime, schedule, time.interval_ms, "queue_full");
         return Ok(end_frame(runtime, false, false));
     }
-    if prefetch_generation.is_none() && runtime.try_surface {
+    if prefetch_generation.is_none() && runtime.surface.try_open {
         surface_cmds::retry(runtime, acks)?;
     }
-    if runtime.active_surface.is_none() {
+    if runtime.surface.active.is_none() {
         note_admission_failure(runtime, schedule, time.interval_ms, "no_surface");
         return Ok(abort_prepared_frame(runtime, prefetch_generation));
     }
     runtime.frame_number = next_frame_number();
     let capture_frame = schedule.and_then(|schedule| {
         runtime
+            .diagnostics
             .telemetry
             .as_ref()?
             .track_frame(schedule.ui_start_ns)
@@ -61,7 +68,7 @@ pub(super) fn on_frame(
         target: "impasto::frame",
         "frame",
         frame = runtime.frame_number,
-        surface = runtime.active_surface.map(|id| id.0),
+        surface = runtime.surface.active.map(|id| id.0),
         interaction = runtime.interaction,
         queue = "ui",
         topology = runtime.queue_placement,
@@ -75,16 +82,10 @@ pub(super) fn on_frame(
     } else {
         tracing::debug!(target: "impasto::frame", id = runtime.frame_number, "Impasto frame");
     }
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    if let Some(session) = runtime.session.as_mut() {
-        let tracks_repaints = runtime
-            .telemetry
-            .as_deref()
-            .is_some_and(crate::diagnostics::TelemetryHub::tracks_repaints);
-        session.begin_repaint_frame(tracks_repaints, runtime.frame_number);
-        if tracks_repaints && let Some(schedule) = schedule.as_mut() {
-            schedule.repainted_view_count = Some(0);
-        }
+    if let Some(session) = runtime.session.as_deref_mut() {
+        runtime
+            .diagnostics
+            .begin_repaint_frame(session, runtime.frame_number, &mut schedule);
     }
     let (paused, gesture_ms) = deliver_frame_input(runtime, time);
     let session_started = Instant::now();
@@ -116,9 +117,9 @@ pub(super) fn on_frame(
         return Ok(abort_prepared_frame(runtime, prefetch_generation));
     };
     if !prefetches.is_empty() || !prefetch_cancels.is_empty() {
-        let scale = runtime.point_scale;
+        let scale = runtime.surface.point_scale;
         let bucket = crate::images::scale_bucket(scale);
-        if let Some(service) = runtime.image_service.as_ref() {
+        if let Some(service) = runtime.images.service.as_ref() {
             for source in prefetches {
                 service.enqueue_prefetch(source, bucket, scale);
             }
@@ -132,12 +133,9 @@ pub(super) fn on_frame(
     }
     let mut submission = FrameSubmission {
         capture_frame,
-        sample_gpu: runtime
-            .telemetry
-            .as_ref()
-            .is_some_and(|hub| hub.collects_gpu()),
-        revision: runtime.revision,
-        surface: runtime.active_surface,
+        sample_gpu: runtime.diagnostics.collects_gpu(),
+        revision: runtime.surface.revision,
+        surface: runtime.surface.active,
         interaction: runtime.interaction,
         number: runtime.frame_number,
         time,
@@ -145,19 +143,19 @@ pub(super) fn on_frame(
         ui_work: frame_started.elapsed(),
         interacting,
         schedule,
-        telemetry: runtime.telemetry.clone().filter(|_| counters),
+        telemetry: runtime.diagnostics.telemetry.clone().filter(|_| counters),
         runtime_sample,
         session_ms: elapsed_ms(session_started),
         gesture_ms,
         phases: phases.unwrap_or_default(),
         layout_report,
         measure: runtime.shaper.borrow_mut().take_shape_stats(),
-        scale: runtime.point_scale,
+        scale: runtime.surface.point_scale,
         paused,
         again,
         tree: runtime.latest.clone(),
         scene_delta,
-        requirements: Arc::clone(&runtime.image_requirements),
+        requirements: Arc::clone(&runtime.images.requirements),
         image_observations: {
             let mut observations = Vec::new();
             if let Some(session) = runtime.session.as_ref() {
@@ -165,16 +163,16 @@ pub(super) fn on_frame(
             }
             observations
         },
-        platform_views: Arc::clone(&runtime.platform_views),
+        platform_views: Arc::clone(&runtime.accessibility.platform_views),
         placements_changed,
         layers_changed,
         reloads,
         census,
-        hub: runtime.hub.clone(),
+        hub: runtime.diagnostics.hub.clone(),
         compositor_epoch,
         compositor_frame: false,
-        animated_effects: runtime.animated_effects,
-        gpu_views: runtime.gpu_views,
+        animated_effects: runtime.compositor.animated_effects,
+        gpu_views: runtime.compositor.gpu_views,
     };
     drop(entered);
     if let Some(schedule) = submission.schedule.as_mut() {
@@ -183,7 +181,7 @@ pub(super) fn on_frame(
     super::idle_gc::note_frame_activity(
         runtime,
         Instant::now(),
-        again || compositor_epoch.is_some() || runtime.compositor_generation.is_some(),
+        again || compositor_epoch.is_some() || runtime.compositor.generation.is_some(),
     );
     if let Some(generation) = prefetch_generation {
         note_prefetch(&submission);
@@ -192,9 +190,9 @@ pub(super) fn on_frame(
             return Ok(false);
         }
         if !leave
-            && runtime.compositor_mode.publish_window(
+            && runtime.compositor.mode.publish_window(
                 generation,
-                runtime.compositor_epoch,
+                runtime.compositor.epoch,
                 submission,
             )
         {
@@ -209,9 +207,8 @@ pub(super) fn on_frame(
         return Ok(false);
     }
     let result = submit_frame(runtime, submission, raster_admitted);
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    if result.is_ok() && raster_admitted {
-        refresh_inspector(runtime);
+    if result.is_ok() {
+        on_inspector_refresh(runtime, raster_admitted);
     }
     result
 }
@@ -258,28 +255,28 @@ fn note_prefetch(submission: &FrameSubmission) {
 
 #[cfg(any(debug_assertions, feature = "devtools-server"))]
 fn refresh_inspector(runtime: &mut UiHost) {
-    let (Some(hub), Some(session)) = (&runtime.telemetry, &runtime.session) else {
+    let (Some(hub), Some(session)) = (&runtime.diagnostics.telemetry, &runtime.session) else {
         return;
     };
     let (layers, geometry) = session
         .inspector_revision()
         .unwrap_or((runtime.frame_number, 0));
-    let revision = (runtime.revision, layers, geometry);
+    let revision = (runtime.surface.revision, layers, geometry);
     match hub.inspector_refresh_delay(revision) {
         Some(delay) if delay.is_zero() => {
             let _span =
                 tracing::debug_span!(target: "impasto::frame", "inspector_snapshot").entered();
             hub.refresh_inspector(revision, || session.inspector_snapshot());
         }
-        Some(delay) if !runtime.inspector_refresh_pending => {
-            runtime.inspector_refresh_pending = true;
+        Some(delay) if !runtime.diagnostics.inspector_refresh_pending => {
+            runtime.diagnostics.inspector_refresh_pending = true;
             let inbox = Arc::downgrade(&runtime.inbox);
             runtime.wake.runner.post_delayed(
                 delay,
                 Box::new(move || {
                     if let Some(inbox) = inbox.upgrade() {
                         inbox.complete(Box::new(|runtime| {
-                            runtime.inspector_refresh_pending = false;
+                            runtime.diagnostics.inspector_refresh_pending = false;
                             refresh_inspector(runtime);
                             Ok(false)
                         }));
@@ -299,8 +296,8 @@ fn raster_needed(runtime: &UiHost, submission: &FrameSubmission) -> bool {
         || submission.again
         || submission.animated_effects
         || submission.gpu_views
-        || runtime.raster_dirty
-        || runtime.present_retry_at.is_some()
+        || runtime.surface.raster_dirty
+        || runtime.surface.present_retry_at.is_some()
         || runtime.frames.pending.is_some()
 }
 
@@ -314,11 +311,11 @@ fn submit_frame(
         .iter()
         .map(|observation| (observation.node, observation.generation))
         .collect();
-    let new_observation = !observations.is_subset(&runtime.image_observations);
-    runtime.image_observations = observations;
+    let new_observation = !observations.is_subset(&runtime.images.observations);
+    runtime.images.observations = observations;
     if !raster_needed(runtime, &submission) {
         if !submission.image_observations.is_empty()
-            && (std::mem::take(&mut runtime.image_status_dirty) || new_observation)
+            && (std::mem::take(&mut runtime.images.status_dirty) || new_observation)
         {
             let observations = submission.image_observations;
             let scale = submission.scale;
@@ -346,8 +343,8 @@ fn submit_frame(
         runtime.frames.keep_latest(submission);
         return Ok(end_frame(runtime, false, false));
     }
-    runtime.raster_dirty = false;
-    runtime.image_status_dirty = false;
+    runtime.surface.raster_dirty = false;
+    runtime.images.status_dirty = false;
     let submission = if runtime.frames.pending.is_some() {
         runtime.frames.keep_latest(submission);
         if let Some(pending) = runtime.frames.pending.take() {
@@ -375,7 +372,7 @@ fn submit_frame(
         RasterPort::Remote(slot) => {
             let first_tree = runtime.queue_placement == "ui-boot" && submission.tree.is_some();
             post_raster_frame(slot, &runtime.inbox, &mut runtime.frames, submission)?;
-            runtime.handoff_ready |= first_tree;
+            runtime.compositor.handoff_ready |= first_tree;
             Ok(end_frame(
                 runtime,
                 compositor_epoch.is_none()
@@ -424,7 +421,7 @@ fn note_admission_failure(
     reason: &'static str,
 ) {
     skipped_frame(reason);
-    if let (Some(hub), Some(mut schedule)) = (&runtime.telemetry, schedule)
+    if let (Some(hub), Some(mut schedule)) = (&runtime.diagnostics.telemetry, schedule)
         && hub.collects_frames()
     {
         schedule.ui_done_ns = mono_ns();
@@ -451,7 +448,7 @@ fn finish_raster_frame(
 ) -> Result<bool, BootError> {
     let waiting = split && runtime.frames.complete();
     let completion = completion?;
-    if let (Some(fps), Some(timing)) = (&runtime.fps, &completion.output.timing) {
+    if let (Some(fps), Some(timing)) = (&runtime.diagnostics.fps, &completion.output.timing) {
         super::lock(fps).on_frame(timing, &completion.submission.phases);
     }
     let activated = split
@@ -465,7 +462,7 @@ fn finish_raster_frame(
         raster_work,
         image_results,
     } = completion;
-    if split && submission.revision == runtime.revision {
+    if split && submission.revision == runtime.surface.revision {
         runtime.frames.observe(
             submission.time.interval_ms,
             (submission.ui_work + raster_work).as_secs_f64() * 1_000.0,
@@ -479,17 +476,17 @@ fn finish_raster_frame(
         schedule_gpu_poll(runtime);
     }
     if let Some(timing) = output.timing {
-        for listener in &mut runtime.listeners {
+        for listener in &mut runtime.diagnostics.listeners {
             listener.on_frame(&timing, &submission.phases);
         }
-        if runtime.inspect_dir.is_none()
-            && let Some(dir) = &runtime.inspect
+        if runtime.diagnostics.inspect_dir.is_none()
+            && let Some(dir) = &runtime.diagnostics.inspect
             && let Err(error) =
                 crate::timing::write_inspect(dir, &timing, submission.tree.as_deref())
         {
             tracing::warn!(target: "impasto::shell", %error, "inspect write failed");
         }
-        if (submission.revision == runtime.revision || output.stop)
+        if (submission.revision == runtime.surface.revision || output.stop)
             && output.shown
             && let Some(tree) = submission.tree
         {
@@ -506,7 +503,7 @@ fn finish_raster_frame(
         runtime.services.request_exit();
         return Ok(end_frame(runtime, false, true));
     }
-    if submission.revision != runtime.revision
+    if submission.revision != runtime.surface.revision
         || surface.is_some_and(|id| !runtime.inbox.admits_surface(id))
     {
         if waiting && !runtime.input.is_paused() {
@@ -514,16 +511,16 @@ fn finish_raster_frame(
         }
         return Ok(false);
     }
-    runtime.active_surface = surface.filter(|&id| runtime.inbox.admits_surface(id));
+    runtime.surface.active = surface.filter(|&id| runtime.inbox.admits_surface(id));
     let delivered_images = !image_results.is_empty() && runtime.session.is_some();
     if let Some(session) = runtime.session.as_mut() {
         for (observation, status) in image_results {
             session_call(|| session.image_status(observation, status));
         }
     }
-    runtime.present_retry_at = retry_at;
+    runtime.surface.present_retry_at = retry_at;
     if output.again || output.gpu_pending || retry_at.is_some() {
-        runtime.raster_dirty = true;
+        runtime.surface.raster_dirty = true;
     }
     if output.shown {
         if submission.interaction == runtime.interaction {
@@ -532,17 +529,16 @@ fn finish_raster_frame(
         runtime.busy.arm();
         if let Some(surface) = surface {
             let views = submission.platform_views;
-            let changed =
-                runtime
-                    .published_views
-                    .as_ref()
-                    .map_or(!views.is_empty(), |(id, prior)| {
-                        (*id == surface && !Arc::ptr_eq(prior, &views))
-                            || (*id != surface && !views.is_empty())
-                    });
+            let changed = runtime.accessibility.published_views.as_ref().map_or(
+                !views.is_empty(),
+                |(id, prior)| {
+                    (*id == surface && !Arc::ptr_eq(prior, &views))
+                        || (*id != surface && !views.is_empty())
+                },
+            );
             if changed {
                 runtime.services.platform_views(surface, &views);
-                runtime.published_views = Some((surface, views));
+                runtime.accessibility.published_views = Some((surface, views));
             }
         }
     }
@@ -560,7 +556,7 @@ fn finish_raster_frame(
             runtime.interaction.is_none() || pending.interaction == runtime.interaction
         })
         && let Some(pending) = runtime.frames.pending.take()
-        && pending.revision == runtime.revision
+        && pending.revision == runtime.surface.revision
         && let RasterPort::Remote(slot) = &runtime.graphics
     {
         post_raster_frame(slot, &runtime.inbox, &mut runtime.frames, *pending)?;
@@ -584,8 +580,10 @@ fn frame_schedule(
     counters: bool,
     from_vsync: bool,
 ) -> Option<ScheduleTiming> {
-    let inspect = runtime.inspect.is_some() || runtime.inspect_dir.is_some();
-    let has_frame_listeners = !runtime.listeners.is_empty() || runtime.fps.is_some();
+    let inspect =
+        runtime.diagnostics.inspect.is_some() || runtime.diagnostics.inspect_dir.is_some();
+    let has_frame_listeners =
+        !runtime.diagnostics.listeners.is_empty() || runtime.diagnostics.fps.is_some();
     (counters || inspect || has_frame_listeners).then(|| {
         let ui_start_ns = mono_ns_at(frame_started);
         // FrameTime::mono_ms was stamped when the callback posted to the
@@ -617,7 +615,7 @@ fn deliver_frame_input(runtime: &mut UiHost, time: FrameTime) -> (bool, f64) {
         session_call(|| session.prepare_frame_input(time));
     }
     if let Some(metrics) = frame.metrics {
-        runtime.point_scale = metrics.device_pixel_ratio;
+        runtime.surface.point_scale = metrics.device_pixel_ratio;
         if let Some(session) = runtime.session.as_mut() {
             session_call(|| session.metrics(&metrics));
         }
@@ -678,6 +676,26 @@ struct SessionFrame {
     prefetch_wait: bool,
 }
 
+fn aborted_session_frame() -> SessionFrame {
+    SessionFrame {
+        again: false,
+        leave: false,
+        reloads: Vec::new(),
+        prefetches: Vec::new(),
+        prefetch_cancels: Vec::new(),
+        cache_clears: Vec::new(),
+        census: None,
+        layers_changed: false,
+        scene_delta: None,
+        placements_changed: false,
+        phases: None,
+        runtime_sample: None,
+        layout_report: None,
+        compositor_epoch: None,
+        prefetch_wait: false,
+    }
+}
+
 fn run_session(
     runtime: &mut UiHost,
     time: FrameTime,
@@ -686,21 +704,6 @@ fn run_session(
     prefetch_generation: Option<u64>,
     schedule: &mut Option<ScheduleTiming>,
 ) -> Option<SessionFrame> {
-    let mut leave = false;
-    let mut again;
-    let mut reloads = Vec::new();
-    let mut prefetches = Vec::new();
-    let mut prefetch_cancels = Vec::new();
-    let mut cache_clears = Vec::new();
-    let mut census = None;
-    let mut layers_changed = false;
-    let mut scene_delta = None;
-    let mut placements_changed = false;
-    let mut phases = None;
-    let mut runtime_sample = None;
-    let mut layout_report = None;
-    let mut compositor_epoch = None;
-    let mut prefetch_wait = false;
     let session = runtime.session.as_mut()?;
     session.set_counters(counters);
     let framed = {
@@ -710,211 +713,263 @@ fn run_session(
             None => session.frame(time),
         }))
     };
-    match framed {
-        Ok(mut output) => {
-            #[cfg(any(debug_assertions, feature = "devtools-server"))]
-            if let Some(hub) = runtime.telemetry.as_ref() {
-                if let (Some(schedule), Some(batch)) = (schedule.as_mut(), &output.repaints) {
-                    schedule.repainted_view_count =
-                        Some(u32::try_from(batch.total_repainted_views).unwrap_or(u32::MAX));
-                }
-                hub.note_repaints(output.repaints.take(), session.take_picked_view());
-                if let Some(tree) = output.layers.as_ref().or(runtime.latest.as_ref()) {
-                    hub.note_layers(runtime.frame_number, tree);
-                }
-            }
-            #[cfg(any(debug_assertions, feature = "devtools-server"))]
-            let reads_runtime = runtime
-                .telemetry
-                .as_deref()
-                .is_some_and(crate::diagnostics::TelemetryHub::reads_runtime);
-            #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
-            let reads_runtime = false;
-            #[cfg(any(debug_assertions, feature = "devtools-server"))]
-            let reads_resources = runtime
-                .telemetry
-                .as_deref()
-                .is_some_and(crate::diagnostics::TelemetryHub::reads_resources);
-            #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
-            let reads_resources = false;
-            if (counters || reads_runtime || reads_resources)
-                && runtime
-                    .last_runtime_sample
-                    .is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(1))
-            {
-                runtime.last_runtime_sample = Some(Instant::now());
-                let recording = runtime
-                    .telemetry
-                    .as_deref()
-                    .is_some_and(crate::diagnostics::TelemetryHub::recording);
-                let needs_heap = reads_runtime || recording;
-                let memory = needs_heap.then(|| session.js_memory_detail()).flatten();
-                if counters {
-                    runtime_sample = session.runtime_counters().map(|mut sample| {
-                        sample.heap_bytes = memory
-                            .and_then(|detail| usize::try_from(detail.memory_used_size).ok())
-                            .or(sample.heap_bytes);
-                        sample
-                    });
-                }
-                #[cfg(any(debug_assertions, feature = "devtools-server"))]
-                if let Some(hub) = &runtime.telemetry {
-                    use crate::diagnostics::remote_runtime;
-                    if reads_runtime && let Some(detail) = memory {
-                        hub.note_runtime(serde_json::json!({"kind": "memory", "detail": remote_runtime::memory(detail)}));
-                    }
-                    if reads_resources && let Some(snapshot) = session.js_resources_snapshot() {
-                        hub.note_resources(serde_json::json!({"kind": "async", "detail": remote_runtime::resources(snapshot)}));
-                    }
-                }
-            }
-            #[cfg(any(debug_assertions, feature = "devtools-server"))]
-            if let Some(hub) = &runtime.telemetry {
-                hub.note_js_samples(runtime.frame_number, session.take_js_stack_samples());
-            }
-            if let Some(cursor) = session.take_cursor() {
-                runtime.services.set_cursor(cursor);
-            }
-            again = output.again;
-            leave = output.exit;
-            let faults = session.take_faults();
-            #[cfg(debug_assertions)]
-            let error_overlay = if crate::dev_channel::current().is_some()
-                && let Some(fault) = faults.last()
-            {
-                let changed = session.set_dev_error(Some(crate::dev_channel::runtime_overlay(
-                    engine::tree::DevErrorCategory::Runtime,
-                    "Script error",
-                    &fault.message,
-                    &fault.stack,
-                )));
-                if changed {
-                    tracing::error!(target: "impasto::script", "{}\n{}", fault.message, fault.stack);
-                }
-                changed
-            } else {
-                false
-            };
-            #[cfg(not(debug_assertions))]
-            let error_overlay = false;
-            let plan = fault_followup(runtime.diag_armed, &faults);
-            runtime.diag_armed = plan.diag_armed;
-            if plan.stop_again {
-                again = false;
-            }
-            again |= error_overlay;
-            if let Some(hub) = runtime.hub.as_ref() {
-                for fault in &faults {
-                    hub.error(
-                        fault.source,
-                        &fault.message,
-                        (!fault.stack.is_empty()).then_some(fault.stack.as_str()),
-                        Some(runtime.frame_number),
-                    );
-                }
-            }
-            if let Some(tree) = output.layers.take() {
-                if runtime.dump_list {
-                    tracing::debug!(
-                        target: "impasto::render",
-                        "{}",
-                        layer_tree_line(&tree)
-                    );
-                }
-                scene_delta = output.scene_delta.take().filter(|delta| {
-                    runtime
-                        .latest
-                        .as_ref()
-                        .is_some_and(|old| old.epoch == delta.base_epoch)
-                });
-                let demand_changed = runtime
-                    .latest
-                    .as_ref()
-                    .is_some_and(|old| old.hidden_image_demands != tree.hidden_image_demands);
-                if demand_changed
-                    || scene_delta.as_ref().is_none_or(|delta| {
-                        !matches!(delta.changes, engine::scene::SceneChanges::LayerValues)
-                    })
-                {
-                    let next_reqs: Arc<[(Arc<str>, bool)]> = tree.image_requirements().into();
-                    if let Some(service) = runtime.image_service.as_ref() {
-                        service.sync_active_animations(&next_reqs, runtime.point_scale);
-                    }
-                    runtime.image_requirements = next_reqs;
-                    runtime.animated_effects = tree.has_animated_effects();
-                    runtime.gpu_views = tree.has_gpu_views();
-                }
-                runtime.latest = Some(tree);
-                layers_changed = true;
-            }
-            if !paused
-                && !leave
-                && faults.is_empty()
-                && let Some(tree) = runtime.latest.as_ref()
-                && (again
-                    || runtime.animated_effects
-                    || runtime.gpu_views
-                    || prefetch_generation.is_some())
-            {
-                use engine::scene::CompositorBlockReason;
-                let has_compositor_work =
-                    !tree.tracks.is_empty() || runtime.animated_effects || runtime.gpu_views;
-                let eligible = session.compositor_eligibility(&tree.tracks).and({
-                    if !has_compositor_work || runtime.compositor_enabled {
-                        Ok(())
-                    } else if matches!(runtime.graphics, RasterPort::Local(_)) {
-                        Err(CompositorBlockReason::SharedTopology)
-                    } else {
-                        Err(CompositorBlockReason::Disabled)
-                    }
-                });
-                match eligible {
-                    Ok(()) if has_compositor_work => {
-                        compositor_epoch = Some(runtime.compositor_epoch);
-                    }
-                    Ok(()) => {}
-                    Err(reason) => {
-                        prefetch_wait =
-                            matches!(reason, CompositorBlockReason::ListWindowNotSettled { .. });
-                        if let Some(schedule) = schedule.as_mut() {
-                            schedule.compositor_block = Some(reason);
-                        }
-                        tracing::event!(name: "compositor_deferred", target: "impasto::compositor",
-                            tracing::Level::DEBUG, trace_event = true, queue = "ui",
-                            status = reason.name(), node = reason.node(),
-                            active_tracks = tree.tracks.len());
-                    }
-                }
-            }
-            prefetches = session.take_image_prefetches();
-            prefetch_cancels = session.take_image_prefetch_cancels();
-            cache_clears = session.take_image_cache_clears();
-            if plan.arm_extra {
-                arm(runtime);
-            }
-            placements_changed = apply_session_updates(runtime, &mut output);
-            reloads = std::mem::take(&mut output.reloads);
-            census = output.images.take();
-            phases = output.phases.take();
-            layout_report = output.layout_report.take();
-            if let Some(hub) = runtime.hub.as_ref()
-                && let Some(report) = layout_report.as_deref()
-            {
-                hub.set_layout_report(report);
-            }
-        }
+    let frame = match framed {
+        Ok(output) => process_session_output(
+            runtime,
+            output,
+            counters,
+            paused,
+            prefetch_generation,
+            schedule,
+        ),
         Err(_) => {
-            tracing::error!(
-                target: "impasto::script",
-                "session call panicked"
-            );
-            again = false;
+            tracing::error!(target: "impasto::script", "session call panicked");
+            aborted_session_frame()
         }
-    }
-    if leave {
+    };
+    if frame.leave {
         runtime.services.request_exit();
     }
-    Some(SessionFrame {
+    Some(frame)
+}
+
+fn apply_fault_overlay(
+    session: &mut dyn engine::session::Session,
+    faults: &[engine::session::ScriptFault],
+) -> bool {
+    #[cfg(debug_assertions)]
+    {
+        let Some(fault) = (crate::dev_channel::current().is_some())
+            .then(|| faults.last())
+            .flatten()
+        else {
+            return false;
+        };
+        let changed = session.set_dev_error(Some(crate::dev_channel::runtime_overlay(
+            engine::tree::DevErrorCategory::Runtime,
+            "Script error",
+            &fault.message,
+            &fault.stack,
+        )));
+        if changed {
+            tracing::error!(target: "impasto::script", "{}\n{}", fault.message, fault.stack);
+        }
+        changed
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = (session, faults);
+        false
+    }
+}
+
+fn sample_runtime_metrics(runtime: &mut UiHost, counters: bool) -> Option<RuntimeSample> {
+    if !runtime.diagnostics.should_sample_runtime(counters) {
+        return None;
+    }
+    runtime.diagnostics.last_runtime_sample = Some(Instant::now());
+    let reads_runtime = runtime.diagnostics.reads_runtime();
+    let reads_resources = runtime.diagnostics.reads_resources();
+    let recording = runtime
+        .diagnostics
+        .telemetry
+        .as_deref()
+        .is_some_and(crate::diagnostics::TelemetryHub::recording);
+    let session = runtime.session.as_deref()?;
+    let needs_heap = reads_runtime || recording;
+    let memory = needs_heap.then(|| session.js_memory_detail()).flatten();
+    let sample = if counters {
+        session.runtime_counters().map(|mut sample| {
+            sample.heap_bytes = memory
+                .and_then(|detail| usize::try_from(detail.memory_used_size).ok())
+                .or(sample.heap_bytes);
+            sample
+        })
+    } else {
+        None
+    };
+    runtime
+        .diagnostics
+        .note_runtime_detail(reads_runtime, reads_resources, memory, session);
+    sample
+}
+
+fn sync_layer_tree_output(
+    runtime: &mut UiHost,
+    output: &mut FrameOutput,
+) -> (bool, Option<SceneDelta>) {
+    let Some(tree) = output.layers.take() else {
+        return (false, None);
+    };
+    if runtime.diagnostics.dump_list {
+        tracing::debug!(target: "impasto::render", "{}", layer_tree_line(&tree));
+    }
+    let scene_delta = output.scene_delta.take().filter(|delta| {
+        runtime
+            .latest
+            .as_ref()
+            .is_some_and(|old| old.epoch == delta.base_epoch)
+    });
+    let demand_changed = runtime
+        .latest
+        .as_ref()
+        .is_some_and(|old| old.hidden_image_demands != tree.hidden_image_demands);
+    let values_only = scene_delta
+        .as_ref()
+        .is_some_and(|delta| matches!(delta.changes, engine::scene::SceneChanges::LayerValues));
+    if demand_changed || !values_only {
+        let next_reqs: Arc<[(Arc<str>, bool)]> = tree.image_requirements().into();
+        if let Some(service) = runtime.images.service.as_ref() {
+            service.sync_active_animations(&next_reqs, runtime.surface.point_scale);
+        }
+        runtime.images.requirements = next_reqs;
+        runtime.compositor.animated_effects = tree.has_animated_effects();
+        runtime.compositor.gpu_views = tree.has_gpu_views();
+    }
+    runtime.latest = Some(tree);
+    (true, scene_delta)
+}
+
+fn evaluate_compositor_handoff(
+    runtime: &UiHost,
+    paused: bool,
+    leave: bool,
+    faults: &[engine::session::ScriptFault],
+    again: bool,
+    prefetch_generation: Option<u64>,
+    schedule: &mut Option<ScheduleTiming>,
+) -> (Option<u64>, bool) {
+    if paused || leave || !faults.is_empty() {
+        return (None, false);
+    }
+    let Some(tree) = runtime.latest.as_ref() else {
+        return (None, false);
+    };
+    if !again
+        && !runtime.compositor.animated_effects
+        && !runtime.compositor.gpu_views
+        && prefetch_generation.is_none()
+    {
+        return (None, false);
+    }
+    let Some(session) = runtime.session.as_ref() else {
+        return (None, false);
+    };
+    use engine::scene::CompositorBlockReason;
+    let has_compositor_work = !tree.tracks.is_empty()
+        || runtime.compositor.animated_effects
+        || runtime.compositor.gpu_views;
+    let topology_ok = if !has_compositor_work || runtime.compositor.enabled {
+        Ok(())
+    } else if matches!(runtime.graphics, RasterPort::Local(_)) {
+        Err(CompositorBlockReason::SharedTopology)
+    } else {
+        Err(CompositorBlockReason::Disabled)
+    };
+    match session
+        .compositor_eligibility(&tree.tracks)
+        .and(topology_ok)
+    {
+        Ok(()) if has_compositor_work => (Some(runtime.compositor.epoch), false),
+        Ok(()) => (None, false),
+        Err(reason) => {
+            let prefetch_wait =
+                matches!(reason, CompositorBlockReason::ListWindowNotSettled { .. });
+            if let Some(schedule) = schedule.as_mut() {
+                schedule.compositor_block = Some(reason);
+            }
+            tracing::event!(name: "compositor_deferred", target: "impasto::compositor",
+                tracing::Level::DEBUG, trace_event = true, queue = "ui",
+                status = reason.name(), node = reason.node(),
+                active_tracks = tree.tracks.len());
+            (None, prefetch_wait)
+        }
+    }
+}
+
+fn process_session_output(
+    runtime: &mut UiHost,
+    mut output: FrameOutput,
+    counters: bool,
+    paused: bool,
+    prefetch_generation: Option<u64>,
+    schedule: &mut Option<ScheduleTiming>,
+) -> SessionFrame {
+    if let Some(session) = runtime.session.as_deref_mut() {
+        runtime.diagnostics.note_session_output(
+            session,
+            &mut output,
+            runtime.latest.as_ref(),
+            runtime.frame_number,
+            schedule,
+        );
+    }
+    let runtime_sample = sample_runtime_metrics(runtime, counters);
+    let mut again = output.again;
+    let leave = output.exit;
+    let (faults, error_overlay) = if let Some(session) = runtime.session.as_deref_mut() {
+        runtime
+            .diagnostics
+            .note_js_samples(session, runtime.frame_number);
+        if let Some(cursor) = session.take_cursor() {
+            runtime.services.set_cursor(cursor);
+        }
+        let faults = session.take_faults();
+        let error_overlay = apply_fault_overlay(session, &faults);
+        (faults, error_overlay)
+    } else {
+        (Vec::new(), false)
+    };
+    let plan = fault_followup(runtime.diagnostics.diag_armed, &faults);
+    runtime.diagnostics.diag_armed = plan.diag_armed;
+    if plan.stop_again {
+        again = false;
+    }
+    again |= error_overlay;
+    if let Some(hub) = runtime.diagnostics.hub.as_ref() {
+        for fault in &faults {
+            hub.error(
+                fault.source,
+                &fault.message,
+                (!fault.stack.is_empty()).then_some(fault.stack.as_str()),
+                Some(runtime.frame_number),
+            );
+        }
+    }
+    let (layers_changed, scene_delta) = sync_layer_tree_output(runtime, &mut output);
+    let (compositor_epoch, prefetch_wait) = evaluate_compositor_handoff(
+        runtime,
+        paused,
+        leave,
+        &faults,
+        again,
+        prefetch_generation,
+        schedule,
+    );
+    let (prefetches, prefetch_cancels, cache_clears) =
+        if let Some(session) = runtime.session.as_mut() {
+            (
+                session.take_image_prefetches(),
+                session.take_image_prefetch_cancels(),
+                session.take_image_cache_clears(),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+    if plan.arm_extra {
+        arm(runtime);
+    }
+    let placements_changed = apply_session_updates(runtime, &mut output);
+    let reloads = std::mem::take(&mut output.reloads);
+    let census = output.images.take();
+    let phases = output.phases.take();
+    let layout_report = output.layout_report.take();
+    if let Some(hub) = runtime.diagnostics.hub.as_ref()
+        && let Some(report) = layout_report.as_deref()
+    {
+        hub.set_layout_report(report);
+    }
+    SessionFrame {
         again,
         leave,
         reloads,
@@ -930,7 +985,7 @@ fn run_session(
         layout_report,
         compositor_epoch,
         prefetch_wait,
-    })
+    }
 }
 
 fn phase_name(phase: engine::input::Phase) -> &'static str {
@@ -981,6 +1036,7 @@ fn apply_session_updates(runtime: &mut UiHost, output: &mut FrameOutput) -> bool
         let _trace = tracing::debug_span!(target: "impasto::frame", "accessibility").entered();
         let services = &*runtime.services;
         let projection = runtime
+            .accessibility
             .semantics
             .get_or_insert_with(|| crate::semantics::Projection::new(patch.root));
         if let Some(nodes) = projection.apply(&patch, services.semantics_include_platform_views()) {
@@ -991,7 +1047,7 @@ fn apply_session_updates(runtime: &mut UiHost, output: &mut FrameOutput) -> bool
         }
     }
     if let Some(placements) = output.platform_views.take() {
-        runtime.platform_views = placements;
+        runtime.accessibility.platform_views = placements;
         return true;
     }
     false
@@ -1001,9 +1057,9 @@ fn handle_cache_clear(runtime: &mut UiHost, scope: engine::session::ImageCacheSc
     use engine::session::ImageCacheScope;
     let clear_mem = matches!(scope, ImageCacheScope::Memory | ImageCacheScope::All);
     let clear_disk = matches!(scope, ImageCacheScope::Disk | ImageCacheScope::All);
-    runtime.next_cache_clear_id = runtime.next_cache_clear_id.wrapping_add(1);
-    let id = runtime.next_cache_clear_id;
-    runtime.pending_cache_clears.insert(
+    runtime.images.next_cache_clear_id = runtime.images.next_cache_clear_id.wrapping_add(1);
+    let id = runtime.images.next_cache_clear_id;
+    runtime.images.pending_cache_clears.insert(
         id,
         super::PendingCacheClear {
             scope,
@@ -1012,8 +1068,8 @@ fn handle_cache_clear(runtime: &mut UiHost, scope: engine::session::ImageCacheSc
         },
     );
     if clear_mem {
-        if let Some(service) = runtime.image_service.as_ref() {
-            service.clear_inactive_animations(&runtime.image_requirements);
+        if let Some(service) = runtime.images.service.as_ref() {
+            service.clear_inactive_animations(&runtime.images.requirements);
         }
         runtime.update_raster(
             |graphics| {
@@ -1027,7 +1083,7 @@ fn handle_cache_clear(runtime: &mut UiHost, scope: engine::session::ImageCacheSc
         );
     }
     if clear_disk {
-        if let Some(service) = runtime.image_service.as_ref() {
+        if let Some(service) = runtime.images.service.as_ref() {
             service.clear_disk_cache(id, scope);
         } else {
             complete_cache_clear(runtime, id, false, true);
@@ -1036,7 +1092,7 @@ fn handle_cache_clear(runtime: &mut UiHost, scope: engine::session::ImageCacheSc
 }
 
 pub(super) fn complete_cache_clear(runtime: &mut UiHost, id: u64, memory: bool, disk: bool) {
-    let Some(pending) = runtime.pending_cache_clears.get_mut(&id) else {
+    let Some(pending) = runtime.images.pending_cache_clears.get_mut(&id) else {
         return;
     };
     pending.memory_done |= memory;
@@ -1044,6 +1100,7 @@ pub(super) fn complete_cache_clear(runtime: &mut UiHost, id: u64, memory: bool, 
     let scope = pending.scope;
     // The session resolves same-scope callbacks in submission order.
     while let Some((&id, pending)) = runtime
+        .images
         .pending_cache_clears
         .iter()
         .find(|(_, pending)| pending.scope == scope)
@@ -1051,7 +1108,7 @@ pub(super) fn complete_cache_clear(runtime: &mut UiHost, id: u64, memory: bool, 
         if !pending.memory_done || !pending.disk_done {
             break;
         }
-        runtime.pending_cache_clears.remove(&id);
+        runtime.images.pending_cache_clears.remove(&id);
         if let Some(session) = runtime.session.as_mut() {
             session_call(|| session.image_cache_cleared(scope));
             arm(runtime);
@@ -1075,19 +1132,19 @@ fn write_inspect(
     phases: &FramePhases,
     issues: &str,
 ) {
-    if runtime.inspect_written {
+    if runtime.diagnostics.inspect_written {
         return;
     }
-    let Some(dir) = runtime.inspect_dir.clone() else {
+    let Some(dir) = runtime.diagnostics.inspect_dir.clone() else {
         return;
     };
     match crate::diagnostics::write_frame(&dir, tree, timing, Some(phases), issues) {
         Ok(()) => {
-            runtime.inspect_written = true;
+            runtime.diagnostics.inspect_written = true;
             runtime.services.inspect_finished();
         }
         Err(error) => {
-            runtime.inspect_written = true;
+            runtime.diagnostics.inspect_written = true;
             tracing::error!(target: "impasto::shell", %error, "inspect write failed");
         }
     }
@@ -1135,9 +1192,9 @@ mod tests {
     #[test]
     fn fps_listener_alone_enables_ui_schedule_timing() {
         let mut runtime = super::super::tests::runtime_with_pending_idle_gc();
-        assert!(runtime.telemetry.is_none());
-        assert!(runtime.listeners.is_empty());
-        runtime.fps = Some(Arc::new(std::sync::Mutex::new(
+        assert!(runtime.diagnostics.telemetry.is_none());
+        assert!(runtime.diagnostics.listeners.is_empty());
+        runtime.diagnostics.fps = Some(Arc::new(std::sync::Mutex::new(
             crate::timing::FpsReporter::new(),
         )));
         let schedule =

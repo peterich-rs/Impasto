@@ -36,7 +36,7 @@ fn wake(runtime: &mut UiHost, acks: &Arc<Acks>) -> Result<bool, BootError> {
     }
     let now = runtime.wake.runner.monotonic_ms();
     if (runtime.interaction.is_some() || runtime.input.has_pointer_activity())
-        && runtime.active_surface.is_some()
+        && runtime.surface.active.is_some()
         && runtime
             .last_vsync
             .is_some_and(|last| now >= last.mono_ms && now - last.mono_ms <= last.interval_ms)

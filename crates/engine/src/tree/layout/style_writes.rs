@@ -81,8 +81,8 @@ impl Tree {
         let mut node = self.node_mut(id)?;
         node.set_layout_spec(spec);
         let idx = node.idx;
-        if self.nodes.topo[idx.slot()].is_layout_active() {
-            self.layout_arena.invalidate_spec(&self.nodes, idx);
+        if self.store.nodes.topo[idx.slot()].is_layout_active() {
+            self.layout.arena.invalidate_spec(&self.store.nodes, idx);
         }
         self.mark_layout_from(id);
         self.dirty_every_picture();
@@ -348,9 +348,9 @@ impl Tree {
             .write_paint(|paint| paint.alpha = Some(alpha));
         if self.node(id)?.image().is_some() {
             if alpha == 0 {
-                self.zero_alpha_images.insert(id);
+                self.scene.zero_alpha_images.insert(id);
             } else {
-                self.zero_alpha_images.remove(&id);
+                self.scene.zero_alpha_images.remove(&id);
             }
         }
         let next = alpha_bucket(self.node(id)?.alpha());
@@ -396,7 +396,7 @@ impl Tree {
     ///
     /// `(0, 0)` before the session receives metrics.
     pub fn viewport_size(&self) -> (f32, f32) {
-        self.viewport.unwrap_or((0.0, 0.0))
+        self.viewport.viewport_size()
     }
 
     /// Cross-axis alignment of a row or column.

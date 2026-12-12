@@ -607,8 +607,13 @@ impl ListDriver {
         let view = tree.rect(viewport).ok()?;
         let (main, cross) = self.axis.dimensions(view.w, view.h);
         let (x, y) = tree.scroll_offset(viewport).ok()?;
-        (main > 0.0 && cross > 0.0 && tree.root.is_some_and(|root| tree.contains(root, viewport)))
-            .then_some((viewport, main, cross, self.axis.dimensions(x, y).0))
+        (main > 0.0
+            && cross > 0.0
+            && tree
+                .store
+                .root
+                .is_some_and(|root| tree.contains(root, viewport)))
+        .then_some((viewport, main, cross, self.axis.dimensions(x, y).0))
     }
 
     pub(super) fn tick(&mut self, tree: &mut Tree, id: DriverId) -> ListBindBatch {

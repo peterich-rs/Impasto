@@ -592,18 +592,42 @@ impl StyleKey {
         })
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "CSS quantizes this value to the range and precision of the target property."
-    )]
     pub(super) fn parse_inner(self, value: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
         if let StyleValue::Number(n) = value {
             finite(n)?;
         }
+        if let Some(parsed) = self.parse_layout(value)? {
+            return Ok(parsed);
+        }
+        if let Some(parsed) = self.parse_visual_and_transform(value)? {
+            return Ok(parsed);
+        }
+        if let Some(parsed) = self.parse_text(value)? {
+            return Ok(parsed);
+        }
+        self.parse_effects_and_grid(value)
+    }
+
+    fn parse_em_or_points(
+        value: StyleValue<'_>,
+    ) -> Result<(Option<Points>, Option<OrderedFloat<f32>>), StyleError> {
+        match value {
+            StyleValue::Str(s) if s.ends_with("em") && !s.ends_with("rem") => {
+                let n = css::number(&s[..s.len() - 2]).ok_or(StyleError::InvalidValue)?;
+                Ok((None, Some(OrderedFloat(n))))
+            }
+            StyleValue::Str(s) => Ok((
+                Some(px(css::length(s).ok_or(StyleError::InvalidValue)?)),
+                None,
+            )),
+            v => Ok((opt_points(v)?, None)),
+        }
+    }
+
+    fn parse_layout(self, value: StyleValue<'_>) -> Result<Option<PropertyValue>, StyleError> {
         use StyleKey as K;
         let of = OrderedFloat;
-        Ok(match self {
-            // Layout
+        let parsed = match self {
             K::Display => PropertyValue::Display(match keyword(value)? {
                 None | Some("flex") => Display::Flex,
                 Some("grid") => Display::Grid,
@@ -674,7 +698,6 @@ impl StyleKey {
             K::FlexGrow | K::FlexShrink | K::ZIndex => {
                 PropertyValue::Number(of(number(value, 0.0)?))
             }
-            K::Opacity => PropertyValue::Number(of(number(value, 1.0)?.clamp(0.0, 1.0))),
             K::FlexBasis | K::Width | K::Height => PropertyValue::Dimension(dimension(value)?),
             K::JustifyContent | K::AlignContent => {
                 PropertyValue::AlignContent(align_content(value)?)
@@ -735,6 +758,18 @@ impl StyleKey {
             K::BorderStartWidth | K::BorderEndWidth => {
                 PropertyValue::OptPoints(opt_points(value)?.map(|w| w.max(Points::ZERO)))
             }
+            _ => return Ok(None),
+        };
+        Ok(Some(parsed))
+    }
+
+    fn parse_visual_and_transform(
+        self,
+        value: StyleValue<'_>,
+    ) -> Result<Option<PropertyValue>, StyleError> {
+        use StyleKey as K;
+        let parsed = match self {
+            K::Opacity => PropertyValue::Number(OrderedFloat(number(value, 1.0)?.clamp(0.0, 1.0))),
             K::BorderStartColor
             | K::BorderEndColor
             | K::BackgroundColor
@@ -760,10 +795,6 @@ impl StyleKey {
             | K::BorderTopRightRadius
             | K::BorderBottomRightRadius
             | K::BorderBottomLeftRadius => PropertyValue::OptPoints(opt_points(value)?),
-            K::FontSize => {
-                let (points, em) = font_size(value)?;
-                PropertyValue::FontSize(points, em.map(of))
-            }
             K::BorderRadius => PropertyValue::Points(px(number(value, 0.0)?)),
             K::BorderStyle | K::OutlineStyle => {
                 // `none` (and `hidden`) draws and lays out no line whatever
@@ -837,8 +868,18 @@ impl StyleKey {
                 None => TransformOrigin::CENTER,
                 Some(s) => TransformOrigin::parse(s).ok_or(StyleError::InvalidValue)?,
             }),
+            _ => return Ok(None),
+        };
+        Ok(Some(parsed))
+    }
 
-            // Text
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "CSS quantizes line count to an unsigned integer"
+    )]
+    fn parse_text(self, value: StyleValue<'_>) -> Result<Option<PropertyValue>, StyleError> {
+        use StyleKey as K;
+        let parsed = match self {
             K::Fill | K::Stroke => PropertyValue::Paint(svg_paint(value)?),
             K::StrokeWidth => PropertyValue::OptPoints(match value {
                 StyleValue::Bool(_) => return Err(StyleError::InvalidValue),
@@ -851,6 +892,10 @@ impl StyleKey {
                 StyleValue::Number(_) => return Err(StyleError::InvalidValue),
             }),
             K::StrokeDasharray => PropertyValue::Dashes(dasharray(value)?),
+            K::FontSize => {
+                let (points, em) = font_size(value)?;
+                PropertyValue::FontSize(points, em.map(OrderedFloat))
+            }
             K::FontWeight => PropertyValue::FontWeight(font_weight(value)?),
             K::LineHeight => PropertyValue::LineHeight(line_height(value)?),
             K::FontFamily => {
@@ -863,31 +908,11 @@ impl StyleKey {
                 Some(_) => return Err(StyleError::InvalidValue),
             }),
             K::LetterSpacing => {
-                let (points, em) = match value {
-                    StyleValue::Str(s) if s.ends_with("em") && !s.ends_with("rem") => {
-                        let n = css::number(&s[..s.len() - 2]).ok_or(StyleError::InvalidValue)?;
-                        (None, Some(of(n)))
-                    }
-                    StyleValue::Str(s) => (
-                        Some(px(css::length(s).ok_or(StyleError::InvalidValue)?)),
-                        None,
-                    ),
-                    v => (opt_points(v)?, None),
-                };
+                let (points, em) = Self::parse_em_or_points(value)?;
                 PropertyValue::LetterSpacing(points, em)
             }
             K::TextIndent => {
-                let (points, em) = match value {
-                    StyleValue::Str(s) if s.ends_with("em") && !s.ends_with("rem") => {
-                        let n = css::number(&s[..s.len() - 2]).ok_or(StyleError::InvalidValue)?;
-                        (None, Some(of(n)))
-                    }
-                    StyleValue::Str(s) => (
-                        Some(px(css::length(s).ok_or(StyleError::InvalidValue)?)),
-                        None,
-                    ),
-                    v => (opt_points(v)?, None),
-                };
+                let (points, em) = Self::parse_em_or_points(value)?;
                 PropertyValue::TextIndent(points, em)
             }
             K::TextDecorationLine => PropertyValue::TextDecoration(match keyword(value)? {
@@ -997,8 +1022,36 @@ impl StyleKey {
                 };
                 PropertyValue::TextAlign(align, physical)
             }
+            K::TextDecorationStyle => PropertyValue::DecorationStyle(match keyword(value)? {
+                None => None,
+                Some("solid") => Some(DecorationStyle::Solid),
+                Some("double") => Some(DecorationStyle::Double),
+                Some("dotted") => Some(DecorationStyle::Dotted),
+                Some("dashed") => Some(DecorationStyle::Dashed),
+                Some("wavy") => Some(DecorationStyle::Wavy),
+                Some(_) => return Err(StyleError::InvalidValue),
+            }),
+            K::TextDecorationThickness => PropertyValue::OptPoints(match value {
+                StyleValue::Null | StyleValue::Str("auto") | StyleValue::Str("from-font") => None,
+                v => Some(px(length_value(v, 1.0)?.max(0.0))),
+            }),
+            K::TextUnderlineOffset => PropertyValue::OptPoints(match value {
+                StyleValue::Null | StyleValue::Str("auto") => None,
+                v => Some(px(length_value(v, 0.0)?)),
+            }),
+            _ => return Ok(None),
+        };
+        Ok(Some(parsed))
+    }
 
-            // Effects
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "CSS quantizes animation iteration counts to the target integer range"
+    )]
+    fn parse_effects_and_grid(self, value: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
+        use StyleKey as K;
+        let of = OrderedFloat;
+        Ok(match self {
             K::BoxShadow => PropertyValue::Shadows(match keyword(value)? {
                 None => Rc::from([]),
                 Some(s) => css::shadow_layers(s)
@@ -1071,25 +1124,6 @@ impl StyleKey {
             K::AnimationFrameRate => {
                 PropertyValue::OptNumber(frame_rate(opt_number(value)?).map(of))
             }
-            K::TextDecorationStyle => PropertyValue::DecorationStyle(match keyword(value)? {
-                None => None,
-                Some("solid") => Some(DecorationStyle::Solid),
-                Some("double") => Some(DecorationStyle::Double),
-                Some("dotted") => Some(DecorationStyle::Dotted),
-                Some("dashed") => Some(DecorationStyle::Dashed),
-                Some("wavy") => Some(DecorationStyle::Wavy),
-                Some(_) => return Err(StyleError::InvalidValue),
-            }),
-            K::TextDecorationThickness => PropertyValue::OptPoints(match value {
-                StyleValue::Null | StyleValue::Str("auto") | StyleValue::Str("from-font") => None,
-                v => Some(px(length_value(v, 1.0)?.max(0.0))),
-            }),
-            K::TextUnderlineOffset => PropertyValue::OptPoints(match value {
-                StyleValue::Null | StyleValue::Str("auto") => None,
-                v => Some(px(length_value(v, 0.0)?)),
-            }),
-
-            // Grid
             K::GridTemplateColumns | K::GridTemplateRows => {
                 PropertyValue::grid_template(grid_template(value)?)
             }
@@ -1104,6 +1138,7 @@ impl StyleKey {
             K::GridColumnStart | K::GridColumnEnd | K::GridRowStart | K::GridRowEnd => {
                 PropertyValue::GridPlacement(grid_placement(value)?)
             }
+            _ => unreachable!("handled by specialized parser helpers"),
         })
     }
 }

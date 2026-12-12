@@ -1095,7 +1095,10 @@ mod tests {
         let frame = |revision| devtools_protocol::FrameRecord {
             id: 7,
             revision,
-            e2e_ms: 10.,
+            timing: devtools_protocol::FrameTimingRecord {
+                e2e_ms: 10.,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let (resume, unblock) = mpsc::channel();

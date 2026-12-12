@@ -251,7 +251,7 @@ impl Tree {
     }
 
     pub(super) fn refresh_inline_layout(&mut self, id: NodeId) -> Result<(), Error> {
-        let node = self.nodes.node(id)?;
+        let node = self.store.nodes.node(id)?;
         let Some(paragraph) = node.has_layout().then_some(node.idx) else {
             return Ok(());
         };
@@ -260,7 +260,7 @@ impl Tree {
             .inline_anchors
             .iter()
             .filter_map(|anchor| {
-                let child = self.nodes.get(anchor.node)?;
+                let child = self.store.nodes.get(anchor.node)?;
                 let byte_index = utf16_byte(&text.utf8, anchor.utf16_index)?;
                 if child.parent() != Some(id)
                     || !text.utf8.get(byte_index..)?.starts_with('\u{fffc}')
@@ -280,8 +280,9 @@ impl Tree {
                 ))
             })
             .collect();
-        self.layout_arena
-            .set_inline(&self.nodes, paragraph, children);
+        self.layout
+            .arena
+            .set_inline(&self.store.nodes, paragraph, children);
         Ok(())
     }
 
@@ -502,15 +503,18 @@ impl Tree {
     /// Reflows existing text after a change to font selection or scale.
     pub fn mark_text_dirty(&mut self) {
         let ids: Vec<NodeId> = self
+            .store
             .nodes
             .topo
             .iter()
             .enumerate()
             .filter_map(|(index, topo)| {
-                (topo.is_live() && self.nodes.contents[index].text().is_some()).then_some(NodeId {
-                    index: crate::cast::u32_from_usize(index),
-                    generation: topo.generation,
-                })
+                (topo.is_live() && self.store.nodes.contents[index].text().is_some()).then_some(
+                    NodeId {
+                        index: crate::cast::u32_from_usize(index),
+                        generation: topo.generation,
+                    },
+                )
             })
             .collect();
         for id in ids {
@@ -525,16 +529,15 @@ impl Tree {
         if scale <= 0.0 {
             return Err(Error::BadNumber);
         }
-        if (self.text_scale - scale).abs() <= f32::EPSILON {
+        if !self.viewport.set_text_scale(scale) {
             return Ok(());
         }
-        self.text_scale = scale;
         self.mark_text_dirty();
         Ok(())
     }
 
     pub fn text_scale(&self) -> f32 {
-        self.text_scale
+        self.viewport.text_scale()
     }
 
     /// Device pixels per scene point. Scroll offsets snap to whole device
@@ -545,20 +548,19 @@ impl Tree {
         if scale <= 0.0 {
             return Err(Error::BadNumber);
         }
-        if self.pixel_scale != scale {
-            self.pixel_scale = scale;
+        if self.viewport.set_pixel_scale(scale) {
             self.canvas_geometry_changed();
         }
         Ok(())
     }
 
     pub fn pixel_scale(&self) -> f32 {
-        self.pixel_scale
+        self.viewport.pixel_scale()
     }
 
     /// `value` in scene points rounded to the nearest device pixel.
     pub(crate) fn settle_pixels(&self, value: f32) -> f32 {
-        (value * self.pixel_scale).round() / self.pixel_scale
+        self.viewport.snap_to_pixel(value)
     }
 
     /// UTF-16 cap for later edits. `None` clears it. An over-limit edit is rejected.
@@ -697,7 +699,7 @@ impl Tree {
             return Ok(Vec::new());
         }
         let key = self.text_key(id)?;
-        Ok(self.shaper.selection_rects(&key, start, end))
+        Ok(self.layout.shaper.selection_rects(&key, start, end))
     }
 
     pub(super) fn editor_lines(&mut self, id: NodeId) -> Vec<crate::text::TextLine> {
@@ -714,14 +716,14 @@ impl Tree {
         let Ok(key) = self.text_key(id) else {
             return Vec::new();
         };
-        self.shaper.metrics(&key).lines.to_vec()
+        self.layout.shaper.metrics(&key).lines.to_vec()
     }
 
     pub(super) fn word_at(&mut self, id: NodeId, text: &str, unit: u32) -> (u32, u32) {
         if let Ok(key) = self.text_key(id)
             && key.text.as_ref() == text
         {
-            return self.shaper.word_range(&key, unit);
+            return self.layout.shaper.word_range(&key, unit);
         }
         crate::text::shaper::whitespace_word(text, unit)
     }
@@ -733,7 +735,7 @@ impl Tree {
         affinity: crate::text::Affinity,
     ) -> Result<crate::text::Caret, Error> {
         let key = self.text_key(id)?;
-        Ok(self.shaper.caret_at_unit(&key, unit, affinity))
+        Ok(self.layout.shaper.caret_at_unit(&key, unit, affinity))
     }
 
     pub(super) fn caret_at_local(
@@ -743,7 +745,7 @@ impl Tree {
         y: f32,
     ) -> Result<crate::text::Caret, Error> {
         let key = self.text_key(id)?;
-        Ok(self.shaper.caret_at_point(&key, x, y))
+        Ok(self.layout.shaper.caret_at_point(&key, x, y))
     }
 
     pub fn text_clipboard(&self, id: NodeId) -> Result<Option<String>, Error> {
@@ -792,6 +794,7 @@ impl Tree {
         let (abs_x, abs_y) = self.text_origin(id)?;
         let key = self.text_key(id)?;
         Ok(self
+            .layout
             .shaper
             .caret_at_point(&key, local_x - abs_x, local_y - abs_y))
     }
@@ -852,7 +855,7 @@ impl Tree {
     /// UTF-16 word range around `unit` in a text node.
     pub fn word_range(&mut self, id: NodeId, unit: u32) -> Result<(u32, u32), Error> {
         let key = self.text_key(id)?;
-        Ok(self.shaper.word_range(&key, unit))
+        Ok(self.layout.shaper.word_range(&key, unit))
     }
 
     /// Content box, hidden ancestors, and inherited layout direction.
@@ -890,7 +893,7 @@ impl Tree {
         direction_rtl: bool,
     ) -> Result<crate::canvas::TextMetrics, crate::canvas::CanvasError> {
         self.open_measure();
-        crate::canvas::measure_font(text, font, direction_rtl, &mut *self.shaper)
+        crate::canvas::measure_font(text, font, direction_rtl, &mut *self.layout.shaper)
     }
 
     /// Prepare one recording with this tree's shaper. Opens the measure window
@@ -901,7 +904,7 @@ impl Tree {
         deadline: &crate::canvas::Deadline,
     ) -> Result<crate::scene::CanvasList, crate::canvas::CanvasError> {
         self.open_measure();
-        crate::canvas::prepare(recording, &mut *self.shaper, deadline)
+        crate::canvas::prepare(recording, &mut *self.layout.shaper, deadline)
     }
 
     pub fn prepare_reusable_canvas(
@@ -910,7 +913,7 @@ impl Tree {
         deadline: &crate::canvas::Deadline,
     ) -> Result<crate::scene::CanvasList, crate::canvas::CanvasError> {
         self.open_measure();
-        recorder.prepare(&mut *self.shaper, deadline)
+        recorder.prepare(&mut *self.layout.shaper, deadline)
     }
 
     /// Same shaper `layout` used for this tree.
@@ -926,10 +929,10 @@ impl Tree {
             Arc::from(utf8),
             Arc::new(style.clone()),
             &[],
-            font_size * self.text_scale,
+            font_size * self.viewport.text_scale(),
             max_width,
         );
-        self.shaper.metrics(&key).size
+        self.layout.shaper.metrics(&key).size
     }
 
     pub(super) fn text_key(&self, id: NodeId) -> Result<crate::text::MetricsKey, Error> {
@@ -939,11 +942,11 @@ impl Tree {
             Arc::clone(text.display_text()),
             Arc::clone(&text.style),
             text.spans.as_ref(),
-            text.font_size * self.text_scale,
+            text.font_size * self.viewport.text_scale(),
             text.max_width.get(),
         );
         if !text.inline_anchors.is_empty() && node.has_layout() {
-            key.inline_boxes = self.layout_arena.inline_metrics(node.idx);
+            key.inline_boxes = self.layout.arena.inline_metrics(node.idx);
         }
         Ok(key)
     }
@@ -951,7 +954,7 @@ impl Tree {
     /// Registers a face for later measurement and drawing. The window's font
     /// library is shared, so the raster needs no second copy.
     pub fn register_font(&mut self, family: &str, bytes: &[u8]) -> bool {
-        let registered = self.shaper.register_font(family, bytes);
+        let registered = self.layout.shaper.register_font(family, bytes);
         if registered {
             self.mark_text_dirty();
         }
@@ -959,7 +962,7 @@ impl Tree {
     }
 
     pub fn register_shared_font(&mut self, family: &str, bytes: Arc<[u8]>) -> bool {
-        let registered = self.shaper.register_shared_font(family, bytes);
+        let registered = self.layout.shaper.register_shared_font(family, bytes);
         if registered {
             self.mark_text_dirty();
         }
@@ -968,13 +971,13 @@ impl Tree {
 
     #[cfg(debug_assertions)]
     pub fn unregister_dev_font(&mut self, family: &str) {
-        self.shaper.unregister_dev_font(family);
+        self.layout.shaper.unregister_dev_font(family);
         self.mark_text_dirty();
     }
 
     pub(super) fn sync_metrics(&mut self) {
         let started = std::time::Instant::now();
-        let ids = std::mem::take(&mut self.pending_text);
+        let ids = std::mem::take(&mut self.layout.pending_text);
         for id in ids {
             let flagged = self.node_mut(id).ok().is_some_and(|mut node| {
                 let flagged = node
@@ -987,12 +990,12 @@ impl Tree {
             if !flagged {
                 continue;
             }
-            self.sync_visited = self.sync_visited.saturating_add(1);
-            if self.sync_metrics_one(id) {
-                self.sync_synced = self.sync_synced.saturating_add(1);
-            }
+            let synced = self.sync_metrics_one(id);
+            self.layout.metrics.record_sync_visit(synced);
         }
-        self.sync_ms += started.elapsed().as_secs_f64() * 1000.0;
+        self.layout
+            .metrics
+            .add_sync_ms(started.elapsed().as_secs_f64() * 1000.0);
     }
 
     pub(super) fn sync_metrics_one(&mut self, id: NodeId) -> bool {
@@ -1009,13 +1012,13 @@ impl Tree {
             .and_then(|node| node.text())
             .is_some_and(|text| text.cached.as_ref().is_some_and(|cached| *cached == key));
         if same {
-            self.shaper.touch(&key);
+            self.layout.shaper.touch(&key);
             return false;
         }
         // Shape at the node's final constraint so the frozen glyphs match the
         // lines Taffy committed to. A wider intrinsic or provisional probe
         // may have reused its size, but it did not shape at this width.
-        let metrics = self.shaper.metrics(&key);
+        let metrics = self.layout.shaper.metrics(&key);
         let Ok(mut node) = self.node_mut(id) else {
             return false;
         };
@@ -1050,7 +1053,7 @@ impl Tree {
             return;
         }
         node.layout_flags_mut().insert(LayoutFlags::TEXT_DIRTY);
-        self.pending_text.push(id);
+        self.layout.pending_text.push(id);
     }
 
     pub(super) fn note_text_tree(&mut self, id: NodeId) {
@@ -1070,14 +1073,11 @@ impl Tree {
 
     /// Zeros the sync counters for this frame. `layout` and `record` then add to them.
     pub fn prepare_sync_stats(&mut self) {
-        self.sync_visited = 0;
-        self.sync_synced = 0;
-        self.sync_ms = 0.0;
-        self.taffy_ms = 0.0;
+        self.layout.metrics.reset_sync_stats();
     }
 
     pub fn sync_stats(&self) -> (u32, u32) {
-        (self.sync_visited, self.sync_synced)
+        self.layout.metrics.sync_counts()
     }
 }
 
@@ -1120,6 +1120,7 @@ impl Tree {
                 text
             } else {
                 let (align, alt) = self
+                    .store
                     .inline_objects
                     .get(&id)
                     .map_or((InlineAlign::Baseline, ""), |(align, alt)| {

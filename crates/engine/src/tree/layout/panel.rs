@@ -47,19 +47,19 @@ impl Tree {
     }
 
     pub(in crate::tree) fn open_measure(&mut self) {
-        if self.measure_open {
+        if self.layout.measure_open {
             return;
         }
-        self.shaper.begin_frame();
-        self.measure_open = true;
+        self.layout.shaper.begin_frame();
+        self.layout.measure_open = true;
     }
 
     pub(in crate::tree) fn finish_measure(&mut self) {
-        if !self.measure_open {
+        if !self.layout.measure_open {
             return;
         }
-        self.shaper.end_frame();
-        self.measure_open = false;
+        self.layout.shaper.end_frame();
+        self.layout.measure_open = false;
     }
 
     fn measure_subtree(
@@ -71,19 +71,20 @@ impl Tree {
     ) -> Result<Size<f32>, Error> {
         let _trace = tracing::trace_span!(target: "impasto::layout", "measure_subtree").entered();
         let saved = self
-            .layout_arena
-            .begin_panel(&mut self.nodes, idx, definite, available);
+            .layout
+            .arena
+            .begin_panel(&mut self.store.nodes, idx, definite, available);
         let mut env = MeasureEnv {
-            topo: &self.nodes.topo,
-            contents: &self.nodes.contents,
-            shaper: &mut *self.shaper,
-            text_scale: self.text_scale,
-            text_reused: &self.text_reused,
-            text_shaped: &self.text_shaped,
+            topo: &self.store.nodes.topo,
+            contents: &self.store.nodes.contents,
+            shaper: &mut *self.layout.shaper,
+            text_scale: self.viewport.text_scale(),
+            text_reused: &self.layout.metrics.text_reused,
+            text_shaped: &self.layout.metrics.text_shaped,
             provisional: FxHashMap::default(),
         };
-        self.layout_arena.compute_layout_with_measure(
-            &self.nodes,
+        self.layout.arena.compute_layout_with_measure(
+            &self.store.nodes,
             idx,
             available,
             |inputs, context, style, needs_baseline, inline| {
@@ -100,8 +101,10 @@ impl Tree {
                 })
             },
         );
-        self.layout_arena.end_panel(&mut self.nodes, idx, saved);
-        Ok(self.layout_arena.layout(idx)?.size)
+        self.layout
+            .arena
+            .end_panel(&mut self.store.nodes, idx, saved);
+        Ok(self.layout.arena.layout(idx)?.size)
     }
 
     /// Lay out `id`'s subtree under `space` and return the content size.
@@ -112,9 +115,10 @@ impl Tree {
     /// and `Definite` lays out with the given width.
     pub fn measure_panel(&mut self, id: NodeId, space: SubtreeSpace) -> Result<(f32, f32), Error> {
         let idx = self
+            .store
             .nodes
             .opt_idx(id)
-            .filter(|idx| self.nodes.topo[idx.slot()].is_layout_active())
+            .filter(|idx| self.store.nodes.topo[idx.slot()].is_layout_active())
             .ok_or(Error::NoRoot)?;
         let definite = match space {
             SubtreeSpace::Definite { width, height } => Size {
@@ -150,7 +154,9 @@ impl Tree {
         }
         self.place_boundary(id)?;
         self.canvas_geometry_changed();
-        self.layout_work_ms += started.elapsed().as_secs_f64() * 1000.0;
+        self.layout
+            .metrics
+            .add_layout_work_ms(started.elapsed().as_secs_f64() * 1000.0);
         Ok((size.width, size.height))
     }
 
@@ -175,13 +181,9 @@ impl Tree {
         anchor: NodeId,
         align: super::super::PanelAlign,
     ) -> Result<(), Error> {
-        let (safe_l, safe_t, safe_r, safe_b) = self.safe;
-        let (win_w, win_h) = if self.window.0 > 0.0 && self.window.1 > 0.0 {
-            self.window
-        } else {
-            let (vw, vh) = self.viewport.unwrap_or((0.0, 0.0));
-            (self.origin.0 + vw, self.origin.1 + vh)
-        };
+        let safe = self.viewport.safe_area();
+        let (safe_l, safe_t, safe_r, safe_b) = (safe.left, safe.top, safe.right, safe.bottom);
+        let (win_w, win_h) = self.viewport.panel_window_size();
         let cap = (win_w - safe_l - safe_r).max(1.0);
         let (_, ph) = self.measure_panel(panel, SubtreeSpace::CappedMax(cap))?;
         let pw = self.node(panel)?.w();
@@ -221,6 +223,7 @@ impl Tree {
             y += node.y();
             current = node.parent();
         }
-        Ok((x + self.origin.0, y + self.origin.1))
+        let origin = self.viewport.origin();
+        Ok((x + origin.0, y + origin.1))
     }
 }

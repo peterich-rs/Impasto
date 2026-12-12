@@ -109,7 +109,7 @@ impl Tree {
         match event.phase {
             Phase::Down => {
                 let target = self.rotate_target(event.x, event.y);
-                self.arena.touches.insert(
+                self.interaction.pointers.touches.insert(
                     event.pointer,
                     TouchPoint {
                         x: event.x,
@@ -120,17 +120,28 @@ impl Tree {
                 let Some(target) = target else {
                     return;
                 };
-                if self.arena.active_rotations.contains_key(&target) {
+                if self
+                    .interaction
+                    .pointers
+                    .active_rotations
+                    .contains_key(&target)
+                {
                     return;
                 }
-                let partner = self.arena.touches.iter().find_map(|(&pid, point)| {
-                    (pid != event.pointer && point.target == Some(target)).then_some((pid, *point))
-                });
+                let partner = self
+                    .interaction
+                    .pointers
+                    .touches
+                    .iter()
+                    .find_map(|(&pid, point)| {
+                        (pid != event.pointer && point.target == Some(target))
+                            .then_some((pid, *point))
+                    });
                 if let Some((pid_a, pa)) = partner {
                     let angle0 = (event.y - pa.y).atan2(event.x - pa.x);
                     let cx = (pa.x + event.x) * 0.5;
                     let cy = (pa.y + event.y) * 0.5;
-                    self.arena.active_rotations.insert(
+                    self.interaction.pointers.active_rotations.insert(
                         target,
                         RotateSession {
                             pointer_a: pid_a,
@@ -153,12 +164,13 @@ impl Tree {
                 }
             }
             Phase::Move => {
-                if let Some(point) = self.arena.touches.get_mut(&event.pointer) {
+                if let Some(point) = self.interaction.pointers.touches.get_mut(&event.pointer) {
                     point.x = event.x;
                     point.y = event.y;
                 }
                 let matching: Vec<(NodeId, PointerId, PointerId)> = self
-                    .arena
+                    .interaction
+                    .pointers
                     .active_rotations
                     .iter()
                     .filter(|(_, s)| s.pointer_a == event.pointer || s.pointer_b == event.pointer)
@@ -166,15 +178,17 @@ impl Tree {
                     .collect();
                 for (target, pa_id, pb_id) in matching {
                     let (Some(pa), Some(pb)) = (
-                        self.arena.touches.get(&pa_id).copied(),
-                        self.arena.touches.get(&pb_id).copied(),
+                        self.interaction.pointers.touches.get(&pa_id).copied(),
+                        self.interaction.pointers.touches.get(&pb_id).copied(),
                     ) else {
                         continue;
                     };
                     let new_angle = (pb.y - pa.y).atan2(pb.x - pa.x);
                     let cx = (pa.x + pb.x) * 0.5;
                     let cy = (pa.y + pb.y) * 0.5;
-                    if let Some(session) = self.arena.active_rotations.get_mut(&target) {
+                    if let Some(session) =
+                        self.interaction.pointers.active_rotations.get_mut(&target)
+                    {
                         let mut delta = new_angle - session.last_angle;
                         while delta > std::f32::consts::PI {
                             delta -= std::f32::consts::TAU;
@@ -199,16 +213,19 @@ impl Tree {
                 }
             }
             Phase::Up | Phase::Cancel => {
-                self.arena.touches.remove(&event.pointer);
+                self.interaction.pointers.touches.remove(&event.pointer);
                 let ended: Vec<NodeId> = self
-                    .arena
+                    .interaction
+                    .pointers
                     .active_rotations
                     .iter()
                     .filter(|(_, s)| s.pointer_a == event.pointer || s.pointer_b == event.pointer)
                     .map(|(&id, _)| id)
                     .collect();
                 for target in ended {
-                    if let Some(session) = self.arena.active_rotations.remove(&target) {
+                    if let Some(session) =
+                        self.interaction.pointers.active_rotations.remove(&target)
+                    {
                         gestures.push(Gesture::Rotate {
                             id: target,
                             angle: session.cumulative,
@@ -235,14 +252,20 @@ impl Tree {
             ScrollPhase::Changed => self.drag_wheel(event),
             ScrollPhase::Ended => self.release_wheel(event),
             ScrollPhase::Cancelled => {
-                if matches!(self.arena.wheel_scroll, WheelScroll::Dragging(_)) {
+                if matches!(
+                    self.interaction.pointers.wheel_scroll,
+                    WheelScroll::Dragging(_)
+                ) {
                     self.finish_wheel_scroll();
                 }
                 None
             }
             ScrollPhase::MomentumBegan | ScrollPhase::MomentumChanged => self.coast_wheel(event),
             ScrollPhase::MomentumEnded => {
-                if matches!(self.arena.wheel_scroll, WheelScroll::Momentum { .. }) {
+                if matches!(
+                    self.interaction.pointers.wheel_scroll,
+                    WheelScroll::Momentum { .. }
+                ) {
                     self.finish_wheel_scroll();
                 }
                 None
@@ -256,12 +279,12 @@ impl Tree {
     }
 
     fn drag_wheel(&mut self, event: PointerEvent) -> Option<Gesture> {
-        let id = match self.arena.wheel_scroll {
+        let id = match self.interaction.pointers.wheel_scroll {
             WheelScroll::Idle => {
                 let hit = self.hit_root(event.x, event.y)?;
                 let id = self.scroll_for(hit, -event.dx, -event.dy, None, true)?;
-                self.arena.wheel_scroll = WheelScroll::Dragging(id);
-                self.arena.wheel_velocity = WheelVelocity::default();
+                self.interaction.pointers.wheel_scroll = WheelScroll::Dragging(id);
+                self.interaction.pointers.wheel_velocity = WheelVelocity::default();
                 self.cancel_chained_scroll_motion(id);
                 self.note_scroll_phase(id, MotionPhase::Dragging, 0.0, 0.0);
                 id
@@ -270,7 +293,10 @@ impl Tree {
             WheelScroll::Momentum { .. } => return None,
         };
         let (dx, dy) = self.axis_of(id).filter(event.dx, event.dy);
-        self.arena.wheel_velocity.push(dx, dy, event.time_ms);
+        self.interaction
+            .pointers
+            .wheel_velocity
+            .push(dx, dy, event.time_ms);
         if dx == 0.0 && dy == 0.0 {
             return None;
         }
@@ -283,17 +309,22 @@ impl Tree {
     }
 
     fn release_wheel(&mut self, event: PointerEvent) -> Option<Gesture> {
-        let WheelScroll::Dragging(id) = self.arena.wheel_scroll else {
+        let WheelScroll::Dragging(id) = self.interaction.pointers.wheel_scroll else {
             return None;
         };
         // Some devices deliver the last contact delta with the release.
         let wheel = self.drag_wheel(event);
-        self.arena.wheel_scroll = WheelScroll::Idle;
+        self.interaction.pointers.wheel_scroll = WheelScroll::Idle;
         if self.overscroll_target(id).is_some() {
-            let (vx, vy) = self.arena.wheel_velocity.samples.velocity_at(event.time_ms);
+            let (vx, vy) = self
+                .interaction
+                .pointers
+                .wheel_velocity
+                .samples
+                .velocity_at(event.time_ms);
             self.arm_chained_wheel_return(id, vx, vy);
         } else {
-            self.arena.wheel_scroll = WheelScroll::Momentum {
+            self.interaction.pointers.wheel_scroll = WheelScroll::Momentum {
                 id,
                 sample_ms: event.time_ms,
             };
@@ -303,7 +334,7 @@ impl Tree {
     }
 
     fn coast_wheel(&mut self, event: PointerEvent) -> Option<Gesture> {
-        let WheelScroll::Momentum { id, sample_ms } = self.arena.wheel_scroll else {
+        let WheelScroll::Momentum { id, sample_ms } = self.interaction.pointers.wheel_scroll else {
             return None;
         };
         if self
@@ -319,12 +350,12 @@ impl Tree {
             let dt = crate::cast::f32_from_f64((event.time_ms - sample_ms).max(1.0));
             let (vx, vy) = (dx / dt, dy / dt);
             let _ = self.apply_chained_delta(id, dx, dy);
-            self.arena.wheel_scroll = WheelScroll::Momentum {
+            self.interaction.pointers.wheel_scroll = WheelScroll::Momentum {
                 id,
                 sample_ms: event.time_ms,
             };
             if self.overscroll_target(id).is_some() {
-                self.arena.wheel_scroll = WheelScroll::Idle;
+                self.interaction.pointers.wheel_scroll = WheelScroll::Idle;
                 self.arm_chained_wheel_return(id, vx, vy);
             } else {
                 self.note_scroll_phase(id, MotionPhase::Coasting, vx, vy);
@@ -336,7 +367,7 @@ impl Tree {
         let (dx, dy) = self.axis_of(id).filter(event.dx, event.dy);
         let dx = if max_x > 0.5 { dx } else { 0.0 };
         let dy = if max_y > 0.5 { dy } else { 0.0 };
-        self.arena.wheel_scroll = WheelScroll::Momentum {
+        self.interaction.pointers.wheel_scroll = WheelScroll::Momentum {
             id,
             sample_ms: event.time_ms,
         };
@@ -358,7 +389,7 @@ impl Tree {
             if ny != next_y {
                 self.bounce_wheel(id, AnimProp::ScrollY, vy);
             }
-            self.arena.wheel_scroll = WheelScroll::Idle;
+            self.interaction.pointers.wheel_scroll = WheelScroll::Idle;
             self.sync_scroll_phase(id);
         } else {
             self.note_scroll_phase(id, MotionPhase::Coasting, vx, vy);
@@ -367,7 +398,7 @@ impl Tree {
     }
 
     pub(super) fn finish_wheel_scroll(&mut self) {
-        if let Some(id) = std::mem::take(&mut self.arena.wheel_scroll).target() {
+        if let Some(id) = std::mem::take(&mut self.interaction.pointers.wheel_scroll).target() {
             self.arm_chained_wheel_return(id, 0.0, 0.0);
         }
     }

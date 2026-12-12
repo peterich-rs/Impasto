@@ -222,7 +222,7 @@ impl Tree {
             let ordered = self.order_constraints(&self.constraints.entries, &next_pagers)?;
             self.constraints.pagers = next_pagers;
             self.constraints.entries = ordered;
-            self.constraints.constraints_structure_epoch = Some(self.structure_epoch);
+            self.constraints.constraints_structure_epoch = Some(self.store.structure_epoch);
             self.constraints.epoch = None;
             self.mark_paint();
         }
@@ -316,7 +316,7 @@ impl Tree {
                     .and_then(|motion| {
                         motion
                             .target
-                            .map(|target| motion.position_velocity(target, self.clock_ms))
+                            .map(|target| motion.position_velocity(target, self.motion.clock_ms))
                     })
                     .unwrap_or(([node.x(), node.y(), node.w(), node.h()], [0.0; 4]));
                 next.animate
@@ -325,7 +325,7 @@ impl Tree {
                         from,
                         vel,
                         target: None,
-                        started: self.clock_ms,
+                        started: self.motion.clock_ms,
                         stiffness,
                         damping,
                     })
@@ -338,7 +338,7 @@ impl Tree {
             self.constraints.bounds_motion.remove(&id);
         }
         self.constraints.entries = ordered;
-        self.constraints.constraints_structure_epoch = Some(self.structure_epoch);
+        self.constraints.constraints_structure_epoch = Some(self.store.structure_epoch);
         self.constraints.measured.remove(&id);
         self.constraints.epoch = None;
         self.node_mut(id)?
@@ -422,17 +422,17 @@ impl Tree {
             self.set_scroll_offset(id, page as f32 * width, y)?;
         }
         if !self.constraints.entries.is_empty()
-            && self.constraints.constraints_structure_epoch != Some(self.structure_epoch)
+            && self.constraints.constraints_structure_epoch != Some(self.store.structure_epoch)
         {
             self.constraints.entries =
                 self.order_constraints(&self.constraints.entries, &self.constraints.pagers)?;
-            self.constraints.constraints_structure_epoch = Some(self.structure_epoch);
+            self.constraints.constraints_structure_epoch = Some(self.store.structure_epoch);
             self.constraints.epoch = None;
         }
-        if !self.laid_out
+        if !self.layout.laid_out
             || self.constraints.entries.is_empty()
             || (!self.constraints.animating()
-                && self.constraints.epoch == Some(self.canvas_geometry_epoch))
+                && self.constraints.epoch == Some(self.scene.canvas_geometry_epoch))
         {
             return Ok(());
         }
@@ -454,7 +454,9 @@ impl Tree {
                     } else {
                         boundary.w
                     };
-                    if self.constraints.measured.get(&id) != Some(&(self.layout_passes, width)) {
+                    if self.constraints.measured.get(&id)
+                        != Some(&(self.layout.metrics.layout_passes, width))
+                    {
                         let space = if spec.match_width {
                             SubtreeSpace::Definite {
                                 width,
@@ -466,7 +468,7 @@ impl Tree {
                         self.measure_panel(id, space)?;
                         self.constraints
                             .measured
-                            .insert(id, (self.layout_passes, width));
+                            .insert(id, (self.layout.metrics.layout_passes, width));
                     }
                     let panel = self.node(id)?;
                     let scene = place_anchor(
@@ -519,7 +521,7 @@ impl Tree {
             if pager_driven {
                 self.constraints.bounds_motion.remove(&id);
             } else if let Some(motion) = self.constraints.bounds_motion.get_mut(&id) {
-                if let Some(sample) = motion.sample(rect, self.clock_ms) {
+                if let Some(sample) = motion.sample(rect, self.motion.clock_ms) {
                     rect = sample;
                 } else {
                     self.constraints.bounds_motion.remove(&id);
@@ -533,12 +535,12 @@ impl Tree {
                 geom.content_w = (geom.content_w + rect.2 - geom.w).max(0.0);
                 geom.content_h = (geom.content_h + rect.3 - geom.h).max(0.0);
                 (geom.x, geom.y, geom.w, geom.h) = rect;
-                self.layout_geometry_epoch = self.layout_geometry_epoch.wrapping_add(1);
+                self.layout.bump_geometry_epoch();
                 self.repaint_ancestors(id);
                 self.semantics_geometry_changed(Some(id));
             }
         }
-        self.constraints.epoch = Some(self.canvas_geometry_epoch);
+        self.constraints.epoch = Some(self.scene.canvas_geometry_epoch);
         Ok(())
     }
 
@@ -578,19 +580,7 @@ impl Tree {
         if let AnchorBoundary::Node(node) = boundary {
             return self.scene_rect(node);
         }
-        let (vw, vh) = self.viewport.unwrap_or(self.window);
-        let (x, y, w, h) = if boundary == AnchorBoundary::SafeArea && self.window.0 > 0.0 {
-            let (l, t, r, b) = self.safe;
-            (l, t, self.window.0 - l - r, self.window.1 - t - b)
-        } else {
-            (self.origin.0, self.origin.1, vw, vh)
-        };
-        Ok(Rect {
-            x,
-            y,
-            w: w.max(0.0),
-            h: h.max(0.0),
-        })
+        Ok(self.viewport.anchor_boundary_rect(boundary))
     }
 
     pub(super) fn geometry_observer_below(&self, root: NodeId) -> Option<NodeId> {
@@ -633,8 +623,8 @@ impl Tree {
     }
 
     pub fn take_rect_changes(&mut self) -> Vec<(NodeId, NodeRectChange)> {
-        let epoch = (self.canvas_geometry_epoch, self.layout_geometry_epoch);
-        if !self.laid_out
+        let epoch = (self.scene.canvas_geometry_epoch, self.layout.geometry_epoch);
+        if !self.layout.laid_out
             || self.constraints.observed.is_empty()
             || self.constraints.observed_epoch == Some(epoch)
         {

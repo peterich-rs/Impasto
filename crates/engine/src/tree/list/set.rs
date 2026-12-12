@@ -266,7 +266,7 @@ impl DriverSet {
 
     /// Revalidates coverage after prefetch rows have mounted and been laid out.
     pub fn refresh_compositor_windows(&self, tree: &mut Tree) {
-        tree.list_compositor_windows.retain(|node, _| {
+        tree.motion.list_compositor_windows.retain(|node, _| {
             self.lists
                 .iter()
                 .any(|entry| entry.value.as_ref().and_then(ListDriver::viewport) == Some(*node))
@@ -274,7 +274,7 @@ impl DriverSet {
         for driver in self.lists.iter().filter_map(|entry| entry.value.as_ref()) {
             if let Some(node) = driver.viewport() {
                 let window = driver.compositor_window(tree);
-                if tree.list_compositor_windows.insert(node, window) != Some(window) {
+                if tree.motion.list_compositor_windows.insert(node, window) != Some(window) {
                     tree.canvas_geometry_changed();
                 }
             }

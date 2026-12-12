@@ -10,8 +10,9 @@ use crate::scene::{
 
 use super::node::PaintFlags;
 use super::picture_id::child_picture_id;
+use super::scroll::ActiveMotion;
 use super::scroll_rules::BindingSource;
-use super::{ActiveMotion, NodeId, Tree};
+use super::{NodeId, Tree};
 
 /// Links a motion's node to the actual outer/content layers emitted by recording.
 #[derive(Default)]
@@ -46,22 +47,28 @@ pub(super) struct ListCompositorLink {
     pub maximum: Option<f32>,
 }
 
-fn scene_prop(prop: AnimProp) -> CompositorProp {
+fn scroll_scene_prop(prop: AnimProp) -> Option<CompositorProp> {
     match prop {
-        AnimProp::ScrollX => CompositorProp::ScrollX,
-        AnimProp::ScrollY => CompositorProp::ScrollY,
-        AnimProp::OverscrollX => CompositorProp::OverscrollX,
-        AnimProp::OverscrollY => CompositorProp::OverscrollY,
-        // Only scroll properties participate in ScrollSource.
-        _ => CompositorProp::Opacity,
+        AnimProp::ScrollX => Some(CompositorProp::ScrollX),
+        AnimProp::ScrollY => Some(CompositorProp::ScrollY),
+        AnimProp::OverscrollX => Some(CompositorProp::OverscrollX),
+        AnimProp::OverscrollY => Some(CompositorProp::OverscrollY),
+        _ => None,
     }
+}
+
+struct ResolvedTrackTarget {
+    layer: LayerId,
+    prop: CompositorProp,
+    clamp: Option<[f32; 2]>,
+    transform: Option<CompositorTransform>,
 }
 
 impl Tree {
     pub(super) fn begin_compositor_record(&mut self) {
-        self.motion_layers.clear();
-        for (&node, rules) in &self.scroll_bindings {
-            let layers = self.motion_layers.entry(node).or_default();
+        self.scene.motion_layers.clear();
+        for (&node, rules) in &self.motion.scroll_bindings {
+            let layers = self.scene.motion_layers.entry(node).or_default();
             for rule in rules.values() {
                 layers.linked_transform |= rule.prop.is_transform();
                 layers.transition_opacity |= rule.prop == ScrollTargetProp::Opacity;
@@ -70,11 +77,11 @@ impl Tree {
         }
 
         if self.platform_view_conflict().is_none() {
-            for motion in &self.motions {
+            for motion in &self.motion.motions {
                 let freeze = self.get(motion.node).is_some_and(|node| {
                     node.paint_flags().contains(PaintFlags::TRANSITION_SNAPSHOT)
                 });
-                let layers = self.motion_layers.entry(motion.node).or_default();
+                let layers = self.scene.motion_layers.entry(motion.node).or_default();
                 if freeze {
                     match motion.prop {
                         AnimProp::Opacity => layers.transition_opacity = true,
@@ -89,7 +96,7 @@ impl Tree {
                         _ => {}
                     }
                 }
-                if let Some(Some(window)) = self.list_compositor_windows.get(&motion.node) {
+                if let Some(Some(window)) = self.motion.list_compositor_windows.get(&motion.node) {
                     for link in [
                         window.horizontal_thumb,
                         window.vertical_thumb,
@@ -98,7 +105,8 @@ impl Tree {
                     .into_iter()
                     .flatten()
                     {
-                        self.motion_layers
+                        self.scene
+                            .motion_layers
                             .entry(link.node)
                             .or_default()
                             .linked_transform = true;
@@ -109,8 +117,8 @@ impl Tree {
     }
 
     pub(super) fn finish_compositor_record(&mut self) {
-        let mut tracks = Vec::with_capacity(self.motion_layers.len());
-        for motion in &self.motions {
+        let mut tracks = Vec::with_capacity(self.scene.motion_layers.len());
+        for motion in &self.motion.motions {
             let Some(track) = self.compositor_track(motion) else {
                 tracks.clear();
                 break;
@@ -118,24 +126,27 @@ impl Tree {
             tracks.push(track);
         }
         tracks.sort_by_key(|track| track.layer.0);
-        self.retained_layers.tracked_layers.clear();
+        self.scene.retained.tracked_layers.clear();
         for track in &tracks {
-            self.retained_layers.tracked_layers.insert(track.layer);
+            self.scene.retained.tracked_layers.insert(track.layer);
             for binding in track.scroll_bindings.iter() {
-                self.retained_layers.tracked_layers.insert(binding.layer);
+                self.scene.retained.tracked_layers.insert(binding.layer);
             }
         }
-        self.motions.mark_tracks_fresh();
-        self.layers.tracks = if tracks.is_empty() {
+        self.motion.motions.mark_tracks_fresh();
+        self.scene.layers.tracks = if tracks.is_empty() {
             Arc::default()
         } else {
             Arc::from(tracks)
         };
     }
 
-    fn compositor_track(&self, motion: &ActiveMotion) -> Option<CompositorTrack> {
-        let layers = self.motion_layers.get(&motion.node)?;
-        let curve = motion.simulation.compositor_curve()?;
+    fn resolve_track_target(
+        &self,
+        motion: &ActiveMotion,
+        curve: &MotionCurve,
+    ) -> Option<ResolvedTrackTarget> {
+        let layers = self.scene.motion_layers.get(&motion.node)?;
         let (layer, prop, clamp, transform) = match motion.prop {
             AnimProp::Opacity => (
                 layers.opacity?,
@@ -177,7 +188,7 @@ impl Tree {
                 if self.node(motion.node).ok()?.first_child().is_some() {
                     return None;
                 }
-                let picture = self.pictures.get(&motion.node)?;
+                let picture = self.scene.pictures.get(&motion.node)?;
                 if !picture
                     .commands()
                     .iter()
@@ -186,7 +197,7 @@ impl Tree {
                     return None;
                 }
                 let picture_id = child_picture_id(motion.node);
-                let layer = self.layers.layers.iter().position(|layer| {
+                let layer = self.scene.layers.layers.iter().position(|layer| {
                     matches!(layer.kind, LayerKind::Picture { picture } if picture == picture_id)
                 })?;
                 (
@@ -209,6 +220,7 @@ impl Tree {
             AnimProp::OverscrollX | AnimProp::OverscrollY => {
                 if !matches!(curve, MotionCurve::Spring { .. })
                     || self
+                        .motion
                         .list_compositor_windows
                         .get(&motion.node)
                         .is_some_and(Option::is_none)
@@ -223,63 +235,55 @@ impl Tree {
                 (layers.scroll?, prop, None, None)
             }
         };
-        let mut track = CompositorTrack::new(
-            motion.id,
+        Some(ResolvedTrackTarget {
             layer,
             prop,
-            motion.started_ms,
-            curve,
             clamp,
             transform,
-        );
-        track.color_endpoints = motion.color_endpoints;
-        track.freeze_subtree = matches!(
-            prop,
-            CompositorProp::Opacity
-                | CompositorProp::TranslateX
-                | CompositorProp::TranslateY
-                | CompositorProp::Rotate
-                | CompositorProp::Scale
-                | CompositorProp::ScaleX
-                | CompositorProp::ScaleY
-        ) && self
-            .node(motion.node)
-            .ok()?
-            .paint_flags()
-            .contains(PaintFlags::TRANSITION_SNAPSHOT);
-        let window = self.list_compositor_windows.get(&motion.node);
-        let mut bindings = Vec::new();
+        })
+    }
+
+    fn append_list_window_bindings(
+        &self,
+        motion: &ActiveMotion,
+        prop: CompositorProp,
+        track: &mut CompositorTrack,
+        bindings: &mut Vec<ScrollBinding>,
+    ) -> Option<()> {
+        let window = self.motion.list_compositor_windows.get(&motion.node);
         match prop {
             CompositorProp::ScrollX | CompositorProp::ScrollY => {
-                if let Some(window) = window {
-                    let window = window.as_ref()?;
-                    let links = if prop == CompositorProp::ScrollY {
-                        track.scroll_window = Some(window.bounds);
-                        track.list_prefetch_edges = window.prefetch_edges;
-                        [window.vertical_thumb, window.sticky]
-                    } else {
-                        [window.horizontal_thumb, None]
-                    };
-                    for link in links.into_iter().flatten() {
-                        let (layer, transform) = self.motion_layers.get(&link.node)?.transform?;
-                        let prop = if prop == CompositorProp::ScrollX {
-                            ScrollTargetProp::TranslateX
-                        } else {
-                            ScrollTargetProp::TranslateY
-                        };
-                        bindings.push(ScrollBinding {
-                            layer,
-                            prop,
-                            transform: Some(transform),
-                            scroll: None,
-                            curve: Arc::new(ScrollCurve::Linear {
-                                factor: link.factor,
-                                offset: link.offset,
-                                maximum: link.maximum,
-                            }),
-                        });
-                    }
+                let Some(window) = window else {
+                    return Some(());
+                };
+                let window = window.as_ref()?;
+                let links = if prop == CompositorProp::ScrollY {
+                    track.scroll_window = Some(window.bounds);
+                    track.list_prefetch_edges = window.prefetch_edges;
+                    [window.vertical_thumb, window.sticky]
+                } else {
+                    [window.horizontal_thumb, None]
+                };
+                let target_prop = if prop == CompositorProp::ScrollX {
+                    ScrollTargetProp::TranslateX
+                } else {
+                    ScrollTargetProp::TranslateY
+                };
+                for link in links.into_iter().flatten() {
+                    let (layer, transform) = self.scene.motion_layers.get(&link.node)?.transform?;
+                    bindings.push(ScrollBinding {
+                        layer,
+                        prop: target_prop,
+                        transform: Some(transform),
+                        scroll: None,
+                        curve: Arc::new(ScrollCurve::Linear {
+                            factor: link.factor,
+                            offset: link.offset,
+                            maximum: link.maximum,
+                        }),
+                    });
                 }
+                Some(())
             }
             CompositorProp::OverscrollX | CompositorProp::OverscrollY => {
                 let (x, y) = self.scroll_offset(motion.node).ok()?;
@@ -305,18 +309,30 @@ impl Tree {
                     };
                     track.scroll_window = Some([low, high]);
                 }
+                Some(())
             }
-            _ => {}
+            _ => Some(()),
         }
-        for (&target, rules) in &self.scroll_bindings {
-            for rule in rules
-                .values()
-                .filter(|rule| matches!(rule.source, BindingSource::Scroll { node, channel } if node == motion.node && channel.prop() == prop))
-            {
-                let Some(layers) = self.motion_layers.get(&target) else {
+    }
+
+    fn append_scroll_rule_bindings(
+        &self,
+        motion: &ActiveMotion,
+        prop: CompositorProp,
+        bindings: &mut Vec<ScrollBinding>,
+    ) -> Option<()> {
+        for (&target, rules) in &self.motion.scroll_bindings {
+            for rule in rules.values().filter(|rule| {
+                matches!(
+                    rule.source,
+                    BindingSource::Scroll { node, channel }
+                        if node == motion.node && channel.prop() == prop
+                )
+            }) {
+                let Some(layers) = self.scene.motion_layers.get(&target) else {
                     continue;
                 };
-                if self.motions.iter().any(|motion| {
+                if self.motion.motions.iter().any(|motion| {
                     motion.node == target
                         && !matches!(
                             motion.prop,
@@ -330,39 +346,47 @@ impl Tree {
                 }
                 let mut transform = None;
                 let mut scroll = None;
-                let layer = match rule.prop {
-                    ScrollTargetProp::Opacity => layers.opacity?,
-                    ScrollTargetProp::BlurSigma => layers.blur?,
-                    ScrollTargetProp::BackdropBlurSigma => layers.backdrop?,
-                    ScrollTargetProp::BackgroundColor => layers.fill?,
-                    ScrollTargetProp::ShaderUniform(_) => self.scroll_shader_layer(target)?,
-                    ScrollTargetProp::ScrollX | ScrollTargetProp::ScrollY => {
-                        let channel = rule.prop.scroll_channel()?;
-                        if self.list_compositor_windows.contains_key(&target)
-                            || self
-                                .scroll_thresholds
-                                .values()
-                                .any(|state| state.node == target && state.rule.source == channel)
-                            || self.scroll_bindings.values().any(|rules| {
-                                rules
-                                    .values()
-                                    .any(|rule| rule.source == (BindingSource::Scroll { node: target, channel }))
-                            })
-                            || self.motions.iter().any(|motion| motion.node == target)
-                        {
-                            return None;
+                let layer =
+                    match rule.prop {
+                        ScrollTargetProp::Opacity => layers.opacity?,
+                        ScrollTargetProp::BlurSigma => layers.blur?,
+                        ScrollTargetProp::BackdropBlurSigma => layers.backdrop?,
+                        ScrollTargetProp::BackgroundColor => layers.fill?,
+                        ScrollTargetProp::ShaderUniform(_) => self.scroll_shader_layer(target)?,
+                        ScrollTargetProp::ScrollX | ScrollTargetProp::ScrollY => {
+                            let channel = rule.prop.scroll_channel()?;
+                            if self.motion.list_compositor_windows.contains_key(&target)
+                                || self.motion.scroll_thresholds.values().any(|state| {
+                                    state.node == target && state.rule.source == channel
+                                })
+                                || self.motion.scroll_bindings.values().any(|rules| {
+                                    rules.values().any(|rule| {
+                                        rule.source
+                                            == (BindingSource::Scroll {
+                                                node: target,
+                                                channel,
+                                            })
+                                    })
+                                })
+                                || self
+                                    .motion
+                                    .motions
+                                    .iter()
+                                    .any(|motion| motion.node == target)
+                            {
+                                return None;
+                            }
+                            let (_, limit) = self.scroll_channel(target, channel)?;
+                            let (x, y) = self.overscroll(target).ok()?;
+                            scroll = Some([limit, if channel == ScrollSource::X { x } else { y }]);
+                            layers.scroll?
                         }
-                        let (_, limit) = self.scroll_channel(target, channel)?;
-                        let (x, y) = self.overscroll(target).ok()?;
-                        scroll = Some([limit, if channel == ScrollSource::X { x } else { y }]);
-                        layers.scroll?
-                    }
-                    _ => {
-                        let (layer, base) = layers.transform?;
-                        transform = Some(base);
-                        layer
-                    }
-                };
+                        _ => {
+                            let (layer, base) = layers.transform?;
+                            transform = Some(base);
+                            layer
+                        }
+                    };
                 bindings.push(ScrollBinding {
                     layer,
                     prop: rule.prop,
@@ -372,9 +396,43 @@ impl Tree {
                 });
             }
         }
+        Some(())
+    }
+
+    fn compositor_track(&self, motion: &ActiveMotion) -> Option<CompositorTrack> {
+        let curve = motion.simulation.compositor_curve()?;
+        let target = self.resolve_track_target(motion, &curve)?;
+        let prop = target.prop;
+        let mut track = CompositorTrack::new(
+            motion.id,
+            target.layer,
+            prop,
+            motion.started_ms,
+            curve,
+            target.clamp,
+            target.transform,
+        );
+        track.color_endpoints = motion.color_endpoints;
+        track.freeze_subtree = matches!(
+            prop,
+            CompositorProp::Opacity
+                | CompositorProp::TranslateX
+                | CompositorProp::TranslateY
+                | CompositorProp::Rotate
+                | CompositorProp::Scale
+                | CompositorProp::ScaleX
+                | CompositorProp::ScaleY
+        ) && self
+            .node(motion.node)
+            .ok()?
+            .paint_flags()
+            .contains(PaintFlags::TRANSITION_SNAPSHOT);
+        let mut bindings = Vec::new();
+        self.append_list_window_bindings(motion, prop, &mut track, &mut bindings)?;
+        self.append_scroll_rule_bindings(motion, prop, &mut bindings)?;
         track.scroll_bindings = bindings.into();
         track.threshold_window = self.scroll_threshold_range(motion.node, prop);
-        track.sample(self.clock_ms)?;
+        track.sample(self.motion.clock_ms)?;
         Some(track)
     }
 
@@ -385,12 +443,13 @@ impl Tree {
             AnimProp::ScrollY
         };
         let motion = self
+            .motion
             .motions
             .iter()
             .find(|motion| motion.node == node && motion.prop == prop)?;
         let curve = motion.simulation.compositor_curve()?;
         let predicted =
-            crate::scene::list_scroll_prediction(curve, motion.started_ms, self.clock_ms);
+            crate::scene::list_scroll_prediction(curve, motion.started_ms, self.motion.clock_ms);
         let (x, y) = self.scroll_limits(node);
         Some(predicted.clamp(0.0, if horizontal { x } else { y }))
     }
@@ -403,6 +462,7 @@ impl Tree {
             AnimProp::ScrollX | AnimProp::ScrollY | AnimProp::OverscrollX | AnimProp::OverscrollY
         );
         let links = self
+            .motion
             .list_compositor_windows
             .get(&node)
             .and_then(Option::as_ref);
@@ -416,6 +476,7 @@ impl Tree {
             .flatten()
             .map(|link| (link.node, false));
         let bindings = self
+            .motion
             .scroll_bindings
             .iter()
             .filter_map(move |(&target, rules)| {
@@ -424,7 +485,7 @@ impl Tree {
                     .filter(|rule| {
                         matches!(
                             rule.source, BindingSource::Scroll { node: source, channel }
-                                if source == node && channel.prop() == scene_prop(prop)
+                                if source == node && Some(channel.prop()) == scroll_scene_prop(prop)
                         )
                     })
                     .peekable();
@@ -438,15 +499,15 @@ impl Tree {
     }
 
     pub fn observes_compositor_motion(&self, node: NodeId) -> bool {
-        self.motions.iter().any(|motion| {
+        self.motion.motions.iter().any(|motion| {
             self.motion_targets(motion)
                 .any(|(target, _)| self.contains(target, node))
         })
     }
 
     fn platform_view_conflict(&self) -> Option<(NodeId, NodeId)> {
-        let root = self.root?;
-        if self.platform_views.is_empty() || self.motions.is_empty() {
+        let root = self.store.root?;
+        if self.store.platform_views.is_empty() || self.motion.motions.is_empty() {
             return None;
         }
         let mut order = HashMap::new();
@@ -454,12 +515,12 @@ impl Tree {
         let mut pending = vec![root];
         while let Some(id) = pending.pop() {
             order.insert(id, order.len());
-            if self.platform_views.contains(&id) {
+            if self.store.platform_views.contains(&id) {
                 views.push(id);
             }
             if let Some(children) = self.ordered_children(id, true) {
                 pending.extend(children);
-            } else if let Some(order) = self.list_child_order.get(&id) {
+            } else if let Some(order) = self.store.list_child_order.get(&id) {
                 pending.extend(order.iter().rev().copied());
             } else if let Some(node) = self.get(id) {
                 let mut child = node.last_child();
@@ -470,6 +531,7 @@ impl Tree {
             }
         }
         let targets: Vec<_> = self
+            .motion
             .motions
             .iter()
             .flat_map(|motion| {
@@ -544,7 +606,7 @@ impl Tree {
             return Err(CompositorBlockReason::PendingUiWork);
         }
 
-        for motion in &self.motions {
+        for motion in &self.motion.motions {
             for (target, _) in self.motion_targets(motion) {
                 if let Some(node) = self.geometry_observer_below(target) {
                     return Err(CompositorBlockReason::GeometryObserver {
@@ -564,7 +626,7 @@ impl Tree {
                         node: motion.node.to_raw(),
                     });
                 }
-                for (&target, rules) in &self.scroll_bindings {
+                for (&target, rules) in &self.motion.scroll_bindings {
                     if scroll_observed(target)
                         && rules.values().any(|rule| {
                             rule.source.on_node(motion.node) && rule.prop.scroll_channel().is_some()
@@ -586,11 +648,12 @@ impl Tree {
         if self.needs_layout() || self.needs_paint() {
             return Err(CompositorBlockReason::PendingUiWork);
         }
-        for motion in &self.motions {
+        for motion in &self.motion.motions {
             if !tracks.iter().any(|track| track.id == motion.id) {
                 let node = motion.node.to_raw();
                 return Err(
                     if self
+                        .motion
                         .list_compositor_windows
                         .get(&motion.node)
                         .is_some_and(Option::is_none)
@@ -602,7 +665,7 @@ impl Tree {
                 );
             }
         }
-        if self.motions.len() != tracks.len() {
+        if self.motion.motions.len() != tracks.len() {
             return Err(CompositorBlockReason::PendingUiWork);
         }
         Ok(())
@@ -610,8 +673,8 @@ impl Tree {
 
     pub(super) fn scroll_shader_layer(&self, node: NodeId) -> Option<LayerId> {
         let picture = super::picture_id::self_picture_id(node);
-        self.shader_effects.get(&node)?;
-        let index = self.layers.layers.iter().position(
+        self.scene.shader_effects.get(&node)?;
+        let index = self.scene.layers.layers.iter().position(
             |layer| matches!(layer.kind, LayerKind::Picture { picture: id } if id == picture),
         )?;
         Some(LayerId(crate::cast::u32_from_usize(index)))
@@ -619,14 +682,20 @@ impl Tree {
 
     /// Align the tree with the last frame actually shown before delivering input.
     pub fn commit_compositor_state(&mut self, snapshot: &CompositorSnapshot) {
-        self.clock_ms = self.clock_ms.max(snapshot.target_ms);
+        self.motion.clock_ms = self.motion.clock_ms.max(snapshot.target_ms);
         for sample in &snapshot.samples {
-            if let Some(motion) = self.motions.iter().find(|motion| motion.id == sample.id) {
+            if let Some(motion) = self
+                .motion
+                .motions
+                .iter()
+                .find(|motion| motion.id == sample.id)
+            {
                 let node = motion.node;
                 let prop = motion.prop;
                 let color_endpoints = motion.color_endpoints;
                 self.apply_motion(node, prop, sample.value, color_endpoints);
-                if let Some(Some(window)) = self.list_compositor_windows.get(&node).copied() {
+                if let Some(Some(window)) = self.motion.list_compositor_windows.get(&node).copied()
+                {
                     let links = match prop {
                         AnimProp::ScrollX => [window.horizontal_thumb, None],
                         AnimProp::ScrollY => [window.vertical_thumb, window.sticky],
@@ -895,7 +964,7 @@ mod platform_conflicts {
         assert!(tree.platform_views().is_empty());
         animate(&mut tree, scroll, AnimProp::ScrollY, 100.0);
         assert_eq!(tree.platform_view_conflict(), Some((view, scroll)));
-        tree.motions.clear();
+        tree.motion.motions.clear();
         animate(&mut tree, view, AnimProp::TranslateY, -100.0);
         assert_eq!(tree.platform_view_conflict(), Some((view, view)));
         Ok(())

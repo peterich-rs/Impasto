@@ -24,7 +24,7 @@ pub(crate) struct Sample {
 
 pub(crate) fn note(samples: &mut VecDeque<Sample>, frames: &[FrameRecord]) {
     for frame in frames {
-        if !frame.presented
+        if !frame.timing.presented
             || samples
                 .back()
                 .is_some_and(|last| last.at_ms + 250. > frame.at_ms)
@@ -33,18 +33,18 @@ pub(crate) fn note(samples: &mut VecDeque<Sample>, frames: &[FrameRecord]) {
         }
         samples.push_back(Sample {
             at_ms: frame.at_ms,
-            atlas_bytes: frame.atlas_bytes,
-            atlas_entries: frame.atlas_entries,
-            atlas_hits: frame.atlas_hits,
-            atlas_misses: frame.atlas_misses,
-            atlas_evictions: frame.atlas_evictions,
-            offscreen_peak_bytes: frame.offscreen_peak_bytes,
-            image_resident_bytes: frame.image_resident_bytes,
-            textures: frame.textures,
-            layers: frame.layers,
-            pictures: frame.pictures,
-            offscreen_passes: frame.offscreen_passes,
-            direct_present: frame.direct_present,
+            atlas_bytes: frame.raster.atlas_bytes,
+            atlas_entries: frame.scene.atlas_entries,
+            atlas_hits: frame.scene.atlas_hits,
+            atlas_misses: frame.raster.atlas_misses,
+            atlas_evictions: frame.raster.atlas_evictions,
+            offscreen_peak_bytes: frame.raster.offscreen_peak_bytes,
+            image_resident_bytes: frame.raster.image_resident_bytes,
+            textures: frame.scene.textures,
+            layers: frame.scene.layers,
+            pictures: frame.scene.pictures,
+            offscreen_passes: frame.raster.offscreen_passes,
+            direct_present: frame.raster.direct_present,
         });
     }
     trim(samples, 300);

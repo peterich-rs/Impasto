@@ -1,5 +1,6 @@
 //! 从已布局的树录制合成层和绘制命令。
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::scene::{Command, DrawList};
@@ -70,11 +71,130 @@ pub(super) struct RunScope {
 }
 
 /// In-progress run. `scope` is `None` outside [`Tree::record_layers`].
-#[derive(Default)]
 pub(super) struct RunState {
     scope: Option<RunScope>,
     commands: Vec<Command>,
     first: Option<NodeId>,
+}
+
+impl RunState {
+    fn new() -> Self {
+        Self {
+            scope: None,
+            commands: Vec::new(),
+            first: None,
+        }
+    }
+}
+
+/// Scratch buffers used strictly during one recording or sweep pass.
+pub(super) struct RecordScratch {
+    /// Capture in progress. Empty outside `record_layers`.
+    pub(super) run: RunState,
+    /// Owners whose runs were sealed by the current `record_layers`.
+    pub(super) finished_owners: Vec<NodeId>,
+    /// Parent layer while `record` is linking the layer tree.
+    pub(super) layer_stack: Vec<crate::scene::LayerId>,
+    /// Last sibling linked under each layer, indexed by [`crate::scene::LayerId`].
+    pub(super) layer_tail: Vec<Option<crate::scene::LayerId>>,
+    /// Last layer linked with no parent. Its `next` is the following top-level layer.
+    pub(super) layer_top: Option<crate::scene::LayerId>,
+    /// Reused by [`Tree::sweep_subtree_layers`].
+    pub(super) sweep_stack: Vec<SweepFrame>,
+    pub(super) sweep_children: Vec<NodeId>,
+}
+
+impl RecordScratch {
+    pub(super) fn new() -> Self {
+        Self {
+            run: RunState::new(),
+            finished_owners: Vec::new(),
+            layer_stack: Vec::new(),
+            layer_tail: Vec::new(),
+            layer_top: None,
+            sweep_stack: Vec::new(),
+            sweep_children: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.layer_stack.clear();
+        self.layer_tail.clear();
+        self.layer_top = None;
+        self.finished_owners.clear();
+    }
+}
+
+/// Owned scene snapshots, picture caches, shader bindings, repaint flags, and recording scratch.
+pub(super) struct SceneState {
+    pub(super) scratch: RecordScratch,
+    pub(super) motion_layers: HashMap<NodeId, super::compositor_motion::MotionLayers>,
+    /// Laid-out images omitted solely because of zero opacity.
+    pub(super) zero_alpha_images: HashSet<NodeId>,
+    /// Child picture of a scroll or boundary. Keyed by the owner node.
+    pub(super) pictures: HashMap<NodeId, Arc<crate::scene::Picture>>,
+    /// Runs keyed by the owner that closed them, in paint order.
+    pub(super) runs: HashMap<NodeId, Vec<Arc<crate::scene::Picture>>>,
+    /// Layer and picture ownership summaries, invalidated along changed paths.
+    pub(super) subtree_layers: HashMap<NodeId, SubtreeLayers>,
+    /// Commands written into pictures by the latest `record`.
+    pub(super) picture_writes: usize,
+    pub(super) layer_record_visits: u32,
+    /// Bumps when a picture is rebuilt or a layer property changes.
+    pub(super) layer_epoch: u64,
+    pub(super) canvas_geometry_epoch: u64,
+    pub(super) layers: crate::scene::LayerTree,
+    pub(super) retained: RetainedLayers,
+    /// Shader effects are sparse. Regular nodes do not carry a shader slot.
+    pub(super) shader_effects: HashMap<NodeId, crate::scene::ShaderEffect>,
+    /// Paint changed. Layout boxes stay valid.
+    pub(super) needs_paint: bool,
+    pub(super) repaint_boundaries_dirtied: u32,
+}
+
+impl SceneState {
+    pub(super) fn new() -> Self {
+        Self {
+            scratch: RecordScratch::new(),
+            motion_layers: HashMap::new(),
+            zero_alpha_images: HashSet::new(),
+            pictures: HashMap::new(),
+            runs: HashMap::new(),
+            subtree_layers: HashMap::new(),
+            picture_writes: 0,
+            layer_record_visits: 0,
+            layer_epoch: 0,
+            canvas_geometry_epoch: 0,
+            layers: crate::scene::LayerTree::empty(),
+            retained: RetainedLayers::default(),
+            shader_effects: HashMap::new(),
+            needs_paint: false,
+            repaint_boundaries_dirtied: 0,
+        }
+    }
+
+    pub(super) fn bump_layer_epoch(&mut self) {
+        self.layer_epoch = self.layer_epoch.wrapping_add(1);
+    }
+
+    pub(super) fn bump_canvas_geometry_epoch(&mut self) {
+        self.canvas_geometry_epoch = self.canvas_geometry_epoch.wrapping_add(1);
+    }
+
+    pub(super) fn retire_node(&mut self, id: NodeId) {
+        self.zero_alpha_images.remove(&id);
+        self.pictures.remove(&id);
+        self.runs.remove(&id);
+        self.subtree_layers.remove(&id);
+    }
+
+    pub(super) fn picture_cache_len(&self) -> usize {
+        self.pictures.len() + self.runs.values().map(Vec::len).sum::<usize>()
+    }
+
+    pub(super) fn take_repaint_boundaries_dirtied(&mut self) -> u32 {
+        std::mem::take(&mut self.repaint_boundaries_dirtied)
+    }
 }
 
 struct FlatList<'a>(Option<&'a mut Vec<Command>>);
@@ -89,12 +209,12 @@ impl FlatList<'_> {
 
 impl Tree {
     pub fn canvas_geometry_epoch(&self) -> u64 {
-        self.canvas_geometry_epoch
+        self.scene.canvas_geometry_epoch
     }
 
     pub(in crate::tree) fn canvas_geometry_changed(&mut self) {
-        self.arena.hit_dirty = true;
-        self.canvas_geometry_epoch = self.canvas_geometry_epoch.wrapping_add(1);
+        self.interaction.mark_hit_dirty();
+        self.scene.bump_canvas_geometry_epoch();
     }
 
     /// True when the content box cannot contribute pixels in the surface or
@@ -124,7 +244,7 @@ impl Tree {
             path.push((id, node));
             current = node.parent();
         }
-        if path.last().map(|(id, _)| *id) != self.root {
+        if path.last().map(|(id, _)| *id) != self.store.root {
             return true;
         }
         // Effects that can sample or extend beyond a content box leave the
@@ -142,22 +262,20 @@ impl Tree {
             return false;
         }
 
-        let (mut x, mut y) = self.origin;
+        let (mut x, mut y) = self.viewport.origin();
         let mut clips = Vec::new();
         let mut reach = [0.0_f32; 4];
-        if self.window.0 > 0.0 && self.window.1 > 0.0 {
+        if let Some((clip_x, clip_y, w, h)) = self.viewport.root_clip_rect() {
             clips.push((
                 PaintClip {
-                    x: 0.0,
-                    y: 0.0,
-                    w: self.window.0,
-                    h: self.window.1,
+                    x: clip_x,
+                    y: clip_y,
+                    w,
+                    h,
                 },
                 reach,
                 prepare_scroll,
             ));
-        } else if let Some((w, h)) = self.viewport {
-            clips.push((PaintClip { x, y, w, h }, reach, prepare_scroll));
         }
         for (ancestor_id, ancestor) in path.into_iter().rev() {
             let mut moving_x = false;
@@ -165,6 +283,7 @@ impl Tree {
             if prepare_scroll {
                 use crate::motion::AnimProp;
                 for motion in self
+                    .motion
                     .motions
                     .iter()
                     .filter(|motion| motion.node == ancestor_id)
@@ -215,6 +334,7 @@ impl Tree {
                     }
                     if moving_y {
                         let [low, high] = self
+                            .motion
                             .list_compositor_windows
                             .get(&ancestor_id)
                             .and_then(Option::as_ref)
@@ -264,7 +384,7 @@ impl Tree {
     fn hidden_image_demand(&self, id: NodeId) -> Option<crate::scene::HiddenImageDemand> {
         use super::node::PaintFlags;
 
-        let root = self.root?;
+        let root = self.store.root?;
         let node = self.get(id)?;
         let image = node.image()?;
         if crate::scene::image::is_inline_source(&image.source) {
@@ -332,12 +452,14 @@ impl Tree {
         self.finish_measure();
         // Retained pictures can be reused across scroll and opacity updates.
         // Evaluate the tracked leaves against this frame's viewport independently.
-        self.layers.hidden_image_demands = self
+        self.scene.layers.hidden_image_demands = self
+            .scene
             .zero_alpha_images
             .iter()
             .filter_map(|&id| self.hidden_image_demand(id))
             .collect();
         let had_overlay = self
+            .scene
             .layers
             .pictures
             .last()
@@ -347,50 +469,48 @@ impl Tree {
             self.finish_repaints();
             return Ok(());
         }
-        let mut previous = std::mem::take(&mut self.retained_layers.spare);
-        std::mem::swap(&mut previous.layers, &mut self.layers.layers);
-        std::mem::swap(&mut previous.pictures, &mut self.layers.pictures);
-        std::mem::swap(&mut previous.keys, &mut self.retained_layers.keys);
-        self.retained_layers.begin();
-        self.picture_writes = 0;
-        self.layer_record_visits = 0;
-        self.layers.layers.clear();
-        self.layers.pictures.clear();
-        self.retained_layers.keys.clear();
-        self.layers.shader_uniforms.clear();
-        self.layer_stack.clear();
-        self.layer_tail.clear();
-        self.layer_top = None;
-        self.finished_owners.clear();
+        let mut previous = std::mem::take(&mut self.scene.retained.spare);
+        std::mem::swap(&mut previous.layers, &mut self.scene.layers.layers);
+        std::mem::swap(&mut previous.pictures, &mut self.scene.layers.pictures);
+        std::mem::swap(&mut previous.keys, &mut self.scene.retained.keys);
+        self.scene.retained.begin();
+        self.scene.picture_writes = 0;
+        self.scene.layer_record_visits = 0;
+        self.scene.layers.layers.clear();
+        self.scene.layers.pictures.clear();
+        self.scene.retained.keys.clear();
+        self.scene.layers.shader_uniforms.clear();
+        self.scene.scratch.reset();
         self.begin_compositor_record();
-        let root = self.root.ok_or(Error::NoRoot)?;
+        let root = self.store.root.ok_or(Error::NoRoot)?;
         let _ = self.sweep_subtree_layers(root);
-        self.run.scope = Some(RunScope {
+        let origin = self.viewport.origin();
+        self.scene.scratch.run.scope = Some(RunScope {
             owner: root,
-            base: self.origin,
-            mirror: self.origin,
+            base: origin,
+            mirror: origin,
             segment: 0,
         });
-        self.emit_node(root, &mut out, self.origin, (0.0, 0.0), None);
+        self.emit_node(root, &mut out, origin, (0.0, 0.0), None);
         self.close_run();
         self.leave_owner(root);
-        self.run.scope = None;
+        self.scene.scratch.run.scope = None;
         self.finish_compositor_record();
         if self.debug.repaint.is_some() {
-            let prior: std::collections::HashMap<_, _> = previous
+            let prior: HashMap<_, _> = previous
                 .keys
                 .iter()
                 .zip(&previous.layers)
                 .map(|(key, layer)| (*key, &layer.kind))
                 .collect();
-            for index in 0..self.layers.layers.len() {
-                let key = self.retained_layers.keys[index];
+            for index in 0..self.scene.layers.layers.len() {
+                let key = self.scene.retained.keys[index];
                 let LayerKey::Node(node, _) = key else {
                     continue;
                 };
                 if prior
                     .get(&key)
-                    .is_none_or(|kind| **kind != self.layers.layers[index].kind)
+                    .is_none_or(|kind| **kind != self.scene.layers.layers[index].kind)
                 {
                     self.commit_repaint(node, super::PaintPath::FullPictureRebuild, None, 0);
                 }
@@ -402,23 +522,27 @@ impl Tree {
             if !commands.is_empty() {
                 self.adopt_picture(Arc::new(crate::scene::Picture::new(
                     super::repaint::OVERLAY_PICTURE_ID,
-                    self.layer_epoch,
+                    self.scene.layer_epoch,
                     (0.0, 0.0),
                     commands.into(),
                 )));
             }
         }
-        self.runs.retain(|id, _| self.finished_owners.contains(id));
-        debug_assert!(self.layer_stack.is_empty());
-        if self.layers.epoch != self.layer_epoch {
-            self.retained_layers.delta = previous.changes(&self.layers, &self.retained_layers.keys);
+        self.scene
+            .runs
+            .retain(|id, _| self.scene.scratch.finished_owners.contains(id));
+        debug_assert!(self.scene.scratch.layer_stack.is_empty());
+        if self.scene.layers.epoch != self.scene.layer_epoch {
+            self.scene.retained.delta =
+                previous.changes(&self.scene.layers, &self.scene.retained.keys);
         }
         previous.layers.clear();
         previous.pictures.clear();
         previous.keys.clear();
-        self.retained_layers.spare = previous;
-        self.layers.epoch = self.layer_epoch;
-        self.retained_layers.invalid = false;
+        self.scene.retained.spare = previous;
+        self.scene.layers.epoch = self.scene.layer_epoch;
+        self.scene.retained.invalid = false;
+        debug_assert_eq!(self.scene.layers.validate_topology(), Ok(()));
         Ok(())
     }
 
@@ -468,36 +592,36 @@ impl Tree {
 
     /// Commands written into pictures by the last [`Tree::record`]. A replay is zero.
     pub fn picture_writes(&self) -> usize {
-        self.picture_writes
+        self.scene.picture_writes
     }
 
     /// Epoch, layer count, and cached picture count from the last record.
     pub fn layer_tree_stats(&self) -> (u64, usize, usize) {
         (
-            self.layer_epoch,
-            self.layers.layers.len(),
-            self.pictures.len() + self.runs.values().map(Vec::len).sum::<usize>(),
+            self.scene.layer_epoch,
+            self.scene.layers.layers.len(),
+            self.scene.picture_cache_len(),
         )
     }
 
     /// Entries visited while assembling layers in the last record.
     pub fn layer_record_visits(&self) -> u32 {
-        self.layer_record_visits
+        self.scene.layer_record_visits
     }
 
     #[cfg(test)]
     pub(crate) fn picture_cache_len(&self) -> usize {
-        self.pictures.len() + self.runs.values().map(Vec::len).sum::<usize>()
+        self.scene.picture_cache_len()
     }
 
     /// Nodes `record` walks, including rows whose clipped children are skipped.
     pub fn record_visit_count(&mut self) -> Result<usize, Error> {
         let mut commands = Vec::new();
         Ok(self.record_node(
-            self.root.ok_or(Error::NoRoot)?,
+            self.store.root.ok_or(Error::NoRoot)?,
             &mut commands,
             RecordAt {
-                parent: self.origin,
+                parent: self.viewport.origin(),
                 offset: (0.0, 0.0),
                 space: (0.0, 0.0),
                 clip: None,
@@ -696,28 +820,28 @@ impl Tree {
     }
 
     pub(super) fn sweep_subtree_layers(&mut self, id: NodeId) -> bool {
-        self.sweep_stack.clear();
-        self.sweep_stack.push(SweepFrame {
+        self.scene.scratch.sweep_stack.clear();
+        self.scene.scratch.sweep_stack.push(SweepFrame {
             id,
             expanded: false,
         });
-        while let Some(frame) = self.sweep_stack.pop() {
+        while let Some(frame) = self.scene.scratch.sweep_stack.pop() {
             if !frame.expanded {
-                if self.subtree_layers.contains_key(&frame.id) {
+                if self.scene.subtree_layers.contains_key(&frame.id) {
                     continue;
                 }
-                self.sweep_stack.push(SweepFrame {
+                self.scene.scratch.sweep_stack.push(SweepFrame {
                     id: frame.id,
                     expanded: true,
                 });
-                self.sweep_children.clear();
+                self.scene.scratch.sweep_children.clear();
                 let mut child = self.get(frame.id).and_then(|node| node.first_child());
                 while let Some(current) = child {
-                    self.sweep_children.push(current);
+                    self.scene.scratch.sweep_children.push(current);
                     child = self.get(current).and_then(|node| node.next());
                 }
-                for child in self.sweep_children.iter().rev() {
-                    self.sweep_stack.push(SweepFrame {
+                for child in self.scene.scratch.sweep_children.iter().rev() {
+                    self.scene.scratch.sweep_stack.push(SweepFrame {
                         id: *child,
                         expanded: false,
                     });
@@ -729,6 +853,7 @@ impl Tree {
             let mut child = self.get(frame.id).and_then(|node| node.first_child());
             while let Some(current) = child {
                 let stored = self
+                    .scene
                     .subtree_layers
                     .get(&current)
                     .copied()
@@ -738,13 +863,13 @@ impl Tree {
                     .is_some_and(|node| node.renders_layers(stored.requires_clip_layer()));
                 any |= stored.effects
                     || renders
-                    || self.platform_views.contains(&current)
-                    || self.scroll_bindings.contains_key(&current)
+                    || self.store.platform_views.contains(&current)
+                    || self.motion.scroll_bindings.contains_key(&current)
                     || self.uses_paint_slot(current);
                 owners |= stored.picture_owners || self.is_picture_owner(current);
                 child = self.get(current).and_then(|node| node.next());
             }
-            self.subtree_layers.insert(
+            self.scene.subtree_layers.insert(
                 frame.id,
                 SubtreeLayers {
                     effects: any,
@@ -758,7 +883,7 @@ impl Tree {
     pub(super) fn invalidate_subtree_layers(&mut self, id: NodeId) {
         let mut current = Some(id);
         while let Some(id) = current {
-            if self.subtree_layers.remove(&id).is_none() {
+            if self.scene.subtree_layers.remove(&id).is_none() {
                 break;
             }
             current = self.get(id).and_then(|node| node.parent());
@@ -767,6 +892,7 @@ impl Tree {
 
     fn subtree_flat(&self, id: NodeId) -> bool {
         !self
+            .scene
             .subtree_layers
             .get(&id)
             .is_some_and(|value| value.effects)
@@ -775,6 +901,7 @@ impl Tree {
     fn picture_fresh(&self, id: NodeId, origin: (f32, f32)) -> bool {
         !self.is_repaint_dirty(id)
             && self
+                .scene
                 .pictures
                 .get(&id)
                 .is_some_and(|picture| picture.origin == origin)
@@ -787,8 +914,14 @@ impl Tree {
         out: &mut FlatList<'_>,
         clip: Option<PaintClip>,
     ) {
-        let space = self.run.scope.map(|scope| scope.base).unwrap_or((0.0, 0.0));
-        let mut buf = std::mem::take(&mut self.run.commands);
+        let space = self
+            .scene
+            .scratch
+            .run
+            .scope
+            .map(|scope| scope.base)
+            .unwrap_or((0.0, 0.0));
+        let mut buf = std::mem::take(&mut self.scene.scratch.run.commands);
         let before = buf.len();
         let _ = self.record_node(
             id,
@@ -801,8 +934,8 @@ impl Tree {
                 descend: false,
             },
         );
-        if self.run.first.is_none() && buf.len() > before {
-            self.run.first = Some(id);
+        if self.scene.scratch.run.first.is_none() && buf.len() > before {
+            self.scene.scratch.run.first = Some(id);
         }
         if buf.len() > before
             && let Some(tracker) = self.debug.repaint.as_mut()
@@ -810,7 +943,7 @@ impl Tree {
             tracker.run_members.push(id);
         }
         self.mirror_tail(before, &buf, out, clip);
-        self.run.commands = buf;
+        self.scene.scratch.run.commands = buf;
     }
 
     fn mirror_tail(
@@ -820,14 +953,22 @@ impl Tree {
         out: &mut FlatList<'_>,
         clip: Option<PaintClip>,
     ) {
-        let (Some(scope), Some(out)) = (self.run.scope.as_ref(), out.0.as_deref_mut()) else {
+        let (Some(scope), Some(out)) =
+            (self.scene.scratch.run.scope.as_ref(), out.0.as_deref_mut())
+        else {
             return;
         };
         self.replay_commands(&buf[before..], scope.mirror.0, scope.mirror.1, clip, out);
     }
 
     fn local_xy(&self, abs: (f32, f32)) -> (f32, f32) {
-        let base = self.run.scope.map(|scope| scope.base).unwrap_or((0.0, 0.0));
+        let base = self
+            .scene
+            .scratch
+            .run
+            .scope
+            .map(|scope| scope.base)
+            .unwrap_or((0.0, 0.0));
         (abs.0 - base.0, abs.1 - base.1)
     }
 
@@ -837,20 +978,25 @@ impl Tree {
         command: Command,
         out: &mut FlatList<'_>,
     ) {
-        if self.run.first.is_none()
+        if self.scene.scratch.run.first.is_none()
             && let Some(source) = source
         {
-            self.run.first = Some(source);
+            self.scene.scratch.run.first = Some(source);
         }
         if let Some(out) = out.0.as_mut() {
-            let mirror = self.run.scope.map_or((0.0, 0.0), |scope| scope.mirror);
+            let mirror = self
+                .scene
+                .scratch
+                .run
+                .scope
+                .map_or((0.0, 0.0), |scope| scope.mirror);
             out.push(translate_command(&command, mirror.0, mirror.1));
         }
-        self.run.commands.push(command);
+        self.scene.scratch.run.commands.push(command);
     }
 
     fn close_run(&mut self) {
-        let Some(scope) = self.run.scope else {
+        let Some(scope) = self.scene.scratch.run.scope else {
             return;
         };
         let members = self
@@ -858,31 +1004,35 @@ impl Tree {
             .repaint
             .as_mut()
             .map(|tracker| std::mem::take(&mut tracker.run_members));
-        let first = self.run.first.take();
-        if self.run.commands.is_empty() {
+        let first = self.scene.scratch.run.first.take();
+        if self.scene.scratch.run.commands.is_empty() {
             return;
         }
         let Some(first) = first else {
             debug_assert!(false, "run with commands has a first node");
-            self.run.commands.clear();
+            self.scene.scratch.run.commands.clear();
             return;
         };
-        let mut captured = std::mem::take(&mut self.run.commands);
+        let mut captured = std::mem::take(&mut self.scene.scratch.run.commands);
         let index = scope.segment;
-        if let Some(slot) = self.run.scope.as_mut() {
+        if let Some(slot) = self.scene.scratch.run.scope.as_mut() {
             slot.segment = index + 1;
         }
         let picture_id = crate::tree::picture_id::self_picture_id(first);
         let dirty = self.is_repaint_dirty(scope.owner);
         if !dirty
-            && let Some(matched) = self.runs.get(&scope.owner).and_then(|runs| runs.get(index))
+            && let Some(matched) = self
+                .scene
+                .runs
+                .get(&scope.owner)
+                .and_then(|runs| runs.get(index))
             && matched.id == picture_id
             && matched.origin == scope.base
             && matched.commands().as_ref() == captured.as_slice()
         {
             self.adopt_picture(Arc::clone(matched));
             captured.clear();
-            self.run.commands = captured;
+            self.scene.scratch.run.commands = captured;
             if let (Some(tracker), Some(mut members)) = (self.debug.repaint.as_mut(), members) {
                 members.clear();
                 tracker.run_members = members;
@@ -908,12 +1058,12 @@ impl Tree {
                 tracker.run_members = members;
             }
         }
-        self.picture_writes = self.picture_writes.saturating_add(captured.len());
+        self.scene.picture_writes = self.scene.picture_writes.saturating_add(captured.len());
         let commands = captured.drain(..).collect();
-        self.run.commands = captured;
+        self.scene.scratch.run.commands = captured;
         let picture = Arc::new(crate::scene::Picture::new(
             picture_id,
-            self.layer_epoch,
+            self.scene.layer_epoch,
             scope.base,
             commands,
         ));
@@ -922,7 +1072,7 @@ impl Tree {
     }
 
     fn store_run(&mut self, owner: NodeId, index: usize, picture: Arc<crate::scene::Picture>) {
-        let runs = self.runs.entry(owner).or_default();
+        let runs = self.scene.runs.entry(owner).or_default();
         if index == 0 {
             runs.clear();
         } else {
@@ -932,18 +1082,24 @@ impl Tree {
     }
 
     fn leave_owner(&mut self, owner: NodeId) {
-        let end = self.run.scope.map(|scope| scope.segment).unwrap_or(0);
+        let end = self
+            .scene
+            .scratch
+            .run
+            .scope
+            .map(|scope| scope.segment)
+            .unwrap_or(0);
         if end == 0 {
-            self.runs.remove(&owner);
-        } else if let Some(runs) = self.runs.get_mut(&owner) {
+            self.scene.runs.remove(&owner);
+        } else if let Some(runs) = self.scene.runs.get_mut(&owner) {
             runs.truncate(end);
-            self.finished_owners.push(owner);
+            self.scene.scratch.finished_owners.push(owner);
         }
         self.clear_repaint(owner);
     }
 
     fn record_children(&mut self, id: NodeId, abs: (f32, f32)) -> Vec<Command> {
-        let mut commands = std::mem::take(&mut self.run.commands);
+        let mut commands = std::mem::take(&mut self.scene.scratch.run.commands);
         let at = RecordAt {
             parent: abs,
             offset: (0.0, 0.0),
@@ -967,8 +1123,8 @@ impl Tree {
         picture: usize,
         layer: usize,
     ) {
-        if self.layers.pictures.len() > picture {
-            self.retained_layers.owners.insert(
+        if self.scene.layers.pictures.len() > picture {
+            self.scene.retained.owners.insert(
                 id,
                 RecordedOwner {
                     commands,
@@ -998,11 +1154,11 @@ impl Tree {
         // the clip by whatever chrome sits over the list.
         let offset_layer =
             self.push_layer(id, crate::scene::LayerKind::Offset { x: abs.0, y: abs.1 });
-        let picture_index = self.layers.pictures.len();
-        let layer_index = self.layers.layers.len();
+        let picture_index = self.scene.layers.pictures.len();
+        let layer_index = self.scene.layers.layers.len();
         if !self.picture_fresh(id, (0.0, 0.0)) {
             self.fill_owner(id);
-        } else if let Some(picture) = self.pictures.get(&id).cloned() {
+        } else if let Some(picture) = self.scene.pictures.get(&id).cloned() {
             self.adopt_picture(picture);
         }
         self.remember_owner(
@@ -1031,7 +1187,7 @@ impl Tree {
         let Some((x, y)) = self.get(id).map(|node| (node.x(), node.y())) else {
             return Vec::new();
         };
-        let mut commands = std::mem::take(&mut self.run.commands);
+        let mut commands = std::mem::take(&mut self.scene.scratch.run.commands);
         let visits = self.record_node(
             id,
             &mut commands,
@@ -1043,24 +1199,25 @@ impl Tree {
                 descend: true,
             },
         );
-        self.layer_record_visits = self
+        self.scene.layer_record_visits = self
+            .scene
             .layer_record_visits
             .saturating_add(crate::cast::u32_from_usize(visits));
         commands
     }
 
     fn store_picture(&mut self, id: NodeId, mut commands: Vec<Command>, origin: (f32, f32)) {
-        if let Some(previous) = self.pictures.get(&id)
+        if let Some(previous) = self.scene.pictures.get(&id)
             && previous.origin == origin
             && previous.commands().as_ref() == commands.as_slice()
         {
             self.adopt_picture(Arc::clone(previous));
             self.clear_repaint(id);
             commands.clear();
-            self.run.commands = commands;
+            self.scene.scratch.run.commands = commands;
             return;
         }
-        self.picture_writes = self.picture_writes.saturating_add(commands.len());
+        self.scene.picture_writes = self.scene.picture_writes.saturating_add(commands.len());
         let picture_id = crate::tree::picture_id::child_picture_id(id);
         self.commit_picture_repaint(
             id,
@@ -1070,19 +1227,19 @@ impl Tree {
         );
         let picture = Arc::new(crate::scene::Picture::new(
             picture_id,
-            self.layer_epoch,
+            self.scene.layer_epoch,
             origin,
             commands.drain(..).collect(),
         ));
-        self.run.commands = commands;
-        self.pictures.insert(id, Arc::clone(&picture));
+        self.scene.scratch.run.commands = commands;
+        self.scene.pictures.insert(id, Arc::clone(&picture));
         self.adopt_picture(picture);
         self.clear_repaint(id);
     }
 
     fn adopt_picture(&mut self, picture: Arc<crate::scene::Picture>) {
         let id = picture.id;
-        self.layers.pictures.push(picture);
+        self.scene.layers.pictures.push(picture);
         self.append_layer(
             LayerKey::Picture(id),
             crate::scene::LayerKind::Picture { picture: id },
@@ -1119,47 +1276,47 @@ impl Tree {
         key: LayerKey,
         kind: crate::scene::LayerKind,
     ) -> crate::scene::LayerId {
-        self.retained_layers.keys.push(key);
-        let id = crate::scene::LayerId(crate::cast::u32_from_usize(self.layers.layers.len()));
-        let parent = self.layer_stack.last().copied();
-        self.layers.layers.push(crate::scene::Layer {
+        self.scene.retained.keys.push(key);
+        let id = crate::scene::LayerId(crate::cast::u32_from_usize(self.scene.layers.layers.len()));
+        let parent = self.scene.scratch.layer_stack.last().copied();
+        self.scene.layers.layers.push(crate::scene::Layer {
             kind,
             parent,
             first_child: None,
             next: None,
         });
-        self.layer_tail.push(None);
+        self.scene.scratch.layer_tail.push(None);
         if let Some(parent) = parent {
             self.attach_layer_child(parent, id);
-        } else if let Some(tail) = self.layer_top {
-            self.layers.layers[tail.0 as usize].next = Some(id);
-            self.layer_top = Some(id);
+        } else if let Some(tail) = self.scene.scratch.layer_top {
+            self.scene.layers.layers[tail.0 as usize].next = Some(id);
+            self.scene.scratch.layer_top = Some(id);
         } else {
-            self.layers.root = id;
-            self.layer_top = Some(id);
+            self.scene.layers.root = id;
+            self.scene.scratch.layer_top = Some(id);
         }
         id
     }
 
     fn attach_layer_child(&mut self, parent: crate::scene::LayerId, child: crate::scene::LayerId) {
         let slot = parent.0 as usize;
-        if let Some(tail) = self.layer_tail[slot] {
-            self.layers.layers[tail.0 as usize].next = Some(child);
+        if let Some(tail) = self.scene.scratch.layer_tail[slot] {
+            self.scene.layers.layers[tail.0 as usize].next = Some(child);
         } else {
-            self.layers.layers[slot].first_child = Some(child);
+            self.scene.layers.layers[slot].first_child = Some(child);
         }
-        self.layer_tail[slot] = Some(child);
+        self.scene.scratch.layer_tail[slot] = Some(child);
     }
 
     fn push_layer(&mut self, node: NodeId, kind: crate::scene::LayerKind) -> crate::scene::LayerId {
         let id = self.note_layer(node, kind);
-        self.layer_stack.push(id);
+        self.scene.scratch.layer_stack.push(id);
         id
     }
 
     fn pop_layers(&mut self, count: usize) {
         for _ in 0..count {
-            self.layer_stack.pop();
+            self.scene.scratch.layer_stack.pop();
         }
     }
 }
