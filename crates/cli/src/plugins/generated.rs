@@ -32,9 +32,7 @@ pub fn prepare(app: &App, target: &str, verbose: bool) -> Result<NativeBuild> {
     crate::sync::platform(app, target, &framework, &resolved.platform)?;
     fs::create_dir_all(registry.join("src/bin"))?;
     fs::create_dir_all(entry.join("src"))?;
-    if !workspace.join("Cargo.lock").is_file() {
-        fs::copy(framework.join("Cargo.lock"), workspace.join("Cargo.lock"))?;
-    }
+    sync_workspace_lockfile(&workspace, &framework)?;
     let registry_name = format!("impasto-registry-{target}");
     use std::hash::{Hash as _, Hasher as _};
     let mut hash = std::hash::DefaultHasher::new();
@@ -555,4 +553,70 @@ pub extern "system" fn JNI_OnLoad(_: *mut std::ffi::c_void, _: *mut std::ffi::c_
         )?;
     }
     Ok(source)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn sync_workspace_lockfile(workspace: &Path, framework: &Path) -> Result<()> {
+    let bytes = fs::read(framework.join("Cargo.lock"))?;
+    let digest = sha256_hex(&bytes);
+    let target = workspace.join("Cargo.lock");
+    let stamp = workspace.join("framework-lock.sha256");
+    if target.is_file() && fs::read_to_string(&stamp).is_ok_and(|saved| saved.trim() == digest) {
+        return Ok(());
+    }
+    write_blob(&target, &bytes)?;
+    write(&stamp, &format!("{digest}\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_workspace_lockfile_reseeds_only_when_framework_lock_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let framework = dir.path().join("framework");
+        let workspace = dir.path().join("workspace");
+        fs::create_dir_all(&framework)?;
+        fs::create_dir_all(&workspace)?;
+
+        let lock_v1 = b"version = 4\n# v1\n";
+        fs::write(framework.join("Cargo.lock"), lock_v1)?;
+        sync_workspace_lockfile(&workspace, &framework)?;
+
+        let stamp_v1 = fs::read_to_string(workspace.join("framework-lock.sha256"))?;
+        assert_eq!(fs::read(workspace.join("Cargo.lock"))?, lock_v1);
+        assert_eq!(stamp_v1.trim(), sha256_hex(lock_v1));
+
+        // App-specific lockfile edits survive when framework/Cargo.lock has not changed.
+        let app_resolved = b"version = 4\n# v1 + app\n";
+        fs::write(workspace.join("Cargo.lock"), app_resolved)?;
+        sync_workspace_lockfile(&workspace, &framework)?;
+        assert_eq!(fs::read(workspace.join("Cargo.lock"))?, app_resolved);
+
+        // Missing stamp (pre-fix stale workspace lockfile) triggers re-seeding.
+        fs::remove_file(workspace.join("framework-lock.sha256"))?;
+        sync_workspace_lockfile(&workspace, &framework)?;
+        assert_eq!(fs::read(workspace.join("Cargo.lock"))?, lock_v1);
+
+        // Framework lockfile change triggers re-seeding and updates the stamp.
+        let lock_v2 = b"version = 4\n# v2\n";
+        fs::write(framework.join("Cargo.lock"), lock_v2)?;
+        sync_workspace_lockfile(&workspace, &framework)?;
+        assert_eq!(fs::read(workspace.join("Cargo.lock"))?, lock_v2);
+        assert_eq!(
+            fs::read_to_string(workspace.join("framework-lock.sha256"))?.trim(),
+            sha256_hex(lock_v2)
+        );
+        Ok(())
+    }
 }
