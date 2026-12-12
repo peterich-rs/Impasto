@@ -23,7 +23,7 @@ fn a_rejected_font_is_logged_without_its_bytes() {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let capture = Capture(Arc::clone(&lines));
     tracing::subscriber::with_default(capture, || {
-        let mut shaper = raster::ParleyShaper::new(raster::FontLibrary::new());
+        let mut shaper = raster::SkiaShaper::new(raster::FontLibrary::new());
         assert!(!shaper.register("Custom", secret));
     });
     let lines = lines.lock().unwrap_or_else(|error| error.into_inner());
@@ -196,7 +196,7 @@ impl TestHarness {
             clipboard: None,
             idle_gc_needed: false,
         }));
-        let shaper = Rc::new(RefCell::new(raster::ParleyShaper::new(library)));
+        let shaper = Rc::new(RefCell::new(raster::SkiaShaper::new(library)));
         let aliases = Arc::default();
         let runtime = UiHost {
             #[cfg(any(debug_assertions, feature = "devtools-server"))]

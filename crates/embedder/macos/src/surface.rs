@@ -8,13 +8,13 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use objc2::rc::Retained;
 
 use embedder::{Presented, Surface, SurfaceTarget};
-use raster::{PixelSize, Rasterizer, RawSurfaceHandle, Status, WgpuSurface};
+use raster::{PixelSize, Rasterizer, RawSurfaceHandle, RenderSurface, Status};
 
 use crate::compositor::Layer;
 use crate::pixels::write_rgba_png;
 
 pub struct MetalSurface {
-    surface: WgpuSurface,
+    surface: RenderSurface,
     layer: Layer,
     compositor: Option<Arc<crate::compositor::Compositor>>,
     dump: Option<PathBuf>,
@@ -33,7 +33,7 @@ impl MetalSurface {
         // SAFETY: SurfaceReady lends a live layer until raster takes ownership.
         let retained =
             unsafe { Layer::retain(layer.as_ptr().cast()) }.ok_or(Status::SurfaceLost)?;
-        // SAFETY: the retained layer outlives the wgpu surface.
+        // SAFETY: the retained layer outlives the render surface.
         let surface = unsafe {
             raster.create_surface(RawSurfaceHandle::CoreAnimationLayer(layer), target.pixels)
         }?;

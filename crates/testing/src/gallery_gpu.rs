@@ -142,7 +142,7 @@ fn gallery_mounts_and_opens_a_stock() -> Result<()> {
 mod gpu_tests {
     use super::{advance, open_gallery};
     use anyhow::{Context as _, Result, ensure};
-    use raster::{FontLibrary, ParleyShaper, PixelSize, RasterOptions, Rasterizer, Status};
+    use raster::{FontLibrary, PixelSize, RasterOptions, Rasterizer, SkiaShaper, Status};
 
     #[test]
     fn snapshot_png_uses_the_current_viewport() -> Result<()> {
@@ -195,7 +195,7 @@ mod gpu_tests {
     #[test]
     fn gallery_renders_headless_gpu() -> Result<()> {
         let fonts = FontLibrary::new();
-        let mut shaper = ParleyShaper::new(fonts.clone());
+        let mut shaper = SkiaShaper::new(fonts.clone());
         ensure!(
             shaper.register("Sans", raster::DEFAULT_SANS_FONT),
             "failed to register the Gallery smoke-test font"

@@ -522,10 +522,9 @@ fn versions_method() -> Result<PluginValue, String> {
             "shell",
             PluginValue::Str(env!("CARGO_PKG_VERSION").to_owned()),
         ),
-        ("wgpu", PluginValue::Str(locked_version("wgpu").to_owned())),
         (
-            "parley",
-            PluginValue::Str(locked_version("parley").to_owned()),
+            "skiaSafe",
+            PluginValue::Str(locked_version("skia-safe").to_owned()),
         ),
         ("quickjsPin", PluginValue::Str(quickjs_pin().to_owned())),
     ]))

@@ -399,52 +399,6 @@ impl LogSink for XlogSink {
 }
 
 static INSTALLED: OnceLock<()> = OnceLock::new();
-static WGPU_LOG: WgpuLogBridge = WgpuLogBridge;
-
-fn should_forward_wgpu_log(target: &str, level: log::Level) -> bool {
-    if !(target.starts_with("wgpu_core") || target.starts_with("wgpu_hal")) {
-        return false;
-    }
-    level <= log::Level::Warn
-        || (level == log::Level::Debug
-            && (target == "wgpu_core::instance"
-                || target == "wgpu_hal::gles::egl"
-                || target == "wgpu_hal::vulkan::instance"))
-}
-
-struct WgpuLogBridge;
-
-impl log::Log for WgpuLogBridge {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        should_forward_wgpu_log(metadata.target(), metadata.level())
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        if !self.enabled(record.metadata()) {
-            return;
-        }
-        let target = record.target();
-        match record.level() {
-            log::Level::Error => {
-                tracing::error!(target: "impasto::gpu", wgpu = target, "{}", record.args());
-            }
-            log::Level::Warn => {
-                tracing::warn!(target: "impasto::gpu", wgpu = target, "{}", record.args());
-            }
-            log::Level::Debug => {
-                let message = record.args().to_string();
-                if target == "wgpu_core::instance" && message.contains("failed") {
-                    tracing::warn!(target: "impasto::gpu", wgpu = target, "{message}");
-                } else {
-                    tracing::debug!(target: "impasto::gpu", wgpu = target, "{message}");
-                }
-            }
-            log::Level::Info | log::Level::Trace => {}
-        }
-    }
-
-    fn flush(&self) {}
-}
 
 /// Installs the process subscriber. A second call is ignored.
 /// The optional file sink is available on desktop and Android.
@@ -474,9 +428,6 @@ pub fn install(log_dir: Option<&std::path::Path>, devtools: Option<Arc<Diagnosti
         .with(crate::diagnostics::system_trace::layer())
         .with(crate::diagnostics::timeline::layer());
     let _ = tracing::subscriber::set_global_default(subscriber);
-    if log::set_logger(&WGPU_LOG).is_ok() {
-        log::set_max_level(log::LevelFilter::Debug);
-    }
 }
 
 /// Replaces the process filter and rebuilds callsite interest.
@@ -580,36 +531,6 @@ mod tests {
         assert!(targets.would_enable("impasto::render", &Level::DEBUG));
         assert!(!targets.would_enable("impasto::shell", &Level::WARN));
         assert_eq!(format_targets(&targets), "debug,impasto::shell=error");
-    }
-
-    #[test]
-    fn wgpu_log_bridge_filters_targets_and_levels() {
-        assert!(should_forward_wgpu_log(
-            "wgpu_hal::gles::egl",
-            log::Level::Error
-        ));
-        assert!(should_forward_wgpu_log(
-            "wgpu_core::device",
-            log::Level::Warn
-        ));
-        assert!(should_forward_wgpu_log(
-            "wgpu_core::instance",
-            log::Level::Debug
-        ));
-        assert!(should_forward_wgpu_log(
-            "wgpu_hal::gles::egl",
-            log::Level::Debug
-        ));
-        assert!(should_forward_wgpu_log(
-            "wgpu_hal::vulkan::instance",
-            log::Level::Debug
-        ));
-        assert!(!should_forward_wgpu_log(
-            "wgpu_core::hub",
-            log::Level::Debug
-        ));
-        assert!(!should_forward_wgpu_log("wgpu_core::hub", log::Level::Info));
-        assert!(!should_forward_wgpu_log("other_crate", log::Level::Error));
     }
 
     struct Restore(Targets);

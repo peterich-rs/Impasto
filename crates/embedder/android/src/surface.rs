@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use embedder::{OpenSurface, Presented, Surface, SurfaceId};
 use raster::{
-    FontLibrary, PixelSize, RasterBackend, RasterOptions, Rasterizer, RawSurfaceHandle, Status,
-    WgpuSurface,
+    FontLibrary, PixelSize, RasterBackend, RasterOptions, Rasterizer, RawSurfaceHandle,
+    RenderSurface, Status,
 };
 
 #[derive(Clone, Copy)]
@@ -56,7 +56,7 @@ impl Renderer {
 
 struct WindowSurface {
     hardware_buffers: Arc<AtomicBool>,
-    surface: WgpuSurface,
+    surface: RenderSurface,
     first_frame: Option<Box<dyn FnOnce()>>,
 }
 

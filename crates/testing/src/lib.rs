@@ -238,7 +238,7 @@ pub fn run_filtered(
         JsSession::open_with(
             code,
             name,
-            raster::ParleyShaper::new(snapshots.fonts.clone()),
+            raster::SkiaShaper::new(snapshots.fonts.clone()),
             log,
             config,
         )?
