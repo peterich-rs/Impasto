@@ -27,13 +27,14 @@ impl Tree {
         if !rule.is_valid() {
             return Err(Error::BadNumber);
         }
-        self.next_scroll_rule = self
+        self.motion.next_scroll_rule = self
+            .motion
             .next_scroll_rule
             .checked_add(1)
             .ok_or(Error::BadNumber)?;
-        let id = self.next_scroll_rule;
-        self.scroll_threshold_epoch = None;
-        self.scroll_thresholds.insert(
+        let id = self.motion.next_scroll_rule;
+        self.motion.scroll_threshold_epoch = None;
+        self.motion.scroll_thresholds.insert(
             id,
             ThresholdState {
                 node,
@@ -46,7 +47,7 @@ impl Tree {
     }
 
     pub fn remove_scroll_threshold(&mut self, id: u32) {
-        if self.scroll_thresholds.remove(&id).is_some() {
+        if self.motion.scroll_thresholds.remove(&id).is_some() {
             self.paint_layer_value();
         }
     }
@@ -65,12 +66,14 @@ impl Tree {
     /// Initializes rules after layout and returns each edge once.
     pub fn update_scroll_thresholds(&mut self) -> Vec<(u32, bool)> {
         let epoch = self.scroll_driver_epoch();
-        if self.scroll_thresholds.is_empty() || self.scroll_threshold_epoch == Some(epoch) {
+        if self.motion.scroll_thresholds.is_empty()
+            || self.motion.scroll_threshold_epoch == Some(epoch)
+        {
             return Vec::new();
         }
-        self.scroll_threshold_epoch = Some(epoch);
+        self.motion.scroll_threshold_epoch = Some(epoch);
         let mut changes = Vec::new();
-        let mut rules = std::mem::take(&mut self.scroll_thresholds);
+        let mut rules = std::mem::take(&mut self.motion.scroll_thresholds);
         rules.retain(|&id, state| {
             let Some((value, limit)) = self.scroll_channel(state.node, state.rule.source) else {
                 return false;
@@ -82,7 +85,7 @@ impl Tree {
             }
             true
         });
-        self.scroll_thresholds = rules;
+        self.motion.scroll_thresholds = rules;
         changes
     }
 
@@ -92,7 +95,7 @@ impl Tree {
         prop: CompositorProp,
     ) -> Option<[f32; 2]> {
         let mut range: Option<[f32; 2]> = None;
-        for state in self.scroll_thresholds.values() {
+        for state in self.motion.scroll_thresholds.values() {
             if state.node != node || state.rule.source.prop() != prop {
                 continue;
             }
@@ -166,8 +169,8 @@ impl Tree {
             return;
         }
         let progress = progress.clamp(0.0, 1.0);
-        if progress != self.back_progress {
-            self.back_progress = progress;
+        if progress != self.motion.back_progress {
+            self.motion.back_progress = progress;
             self.paint_layer_value();
         }
     }
@@ -196,12 +199,16 @@ impl Tree {
             };
             if !self.axis_of(target).allows(anim)
                 || source == target
-                || self.scroll_bindings.get(&source).is_some_and(|rules| {
-                    rules
-                        .values()
-                        .any(|rule| rule.prop.scroll_channel().is_some())
-                })
-                || self.scroll_bindings.values().any(|rules| {
+                || self
+                    .motion
+                    .scroll_bindings
+                    .get(&source)
+                    .is_some_and(|rules| {
+                        rules
+                            .values()
+                            .any(|rule| rule.prop.scroll_channel().is_some())
+                    })
+                || self.motion.scroll_bindings.values().any(|rules| {
                     rules.values().any(|rule| {
                         rule.source.on_node(target) && rule.prop.scroll_channel().is_some()
                     })
@@ -211,61 +218,76 @@ impl Tree {
             }
         }
         // A channel has one owner. Uniform and axis-specific scale overlap.
-        if self.scroll_bindings.get(&target).is_some_and(|rules| {
-            rules.values().any(|rule| {
-                rule.prop == prop
-                    || matches!(
-                        (rule.prop, prop),
-                        (
-                            ScrollTargetProp::Scale,
-                            ScrollTargetProp::ScaleX | ScrollTargetProp::ScaleY
-                        ) | (
-                            ScrollTargetProp::ScaleX | ScrollTargetProp::ScaleY,
-                            ScrollTargetProp::Scale
+        if self
+            .motion
+            .scroll_bindings
+            .get(&target)
+            .is_some_and(|rules| {
+                rules.values().any(|rule| {
+                    rule.prop == prop
+                        || matches!(
+                            (rule.prop, prop),
+                            (
+                                ScrollTargetProp::Scale,
+                                ScrollTargetProp::ScaleX | ScrollTargetProp::ScaleY
+                            ) | (
+                                ScrollTargetProp::ScaleX | ScrollTargetProp::ScaleY,
+                                ScrollTargetProp::Scale
+                            )
                         )
-                    )
+                })
             })
-        }) {
+        {
             return Err(Error::WrongKind);
         }
-        self.next_scroll_rule = self
+        self.motion.next_scroll_rule = self
+            .motion
             .next_scroll_rule
             .checked_add(1)
             .ok_or(Error::BadNumber)?;
-        let id = self.next_scroll_rule;
-        self.scroll_bindings.entry(target).or_default().insert(
-            id,
-            NodeScrollBinding {
-                source,
-                prop,
-                curve: Arc::new(curve),
-            },
-        );
+        let id = self.motion.next_scroll_rule;
+        self.motion
+            .scroll_bindings
+            .entry(target)
+            .or_default()
+            .insert(
+                id,
+                NodeScrollBinding {
+                    source,
+                    prop,
+                    curve: Arc::new(curve),
+                },
+            );
         self.repaint_ancestors(target);
         Ok(id)
     }
 
     pub fn remove_scroll_binding(&mut self, id: u32) {
         let target = self
+            .motion
             .scroll_bindings
             .iter_mut()
             .find_map(|(&target, rules)| rules.remove(&id).map(|_| target));
         if let Some(target) = target {
             if self
+                .motion
                 .scroll_bindings
                 .get(&target)
                 .is_some_and(|rules| rules.is_empty())
             {
-                self.scroll_bindings.remove(&target);
+                self.motion.scroll_bindings.remove(&target);
             }
             self.repaint_ancestors(target);
         }
     }
 
     pub(super) fn forget_scroll_rules(&mut self, node: NodeId) {
-        self.scroll_thresholds.retain(|_, state| state.node != node);
-        self.scroll_bindings.remove(&node);
+        self.motion
+            .scroll_thresholds
+            .retain(|_, state| state.node != node);
+        self.motion.scroll_bindings.remove(&node);
         let stale: Vec<_> = self
+            .motion
             .scroll_bindings
             .values()
             .flat_map(|rules| rules.iter())
@@ -280,7 +302,8 @@ impl Tree {
         &self,
         target: NodeId,
     ) -> impl Iterator<Item = (ScrollTargetProp, ScrollValue)> + '_ {
-        self.scroll_bindings
+        self.motion
+            .scroll_bindings
             .get(&target)
             .into_iter()
             .flat_map(|rules| rules.values())
@@ -289,7 +312,7 @@ impl Tree {
                     BindingSource::Scroll { node, channel } => {
                         self.scroll_channel(node, channel)?.0
                     }
-                    BindingSource::BackProgress => self.back_progress,
+                    BindingSource::BackProgress => self.motion.back_progress,
                 };
                 Some((rule.prop, rule.prop.evaluate(&rule.curve, value)))
             })
@@ -297,7 +320,7 @@ impl Tree {
 
     pub(super) fn effective_transform(&self, id: NodeId) -> Option<TransformGeom> {
         let geometry = self.get(id)?.transform();
-        if !self.scroll_bindings.contains_key(&id) {
+        if !self.motion.scroll_bindings.contains_key(&id) {
             return Some(geometry);
         }
         let mut transform = geometry.compositor_transform(0.0, 0.0, 0.0, 0.0);
@@ -319,6 +342,7 @@ impl Tree {
     /// Reconcile linked offsets before list measurement or input sees the tree.
     pub fn sync_scroll_offsets(&mut self) {
         let offsets: Vec<_> = self
+            .motion
             .scroll_bindings
             .keys()
             .flat_map(|&target| {
@@ -416,7 +440,7 @@ mod tests {
                 hysteresis: 0.0,
             },
         )?;
-        tree.list_compositor_windows.insert(
+        tree.motion.list_compositor_windows.insert(
             scroll,
             Some(ListCompositorWindow {
                 bounds: [70.0, 350.0],

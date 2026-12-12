@@ -70,7 +70,7 @@ fn chunk<'a>(
             let group = if source.extension().is_some_and(|ext| {
                 matches!(
                     ext.to_str(),
-                    Some("svg" | "wgsl" | "png" | "webp" | "jpg" | "jpeg" | "ttf" | "otf")
+                    Some("svg" | "sksl" | "png" | "webp" | "jpg" | "jpeg" | "ttf" | "otf")
                 )
             }) {
                 "compiledAsset"

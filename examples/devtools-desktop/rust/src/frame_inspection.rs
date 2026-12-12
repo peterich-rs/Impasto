@@ -150,37 +150,37 @@ pub(super) fn diff_frames(
         return Vec::new();
     };
     [
-        ("UI ms", a.ui_ms, b.ui_ms),
-        ("Script ms", a.script_ms, b.script_ms),
+        ("UI ms", a.timing.ui_ms, b.timing.ui_ms),
+        ("Script ms", a.timing.script_ms, b.timing.script_ms),
         (
             "Layout ms",
-            a.laywork_ms.max(a.layout_ms),
-            b.laywork_ms.max(b.layout_ms),
+            a.layout.laywork_ms.max(a.timing.layout_ms),
+            b.layout.laywork_ms.max(b.timing.layout_ms),
         ),
-        ("Record ms", a.record_ms, b.record_ms),
-        ("Queue ms", a.queue_ms, b.queue_ms),
-        ("Raster ms", a.raster_ms, b.raster_ms),
+        ("Record ms", a.timing.record_ms, b.timing.record_ms),
+        ("Queue ms", a.timing.queue_ms, b.timing.queue_ms),
+        ("Raster ms", a.timing.raster_ms, b.timing.raster_ms),
         ("GPU ms", frames::gpu_duration(&a), frames::gpu_duration(&b)),
-        ("E2E ms", a.e2e_ms, b.e2e_ms),
+        ("E2E ms", a.timing.e2e_ms, b.timing.e2e_ms),
         (
             "Nodes created",
-            f64::from(a.nodes_created),
-            f64::from(b.nodes_created),
+            f64::from(a.layout.nodes_created),
+            f64::from(b.layout.nodes_created),
         ),
         (
             "Style resolves",
-            f64::from(a.style_resolves),
-            f64::from(b.style_resolves),
+            f64::from(a.layout.style_resolves),
+            f64::from(b.layout.style_resolves),
         ),
         (
             "Text shaped",
-            f64::from(a.text_shaped),
-            f64::from(b.text_shaped),
+            f64::from(a.layout.text_shaped),
+            f64::from(b.layout.text_shaped),
         ),
         (
             "Pictures rebuilt",
-            a.picture_rebuilt as f64,
-            b.picture_rebuilt as f64,
+            a.scene.picture_rebuilt as f64,
+            b.scene.picture_rebuilt as f64,
         ),
     ]
     .into_iter()
@@ -242,7 +242,7 @@ pub(super) fn frame_context(desktop: &Desktop, frame_id: String) -> Vec<Row> {
         return Vec::new();
     };
     let mut result = Vec::new();
-    if let Some(block) = &record.compositor_block {
+    if let Some(block) = &record.timing.compositor_block {
         let metadata = block
             .node
             .as_deref()
@@ -350,16 +350,19 @@ pub(super) fn compare_frame_range(
     let average = |sum: f64, count: u32| sum / f64::from(count.max(1));
     Ok(FrameComparison {
         selected_ui_ms: average(
-            selected().map(|frame| frame.ui_ms).sum(),
+            selected().map(|frame| frame.timing.ui_ms).sum(),
             selected_stats.count,
         ),
         selected_raster_ms: average(
-            selected().map(|frame| frame.raster_ms).sum(),
+            selected().map(|frame| frame.timing.raster_ms).sum(),
             selected_stats.count,
         ),
-        all_ui_ms: average(all.iter().map(|frame| frame.ui_ms).sum(), all_stats.count),
+        all_ui_ms: average(
+            all.iter().map(|frame| frame.timing.ui_ms).sum(),
+            all_stats.count,
+        ),
         all_raster_ms: average(
-            all.iter().map(|frame| frame.raster_ms).sum(),
+            all.iter().map(|frame| frame.timing.raster_ms).sum(),
             all_stats.count,
         ),
         selected: selected_stats,

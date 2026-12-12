@@ -17,7 +17,7 @@ pub(in crate::tree) struct FocusGroup {
 impl Tree {
     /// Whether a primary tap on inert background dismisses the focused editor.
     pub fn set_blur_on_outside_tap(&mut self, enabled: bool) {
-        self.blur_on_outside_tap = enabled;
+        self.interaction.blur_on_outside_tap = enabled;
     }
 
     /// Marks `id` as a tap-to-focus target. Any node may carry the flag.
@@ -25,7 +25,7 @@ impl Tree {
     pub fn set_focusable(&mut self, id: NodeId, focusable: bool) -> Result<Vec<Gesture>, Error> {
         self.node_mut(id)?.set_focusable_flag(focusable);
         self.mark_semantics_text(id);
-        if !focusable && self.focused == Some(id) {
+        if !focusable && self.interaction.focused() == Some(id) {
             Ok(self.move_focus(None))
         } else {
             Ok(Vec::new())
@@ -33,7 +33,7 @@ impl Tree {
     }
 
     pub fn focused(&self) -> Option<NodeId> {
-        self.focused
+        self.interaction.focused()
     }
 
     /// Whether `id` is marked focusable. Unknown ids are [`Error::UnknownNode`].
@@ -61,7 +61,7 @@ impl Tree {
         if next.is_some_and(|id| !self.inside_scope(id)) {
             return Vec::new();
         }
-        let visible = self.arena.keyboard_modality
+        let visible = self.interaction.pointers.keyboard_modality
             || next.is_some_and(|id| {
                 self.get(id)
                     .and_then(|node| node.text())
@@ -70,11 +70,11 @@ impl Tree {
         if let Some(id) = next {
             self.set_state_bit(id, NodeState::FOCUS_VISIBLE, visible);
         }
-        if self.focused == next {
+        if self.interaction.focused == next {
             return Vec::new();
         }
         let mut gestures = Vec::new();
-        if let Some(old) = self.focused.take() {
+        if let Some(old) = self.interaction.focused.take() {
             self.set_state_bit(old, NodeState::FOCUSED, false);
             self.set_state_bit(old, NodeState::FOCUS_VISIBLE, false);
             let mut current = Some(old);
@@ -89,10 +89,10 @@ impl Tree {
             gestures.push(Gesture::Blur(old));
         }
         if let Some(id) = next {
-            self.focused = Some(id);
+            self.interaction.focused = Some(id);
             if let Some(group) = self
                 .focus_group_of(id)
-                .and_then(|group| self.focus_groups.get_mut(&group))
+                .and_then(|group| self.interaction.focus_groups.get_mut(&group))
             {
                 group.last = Some(id);
             }
@@ -118,8 +118,9 @@ impl Tree {
     /// scope is cleared.
     pub fn push_focus_scope(&mut self, id: NodeId) -> Result<Vec<Gesture>, Error> {
         self.node(id)?;
-        self.scopes.push(id);
+        self.interaction.scopes.push(id);
         if self
+            .interaction
             .focused
             .is_some_and(|focused| !self.inside_scope(focused))
         {
@@ -131,21 +132,26 @@ impl Tree {
 
     /// Drops the innermost scope. An empty stack stays empty.
     pub fn pop_focus_scope(&mut self) -> bool {
-        self.scopes.pop().is_some()
+        self.interaction.scopes.pop().is_some()
     }
 
     /// Removes this scope and reports whether it was the active scope.
     pub fn remove_focus_scope(&mut self, id: NodeId) -> bool {
-        let Some(index) = self.scopes.iter().rposition(|scope| *scope == id) else {
+        let Some(index) = self
+            .interaction
+            .scopes
+            .iter()
+            .rposition(|scope| *scope == id)
+        else {
             return false;
         };
-        let was_active = index + 1 == self.scopes.len();
-        self.scopes.remove(index);
+        let was_active = index + 1 == self.interaction.scopes.len();
+        self.interaction.scopes.remove(index);
         was_active
     }
 
     pub fn active_focus_scope(&self) -> Option<NodeId> {
-        self.scopes.last().copied()
+        self.interaction.active_scope()
     }
 
     pub fn set_focus_group(
@@ -155,8 +161,12 @@ impl Tree {
     ) -> Result<(), Error> {
         self.node(id)?;
         if let Some((orientation, wrap)) = spec {
-            let last = self.focus_groups.get(&id).and_then(|group| group.last);
-            self.focus_groups.insert(
+            let last = self
+                .interaction
+                .focus_groups
+                .get(&id)
+                .and_then(|group| group.last);
+            self.interaction.focus_groups.insert(
                 id,
                 FocusGroup {
                     orientation,
@@ -165,13 +175,13 @@ impl Tree {
                 },
             );
         } else {
-            self.focus_groups.remove(&id);
+            self.interaction.focus_groups.remove(&id);
         }
         Ok(())
     }
 
     fn focus_group_of(&self, id: NodeId) -> Option<NodeId> {
-        if self.focus_groups.is_empty() {
+        if self.interaction.focus_groups.is_empty() {
             return None;
         }
         let mut parent = self.get(id)?.parent();
@@ -179,7 +189,7 @@ impl Tree {
             if !self.inside_scope(id) {
                 return None;
             }
-            if self.focus_groups.contains_key(&id) {
+            if self.interaction.focus_groups.contains_key(&id) {
                 return Some(id);
             }
             parent = self.get(id)?.parent();
@@ -189,9 +199,9 @@ impl Tree {
 
     pub fn focus_group_key(&mut self, key: crate::session::Key) -> Option<Vec<Gesture>> {
         use crate::session::Key;
-        let focused = self.focused?;
+        let focused = self.interaction.focused()?;
         let id = self.focus_group_of(focused)?;
-        let group = self.focus_groups.get(&id)?;
+        let group = self.interaction.focus_groups.get(&id)?;
         let horizontal = group.orientation != FocusOrientation::Vertical;
         let vertical = group.orientation != FocusOrientation::Horizontal;
         let mut nodes = Vec::new();
@@ -232,14 +242,14 @@ impl Tree {
             }
             _ => return None,
         };
-        self.arena.keyboard_modality = true;
+        self.interaction.pointers.keyboard_modality = true;
         Some(self.move_focus(Some(nodes[next])))
     }
 
     /// Moves focus by tree order or by geometry, inside the active scope.
     pub fn focus_step(&mut self, direction: FocusDirection) -> Vec<Gesture> {
-        self.arena.keyboard_modality = true;
-        let Some(root) = self.scopes.last().copied().or(self.root) else {
+        self.interaction.pointers.keyboard_modality = true;
+        let Some(root) = self.interaction.active_scope().or(self.store.root) else {
             return Vec::new();
         };
         let mut nodes = Vec::new();
@@ -259,8 +269,8 @@ impl Tree {
             nodes = keyed.into_iter().map(|(_, id)| id).collect();
         }
         let tabbing = matches!(direction, FocusDirection::Next | FocusDirection::Previous);
-        let mut current_stop = self.focused;
-        if tabbing && !self.focus_groups.is_empty() {
+        let mut current_stop = self.interaction.focused();
+        if tabbing && !self.interaction.focus_groups.is_empty() {
             let mut stops = Vec::new();
             let mut group_indices = HashMap::new();
             for node in nodes {
@@ -275,7 +285,8 @@ impl Tree {
                             .contains(NodeState::SELECTED)
                     };
                     if selected(node)
-                        || (!selected(stops[index]) && self.focus_groups[&id].last == Some(node))
+                        || (!selected(stops[index])
+                            && self.interaction.focus_groups[&id].last == Some(node))
                     {
                         stops[index] = node;
                     }
@@ -283,7 +294,10 @@ impl Tree {
                     stops.push(node);
                 }
             }
-            if let Some(group) = self.focused.and_then(|id| self.focus_group_of(id))
+            if let Some(group) = self
+                .interaction
+                .focused()
+                .and_then(|id| self.focus_group_of(id))
                 && let Some(index) = group_indices.get(&group)
             {
                 current_stop = Some(stops[*index]);
@@ -440,7 +454,7 @@ impl Tree {
     }
 
     pub(in crate::tree) fn blur_contained(&mut self, root: NodeId) -> Vec<Gesture> {
-        let Some(focused) = self.focused else {
+        let Some(focused) = self.interaction.focused() else {
             return Vec::new();
         };
         match self.is_under(focused, root) {

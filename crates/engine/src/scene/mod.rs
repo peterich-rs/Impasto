@@ -31,8 +31,8 @@ pub(crate) use compositor_track::{compositor_alpha, list_scroll_prediction};
 pub use corners::CornerShape;
 pub use image::ContentMode;
 pub use layer::{
-    HiddenImageDemand, Layer, LayerId, LayerKind, LayerTree, PaintSlot, Picture, PictureId,
-    PictureUpdate, SELF_PICTURE, SceneChanges, SceneDelta,
+    HiddenImageDemand, Layer, LayerId, LayerKind, LayerTree, LayerTreeError, PaintSlot, Picture,
+    PictureId, PictureUpdate, SELF_PICTURE, SceneChanges, SceneDelta,
 };
 pub use paint::{
     BackdropMaterial, BlendMode, BoxShadow, ColorMatrix, ColorSpace, ColorStop, EdgeBorders,

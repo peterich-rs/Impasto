@@ -66,7 +66,7 @@ impl Tree {
             return false;
         };
         if event.phase == Phase::Down
-            && let Some((width, height)) = self.viewport
+            && let Some((width, height)) = self.viewport.viewport()
             && {
                 let rect = button(panel(width, height, overlay.collapsed));
                 (rect.x..=rect.x + rect.w).contains(&event.x)
@@ -80,9 +80,11 @@ impl Tree {
     }
 
     pub(super) fn record_dev_error(&mut self, commands: &mut Vec<Command>) {
-        if let (Some(overlay), Some((width, height))) = (&self.debug.dev_error, self.viewport) {
+        if let (Some(overlay), Some((width, height))) =
+            (&self.debug.dev_error, self.viewport.viewport())
+        {
             overlay.record(
-                &mut *self.shaper,
+                &mut *self.layout.shaper,
                 panel(width, height, overlay.collapsed),
                 commands,
             );
@@ -237,7 +239,7 @@ mod tests {
         tree.set_viewport(0., 0., 400., 320.).unwrap();
         tree.layout().unwrap();
         tree.record_layers().unwrap();
-        let picture_count = tree.layers.pictures.len();
+        let picture_count = tree.scene.layers.pictures.len();
         let error = DevErrorOverlay {
             category: DevErrorCategory::Build,
             title: "Could not compile".into(),
@@ -250,13 +252,13 @@ mod tests {
         assert!(tree.set_dev_error(Some(error.clone())));
         assert!(!tree.set_dev_error(Some(error)));
         tree.record_layers().unwrap();
-        assert_eq!(tree.layers.pictures.len(), picture_count + 1);
+        assert_eq!(tree.scene.layers.pictures.len(), picture_count + 1);
         assert_eq!(
-            tree.layers.pictures.last().unwrap().id,
+            tree.scene.layers.pictures.last().unwrap().id,
             super::super::repaint::OVERLAY_PICTURE_ID
         );
         assert!(tree.set_dev_error(None));
         tree.record_layers().unwrap();
-        assert_eq!(tree.layers.pictures.len(), picture_count);
+        assert_eq!(tree.scene.layers.pictures.len(), picture_count);
     }
 }

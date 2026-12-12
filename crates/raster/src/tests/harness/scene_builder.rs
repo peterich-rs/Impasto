@@ -246,9 +246,21 @@ pub(in crate::tests) fn bench_text(
 }
 
 pub(in crate::tests) const SKSL_PROCEDURAL_SHADER: &str = "
+uniform float2 iResolution;
+uniform float greenMix;
 half4 main(float2 coord) {
-    float2 uv = coord / float2(56.0, 37.0);
-    return half4(uv.x, 0.5, uv.y, 1.0);
+    float2 uv = coord / max(iResolution, float2(1.0));
+    return half4(uv.x, greenMix, uv.y, 1.0);
+}";
+
+pub(in crate::tests) const SKSL_BACKDROP_SHADER: &str = "
+uniform float2 iResolution;
+uniform shader iBackdrop;
+uniform float shift;
+half4 main(float2 coord) {
+    float2 p = clamp(coord + float2(shift, 0.0), float2(0.5), iResolution - float2(0.5));
+    half4 bg = iBackdrop.eval(p);
+    return half4(bg.b, bg.g, bg.r, bg.a);
 }";
 
 pub(in crate::tests) fn material(bounds: [f32; 4], sigma: f32, taper: f32) -> Command {

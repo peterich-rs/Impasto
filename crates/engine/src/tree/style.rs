@@ -2,7 +2,7 @@
 
 mod projection;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -21,7 +21,7 @@ pub use projection::StyleDebug;
 use projection::{InheritedText, InitialStyle, Presentation, is_transform, live_paint, project};
 
 use super::{
-    NodeId, NodeState, Tree,
+    Gesture, NodeId, NodeState, Tree,
     node::{Kind, LayoutFlags, PaintFlags, TransformGeom},
 };
 
@@ -108,6 +108,73 @@ pub(super) struct NodeStyle {
 pub(super) struct StyleNodes {
     slots: Vec<Option<Box<NodeStyle>>>,
     recent_presets: Vec<Rc<taffy::Style>>,
+}
+
+/// Owned style storage, class caches, container/group registries, and flush queues.
+pub(super) struct StyleEngine {
+    pub(super) nodes: StyleNodes,
+    queue: Vec<NodeId>,
+    positional_parents: Vec<NodeId>,
+    pub(super) applying: bool,
+    class_env: tailwind::ClassEnvironment,
+    theme_rev: u64,
+    keyboard_height: f32,
+    resolved: style::ResolvedStyleCache,
+    tailwind: tailwind::Tailwind,
+    size_dependent: HashSet<NodeId>,
+    gestures: Vec<Gesture>,
+    resolves: u32,
+    pub(super) containers: HashMap<NodeId, Option<f32>>,
+    groups: HashMap<NodeId, Arc<str>>,
+}
+
+impl StyleEngine {
+    pub(super) fn new(tailwind: tailwind::Tailwind, class_env: tailwind::ClassEnvironment) -> Self {
+        Self {
+            nodes: StyleNodes::default(),
+            queue: Vec::new(),
+            positional_parents: Vec::new(),
+            applying: false,
+            class_env,
+            theme_rev: 0,
+            keyboard_height: 0.0,
+            resolved: style::ResolvedStyleCache::default(),
+            tailwind,
+            size_dependent: HashSet::new(),
+            gestures: Vec::new(),
+            resolves: 0,
+            containers: HashMap::new(),
+            groups: HashMap::new(),
+        }
+    }
+
+    pub(super) fn has_pending_work(&self) -> bool {
+        !self.queue.is_empty() || !self.positional_parents.is_empty()
+    }
+
+    pub(super) fn has_containers(&self) -> bool {
+        !self.containers.is_empty()
+    }
+
+    pub(super) fn push_gestures(&mut self, gestures: impl IntoIterator<Item = Gesture>) {
+        self.gestures.extend(gestures);
+    }
+
+    pub(super) fn take_gestures(&mut self) -> Vec<Gesture> {
+        std::mem::take(&mut self.gestures)
+    }
+
+    pub(super) fn remove_container(&mut self, id: &NodeId) {
+        self.containers.remove(id);
+    }
+
+    pub(super) fn remove_group(&mut self, id: &NodeId) {
+        self.groups.remove(id);
+    }
+
+    pub(super) fn take_resolves(&mut self) -> u32 {
+        std::mem::take(&mut self.resolves)
+    }
 }
 
 impl StyleNodes {
@@ -257,14 +324,15 @@ impl Tree {
         self.node(id)?;
         let text = text.trim();
         if self
-            .style_nodes
+            .style
+            .nodes
             .get(id.index)
             .and_then(|slot| slot.class_text.as_deref())
             == Some(text)
         {
             return Ok(());
         }
-        let parsed = (!text.is_empty()).then(|| self.tailwind.shared_classes(text));
+        let parsed = (!text.is_empty()).then(|| self.style.tailwind.shared_classes(text));
         let slot = self.style_slot(id)?;
         let (text, classes) = match parsed {
             Some((text, list)) => (Some(text), Some(list)),
@@ -278,7 +346,7 @@ impl Tree {
     }
 
     fn class_changed(&mut self, id: NodeId, groups_changed: bool) {
-        self.arena.hit_dirty = true;
+        self.interaction.mark_hit_dirty();
         self.enqueue_style(id);
         if groups_changed {
             self.invalidate_group_children(id);
@@ -319,7 +387,7 @@ impl Tree {
             cold.state_styles.retain(|(key, _)| *key != state);
             slot.prune_cold();
         }
-        self.arena.hit_dirty = true;
+        self.interaction.mark_hit_dirty();
         self.enqueue_style(id);
         Ok(())
     }
@@ -353,34 +421,34 @@ impl Tree {
 
     /// Changes the tokens referenced by Tailwind classes.
     pub fn set_theme_tokens(&mut self, tokens: &Tokens) {
-        if let Some(changed) = self.tailwind.set_tokens(tokens) {
+        if let Some(changed) = self.style.tailwind.set_tokens(tokens) {
             self.reparse_theme_classes(changed);
         }
     }
 
     /// Changes Tailwind's scales, breakpoints, and palette.
     pub fn set_tailwind_theme(&mut self, theme: Theme) {
-        self.tailwind.set_theme(theme);
+        self.style.tailwind.set_theme(theme);
         self.reparse_theme_classes(u16::MAX);
     }
 
     fn reparse_theme_classes(&mut self, changed: u16) {
-        self.style_theme_rev = self.style_theme_rev.wrapping_add(1);
+        self.style.theme_rev = self.style.theme_rev.wrapping_add(1);
         let all = changed == u16::MAX;
         if all {
             // Token names can become valid classes even in lists with no dependency bits.
-            self.resolved_styles.clear();
+            self.style.resolved.clear();
         }
-        for (index, slot) in self.style_nodes.occupied_mut() {
+        for (index, slot) in self.style.nodes.occupied_mut() {
             let reparse = slot.deps() & changed != 0 || (all && slot.class_list.is_some());
             if reparse && let Some(text) = slot.class_text.as_ref() {
-                slot.class_list = Some(self.tailwind.classes(text));
+                slot.class_list = Some(self.style.tailwind.classes(text));
             }
             // Inline patches have no dependency mask. Their values may come from the host.
             if reparse || slot.inline().is_some() || !slot.state_styles().is_empty() {
-                self.arena.hit_dirty = true;
+                self.interaction.mark_hit_dirty();
                 if !std::mem::replace(&mut slot.queued, true) {
-                    self.style_queue.push(NodeId {
+                    self.style.queue.push(NodeId {
                         index,
                         generation: slot.generation,
                     });
@@ -393,13 +461,13 @@ impl Tree {
     pub fn set_dark(&mut self, dark: bool) {
         self.set_class_environment(tailwind::ClassEnvironment {
             dark,
-            ..self.class_env
+            ..self.style.class_env
         });
     }
 
     /// Updates the appearance, platform, pointer and motion preferences.
     pub fn set_class_environment(&mut self, env: tailwind::ClassEnvironment) {
-        let old = std::mem::replace(&mut self.class_env, env);
+        let old = std::mem::replace(&mut self.style.class_env, env);
         let changed = (u16::from(old.dark != env.dark) * deps::DARK)
             | (u16::from(old.reduce_motion != env.reduce_motion) * deps::MOTION)
             | (u16::from(old.platform != env.platform) * deps::PLATFORM)
@@ -413,8 +481,8 @@ impl Tree {
         if !height.is_finite() || height < 0.0 {
             return Err(Error::BadNumber);
         }
-        if height != self.style_keyboard_height {
-            self.style_keyboard_height = height;
+        if height != self.style.keyboard_height {
+            self.style.keyboard_height = height;
             self.invalidate_style_insets();
         }
         Ok(())
@@ -435,10 +503,10 @@ impl Tree {
     }
 
     fn invalidate_styles_where(&mut self, changed: impl Fn(&NodeStyle) -> bool) {
-        for (index, slot) in self.style_nodes.occupied_mut() {
+        for (index, slot) in self.style.nodes.occupied_mut() {
             if !slot.queued && changed(slot) {
                 slot.queued = true;
-                self.style_queue.push(NodeId {
+                self.style.queue.push(NodeId {
                     index,
                     generation: slot.generation,
                 });
@@ -447,7 +515,7 @@ impl Tree {
     }
 
     pub fn take_style_resolves(&mut self) -> u32 {
-        std::mem::take(&mut self.style_resolves)
+        self.style.take_resolves()
     }
 
     /// Resolves inherited and authored text declarations on one node before layout flush.
@@ -456,12 +524,12 @@ impl Tree {
         id: NodeId,
         base: style::TextStyle,
     ) -> Result<style::TextStyle, Error> {
-        if !self.positional_parents.is_empty() {
+        if !self.style.positional_parents.is_empty() {
             self.flush_positions();
         }
         let parent = self.node(id)?.parent();
         let parent_inherited = self.inherited_text_from_ancestors(id);
-        if self.style_nodes.get(id.index).is_none() {
+        if self.style.nodes.get(id.index).is_none() {
             return Ok(style::TextStyle {
                 color: base.color.or(parent_inherited.color),
                 ..base
@@ -475,7 +543,7 @@ impl Tree {
             .and_then(|parent| self.layout_direction_rtl(parent))
             .unwrap_or(false);
         let position = self.style_position(id, None)?;
-        let mut cache = std::mem::take(&mut self.resolved_styles);
+        let mut cache = std::mem::take(&mut self.style.resolved);
         let resolved = self.resolve_with_ch(
             id,
             inherited,
@@ -484,7 +552,7 @@ impl Tree {
             tailwind::DEFAULT_CH,
             &mut cache,
         );
-        self.resolved_styles = cache;
+        self.style.resolved = cache;
         let resolved = resolved?;
         let mut out = base;
         out.color = out.color.or(inherited.color);
@@ -521,20 +589,18 @@ impl Tree {
     }
 
     /// Gestures produced while concealing styled nodes.
-    pub fn take_style_gestures(&mut self) -> Vec<super::Gesture> {
-        std::mem::take(&mut self.style_gestures)
+    pub fn take_style_gestures(&mut self) -> Vec<Gesture> {
+        self.style.take_gestures()
     }
 
     /// Resolves dirty nodes in ancestor order.
     pub fn flush_styles(&mut self) -> Result<(), Error> {
-        if (self.style_queue.is_empty() && self.positional_parents.is_empty())
-            || self.style_applying
-        {
+        if !self.style.has_pending_work() || self.style.applying {
             return Ok(());
         }
-        self.style_applying = true;
+        self.style.applying = true;
         let result = self.flush_style_queue();
-        self.style_applying = false;
+        self.style.applying = false;
         result
     }
 
@@ -542,14 +608,14 @@ impl Tree {
         let mut pending = Vec::new();
         // Resolving styles can queue descendants, but sibling links stay fixed during the flush.
         let mut sibling_indices = FxHashMap::default();
-        while !self.positional_parents.is_empty() || !self.style_queue.is_empty() {
-            if !self.positional_parents.is_empty() {
+        while self.style.has_pending_work() {
+            if !self.style.positional_parents.is_empty() {
                 self.flush_positions();
             }
-            if self.style_queue.is_empty() {
+            if self.style.queue.is_empty() {
                 continue;
             }
-            std::mem::swap(&mut pending, &mut self.style_queue);
+            std::mem::swap(&mut pending, &mut self.style.queue);
             if pending.len() > 1 {
                 let parent = self.get(pending[0]).and_then(|node| node.parent());
                 if pending[1..]
@@ -561,7 +627,8 @@ impl Tree {
             }
             for (index, &id) in pending.iter().enumerate() {
                 let Some(slot) = self
-                    .style_nodes
+                    .style
+                    .nodes
                     .get_mut(id.index)
                     .filter(|slot| slot.generation == id.generation && slot.queued)
                 else {
@@ -570,7 +637,7 @@ impl Tree {
                 slot.queued = false;
                 if let Err(error) = self.resolve_style(id, &mut sibling_indices) {
                     self.enqueue_style(id);
-                    self.style_queue.extend_from_slice(&pending[index + 1..]);
+                    self.style.queue.extend_from_slice(&pending[index + 1..]);
                     return Err(error);
                 }
             }
@@ -584,18 +651,18 @@ impl Tree {
         id: NodeId,
         sibling_indices: &mut FxHashMap<NodeId, usize>,
     ) -> Result<(), Error> {
-        self.style_resolves = self.style_resolves.saturating_add(1);
+        self.style.resolves = self.style.resolves.saturating_add(1);
         let parent = self.node(id)?.parent();
         let inherited = self.inherited_text_from_ancestors(id);
         let rtl = parent
             .and_then(|parent| self.layout_direction_rtl(parent))
             .unwrap_or(false);
         let position = self.style_position(id, Some(sibling_indices))?;
-        let mut cache = std::mem::take(&mut self.resolved_styles);
+        let mut cache = std::mem::take(&mut self.style.resolved);
         let result = self.compute_style(id, inherited, rtl, position, &mut cache);
-        self.resolved_styles = cache;
+        self.style.resolved = cache;
         self.apply_resolved_style(id, result?, inherited)?;
-        if let Some(slot) = self.style_nodes.get_mut(id.index) {
+        if let Some(slot) = self.style.nodes.get_mut(id.index) {
             slot.known_position = (slot.deps() & deps::POSITION != 0).then_some(position);
         }
         Ok(())
@@ -611,7 +678,7 @@ impl Tree {
     ) -> Result<Rc<ResolvedClassStyle>, Error> {
         let resolved =
             self.resolve_with_ch(id, inherited, rtl, position, tailwind::DEFAULT_CH, cache)?;
-        let slot = self.style_nodes.get(id.index).ok_or(Error::UnknownNode)?;
+        let slot = self.style.nodes.get(id.index).ok_or(Error::UnknownNode)?;
         if slot.deps() & deps::CH == 0 {
             return Ok(resolved);
         }
@@ -634,7 +701,7 @@ impl Tree {
         ch: f32,
         cache: &mut style::ResolvedStyleCache,
     ) -> Result<Rc<ResolvedClassStyle>, Error> {
-        let slot = self.style_nodes.get(id.index).ok_or(Error::UnknownNode)?;
+        let slot = self.style.nodes.get(id.index).ok_or(Error::UnknownNode)?;
         let node = self.node(id)?;
         let mut active = slot
             .inline()
@@ -664,27 +731,27 @@ impl Tree {
             None => slot.data_contains(key),
             Some(name) => self
                 .ancestor_group_id(id, name)
-                .and_then(|ancestor| self.style_nodes.get(ancestor.index))
+                .and_then(|ancestor| self.style.nodes.get(ancestor.index))
                 .is_some_and(|slot| slot.data_contains(key)),
         };
-        let (left, top, right, bottom) = self.safe;
+        let safe = self.viewport.safe_area();
         let (width, height) = self.viewport_size();
         Ok(cache.resolve(
             ResolveInput {
                 preset: &slot.preset,
                 preset_tag: slot.preset_tag,
                 classes: slot.class_list.as_ref(),
-                theme: self.tailwind.theme(),
+                theme: self.style.tailwind.theme(),
                 // A token value update only expires entries that depend on tokens.
                 theme_rev: if slot.deps() & deps::THEME != 0 {
-                    self.style_theme_rev
+                    self.style.theme_rev
                 } else {
                     0
                 },
                 patches,
                 spacing: self.sibling_spacing(id),
                 bypass_cache: slot.preset_tag == 0
-                    || self.root == Some(id)
+                    || self.store.root == Some(id)
                     || slot.layout_inset().is_some()
                     || !slot.state_styles().is_empty()
                     || node.text().is_some_and(|text| text.editor.is_some())
@@ -694,7 +761,7 @@ impl Tree {
             },
             &ResolveContext {
                 classes: Context {
-                    env: self.class_env,
+                    env: self.style.class_env,
                     window: size(px(width), px(height)),
                     rtl,
                     states: node.state().bits(),
@@ -707,8 +774,8 @@ impl Tree {
                 data: &data,
                 inherited_color: inherited.color,
                 ch,
-                safe_area: [top, right, bottom, left],
-                keyboard_height: self.style_keyboard_height,
+                safe_area: [safe.top, safe.right, safe.bottom, safe.left],
+                keyboard_height: self.style.keyboard_height,
             },
         ))
     }
@@ -730,7 +797,7 @@ impl Tree {
         inherited: InheritedText,
     ) -> Result<(), Error> {
         let mut layout = Rc::clone(&resolved.layout);
-        let slot = self.style_nodes.get(id.index).ok_or(Error::UnknownNode)?;
+        let slot = self.style.nodes.get(id.index).ok_or(Error::UnknownNode)?;
         if let Some((edges, mode)) = slot.layout_inset()
             && mode != InsetMode::Translate
         {
@@ -742,7 +809,7 @@ impl Tree {
             self.write_shared_style(id, layout)?;
         }
         let node = self.node(id)?;
-        let slot = self.style_nodes.get(id.index).ok_or(Error::UnknownNode)?;
+        let slot = self.style.nodes.get(id.index).ok_or(Error::UnknownNode)?;
         let (authored, inherited) = project(node, slot, &resolved, inherited);
         let projected_size = (node.w(), node.h());
         let prev_inherited = slot.inherited;
@@ -756,7 +823,7 @@ impl Tree {
         let view = resolved.view.as_deref();
         let transition = view.and_then(|v| v.transition.as_ref());
         let depends_on_size = view.is_some_and(projection::depends_on_size);
-        let has_motion = self.motions.iter().any(|motion| motion.node == id);
+        let has_motion = self.motion.motions.iter().any(|motion| motion.node == id);
         if !slot.motion().is_empty() || has_motion || transition.is_some() {
             let live = Presentation::capture(node);
             let mut next = authored.clone();
@@ -771,7 +838,7 @@ impl Tree {
             }
             for prop in motion
                 .into_iter()
-                .chain(self.motions.iter().filter_map(|motion| {
+                .chain(self.motion.motions.iter().filter_map(|motion| {
                     (motion.node == id && motion.origin == super::MotionOrigin::Imperative)
                         .then_some(motion.prop)
                 }))
@@ -800,26 +867,27 @@ impl Tree {
             self.enqueue_inheriting_children(id, direction_changed, space_changed);
         }
         if depends_on_size {
-            self.size_dependent_styles.insert(id);
+            self.style.size_dependent.insert(id);
         } else {
-            self.size_dependent_styles.remove(&id);
+            self.style.size_dependent.remove(&id);
         }
         Ok(())
     }
 
     pub(super) fn refresh_size_dependent_styles(&mut self) -> Result<(), Error> {
         let resized: Vec<_> = self
-            .size_dependent_styles
+            .style
+            .size_dependent
             .iter()
             .filter_map(|&id| {
-                let slot = self.style_nodes.get(id.index)?;
+                let slot = self.style.nodes.get(id.index)?;
                 let node = self.get(id)?;
                 let size = (node.w(), node.h());
                 (slot.last_projected_size() != Some(size)).then_some((id, size))
             })
             .collect();
         for (id, size) in resized {
-            let Some(slot) = self.style_nodes.get(id.index) else {
+            let Some(slot) = self.style.nodes.get(id.index) else {
                 continue;
             };
             let Some(resolved) = slot.resolved.as_ref() else {
@@ -833,6 +901,7 @@ impl Tree {
             if authored.transform != updated.transform
                 && !slot.motion().iter().copied().any(is_transform)
                 && !self
+                    .motion
                     .motions
                     .iter()
                     .any(|m| m.node == id && is_transform(m.prop))
@@ -864,7 +933,7 @@ impl Tree {
             self.repaint_ancestors(id);
             if hidden {
                 let notices = self.conceal(id);
-                self.style_gestures.extend(notices);
+                self.style.push_gestures(notices);
             }
         }
         if self.node(id)?.z_index() != style.z_index {
@@ -874,7 +943,8 @@ impl Tree {
         let clip = view.is_some_and(|view| view.overflow_hidden)
             || (!style.was_set(StyleKey::Overflow)
                 && self
-                    .style_nodes
+                    .style
+                    .nodes
                     .get(id.index)
                     .is_some_and(|slot| slot.initial_clip));
         if !self.node(id)?.is_scroll()
@@ -892,22 +962,18 @@ impl Tree {
             .unwrap_or_default();
         if self.node(id)?.pointer_events() != policy {
             self.node_mut(id)?.set_pointer_events(policy);
-            self.arena.hit_dirty = true;
+            self.interaction.mark_hit_dirty();
         }
         let cursor = view
             .map(|view| view.cursor)
             .filter(|&cursor| cursor != style::Cursor::Auto);
-        let previous = match cursor {
-            Some(cursor) => self.cursors.insert(id, cursor),
-            None => self.cursors.remove(&id),
-        };
-        self.arena.hit_dirty |= previous != cursor;
+        self.interaction.set_cursor(id, cursor);
         let is_container = view.is_some_and(|view| view.inline_size_container);
-        if is_container != self.containers.contains_key(&id) {
+        if is_container != self.style.containers.contains_key(&id) {
             if is_container {
-                self.containers.insert(id, None);
+                self.style.containers.insert(id, None);
             } else {
-                self.containers.remove(&id);
+                self.style.remove_container(&id);
             }
             self.invalidate_container_children(id, None);
         }
@@ -919,7 +985,8 @@ impl Tree {
         while let Some(id) = current {
             let node = self.get(id)?;
             if self
-                .style_nodes
+                .style
+                .nodes
                 .get(id.index)
                 .is_some_and(|slot| slot.resolved.is_some())
                 || node.style().direction == taffy::Direction::Rtl
@@ -936,13 +1003,13 @@ impl Tree {
     }
 
     pub(super) fn has_pointer_style(&self, id: NodeId, states: NodeState) -> bool {
-        self.style_nodes.get(id.index).is_some_and(|slot| {
+        self.style.nodes.get(id.index).is_some_and(|slot| {
             slot.tracked_states() & states.bits() != 0
                 || slot
                     .class_list
                     .as_ref()
                     .is_some_and(|list| !list.groups().is_empty())
-        }) || self.groups.contains_key(&id)
+        }) || self.style.groups.contains_key(&id)
     }
 
     pub(super) fn set_state_bit(&mut self, id: NodeId, bit: NodeState, value: bool) {
@@ -951,15 +1018,17 @@ impl Tree {
         {
             node.state_mut().set(bit, value);
             if self
-                .style_nodes
+                .style
+                .nodes
                 .get(id.index)
                 .is_some_and(|slot| slot.tracked_states() & bit.bits() != 0)
             {
                 self.enqueue_style(id);
             }
-            if self.groups.contains_key(&id)
+            if self.style.groups.contains_key(&id)
                 || self
-                    .style_nodes
+                    .style
+                    .nodes
                     .get(id.index)
                     .and_then(|slot| slot.class_list.as_ref())
                     .is_some_and(|list| !list.groups().is_empty())
@@ -996,16 +1065,16 @@ impl Tree {
     /// Assigns an explicit group name (an empty name is the unnamed group).
     pub fn set_group(&mut self, id: NodeId, group: Option<Arc<str>>) -> Result<(), Error> {
         self.node(id)?;
-        if self.groups.get(&id) != group.as_ref() {
+        if self.style.groups.get(&id) != group.as_ref() {
             match group {
                 Some(name) => {
-                    self.groups.insert(id, name);
+                    self.style.groups.insert(id, name);
                 }
                 None => {
-                    self.groups.remove(&id);
+                    self.style.remove_group(&id);
                 }
             }
-            self.arena.hit_dirty = true;
+            self.interaction.mark_hit_dirty();
             self.invalidate_group_children(id);
         }
         Ok(())
@@ -1034,11 +1103,13 @@ impl Tree {
         let mut parent = self.get(id).and_then(|node| node.parent());
         while let Some(id) = parent {
             if self
+                .style
                 .groups
                 .get(&id)
                 .is_some_and(|group| group.as_ref() == name)
                 || self
-                    .style_nodes
+                    .style
+                    .nodes
                     .get(id.index)
                     .and_then(|slot| slot.class_list.as_ref())
                     .is_some_and(|list| list.groups().iter().any(|group| group.as_ref() == name))
@@ -1059,7 +1130,8 @@ impl Tree {
         while let Some(id) = child {
             child = self.get(id).and_then(|node| node.next());
             if self
-                .style_nodes
+                .style
+                .nodes
                 .get(id.index)
                 .is_some_and(|slot| slot.deps() & deps::GROUP != 0)
             {
@@ -1070,12 +1142,12 @@ impl Tree {
     }
 
     fn container_width(&self, id: NodeId) -> Option<f32> {
-        if self.containers.is_empty() {
+        if self.style.containers.is_empty() {
             return None;
         }
         let mut parent = self.get(id).and_then(|n| n.parent());
         while let Some(node) = parent {
-            if let Some(width) = self.containers.get(&node) {
+            if let Some(width) = self.style.containers.get(&node) {
                 return *width;
             }
             parent = self.get(node).and_then(|n| n.parent());
@@ -1085,6 +1157,7 @@ impl Tree {
 
     pub(super) fn commit_container_sizes(&mut self) -> bool {
         let changes: Vec<_> = self
+            .style
             .containers
             .iter()
             .filter_map(|(&id, &old)| {
@@ -1093,10 +1166,10 @@ impl Tree {
             })
             .collect();
         for (id, old, width) in changes {
-            self.containers.insert(id, Some(width));
+            self.style.containers.insert(id, Some(width));
             self.invalidate_container_children(id, Some((old, Some(width))));
         }
-        !self.style_queue.is_empty()
+        !self.style.queue.is_empty()
     }
 
     fn invalidate_container_children(
@@ -1104,14 +1177,15 @@ impl Tree {
         parent: NodeId,
         widths: Option<(Option<f32>, Option<f32>)>,
     ) {
-        if self.containers.is_empty() && widths.is_none() {
+        if self.style.containers.is_empty() && widths.is_none() {
             return;
         }
         let mut child = self.get(parent).and_then(|n| n.first_child());
         while let Some(id) = child {
             child = self.get(id).and_then(|n| n.next());
             if self
-                .style_nodes
+                .style
+                .nodes
                 .get(id.index)
                 .and_then(|slot| slot.class_list.as_ref())
                 .is_some_and(|list| {
@@ -1121,7 +1195,7 @@ impl Tree {
             {
                 self.enqueue_style(id);
             }
-            if !self.containers.contains_key(&id) {
+            if !self.style.containers.contains_key(&id) {
                 self.invalidate_container_children(id, widths);
             }
         }
@@ -1132,7 +1206,7 @@ impl Tree {
         id: NodeId,
         sibling_indices: Option<&mut FxHashMap<NodeId, usize>>,
     ) -> Result<u8, Error> {
-        if self.style_nodes.get(id.index).map_or(0, NodeStyle::deps) & deps::POSITION == 0 {
+        if self.style.nodes.get(id.index).map_or(0, NodeStyle::deps) & deps::POSITION == 0 {
             return Ok(0);
         }
         let node = self.node(id)?;
@@ -1164,7 +1238,8 @@ impl Tree {
         let node = self.get(id)?;
         node.next()?;
         let parent = node.parent()?;
-        self.style_nodes
+        self.style
+            .nodes
             .get(parent.index)?
             .resolved
             .as_ref()?
@@ -1185,12 +1260,12 @@ impl Tree {
         {
             node.layout_flags_mut()
                 .insert(LayoutFlags::POSITIONAL_DIRTY);
-            self.positional_parents.push(parent);
+            self.style.positional_parents.push(parent);
         }
     }
 
     fn flush_positions(&mut self) {
-        let parents = std::mem::take(&mut self.positional_parents);
+        let parents = std::mem::take(&mut self.style.positional_parents);
         for parent in parents {
             let mut child = {
                 let Ok(mut node) = self.node_mut(parent) else {
@@ -1201,7 +1276,8 @@ impl Tree {
                 node.as_ref().first_child()
             };
             let spacing = self
-                .style_nodes
+                .style
+                .nodes
                 .get(parent.index)
                 .and_then(|slot| slot.resolved.as_ref())
                 .and_then(|resolved| resolved.props.as_ref())
@@ -1219,7 +1295,7 @@ impl Tree {
                 if spacing {
                     let _ = self.style_slot(id);
                     self.enqueue_style(id);
-                } else if let Some(slot) = self.style_nodes.get(id.index)
+                } else if let Some(slot) = self.style.nodes.get(id.index)
                     && slot.deps() & deps::POSITION != 0
                     && slot.known_position != Some(bits)
                 {
@@ -1232,7 +1308,7 @@ impl Tree {
     fn inherited_text_from_ancestors(&self, id: NodeId) -> InheritedText {
         let mut current = self.get(id).and_then(|node| node.parent());
         while let Some(ancestor) = current {
-            if let Some(slot) = self.style_nodes.get(ancestor.index)
+            if let Some(slot) = self.style.nodes.get(ancestor.index)
                 && (slot.resolved.is_some() || slot.inherited != InheritedText::default())
             {
                 return slot.inherited;
@@ -1251,7 +1327,7 @@ impl Tree {
         }
         let mut style = Rc::clone(node.style());
         Rc::make_mut(&mut style).direction = target_dir;
-        let interned = self.style_nodes.intern_preset(&style);
+        let interned = self.style.nodes.intern_preset(&style);
         let _ = self.write_shared_style(id, interned);
     }
 
@@ -1265,7 +1341,7 @@ impl Tree {
     ) {
         let mut stack = roots;
         while let Some((node_id, is_direct)) = stack.pop() {
-            let has_slot = self.style_nodes.get(node_id.index).is_some();
+            let has_slot = self.style.nodes.get(node_id.index).is_some();
             let Some(node) = self.get(node_id) else {
                 continue;
             };
@@ -1296,7 +1372,7 @@ impl Tree {
     fn has_styled_ancestor(&self, id: NodeId) -> bool {
         let mut current = self.get(id).and_then(|node| node.parent());
         while let Some(ancestor) = current {
-            if self.style_nodes.get(ancestor.index).is_some() {
+            if self.style.nodes.get(ancestor.index).is_some() {
                 return true;
             }
             current = self.get(ancestor).and_then(|node| node.parent());
@@ -1317,7 +1393,8 @@ impl Tree {
             taffy::Direction::Ltr
         };
         let parent_has_space = parent.is_some_and(|parent| {
-            self.style_nodes
+            self.style
+                .nodes
                 .get(parent.index)
                 .and_then(|slot| slot.resolved.as_ref())
                 .and_then(|resolved| resolved.props.as_ref())
@@ -1359,15 +1436,16 @@ impl Tree {
 
     pub(super) fn drop_style(&mut self, index: u32) {
         if let Some(slot) = self
-            .style_nodes
+            .style
+            .nodes
             .slots
             .get_mut(index as usize)
             .and_then(Option::take)
         {
             if slot.queued {
-                self.style_queue.retain(|id| id.index != index);
+                self.style.queue.retain(|id| id.index != index);
             }
-            self.size_dependent_styles.remove(&NodeId {
+            self.style.size_dependent.remove(&NodeId {
                 index,
                 generation: slot.generation,
             });
@@ -1375,8 +1453,8 @@ impl Tree {
     }
 
     fn style_slot(&mut self, id: NodeId) -> Result<&mut NodeStyle, Error> {
-        let node = self.nodes.node(id)?;
-        let styles = &mut self.style_nodes;
+        let node = self.store.nodes.node(id)?;
+        let styles = &mut self.style.nodes;
         let index = id.slot();
         if index >= styles.slots.len() {
             styles.slots.resize_with(index + 1, || None);
@@ -1401,15 +1479,15 @@ impl Tree {
     }
 
     pub fn has_pending_styles(&self) -> bool {
-        !self.style_queue.is_empty() || !self.positional_parents.is_empty()
+        self.style.has_pending_work()
     }
 
     fn enqueue_style(&mut self, id: NodeId) {
-        if let Some(slot) = self.style_nodes.get_mut(id.index)
+        if let Some(slot) = self.style.nodes.get_mut(id.index)
             && slot.generation == id.generation
             && !std::mem::replace(&mut slot.queued, true)
         {
-            self.style_queue.push(id);
+            self.style.queue.push(id);
         }
     }
 
@@ -1426,7 +1504,7 @@ impl Tree {
     /// Inspects the class dependencies and resolved style of a live node.
     pub fn inspect_style_debug(&self, id: NodeId) -> Result<Option<StyleDebug<'_>>, Error> {
         self.node(id)?;
-        Ok(self.style_nodes.get(id.index).map(|slot| StyleDebug {
+        Ok(self.style.nodes.get(id.index).map(|slot| StyleDebug {
             class: slot.class_text.as_deref(),
             dependencies: slot.deps(),
             unknown_classes: slot.class_list.as_ref().map_or(&[], |list| list.unknown()),
@@ -1539,9 +1617,9 @@ impl Tree {
         }
         if let Some(hidden) = zero_alpha_image {
             if hidden {
-                self.zero_alpha_images.insert(id);
+                self.scene.zero_alpha_images.insert(id);
             } else {
-                self.zero_alpha_images.remove(&id);
+                self.scene.zero_alpha_images.remove(&id);
             }
         }
         if transform_changed {
@@ -1582,13 +1660,13 @@ impl Tree {
     }
 
     fn cancel_transition_motions(&mut self, id: NodeId) {
-        self.motions.retain(|motion| {
+        self.motion.motions.retain(|motion| {
             !(motion.node == id && motion.origin == super::MotionOrigin::Transition)
         });
     }
 
     fn has_transition_motion(&self, id: NodeId, prop: AnimProp) -> bool {
-        self.motions.iter().any(|motion| {
+        self.motion.motions.iter().any(|motion| {
             motion.node == id
                 && motion.origin == super::MotionOrigin::Transition
                 && motion.prop.conflicts(prop)
@@ -1596,7 +1674,7 @@ impl Tree {
     }
 
     fn cancel_transition_prop(&mut self, id: NodeId, prop: AnimProp) {
-        self.motions.retain(|motion| {
+        self.motion.motions.retain(|motion| {
             !(motion.node == id
                 && motion.origin == super::MotionOrigin::Transition
                 && motion.prop.conflicts(prop))
@@ -1850,7 +1928,8 @@ impl Tree {
     pub(super) fn restore_authored_motion_prop(&mut self, id: NodeId, prop: AnimProp) {
         let Ok(node) = self.node(id) else { return };
         let Some(authored) = self
-            .style_nodes
+            .style
+            .nodes
             .get(id.index)
             .and_then(|slot| slot.authored())
         else {
@@ -2201,7 +2280,8 @@ mod tests {
             tree.set_state_bit(first, NodeState::HOVERED, true);
             tree.flush_styles()?;
             let cached = Rc::clone(
-                tree.style_nodes
+                tree.style
+                    .nodes
                     .get(first.index)
                     .and_then(|slot| slot.resolved.as_ref())
                     .ok_or(Error::UnknownNode)?,
@@ -2211,7 +2291,8 @@ mod tests {
             tree.flush_styles()?;
 
             let resolved = tree
-                .style_nodes
+                .style
+                .nodes
                 .get(second.index)
                 .and_then(|slot| slot.resolved.as_ref())
                 .ok_or(Error::UnknownNode)?;
@@ -2400,8 +2481,8 @@ mod tests {
         tree.set_class_str(styled, "text-red-500 text-2xl font-bold")?;
         tree.flush_styles()?;
 
-        assert!(tree.style_nodes.get(mid1.index).is_none());
-        assert!(tree.style_nodes.get(mid2.index).is_none());
+        assert!(tree.style.nodes.get(mid1.index).is_none());
+        assert!(tree.style.nodes.get(mid2.index).is_none());
         let t = tree.node(text)?.text().unwrap();
         assert_eq!(t.color, [251, 44, 54, 255]);
         assert_eq!(t.font_size, 24.0);
@@ -2409,8 +2490,8 @@ mod tests {
 
         tree.set_class_str(styled, "text-white text-xs")?;
         tree.flush_styles()?;
-        assert!(tree.style_nodes.get(mid1.index).is_none());
-        assert!(tree.style_nodes.get(mid2.index).is_none());
+        assert!(tree.style.nodes.get(mid1.index).is_none());
+        assert!(tree.style.nodes.get(mid2.index).is_none());
         let t = tree.node(text)?.text().unwrap();
         assert_eq!(t.color, [255, 255, 255, 255]);
         assert_eq!(t.font_size, 12.0);
@@ -2437,8 +2518,8 @@ mod tests {
             Some(StylePatch::parse([("direction", Str("rtl"))])?),
         )?;
         tree.flush_styles()?;
-        assert!(tree.style_nodes.get(mid1.index).is_none());
-        assert!(tree.style_nodes.get(mid2.index).is_none());
+        assert!(tree.style.nodes.get(mid1.index).is_none());
+        assert!(tree.style.nodes.get(mid2.index).is_none());
         assert_eq!(tree.node(mid1)?.style().direction, taffy::Direction::Rtl);
         assert_eq!(tree.node(mid2)?.style().direction, taffy::Direction::Rtl);
         assert_eq!(tree.node(text)?.style().direction, taffy::Direction::Rtl);
@@ -2449,8 +2530,8 @@ mod tests {
             Some(StylePatch::parse([("direction", Str("ltr"))])?),
         )?;
         tree.flush_styles()?;
-        assert!(tree.style_nodes.get(mid1.index).is_none());
-        assert!(tree.style_nodes.get(mid2.index).is_none());
+        assert!(tree.style.nodes.get(mid1.index).is_none());
+        assert!(tree.style.nodes.get(mid2.index).is_none());
         assert_eq!(tree.node(mid1)?.style().direction, taffy::Direction::Ltr);
         assert_eq!(tree.node(mid2)?.style().direction, taffy::Direction::Ltr);
         assert_eq!(tree.node(text)?.style().direction, taffy::Direction::Ltr);
@@ -2484,7 +2565,7 @@ mod tests {
         // Move unstyled subtree under styled RTL+red ancestor.
         tree.add_child(styled, subtree)?;
         tree.flush_styles()?;
-        assert!(tree.style_nodes.get(subtree.index).is_none());
+        assert!(tree.style.nodes.get(subtree.index).is_none());
         assert_eq!(tree.node(subtree)?.style().direction, taffy::Direction::Rtl);
         assert!(tree.node(text)?.text().unwrap().style.direction_rtl);
         assert_eq!(tree.node(text)?.text().unwrap().color, [251, 44, 54, 255]);

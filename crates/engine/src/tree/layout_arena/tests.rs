@@ -453,7 +453,7 @@ fn linear_flex_auto_sizes_match_taffy_bit_for_bit() -> Result<(), Error> {
 
         let layout = |force_full_flex| -> Result<_, Error> {
             let mut tree = Tree::new(MonoShaper::default());
-            tree.layout_arena.force_full_flex = force_full_flex;
+            tree.layout.arena.force_full_flex = force_full_flex;
             tree.set_viewport(0.0, 0.0, 220.0, 170.0)?;
             let mut ids = Vec::new();
             for (parent, style, text) in &styles {
@@ -476,21 +476,25 @@ fn linear_flex_auto_sizes_match_taffy_bit_for_bit() -> Result<(), Error> {
         let (full, full_ids) = layout(true)?;
         if unsupported {
             assert!(
-                !fast.layout_arena.linear_flex_root,
+                !fast.layout.arena.linear_flex_root,
                 "unsupported case {case}"
             );
             fallbacks += 1;
-        } else if fast.layout_arena.linear_flex_root {
+        } else if fast.layout.arena.linear_flex_root {
             if row {
                 fast_rows += 1;
             } else {
                 fast_columns += 1;
             }
-            nested_passes += fast.layout_arena.linear_flex_layouts - 1;
+            nested_passes += fast.layout.arena.linear_flex_layouts - 1;
         }
         for (index, (&id, &full_id)) in ids.iter().zip(&full_ids).enumerate() {
-            let actual = fast.layout_arena.state(fast.nodes.idx(id)?).unwrap();
-            let expected = full.layout_arena.state(full.nodes.idx(full_id)?).unwrap();
+            let actual = fast.layout.arena.state(fast.store.nodes.idx(id)?).unwrap();
+            let expected = full
+                .layout
+                .arena
+                .state(full.store.nodes.idx(full_id)?)
+                .unwrap();
             for (actual, expected) in [
                 (&actual.unrounded, &expected.unrounded),
                 (&actual.rounded, &expected.rounded),

@@ -243,7 +243,7 @@ pub(crate) fn frame_strip(
                 );
             }
         };
-        if frame.compositor_only {
+        if frame.timing.compositor_only {
             bar(x, w, &[(6, frames::stage_duration(frame))], flags.any());
         } else {
             let split = frames::is_split(frame);
@@ -262,20 +262,25 @@ pub(crate) fn frame_strip(
                 if gpu > 0. {
                     let gpu_w = sub_w * 0.4;
                     let raster_w = sub_w - gpu_w;
-                    bar(raster_x, raster_w, &[(4, frame.raster_ms)], flags.raster);
+                    bar(
+                        raster_x,
+                        raster_w,
+                        &[(4, frame.timing.raster_ms)],
+                        flags.raster,
+                    );
                     bar(raster_x + raster_w, gpu_w, &[(5, gpu)], flags.gpu);
                 } else {
                     bar(
                         raster_x,
                         sub_w,
-                        &[(4, frame.raster_ms)],
+                        &[(4, frame.timing.raster_ms)],
                         flags.raster || flags.gpu,
                     );
                 }
             } else {
                 let cpu_w = if gpu > 0. { sub_w } else { w };
                 let other_cpu =
-                    other_ui + (frames::cpu_duration(frame) - ui - frame.raster_ms).max(0.);
+                    other_ui + (frames::cpu_duration(frame) - ui - frame.timing.raster_ms).max(0.);
                 bar(
                     x,
                     cpu_w,
@@ -284,7 +289,7 @@ pub(crate) fn frame_strip(
                         (1, layout),
                         (2, record),
                         (3, other_cpu),
-                        (4, frame.raster_ms),
+                        (4, frame.timing.raster_ms),
                     ],
                     flags.ui || flags.raster,
                 );
@@ -374,11 +379,11 @@ pub(crate) fn hit_frame_strip(
     let mut detail = format!(
         "UI {:.1} · Raster {:.1} · GPU {:.1} · E2E {:.1} / {:.1} ms · {}",
         frames::ui_duration(frame),
-        frame.raster_ms,
+        frame.timing.raster_ms,
         frames::gpu_duration(frame),
-        frame.e2e_ms,
+        frame.timing.e2e_ms,
         frames::effective_budget(frame, fallback_budget),
-        frame.trigger,
+        frame.timing.trigger,
     );
     let dropped = frames::dropped_vsyncs(frame, fallback_budget);
     if dropped > 0 {
@@ -446,7 +451,7 @@ pub(crate) fn gantt(
         viewport.end,
         bars.iter()
             .map(|bar| bar.start + bar.duration)
-            .fold(frame.budget_ms, f64::max),
+            .fold(frame.timing.budget_ms, f64::max),
     );
     let lane_height = ((viewport.height - 16.) / 5.).max(1.);
     let mut picked = None;
@@ -491,7 +496,7 @@ pub(crate) fn gantt(
                     bar.duration,
                     bar.start,
                     bar.start + bar.duration,
-                    bar.duration * 100. / frame.e2e_ms.max(frame.ui_ms).max(0.001)
+                    bar.duration * 100. / frame.timing.e2e_ms.max(frame.timing.ui_ms).max(0.001)
                 ),
                 fields: fields(&bar.fields),
                 path: Vec::new(),
@@ -808,10 +813,13 @@ fn overview_series(
         ),
         1 => (
             vec![
-                series(0, frame_points().map(|frame| (frame.at_ms, frame.ui_ms))),
+                series(
+                    0,
+                    frame_points().map(|frame| (frame.at_ms, frame.timing.ui_ms)),
+                ),
                 series(
                     4,
-                    frame_points().map(|frame| (frame.at_ms, frame.raster_ms)),
+                    frame_points().map(|frame| (frame.at_ms, frame.timing.raster_ms)),
                 ),
                 series(
                     5,
@@ -1121,16 +1129,19 @@ mod tests {
             false,
             vec![FrameRecord {
                 id: 1,
-                presented: true,
-                trigger: "vsync".to_owned(),
-                ui_ms: 10.,
-                script_ms: 6.,
-                layout_ms: 4.,
-                raster_ms: 10.,
-                e2e_ms: 24.,
-                missed_vsync: true,
-                budget_ms: 16.,
-                topology: Some("platform-ui".to_owned()),
+                timing: devtools_protocol::FrameTimingRecord {
+                    presented: true,
+                    trigger: "vsync".to_owned(),
+                    ui_ms: 10.,
+                    script_ms: 6.,
+                    layout_ms: 4.,
+                    raster_ms: 10.,
+                    e2e_ms: 24.,
+                    missed_vsync: true,
+                    budget_ms: 16.,
+                    topology: Some("platform-ui".to_owned()),
+                    ..Default::default()
+                },
                 gpu: devtools_protocol::GpuTiming {
                     frame_span_us: Some(8_000.),
                     ..Default::default()
@@ -1179,16 +1190,22 @@ mod tests {
                 FrameRecord {
                     id: 7,
                     at_ms: 1.,
-                    budget_ms: 16.,
-                    script_ms: 12.,
-                    raster_ms: 42.,
+                    timing: devtools_protocol::FrameTimingRecord {
+                        budget_ms: 16.,
+                        script_ms: 12.,
+                        raster_ms: 42.,
+                        ..Default::default()
+                    },
                     ..FrameRecord::default()
                 },
                 FrameRecord {
                     id: 9,
                     at_ms: 4.,
-                    budget_ms: 16.,
-                    script_ms: 24.,
+                    timing: devtools_protocol::FrameTimingRecord {
+                        budget_ms: 16.,
+                        script_ms: 24.,
+                        ..Default::default()
+                    },
                     ..FrameRecord::default()
                 },
             ],
@@ -1224,8 +1241,11 @@ mod tests {
                 .map(|id| FrameRecord {
                     id,
                     at_ms: id as f64 * 16.6,
-                    budget_ms: 16.6,
-                    ui_ms: 1.5,
+                    timing: devtools_protocol::FrameTimingRecord {
+                        budget_ms: 16.6,
+                        ui_ms: 1.5,
+                        ..Default::default()
+                    },
                     ..FrameRecord::default()
                 })
                 .collect(),
@@ -1274,11 +1294,20 @@ mod resource_tests {
         resources::note(
             &mut data.resource_samples,
             &[FrameRecord {
-                presented: true,
                 at_ms: 52.,
-                atlas_bytes: 2_097_152,
-                atlas_hits: 10,
-                textures: 3,
+                timing: devtools_protocol::FrameTimingRecord {
+                    presented: true,
+                    ..Default::default()
+                },
+                scene: devtools_protocol::SceneStatsRecord {
+                    atlas_hits: 10,
+                    textures: 3,
+                    ..Default::default()
+                },
+                raster: devtools_protocol::RasterBreakdownRecord {
+                    atlas_bytes: 2_097_152,
+                    ..Default::default()
+                },
                 ..FrameRecord::default()
             }],
         );
@@ -1298,19 +1327,37 @@ mod resource_tests {
             &mut data.resource_samples,
             &[
                 FrameRecord {
-                    presented: true,
                     at_ms: 100.,
-                    atlas_bytes: 1_048_576,
-                    textures: 2,
-                    atlas_hits: 5,
+                    timing: devtools_protocol::FrameTimingRecord {
+                        presented: true,
+                        ..Default::default()
+                    },
+                    scene: devtools_protocol::SceneStatsRecord {
+                        textures: 2,
+                        atlas_hits: 5,
+                        ..Default::default()
+                    },
+                    raster: devtools_protocol::RasterBreakdownRecord {
+                        atlas_bytes: 1_048_576,
+                        ..Default::default()
+                    },
                     ..FrameRecord::default()
                 },
                 FrameRecord {
-                    presented: true,
                     at_ms: 200.,
-                    atlas_bytes: 2_097_152,
-                    textures: 4,
-                    atlas_hits: 10,
+                    timing: devtools_protocol::FrameTimingRecord {
+                        presented: true,
+                        ..Default::default()
+                    },
+                    scene: devtools_protocol::SceneStatsRecord {
+                        textures: 4,
+                        atlas_hits: 10,
+                        ..Default::default()
+                    },
+                    raster: devtools_protocol::RasterBreakdownRecord {
+                        atlas_bytes: 2_097_152,
+                        ..Default::default()
+                    },
                     ..FrameRecord::default()
                 },
             ],

@@ -15,8 +15,8 @@ impl Tree {
             let _ = self.refresh_inline_layout(id);
         }
         self.note_text(id);
-        if !self.changed_text.contains(&id) {
-            self.changed_text.push(id);
+        if !self.layout.changed_text.contains(&id) {
+            self.layout.changed_text.push(id);
         }
         if self.list_cell_ancestor(id).is_none() {
             self.mark_layout();
@@ -25,41 +25,41 @@ impl Tree {
     }
 
     pub(super) fn check_changed_text(&mut self) -> Result<(), Error> {
-        if self.changed_text.is_empty() {
+        if self.layout.changed_text.is_empty() {
             return Ok(());
         }
-        let started = self.trace_text_probes.then(Instant::now);
-        let before = started.map(|_| self.shaper.measure_cache_counts());
+        let started = self.layout.metrics.trace_text_probes.then(Instant::now);
+        let before = started.map(|_| self.layout.shaper.measure_cache_counts());
         let mut measurements = Vec::new();
         let mut provisional = FxHashMap::default();
         let mut scratch_measured = Vec::new();
-        for id in std::mem::take(&mut self.changed_text) {
-            let Some(idx) = self.nodes.opt_idx(id) else {
+        for id in std::mem::take(&mut self.layout.changed_text) {
+            let Some(idx) = self.store.nodes.opt_idx(id) else {
                 continue;
             };
-            if !self.nodes.topo[idx.slot()].is_layout_active() {
+            if !self.store.nodes.topo[idx.slot()].is_layout_active() {
                 continue;
             }
-            let reuse = if let Some(text) = self.nodes.contents[idx.slot()].text()
-                && self.laid_out
+            let reuse = if let Some(text) = self.store.nodes.contents[idx.slot()].text()
+                && self.layout.laid_out
                 && text.inline_anchors.is_empty()
-                && self.layout_arena.can_probe_text(&self.nodes, idx)
+                && self.layout.arena.can_probe_text(&self.store.nodes, idx)
             {
                 let width = text.max_width.get();
                 provisional.clear();
                 let mut env = MeasureEnv {
-                    topo: &self.nodes.topo,
-                    contents: &self.nodes.contents,
-                    shaper: &mut *self.shaper,
-                    text_scale: self.text_scale,
-                    text_reused: &self.text_reused,
-                    text_shaped: &self.text_shaped,
+                    topo: &self.store.nodes.topo,
+                    contents: &self.store.nodes.contents,
+                    shaper: &mut *self.layout.shaper,
+                    text_scale: self.viewport.text_scale(),
+                    text_reused: &self.layout.metrics.text_reused,
+                    text_shaped: &self.layout.metrics.text_shaped,
                     provisional: std::mem::take(&mut provisional),
                 };
                 measurements.clear();
-                let trace = &mut self.text_probes;
-                let same = self.layout_arena.text_outputs_match(
-                    &self.nodes,
+                let trace = &mut self.layout.metrics.text_probes;
+                let same = self.layout.arena.text_outputs_match(
+                    &self.store.nodes,
                     idx,
                     |inputs, context, style, needs_baseline, inline| {
                         leaf_output(inputs, style, |known, available| {
@@ -110,7 +110,7 @@ impl Tree {
                     },
                 );
                 provisional = env.provisional;
-                if let Some(text) = self.nodes.contents[idx.slot()].text() {
+                if let Some(text) = self.store.nodes.contents[idx.slot()].text() {
                     text.max_width.set(width);
                 }
                 same
@@ -118,7 +118,7 @@ impl Tree {
                 false
             };
             if reuse {
-                self.same_text_layouts = self.same_text_layouts.saturating_add(1);
+                self.layout.metrics.record_same_text_layout();
                 // The previous width is still committed once every probe agrees.
                 if self.sync_metrics_one(id)
                     && let Ok(mut node) = self.node_mut(id)
@@ -126,14 +126,16 @@ impl Tree {
                     node.layout_flags_mut().remove(LayoutFlags::TEXT_DIRTY);
                 }
             } else {
-                self.layout_arena.invalidate_node(&self.nodes, idx, "text");
+                self.layout
+                    .arena
+                    .invalidate_node(&self.store.nodes, idx, "text");
                 self.mark_layout_from(id);
             }
         }
         if let (Some(started), Some((old_hits, old_misses))) = (started, before) {
-            let (hits, misses) = self.shaper.measure_cache_counts();
-            self.text_probes.check_time += started.elapsed();
-            let trace = &mut self.text_probes;
+            let (hits, misses) = self.layout.shaper.measure_cache_counts();
+            self.layout.metrics.text_probes.check_time += started.elapsed();
+            let trace = &mut self.layout.metrics.text_probes;
             trace.cache_hits = trace
                 .cache_hits
                 .saturating_add(hits.saturating_sub(old_hits));

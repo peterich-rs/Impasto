@@ -1,6 +1,6 @@
 # `@impasto/glisse`
 
-Native Impasto implementation of the **Liquid Glass Design Spec** (`Duoasa/Liquid-Glass-Design-Spec`) + **Glisse** UI component library, powered by Solid reactivity, analytical spring physics, Naga-validated WGSL clear optical refraction & dark micro-aurora shaders, 4-layer optical hierarchy (zero glass-on-glass), and full 4-state accessibility fallbacks.
+Native Impasto implementation of the **Liquid Glass Design Spec** (`Duoasa/Liquid-Glass-Design-Spec`) + **Glisse** UI component library, powered by Impasto reactivity, analytical spring physics, SkSL clear optical refraction & dark micro-aurora shaders, 4-layer optical hierarchy (zero glass-on-glass), and full 4-state accessibility fallbacks.
 
 ## Usage
 

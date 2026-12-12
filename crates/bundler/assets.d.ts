@@ -1,4 +1,4 @@
-declare module "*.wgsl" {
+declare module "*.sksl" {
   const source: string;
   export const uniformIndex: Readonly<Record<string, number>>;
   export function packUniforms(values: Record<string, number | readonly number[]>): Uint8Array;

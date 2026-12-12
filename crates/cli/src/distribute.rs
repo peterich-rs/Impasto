@@ -117,7 +117,7 @@ fn package_compiler(framework: &Path, output: &Path, staging: &Path) -> Result<(
             "cdylib",
             "--no-default-features",
             "--features",
-            "wasm,wgsl",
+            "wasm,sksl",
             "--release",
             "--target",
             TARGET,

@@ -1173,7 +1173,7 @@ fn shader_uniforms_and_canvas_batch_follow_resized_typed_arrays() {
 
         const program = registerShaderProgram(
             "resizable-test",
-            "fn effect_main(uv: vec2<f32>, size: vec2<f32>) -> vec4<f32> { return vec4<f32>(uv.x, uv.y, 0.0, 1.0); }",
+            "uniform float2 iResolution; half4 main(float2 coord) { float2 uv = coord / max(iResolution, float2(1.0)); return half4(uv.x, uv.y, 0.0, 1.0); }",
         );
         const backing = new ArrayBuffer(64, { maxByteLength: 256 });
         const uniforms = new Uint8Array(backing);

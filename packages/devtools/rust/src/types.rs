@@ -213,8 +213,7 @@ pub(super) struct Platform {
 #[derive(ImpastoType)]
 pub(super) struct Versions {
     pub(super) shell: String,
-    pub(super) wgpu: String,
-    pub(super) parley: String,
+    pub(super) skia_safe: String,
     pub(super) quickjs_pin: String,
 }
 

@@ -132,12 +132,12 @@ impl Frames {
             self.entries
                 .iter()
                 .rev()
-                .find(|frame| frame.presented)
+                .find(|frame| frame.timing.presented)
                 .map(|frame| frame.at_ms)
         } else {
             self.entries
                 .iter()
-                .filter(|frame| frame.presented)
+                .filter(|frame| frame.timing.presented)
                 .map(|frame| frame.at_ms)
                 .max_by(f64::total_cmp)
         }
@@ -196,23 +196,23 @@ pub(crate) fn refresh_budget(refresh_rate: Option<f32>) -> f64 {
 }
 
 pub(crate) fn is_split(frame: &FrameRecord) -> bool {
-    frame.topology.as_deref() != Some("shared")
+    frame.timing.topology.as_deref() != Some("shared")
 }
 
 pub(crate) fn ui_duration(frame: &FrameRecord) -> f64 {
-    if frame.compositor_only {
+    if frame.timing.compositor_only {
         0.
     } else {
-        frame.ui_ms
+        frame.timing.ui_ms
     }
 }
 
 pub(crate) fn cpu_duration(frame: &FrameRecord) -> f64 {
     let ui = ui_duration(frame);
     if is_split(frame) {
-        ui.max(frame.raster_ms)
+        ui.max(frame.timing.raster_ms)
     } else {
-        (ui + frame.raster_ms).max(frame.work_ms)
+        (ui + frame.timing.raster_ms).max(frame.timing.work_ms)
     }
 }
 
@@ -225,8 +225,8 @@ pub(crate) fn stage_duration(frame: &FrameRecord) -> f64 {
 }
 
 pub(crate) fn effective_budget(frame: &FrameRecord, fallback_budget: f64) -> f64 {
-    if frame.budget_ms.is_finite() && frame.budget_ms > 0. {
-        frame.budget_ms
+    if frame.timing.budget_ms.is_finite() && frame.timing.budget_ms > 0. {
+        frame.timing.budget_ms
     } else if fallback_budget.is_finite() && fallback_budget > 0. {
         fallback_budget
     } else {
@@ -250,23 +250,23 @@ impl StageFlags {
 pub(crate) fn stage_flags(frame: &FrameRecord, fallback_budget: f64) -> StageFlags {
     let budget = effective_budget(frame, fallback_budget);
     let ui = ui_duration(frame);
-    let raster = frame.raster_ms;
+    let raster = frame.timing.raster_ms;
     let (ui_over, raster_over) = if is_split(frame) {
         (budget > 0. && ui > budget, budget > 0. && raster > budget)
     } else {
         let cpu_over = budget > 0. && cpu_duration(frame) > budget;
-        let ui_dominant = !frame.compositor_only && ui >= raster;
+        let ui_dominant = !frame.timing.compositor_only && ui >= raster;
         (cpu_over && ui_dominant, cpu_over && !ui_dominant)
     };
     StageFlags {
-        ui: !frame.compositor_only && (frame.ui_over_budget || ui_over),
-        raster: frame.raster_over_budget || raster_over,
-        gpu: frame.gpu_over_budget || (budget > 0. && gpu_duration(frame) > budget),
+        ui: !frame.timing.compositor_only && (frame.timing.ui_over_budget || ui_over),
+        raster: frame.timing.raster_over_budget || raster_over,
+        gpu: frame.timing.gpu_over_budget || (budget > 0. && gpu_duration(frame) > budget),
     }
 }
 
 pub(crate) fn failed_or_skipped(frame: &FrameRecord) -> bool {
-    !frame.presented || frame.skip_reason.is_some()
+    !frame.timing.presented || frame.timing.skip_reason.is_some()
 }
 
 fn dropped_with_flags(frame: &FrameRecord, fallback_budget: f64, flags: StageFlags) -> u32 {
@@ -330,7 +330,7 @@ fn summarize<'a>(
     let mut composited = 0;
     for frame in &entries {
         work.push(stage_duration(frame));
-        latency.push(frame.e2e_ms);
+        latency.push(frame.timing.e2e_ms);
         let flags = stage_flags(frame, fallback_budget);
         let dropped = dropped_with_flags(frame, fallback_budget, flags);
         stats.ui_jank_count += u32::from(flags.ui);
@@ -339,10 +339,11 @@ fn summarize<'a>(
         stats.jank_count += u32::from(flags.any() || failed_or_skipped(frame));
         stats.dropped_frames = stats.dropped_frames.saturating_add(dropped);
         stats.hitch_ms += f64::from(dropped) * effective_budget(frame, fallback_budget);
-        stats.presented_count += u32::from(frame.presented);
-        stats.failed_present_count += u32::from(!frame.presented && frame.present_error.is_some());
-        stats.wake_count += u32::from(frame.trigger == "wake");
-        composited += u32::from(frame.compositor_only);
+        stats.presented_count += u32::from(frame.timing.presented);
+        stats.failed_present_count +=
+            u32::from(!frame.timing.presented && frame.timing.present_error.is_some());
+        stats.wake_count += u32::from(frame.timing.trigger == "wake");
+        composited += u32::from(frame.timing.compositor_only);
     }
     work.sort_unstable_by(f64::total_cmp);
     latency.sort_unstable_by(f64::total_cmp);
@@ -382,7 +383,7 @@ fn detect_burst_fps(entries: &[&FrameRecord], budget: f64, fallback_budget: f64)
     for (index, frame) in entries
         .iter()
         .enumerate()
-        .filter(|(_, frame)| frame.presented)
+        .filter(|(_, frame)| frame.timing.presented)
     {
         if previous.is_none_or(|at| frame.at_ms - at > gap_ms) {
             start = index;
@@ -427,12 +428,15 @@ mod tests {
         FrameRecord {
             id,
             at_ms,
-            presented: true,
-            budget_ms: 1000. / 60.,
-            ui_ms: 3.,
-            raster_ms: 4.,
-            e2e_ms: 7.,
-            trigger: "wake".to_owned(),
+            timing: devtools_protocol::FrameTimingRecord {
+                presented: true,
+                budget_ms: 1000. / 60.,
+                ui_ms: 3.,
+                raster_ms: 4.,
+                e2e_ms: 7.,
+                trigger: "wake".to_owned(),
+                ..Default::default()
+            },
             ..FrameRecord::default()
         }
     }
@@ -461,16 +465,15 @@ mod tests {
             .map(|i| sample(u64::from(i), f64::from(i) * 200.))
             .collect();
         for i in 0..30_u32 {
-            frames.push(FrameRecord {
-                trigger: "vsync".to_owned(),
-                ..sample(u64::from(i + 7), 1500. + f64::from(i) * (1000. / 60.))
-            });
+            let mut frame = sample(u64::from(i + 7), 1500. + f64::from(i) * (1000. / 60.));
+            frame.timing.trigger = "vsync".to_owned();
+            frames.push(frame);
         }
         let live = live_stats(frames.iter(), false, 2_000., 0.);
         assert_eq!(live.present_rate_hz, 18.5);
         assert!((live.burst_fps.unwrap() - 60.).abs() < 1e-9);
-        frames[15].presented = false;
-        frames[15].present_error = Some("acquire missed".to_owned());
+        frames[15].timing.presented = false;
+        frames[15].timing.present_error = Some("acquire missed".to_owned());
         let live = live_stats(frames.iter(), false, 2_000., 0.);
         assert!((live.burst_fps.unwrap() - 58.).abs() < 1e-9);
         assert_eq!(live.failed_present_count, 1);
@@ -487,17 +490,18 @@ mod tests {
     #[test]
     fn overlapping_split_stages_report_throughput_and_e2e_separately() {
         let frames: Vec<_> = (0..60_u32)
-            .map(|i| FrameRecord {
-                ui_ms: 10.,
-                raster_ms: 10.,
-                e2e_ms: 20.,
-                work_ms: 20.,
-                missed_vsync: true,
-                gpu: devtools_protocol::GpuTiming {
+            .map(|i| {
+                let mut frame = sample(u64::from(i), f64::from(i) * (1000. / 60.));
+                frame.timing.ui_ms = 10.;
+                frame.timing.raster_ms = 10.;
+                frame.timing.e2e_ms = 20.;
+                frame.timing.work_ms = 20.;
+                frame.timing.missed_vsync = true;
+                frame.gpu = devtools_protocol::GpuTiming {
                     frame_span_us: Some(8000.),
                     ..Default::default()
-                },
-                ..sample(u64::from(i), f64::from(i) * (1000. / 60.))
+                };
+                frame
             })
             .collect();
         let live = live_stats(frames.iter(), false, 1_000., 0.);
@@ -515,31 +519,25 @@ mod tests {
         let mut entries: Vec<_> = (0..59_u32)
             .map(|i| sample(u64::from(i), f64::from(i) * (1000. / 60.)))
             .collect();
-        entries[1].raster_ms = 25.;
+        entries[1].timing.raster_ms = 25.;
         let live = live_stats(entries.iter(), false, 1_000., 0.);
         assert_eq!(live.dropped_frames, 1);
         assert_eq!(live.hitch_ms_per_sec, 1000. / 60.);
         assert!((live.on_time_pct - 98.3).abs() < 0.01);
         assert_eq!(live.present_rate_hz, 59.);
         assert!((live.burst_fps.unwrap() - 59.).abs() < 1e-9);
-        let shared = FrameRecord {
-            topology: Some("shared".to_owned()),
-            ui_ms: 10.,
-            raster_ms: 8.,
-            budget_ms: 0.,
-            ..sample(1, 0.)
+        let mut shared = sample(1, 0.);
+        shared.timing.topology = Some("shared".to_owned());
+        shared.timing.ui_ms = 10.;
+        shared.timing.raster_ms = 8.;
+        shared.timing.budget_ms = 0.;
+        let mut gpu = sample(2, 10.);
+        gpu.gpu = devtools_protocol::GpuTiming {
+            frame_span_us: Some(49_000.),
+            ..Default::default()
         };
-        let gpu = FrameRecord {
-            gpu: devtools_protocol::GpuTiming {
-                frame_span_us: Some(49_000.),
-                ..Default::default()
-            },
-            ..sample(2, 10.)
-        };
-        let raster = FrameRecord {
-            raster_ms: 50.,
-            ..sample(3, 20.)
-        };
+        let mut raster = sample(3, 20.);
+        raster.timing.raster_ms = 50.;
         let fallback = refresh_budget(Some(60.));
         let stats = live_stats(
             [&shared, &gpu, &raster].into_iter(),

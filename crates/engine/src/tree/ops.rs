@@ -646,7 +646,7 @@ mod tests {
         assert_eq!(NodeId::from_raw(id.to_raw()), id);
         assert!(tree.node(id).unwrap().has_layout());
         assert_eq!(tree.node(id).unwrap().id(), id);
-        assert_eq!(tree.root, Some(first));
+        assert_eq!(tree.store.root, Some(first));
 
         let batch = tree.apply_ops(&mut vec![Op::SweepDetached { released: vec![id] }]);
         assert_eq!(batch.retired, [id]);

@@ -1,10 +1,11 @@
 use super::{
-    Acks, Arc, AtomicBool, BTreeMap, Boot, BootError, Command, Duration, ExitGuard, FramePipeline,
-    FrameScheduler, Gpu, HashSet, ImageCache, ImageLoader, Inbox, Input, Launch, Link, Mutex,
-    Ordering, Poster, RasterHost, RasterPort, Rc, RefCell, RunnerSlot, SurfaceHost, SurfaceId,
-    SwitchableTaskRunner, TaskRunner, TaskRunners, TelemetryHub, TelemetryProfile, ThreadRole,
-    ThreadTaskRunner, UiHost, WakeTimer, WorkerTaskRunner, compositor_animation, console_log,
-    frame_listeners, idle_gc, image_loader, images, lock, mono_ns, mpsc, on_command,
+    AccessibilityState, Acks, Arc, AtomicBool, Boot, BootError, Command, CompositorCoordinator,
+    DiagnosticsBridge, Duration, ExitGuard, FramePipeline, FrameScheduler, Gpu, ImageCache,
+    ImageCoordinator, ImageDecoder, ImageLoader, Inbox, Input, Launch, Link, Mutex, Ordering,
+    Poster, RasterHost, RasterPort, Rc, RefCell, RunnerSlot, SurfaceCoordinator, SurfaceHost,
+    SurfaceId, SwitchableTaskRunner, TaskRunner, TaskRunners, TelemetryHub, TelemetryProfile,
+    ThreadRole, ThreadTaskRunner, UiHost, WakeTimer, WorkerTaskRunner, compositor_animation,
+    console_log, frame_listeners, idle_gc, image_loader, images, lock, mono_ns, mpsc, on_command,
     publish_back_ownership, resource_ready, surface_cmds,
 };
 
@@ -379,7 +380,7 @@ impl Shell {
                             return Err(error);
                         }
                     }
-                    if self.handoff.is_some() && runtime.handoff_ready {
+                    if self.handoff.is_some() && runtime.compositor.handoff_ready {
                         break;
                     }
                 }
@@ -398,7 +399,8 @@ impl Shell {
             return false;
         }
         let prepared = self.ui.with(|ui| {
-            if !std::mem::take(&mut ui.handoff_ready) || ui.queue_placement != "ui-boot" {
+            if !std::mem::take(&mut ui.compositor.handoff_ready) || ui.queue_placement != "ui-boot"
+            {
                 return false;
             }
             ui.session
@@ -655,23 +657,14 @@ fn collect_fonts(boot: &Boot) -> Result<StartupFonts, BootError> {
     })
 }
 
-fn open_ui(
-    boot: Boot,
+fn init_startup_shaper(
     fonts: StartupFonts,
-    shell: &Arc<Shell>,
-    startup: &Startup,
-    runners: TaskRunners,
-    links: RenderLinks,
-) -> Result<UiHost, BootError> {
-    startup.checkpoint()?;
-    let inbox = &shell.inbox;
-    let services = boot.services;
+) -> Result<(raster::FontLibrary, Rc<RefCell<raster::SkiaShaper>>), BootError> {
     let StartupFonts {
         family,
         primary,
         extras,
     } = fonts;
-    let split = runners.ui.queue_id() != runners.raster.queue_id();
     let library = raster::FontLibrary::new();
     let mut shaper = raster::SkiaShaper::new(library.clone());
     if !shaper.register_shared(&family, primary) {
@@ -680,23 +673,49 @@ fn open_ui(
     for (family, bytes) in extras {
         shaper.register_shared(&family, bytes);
     }
-    let shaper = Rc::new(RefCell::new(shaper));
+    Ok((library, Rc::new(RefCell::new(shaper))))
+}
+
+type ReadySignal = mpsc::Receiver<Result<(), BootError>>;
+
+struct RasterSpawnConfig<'a> {
+    open: Box<dyn FnOnce(raster::FontLibrary) -> Result<raster::Rasterizer, raster::Status> + Send>,
+    open_surface: crate::OpenSurface,
+    devtools: Option<Arc<crate::diagnostics::DiagnosticsHub>>,
+    split: bool,
+    runners: &'a TaskRunners,
+    inbox: &'a Arc<Inbox>,
+    library: raster::FontLibrary,
+    aliases: &'a Arc<Mutex<images::AliasIndex>>,
+    links: &'a RenderLinks,
+}
+
+fn spawn_raster_port(
+    config: RasterSpawnConfig<'_>,
+) -> Result<(RasterPort, Option<ReadySignal>), BootError> {
+    let RasterSpawnConfig {
+        open,
+        open_surface,
+        devtools,
+        split,
+        runners,
+        inbox,
+        library,
+        aliases,
+        links,
+    } = config;
     let raster_busy = Arc::new(crate::watchdog::Busy::new());
     if split {
-        crate::watchdog::spawn(
-            "raster",
-            Arc::downgrade(&raster_busy),
-            boot.devtools.clone(),
-        );
+        crate::watchdog::spawn("raster", Arc::downgrade(&raster_busy), devtools);
     }
     let raster_clock = Arc::clone(&runners.raster);
-    let open = boot.open_raster;
-    let open_surface = boot.open_surface;
     let raster_telemetry = links.telemetry.clone();
     let resource_inbox = Arc::downgrade(inbox);
     let surface_gate = inbox.surface_gate();
-    let aliases = Arc::new(Mutex::new(images::AliasIndex::default()));
-    let raster_aliases = Arc::clone(&aliases);
+    let raster_aliases = Arc::clone(aliases);
+    let enable_gpu_timing = links.enable_gpu_timing;
+    let load_image = Arc::clone(&links.load_image);
+    let upload = Arc::clone(&links.upload);
     let create = move || {
         let mut raster = open(library).map_err(BootError::Engine)?;
         raster.set_resource_wake(move || {
@@ -719,7 +738,7 @@ fn open_ui(
                 }));
             }
         });
-        if links.enable_gpu_timing {
+        if enable_gpu_timing {
             raster.enable_gpu_timing();
         }
         Ok::<_, BootError>(RasterHost {
@@ -728,15 +747,14 @@ fn open_ui(
             gpu_poll_pending: false,
             surfaces: SurfaceHost::with_gate(surface_gate),
             open_surface,
-
             aliases: raster_aliases,
             alias_guards: Default::default(),
             external_gpu: Default::default(),
             installed: None,
             needs_present: false,
             images: ImageCache::new(),
-            load_image: links.load_image,
-            upload: links.upload,
+            load_image,
+            upload,
             present_failures: 0,
             device_recoveries: 0,
             frame_retry_at: None,
@@ -747,7 +765,7 @@ fn open_ui(
             busy: raster_busy,
         })
     };
-    let (graphics, raster_ready) = if split {
+    if split {
         let slot = Arc::new(RunnerSlot::new(Arc::clone(&runners.raster)));
         let target = Arc::clone(&slot);
         let (ready, response) = mpsc::sync_channel(1);
@@ -755,10 +773,116 @@ fn open_ui(
             let result = create().map(|raster| target.install(raster));
             let _ = ready.send(result);
         }));
-        (RasterPort::Remote(slot), Some(response))
+        Ok((RasterPort::Remote(slot), Some(response)))
     } else {
-        (RasterPort::Local(Box::new(create()?)), None)
+        Ok((RasterPort::Local(Box::new(create()?)), None))
+    }
+}
+
+fn build_module_config(
+    registry: Arc<engine::session::ModuleRegistry>,
+    runners: &TaskRunners,
+    inbox: &Arc<Inbox>,
+    decoder: &Arc<dyn ImageDecoder>,
+    services: &dyn crate::Services,
+    has_platform_runner: bool,
+) -> engine::session::ModuleConfig {
+    let inbox_post = Arc::clone(inbox);
+    let clock = Arc::clone(&runners.ui);
+    let decoder = Arc::clone(decoder);
+    engine::session::ModuleConfig {
+        registry,
+        exec: Arc::new(crate::RtExec {
+            io: Arc::clone(&runners.io),
+            main: has_platform_runner.then(|| Arc::clone(&runners.platform)),
+        }),
+        settle: crate::settle_factory(Arc::clone(inbox)),
+        post_delivery: Some(Arc::new(move |delivery| {
+            inbox_post.post(Command::JsIo(delivery));
+        })),
+        transport_clock: Some(Arc::new(move || {
+            crate::timing::ms_i64(clock.monotonic_ms())
+        })),
+        asset_reader: Some(Arc::new(move |relative, limit| {
+            decoder.read_packaged_asset(relative, limit)
+        })),
+        platform_view_capabilities: services.platform_view_capabilities_fn(),
+        script_execution: if runners.ui.queue_id() == runners.platform.queue_id()
+            && has_platform_runner
+        {
+            engine::session::ScriptExecution::PlatformUi
+        } else {
+            engine::session::ScriptExecution::DedicatedUi
+        },
+    }
+}
+
+fn bind_vsync_routing(
+    vsync: &Arc<dyn crate::Vsync>,
+    shell: &Arc<Shell>,
+    runners: &TaskRunners,
+    graphics: &RasterPort,
+    compositor_mode: &Arc<compositor_animation::CompositorMode>,
+) {
+    let frame_shell = Arc::downgrade(shell);
+    let platform = Arc::clone(&runners.platform);
+    let inbox_frames = Arc::clone(&shell.inbox);
+    let frame_clock = Arc::clone(&runners.ui);
+    let route_mode = Arc::downgrade(compositor_mode);
+    let render_queue = match graphics {
+        RasterPort::Remote(slot) => Some(Arc::downgrade(slot)),
+        RasterPort::Local(_) => None,
     };
+    vsync.bind(Arc::new(move |token, mut time| {
+        time.mono_ms = frame_clock.monotonic_ms();
+        if compositor_animation::CompositorMode::is_raster_token(token) {
+            if let Some(slot) = render_queue.as_ref().and_then(std::sync::Weak::upgrade)
+                && let Some(route_mode) = route_mode.upgrade()
+            {
+                route_mode.route(&slot, &inbox_frames, token, time);
+            }
+            return;
+        }
+        let inline = frame_shell.upgrade().filter(|shell| {
+            platform.runs_on_current_thread()
+                && shell.ui.runner().runs_on_current_thread()
+                && !shell.draining.load(Ordering::Acquire)
+        });
+        let command = Command::Frame { token, time };
+        if let Some(shell) = inline {
+            inbox_frames.post_inline_frame(command);
+            shell.drain(64);
+        } else {
+            inbox_frames.post(command);
+        }
+    }));
+}
+
+fn open_ui(
+    boot: Boot,
+    fonts: StartupFonts,
+    shell: &Arc<Shell>,
+    startup: &Startup,
+    runners: TaskRunners,
+    links: RenderLinks,
+) -> Result<UiHost, BootError> {
+    startup.checkpoint()?;
+    let inbox = &shell.inbox;
+    let services = boot.services;
+    let split = runners.ui.queue_id() != runners.raster.queue_id();
+    let (library, shaper) = init_startup_shaper(fonts)?;
+    let aliases = Arc::new(Mutex::new(images::AliasIndex::default()));
+    let (graphics, raster_ready) = spawn_raster_port(RasterSpawnConfig {
+        open: boot.open_raster,
+        open_surface: boot.open_surface,
+        devtools: boot.devtools.clone(),
+        split,
+        runners: &runners,
+        inbox,
+        library,
+        aliases: &aliases,
+        links: &links,
+    })?;
     startup.checkpoint()?;
     let open = match boot.launch {
         Launch::Session(open) => open,
@@ -785,48 +909,24 @@ fn open_ui(
         diagnostics: links.telemetry.clone(),
         source_map: boot.devtools_source_map,
     };
+    let has_platform_runner = boot.platform_runner.is_some();
     let (registry, plugins) = crate::plugins::attach(
         boot.modules,
         boot.plugin_services,
         bindings,
         inbox,
         Arc::clone(&runners.io),
-        boot.platform_runner
-            .as_ref()
-            .map(|_| Arc::clone(&runners.platform)),
+        has_platform_runner.then(|| Arc::clone(&runners.platform)),
     )?;
     let registry = Arc::new(registry);
-    let host = engine::session::ModuleConfig {
-        registry: Arc::clone(&registry),
-        exec: Arc::new(crate::RtExec {
-            io: Arc::clone(&runners.io),
-            main: boot
-                .platform_runner
-                .as_ref()
-                .map(|_| Arc::clone(&runners.platform)),
-        }),
-        settle: crate::settle_factory(Arc::clone(inbox)),
-        post_delivery: Some(Arc::new({
-            let inbox = Arc::clone(inbox);
-            move |delivery| inbox.post(Command::JsIo(delivery))
-        })),
-        transport_clock: Some(Arc::new({
-            let clock = Arc::clone(&runners.ui);
-            move || crate::timing::ms_i64(clock.monotonic_ms())
-        })),
-        asset_reader: Some(Arc::new({
-            let decoder = Arc::clone(&boot.decoder);
-            move |relative, limit| decoder.read_packaged_asset(relative, limit)
-        })),
-        platform_view_capabilities: services.platform_view_capabilities_fn(),
-        script_execution: if runners.ui.queue_id() == runners.platform.queue_id()
-            && boot.platform_runner.is_some()
-        {
-            engine::session::ScriptExecution::PlatformUi
-        } else {
-            engine::session::ScriptExecution::DedicatedUi
-        },
-    };
+    let host = build_module_config(
+        Arc::clone(&registry),
+        &runners,
+        inbox,
+        &boot.decoder,
+        &*services,
+        has_platform_runner,
+    );
     startup.checkpoint()?;
     let session = open(parts, host);
     startup.checkpoint()?;
@@ -841,54 +941,36 @@ fn open_ui(
     if let Some(ready) = raster_ready {
         ready.recv().map_err(|_| BootError::Panicked)??;
     }
-    let frame_shell = Arc::downgrade(shell);
-    let platform = Arc::clone(&runners.platform);
-    let inbox_frames = Arc::clone(inbox);
-    let frame_clock = Arc::clone(&runners.ui);
     let compositor_mode = Arc::new(compositor_animation::CompositorMode::default());
-    let route_mode = Arc::downgrade(&compositor_mode);
-    let render_queue = match &graphics {
-        RasterPort::Remote(slot) => Some(Arc::downgrade(slot)),
-        RasterPort::Local(_) => None,
-    };
-    boot.vsync.bind(Arc::new(move |token, mut time| {
-        time.mono_ms = frame_clock.monotonic_ms();
-        if compositor_animation::CompositorMode::is_raster_token(token) {
-            if let Some(slot) = render_queue.as_ref().and_then(std::sync::Weak::upgrade)
-                && let Some(route_mode) = route_mode.upgrade()
-            {
-                route_mode.route(&slot, &inbox_frames, token, time);
-            }
-        } else {
-            let inline = frame_shell.upgrade().filter(|shell| {
-                platform.runs_on_current_thread()
-                    && shell.ui.runner().runs_on_current_thread()
-                    && !shell.draining.load(Ordering::Acquire)
-            });
-            let command = Command::Frame { token, time };
-            if let Some(shell) = inline {
-                inbox_frames.post_inline_frame(command);
-                shell.drain(64);
-            } else {
-                inbox_frames.post(command);
-            }
-        }
-    }));
+    bind_vsync_routing(&boot.vsync, shell, &runners, &graphics, &compositor_mode);
     let busy = Arc::new(crate::watchdog::Busy::new());
     crate::watchdog::spawn("ui", Arc::downgrade(&busy), boot.devtools.clone());
+    let queue_placement = if !split {
+        "shared"
+    } else if runners.ui.queue_id() == runners.platform.queue_id() {
+        if has_platform_runner {
+            "platform-ui"
+        } else {
+            "dedicated-ui"
+        }
+    } else {
+        "ui-boot"
+    };
+    let compositor_enabled = split && std::env::var("IMPASTO_COMPOSITOR").as_deref() != Ok("0");
+    let mut diagnostics = DiagnosticsBridge::new(
+        links.telemetry,
+        boot.devtools,
+        boot.inspect,
+        boot.inspect_dir,
+        boot.dump_list,
+        frame_listeners(),
+        crate::timing::FpsReporter::from_env().map(|reporter| Arc::new(Mutex::new(reporter))),
+    );
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    diagnostics.attach_remote(links.remote);
     Ok(UiHost {
-        #[cfg(any(debug_assertions, feature = "devtools-server"))]
-        overlay_owner: None,
-        #[cfg(any(debug_assertions, feature = "devtools-server"))]
-        sampler_owner: None,
-        last_runtime_sample: None,
-        #[cfg(any(debug_assertions, feature = "devtools-server"))]
-        inspector_refresh_pending: false,
-        graphics,
         shaper,
-        active_surface: None,
-        try_surface: false,
-        revision: 0,
+        graphics,
         frames: FramePipeline::default(),
         inbox: Arc::clone(inbox),
         services,
@@ -897,60 +979,20 @@ fn open_ui(
         plugins,
         _window: window,
         latest: None,
-        aliases,
-        image_requirements: Arc::default(),
-        image_observations: HashSet::new(),
-        image_status_dirty: false,
-        next_cache_clear_id: 0,
-        pending_cache_clears: BTreeMap::new(),
         input: Input::new(),
         scheduler: FrameScheduler::new(),
         vsync: boot.vsync,
         last_vsync: None,
-        frame_cadence: compositor_animation::FrameCadence::default(),
-        compositor_mode,
-        compositor_enabled: split && std::env::var("IMPASTO_COMPOSITOR").as_deref() != Ok("0"),
-        compositor_epoch: 0,
-        compositor_generation: None,
-        animated_effects: false,
-        gpu_views: false,
-        point_scale: 1.0,
         frame_number: 0,
         interaction: None,
-        queue_placement: if !split {
-            "shared"
-        } else if runners.ui.queue_id() == runners.platform.queue_id() {
-            if boot.platform_runner.is_some() {
-                "platform-ui"
-            } else {
-                "dedicated-ui"
-            }
-        } else {
-            "ui-boot"
-        },
-        handoff_ready: false,
-        telemetry: links.telemetry,
-        #[cfg(any(debug_assertions, feature = "devtools-server"))]
-        _remote: links.remote,
-        image_service: Some(links.image_service),
-        gpu_poll: false,
-        semantics: None,
-        semantics_enabled: false,
-        autofill_enabled: false,
-        platform_views: Arc::default(),
-        published_views: None,
+        queue_placement,
         wake: WakeTimer::new(runners.ui, Arc::clone(inbox)),
         idle_gc: idle_gc::IdleGc::default(),
-        dump_list: boot.dump_list,
-        present_retry_at: None,
-        raster_dirty: true,
-        listeners: frame_listeners(),
-        fps: crate::timing::FpsReporter::from_env().map(|reporter| Arc::new(Mutex::new(reporter))),
-        inspect: boot.inspect,
-        hub: boot.devtools.clone(),
-        inspect_dir: boot.inspect_dir,
-        inspect_written: false,
         busy,
-        diag_armed: false,
+        images: ImageCoordinator::new(aliases, Some(links.image_service)),
+        compositor: CompositorCoordinator::new(compositor_mode, compositor_enabled),
+        surface: SurfaceCoordinator::new(),
+        accessibility: AccessibilityState::new(false),
+        diagnostics,
     })
 }

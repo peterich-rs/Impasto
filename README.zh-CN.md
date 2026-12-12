@@ -4,7 +4,7 @@
 
 # Impasto
 
-**基于 Rust、QuickJS 与 wgpu 的跨平台 UI 框架**
+**基于 Rust、QuickJS 与 Skia 的跨平台 UI 框架**
 
 [![CI](https://github.com/peterich-rs/Impasto/actions/workflows/check.yml/badge.svg)](https://github.com/peterich-rs/Impasto/actions/workflows/check.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
@@ -14,7 +14,7 @@
 
 </div>
 
-Impasto 在内置 QuickJS 运行时中执行 TSX 应用代码，由 Rust 引擎（`engine`）负责 UI 树、Taffy 布局与层树录制，Parley / Swash 负责文字排版与字形准备，并通过 wgpu（`raster`）渲染到 **macOS 13+**（Metal）、**iOS 15+**（UIKit / Metal）和 **Android API 24+**（GLES / Vulkan）原生表面。
+Impasto 在内置 QuickJS 运行时中执行 TSX 应用代码，由 Rust 引擎（`engine`）负责 UI 树、Taffy 布局与层树录制，并通过 `skia-safe`（`raster`）负责文字排版与 GPU 渲染到 **macOS 13+**（Metal）、**iOS 15+**（UIKit / Metal）和 **Android API 24+**（GLES / Vulkan）原生表面。
 
 > **当前状态：** Impasto 处于 1.0 之前的活跃开发阶段，接口与内部 crate 仍在随示例与测试套件持续演进。
 
@@ -45,7 +45,7 @@ mount(Counter);
 ## 核心特性
 
 - **原生布局与样式**：Taffy Flex/Grid 布局、Tailwind v4 工具类、主题令牌及交互状态。参见[样式与主题](docs/guides/styling-and-theming.md)。
-- **独立光栅与滚动合成线程**：4 阶段 wgpu 渲染管线（`Prepare`、`Collect`、`Encode`、`Present`）、Swash 位图字形图集与按显示刷新率采样的合成滚动（[Scrolling & Gestures](docs/guides/scrolling-and-gestures.md)、[Rendering Pipeline](docs/architecture/rendering-pipeline.md)）。
+- **独立光栅与滚动合成线程**：Skia Ganesh 渲染（`Metal` / `Vulkan` / `GLES`）、`SkParagraph` 文字排版、SkSL `RuntimeEffect` 着色器与按显示刷新率采样的合成滚动（[Scrolling & Gestures](docs/guides/scrolling-and-gestures.md)、[Rendering Pipeline](docs/architecture/rendering-pipeline.md)）。
 - **Rust 原生模块与插件**：`#[impasto::module]` / `#[impasto::export]` SDK 与 `PluginContext` 宿主原语，支持 Android Gradle 权限收敛与 Apple SwiftPM 集成（[Plugins & Rust](docs/guides/plugins-and-rust.md)）。
 - **原生 Rust 编译工具链（无需 Node.js）**：Oxc JSX 降级、Rolldown 链接、支持路由分包的 IQJS 字节码、固定版本 TypeScript 7 检查、内存增量热重载与无头 `impasto test`（[Toolchain](docs/architecture/toolchain.md)）。
 - **进程外 DevTools 与 Perfetto 剖析**：独立 macOS 桌面工作台与浏览器客户端，配合有界遥测环与 GPU 时间戳采样（[DevTools & Profiling](docs/guides/devtools-and-profiling.md)）。
@@ -91,14 +91,14 @@ impasto build macos                          # 或 apk / appbundle / aar / ios /
 ```text
 Impasto TSX ─▶ Oxc + Rolldown (crates/bundler) ─▶ QuickJS (crates/javascript)
                                                           │ javascript::host
-Embedder (macOS / iOS / Android) ◀─ wgpu + Parley (crates/raster) ◀─ Engine (crates/engine)
+Embedder (macOS / iOS / Android) ◀─ Skia (crates/raster) ◀─ Engine (crates/engine)
 ```
 
 | 目录 | 职责 |
 |---|---|
 | `crates/engine` | UI 树、状态样式、命中测试、手势、Taffy 布局与 `LayerTree` 录制 |
 | `crates/style`, `crates/reactive` | Tailwind v4 与内联样式解析、主题令牌与响应式依赖图 |
-| `crates/raster`, `crates/shader` | Parley/Swash 字形准备、Lyon Canvas 网格、WGSL 校验与 wgpu 渲染 |
+| `crates/raster`, `crates/shader` | Skia Ganesh 与 `SkParagraph` 文本/2D 渲染、SkSL 校验与 uniform 反射 |
 | `crates/javascript` | 独立 QuickJS 运行时、IQJS 字节码编译器、Web 标准子集与纯 `std` `javascript::host` |
 | `crates/embedder/{common,macos,ios,android,bundled}` | 任务队列、帧调度、平台窗口、vsync、IME、无障碍与插件宿主 |
 | `crates/impasto`, `crates/impasto-macros` | 插件 SDK 与 `#[impasto::module]` / `#[impasto::export]` 过程宏 |

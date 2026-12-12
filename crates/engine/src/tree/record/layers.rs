@@ -11,6 +11,25 @@ use crate::scene::{
     MAX_SHADER_UNIFORM_BYTES, ScrollTargetProp, ScrollValue,
 };
 
+#[derive(Clone, Copy)]
+struct Transform2D {
+    translate_x: f32,
+    translate_y: f32,
+    rotate_rad: f32,
+    scale_x: f32,
+    scale_y: f32,
+}
+
+impl Transform2D {
+    fn is_identity(self) -> bool {
+        self.translate_x == 0.0
+            && self.translate_y == 0.0
+            && self.rotate_rad == 0.0
+            && self.scale_x == 1.0
+            && self.scale_y == 1.0
+    }
+}
+
 struct LayerPaint {
     abs: (f32, f32),
     at: (f32, f32),
@@ -18,9 +37,11 @@ struct LayerPaint {
     effect: PaintKind,
     radius: f32,
     corners: Option<CornerShape>,
-    alpha: Option<u8>,
+    opacity: u8,
+    flat_opacity: Option<u8>,
     scroll: (f32, f32),
-    transform: (f32, f32, f32, f32, f32),
+    transform: Transform2D,
+    flat_transform: Option<Transform2D>,
     blur: Option<f32>,
     backdrop: Option<f32>,
     fill: Option<[f32; 4]>,
@@ -29,8 +50,6 @@ struct LayerPaint {
     color_filter: Option<Arc<ColorMatrix>>,
     blend: Option<BlendMode>,
     caches: bool,
-    pushes_opacity: bool,
-    pushes_matrix: bool,
     track_base: CompositorTransform,
 }
 
@@ -38,24 +57,24 @@ impl LayerPaint {
     fn push_flat_effects(&self, out: &mut FlatList<'_>) -> usize {
         let [w, h] = self.size;
         let mut pushed = 0;
-        if self.pushes_matrix {
+        if let Some(transform) = self.flat_transform {
             pushed += 1;
             out.push(Command::PushTransform {
-                translate_x: self.transform.0,
-                translate_y: self.transform.1,
-                rotate_rad: self.transform.2,
-                scale_x: self.transform.3,
-                scale_y: self.transform.4,
+                translate_x: transform.translate_x,
+                translate_y: transform.translate_y,
+                rotate_rad: transform.rotate_rad,
+                scale_x: transform.scale_x,
+                scale_y: transform.scale_y,
             });
         }
-        if self.pushes_opacity {
+        if let Some(alpha) = self.flat_opacity {
             pushed += 1;
             out.push(Command::PushOpacity {
                 x: self.at.0,
                 y: self.at.1,
                 w,
                 h,
-                alpha: self.alpha.unwrap_or(255),
+                alpha,
             });
         }
         if let Some(mode) = self.blend {
@@ -107,11 +126,12 @@ impl Tree {
         ancestor_scroll: (f32, f32),
         clip: Option<PaintClip>,
     ) {
-        self.layer_record_visits = self.layer_record_visits.saturating_add(1);
+        self.scene.layer_record_visits = self.scene.layer_record_visits.saturating_add(1);
         let Some(node) = self.get(id) else {
             return;
         };
         let transition_opacity = self
+            .scene
             .motion_layers
             .get(&id)
             .is_some_and(|layers| layers.transition_opacity);
@@ -213,53 +233,29 @@ impl Tree {
         let Some(paint) = self.layer_paint(id, parent_abs, ancestor_scroll) else {
             return;
         };
-        let LayerPaint {
-            abs,
-            at,
-            size: [w, h],
-            effect,
-            radius,
-            corners,
-            alpha,
-            scroll,
-            transform,
-            blur,
-            backdrop,
-            fill,
-            uniforms,
-            ref backdrop_material,
-            ref color_filter,
-            blend,
-            caches,
-            track_base,
-            ..
-        } = paint;
+        let abs = paint.abs;
+        let at = paint.at;
+        let [w, h] = paint.size;
+        let effect = paint.effect;
+        let radius = paint.radius;
+        let corners = paint.corners;
+        let scroll = paint.scroll;
+        let fill = paint.fill;
+        let uniforms = paint.uniforms;
+        let caches = paint.caches;
         self.close_run();
-        let Some(saved) = self.run.scope else {
+        let Some(saved) = self.scene.scratch.run.scope else {
             return;
         };
-        self.run.scope = Some(RunScope {
+        self.scene.scratch.run.scope = Some(RunScope {
             owner: id,
             base: abs,
             mirror: at,
             segment: if saved.owner == id { saved.segment } else { 0 },
         });
-        let mut pushed = self.push_effect_layers(
-            id,
-            effect,
-            abs,
-            w,
-            h,
-            alpha,
-            transform,
-            blur,
-            backdrop,
-            blend,
-            color_filter.as_ref(),
-            track_base,
-        );
+        let mut pushed = self.push_effect_layers(id, &paint);
         let mut flat_pushed = paint.push_flat_effects(out);
-        if let Some(material) = backdrop_material {
+        if let Some(material) = paint.backdrop_material.as_ref() {
             let corners = corners.or_else(|| {
                 (radius > 0.0).then_some(CornerShape {
                     radii: [radius; 4],
@@ -292,7 +288,7 @@ impl Tree {
                     color,
                 },
             );
-            if let Some(links) = self.motion_layers.get_mut(&id) {
+            if let Some(links) = self.scene.motion_layers.get_mut(&id) {
                 links.fill = Some(layer);
             }
             out.push(
@@ -311,8 +307,8 @@ impl Tree {
         if uses_paint_slot && let Some(node) = self.get(id) {
             let slot = rect_slot(node, [abs.0, abs.1, w, h]);
             let layer = self.note_layer(id, crate::scene::LayerKind::Paint(slot));
-            self.retained_layers.paint.insert(id, layer);
-            if let Some(links) = self.motion_layers.get_mut(&id) {
+            self.scene.retained.paint.insert(id, layer);
+            if let Some(links) = self.scene.motion_layers.get_mut(&id) {
                 links.paint = Some(layer);
             }
             if slot.bounds[2] > 0.0
@@ -336,7 +332,7 @@ impl Tree {
         if uniforms.iter().any(Option::is_some) {
             self.close_run();
             if let Some(layer) = self.scroll_shader_layer(id) {
-                self.layers.shader_uniforms.insert(layer, uniforms);
+                self.scene.layers.shader_uniforms.insert(layer, uniforms);
             }
         }
         if !effect.clip {
@@ -363,7 +359,7 @@ impl Tree {
         } else {
             clip
         };
-        if let Some(scope) = self.run.scope.as_mut() {
+        if let Some(scope) = self.scene.scratch.run.scope.as_mut() {
             scope.mirror = (abs.0 - next_scroll.0, abs.1 - next_scroll.1);
         }
         pushed +=
@@ -372,6 +368,7 @@ impl Tree {
             self.emit_platform_view(id, abs);
         }
         let hosts_rows = self
+            .scene
             .subtree_layers
             .get(&id)
             .is_some_and(|value| value.picture_owners);
@@ -384,7 +381,7 @@ impl Tree {
             if !fresh {
                 let commands = self.record_children(id, abs);
                 self.store_picture(id, commands, abs);
-            } else if let Some(picture) = self.pictures.get(&id).cloned() {
+            } else if let Some(picture) = self.scene.pictures.get(&id).cloned() {
                 self.adopt_picture(picture);
             }
             let dx = abs.0 - next_scroll.0;
@@ -392,10 +389,15 @@ impl Tree {
             self.blit(id, out, dx, dy, child_clip);
             self.close_run();
         } else {
-            self.pictures.remove(&id);
-            let picture = self.layers.pictures.len();
-            let layer = self.layers.layers.len();
-            let segment = self.run.scope.map_or(0, |scope| scope.segment);
+            self.scene.pictures.remove(&id);
+            let picture = self.scene.layers.pictures.len();
+            let layer = self.scene.layers.layers.len();
+            let segment = self
+                .scene
+                .scratch
+                .run
+                .scope
+                .map_or(0, |scope| scope.segment);
             self.emit_children(id, out, abs, next_scroll, child_clip);
             self.close_run();
             // A standalone paint slot can replace a single flat child run
@@ -404,8 +406,8 @@ impl Tree {
                 && !self.subtree_has_platform_view(id)
                 && !hosts_rows
                 && self.subtree_flat(id)
-                && self.layers.pictures.len() == picture + 1
-                && self.layers.layers.len() == layer + 1
+                && self.scene.layers.pictures.len() == picture + 1
+                && self.scene.layers.layers.len() == layer + 1
             {
                 self.remember_owner(
                     id,
@@ -420,13 +422,13 @@ impl Tree {
         }
         if saved.owner != id {
             self.leave_owner(id);
-            self.run.scope = Some(saved);
-        } else if let Some(scope) = self.run.scope.as_mut() {
+            self.scene.scratch.run.scope = Some(saved);
+        } else if let Some(scope) = self.scene.scratch.run.scope.as_mut() {
             scope.base = saved.base;
             scope.mirror = saved.mirror;
         }
-        self.run.commands.clear();
-        self.run.first = None;
+        self.scene.scratch.run.commands.clear();
+        self.scene.scratch.run.first = None;
         self.pop_layers(pushed);
         for _ in 0..flat_pushed {
             out.push(Command::Pop);
@@ -453,13 +455,13 @@ impl Tree {
             .unwrap_or_else(|| node.transform());
         effect.transform |= !base.is_identity();
         let geom = base.placed(abs.0, abs.1, w, h);
-        let transform = (
-            geom.translate_x,
-            geom.translate_y,
-            geom.rotate_rad,
-            geom.scale_x,
-            geom.scale_y,
-        );
+        let transform = Transform2D {
+            translate_x: geom.translate_x,
+            translate_y: geom.translate_y,
+            rotate_rad: geom.rotate_rad,
+            scale_x: geom.scale_x,
+            scale_y: geom.scale_y,
+        };
         let mut blur = positive_sigma(node.blur());
         let mut backdrop = positive_sigma(node.backdrop());
         let mut fill = None;
@@ -491,8 +493,9 @@ impl Tree {
         let blend = (blend != BlendMode::SrcOver).then_some(blend);
         let caches = node.caches_picture();
         let track_base = base.compositor_transform(abs.0, abs.1, w, h);
-        let pushes_matrix = effect.transform && !geom.is_identity();
-        let pushes_opacity = effect.opacity && alpha.unwrap_or(255) != 255;
+        let opacity = alpha.unwrap_or(255);
+        let flat_opacity = (effect.opacity && opacity != 255).then_some(opacity);
+        let flat_transform = (effect.transform && !geom.is_identity()).then_some(transform);
         Some(LayerPaint {
             abs,
             at,
@@ -500,9 +503,11 @@ impl Tree {
             effect,
             radius,
             corners,
-            alpha,
+            opacity,
+            flat_opacity,
             scroll,
             transform,
+            flat_transform,
             blur,
             backdrop,
             fill,
@@ -511,39 +516,17 @@ impl Tree {
             color_filter,
             blend,
             caches,
-            pushes_opacity,
-            pushes_matrix,
             track_base,
         })
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "each argument is one effect the layer stack may push for this node"
-    )]
-    fn push_effect_layers(
-        &mut self,
-        node: NodeId,
-        effect: PaintKind,
-        abs: (f32, f32),
-        w: f32,
-        h: f32,
-        alpha: Option<u8>,
-        transform: (f32, f32, f32, f32, f32),
-        blur: Option<f32>,
-        backdrop: Option<f32>,
-        blend: Option<BlendMode>,
-        color_filter: Option<&Arc<ColorMatrix>>,
-        track_base: CompositorTransform,
-    ) -> usize {
+    fn push_effect_layers(&mut self, node: NodeId, paint: &LayerPaint) -> usize {
+        let abs = paint.abs;
+        let [w, h] = paint.size;
         let mut pushed = 0;
-        let identity = transform.0 == 0.0
-            && transform.1 == 0.0
-            && transform.2 == 0.0
-            && transform.3 == 1.0
-            && transform.4 == 1.0;
-        if !identity && effect.transform
+        if (paint.effect.transform && !paint.transform.is_identity())
             || self
+                .scene
                 .motion_layers
                 .get(&node)
                 .is_some_and(|layers| layers.linked_transform)
@@ -551,23 +534,25 @@ impl Tree {
             let layer = self.push_layer(
                 node,
                 crate::scene::LayerKind::Transform {
-                    translate_x: transform.0,
-                    translate_y: transform.1,
-                    rotate_rad: transform.2,
-                    scale_x: transform.3,
-                    scale_y: transform.4,
+                    translate_x: paint.transform.translate_x,
+                    translate_y: paint.transform.translate_y,
+                    rotate_rad: paint.transform.rotate_rad,
+                    scale_x: paint.transform.scale_x,
+                    scale_y: paint.transform.scale_y,
                 },
             );
-            self.retained_layers
+            self.scene
+                .retained
                 .transforms
                 .insert(node, (layer, [abs.0, abs.1, w, h]));
-            if let Some(links) = self.motion_layers.get_mut(&node) {
-                links.transform = Some((layer, track_base));
+            if let Some(links) = self.scene.motion_layers.get_mut(&node) {
+                links.transform = Some((layer, paint.track_base));
             }
             pushed += 1;
         }
-        if effect.opacity && alpha.unwrap_or(255) != 255
+        if paint.flat_opacity.is_some()
             || self
+                .scene
                 .motion_layers
                 .get(&node)
                 .is_some_and(|layers| layers.transition_opacity)
@@ -575,20 +560,20 @@ impl Tree {
             let layer = self.push_layer(
                 node,
                 crate::scene::LayerKind::Opacity {
-                    alpha: alpha.unwrap_or(255),
+                    alpha: paint.opacity,
                     x: abs.0,
                     y: abs.1,
                     w,
                     h,
                 },
             );
-            self.retained_layers.opacity.insert(node, layer);
-            if let Some(links) = self.motion_layers.get_mut(&node) {
+            self.scene.retained.opacity.insert(node, layer);
+            if let Some(links) = self.scene.motion_layers.get_mut(&node) {
                 links.opacity = Some(layer);
             }
             pushed += 1;
         }
-        if let Some(mode) = blend {
+        if let Some(mode) = paint.blend {
             self.push_layer(
                 node,
                 crate::scene::LayerKind::Blend {
@@ -601,7 +586,7 @@ impl Tree {
             );
             pushed += 1;
         }
-        if let Some(sigma) = backdrop {
+        if let Some(sigma) = paint.backdrop {
             let layer = self.push_layer(
                 node,
                 crate::scene::LayerKind::BackdropBlur {
@@ -612,12 +597,12 @@ impl Tree {
                     sigma,
                 },
             );
-            if let Some(links) = self.motion_layers.get_mut(&node) {
+            if let Some(links) = self.scene.motion_layers.get_mut(&node) {
                 links.backdrop = Some(layer);
             }
             pushed += 1;
         }
-        if let Some(matrix) = color_filter {
+        if let Some(matrix) = paint.color_filter.as_ref() {
             self.push_layer(
                 node,
                 crate::scene::LayerKind::ColorFilter {
@@ -626,7 +611,7 @@ impl Tree {
             );
             pushed += 1;
         }
-        if let Some(sigma) = blur {
+        if let Some(sigma) = paint.blur {
             let layer = self.push_layer(
                 node,
                 crate::scene::LayerKind::Blur {
@@ -637,7 +622,7 @@ impl Tree {
                     sigma,
                 },
             );
-            if let Some(links) = self.motion_layers.get_mut(&node) {
+            if let Some(links) = self.scene.motion_layers.get_mut(&node) {
                 links.blur = Some(layer);
             }
             pushed += 1;
@@ -674,14 +659,14 @@ impl Tree {
                     y: -scroll.1,
                 },
             );
-            self.retained_layers.scrolls.insert(node, layer);
-            if let Some(links) = self.motion_layers.get_mut(&node) {
+            self.scene.retained.scrolls.insert(node, layer);
+            if let Some(links) = self.scene.motion_layers.get_mut(&node) {
                 links.scroll = Some(layer);
             }
             pushed += 2;
         } else if effect.clip {
             let layer = self.push_layer(node, clip_kind(bounds, radius, corners));
-            self.retained_layers.clips.insert(node, (layer, bounds));
+            self.scene.retained.clips.insert(node, (layer, bounds));
             pushed += 1;
         }
         pushed

@@ -49,28 +49,33 @@ pub(crate) fn summarize(
     FrameSummary {
         id: frame.id.to_string(),
         ui_ms: frames::ui_duration(frame),
-        raster_ms: frame.raster_ms,
+        raster_ms: frame.timing.raster_ms,
         gpu_ms: frames::gpu_duration(frame),
-        e2e_ms: frame.e2e_ms,
+        e2e_ms: frame.timing.e2e_ms,
         budget_ms: frames::effective_budget(frame, fallback_budget),
         script_ms,
         layout_ms,
         record_ms,
         other_ui_ms,
-        presented: frame.presented,
-        over_budget: frame.over_budget,
-        ui_over_budget: frame.ui_over_budget,
-        raster_over_budget: frame.raster_over_budget,
-        gpu_over_budget: frame.gpu_over_budget,
-        compositor_only: frame.compositor_only,
-        missed_vsync: frame.missed_vsync,
+        presented: frame.timing.presented,
+        over_budget: frame.timing.over_budget,
+        ui_over_budget: frame.timing.ui_over_budget,
+        raster_over_budget: frame.timing.raster_over_budget,
+        gpu_over_budget: frame.timing.gpu_over_budget,
+        compositor_only: frame.timing.compositor_only,
+        missed_vsync: frame.timing.missed_vsync,
         dropped_vsyncs: frames::dropped_vsyncs(frame, fallback_budget),
-        trigger: frame.trigger.clone(),
-        topology: frame.topology.as_deref().unwrap_or("split").to_owned(),
-        nodes_created: frame.nodes_created,
-        style_resolves: frame.style_resolves,
-        text_shaped: frame.text_shaped,
-        picture_rebuilt: frame.picture_rebuilt,
+        trigger: frame.timing.trigger.clone(),
+        topology: frame
+            .timing
+            .topology
+            .as_deref()
+            .unwrap_or("split")
+            .to_owned(),
+        nodes_created: frame.layout.nodes_created,
+        style_resolves: frame.layout.style_resolves,
+        text_shaped: frame.layout.text_shaped,
+        picture_rebuilt: frame.scene.picture_rebuilt,
         group_counts,
     }
 }
@@ -90,22 +95,25 @@ pub(crate) fn group_fields(
 pub(crate) fn js_fields(frame: &FrameRecord) -> Vec<DetailField> {
     let mut out = Vec::with_capacity(16);
     let mut emitter = Emitter::new(false, "", Some(&mut out));
-    emitter.f64("script ms", frame.script_ms);
-    emitter.f64("callback ms", frame.callback_ms);
-    emitter.f64("microtask ms", frame.microtask_ms);
-    emitter.f64("flush ms", frame.flush_ms);
-    emitter.f64("flush before callbacks ms", frame.flush_before_callbacks_ms);
-    emitter.f64("cleanup ms", frame.cleanup_ms);
-    emitter.u32("updates", frame.updates);
-    emitter.u32("sets", frame.sets);
-    emitter.u32("nodes created", frame.nodes_created);
-    emitter.u32("ffi batches", frame.ffi_batches);
-    emitter.u32("ffi calls", frame.ffi_calls);
-    emitter.u32("style resolves", frame.style_resolves);
-    emitter.f64("canvas record ms", frame.canvas_record_ms);
-    emitter.f64("canvas prepare ms", frame.canvas_prepare_ms);
-    emitter.u32("canvas redraws", frame.canvas_redraws);
-    emitter.u32("canvas reused", frame.canvas_reused);
+    emitter.f64("script ms", frame.timing.script_ms);
+    emitter.f64("callback ms", frame.script.callback_ms);
+    emitter.f64("microtask ms", frame.script.microtask_ms);
+    emitter.f64("flush ms", frame.script.flush_ms);
+    emitter.f64(
+        "flush before callbacks ms",
+        frame.script.flush_before_callbacks_ms,
+    );
+    emitter.f64("cleanup ms", frame.script.cleanup_ms);
+    emitter.u32("updates", frame.layout.updates);
+    emitter.u32("sets", frame.layout.sets);
+    emitter.u32("nodes created", frame.layout.nodes_created);
+    emitter.u32("ffi batches", frame.layout.ffi_batches);
+    emitter.u32("ffi calls", frame.layout.ffi_calls);
+    emitter.u32("style resolves", frame.layout.style_resolves);
+    emitter.f64("canvas record ms", frame.layout.canvas_record_ms);
+    emitter.f64("canvas prepare ms", frame.layout.canvas_prepare_ms);
+    emitter.u32("canvas redraws", frame.layout.canvas_redraws);
+    emitter.u32("canvas reused", frame.layout.canvas_reused);
     out
 }
 
@@ -206,53 +214,56 @@ fn visit_group(
             e.u64("id", frame.id);
             e.u64("revision", frame.revision);
             e.f64("at ms", frame.at_ms);
-            e.f64("budget ms", frame.budget_ms);
-            e.f64("ui ms", frame.ui_ms);
-            e.f64("raster ms", frame.raster_ms);
-            e.f64("e2e ms", frame.e2e_ms);
-            e.f64("work ms", frame.work_ms);
-            e.f64("session ms", frame.session_ms);
-            e.bool("presented", frame.presented);
-            e.opt_str("present error", frame.present_error.as_deref());
-            e.bool("over budget", frame.over_budget);
-            e.bool("ui over budget", frame.ui_over_budget);
-            e.bool("raster over budget", frame.raster_over_budget);
-            e.bool("gpu over budget", frame.gpu_over_budget);
-            e.bool("compositor only", frame.compositor_only);
-            e.bool("missed vsync", frame.missed_vsync);
-            e.str("trigger", &frame.trigger);
-            e.opt_f64("target lead ms", frame.target_lead_ms);
-            e.opt_f64("deadline overrun ms", frame.deadline_overrun_ms);
-            e.opt_str("topology", frame.topology.as_deref());
-            e.opt_str("skip reason", frame.skip_reason.as_deref());
-            e.opt_u32("in flight depth", frame.in_flight_depth);
-            e.u32("input events", frame.input_events);
-            e.bool("direct present", frame.direct_present);
-            e.bool("partial redraw", frame.partial_redraw);
-            e.f64("damage area pct", f64::from(frame.damage_area_pct));
+            e.f64("budget ms", frame.timing.budget_ms);
+            e.f64("ui ms", frame.timing.ui_ms);
+            e.f64("raster ms", frame.timing.raster_ms);
+            e.f64("e2e ms", frame.timing.e2e_ms);
+            e.f64("work ms", frame.timing.work_ms);
+            e.f64("session ms", frame.timing.session_ms);
+            e.bool("presented", frame.timing.presented);
+            e.opt_str("present error", frame.timing.present_error.as_deref());
+            e.bool("over budget", frame.timing.over_budget);
+            e.bool("ui over budget", frame.timing.ui_over_budget);
+            e.bool("raster over budget", frame.timing.raster_over_budget);
+            e.bool("gpu over budget", frame.timing.gpu_over_budget);
+            e.bool("compositor only", frame.timing.compositor_only);
+            e.bool("missed vsync", frame.timing.missed_vsync);
+            e.str("trigger", &frame.timing.trigger);
+            e.opt_f64("target lead ms", frame.timing.target_lead_ms);
+            e.opt_f64("deadline overrun ms", frame.timing.deadline_overrun_ms);
+            e.opt_str("topology", frame.timing.topology.as_deref());
+            e.opt_str("skip reason", frame.timing.skip_reason.as_deref());
+            e.opt_u32("in flight depth", frame.timing.in_flight_depth);
+            e.u32("input events", frame.timing.input_events);
+            e.bool("direct present", frame.raster.direct_present);
+            e.bool("partial redraw", frame.raster.partial_redraw);
+            e.f64("damage area pct", f64::from(frame.raster.damage_area_pct));
         }
         1 => {
-            e.f64("script ms", frame.script_ms);
-            e.f64("gesture ms", frame.gesture_ms);
-            e.f64("motion ms", frame.motion_ms);
-            e.f64("dispatch ms", frame.dispatch_ms);
-            e.f64("timer ms", frame.timer_ms);
-            e.f64("io ms", frame.io_ms);
-            e.f64("raf ms", frame.raf_ms);
-            e.f64("callback ms", frame.callback_ms);
-            e.f64("microtask ms", frame.microtask_ms);
-            e.f64("flush ms", frame.flush_ms);
-            e.f64("flush before callbacks ms", frame.flush_before_callbacks_ms);
-            e.f64("cleanup ms", frame.cleanup_ms);
-            e.f64("driver ms", frame.driver_ms);
-            e.f64("mutation ms", frame.mutation_ms);
-            e.f64("sync ms", frame.sync_ms);
-            e.u32("nodes created", frame.nodes_created);
-            e.u32("ffi batches", frame.ffi_batches);
-            e.u32("ffi calls", frame.ffi_calls);
-            e.u32("updates", frame.updates);
-            e.u32("sets", frame.sets);
-            if let Some(cp) = frame.job_checkpoints_ms {
+            e.f64("script ms", frame.timing.script_ms);
+            e.f64("gesture ms", frame.timing.gesture_ms);
+            e.f64("motion ms", frame.script.motion_ms);
+            e.f64("dispatch ms", frame.script.dispatch_ms);
+            e.f64("timer ms", frame.script.timer_ms);
+            e.f64("io ms", frame.script.io_ms);
+            e.f64("raf ms", frame.script.raf_ms);
+            e.f64("callback ms", frame.script.callback_ms);
+            e.f64("microtask ms", frame.script.microtask_ms);
+            e.f64("flush ms", frame.script.flush_ms);
+            e.f64(
+                "flush before callbacks ms",
+                frame.script.flush_before_callbacks_ms,
+            );
+            e.f64("cleanup ms", frame.script.cleanup_ms);
+            e.f64("driver ms", frame.script.driver_ms);
+            e.f64("mutation ms", frame.script.mutation_ms);
+            e.f64("sync ms", frame.script.sync_ms);
+            e.u32("nodes created", frame.layout.nodes_created);
+            e.u32("ffi batches", frame.layout.ffi_batches);
+            e.u32("ffi calls", frame.layout.ffi_calls);
+            e.u32("updates", frame.layout.updates);
+            e.u32("sets", frame.layout.sets);
+            if let Some(cp) = frame.script.job_checkpoints_ms {
                 for (idx, val) in cp.into_iter().enumerate() {
                     if !(hide_zero && val == 0.0) {
                         e.emit(1, &format!("job checkpoint {idx}"), || format!("{val:.3}"));
@@ -261,60 +272,60 @@ fn visit_group(
             }
         }
         2 => {
-            e.f64("layout ms", frame.layout_ms);
-            e.f64("laywork ms", frame.laywork_ms);
-            e.u32("layout passes", frame.layout_passes);
-            e.str("layout cause", &frame.layout_cause);
-            e.f64("layout cb ms", frame.layout_cb_ms);
-            e.f64("layout cb sync ms", frame.layout_cb_sync_ms);
-            e.f64("input sync layout ms", frame.input_sync_layout_ms);
-            e.f64("script sync layout ms", frame.script_sync_layout_ms);
-            e.f64("sync layout ms", frame.sync_layout_ms);
-            e.f64("sync layout work ms", frame.sync_layout_work_ms);
-            e.u32("sync layout count", frame.sync_layout_count);
-            e.f64("style flush ms", frame.style_flush_ms);
-            e.u32("style resolves", frame.style_resolves);
-            e.u32("text shaped", frame.text_shaped);
-            e.u32("text reused", frame.text_reused);
-            e.u32("text ascii fast hits", frame.text_ascii_fast_hits);
+            e.f64("layout ms", frame.timing.layout_ms);
+            e.f64("laywork ms", frame.layout.laywork_ms);
+            e.u32("layout passes", frame.layout.layout_passes);
+            e.str("layout cause", &frame.layout.layout_cause);
+            e.f64("layout cb ms", frame.script.layout_cb_ms);
+            e.f64("layout cb sync ms", frame.script.layout_cb_sync_ms);
+            e.f64("input sync layout ms", frame.script.input_sync_layout_ms);
+            e.f64("script sync layout ms", frame.script.script_sync_layout_ms);
+            e.f64("sync layout ms", frame.script.sync_layout_ms);
+            e.f64("sync layout work ms", frame.script.sync_layout_work_ms);
+            e.u32("sync layout count", frame.script.sync_layout_count);
+            e.f64("style flush ms", frame.script.style_flush_ms);
+            e.u32("style resolves", frame.layout.style_resolves);
+            e.u32("text shaped", frame.layout.text_shaped);
+            e.u32("text reused", frame.layout.text_reused);
+            e.u32("text ascii fast hits", frame.layout.text_ascii_fast_hits);
         }
         3 => {
-            e.f64("record ms", frame.record_ms);
-            e.f64("canvas record ms", frame.canvas_record_ms);
-            e.f64("canvas prepare ms", frame.canvas_prepare_ms);
-            e.u32("canvas ops", frame.canvas_ops);
-            e.u32("canvas segments", frame.canvas_segments);
-            e.u32("canvas redraws", frame.canvas_redraws);
-            e.u32("canvas reused", frame.canvas_reused);
+            e.f64("record ms", frame.timing.record_ms);
+            e.f64("canvas record ms", frame.layout.canvas_record_ms);
+            e.f64("canvas prepare ms", frame.layout.canvas_prepare_ms);
+            e.u32("canvas ops", frame.layout.canvas_ops);
+            e.u32("canvas segments", frame.layout.canvas_segments);
+            e.u32("canvas redraws", frame.layout.canvas_redraws);
+            e.u32("canvas reused", frame.layout.canvas_reused);
             e.u32(
                 "repaint boundaries dirtied",
-                frame.repaint_boundaries_dirtied,
+                frame.layout.repaint_boundaries_dirtied,
             );
-            e.opt_u32("repainted view count", frame.repainted_view_count);
-            e.f64("semantics ms", frame.semantics_ms);
-            e.str("semantics mode", &frame.semantics_mode);
-            e.u32("semantics nodes", frame.semantics_nodes);
-            e.f64("platform views ms", frame.platform_views_ms);
-            e.f64("accessibility ms", frame.accessibility_ms);
-            e.u32("draws", frame.draws);
-            e.u32("passes", frame.passes);
-            e.u32("layers", frame.layers);
+            e.opt_u32("repainted view count", frame.scene.repainted_view_count);
+            e.f64("semantics ms", frame.semantics.semantics_ms);
+            e.str("semantics mode", &frame.semantics.semantics_mode);
+            e.u32("semantics nodes", frame.semantics.semantics_nodes);
+            e.f64("platform views ms", frame.semantics.platform_views_ms);
+            e.f64("accessibility ms", frame.semantics.accessibility_ms);
+            e.u32("draws", frame.scene.draws);
+            e.u32("passes", frame.scene.passes);
+            e.u32("layers", frame.scene.layers);
         }
         4 => {
-            e.f64("queue ms", frame.queue_ms);
-            e.f64("raster ms", frame.raster_ms);
-            e.f64("submit ms", frame.submit_ms);
-            e.f64("present ms", frame.present_ms);
-            e.f64("surface present ms", frame.surface_present_ms);
-            e.f64("picture prepare ms", frame.picture_prepare_ms);
-            e.f64("glyph prepare ms", frame.glyph_prepare_ms);
-            e.f64("compose ms", frame.compose_ms);
-            e.f64("encode ms", frame.encode_ms);
-            e.f64("raster flush ms", frame.raster_flush_ms);
-            e.f64("queue submit ms", frame.queue_submit_ms);
-            e.f64("acquire ms", frame.acquire_ms);
-            e.u32("offscreen passes", frame.offscreen_passes);
-            e.u32("unbounded glyph runs", frame.unbounded_glyph_runs);
+            e.f64("queue ms", frame.timing.queue_ms);
+            e.f64("raster ms", frame.timing.raster_ms);
+            e.f64("submit ms", frame.timing.submit_ms);
+            e.f64("present ms", frame.timing.present_ms);
+            e.f64("surface present ms", frame.timing.surface_present_ms);
+            e.f64("picture prepare ms", frame.raster.picture_prepare_ms);
+            e.f64("glyph prepare ms", frame.raster.glyph_prepare_ms);
+            e.f64("compose ms", frame.raster.compose_ms);
+            e.f64("encode ms", frame.raster.encode_ms);
+            e.f64("raster flush ms", frame.raster.raster_flush_ms);
+            e.f64("queue submit ms", frame.raster.queue_submit_ms);
+            e.f64("acquire ms", frame.raster.acquire_ms);
+            e.u32("offscreen passes", frame.raster.offscreen_passes);
+            e.u32("unbounded glyph runs", frame.raster.unbounded_glyph_runs);
             e.str("gpu state", &frame.gpu.state);
             e.u64("gpu generation", frame.gpu.generation);
             e.opt_f64("gpu frame span us", frame.gpu.frame_span_us);
@@ -324,27 +335,30 @@ fn visit_group(
             }
         }
         5 => {
-            e.u32("pictures", frame.pictures);
-            e.u32("picture rebuilt", frame.picture_rebuilt);
-            e.u32("picture reused", frame.picture_reused);
-            e.u32("textures", frame.textures);
-            e.u32("atlas entries", frame.atlas_entries);
-            e.u32("atlas hits", frame.atlas_hits);
-            e.u32("atlas misses", frame.atlas_misses);
-            e.u32("atlas evictions", frame.atlas_evictions);
-            e.u64("atlas bytes", frame.atlas_bytes);
-            e.u64("vertex bytes", frame.vertex_bytes);
-            e.u64("uniform bytes", frame.uniform_bytes);
-            e.u64("stop bytes", frame.stop_bytes);
-            e.u64("extra bytes", frame.extra_bytes);
-            e.u64("mesh upload bytes", frame.mesh_upload_bytes);
-            e.u64("atlas upload bytes", frame.atlas_upload_bytes);
-            e.u64("image resident bytes", frame.image_resident_bytes);
-            e.u64("offscreen peak bytes", frame.offscreen_peak_bytes);
-            e.u64("external direct import", frame.external_direct_import);
-            e.u64("external gpu convert", frame.external_gpu_convert);
-            e.u64("external cpu readback", frame.external_cpu_readback);
-            e.u64("external rejected", frame.external_rejected);
+            e.u32("pictures", frame.scene.pictures);
+            e.u32("picture rebuilt", frame.scene.picture_rebuilt);
+            e.u32("picture reused", frame.scene.picture_reused);
+            e.u32("textures", frame.scene.textures);
+            e.u32("atlas entries", frame.scene.atlas_entries);
+            e.u32("atlas hits", frame.scene.atlas_hits);
+            e.u32("atlas misses", frame.raster.atlas_misses);
+            e.u32("atlas evictions", frame.raster.atlas_evictions);
+            e.u64("atlas bytes", frame.raster.atlas_bytes);
+            e.u64("vertex bytes", frame.scene.vertex_bytes);
+            e.u64("uniform bytes", frame.scene.uniform_bytes);
+            e.u64("stop bytes", frame.scene.stop_bytes);
+            e.u64("extra bytes", frame.scene.extra_bytes);
+            e.u64("mesh upload bytes", frame.scene.mesh_upload_bytes);
+            e.u64("atlas upload bytes", frame.scene.atlas_upload_bytes);
+            e.u64("image resident bytes", frame.raster.image_resident_bytes);
+            e.u64("offscreen peak bytes", frame.raster.offscreen_peak_bytes);
+            e.u64(
+                "external direct import",
+                frame.raster.external_direct_import,
+            );
+            e.u64("external gpu convert", frame.raster.external_gpu_convert);
+            e.u64("external cpu readback", frame.raster.external_cpu_readback);
+            e.u64("external rejected", frame.raster.external_rejected);
             if let Some(sample) = &frame.runtime_sample {
                 e.u64("runtime promises", sample.promises as u64);
                 e.u64("runtime timers", sample.timers as u64);
@@ -369,16 +383,22 @@ mod tests {
     fn summary_counts_match_emitted_group_fields() {
         let frame = FrameRecord {
             id: 42,
-            presented: true,
-            trigger: "vsync".to_owned(),
-            ui_ms: 2.5,
-            script_ms: 1.2,
-            layout_ms: 0.6,
-            record_ms: 0.4,
-            raster_ms: 1.8,
-            e2e_ms: 4.5,
-            budget_ms: 8.33,
-            nodes_created: 3,
+            timing: devtools_protocol::FrameTimingRecord {
+                presented: true,
+                trigger: "vsync".to_owned(),
+                ui_ms: 2.5,
+                script_ms: 1.2,
+                layout_ms: 0.6,
+                record_ms: 0.4,
+                raster_ms: 1.8,
+                e2e_ms: 4.5,
+                budget_ms: 8.33,
+                ..Default::default()
+            },
+            layout: devtools_protocol::LayoutMetricsRecord {
+                nodes_created: 3,
+                ..Default::default()
+            },
             ..FrameRecord::default()
         };
         for hide_zero in [false, true] {

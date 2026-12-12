@@ -171,7 +171,7 @@ export function extractStyleRadius(style: StyleProp<ViewStyle> | undefined): num
 
 /**
  * The Liquid Glass optical surface:
- * - Tier 1 (`liquid`): WGSL analytical continuous SDF refraction + chromatic dispersion + Fresnel specular rim + optional dark feather gradient
+ * - Tier 1 (`liquid`): SkSL analytical continuous SDF refraction + chromatic dispersion + Fresnel specular rim + optional dark feather gradient
  * - Tier 2 (`material`): macOS 14–15 `backdropFilter` material fallback + `0.5pt` outline
  * - Tier 3 (`solid`): `reduceTransparency` / disabled opaque fallback + `0.5pt` contrast stroke
  * - Tier 4 (`reduceMotion`): suppresses hover/press scale transforms while preserving optical material

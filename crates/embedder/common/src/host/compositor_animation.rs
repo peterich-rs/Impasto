@@ -472,7 +472,7 @@ impl CompositorMode {
 
 /// Allows the next raster sample to request another UI turn while rows settle.
 pub(super) fn defer_window(runtime: &UiHost, generation: u64) {
-    if let Some(run) = lock(&runtime.compositor_mode.active).as_mut()
+    if let Some(run) = lock(&runtime.compositor.mode.active).as_mut()
         && run.generation == generation
         && matches!(run.window, ListWindow::Preparing)
     {
@@ -482,9 +482,9 @@ pub(super) fn defer_window(runtime: &UiHost, generation: u64) {
 
 /// A newly decoded asset for a pending window can be installed without stopping the old one.
 pub(super) fn prefetch_image(runtime: &UiHost, source: &str) -> bool {
-    let active = lock(&runtime.compositor_mode.active);
+    let active = lock(&runtime.compositor.mode.active);
     active.as_ref().is_some_and(|run| {
-        runtime.compositor_generation == Some(run.generation)
+        runtime.compositor.generation == Some(run.generation)
             && !run
                 .plan
                 .requirements
@@ -559,14 +559,14 @@ impl Plan {
 /// Give Raster display-link ownership only after all preceding UI frames are installed.
 pub(super) fn activate(runtime: &mut UiHost, completion: &RasterCompletion) -> bool {
     let submission = &completion.submission;
-    if submission.compositor_epoch != Some(runtime.compositor_epoch) {
+    if submission.compositor_epoch != Some(runtime.compositor.epoch) {
         return false;
     }
     if !completion.output.shown
         || !completion.output.again
         || completion.retry_at.is_some()
-        || submission.revision != runtime.revision
-        || runtime.compositor_generation.is_some()
+        || submission.revision != runtime.surface.revision
+        || runtime.compositor.generation.is_some()
         || runtime.frames.in_flight != 0
         || runtime.frames.pending.is_some()
         || runtime.input.is_paused()
@@ -590,7 +590,7 @@ pub(super) fn activate(runtime: &mut UiHost, completion: &RasterCompletion) -> b
     if runtime.scheduler.token_armed() {
         runtime.cancel_vsync();
     }
-    let token = runtime.compositor_mode.begin(
+    let token = runtime.compositor.mode.begin(
         Plan {
             platform_views: Arc::clone(&submission.platform_views),
             tree,
@@ -599,13 +599,13 @@ pub(super) fn activate(runtime: &mut UiHost, completion: &RasterCompletion) -> b
             scale: submission.scale,
             topology: runtime.queue_placement,
             vsync: Some(Arc::clone(&runtime.vsync)),
-            fps: runtime.fps.clone(),
-            telemetry: runtime.telemetry.clone(),
-            hub: runtime.hub.clone(),
+            fps: runtime.diagnostics.fps.clone(),
+            telemetry: runtime.diagnostics.telemetry.clone(),
+            hub: runtime.diagnostics.hub.clone(),
         },
         completion.surface,
     );
-    runtime.compositor_generation = Some(token.0);
+    runtime.compositor.generation = Some(token.0);
     refresh_wake(runtime);
     runtime
         .vsync
@@ -615,22 +615,22 @@ pub(super) fn activate(runtime: &mut UiHost, completion: &RasterCompletion) -> b
 
 /// Cancel callbacks and commit the latest completed sample without waiting for Raster.
 pub(super) fn stop(runtime: &mut UiHost, announced: Option<Arc<CompositorSnapshot>>) -> bool {
-    let Some(generation) = runtime.compositor_generation.take() else {
+    let Some(generation) = runtime.compositor.generation.take() else {
         return false;
     };
-    runtime.compositor_mode.cancel(runtime.vsync.as_ref());
-    let active = lock(&runtime.compositor_mode.active)
+    runtime.compositor.mode.cancel(runtime.vsync.as_ref());
+    let active = lock(&runtime.compositor.mode.active)
         .take()
         .filter(|active| active.generation == generation);
     let latest = active.and_then(|active| {
-        runtime.active_surface = active.surface;
-        runtime.present_retry_at = active.retry_at;
+        runtime.surface.active = active.surface;
+        runtime.surface.present_retry_at = active.retry_at;
         if let Some(last_vsync) = active.last_vsync {
             runtime.last_vsync = Some(last_vsync);
         }
         if !active.plan.tree.tracks.is_empty() {
             // The raster queue invalidates its sampled tree before the next UI submission.
-            runtime.raster_dirty = true;
+            runtime.surface.raster_dirty = true;
             runtime.graphics.post(|graphics| graphics.installed = None);
         }
         active.latest
@@ -675,14 +675,14 @@ mod tests {
     fn aborted_prefetch_releases_only_the_list_window() {
         for active_surface in [None, Some(crate::SurfaceId::fresh())] {
             let mut runtime = super::super::tests::runtime_with_pending_idle_gc();
-            runtime.active_surface = active_surface;
+            runtime.surface.active = active_surface;
             runtime.session = None;
             let ui_token = runtime.scheduler.request().unwrap();
             assert!(runtime.scheduler.accept(ui_token));
             assert!(runtime.scheduler.request().is_none());
-            let mode = Arc::clone(&runtime.compositor_mode);
+            let mode = Arc::clone(&runtime.compositor.mode);
             let raster_token = mode.begin(plan(), active_surface);
-            runtime.compositor_generation = Some(raster_token.0);
+            runtime.compositor.generation = Some(raster_token.0);
             assert!(mode.prepare_content(raster_token.0));
 
             assert!(

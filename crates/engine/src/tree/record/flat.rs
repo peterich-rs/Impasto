@@ -24,6 +24,7 @@ impl Tree {
             )
             || node.alpha() == Some(0)
                 && !self
+                    .scene
                     .motion_layers
                     .get(&id)
                     .is_some_and(|layers| layers.transition_opacity)
@@ -46,7 +47,7 @@ impl Tree {
         if at.descend {
             frame.push_outer(commands);
         }
-        let replace_background = self.scroll_bindings.get(&id).is_some_and(|rules| {
+        let replace_background = self.motion.scroll_bindings.get(&id).is_some_and(|rules| {
             rules
                 .values()
                 .any(|rule| rule.prop == ScrollTargetProp::BackgroundColor)
@@ -72,7 +73,7 @@ impl Tree {
         }
         if node.content_w() > 0.0
             && node.content_h() > 0.0
-            && let Some(effect) = self.shader_effects.get(&id)
+            && let Some(effect) = self.scene.shader_effects.get(&id)
         {
             commands.push(Command::ShaderEffect {
                 bounds: [
@@ -134,7 +135,8 @@ impl Tree {
         dy: f32,
         clip: Option<PaintClip>,
     ) {
-        let (Some(out), Some(picture)) = (out.0.as_deref_mut(), self.pictures.get(&id)) else {
+        let (Some(out), Some(picture)) = (out.0.as_deref_mut(), self.scene.pictures.get(&id))
+        else {
             return;
         };
         self.replay_commands(picture.commands().as_ref(), dx, dy, clip, out);

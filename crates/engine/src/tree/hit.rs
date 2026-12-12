@@ -103,7 +103,7 @@ impl Tree {
                     || node.accepts_press()
                     || node.is_scroll()
                     || node.external().is_some()
-                    || self.cursors.contains_key(&id)
+                    || self.interaction.cursors.contains_key(&id)
                     || self.has_pointer_style(
                         id,
                         super::NodeState::HOVERED | super::NodeState::ACTIVE,
@@ -117,29 +117,29 @@ impl Tree {
         if edges.iter().any(|edge| !edge.is_finite() || *edge < 0.0) {
             return Err(crate::Error::BadNumber);
         }
-        let had_slop = self.hit_slop.contains_key(&id);
+        let had_slop = self.interaction.hit_slop.contains_key(&id);
         let has_slop = edges != [0.0; 4];
         if has_slop {
-            self.hit_slop.insert(id, edges);
+            self.interaction.hit_slop.insert(id, edges);
         } else {
-            self.hit_slop.remove(&id);
+            self.interaction.hit_slop.remove(&id);
         }
         if had_slop != has_slop {
-            let idx = self.nodes.idx(id)?;
+            let idx = self.store.nodes.idx(id)?;
             if has_slop {
                 self.add_subtree_hit_slop(idx, 1);
             } else {
                 self.sub_subtree_hit_slop(idx, 1);
             }
         }
-        self.arena.hit_dirty = true;
+        self.interaction.mark_hit_dirty();
         Ok(())
     }
 
     /// True when the scene point lies in `id`'s own box, including a transform's
     /// scene bounds. Does not walk the rest of the tree.
     pub(super) fn point_hits_node(&self, id: NodeId, scene_x: f32, scene_y: f32) -> bool {
-        if self.hit_slop.contains_key(&id) {
+        if self.interaction.hit_slop.contains_key(&id) {
             let mut path = crate::input::HitPath::default();
             self.hit_path(scene_x, scene_y, &mut path);
             return path.contains(id);
@@ -191,15 +191,15 @@ impl Tree {
 
     fn hit_path_with<const PRUNE: bool>(&self, x: f32, y: f32, out: &mut crate::input::HitPath) {
         out.clear();
-        let (origin_x, origin_y) = self.origin;
-        if let Some(root) = self.root {
+        let (origin_x, origin_y) = self.viewport.origin();
+        if let Some(root) = self.store.root {
             let query = HitQuery { x, y };
             let direct = self.hit::<PRUNE>(root, query, origin_x, origin_y, false, out);
             let try_slop = if PRUNE {
                 self.get(root)
                     .is_some_and(|node| node.topo().subtree_hit_slop > 0)
             } else {
-                !self.hit_slop.is_empty()
+                !self.interaction.hit_slop.is_empty()
             };
             if try_slop {
                 let mut expanded = crate::input::HitPath::default();
@@ -215,22 +215,23 @@ impl Tree {
 
     /// Returns a new cursor only when the pointer's resolved shape changes.
     pub fn take_cursor(&mut self) -> Option<style::Cursor> {
-        if self.arena.hit_dirty {
+        if self.interaction.pointers.hit_dirty {
             let gestures = self.refresh_hover();
-            self.arena.pending.extend(gestures);
+            self.interaction.push_pending(gestures);
         }
         let next = self
-            .arena
+            .interaction
+            .pointers
             .hover_path
             .entries()
             .iter()
             .rev()
-            .find_map(|entry| self.cursors.get(&entry.id).copied())
+            .find_map(|entry| self.interaction.cursors.get(&entry.id).copied())
             .unwrap_or(style::Cursor::Default);
-        if next == self.cursor_sent {
+        if next == self.interaction.cursor_sent {
             return None;
         }
-        self.cursor_sent = next;
+        self.interaction.cursor_sent = next;
         Some(next)
     }
 
@@ -311,6 +312,7 @@ impl Tree {
             && node.w() > 0.0
             && node.h() > 0.0
             && self
+                .interaction
                 .hit_slop
                 .get(&id)
                 .is_some_and(|[top, right, bottom, left]| {
@@ -344,7 +346,7 @@ impl Tree {
                     return Some(hit);
                 }
             }
-        } else if let Some(order) = self.list_child_order.get(&id) {
+        } else if let Some(order) = self.store.list_child_order.get(&id) {
             for &child in order.iter().rev() {
                 if let Some(hit) =
                     self.hit::<PRUNE>(child, child_query, abs_x, abs_y, allow_slop, path)
@@ -625,7 +627,11 @@ impl Tree {
     }
 
     fn scroll_held_by_other(&self, id: NodeId, pointer: Option<crate::input::PointerId>) -> bool {
-        crate::input::gesture::scroll_locked_by_other(&self.arena.scroll_locks, id, pointer)
+        crate::input::gesture::scroll_locked_by_other(
+            &self.interaction.pointers.scroll_locks,
+            id,
+            pointer,
+        )
     }
 
     fn overflows(&self, id: NodeId, horizontal: bool) -> bool {
@@ -705,7 +711,7 @@ impl Tree {
     }
 
     pub(super) fn inside_scope(&self, id: NodeId) -> bool {
-        let Some(scope) = self.scopes.last().copied() else {
+        let Some(scope) = self.interaction.active_scope() else {
             return true;
         };
         id == scope || self.contains(scope, id)
@@ -723,19 +729,8 @@ impl Tree {
         }
     }
 
-    pub(super) fn contains(&self, target: NodeId, mut hit: NodeId) -> bool {
-        loop {
-            if hit == target {
-                return true;
-            }
-            let Some(node) = self.get(hit) else {
-                return false;
-            };
-            let Some(parent) = node.parent() else {
-                return false;
-            };
-            hit = parent;
-        }
+    pub(super) fn contains(&self, target: NodeId, hit: NodeId) -> bool {
+        self.store.nodes.contains(target, hit)
     }
 }
 
@@ -924,7 +919,7 @@ mod hit_slop_tests {
             let Some(node) = tree.get(id) else {
                 panic!("missing live child {id:?}");
             };
-            let mut sum = u32::from(tree.hit_slop.contains_key(&id));
+            let mut sum = u32::from(tree.interaction.hit_slop.contains_key(&id));
             let mut child = node.first_child();
             while let Some(c) = child {
                 sum += verify_node(tree, c);
@@ -937,12 +932,12 @@ mod hit_slop_tests {
             );
             sum
         }
-        for slot in 1..tree.nodes.topo.len() {
-            if !tree.nodes.topo[slot].is_live() {
+        for slot in 1..tree.store.nodes.topo.len() {
+            if !tree.store.nodes.topo[slot].is_live() {
                 continue;
             }
             if let Some(idx) = SlotIdx::try_from_index(crate::cast::u32_from_usize(slot)) {
-                let id = tree.nodes.id_of(idx);
+                let id = tree.store.nodes.id_of(idx);
                 if tree.get(id).is_some_and(|node| node.parent().is_none()) {
                     let _ = verify_node(tree, id);
                 }
@@ -1008,7 +1003,7 @@ mod hit_slop_tests {
         tree.remove(root, parent)?;
         tree.layout()?;
         assert_eq!(subtree_slop_count(&tree, root)?, 0);
-        assert!(!tree.hit_slop.is_empty());
+        assert!(!tree.interaction.hit_slop.is_empty());
         assert_grid_matches_reference(&tree, 120, 120, 10);
         Ok(())
     }

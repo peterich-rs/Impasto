@@ -52,6 +52,24 @@ pub struct PaintSlot {
     pub stroke_color: [u8; 4],
 }
 
+/// Structural invariant violation discovered in a [`LayerTree`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerTreeError {
+    OutOfBoundsLayer(LayerId),
+    Cycle(LayerId),
+}
+
+impl std::fmt::Display for LayerTreeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OutOfBoundsLayer(id) => write!(f, "layer {} is out of bounds", id.0),
+            Self::Cycle(id) => write!(f, "cycle detected at layer {}", id.0),
+        }
+    }
+}
+
+impl std::error::Error for LayerTreeError {}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerTree {
     pub hidden_image_demands: Vec<HiddenImageDemand>,
@@ -126,25 +144,33 @@ impl LayerTree {
         self.has_animated_effects() || self.has_gpu_views()
     }
 
-    /// Destination sizes in scene points for sources that can be decoded smaller.
-    /// Canvas, shaders and pixel-addressed images require the original source.
-    pub fn image_decode_extents(&self) -> HashMap<Arc<str>, [f32; 2]> {
+    /// Returns an `O(1)` lookup table mapping [`PictureId`] to its index in `self.pictures`.
+    pub fn picture_index(&self) -> HashMap<PictureId, usize> {
+        self.pictures
+            .iter()
+            .enumerate()
+            .map(|(index, picture)| (picture.id, index))
+            .collect()
+    }
+
+    /// Validates that every reachable layer link stays in bounds and is acyclic.
+    pub fn validate_topology(&self) -> Result<(), LayerTreeError> {
+        self.collect_picture_scales().map(|_| ())
+    }
+
+    fn collect_picture_scales(&self) -> Result<HashMap<PictureId, f32>, LayerTreeError> {
         if self.layers.is_empty() {
-            return self
-                .hidden_image_extents()
-                .into_iter()
-                .filter_map(|(source, extent)| extent.map(|extent| (source, extent)))
-                .collect();
+            return Ok(HashMap::new());
         }
         let mut scales = HashMap::<PictureId, f32>::new();
         let mut pending = vec![(self.root, 1.0_f32)];
         let mut visited = vec![false; self.layers.len()];
         while let Some((id, scale)) = pending.pop() {
             let Some(layer) = self.layers.get(id.0 as usize) else {
-                return HashMap::new();
+                return Err(LayerTreeError::OutOfBoundsLayer(id));
             };
             if std::mem::replace(&mut visited[id.0 as usize], true) {
-                return HashMap::new();
+                return Err(LayerTreeError::Cycle(id));
             }
             if let Some(next) = layer.next {
                 pending.push((next, scale));
@@ -166,6 +192,22 @@ impl LayerTree {
                 pending.push((child, scale));
             }
         }
+        Ok(scales)
+    }
+
+    /// Destination sizes in scene points for sources that can be decoded smaller.
+    /// Canvas, shaders and pixel-addressed images require the original source.
+    pub fn image_decode_extents(&self) -> HashMap<Arc<str>, [f32; 2]> {
+        if self.layers.is_empty() {
+            return self
+                .hidden_image_extents()
+                .into_iter()
+                .filter_map(|(source, extent)| extent.map(|extent| (source, extent)))
+                .collect();
+        }
+        let Ok(scales) = self.collect_picture_scales() else {
+            return HashMap::new();
+        };
         let mut extents = self.hidden_image_extents();
         for picture in &self.pictures {
             let Some(&scale) = scales.get(&picture.id) else {
@@ -446,6 +488,69 @@ mod tests {
         assert_eq!(
             tree.image_requirements(),
             vec![(shared, true), (canvas_only, false), (image_only, true)]
+        );
+    }
+
+    #[test]
+    fn validate_topology_and_picture_index_report_bounds_cycles_and_slots() {
+        use super::{Layer, LayerId, LayerKind, LayerTreeError};
+
+        assert_eq!(LayerTree::empty().validate_topology(), Ok(()));
+
+        let valid = LayerTree {
+            layers: vec![
+                Layer {
+                    kind: LayerKind::Offset { x: 0.0, y: 0.0 },
+                    parent: None,
+                    first_child: Some(LayerId(1)),
+                    next: None,
+                },
+                Layer {
+                    kind: LayerKind::Picture {
+                        picture: PictureId(7),
+                    },
+                    parent: Some(LayerId(0)),
+                    first_child: None,
+                    next: None,
+                },
+            ],
+            pictures: vec![
+                Arc::new(Picture::new(PictureId(3), 1, (0.0, 0.0), Arc::from([]))),
+                Arc::new(Picture::new(PictureId(7), 1, (0.0, 0.0), Arc::from([]))),
+            ],
+            ..LayerTree::empty()
+        };
+        assert_eq!(valid.validate_topology(), Ok(()));
+        let index = valid.picture_index();
+        assert_eq!(index.get(&PictureId(3)), Some(&0));
+        assert_eq!(index.get(&PictureId(7)), Some(&1));
+
+        let oob = LayerTree {
+            layers: vec![Layer {
+                kind: LayerKind::Offset { x: 0.0, y: 0.0 },
+                parent: None,
+                first_child: Some(LayerId(5)),
+                next: None,
+            }],
+            ..LayerTree::empty()
+        };
+        assert_eq!(
+            oob.validate_topology(),
+            Err(LayerTreeError::OutOfBoundsLayer(LayerId(5)))
+        );
+
+        let cyclic = LayerTree {
+            layers: vec![Layer {
+                kind: LayerKind::Offset { x: 0.0, y: 0.0 },
+                parent: None,
+                first_child: Some(LayerId(0)),
+                next: None,
+            }],
+            ..LayerTree::empty()
+        };
+        assert_eq!(
+            cyclic.validate_topology(),
+            Err(LayerTreeError::Cycle(LayerId(0)))
         );
     }
 }

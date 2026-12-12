@@ -68,11 +68,11 @@ impl Tree {
             .find_map(|member| matches!(member.recognizer, Recognizer::Tap).then_some(member.node));
         let mut early = self.check_second_tap(route, &event, pressed);
         route.pressed = pressed;
-        route.outside_editor = self.focused.filter(|&focused| {
-            self.blur_on_outside_tap
+        route.outside_editor = self.interaction.focused.filter(|&focused| {
+            self.interaction.blur_on_outside_tap
                 && pressed.is_none()
-                && self.arena.captures.is_empty()
-                && self.arena.routes.is_empty()
+                && self.interaction.pointers.captures.is_empty()
+                && self.interaction.pointers.routes.is_empty()
                 && self.get(focused).is_some_and(|node| {
                     node.semantics()
                         .is_some_and(|hint| hint.editable == Some(true))
@@ -137,7 +137,7 @@ impl Tree {
         event: &PointerEvent,
         target: Option<NodeId>,
     ) -> Vec<Gesture> {
-        let Some(pending) = self.arena.pending_tap.take() else {
+        let Some(pending) = self.interaction.pointers.pending_tap.take() else {
             return Vec::new();
         };
         let dt_match = target == Some(pending.node)
@@ -148,7 +148,7 @@ impl Tree {
             });
         if dt_match && pending.matches(event) {
             route.first_tap_ms = Some(pending.time_ms);
-            self.arena.pending_tap = Some(pending);
+            self.interaction.pointers.pending_tap = Some(pending);
             return Vec::new();
         }
         if pending.deadline_ms.is_some() {
@@ -160,7 +160,8 @@ impl Tree {
     /// Click scheduled by a tap that was waiting for a double tap, and a still-finger long press.
     pub(super) fn tick_long_press(&mut self, now_ms: f64) -> Vec<Gesture> {
         let gestures: Vec<_> = self
-            .arena
+            .interaction
+            .pointers
             .routes
             .values_mut()
             .flat_map(|route| claim_long_press(route, now_ms))
@@ -214,7 +215,7 @@ impl Tree {
         }
         // Detect cycles in RequireFailure graph across all active scopes plus this candidate update.
         let mut adj: HashMap<RecognizerRef, Vec<RecognizerRef>> = HashMap::new();
-        for (&existing_scope, list) in &self.arena.relations {
+        for (&existing_scope, list) in &self.interaction.pointers.relations {
             if existing_scope == scope {
                 continue;
             }
@@ -257,9 +258,9 @@ impl Tree {
             }
         }
         if relations.is_empty() {
-            self.arena.relations.remove(&scope);
+            self.interaction.pointers.relations.remove(&scope);
         } else {
-            self.arena.relations.insert(scope, relations);
+            self.interaction.pointers.relations.insert(scope, relations);
         }
         Ok(())
     }
@@ -268,28 +269,39 @@ impl Tree {
         if a == b {
             return false;
         }
-        self.arena.relations.values().flatten().any(|rel| {
-            matches!(
-                *rel,
-                GestureRelation::Simultaneous(x, y) if (x == a && y == b) || (x == b && y == a)
-            )
-        })
+        self.interaction
+            .pointers
+            .relations
+            .values()
+            .flatten()
+            .any(|rel| {
+                matches!(
+                    *rel,
+                    GestureRelation::Simultaneous(x, y) if (x == a && y == b) || (x == b && y == a)
+                )
+            })
     }
 
     pub(super) fn has_exclusive(&self, a: RecognizerRef, b: RecognizerRef) -> bool {
         if a == b {
             return false;
         }
-        self.arena.relations.values().flatten().any(|rel| {
-            matches!(
-                *rel,
-                GestureRelation::Exclusive(x, y) if (x == a && y == b) || (x == b && y == a)
-            )
-        })
+        self.interaction
+            .pointers
+            .relations
+            .values()
+            .flatten()
+            .any(|rel| {
+                matches!(
+                    *rel,
+                    GestureRelation::Exclusive(x, y) if (x == a && y == b) || (x == b && y == a)
+                )
+            })
     }
 
     pub(super) fn require_failure_targets(&self, dependent: RecognizerRef) -> Vec<RecognizerRef> {
-        self.arena
+        self.interaction
+            .pointers
             .relations
             .values()
             .flatten()
@@ -415,10 +427,14 @@ impl Tree {
         let swipe = self.detect_swipe(route, event);
         let hit = route.drag.as_ref().and_then(|drag| drag.hit);
         let outside = route.outside_editor.take().filter(|&focused| {
-            self.blur_on_outside_tap
-                && self.focused == Some(focused)
-                && !self.arena.captures.contains_key(&event.pointer)
-                && self.arena.routes.is_empty()
+            self.interaction.blur_on_outside_tap
+                && self.interaction.focused == Some(focused)
+                && !self
+                    .interaction
+                    .pointers
+                    .captures
+                    .contains_key(&event.pointer)
+                && self.interaction.pointers.routes.is_empty()
                 && self.hit_root(event.x, event.y) == hit
                 && self.outside_editor_at(focused, hit, event)
                 && route.drag.as_ref().is_some_and(|drag| {
@@ -488,7 +504,7 @@ impl Tree {
                 }
                 _ => None,
             });
-        if let Some(pending) = self.arena.pending_tap.take() {
+        if let Some(pending) = self.interaction.pointers.pending_tap.take() {
             let dt_matches = target == pending.node
                 || config_and_dt
                     .is_some_and(|(dt_node, _)| pending.double_tap_node == Some(dt_node));
@@ -502,7 +518,7 @@ impl Tree {
                     gestures.extend(self.finish_tap(pending));
                 }
             } else {
-                self.arena.pending_tap = Some(pending);
+                self.interaction.pointers.pending_tap = Some(pending);
             }
         }
         if let Some((dt_node, config)) = config_and_dt {
@@ -510,7 +526,7 @@ impl Tree {
                 || self
                     .get(target)
                     .is_some_and(|node| node.recognizers().tap || node.is_pointer());
-            self.arena.pending_tap = Some(PendingTap {
+            self.interaction.pointers.pending_tap = Some(PendingTap {
                 node: target,
                 double_tap_node: (dt_node != target).then_some(dt_node),
                 x: event.x,
@@ -541,7 +557,7 @@ impl Tree {
         hit: Option<NodeId>,
         event: PointerEvent,
     ) -> bool {
-        let scope = self.active_focus_scope().or(self.root);
+        let scope = self.active_focus_scope().or(self.store.root);
         scope.is_some_and(|scope| self.point_hits_node(scope, event.x, event.y))
             && !self.point_hits_node(focused, event.x, event.y)
             && hit.is_none_or(|node| self.inside_scope(node))

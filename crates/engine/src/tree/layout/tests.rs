@@ -146,13 +146,15 @@ fn fixed_boxes_relayout_with_their_parent_input_and_match_a_root_pass() -> Resul
             )?;
         }
         let root_idx = reference
+            .store
             .nodes
             .opt_idx(ids[0])
-            .filter(|idx| reference.nodes.topo[idx.slot()].is_layout_active())
+            .filter(|idx| reference.store.nodes.topo[idx.slot()].is_layout_active())
             .ok_or(Error::NoRoot)?;
         reference
-            .layout_arena
-            .dirty_root(&reference.nodes, root_idx, "reference");
+            .layout
+            .arena
+            .dirty_root(&reference.store.nodes, root_idx, "reference");
         for tree in [&mut local, &mut reference] {
             tree.layout()?;
             tree.record_layers()?;
@@ -166,8 +168,11 @@ fn fixed_boxes_relayout_with_their_parent_input_and_match_a_root_pass() -> Resul
         assert_eq!(reference.take_layout_trace().root_layouts, 1);
         for id in ids {
             assert_eq!(local.rect(id)?, reference.rect(id)?);
-            let local_layout = local.layout_arena.layout(local.nodes.idx(id)?)?;
-            let reference_layout = reference.layout_arena.layout(reference.nodes.idx(id)?)?;
+            let local_layout = local.layout.arena.layout(local.store.nodes.idx(id)?)?;
+            let reference_layout = reference
+                .layout
+                .arena
+                .layout(reference.store.nodes.idx(id)?)?;
             assert_eq!(local_layout, reference_layout);
         }
         assert_eq!(local.record()?, reference.record()?);
@@ -178,8 +183,9 @@ fn fixed_boxes_relayout_with_their_parent_input_and_match_a_root_pass() -> Resul
             tree.set_size(ids[3], 233.0, 24.0)?;
         }
         reference
-            .layout_arena
-            .dirty_root(&reference.nodes, root_idx, "reference");
+            .layout
+            .arena
+            .dirty_root(&reference.store.nodes, root_idx, "reference");
         local.layout()?;
         reference.layout()?;
         assert_eq!(local.take_layout_trace().root_layouts, 1);

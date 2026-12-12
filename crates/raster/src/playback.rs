@@ -12,16 +12,17 @@ use impasto::Rotation;
 use rustc_hash::{FxHashMap, FxHashSet};
 use skia_safe::canvas::SaveLayerRec;
 use skia_safe::gradient::{Colors, Gradient as SkGradient, Interpolation, shaders};
+use skia_safe::runtime_effect::RuntimeShaderBuilder;
 use skia_safe::{
-    BlendMode as SkBlendMode, Canvas, ClipOp, Color4f, ColorSpace, Data, FilterMode, Font,
-    FontHinting, MipmapMode, Paint, PaintStyle, PathBuilder, Point, Rect, RuntimeEffect,
-    SamplingOptions, TileMode, color_filters, font, image_filters,
+    BlendMode as SkBlendMode, Canvas, ClipOp, Color, Color4f, ColorSpace, FilterMode, Font,
+    FontHinting, Matrix, MipmapMode, Paint, PaintStyle, PathBuilder, Point, Rect, SamplingOptions,
+    TileMode, color_filters, font, image_filters, shaders as sk_shaders,
 };
 
 use crate::color::{build_gradient_shader, premul_linear_to_color4f, srgb_u8_to_color};
 use crate::fonts::FontLibrary;
 use crate::geometry::{RectShape, clamped_radius, rect_from_array};
-use crate::runtime_effect::EffectFailure;
+use crate::runtime_effect::{EffectFailure, RuntimeEffectCache};
 use crate::{GpuImage, PixelSize, RenderStats};
 
 const LAYER_FLAG_MASK: u32 = 0;
@@ -31,10 +32,13 @@ struct Playback<'a> {
     tree: &'a LayerTree,
     fonts: &'a FontLibrary,
     textures: &'a FxHashMap<Arc<str>, GpuImage>,
+    effects: &'a mut RuntimeEffectCache,
     overrides: &'a HashMap<LayerId, Layer>,
+    shader_uniform_overrides: &'a HashMap<LayerId, Vec<(u8, f32)>>,
     subset: Option<&'a FxHashSet<LayerId>>,
     point_scale: f32,
     pixels: PixelSize,
+    elapsed_secs: f32,
     stats: RenderStats,
     effect_failures: Vec<EffectFailure>,
 }
@@ -120,41 +124,54 @@ pub(crate) fn compute_platform_view_slices(tree: &LayerTree) -> Vec<FxHashSet<La
 }
 
 /// Renders `tree` into `canvas` at logical pixel dimensions `pixels` and `point_scale`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal playback entry carries pre-resolved font, texture, effect cache, and timing state"
+)]
 pub(crate) fn render_tree(
     canvas: &Canvas,
     tree: &LayerTree,
     fonts: &FontLibrary,
     textures: &FxHashMap<Arc<str>, GpuImage>,
+    effects: &mut RuntimeEffectCache,
     overrides: &HashMap<LayerId, Layer>,
+    shader_uniform_overrides: &HashMap<LayerId, Vec<(u8, f32)>>,
     point_scale: f32,
     pixels: PixelSize,
+    elapsed_secs: f32,
 ) -> PlaybackOutput {
     render_tree_slice(
         canvas,
         tree,
         fonts,
         textures,
+        effects,
         overrides,
+        shader_uniform_overrides,
         None,
         point_scale,
         pixels,
+        elapsed_secs,
     )
 }
 
 /// Renders an optional `subset` of `tree` into `canvas` at logical pixel dimensions `pixels`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal playback entry carries pre-resolved font and texture tables"
+    reason = "internal playback entry carries pre-resolved font, texture, effect cache, and timing state"
 )]
 pub(crate) fn render_tree_slice(
     canvas: &Canvas,
     tree: &LayerTree,
     fonts: &FontLibrary,
     textures: &FxHashMap<Arc<str>, GpuImage>,
+    effects: &mut RuntimeEffectCache,
     overrides: &HashMap<LayerId, Layer>,
+    shader_uniform_overrides: &HashMap<LayerId, Vec<(u8, f32)>>,
     subset: Option<&FxHashSet<LayerId>>,
     point_scale: f32,
     pixels: PixelSize,
+    elapsed_secs: f32,
 ) -> PlaybackOutput {
     let root_save = canvas.save();
     canvas.scale((point_scale, point_scale));
@@ -164,10 +181,13 @@ pub(crate) fn render_tree_slice(
         tree,
         fonts,
         textures,
+        effects,
         overrides,
+        shader_uniform_overrides,
         subset,
         point_scale,
         pixels,
+        elapsed_secs,
         stats: RenderStats {
             passes: 1,
             main_passes: 1,
@@ -413,7 +433,8 @@ impl<'a> Playback<'a> {
                 if let Some(pic) = self.tree.picture(*picture) {
                     let saved = self.canvas.save();
                     self.canvas.translate(pic.origin);
-                    self.replay_commands(pic.commands());
+                    let layer_uniforms = self.shader_uniform_overrides.get(&id).map(Vec::as_slice);
+                    self.replay_commands(pic.commands(), layer_uniforms);
                     self.canvas.restore_to_count(saved);
                 }
                 self.render_children(layer);
@@ -456,327 +477,16 @@ impl<'a> Playback<'a> {
         );
     }
 
-    fn replay_commands(&mut self, commands: &[Command]) {
+    fn replay_commands(&mut self, commands: &[Command], layer_uniforms: Option<&[(u8, f32)]>) {
         let mut stack: Vec<PushEntry> = Vec::new();
         let mut skip_depth = 0usize;
 
         for command in commands {
             if skip_depth > 0 {
-                match command {
-                    Command::PushClip { .. }
-                    | Command::PushCornerClip { .. }
-                    | Command::PushOpacity { .. }
-                    | Command::PushTransform { .. }
-                    | Command::PushBlur { .. }
-                    | Command::PushColorFilter { .. }
-                    | Command::PushBackdropBlur { .. }
-                    | Command::PushBackdropMaterial { .. }
-                    | Command::PushBlend { .. } => {
-                        skip_depth += 1;
-                        stack.push(PushEntry::Skipped);
-                    }
-                    Command::Pop => {
-                        if let Some(entry) = stack.pop() {
-                            if matches!(entry, PushEntry::Skipped) {
-                                skip_depth -= 1;
-                            } else if let PushEntry::Restored(saved) = entry {
-                                skip_depth = 0;
-                                self.canvas.restore_to_count(saved);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                self.skip_command(&mut stack, &mut skip_depth, command);
                 continue;
             }
-
-            match command {
-                Command::Fill { color } => {
-                    if color[3] > 0
-                        && let Some(rect) = rect_from_array([
-                            0.0,
-                            0.0,
-                            self.pixels.width as f32 / self.point_scale,
-                            self.pixels.height as f32 / self.point_scale,
-                        ])
-                    {
-                        let mut paint = Paint::default();
-                        paint.set_color(srgb_u8_to_color(*color));
-                        self.canvas.draw_rect(rect, &paint);
-                        self.stats.draws = self.stats.draws.saturating_add(1);
-                    }
-                }
-                Command::Rect {
-                    x,
-                    y,
-                    w,
-                    h,
-                    corner_radius,
-                    color,
-                    stroke_width,
-                    stroke_color,
-                    gradient,
-                    shadow,
-                    box_shadows,
-                } => {
-                    self.draw_rect_full(
-                        [*x, *y, *w, *h],
-                        *corner_radius,
-                        None,
-                        *color,
-                        *stroke_width,
-                        *stroke_color,
-                        gradient.as_ref(),
-                        shadow.as_ref(),
-                        box_shadows,
-                    );
-                }
-                Command::ShapedRect {
-                    bounds,
-                    corners,
-                    paint,
-                } => {
-                    self.draw_rect_full(
-                        *bounds,
-                        0.0,
-                        Some(*corners),
-                        paint.color,
-                        paint.stroke_width,
-                        paint.stroke_color,
-                        paint.gradient.as_ref(),
-                        paint.shadow.as_ref(),
-                        &paint.box_shadows,
-                    );
-                }
-                Command::BorderRect {
-                    bounds,
-                    radius,
-                    corners,
-                    borders,
-                } => {
-                    self.draw_border_rect(*bounds, *radius, *corners, *borders);
-                }
-                Command::Text {
-                    x,
-                    y,
-                    shaped,
-                    color,
-                    span_paints,
-                } => {
-                    if let Some(shaped) = shaped.as_deref() {
-                        draw_shaped_paragraph(
-                            self.canvas,
-                            *x,
-                            *y,
-                            shaped,
-                            self.fonts,
-                            *color,
-                            span_paints,
-                            &mut self.stats,
-                            self.point_scale,
-                        );
-                    }
-                }
-                Command::Image {
-                    x,
-                    y,
-                    w,
-                    h,
-                    source,
-                    mode,
-                    natural_size,
-                    tint,
-                    required: _,
-                } => {
-                    self.draw_image([*x, *y, *w, *h], source, *mode, *natural_size, *tint);
-                }
-                Command::PushClip {
-                    x,
-                    y,
-                    w,
-                    h,
-                    corner_radius,
-                } => {
-                    if let Some(rect) = rect_from_array([*x, *y, *w, *h]) {
-                        let saved = self.canvas.save();
-                        let shape = RectShape::from_corner_shape(rect, *corner_radius, None);
-                        shape.clip(self.canvas, ClipOp::Intersect, true);
-                        stack.push(PushEntry::Restored(saved));
-                    } else {
-                        skip_depth = 1;
-                        stack.push(PushEntry::Skipped);
-                    }
-                }
-                Command::PushCornerClip { bounds, corners } => {
-                    if let Some(rect) = rect_from_array(*bounds) {
-                        let saved = self.canvas.save();
-                        let shape = RectShape::from_corner_shape(rect, 0.0, Some(*corners));
-                        shape.clip(self.canvas, ClipOp::Intersect, true);
-                        stack.push(PushEntry::Restored(saved));
-                    } else {
-                        skip_depth = 1;
-                        stack.push(PushEntry::Skipped);
-                    }
-                }
-                Command::PushOpacity { x, y, w, h, alpha } => {
-                    if *alpha == 0 {
-                        skip_depth = 1;
-                        stack.push(PushEntry::Skipped);
-                    } else if *alpha == 255 {
-                        let saved = self.canvas.save();
-                        stack.push(PushEntry::Restored(saved));
-                    } else {
-                        let bounds = rect_from_array([*x, *y, *w, *h]);
-                        let saved = self.canvas.save_layer_alpha(bounds, u32::from(*alpha));
-                        self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
-                        self.stats.passes = self.stats.passes.saturating_add(1);
-                        stack.push(PushEntry::Restored(saved));
-                    }
-                }
-                Command::PushTransform {
-                    translate_x,
-                    translate_y,
-                    rotate_rad,
-                    scale_x,
-                    scale_y,
-                } => {
-                    let saved = self.canvas.save();
-                    self.canvas.translate((*translate_x, *translate_y));
-                    if *rotate_rad != 0.0 {
-                        self.canvas.rotate(rotate_rad.to_degrees(), None);
-                    }
-                    if *scale_x != 1.0 || *scale_y != 1.0 {
-                        self.canvas.scale((*scale_x, *scale_y));
-                    }
-                    stack.push(PushEntry::Restored(saved));
-                }
-                Command::PushBlur { x, y, w, h, sigma } => {
-                    if !sigma.is_finite() || *sigma <= 0.0 {
-                        continue;
-                    }
-                    let margin = *sigma * 3.0;
-                    let bounds = rect_from_array([
-                        *x - margin,
-                        *y - margin,
-                        *w + margin * 2.0,
-                        *h + margin * 2.0,
-                    ]);
-                    let mut paint = Paint::default();
-                    if let Some(filter) =
-                        image_filters::blur((*sigma, *sigma), TileMode::Decal, None, None)
-                    {
-                        paint.set_image_filter(filter);
-                    }
-                    let rec = match bounds.as_ref() {
-                        Some(bounds) => SaveLayerRec::default().bounds(bounds).paint(&paint),
-                        None => SaveLayerRec::default().paint(&paint),
-                    };
-                    let saved = self.canvas.save_layer(&rec);
-                    self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
-                    self.stats.passes = self.stats.passes.saturating_add(1);
-                    stack.push(PushEntry::Restored(saved));
-                }
-                Command::PushColorFilter { matrix } => {
-                    let mut paint = Paint::default();
-                    paint.set_color_filter(linear_color_matrix_filter(matrix));
-                    let rec = SaveLayerRec::default().paint(&paint);
-                    let saved = self.canvas.save_layer(&rec);
-                    self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
-                    self.stats.passes = self.stats.passes.saturating_add(1);
-                    stack.push(PushEntry::Restored(saved));
-                }
-                Command::PushBackdropBlur { x, y, w, h, sigma } => {
-                    if let Some(rect) = rect_from_array([*x, *y, *w, *h]) {
-                        let saved = self.canvas.save();
-                        self.canvas.clip_rect(rect, ClipOp::Intersect, true);
-                        if sigma.is_finite() && *sigma > 0.0 {
-                            apply_backdrop_blur(self.canvas, rect, None, *sigma);
-                            self.stats.backdrop_passes =
-                                self.stats.backdrop_passes.saturating_add(1);
-                            self.stats.passes = self.stats.passes.saturating_add(1);
-                        }
-                        stack.push(PushEntry::Restored(saved));
-                    } else {
-                        skip_depth = 1;
-                        stack.push(PushEntry::Skipped);
-                    }
-                }
-                Command::PushBackdropMaterial {
-                    bounds,
-                    corners,
-                    material,
-                } => {
-                    if let Some(rect) = rect_from_array(*bounds) {
-                        let saved = self.canvas.save();
-                        let shape = RectShape::from_corner_shape(rect, 0.0, *corners);
-                        shape.clip(self.canvas, ClipOp::Intersect, true);
-                        if material.is_valid() {
-                            apply_backdrop_material(self.canvas, rect, material);
-                            self.stats.backdrop_passes =
-                                self.stats.backdrop_passes.saturating_add(1);
-                            self.stats.passes = self.stats.passes.saturating_add(1);
-                        }
-                        stack.push(PushEntry::Restored(saved));
-                    } else {
-                        skip_depth = 1;
-                        stack.push(PushEntry::Skipped);
-                    }
-                }
-                Command::PushBlend { x, y, w, h, mode } => {
-                    if *mode == BlendMode::SrcOver {
-                        continue;
-                    }
-                    let mut paint = Paint::default();
-                    paint.set_blend_mode(match mode {
-                        BlendMode::SrcOver => SkBlendMode::SrcOver,
-                        BlendMode::Multiply => SkBlendMode::Multiply,
-                        BlendMode::Screen => SkBlendMode::Screen,
-                    });
-                    let bounds = rect_from_array([*x, *y, *w, *h]);
-                    let rec = match bounds.as_ref() {
-                        Some(bounds) => SaveLayerRec::default().bounds(bounds).paint(&paint),
-                        None => SaveLayerRec::default().paint(&paint),
-                    };
-                    let saved = self.canvas.save_layer(&rec);
-                    self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
-                    self.stats.passes = self.stats.passes.saturating_add(1);
-                    stack.push(PushEntry::Restored(saved));
-                }
-                Command::Pop => {
-                    if let Some(PushEntry::Restored(saved)) = stack.pop() {
-                        self.canvas.restore_to_count(saved);
-                    }
-                }
-                Command::Canvas {
-                    x,
-                    y,
-                    width,
-                    height,
-                    list,
-                } => {
-                    crate::canvas2d::draw_canvas(
-                        self.canvas,
-                        *x,
-                        *y,
-                        *width,
-                        *height,
-                        list.ops(),
-                        list.isolation(),
-                        self.fonts,
-                        self.textures,
-                        &mut self.stats,
-                        self.point_scale,
-                    );
-                }
-                Command::ShaderEffect {
-                    bounds,
-                    shader,
-                    uniforms: _,
-                    textures: _,
-                } => {
-                    self.draw_shader_effect(*bounds, *shader);
-                }
-            }
+            self.replay_command(&mut stack, &mut skip_depth, command, layer_uniforms);
         }
 
         while let Some(entry) = stack.pop() {
@@ -815,6 +525,326 @@ impl<'a> Playback<'a> {
         self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
         shape.draw(self.canvas, &paint);
         self.canvas.restore_to_count(saved);
+    }
+
+    fn skip_command(&self, stack: &mut Vec<PushEntry>, skip_depth: &mut usize, command: &Command) {
+        match command {
+            Command::PushClip { .. }
+            | Command::PushCornerClip { .. }
+            | Command::PushOpacity { .. }
+            | Command::PushTransform { .. }
+            | Command::PushBlur { .. }
+            | Command::PushColorFilter { .. }
+            | Command::PushBackdropBlur { .. }
+            | Command::PushBackdropMaterial { .. }
+            | Command::PushBlend { .. } => {
+                *skip_depth += 1;
+                stack.push(PushEntry::Skipped);
+            }
+            Command::Pop => {
+                if let Some(entry) = stack.pop() {
+                    if matches!(entry, PushEntry::Skipped) {
+                        *skip_depth -= 1;
+                    } else if let PushEntry::Restored(saved) = entry {
+                        *skip_depth = 0;
+                        self.canvas.restore_to_count(saved);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn push_offscreen_layer(
+        &mut self,
+        stack: &mut Vec<PushEntry>,
+        bounds: Option<Rect>,
+        paint: &Paint,
+    ) {
+        let rec = match bounds.as_ref() {
+            Some(bounds) => SaveLayerRec::default().bounds(bounds).paint(paint),
+            None => SaveLayerRec::default().paint(paint),
+        };
+        let saved = self.canvas.save_layer(&rec);
+        self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
+        self.stats.passes = self.stats.passes.saturating_add(1);
+        stack.push(PushEntry::Restored(saved));
+    }
+
+    fn replay_command(
+        &mut self,
+        stack: &mut Vec<PushEntry>,
+        skip_depth: &mut usize,
+        command: &Command,
+        layer_uniforms: Option<&[(u8, f32)]>,
+    ) {
+        match command {
+            Command::Fill { color } => {
+                if color[3] > 0
+                    && let Some(rect) = rect_from_array([
+                        0.0,
+                        0.0,
+                        self.pixels.width as f32 / self.point_scale,
+                        self.pixels.height as f32 / self.point_scale,
+                    ])
+                {
+                    let mut paint = Paint::default();
+                    paint.set_color(srgb_u8_to_color(*color));
+                    self.canvas.draw_rect(rect, &paint);
+                    self.stats.draws = self.stats.draws.saturating_add(1);
+                }
+            }
+            Command::Rect {
+                x,
+                y,
+                w,
+                h,
+                corner_radius,
+                color,
+                stroke_width,
+                stroke_color,
+                gradient,
+                shadow,
+                box_shadows,
+            } => {
+                self.draw_rect_full(
+                    [*x, *y, *w, *h],
+                    *corner_radius,
+                    None,
+                    *color,
+                    *stroke_width,
+                    *stroke_color,
+                    gradient.as_ref(),
+                    shadow.as_ref(),
+                    box_shadows,
+                );
+            }
+            Command::ShapedRect {
+                bounds,
+                corners,
+                paint,
+            } => {
+                self.draw_rect_full(
+                    *bounds,
+                    0.0,
+                    Some(*corners),
+                    paint.color,
+                    paint.stroke_width,
+                    paint.stroke_color,
+                    paint.gradient.as_ref(),
+                    paint.shadow.as_ref(),
+                    &paint.box_shadows,
+                );
+            }
+            Command::BorderRect {
+                bounds,
+                radius,
+                corners,
+                borders,
+            } => {
+                self.draw_border_rect(*bounds, *radius, *corners, *borders);
+            }
+            Command::Text {
+                x,
+                y,
+                shaped,
+                color,
+                span_paints,
+            } => {
+                if let Some(shaped) = shaped.as_deref() {
+                    draw_shaped_paragraph(
+                        self.canvas,
+                        *x,
+                        *y,
+                        shaped,
+                        self.fonts,
+                        *color,
+                        span_paints,
+                        &mut self.stats,
+                        self.point_scale,
+                    );
+                }
+            }
+            Command::Image {
+                x,
+                y,
+                w,
+                h,
+                source,
+                mode,
+                natural_size,
+                tint,
+                required: _,
+            } => {
+                self.draw_image([*x, *y, *w, *h], source, *mode, *natural_size, *tint);
+            }
+            Command::PushClip {
+                x,
+                y,
+                w,
+                h,
+                corner_radius,
+            } => {
+                if let Some(rect) = rect_from_array([*x, *y, *w, *h]) {
+                    let saved = self.canvas.save();
+                    let shape = RectShape::from_corner_shape(rect, *corner_radius, None);
+                    shape.clip(self.canvas, ClipOp::Intersect, true);
+                    stack.push(PushEntry::Restored(saved));
+                } else {
+                    *skip_depth = 1;
+                    stack.push(PushEntry::Skipped);
+                }
+            }
+            Command::PushCornerClip { bounds, corners } => {
+                if let Some(rect) = rect_from_array(*bounds) {
+                    let saved = self.canvas.save();
+                    let shape = RectShape::from_corner_shape(rect, 0.0, Some(*corners));
+                    shape.clip(self.canvas, ClipOp::Intersect, true);
+                    stack.push(PushEntry::Restored(saved));
+                } else {
+                    *skip_depth = 1;
+                    stack.push(PushEntry::Skipped);
+                }
+            }
+            Command::PushOpacity { x, y, w, h, alpha } => {
+                if *alpha == 0 {
+                    *skip_depth = 1;
+                    stack.push(PushEntry::Skipped);
+                } else if *alpha == 255 {
+                    let saved = self.canvas.save();
+                    stack.push(PushEntry::Restored(saved));
+                } else {
+                    let bounds = rect_from_array([*x, *y, *w, *h]);
+                    let saved = self.canvas.save_layer_alpha(bounds, u32::from(*alpha));
+                    self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
+                    self.stats.passes = self.stats.passes.saturating_add(1);
+                    stack.push(PushEntry::Restored(saved));
+                }
+            }
+            Command::PushTransform {
+                translate_x,
+                translate_y,
+                rotate_rad,
+                scale_x,
+                scale_y,
+            } => {
+                let saved = self.canvas.save();
+                self.canvas.translate((*translate_x, *translate_y));
+                if *rotate_rad != 0.0 {
+                    self.canvas.rotate(rotate_rad.to_degrees(), None);
+                }
+                if *scale_x != 1.0 || *scale_y != 1.0 {
+                    self.canvas.scale((*scale_x, *scale_y));
+                }
+                stack.push(PushEntry::Restored(saved));
+            }
+            Command::PushBlur { x, y, w, h, sigma } => {
+                if !sigma.is_finite() || *sigma <= 0.0 {
+                    return;
+                }
+                let margin = *sigma * 3.0;
+                let bounds = rect_from_array([
+                    *x - margin,
+                    *y - margin,
+                    *w + margin * 2.0,
+                    *h + margin * 2.0,
+                ]);
+                let mut paint = Paint::default();
+                if let Some(filter) =
+                    image_filters::blur((*sigma, *sigma), TileMode::Decal, None, None)
+                {
+                    paint.set_image_filter(filter);
+                }
+                self.push_offscreen_layer(stack, bounds, &paint);
+            }
+            Command::PushColorFilter { matrix } => {
+                let mut paint = Paint::default();
+                paint.set_color_filter(linear_color_matrix_filter(matrix));
+                self.push_offscreen_layer(stack, None, &paint);
+            }
+            Command::PushBackdropBlur { x, y, w, h, sigma } => {
+                if let Some(rect) = rect_from_array([*x, *y, *w, *h]) {
+                    let saved = self.canvas.save();
+                    self.canvas.clip_rect(rect, ClipOp::Intersect, true);
+                    if sigma.is_finite() && *sigma > 0.0 {
+                        apply_backdrop_blur(self.canvas, rect, None, *sigma);
+                        self.stats.backdrop_passes = self.stats.backdrop_passes.saturating_add(1);
+                        self.stats.passes = self.stats.passes.saturating_add(1);
+                    }
+                    stack.push(PushEntry::Restored(saved));
+                } else {
+                    *skip_depth = 1;
+                    stack.push(PushEntry::Skipped);
+                }
+            }
+            Command::PushBackdropMaterial {
+                bounds,
+                corners,
+                material,
+            } => {
+                if let Some(rect) = rect_from_array(*bounds) {
+                    let saved = self.canvas.save();
+                    let shape = RectShape::from_corner_shape(rect, 0.0, *corners);
+                    shape.clip(self.canvas, ClipOp::Intersect, true);
+                    if material.is_valid() {
+                        apply_backdrop_material(self.canvas, rect, material);
+                        self.stats.backdrop_passes = self.stats.backdrop_passes.saturating_add(1);
+                        self.stats.passes = self.stats.passes.saturating_add(1);
+                    }
+                    stack.push(PushEntry::Restored(saved));
+                } else {
+                    *skip_depth = 1;
+                    stack.push(PushEntry::Skipped);
+                }
+            }
+            Command::PushBlend { x, y, w, h, mode } => {
+                if *mode == BlendMode::SrcOver {
+                    return;
+                }
+                let mut paint = Paint::default();
+                paint.set_blend_mode(match mode {
+                    BlendMode::SrcOver => SkBlendMode::SrcOver,
+                    BlendMode::Multiply => SkBlendMode::Multiply,
+                    BlendMode::Screen => SkBlendMode::Screen,
+                });
+                let bounds = rect_from_array([*x, *y, *w, *h]);
+                self.push_offscreen_layer(stack, bounds, &paint);
+            }
+            Command::Pop => {
+                if let Some(PushEntry::Restored(saved)) = stack.pop() {
+                    self.canvas.restore_to_count(saved);
+                }
+            }
+            Command::Canvas {
+                x,
+                y,
+                width,
+                height,
+                list,
+            } => {
+                crate::canvas2d::draw_canvas(
+                    self.canvas,
+                    *x,
+                    *y,
+                    *width,
+                    *height,
+                    list.ops(),
+                    list.isolation(),
+                    self.fonts,
+                    self.textures,
+                    &mut self.stats,
+                    self.point_scale,
+                );
+            }
+            Command::ShaderEffect {
+                bounds,
+                shader,
+                uniforms,
+                textures,
+            } => {
+                self.draw_shader_effect(*bounds, *shader, uniforms, textures, layer_uniforms);
+            }
+        }
     }
 
     #[expect(
@@ -1105,8 +1135,15 @@ impl<'a> Playback<'a> {
         self.canvas.restore_to_count(saved);
     }
 
-    fn draw_shader_effect(&mut self, bounds: [f32; 4], shader_id: ShaderProgramId) {
-        let Some(program) = self.tree.shader_program(shader_id) else {
+    fn draw_shader_effect(
+        &mut self,
+        bounds: [f32; 4],
+        shader_id: ShaderProgramId,
+        uniforms: &[u8],
+        textures: &[Arc<str>],
+        layer_uniforms: Option<&[(u8, f32)]>,
+    ) {
+        let Some(program) = self.tree.shader_program(shader_id).cloned() else {
             self.effect_failures.push(EffectFailure {
                 shader: shader_id,
                 reason: "unknown shader program".to_owned(),
@@ -1116,23 +1153,143 @@ impl<'a> Playback<'a> {
         let Some(rect) = rect_from_array(bounds) else {
             return;
         };
-        match RuntimeEffect::make_for_shader(program.source.as_ref(), None) {
-            Ok(effect) => {
-                if let Some(shader) = effect.make_shader(Data::new_empty(), &[], None) {
-                    let mut paint = Paint::default();
-                    paint.set_shader(shader);
-                    self.canvas.draw_rect(rect, &paint);
-                    self.stats.shader_effect_passes =
-                        self.stats.shader_effect_passes.saturating_add(1);
-                    self.stats.draws = self.stats.draws.saturating_add(1);
-                }
-            }
+        let compiled = match self.effects.get_or_compile(&program) {
+            Ok(compiled) => compiled.clone(),
             Err(reason) => {
                 self.effect_failures.push(EffectFailure {
                     shader: shader_id,
-                    reason,
+                    reason: reason.to_owned(),
+                });
+                return;
+            }
+        };
+
+        const MAX_SLOTS: usize = engine::scene::MAX_SHADER_UNIFORM_BYTES / size_of::<f32>();
+        let mut packed = [0.0_f32; MAX_SLOTS];
+        for (slot, chunk) in uniforms
+            .as_chunks::<{ size_of::<f32>() }>()
+            .0
+            .iter()
+            .take(MAX_SLOTS)
+            .enumerate()
+        {
+            let value = f32::from_le_bytes(*chunk);
+            if value.is_finite() {
+                packed[slot] = value;
+            }
+        }
+        if let Some(overrides) = layer_uniforms {
+            for &(slot, value) in overrides {
+                if let Some(dst) = packed.get_mut(usize::from(slot))
+                    && value.is_finite()
+                {
+                    *dst = value;
+                }
+            }
+        }
+
+        let mut builder = RuntimeShaderBuilder::new(compiled.effect.clone());
+        if compiled.has_resolution
+            && let Err(err) = builder.set_uniform_float(
+                crate::runtime_effect::BUILTIN_RESOLUTION,
+                &[rect.width(), rect.height()],
+            )
+        {
+            self.effect_failures.push(EffectFailure {
+                shader: shader_id,
+                reason: err.to_string(),
+            });
+            return;
+        }
+        if compiled.has_time
+            && let Err(err) =
+                builder.set_uniform_float(crate::runtime_effect::BUILTIN_TIME, &[self.elapsed_secs])
+        {
+            self.effect_failures.push(EffectFailure {
+                shader: shader_id,
+                reason: err.to_string(),
+            });
+            return;
+        }
+        for u in &compiled.user_uniforms {
+            if let Some(slice) = packed.get(u.slot..u.slot + u.components)
+                && let Err(err) = builder.set_uniform_float(&u.name, slice)
+            {
+                self.effect_failures.push(EffectFailure {
+                    shader: shader_id,
+                    reason: err.to_string(),
+                });
+                return;
+            }
+        }
+
+        let image_sources: Vec<&Arc<str>> = textures
+            .iter()
+            .filter(|source| source.as_ref() != engine::scene::BACKDROP_TEXTURE)
+            .collect();
+        let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
+        for (idx, child_name) in compiled.texture_children.iter().enumerate() {
+            let child_shader = image_sources
+                .get(idx)
+                .and_then(|source| self.textures.get(source.as_ref()))
+                .filter(|img| img.width > 0 && img.height > 0)
+                .and_then(|img| {
+                    let sx = rect.width() / img.width as f32;
+                    let sy = rect.height() / img.height as f32;
+                    let local_matrix = Matrix::scale((sx, sy));
+                    img.image().to_shader(
+                        (TileMode::Clamp, TileMode::Clamp),
+                        sampling,
+                        &local_matrix,
+                    )
+                })
+                .unwrap_or_else(|| sk_shaders::color(Color::TRANSPARENT));
+            if let Err(err) = builder.set_child(child_name, child_shader) {
+                self.effect_failures.push(EffectFailure {
+                    shader: shader_id,
+                    reason: err.to_string(),
+                });
+                return;
+            }
+        }
+
+        if let Some(backdrop_name) = &compiled.backdrop_child {
+            let saved = self.canvas.save();
+            self.canvas.translate((rect.left, rect.top));
+            let local_rect = Rect::from_wh(rect.width(), rect.height());
+            self.canvas.clip_rect(local_rect, ClipOp::Intersect, true);
+            if let Some(filter) = image_filters::runtime_shader(&builder, backdrop_name, None) {
+                let rec = SaveLayerRec::default()
+                    .bounds(&local_rect)
+                    .backdrop(&filter);
+                let layer_saved = self.canvas.save_layer(&rec);
+                self.canvas.restore_to_count(layer_saved);
+                self.stats.backdrop_passes = self.stats.backdrop_passes.saturating_add(1);
+                self.stats.shader_effect_passes = self.stats.shader_effect_passes.saturating_add(1);
+                self.stats.passes = self.stats.passes.saturating_add(1);
+                self.stats.draws = self.stats.draws.saturating_add(1);
+            } else {
+                self.effect_failures.push(EffectFailure {
+                    shader: shader_id,
+                    reason: "failed to construct Skia backdrop runtime shader filter".to_owned(),
                 });
             }
+            self.canvas.restore_to_count(saved);
+            return;
+        }
+
+        let local_matrix = Matrix::translate((rect.left, rect.top));
+        if let Some(shader) = builder.make_shader(&local_matrix) {
+            let mut paint = Paint::default();
+            paint.set_shader(shader);
+            self.canvas.draw_rect(rect, &paint);
+            self.stats.shader_effect_passes = self.stats.shader_effect_passes.saturating_add(1);
+            self.stats.draws = self.stats.draws.saturating_add(1);
+        } else {
+            self.effect_failures.push(EffectFailure {
+                shader: shader_id,
+                reason: "failed to instantiate Skia runtime shader".to_owned(),
+            });
         }
     }
 }
@@ -1225,7 +1382,7 @@ fn paint_shaped(
     emit_shaped(canvas, shaped, fonts, &ink, stats, grid);
 }
 
-fn glyphs_follow_device_grid(matrix: &skia_safe::Matrix, point_scale: f32) -> bool {
+fn glyphs_follow_device_grid(matrix: &Matrix, point_scale: f32) -> bool {
     let tolerance = 0.001 * point_scale.abs().max(1.0);
     matrix.skew_x().abs() <= 1e-3
         && matrix.skew_y().abs() <= 1e-3
@@ -1334,7 +1491,7 @@ fn draw_glyph_run(
 }
 
 /// Horizontal buckets and integer device Y, matching the previous atlas phase.
-fn snap_device_glyph(matrix: &skia_safe::Matrix, x: f32, y: f32) -> Point {
+fn snap_device_glyph(matrix: &Matrix, x: f32, y: f32) -> Point {
     let scale = matrix.scale_x().abs().max(0.001);
     let buckets = if scale < 2.0 {
         4.0

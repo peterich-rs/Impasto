@@ -8,6 +8,25 @@ pub struct FrameRecord {
     pub id: u64,
     pub revision: u64,
     pub at_ms: f64,
+    #[serde(flatten)]
+    pub timing: FrameTimingRecord,
+    #[serde(flatten)]
+    pub script: ScriptBreakdownRecord,
+    #[serde(flatten)]
+    pub semantics: SemanticsRecord,
+    #[serde(flatten)]
+    pub layout: LayoutMetricsRecord,
+    #[serde(flatten)]
+    pub scene: SceneStatsRecord,
+    pub gpu: GpuTiming,
+    pub runtime_sample: Option<RuntimeSample>,
+    #[serde(flatten)]
+    pub raster: RasterBreakdownRecord,
+}
+
+/// Top-level frame pipeline stage durations, budget status, and presentation metadata.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FrameTimingRecord {
     pub ui_ms: f64,
     pub queue_ms: f64,
     pub raster_ms: f64,
@@ -39,6 +58,11 @@ pub struct FrameRecord {
     pub skip_reason: Option<String>,
     pub compositor_block: Option<CompositorBlock>,
     pub in_flight_depth: Option<u32>,
+}
+
+/// JavaScript turn, microtask, reactive flush, and synchronous layout breakdown timings.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ScriptBreakdownRecord {
     pub motion_ms: f64,
     pub dispatch_ms: f64,
     pub timer_ms: f64,
@@ -75,6 +99,11 @@ pub struct FrameRecord {
     pub sync_layout_count: u32,
     pub layout_cb_ms: f64,
     pub sync_ms: f64,
+}
+
+/// Semantics tree, accessibility, and platform-view sync counters.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SemanticsRecord {
     pub semantics_ms: f64,
     #[serde(default)]
     pub platform_views_ms: f64,
@@ -84,6 +113,11 @@ pub struct FrameRecord {
     pub semantics_mode: String,
     #[serde(default)]
     pub semantics_nodes: u32,
+}
+
+/// Layout, text shaping, canvas recording, and tree mutation metrics.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LayoutMetricsRecord {
     pub laywork_ms: f64,
     pub canvas_record_ms: f64,
     pub canvas_prepare_ms: f64,
@@ -104,6 +138,11 @@ pub struct FrameRecord {
     pub layout_cause: String,
     pub updates: u32,
     pub sets: u32,
+}
+
+/// Retained scene layer, picture cache, texture atlas, and upload byte counts.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SceneStatsRecord {
     pub draws: u32,
     pub passes: u32,
     pub layers: u32,
@@ -120,8 +159,11 @@ pub struct FrameRecord {
     pub extra_bytes: u64,
     pub mesh_upload_bytes: u64,
     pub atlas_upload_bytes: u64,
-    pub gpu: GpuTiming,
-    pub runtime_sample: Option<RuntimeSample>,
+}
+
+/// Rasterizer stage timings, GPU texture/atlas counters, and damage tracking.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RasterBreakdownRecord {
     pub picture_prepare_ms: f64,
     pub glyph_prepare_ms: f64,
     pub compose_ms: f64,
@@ -210,24 +252,37 @@ mod tests {
     fn frame_record_round_trips_presentation_and_stage_metrics() -> Result<(), serde_json::Error> {
         let frame = FrameRecord {
             id: 7,
-            presented: true,
-            trigger: "vsync".to_owned(),
-            target_lead_ms: Some(16.5),
-            deadline_overrun_ms: Some(2.5),
-            missed_vsync: true,
-            ui_over_budget: true,
-            raster_over_budget: false,
-            gpu_over_budget: true,
-            input_events: 4,
-            surface_present_ms: 0.25,
-            raster_flush_ms: 0.5,
+            timing: FrameTimingRecord {
+                presented: true,
+                trigger: "vsync".to_owned(),
+                target_lead_ms: Some(16.5),
+                deadline_overrun_ms: Some(2.5),
+                missed_vsync: true,
+                ui_over_budget: true,
+                raster_over_budget: false,
+                gpu_over_budget: true,
+                input_events: 4,
+                surface_present_ms: 0.25,
+                ..FrameTimingRecord::default()
+            },
+            raster: RasterBreakdownRecord {
+                raster_flush_ms: 0.5,
+                ..RasterBreakdownRecord::default()
+            },
             ..FrameRecord::default()
         };
         let wire = serde_json::to_value(frame)?;
         assert_eq!(wire["trigger"], "vsync");
         assert_eq!(wire["presented"], true);
+        assert_eq!(wire["raster_flush_ms"], 0.5);
         let decoded: FrameRecord = serde_json::from_value(wire.clone())?;
         assert_eq!(serde_json::to_value(decoded)?, wire);
+        let mut wire_without_mode = wire;
+        if let Some(obj) = wire_without_mode.as_object_mut() {
+            obj.remove("semantics_mode");
+        }
+        let minimal: FrameRecord = serde_json::from_value(wire_without_mode)?;
+        assert_eq!(minimal.semantics.semantics_mode, "Off");
         Ok(())
     }
 }

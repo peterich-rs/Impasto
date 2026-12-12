@@ -1,5 +1,7 @@
 //! Walk a laid-out tree into a semantics update.
 
+use std::collections::HashSet;
+
 use super::hit::Affine;
 use super::node::{Kind, PaintFlags};
 use super::{NodeId, Rect, Tree};
@@ -8,9 +10,121 @@ use crate::semantics::{
     SemanticsPatch, SemanticsRole, SemanticsUpdate,
 };
 
-pub(super) struct CachedSemantics {
+struct CachedSemantics {
     node: SemanticsNode,
     seen: u64,
+}
+
+/// Owned semantics cache, dirty tracking, and accessibility/autofill mode state.
+pub(super) struct SemanticsEngine {
+    /// Last semantics nodes. A clean node reuses its strings.
+    cache: rustc_hash::FxHashMap<SemanticsId, CachedSemantics>,
+    generation: u64,
+    mode_seen: SemanticsMode,
+    autofill_seen: bool,
+    dirty: Vec<NodeId>,
+    dirty_subtrees: Vec<NodeId>,
+    order: Vec<SemanticsId>,
+    /// Hint or structure changed. The next patch walks the whole tree.
+    full: bool,
+    enabled: bool,
+    autofill_enabled: bool,
+    autofill_nodes: HashSet<NodeId>,
+    /// Scroll nodes whose offset changed since the last full semantics walk.
+    scroll_dirty: Vec<NodeId>,
+}
+
+impl SemanticsEngine {
+    pub(super) fn new() -> Self {
+        Self {
+            cache: rustc_hash::FxHashMap::default(),
+            generation: 0,
+            mode_seen: SemanticsMode::Off,
+            autofill_seen: false,
+            dirty: Vec::new(),
+            dirty_subtrees: Vec::new(),
+            order: Vec::new(),
+            full: false,
+            enabled: false,
+            autofill_enabled: false,
+            autofill_nodes: HashSet::new(),
+            scroll_dirty: Vec::new(),
+        }
+    }
+
+    fn mode(&self) -> SemanticsMode {
+        if self.enabled {
+            SemanticsMode::Full
+        } else if self.autofill_enabled && !self.autofill_nodes.is_empty() {
+            SemanticsMode::AutofillOnly
+        } else {
+            SemanticsMode::Off
+        }
+    }
+
+    fn publishes(&self) -> bool {
+        self.mode() != SemanticsMode::Off
+    }
+
+    fn pending(&self) -> bool {
+        self.mode_seen != self.mode()
+            || (self.publishes()
+                && (self.full
+                    || !self.dirty.is_empty()
+                    || !self.dirty_subtrees.is_empty()
+                    || !self.scroll_dirty.is_empty()))
+    }
+
+    fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            self.full = true;
+        }
+    }
+
+    fn autofill_enabled(&self) -> bool {
+        self.autofill_enabled
+    }
+
+    fn set_autofill_enabled(&mut self, enabled: bool) {
+        if self.autofill_enabled != enabled {
+            self.autofill_enabled = enabled;
+            self.full = true;
+        }
+    }
+
+    fn count(&self) -> u32 {
+        crate::cast::u32_from_usize(self.cache.len())
+    }
+
+    fn mark_geometry_changed(&mut self, subtree: Option<NodeId>) {
+        if !self.publishes() {
+            return;
+        }
+        if let Some(id) = subtree {
+            self.dirty_subtrees.push(id);
+        } else {
+            self.full = true;
+        }
+    }
+
+    pub(super) fn mark_scroll_changed(&mut self, id: NodeId) {
+        if self.publishes() {
+            self.scroll_dirty.push(id);
+        }
+    }
+
+    fn mark_full(&mut self) {
+        self.full = true;
+    }
+
+    pub(super) fn remove_autofill_node(&mut self, id: &NodeId) {
+        self.autofill_nodes.remove(id);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -24,7 +138,7 @@ struct SemanticsGeometry {
 impl SemanticsGeometry {
     fn root(tree: &Tree) -> Self {
         Self {
-            origin: tree.origin,
+            origin: tree.viewport.origin(),
             scroll: (0.0, 0.0),
             transform: None,
             clip: None,
@@ -115,18 +229,13 @@ impl SemanticsGeometry {
 
 impl Tree {
     pub fn semantics_pending(&self) -> bool {
-        self.semantics_mode_seen != self.semantics_mode()
-            || (self.publish_semantics()
-                && (self.semantics_full
-                    || !self.semantics_dirty.is_empty()
-                    || !self.semantics_dirty_subtrees.is_empty()
-                    || !self.scroll_semantics.is_empty()))
+        self.semantics.pending()
     }
 
     /// One node per laid-out scene node. `None` before the first successful layout.
     pub fn semantics(&self) -> Option<SemanticsUpdate> {
-        let root = self.root?;
-        if !self.laid_out {
+        let root = self.store.root?;
+        if !self.layout.laid_out {
             return None;
         }
         let mut nodes = Vec::new();
@@ -184,13 +293,13 @@ impl Tree {
             actions.0 |= SemanticsActions::SCROLL;
         }
         let mut flags = SemanticsFlags(0);
-        if self.platform_views.contains(&id) {
+        if self.store.platform_views.contains(&id) {
             flags.0 |= SemanticsFlags::PLATFORM_VIEW;
         }
         if node.is_focusable() && !disabled {
             flags.0 |= SemanticsFlags::FOCUSABLE;
         }
-        if self.focused == Some(id) {
+        if self.interaction.focused() == Some(id) {
             flags.0 |= SemanticsFlags::FOCUSED;
         }
         if disabled {
@@ -240,7 +349,9 @@ impl Tree {
         let pointer = node.is_pointer();
         let text = node.text().map_or("", |text| text.utf8.as_ref());
         let autofill = hint
-            .filter(|_| self.autofill_enabled && flags.contains(SemanticsFlags::EDITABLE))
+            .filter(|_| {
+                self.semantics.autofill_enabled() && flags.contains(SemanticsFlags::EDITABLE)
+            })
             .and_then(|hint| hint.autofill.as_ref());
         Some(Snapshot {
             pointer: pointer && !autofill_only,
@@ -265,7 +376,7 @@ impl Tree {
     }
 
     fn focused_caret(&self, id: NodeId) -> Option<u32> {
-        if self.focused != Some(id) {
+        if self.interaction.focused() != Some(id) {
             return None;
         }
         Some(
@@ -354,13 +465,13 @@ impl Tree {
             hint.checked.unwrap_or(false) || component.contains(super::NodeState::CHECKED);
         node.behavior_mut().semantics = Some(hint);
         let autofill_membership = if supports_autofill {
-            self.autofill_nodes.insert(id)
+            self.semantics.autofill_nodes.insert(id)
         } else {
-            self.autofill_nodes.remove(&id)
+            self.semantics.autofill_nodes.remove(&id)
         };
         self.set_state_bit(id, super::NodeState::DISABLED, disabled);
         self.set_state_bit(id, super::NodeState::CHECKED, checked);
-        if structural || (autofill_membership && self.autofill_enabled) {
+        if structural || (autofill_membership && self.semantics.autofill_enabled()) {
             self.mark_semantics_chain(id);
         } else {
             self.mark_semantics_text(id);
@@ -396,18 +507,18 @@ impl Tree {
         if !self.publish_semantics() {
             return;
         }
-        self.semantics_full = true;
+        self.semantics.mark_full();
         self.mark_semantics_text(id);
     }
 
     pub(super) fn mark_semantics_text(&mut self, id: NodeId) {
         match self.semantics_mode() {
             SemanticsMode::Off => return,
-            SemanticsMode::AutofillOnly if !self.autofill_nodes.contains(&id) => return,
+            SemanticsMode::AutofillOnly if !self.semantics.autofill_nodes.contains(&id) => return,
             _ => {}
         }
         self.queue_semantics(id);
-        if self.semantics_enabled {
+        if self.semantics.enabled() {
             let mut ancestor = self.get(id).and_then(|node| node.parent());
             while let Some(id) = ancestor {
                 let Some(node) = self.get(id) else { break };
@@ -424,89 +535,73 @@ impl Tree {
             && !node.as_ref().semantics_dirty()
         {
             node.set_semantics_dirty(true);
-            self.semantics_dirty.push(id);
+            self.semantics.dirty.push(id);
         }
     }
 
     pub(super) fn semantics_geometry_changed(&mut self, subtree: Option<NodeId>) {
-        if self.publish_semantics() {
-            if let Some(id) = subtree {
-                self.semantics_dirty_subtrees.push(id);
-            } else {
-                self.semantics_full = true;
-            }
-        }
+        self.semantics.mark_geometry_changed(subtree);
     }
 
     pub fn semantics_enabled(&self) -> bool {
-        self.semantics_enabled
+        self.semantics.enabled()
     }
 
     pub fn autofill_enabled(&self) -> bool {
-        self.autofill_enabled
+        self.semantics.autofill_enabled()
     }
 
     pub fn set_autofill_enabled(&mut self, enabled: bool) {
-        if self.autofill_enabled != enabled {
-            self.autofill_enabled = enabled;
-            self.semantics_full = true;
-        }
+        self.semantics.set_autofill_enabled(enabled);
     }
 
     pub fn semantics_count(&self) -> u32 {
-        crate::cast::u32_from_usize(self.semantics_cache.len())
+        self.semantics.count()
     }
 
     #[doc(hidden)]
     pub fn semantics_mode(&self) -> SemanticsMode {
-        if self.semantics_enabled {
-            SemanticsMode::Full
-        } else if self.autofill_enabled && !self.autofill_nodes.is_empty() {
-            SemanticsMode::AutofillOnly
-        } else {
-            SemanticsMode::Off
-        }
+        self.semantics.mode()
     }
 
     pub(super) fn publish_semantics(&self) -> bool {
-        self.semantics_mode() != SemanticsMode::Off
+        self.semantics.publishes()
     }
 
     /// Hosts with an on-demand accessibility tree can suspend its snapshots.
     pub fn set_semantics_enabled(&mut self, enabled: bool) {
-        if self.semantics_enabled != enabled {
-            self.semantics_enabled = enabled;
-            self.semantics_full = true;
-        }
+        self.semantics.set_enabled(enabled);
     }
 
     /// Publish only the fields changed since the previous frame.
     pub fn semantics_patch(&mut self) -> Option<SemanticsPatch> {
-        let root = self.root?;
-        if !self.laid_out {
+        let root = self.store.root?;
+        if !self.layout.laid_out {
             return None;
         }
-        let mode = self.semantics_mode();
-        let mode_changed = mode != self.semantics_mode_seen;
-        self.semantics_mode_seen = mode;
-        let autofill_changed =
-            std::mem::replace(&mut self.semantics_autofill_seen, self.autofill_enabled)
-                != self.autofill_enabled;
-        let full = std::mem::take(&mut self.semantics_full) || mode_changed;
-        let mut dirty = std::mem::take(&mut self.semantics_dirty);
-        let mut subtrees = std::mem::take(&mut self.semantics_dirty_subtrees);
-        let mut scroll = std::mem::take(&mut self.scroll_semantics);
+        let mode = self.semantics.mode();
+        let mode_changed = mode != self.semantics.mode_seen;
+        self.semantics.mode_seen = mode;
+        let autofill_changed = std::mem::replace(
+            &mut self.semantics.autofill_seen,
+            self.semantics.autofill_enabled,
+        ) != self.semantics.autofill_enabled;
+        let full = std::mem::take(&mut self.semantics.full) || mode_changed;
+        let mut dirty = std::mem::take(&mut self.semantics.dirty);
+        let mut subtrees = std::mem::take(&mut self.semantics.dirty_subtrees);
+        let mut scroll = std::mem::take(&mut self.semantics.scroll_dirty);
         let mut ops = Vec::new();
         let mut order = None;
         match mode {
             SemanticsMode::Off => {
-                if !self.semantics_cache.is_empty() {
+                if !self.semantics.cache.is_empty() {
                     ops.extend(
-                        self.semantics_cache
+                        self.semantics
+                            .cache
                             .drain()
                             .map(|(id, _)| SemanticsOp::Remove(id)),
                     );
-                    self.semantics_order.clear();
+                    self.semantics.order.clear();
                     order = Some(Vec::new());
                 }
             }
@@ -532,7 +627,7 @@ impl Tree {
                     }
                     for &id in &dirty {
                         let sid = SemanticsId::from_node(id);
-                        if let Some(cached) = self.semantics_cache.get(&sid)
+                        if let Some(cached) = self.semantics.cache.get(&sid)
                             && let Some(node) = self.build_semantics(id, cached.node.parent, false)
                         {
                             self.write_semantics(node, &mut ops);
@@ -548,9 +643,9 @@ impl Tree {
         }
         subtrees.clear();
         scroll.clear();
-        self.semantics_dirty = dirty;
-        self.semantics_dirty_subtrees = subtrees;
-        self.scroll_semantics = scroll;
+        self.semantics.dirty = dirty;
+        self.semantics.dirty_subtrees = subtrees;
+        self.semantics.scroll_dirty = scroll;
         if ops.is_empty() && order.is_none() {
             return None;
         }
@@ -563,8 +658,8 @@ impl Tree {
 
     fn write_semantics(&mut self, node: SemanticsNode, ops: &mut Vec<SemanticsOp>) {
         use std::collections::hash_map::Entry;
-        let entry = self.semantics_cache.entry(node.id);
-        let seen = self.semantics_generation;
+        let entry = self.semantics.cache.entry(node.id);
+        let seen = self.semantics.generation;
         match entry {
             Entry::Occupied(mut entry) => {
                 let cached = entry.get_mut();
@@ -586,8 +681,8 @@ impl Tree {
         order: Vec<SemanticsId>,
         ops: &mut Vec<SemanticsOp>,
     ) -> Option<Vec<SemanticsId>> {
-        let seen = self.semantics_generation;
-        self.semantics_cache.retain(|&id, cached| {
+        let seen = self.semantics.generation;
+        self.semantics.cache.retain(|&id, cached| {
             if cached.seen == seen {
                 true
             } else {
@@ -595,8 +690,8 @@ impl Tree {
                 false
             }
         });
-        (order != self.semantics_order).then(|| {
-            self.semantics_order.clone_from(&order);
+        (order != self.semantics.order).then(|| {
+            self.semantics.order.clone_from(&order);
             order
         })
     }
@@ -606,9 +701,9 @@ impl Tree {
         root: NodeId,
         ops: &mut Vec<SemanticsOp>,
     ) -> Option<Vec<SemanticsId>> {
-        self.semantics_generation = self.semantics_generation.wrapping_add(1);
+        self.semantics.generation = self.semantics.generation.wrapping_add(1);
         let root_id = SemanticsId::from_node(root);
-        let mut ids: Vec<_> = self.autofill_nodes.iter().copied().collect();
+        let mut ids: Vec<_> = self.semantics.autofill_nodes.iter().copied().collect();
         ids.sort_unstable_by_key(|id| SemanticsId::from_node(*id).0);
         let mut order = Vec::with_capacity(ids.len() + 1);
         if let Some(node) = self.build_semantics(root, None, true) {
@@ -634,8 +729,8 @@ impl Tree {
         rebuild: bool,
         ops: &mut Vec<SemanticsOp>,
     ) -> Option<Vec<SemanticsId>> {
-        self.semantics_generation = self.semantics_generation.wrapping_add(1);
-        let mut order = Vec::with_capacity(self.semantics_order.len());
+        self.semantics.generation = self.semantics.generation.wrapping_add(1);
+        let mut order = Vec::with_capacity(self.semantics.order.len());
         let geometry = SemanticsGeometry::root(self);
         self.collect_semantics(root, None, geometry, rebuild, &mut order, ops);
         self.finish_semantics_order(order, ops)
@@ -655,7 +750,7 @@ impl Tree {
         };
         let sid = SemanticsId::from_node(id);
         let dirty = rebuild || self.get(id).is_some_and(|node| node.semantics_dirty());
-        if !dirty && self.semantics_cache.contains_key(&sid) {
+        if !dirty && self.semantics.cache.contains_key(&sid) {
             self.refresh_cached_geometry(id, sid, rect, parent, ops);
         } else if let Some(next) = self.build_semantics_at(id, parent, rect, false) {
             self.write_semantics(next, ops);
@@ -681,8 +776,8 @@ impl Tree {
             .filter(|node| node.is_scroll())
             .map(|node| node.scroll_offset());
         let content = scroll.and_then(|_| self.scroll_content(id));
-        if let Some(cached) = self.semantics_cache.get_mut(&sid) {
-            cached.seen = self.semantics_generation;
+        if let Some(cached) = self.semantics.cache.get_mut(&sid) {
+            cached.seen = self.semantics.generation;
             let node = &mut cached.node;
             if node.rect != rect
                 || node.parent != parent
@@ -711,10 +806,11 @@ impl Tree {
     fn semantics_membership_changed(&self, id: NodeId, geometry: SemanticsGeometry) -> bool {
         let Some((rect, next)) = geometry.enter(self, id) else {
             return self
-                .semantics_cache
+                .semantics
+                .cache
                 .contains_key(&SemanticsId::from_node(id));
         };
-        let Some(cached) = self.semantics_cache.get(&SemanticsId::from_node(id)) else {
+        let Some(cached) = self.semantics.cache.get(&SemanticsId::from_node(id)) else {
             return true;
         };
         let child = self.semantics_first_child(id, rect);
@@ -738,7 +834,7 @@ impl Tree {
     ) {
         let sid = SemanticsId::from_node(id);
         if let Some((rect, next)) = geometry.enter(self, id)
-            && let Some(cached) = self.semantics_cache.get(&sid)
+            && let Some(cached) = self.semantics.cache.get(&sid)
         {
             self.refresh_cached_geometry(id, sid, rect, cached.node.parent, ops);
             if self.semantics_first_child(id, rect).is_some() {
@@ -863,7 +959,7 @@ impl Tree {
                 let Some(node) = self.lookup(id) else {
                     return Vec::new();
                 };
-                if self.focused != Some(node)
+                if self.interaction.focused() != Some(node)
                     || !self
                         .semantics_snapshot(node, false)
                         .is_some_and(|snapshot| {
@@ -910,7 +1006,7 @@ impl Tree {
             if entry.hidden_from_semantics() {
                 return None;
             }
-            if Some(ancestor) == self.root {
+            if Some(ancestor) == self.store.root {
                 return Some(node);
             }
             current = entry.parent();

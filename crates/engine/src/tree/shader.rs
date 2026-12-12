@@ -20,7 +20,7 @@ const MAX_SHADER_ID: u64 = (1 << 53) - 1;
 static NEXT_SHADER_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Tree {
-    /// Registers WGSL for this session and reuses an ID for identical registrations.
+    /// Registers SkSL for this session and reuses an ID for identical registrations.
     ///
     /// # Errors
     /// Returns a [`ShaderError`] for invalid sizes or exhausted registration capacity.
@@ -33,7 +33,7 @@ impl Tree {
             return Err(ShaderError::Source);
         }
         let animated = clock == ShaderClock::Frame;
-        let programs = &self.layers.shader_programs;
+        let programs = &self.scene.layers.shader_programs;
         if let Some(program) = programs
             .iter()
             .find(|program| program.animated == animated && program.source.as_ref() == source)
@@ -59,7 +59,7 @@ impl Tree {
             source: Arc::from(source),
             animated,
         });
-        self.layers.shader_programs = Arc::from(registered);
+        self.scene.layers.shader_programs = Arc::from(registered);
         Ok(id)
     }
 
@@ -75,28 +75,29 @@ impl Tree {
         self.node(id)?;
         if let Some(next) = &effect {
             next.validate()?;
-            if self.layers.shader_program(next.shader).is_none() {
+            if self.scene.layers.shader_program(next.shader).is_none() {
                 return Err(ShaderError::UnknownProgram.into());
             }
         }
-        if self.shader_effects.get(&id) == effect.as_ref() {
+        if self.scene.shader_effects.get(&id) == effect.as_ref() {
             return Ok(());
         }
         let was_owner = self.is_picture_owner(id);
         self.node_mut(id)?
             .paint_flags_mut()
             .set(PaintFlags::PICTURE_FROM_SHADER, effect.is_some());
-        self.motions.retain(|motion| {
+        self.motion.motions.retain(|motion| {
             !(motion.node == id && matches!(motion.prop, AnimProp::ShaderUniform(_)))
         });
         let previous = match effect {
-            Some(next) => self.shader_effects.insert(id, next),
-            None => self.shader_effects.remove(&id),
+            Some(next) => self.scene.shader_effects.insert(id, next),
+            None => self.scene.shader_effects.remove(&id),
         };
         let previous_textures = previous
             .as_ref()
             .map_or(&[][..], |effect| effect.textures.as_ref());
         let textures = self
+            .scene
             .shader_effects
             .get(&id)
             .map(|effect| Arc::clone(&effect.textures));
@@ -130,6 +131,7 @@ impl Tree {
             return Err(crate::Error::BadNumber);
         }
         let effect = self
+            .scene
             .shader_effects
             .get(&id)
             .ok_or(crate::Error::WrongKind)?;
@@ -158,7 +160,7 @@ impl Tree {
         let Some(slot) = shader_slot(index).filter(|_| value.is_finite()) else {
             return true;
         };
-        let Some(effect) = self.shader_effects.get_mut(&id) else {
+        let Some(effect) = self.scene.shader_effects.get_mut(&id) else {
             return true;
         };
         let data = value.to_le_bytes();
@@ -177,7 +179,7 @@ impl Tree {
     }
 
     pub(super) fn remove_shader_effect(&mut self, id: NodeId) {
-        if let Some(effect) = self.shader_effects.remove(&id) {
+        if let Some(effect) = self.scene.shader_effects.remove(&id) {
             for source in shader::image_textures(&effect.textures) {
                 self.note_image(source, -1);
             }
@@ -372,12 +374,12 @@ mod tests {
             samples: vec![mid],
         });
         assert_eq!(
-            tree.shader_effects[&node].uniforms.as_ref(),
+            tree.scene.shader_effects[&node].uniforms.as_ref(),
             0.5_f32.to_le_bytes()
         );
         assert!(!tree.tick_motions(200.0));
         assert_eq!(
-            tree.shader_effects[&node].uniforms.as_ref(),
+            tree.scene.shader_effects[&node].uniforms.as_ref(),
             0.75_f32.to_le_bytes()
         );
         assert_eq!(tree.take_motion_ends().len(), 1);

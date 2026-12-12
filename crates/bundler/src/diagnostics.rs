@@ -95,7 +95,7 @@ impl<'a> Visit<'a> for ShaderCheck<'a, '_> {
             && !matches!(argument, Argument::SpreadElement(_))
             && let Some(source) = self.source(argument.to_expression().get_inner_expression())
             && let Err(error) =
-                shader::validate_portability(source, impasto_api::MAX_SHADER_SOURCE_BYTES)
+                shader::validate_effect(source, impasto_api::MAX_SHADER_SOURCE_BYTES)
         {
             self.error = Some(OxcDiagnostic::error(error.to_string()).with_label(argument.span()));
             return;

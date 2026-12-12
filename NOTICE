@@ -13,14 +13,12 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-The rendering and text components use the following projects under Apache-2.0.
-The complete license text is included in LICENSE.
+The rendering and text components use the following projects:
 
-wgpu, Naga and the wgpu backend crates — https://github.com/gfx-rs/wgpu
-Parley and Fontique — https://github.com/linebender/parley
-Swash — https://github.com/dfrg/swash
-lyon — https://github.com/nical/lyon
-etagere — https://github.com/nical/etagere
+Skia (BSD-3-Clause) — https://skia.org
+rust-skia / skia-safe (MIT) — https://github.com/rust-skia/rust-skia
+
+The complete Apache-2.0 license text is included in LICENSE.
 
 Impasto incorporates and modifies code from longbridge/nsh (Apache-2.0).
 https://github.com/longbridge/nsh

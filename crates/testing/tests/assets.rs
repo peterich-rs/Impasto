@@ -6,14 +6,12 @@ fn links_shader_uniforms_and_draws_build_time_svg_paths() {
     let root = folder.path();
     let entry = root.join("test.ts");
     fs::write(
-        root.join("effect.wgsl"),
+        root.join("effect.sksl"),
         r#"
-      struct EffectUniforms {
-        opacity: f32,
-        tint: vec3<f32>,
-      }
-      fn effect_main(position: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
-        return vec4(effect_uniform(4u), effect_uniform(5u), effect_uniform(6u), effect_uniform(0u));
+      uniform float opacity;
+      uniform float3 tint;
+      half4 main(float2 coord) {
+        return half4(tint * opacity, opacity);
       }
     "#,
     )
@@ -42,15 +40,15 @@ fn links_shader_uniforms_and_draws_build_time_svg_paths() {
       import { Canvas } from "impasto";
       import icon from "./icon.svg";
       import stroke from "./stroke.svg";
-      import shader, { uniformIndex, packUniforms } from "./effect.wgsl";
+      import shader, { uniformIndex, packUniforms } from "./effect.sksl";
 
       test("uses generated Canvas paths and f32 slots", async () => {
         const packed = packUniforms({ opacity: 0.5, tint: [1, 0.5, 0] });
         const values = new DataView(packed.buffer);
-        assert.equal(uniformIndex.tint, 4);
+        assert.equal(uniformIndex.tint, 1);
         assert.equal(values.getFloat32(0, true), 0.5);
-        assert.equal(values.getFloat32(16, true), 1);
-        assert.match(shader, /effect_main/);
+        assert.equal(values.getFloat32(4, true), 1);
+        assert.match(shader, /main/);
         assert.equal(icon.width, 24);
         let draws = 0;
         await screen.mount(() => Canvas({

@@ -318,7 +318,7 @@ fn cell_origin_only_updates_layer_and_hit_geometry() -> Result<(), crate::Error>
     assert_eq!(delta.changes, SceneChanges::LayerValues);
     assert_eq!(delta.inserted_or_changed.len(), 1);
     assert_eq!(tree.layer_record_visits(), 0);
-    assert_eq!(tree.picture_writes, 0);
+    assert_eq!(tree.picture_writes(), 0);
     assert_eq!(tree.rect(label)?.y, 60.);
     assert!(tree.canvas_local(label, 1., 61.).is_some());
     tree.assert_full_scene_matches()?;
@@ -424,7 +424,7 @@ fn semantics_and_tab_follow_item_order_while_focused_cells_stay_bound() -> Resul
     tree.set_scroll_offset(view, 0., 315.)?;
     pool.settle(&mut tree, &mut driver, |_| 20.)?;
     assert_eq!(tree.focused(), Some(first));
-    let ordered = &tree.list_child_order[&content];
+    let ordered = &tree.store.list_child_order[&content];
     assert_eq!(ordered[0], pool.cells[&0].0);
     let expected: Vec<_> = ordered
         .iter()

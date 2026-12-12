@@ -2,13 +2,13 @@ use super::{Error, LayoutFlags, NodeId, PaintFlags, Tree};
 
 impl Tree {
     pub(in crate::tree) fn mark_layout(&mut self) {
-        self.needs_layout = true;
+        self.layout.needs_layout = true;
         self.mark_paint();
     }
 
     pub(in crate::tree) fn mark_paint(&mut self) {
         self.invalidate_layer_delta();
-        self.needs_paint = true;
+        self.scene.needs_paint = true;
     }
 
     /// Diries the picture that owns `id`. A layer also dirties its parent picture.
@@ -22,14 +22,14 @@ impl Tree {
         } else if owner.is_some_and(|owner| self.queue_picture_patch(owner)) {
             return;
         }
-        self.layer_epoch = self.layer_epoch.wrapping_add(1);
+        self.scene.bump_layer_epoch();
         self.mark_paint();
     }
 
     /// A layer property changed and the run commands did not.
     pub(in crate::tree) fn paint_layer_value(&mut self) {
         self.canvas_geometry_changed();
-        self.layer_epoch = self.layer_epoch.wrapping_add(1);
+        self.scene.bump_layer_epoch();
         self.mark_paint();
     }
 
@@ -45,7 +45,7 @@ impl Tree {
             self.mark_picture_dirty(node_id);
             current = self.get(node_id).and_then(|node| node.parent());
         }
-        self.layer_epoch = self.layer_epoch.wrapping_add(1);
+        self.scene.bump_layer_epoch();
         self.mark_paint();
     }
 
@@ -97,7 +97,7 @@ impl Tree {
                 .paint_flags_mut()
                 .set(PaintFlags::TRANSITION_SNAPSHOT, on);
             self.invalidate_subtree_layers(id);
-            self.layer_epoch = self.layer_epoch.wrapping_add(1);
+            self.scene.bump_layer_epoch();
             self.mark_paint();
         }
         Ok(())
@@ -113,7 +113,7 @@ impl Tree {
         if let Some(parent) = self.get(id).and_then(|node| node.parent()) {
             self.dirty_picture(parent);
         }
-        self.layer_epoch = self.layer_epoch.wrapping_add(1);
+        self.scene.bump_layer_epoch();
         self.mark_paint();
         Ok(())
     }
@@ -156,13 +156,14 @@ impl Tree {
             if let Some(parent) = self.get(id).and_then(|node| node.parent()) {
                 self.dirty_picture(parent);
             }
-            self.layer_epoch = self.layer_epoch.wrapping_add(1);
+            self.scene.bump_layer_epoch();
             self.mark_paint();
         }
     }
 
     pub(in crate::tree) fn renders_layer_node(&self, id: NodeId) -> bool {
         let subtree = self
+            .scene
             .subtree_layers
             .get(&id)
             .is_some_and(|value| value.requires_clip_layer());
@@ -172,7 +173,7 @@ impl Tree {
                     .paint_flags()
                     .contains(PaintFlags::PICTURE_FROM_BOUNDARY)
         }) || self.uses_paint_slot(id)
-            || self.motion_layers.get(&id).is_some_and(|layers| {
+            || self.scene.motion_layers.get(&id).is_some_and(|layers| {
                 layers.linked_transform || layers.transition_opacity || layers.linked_effect
             })
     }
@@ -191,21 +192,22 @@ impl Tree {
             && !pf.contains(PaintFlags::REPAINT_DIRTY);
         pf.insert(PaintFlags::REPAINT_DIRTY);
         if starts_repaint {
-            self.repaint_boundaries_dirtied = self.repaint_boundaries_dirtied.saturating_add(1);
+            self.scene.repaint_boundaries_dirtied =
+                self.scene.repaint_boundaries_dirtied.saturating_add(1);
         }
     }
 
     pub fn take_repaint_boundaries_dirtied(&mut self) -> u32 {
-        std::mem::take(&mut self.repaint_boundaries_dirtied)
+        self.scene.take_repaint_boundaries_dirtied()
     }
 
     pub(in crate::tree) fn dirty_every_picture(&mut self) {
-        let Some(root) = self.root else {
+        let Some(root) = self.store.root else {
             return;
         };
         let _ = self.sweep_subtree_layers(root);
-        for index in 0..self.nodes.topo.len() {
-            let slot = self.nodes.topo[index];
+        for index in 0..self.store.nodes.topo.len() {
+            let slot = self.store.nodes.topo[index];
             if !slot.is_live() {
                 continue;
             }
@@ -220,7 +222,7 @@ impl Tree {
     }
 
     pub fn clear_paint(&mut self) {
-        self.needs_paint = false;
+        self.scene.needs_paint = false;
     }
 
     /// Marks `id` and the nearest relayout boundary. The boundary includes `id`
@@ -240,10 +242,10 @@ impl Tree {
 
     pub(super) fn note_parent_placement(&mut self, parent: Option<NodeId>) {
         if let Some(idx) = parent
-            .and_then(|parent| self.nodes.opt_idx(parent))
-            .filter(|idx| self.nodes.topo[idx.slot()].is_layout_active())
+            .and_then(|parent| self.store.nodes.opt_idx(parent))
+            .filter(|idx| self.store.nodes.topo[idx.slot()].is_layout_active())
         {
-            self.layout_arena.set_child_placement_pending(idx, true);
+            self.layout.arena.set_child_placement_pending(idx, true);
         }
     }
 
@@ -255,7 +257,7 @@ impl Tree {
             };
             let parent = node.parent();
             let boundary = node.layout_flags().contains(LayoutFlags::RELAYOUT_BOUNDARY);
-            let is_root = parent.is_none() && self.root == Some(id);
+            let is_root = parent.is_none() && self.store.root == Some(id);
             if boundary || parent.is_none() {
                 if let Ok(mut node) = self.node_mut(id) {
                     node.layout_flags_mut().insert(LayoutFlags::BOUNDARY_DIRTY);

@@ -92,7 +92,7 @@ pub(crate) fn evaluate(data: &Recording) -> Vec<Finding> {
             let count = wakes.len() as f64;
             let (total_views, measured) = wakes
                 .iter()
-                .filter_map(|frame| frame.repainted_view_count)
+                .filter_map(|frame| frame.scene.repainted_view_count)
                 .fold((0., 0.), |(total, measured), views| {
                     (total + f64::from(views), measured + 1.)
                 });
@@ -101,7 +101,7 @@ pub(crate) fn evaluate(data: &Recording) -> Vec<Finding> {
             } else {
                 "— views/frame".to_owned()
             };
-            let timer_ms = wakes.iter().map(|frame| frame.timer_ms).sum::<f64>() / count;
+            let timer_ms = wakes.iter().map(|frame| frame.script.timer_ms).sum::<f64>() / count;
             add(
                 "frame.idle_repaint_churn",
                 if wake_hz >= 20. { "warning" } else { "info" },
@@ -115,12 +115,12 @@ pub(crate) fn evaluate(data: &Recording) -> Vec<Finding> {
         }
     }
     let blocked = recent()
-        .take_while(|frame| frame.compositor_block.is_some())
+        .take_while(|frame| frame.timing.compositor_block.is_some())
         .count();
     if blocked >= 5
         && let Some(block) = recent()
             .next()
-            .and_then(|frame| frame.compositor_block.as_ref())
+            .and_then(|frame| frame.timing.compositor_block.as_ref())
     {
         add(
             "frame.compositor_block",
@@ -290,9 +290,9 @@ fn repaint_window(data: &Recording) -> (Vec<&FrameRecord>, f64) {
 }
 
 fn idle_repaint(frame: &FrameRecord) -> bool {
-    frame.trigger == "wake"
-        && frame.input_events == 0
-        && !frame.compositor_only
+    frame.timing.trigger == "wake"
+        && frame.timing.input_events == 0
+        && !frame.timing.compositor_only
         && !frames::failed_or_skipped(frame)
 }
 
@@ -308,7 +308,7 @@ pub(crate) fn evidence(data: &Recording, finding: &str) -> Vec<crate::types::Row
                 .rev()
                 .take(60)
                 .filter(|frame| {
-                    finding != "frame.compositor_block" || frame.compositor_block.is_some()
+                    finding != "frame.compositor_block" || frame.timing.compositor_block.is_some()
                 })
                 .collect();
             if finding == "frame.jank_burst" {
@@ -342,9 +342,10 @@ pub(crate) fn evidence(data: &Recording, finding: &str) -> Vec<crate::types::Row
                     name: format!("Frame #{} · wake", frame.id),
                     detail: format!(
                         "{} · {:.2} ms timer · {} repainted views",
-                        frame.layout_cause,
-                        frame.timer_ms,
+                        frame.layout.layout_cause,
+                        frame.script.timer_ms,
                         frame
+                            .scene
                             .repainted_view_count
                             .map_or_else(|| "—".to_owned(), |count| count.to_string())
                     ),
@@ -443,9 +444,12 @@ mod tests {
                 .map(|id| FrameRecord {
                     id,
                     at_ms: id as f64 * 16.,
-                    presented: true,
-                    raster_ms: 23.,
-                    budget_ms: 16.,
+                    timing: devtools_protocol::FrameTimingRecord {
+                        presented: true,
+                        raster_ms: 23.,
+                        budget_ms: 16.,
+                        ..Default::default()
+                    },
                     ..FrameRecord::default()
                 })
                 .collect(),
@@ -481,18 +485,24 @@ mod tests {
                 vec![
                     FrameRecord {
                         id: 1,
-                        presented: true,
-                        budget_ms: 16.,
-                        ui_ms: 12.,
-                        raster_ms: 12.,
-                        e2e_ms: 35.,
+                        timing: devtools_protocol::FrameTimingRecord {
+                            presented: true,
+                            budget_ms: 16.,
+                            ui_ms: 12.,
+                            raster_ms: 12.,
+                            e2e_ms: 35.,
+                            ..Default::default()
+                        },
                         ..FrameRecord::default()
                     },
                     FrameRecord {
                         id: 2,
                         at_ms: span,
-                        presented: true,
-                        budget_ms: 16.,
+                        timing: devtools_protocol::FrameTimingRecord {
+                            presented: true,
+                            budget_ms: 16.,
+                            ..Default::default()
+                        },
                         gpu: devtools_protocol::GpuTiming {
                             frame_span_us: Some(25_000.),
                             ..Default::default()
@@ -527,13 +537,25 @@ mod tests {
                     .map(|id| FrameRecord {
                         id,
                         at_ms: id as f64 * interval,
-                        presented: true,
-                        budget_ms: 16.,
-                        trigger: "wake".to_owned(),
-                        layout_cause: "timer".to_owned(),
-                        timer_ms: 0.5,
-                        repainted_view_count: (id % 2 == 0).then_some(3),
-                        raster_ms: 4.,
+                        timing: devtools_protocol::FrameTimingRecord {
+                            presented: true,
+                            budget_ms: 16.,
+                            trigger: "wake".to_owned(),
+                            raster_ms: 4.,
+                            ..Default::default()
+                        },
+                        script: devtools_protocol::ScriptBreakdownRecord {
+                            timer_ms: 0.5,
+                            ..Default::default()
+                        },
+                        layout: devtools_protocol::LayoutMetricsRecord {
+                            layout_cause: "timer".to_owned(),
+                            ..Default::default()
+                        },
+                        scene: devtools_protocol::SceneStatsRecord {
+                            repainted_view_count: (id % 2 == 0).then_some(3),
+                            ..Default::default()
+                        },
                         ..FrameRecord::default()
                     })
                     .collect(),
@@ -562,7 +584,7 @@ mod tests {
                 .iter()
                 .cloned()
                 .map(|mut frame| {
-                    frame.input_events = 1;
+                    frame.timing.input_events = 1;
                     frame
                 })
                 .collect();

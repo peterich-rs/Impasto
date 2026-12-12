@@ -35,6 +35,7 @@ pub use self::style::{InsetMode, StateStyle, StyleDebug};
 mod text;
 #[doc(hidden)]
 pub mod topology;
+mod viewport;
 
 pub use crate::geometry::{NodeId, Rect};
 pub use crate::style::PointerEvents;
@@ -78,304 +79,57 @@ pub use repaint::{
 pub use scroll::ScrollSample;
 pub use text::{InlineAnchor, TextLink};
 
-use crate::motion::{AnimProp, Simulation};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MotionOrigin {
     Imperative,
     Transition,
 }
 
-struct ActiveMotion {
-    id: crate::scene::CompositorTrackId,
-    started_ms: f64,
-    node: NodeId,
-    prop: AnimProp,
-    simulation: Box<dyn Simulation>,
-    /// This spring is the snap that follows coast. Its end must not snap again.
-    snap: bool,
-    origin: MotionOrigin,
-    color_endpoints: Option<([f32; 4], [f32; 4])>,
-}
-
-/// Active motions plus a stale bit set on every mutating operation until the
-/// next compositor track rebuild.
-#[derive(Default)]
-struct MotionList {
-    items: Vec<ActiveMotion>,
-    tracks_stale: bool,
-}
-
-impl MotionList {
-    fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    fn tracks_stale(&self) -> bool {
-        self.tracks_stale
-    }
-
-    fn mark_tracks_fresh(&mut self) {
-        self.tracks_stale = false;
-    }
-
-    fn iter(&self) -> std::slice::Iter<'_, ActiveMotion> {
-        self.items.iter()
-    }
-
-    fn iter_mut(&mut self) -> std::slice::IterMut<'_, ActiveMotion> {
-        if !self.items.is_empty() {
-            self.tracks_stale = true;
-        }
-        self.items.iter_mut()
-    }
-
-    fn get_mut(&mut self, index: usize) -> Option<&mut ActiveMotion> {
-        let item = self.items.get_mut(index)?;
-        self.tracks_stale = true;
-        Some(item)
-    }
-
-    fn push(&mut self, motion: ActiveMotion) {
-        self.tracks_stale = true;
-        self.items.push(motion);
-    }
-
-    fn remove(&mut self, index: usize) -> ActiveMotion {
-        self.tracks_stale = true;
-        self.items.remove(index)
-    }
-
-    fn retain(&mut self, mut keep: impl FnMut(&ActiveMotion) -> bool) {
-        let before = self.items.len();
-        self.items.retain(&mut keep);
-        if self.items.len() != before {
-            self.tracks_stale = true;
-        }
-    }
-
-    #[cfg(test)]
-    fn clear(&mut self) {
-        if !self.items.is_empty() {
-            self.items.clear();
-            self.tracks_stale = true;
-        }
-    }
-
-    fn take_all(&mut self) -> Vec<ActiveMotion> {
-        if !self.items.is_empty() {
-            self.tracks_stale = true;
-        }
-        std::mem::take(&mut self.items)
-    }
-}
-
-impl<'a> IntoIterator for &'a MotionList {
-    type Item = &'a ActiveMotion;
-    type IntoIter = std::slice::Iter<'a, ActiveMotion>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.items.iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a mut MotionList {
-    type Item = &'a mut ActiveMotion;
-    type IntoIter = std::slice::IterMut<'a, ActiveMotion>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter_mut()
-    }
-}
-
-impl std::ops::Index<usize> for MotionList {
-    type Output = ActiveMotion;
-
-    fn index(&self, index: usize) -> &Self::Output {
-        &self.items[index]
-    }
-}
-
-use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-
-use layout_arena::LayoutArena;
-use node::NodeArena;
-
 #[cfg(test)]
 use crate::geometry::MAX_GENERATION;
 
-use crate::text::Shaper;
+/// Initial configuration for [`Tree::with_config`].
+///
+/// Defaults live here at the external construction boundary so internal engine
+/// subsystems receive explicit parameters without hidden fallbacks.
+pub struct TreeConfig {
+    pub text_scale: f32,
+    pub pixel_scale: f32,
+    pub class_env: ::style::tailwind::ClassEnvironment,
+    pub tailwind: ::style::tailwind::Tailwind,
+}
+
+impl Default for TreeConfig {
+    fn default() -> Self {
+        Self {
+            text_scale: 1.0,
+            pixel_scale: 1.0,
+            class_env: ::style::tailwind::ClassEnvironment::default(),
+            tailwind: ::style::tailwind::Tailwind::with_default_tokens(),
+        }
+    }
+}
 
 /// Render tree. `layout` writes positions. `pointer` updates click and drag.
 ///
 /// The shaper is erased here so one tree type serves the test shaper and the
-/// host's Parley shaper. The trait is not `Send`: the typography
+/// host's Skia shaper. The trait is not `Send`: the typography
 /// context stays on the UI thread, and so does the tree.
 pub struct Tree {
-    nodes: NodeArena,
-    inline_objects: HashMap<NodeId, (crate::text::InlineAlign, Option<Arc<str>>)>,
+    store: store::NodeStore,
     #[doc(hidden)]
     pub drivers: list::DriverSet,
-    free_slots: Vec<NodeId>,
-    layout_arena: LayoutArena,
-    shaper: Box<dyn Shaper>,
-    /// [`Shaper::begin_frame`] stays open until [`Tree::record_layers`] closes it.
-    pub(super) measure_open: bool,
-    root: Option<NodeId>,
-    /// Subtrees [`Tree::remove`] detached. [`Tree::discard_detached`] retires
-    /// the ones that are still parentless.
-    pending_discard: Vec<NodeId>,
-    /// Press, drag, and hover routes. Structure edits do not clear this.
-    arena: gesture::PointerTable,
-    hit_slop: HashMap<NodeId, [f32; 4]>,
-    focused: Option<NodeId>,
-    blur_on_outside_tap: bool,
-    /// Innermost focus scope. Empty means the whole tree.
-    scopes: Vec<NodeId>,
-    /// Scroll friction and property springs, sampled by [`Tree::tick_motions`].
-    motions: MotionList,
-    next_motion_id: u64,
-    next_scroll_rule: u32,
-    back_progress: f32,
-    scroll_bindings:
-        HashMap<NodeId, std::collections::BTreeMap<u32, scroll_rules::NodeScrollBinding>>,
-    scroll_geometry_epoch: u64,
-    scroll_threshold_epoch: Option<(u64, u64)>,
-    scroll_thresholds: std::collections::BTreeMap<u32, scroll_rules::ThresholdState>,
-    motion_layers: HashMap<NodeId, compositor_motion::MotionLayers>,
-    list_child_order: rustc_hash::FxHashMap<NodeId, Vec<NodeId>>,
-    list_compositor_windows: HashMap<NodeId, Option<compositor_motion::ListCompositorWindow>>,
-    /// Motions that finished since the last [`Tree::take_motion_ends`].
-    motion_ends: Vec<(crate::scene::CompositorTrackId, NodeId, AnimProp)>,
-    /// Last timestamp passed to [`Tree::tick_motions`]. New motions start here.
-    clock_ms: f64,
-    /// Set while a sample writes a property, so that write does not rebase itself.
-    applying_motion: bool,
-    /// Child picture of a scroll. Keyed by the scroll node.
-    zero_alpha_images: HashSet<NodeId>,
-    pictures: HashMap<NodeId, Arc<crate::scene::Picture>>,
-    /// Runs keyed by the owner that closed them, in paint order.
-    runs: HashMap<NodeId, Vec<Arc<crate::scene::Picture>>>,
-    /// Capture in progress. Empty outside `record_layers`.
-    run: record::RunState,
-    /// Owners whose runs were sealed by the current `record_layers`.
-    finished_owners: Vec<NodeId>,
-    /// Layer and picture ownership summaries, invalidated along changed paths.
-    subtree_layers: HashMap<NodeId, record::SubtreeLayers>,
-    /// Parent layer while `record` is linking the layer tree.
-    layer_stack: Vec<crate::scene::LayerId>,
-    /// Last sibling linked under each layer, indexed by [`crate::scene::LayerId`].
-    layer_tail: Vec<Option<crate::scene::LayerId>>,
-    /// Last layer linked with no parent. Its `next` is the following top-level layer.
-    layer_top: Option<crate::scene::LayerId>,
-    /// Commands written into pictures by the latest `record`.
-    picture_writes: usize,
-    layer_record_visits: u32,
-    /// Bumps when a picture is rebuilt or a layer property changes.
-    layer_epoch: u64,
+    layout: layout::LayoutEngine,
+    /// Press, drag, hover, focus, and cursor state. Structure edits do not clear routes.
+    interaction: gesture::InteractionState,
+    motion: scroll::MotionScrollEngine,
+    scene: record::SceneState,
     constraints: constraints::Constraints,
-    structure_epoch: u64,
-    canvas_geometry_epoch: u64,
-    layout_geometry_epoch: u64,
-    layers: crate::scene::LayerTree,
-    retained_layers: record::RetainedLayers,
-    /// Shader effects are sparse. Regular nodes do not carry a shader slot.
-    shader_effects: HashMap<NodeId, crate::scene::ShaderEffect>,
-    /// Last semantics nodes. A clean node reuses its strings.
-    semantics_cache:
-        rustc_hash::FxHashMap<crate::semantics::SemanticsId, semantics::CachedSemantics>,
-    semantics_generation: u64,
-    semantics_mode_seen: crate::semantics::SemanticsMode,
-    semantics_autofill_seen: bool,
-    semantics_dirty: Vec<NodeId>,
-    semantics_dirty_subtrees: Vec<NodeId>,
-    semantics_order: Vec<crate::semantics::SemanticsId>,
-    platform_views: HashSet<NodeId>,
-    /// Image sources still on the tree. Maintained on insert and removal.
-    image_counts: HashMap<Arc<str>, u32>,
-    image_generation: u64,
-    /// Offset notices produced by [`Tree::tick_motions`], drained by the session.
-    scroll_notices: Vec<Gesture>,
-    scroll_paint_updates: u32,
-    /// Style or structure must run Taffy again.
-    needs_layout: bool,
-    /// Paint changed. Layout boxes stay valid.
-    needs_paint: bool,
-    /// How many times `layout` entered Taffy. Paint-only updates leave this unchanged.
-    layout_passes: u64,
-    /// Text nodes whose paint key must be retained before the next record.
-    pending_text: Vec<NodeId>,
-    changed_text: Vec<NodeId>,
-    sync_visited: u32,
-    sync_synced: u32,
-    sync_ms: f64,
-    taffy_ms: f64,
-    /// Sum of `layout` bodies since the last [`Tree::take_layout_trace`].
-    layout_work_ms: f64,
-    /// `layout` calls that entered Taffy since the last trace.
-    layout_entries: u32,
-    root_layouts: u32,
-    root_layout_trigger: Option<RootLayoutTrigger>,
-    local_layouts: u32,
-    same_text_layouts: u32,
-    /// First reason `needs_layout` became true since the last trace.
-    layout_cause: LayoutCause,
-    pending_layout_cause: LayoutCause,
-    text_reused: Cell<u32>,
-    text_shaped: Cell<u32>,
-    trace_text_probes: bool,
-    text_probes: TextProbeTrace,
-    /// Scroll nodes whose offset changed since the last full semantics walk.
-    scroll_semantics: Vec<NodeId>,
-    /// Hint or structure changed. The next patch walks the whole tree.
-    semantics_full: bool,
-    semantics_enabled: bool,
-    autofill_enabled: bool,
-    autofill_nodes: HashSet<NodeId>,
-    /// Reused by [`Tree::sweep_subtree_layers`].
-    sweep_stack: Vec<record::SweepFrame>,
-    sweep_children: Vec<NodeId>,
-    /// Multiplier applied when measuring and recording text. `1.0` leaves sizes alone.
-    text_scale: f32,
-    pixel_scale: f32,
-    laid_out: bool,
-    /// Content origin in scene points. Insets shift the root; `(0, 0)` is the surface origin.
-    origin: (f32, f32),
-    viewport: Option<(f32, f32)>,
-    /// Full window size in scene points. Zero until the session applies metrics.
-    window: (f32, f32),
-    /// Always-on safe area. Keyboard insets stay out of this rect.
-    safe: (f32, f32, f32, f32),
-    /// Scroll nodes whose pull threshold committed since the last take.
-    refresh_pending: Vec<NodeId>,
+    semantics: semantics::SemanticsEngine,
+    viewport: viewport::ViewportState,
     /// Developer diagnostics. Off by default; see `tree/debug.rs`.
     debug: debug::DebugState,
-    containers: HashMap<NodeId, Option<f32>>,
-    focus_groups: HashMap<NodeId, gesture::FocusGroup>,
-    groups: HashMap<NodeId, Arc<str>>,
-    cursors: HashMap<NodeId, crate::style::Cursor>,
-    cursor_pointer: Option<(f32, f32)>,
-    cursor_hit: crate::input::HitPath,
-    cursor_sent: crate::style::Cursor,
-    style_nodes: style::StyleNodes,
-    style_queue: Vec<NodeId>,
-    positional_parents: Vec<NodeId>,
-    style_applying: bool,
-    class_env: ::style::tailwind::ClassEnvironment,
-    style_theme_rev: u64,
-    style_keyboard_height: f32,
-    resolved_styles: ::style::ResolvedStyleCache,
-    tailwind: ::style::tailwind::Tailwind,
-    size_dependent_styles: HashSet<NodeId>,
-    style_gestures: Vec<Gesture>,
-    style_resolves: u32,
-    repaint_boundaries_dirtied: u32,
+    style: style::StyleEngine,
 }
 
 #[cfg(test)]
@@ -436,7 +190,7 @@ mod slot_tests {
         assert!(node.has_layout());
         assert!(node.text().and_then(|text| text.metrics.as_ref()).is_some());
         assert!(tree.detach(parent, child)?.is_empty());
-        assert!(tree.pending_discard.is_empty());
+        assert!(tree.store.pending_discard.is_empty());
         assert!(tree.node(child)?.has_layout());
         let retired = tree.discard(child)?;
         assert!(retired.ids.contains(&child));
@@ -449,7 +203,7 @@ mod slot_tests {
         let mut tree = Tree::new(MonoShaper::default());
         let text = tree.text("Hi", 16.0, [0, 0, 0, 255])?;
         let index = text.index;
-        tree.nodes.topo[index as usize].generation = MAX_GENERATION;
+        tree.store.nodes.topo[index as usize].generation = MAX_GENERATION;
         tree.retire(index);
         let next = tree.text("Yo", 16.0, [0, 0, 0, 255])?;
         assert_ne!(next.index, index);
@@ -553,9 +307,10 @@ mod canvas_tests {
         assert!(!tree.needs_layout());
         assert_eq!(tree.layout_passes(), passes);
         tree.record()?;
-        assert!(tree.pictures.contains_key(&row));
+        assert!(tree.scene.pictures.contains_key(&row));
         assert_eq!(
-            tree.subtree_layers
+            tree.scene
+                .subtree_layers
                 .get(&parent)
                 .map(|summary| summary.picture_owners),
             Some(true)
@@ -617,7 +372,7 @@ mod canvas_tests {
         assert!(tree.node(row)?.canvas().is_none());
         assert!(tree.is_picture_owner(row));
         tree.record()?;
-        assert!(tree.pictures.contains_key(&row));
+        assert!(tree.scene.pictures.contains_key(&row));
 
         tree.set_picture_owner(row, false)?;
         assert!(!tree.is_picture_owner(row));
@@ -641,7 +396,7 @@ mod canvas_tests {
         tree.set_canvas(canvas, Some(crate::scene::CanvasList::empty()))?;
         tree.record()?;
 
-        let layers = &tree.layers;
+        let layers = &tree.scene.layers;
         let root = &layers.layers[layers.root.0 as usize];
         let crate::scene::LayerKind::Picture { picture } = root.kind else {
             panic!("parent background should be the first picture");
@@ -1035,11 +790,11 @@ mod canvas_tests {
         tree.layout()?;
 
         let (dense_bytes, cold_map_bytes, content_heap, topo_sz, geom_sz, content_sz) =
-            tree.nodes.memory_stats();
+            tree.store.nodes.memory_stats();
         let (taffy_live, live_caches, taffy_node_sz, cache_sz, taffy_vec_bytes, taffy_extra_bytes) =
-            tree.layout_arena.memory_stats();
+            tree.layout.arena.memory_stats();
         let taffy_cache_total = live_caches * cache_sz;
-        let (style_occupied, style_node_sz, style_bytes) = tree.style_nodes.memory_stats();
+        let (style_occupied, style_node_sz, style_bytes) = tree.style.nodes.memory_stats();
 
         let total_bytes = dense_bytes
             + cold_map_bytes

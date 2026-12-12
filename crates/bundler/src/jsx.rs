@@ -35,10 +35,10 @@ use oxc::{
     allocator::{Allocator, CloneIn, TakeIn},
     ast::{
         ast::{
-            Expression, ImportDeclarationSpecifier, JSXAttributeItem, JSXAttributeName,
-            JSXAttributeValue, JSXChild, JSXElement, JSXElementName, JSXExpression, JSXFragment,
-            JSXMemberExpression, JSXMemberExpressionObject, ModuleExportName, ObjectPropertyKind,
-            Program, Statement,
+            Expression, ImportDeclarationSpecifier, JSXAttribute, JSXAttributeItem,
+            JSXAttributeName, JSXAttributeValue, JSXChild, JSXElement, JSXElementName,
+            JSXExpression, JSXFragment, JSXMemberExpression, JSXMemberExpressionObject,
+            ModuleExportName, ObjectPropertyKind, Program, Statement,
         },
         builder::AstBuilder,
     },
@@ -760,238 +760,16 @@ impl<'a> Compiler<'a, '_> {
             .attributes
             .iter()
             .any(|attr| matches!(attr, JSXAttributeItem::SpreadAttribute(_)));
-        let mut arguments = quote(core);
-        let mut fused = 0;
-        if !has_spread {
-            // Keep the prefix in order. The first nonliteral can execute JS
-            // and observe property writes, so all later props stay in place.
-            for attr in opening.attributes.iter().take(HOST_PROP_BATCH) {
-                let JSXAttributeItem::Attribute(attr) = attr else {
-                    break;
-                };
-                let JSXAttributeName::Identifier(name) = &attr.name else {
-                    break;
-                };
-                if matches!(name.name.as_str(), "children" | "ref") || is_event(&name.name) {
-                    break;
-                }
-                let value = match &attr.value {
-                    None => "true".to_owned(),
-                    Some(JSXAttributeValue::StringLiteral(value)) => quote(&value.value),
-                    Some(JSXAttributeValue::ExpressionContainer(container)) => {
-                        let Some(expression) = container.expression.as_expression() else {
-                            break;
-                        };
-                        let expression = expression.get_inner_expression();
-                        match expression {
-                            Expression::StringLiteral(_)
-                            | Expression::BooleanLiteral(_)
-                            | Expression::NumericLiteral(_)
-                            | Expression::NullLiteral(_) => {
-                                g.hole(expression.clone_in(self.allocator))
-                            }
-                            _ => break,
-                        }
-                    }
-                    _ => break,
-                };
-                arguments.push_str(", ");
-                arguments.push_str(&quote(&name.name));
-                arguments.push_str(", ");
-                arguments.push_str(&value);
-                fused += 1;
-            }
-        }
+        let (arguments, fused) = if has_spread {
+            (quote(core), 0)
+        } else {
+            self.fuse_host_prefix(&opening.attributes, core, g)
+        };
         body.push_str(&format!("const {v} = {element}({arguments});"));
         if has_spread {
-            enum HostPart {
-                Explicit(Vec<String>),
-                StaticSpread(String),
-                DynamicSpread(String),
-            }
-            let mut parts: Vec<HostPart> = Vec::new();
-            let mut explicit: Vec<String> = Vec::new();
-            let mut any_dynamic_spread = false;
-            let flush = |parts: &mut Vec<HostPart>, explicit: &mut Vec<String>| {
-                if !explicit.is_empty() {
-                    parts.push(HostPart::Explicit(std::mem::take(explicit)));
-                }
-            };
-            for attr in opening.attributes {
-                match attr {
-                    JSXAttributeItem::Attribute(a) => {
-                        let a = a.unbox();
-                        let Some(name) = self.attr_name(&a.name) else {
-                            continue;
-                        };
-                        if name == "children" && has_children {
-                            continue;
-                        }
-                        let k = key(&name);
-                        match a.value {
-                            None => explicit.push(format!("{k}: true")),
-                            Some(JSXAttributeValue::StringLiteral(s)) => {
-                                explicit.push(format!("{k}: {}", quote(&s.value)));
-                            }
-                            Some(JSXAttributeValue::ExpressionContainer(c)) => {
-                                if let Some(mut e) = self.expression(c.unbox().expression) {
-                                    if name == "ref" {
-                                        let param = self.var();
-                                        match self.ref_target(e, &param, g) {
-                                            Ok(statement) => {
-                                                explicit.push(format!(
-                                                    "ref({param}) {{ {statement} }}"
-                                                ));
-                                                continue;
-                                            }
-                                            Err(other) => e = other,
-                                        }
-                                    }
-                                    let dynamic = name == "children"
-                                        || if is_event(&name) {
-                                            !is_function(&e)
-                                                && !matches!(
-                                                    e.without_parentheses(),
-                                                    Expression::Identifier(_)
-                                                )
-                                        } else {
-                                            is_dynamic(&e)
-                                        };
-                                    let hole = g.hole(e);
-                                    explicit.push(if dynamic {
-                                        format!("get {k}() {{ return {hole}; }}")
-                                    } else {
-                                        format!("{k}: {hole}")
-                                    });
-                                }
-                            }
-                            Some(JSXAttributeValue::Element(child)) => {
-                                let value = self.element(child.unbox(), g);
-                                if name == "children" {
-                                    explicit.push(format!("get children() {{ return {value}; }}"));
-                                } else {
-                                    explicit.push(format!("{k}: {value}"));
-                                }
-                            }
-                            Some(JSXAttributeValue::Fragment(f)) => {
-                                let value = self.fragment(f.unbox(), g);
-                                if name == "children" {
-                                    explicit.push(format!("get children() {{ return {value}; }}"));
-                                } else {
-                                    explicit.push(format!("{k}: {value}"));
-                                }
-                            }
-                        }
-                    }
-                    JSXAttributeItem::SpreadAttribute(s) => {
-                        flush(&mut parts, &mut explicit);
-                        let mut e = s.unbox().argument;
-                        self.visit_expression(&mut e);
-                        let static_object = matches!(
-                            e.get_inner_expression(),
-                            Expression::ObjectExpression(object)
-                                if object.properties.iter().all(|property| matches!(property, ObjectPropertyKind::ObjectProperty(_)))
-                        ) && !is_dynamic(&e);
-                        let hole = g.hole(e);
-                        if static_object {
-                            parts.push(HostPart::StaticSpread(hole));
-                        } else {
-                            any_dynamic_spread = true;
-                            parts.push(HostPart::DynamicSpread(hole));
-                        }
-                    }
-                }
-            }
-            flush(&mut parts, &mut explicit);
-            let spread = self.use_helper("spread");
-            if parts.len() <= 1 {
-                match parts.into_iter().next() {
-                    Some(HostPart::DynamicSpread(only)) => {
-                        body.push_str(&format!("{spread}({v}, () => ({only}), {has_children});"));
-                    }
-                    Some(HostPart::StaticSpread(only)) => {
-                        body.push_str(&format!("{spread}({v}, {only}, {has_children});"));
-                    }
-                    Some(HostPart::Explicit(entries)) => {
-                        let obj = format!("{{ {} }}", entries.join(", "));
-                        body.push_str(&format!("{spread}({v}, {obj}, {has_children});"));
-                    }
-                    None => {}
-                }
-            } else {
-                let mut refs = Vec::with_capacity(parts.len());
-                for part in parts {
-                    match part {
-                        HostPart::Explicit(entries) => {
-                            let obj = self.var();
-                            body.push_str(&format!("const {obj} = {{ {} }};", entries.join(", ")));
-                            refs.push(obj);
-                        }
-                        HostPart::StaticSpread(expr) => {
-                            let obj = self.var();
-                            body.push_str(&format!("const {obj} = ({expr});"));
-                            refs.push(obj);
-                        }
-                        HostPart::DynamicSpread(expr) => refs.push(expr),
-                    }
-                }
-                let list = format!("[{}]", refs.join(", "));
-                if any_dynamic_spread {
-                    body.push_str(&format!(
-                        "{spread}({v}, () => {list}, {has_children}, true);"
-                    ));
-                } else {
-                    body.push_str(&format!("{spread}({v}, {list}, {has_children}, true);"));
-                }
-            }
+            self.emit_spread_host_attrs(&v, opening.attributes, has_children, g, body);
         } else {
-            let mut bindings = Vec::new();
-            for attr in opening.attributes.into_iter().skip(fused) {
-                match attr {
-                    JSXAttributeItem::Attribute(a) => {
-                        let a = a.unbox();
-                        let Some(name) = self.attr_name(&a.name) else {
-                            continue;
-                        };
-                        if name == "children" && has_children {
-                            continue;
-                        }
-                        let statement = match a.value {
-                            None => self.prop(&v, &name, "true"),
-                            Some(JSXAttributeValue::StringLiteral(s)) => {
-                                self.prop(&v, &name, &quote(&s.value))
-                            }
-                            Some(JSXAttributeValue::ExpressionContainer(c)) => {
-                                let Some(e) = self.expression(c.unbox().expression) else {
-                                    continue;
-                                };
-                                match self.host_attr(&v, &name, e, g) {
-                                    HostAttr::Binding(getter) => {
-                                        bindings.push(format!("{}, {getter}", quote(&name)));
-                                        if bindings.len() == HOST_PROP_BATCH {
-                                            self.flush_host_bindings(&v, &mut bindings, body);
-                                        }
-                                        continue;
-                                    }
-                                    HostAttr::Statement(statement) => statement,
-                                }
-                            }
-                            Some(JSXAttributeValue::Element(child)) => {
-                                let value = self.element(child.unbox(), g);
-                                self.prop(&v, &name, &value)
-                            }
-                            Some(JSXAttributeValue::Fragment(f)) => {
-                                let value = self.fragment(f.unbox(), g);
-                                self.prop(&v, &name, &value)
-                            }
-                        };
-                        self.flush_host_bindings(&v, &mut bindings, body);
-                        body.push_str(&statement);
-                    }
-                    JSXAttributeItem::SpreadAttribute(_) => unreachable!(),
-                }
-            }
-            self.flush_host_bindings(&v, &mut bindings, body);
+            self.emit_direct_host_attrs(&v, opening.attributes, fused, has_children, g, body);
         }
         let shows_text = core == "text";
         if !shows_text {
@@ -999,6 +777,264 @@ impl<'a> Compiler<'a, '_> {
         }
         self.host_children(&v, el.children, shows_text, g, body);
         v
+    }
+
+    fn fuse_host_prefix(
+        &self,
+        attributes: &[JSXAttributeItem<'a>],
+        core: &str,
+        g: &mut Gen<'a>,
+    ) -> (String, usize) {
+        let mut arguments = quote(core);
+        let mut fused = 0;
+        // Keep the prefix in order. The first nonliteral can execute JS
+        // and observe property writes, so all later props stay in place.
+        for attr in attributes.iter().take(HOST_PROP_BATCH) {
+            let JSXAttributeItem::Attribute(attr) = attr else {
+                break;
+            };
+            let JSXAttributeName::Identifier(name) = &attr.name else {
+                break;
+            };
+            if matches!(name.name.as_str(), "children" | "ref") || is_event(&name.name) {
+                break;
+            }
+            let value = match &attr.value {
+                None => "true".to_owned(),
+                Some(JSXAttributeValue::StringLiteral(value)) => quote(&value.value),
+                Some(JSXAttributeValue::ExpressionContainer(container)) => {
+                    let Some(expression) = container.expression.as_expression() else {
+                        break;
+                    };
+                    let expression = expression.get_inner_expression();
+                    match expression {
+                        Expression::StringLiteral(_)
+                        | Expression::BooleanLiteral(_)
+                        | Expression::NumericLiteral(_)
+                        | Expression::NullLiteral(_) => g.hole(expression.clone_in(self.allocator)),
+                        _ => break,
+                    }
+                }
+                _ => break,
+            };
+            arguments.push_str(", ");
+            arguments.push_str(&quote(&name.name));
+            arguments.push_str(", ");
+            arguments.push_str(&value);
+            fused += 1;
+        }
+        (arguments, fused)
+    }
+
+    fn lower_spread_explicit_attr(
+        &mut self,
+        attr: JSXAttribute<'a>,
+        has_children: bool,
+        g: &mut Gen<'a>,
+        explicit: &mut Vec<String>,
+    ) {
+        let Some(name) = self.attr_name(&attr.name) else {
+            return;
+        };
+        if name == "children" && has_children {
+            return;
+        }
+        let k = key(&name);
+        match attr.value {
+            None => explicit.push(format!("{k}: true")),
+            Some(JSXAttributeValue::StringLiteral(s)) => {
+                explicit.push(format!("{k}: {}", quote(&s.value)));
+            }
+            Some(JSXAttributeValue::ExpressionContainer(c)) => {
+                let Some(mut e) = self.expression(c.unbox().expression) else {
+                    return;
+                };
+                if name == "ref" {
+                    let param = self.var();
+                    match self.ref_target(e, &param, g) {
+                        Ok(statement) => {
+                            explicit.push(format!("ref({param}) {{ {statement} }}"));
+                            return;
+                        }
+                        Err(other) => e = other,
+                    }
+                }
+                let dynamic = name == "children"
+                    || if is_event(&name) {
+                        !is_function(&e)
+                            && !matches!(e.without_parentheses(), Expression::Identifier(_))
+                    } else {
+                        is_dynamic(&e)
+                    };
+                let hole = g.hole(e);
+                explicit.push(if dynamic {
+                    format!("get {k}() {{ return {hole}; }}")
+                } else {
+                    format!("{k}: {hole}")
+                });
+            }
+            Some(JSXAttributeValue::Element(child)) => {
+                let value = self.element(child.unbox(), g);
+                explicit.push(if name == "children" {
+                    format!("get children() {{ return {value}; }}")
+                } else {
+                    format!("{k}: {value}")
+                });
+            }
+            Some(JSXAttributeValue::Fragment(f)) => {
+                let value = self.fragment(f.unbox(), g);
+                explicit.push(if name == "children" {
+                    format!("get children() {{ return {value}; }}")
+                } else {
+                    format!("{k}: {value}")
+                });
+            }
+        }
+    }
+
+    fn emit_spread_host_attrs(
+        &mut self,
+        var: &str,
+        attributes: impl IntoIterator<Item = JSXAttributeItem<'a>>,
+        has_children: bool,
+        g: &mut Gen<'a>,
+        body: &mut String,
+    ) {
+        enum HostPart {
+            Explicit(Vec<String>),
+            StaticSpread(String),
+            DynamicSpread(String),
+        }
+        let mut parts: Vec<HostPart> = Vec::new();
+        let mut explicit: Vec<String> = Vec::new();
+        let mut any_dynamic_spread = false;
+        let flush = |parts: &mut Vec<HostPart>, explicit: &mut Vec<String>| {
+            if !explicit.is_empty() {
+                parts.push(HostPart::Explicit(std::mem::take(explicit)));
+            }
+        };
+        for attr in attributes {
+            match attr {
+                JSXAttributeItem::Attribute(a) => {
+                    self.lower_spread_explicit_attr(a.unbox(), has_children, g, &mut explicit);
+                }
+                JSXAttributeItem::SpreadAttribute(s) => {
+                    flush(&mut parts, &mut explicit);
+                    let mut e = s.unbox().argument;
+                    self.visit_expression(&mut e);
+                    let static_object = matches!(
+                        e.get_inner_expression(),
+                        Expression::ObjectExpression(object)
+                            if object.properties.iter().all(|property| matches!(property, ObjectPropertyKind::ObjectProperty(_)))
+                    ) && !is_dynamic(&e);
+                    let hole = g.hole(e);
+                    if static_object {
+                        parts.push(HostPart::StaticSpread(hole));
+                    } else {
+                        any_dynamic_spread = true;
+                        parts.push(HostPart::DynamicSpread(hole));
+                    }
+                }
+            }
+        }
+        flush(&mut parts, &mut explicit);
+        let spread = self.use_helper("spread");
+        if parts.len() <= 1 {
+            match parts.into_iter().next() {
+                Some(HostPart::DynamicSpread(only)) => {
+                    body.push_str(&format!("{spread}({var}, () => ({only}), {has_children});"));
+                }
+                Some(HostPart::StaticSpread(only)) => {
+                    body.push_str(&format!("{spread}({var}, {only}, {has_children});"));
+                }
+                Some(HostPart::Explicit(entries)) => {
+                    let obj = format!("{{ {} }}", entries.join(", "));
+                    body.push_str(&format!("{spread}({var}, {obj}, {has_children});"));
+                }
+                None => {}
+            }
+            return;
+        }
+        let mut refs = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part {
+                HostPart::Explicit(entries) => {
+                    let obj = self.var();
+                    body.push_str(&format!("const {obj} = {{ {} }};", entries.join(", ")));
+                    refs.push(obj);
+                }
+                HostPart::StaticSpread(expr) => {
+                    let obj = self.var();
+                    body.push_str(&format!("const {obj} = ({expr});"));
+                    refs.push(obj);
+                }
+                HostPart::DynamicSpread(expr) => refs.push(expr),
+            }
+        }
+        let list = format!("[{}]", refs.join(", "));
+        if any_dynamic_spread {
+            body.push_str(&format!(
+                "{spread}({var}, () => {list}, {has_children}, true);"
+            ));
+        } else {
+            body.push_str(&format!("{spread}({var}, {list}, {has_children}, true);"));
+        }
+    }
+
+    fn emit_direct_host_attrs(
+        &mut self,
+        var: &str,
+        attributes: impl IntoIterator<Item = JSXAttributeItem<'a>>,
+        fused: usize,
+        has_children: bool,
+        g: &mut Gen<'a>,
+        body: &mut String,
+    ) {
+        let mut bindings = Vec::new();
+        for attr in attributes.into_iter().skip(fused) {
+            let JSXAttributeItem::Attribute(a) = attr else {
+                unreachable!();
+            };
+            let a = a.unbox();
+            let Some(name) = self.attr_name(&a.name) else {
+                continue;
+            };
+            if name == "children" && has_children {
+                continue;
+            }
+            let statement = match a.value {
+                None => self.prop(var, &name, "true"),
+                Some(JSXAttributeValue::StringLiteral(s)) => {
+                    self.prop(var, &name, &quote(&s.value))
+                }
+                Some(JSXAttributeValue::ExpressionContainer(c)) => {
+                    let Some(e) = self.expression(c.unbox().expression) else {
+                        continue;
+                    };
+                    match self.host_attr(var, &name, e, g) {
+                        HostAttr::Binding(getter) => {
+                            bindings.push(format!("{}, {getter}", quote(&name)));
+                            if bindings.len() == HOST_PROP_BATCH {
+                                self.flush_host_bindings(var, &mut bindings, body);
+                            }
+                            continue;
+                        }
+                        HostAttr::Statement(statement) => statement,
+                    }
+                }
+                Some(JSXAttributeValue::Element(child)) => {
+                    let value = self.element(child.unbox(), g);
+                    self.prop(var, &name, &value)
+                }
+                Some(JSXAttributeValue::Fragment(f)) => {
+                    let value = self.fragment(f.unbox(), g);
+                    self.prop(var, &name, &value)
+                }
+            };
+            self.flush_host_bindings(var, &mut bindings, body);
+            body.push_str(&statement);
+        }
+        self.flush_host_bindings(var, &mut bindings, body);
     }
 
     /// Text written in a host element other than `<Text>` (`<View>Hi</View>`,

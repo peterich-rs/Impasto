@@ -35,15 +35,15 @@ pub use bundle::{
 pub use hot::{DeltaOutcome, ReloadReason, delta};
 
 mod classes;
-#[cfg(feature = "wgsl")]
+#[cfg(feature = "sksl")]
 mod diagnostics;
 mod imports;
 mod jsx;
 mod props;
-#[cfg(all(feature = "wgsl", feature = "bundle"))]
-mod wgsl;
-#[cfg(all(feature = "wgsl", feature = "bundle"))]
-pub use wgsl::{ShaderDeclarations, shader_declarations, shader_types};
+#[cfg(all(feature = "sksl", feature = "bundle"))]
+mod sksl;
+#[cfg(all(feature = "sksl", feature = "bundle"))]
+pub use sksl::{ShaderDeclarations, shader_declarations, shader_types};
 
 /// JavaScript and its original source positions.
 #[derive(Debug)]
@@ -152,7 +152,7 @@ fn compile_inner(
     if let Some(error) = transformed.diagnostics.into_iter().next() {
         return Err(diagnostic(error));
     }
-    #[cfg(feature = "wgsl")]
+    #[cfg(feature = "sksl")]
     diagnostics::check_shaders(&program, &transformed.scoping).map_err(diagnostic)?;
     let scoping = transformed.scoping;
     #[cfg(feature = "bundle")]

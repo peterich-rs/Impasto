@@ -48,13 +48,7 @@ def build_test_binaries(repo: Path, include_raster: bool = True) -> dict[str, Pa
         ("style_bench", ["cargo", "test", "--release", "-p", "style", "--test", "bench", "--no-run", "--message-format=json"]),
         ("reactive_lib", ["cargo", "test", "--release", "-p", "reactive", "--lib", "--no-run", "--message-format=json"]),
     ]
-    if include_raster:
-        specs.append(
-            ("raster_bench", ["cargo", "test", "--release", "-p", "raster", "--test", "bench", "--no-run", "--message-format=json"])
-        )
-        specs.append(
-            ("raster_lib", ["cargo", "test", "--release", "-p", "raster", "--lib", "--no-run", "--message-format=json"])
-        )
+    _ = include_raster
 
     binaries: dict[str, Path] = {}
     for key, cmd in specs:
@@ -151,16 +145,6 @@ def run_once(binaries: dict[str, Path], repo: Path) -> dict[str, float]:
         ("reactive_lib", ["bench_reactive_updates", "--ignored", "--nocapture"]),
         ("style_bench", ["--ignored", "--nocapture"]),
     ]
-    if "raster_bench" in binaries:
-        invocations.extend([
-            ("raster_bench", ["bench_parley_measure", "--exact", "--ignored", "--nocapture", "--test-threads=1"]),
-            ("raster_bench", ["bench_render_scene_cpu", "--exact", "--ignored", "--nocapture", "--test-threads=1"]),
-            ("raster_bench", ["bench_render_scene_gpu", "--exact", "--ignored", "--nocapture", "--test-threads=1"]),
-        ])
-    if "raster_lib" in binaries:
-        invocations.append(
-            ("raster_lib", ["tests::bench_partial_redraw", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
-        )
 
     combined: dict[str, float] = {}
     for bin_key, args in invocations:

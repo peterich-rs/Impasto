@@ -1,10 +1,192 @@
 //! Scroll offset, overscroll, fling, and snap.
 
+use std::collections::{BTreeMap, HashMap};
+
 use super::layout::{finite_number, nearest_offset, rubber_band};
 use super::node::{Kind, LayoutFlags, NodeMut, PaintFlags};
-use super::{Gesture, NodeId, Tree};
+use super::{Gesture, MotionOrigin, NodeId, Tree};
 use crate::Error;
 use crate::motion::Band;
+
+pub(super) struct ActiveMotion {
+    pub(super) id: crate::scene::CompositorTrackId,
+    pub(super) started_ms: f64,
+    pub(super) node: NodeId,
+    pub(super) prop: crate::motion::AnimProp,
+    pub(super) simulation: Box<dyn crate::motion::Simulation>,
+    /// This spring is the snap that follows coast. Its end must not snap again.
+    pub(super) snap: bool,
+    pub(super) origin: MotionOrigin,
+    pub(super) color_endpoints: Option<([f32; 4], [f32; 4])>,
+}
+
+/// Active motions plus a stale bit set on every mutating operation until the
+/// next compositor track rebuild.
+pub(super) struct MotionList {
+    items: Vec<ActiveMotion>,
+    tracks_stale: bool,
+}
+
+impl MotionList {
+    pub(super) fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            tracks_stale: false,
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub(super) fn tracks_stale(&self) -> bool {
+        self.tracks_stale
+    }
+
+    pub(super) fn mark_tracks_fresh(&mut self) {
+        self.tracks_stale = false;
+    }
+
+    pub(super) fn iter(&self) -> std::slice::Iter<'_, ActiveMotion> {
+        self.items.iter()
+    }
+
+    pub(super) fn iter_mut(&mut self) -> std::slice::IterMut<'_, ActiveMotion> {
+        if !self.items.is_empty() {
+            self.tracks_stale = true;
+        }
+        self.items.iter_mut()
+    }
+
+    pub(super) fn get_mut(&mut self, index: usize) -> Option<&mut ActiveMotion> {
+        let item = self.items.get_mut(index)?;
+        self.tracks_stale = true;
+        Some(item)
+    }
+
+    pub(super) fn push(&mut self, motion: ActiveMotion) {
+        self.tracks_stale = true;
+        self.items.push(motion);
+    }
+
+    pub(super) fn remove(&mut self, index: usize) -> ActiveMotion {
+        self.tracks_stale = true;
+        self.items.remove(index)
+    }
+
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&ActiveMotion) -> bool) {
+        let before = self.items.len();
+        self.items.retain(&mut keep);
+        if self.items.len() != before {
+            self.tracks_stale = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear(&mut self) {
+        if !self.items.is_empty() {
+            self.items.clear();
+            self.tracks_stale = true;
+        }
+    }
+
+    pub(super) fn take_all(&mut self) -> Vec<ActiveMotion> {
+        if !self.items.is_empty() {
+            self.tracks_stale = true;
+        }
+        std::mem::take(&mut self.items)
+    }
+}
+
+impl<'a> IntoIterator for &'a MotionList {
+    type Item = &'a ActiveMotion;
+    type IntoIter = std::slice::Iter<'a, ActiveMotion>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut MotionList {
+    type Item = &'a mut ActiveMotion;
+    type IntoIter = std::slice::IterMut<'a, ActiveMotion>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+impl std::ops::Index<usize> for MotionList {
+    type Output = ActiveMotion;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.items[index]
+    }
+}
+
+/// Active motions, scroll bindings/thresholds, list compositor windows, and scroll notices.
+pub(super) struct MotionScrollEngine {
+    pub(super) motions: MotionList,
+    pub(super) next_motion_id: u64,
+    pub(super) next_scroll_rule: u32,
+    pub(super) back_progress: f32,
+    pub(super) scroll_bindings:
+        HashMap<NodeId, BTreeMap<u32, super::scroll_rules::NodeScrollBinding>>,
+    pub(super) scroll_geometry_epoch: u64,
+    pub(super) scroll_threshold_epoch: Option<(u64, u64)>,
+    pub(super) scroll_thresholds: BTreeMap<u32, super::scroll_rules::ThresholdState>,
+    pub(super) list_compositor_windows:
+        HashMap<NodeId, Option<super::compositor_motion::ListCompositorWindow>>,
+    /// Motions that finished since the last [`Tree::take_motion_ends`].
+    pub(super) motion_ends: Vec<(
+        crate::scene::CompositorTrackId,
+        NodeId,
+        crate::motion::AnimProp,
+    )>,
+    /// Last timestamp passed to [`Tree::tick_motions`]. New motions start here.
+    pub(super) clock_ms: f64,
+    /// Set while a sample writes a property, so that write does not rebase itself.
+    pub(super) applying_motion: bool,
+    /// Offset notices produced by [`Tree::tick_motions`], drained by the session.
+    pub(super) scroll_notices: Vec<Gesture>,
+    pub(super) scroll_paint_updates: u32,
+    /// Scroll nodes whose pull threshold committed since the last take.
+    pub(super) refresh_pending: Vec<NodeId>,
+}
+
+impl MotionScrollEngine {
+    pub(super) fn new() -> Self {
+        Self {
+            motions: MotionList::new(),
+            next_motion_id: 0,
+            next_scroll_rule: 0,
+            back_progress: 0.0,
+            scroll_bindings: HashMap::new(),
+            scroll_geometry_epoch: 0,
+            scroll_threshold_epoch: None,
+            scroll_thresholds: BTreeMap::new(),
+            list_compositor_windows: HashMap::new(),
+            motion_ends: Vec::new(),
+            clock_ms: 0.0,
+            applying_motion: false,
+            scroll_notices: Vec::new(),
+            scroll_paint_updates: 0,
+            refresh_pending: Vec::new(),
+        }
+    }
+
+    pub(super) fn bump_scroll_geometry_epoch(&mut self) {
+        self.scroll_geometry_epoch = self.scroll_geometry_epoch.wrapping_add(1);
+    }
+
+    pub(super) fn retire_node(&mut self, id: NodeId) {
+        self.motions.retain(|motion| motion.node != id);
+    }
+}
 
 /// Offset and overscroll after [`Tree::resolve_scroll`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -27,19 +209,22 @@ fn resting_spring(from: f32, to: f32, stiffness: f32, damping: f32) -> crate::mo
 
 impl Tree {
     pub fn take_scroll_paint_updates(&mut self) -> u32 {
-        std::mem::take(&mut self.scroll_paint_updates)
+        std::mem::take(&mut self.motion.scroll_paint_updates)
     }
 
     pub(super) fn scroll_driver_epoch(&self) -> (u64, u64) {
-        (self.layout_geometry_epoch, self.scroll_geometry_epoch)
+        (
+            self.layout.geometry_epoch,
+            self.motion.scroll_geometry_epoch,
+        )
     }
 
     fn mark_scroll_paint(&mut self, id: NodeId) {
-        self.scroll_geometry_epoch = self.scroll_geometry_epoch.wrapping_add(1);
-        self.scroll_paint_updates = self.scroll_paint_updates.saturating_add(1);
+        self.motion.bump_scroll_geometry_epoch();
+        self.motion.scroll_paint_updates = self.motion.scroll_paint_updates.saturating_add(1);
         self.canvas_geometry_changed();
         if !self.queue_scroll_patch(id) {
-            self.layer_epoch = self.layer_epoch.wrapping_add(1);
+            self.scene.bump_layer_epoch();
             self.mark_paint();
         }
     }
@@ -76,7 +261,7 @@ impl Tree {
     }
 
     pub(super) fn has_overscroll_motion(&self, id: NodeId) -> bool {
-        self.motions.iter().any(|motion| {
+        self.motion.motions.iter().any(|motion| {
             motion.node == id
                 && matches!(
                     motion.prop,
@@ -127,7 +312,7 @@ impl Tree {
         let (desired_x, desired_y) = axis.filter(desired_x, desired_y);
         let (max_x, max_y) = self.scroll_limits(id);
         let (ox, oy) = rubber_band(desired_x, desired_y, max_x, max_y);
-        let applying = self.applying_motion;
+        let applying = self.motion.applying_motion;
         let (view_w, view_h) = {
             let node = self.node(id)?;
             (node.w(), node.h())
@@ -169,12 +354,10 @@ impl Tree {
         };
         if wrote {
             self.mark_scroll_paint(id);
-            if self.publish_semantics() {
-                self.scroll_semantics.push(id);
-            }
+            self.semantics.mark_scroll_changed(id);
             if !applying {
                 self.rebase_scroll(id, desired_x, desired_y);
-                self.scroll_notices.push(Gesture::Scroll(id, ox, oy));
+                self.motion.scroll_notices.push(Gesture::Scroll(id, ox, oy));
             }
         }
         let (sx, sy) = self.node(id)?.overscroll();
@@ -430,7 +613,7 @@ impl Tree {
         let min = min.max(0.0);
         if geom.content_min_y != min {
             geom.content_min_y = min;
-            self.scroll_geometry_epoch = self.scroll_geometry_epoch.wrapping_add(1);
+            self.motion.bump_scroll_geometry_epoch();
             self.canvas_geometry_changed();
         }
         Ok(())
@@ -451,6 +634,7 @@ impl Tree {
         {
             (geom.content_min_x, geom.content_min_y) = (w, h);
             if self
+                .motion
                 .motions
                 .iter()
                 .any(|motion| motion.node == viewport && is_scroll_motion(motion.prop))
@@ -492,14 +676,14 @@ impl Tree {
                         || !paint.box_shadows.is_empty()
                         || paint.outline_width > 0.0
                 });
-            self.layout_geometry_epoch = self.layout_geometry_epoch.wrapping_add(1);
-            self.scroll_geometry_epoch = self.scroll_geometry_epoch.wrapping_add(1);
+            self.layout.bump_geometry_epoch();
+            self.motion.bump_scroll_geometry_epoch();
             self.semantics_geometry_changed(Some(id));
             if sized_paint
                 || self.uses_paint_slot(id)
-                || self.shader_effects.contains_key(&id)
-                || self.platform_views.contains(&id)
-                || self.scroll_bindings.contains_key(&id)
+                || self.scene.shader_effects.contains_key(&id)
+                || self.store.platform_views.contains(&id)
+                || self.motion.scroll_bindings.contains_key(&id)
             {
                 self.dirty_picture(id);
                 self.paint_layer_value();
@@ -546,7 +730,7 @@ impl Tree {
     }
 
     pub fn take_refresh(&mut self) -> Vec<NodeId> {
-        std::mem::take(&mut self.refresh_pending)
+        std::mem::take(&mut self.motion.refresh_pending)
     }
 
     /// Edge-mode loss at the top. Called with the unclamped desired and the clamp.
@@ -601,7 +785,7 @@ impl Tree {
             geom.pull = 0.0;
         }
         if fire {
-            self.refresh_pending.push(id);
+            self.motion.refresh_pending.push(id);
         }
     }
 
@@ -621,7 +805,7 @@ impl Tree {
             geom.pull_armed = false;
         }
         if fire {
-            self.refresh_pending.push(id);
+            self.motion.refresh_pending.push(id);
         }
     }
 
@@ -634,7 +818,7 @@ impl Tree {
             return Err(Error::WrongKind);
         }
         let axis = self.axis_of(id);
-        self.motions.retain(|motion| {
+        self.motion.motions.retain(|motion| {
             motion.node != id
                 || !matches!(
                     motion.prop,
@@ -668,7 +852,8 @@ impl Tree {
             .into_scroll_mut()
             .ok_or(Error::WrongKind)?;
         geom.axis = axis;
-        self.motions
+        self.motion
+            .motions
             .retain(|motion| motion.node != id || axis.allows(motion.prop));
         self.sync_scroll_tracks(id)?;
         let (x, y) = self.scroll_offset(id)?;
@@ -718,7 +903,7 @@ impl Tree {
             }
         };
         if physics.overscroll == crate::motion::OverscrollMode::Clamp {
-            let had_motion = self.motions.iter().any(|motion| {
+            let had_motion = self.motion.motions.iter().any(|motion| {
                 motion.node == id
                     && matches!(
                         motion.prop,
@@ -726,7 +911,7 @@ impl Tree {
                     )
             });
             if had_motion {
-                self.motions.retain(|motion| {
+                self.motion.motions.retain(|motion| {
                     motion.node != id
                         || !matches!(
                             motion.prop,
@@ -786,7 +971,8 @@ impl Tree {
         if self.node(id)?.kind() != Kind::Scroll {
             return Err(Error::WrongKind);
         }
-        self.motions
+        self.motion
+            .motions
             .retain(|motion| motion.node != id || !is_scroll_motion(motion.prop));
         self.note_scroll_phase(id, crate::motion::ScrollPhase::Idle, 0.0, 0.0);
         Ok(())
@@ -861,7 +1047,7 @@ impl Tree {
         }
         let (mut x, mut y) = self.scroll_offset(id).ok()?;
         let mut coasting = false;
-        for motion in &self.motions {
+        for motion in &self.motion.motions {
             if motion.node != id {
                 continue;
             }
@@ -979,7 +1165,7 @@ impl Tree {
     }
 
     pub fn clear_fling(&mut self) {
-        self.motions.retain(|motion| {
+        self.motion.motions.retain(|motion| {
             !matches!(
                 motion.prop,
                 crate::motion::AnimProp::ScrollX | crate::motion::AnimProp::ScrollY
@@ -995,12 +1181,13 @@ impl Tree {
         } else {
             16.0
         };
-        self.tick_motions(self.clock_ms + dt)
+        self.tick_motions(self.motion.clock_ms + dt)
     }
 
     /// Drops coast and overscroll springs on `id`. A locked drag owns both.
     pub(super) fn cancel_scroll_motion(&mut self, id: NodeId) {
-        self.motions
+        self.motion
+            .motions
             .retain(|motion| motion.node != id || !is_scroll_motion(motion.prop));
     }
 
@@ -1016,14 +1203,15 @@ impl Tree {
             return;
         }
         let Some(index) = self
+            .motion
             .motions
             .iter()
             .position(|motion| motion.node == id && motion.prop == prop)
         else {
             return;
         };
-        let t = (self.clock_ms - self.motions[index].started_ms).max(0.0);
-        let velocity = self.motions[index].simulation.dx(t) + delta;
+        let t = (self.motion.clock_ms - self.motion.motions[index].started_ms).max(0.0);
+        let velocity = self.motion.motions[index].simulation.dx(t) + delta;
         let Ok((x, y)) = self.scroll_offset(id) else {
             return;
         };
@@ -1033,8 +1221,9 @@ impl Tree {
             y
         };
         let tau = self.scroll_tau(id);
-        if let Some(motion) = self.motions.get_mut(index) {
-            motion.started_ms = self.clock_ms;
+        let clock = self.motion.clock_ms;
+        if let Some(motion) = self.motion.motions.get_mut(index) {
+            motion.started_ms = clock;
             motion.simulation = Box::new(crate::motion::Friction {
                 x0,
                 v0: velocity,
@@ -1044,7 +1233,7 @@ impl Tree {
     }
 
     pub(super) fn rebase_scroll(&mut self, id: NodeId, x: f32, y: f32) {
-        if !self.motions.iter().any(|motion| {
+        if !self.motion.motions.iter().any(|motion| {
             motion.node == id
                 && matches!(
                     motion.prop,
@@ -1053,9 +1242,9 @@ impl Tree {
         }) {
             return;
         }
-        let clock = self.clock_ms;
+        let clock = self.motion.clock_ms;
         let tau = self.scroll_tau(id);
-        for motion in &mut self.motions {
+        for motion in &mut self.motion.motions {
             if motion.node != id {
                 continue;
             }
@@ -1122,7 +1311,7 @@ impl Tree {
         if ((nx - x).abs() > f32::EPSILON || (ny - y).abs() > f32::EPSILON)
             && self.set_scroll_offset(id, nx, ny).is_ok()
         {
-            self.scroll_notices.push(Gesture::Scroll(id, nx, ny));
+            self.motion.scroll_notices.push(Gesture::Scroll(id, nx, ny));
         }
         hit
     }
@@ -1233,7 +1422,7 @@ impl Tree {
     }
 
     pub fn take_scroll_notices(&mut self) -> Vec<Gesture> {
-        std::mem::take(&mut self.scroll_notices)
+        std::mem::take(&mut self.motion.scroll_notices)
     }
 
     /// Maximum logical scroll offsets on each axis.
@@ -1249,7 +1438,7 @@ impl Tree {
             .map_or((0.0, 0.0), |geom| (geom.content_min_x, geom.content_min_y));
         let (scroll_x, scroll_y) = has_layout
             .then_some(idx)
-            .and_then(|idx| self.layout_arena.layout(idx).ok())
+            .and_then(|idx| self.layout.arena.layout(idx).ok())
             .map(|layout| (layout.scroll_width(), layout.scroll_height()))
             .unwrap_or((0.0, 0.0));
         // `scroll_width` / `scroll_height` are already the maximum offsets.
@@ -1563,6 +1752,7 @@ impl Tree {
             return false;
         }
         if self
+            .motion
             .motions
             .iter()
             .any(|motion| motion.node == id && motion.prop == over_prop)
@@ -1667,7 +1857,7 @@ impl Tree {
     }
 
     pub(super) fn sync_scroll_phase(&mut self, id: NodeId) {
-        let coasting = self.motions.iter().any(|motion| {
+        let coasting = self.motion.motions.iter().any(|motion| {
             motion.node == id
                 && matches!(
                     motion.prop,
@@ -1675,7 +1865,7 @@ impl Tree {
                 )
                 && !motion.snap
         });
-        let settling = self.motions.iter().any(|motion| {
+        let settling = self.motion.motions.iter().any(|motion| {
             motion.node == id
                 && (motion.snap
                     || matches!(
@@ -1714,7 +1904,7 @@ impl Tree {
             (geom.overscroll_x, geom.overscroll_y, true)
         };
         if changed {
-            self.scroll_geometry_epoch = self.scroll_geometry_epoch.wrapping_add(1);
+            self.motion.bump_scroll_geometry_epoch();
             self.canvas_geometry_changed();
             let offset_y = self.scroll_offset(id).map(|pair| pair.1).unwrap_or(0.0);
             tracing::info!(
@@ -1727,14 +1917,16 @@ impl Tree {
                 overscroll_y = oy,
                 "scroll phase"
             );
-            self.scroll_notices.push(Gesture::ScrollPhaseChanged {
-                id,
-                phase,
-                vx,
-                vy,
-                ox,
-                oy,
-            });
+            self.motion
+                .scroll_notices
+                .push(Gesture::ScrollPhaseChanged {
+                    id,
+                    phase,
+                    vx,
+                    vy,
+                    ox,
+                    oy,
+                });
             if phase == crate::motion::ScrollPhase::Idle {
                 self.commit_overscroll_pull(id);
             }
@@ -1757,7 +1949,7 @@ impl Tree {
     /// A no-op at the default pixel scale of one. Overscroll stays; a fling
     /// that just hit the wall still has leftover velocity to bounce.
     pub(super) fn settle_scroll_pixels(&mut self, id: NodeId) {
-        if (self.pixel_scale - 1.0).abs() <= f32::EPSILON {
+        if (self.viewport.pixel_scale() - 1.0).abs() <= f32::EPSILON {
             return;
         }
         let Ok((x, y)) = self.scroll_offset(id) else {

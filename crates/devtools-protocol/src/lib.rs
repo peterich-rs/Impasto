@@ -7,7 +7,10 @@ pub use binary::{
     BINARY_FLAG_ZSTD, BINARY_HEADER_LEN, BINARY_MAGIC, BinaryEnvelopeHeader, BinaryError,
     BinaryMsgType,
 };
-pub use frame::{CompositorBlock, FrameRecord, GpuPass, GpuTiming, RuntimeSample};
+pub use frame::{
+    CompositorBlock, FrameRecord, FrameTimingRecord, GpuPass, GpuTiming, LayoutMetricsRecord,
+    RasterBreakdownRecord, RuntimeSample, SceneStatsRecord, ScriptBreakdownRecord, SemanticsRecord,
+};
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

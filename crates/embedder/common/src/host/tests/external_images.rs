@@ -127,7 +127,7 @@ fn aliases_render_replacements_and_rotated_recovery_then_clear_on_final_drop() {
         Metrics::new(64., 32., 1.),
     )));
     let scene = two_images();
-    harness.runtime.image_requirements = scene.image_requirements().into();
+    harness.runtime.images.requirements = scene.image_requirements().into();
     harness.runtime.latest = Some(Arc::new(scene));
     let registry = crate::plugins::external_textures(&harness.runtime.inbox);
     let producer = SharedExternalTexture::from(registry.allocate().unwrap());
@@ -205,7 +205,7 @@ fn aliases_render_replacements_and_rotated_recovery_then_clear_on_final_drop() {
         .device_generation();
     lose_device.store(true, Ordering::Release);
     harness.runtime.graphics.local().needs_present = true;
-    harness.runtime.raster_dirty = true;
+    harness.runtime.surface.raster_dirty = true;
     tick(&mut harness);
     let new_device = harness
         .runtime

@@ -332,19 +332,328 @@ struct PendingCacheClear {
     disk_done: bool,
 }
 
-pub(crate) struct UiHost {
+pub(super) struct ImageCoordinator {
+    requirements: Arc<[(Arc<str>, bool)]>,
+    observations: HashSet<(engine::NodeId, u64)>,
+    status_dirty: bool,
+    next_cache_clear_id: u64,
+    pending_cache_clears: BTreeMap<u64, PendingCacheClear>,
+    aliases: Arc<Mutex<images::AliasIndex>>,
+    service: Option<Arc<image_loader::ImageService>>,
+}
+
+impl ImageCoordinator {
+    fn new(
+        aliases: Arc<Mutex<images::AliasIndex>>,
+        service: Option<Arc<image_loader::ImageService>>,
+    ) -> Self {
+        Self {
+            requirements: Arc::default(),
+            observations: HashSet::new(),
+            status_dirty: false,
+            next_cache_clear_id: 0,
+            pending_cache_clears: BTreeMap::new(),
+            aliases,
+            service,
+        }
+    }
+}
+
+pub(super) struct CompositorCoordinator {
+    cadence: compositor_animation::FrameCadence,
+    mode: Arc<compositor_animation::CompositorMode>,
+    enabled: bool,
+    epoch: u64,
+    generation: Option<u64>,
+    animated_effects: bool,
+    gpu_views: bool,
+    handoff_ready: bool,
+}
+
+impl CompositorCoordinator {
+    fn new(mode: Arc<compositor_animation::CompositorMode>, enabled: bool) -> Self {
+        Self {
+            cadence: compositor_animation::FrameCadence::default(),
+            mode,
+            enabled,
+            epoch: 0,
+            generation: None,
+            animated_effects: false,
+            gpu_views: false,
+            handoff_ready: false,
+        }
+    }
+}
+
+pub(super) struct SurfaceCoordinator {
+    active: Option<SurfaceId>,
+    try_open: bool,
+    revision: u64,
+    point_scale: f32,
+    present_retry_at: Option<i64>,
+    raster_dirty: bool,
+    gpu_poll: bool,
+}
+
+impl SurfaceCoordinator {
+    fn new() -> Self {
+        Self {
+            active: None,
+            try_open: false,
+            revision: 0,
+            point_scale: 1.0,
+            present_retry_at: None,
+            raster_dirty: true,
+            gpu_poll: false,
+        }
+    }
+}
+
+pub(super) struct AccessibilityState {
+    semantics: Option<crate::semantics::Projection>,
+    semantics_enabled: bool,
+    autofill_enabled: bool,
+    platform_views: Arc<[engine::tree::PlatformViewPlacement]>,
+    published_views: Option<(SurfaceId, Arc<[engine::tree::PlatformViewPlacement]>)>,
+}
+
+impl AccessibilityState {
+    fn new(semantics_enabled: bool) -> Self {
+        Self {
+            semantics: None,
+            semantics_enabled,
+            autofill_enabled: false,
+            platform_views: Arc::default(),
+            published_views: None,
+        }
+    }
+}
+
+pub(super) struct DiagnosticsBridge {
+    telemetry: Option<Arc<TelemetryHub>>,
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    _remote: Option<crate::diagnostics::remote::Server>,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     overlay_owner: Option<u64>,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     sampler_owner: Option<u64>,
-    last_runtime_sample: Option<Instant>,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     inspector_refresh_pending: bool,
+    last_runtime_sample: Option<Instant>,
+    inspect: Option<std::path::PathBuf>,
+    hub: Option<Arc<crate::diagnostics::DiagnosticsHub>>,
+    inspect_dir: Option<std::path::PathBuf>,
+    inspect_written: bool,
+    dump_list: bool,
+    listeners: Vec<Box<dyn crate::timing::FrameListener>>,
+    fps: Option<Arc<Mutex<crate::timing::FpsReporter>>>,
+    /// One extra frame was already armed for the latest script fault.
+    diag_armed: bool,
+}
+
+impl DiagnosticsBridge {
+    fn new(
+        telemetry: Option<Arc<TelemetryHub>>,
+        hub: Option<Arc<crate::diagnostics::DiagnosticsHub>>,
+        inspect: Option<std::path::PathBuf>,
+        inspect_dir: Option<std::path::PathBuf>,
+        dump_list: bool,
+        listeners: Vec<Box<dyn crate::timing::FrameListener>>,
+        fps: Option<Arc<Mutex<crate::timing::FpsReporter>>>,
+    ) -> Self {
+        Self {
+            telemetry,
+            #[cfg(any(debug_assertions, feature = "devtools-server"))]
+            _remote: None,
+            #[cfg(any(debug_assertions, feature = "devtools-server"))]
+            overlay_owner: None,
+            #[cfg(any(debug_assertions, feature = "devtools-server"))]
+            sampler_owner: None,
+            #[cfg(any(debug_assertions, feature = "devtools-server"))]
+            inspector_refresh_pending: false,
+            last_runtime_sample: None,
+            inspect,
+            hub,
+            inspect_dir,
+            inspect_written: false,
+            dump_list,
+            listeners,
+            fps,
+            diag_armed: false,
+        }
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    fn attach_remote(&mut self, remote: Option<crate::diagnostics::remote::Server>) {
+        self._remote = remote;
+    }
+
+    fn collects_frames(&self) -> bool {
+        self.telemetry
+            .as_ref()
+            .is_some_and(|hub| hub.collects_frames())
+    }
+
+    fn collects_gpu(&self) -> bool {
+        self.telemetry
+            .as_ref()
+            .is_some_and(|hub| hub.collects_gpu())
+    }
+
+    fn reads_runtime(&self) -> bool {
+        #[cfg(any(debug_assertions, feature = "devtools-server"))]
+        {
+            self.telemetry
+                .as_deref()
+                .is_some_and(TelemetryHub::reads_runtime)
+        }
+        #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
+        {
+            false
+        }
+    }
+
+    fn reads_resources(&self) -> bool {
+        #[cfg(any(debug_assertions, feature = "devtools-server"))]
+        {
+            self.telemetry
+                .as_deref()
+                .is_some_and(TelemetryHub::reads_resources)
+        }
+        #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
+        {
+            false
+        }
+    }
+
+    fn begin_repaint_frame(
+        &self,
+        session: &mut dyn engine::session::Session,
+        frame_number: u64,
+        schedule: &mut Option<crate::diagnostics::telemetry::ScheduleTiming>,
+    ) {
+        #[cfg(any(debug_assertions, feature = "devtools-server"))]
+        {
+            let tracks_repaints = self
+                .telemetry
+                .as_deref()
+                .is_some_and(TelemetryHub::tracks_repaints);
+            session.begin_repaint_frame(tracks_repaints, frame_number);
+            if tracks_repaints && let Some(schedule) = schedule.as_mut() {
+                schedule.repainted_view_count = Some(0);
+            }
+        }
+        #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
+        let _ = (session, frame_number, schedule);
+    }
+
+    fn note_session_output(
+        &self,
+        session: &mut dyn engine::session::Session,
+        output: &mut engine::session::FrameOutput,
+        latest: Option<&Arc<engine::scene::LayerTree>>,
+        frame_number: u64,
+        schedule: &mut Option<crate::diagnostics::telemetry::ScheduleTiming>,
+    ) {
+        #[cfg(any(debug_assertions, feature = "devtools-server"))]
+        if let Some(hub) = self.telemetry.as_ref() {
+            if let (Some(schedule), Some(batch)) = (schedule.as_mut(), &output.repaints) {
+                schedule.repainted_view_count =
+                    Some(u32::try_from(batch.total_repainted_views).unwrap_or(u32::MAX));
+            }
+            hub.note_repaints(output.repaints.take(), session.take_picked_view());
+            if let Some(tree) = output.layers.as_ref().or(latest) {
+                hub.note_layers(frame_number, tree);
+            }
+        }
+        #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
+        let _ = (session, output, latest, frame_number, schedule);
+    }
+
+    fn note_runtime_detail(
+        &self,
+        reads_runtime: bool,
+        reads_resources: bool,
+        memory: Option<engine::session::JsMemoryDetail>,
+        session: &dyn engine::session::Session,
+    ) {
+        #[cfg(any(debug_assertions, feature = "devtools-server"))]
+        if let Some(hub) = &self.telemetry {
+            use crate::diagnostics::remote_runtime;
+            if reads_runtime && let Some(detail) = memory {
+                hub.note_runtime(
+                    serde_json::json!({"kind": "memory", "detail": remote_runtime::memory(detail)}),
+                );
+            }
+            if reads_resources && let Some(snapshot) = session.js_resources_snapshot() {
+                hub.note_resources(
+                    serde_json::json!({"kind": "async", "detail": remote_runtime::resources(snapshot)}),
+                );
+            }
+        }
+        #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
+        let _ = (reads_runtime, reads_resources, memory, session);
+    }
+
+    fn note_js_samples(&self, session: &mut dyn engine::session::Session, frame_number: u64) {
+        #[cfg(any(debug_assertions, feature = "devtools-server"))]
+        if let Some(hub) = &self.telemetry {
+            hub.note_js_samples(frame_number, session.take_js_stack_samples());
+        }
+        #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
+        let _ = (session, frame_number);
+    }
+
+    fn note_refresh_rate(&self, refresh_rate: Option<f32>) {
+        #[cfg(any(debug_assertions, feature = "devtools-server"))]
+        if let Some(hub) = &self.telemetry {
+            hub.note_refresh_rate(refresh_rate);
+        }
+        #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
+        let _ = refresh_rate;
+    }
+
+    fn should_sample_runtime(&self, counters: bool) -> bool {
+        (counters || self.reads_runtime() || self.reads_resources())
+            && self
+                .last_runtime_sample
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    fn set_sampler_owner(&mut self, owner: u64) {
+        self.sampler_owner = Some(owner);
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    fn clear_sampler_owner(&mut self, owner: u64) -> bool {
+        if self.sampler_owner == Some(owner) {
+            self.sampler_owner = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    fn set_overlay_owner(&mut self, owner: u64) {
+        self.overlay_owner = Some(owner);
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    fn clear_overlay_owner(&mut self, owner: u64) -> bool {
+        if self.overlay_owner == Some(owner) {
+            self.overlay_owner = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub(crate) struct UiHost {
     shaper: Rc<RefCell<raster::SkiaShaper>>,
     graphics: RasterPort,
-    active_surface: Option<SurfaceId>,
-    try_surface: bool,
-    revision: u64,
     frames: FramePipeline,
     inbox: Arc<Inbox>,
     services: Box<dyn Services>,
@@ -354,53 +663,21 @@ pub(crate) struct UiHost {
     // WindowSession keeps a weak subscription to this poster.
     _window: Arc<Poster>,
     latest: Option<Arc<engine::scene::LayerTree>>,
-    image_requirements: Arc<[(Arc<str>, bool)]>,
-    image_observations: HashSet<(engine::NodeId, u64)>,
-    image_status_dirty: bool,
-    next_cache_clear_id: u64,
-    pending_cache_clears: BTreeMap<u64, PendingCacheClear>,
-    aliases: Arc<Mutex<images::AliasIndex>>,
     input: Input,
     scheduler: FrameScheduler,
     vsync: Arc<dyn crate::Vsync>,
     last_vsync: Option<FrameTime>,
-    frame_cadence: compositor_animation::FrameCadence,
-    compositor_mode: Arc<compositor_animation::CompositorMode>,
-    compositor_enabled: bool,
-    compositor_epoch: u64,
-    compositor_generation: Option<u64>,
-    animated_effects: bool,
-    gpu_views: bool,
-    point_scale: f32,
     frame_number: u64,
     interaction: Option<u64>,
     queue_placement: &'static str,
-    handoff_ready: bool,
-    telemetry: Option<Arc<TelemetryHub>>,
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    _remote: Option<crate::diagnostics::remote::Server>,
-    image_service: Option<Arc<image_loader::ImageService>>,
-    gpu_poll: bool,
-    semantics: Option<crate::semantics::Projection>,
-    semantics_enabled: bool,
-    autofill_enabled: bool,
-    platform_views: Arc<[engine::tree::PlatformViewPlacement]>,
-    published_views: Option<(SurfaceId, Arc<[engine::tree::PlatformViewPlacement]>)>,
-
     wake: WakeTimer,
     idle_gc: idle_gc::IdleGc,
-    dump_list: bool,
-    present_retry_at: Option<i64>,
-    raster_dirty: bool,
-    listeners: Vec<Box<dyn crate::timing::FrameListener>>,
-    fps: Option<Arc<Mutex<crate::timing::FpsReporter>>>,
-    inspect: Option<std::path::PathBuf>,
-    hub: Option<Arc<crate::diagnostics::DiagnosticsHub>>,
-    inspect_dir: Option<std::path::PathBuf>,
-    inspect_written: bool,
     busy: Arc<crate::watchdog::Busy>,
-    /// One extra frame was already armed for the latest script fault.
-    diag_armed: bool,
+    images: ImageCoordinator,
+    compositor: CompositorCoordinator,
+    surface: SurfaceCoordinator,
+    accessibility: AccessibilityState,
+    diagnostics: DiagnosticsBridge,
 }
 
 impl UiHost {
@@ -452,7 +729,7 @@ impl UiHost {
 impl Drop for UiHost {
     fn drop(&mut self) {
         self.idle_gc.cancel();
-        self.compositor_mode.cancel(self.vsync.as_ref());
+        self.compositor.mode.cancel(self.vsync.as_ref());
         self.cancel_vsync();
         self.session.take();
         self.plugins.take();
@@ -577,20 +854,20 @@ fn update_source(runtime: &mut UiHost, patch: bool, source: &str) -> Result<&'st
             update.commit();
         }
         runtime.input.reset_for_source_update();
-        runtime.revision = runtime.revision.wrapping_add(1);
-        runtime.raster_dirty = true;
+        runtime.surface.revision = runtime.surface.revision.wrapping_add(1);
+        runtime.surface.raster_dirty = true;
         runtime.graphics.post(|graphics| {
             graphics.raster.borrow_mut().invalidate_pictures();
             graphics.installed = None;
         });
-        runtime.semantics = None;
-        runtime.diag_armed = false;
+        runtime.accessibility.semantics = None;
+        runtime.diagnostics.diag_armed = false;
         let services = &*runtime.services;
         services.apply_ime(&engine::session::ImeUpdate::Hide);
         services.semantics(&[]);
-        runtime.platform_views = Arc::default();
-        runtime.published_views = None;
-        if let Some(surface) = runtime.active_surface {
+        runtime.accessibility.platform_views = Arc::default();
+        runtime.accessibility.published_views = None;
+        if let Some(surface) = runtime.surface.active {
             services.platform_views(surface, &[]);
         }
         arm(runtime);
@@ -693,7 +970,7 @@ fn on_command(runtime: &mut UiHost, command: Command, acks: &Arc<Acks>) -> Resul
             return Ok(false);
         };
         if !present_retry
-            && let Some(generation) = runtime.compositor_generation
+            && let Some(generation) = runtime.compositor.generation
             && let Some(session) = runtime.session.as_mut()
         {
             use engine::session::ScriptInvalidation;
@@ -708,7 +985,7 @@ fn on_command(runtime: &mut UiHost, command: Command, acks: &Arc<Acks>) -> Resul
                     return Ok(false);
                 }
                 Some(ScriptInvalidation::Content)
-                    if runtime.compositor_mode.prepare_content(generation) =>
+                    if runtime.compositor.mode.prepare_content(generation) =>
                 {
                     let time = frame_cmds::wake_time(now, runtime.last_vsync);
                     let result = on_frame(runtime, time, false, Some(generation), acks);
@@ -736,7 +1013,7 @@ fn on_command(runtime: &mut UiHost, command: Command, acks: &Arc<Acks>) -> Resul
             let id = NEXT_INTERACTION.fetch_add(1, Ordering::Relaxed);
             runtime.interaction = Some(id);
             tracing::event!(name: "interaction_received", target: "impasto::frame", tracing::Level::DEBUG,
-                trace_event = true, interaction = id, surface = runtime.active_surface.map(|surface| surface.0));
+                trace_event = true, interaction = id, surface = runtime.surface.active.map(|surface| surface.0));
         }
     }
     let wake_command = matches!(command, Command::Wake);
@@ -753,7 +1030,7 @@ fn on_command(runtime: &mut UiHost, command: Command, acks: &Arc<Acks>) -> Resul
         ) {
         false
     } else {
-        runtime.compositor_epoch = runtime.compositor_epoch.wrapping_add(1);
+        runtime.compositor.epoch = runtime.compositor.epoch.wrapping_add(1);
         compositor_animation::stop(runtime, None)
     };
     let result = dispatch_command(runtime, command, acks);
@@ -821,8 +1098,8 @@ fn dispatch_command(
             frame_cmds::handle(runtime, command, acks)
         }
         Command::PrefetchCompositorWindow { generation, time } => {
-            if runtime.compositor_generation == Some(generation)
-                && runtime.compositor_mode.running()
+            if runtime.compositor.generation == Some(generation)
+                && runtime.compositor.mode.running()
                 && !runtime.input.is_paused()
             {
                 on_frame(runtime, time, false, Some(generation), acks)
@@ -835,7 +1112,7 @@ fn dispatch_command(
             snapshot,
             time,
         } => {
-            if runtime.compositor_generation != Some(generation) {
+            if runtime.compositor.generation != Some(generation) {
                 return Ok(false);
             }
             compositor_animation::stop(runtime, snapshot);
@@ -924,6 +1201,7 @@ fn refresh_wake(runtime: &mut UiHost) {
         }
     });
     let retry = runtime
+        .surface
         .present_retry_at
         .filter(|_| !runtime.input.is_paused());
     let deadline = match (session_deadline, retry) {
@@ -938,8 +1216,8 @@ fn refresh_wake(runtime: &mut UiHost) {
 
 fn resource_ready(runtime: &mut UiHost, ready: bool) {
     if ready {
-        runtime.raster_dirty = true;
-        runtime.present_retry_at = None;
+        runtime.surface.raster_dirty = true;
+        runtime.surface.present_retry_at = None;
         refresh_wake(runtime);
         if !runtime.input.is_paused() {
             arm(runtime);
@@ -1007,7 +1285,7 @@ impl Drop for WakeTimer {
 }
 
 fn arm(runtime: &mut UiHost) {
-    if runtime.compositor_generation.is_none()
+    if runtime.compositor.generation.is_none()
         && let Some(token) = runtime.scheduler.request()
     {
         let rate = ui_frame_rate(runtime);
@@ -1019,7 +1297,7 @@ fn ui_frame_rate(runtime: &mut UiHost) -> crate::FrameRateHint {
     let hint = if runtime.queue_placement == "ui-boot"
         || runtime.interaction.is_some()
         || runtime.input.has_pointer_activity()
-        || runtime.animated_effects
+        || runtime.compositor.animated_effects
     {
         crate::FrameRateHint::Interactive
     } else if let Some(scene) = &runtime.latest {
@@ -1028,7 +1306,7 @@ fn ui_frame_rate(runtime: &mut UiHost) -> crate::FrameRateHint {
     } else {
         crate::FrameRateHint::Display
     };
-    runtime.frame_cadence.update(hint)
+    runtime.compositor.cadence.update(hint)
 }
 
 fn frame_listeners() -> Vec<Box<dyn crate::timing::FrameListener>> {
@@ -1039,17 +1317,17 @@ fn frame_listeners() -> Vec<Box<dyn crate::timing::FrameListener>> {
 }
 
 fn schedule_gpu_poll(runtime: &mut UiHost) {
-    let Some(hub) = runtime.telemetry.clone() else {
+    let Some(hub) = runtime.diagnostics.telemetry.clone() else {
         return;
     };
     if let RasterPort::Remote(slot) = &runtime.graphics {
         raster_host::schedule_gpu_poll(Arc::clone(slot), hub);
         return;
     }
-    if runtime.gpu_poll {
+    if runtime.surface.gpu_poll {
         return;
     }
-    runtime.gpu_poll = true;
+    runtime.surface.gpu_poll = true;
     let inbox = Arc::downgrade(&runtime.inbox);
     runtime.wake.runner.post_delayed(
         Duration::from_millis(8),
@@ -1059,7 +1337,7 @@ fn schedule_gpu_poll(runtime: &mut UiHost) {
                     runtime.update_raster(
                         move |graphics| raster_host::drain_gpu(graphics, &hub),
                         |runtime, pending| {
-                            runtime.gpu_poll = false;
+                            runtime.surface.gpu_poll = false;
                             if pending {
                                 schedule_gpu_poll(runtime);
                             }
@@ -1075,7 +1353,7 @@ fn schedule_gpu_poll(runtime: &mut UiHost) {
 /// Releases GPU caches and refuses acquire until a later submit rebuilds them.
 fn flush_gpu(runtime: &mut UiHost, reason: &'static str) {
     tracing::info!(target: "impasto::render::gpu", reason, "gpu flush");
-    runtime.revision = runtime.revision.wrapping_add(1);
+    runtime.surface.revision = runtime.surface.revision.wrapping_add(1);
     runtime.graphics.post(|graphics| {
         graphics.raster.borrow_mut().trim();
         graphics.installed = None;
@@ -1084,15 +1362,15 @@ fn flush_gpu(runtime: &mut UiHost, reason: &'static str) {
         graphics.present_failures = 0;
         graphics.frame_retry_at = None;
     });
-    runtime.present_retry_at = None;
+    runtime.surface.present_retry_at = None;
     runtime.wake.set(None);
 }
 
 fn note_scale(runtime: &mut UiHost, next: f32) {
-    if (next - runtime.point_scale).abs() > f32::EPSILON {
+    if (next - runtime.surface.point_scale).abs() > f32::EPSILON {
         runtime.graphics.post(|graphics| graphics.installed = None);
     }
-    runtime.point_scale = next;
+    runtime.surface.point_scale = next;
 }
 
 fn elapsed_ms(started: Instant) -> f64 {

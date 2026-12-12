@@ -75,7 +75,7 @@ fn public_type(name: &str) -> &'static str {
         "Path2D" => "new (source?: string | T.Path) => T.Path",
         "prefetchImage" => "(source: string) => Promise<void>",
         "clearImageCache" => "(scope?: \"memory\" | \"disk\" | \"all\") => Promise<void>",
-        "registerShaderProgram" => "(name: string, wgsl: string, frameClock?: boolean) => number",
+        "registerShaderProgram" => "(name: string, sksl: string, frameClock?: boolean) => number",
         "onBack" => "(callback: () => boolean | void) => T.Dispose",
         "onBackGesture" => {
             "(callback: (phase: T.BackGesturePhase, value: number) => boolean | void) => T.Dispose"

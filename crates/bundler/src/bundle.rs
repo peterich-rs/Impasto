@@ -802,14 +802,14 @@ impl Plugin for ImpastoPlugin {
                 ..Default::default()
             }));
         }
-        #[cfg(feature = "wgsl")]
+        #[cfg(feature = "sksl")]
         if Path::new(args.id)
             .extension()
-            .is_some_and(|extension| extension == "wgsl")
+            .is_some_and(|extension| extension == "sksl")
         {
             let source = fs::read_to_string(args.id)?;
             return Ok(Some(HookLoadOutput {
-                code: crate::wgsl::module(&source)
+                code: crate::sksl::module(&source)
                     .with_context(|| args.id.to_owned())?
                     .into(),
                 module_type: Some(ModuleType::Js),

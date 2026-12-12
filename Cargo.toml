@@ -115,8 +115,6 @@ strip = false
 
 # Cold one-off crates (shaders, image codecs, SVG parsing, TLS/crypto): optimize for binary size
 # while keeping UI/layout/reactive/raster/JS hot crates at opt-level = 3.
-[profile.release.package.naga]
-opt-level = "s"
 [profile.release.package.image]
 opt-level = "s"
 [profile.release.package.png]

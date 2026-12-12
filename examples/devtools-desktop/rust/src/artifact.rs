@@ -63,8 +63,8 @@ pub(super) async fn compare_recordings(
             );
             type FrameSample = fn(&devtools_protocol::FrameRecord) -> Option<f64>;
             let distributions: [(&str, FrameSample); 3] = [
-                ("UI", |frame| Some(frame.ui_ms)),
-                ("Raster", |frame| Some(frame.raster_ms)),
+                ("UI", |frame| Some(frame.timing.ui_ms)),
+                ("Raster", |frame| Some(frame.timing.raster_ms)),
                 ("GPU", |frame| frame.gpu.frame_span_us.map(|us| us / 1000.)),
             ];
             for (name, sample) in distributions {

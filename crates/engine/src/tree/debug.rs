@@ -99,7 +99,7 @@ impl Tree {
     }
 
     fn collect_overflow(&mut self) -> Vec<LayoutIssue> {
-        let Some(root) = self.root else {
+        let Some(root) = self.store.root else {
             return Vec::new();
         };
         let mut found: Vec<LayoutIssue> = Vec::new();
@@ -134,7 +134,7 @@ impl Tree {
         }
         self.debug.walk_stack = stack;
         // The root itself is a layout container too.
-        if let Some(root) = self.root
+        if let Some(root) = self.store.root
             && !self.subtree_is_tolerant(root)
             && let Some(issue) = self.main_axis_overflow(root)
         {
@@ -249,7 +249,7 @@ impl Tree {
 
     /// Inspects the last completed layout without enabling per-frame scans.
     pub fn inspect_layout_issues(&mut self) -> String {
-        if !self.laid_out {
+        if !self.layout.laid_out {
             return Self::issues_json(&[]);
         }
         Self::issues_json(&self.collect_overflow())
@@ -337,7 +337,7 @@ impl Tree {
 
     fn write_snapshot(&self, mut remaining: usize, inspect_styles: bool) -> String {
         let mut out = String::from("{\"root\":");
-        match self.root {
+        match self.store.root {
             Some(root) if remaining > 0 => {
                 self.write_snapshot_node(root, &mut out, &mut remaining, inspect_styles)
             }
@@ -400,7 +400,7 @@ impl Tree {
             out.push('"');
         }
         if node.has_layout()
-            && let Ok(layout) = self.layout_arena.layout(node.idx)
+            && let Ok(layout) = self.layout.arena.layout(node.idx)
         {
             out.push_str(",\"box_model\":{");
             for (index, (name, sides)) in [
@@ -531,7 +531,7 @@ impl Tree {
 
     pub(super) fn debug_probe_chain(&self, x: f32, y: f32) -> Vec<NodeId> {
         let mut chain = Vec::new();
-        if let Some(root) = self.root {
+        if let Some(root) = self.store.root {
             self.probe_walk(root, x, y, &mut chain);
         }
         chain
@@ -559,7 +559,7 @@ impl Tree {
             }
             return true;
         }
-        if let Some(order) = self.list_child_order.get(&id) {
+        if let Some(order) = self.store.list_child_order.get(&id) {
             for &cid in order.iter().rev() {
                 if self.probe_walk(cid, x, y, chain) {
                     return true;

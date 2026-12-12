@@ -38,7 +38,7 @@ The starter imports `mount`, `View`, and `Text` from `impasto`. Edit `src/App.ts
 | `app.toml` | Application manifest, target platforms, `[dependencies]`, and platform config |
 | `impasto.lock` | Locked Git revisions and dependency resolution edges |
 | `src/` | TypeScript and Impasto TSX source (`src/main.tsx`, or `src/main.<platform>.tsx` per target) |
-| `assets/` | Images, fonts (`.ttf`/`.otf`), SVGs, and WGSL shaders |
+| `assets/` | Images, fonts (`.ttf`/`.otf`), SVGs, and SkSL shaders |
 | `rust/` | Optional application-local Rust crate exposing `@app/*` modules |
 | `android/` | Editable Android Studio Gradle project |
 | `ios/`, `macos/` | Editable Xcode `Runner.xcodeproj` shells |

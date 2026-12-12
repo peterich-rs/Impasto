@@ -114,10 +114,10 @@ impl Tree {
         let present = spec.is_some();
         self.node_mut(node)?.set_external(spec);
         let changed = if present {
-            self.platform_views.insert(node);
+            self.store.platform_views.insert(node);
             true
         } else {
-            self.platform_views.remove(&node)
+            self.store.platform_views.remove(&node)
         };
         if changed {
             self.repaint_ancestors(node);
@@ -127,11 +127,11 @@ impl Tree {
     }
 
     pub fn platform_views(&self) -> Vec<PlatformViewPlacement> {
-        if self.platform_views.is_empty() || !self.laid_out {
+        if self.store.platform_views.is_empty() || !self.layout.laid_out {
             return Vec::new();
         }
-        let mut placements = Vec::with_capacity(self.platform_views.len());
-        if let Some(root) = self.root {
+        let mut placements = Vec::with_capacity(self.store.platform_views.len());
+        if let Some(root) = self.store.root {
             self.collect_platform_views(root, false, true, &mut placements);
         }
         placements
@@ -191,7 +191,7 @@ impl Tree {
             for child in ordered {
                 self.collect_platform_views(child, hidden, children_interactive, placements);
             }
-        } else if let Some(order) = self.list_child_order.get(&id) {
+        } else if let Some(order) = self.store.list_child_order.get(&id) {
             for &child in order {
                 self.collect_platform_views(child, hidden, children_interactive, placements);
             }
@@ -205,7 +205,7 @@ impl Tree {
     }
 
     fn platform_hit_bounds(&self, id: NodeId) -> Option<Rect> {
-        let [top, right, bottom, left] = *self.hit_slop.get(&id)?;
+        let [top, right, bottom, left] = *self.interaction.hit_slop.get(&id)?;
         let node = self.get(id)?;
         if node.is_scroll() || node.paint_flags().contains(PaintFlags::CLIP) {
             return None;
