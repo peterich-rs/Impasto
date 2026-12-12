@@ -24,9 +24,12 @@ mod textures;
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+#[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -206,11 +209,15 @@ impl GpuBackend {
 struct DeviceState {
     generation: u64,
     textures: textures::TextureCache,
+    /// GPU resource leases kept alive across the frames still in flight.
+    /// Headless CPU targets drop textures immediately and do not retire frames.
+    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
     retired_frames: VecDeque<Vec<Arc<dyn Any + Send + Sync>>>,
     gpu: RefCell<Option<GpuBackend>>,
 }
 
 impl DeviceState {
+    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
     fn advance_retired_frames(&mut self) {
         let newly_retired = self.textures.take_retired_leases();
         self.retired_frames.push_back(newly_retired);
@@ -227,6 +234,7 @@ impl Drop for DeviceState {
         }
         self.textures.clear();
         let _ = self.textures.take_retired_leases();
+        #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
         self.retired_frames.clear();
         *self.gpu.get_mut() = None;
     }
@@ -307,6 +315,7 @@ impl Rasterizer {
         self.device = Some(DeviceState {
             generation,
             textures: textures::TextureCache::default(),
+            #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
             retired_frames: VecDeque::new(),
             gpu: RefCell::new(None),
         });

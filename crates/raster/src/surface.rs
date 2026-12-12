@@ -28,6 +28,7 @@ impl RawSurfaceHandle {
     }
 }
 
+#[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
 pub(crate) enum SurfaceBackend {
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     Metal(crate::metal::MetalWindowSurface),
@@ -35,8 +36,6 @@ pub(crate) enum SurfaceBackend {
     Vulkan(crate::android_vulkan::VulkanWindowSurface),
     #[cfg(target_os = "android")]
     Gles(crate::android_egl::EglWindowSurface),
-    #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
-    Unsupported,
 }
 
 /// A window surface owned by the raster queue.
@@ -44,6 +43,7 @@ pub struct RenderSurface {
     handle: RawSurfaceHandle,
     pub(crate) pixels: PixelSize,
     device: u64,
+    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
     pub(crate) backend: SurfaceBackend,
 }
 
@@ -154,13 +154,21 @@ impl Rasterizer {
             return Err(Status::NotReady);
         }
         let generation = self.ensure_device();
-        let backend = self.open_surface_backend(handle, pixels)?;
-        Ok(RenderSurface {
-            handle,
-            pixels,
-            device: generation,
-            backend,
-        })
+        #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+        {
+            let backend = self.open_surface_backend(handle, pixels)?;
+            return Ok(RenderSurface {
+                handle,
+                pixels,
+                device: generation,
+                backend,
+            });
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+        {
+            let _ = (handle, pixels, generation);
+            Err(Status::NoDevice(RasterBackend::Gles))
+        }
     }
 
     #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -295,16 +303,6 @@ impl Rasterizer {
             }
         }
         Err(last_error)
-    }
-
-    #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
-    fn open_surface_backend(
-        &mut self,
-        _handle: RawSurfaceHandle,
-        _pixels: PixelSize,
-    ) -> Result<SurfaceBackend, Status> {
-        let _ = RasterBackend::Vulkan;
-        Err(Status::NoDevice(RasterBackend::Gles))
     }
 
     /// Replaces a lost device and opens the most recent native target again.
