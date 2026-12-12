@@ -14,7 +14,7 @@ use skia_safe::canvas::SaveLayerRec;
 use skia_safe::gradient::{Colors, Gradient as SkGradient, Interpolation, shaders};
 use skia_safe::{
     BlendMode as SkBlendMode, Canvas, ClipOp, Color4f, ColorSpace, Data, FilterMode, Font,
-    MaskFilter, MipmapMode, Paint, PaintStyle, PathBuilder, Point, Rect, RuntimeEffect,
+    FontHinting, MipmapMode, Paint, PaintStyle, PathBuilder, Point, Rect, RuntimeEffect,
     SamplingOptions, TileMode, color_filters, font, image_filters,
 };
 
@@ -573,6 +573,7 @@ impl<'a> Playback<'a> {
                             *color,
                             span_paints,
                             &mut self.stats,
+                            self.point_scale,
                         );
                     }
                 }
@@ -764,6 +765,7 @@ impl<'a> Playback<'a> {
                         self.fonts,
                         self.textures,
                         &mut self.stats,
+                        self.point_scale,
                     );
                 }
                 Command::ShaderEffect {
@@ -782,6 +784,37 @@ impl<'a> Playback<'a> {
                 self.canvas.restore_to_count(saved);
             }
         }
+    }
+
+    /// Drop shadow using the same Gaussian image filter as layer blurs.
+    /// `MaskFilter` uses a different kernel than that sigma.
+    fn draw_gaussian_shape(&mut self, shape: &RectShape, color: [u8; 4], sigma: f32) {
+        let mut paint = Paint::default();
+        paint.set_anti_alias(true);
+        paint.set_color(srgb_u8_to_color(color));
+        if !(sigma.is_finite() && sigma > 0.0) {
+            shape.draw(self.canvas, &paint);
+            return;
+        }
+        let margin = sigma * 3.0;
+        let bounds = shape.bounds();
+        let layer_bounds = Rect::from_ltrb(
+            bounds.left - margin,
+            bounds.top - margin,
+            bounds.right + margin,
+            bounds.bottom + margin,
+        );
+        let mut layer_paint = Paint::default();
+        if let Some(filter) = image_filters::blur((sigma, sigma), TileMode::Decal, None, None) {
+            layer_paint.set_image_filter(filter);
+        }
+        let rec = SaveLayerRec::default()
+            .bounds(&layer_bounds)
+            .paint(&layer_paint);
+        let saved = self.canvas.save_layer(&rec);
+        self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
+        shape.draw(self.canvas, &paint);
+        self.canvas.restore_to_count(saved);
     }
 
     #[expect(
@@ -828,18 +861,7 @@ impl<'a> Playback<'a> {
             };
             let shadow_shape =
                 RectShape::from_corner_shape(shadow_rect, shadow_radius, shadow_corners);
-            let mut paint = Paint::default();
-            paint.set_anti_alias(true);
-            paint.set_color(srgb_u8_to_color(bs.color));
-            if bs.blur_sigma.is_finite()
-                && bs.blur_sigma > 0.0
-                && let Some(mf) =
-                    MaskFilter::blur(skia_safe::BlurStyle::Normal, bs.blur_sigma, true)
-            {
-                let _: &mut Paint = paint.set_mask_filter(mf);
-                let _ = size_of::<MaskFilter>();
-            }
-            shadow_shape.draw(self.canvas, &paint);
+            self.draw_gaussian_shape(&shadow_shape, bs.color, bs.blur_sigma);
             self.stats.draws = self.stats.draws.saturating_add(1);
         }
 
@@ -853,13 +875,7 @@ impl<'a> Playback<'a> {
             let dy = sh.elevation * 0.25;
             let srect = Rect::from_xywh(bounds[0], bounds[1] + dy, bounds[2], bounds[3]);
             let sshape = RectShape::from_corner_shape(srect, corner_radius, corners);
-            let mut paint = Paint::default();
-            paint.set_anti_alias(true);
-            paint.set_color(srgb_u8_to_color(sh.color));
-            if let Some(mf) = MaskFilter::blur(skia_safe::BlurStyle::Normal, sigma, true) {
-                paint.set_mask_filter(mf);
-            }
-            sshape.draw(self.canvas, &paint);
+            self.draw_gaussian_shape(&sshape, sh.color, sigma);
             self.stats.draws = self.stats.draws.saturating_add(1);
         }
 
@@ -1135,50 +1151,21 @@ pub(crate) fn draw_shaped_paragraph(
     color: [u8; 4],
     span_paints: &[SpanPaint],
     stats: &mut RenderStats,
+    point_scale: f32,
 ) {
     if shaped.is_empty() {
         return;
     }
     let saved = canvas.save();
     canvas.translate((x, y));
-
-    for run in &shaped.runs {
-        let Some(typeface) = fonts.typeface(&run.face) else {
-            continue;
-        };
-        let mut paint = Paint::default();
-        paint.set_anti_alias(true);
-        apply_span_paint(
-            &mut paint,
-            run.span_index,
-            run.span_bounds,
-            color,
-            span_paints,
-        );
-        if paint.alpha() == 0 && paint.shader().is_none() {
-            continue;
-        }
-        draw_glyph_run(canvas, typeface, run, &paint);
-        stats.draws = stats.draws.saturating_add(1);
-    }
-
-    for line in &shaped.decorations {
-        let Some(rect) = rect_from_array(line.rect) else {
-            continue;
-        };
-        let mut paint = Paint::default();
-        paint.set_anti_alias(true);
-        apply_span_paint(
-            &mut paint,
-            line.span_index,
-            line.span_bounds,
-            color,
-            span_paints,
-        );
-        canvas.draw_rect(rect, &paint);
-        stats.draws = stats.draws.saturating_add(1);
-    }
-
+    paint_shaped(
+        canvas,
+        shaped,
+        fonts,
+        ParagraphInk::Spans { color, span_paints },
+        stats,
+        point_scale,
+    );
     canvas.restore_to_count(saved);
 }
 
@@ -1189,22 +1176,120 @@ pub(crate) fn draw_shaped_paragraph_with_paint(
     fonts: &FontLibrary,
     paint: &Paint,
     stats: &mut RenderStats,
+    point_scale: f32,
 ) {
     if shaped.is_empty() {
         return;
     }
+    paint_shaped(
+        canvas,
+        shaped,
+        fonts,
+        ParagraphInk::Paint(paint),
+        stats,
+        point_scale,
+    );
+}
+
+enum ParagraphInk<'a> {
+    Paint(&'a Paint),
+    Spans {
+        color: [u8; 4],
+        span_paints: &'a [SpanPaint],
+    },
+}
+
+/// How glyph masks are placed relative to the previous atlas.
+#[derive(Clone, Copy)]
+enum GlyphGrid {
+    /// Axis-aligned scene text: 1/4 device-px horizontal buckets and integer device Y.
+    Device,
+    /// Rotated or non-uniform text, rasterized before the CTM is applied.
+    Local,
+}
+
+fn paint_shaped(
+    canvas: &Canvas,
+    shaped: &ShapedParagraph,
+    fonts: &FontLibrary,
+    ink: ParagraphInk<'_>,
+    stats: &mut RenderStats,
+    point_scale: f32,
+) {
+    let matrix = canvas.local_to_device_as_3x3();
+    let grid = if glyphs_follow_device_grid(&matrix, point_scale) {
+        GlyphGrid::Device
+    } else {
+        GlyphGrid::Local
+    };
+    emit_shaped(canvas, shaped, fonts, &ink, stats, grid);
+}
+
+fn glyphs_follow_device_grid(matrix: &skia_safe::Matrix, point_scale: f32) -> bool {
+    let tolerance = 0.001 * point_scale.abs().max(1.0);
+    matrix.skew_x().abs() <= 1e-3
+        && matrix.skew_y().abs() <= 1e-3
+        && (matrix.scale_x() - point_scale).abs() <= tolerance
+        && (matrix.scale_y() - point_scale).abs() <= tolerance
+}
+
+fn emit_shaped(
+    canvas: &Canvas,
+    shaped: &ShapedParagraph,
+    fonts: &FontLibrary,
+    ink: &ParagraphInk<'_>,
+    stats: &mut RenderStats,
+    grid: GlyphGrid,
+) {
     for run in &shaped.runs {
         let Some(typeface) = fonts.typeface(&run.face) else {
             continue;
         };
-        draw_glyph_run(canvas, typeface, run, paint);
-        stats.draws = stats.draws.saturating_add(1);
+        match ink {
+            ParagraphInk::Paint(paint) => {
+                draw_glyph_run(canvas, typeface, run, paint, grid);
+                stats.draws = stats.draws.saturating_add(1);
+            }
+            ParagraphInk::Spans { color, span_paints } => {
+                let mut paint = Paint::default();
+                paint.set_anti_alias(true);
+                apply_span_paint(
+                    &mut paint,
+                    run.span_index,
+                    run.span_bounds,
+                    *color,
+                    span_paints,
+                );
+                if paint.alpha() == 0 && paint.shader().is_none() {
+                    continue;
+                }
+                draw_glyph_run(canvas, typeface, run, &paint, grid);
+                stats.draws = stats.draws.saturating_add(1);
+            }
+        }
     }
     for line in &shaped.decorations {
-        if let Some(rect) = rect_from_array(line.rect) {
-            canvas.draw_rect(rect, paint);
-            stats.draws = stats.draws.saturating_add(1);
+        let Some(rect) = rect_from_array(line.rect) else {
+            continue;
+        };
+        match ink {
+            ParagraphInk::Paint(paint) => {
+                canvas.draw_rect(rect, paint);
+            }
+            ParagraphInk::Spans { color, span_paints } => {
+                let mut paint = Paint::default();
+                paint.set_anti_alias(true);
+                apply_span_paint(
+                    &mut paint,
+                    line.span_index,
+                    line.span_bounds,
+                    *color,
+                    span_paints,
+                );
+                canvas.draw_rect(rect, &paint);
+            }
         }
+        stats.draws = stats.draws.saturating_add(1);
     }
 }
 
@@ -1213,16 +1298,32 @@ fn draw_glyph_run(
     typeface: skia_safe::Typeface,
     run: &engine::scene::ShapedRun,
     paint: &Paint,
+    grid: GlyphGrid,
 ) {
     let mut sk_font = Font::from_typeface(typeface, run.font_size);
     sk_font.set_embolden(run.embolden);
     sk_font.set_subpixel(true);
     sk_font.set_edging(font::Edging::AntiAlias);
+    // FreeType hinting does not match the previous swash masks.
+    sk_font.set_hinting(FontHinting::None);
     if let Some(deg) = run.skew_degrees {
         sk_font.set_skew_x(-deg.to_radians().tan());
     }
-    let glyph_ids: Vec<u16> = run.glyphs.iter().map(|g| g.id).collect();
-    let positions: Vec<Point> = run.glyphs.iter().map(|g| Point::new(g.x, g.y)).collect();
+    let glyph_ids: Vec<u16> = run.glyphs.iter().map(|glyph| glyph.id).collect();
+    let positions: Vec<Point> = match grid {
+        GlyphGrid::Local => run
+            .glyphs
+            .iter()
+            .map(|glyph| Point::new(glyph.x, glyph.y))
+            .collect(),
+        GlyphGrid::Device => {
+            let matrix = canvas.local_to_device_as_3x3();
+            run.glyphs
+                .iter()
+                .map(|glyph| snap_device_glyph(&matrix, glyph.x, glyph.y))
+                .collect()
+        }
+    };
     canvas.draw_glyphs_at(
         &glyph_ids,
         positions.as_slice(),
@@ -1230,6 +1331,27 @@ fn draw_glyph_run(
         &sk_font,
         paint,
     );
+}
+
+/// Horizontal buckets and integer device Y, matching the previous atlas phase.
+fn snap_device_glyph(matrix: &skia_safe::Matrix, x: f32, y: f32) -> Point {
+    let scale = matrix.scale_x().abs().max(0.001);
+    let buckets = if scale < 2.0 {
+        4.0
+    } else if scale < 2.75 {
+        2.0
+    } else {
+        1.0
+    };
+    let dx = matrix.scale_x() * x + matrix.translate_x();
+    let dy = matrix.scale_y() * y + matrix.translate_y();
+    let frac = dx.rem_euclid(1.0);
+    let bucket = (frac * buckets).floor().min(buckets - 1.0);
+    let snapped_x = dx - frac + bucket / buckets;
+    let snapped_y = (dy + 0.5).floor();
+    let local_x = (snapped_x - matrix.translate_x()) / matrix.scale_x();
+    let local_y = (snapped_y - matrix.translate_y()) / matrix.scale_y();
+    Point::new(local_x, local_y)
 }
 
 fn apply_span_paint(

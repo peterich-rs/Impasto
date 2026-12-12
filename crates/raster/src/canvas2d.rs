@@ -169,6 +169,7 @@ pub(crate) fn draw_canvas(
     fonts: &FontLibrary,
     textures: &FxHashMap<std::sync::Arc<str>, GpuImage>,
     stats: &mut RenderStats,
+    point_scale: f32,
 ) {
     let Some(outer_rect) = rect_from_array([x, y, width, height]) else {
         return;
@@ -347,7 +348,7 @@ pub(crate) fn draw_canvas(
                 stats.draws = stats.draws.saturating_add(1);
             }
             CanvasOp::Text(text) => {
-                draw_canvas_text(canvas, text, fonts, stats);
+                draw_canvas_text(canvas, text, fonts, stats, point_scale);
             }
             CanvasOp::Image(img) => {
                 draw_canvas_image(canvas, img, textures, stats);
@@ -381,6 +382,7 @@ fn draw_canvas_text(
     text: &CanvasTextOp,
     fonts: &FontLibrary,
     stats: &mut RenderStats,
+    point_scale: f32,
 ) {
     let Some(shaped) = text.shaped.as_deref() else {
         return;
@@ -405,7 +407,7 @@ fn draw_canvas_text(
     canvas.concat(&matrix_from_affine(text.ctm));
     canvas.concat(&matrix_from_affine(squeeze));
     canvas.translate((text.x, text.y));
-    draw_shaped_paragraph_with_paint(canvas, shaped, fonts, &paint, stats);
+    draw_shaped_paragraph_with_paint(canvas, shaped, fonts, &paint, stats, point_scale);
     canvas.restore();
 }
 
