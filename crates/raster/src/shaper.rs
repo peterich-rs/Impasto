@@ -1,1126 +1,1060 @@
-//! Parley-backed [`Shaper`] for the UI queue.
-//!
-//! One instance lives on the UI thread. It shapes with Parley, freezes the
-//! glyphs into [`engine::scene::ShapedParagraph`], and keeps a two-level
-//! cache: the shaping result (independent of width and color) and the
-//! broken, frozen result (per width). A color change reuses both.
-//!
-//! Impasto's truncation rules (`max_lines`, a custom ellipsis, and no soft
-//! wrap) are applied here rather than by Parley: the shaper decides which
-//! source prefix stays visible, then shapes that prefix with the same span
-//! styles. Line boxes, carets, and glyphs all come from the visible layout.
+//! SkParagraph-backed [`Shaper`] for the UI queue.
 
-use std::cell::OnceCell;
-use std::hash::BuildHasher;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
-use engine::scene::{TextAlign, TextOverflow, TextStyle};
+use engine::scene::{
+    DecorationLine, FontFaceId, FontSlant, PositionedGlyph, ShapedParagraph, ShapedRun, TextAlign,
+    TextOverflow, TextStyle,
+};
 use engine::text::{
-    Affinity, CanvasMetrics, CanvasTextLayout, Caret, InlineAlign, InlineBoxKey, MetricsKey,
-    ParagraphMetrics, Shaper, SpanMetrics, TextSize,
+    Affinity, CanvasMetrics, CanvasTextLayout, Caret, InlineAlign, InlineBoxKey, InlinePlacement,
+    MetricsKey, ParagraphMetrics, Shaper, SpanMetrics, TextLine, TextSize, resolved_line_height,
 };
-use parley::style::{FontFamily, FontFamilyName, FontStyle, FontWeight, GenericFamily};
-use parley::{
-    Alignment, AlignmentOptions, BaseDirection, FontContext, Layout, LayoutContext, LineHeight,
-    StyleProperty, TextWrapMode,
-};
-
+use engine::tree::Rect as EngineRect;
 use rustc_hash::{FxBuildHasher, FxHashMap};
+use skia_safe::textlayout::{
+    Affinity as SkAffinity, FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle,
+    PlaceholderAlignment, PlaceholderStyle, PositionWithAffinity, RectHeightStyle, RectWidthStyle,
+    TextAlign as SkTextAlign, TextBaseline, TextDirection as SkTextDirection,
+    TextStyle as SkTextStyle, TypefaceFontProvider,
+};
+use skia_safe::{
+    Data, FontMgr, FontStyle, font_style::Slant, font_style::Weight, font_style::Width,
+};
+use std::hash::BuildHasher as _;
 
-use crate::cache::BudgetCache;
 use crate::fonts::{FontLibrary, ShapeStats};
-use crate::text_index::Utf8ToUtf16;
 
-mod fast_ascii;
-mod freeze;
-
-use fast_ascii::{AsciiFaceCache, AsciiParagraph, FaceKey};
-use freeze::{freeze_paragraph, read_lines, size_of};
-
-/// Brush: the logical span whose paint colors a run. `None` is the default.
-type SpanBrush = Option<u32>;
-
-const SHAPE_CAP: usize = 2048;
-const SHAPE_BYTES: usize = 12 * 1024 * 1024;
-const FROZEN_BYTES: usize = 16 * 1024 * 1024;
-const ASCII_FROZEN_BYTES: usize = 2 * 1024 * 1024;
-const CANVAS_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 512;
 const MAX_CACHEABLE_TEXT: usize = 4096;
-const CANVAS_SHAPE_CAP: usize = 1024;
-const CANVAS_SHAPE_MAX_BYTES: usize = 256;
+const CANVAS_MAX_TEXT: usize = 2048;
 
-#[derive(PartialEq, Eq, Hash)]
-struct CanvasShapeKey {
-    text: Box<str>,
+struct CachedParagraph {
     revision: u64,
-    style: TextStyle,
-    size: u32,
-}
-
-/// Geometry a shaping cache entry depends on. Width and color are excluded.
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct ShapeId {
-    revision: u64,
-    text: Arc<str>,
-    style: Arc<TextStyle>,
-    spans: Arc<[SpanMetrics]>,
-    font_size: u32,
-    inline_boxes: Arc<[InlineBoxKey]>,
-}
-
-/// Width-independent shaping and the most recent line break.
-struct ShapedText {
-    layout: Layout<SpanBrush>,
-    broken: Option<BrokenText>,
-    intrinsic_width: Option<f32>,
-}
-
-struct BrokenText {
-    width: u32,
-    truncated: Option<TruncatedText>,
-    map: OnceCell<Utf8ToUtf16>,
-}
-
-struct TruncatedText {
-    layout: Option<Layout<SpanBrush>>,
-    visible: Arc<str>,
-    spans: Arc<[SpanMetrics]>,
-    source_end: usize,
-}
-
-struct VisibleText<'a> {
-    layout: &'a Layout<SpanBrush>,
-    visible: &'a str,
-    spans: &'a [SpanMetrics],
-    source_end: usize,
-    map: &'a OnceCell<Utf8ToUtf16>,
-}
-
-impl VisibleText<'_> {
-    fn source_map(&self) -> (&Utf8ToUtf16, u32) {
-        let map = self.map.get_or_init(|| Utf8ToUtf16::new(self.visible));
-        (map, map.unit_at(self.source_end))
-    }
-}
-
-impl ShapedText {
-    fn intrinsic_width(shaped: &Mutex<Self>, text: &str) -> f32 {
-        let mut shaped = shaped.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(width) = shaped.intrinsic_width {
-            return width;
-        }
-        let width = if text
-            .chars()
-            .any(|ch| matches!(ch as u32, 0x0590..=0x08ff | 0xfb1d..=0xfeff))
-        {
-            // Parley's intrinsic-width calculation does not handle mixed bidi runs.
-            shaped.layout.break_all_lines(Some(0.0));
-            shaped.broken = None;
-            shaped.layout.width()
-        } else {
-            shaped.layout.calculate_content_widths().min
-        };
-        shaped.intrinsic_width = Some(width);
-        width
-    }
-}
-
-#[derive(PartialEq, Eq, Hash)]
-struct MarkKey {
-    revision: u64,
-    style: Arc<TextStyle>,
-    font_size: u32,
-}
-
-#[derive(PartialEq, Eq, Hash)]
-struct FrozenKey {
-    shape: ShapeId,
-    width: u32,
-}
-
-struct FrozenAscii {
-    revision: u64,
-    text: Arc<str>,
-    style: Arc<TextStyle>,
-    font_size: u32,
-    width: u32,
+    key: MetricsKey,
     metrics: Arc<ParagraphMetrics>,
 }
 
-impl FrozenAscii {
-    fn matches(&self, revision: u64, key: &MetricsKey) -> bool {
-        self.revision == revision
-            && self.width == key.max_width
-            && self.font_size == key.font_size
-            && (Arc::ptr_eq(&self.style, &key.style) || self.style == key.style)
-            && (Arc::ptr_eq(&self.text, &key.text) || self.text == key.text)
-    }
+struct CachedCanvas {
+    revision: u64,
+    text: Arc<str>,
+    style: TextStyle,
+    font_size_bits: u32,
+    layout: CanvasTextLayout,
 }
 
-fn style_bytes(style: &TextStyle) -> usize {
-    style
-        .family
-        .as_ref()
-        .map_or(0, String::capacity)
-        .saturating_add(style.ellipsis.as_ref().map_or(0, String::capacity))
-}
-
-fn estimate_shape_bytes(text: &str, style: &TextStyle, spans: &[SpanMetrics]) -> usize {
-    // Parley layouts also retain runs, clusters and font handles.
-    512usize
-        .saturating_add(text.len().saturating_mul(96))
-        .saturating_add(spans.len().saturating_mul(192))
-        .saturating_add(style_bytes(style))
-}
-
-/// Parley shaper owned by the UI queue.
-pub struct ParleyShaper {
+/// Skia SkParagraph text shaper owned by the UI thread.
+pub struct SkiaShaper {
     library: FontLibrary,
-    layout: LayoutContext<SpanBrush>,
-    fonts: FontContext,
-    shapes: BudgetCache<ShapeId, Arc<Mutex<ShapedText>>>,
-    frozen_shapes: BudgetCache<FrozenKey, Arc<ParagraphMetrics>>,
-    frozen_ascii: BudgetCache<u64, FrozenAscii>,
-    mark_widths: FxHashMap<MarkKey, f32>,
-    ascii_faces: FxHashMap<FaceKey, Option<Arc<AsciiFaceCache>>>,
-    last_ascii_face: Option<(FaceKey, Option<Arc<AsciiFaceCache>>)>,
-    #[cfg(test)]
-    force_parley: bool,
-    canvas_shapes: BudgetCache<CanvasShapeKey, CanvasTextLayout>,
+    synced_revision: u64,
+    registered_families: Vec<String>,
+    font_mgr: FontMgr,
+    font_collection: FontCollection,
+    metrics_cache: FxHashMap<u64, CachedParagraph>,
+    canvas_cache: FxHashMap<u64, CachedCanvas>,
     stats: ShapeStats,
 }
 
-impl std::fmt::Debug for ParleyShaper {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ParleyShaper")
-            .field("shapes", &self.shapes.len())
-            .finish_non_exhaustive()
-    }
-}
-
-impl ParleyShaper {
+impl SkiaShaper {
     pub fn new(library: FontLibrary) -> Self {
-        Self {
+        let mut shaper = Self {
             library,
-            layout: LayoutContext::new(),
-            fonts: FontContext::new(),
-            shapes: BudgetCache::new(SHAPE_CAP, SHAPE_BYTES),
-            frozen_shapes: BudgetCache::new(SHAPE_CAP, FROZEN_BYTES),
-            frozen_ascii: BudgetCache::new(SHAPE_CAP, ASCII_FROZEN_BYTES),
-            mark_widths: FxHashMap::default(),
-            ascii_faces: FxHashMap::default(),
-            last_ascii_face: None,
-            #[cfg(test)]
-            force_parley: false,
-            canvas_shapes: BudgetCache::new(CANVAS_SHAPE_CAP, CANVAS_BYTES),
+            synced_revision: u64::MAX,
+            registered_families: Vec::new(),
+            font_mgr: FontMgr::new(),
+            font_collection: FontCollection::new(),
+            metrics_cache: FxHashMap::default(),
+            canvas_cache: FxHashMap::default(),
             stats: ShapeStats::default(),
-        }
+        };
+        shaper.sync_fonts();
+        shaper
     }
 
-    /// The library this shaper resolves faces through. Share it with the
-    /// raster so a frozen run's face ID finds its bytes on that queue.
     pub fn library(&self) -> FontLibrary {
         self.library.clone()
     }
 
-    /// Counters since the last take.
     pub fn take_shape_stats(&mut self) -> ShapeStats {
         std::mem::take(&mut self.stats)
     }
 
-    /// Releases cached layouts after a host memory-pressure notification.
     pub fn trim(&mut self) {
-        self.shapes.clear();
-        self.frozen_shapes.clear();
-        self.frozen_ascii.clear();
-        self.canvas_shapes.clear();
-        self.mark_widths.clear();
-        self.ascii_faces.clear();
-        self.last_ascii_face = None;
+        let evicted =
+            u32::try_from(self.metrics_cache.len() + self.canvas_cache.len()).unwrap_or(u32::MAX);
+        self.metrics_cache.clear();
+        self.canvas_cache.clear();
+        self.stats.evicted = self.stats.evicted.saturating_add(evicted);
     }
 
-    /// Registers a face under `family`. Returns `false` when the bytes are
-    /// not a font. A changed mapping clears every cached layout.
     pub fn register_shared(&mut self, family: &str, bytes: Arc<[u8]>) -> bool {
-        match self.library.register(&mut self.fonts, bytes, family) {
-            Ok(_) => {
-                self.mark_widths.clear();
-                self.ascii_faces.clear();
-                self.last_ascii_face = None;
-                let invalidated = self.shapes.clear()
-                    + self.frozen_shapes.clear()
-                    + self.frozen_ascii.clear()
-                    + self.canvas_shapes.clear();
-                self.stats.registration_invalidated = self
-                    .stats
-                    .registration_invalidated
-                    .saturating_add(u32::try_from(invalidated).unwrap_or(u32::MAX));
-                true
-            }
-            Err(status) => {
-                tracing::warn!(target: "impasto::text", %family, %status, "font registration failed");
-                false
-            }
+        if family.is_empty() || bytes.is_empty() {
+            tracing::warn!(target: "impasto::text", family, "rejected empty font registration");
+            return false;
         }
+        let data = Data::new_copy(&bytes);
+        if self.font_mgr.new_from_data(data, None).is_none() {
+            tracing::warn!(target: "impasto::text", family, "rejected invalid font face");
+            return false;
+        }
+        if !self.library.register(family, bytes) {
+            return false;
+        }
+        let invalidated = u32::try_from(self.metrics_cache.len() + self.canvas_cache.len())
+            .unwrap_or(u32::MAX)
+            .max(1);
+        self.metrics_cache.clear();
+        self.canvas_cache.clear();
+        self.stats.registration_invalidated = self
+            .stats
+            .registration_invalidated
+            .saturating_add(invalidated);
+        self.sync_fonts();
+        true
     }
 
     pub fn register(&mut self, family: &str, bytes: &[u8]) -> bool {
         self.register_shared(family, Arc::from(bytes))
     }
 
-    fn ascii_face(&mut self, key: &MetricsKey) -> Option<Arc<AsciiFaceCache>> {
-        #[cfg(test)]
-        if self.force_parley {
-            return None;
+    fn sync_fonts(&mut self) {
+        let (revision, fonts) = self.library.snapshot();
+        if self.synced_revision == revision {
+            return;
         }
-        if !fast_ascii::eligible(key) {
-            return None;
-        }
-        let revision = self.library.revision();
-        if let Some((last, face)) = &self.last_ascii_face
-            && last.matches(revision, key)
-        {
-            return face.clone();
-        }
-        let face_key = FaceKey::new(revision, key);
-        let face = if let Some(face) = self.ascii_faces.get(&face_key) {
-            face.clone()
-        } else {
-            let face = self.calibrate_ascii_face(key);
-            if self.ascii_faces.len() == 64 {
-                self.ascii_faces.clear();
+        let mut provider = TypefaceFontProvider::new();
+        let mut families = Vec::with_capacity(fonts.len());
+        for entry in &fonts {
+            let data = Data::new_copy(&entry.bytes);
+            if let Some(typeface) = self.font_mgr.new_from_data(data, None) {
+                let _ = self
+                    .library
+                    .intern_typeface(&typeface, Some(Arc::clone(&entry.bytes)), 0);
+                provider.register_typeface(typeface, Some(entry.family.as_str()));
+                if !families.contains(&entry.family) {
+                    families.push(entry.family.clone());
+                }
             }
-            self.ascii_faces
-                .insert(FaceKey::new(revision, key), face.clone());
-            face
-        };
-        self.last_ascii_face = Some((face_key, face.clone()));
-        face
+        }
+        let mut collection = FontCollection::new();
+        collection.set_default_font_manager(self.font_mgr.clone(), None);
+        collection.set_asset_font_manager(FontMgr::from(provider));
+        self.font_collection = collection;
+        self.registered_families = families;
+        self.synced_revision = revision;
     }
 
-    fn calibrate_ascii_face(&mut self, key: &MetricsKey) -> Option<Arc<AsciiFaceCache>> {
-        let family = key.style.family.as_deref().unwrap_or("Sans").trim();
-        let family = if family.is_empty() { "Sans" } else { family };
-        let mut parsed = FontFamilyName::parse_css_list(family);
-        if !matches!(parsed.next(), Some(Ok(FontFamilyName::Named(name))) if name == family)
-            || parsed.next().is_some()
-        {
-            return None;
-        }
-        let candidate = {
-            let mut query = self.fonts.collection.query(&mut self.fonts.source_cache);
-            query.set_families([fontique::QueryFamily::Named(family)]);
-            query.set_attributes(fontique::Attributes {
-                weight: font_weight(&key.style),
-                style: font_style(&key.style),
-                ..fontique::Attributes::default()
-            });
-            query.first_available_font()?
-        };
-        let data = parley::FontData {
-            data: candidate.blob,
-            index: candidate.index,
-        };
-        if !self.library.is_registered_face(&data, family) {
-            return None;
-        }
-        let face = AsciiFaceCache::new(
-            &data,
-            self.library.resolve(&data),
-            candidate.synthesis,
-            f32::from_bits(key.font_size),
-            |size| {
-                let style = TextStyle {
-                    family: key.style.family.clone(),
-                    weight: key.style.weight,
-                    slant: key.style.slant,
-                    ..TextStyle::default()
-                };
-                let mut probe = self.shape(fast_ascii::CALIBRATION_TEXT, &style, &[], &[], size);
-                probe.break_all_lines(None);
-                probe
-            },
-        )?;
-        self.stats.note_shape(false);
-        Some(face)
-    }
-
-    fn ascii_metrics(&mut self, key: &MetricsKey) -> Option<Arc<ParagraphMetrics>> {
-        let revision = self.library.revision();
-        let face = self.ascii_face(key)?;
-        let hash = FxBuildHasher.hash_one((
-            revision,
-            &key.text,
-            &key.style,
-            key.font_size,
-            key.max_width,
-        ));
-        if let Some(entry) = self.frozen_ascii.get(&hash)
-            && entry.matches(revision, key)
-        {
-            self.stats.note_shape(true);
-            self.stats.note_freeze(true);
-            self.stats.note_ascii_fast();
-            return Some(Arc::clone(&entry.metrics));
-        }
-        let metrics = AsciiParagraph::new(key, &face)?.metrics();
-        self.note_text_size(key.text.len());
-        self.stats.note_shape(true);
-        self.stats.note_freeze(false);
-        self.stats.note_ascii_fast();
-        let bytes = 512usize
-            .saturating_add(key.text.len().saturating_mul(16))
-            .saturating_add(metrics.lines.len().saturating_mul(192))
-            .saturating_add(style_bytes(&key.style));
-        let evicted = self.frozen_ascii.insert(
-            hash,
-            FrozenAscii {
-                revision,
-                text: Arc::clone(&key.text),
-                style: Arc::clone(&key.style),
-                font_size: key.font_size,
-                width: key.max_width,
-                metrics: Arc::clone(&metrics),
-            },
-            bytes,
-        );
-        self.stats.evicted = self.stats.evicted.saturating_add(evicted);
-        Some(metrics)
-    }
-
-    /// Retrieves or builds the width-independent layout.
-    fn shaped(&mut self, id: &ShapeId) -> (Arc<Mutex<ShapedText>>, bool) {
-        if let Some(shaped) = self.shapes.get(id) {
-            return (Arc::clone(shaped), true);
-        }
-        self.note_text_size(id.text.len());
-        let font_size = f32::from_bits(id.font_size);
-        let mut layout = self.shape(&id.text, &id.style, &id.spans, &id.inline_boxes, font_size);
-        set_alignment(&mut layout, &id.style);
-        let shaped = Arc::new(Mutex::new(ShapedText {
-            layout,
-            broken: None,
-            intrinsic_width: None,
-        }));
-        if id.text.len() <= MAX_CACHEABLE_TEXT {
-            let evicted = self.shapes.insert(
-                id.clone(),
-                Arc::clone(&shaped),
-                estimate_shape_bytes(&id.text, &id.style, &id.spans),
-            );
-            self.stats.evicted = self.stats.evicted.saturating_add(evicted);
-        }
-        (shaped, false)
-    }
-
-    fn note_text_size(&mut self, bytes: usize) {
-        let bucket = match bytes {
-            0..=64 => 0,
-            65..=256 => 1,
-            257..=4096 => 2,
-            _ => 3,
-        };
-        self.stats.size_buckets[bucket] = self.stats.size_buckets[bucket].saturating_add(1);
-    }
-
-    /// Shapes without line breaks. Whitespace is preserved so the line
-    /// breaker sees the original text.
-    fn shape(
-        &mut self,
-        text: &str,
-        style: &TextStyle,
-        spans: &[SpanMetrics],
-        inline_boxes: &[InlineBoxKey],
-        font_size: f32,
-    ) -> Layout<SpanBrush> {
-        let family = style.family.as_deref().unwrap_or("Sans");
-        // Layout units are scene points. The font size is a style property;
-        // the raster applies the device pixel ratio when it scales glyphs.
-        let mut builder = self
-            .layout
-            .ranged_builder(&mut self.fonts, text, 1.0, false);
-        builder.set_base_direction(if style.direction_rtl {
-            BaseDirection::Rtl
-        } else {
-            BaseDirection::Ltr
-        });
-        builder.push_default(StyleProperty::FontFamily(font_families(family)));
-        builder.push_default(StyleProperty::FontSize(font_size));
-        builder.push_default(StyleProperty::FontWeight(font_weight(style)));
-        builder.push_default(StyleProperty::FontStyle(font_style(style)));
-        builder.push_default(StyleProperty::LineHeight(
-            if style.height.is_finite() && style.height > 0.0 {
-                LineHeight::FontSizeRelative(style.height)
-            } else {
-                LineHeight::MetricsRelative(1.0)
-            },
-        ));
-        builder.push_default(StyleProperty::Underline(style.underline));
-        builder.push_default(StyleProperty::Strikethrough(style.line_through));
-        builder.push_default(StyleProperty::TextWrapMode(if style.soft_wrap {
-            TextWrapMode::Wrap
-        } else {
-            TextWrapMode::NoWrap
-        }));
-        builder.push_default(StyleProperty::Brush(SpanBrush::None));
-        for (index, span) in spans.iter().enumerate() {
-            let start = span_start(spans, index);
-            let range = start..start + span.utf8.len();
-            if !span.family.is_empty() {
-                builder.push(
-                    StyleProperty::FontFamily(font_families(&span.family)),
-                    range.clone(),
-                );
-            }
-            builder.push(
-                StyleProperty::FontWeight(FontWeight::new(f32::from(span.weight))),
-                range.clone(),
-            );
-            builder.push(StyleProperty::Underline(span.underline), range.clone());
-            builder.push(
-                StyleProperty::Strikethrough(span.line_through),
-                range.clone(),
-            );
-            builder.push(StyleProperty::Brush(u32::try_from(index).ok()), range);
-        }
-        let mut last_index = None;
-        for item in inline_boxes {
-            if last_index.is_some_and(|last| last >= item.byte_index)
-                || !text
-                    .get(item.byte_index..)
-                    .is_some_and(|tail| tail.starts_with('\u{fffc}'))
-            {
-                continue;
-            }
-            let width = f32::from_bits(item.width_bits);
-            let height = f32::from_bits(item.height_bits);
-            let baseline = item.baseline_bits.map(f32::from_bits);
-            if !width.is_finite()
-                || !height.is_finite()
-                || width < 0.0
-                || height < 0.0
-                || baseline.is_some_and(|value| !value.is_finite())
-            {
-                continue;
-            }
-            last_index = Some(item.byte_index);
-            builder.push_inline_box(parley::InlineBox {
-                id: item.id,
-                index: item.byte_index,
-                kind: parley::InlineBoxKind::InFlow,
-                width,
-                height,
-                baseline,
-                vertical_align: match item.align {
-                    InlineAlign::Baseline => parley::VerticalAlign::BASELINE,
-                    InlineAlign::Middle => parley::VerticalAlign::MIDDLE,
-                    InlineAlign::Top => parley::VerticalAlign::TOP,
-                    InlineAlign::Bottom => parley::VerticalAlign::BOTTOM,
-                    InlineAlign::TextTop => parley::VerticalAlign::TEXT_TOP,
-                    InlineAlign::TextBottom => parley::VerticalAlign::TEXT_BOTTOM,
-                },
-            });
-        }
-        builder.build(text)
-    }
-
-    fn with_broken<R>(
+    fn build_paragraph(
         &mut self,
         key: &MetricsKey,
-        shaped: &Mutex<ShapedText>,
-        read: impl FnOnce(VisibleText<'_>) -> R,
-    ) -> R {
-        let mut shaped = shaped.lock().unwrap_or_else(PoisonError::into_inner);
-        let ShapedText { layout, broken, .. } = &mut *shaped;
-        let broken = match broken {
-            Some(broken) if broken.width == key.max_width => broken,
-            slot => slot.insert(self.break_text(layout, key)),
-        };
-        let map = &broken.map;
-        let visible = match &broken.truncated {
-            Some(narrowed) => VisibleText {
-                layout: narrowed.layout.as_ref().unwrap_or(layout),
-                visible: &narrowed.visible,
-                spans: &narrowed.spans,
-                source_end: narrowed.source_end,
-                map,
-            },
-            None => VisibleText {
-                layout,
-                visible: &key.text,
-                spans: &key.spans,
-                source_end: key.text.len(),
-                map,
-            },
-        };
-        read(visible)
-    }
-
-    fn break_text(&mut self, layout: &mut Layout<SpanBrush>, key: &MetricsKey) -> BrokenText {
+    ) -> (Paragraph, Vec<std::ops::Range<usize>>, f32) {
+        self.sync_fonts();
+        let font_size = clamp_font_size(f32::from_bits(key.font_size));
         let max_width = f32::from_bits(key.max_width);
-        let constraint = width_constraint(max_width);
-        layout.break_all_lines(constraint);
-        let truncated = visible_prefix(layout, key, max_width, |mark| {
-            self.cached_mark_width(key, mark)
-        })
-        .map(|(visible, spans, source_end)| {
-            let visible_layout = if visible == key.text {
-                None
-            } else {
-                let kept = key
-                    .inline_boxes
-                    .partition_point(|item| item.byte_index < source_end);
-                let mut visible_layout = self.shape(
-                    &visible,
-                    &key.style,
-                    &spans,
-                    &key.inline_boxes[..kept],
-                    f32::from_bits(key.font_size),
-                );
-                self.stats.built = self.stats.built.saturating_add(1);
-                set_alignment(&mut visible_layout, &key.style);
-                visible_layout.break_all_lines(constraint);
-                Some(visible_layout)
-            };
-            TruncatedText {
-                layout: visible_layout,
-                visible,
-                spans,
-                source_end,
-            }
+
+        let mut p_style = ParagraphStyle::new();
+        p_style.set_text_align(map_align(key.style.align));
+        p_style.set_text_direction(if key.style.direction_rtl {
+            SkTextDirection::RTL
+        } else {
+            SkTextDirection::LTR
         });
-        BrokenText {
-            width: key.max_width,
-            truncated,
-            map: OnceCell::new(),
-        }
-    }
 
-    fn cached_mark_width(&mut self, key: &MetricsKey, mark: &str) -> f32 {
-        let mark_key = MarkKey {
-            revision: self.library.revision(),
-            style: Arc::clone(&key.style),
-            font_size: key.font_size,
+        let ellipsis_lines = if !key.style.soft_wrap && key.style.overflow == TextOverflow::Ellipsis
+        {
+            Some(key.style.max_lines.unwrap_or(1).max(1))
+        } else {
+            key.style.max_lines
         };
-        if let Some(width) = self.mark_widths.get(&mark_key) {
-            return *width;
+        if key.style.overflow != TextOverflow::Visible
+            && let Some(max_lines) = ellipsis_lines
+            && max_lines > 0
+        {
+            p_style.set_max_lines(max_lines as usize);
+            if key.style.overflow == TextOverflow::Ellipsis {
+                let ellipsis = key.style.ellipsis_str().unwrap_or("\u{2026}");
+                p_style.set_ellipsis(ellipsis);
+            }
         }
-        let width = mark_width(
-            mark,
-            &key.style,
-            f32::from_bits(key.font_size),
-            &mut self.layout,
-            &mut self.fonts,
-        );
-        if self.mark_widths.len() == 256 {
-            self.mark_widths.clear();
-        }
-        self.mark_widths.insert(mark_key, width);
-        width
+        let base_style = make_sk_text_style(&key.style, font_size, &self.registered_families);
+        p_style.set_text_style(&base_style);
+
+        let mut builder = ParagraphBuilder::new(&p_style, self.font_collection.clone());
+        let span_ranges = populate_builder(&mut builder, key, font_size, &self.registered_families);
+        let mut paragraph = builder.build();
+        let layout_width = effective_layout_width(&key.style, max_width);
+        paragraph.layout(layout_width);
+        (paragraph, span_ranges, layout_width)
     }
 
-    /// Lines and frozen glyphs at the requested width.
-    fn freeze_slow(
-        &mut self,
-        key: &MetricsKey,
-        shaped: &Mutex<ShapedText>,
-    ) -> Arc<ParagraphMetrics> {
-        let library = self.library.clone();
-        self.with_broken(key, shaped, |visible| {
-            let layout = visible.layout;
-            let (map, source_end) = visible.source_map();
-            let lines = read_lines(layout, visible.visible, map, source_end);
-            let glyphs = freeze_paragraph(layout, &library, visible.spans);
-            let (size, baseline) = measured_geometry(layout, key);
-            let mut metrics = match glyphs {
-                Some(glyphs) => ParagraphMetrics::shaped(size, Arc::from(lines), baseline, glyphs),
-                None => ParagraphMetrics::with_baseline(size, Arc::from(lines), baseline),
+    fn measure_uncached(&mut self, key: &MetricsKey) -> Arc<ParagraphMetrics> {
+        let font_size = clamp_font_size(f32::from_bits(key.font_size));
+        let max_width = f32::from_bits(key.max_width);
+        self.stats.note_size(key.text.len());
+        let (mut paragraph, span_ranges, _) = self.build_paragraph(key);
+        let line_metrics = paragraph.get_line_metrics();
+
+        let mut lines = Vec::with_capacity(line_metrics.len());
+        let mut sk_line_y = Vec::with_capacity(line_metrics.len());
+        let mut cursor_y = 0.0_f32;
+        for lm in &line_metrics {
+            let lm_height = f32_from_f64(lm.height);
+            let line_h = if !key.inline_boxes.is_empty() {
+                lm_height.max(resolved_line_height(&key.style, font_size, lm_height))
+            } else {
+                resolved_line_height(&key.style, font_size, lm_height)
             };
-            if !key.inline_boxes.is_empty() {
-                metrics.inline_placements = freeze::inline_placements(layout, &key.inline_boxes);
-            }
-            Arc::new(metrics)
-        })
-    }
-
-    fn cache_frozen(&mut self, key: FrozenKey, metrics: &Arc<ParagraphMetrics>, bytes: usize) {
-        if key.shape.text.len() <= MAX_CACHEABLE_TEXT {
-            let evicted = self.frozen_shapes.insert(key, Arc::clone(metrics), bytes);
-            self.stats.evicted = self.stats.evicted.saturating_add(evicted);
+            let start = u32::try_from(lm.start_index).unwrap_or(u32::MAX);
+            let end = u32::try_from(lm.end_index).unwrap_or(u32::MAX);
+            let end_with_break = u32::try_from(lm.end_including_newline).unwrap_or(u32::MAX);
+            let lm_ascent = f32_from_f64(lm.ascent);
+            let sk_baseline = f32_from_f64(lm.baseline);
+            let baseline = if lm_ascent > 0.0 {
+                lm_ascent
+            } else {
+                (sk_baseline - cursor_y).max(0.0)
+            };
+            lines.push(TextLine {
+                start,
+                end,
+                end_with_break,
+                x: f32_from_f64(lm.left),
+                y: cursor_y,
+                w: f32_from_f64(lm.width),
+                h: line_h,
+                hard_break: lm.hard_break,
+                baseline,
+            });
+            sk_line_y.push((sk_baseline, cursor_y + baseline));
+            cursor_y += line_h;
         }
-    }
 
-    /// The broken layout for caret and word queries.
-    fn with_layout<R>(
-        &mut self,
-        key: &MetricsKey,
-        read: impl FnOnce(&Layout<SpanBrush>, &Utf8ToUtf16, u32) -> R,
-    ) -> Option<R> {
-        let (shaped, _) = self.shaped(&shape_id(&self.library, key));
-        Some(self.with_broken(key, &shaped, |visible| {
-            let (map, source_end) = visible.source_map();
-            read(visible.layout, map, source_end)
-        }))
-    }
-}
+        let first_baseline = lines.first().map_or(0.0, |line| line.baseline);
+        let raw_width = paragraph.longest_line().max(0.0);
+        let width = match key.style.overflow {
+            TextOverflow::Visible => raw_width,
+            _ if lines.len() <= 1 => raw_width,
+            _ => raw_width.min(max_width.max(0.0)),
+        };
+        let height = if lines.is_empty() {
+            paragraph.height().max(0.0)
+        } else {
+            cursor_y
+        };
 
-fn shape_id(library: &FontLibrary, key: &MetricsKey) -> ShapeId {
-    ShapeId {
-        revision: library.revision(),
-        text: Arc::clone(&key.text),
-        style: Arc::clone(&key.style),
-        spans: Arc::clone(&key.spans),
-        font_size: key.font_size,
-        inline_boxes: Arc::clone(&key.inline_boxes),
-    }
-}
-
-fn font_weight(style: &TextStyle) -> FontWeight {
-    FontWeight::new(f32::from(style.weight))
-}
-
-fn font_style(style: &TextStyle) -> FontStyle {
-    match style.slant {
-        engine::scene::FontSlant::Normal => FontStyle::Normal,
-        engine::scene::FontSlant::Italic => FontStyle::Italic,
-    }
-}
-
-/// Byte offset where span `index` starts in the concatenated text.
-fn span_start(spans: &[SpanMetrics], index: usize) -> usize {
-    spans[..index].iter().map(|span| span.utf8.len()).sum()
-}
-
-fn measured_geometry(layout: &Layout<SpanBrush>, key: &MetricsKey) -> (TextSize, f32) {
-    let max_width = f32::from_bits(key.max_width);
-    let size = size_of(
-        layout.width(),
-        layout.height(),
-        layout.len(),
-        max_width,
-        &key.style,
-    );
-    (size, layout.first_baseline().unwrap_or(0.0))
-}
-
-fn set_alignment(layout: &mut Layout<SpanBrush>, style: &TextStyle) {
-    layout.set_alignment(
-        physical_alignment(style.align),
-        AlignmentOptions {
-            align_when_overflowing: true,
-            last_line_alignment: None,
-        },
-    );
-}
-
-fn physical_alignment(align: TextAlign) -> Alignment {
-    match align {
-        TextAlign::Left => Alignment::Left,
-        TextAlign::Center => Alignment::Center,
-        TextAlign::Right => Alignment::Right,
-    }
-}
-
-fn font_families(family: &str) -> FontFamily<'_> {
-    use std::borrow::Cow;
-    static DEFAULT: [FontFamilyName<'static>; 3] = [
-        FontFamilyName::Named(Cow::Borrowed("Sans")),
-        FontFamilyName::Named(Cow::Borrowed("SansCJK")),
-        FontFamilyName::Generic(GenericFamily::SansSerif),
-    ];
-    let family = family.trim();
-    if family.is_empty() || family == "Sans" {
-        return FontFamily::List(Cow::Borrowed(&DEFAULT));
-    }
-    let mut families = FontFamilyName::parse_css_list(family)
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap_or_else(|_| vec![FontFamilyName::named(family)]);
-    families.extend_from_slice(&DEFAULT[1..]);
-    FontFamily::List(Cow::Owned(families))
-}
-
-fn width_constraint(max_width: f32) -> Option<f32> {
-    (max_width.is_finite() && max_width < engine::text::SINGLE_LINE_MAX)
-        .then_some(max_width.max(0.0))
-}
-
-fn visible_prefix(
-    lines: &Layout<SpanBrush>,
-    key: &MetricsKey,
-    max_width: f32,
-    measure_mark: impl FnOnce(&str) -> f32,
-) -> Option<(Arc<str>, Arc<[SpanMetrics]>, usize)> {
-    let text = &key.text;
-    let spans = &key.spans;
-    let style = &key.style;
-    if style.overflow == TextOverflow::Visible || text.is_empty() {
-        return None;
-    }
-    let limit = style.max_lines.filter(|&max| max > 0).unwrap_or(u32::MAX) as usize;
-    let index = limit.min(lines.len()).saturating_sub(1);
-    let last = lines.get(index)?;
-    let mark = style.ellipsis_str();
-    if lines.len() <= limit && (mark.is_none() || last.metrics().advance <= max_width) {
-        return None;
-    }
-
-    let line_start = last.text_range().start;
-    let mut end = last.text_range().end;
-    if let Some(mark) = mark {
-        let available = max_width - measure_mark(mark);
-        let mut advance = last.metrics().advance;
-        // Parley supplies clusters in visual order; cut at a source boundary
-        // so RTL tails, ligatures and emoji sequences stay intact.
-        let mut clusters: Vec<_> = last
-            .runs()
-            .flat_map(|run| run.visual_clusters())
-            .map(|cluster| (cluster.text_range().start, cluster.advance()))
-            .collect();
-        clusters.extend(
-            key.inline_boxes
-                .iter()
-                .filter(|item| (line_start..end).contains(&item.byte_index))
-                .map(|item| (item.byte_index, f32::from_bits(item.width_bits))),
+        let inline_placements = extract_inline_placements(
+            &key.text,
+            &paragraph,
+            &line_metrics,
+            &key.inline_boxes,
+            &lines,
+            &sk_line_y,
         );
-        clusters.sort_unstable_by_key(|&(byte, _)| std::cmp::Reverse(byte));
-        for (byte, width) in clusters {
-            if advance <= available {
-                break;
+        let shaped = (!key.text.is_empty()).then(|| {
+            freeze_paragraph(
+                &mut paragraph,
+                &self.library,
+                &key.style,
+                &key.spans,
+                &span_ranges,
+                &key.inline_boxes,
+                &sk_line_y,
+                [width, height],
+            )
+        });
+        let shaped = shaped.flatten();
+
+        let mut metrics = match shaped {
+            Some(shaped) => ParagraphMetrics::shaped(
+                TextSize { width, height },
+                Arc::from(lines),
+                first_baseline,
+                shaped,
+            ),
+            None => ParagraphMetrics::with_baseline(
+                TextSize { width, height },
+                Arc::from(lines),
+                first_baseline,
+            ),
+        };
+        metrics.inline_placements = inline_placements;
+        Arc::new(metrics)
+    }
+}
+
+fn clamp_font_size(font_size: f32) -> f32 {
+    if font_size.is_finite() && font_size > 0.0 {
+        font_size.max(1.0)
+    } else {
+        1.0
+    }
+}
+
+fn effective_layout_width(style: &TextStyle, max_width: f32) -> f32 {
+    if !style.soft_wrap && style.overflow != TextOverflow::Ellipsis {
+        f32::MAX
+    } else if max_width.is_finite() && max_width >= 0.0 {
+        max_width
+    } else {
+        f32::MAX
+    }
+}
+
+fn map_align(align: TextAlign) -> SkTextAlign {
+    match align {
+        TextAlign::Left => SkTextAlign::Left,
+        TextAlign::Center => SkTextAlign::Center,
+        TextAlign::Right => SkTextAlign::Right,
+    }
+}
+
+fn font_style(weight: u16, slant: FontSlant) -> FontStyle {
+    let slant = match slant {
+        FontSlant::Normal => Slant::Upright,
+        FontSlant::Italic => Slant::Italic,
+    };
+    FontStyle::new(
+        Weight::from(i32::from(weight.clamp(100, 900))),
+        Width::NORMAL,
+        slant,
+    )
+}
+
+fn collect_families<'a>(requested: Option<&'a str>, registered: &'a [String]) -> Vec<&'a str> {
+    let mut families = Vec::new();
+    if let Some(requested) = requested {
+        for part in requested
+            .split(',')
+            .map(|part| part.trim().trim_matches(|c| c == '"' || c == '\''))
+            .filter(|part| !part.is_empty())
+        {
+            if !families.contains(&part) {
+                families.push(part);
             }
-            advance -= width;
-            end = byte.max(line_start);
         }
     }
-    Some(narrow(text, spans, end, mark))
+    if registered.iter().any(|name| name == "Sans") && !families.contains(&"Sans") {
+        families.push("Sans");
+    }
+    for name in registered {
+        let name = name.as_str();
+        if !families.contains(&name) {
+            families.push(name);
+        }
+    }
+    families
 }
 
-fn narrow(
-    text: &str,
-    spans: &[SpanMetrics],
-    end: usize,
-    mark: Option<&str>,
-) -> (Arc<str>, Arc<[SpanMetrics]>, usize) {
-    let kept = text.get(..end).unwrap_or(text).trim_end();
-    let cut = kept.len();
-    let mut out = Vec::new();
-    let mut remaining = cut;
-    for span in spans {
-        if remaining == 0 {
-            break;
-        }
-        let take = remaining.min(span.utf8.len());
-        let mut span = span.clone();
-        if let Some(prefix) = span.utf8.get(..take) {
-            span.utf8 = Arc::from(prefix);
-        }
-        remaining -= take;
-        out.push(span);
-    }
-    let mut visible = kept.to_owned();
-    if let Some(mark) = mark {
-        visible.push_str(mark);
-        if let Some(last) = out.last_mut() {
-            let mut value = last.utf8.to_string();
-            value.push_str(mark);
-            last.utf8 = Arc::from(value);
-        }
-    }
-    (Arc::from(visible), Arc::from(out), cut)
-}
-
-/// Width of the ellipsis mark shaped alone with the paragraph style.
-fn mark_width(
-    mark: &str,
+fn make_sk_text_style(
     style: &TextStyle,
     font_size: f32,
-    lcx: &mut LayoutContext<SpanBrush>,
-    fcx: &mut FontContext,
-) -> f32 {
-    let family = style.family.as_deref().unwrap_or("Sans");
-    let mut builder = lcx.ranged_builder(fcx, mark, 1.0, false);
-    builder.push_default(StyleProperty::FontFamily(font_families(family)));
-    builder.push_default(StyleProperty::FontSize(font_size));
-    builder.push_default(StyleProperty::FontWeight(FontWeight::new(f32::from(
-        style.weight,
-    ))));
-    builder.push_default(StyleProperty::FontStyle(match style.slant {
-        engine::scene::FontSlant::Normal => FontStyle::Normal,
-        engine::scene::FontSlant::Italic => FontStyle::Italic,
-    }));
-    builder.push_default(StyleProperty::Brush(SpanBrush::None));
-    let mut layout = builder.build(mark);
-    layout.break_all_lines(None);
-    layout.width()
+    registered_families: &[String],
+) -> SkTextStyle {
+    let mut ts = SkTextStyle::new();
+    ts.set_font_size(font_size);
+    ts.set_font_style(font_style(style.weight, style.slant));
+    let families = collect_families(style.family.as_deref(), registered_families);
+    if !families.is_empty() {
+        ts.set_font_families(&families);
+    }
+    if style.height.is_finite() && style.height > 0.0 {
+        ts.set_height_override(true);
+        ts.set_height(style.height);
+    }
+    ts
 }
 
-fn collapsed(key: &MetricsKey) -> bool {
-    let width = f32::from_bits(key.max_width);
-    key.text.is_empty() || !width.is_finite() || width <= 0.0
+fn placeholder_style(item: &InlineBoxKey) -> Option<PlaceholderStyle> {
+    let width = f32::from_bits(item.width_bits);
+    let height = f32::from_bits(item.height_bits);
+    let baseline = item.baseline_bits.map(f32::from_bits);
+    if !width.is_finite()
+        || !height.is_finite()
+        || width < 0.0
+        || height < 0.0
+        || baseline.is_some_and(|value| !value.is_finite())
+    {
+        return None;
+    }
+    let alignment = match item.align {
+        InlineAlign::Baseline => PlaceholderAlignment::Baseline,
+        InlineAlign::Middle => PlaceholderAlignment::Middle,
+        InlineAlign::Top | InlineAlign::TextTop => PlaceholderAlignment::Top,
+        InlineAlign::Bottom | InlineAlign::TextBottom => PlaceholderAlignment::Bottom,
+    };
+    let baseline_offset = baseline.unwrap_or(height);
+    Some(PlaceholderStyle {
+        width,
+        height,
+        alignment,
+        baseline: TextBaseline::Alphabetic,
+        baseline_offset,
+    })
 }
 
-fn empty_size(style: &TextStyle, font_size: f32) -> TextSize {
-    TextSize {
-        width: 0.0,
-        height: engine::text::resolved_line_height(style, font_size, font_size),
+fn add_segment_with_placeholders(
+    builder: &mut ParagraphBuilder,
+    full_text: &str,
+    range: std::ops::Range<usize>,
+    boxes: &[InlineBoxKey],
+    cursor_box: &mut usize,
+) {
+    let mut pos = range.start;
+    while *cursor_box < boxes.len() {
+        let item = &boxes[*cursor_box];
+        if item.byte_index >= range.end {
+            break;
+        }
+        if item.byte_index >= pos
+            && full_text
+                .get(item.byte_index..)
+                .is_some_and(|rest| rest.starts_with('\u{fffc}'))
+        {
+            if item.byte_index > pos {
+                builder.add_text(&full_text[pos..item.byte_index]);
+            }
+            if let Some(ph) = placeholder_style(item) {
+                builder.add_placeholder(&ph);
+            } else {
+                builder.add_text("\u{fffc}");
+            }
+            pos = item.byte_index + '\u{fffc}'.len_utf8();
+        }
+        *cursor_box += 1;
+    }
+    if pos < range.end {
+        builder.add_text(&full_text[pos..range.end]);
     }
 }
 
-fn empty_metrics(style: &TextStyle, font_size: f32) -> ParagraphMetrics {
-    ParagraphMetrics::with_baseline(empty_size(style, font_size), Arc::from([]), 0.0)
+fn populate_builder(
+    builder: &mut ParagraphBuilder,
+    key: &MetricsKey,
+    font_size: f32,
+    registered_families: &[String],
+) -> Vec<std::ops::Range<usize>> {
+    let mut boxes: Vec<InlineBoxKey> = key.inline_boxes.iter().copied().collect();
+    boxes.sort_by_key(|item| item.byte_index);
+    let mut cursor_box = 0usize;
+
+    if key.spans.is_empty() {
+        add_segment_with_placeholders(
+            builder,
+            &key.text,
+            0..key.text.len(),
+            &boxes,
+            &mut cursor_box,
+        );
+        return Vec::new();
+    }
+
+    let mut span_ranges = Vec::with_capacity(key.spans.len());
+    let mut offset = 0usize;
+    for span in key.spans.iter() {
+        let end = offset.saturating_add(span.utf8.len()).min(key.text.len());
+        span_ranges.push(offset..end);
+        let mut span_style = make_sk_text_style(&key.style, font_size, registered_families);
+        let span_family = (!span.family.is_empty()).then_some(span.family.as_ref());
+        let families = collect_families(
+            span_family.or(key.style.family.as_deref()),
+            registered_families,
+        );
+        if !families.is_empty() {
+            span_style.set_font_families(&families);
+        }
+        span_style.set_font_style(font_style(span.weight, key.style.slant));
+        builder.push_style(&span_style);
+        add_segment_with_placeholders(builder, &key.text, offset..end, &boxes, &mut cursor_box);
+        builder.pop();
+        offset = end;
+    }
+    span_ranges
 }
 
-fn empty_caret(font_size: f32, affinity: Affinity) -> Caret {
-    Caret {
-        unit: 0,
-        x: 0.0,
-        y: 0.0,
-        w: 1.0,
-        h: font_size.max(0.0),
-        affinity,
+fn extract_inline_placements(
+    full_text: &str,
+    paragraph: &Paragraph,
+    line_metrics: &[skia_safe::textlayout::LineMetrics<'_>],
+    boxes: &[InlineBoxKey],
+    lines: &[TextLine],
+    sk_line_y: &[(f32, f32)],
+) -> Arc<[InlinePlacement]> {
+    if boxes.is_empty() {
+        return Arc::from([]);
     }
+    let rects = paragraph.get_rects_for_placeholders();
+    let max_visible_utf16 = line_metrics.last().map_or(0, |lm| {
+        u32::try_from(lm.end_including_newline.max(lm.end_index)).unwrap_or(u32::MAX)
+    });
+
+    // Collect boxes in insertion order matched to SkParagraph's placeholder rects.
+    let mut placements = Vec::with_capacity(boxes.len());
+    let mut rect_idx = 0usize;
+    for item in boxes {
+        let valid_item = placeholder_style(item).is_some();
+        let on_visible_line = utf8_to_utf16_offset(full_text, item.byte_index) < max_visible_utf16;
+        let rect = if valid_item {
+            let found = rects.get(rect_idx).map(|tb| tb.rect);
+            rect_idx += 1;
+            found
+        } else {
+            None
+        };
+        if let Some(rect) = rect
+            && on_visible_line
+            && rect.width() > 0.0
+            && rect.height() > 0.0
+        {
+            // Adjust Y if custom line height shifted the line relative to Skia's internal Y.
+            let mut dy = 0.0_f32;
+            let center_y = rect.center_y();
+            for (line_idx, (sk_base, out_base)) in sk_line_y.iter().enumerate() {
+                if let Some(lm) = line_metrics.get(line_idx) {
+                    let top = f32_from_f64(lm.baseline - lm.ascent);
+                    let bottom = f32_from_f64(lm.baseline + lm.descent);
+                    if center_y >= top - 1.0 && center_y <= bottom + 1.0 {
+                        let _ = lines.get(line_idx);
+                        dy = out_base - sk_base;
+                        break;
+                    }
+                }
+            }
+            placements.push(InlinePlacement {
+                id: item.id,
+                x: rect.left,
+                y: rect.top + dy,
+                w: rect.width(),
+                h: rect.height(),
+                hidden: false,
+            });
+        } else {
+            placements.push(InlinePlacement {
+                id: item.id,
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+                hidden: true,
+            });
+        }
+    }
+    Arc::from(placements)
 }
 
 #[expect(
-    clippy::cast_possible_truncation,
-    reason = "the bounds originate from Parley f32 layout coordinates"
+    clippy::too_many_arguments,
+    reason = "freezing SkParagraph runs combines line metrics, span ranges, inline boxes, and font library"
 )]
-fn caret_from(bounds: parley::BoundingBox, unit: u32, affinity: Affinity) -> Caret {
-    Caret {
-        unit,
-        x: bounds.x0 as f32,
-        y: bounds.y0 as f32,
-        w: 1.0,
-        h: (bounds.y1 - bounds.y0) as f32,
-        affinity,
+fn freeze_paragraph(
+    paragraph: &mut Paragraph,
+    library: &FontLibrary,
+    style: &TextStyle,
+    spans: &[SpanMetrics],
+    span_ranges: &[std::ops::Range<usize>],
+    inline_boxes: &[InlineBoxKey],
+    sk_line_y: &[(f32, f32)],
+    size: [f32; 2],
+) -> Option<Arc<ShapedParagraph>> {
+    struct CollectedRun {
+        line_index: usize,
+        face: Arc<FontFaceId>,
+        font_size: f32,
+        embolden: bool,
+        skew_degrees: Option<f32>,
+        ascent: f32,
+        descent: f32,
+        underline_offset: f32,
+        underline_thickness: f32,
+        strike_offset: f32,
+        strike_thickness: f32,
+        span_index: Option<u32>,
+        baseline: f32,
+        min_x: f32,
+        max_x: f32,
+        glyphs: Vec<PositionedGlyph>,
+    }
+
+    let mut collected: Vec<CollectedRun> = Vec::new();
+    let placeholder_starts: Vec<u32> = inline_boxes
+        .iter()
+        .filter_map(|item| u32::try_from(item.byte_index).ok())
+        .collect();
+
+    paragraph.visit(|line_index, info| {
+        let Some(info) = info else {
+            return;
+        };
+        let count = info.count();
+        if count == 0 {
+            return;
+        }
+        let font = info.font();
+        let typeface = font.typeface();
+        let face = library.intern_typeface(&typeface, None, 0);
+        let font_size = font.size().max(1.0);
+        let embolden = font.is_embolden();
+        let skew_degrees =
+            (font.skew_x().abs() > 1e-4).then(|| (-font.skew_x()).atan().to_degrees());
+        let (_, fm) = font.metrics();
+        let ascent = (-fm.ascent).max(font_size * 0.8);
+        let descent = fm.descent.max(font_size * 0.2);
+        let underline_thickness = fm
+            .underline_thickness()
+            .filter(|&v| v > 0.0)
+            .unwrap_or((font_size * 0.075).max(1.0));
+        let underline_offset = fm
+            .underline_position()
+            .filter(|v| v.is_finite() && *v != 0.0)
+            .unwrap_or(font_size * 0.14);
+        let strike_thickness = fm
+            .strikeout_thickness()
+            .filter(|&v| v > 0.0)
+            .unwrap_or((font_size * 0.075).max(1.0));
+        let strike_offset = fm
+            .strikeout_position()
+            .filter(|v| v.is_finite() && *v != 0.0)
+            .unwrap_or(-font_size * 0.30);
+
+        let origin = info.origin();
+        let dy_adjust = sk_line_y
+            .get(line_index)
+            .map_or(0.0, |(sk_base, out_base)| out_base - sk_base);
+        let baseline = origin.y + dy_adjust;
+        let run_min_x = origin.x;
+        let run_max_x = origin.x + info.advance_x();
+
+        let glyphs = info.glyphs();
+        let positions = info.positions();
+        let utf8_starts = info.utf8_starts();
+
+        let last_visible_span = span_ranges.len().checked_sub(1);
+        let mut active_span: Option<Option<u32>> = None;
+        let mut active_glyphs: Vec<PositionedGlyph> = Vec::new();
+
+        let flush_group = |collected: &mut Vec<CollectedRun>,
+                           span_index: Option<u32>,
+                           group_glyphs: &mut Vec<PositionedGlyph>| {
+            if group_glyphs.is_empty() {
+                return;
+            }
+            let min_x = group_glyphs
+                .first()
+                .map_or(run_min_x, |g| g.x)
+                .min(run_min_x);
+            let max_x = run_max_x.max(min_x);
+            collected.push(CollectedRun {
+                line_index,
+                face: Arc::clone(&face),
+                font_size,
+                embolden,
+                skew_degrees,
+                ascent,
+                descent,
+                underline_offset,
+                underline_thickness,
+                strike_offset,
+                strike_thickness,
+                span_index,
+                baseline,
+                min_x,
+                max_x,
+                glyphs: std::mem::take(group_glyphs),
+            });
+        };
+
+        for idx in 0..count {
+            let utf8_byte = utf8_starts.get(idx).copied().unwrap_or(u32::MAX);
+            if placeholder_starts.contains(&utf8_byte) {
+                continue;
+            }
+            let span_index = if span_ranges.is_empty() {
+                None
+            } else {
+                let b = usize::try_from(utf8_byte).unwrap_or(usize::MAX);
+                let found = span_ranges
+                    .iter()
+                    .position(|range| b >= range.start && b < range.end)
+                    .or(last_visible_span);
+                found.and_then(|i| u32::try_from(i).ok())
+            };
+
+            if active_span != Some(span_index) {
+                if let Some(prev_span) = active_span {
+                    flush_group(&mut collected, prev_span, &mut active_glyphs);
+                }
+                active_span = Some(span_index);
+            }
+            let pos = positions[idx];
+            active_glyphs.push(PositionedGlyph {
+                id: glyphs[idx],
+                x: origin.x + pos.x,
+                y: origin.y + pos.y + dy_adjust,
+            });
+        }
+        if let Some(prev_span) = active_span {
+            flush_group(&mut collected, prev_span, &mut active_glyphs);
+        }
+    });
+
+    if collected.is_empty() {
+        return None;
+    }
+
+    // Compute shared `(line_index, span_index)` bounds so gradients span fallback runs smoothly.
+    let mut line_span_extents: FxHashMap<(usize, Option<u32>), [f32; 4]> = FxHashMap::default();
+    for item in &collected {
+        let entry = line_span_extents
+            .entry((item.line_index, item.span_index))
+            .or_insert([
+                item.min_x,
+                item.baseline - item.ascent,
+                item.max_x,
+                item.baseline + item.descent,
+            ]);
+        entry[0] = entry[0].min(item.min_x);
+        entry[1] = entry[1].min(item.baseline - item.ascent);
+        entry[2] = entry[2].max(item.max_x);
+        entry[3] = entry[3].max(item.baseline + item.descent);
+    }
+
+    let mut runs = Vec::with_capacity(collected.len());
+    let mut decorations = Vec::new();
+    for item in collected {
+        let [bx0, by0, bx1, by1] = line_span_extents
+            .get(&(item.line_index, item.span_index))
+            .copied()
+            .unwrap_or([
+                item.min_x,
+                item.baseline - item.ascent,
+                item.max_x,
+                item.baseline + item.descent,
+            ]);
+        let span_bounds = [bx0, by0, (bx1 - bx0).max(0.0), (by1 - by0).max(0.0)];
+
+        let (underline, line_through) = match item.span_index {
+            Some(idx) => spans
+                .get(idx as usize)
+                .map_or((style.underline, style.line_through), |span| {
+                    (span.underline, span.line_through)
+                }),
+            None => (style.underline, style.line_through),
+        };
+        let width = (item.max_x - item.min_x).max(0.0);
+        if underline && width > 0.0 {
+            decorations.push(DecorationLine {
+                rect: [
+                    item.min_x,
+                    item.baseline + item.underline_offset - item.underline_thickness * 0.5,
+                    width,
+                    item.underline_thickness,
+                ],
+                span_index: item.span_index,
+                span_bounds,
+            });
+        }
+        if line_through && width > 0.0 {
+            decorations.push(DecorationLine {
+                rect: [
+                    item.min_x,
+                    item.baseline + item.strike_offset - item.strike_thickness * 0.5,
+                    width,
+                    item.strike_thickness,
+                ],
+                span_index: item.span_index,
+                span_bounds,
+            });
+        }
+
+        runs.push(ShapedRun {
+            face: item.face,
+            font_size: item.font_size,
+            normalized_coords: Box::new([]),
+            embolden: item.embolden,
+            skew_degrees: item.skew_degrees,
+            span_index: item.span_index,
+            span_bounds,
+            glyphs: item.glyphs.into_boxed_slice(),
+        });
+    }
+
+    Some(Arc::new(ShapedParagraph {
+        size,
+        runs: runs.into_boxed_slice(),
+        decorations: decorations.into_boxed_slice(),
+    }))
+}
+
+fn utf8_to_utf16_offset(text: &str, byte_offset: usize) -> u32 {
+    let clamped = text.floor_char_boundary(byte_offset.min(text.len()));
+    u32::try_from(text[..clamped].encode_utf16().count()).unwrap_or(u32::MAX)
+}
+
+fn utf16_len(text: &str) -> u32 {
+    u32::try_from(text.encode_utf16().count()).unwrap_or(u32::MAX)
+}
+
+fn f32_from_f64(value: f64) -> f32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Skia paragraph line metrics fit within f32 scene coordinates"
+    )]
+    {
+        value as f32
     }
 }
 
-impl Shaper for ParleyShaper {
+fn metrics_hash(revision: u64, key: &MetricsKey) -> u64 {
+    FxBuildHasher.hash_one((revision, key))
+}
+
+fn canvas_hash(revision: u64, text: &str, style: &TextStyle, font_size_bits: u32) -> u64 {
+    FxBuildHasher.hash_one((revision, text, style, font_size_bits))
+}
+
+impl Shaper for SkiaShaper {
     fn measure_cache_counts(&self) -> (u32, u32) {
         (self.stats.measure_hit, self.stats.measure_miss)
     }
 
     fn register_font(&mut self, family: &str, bytes: &[u8]) -> bool {
-        ParleyShaper::register(self, family, bytes)
+        self.register(family, bytes)
     }
 
     #[cfg(debug_assertions)]
     fn unregister_dev_font(&mut self, family: &str) {
-        self.library.unregister(&mut self.fonts, family);
-        self.trim();
+        self.library.unregister(family);
+        let invalidated = u32::try_from(self.metrics_cache.len() + self.canvas_cache.len())
+            .unwrap_or(u32::MAX)
+            .max(1);
+        self.metrics_cache.clear();
+        self.canvas_cache.clear();
+        self.stats.registration_invalidated = self
+            .stats
+            .registration_invalidated
+            .saturating_add(invalidated);
+        self.sync_fonts();
     }
 
     fn register_shared_font(&mut self, family: &str, bytes: Arc<[u8]>) -> bool {
-        ParleyShaper::register_shared(self, family, bytes)
+        self.register_shared(family, bytes)
     }
 
     fn metrics(&mut self, key: &MetricsKey) -> Arc<ParagraphMetrics> {
-        if collapsed(key) {
-            return Arc::new(empty_metrics(&key.style, f32::from_bits(key.font_size)));
+        self.sync_fonts();
+        let revision = self.synced_revision;
+        let cacheable = key.text.len() <= MAX_CACHEABLE_TEXT;
+        if cacheable {
+            let hash = metrics_hash(revision, key);
+            if let Some(entry) = self.metrics_cache.get(&hash)
+                && entry.revision == revision
+                && entry.key == *key
+            {
+                self.stats.note_shape(true);
+                self.stats.note_freeze(true);
+                return Arc::clone(&entry.metrics);
+            }
         }
-        if let Some(metrics) = self.ascii_metrics(key) {
-            return metrics;
-        }
-        let cache_key = FrozenKey {
-            shape: shape_id(&self.library, key),
-            width: key.max_width,
-        };
-        if let Some(metrics) = self.frozen_shapes.get(&cache_key) {
-            self.stats.note_shape(true);
-            self.stats.note_freeze(true);
-            return Arc::clone(metrics);
-        }
+
+        self.stats.note_shape(false);
         self.stats.note_freeze(false);
-        let (shaped, hit) = self.shaped(&cache_key.shape);
-        self.stats.note_shape(hit);
-        let metrics = self.freeze_slow(key, &shaped);
-        self.cache_frozen(
-            cache_key,
-            &metrics,
-            estimate_shape_bytes(&key.text, &key.style, &key.spans).saturating_mul(2),
-        );
+        let metrics = self.measure_uncached(key);
+
+        if cacheable {
+            if self.metrics_cache.len() >= MAX_CACHE_ENTRIES {
+                self.metrics_cache.clear();
+                self.stats.evicted = self
+                    .stats
+                    .evicted
+                    .saturating_add(u32::try_from(MAX_CACHE_ENTRIES).unwrap_or(u32::MAX));
+            }
+            let hash = metrics_hash(revision, key);
+            self.metrics_cache.insert(
+                hash,
+                CachedParagraph {
+                    revision,
+                    key: key.clone(),
+                    metrics: Arc::clone(&metrics),
+                },
+            );
+        }
         metrics
     }
 
-    fn measure_size(&mut self, key: &MetricsKey) -> (TextSize, f32) {
-        if collapsed(key) {
-            return (empty_size(&key.style, f32::from_bits(key.font_size)), 0.0);
-        }
-        if let Some(face) = self.ascii_face(key)
-            && let Some(paragraph) = AsciiParagraph::new(key, &face)
-        {
-            self.stats.note_shape(true);
-            self.stats.note_ascii_fast();
-            return paragraph.measure();
-        }
-        let id = shape_id(&self.library, key);
-        let (shaped, hit) = self.shaped(&id);
-        self.stats.note_shape(hit);
-        self.with_broken(key, &shaped, |visible| {
-            measured_geometry(visible.layout, key)
-        })
-    }
-
     fn intrinsic_width(&mut self, key: &MetricsKey) -> f32 {
-        if let Some(face) = self.ascii_face(key)
-            && let Some(width) = AsciiParagraph::min_width(key, &face)
-        {
-            self.stats.note_shape(true);
-            self.stats.note_ascii_fast();
-            return width;
-        }
-        let (shaped, hit) = self.shaped(&shape_id(&self.library, key));
-        self.stats.note_shape(hit);
-        ShapedText::intrinsic_width(&shaped, &key.text)
-    }
-
-    fn measure_min_content(&mut self, key: &MetricsKey) -> (f32, TextSize, f32) {
-        if !collapsed(key)
-            && let Some(face) = self.ascii_face(key)
-            && let Some(width) = AsciiParagraph::min_width(key, &face)
-            && let Some(paragraph) = AsciiParagraph::new(key, &face)
-        {
-            self.stats.note_shape(true);
-            self.stats.note_ascii_fast();
-            let (size, baseline) = paragraph.measure();
-            return (width, size, baseline);
-        }
-        let (shaped, hit) = self.shaped(&shape_id(&self.library, key));
-        self.stats.note_shape(hit);
-        let width = ShapedText::intrinsic_width(&shaped, &key.text);
-        let (size, baseline) = self.with_broken(key, &shaped, |visible| {
-            measured_geometry(visible.layout, key)
+        let mut unbounded = key.clone();
+        unbounded.max_width = f32::MAX.to_bits();
+        unbounded.style = Arc::new(TextStyle {
+            soft_wrap: true,
+            ..(*key.style).clone()
         });
-        (width, size, baseline)
+        let (paragraph, _, _) = self.build_paragraph(&unbounded);
+        let min_w = paragraph.min_intrinsic_width();
+        if min_w.is_finite() && min_w > 0.0 {
+            min_w
+        } else {
+            paragraph.longest_line().max(0.0)
+        }
     }
 
     fn min_content_metrics(&mut self, key: &MetricsKey) -> (f32, Arc<ParagraphMetrics>) {
         let width = self.intrinsic_width(key);
-        if !collapsed(key) {
-            return (width, self.metrics(key));
-        }
-        // The existing intrinsic API also reports Parley's font box for empty
-        // or collapsed paragraphs. The ordinary paint API can skip that work.
-        let (shaped, _) = self.shaped(&shape_id(&self.library, key));
-        (width, self.freeze_slow(key, &shaped))
+        let metrics = self.metrics(key);
+        (width, metrics)
     }
 
-    fn touch(&mut self, _key: &MetricsKey) {}
-
     fn caret_at_unit(&mut self, key: &MetricsKey, unit: u32, affinity: Affinity) -> Caret {
-        let font_size = f32::from_bits(key.font_size);
-        if key.text.is_empty() {
-            return empty_caret(font_size, affinity);
+        let font_size = clamp_font_size(f32::from_bits(key.font_size));
+        let max_unit = utf16_len(&key.text);
+        let unit = unit.min(max_unit);
+        let metrics = self.metrics(key);
+
+        if metrics.lines.is_empty() || key.text.is_empty() {
+            let line = metrics.lines.first();
+            let (x, y, h) = line.map_or((0.0, 0.0, font_size * 1.2), |l| (l.x, l.y, l.h));
+            return Caret {
+                unit: 0,
+                x,
+                y,
+                w: 1.0,
+                h,
+                affinity,
+            };
         }
-        self.with_layout(key, |layout, map, source_end| {
-            let unit = unit.min(source_end);
-            let cursor = parley::Cursor::from_byte_index(
-                layout,
-                map.byte_at(unit),
+
+        let line = metrics
+            .lines
+            .iter()
+            .find(|line| {
                 if affinity == Affinity::Upstream {
-                    parley::Affinity::Upstream
+                    unit > line.start && unit <= line.end
                 } else {
-                    parley::Affinity::Downstream
-                },
+                    unit >= line.start && unit < line.end
+                }
+            })
+            .or_else(|| {
+                metrics
+                    .lines
+                    .iter()
+                    .find(|line| unit >= line.start && unit <= line.end)
+            })
+            .unwrap_or(&metrics.lines[metrics.lines.len() - 1]);
+
+        let (paragraph, _, _) = self.build_paragraph(key);
+        let clamped_unit = unit.clamp(line.start, line.end);
+        let unit_usize = clamped_unit as usize;
+
+        let x = if clamped_unit == line.start {
+            if key.style.direction_rtl {
+                line.x + line.w
+            } else {
+                line.x
+            }
+        } else if clamped_unit >= line.end {
+            let boxes = paragraph.get_rects_for_range(
+                unit_usize.saturating_sub(1)..unit_usize,
+                RectHeightStyle::Tight,
+                RectWidthStyle::Tight,
             );
-            caret_from(cursor.geometry(layout, 1.0), unit, affinity)
-        })
-        .unwrap_or_else(|| empty_caret(font_size, affinity))
+            if let Some(tb) = boxes.last() {
+                if tb.direct == SkTextDirection::RTL {
+                    tb.rect.left
+                } else {
+                    tb.rect.right
+                }
+            } else if key.style.direction_rtl {
+                line.x
+            } else {
+                line.x + line.w
+            }
+        } else {
+            let boxes = paragraph.get_rects_for_range(
+                unit_usize..unit_usize.saturating_add(1),
+                RectHeightStyle::Tight,
+                RectWidthStyle::Tight,
+            );
+            if let Some(tb) = boxes.first() {
+                if tb.direct == SkTextDirection::RTL {
+                    tb.rect.right
+                } else {
+                    tb.rect.left
+                }
+            } else {
+                let prev_boxes = paragraph.get_rects_for_range(
+                    unit_usize.saturating_sub(1)..unit_usize,
+                    RectHeightStyle::Tight,
+                    RectWidthStyle::Tight,
+                );
+                prev_boxes.last().map_or(line.x, |tb| tb.rect.right)
+            }
+        };
+
+        Caret {
+            unit: clamped_unit,
+            x,
+            y: line.y,
+            w: 1.0,
+            h: line.h.max(font_size * 1.2),
+            affinity,
+        }
     }
 
     fn caret_at_point(&mut self, key: &MetricsKey, x: f32, y: f32) -> Caret {
-        let font_size = f32::from_bits(key.font_size);
         if key.text.is_empty() {
-            return empty_caret(font_size, Affinity::Downstream);
+            return self.caret_at_unit(key, 0, Affinity::Downstream);
         }
-        self.with_layout(key, |layout, map, source_end| {
-            let cursor = parley::Cursor::from_point(layout, x, y);
-            let unit = map.unit_at(cursor.index()).min(source_end);
-            let affinity = if cursor.affinity() == parley::Affinity::Upstream {
-                Affinity::Upstream
-            } else {
-                Affinity::Downstream
-            };
-            caret_from(cursor.geometry(layout, 1.0), unit, affinity)
-        })
-        .unwrap_or_else(|| empty_caret(font_size, Affinity::Downstream))
+        let (paragraph, _, _) = self.build_paragraph(key);
+        let PositionWithAffinity { position, affinity } =
+            paragraph.get_glyph_position_at_coordinate((x, y));
+        let unit = u32::try_from(position.max(0))
+            .unwrap_or(0)
+            .min(utf16_len(&key.text));
+        let affinity = match affinity {
+            SkAffinity::Upstream => Affinity::Upstream,
+            SkAffinity::Downstream => Affinity::Downstream,
+        };
+        self.caret_at_unit(key, unit, affinity)
+    }
+
+    fn selection_rects(&mut self, key: &MetricsKey, start: u32, end: u32) -> Vec<EngineRect> {
+        let max_unit = utf16_len(&key.text);
+        let start = start.min(max_unit);
+        let end = end.min(max_unit);
+        if start >= end || key.text.is_empty() {
+            return Vec::new();
+        }
+        let (paragraph, _, _) = self.build_paragraph(key);
+        let boxes = paragraph.get_rects_for_range(
+            (start as usize)..(end as usize),
+            RectHeightStyle::Max,
+            RectWidthStyle::Tight,
+        );
+        boxes
+            .into_iter()
+            .filter_map(|tb| {
+                let w = tb.rect.width();
+                let h = tb.rect.height();
+                (h > 0.0).then_some(EngineRect {
+                    x: tb.rect.left,
+                    y: tb.rect.top,
+                    w: w.max(1.0),
+                    h,
+                })
+            })
+            .collect()
     }
 
     fn word_range(&mut self, key: &MetricsKey, unit: u32) -> (u32, u32) {
         if key.text.is_empty() {
             return (0, 0);
         }
-        self.with_layout(key, |layout, map, source_end| {
-            let unit = unit.min(source_end);
-            let cursor = parley::Cursor::from_byte_index(
-                layout,
-                map.byte_at(unit),
-                parley::Affinity::Downstream,
-            );
-            let Some(cluster) = cursor.downstream_cluster(layout) else {
-                return (unit, unit);
-            };
-            let mut first = cluster;
-            let mut last = cluster;
-            if !last.is_space_or_nbsp() {
-                while !first.is_word_boundary() {
-                    let Some(previous) = first.previous_logical() else {
-                        break;
-                    };
-                    first = previous;
-                }
-                while let Some(next) = last.next_logical() {
-                    if next.is_word_boundary() {
-                        break;
-                    }
-                    last = next;
-                }
-            }
-            (
-                map.unit_at(first.text_range().start).min(source_end),
-                map.unit_at(last.text_range().end).min(source_end),
-            )
-        })
-        .unwrap_or((0, 0))
-    }
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Parley returns bounds in f64 around a scene-point f32 layout"
-    )]
-    fn selection_rects(
-        &mut self,
-        key: &MetricsKey,
-        start: u32,
-        end: u32,
-    ) -> Vec<engine::tree::Rect> {
-        self.with_layout(key, |layout, map, source_end| {
-            let anchor = parley::Cursor::from_byte_index(
-                layout,
-                map.byte_at(start.min(source_end)),
-                parley::Affinity::Downstream,
-            );
-            let focus = parley::Cursor::from_byte_index(
-                layout,
-                map.byte_at(end.min(source_end)),
-                parley::Affinity::Upstream,
-            );
-            if anchor.index() == focus.index() {
-                return Vec::new();
-            }
-            parley::Selection::new(anchor, focus)
-                .geometry(layout)
-                .into_iter()
-                .map(|(rect, _)| engine::tree::Rect {
-                    x: rect.x0 as f32,
-                    y: rect.y0 as f32,
-                    w: rect.width() as f32,
-                    h: rect.height() as f32,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+        let max_unit = utf16_len(&key.text);
+        let clamped = unit.min(max_unit);
+        let (paragraph, _, _) = self.build_paragraph(key);
+        let range = paragraph.get_word_boundary(clamped);
+        (
+            u32::try_from(range.start).unwrap_or(0).min(max_unit),
+            u32::try_from(range.end).unwrap_or(max_unit).min(max_unit),
+        )
     }
 
     fn canvas_metrics(
@@ -1137,289 +1071,214 @@ impl Shaper for ParleyShaper {
         &mut self,
         text: &str,
         style: &TextStyle,
-        font_size: f32,
+        size: f32,
     ) -> Option<CanvasTextLayout> {
-        if !font_size.is_finite() || font_size <= 0.0 {
+        if !size.is_finite() || size <= 0.0 {
             return None;
         }
-        let key = (text.len() <= CANVAS_SHAPE_MAX_BYTES).then(|| CanvasShapeKey {
-            text: text.into(),
-            revision: self.library.revision(),
-            style: style.clone(),
-            size: font_size.to_bits(),
-        });
-        if let Some(cached) = key.as_ref().and_then(|key| self.canvas_shapes.get(key)) {
-            self.stats.note_shape(true);
-            self.stats.note_freeze(true);
-            return Some(cached.clone());
+        self.sync_fonts();
+        let revision = self.synced_revision;
+        let size_bits = size.to_bits();
+        let cacheable = text.len() <= CANVAS_MAX_TEXT;
+        if cacheable {
+            let hash = canvas_hash(revision, text, style, size_bits);
+            if let Some(entry) = self.canvas_cache.get(&hash)
+                && entry.revision == revision
+                && entry.font_size_bits == size_bits
+                && entry.text.as_ref() == text
+                && entry.style == *style
+            {
+                return Some(entry.layout.clone());
+            }
         }
-        self.note_text_size(text.len());
-        self.stats.note_shape(false);
-        self.stats.note_freeze(false);
 
-        // Canvas text is one unbreakable line. An empty string still reports
-        // the font box, measured on a space, and no glyphs.
-        let probe = if text.is_empty() { " " } else { text };
-        let mut layout = self.shape(probe, style, &[], &[], font_size);
-        layout.break_all_lines(None);
-        let line = layout.get(0)?;
-        let metrics = line.metrics();
-        // Parley's baseline is measured from the line top. The font box
-        // around the alphabetic baseline is the ascent above and the
-        // remainder of the line height below.
-        let result = CanvasMetrics {
-            width: if text.is_empty() {
-                0.0
-            } else {
-                metrics.advance
-            },
-            ascent: metrics.baseline,
-            descent: metrics.line_height - metrics.baseline,
-        };
-        let shaped = if text.is_empty() {
-            None
+        let probe_style = Arc::new(TextStyle {
+            max_lines: None,
+            soft_wrap: false,
+            overflow: TextOverflow::Visible,
+            ..style.clone()
+        });
+        let measure_text: Arc<str> = if text.is_empty() {
+            Arc::from(" ")
         } else {
-            freeze_paragraph(&layout, &self.library, &[])
+            Arc::from(text)
         };
-        let result = CanvasTextLayout {
-            metrics: result,
-            shaped,
+        let key = engine::text::metrics_key(measure_text, probe_style, &[], size, f32::MAX);
+        let para_metrics = self.metrics(&key);
+        let ascent = para_metrics
+            .lines
+            .first()
+            .map_or(size * 0.8, |l| l.baseline)
+            .max(0.0);
+        let line_h = para_metrics
+            .lines
+            .first()
+            .map_or(size * 1.2, |l| l.h)
+            .max(ascent);
+        let descent = (line_h - ascent).max(0.0);
+        let layout = CanvasTextLayout {
+            metrics: CanvasMetrics {
+                width: if text.is_empty() {
+                    0.0
+                } else {
+                    para_metrics.size.width
+                },
+                ascent,
+                descent,
+            },
+            shaped: if text.is_empty() {
+                None
+            } else {
+                para_metrics.shaped.clone()
+            },
         };
-        if let Some(key) = key {
-            let evicted = self
-                .canvas_shapes
-                .insert(key, result.clone(), 256 + text.len() * 40);
-            self.stats.evicted = self.stats.evicted.saturating_add(evicted);
+
+        if cacheable {
+            if self.canvas_cache.len() >= MAX_CACHE_ENTRIES {
+                self.canvas_cache.clear();
+            }
+            let hash = canvas_hash(revision, text, style, size_bits);
+            self.canvas_cache.insert(
+                hash,
+                CachedCanvas {
+                    revision,
+                    text: Arc::from(text),
+                    style: style.clone(),
+                    font_size_bits: size_bits,
+                    layout: layout.clone(),
+                },
+            );
         }
-        Some(result)
+        Some(layout)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ParleyShaper, font_families};
-    use engine::scene::TextStyle;
-    use engine::text::{MetricsKey, Shaper};
-    use parley::style::{FontFamily, FontFamilyName, GenericFamily};
-    use std::sync::Arc;
+    use engine::text::{InlineAlign, InlineBoxKey, metrics_key};
+
+    use super::*;
+    use crate::DEFAULT_SANS_FONT;
+
+    fn test_shaper() -> SkiaShaper {
+        let mut shaper = SkiaShaper::new(FontLibrary::new());
+        assert!(shaper.register("Sans", DEFAULT_SANS_FONT));
+        shaper
+    }
 
     #[test]
-    fn css_font_stack_keeps_named_and_generic_fallbacks_in_order() {
-        use FontFamilyName::Generic;
-        use GenericFamily::{Monospace, SansSerif, UiMonospace};
-
-        let FontFamily::List(families) = font_families("ui-monospace, SFMono-Regular, monospace")
-        else {
-            panic!("expected the parsed font stack and Impasto defaults");
-        };
-        assert_eq!(
-            families.as_ref(),
-            [
-                Generic(UiMonospace),
-                FontFamilyName::named("SFMono-Regular"),
-                Generic(Monospace),
-                FontFamilyName::named("SansCJK"),
-                Generic(SansSerif),
-            ]
+    fn metrics_freeze_glyphs_decorations_and_cache() {
+        let mut shaper = test_shaper();
+        let style = Arc::new(TextStyle {
+            family: Some("Sans".to_owned()),
+            underline: true,
+            line_through: true,
+            slant: FontSlant::Italic,
+            weight: 700,
+            ..TextStyle::default()
+        });
+        let key = metrics_key(
+            Arc::from("Hello Skia"),
+            Arc::clone(&style),
+            &[],
+            18.0,
+            300.0,
         );
-    }
-
-    #[test]
-    fn css_font_stack_parses_quotes_and_case_insensitive_keywords() {
-        use GenericFamily as G;
-
-        let FontFamily::List(families) = font_families(
-            r#" "ACME, Inc", 'SF Mono', 'monospace', SANS-SERIF, SERIF, SYSTEM-UI, ui-sans-serif, ui-serif, cursive, fantasy, emoji, math "#,
-        ) else {
-            panic!("expected the parsed font stack and Impasto defaults");
-        };
-        let requested = [
-            FontFamilyName::named("ACME, Inc"),
-            FontFamilyName::named("SF Mono"),
-            FontFamilyName::named("monospace"),
-            FontFamilyName::Generic(G::SansSerif),
-            FontFamilyName::Generic(G::Serif),
-            FontFamilyName::Generic(G::SystemUi),
-            FontFamilyName::Generic(G::UiSansSerif),
-            FontFamilyName::Generic(G::UiSerif),
-            FontFamilyName::Generic(G::Cursive),
-            FontFamilyName::Generic(G::Fantasy),
-            FontFamilyName::Generic(G::Emoji),
-            FontFamilyName::Generic(G::Math),
-        ];
-        assert!(families.starts_with(&requested), "{families:?}");
-    }
-
-    #[test]
-    fn canvas_text_reuses_frozen_glyphs_and_separates_size_and_direction() {
-        let mut shaper = ParleyShaper::new(crate::FontLibrary::new());
-        let style = TextStyle::default();
-        let first = shaper.shape_canvas("交易", &style, 12.0).unwrap();
-        let cached = shaper.shape_canvas("交易", &style, 12.0).unwrap();
-        assert_eq!(cached, first);
-        let stats = shaper.take_shape_stats();
-        assert_eq!(stats.built, 1);
-        assert_eq!(stats.paint_hit, 1);
-
-        shaper.shape_canvas("交易", &style, 13.0).unwrap();
-        let rtl = TextStyle {
-            direction_rtl: true,
-            ..style
-        };
-        shaper.shape_canvas("交易", &rtl, 12.0).unwrap();
-        assert_eq!(shaper.take_shape_stats().built, 2);
-    }
-
-    #[test]
-    fn one_use_labels_evict_cold_entries_and_keep_recent_widths() {
-        let mut shaper = ParleyShaper::new(crate::FontLibrary::new());
-        assert!(shaper.register("Sans", crate::tests::ROBOTO));
-        let narrow = key("Hot label", 14.0, 50.0, TextStyle::default());
-        let wide = key("Hot label", 14.0, 150.0, TextStyle::default());
-        let first = shaper.metrics(&narrow);
-        let second = shaper.metrics(&wide);
-        let ligature = key("office", 14.0, 150.0, TextStyle::default());
-        let fallback = shaper.metrics(&ligature);
-        for index in 0..=super::SHAPE_CAP {
-            shaper.metrics(&key(
-                &format!("Cold label {index}"),
-                14.0,
-                150.0,
-                TextStyle::default(),
-            ));
-            assert!(Arc::ptr_eq(&first, &shaper.metrics(&narrow)));
-            assert!(Arc::ptr_eq(&second, &shaper.metrics(&wide)));
-        }
-        assert!(Arc::ptr_eq(&fallback, &shaper.metrics(&ligature)));
-        let stats = shaper.take_shape_stats();
-        assert!(stats.evicted > 0);
-        assert!(stats.paint_hit > stats.paint_miss);
-        assert!(stats.size_buckets[0] > 0);
-    }
-
-    #[cfg(target_os = "macos")]
-    fn macos_font(path: &str) -> Option<Arc<[u8]>> {
-        std::fs::read(path).ok().map(Into::into)
-    }
-
-    fn key(text: &str, font_size: f32, max_width: f32, style: TextStyle) -> MetricsKey {
-        engine::text::metrics_key(Arc::from(text), Arc::new(style), &[], font_size, max_width)
-    }
-
-    #[test]
-    fn empty_text_keeps_the_font_box_and_italic_measures() {
-        let mut shaper = ParleyShaper::new(crate::FontLibrary::new());
-        assert!(shaper.register("Sans", crate::tests::ROBOTO));
-        let style = TextStyle::default();
-        let Some(empty) = shaper.canvas_metrics("", &style, 16.0) else {
-            panic!("empty metrics");
-        };
-        let Some(letter) = shaper.canvas_metrics("M", &style, 16.0) else {
-            panic!("letter metrics");
-        };
-        assert_eq!(empty.width, 0.0);
-        assert!(empty.ascent > 0.0);
-        assert!(letter.width > 0.0);
-        assert!(shaper.canvas_metrics("M", &style, 0.0).is_none());
-        assert!(shaper.canvas_metrics("M", &style, f32::NAN).is_none());
-        let italic = TextStyle {
-            slant: engine::scene::FontSlant::Italic,
-            ..TextStyle::default()
-        };
-        let Some(slanted) = shaper.canvas_metrics("M", &italic, 16.0) else {
-            panic!("italic metrics");
-        };
-        assert!(slanted.width > 0.0);
-    }
-
-    #[test]
-    fn freezes_glyphs_once_and_reuses_them_for_a_color_change() {
-        let mut shaper = ParleyShaper::new(crate::FontLibrary::new());
-        assert!(shaper.register("Sans", crate::tests::ROBOTO));
-        let first = shaper.metrics(&key("Hi", 16.0, 100.0, TextStyle::default()));
-        let shaped = first.shaped.as_ref().expect("glyphs");
-        assert!(!shaped.runs.is_empty());
-        assert!(shaped.size[0] > 0.0 && shaped.size[1] > 0.0);
-        // Every glyph names a face the library can read back.
-        for run in &shaped.runs {
-            assert!(
-                shaper.library().has_face(&run.face),
-                "face {} must be in the library",
-                run.face.0
-            );
-        }
-        let stats = shaper.take_shape_stats();
-        assert!(stats.built >= 1);
-        let again = shaper.metrics(&key("Hi", 16.0, 100.0, TextStyle::default()));
-        let stats = shaper.take_shape_stats();
-        assert_eq!(stats.built, 0, "the same geometry does not shape again");
-        assert!(stats.measure_hit >= 1);
-        assert!(stats.paint_hit >= 1);
-        assert!(Arc::ptr_eq(&first, &again));
-    }
-
-    #[test]
-    fn wider_width_reflows_without_reshaping() {
-        let mut shaper = ParleyShaper::new(crate::FontLibrary::new());
-        assert!(shaper.register("Sans", crate::tests::ROBOTO));
-        let style = TextStyle::default();
-        let narrow = shaper.metrics(&key("Hello World", 16.0, 40.0, style.clone()));
-        let wide = shaper.metrics(&key("Hello World", 16.0, 400.0, style));
-        assert!(narrow.size.height > wide.size.height, "narrow wraps");
-        let stats = shaper.take_shape_stats();
-        assert_eq!(stats.built, 1, "shaping is shared across widths");
-        assert_eq!(stats.paint_miss, 2);
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn carets_and_words_use_utf16_units() {
-        let Some(font) = macos_font("/System/Library/Fonts/Hiragino Sans GB.ttc") else {
+        let first = shaper.metrics(&key);
+        let shaped = first.shaped.as_ref();
+        assert!(shaped.is_some());
+        let Some(shaped) = shaped else {
             return;
         };
-        let mut shaper = ParleyShaper::new(crate::FontLibrary::new());
-        assert!(shaper.register_shared("Sans", font));
-        let key = key("a中b", 16.0, 400.0, TextStyle::default());
-        let caret = shaper.caret_at_unit(&key, 3, engine::text::Affinity::Downstream);
-        assert_eq!(caret.unit, 3);
-        assert!(caret.x > 0.0 && caret.h > 0.0);
-        let point = shaper.caret_at_point(&key, caret.x + 0.01, 2.0);
-        assert_eq!(point.unit, 3);
-        let (start, end) = shaper.word_range(&key, 1);
-        assert!(start <= 1 && end >= 2, "{start}..{end}");
+        assert!(!shaped.is_empty());
+        assert!(!shaped.decorations.is_empty());
+        assert_eq!(shaper.measure_cache_counts(), (0, 1));
+
+        let second = shaper.metrics(&key);
+        assert_eq!(first, second);
+        assert_eq!(shaper.measure_cache_counts(), (1, 1));
     }
 
     #[test]
-    fn ellipsis_truncates_the_last_line_with_the_mark() {
-        let mut shaper = ParleyShaper::new(crate::FontLibrary::new());
-        assert!(shaper.register("Sans", crate::tests::ROBOTO));
+    fn caret_and_selection_work_with_multibyte_and_emoji_utf16() {
+        let mut shaper = test_shaper();
+        let style = Arc::new(TextStyle::default());
+        // "A" (1) + "你" (1) + "👋" (2) + "Z" (1) => 5 UTF-16 units
+        let key = metrics_key(Arc::from("A你👋Z"), style, &[], 16.0, 200.0);
+        let c0 = shaper.caret_at_unit(&key, 0, Affinity::Downstream);
+        let c1 = shaper.caret_at_unit(&key, 1, Affinity::Downstream);
+        let c2 = shaper.caret_at_unit(&key, 2, Affinity::Downstream);
+        let c4 = shaper.caret_at_unit(&key, 4, Affinity::Downstream);
+        let c5 = shaper.caret_at_unit(&key, 5, Affinity::Downstream);
+        assert!(c0.x < c1.x);
+        assert!(c1.x <= c2.x);
+        assert!(c2.x <= c4.x);
+        assert!(c4.x < c5.x);
+
+        let rects = shaper.selection_rects(&key, 0, 5);
+        assert!(!rects.is_empty());
+        assert!(rects[0].w > 5.0);
+
+        let hit = shaper.caret_at_point(&key, c5.x + 10.0, c5.y + 4.0);
+        assert_eq!(hit.unit, 5);
+    }
+
+    #[test]
+    fn word_range_and_canvas_text_produce_real_geometry() {
+        let mut shaper = test_shaper();
         let style = TextStyle {
-            max_lines: Some(1),
-            overflow: engine::scene::TextOverflow::Ellipsis,
+            family: Some("Sans".to_owned()),
             ..TextStyle::default()
         };
-        let metrics = shaper.metrics(&key("Hello World", 16.0, 50.0, style));
-        assert_eq!(metrics.lines.len(), 1);
-        assert!(metrics.size.width <= 50.5, "{:?}", metrics.size);
-        let shaped = metrics.shaped.as_ref().expect("glyphs");
-        let glyphs: usize = shaped.runs.iter().map(|run| run.glyphs.len()).sum();
-        assert!(glyphs < 11, "{glyphs} glyphs");
-        assert!(glyphs >= 2, "{glyphs} glyphs");
+        let key = metrics_key(
+            Arc::from("alpha beta gamma"),
+            Arc::new(style.clone()),
+            &[],
+            16.0,
+            200.0,
+        );
+        assert_eq!(shaper.word_range(&key, 7), (6, 10));
+
+        let canvas = shaper.shape_canvas("Canvas", &style, 20.0);
+        assert!(canvas.is_some());
+        if let Some(canvas) = canvas {
+            assert!(canvas.metrics.width > 10.0);
+            assert!(canvas.metrics.ascent > 0.0);
+            assert!(canvas.shaped.is_some_and(|s| !s.is_empty()));
+        }
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn cjk_and_emoji_fall_back_and_stay_in_the_library() {
-        let Some(latin) = macos_font("/System/Library/Fonts/Supplemental/Arial.ttf") else {
-            return;
+    fn inline_boxes_hide_when_truncated_by_ellipsis() {
+        let mut shaper = test_shaper();
+        let text = "Quote \u{fffc} updates\nMarket \u{fffc} report";
+        let style = TextStyle {
+            soft_wrap: true,
+            max_lines: Some(1),
+            overflow: TextOverflow::Ellipsis,
+            ..TextStyle::default()
         };
-        let mut shaper = ParleyShaper::new(crate::FontLibrary::new());
-        assert!(shaper.register_shared("Sans", latin));
-        let metrics = shaper.metrics(&key("港股 12.4 😀", 16.0, 400.0, TextStyle::default()));
-        let shaped = metrics.shaped.as_ref().expect("glyphs");
-        assert!(shaped.runs.len() >= 2, "fallback splits runs");
-        for run in &shaped.runs {
-            assert!(shaper.library().has_face(&run.face));
-        }
+        let mut key = metrics_key(Arc::from(text), Arc::new(style), &[], 17.0, 141.0);
+        key.inline_boxes = text
+            .match_indices('\u{fffc}')
+            .zip([1, 2])
+            .map(|((byte_index, _), id)| InlineBoxKey {
+                id,
+                byte_index,
+                width_bits: 25.0_f32.to_bits(),
+                height_bits: 19.0_f32.to_bits(),
+                baseline_bits: Some(14.0_f32.to_bits()),
+                align: InlineAlign::Baseline,
+            })
+            .collect();
+        let metrics = shaper.metrics(&key);
+        let visible: Vec<_> = metrics
+            .inline_placements
+            .iter()
+            .filter(|item| !item.hidden)
+            .collect();
+        assert_eq!(metrics.inline_placements.len(), 2);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, 1);
     }
 }

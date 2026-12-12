@@ -7,55 +7,27 @@ publish.workspace = true
 [dependencies]
 impasto.workspace = true
 engine = { workspace = true }
-shader = { path = "../shader" }
 thiserror = { workspace = true }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
-wgpu = { version = "=30.0.2", default-features = false, features = ["std", "wgsl"] }
-parley = { version = "=0.13.0", default-features = false, features = ["std", "system", "complex-scripts"] }
-fontique = "=0.13.0"
-swash = { version = "=0.2.10", default-features = false, features = ["std", "scale", "render"] }
-lyon_tessellation = "1"
-lyon_path = "1"
-lyon_geom = "1"
-etagere = "0.2"
-slotmap = "1"
-indexmap = "2"
-smallvec = "1"
-rustc-hash = "2"
-lru = { version = "0.18.5", default-features = false }
-rayon = "1.12"
-half = { version = "2", default-features = false }
-base64 = "0.22"
-bytemuck = { version = "1", features = ["derive"] }
-pollster = "0.4"
 raw-window-handle = "0.6"
-
-[target.'cfg(target_vendor = "apple")'.dependencies]
-wgpu = { version = "=30.0.2", default-features = false, features = ["metal"] }
-
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-wgpu = { version = "=30.0.2", default-features = false, features = ["vulkan", "gles"] }
-
-[target.'cfg(target_os = "android")'.dependencies]
-ash = { version = "0.38", default-features = false }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-wgpu = { version = "=30.0.2", default-features = false, features = ["dx12", "vulkan"] }
+rustc-hash = "2"
+base64 = "0.22"
+skia-safe = { version = "0.158.0", features = ["textlayout"] }
 
 [target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies]
+skia-safe = { version = "0.158.0", features = ["ganesh", "metal", "textlayout"] }
 objc2 = "0.6.5"
-objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CAMetalLayer", "objc2-metal"] }
-objc2-metal = { version = "0.3.2", default-features = false, features = [
-    "std",
-    "MTLTexture",
-    "MTLResource",
-    "MTLDevice",
-    "MTLCommandBuffer",
-    "MTLTypes",
-] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-core-foundation", "objc2-metal"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "bitflags", "MTLCommandBuffer", "MTLCommandQueue", "MTLDevice", "MTLDrawable", "MTLPixelFormat", "MTLResource", "MTLTexture", "MTLTypes"] }
 
-[build-dependencies]
-naga = { version = "=30.0.2", features = ["wgsl-in", "msl-out", "spv-out"] }
+[target.'cfg(target_os = "android")'.dependencies]
+skia-safe = { version = "0.158.0", features = ["ganesh", "gl", "vulkan", "textlayout"] }
+ash = { version = "0.38", default-features = false, features = ["loaded"] }
+libloading = "0.8"
+
+[target.'cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))'.dependencies]
+skia-safe = { version = "0.158.0", features = ["ganesh", "gl", "textlayout"] }
 
 [dev-dependencies]
 png = "0.18"

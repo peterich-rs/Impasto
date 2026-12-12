@@ -1,149 +1,223 @@
-//! Color conversion. Scene colors are sRGB bytes; the pipeline works in
-//! linear, premultiplied floats and writes to sRGB targets.
+//! Color space conversions and Skia gradient shader builders.
 
-/// Linear premultiplied `[r, g, b, a]` from an sRGB `[u8; 4]`, with an extra
-/// coverage multiplier on alpha. `None` when a channel is out of range.
-pub fn linear_premultiplied(color: [u8; 4], coverage: u8) -> Option<[f32; 4]> {
-    let alpha = scale_u8(color[3], coverage);
-    let a = alpha as f32 / 255.0;
-    Some([
-        srgb_to_linear(color[0]) * a,
-        srgb_to_linear(color[1]) * a,
-        srgb_to_linear(color[2]) * a,
-        a,
-    ])
+use engine::scene::{ColorSpace as SceneColorSpace, ColorStop, Gradient};
+use skia_safe::gradient::{Colors, Gradient as SkGradient, Interpolation, interpolation, shaders};
+use skia_safe::{
+    Color, Color4f, ColorSpace, Matrix, Point, Rect, Shader, TileMode, named_gamut,
+    named_transfer_fn,
+};
+
+/// Converts an sRGB `[r, g, b, a]` byte array to a Skia `Color`.
+pub(crate) fn srgb_u8_to_color([r, g, b, a]: [u8; 4]) -> Color {
+    Color::from_argb(a, r, g, b)
 }
 
-pub fn gradient_stop(stop: &engine::scene::ColorStop, coverage: u8) -> [f32; 4] {
-    use engine::scene::ColorSpace;
-    let [r, g, b, alpha] = stop.color;
-    let a = f32::from(scale_u8(alpha, coverage)) / 255.0;
-    let [r, g, b] = match stop.space {
-        ColorSpace::ExtendedLinear => [r, g, b].map(|channel| f32::from(channel) / 255.0),
-        ColorSpace::Srgb | ColorSpace::DisplayP3 => [r, g, b].map(srgb_to_linear),
-    };
-    let rgb = match stop.space {
-        ColorSpace::DisplayP3 => [
-            1.224_940_2 * r - 0.224_940_2 * g,
-            -0.042_056_955 * r + 1.042_056_9 * g,
-            -0.019_637_555 * r - 0.078_636_04 * g + 1.098_273_6 * b,
-        ],
-        ColorSpace::Srgb | ColorSpace::ExtendedLinear => [r, g, b],
-    };
-    [rgb[0] * a, rgb[1] * a, rgb[2] * a, a]
+/// Converts an sRGB byte array with an external byte opacity multiplier to a Skia `Color`.
+pub(crate) fn srgb_u8_with_alpha([r, g, b, a]: [u8; 4], alpha: u8) -> Color {
+    let combined = u8::try_from((u16::from(a) * u16::from(alpha) + 127) / 255).unwrap_or(255);
+    Color::from_argb(combined, r, g, b)
 }
 
-/// Encodes linear premultiplied pixels for an sRGB texture. Filtering then
-/// interpolates premultiplied texels, including at transparent image edges.
-pub fn premultiply_rgba(rgba: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    if rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255) {
-        return std::borrow::Cow::Borrowed(rgba);
-    }
-    let mut pixels = rgba.to_vec();
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        if pixel[3] == 0 {
-            *pixel = [0; 4];
-        } else if pixel[3] != 255 {
-            let alpha = f32::from(pixel[3]) / 255.0;
-            for channel in &mut pixel[..3] {
-                *channel = srgb_byte(srgb_to_linear(*channel) * alpha);
-            }
-        }
-    }
-    std::borrow::Cow::Owned(pixels)
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the linear channel is clamped and rounded to a byte"
-)]
-fn srgb_byte(linear: f32) -> u8 {
-    (linear_to_srgb(linear.clamp(0.0, 1.0)) * 255.0 + 0.5).clamp(0.0, 255.0) as u8
-}
-
-/// A straight-alpha linear color, for shaders that multiply later.
-#[cfg(test)]
-fn linear_straight(color: [u8; 4]) -> [f32; 4] {
-    [
-        srgb_to_linear(color[0]),
-        srgb_to_linear(color[1]),
-        srgb_to_linear(color[2]),
-        color[3] as f32 / 255.0,
-    ]
-}
-
-/// Linear premultiplied back to straight sRGB bytes, for readback.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "normalized channels are clamped and rounded to RGBA8"
-)]
-pub fn straight_srgb(premultiplied: [f32; 4]) -> [u8; 4] {
-    let a = premultiplied[3].clamp(0.0, 1.0);
-    let unpremultiply = |channel: f32| -> u8 {
-        if a <= f32::EPSILON {
-            return 0;
-        }
-        srgb_byte(channel / a)
-    };
-    [
-        unpremultiply(premultiplied[0]),
-        unpremultiply(premultiplied[1]),
-        unpremultiply(premultiplied[2]),
-        (a * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
-    ]
-}
-
+/// Converts a single sRGB channel byte to linear light in `0.0..=1.0`.
 pub(crate) fn srgb_to_linear(channel: u8) -> f32 {
-    let value = channel as f32 / 255.0;
-    if value <= 0.04045 {
-        value / 12.92
+    let x = f32::from(channel) / 255.0;
+    if x <= 0.04045 {
+        x / 12.92
     } else {
-        ((value + 0.055) / 1.055).powf(2.4)
+        ((x + 0.055) / 1.055).powf(2.4)
     }
 }
 
-fn linear_to_srgb(value: f32) -> f32 {
-    if value <= 0.003_130_8 {
-        value * 12.92
+/// Converts a premultiplied linear-sRGB `[f32; 4]` value into an unpremultiplied
+/// `Color4f` in `ColorSpace::new_srgb_linear()`.
+pub(crate) fn premul_linear_to_color4f(color: [f32; 4]) -> (Color4f, ColorSpace) {
+    let a = color[3].clamp(0.0, 1.0);
+    let [r, g, b] = if a > 1e-6 {
+        [
+            (color[0] / a).max(0.0),
+            (color[1] / a).max(0.0),
+            (color[2] / a).max(0.0),
+        ]
     } else {
-        1.055 * value.powf(1.0 / 2.4) - 0.055
+        [0.0, 0.0, 0.0]
+    };
+    (Color4f::new(r, g, b, a), ColorSpace::new_srgb_linear())
+}
+
+fn display_p3_srgb_transfer() -> ColorSpace {
+    ColorSpace::new_rgb(&named_transfer_fn::SRGB, &named_gamut::DISPLAY_P3)
+        .unwrap_or_else(ColorSpace::new_srgb)
+}
+
+fn stop_color_in_srgb_linear(stop: &ColorStop, alpha: u8) -> Color4f {
+    let alpha_scale = f32::from(alpha) / 255.0;
+    let a = (f32::from(stop.color[3]) / 255.0) * alpha_scale;
+    match stop.space {
+        SceneColorSpace::Srgb => Color4f::new(
+            srgb_to_linear(stop.color[0]),
+            srgb_to_linear(stop.color[1]),
+            srgb_to_linear(stop.color[2]),
+            a,
+        ),
+        SceneColorSpace::ExtendedLinear => Color4f::new(
+            f32::from(stop.color[0]) / 255.0,
+            f32::from(stop.color[1]) / 255.0,
+            f32::from(stop.color[2]) / 255.0,
+            a,
+        ),
+        SceneColorSpace::DisplayP3 => {
+            // Convert Display P3 sRGB-encoded primaries into linear P3, then 3x3 matrix to linear sRGB.
+            let r_p3 = srgb_to_linear(stop.color[0]);
+            let g_p3 = srgb_to_linear(stop.color[1]);
+            let b_p3 = srgb_to_linear(stop.color[2]);
+            // Standard Display P3 -> Linear sRGB matrix (Bradford / D65).
+            let r = 1.2249401 * r_p3 - 0.2249402 * g_p3;
+            let g = -0.0420570 * r_p3 + 1.0420571 * g_p3;
+            let b = -0.0196376 * r_p3 - 0.0786361 * g_p3 + 1.0982736 * b_p3;
+            Color4f::new(r, g, b, a)
+        }
     }
 }
 
-/// Alpha of a canvas draw: its coverage times the group opacity, in 0..1.
-pub fn coverage_alpha(alpha: u8, opacity: f32) -> f32 {
-    alpha as f32 / 255.0 * opacity
-}
-
-fn scale_u8(channel: u8, coverage: u8) -> u8 {
-    let product = u16::from(channel) * u16::from(coverage) + 127;
-    u8::try_from(product / 255).unwrap_or(u8::MAX)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{linear_premultiplied, linear_straight, straight_srgb};
-
-    #[test]
-    fn opaque_white_is_identity_in_both_directions() {
-        let linear = linear_premultiplied([255, 255, 255, 255], 255).expect("white");
-        assert_eq!(linear, [1.0, 1.0, 1.0, 1.0]);
-        assert_eq!(straight_srgb(linear), [255, 255, 255, 255]);
-        let half = linear_premultiplied([255, 0, 0, 128], 255).expect("half red");
-        assert!((half[3] - 128.0 / 255.0).abs() < 1e-6);
-        assert!((half[0] - half[3]).abs() < 1e-6, "premultiplied");
-        let back = straight_srgb(half);
-        assert_eq!(back, [255, 0, 0, 128]);
+pub(crate) fn build_gradient_stops(
+    stops: &[ColorStop],
+    alpha: u8,
+) -> Option<(Vec<Color4f>, Vec<f32>, ColorSpace)> {
+    if stops.is_empty() {
+        return None;
     }
+    let all_p3 = stops.iter().all(|s| s.space == SceneColorSpace::DisplayP3);
+    let alpha_scale = f32::from(alpha) / 255.0;
+    let mut colors = Vec::with_capacity(stops.len().max(2));
+    let mut positions = Vec::with_capacity(stops.len().max(2));
+    let mut sorted: Vec<ColorStop> = stops.to_vec();
+    sorted.sort_by(|a, b| a.offset.total_cmp(&b.offset));
 
-    #[test]
-    fn coverage_multiplies_alpha_like_the_canvas_did() {
-        assert_eq!(
-            linear_premultiplied([10, 20, 30, 255], 255).map(|c| c[3]),
-            Some(1.0)
-        );
-        let scaled = linear_premultiplied([10, 20, 30, 255], 128).expect("scaled");
-        assert!((scaled[3] - 128.0 / 255.0).abs() < 1e-6);
-        assert_eq!(linear_straight([0, 0, 0, 0])[3], 0.0);
+    let color_space = if all_p3 {
+        for stop in &sorted {
+            colors.push(Color4f::new(
+                f32::from(stop.color[0]) / 255.0,
+                f32::from(stop.color[1]) / 255.0,
+                f32::from(stop.color[2]) / 255.0,
+                (f32::from(stop.color[3]) / 255.0) * alpha_scale,
+            ));
+            positions.push(stop.offset.clamp(0.0, 1.0));
+        }
+        display_p3_srgb_transfer()
+    } else {
+        for stop in &sorted {
+            colors.push(stop_color_in_srgb_linear(stop, alpha));
+            positions.push(stop.offset.clamp(0.0, 1.0));
+        }
+        ColorSpace::new_srgb_linear()
+    };
+
+    if colors.len() == 1 {
+        colors.push(colors[0]);
+        positions[0] = 0.0;
+        positions.push(1.0);
+    }
+    Some((colors, positions, color_space))
+}
+
+/// Builds a Skia [`Shader`] for an Impasto scene [`Gradient`] within `bounds`.
+pub(crate) fn build_gradient_shader(
+    gradient: &Gradient,
+    bounds: Rect,
+    alpha: u8,
+) -> Option<Shader> {
+    let w = bounds.width();
+    let h = bounds.height();
+    if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
+        return None;
+    }
+    match gradient {
+        Gradient::Linear { start, end, stops } => {
+            let (colors, positions, cs) = build_gradient_stops(stops, alpha)?;
+            let grad_colors = Colors::new(&colors, Some(&positions), TileMode::Clamp, Some(cs));
+            let sk_grad = SkGradient::new(
+                grad_colors,
+                Interpolation {
+                    in_premul: interpolation::InPremul::Yes,
+                    ..Interpolation::default()
+                },
+            );
+            let p0 = Point::new(bounds.left + start[0] * w, bounds.top + start[1] * h);
+            let p1 = Point::new(bounds.left + end[0] * w, bounds.top + end[1] * h);
+            shaders::linear_gradient((p0, p1), &sk_grad, None)
+        }
+        Gradient::Radial {
+            center,
+            radii,
+            repeat,
+            stops,
+        } => {
+            let rx = (radii[0] * w).abs();
+            let ry = (radii[1] * h).abs();
+            if !(rx.is_finite() && ry.is_finite() && rx > 1e-5 && ry > 1e-5) {
+                return None;
+            }
+            let (tile_mode, colors, mut positions, cs) = if let Some([first, period]) = repeat {
+                let (cols, mut pos, cs) = build_gradient_stops(stops, alpha)?;
+                if period.is_finite() && *period > 1e-5 {
+                    let scale = *period;
+                    let base = *first;
+                    for p in &mut pos {
+                        *p = (*p * scale + base).clamp(0.0, 1.0);
+                    }
+                    (TileMode::Repeat, cols, pos, cs)
+                } else {
+                    (TileMode::Clamp, cols, pos, cs)
+                }
+            } else {
+                let (cols, pos, cs) = build_gradient_stops(stops, alpha)?;
+                (TileMode::Clamp, cols, pos, cs)
+            };
+            // Ensure positions are monotonic if adjusted.
+            for idx in 1..positions.len() {
+                if positions[idx] < positions[idx - 1] {
+                    positions[idx] = positions[idx - 1];
+                }
+            }
+            let grad_colors = Colors::new(&colors, Some(&positions), tile_mode, Some(cs));
+            let sk_grad = SkGradient::new(
+                grad_colors,
+                Interpolation {
+                    in_premul: interpolation::InPremul::Yes,
+                    ..Interpolation::default()
+                },
+            );
+            let cx = bounds.left + center[0] * w;
+            let cy = bounds.top + center[1] * h;
+            let mut local = Matrix::translate((cx, cy));
+            local.pre_scale((rx, ry), None);
+            shaders::radial_gradient((Point::new(0.0, 0.0), 1.0), &sk_grad, &local)
+        }
+        Gradient::Sweep {
+            center,
+            start_angle_rad,
+            end_angle_rad,
+            stops,
+        } => {
+            let (colors, positions, cs) = build_gradient_stops(stops, alpha)?;
+            let grad_colors = Colors::new(&colors, Some(&positions), TileMode::Clamp, Some(cs));
+            let sk_grad = SkGradient::new(
+                grad_colors,
+                Interpolation {
+                    in_premul: interpolation::InPremul::Yes,
+                    ..Interpolation::default()
+                },
+            );
+            let start_deg = start_angle_rad.to_degrees();
+            let mut end_deg = end_angle_rad.to_degrees();
+            if end_deg <= start_deg {
+                end_deg = start_deg + 360.0;
+            }
+            let cx = bounds.left + center[0] * w;
+            let cy = bounds.top + center[1] * h;
+            let local = Matrix::rotate_deg_pivot(start_deg, (cx, cy));
+            let span = (end_deg - start_deg).clamp(1e-3, 360.0);
+            shaders::sweep_gradient(Point::new(cx, cy), (0.0, span), &sk_grad, &local)
+        }
     }
 }

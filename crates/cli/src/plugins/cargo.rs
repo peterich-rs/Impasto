@@ -92,18 +92,7 @@ fn cargo_graph(workspace: &Path, triple: &str) -> Result<CargoGraph> {
 
 const ALLOWED_FRAMEWORK_CRATES: &[&str] = &["impasto", "impasto-macros", "javascript"];
 const DEVTOOLS_CLIENT_CRATES: &[&str] = &["devtools-protocol", "devtools-symbols"];
-const FORBIDDEN_INTERNAL_PREFIXES: &[&str] = &[
-    "rquickjs",
-    "quickjs-jit",
-    "wgpu",
-    "naga",
-    "parley",
-    "fontique",
-    "swash",
-    "lyon",
-    "etagere",
-    "embedder-",
-];
+const FORBIDDEN_INTERNAL_PREFIXES: &[&str] = &["rquickjs", "quickjs-jit", "skia", "embedder-"];
 const FORBIDDEN_INTERNAL_CRATES: &[&str] = &[
     "engine",
     "raster",

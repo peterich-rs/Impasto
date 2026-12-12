@@ -1,15 +1,13 @@
 use std::sync::Arc;
 
-use engine::scene::{BACKDROP_TEXTURE, BlendMode, ColorSpace, ColorStop, Command, Gradient};
+use engine::scene::{BlendMode, ColorSpace, ColorStop, Command, Gradient};
 
 use super::{
-    super::{
-        harness::scene_builder::{
-            BACKDROP_SHADER, SAMPLE_SHADER, SWAP_RED_BLUE, effect, group, material, shader,
-            transform,
-        },
-        rect,
+    super::harness::scene_builder::{
+        SKSL_PROCEDURAL_SHADER, SWAP_RED_BLUE, blend_mode, effect, group, material, shader,
+        transform,
     },
+    super::rect,
     CORAL, GOLD, Sheet, TEAL, Tile, render_sheet,
 };
 
@@ -29,10 +27,10 @@ fn matrix_effects_color() {
                 "multiply_screen",
                 "opacity_before_blur",
                 "expanded_blur",
-                "shader_texture_uniform",
+                "shader_sksl_procedural",
                 "shader_backdrop",
                 "shader_clip_ctm",
-                "invalid_wgsl",
+                "invalid_shader",
                 "display_p3_stops",
                 "bgra_linear_output",
                 "anisotropic_blur",
@@ -59,17 +57,9 @@ fn tile(index: usize) -> Tile {
         h: 35.0,
         alpha,
     };
-    let blend = |mode| Command::PushBlend {
-        x: 12.0,
-        y: 14.0,
-        w: 55.0,
-        h: 35.0,
-        mode,
-    };
+    let blend = |mode| blend_mode(mode, [12.0, 14.0, 55.0, 35.0]);
     let bounds = [12.0, 12.0, 56.0, 37.0];
     let mut programs = Vec::new();
-    let mut color = wgpu::SurfaceColorSpace::Srgb;
-    let mut format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let commands = match index {
         0 => [0.8, 3.0, 9.0]
             .into_iter()
@@ -144,68 +134,53 @@ fn tile(index: usize) -> Tile {
             blur(29.0, 20.0, 22.0, 20.0, 5.0),
             [rect([29.0, 20.0, 22.0, 20.0], TEAL)],
         ),
-        8 | 10 => {
-            programs.push(shader(1, SAMPLE_SHADER, false));
-            let fx = effect(
-                1,
-                bounds,
-                &[0.22],
-                &["wheel", "frame", "avatar-1", "avatar-9"],
-            );
-            if index == 8 {
-                vec![fx]
-            } else {
+        8..=10 => {
+            programs.push(shader(1, SKSL_PROCEDURAL_SHADER, false));
+            let fx = effect(1, bounds, &[], &[]);
+            if index == 10 {
                 group(
                     transform(13.0, -3.0, 0.21, 1.0, 1.0),
                     group(Command::clip(bounds, 10.0, None), [fx]),
                 )
+            } else {
+                let mut cmds = split();
+                cmds.push(fx);
+                cmds
             }
         }
-        9 => {
-            programs.push(shader(2, BACKDROP_SHADER, false));
-            let mut commands = split();
-            commands.push(effect(2, bounds, &[], &[BACKDROP_TEXTURE]));
-            commands
-        }
         11 => {
-            programs.push(shader(3, "fn effect_main( invalid wgsl", false));
+            programs.push(shader(3, "fn effect_main( invalid sksl", false));
             let mut commands = split();
             commands.push(effect(3, bounds, &[], &[]));
             commands
         }
-        12 => {
-            color = wgpu::SurfaceColorSpace::DisplayP3;
-            [ColorSpace::Srgb, ColorSpace::DisplayP3]
-                .into_iter()
-                .enumerate()
-                .map(|(i, space)| {
-                    let mut command = rect([6.0 + i as f32 * 36.0, 15.0, 32.0, 29.0], TEAL);
-                    if let Command::Rect { gradient, .. } = &mut command {
-                        *gradient = Some(Gradient::Linear {
-                            start: [0.0, 0.0],
-                            end: [1.0, 1.0],
-                            stops: vec![
-                                ColorStop {
-                                    offset: 0.0,
-                                    color: [255, 0, 0, 255],
-                                    space,
-                                },
-                                ColorStop {
-                                    offset: 1.0,
-                                    color: [0, 255, 0, 255],
-                                    space,
-                                },
-                            ],
-                        });
-                    }
-                    command
-                })
-                .collect()
-        }
-        13 => {
-            format = wgpu::TextureFormat::Bgra8Unorm;
-            split()
-        }
+        12 => [ColorSpace::Srgb, ColorSpace::DisplayP3]
+            .into_iter()
+            .enumerate()
+            .map(|(i, space)| {
+                let mut command = rect([6.0 + i as f32 * 36.0, 15.0, 32.0, 29.0], TEAL);
+                if let Command::Rect { gradient, .. } = &mut command {
+                    *gradient = Some(Gradient::Linear {
+                        start: [0.0, 0.0],
+                        end: [1.0, 1.0],
+                        stops: vec![
+                            ColorStop {
+                                offset: 0.0,
+                                color: [255, 0, 0, 255],
+                                space,
+                            },
+                            ColorStop {
+                                offset: 1.0,
+                                color: [0, 255, 0, 255],
+                                space,
+                            },
+                        ],
+                    });
+                }
+                command
+            })
+            .collect(),
+        13 => split(),
         14 => group(
             transform(8.0, 28.0, 0.0, 10.0, 0.1),
             group(
@@ -227,7 +202,5 @@ fn tile(index: usize) -> Tile {
     Tile {
         commands,
         shaders: programs.into(),
-        format,
-        color,
     }
 }

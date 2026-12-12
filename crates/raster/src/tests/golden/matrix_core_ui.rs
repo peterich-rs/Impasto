@@ -1,17 +1,14 @@
 use engine::scene::{BoxShadow, Command, ContentMode, CornerShape, Gradient, RectPaint, Shadow};
 
 use super::{
-    super::{
-        harness::{
-            assets::{BLURHASH, THUMBHASH},
-            scene_builder::{group, image, transform},
-        },
-        p0::bench_text,
-        rect,
+    super::harness::{
+        assets::{BLURHASH, THUMBHASH},
+        scene_builder::{bench_text, group, image, transform},
     },
+    super::rect,
     CORAL, GOLD, Sheet, TEAL, render_sheet, stops,
 };
-use crate::ParleyShaper;
+use crate::SkiaShaper;
 
 #[test]
 fn matrix_core_ui() {
@@ -52,7 +49,7 @@ fn matrix_core_ui() {
     );
 }
 
-fn commands(index: usize, shaper: &mut ParleyShaper) -> Vec<Command> {
+fn commands(index: usize, shaper: &mut SkiaShaper) -> Vec<Command> {
     let box_area = [18.0, 18.0, 124.0, 84.0];
     let curves = CornerShape {
         radii: [30.0, 7.0, 26.0, 13.0],
@@ -312,7 +309,7 @@ fn commands(index: usize, shaper: &mut ParleyShaper) -> Vec<Command> {
 const PAPER_LIGHT: [u8; 4] = [76, 95, 119, 255];
 
 fn positioned_text(
-    shaper: &mut ParleyShaper,
+    shaper: &mut SkiaShaper,
     text: &str,
     size: f32,
     width: f32,
@@ -328,8 +325,6 @@ fn positioned_text(
     command
 }
 
-/// Noto Sans Arabic subset for أسعار. Roboto has no Arabic, and host
-/// fallbacks are not stable across the machines that capture this sheet.
 const ARABIC_FIXTURE: &[u8] = include_bytes!("../fixtures/arabic-fixture.ttf");
 
 #[test]
@@ -386,7 +381,7 @@ fn matrix_inline_objects() {
             let bundled = |face: &engine::scene::FontFaceId| {
                 library
                     .with_face(face, |bytes, _| {
-                        bytes == ARABIC_FIXTURE || bytes == super::super::ROBOTO
+                        bytes == ARABIC_FIXTURE || bytes == crate::DEFAULT_SANS_FONT
                     })
                     .unwrap_or(false)
             };

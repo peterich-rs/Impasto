@@ -673,7 +673,7 @@ fn open_ui(
     } = fonts;
     let split = runners.ui.queue_id() != runners.raster.queue_id();
     let library = raster::FontLibrary::new();
-    let mut shaper = raster::ParleyShaper::new(library.clone());
+    let mut shaper = raster::SkiaShaper::new(library.clone());
     if !shaper.register_shared(&family, primary) {
         return Err(BootError::Font(family));
     }

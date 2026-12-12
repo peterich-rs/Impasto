@@ -4,7 +4,7 @@
     "sheet_canvas_2d": {
       "dpr": 1.0,
       "height": 480,
-      "sha256": "73a966ece180565daebed8266ff9800f3510970cb2ae919d6e93817109f987f8",
+      "sha256": "cf4f8be98fcd18a8a969fdf2b67439cf28d6542c15aadf134af0c90ebd648fbb",
       "thresholds": {
         "edge_outlier_ratio": 0.001,
         "edge_tol": 6,
@@ -43,7 +43,7 @@
     "sheet_core_ui": {
       "dpr": 1.0,
       "height": 600,
-      "sha256": "21f154434eb8e69f480f9aba2596576cd35a866de508c618ad7cde268996d31c",
+      "sha256": "c65f1f529ed0fcd8468b3ed593385e077aded93f23b8a2e01d2af9371b4bc43d",
       "thresholds": {
         "edge_outlier_ratio": 0.001,
         "edge_tol": 6,
@@ -86,14 +86,8 @@
     },
     "sheet_effects_color": {
       "dpr": 2.0,
-      "flat_max_diff_by_tile": {
-        "anisotropic_blur": 3,
-        "expanded_blur": 3,
-        "gaussian_and_compute_blur": 4,
-        "opacity_before_blur": 3
-      },
       "height": 480,
-      "sha256": "ac9f7b121993f76fd7b553fa50850f3f11971034587617993add05f717a2c437",
+      "sha256": "ac6387dfed6cf3586c6bf0668e066ccc7fc6d6361a7bd4543ddb47428176bc58",
       "thresholds": {
         "edge_outlier_ratio": 0.001,
         "edge_tol": 6,
@@ -114,10 +108,10 @@
         "multiply_screen",
         "opacity_before_blur",
         "expanded_blur",
-        "shader_texture_uniform",
+        "shader_sksl_procedural",
         "shader_backdrop",
         "shader_clip_ctm",
-        "invalid_wgsl",
+        "invalid_shader",
         "display_p3_stops",
         "bgra_linear_output",
         "anisotropic_blur",
@@ -128,7 +122,7 @@
     "sheet_inline_objects": {
       "dpr": 1.0,
       "height": 120,
-      "sha256": "05c3f2bf91241107f1286f0a4bac43dcb1ee03561104848c8ebefc24c305244a",
+      "sha256": "841ed4f43e76bdae42d826734c990a548735d6f8ae9ae6d66db48ddde4b486a4",
       "thresholds": {
         "edge_outlier_ratio": 0.001,
         "edge_tol": 6,

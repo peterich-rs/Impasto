@@ -11,7 +11,7 @@ use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{msg_send, sel};
 use objc2_metal::{MTLDrawable, MTLTexture};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
-use raster::{PixelSize, Rasterizer, RawSurfaceHandle, Status, WgpuSurface};
+use raster::{PixelSize, Rasterizer, RawSurfaceHandle, RenderSurface, Status};
 
 use crate::bridge::compositor::Compositor;
 use crate::bridge::{Event, Events};
@@ -59,7 +59,7 @@ impl SurfaceGate {
 
 pub(crate) struct MetalSurface {
     target: SurfaceTarget,
-    surface: WgpuSurface,
+    surface: RenderSurface,
     gate: Arc<SurfaceGate>,
     events: Arc<Events>,
     visible_frame: Arc<AtomicBool>,

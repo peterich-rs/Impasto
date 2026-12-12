@@ -340,7 +340,7 @@ pub(crate) struct UiHost {
     last_runtime_sample: Option<Instant>,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     inspector_refresh_pending: bool,
-    shaper: Rc<RefCell<raster::ParleyShaper>>,
+    shaper: Rc<RefCell<raster::SkiaShaper>>,
     graphics: RasterPort,
     active_surface: Option<SurfaceId>,
     try_surface: bool,

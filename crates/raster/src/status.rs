@@ -1,7 +1,4 @@
-//! Failure states of the wgpu raster queue.
-//!
-//! Hosts map these onto their present and recovery paths. A `Status` never
-//! carries a message: the raster logs context before returning one.
+//! Failure states and backend configuration of the Skia raster queue.
 
 use thiserror::Error;
 
@@ -73,28 +70,8 @@ impl RasterBackend {
         }
         #[cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "windows")))]
         {
-            &[Self::Vulkan, Self::Gles]
+            &[Self::Gles, Self::Vulkan]
         }
-    }
-
-    pub fn backends(self) -> wgpu::Backends {
-        match self {
-            Self::Metal => wgpu::Backends::METAL,
-            Self::Vulkan => wgpu::Backends::VULKAN,
-            Self::Gles => wgpu::Backends::GL,
-            Self::Dx12 => wgpu::Backends::DX12,
-        }
-    }
-
-    pub fn from_adapter(adapter: &wgpu::Adapter) -> Option<Self> {
-        let backend = adapter.get_info().backend;
-        Some(match backend {
-            wgpu::Backend::Metal => Self::Metal,
-            wgpu::Backend::Vulkan => Self::Vulkan,
-            wgpu::Backend::Gl => Self::Gles,
-            wgpu::Backend::Dx12 => Self::Dx12,
-            _ => return None,
-        })
     }
 }
 
@@ -112,7 +89,7 @@ pub enum ValidationMode {
 pub struct RasterOptions {
     /// `None` tries the platform's default backends in order.
     pub backend: Option<RasterBackend>,
-    /// Prefer a software or integrated adapter. Headless tests use this to
+    /// Prefer a software or integrated context. Headless tests use this to
     /// avoid depending on a discrete GPU.
     pub force_fallback_adapter: bool,
     /// Request pass timestamp support when creating the device.

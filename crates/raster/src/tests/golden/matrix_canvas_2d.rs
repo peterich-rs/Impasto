@@ -6,16 +6,13 @@ use engine::scene::{
 };
 
 use super::{
-    super::{
-        harness::{
-            assets::{map_path, vector_asset},
-            scene_builder::{IDENTITY, canvas, group, paint},
-        },
-        p0::bench_text,
+    super::harness::{
+        assets::{map_path, vector_asset},
+        scene_builder::{IDENTITY, bench_text, canvas, group, paint},
     },
     CORAL, GOLD, Sheet, TEAL, render_sheet, stops,
 };
-use crate::ParleyShaper;
+use crate::SkiaShaper;
 
 #[test]
 fn matrix_canvas_2d() {
@@ -70,7 +67,6 @@ fn path(points: &[[f32; 2]]) -> CanvasPath {
 }
 
 pub(super) fn sampled_images() -> Command {
-    // Keep nearest samples away from exact texel boundaries at pixel centers.
     canvas(
         [0.0, 0.0, 160.0, 120.0],
         [false, true]
@@ -122,7 +118,7 @@ fn stroke(
     }
 }
 
-fn commands(index: usize, shaper: &mut ParleyShaper) -> Vec<Command> {
+fn commands(index: usize, shaper: &mut SkiaShaper) -> Vec<Command> {
     use CanvasComposite::{
         DestinationOut, DestinationOver, Lighter, Multiply, Screen, SourceOver, Xor,
     };
