@@ -157,12 +157,12 @@ impl Rasterizer {
         #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
         {
             let backend = self.open_surface_backend(handle, pixels)?;
-            return Ok(RenderSurface {
+            Ok(RenderSurface {
                 handle,
                 pixels,
                 device: generation,
                 backend,
-            });
+            })
         }
         #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
         {
