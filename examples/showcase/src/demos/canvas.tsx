@@ -1,13 +1,13 @@
 import {
   Canvas,
-  cleanup,
-  onFrame,
+  createAnimationLoop,
+  invalidateCanvas,
   Path2D,
-  requestFrame,
   signal,
   Text,
   View,
   type CanvasRenderingContext2D,
+  type Node,
   type Point,
 } from "impasto";
 import markVector from "../../assets/mark.svg";
@@ -18,24 +18,42 @@ const SERIES = [18, 26, 22, 34, 41, 37, 48, 52, 44, 61, 58, 66];
 export function CanvasDemo() {
   const palette = usePalette();
   const playing = signal(false);
-  const phase = signal(0.35);
+  const presetPhase = signal(0.35);
   const composite = signal<"source-over" | "multiply" | "screen" | "destination-out">("multiply");
   const strokes = signal<readonly (readonly Point[])[]>([]);
+  let gaugeNode: Node | null = null;
+  let starNode: Node | null = null;
   let drawing: Point[] | null = null;
   let elapsed = 0;
+  let livePhase = 0.35;
 
-  const stopFrame = onFrame((dtMs) => {
-    if (!playing()) return;
-    elapsed += dtMs > 0 ? dtMs : 16.67;
-    phase.set(0.5 + 0.45 * Math.sin(elapsed / 550));
-    requestFrame();
-  });
-  cleanup(stopFrame);
+  const redrawAnimatedCanvases = () => {
+    if (gaugeNode) invalidateCanvas(gaugeNode);
+    if (starNode) invalidateCanvas(starNode);
+  };
+
+  // Shared FrameClock loop + targeted invalidateCanvas (zero signal churn, no GlobalFrameHook).
+  const sweepLoop = createAnimationLoop(
+    (dtMs) => {
+      elapsed += dtMs > 0 ? dtMs : 16.67;
+      livePhase = 0.5 + 0.45 * Math.sin(elapsed / 550);
+      redrawAnimatedCanvases();
+      return true;
+    },
+    { maxDtMs: 50, frameRate: "high", respectReduceMotion: true },
+  );
 
   const togglePlay = () => {
     const next = !playing();
     playing.set(next);
-    if (next) requestFrame();
+    if (next) sweepLoop.start();
+    else sweepLoop.stop();
+  };
+
+  const setPreset = (value: number) => {
+    livePhase = value;
+    presetPhase.set(value);
+    redrawAnimatedCanvases();
   };
 
   const starPath = new Path2D("M 30 4 L 37 20 L 54 22 L 41 34 L 44 51 L 30 43 L 16 51 L 19 34 L 6 22 L 23 20 Z");
@@ -45,7 +63,7 @@ export function CanvasDemo() {
     const cx = width / 2;
     const cy = height - 18;
     const r = Math.min(width * 0.36, height * 0.72);
-    const val = phase();
+    const val = livePhase;
 
     ctx.lineWidth = 10;
     ctx.lineCap = "round";
@@ -144,12 +162,15 @@ export function CanvasDemo() {
               variant="primary"
               onClick={togglePlay}
             />
-            <Chip label="25%" selected={Math.abs(phase() - 0.25) < 0.05} onClick={() => phase.set(0.25)} />
-            <Chip label="65%" selected={Math.abs(phase() - 0.65) < 0.05} onClick={() => phase.set(0.65)} />
-            <Chip label="92%" selected={Math.abs(phase() - 0.92) < 0.05} onClick={() => phase.set(0.92)} />
+            <Chip label="25%" selected={!playing() && Math.abs(presetPhase() - 0.25) < 0.05} onClick={() => setPreset(0.25)} />
+            <Chip label="65%" selected={!playing() && Math.abs(presetPhase() - 0.65) < 0.05} onClick={() => setPreset(0.65)} />
+            <Chip label="92%" selected={!playing() && Math.abs(presetPhase() - 0.92) < 0.05} onClick={() => setPreset(0.92)} />
           </View>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
             <Canvas
+              ref={(n) => {
+                gaugeNode = n;
+              }}
               style={{ flex: 1, minWidth: 220, height: 150 }}
               draw={(ctx, size) => drawGauge(ctx, size.width, size.height)}
             />
@@ -176,6 +197,9 @@ export function CanvasDemo() {
           </View>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
             <Canvas
+              ref={(n) => {
+                starNode = n;
+              }}
               style={{ flex: 1, minWidth: 240, height: 130 }}
               draw={(ctx) => {
                 const p = palette();
@@ -184,7 +208,7 @@ export function CanvasDemo() {
                 ctx.fillStyle = p.accent;
                 ctx.fill(starPath);
                 ctx.translate(78, 48);
-                ctx.rotate((phase() - 0.5) * 1.2);
+                ctx.rotate((livePhase - 0.5) * 1.2);
                 ctx.translate(-30, -30);
                 ctx.strokeStyle = p.warning;
                 ctx.lineWidth = 2.5;

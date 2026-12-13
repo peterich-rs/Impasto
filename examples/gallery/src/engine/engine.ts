@@ -8,11 +8,13 @@ const TICK_SIM_MS = 1000;
 type Sym = {
   ins: Instrument;
   quote: Quote;
+  rawPrice: number;
   ring: TickRing;
   bars: Bar[];
   analytics: Analytics;
   rand: () => number;
   st: GaussState;
+  lastTickAt: number;
   nextTickAt: number;
   interval: number;
 };
@@ -71,11 +73,13 @@ export class QuoteEngine {
       const s: Sym = {
         ins,
         quote: q,
+        rawPrice: open,
         ring: new TickRing(240),
         bars,
         analytics: new Analytics(),
         rand,
         st,
+        lastTickAt: start,
         nextTickAt: Math.floor(rand() * interval),
         interval,
       };
@@ -84,6 +88,7 @@ export class QuoteEngine {
         for (let part = 0; part < 4; part += 1) {
           const t = start + index * minute - (3 - part) * minute / 4;
           this.#trade(s, t, minute / 4);
+          s.lastTickAt = t;
         }
       }
       this.#syms.set(ins.symbol, s);
@@ -150,12 +155,23 @@ export class QuoteEngine {
   #drain(): boolean {
     let ticked = false;
     for (const s of this.#syms.values()) {
+      const span = this.#simNow - s.nextTickAt;
+      if (span < 0) continue;
+      // Pace multi-tick windows cleanly across high timeScale multipliers (60x / 240x)
+      // so every simulated interval receives realistic variance and tick flow.
+      const minStep = span > 0 ? Math.max(50, Math.ceil(span / 8)) : 50;
       let guard = 0;
-      while (s.nextTickAt <= this.#simNow && guard < 64) {
+      while (s.nextTickAt <= this.#simNow && guard < 12) {
         guard += 1;
-        this.#advanceOne(s);
-        s.nextTickAt = this.#simNow + Math.floor(s.rand() * s.interval) + 50;
+        const t = s.nextTickAt;
+        const dt = Math.max(TICK_SIM_MS, t - s.lastTickAt);
+        s.lastTickAt = t;
+        this.#advanceOne(s, t, dt);
+        s.nextTickAt = t + Math.max(minStep, Math.floor(s.rand() * s.interval) + 50);
         ticked = true;
+      }
+      if (s.nextTickAt <= this.#simNow) {
+        s.nextTickAt = this.#simNow + Math.floor(s.rand() * s.interval) + 50;
       }
     }
     if (this.#simNow >= this.#nextDay) {
@@ -164,26 +180,26 @@ export class QuoteEngine {
     }
     return ticked;
   }
-  #advanceOne(s: Sym): void {
-    this.#trade(s, this.#simNow, TICK_SIM_MS);
+  #advanceOne(s: Sym, t: number, dt: number): void {
+    this.#trade(s, t, dt);
     for (const fn of this.#listeners) {
-      fn(s.ins.symbol, s.quote.last, this.#simNow);
+      fn(s.ins.symbol, s.quote.last, t);
     }
   }
   #trade(s: Sym, t: number, dt: number): void {
     const dtYear = dt / (6.5 * 3_600_000 * 252);
     const z = gauss(s.rand, s.st);
-    const next = round2(
-      clampLimits(
-        s.quote.last *
-          Math.exp(
-            (s.ins.drift - (s.ins.sigma * s.ins.sigma) / 2) * dtYear +
-              s.ins.sigma * Math.sqrt(dtYear) * z,
-          ),
-        s.quote.prevClose,
-        s.ins,
-      ),
+    const raw = clampLimits(
+      s.rawPrice *
+        Math.exp(
+          (s.ins.drift - (s.ins.sigma * s.ins.sigma) / 2) * dtYear +
+            s.ins.sigma * Math.sqrt(dtYear) * z,
+        ),
+      s.quote.prevClose,
+      s.ins,
     );
+    s.rawPrice = raw;
+    const next = round2(raw);
     const sizeRoll = s.rand();
     const volume = Math.ceil((sizeRoll > 0.98 ? 80 + sizeRoll * 80 : 1 + sizeRoll ** 3 * 55)) * Math.max(100, s.ins.lot);
     const side = next > s.quote.last || (next === s.quote.last && sizeRoll < 0.5) ? "buy" : "sell";
@@ -228,6 +244,8 @@ export class QuoteEngine {
       q.low = open;
       q.volume = 0;
       q.dayStart = this.#nextDay;
+      s.rawPrice = open;
+      s.lastTickAt = q.dayStart;
       this.#record(s, q.dayStart, open, 0);
       s.nextTickAt = this.#simNow + Math.floor(s.rand() * s.interval);
       for (const fn of this.#listeners) {

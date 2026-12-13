@@ -1,43 +1,53 @@
-import { signal } from "impasto";
+import { flush, produce, reconcile, store, unwrap } from "impasto";
 import type { QuoteEngine } from "../engine/engine.ts";
 import type { Order, OrderSide, OrderType, Position } from "../engine/types.ts";
 import { round2 } from "../engine/universe.ts";
 import { SEED_CASH, SEED_POSITIONS } from "./portfolio.ts";
+
 const FEE_RATE = 0.0003;
 const MIN_FEE = 5;
 const SPLIT_QTY = 4000;
 const KEY = "impasto.quotes.account.v1";
+
 type Snapshot = {
   cash: number;
   positions: Position[];
   orders: Order[];
 };
+
 export type SubmitResult =
-  | {
-      ok: true;
-      order: Order;
-    }
-  | {
-      ok: false;
-      reason: string;
-    };
+  | { ok: true; order: Order }
+  | { ok: false; reason: string };
 
 /**
- * Mock brokerage. Market orders fill at the latest price;
- * limit orders sit in the book until a tick crosses them.
+ * Mock brokerage backed by a native Solid2 store.
+ * Multi-field mutations (cash + positions + orders) batch atomically inside `flush`,
+ * and `reconcile` preserves row identities across hydration and fills.
  */
 export function createAccount(engine: QuoteEngine) {
-  const cash = signal(SEED_CASH);
-  const positions = signal<Position[]>(SEED_POSITIONS.map((position) => ({ ...position })));
-  const orders = signal<Order[]>([]);
+  const [state, setState] = store<Snapshot>({
+    cash: SEED_CASH,
+    positions: SEED_POSITIONS.map((position) => ({ ...position })),
+    orders: [],
+  });
+
+  const cash = () => state.cash;
+  const positions = (): readonly Position[] => state.positions;
+  const orders = (): readonly Order[] => state.orders;
+
   const feeOf = (amount: number): number =>
     Math.max(MIN_FEE, round2(amount * FEE_RATE));
+
   function holding(symbol: string): number {
-    return positions().find((p) => p.symbol === symbol)?.qty ?? 0;
+    return state.positions.find((p) => p.symbol === symbol)?.qty ?? 0;
   }
+
   function clipSize(remaining: number, lot: number): number {
-    return remaining > SPLIT_QTY ? Math.max(lot, Math.floor(remaining / (2 * lot)) * lot) : remaining;
+    return remaining > SPLIT_QTY
+      ? Math.max(lot, Math.floor(remaining / (2 * lot)) * lot)
+      : remaining;
   }
+
   function reservedCost(price: number, qty: number, lot: number): number {
     let total = price * qty;
     for (let remaining = qty; remaining > 0;) {
@@ -47,21 +57,45 @@ export function createAccount(engine: QuoteEngine) {
     }
     return round2(total);
   }
+
   function availableCash(): number {
-    return Math.max(0, round2(cash() - orders().reduce((total, order) =>
-      order.status === "pending" && order.side === "buy"
-        ? total + reservedCost(order.price, order.qty - order.filled, engine.ins(order.symbol).lot)
-        : total, 0)));
+    return Math.max(
+      0,
+      round2(
+        state.cash -
+          state.orders.reduce(
+            (total, order) =>
+              order.status === "pending" && order.side === "buy"
+                ? total +
+                  reservedCost(
+                    order.price,
+                    order.qty - order.filled,
+                    engine.ins(order.symbol).lot,
+                  )
+                : total,
+            0,
+          ),
+      ),
+    );
   }
+
   function availableHolding(symbol: string): number {
-    return Math.max(0, holding(symbol) - orders().reduce((total, order) =>
-      order.status === "pending" && order.side === "sell" && order.symbol === symbol
-        ? total + order.qty - order.filled : total, 0));
+    return Math.max(
+      0,
+      holding(symbol) -
+        state.orders.reduce(
+          (total, order) =>
+            order.status === "pending" &&
+            order.side === "sell" &&
+            order.symbol === symbol
+              ? total + order.qty - order.filled
+              : total,
+          0,
+        ),
+    );
   }
-  function limitBand(symbol: string): {
-    lo: number;
-    hi: number;
-  } {
+
+  function limitBand(symbol: string): { lo: number; hi: number } {
     const q = engine.quote(symbol);
     const ins = engine.ins(symbol);
     if (ins.market === "cn") {
@@ -76,6 +110,44 @@ export function createAccount(engine: QuoteEngine) {
       hi: round2(q.prevClose + span),
     };
   }
+
+  function applyFillDraft(
+    draft: Snapshot,
+    live: Order,
+    price: number,
+    clip: number,
+  ): Order {
+    const amount = clip * price;
+    const fee = feeOf(amount);
+    draft.cash = round2(
+      draft.cash + (live.side === "buy" ? -amount - fee : amount - fee),
+    );
+    const index = draft.positions.findIndex((p) => p.symbol === live.symbol);
+    if (live.side === "buy") {
+      if (index === -1) {
+        draft.positions.push({ symbol: live.symbol, qty: clip, avgCost: price });
+      } else {
+        const pos = draft.positions[index]!;
+        const total = pos.avgCost * pos.qty + price * clip;
+        pos.qty += clip;
+        pos.avgCost = round2(total / Math.max(1, pos.qty));
+      }
+    } else if (index >= 0) {
+      const pos = draft.positions[index]!;
+      pos.qty -= clip;
+      if (pos.qty <= 0) {
+        draft.positions.splice(index, 1);
+      }
+    }
+    const filled = live.filled + clip;
+    return {
+      ...live,
+      filled,
+      avgFill: round2((live.avgFill * live.filled + price * clip) / filled),
+      status: filled >= live.qty ? "filled" : "pending",
+    };
+  }
+
   function submit(
     symbol: string,
     side: OrderSide,
@@ -89,12 +161,10 @@ export function createAccount(engine: QuoteEngine) {
       !Number.isFinite(price) ||
       price <= 0 ||
       !Number.isSafeInteger(qty) ||
-      qty <= 0 || qty % lot !== 0
+      qty <= 0 ||
+      qty % lot !== 0
     ) {
-      return {
-        ok: false,
-        reason: "价格或数量无效",
-      };
+      return { ok: false, reason: "价格或数量无效" };
     }
     const band = limitBand(symbol);
     if (price < band.lo || price > band.hi) {
@@ -104,20 +174,20 @@ export function createAccount(engine: QuoteEngine) {
       };
     }
     const amount = price * qty;
-    if (side === "buy" && (type === "market" ? amount + feeOf(amount) : reservedCost(price, qty, lot)) > availableCash()) {
-      return {
-        ok: false,
-        reason: "资金不足",
-      };
+    if (
+      side === "buy" &&
+      (type === "market" ? amount + feeOf(amount) : reservedCost(price, qty, lot)) >
+        availableCash()
+    ) {
+      return { ok: false, reason: "资金不足" };
     }
     if (side === "sell" && availableHolding(symbol) < qty) {
-      return {
-        ok: false,
-        reason: "持仓不足",
-      };
+      return { ok: false, reason: "持仓不足" };
     }
     let id = engine.nextId("o");
-    while (orders().some((order) => order.id === id)) id = engine.nextId("o");
+    while (state.orders.some((order) => order.id === id)) {
+      id = engine.nextId("o");
+    }
     const order: Order = {
       id,
       symbol,
@@ -130,134 +200,130 @@ export function createAccount(engine: QuoteEngine) {
       status: "pending",
       createdAt: engine.simNow(),
     };
-    const submitted = type === "market" ? applyFill(order, price, qty) : order;
-    orders.update((list) => [submitted, ...list]);
-    void persist();
-    return {
-      ok: true,
-      order: submitted,
-    };
-  }
-  function applyFill(live: Order, price: number, clip: number): Order {
-    const amount = clip * price;
-    const fee = feeOf(amount);
-    cash.update((c) =>
-      round2(c + (live.side === "buy" ? -amount - fee : amount - fee)),
-    );
-    positions.update((list) => {
-      const next = list.map((p) => ({
-        ...p,
-      }));
-      let pos = next.find((p) => p.symbol === live.symbol);
-      if (pos === undefined) {
-        pos = {
-          symbol: live.symbol,
-          qty: 0,
-          avgCost: 0,
-        };
-        next.push(pos);
-      }
-      if (live.side === "buy") {
-        const total = pos.avgCost * pos.qty + price * clip;
-        pos.qty += clip;
-        pos.avgCost = round2(total / Math.max(1, pos.qty));
-      } else {
-        pos.qty -= clip;
-        if (pos.qty <= 0) {
-          return next.filter((p) => p.symbol !== live.symbol);
-        }
-      }
-      return next;
+    let submitted = order;
+    flush(() => {
+      setState(
+        produce((draft) => {
+          submitted =
+            type === "market" ? applyFillDraft(draft, order, price, qty) : order;
+          draft.orders.unshift(submitted);
+        }),
+      );
     });
-    const filled = live.filled + clip;
-    return {
-      ...live,
-      filled,
-      avgFill: round2((live.avgFill * live.filled + price * clip) / filled),
-      status: filled >= live.qty ? "filled" : "pending",
-    };
+    void persist();
+    return { ok: true, order: submitted };
   }
-  function fill(order: Order, price: number): void {
-    const clip = clipSize(order.qty - order.filled, engine.ins(order.symbol).lot);
-    const filled = applyFill(order, price, clip);
-    orders.update((list) => list.map((item) => item.id === order.id ? filled : item));
+
+  function fill(orderId: string, price: number): void {
+    flush(() => {
+      setState(
+        produce((draft) => {
+          const index = draft.orders.findIndex((item) => item.id === orderId);
+          if (index < 0) return;
+          const live = draft.orders[index]!;
+          if (live.status !== "pending") return;
+          const clip = clipSize(
+            live.qty - live.filled,
+            engine.ins(live.symbol).lot,
+          );
+          draft.orders[index] = applyFillDraft(draft, live, price, clip);
+        }),
+      );
+    });
     void persist();
   }
 
   // Matching runs inside the engine tick so a limit fill and its UI land together.
   engine.onTick((symbol, price) => {
-    for (const o of orders()) {
+    const matched: string[] = [];
+    for (const o of state.orders) {
       if (o.symbol !== symbol || o.status !== "pending" || o.type !== "limit") {
         continue;
       }
       const crossed = o.side === "buy" ? price <= o.price : price >= o.price;
-      if (crossed) {
-        fill(o, price);
-      }
+      if (crossed) matched.push(o.id);
     }
+    for (const id of matched) fill(id, price);
   });
+
   function cancel(id: string): void {
-    orders.update((list) =>
-      list.map((o) =>
-        o.id === id && o.status === "pending"
-          ? {
-              ...o,
-              status: "cancelled",
-            }
-          : o,
-      ),
-    );
+    flush(() => {
+      setState(
+        produce((draft) => {
+          const target = draft.orders.find(
+            (o) => o.id === id && o.status === "pending",
+          );
+          if (target) target.status = "cancelled";
+        }),
+      );
+    });
     void persist();
   }
+
   /** Back to the opening book. Watchlist and settings are untouched. */
   function reset(): void {
-    cash.set(SEED_CASH);
-    positions.set(SEED_POSITIONS.map((position) => ({ ...position })));
-    orders.set([]);
+    flush(() => {
+      setState("cash", SEED_CASH);
+      setState(
+        "positions",
+        reconcile(
+          SEED_POSITIONS.map((position) => ({ ...position })),
+          { key: "symbol" },
+        ),
+      );
+      setState("orders", reconcile([], { key: "id" }));
+    });
     void persist();
   }
+
   async function persist(): Promise<void> {
     try {
       const { asyncStorage } = await import("@impasto/storage");
+      const raw = unwrap(state);
       const snap: Snapshot = {
-        cash: cash(),
-        positions: positions(),
-        orders: orders(),
+        cash: raw.cash,
+        positions: raw.positions,
+        orders: raw.orders,
       };
       await asyncStorage.setItem(KEY, JSON.stringify(snap));
     } catch {
       /* unlinked scene */
     }
   }
+
   async function hydrate(): Promise<void> {
     try {
       const { asyncStorage } = await import("@impasto/storage");
       const raw = await asyncStorage.getItem(KEY);
-      if (!raw) {
-        return;
-      }
+      if (!raw) return;
       const parsed = JSON.parse(raw) as Partial<Snapshot>;
-      if (typeof parsed.cash === "number" && Number.isFinite(parsed.cash)) {
-        cash.set(parsed.cash);
-      }
-      if (Array.isArray(parsed.positions)) {
-        positions.set(parsed.positions.filter(isPosition));
-      }
-      if (Array.isArray(parsed.orders)) {
-        orders.set(parsed.orders.filter(isOrder));
-      }
+      flush(() => {
+        if (typeof parsed.cash === "number" && Number.isFinite(parsed.cash)) {
+          setState("cash", parsed.cash);
+        }
+        if (Array.isArray(parsed.positions)) {
+          setState(
+            "positions",
+            reconcile(parsed.positions.filter(isPosition), { key: "symbol" }),
+          );
+        }
+        if (Array.isArray(parsed.orders)) {
+          setState(
+            "orders",
+            reconcile(parsed.orders.filter(isOrder), { key: "id" }),
+          );
+        }
+      });
     } catch {
       /* unlinked scene */
     }
   }
   void hydrate();
+
   function flatten(symbol: string): SubmitResult {
     const qty = availableHolding(symbol);
     if (qty <= 0) {
-      return {
-        ok: false,
-        reason: "没有持仓",
-      };
+      return { ok: false, reason: "没有持仓" };
     }
     return submit(symbol, "sell", "market", engine.quote(symbol).last, qty);
   }
@@ -265,13 +331,15 @@ export function createAccount(engine: QuoteEngine) {
   /** Liquidation value of the book at current prices. */
   function marketValue(): number {
     return round2(
-      positions().reduce(
+      state.positions.reduce(
         (sum, p) => sum + p.qty * engine.quote(p.symbol).last,
         0,
       ),
     );
   }
+
   return {
+    state,
     cash,
     positions,
     orders,
@@ -287,10 +355,9 @@ export function createAccount(engine: QuoteEngine) {
     limitBand,
   };
 }
+
 function isPosition(value: unknown): value is Position {
-  if (value === null || typeof value !== "object") {
-    return false;
-  }
+  if (value === null || typeof value !== "object") return false;
   const row = value as Position;
   return (
     typeof row.symbol === "string" &&
@@ -298,10 +365,9 @@ function isPosition(value: unknown): value is Position {
     Number.isFinite(row.avgCost)
   );
 }
+
 function isOrder(value: unknown): value is Order {
-  if (value === null || typeof value !== "object") {
-    return false;
-  }
+  if (value === null || typeof value !== "object") return false;
   const row = value as Order;
   return (
     typeof row.id === "string" &&
@@ -312,4 +378,5 @@ function isOrder(value: unknown): value is Order {
     Number.isInteger(row.qty)
   );
 }
+
 export type Account = ReturnType<typeof createAccount>;

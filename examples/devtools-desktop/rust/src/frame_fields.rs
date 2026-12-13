@@ -238,6 +238,10 @@ fn visit_group(
             e.bool("direct present", frame.raster.direct_present);
             e.bool("partial redraw", frame.raster.partial_redraw);
             e.f64("damage area pct", f64::from(frame.raster.damage_area_pct));
+            e.opt_str(
+                "full redraw reason",
+                frame.raster.full_redraw_reason.as_deref(),
+            );
         }
         1 => {
             e.f64("script ms", frame.timing.script_ms);
@@ -325,6 +329,20 @@ fn visit_group(
             e.f64("queue submit ms", frame.raster.queue_submit_ms);
             e.f64("acquire ms", frame.raster.acquire_ms);
             e.u32("offscreen passes", frame.raster.offscreen_passes);
+            e.u32("backdrop passes", frame.raster.backdrop_passes);
+            e.u32("pictures replayed", frame.raster.pictures_replayed);
+            e.u32("commands replayed", frame.raster.commands_replayed);
+            e.u32("layers culled", frame.raster.layers_culled);
+            e.u32("picture cache hits", frame.raster.picture_cache_hits);
+            e.u32("picture cache misses", frame.raster.picture_cache_misses);
+            e.u32(
+                "picture cache promotions",
+                frame.raster.picture_cache_promotions,
+            );
+            e.u32(
+                "picture cache evictions",
+                frame.raster.picture_cache_evictions,
+            );
             e.u32("unbounded glyph runs", frame.raster.unbounded_glyph_runs);
             e.str("gpu state", &frame.gpu.state);
             e.u64("gpu generation", frame.gpu.generation);
@@ -351,6 +369,14 @@ fn visit_group(
             e.u64("mesh upload bytes", frame.scene.mesh_upload_bytes);
             e.u64("atlas upload bytes", frame.scene.atlas_upload_bytes);
             e.u64("image resident bytes", frame.raster.image_resident_bytes);
+            e.u64("picture cache bytes", frame.raster.picture_cache_bytes);
+            e.u64(
+                "picture cache peak bytes",
+                frame.raster.picture_cache_peak_bytes,
+            );
+            e.u64("promotion alloc bytes", frame.raster.promotion_alloc_bytes);
+            e.u64("shadow cache bytes", frame.raster.shadow_cache_bytes);
+            e.u64("backing texture bytes", frame.raster.backing_texture_bytes);
             e.u64("offscreen peak bytes", frame.raster.offscreen_peak_bytes);
             e.u64(
                 "external direct import",

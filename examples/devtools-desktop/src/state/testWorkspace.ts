@@ -6,6 +6,7 @@ import type { MenuAction, ToastMessage, WorkspaceState } from "./workspace";
 
 const emptyStats: core.FrameStats = {
   count: 0,
+  onTimeCount: 0,
   presentedCount: 0,
   failedPresentCount: 0,
   idle: true,
@@ -27,6 +28,7 @@ const emptyStats: core.FrameStats = {
   presentRateHz: 0,
   burstFps: undefined,
   wakeCount: 0,
+  worstFrameId: undefined,
 };
 
 export function createMockWorkspace(overrides: Partial<WorkspaceState> = {}): WorkspaceState {
@@ -85,8 +87,15 @@ export function createMockWorkspace(overrides: Partial<WorkspaceState> = {}): Wo
     hitchTone: () => undefined,
     cadenceLabel: () => "—",
     inspectingSelf: signal(false),
+    selfLive: signal(false),
+    setSelfLive: () => {},
+    selfSnapshotFrozen: signal(false),
+    refreshSnapshot: () => {},
+    requestSnapshotSync: () => {},
     paused: signal(false),
     profile: signal("counters"),
+    canUndoClear: signal(false),
+    hasPerfettoTrace: signal(false),
     frameCount: signal(0),
     logCount: signal(0),
     errorCount: signal(0),
@@ -125,6 +134,7 @@ export function createMockWorkspace(overrides: Partial<WorkspaceState> = {}): Wo
     clearScope: (_scope, _label, onCleared) => {
       onCleared?.();
     },
+    onClearScope: () => {},
     disconnectTarget: async () => {},
     attachingTarget,
     capturePending,

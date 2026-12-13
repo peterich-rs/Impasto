@@ -36,6 +36,7 @@ impl From<&SessionInfo> for SessionOverview {
 #[derive(Clone, Default, ImpastoType)]
 pub struct FrameStats {
     pub count: u32,
+    pub on_time_count: u32,
     pub presented_count: u32,
     pub failed_present_count: u32,
     pub idle: bool,
@@ -57,6 +58,7 @@ pub struct FrameStats {
     pub present_rate_hz: f64,
     pub burst_fps: Option<f64>,
     pub wake_count: u32,
+    pub worst_frame_id: Option<String>,
 }
 
 #[derive(Clone, ImpastoType)]
@@ -71,10 +73,13 @@ pub struct TickSummary {
     pub rtt_ms: Option<f64>,
     pub profile: String,
     pub frames_rev: f64,
+    pub user_frames_rev: f64,
+    pub total_frames: f64,
     pub repaints_rev: f64,
     pub network_rev: f64,
     pub network_records_rev: f64,
     pub logs_rev: f64,
+    pub user_logs_rev: f64,
     pub errors_rev: f64,
     pub runtime_rev: f64,
     pub resources_rev: f64,
@@ -98,6 +103,8 @@ pub struct TickSummary {
     pub latest_capture: Option<String>,
     pub bundle_loaded: bool,
     pub symbols_loaded: bool,
+    pub can_undo_clear: bool,
+    pub has_perfetto_trace: bool,
 }
 
 #[derive(Clone, Default, ImpastoType)]

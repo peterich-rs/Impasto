@@ -1,0 +1,9 @@
+node_modules/
+.impasto/
+build/
+dist/
+.gradle/
+.kotlin/
+local.properties
+xcuserdata/
+.DS_Store

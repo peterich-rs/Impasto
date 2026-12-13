@@ -1,0 +1,46 @@
+uniform float2 iResolution;
+uniform float iTime;
+uniform float3 tint;
+uniform float phaseOffset;
+uniform float strength;
+
+half4 main(float2 pos) {
+  float2 size = max(iResolution, float2(1.0));
+  float2 center = size * 0.5;
+  float maxR = min(center.x, center.y);
+  float d = length(pos - center) / max(maxR, 1.0);
+
+  // Two staggered outward-expanding ripple waves driven on the GPU by iTime.
+  float speed = 0.55;
+  float p1 = fract(iTime * speed + phaseOffset);
+  float p2 = fract(iTime * speed + phaseOffset + 0.5);
+
+  float e1 = 1.0 - (1.0 - p1) * (1.0 - p1);
+  float e2 = 1.0 - (1.0 - p2) * (1.0 - p2);
+
+  float r1 = mix(0.24, 0.94, e1);
+  float r2 = mix(0.24, 0.94, e2);
+
+  float w1 = mix(0.08, 0.11, e1);
+  float w2 = mix(0.08, 0.11, e2);
+
+  float t1 = (d - r1) / w1;
+  float t2 = (d - r2) / w2;
+
+  float inv1 = max(1.0 - p1, 0.0);
+  float inv2 = max(1.0 - p2, 0.0);
+  float fade1 = inv1 * sqrt(inv1);
+  float fade2 = inv2 * sqrt(inv2);
+
+  float ring1 = exp(-t1 * t1) * fade1;
+  float ring2 = exp(-t2 * t2) * fade2 * 0.72;
+
+  // Soft breathing core glow around the live price marker.
+  float breath = 0.5 + 0.5 * sin(iTime * 3.45575 + phaseOffset * 6.28318);
+  float coreGlow = exp(-d * d * 7.5) * (0.28 + 0.20 * breath);
+
+  float edgeMask = 1.0 - smoothstep(0.82, 1.0, d);
+  float alpha = clamp((ring1 * 0.78 + ring2 * 0.62 + coreGlow) * edgeMask * strength, 0.0, 0.90);
+
+  return half4(half3(tint * alpha), half(alpha));
+}

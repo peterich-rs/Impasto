@@ -1,0 +1,67 @@
+uniform float2 iResolution;
+uniform shader iBackdrop;
+uniform float radius;
+uniform float dark;
+uniform float refraction;
+
+half4 sampleBackdrop(float2 p, float2 sz) {
+  float2 c = clamp(p, float2(0.5), max(sz - float2(0.5), float2(0.5)));
+  half4 s = iBackdrop.eval(c);
+  float a = max(float(s.a), 1e-5);
+  return half4(half3(float3(s.rgb) / a), s.a);
+}
+
+half4 main(float2 pos) {
+  float2 size = max(iResolution, float2(1.0));
+  float2 halfSize = size * 0.5;
+  float r = min(radius, min(halfSize.x, halfSize.y));
+  float2 offset = pos - halfSize;
+  float2 q = abs(offset) - halfSize + float2(r);
+  float sdf = length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+
+  float mask = 1.0 - smoothstep(-0.75, 0.75, sdf);
+  if (mask <= 0.001) {
+    return half4(0.0);
+  }
+
+  float edgeDist = clamp(-sdf, 0.0, 28.0);
+  float bezel = 1.0 - smoothstep(0.0, 15.0, edgeDist);
+  float2 dir = length(offset) > 0.001 ? normalize(offset) : float2(0.0, -1.0);
+  float2 refracted = pos - dir * (bezel * 5.0 * refraction);
+
+  // 9-tap circular frosted glass blur with subtle chromatic rim dispersion.
+  float b1 = 3.2;
+  float b2 = 5.4;
+  float chroma = bezel * 1.25 * refraction;
+
+  float3 c0 = float3(sampleBackdrop(refracted, size).rgb);
+  float3 cR = float3(sampleBackdrop(refracted + float2(b1, 0.0) + dir * chroma, size).rgb);
+  float3 cL = float3(sampleBackdrop(refracted - float2(b1, 0.0) - dir * chroma, size).rgb);
+  float3 cU = float3(sampleBackdrop(refracted + float2(0.0, b1), size).rgb);
+  float3 cD = float3(sampleBackdrop(refracted - float2(0.0, b1), size).rgb);
+  float3 d1 = float3(sampleBackdrop(refracted + float2(b2, b2) * 0.707, size).rgb);
+  float3 d2 = float3(sampleBackdrop(refracted + float2(-b2, b2) * 0.707, size).rgb);
+  float3 d3 = float3(sampleBackdrop(refracted + float2(b2, -b2) * 0.707, size).rgb);
+  float3 d4 = float3(sampleBackdrop(refracted + float2(-b2, -b2) * 0.707, size).rgb);
+
+  float3 bg = float3(
+    c0.r * 0.22 + cR.r * 0.16 + cL.r * 0.08 + (cU.r + cD.r) * 0.11 + (d1.r + d2.r + d3.r + d4.r) * 0.08,
+    c0.g * 0.24 + (cR.g + cL.g + cU.g + cD.g) * 0.11 + (d1.g + d2.g + d3.g + d4.g) * 0.08,
+    c0.b * 0.22 + cL.b * 0.16 + cR.b * 0.08 + (cU.b + cD.b) * 0.11 + (d1.b + d2.b + d3.b + d4.b) * 0.08
+  );
+
+  float luma = dot(bg, float3(0.2126, 0.7152, 0.0722));
+  bg = mix(float3(luma), bg, 1.15);
+
+  float3 tintCol = mix(float3(0.97, 0.98, 1.0), float3(0.11, 0.13, 0.17), dark);
+  float tintAlpha = mix(0.84, 0.80, dark);
+  float3 col = mix(bg, tintCol, tintAlpha);
+
+  float yNorm = clamp(pos.y / size.y, 0.0, 1.0);
+  float topSheen = (1.0 - smoothstep(0.0, 0.44, yNorm)) * mix(0.14, 0.06, dark);
+  float rimBand = 1.0 - smoothstep(0.4, 2.2, edgeDist);
+  float rimLight = rimBand * mix(0.50, 0.28, dark) * (0.62 + 0.38 * (1.0 - yNorm));
+  col = clamp(col + float3(topSheen + rimLight), float3(0.0), float3(1.0));
+
+  return half4(half3(col * mask), half(mask));
+}

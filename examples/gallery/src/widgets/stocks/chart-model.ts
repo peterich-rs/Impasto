@@ -52,18 +52,28 @@ export function resolveSelection(time: number | null, bars: readonly Bar[], firs
 type Point = { x: number; y: number };
 type Align = "left" | "center" | "right";
 
+export type ChartScale = {
+  low: number;
+  high: number;
+  volumeScale: number;
+};
+
 export type ChartGeometry = {
   width: number;
   height: number;
   plot: number;
   top: number;
   bottom: number;
+  volumeTop: number;
   volumeBottom: number;
   first: number;
   end: number;
+  maxOffset: number;
+  step: number;
   intraday: boolean;
   previous: number;
   lastTone: string;
+  targetScale: ChartScale;
   grid: { y: number; label: string }[];
   shadeFrom: number | null;
   prevY: number | null;
@@ -82,16 +92,29 @@ export type ChartGeometry = {
   yAt(price: number): number;
 };
 
-export function buildChartGeometry(input: {
-  bars: readonly Bar[];
-  period: Period;
-  startOffset: number;
-  slot: number;
-  width: number;
-  height: number;
-  previous: number;
-}): ChartGeometry | null {
-  const { bars, period, startOffset, slot, width, height, previous } = input;
+type ChartViewport = {
+  plot: number;
+  top: number;
+  bottom: number;
+  volumeTop: number;
+  volumeBottom: number;
+  intraday: boolean;
+  maxOffset: number;
+  step: number;
+  leftEdge: number;
+  rightEdge: number;
+  first: number;
+  end: number;
+};
+
+function computeChartViewport(
+  bars: readonly Bar[],
+  period: Period,
+  startOffset: number,
+  slot: number,
+  width: number,
+  height: number,
+): ChartViewport | null {
   if (width < 100 || height < 90 || bars.length === 0) return null;
   const intraday = period === "intraday";
   const plot = width - 52;
@@ -100,17 +123,42 @@ export function buildChartGeometry(input: {
   const volumeTop = bottom + 10;
   const volumeBottom = height - 18;
   const count = Math.max(1, Math.floor(plot / slot));
-  const end = intraday ? bars.length : Math.max(Math.min(bars.length, count), bars.length - startOffset);
-  const first = intraday ? 0 : Math.max(0, end - count);
-  const visible = bars.slice(first, end);
-  const span = Math.max(60 * minute, (bars.at(-1)!.t - bars[0]!.t) * 1.06);
-  const xs = visible.map((bar, index) => intraday
-    ? (bar.t - bars[0]!.t) / span * plot
-    : (index + 0.5) * plot / visible.length);
+  const visibleSlots = intraday ? bars.length : Math.min(bars.length, count);
+  const maxOffset = intraday ? 0 : Math.max(0, bars.length - visibleSlots);
+  const offset = intraday ? 0 : Math.max(0, Math.min(maxOffset, startOffset));
+  const rightEdge = intraday ? bars.length : bars.length - offset;
+  const leftEdge = intraday ? 0 : Math.max(0, rightEdge - visibleSlots);
+  const first = intraday ? 0 : Math.max(0, Math.floor(leftEdge));
+  const end = intraday ? bars.length : Math.min(bars.length, Math.ceil(rightEdge));
+  const step = plot / visibleSlots;
+  return {
+    plot,
+    top,
+    bottom,
+    volumeTop,
+    volumeBottom,
+    intraday,
+    maxOffset,
+    step,
+    leftEdge,
+    rightEdge,
+    first,
+    end,
+  };
+}
+
+function scaleForRange(
+  bars: readonly Bar[],
+  first: number,
+  end: number,
+  intraday: boolean,
+  previous: number,
+): ChartScale {
   let low = intraday ? previous : Infinity;
   let high = intraday ? previous : -Infinity;
   let volumeScale = 1;
-  for (const bar of visible) {
+  for (let index = first; index < end; index++) {
+    const bar = bars[index]!;
     if (intraday) {
       const average = (bar as MinuteBar).avg;
       low = Math.min(low, bar.c, average);
@@ -121,18 +169,65 @@ export function buildChartGeometry(input: {
     }
     volumeScale = Math.max(volumeScale, bar.v);
   }
+  return { low, high, volumeScale };
+}
+
+export function computeChartScale(input: {
+  bars: readonly Bar[];
+  period: Period;
+  startOffset: number;
+  slot: number;
+  width: number;
+  height: number;
+  previous: number;
+}): ChartScale | null {
+  const vp = computeChartViewport(input.bars, input.period, input.startOffset, input.slot, input.width, input.height);
+  if (!vp) return null;
+  return scaleForRange(input.bars, vp.first, vp.end, vp.intraday, input.previous);
+}
+
+export function buildChartGeometry(input: {
+  bars: readonly Bar[];
+  period: Period;
+  startOffset: number;
+  slot: number;
+  width: number;
+  height: number;
+  previous: number;
+  scale?: ChartScale;
+}): ChartGeometry | null {
+  const { bars, period, startOffset, slot, width, height, previous } = input;
+  const vp = computeChartViewport(bars, period, startOffset, slot, width, height);
+  if (!vp) return null;
+  const { plot, top, bottom, volumeTop, volumeBottom, intraday, maxOffset, step, leftEdge, rightEdge, first, end } = vp;
+  const visible = bars.slice(first, end);
+  const span = Math.max(60 * minute, (bars.at(-1)!.t - bars[0]!.t) * 1.06);
+  const xs = visible.map((bar, index) => intraday
+    ? (bar.t - bars[0]!.t) / span * plot
+    : (first + index - leftEdge + 0.5) * step);
+  const targetScale = scaleForRange(bars, first, end, intraday, previous);
+  const activeScale = input.scale ?? targetScale;
+  const low = activeScale.low;
+  const high = activeScale.high;
+  const volumeScale = Math.max(1, activeScale.volumeScale);
   const margin = Math.max(previous * 0.0005, (high - low) * 0.08, 0.01);
   const range = high - low + 2 * margin;
   const yAt = (price: number) => top + (high + margin - price) / range * (bottom - top);
-  const xAt = (index: number) => xs[index - first]!;
+  const xAt = (index: number) => intraday ? xs[index - first]! : (index - leftEdge + 0.5) * step;
   const hit = (point: number) => {
     if (point < 0 || point > plot) return null;
-    if (!intraday) return first + Math.min(visible.length - 1, Math.floor(point / plot * visible.length));
+    if (!intraday) {
+      const index = Math.floor(leftEdge + point / step);
+      return Math.max(first, Math.min(end - 1, index));
+    }
     let nearest = 0;
     while (nearest + 1 < visible.length && (xs[nearest]! + xs[nearest + 1]!) / 2 <= point) nearest++;
     return nearest;
   };
-  const last = visible.at(-1)!;
+  const lastBarIndex = intraday
+    ? visible.length - 1
+    : Math.max(first, Math.min(bars.length - 1, Math.floor(rightEdge - 1e-6)));
+  const last = intraday ? visible[lastBarIndex]! : bars[lastBarIndex]!;
   const lastIndex = visible.length - 1;
   const up = tone(1);
   const down = tone(-1);
@@ -145,7 +240,7 @@ export function buildChartGeometry(input: {
   });
   const close = intraday ? visible.map((bar, index) => ({ x: xs[index]!, y: yAt(bar.c) })) : [];
   const averageLine = intraday ? visible.map((bar, index) => ({ x: xs[index]!, y: yAt((bar as MinuteBar).avg) })) : [];
-  const body = Math.max(1, plot / visible.length * 0.63);
+  const body = Math.max(1, step * 0.63);
   const candles = intraday ? [] : visible.map((bar, index) => {
     const openY = yAt(bar.o);
     const closeY = yAt(bar.c);
@@ -165,28 +260,33 @@ export function buildChartGeometry(input: {
   const lengths = [5, 10, 20] as const;
   const averageColors = [colors.lime, colors.blue, colors.amber];
   const averages = intraday ? [] : lengths.flatMap((length, slotIndex) => {
-    const from = Math.max(0, length - 1 - first);
-    if (from >= visible.length) return [];
+    const fromBar = Math.max(length - 1, first - 1);
+    const toBar = Math.min(bars.length - 1, end);
+    if (fromBar > toBar) return [];
     const points = [];
-    for (let index = from; index < visible.length; index++) {
-      points.push({ x: xs[index]!, y: yAt(average(bars, first + index, length)!) });
+    for (let barIndex = fromBar; barIndex <= toBar; barIndex++) {
+      points.push({ x: xAt(barIndex), y: yAt(average(bars, barIndex, length)!) });
     }
     return [{ color: averageColors[slotIndex]!, points }];
   });
-  const volumeWidth = Math.max(1, plot / (intraday ? span / minute : visible.length) * 0.73);
+  const volumeWidth = Math.max(1, (intraday ? plot / (span / minute) : step) * 0.73);
   const volumes = visible.map((bar, index) => {
     const barHeight = bar.v / volumeScale * (volumeBottom - volumeTop);
+    const prevClose = first + index > 0 ? bars[first + index - 1]!.c : bar.o;
     return {
-      x: Math.max(0, xs[index]! - volumeWidth / 2),
+      x: xs[index]! - volumeWidth / 2,
       y: volumeBottom - barHeight,
       w: volumeWidth,
       h: barHeight,
-      color: `${colorFor(bar.c - (index > 0 ? visible[index - 1]!.c : bar.o))}88`,
+      color: `${colorFor(bar.c - prevClose)}88`,
     };
   });
+  const leftLabelIndex = Math.max(0, Math.min(bars.length - 1, Math.round(leftEdge)));
+  const rightLabelIndex = Math.max(0, Math.min(bars.length - 1, Math.round(rightEdge - 1)));
+  const midLabelIndex = Math.max(0, Math.min(bars.length - 1, Math.floor((leftLabelIndex + rightLabelIndex) / 2)));
   const axisTimes = intraday
     ? [stockTime(bars[0]!.t), stockTime(bars[0]!.t + span / 2), stockTime(bars[0]!.t + span)]
-    : [barLabel(period, bars, visible[0]!), barLabel(period, bars, visible[Math.floor(lastIndex / 2)]!), barLabel(period, bars, last)];
+    : [barLabel(period, bars, bars[leftLabelIndex]!), barLabel(period, bars, bars[midLabelIndex]!), barLabel(period, bars, bars[rightLabelIndex]!)];
   const aligns = ["left", "center", "right"] as const;
   return {
     width,
@@ -194,12 +294,16 @@ export function buildChartGeometry(input: {
     plot,
     top,
     bottom,
+    volumeTop,
     volumeBottom,
     first,
     end,
+    maxOffset,
+    step,
     intraday,
     previous,
     lastTone,
+    targetScale,
     grid,
     shadeFrom: intraday ? xs[lastIndex]! + 4 : null,
     prevY: intraday ? yAt(previous) : null,
@@ -271,16 +375,38 @@ export function paintChart(ctx: CanvasRenderingContext2D, geo: ChartGeometry): v
     ctx.fill();
     trace(ctx, geo.close);
     ctx.strokeStyle = geo.lastTone;
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = 1.65;
     ctx.lineJoin = "round";
     ctx.stroke();
     trace(ctx, geo.averageLine);
     ctx.strokeStyle = colors.amber;
-    ctx.lineWidth = 1;
+    ctx.lineWidth = 1.1;
     ctx.stroke();
-    dot(ctx, `${geo.lastTone}30`, geo.marker!.x, geo.marker!.y, 8);
-    dot(ctx, geo.lastTone, geo.marker!.x, geo.marker!.y, 3);
+    if (typeof ctx.createRadialGradient === "function") {
+      const halo = ctx.createRadialGradient(
+        geo.marker!.x,
+        geo.marker!.y,
+        1.5,
+        geo.marker!.x,
+        geo.marker!.y,
+        10,
+      );
+      halo.addColorStop(0, `${geo.lastTone}55`);
+      halo.addColorStop(1, `${geo.lastTone}00`);
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.arc(geo.marker!.x, geo.marker!.y, 10, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      dot(ctx, `${geo.lastTone}30`, geo.marker!.x, geo.marker!.y, 8);
+    }
+    dot(ctx, colors.bg, geo.marker!.x, geo.marker!.y, 4.2);
+    dot(ctx, geo.lastTone, geo.marker!.x, geo.marker!.y, 2.8);
   } else {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, geo.top, geo.plot, geo.bottom - geo.top);
+    ctx.clip();
     for (const candle of geo.candles) {
       stroke(ctx, candle.color, candle.x, candle.high, candle.x, candle.low);
       const left = candle.x - candle.body / 2;
@@ -294,20 +420,20 @@ export function paintChart(ctx: CanvasRenderingContext2D, geo: ChartGeometry): v
         ctx.fillRect(left, candle.bodyY, candle.body, candle.bodyHeight);
       }
     }
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(0, geo.top, geo.plot, geo.bottom - geo.top);
-    ctx.clip();
     for (const line of geo.averages) {
       trace(ctx, line.points);
       ctx.strokeStyle = line.color;
       ctx.stroke();
     }
-    ctx.restore();
     ctx.setLineDash([3, 3]);
     stroke(ctx, `${geo.lastTone}90`, 0, geo.lastY!, geo.plot, geo.lastY!);
     ctx.setLineDash([]);
+    ctx.restore();
   }
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, geo.volumeTop, geo.plot, geo.volumeBottom - geo.volumeTop);
+  ctx.clip();
   for (let first = 0; first < geo.volumes.length;) {
     const color = geo.volumes[first]!.color;
     let end = first + 1;
@@ -326,6 +452,7 @@ export function paintChart(ctx: CanvasRenderingContext2D, geo: ChartGeometry): v
     }
     first = end;
   }
+  ctx.restore();
   stroke(ctx, colors.line, 0, geo.volumeBottom, geo.plot, geo.volumeBottom);
   ctx.font = "10px Sans";
   ctx.textBaseline = "middle";

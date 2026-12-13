@@ -2,7 +2,7 @@ use std::io::Write;
 
 use super::{
     Channel, Desktop, DesktopError, DetailField, Row, RowSlice, Value, actions, analyzer, fields,
-    id, json, number, parse_id, store,
+    id, json, number, parse_id,
 };
 
 pub(super) async fn trace_start(
@@ -49,7 +49,7 @@ pub(super) async fn trace_stop(desktop: &Desktop) -> Result<(), DesktopError> {
     let stop_sampler = desktop.update(generation, |state| {
         state.capture_id = None;
         state.data.capture = capture;
-        state.data.spans.clear();
+        state.data.clear_spans();
         state.trace = None;
         state.changed(Channel::Frames);
         std::mem::take(&mut state.capture_sampler)
@@ -119,6 +119,11 @@ pub(super) async fn load_frame_spans(
 ) -> Result<(), DesktopError> {
     let frame = parse_id(&frame_id)?;
     if desktop.read().data.spans.contains_key(&frame) {
+        let mut state = desktop
+            .state
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        state.data.touch_spans(frame);
         return Ok(());
     }
     desktop
@@ -128,8 +133,7 @@ pub(super) async fn load_frame_spans(
             None,
             Channel::Frames,
             move |state, value| {
-                state.data.spans.insert(frame, value);
-                store::trim_map(&mut state.data.spans, 96);
+                state.data.insert_spans(frame, value);
             },
         )
         .await

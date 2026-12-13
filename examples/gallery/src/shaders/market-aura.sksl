@@ -1,0 +1,25 @@
+uniform float2 iResolution;
+uniform float3 tint;
+uniform float intensity;
+uniform float dark;
+
+half4 main(float2 pos) {
+  float2 size = max(iResolution, float2(1.0));
+  float2 uv = pos / size;
+  float aspect = size.x / size.y;
+
+  // Primary radial glow anchored near upper-right metric hero.
+  float2 p1 = float2((uv.x - 0.84) * aspect, uv.y - 0.14);
+  float g1 = exp(-3.4 * dot(p1, p1));
+
+  // Secondary subtle counterweight glow on upper-left edge.
+  float2 p2 = float2((uv.x - 0.16) * aspect, uv.y - 0.06);
+  float g2 = exp(-5.0 * dot(p2, p2)) * 0.38;
+
+  // Smooth vertical fade-out before the bottom hairline divider.
+  float fadeY = 1.0 - smoothstep(0.18, 1.0, uv.y);
+  float alpha = clamp((g1 + g2) * fadeY * intensity, 0.0, 0.45);
+  float3 rgb = mix(tint * 0.92 + float3(0.08), tint, dark);
+
+  return half4(half3(rgb * alpha), half(alpha));
+}

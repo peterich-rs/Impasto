@@ -364,28 +364,6 @@ pub(crate) fn slice<'a>(
     let mut filtered: Vec<_> = records
         .filter(|record| filter(record, &query, kind, status))
         .collect();
-    let (sort, ascending) = sort
-        .strip_suffix(":asc")
-        .map_or((sort, false), |sort| (sort, true));
-    if sort != "start" || ascending {
-        let score = |record: &Value| match sort {
-            "time" => elapsed(record),
-            "size" => number(record, "response_bytes"),
-            "status" => number(record, "status"),
-            _ => number(record, "at_ms"),
-        };
-        filtered.sort_by(|a, b| {
-            let by_score = score(a).total_cmp(&score(b));
-            if ascending {
-                by_score
-            } else {
-                by_score.reverse()
-            }
-        });
-    }
-    let mut sum = 0.;
-    let mut timed = 0;
-    let mut bytes = 0.;
     let elapsed_at = |record: &Value| {
         if active(record) {
             (now - number(record, "at_ms")).max(elapsed(record))
@@ -393,6 +371,28 @@ pub(crate) fn slice<'a>(
             elapsed(record)
         }
     };
+    let (sort, ascending) = sort
+        .strip_suffix(":asc")
+        .map_or((sort, false), |sort| (sort, true));
+    let score = |record: &Value| match sort {
+        "time" => elapsed_at(record),
+        "size" => number(record, "response_bytes"),
+        "status" => number(record, "status"),
+        _ => number(record, "at_ms"),
+    };
+    filtered.sort_by(|a, b| {
+        let by_score = score(a)
+            .total_cmp(&score(b))
+            .then_with(|| number(a, "token").total_cmp(&number(b, "token")));
+        if ascending {
+            by_score
+        } else {
+            by_score.reverse()
+        }
+    });
+    let mut sum = 0.;
+    let mut timed = 0;
+    let mut bytes = 0.;
     let waterline = filtered
         .iter()
         .map(|record| elapsed_at(record))
@@ -564,7 +564,12 @@ pub(crate) fn har_entry(record: &Value, origin: f64) -> Value {
     let wait = phase("waiting_ttfb_ms").unwrap_or(0.);
     let receive = phase("download_ms").unwrap_or(0.);
     let total = blocked + dns.unwrap_or(0.) + connect.unwrap_or(0.) + send + wait + receive;
-    let http = string(record, "protocol");
+    let conn_http = string(&record["connection"], "protocol");
+    let http = if conn_http.is_empty() {
+        string(record, "protocol")
+    } else {
+        conn_http
+    };
     let response_bytes = record["response_bytes"].as_u64();
     json!({
         "startedDateTime": iso, "time": total,
@@ -579,4 +584,68 @@ pub(crate) fn har_entry(record: &Value, origin: f64) -> Value {
             "ssl": ssl.unwrap_or(-1.), "send": send, "wait": wait, "receive": receive},
         "_impastoAtMs": record["at_ms"], "_impastoElapsedMs": elapsed(record), "_impastoEstimatedWallClock": record["wall_time_ms"].is_null()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_sort_orders_active_long_request_ahead_of_short_finished_request() {
+        let records = [
+            json!({
+                "token": 1,
+                "at_ms": 1_000.,
+                "done_ms": 1_100.,
+                "state": "Completed",
+                "status": 200,
+                "method": "GET",
+                "url": "https://example.com/fast",
+                "kind": "http",
+                "timing": { "total_ms": 100. }
+            }),
+            json!({
+                "token": 2,
+                "at_ms": 1_000.,
+                "state": "Pending",
+                "method": "GET",
+                "url": "https://example.com/slow",
+                "kind": "http",
+                "timing": {}
+            }),
+        ];
+        let result = slice(
+            records.iter(),
+            Filter {
+                query: "",
+                kind: "",
+                status: "all",
+                sort: "time",
+            },
+            0,
+            10,
+            6_000.,
+        );
+        assert_eq!(result.rows.len(), 2);
+        assert_eq!(result.rows[0].id, "2");
+        assert!((result.rows[0].elapsed_ms - 5_000.).abs() < 0.01);
+        assert_eq!(result.rows[1].id, "1");
+    }
+
+    #[test]
+    fn har_entry_preserves_http_version_from_connection_protocol() {
+        let record = json!({
+            "token": 7,
+            "at_ms": 50.,
+            "done_ms": 120.,
+            "method": "GET",
+            "url": "https://example.com/api",
+            "status": 200,
+            "connection": { "protocol": "HTTP/2" },
+            "timing": { "waiting_ttfb_ms": 40., "download_ms": 30. }
+        });
+        let entry = har_entry(&record, 1_700_000_000_000.);
+        assert_eq!(entry["request"]["httpVersion"], "HTTP/2");
+        assert_eq!(entry["response"]["httpVersion"], "HTTP/2");
+    }
 }

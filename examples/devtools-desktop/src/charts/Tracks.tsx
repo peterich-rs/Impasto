@@ -1,8 +1,8 @@
-import { colorScheme, computed, signal, View } from "impasto";
+import { colorScheme, computed, selector, signal, View } from "impasto";
 import { trackReadings, type ProjectedCanvas } from "@app/devtools-core";
 import { InteractiveCanvas } from "./InteractiveCanvas";
 import { Bar, Label, Spacer, StatusPill, Tool } from "../components/ui";
-import { panWindow, zoomWindow, type TimeWindow } from "./viewport";
+import { panWindow, sameWindow, zoomWindow, type TimeWindow } from "./viewport";
 import { canvasPalette } from "../theme/tokens";
 
 export type Track = { label: string; legend: readonly [string, number][]; unit: string };
@@ -22,6 +22,9 @@ export function Tracks(props: {
   columns?: 1 | 2;
   overview?: boolean;
   reset?: string;
+  domain?: TimeWindow;
+  live?: boolean;
+  defaultSpan?: number;
   onRange?: (start: number, end: number) => void;
   onClick?: (time: number, track: number) => void;
 } & (
@@ -32,17 +35,32 @@ export function Tracks(props: {
   const containerWidth = signal(0);
   const cursor = signal<number | undefined>(undefined);
   const hoveredTrack = signal<number | undefined>(undefined);
+  const isHoveredTrack = selector(hoveredTrack);
   const zoom = signal<{ reset?: string; window: TimeWindow } | undefined>(undefined);
+  const fullBounds = signal<{ reset?: string; window: TimeWindow } | undefined>(undefined);
   const window = () => zoom()?.reset === props.reset ? zoom()?.window : undefined;
   const setWindow = (range: TimeWindow) => zoom.set({ reset: props.reset, window: range });
-  const selection = signal<[number, number] | undefined>(undefined);
-  let dragStart: number | undefined;
-  let dragged = false;
-  let dragWindow: TimeWindow | undefined;
-  const height = () => props.height ?? 63;
+  const sharedBrush = signal<[number, number] | undefined>(undefined);
+  const height = () => props.height ?? 72;
   const twoCol = () => props.columns === 2;
   const useTwoColGrid = () => twoCol() && (containerWidth() === 0 || containerWidth() >= 560);
   const plots = computed(() => width() && props.project ? props.project(width(), height(), window()) : []);
+  const limits = (): TimeWindow | undefined => {
+    if (props.domain && props.domain[1] > props.domain[0]) return props.domain;
+    const saved = fullBounds();
+    return saved && saved.reset === props.reset && saved.window[1] > saved.window[0] ? saved.window : undefined;
+  };
+  const rememberUnzoomed = (minX: number, maxX: number) => {
+    if (window() || maxX <= minX) return;
+    const prev = fullBounds();
+    if (prev && prev.reset === props.reset && sameWindow(prev.window, [minX, maxX])) return;
+    fullBounds.set({ reset: props.reset, window: [minX, maxX] });
+  };
+  const shouldResumeLive = (next: TimeWindow, lim?: TimeWindow) => {
+    if (!props.live || !lim || !props.defaultSpan) return false;
+    const span = next[1] - next[0];
+    return next[1] >= lim[1] - 1 && Math.abs(span - props.defaultSpan) <= Math.max(1, props.defaultSpan * 0.01);
+  };
   return <View class="flex-col w-full gap-3" onLayout={rect => {
     if (rect.width > 0 && rect.width !== containerWidth()) containerWidth.set(rect.width);
   }}>
@@ -59,12 +77,22 @@ export function Tracks(props: {
           const w = cellWidth() || width();
           return w > 0 ? props.projectTrack(index(), w, height(), window()) : undefined;
         });
-        const bounds = (): TimeWindow => [plot()?.minX ?? 0, plot()?.maxX ?? 0];
+        const bounds = (): TimeWindow => {
+          const active = window();
+          if (active && active[1] > active[0]) return active;
+          const p = plot();
+          if (p && p.maxX > p.minX) return [p.minX, p.maxX];
+          return limits() ?? [0, 0];
+        };
         const time = (fraction: number, [start, end] = bounds()) => start + fraction * (end - start);
         const readings = computed(() => {
           const hover = cursor();
           const [start, end] = bounds();
           return hover == null || end <= start ? [] : trackReadings(!!props.overview, index(), time(hover), start, end);
+        });
+        const peakText = computed(() => {
+          const p = plot();
+          return p ? `${p.maxY.toFixed(1)} ${track().unit}` : "—";
         });
         const readoutText = computed(() => {
           if (cursor() == null || !readings().length) return "";
@@ -88,60 +116,71 @@ export function Tracks(props: {
             <Legend entries={track().legend} />
             <Spacer />
             <Label subtle mono size={10}>
-              {readoutText() || (plot() ? `${plot()!.maxY.toFixed(1)} ${track().unit}` : "—")}
+              {readoutText() || peakText()}
             </Label>
           </View>
-          <If when={plot()} else={
-            <View class="w-full h-[46px] rounded-lg border border-border/50 bg-muted/35 items-center justify-center">
-              <Label size={11} subtle>No activity in this window</Label>
-            </View>
-          }>
-            <InteractiveCanvas label={track().label} height={height()} project={plot} framed
-              cursor={cursor()}
-              cursorLabel={hoveredTrack() === index() && cursor() != null && bounds()[1] > bounds()[0] ? `${(time(cursor() ?? 0) / 1000).toFixed(2)}s` : undefined}
-              range={selection()}
-              interactive
-              onZoom={(scale, point) => { if (plot()) setWindow(zoomWindow(bounds(), scale, point.x / point.width, 50, 600_000)); }}
-              onWheel={(dx, dy, size) => { if (plot() && Math.abs(dx) > Math.abs(dy)) setWindow(panWindow(bounds(), dx / size.width)); }}
-              onReset={() => zoom.set(undefined)}
-              onPress={point => {
-                dragged = false;
-                if (!plot() || point.width <= 0) {
-                  dragStart = undefined;
-                  dragWindow = undefined;
-                  return;
-                }
-                dragStart = point.x / point.width;
-                dragWindow = bounds();
-              }}
-              onDrag={point => {
-                if (dragStart == null || point.width <= 0) return;
-                const end = Math.max(0, Math.min(1, point.x / point.width));
-                dragged = true;
-                selection.set([Math.min(dragStart, end), Math.max(dragStart, end)]);
-              }}
-              onDragEnd={() => {
-                const range = selection();
-                const activeWindow = dragWindow;
-                selection.set(undefined); dragStart = undefined; dragWindow = undefined;
-                if (range && activeWindow && activeWindow[1] > activeWindow[0] && range[1] - range[0] > 0.004) {
-                  props.onRange?.(time(range[0], activeWindow), time(range[1], activeWindow));
-                }
-              }}
-              onHover={point => {
-                hoveredTrack.set(index());
-                cursor.set(Math.max(0, Math.min(1, point.x / Math.max(1, point.width))));
-              }}
-              onLeave={() => {
-                hoveredTrack.set(undefined);
-                cursor.set(undefined);
-              }}
-              onClick={point => {
-                const data = plot();
-                if (!dragged && data && point.width > 0) props.onClick?.(data.minX + point.x / point.width * (data.maxX - data.minX), index());
-              }}
-            />
-          </If>
+          <InteractiveCanvas
+            label={track().label}
+            height={height()}
+            project={plot}
+            framed
+            inertia
+            emptyMessage="No activity in this window"
+            cursor={cursor()}
+            cursorLabel={isHoveredTrack(index()) && cursor() != null && bounds()[1] > bounds()[0] ? `${(time(cursor() ?? 0) / 1000).toFixed(2)}s` : undefined}
+            range={sharedBrush()}
+            interactive={bounds()[1] > bounds()[0]}
+            onViewport={(minX, maxX) => rememberUnzoomed(minX, maxX)}
+            onZoom={(scale, point) => {
+              const current = bounds();
+              if (current[1] <= current[0]) return;
+              const lim = limits();
+              const next = zoomWindow(current, scale, point.x / Math.max(1, point.width), 50, 600_000, lim);
+              if (sameWindow(current, next)) return;
+              if (shouldResumeLive(next, lim)) {
+                zoom.set(undefined);
+              } else {
+                setWindow(next);
+              }
+            }}
+            onPan={(dx, _dy, size) => {
+              const current = bounds();
+              if (current[1] <= current[0] || size.width <= 0) return false;
+              const lim = limits();
+              const next = panWindow(current, -dx / size.width, lim);
+              if (sameWindow(current, next)) return false;
+              if (shouldResumeLive(next, lim)) {
+                zoom.set(undefined);
+                return false;
+              }
+              setWindow(next);
+              return true;
+            }}
+            onBrush={(startFrac, endFrac, done) => {
+              if (!done) {
+                sharedBrush.set([startFrac, endFrac]);
+                return;
+              }
+              sharedBrush.set(undefined);
+              const [start, end] = bounds();
+              if (end > start) {
+                props.onRange?.(time(startFrac, [start, end]), time(endFrac, [start, end]));
+              }
+            }}
+            onReset={() => zoom.set(undefined)}
+            onHover={point => {
+              hoveredTrack.set(index());
+              cursor.set(Math.max(0, Math.min(1, point.x / Math.max(1, point.width))));
+            }}
+            onLeave={() => {
+              hoveredTrack.set(undefined);
+              cursor.set(undefined);
+            }}
+            onClick={point => {
+              const data = plot();
+              if (data && point.width > 0) props.onClick?.(data.minX + point.x / point.width * (data.maxX - data.minX), index());
+            }}
+          />
         </View>;
       }}</Each>
     </View>

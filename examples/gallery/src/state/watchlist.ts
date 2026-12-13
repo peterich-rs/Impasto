@@ -1,4 +1,4 @@
-import { signal } from "impasto";
+import { flush, produce, reconcile, signal, store, unwrap } from "impasto";
 import { UNIVERSE } from "../engine/universe.ts";
 
 const KEY = "impasto.quotes.watchlist.v1";
@@ -23,30 +23,64 @@ const defaults = [
   ...UNIVERSE.filter(({ index, symbol }) => !index && !featured.includes(symbol))
     .map(({ symbol }) => symbol),
 ];
-/** Watchlist state. Persisted via @impasto/storage; falls back to memory when unlinked. */
-const watchlist = signal<string[]>(defaults);
-const loaded = signal(false);
-export const watchlistSig = watchlist;
-export const watchlistLoaded = loaded;
-export function inWatchlist(symbol: string): boolean {
-  return watchlist().includes(symbol);
+
+function buildLookup(symbols: readonly string[]): Record<string, boolean> {
+  const lookup: Record<string, boolean> = {};
+  for (const symbol of symbols) lookup[symbol] = true;
+  return lookup;
 }
+
+type WatchlistState = {
+  symbols: string[];
+  lookup: Record<string, boolean>;
+};
+
+/**
+ * Watchlist state backed by a native Solid2 store.
+ * `lookup[symbol]` provides O(1) membership and O(1) reactive fan-out so toggling
+ * one star updates only that symbol's row instead of every visible row.
+ */
+const [watchlistState, setWatchlist] = store<WatchlistState>({
+  symbols: [...defaults],
+  lookup: buildLookup(defaults),
+});
+const loaded = signal(false);
+
+export const watchlistStore = watchlistState;
+export const watchlistSig = (): readonly string[] => watchlistState.symbols;
+export const watchlistLoaded = loaded;
+
+export function inWatchlist(symbol: string): boolean {
+  return Boolean(watchlistState.lookup[symbol]);
+}
+
 export function toggleWatch(symbol: string): void {
-  watchlist.update((list) =>
-    list.includes(symbol)
-      ? list.filter((s) => s !== symbol)
-      : [...list, symbol],
-  );
+  flush(() => {
+    setWatchlist(
+      produce((draft) => {
+        const index = draft.symbols.indexOf(symbol);
+        if (index >= 0) {
+          draft.symbols.splice(index, 1);
+          draft.lookup[symbol] = false;
+        } else {
+          draft.symbols.push(symbol);
+          draft.lookup[symbol] = true;
+        }
+      }),
+    );
+  });
   void persist();
 }
+
 async function persist(): Promise<void> {
   try {
     const { asyncStorage } = await import("@impasto/storage");
-    await asyncStorage.setItem(KEY, JSON.stringify(watchlist()));
+    await asyncStorage.setItem(KEY, JSON.stringify(unwrap(watchlistState.symbols)));
   } catch {
     /* unlinked scene */
   }
 }
+
 export async function loadWatchlist(): Promise<void> {
   if (loaded()) {
     return;
@@ -58,7 +92,11 @@ export async function loadWatchlist(): Promise<void> {
     if (raw) {
       const parsed = JSON.parse(raw) as unknown;
       if (Array.isArray(parsed) && parsed.every((s) => typeof s === "string")) {
-        watchlist.set(parsed as string[]);
+        const symbols = parsed as string[];
+        flush(() => {
+          setWatchlist("symbols", reconcile(symbols));
+          setWatchlist("lookup", reconcile(buildLookup(symbols)));
+        });
       }
     }
   } catch {

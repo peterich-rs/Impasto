@@ -1,4 +1,4 @@
-import { colorScheme, computed, signal, effect, cleanup, untracked, View, type Node } from "impasto";
+import { colorScheme, computed, produce, reconcile, selector, signal, store, effect, cleanup, untracked, View, type Node } from "impasto";
 import * as core from "@app/devtools-core";
 import { Bar, Divider, Empty, KeyValues, Label, Pane, Search, Section, Spacer, Tabs, Tool } from "../components/ui";
 import { SourceLink } from "../components/SourceLink";
@@ -23,22 +23,41 @@ export function ViewsPage() {
   const query = signal("");
   const [filter, setFilter] = ws.preference("views.repaintPath", "");
   const match = signal(0);
-  const expanded = signal<string[]>([]);
+  const [expandedMap, setExpandedMap] = store<Record<string, boolean>>({});
+  const expandedIds = computed(() => Object.keys(expandedMap).filter(id => expandedMap[id]));
   const selected = signal("");
+  const isSelectedNode = selector(selected);
   const layer = signal("");
+  const activeInspectionId = computed(() => mode() === "layers" ? layer() : selected());
+  const isSelectedInspection = selector(activeInspectionId);
   const locate = signal<number | undefined>(undefined);
   const layerFrame = signal<string | undefined>(undefined);
   const overlay = ws.overlay;
   const deepInspect = computed(() => ws.profile() === "deep_inspect");
   let hover: ReturnType<typeof setTimeout> | undefined;
   let treePanel: Node | null = null;
+  let generation = ws.generation();
+  effect(() => {
+    const nextGen = ws.generation();
+    if (nextGen === generation) return;
+    generation = nextGen;
+    selected.set("");
+    layer.set("");
+    setExpandedMap(reconcile({}));
+    locate.set(undefined);
+    layerFrame.set(undefined);
+    match.set(-1);
+  });
 
   function find(node: string) {
     if (!node) return;
     const ancestors = core.viewAncestors(node);
-    const expandedIds = [...new Set([...expanded(), ...ancestors])];
-    expanded.set(expandedIds);
-    locate.set(core.locateView(node, expandedIds) ?? undefined);
+    if (ancestors.length > 0) {
+      setExpandedMap(produce(draft => {
+        for (const id of ancestors) draft[id] = true;
+      }));
+    }
+    locate.set(core.locateView(node, expandedIds()) ?? undefined);
   }
   function selectedNode(node: string, highlight = true) {
     selected.set(node);
@@ -50,11 +69,21 @@ export function ViewsPage() {
     if (!ws.live()) return;
     if (kind === "tree") {
       await core.refreshViewSnapshot(2000);
+      if (ws.selfSnapshotFrozen()) ws.requestSnapshotSync();
       if (selected()) find(selected());
     }
-    if (kind === "leaderboard") await core.refreshRepaintLeaderboard(100);
-    if (kind === "layout") await core.refreshLayoutIssues(inspect);
-    if (kind === "layers") await core.loadLayerTree(layerFrame() ?? null);
+    if (kind === "leaderboard") {
+      await core.refreshRepaintLeaderboard(100);
+      if (ws.selfSnapshotFrozen()) ws.requestSnapshotSync();
+    }
+    if (kind === "layout") {
+      await core.refreshLayoutIssues(inspect);
+      if (ws.selfSnapshotFrozen()) ws.requestSnapshotSync();
+    }
+    if (kind === "layers") {
+      await core.loadLayerTree(layerFrame() ?? null);
+      if (ws.selfSnapshotFrozen()) ws.requestSnapshotSync();
+    }
   }
   effect(() => {
     const intent = ws.intent();
@@ -82,7 +111,18 @@ export function ViewsPage() {
     ws.repaint();
     return selected() ? core.nodeSource(selected()) : [];
   });
-  const part = (name: string) => source().find(field => field.name === name)?.value;
+  const sourceLocation = computed(() => {
+    const fields = source();
+    const part = (name: string) => fields.find(field => field.name === name)?.value;
+    const path = part("path");
+    if (!path) return undefined;
+    return {
+      path,
+      component: part("component") || "Source",
+      line: Number(part("line")),
+      column: Number(part("column")),
+    };
+  });
   const detail = computed(() => {
     ws.repaint();
     return mode() === "layers"
@@ -105,7 +145,7 @@ export function ViewsPage() {
     if (!values) return "—";
     return values.map(value => value.toFixed(1)).join(name === "content" ? " × " : " / ");
   };
-  const tree = (offset: number, limit: number) => { ws.repaint(); return core.queryViewTree(expanded(), query(), filter(), offset, limit); };
+  const tree = (offset: number, limit: number) => { ws.repaint(); return core.queryViewTree(expandedIds(), query(), filter(), offset, limit); };
   const hits = computed(() => query() ? tree(0, 0).total : 0);
   function jumpMatch(direction: number) {
     const total = hits();
@@ -117,16 +157,19 @@ export function ViewsPage() {
   effect(() => { query(); match.set(-1); });
   function treeKey(key: string) {
     if (key === "Left" || key === "Right") {
-      if (!selected()) return;
-      if (key === "Left" && !expanded().includes(selected())) {
-        const parent = core.viewAncestors(selected())[0];
+      const current = selected();
+      if (!current) return;
+      if (key === "Left" && !expandedMap[current]) {
+        const parent = core.viewAncestors(current)[0];
         if (parent) { selectedNode(parent); find(parent); }
-      } else expanded.update(ids => key === "Left" ? ids.filter(id => id !== selected()) : [...new Set([...ids, selected()])]);
+      } else {
+        setExpandedMap(current, key === "Right");
+      }
       return;
     }
     if (key !== "Up" && key !== "Down") return;
     if (query()) { jumpMatch(key === "Up" ? -1 : 1); return; }
-    const position = core.locateView(selected(), expanded());
+    const position = core.locateView(selected(), expandedIds());
     const next = position == null ? 0 : Math.max(0, position + (key === "Up" ? -1 : 1));
     const row = tree(next, 1).rows[0];
     if (row) { selectedNode(row.id); locate.set(next); }
@@ -161,13 +204,17 @@ export function ViewsPage() {
             </Section><Divider />
           </If>
         </If>
-        <If when={part("path")}>
-          <Section title={part("component") || "Source"}>
-            <SourceLink text={`${part("path")}:${part("line")}:${part("column")}`}
-              path={part("path")} line={Number(part("line"))} column={Number(part("column"))} />
-            <Tool label={`Editor · ${ws.editor()}`} onClick={() => ws.setEditor(ws.editor() === "vscode" ? "cursor" : ws.editor() === "cursor" ? "zed" : "vscode")} />
-          </Section>
-          <Divider />
+        <If when={sourceLocation()}>
+          {loc => (
+            <>
+              <Section title={loc().component}>
+                <SourceLink text={`${loc().path}:${loc().line}:${loc().column}`}
+                  path={loc().path} line={loc().line} column={loc().column} />
+                <Tool label={`Editor · ${ws.editor()}`} onClick={() => ws.setEditor(ws.editor() === "vscode" ? "cursor" : ws.editor() === "cursor" ? "zed" : "vscode")} />
+              </Section>
+              <Divider />
+            </>
+          )}
         </If>
         <Section title="Details">
           <KeyValues fields={detail()} />
@@ -190,7 +237,7 @@ export function ViewsPage() {
         </If>
         <SliceTable reset={`${mode()}|${layerMode()}`} query={(offset, limit) => {
           ws.repaint(); return core.queryViewInspection(mode() === "layers" ? layerMode() : mode(), offset, limit);
-        }} render={row => <TableRow row={row()} selected={(mode() === "layers" ? layer() : selected()) === row().id} onClick={() => {
+        }} render={row => <TableRow row={row()} selected={isSelectedInspection(row().id)} onClick={() => {
           if (mode() === "layers") { layer.set(row().id); ws.showInspector(true); }
           else if (mode() === "layout") {
             ws.nav.go({ kind: "view", mode: "tree", nodeId: row().id, highlight: true });
@@ -252,7 +299,8 @@ export function ViewsPage() {
             />
           ) : undefined}
           query={tree}
-          render={row => <TableRow row={row()} selected={selected() === row().id}
+          itemType={row => (row?.expandable ? "branch" : "leaf")}
+          render={row => <TableRow showGuides row={row()} selected={isSelectedNode(row().id)}
             onClick={() => { selectedNode(row().id); if (treePanel !== null) treePanel.focus(); }}
             actions={() => [
               { label: "Copy node ID", run: () => void ws.copy(row().id) },
@@ -271,8 +319,8 @@ export function ViewsPage() {
                 void ws.updateOverlay({ highlightNode: selected() || undefined });
               }
             }}
-            expanded={expanded().includes(row().id)}
-            onExpand={() => expanded.update(current => current.includes(row().id) ? current.filter(id => id !== row().id) : [...current, row().id])}>
+            expanded={Boolean(expandedMap[row().id])}
+            onExpand={() => setExpandedMap(row().id, !expandedMap[row().id])}>
             <If when={row().meta}><View class="w-[68px] bg-secondary border border-border/70 px-1.5 py-0.5 rounded-md"><Label subtle mono size={9}>{row().meta}</Label></View></If>
             <If when={row().count}><Label mono subtle size={10}>{row().count}</Label></If>
           </TableRow>}

@@ -50,28 +50,30 @@ test("OverviewPage renders pipeline card and TileMatrix for an active session", 
       topology: "split",
     }),
     hudStats: signal({
-      count: 100,
-      presentedCount: 98,
+      count: 10,
+      onTimeCount: 9,
+      presentedCount: 10,
       failedPresentCount: 0,
       idle: false,
-      budgetMs: 8.33,
-      meanMs: 3.2,
-      p50Ms: 2.9,
-      p95Ms: 6.4,
-      maxMs: 11.1,
-      p95E2eMs: 7.0,
-      jankCount: 2,
+      budgetMs: 10,
+      meanMs: 5.5,
+      p50Ms: 4.0,
+      p95Ms: 25.0,
+      maxMs: 25.0,
+      p95E2eMs: 25.0,
+      jankCount: 1,
       uiJankCount: 1,
-      rasterJankCount: 1,
+      rasterJankCount: 0,
       gpuJankCount: 0,
-      droppedFrames: 0,
-      hitchMs: 4.5,
-      hitchMsPerSec: 1.5,
-      onTimePct: 98.0,
+      droppedFrames: 2,
+      hitchMs: 20.0,
+      hitchMsPerSec: 10.0,
+      onTimePct: 90.0,
       compositorPct: 35,
-      presentRateHz: 119.5,
+      presentRateHz: 100,
       burstFps: undefined,
       wakeCount: 0,
+      worstFrameId: "7",
     }),
   });
 
@@ -87,5 +89,7 @@ test("OverviewPage renders pipeline card and TileMatrix for an active session", 
 
   assert.ok((await screen.nodes("text", "Frame pipeline")).length > 0, "Frame pipeline missing");
   assert.ok((await screen.nodes("text", "Frame budget health")).length > 0, "Frame budget health missing");
+  assert.ok((await screen.nodes("text", "10 frames · 9 on budget")).length > 0, "On-time count must match 90% (9/10), not double-subtract dropped intervals");
+  assert.ok((await screen.nodes("text", "90%")).length > 0, "On-time pct missing");
   assert.ok((await screen.nodes("text", "All checks passing")).length > 0, "All checks passing missing");
 });

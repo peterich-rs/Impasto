@@ -13,6 +13,7 @@ use crate::types::{DetailField, fields, matches, number};
 #[derive(ImpastoType)]
 pub struct RectBucket {
     pub color: u16,
+    pub style: u16,
     pub rects: Bytes,
 }
 
@@ -21,6 +22,7 @@ pub struct LineBucket {
     pub color: u16,
     pub width: f64,
     pub dashed: bool,
+    pub fill_area: bool,
     pub points: Bytes,
 }
 
@@ -31,7 +33,16 @@ pub struct CanvasLabel {
     pub max_width: f64,
     pub color: u16,
     pub align: u16,
+    pub kind: u16,
     pub text: String,
+}
+
+#[derive(Clone, Copy, ImpastoType)]
+pub struct HitRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
 }
 
 #[derive(Default, ImpastoType)]
@@ -52,6 +63,7 @@ pub struct Hit {
     pub detail: String,
     pub path: Vec<String>,
     pub fields: Vec<DetailField>,
+    pub highlight: Option<HitRect>,
 }
 
 /// Covers all indexed canvas palette bands (`0..=85`) defined in `src/theme/tokens.ts`.
@@ -61,7 +73,7 @@ struct Plot {
     width: f64,
     height: f64,
     rects: [Vec<u8>; FAST_COLOR_BUCKETS],
-    overflow: BTreeMap<u16, Vec<u8>>,
+    styled_rects: BTreeMap<(u16, u16), Vec<u8>>,
     canvas: ProjectedCanvas,
 }
 
@@ -71,21 +83,25 @@ impl Plot {
             width: dimension(width),
             height: dimension(height),
             rects: [const { Vec::new() }; FAST_COLOR_BUCKETS],
-            overflow: BTreeMap::new(),
+            styled_rects: BTreeMap::new(),
             canvas: ProjectedCanvas::default(),
         }
     }
 
     fn rect(&mut self, color: u16, rect: Rect) {
+        self.rect_styled(color, 0, rect);
+    }
+
+    fn rect_styled(&mut self, color: u16, style: u16, rect: Rect) {
         let x = rect.x.clamp(0., self.width);
         let y = rect.y.clamp(0., self.height);
         let w = (rect.x + rect.w).clamp(0., self.width) - x;
         let h = (rect.y + rect.h).clamp(0., self.height) - y;
         if w > 0. && h > 0. {
-            let bucket = if usize::from(color) < FAST_COLOR_BUCKETS {
+            let bucket = if style == 0 && usize::from(color) < FAST_COLOR_BUCKETS {
                 &mut self.rects[usize::from(color)]
             } else {
-                self.overflow.entry(color).or_default()
+                self.styled_rects.entry((style, color)).or_default()
             };
             bucket.extend_from_slice(&x.to_le_bytes());
             bucket.extend_from_slice(&y.to_le_bytes());
@@ -101,6 +117,17 @@ impl Plot {
         dashed: bool,
         segments: bool,
     ) {
+        self.line_ex(color, points, dashed, segments, false);
+    }
+
+    fn line_ex(
+        &mut self,
+        color: u16,
+        points: impl IntoIterator<Item = (f64, f64)>,
+        dashed: bool,
+        segments: bool,
+        fill_area: bool,
+    ) {
         let points = points
             .into_iter()
             .flat_map(|(x, y)| {
@@ -113,6 +140,7 @@ impl Plot {
             color,
             width: 1.,
             dashed,
+            fill_area,
             points: Bytes(points),
         };
         if segments {
@@ -123,18 +151,42 @@ impl Plot {
     }
 
     fn label(&mut self, text: impl Into<String>, x: f64, y: f64, max_width: f64) {
-        if self.canvas.labels.len() < 256
+        self.label_ex(text, x, y, max_width, 85, 0, 0);
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "label placement bundles coordinates, alignment, color, and contrast kind"
+    )]
+    fn label_ex(
+        &mut self,
+        text: impl Into<String>,
+        x: f64,
+        y: f64,
+        max_width: f64,
+        color: u16,
+        align: u16,
+        kind: u16,
+    ) {
+        if self.canvas.labels.len() < 320
             && max_width >= 10.
             && y >= 0.
             && y <= self.height
+            && x >= 0.
             && x <= self.width
         {
+            let clamped = if align == 2 {
+                max_width.min(x)
+            } else {
+                max_width.min(self.width - x)
+            };
             self.canvas.labels.push(CanvasLabel {
                 x,
                 y,
-                max_width: max_width.min(self.width - x),
-                color: 85,
-                align: 0,
+                max_width: clamped,
+                color,
+                align,
+                kind,
                 text: text.into(),
             });
         }
@@ -148,12 +200,18 @@ impl Plot {
             .filter(|(_, rects)| !rects.is_empty())
             .map(|(color, rects)| RectBucket {
                 color: color as u16,
+                style: 0,
                 rects: Bytes(rects),
             })
-            .chain(self.overflow.into_iter().map(|(color, rects)| RectBucket {
-                color,
-                rects: Bytes(rects),
-            }))
+            .chain(
+                self.styled_rects
+                    .into_iter()
+                    .map(|((style, color), rects)| RectBucket {
+                        color,
+                        style,
+                        rects: Bytes(rects),
+                    }),
+            )
             .collect();
         self.canvas
     }
@@ -186,18 +244,12 @@ fn frame_window_bounds(data: &Recording, start: u32, visible: u32) -> (usize, us
     (start, end)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "projection takes both a frame window and its selection"
-)]
 pub(crate) fn frame_strip(
     data: &Recording,
     width: f64,
     height: f64,
     start: u32,
     visible: u32,
-    selected: Option<u64>,
-    range: Option<(u64, u64)>,
     problem: Option<&str>,
 ) -> ProjectedCanvas {
     let mut plot = Plot::new(width, height);
@@ -214,7 +266,6 @@ pub(crate) fn frame_strip(
         * 1.12;
     let height = (plot.height - 14.).max(0.);
     let scale = height / maximum;
-    let mut outlines = Vec::new();
     let label_step = ((80. / pitch).ceil() as u64).max(1);
     for (column, idx) in (win_start..win_end).enumerate() {
         let Some(frame) = entries.get(idx) else {
@@ -310,17 +361,6 @@ pub(crate) fn frame_strip(
                 },
             );
         }
-        if range.is_some_and(|(a, b)| (a.min(b)..=a.max(b)).contains(&frame.id)) {
-            plot.rect(
-                83,
-                Rect {
-                    x,
-                    y: 0.,
-                    w: pitch,
-                    h: bottom,
-                },
-            );
-        }
         if problem.is_some_and(|kind| gantt::matches_problem(frame, fallback_budget, kind)) {
             plot.rect(
                 84,
@@ -331,9 +371,6 @@ pub(crate) fn frame_strip(
                     h: 2.,
                 },
             );
-        }
-        if selected == Some(frame.id) {
-            outlines.extend([(x, 0.), (x, bottom), (x + w, 0.), (x + w, bottom)]);
         }
         if pitch >= 5. && frame.id % label_step == 0 {
             plot.label(format!("#{}", frame.id), x + 2., bottom + 7., 72.);
@@ -347,8 +384,16 @@ pub(crate) fn frame_strip(
     {
         let y = height - budget * scale;
         plot.line(81, [(0., y), (plot.width, y)], true, true);
+        plot.label_ex(
+            format!("{budget:.1} ms"),
+            plot.width - 4.,
+            (y - 7.).max(8.),
+            64.,
+            81,
+            2,
+            2,
+        );
     }
-    plot.line(84, outlines, false, true);
     plot.canvas.max_y = maximum;
     plot.finish()
 }
@@ -389,12 +434,21 @@ pub(crate) fn hit_frame_strip(
     if dropped > 0 {
         detail.push_str(&format!(" · +{dropped} dropped"));
     }
+    let pitch = width / f64::from(visible.clamp(1, 2400));
+    let bar_x = column as f64 * pitch;
+    let bar_w = (pitch - 1.).max(pitch * 0.6);
     Some(Hit {
         id: frame.id.to_string(),
         name: format!("Frame #{}", frame.id),
         detail,
         path: Vec::new(),
         fields: Vec::new(),
+        highlight: Some(HitRect {
+            x: bar_x,
+            y: 0.,
+            w: bar_w,
+            h: 96.,
+        }),
     })
 }
 
@@ -500,19 +554,33 @@ pub(crate) fn gantt(
                 ),
                 fields: fields(&bar.fields),
                 path: Vec::new(),
+                highlight: Some(HitRect {
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.w,
+                    h: rect.h,
+                }),
             });
         }
         if rect.w < 1.5 {
             minor.entry((bar.lane, rect.x as i64)).or_insert(rect);
         } else {
-            plot.rect(bar.color, rect);
+            plot.rect_styled(bar.color, 2, rect);
         }
-        if rect.w >= 48. && rect.h >= 10. {
-            plot.label(bar.label, rect.x + 4., rect.y + rect.h / 2., rect.w - 8.);
+        if rect.w >= 36. && rect.h >= 10. {
+            plot.label_ex(
+                bar.label,
+                rect.x + 5.,
+                rect.y + rect.h / 2.,
+                rect.w - 10.,
+                85,
+                0,
+                1,
+            );
         }
     }
     for rect in minor.into_values() {
-        plot.rect(85, rect);
+        plot.rect_styled(85, 3, rect);
     }
     plot.canvas.min_x = viewport.start;
     plot.canvas.max_x = viewport.end;
@@ -565,21 +633,36 @@ pub(crate) fn flamegraph(
                     &json!({"symbol": block.symbol, "self_samples": block.own, "total_samples": block.total,
                     "self_percent_of_total": f64::from(block.own) / f64::from(block.total) * 100.}),
                 ),
+                highlight: Some(HitRect {
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.w,
+                    h: rect.h,
+                }),
             });
         }
         let hue = block.symbol.bytes().fold(0u16, |hash, byte| {
             hash.wrapping_mul(31).wrapping_add(u16::from(byte))
         });
-        plot.rect(
+        plot.rect_styled(
             if matches(block.symbol, &query) {
                 48 + hue % 6
             } else {
                 80
             },
+            2,
             rect,
         );
-        if rect.w >= 42. {
-            plot.label(block.symbol, rect.x + 4., rect.y + 10., rect.w - 8.);
+        if rect.w >= 36. {
+            plot.label_ex(
+                block.symbol,
+                rect.x + 5.,
+                rect.y + 10.5,
+                rect.w - 10.,
+                85,
+                0,
+                1,
+            );
         }
     }
     (plot.finish(), selected)
@@ -615,25 +698,49 @@ pub(crate) fn bundle(
                 } else {
                     Vec::new()
                 },
+                highlight: Some(HitRect {
+                    x: rect.x + 1.,
+                    y: rect.y + 1.,
+                    w: (rect.w - 2.).max(0.),
+                    h: (rect.h - 2.).max(0.),
+                }),
             });
         }
-        plot.rect(
+        plot.rect_styled(
             item.color,
+            2,
             Rect {
-                x: rect.x + 0.5,
-                y: rect.y + 0.5,
-                w: (rect.w - 1.).max(0.),
-                h: (rect.h - 1.).max(0.),
+                x: rect.x + 1.,
+                y: rect.y + 1.,
+                w: (rect.w - 2.).max(0.),
+                h: (rect.h - 2.).max(0.),
             },
         );
         if rect.w >= 32. && rect.h >= 16. {
-            plot.label(&item.label, rect.x + 6., rect.y + 11., rect.w - 12.);
+            plot.label_ex(
+                &item.label,
+                rect.x + 6.,
+                rect.y + 12.,
+                rect.w - 12.,
+                85,
+                0,
+                1,
+            );
         }
     }
     (plot.finish(), selected)
 }
 
 pub(crate) fn waterfall(value: &Value, width: f64, height: f64) -> ProjectedCanvas {
+    waterfall_with_hit(value, width, height, None).0
+}
+
+pub(crate) fn waterfall_with_hit(
+    value: &Value,
+    width: f64,
+    height: f64,
+    hit: Option<(f64, f64)>,
+) -> (ProjectedCanvas, Option<Hit>) {
     let mut plot = Plot::new(width, height);
     let row = plot.height / 9.;
     let bar_width = (plot.width - 163.).max(1.);
@@ -641,6 +748,7 @@ pub(crate) fn waterfall(value: &Value, width: f64, height: f64) -> ProjectedCanv
     let sum: f64 = phases.iter().filter_map(|(_, duration)| *duration).sum();
     let total = number(value, "total_ms").max(sum);
     let mut start = 0.;
+    let mut picked = None;
     for (index, (name, duration)) in phases
         .into_iter()
         .chain([("Total", Some(total))])
@@ -650,25 +758,41 @@ pub(crate) fn waterfall(value: &Value, width: f64, height: f64) -> ProjectedCanv
         plot.label(name, 4., y + row / 2., 90.);
         if let Some(duration) = duration.filter(|_| total > 0.) {
             let ratio = duration / total;
-            plot.rect(
-                if index < 8 { 16 + index as u16 } else { 84 },
-                Rect {
-                    x: 96. + if index < 8 { start } else { 0. },
-                    y: y + 4.,
-                    w: bar_width * ratio,
-                    h: row - 8.,
-                },
-            );
+            let bar_rect = Rect {
+                x: 96. + if index < 8 { start } else { 0. },
+                y: y + 3.,
+                w: (bar_width * ratio).max(2.),
+                h: (row - 6.).max(2.),
+            };
+            plot.rect_styled(if index < 8 { 16 + index as u16 } else { 84 }, 2, bar_rect);
+            if hit.is_some_and(|(_, hy)| hy >= y && hy < y + row) {
+                picked = Some(Hit {
+                    id: name.to_owned(),
+                    name: name.to_owned(),
+                    detail: format!("{duration:.2} ms ({:.1}%)", ratio * 100.),
+                    path: Vec::new(),
+                    fields: Vec::new(),
+                    highlight: Some(HitRect {
+                        x: bar_rect.x,
+                        y: bar_rect.y,
+                        w: bar_rect.w,
+                        h: bar_rect.h,
+                    }),
+                });
+            }
             start += bar_width * ratio;
-            plot.label(
-                format!("{duration:.2}"),
-                100. + bar_width,
+            plot.label_ex(
+                format!("{duration:.2} ms"),
+                plot.width - 4.,
                 y + row / 2.,
                 60.,
+                85,
+                2,
+                0,
             );
         }
     }
-    plot.finish()
+    (plot.finish(), picked)
 }
 
 struct Series {
@@ -732,7 +856,11 @@ fn tracks(
         .map(|(_, value)| *value)
         .fold(budget.unwrap_or(1.).max(1.), f64::max)
         * 1.08;
-    for i in 0..=4 {
+    for i in 1..=3 {
+        let y = plot.height * f64::from(i) / 4.;
+        plot.line(80, [(0., y), (plot.width, y)], false, true);
+    }
+    for i in 1..=3 {
         let x = plot.width * f64::from(i) / 4.;
         plot.line(80, [(x, 0.), (x, plot.height)], false, true);
     }
@@ -740,6 +868,7 @@ fn tracks(
         let y = plot.height * (1. - budget / maximum);
         plot.line(81, [(0., y), (plot.width, y)], true, true);
     }
+    let fill_area = series.len() == 1;
     for series in series {
         let points = series
             .points
@@ -751,12 +880,40 @@ fn tracks(
             .into_iter()
             .map(|(x, y)| (x * plot.width, plot.height * (1. - y / maximum)))
             .collect::<Vec<_>>();
-        plot.line(series.color, points, false, false);
+        plot.line_ex(series.color, points, false, false, fill_area);
+    }
+    if plot.height >= 44. {
+        plot.label_ex(format!("{maximum:.1}"), 4., 8., 56., 85, 0, 0);
+        plot.label_ex(
+            format!("{:.1}", maximum * 0.5),
+            4.,
+            plot.height * 0.5 - 6.,
+            56.,
+            85,
+            0,
+            0,
+        );
     }
     plot.canvas.min_x = start;
     plot.canvas.max_x = end;
     plot.canvas.max_y = maximum;
     plot.finish()
+}
+
+pub(crate) fn overview_start(data: &Recording, track: u32) -> Option<f64> {
+    match track {
+        0 | 1 => data.frames.entries().front().map(|frame| frame.at_ms),
+        2 => data
+            .runtime
+            .front()
+            .and_then(|entry| entry["at_ms"].as_f64()),
+        3 => data
+            .network
+            .values()
+            .map(|record| number(record, "at_ms"))
+            .reduce(f64::min),
+        _ => None,
+    }
 }
 
 pub(crate) fn overview_end(data: &Recording, track: u32) -> f64 {
@@ -1149,7 +1306,7 @@ mod tests {
                 ..FrameRecord::default()
             }],
         );
-        let chart = frame_strip(&data, 100., 100., 0, 1, None, None, None);
+        let chart = frame_strip(&data, 100., 100., 0, 1, None);
         let y_budget = 86. - 16. * 86. / chart.max_y;
         let rect = |color| {
             let bytes = &chart
@@ -1210,7 +1367,7 @@ mod tests {
                 },
             ],
         );
-        let plot = frame_strip(&data, 100., 100., 0, 2, Some(9), None, None);
+        let plot = frame_strip(&data, 100., 100., 0, 2, None);
         for bucket in &plot.rect_buckets {
             assert_eq!(bucket.rects.0.len() % 32, 0);
             for rect in bucket.rects.0.as_chunks::<32>().0 {
@@ -1250,12 +1407,28 @@ mod tests {
                 })
                 .collect(),
         );
-        let plot0 = frame_strip(&data, 180., 100., 13, 30, None, None, None);
-        let plot1 = frame_strip(&data, 180., 100., 14, 30, None, None, None);
-        let texts0: Vec<_> = plot0.labels.iter().map(|l| l.text.as_str()).collect();
-        let texts1: Vec<_> = plot1.labels.iter().map(|l| l.text.as_str()).collect();
+        let plot0 = frame_strip(&data, 180., 100., 13, 30, None);
+        let plot1 = frame_strip(&data, 180., 100., 14, 30, None);
+        let texts0: Vec<_> = plot0
+            .labels
+            .iter()
+            .filter(|l| l.kind == 0)
+            .map(|l| l.text.as_str())
+            .collect();
+        let texts1: Vec<_> = plot1
+            .labels
+            .iter()
+            .filter(|l| l.kind == 0)
+            .map(|l| l.text.as_str())
+            .collect();
         assert_eq!(texts0, ["#14", "#28", "#42"]);
         assert_eq!(texts1, ["#28", "#42"]);
+        assert!(
+            plot0
+                .labels
+                .iter()
+                .any(|l| l.kind == 2 && l.text == "16.6 ms")
+        );
     }
 }
 

@@ -1,4 +1,4 @@
-import { Canvas, Input, Overlay, Scroll, Text, View, colorScheme, type Child, type Node, type Point, type ViewProps, type ViewStyle } from "impasto";
+import { Canvas, Input, List, Overlay, Scroll, Text, View, colorScheme, computed, selector, signal, windowMetrics, type Child, type Node, type Point, type ViewProps, type ViewStyle } from "impasto";
 import type { DetailField } from "@app/devtools-core";
 import { useWorkspace, type ToastMessage } from "../state/workspace";
 import { canvasPalette, type Tone } from "../theme/tokens";
@@ -131,10 +131,10 @@ export function Readable(props: {
   );
 }
 
-export function Badge(props: { label: string; tone?: Tone; mono?: boolean }) {
+export function Badge(props: { label: string; tone?: Tone; mono?: boolean; class?: string }) {
   return (
     <View
-      class="shrink-0 flex-row items-center rounded-md border px-1.5 py-0.5"
+      class={`shrink-0 flex-row items-center rounded-md border px-1.5 py-0.5 ${props.class ?? ""}`}
       classList={{
         "bg-secondary/90 border-border": !props.tone || props.tone === "default" || props.tone === "muted",
         "bg-primary/12 border-primary/30": props.tone === "accent",
@@ -301,6 +301,7 @@ export function Tabs<T extends string>(props: {
   variant?: "segmented" | "underline";
 }) {
   const isUnderline = () => props.variant === "underline";
+  const isTabSelected = selector(() => props.selected);
   return (
     <View
       class="flex-row items-center shrink-0"
@@ -313,7 +314,7 @@ export function Tabs<T extends string>(props: {
     >
       <Each of={props.items} key={item => item.id}>
         {item => {
-          const isSelected = () => item().id === props.selected;
+          const isSelected = () => isTabSelected(item().id);
           return (
             <View
               role="button"
@@ -385,17 +386,16 @@ export function MetricCard(props: {
       }}
     >
       <View class="flex-row items-center gap-1.5 min-w-0">
-        <If when={showDot()}>
-          <View
-            class="w-1.5 h-1.5 rounded-full shrink-0"
-            classList={{
-              "bg-emerald-500": props.tone === "ok",
-              "bg-amber-500": props.tone === "warn",
-              "bg-destructive": props.tone === "danger",
-              "bg-primary": props.tone === "accent",
-            }}
-          />
-        </If>
+        <View
+          class="w-1.5 h-1.5 rounded-full shrink-0"
+          classList={{
+            "bg-emerald-500": props.tone === "ok",
+            "bg-amber-500": props.tone === "warn",
+            "bg-destructive": props.tone === "danger",
+            "bg-primary": props.tone === "accent",
+            "bg-muted-foreground/30": !showDot(),
+          }}
+        />
         <Label size={11} weight={500} subtle>{props.title}</Label>
       </View>
       <Label size={props.compact ? 14 : 16} weight={600} mono tone={props.tone ?? "default"}>
@@ -510,37 +510,39 @@ export function ProportionBar(props: {
   const height = () => props.height ?? 8;
   return (
     <View class="flex-col gap-2 w-full">
-      <Canvas
-        class="w-full rounded-full overflow-hidden bg-secondary"
+      <View
+        class="w-full flex-row rounded-full overflow-hidden bg-secondary"
         style={{ height: height() }}
-        draw={(ctx, size) => {
-          const total = props.segments.reduce((sum, seg) => sum + Math.max(0, seg.value), 0);
-          if (total <= 0 || size.width <= 0) return;
-          const nonZero = props.segments.filter(seg => seg.value > 0);
-          const gap = nonZero.length > 1 ? 2 : 0;
-          const usable = Math.max(0, size.width - gap * Math.max(0, nonZero.length - 1));
-          let x = 0;
-          for (let index = 0; index < nonZero.length; index++) {
-            const seg = nonZero[index]!;
-            const w = index === nonZero.length - 1
-              ? Math.max(0, size.width - x)
-              : Math.max(2, (seg.value / total) * usable);
-            ctx.fillStyle = seg.color;
-            ctx.beginPath();
-            ctx.roundRect(x, 0, w, size.height, Math.min(4, size.height / 2));
-            ctx.fill();
-            x += w + gap;
-          }
-        }}
-      />
+      >
+        <Each of={props.segments} key={seg => seg.label}>{seg => {
+          const value = computed(() => seg().value);
+          const color = computed(() => seg().color);
+          return (
+            <View
+              class="h-full"
+              style={{
+                flexGrow: Math.max(0, value()),
+                flexBasis: 0,
+                minWidth: value() > 0 ? 2 : 0,
+                backgroundColor: color(),
+              }}
+            />
+          );
+        }}</Each>
+      </View>
       <View class="flex-row flex-wrap gap-3 items-center">
-        <Each of={props.segments}>{seg => (
-          <View class="flex-row items-center gap-1.5">
-            <View class="w-2 h-2 rounded-sm shrink-0" style={{ backgroundColor: seg().color }} />
-            <Label size={11} subtle>{seg().label}</Label>
-            <Label size={11} mono>{seg().formatted}</Label>
-          </View>
-        )}</Each>
+        <Each of={props.segments} key={seg => seg.label}>{seg => {
+          const label = computed(() => seg().label);
+          const formatted = computed(() => seg().formatted);
+          const color = computed(() => seg().color);
+          return (
+            <View class="flex-row items-center gap-1.5">
+              <View class="w-2 h-2 rounded-sm shrink-0" style={{ backgroundColor: color() }} />
+              <Label size={11} subtle>{label()}</Label>
+              <Label size={11} mono>{formatted()}</Label>
+            </View>
+          );
+        }}</Each>
       </View>
     </View>
   );
@@ -618,7 +620,7 @@ export function TileMatrix(props: {
           }}
         />
         <View class="flex-col gap-1.5 flex-1 min-w-[140px]">
-          <Each of={props.buckets}>{bucket => (
+          <Each of={props.buckets} key={bucket => bucket.label}>{bucket => (
             <View class="flex-row items-center justify-between gap-2">
               <View class="flex-row items-center gap-1.5 min-w-0">
                 <View class="w-2 h-2 rounded-sm shrink-0" style={{ backgroundColor: bucket().color }} />
@@ -711,37 +713,64 @@ export function Empty(props: { title: string; hint?: string; action?: Child; ico
 
 export function KeyValues(props: { fields: readonly DetailField[]; empty?: string }) {
   const ws = useWorkspace();
+  const hovered = signal(-1);
+  const isHovered = selector(hovered);
+  const renderFieldRow = (field: () => DetailField, index: () => number) => {
+    const name = computed(() => field().name);
+    const value = computed(() => field().value);
+    const depth = computed(() => field().depth);
+    return (
+      <View
+        onHover={() => hovered.set(index())}
+        onLeave={() => { if (hovered() === index()) hovered.set(-1); }}
+        class="flex-row gap-2 px-2 py-0.5 min-h-[24px] items-start rounded-md hover:bg-accent/50"
+      >
+        <Text
+          class="w-[42%] shrink-0 text-[11px] text-muted-foreground line-clamp-2 text-ellipsis"
+          style={depth() ? { paddingLeft: Math.min(depth(), 3) * 6 } : undefined}
+        >
+          {name()}
+        </Text>
+        <View class="flex-1 min-w-0">
+          <Readable mono size={11}>{value()}</Readable>
+        </View>
+        <View class="w-12 shrink-0 items-end">
+          <If when={isHovered(index())}>
+            <View
+              role="button"
+              focusable
+              accessibilityLabel={`Copy ${name()}`}
+              onClick={() => void ws.copy(value(), name())}
+              class="h-[20px] px-1.5 rounded flex-row items-center gap-1 cursor-pointer bg-secondary border border-border/80 hover:bg-accent"
+            >
+              <Icon name="copy" size={10} tone="muted" />
+              <Text class="text-[10px] font-medium text-foreground">Copy</Text>
+            </View>
+          </If>
+        </View>
+      </View>
+    );
+  };
   return (
     <If when={props.fields.length > 0} else={<Label subtle>{props.empty ?? "No retained details"}</Label>}>
-      <Each of={props.fields} key={field => `${field.depth}:${field.name}`}>
-        {field => (
-          <View group="field" class="flex-row gap-2 px-2 py-0.5 min-h-[24px] items-start rounded-md hover:bg-accent/45">
-            <Text
-              class="w-[42%] shrink-0 text-[11px] text-muted-foreground line-clamp-2 text-ellipsis"
-              style={field().depth ? { paddingLeft: Math.min(field().depth, 3) * 6 } : undefined}
-            >
-              {field().name}
-            </Text>
-            <View class="flex-1 min-w-0">
-              <Readable mono size={11}>{field().value}</Readable>
-            </View>
-            <View class="w-12 shrink-0 items-end">
-              <View class="hidden group-hover/field:flex">
-                <View
-                  role="button"
-                  focusable
-                  accessibilityLabel={`Copy ${field().name}`}
-                  onClick={() => void ws.copy(field().value, field().name)}
-                  class="h-[20px] px-1.5 rounded flex-row items-center gap-1 cursor-pointer bg-secondary border border-border/80 hover:bg-accent"
-                >
-                  <Icon name="copy" size={10} tone="muted" />
-                  <Text class="text-[10px] font-medium text-foreground">Copy</Text>
-                </View>
-              </View>
-            </View>
-          </View>
-        )}
-      </Each>
+      <If
+        when={props.fields.length > 64}
+        else={
+          <Each of={props.fields} key={(field, index) => `${index}:${field.depth}:${field.name}`}>
+            {(field, index) => renderFieldRow(field, index)}
+          </Each>
+        }
+      >
+        <List
+          physics="clamping"
+          style={{ height: 320, minHeight: 0 }}
+          items={props.fields}
+          key={(field, index) => `${index}:${field.depth}:${field.name}`}
+          estimatedItemHeight={24}
+          overscan={6}
+          renderItem={(field, index) => renderFieldRow(field, index)}
+        />
+      </If>
     </If>
   );
 }
@@ -774,7 +803,7 @@ type DismissableProps = { open: boolean; onClose: () => void; children?: Child; 
 export function Dialog(props: DismissableProps & { width?: number; borderless?: boolean }) {
   return (
     <If when={props.open}>
-      <Overlay class="absolute inset-0 items-center justify-center bg-black/60" onCancel={props.onClose}>
+      <Overlay class="absolute inset-0 flex flex-col items-center justify-center bg-black/60" onCancel={props.onClose}>
         <View class="absolute inset-0" onClick={props.onClose} />
         <View
           class="max-w-[94%] rounded-2xl overflow-hidden shadow-2xl"
@@ -798,7 +827,7 @@ export function Popover(props: DismissableProps & { anchor: Node | null; width?:
         placement="bottom-start"
         onCancel={props.onClose}
         onPressOutside={props.onClose}
-        class="max-h-[380px] rounded-xl border border-input/90 bg-popover shadow-2xl overflow-hidden"
+        class="flex flex-col max-h-[380px] rounded-xl border border-input/90 bg-popover shadow-2xl overflow-hidden"
         style={props.width ? [{ width: props.width }, props.style] : props.style}
       >
         {props.children}
@@ -808,11 +837,30 @@ export function Popover(props: DismissableProps & { anchor: Node | null; width?:
 }
 
 export function Menu(props: DismissableProps & { anchor: Point }) {
+  const menuSize = signal({ width: 204, height: 180 });
+  const clamped = () => {
+    const win = windowMetrics();
+    const { width, height } = menuSize();
+    const maxLeft = Math.max(8, (win.width || 1400) - width - 8);
+    const maxTop = Math.max(8, (win.height || 880) - height - 8);
+    return {
+      left: Math.max(8, Math.min(props.anchor.x, maxLeft)),
+      top: Math.max(8, Math.min(props.anchor.y, maxTop)),
+    };
+  };
   return (
     <If when={props.open}>
       <Overlay
-        class="absolute rounded-xl border border-input/90 bg-popover shadow-2xl p-1 min-w-[184px] gap-0.5"
-        style={[{ top: props.anchor.y, left: props.anchor.x }, props.style]}
+        class="absolute flex flex-col rounded-xl border border-input/90 bg-popover shadow-2xl p-1 min-w-[184px] gap-0.5"
+        style={[{ top: clamped().top, left: clamped().left }, props.style]}
+        onLayout={rect => {
+          if (rect.width > 0 && rect.height > 0) {
+            const prev = menuSize();
+            if (prev.width !== rect.width || prev.height !== rect.height) {
+              menuSize.set({ width: rect.width, height: rect.height });
+            }
+          }
+        }}
         onCancel={props.onClose}
         onPressOutside={props.onClose}
       >
@@ -827,6 +875,7 @@ export const SplitPane = {
     return (
       <View
         group="split"
+        hitSlop={3}
         class="shrink-0 items-center justify-center"
         classList={{
           "w-[5px] h-full cursor-col-resize": props.orientation === "horizontal",

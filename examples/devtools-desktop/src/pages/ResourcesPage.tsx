@@ -22,7 +22,7 @@ export function ResourcesPage() {
   const path = signal<string[]>([]);
   const metric = signal("bytecode");
   const hit = signal<core.Hit | undefined>(undefined);
-  const tooltip = signal("");
+  const hoveredTile = signal<core.Hit | undefined>(undefined);
   const assets = signal(false);
   const bundle = ws.bundleLoaded;
   const artifact = ws.artifact;
@@ -44,8 +44,10 @@ export function ResourcesPage() {
   });
   effect(() => {
     artifact()?.name;
+    ws.generation();
     path.set([]);
     hit.set(undefined);
+    hoveredTile.set(undefined);
   });
   const resourceFields = computed(() => {
     ws.frame();
@@ -153,19 +155,28 @@ export function ResourcesPage() {
                   <Each of={path()}>{(name, index) => <Tool size="sm" label={name()} variant="outline" icon="chevron" active={index() === path().length - 1}
                     onClick={() => { path.set(path().slice(0, index() + 1)); hit.set(undefined); }} />}</Each>
                 </View>
-                <InteractiveCanvas label="Squarified bundle treemap" height={380} interactive framed tip={tooltip()}
+                <InteractiveCanvas
+                  label="Squarified bundle treemap"
+                  height={380}
+                  interactive
+                  framed
+                  tip={hoveredTile() ? `${hoveredTile()!.id} · ${hoveredTile()!.detail}` : ""}
+                  highlight={hoveredTile()?.highlight ?? undefined}
                   project={(width, height) => { ws.resource(); return core.projectBundleTreemap(width, height, path(), metric()); }}
                   onHover={point => {
                     const found = core.hitTestBundleTreemap(point.x, point.y, point.width, point.height, path(), metric());
-                    tooltip.set(found ? `${found.id} · ${found.detail}` : "");
+                    hoveredTile.set(found ?? undefined);
                   }}
+                  onLeave={() => hoveredTile.set(undefined)}
                   onClick={point => {
                     const found = core.hitTestBundleTreemap(point.x, point.y, point.width, point.height, path(), metric());
                     if (!found) return;
                     hit.set(found);
                     ws.showInspector(true);
                     if (found.path.length) path.set(found.path);
-                  }} onReset={() => { path.set([]); hit.set(undefined); }} />
+                  }}
+                  onReset={() => { path.set([]); hit.set(undefined); hoveredTile.set(undefined); }}
+                />
               </Card>
             </View>
           </Pane>

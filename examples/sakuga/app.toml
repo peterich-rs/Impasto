@@ -1,0 +1,15 @@
+name = "sakuga"
+version = "0.1.0"
+targets = ["macos"]
+
+[macos.window]
+title = "Sakuga VFX — Anime-Reactive UI for Impasto"
+width = 1280
+height = 860
+min_width = 760
+min_height = 540
+
+[dependencies]
+"@impasto/sakuga" = "builtin"
+"@impasto/clipboard" = "builtin"
+"@impasto/haptics" = "builtin"

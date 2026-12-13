@@ -1,7 +1,7 @@
 use super::{
     Arc, BinaryMsgType, Body, BodySummary, ChannelUpdate, ConnectionState, Desktop, DesktopError,
-    DetailField, NetworkSlice, ProjectedCanvas, Row, RowSlice, Side, Value, actions, fields, id,
-    json, network, parse_id, projection, store, string, types,
+    DetailField, Hit, NetworkSlice, ProjectedCanvas, Row, RowSlice, Side, Value, actions, fields,
+    id, json, network, parse_id, projection, store, string, types,
 };
 
 fn parse_side(side: &str) -> Result<Side, DesktopError> {
@@ -115,6 +115,26 @@ pub(super) fn project_network_waterfall(
         .and_then(|hop| record["redirects"].get(hop as usize))
         .unwrap_or(record);
     projection::waterfall(&record["timing"], width, height)
+}
+
+pub(super) fn hit_test_network_waterfall(
+    desktop: &Desktop,
+    token: String,
+    hop: Option<u32>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Option<Hit> {
+    let state = desktop.read();
+    let record = token
+        .parse::<u64>()
+        .ok()
+        .and_then(|id| state.data.network.get(&id))?;
+    let record = hop
+        .and_then(|hop| record["redirects"].get(hop as usize))
+        .unwrap_or(record);
+    projection::waterfall_with_hit(&record["timing"], width, height, Some((x, y))).1
 }
 
 pub(super) async fn fetch_network_body(

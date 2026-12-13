@@ -1,55 +1,111 @@
 import {
-  animate, cleanup, context, effect, onBack, platformSettings, signal, Stack, stopAnimation, View, windowMetrics,
-  type Accessor, type Child, type Node,
+  bindMotion,
+  cleanup,
+  context,
+  effect,
+  flush,
+  motionValue,
+  onBack,
+  onBackGesture,
+  platformSettings,
+  play,
+  signal,
+  spring,
+  Stack,
+  View,
+  windowMetrics,
+  type Accessor,
+  type AnimationHandle,
+  type Child,
+  type Node,
 } from "impasto";
 
 type Route = { id: number; path: string };
 export type Router = ReturnType<typeof createRouter>;
+
 const PageActive = context<Accessor<boolean>>(() => true);
 export const usePageActive = PageActive;
-const EXIT_MS = 225;
 
 export function createRouter(initial: string) {
   let nextId = 0;
   const entry = (path: string) => ({ id: nextId++, path });
   const stack = signal<readonly Route[]>([entry(initial)]);
   const exiting = signal<Route | null>(null);
-  let exitTimer: ReturnType<typeof setTimeout> | undefined;
+  const exitOrigin = signal(0);
+  const backProgress = signal(0);
+
   const clearExit = () => {
-    clearTimeout(exitTimer);
-    exiting.set(null);
+    flush(() => {
+      exiting.set(null);
+      exitOrigin.set(0);
+      backProgress.set(0);
+    });
   };
-  cleanup(() => clearTimeout(exitTimer));
+
+  const finishExit = (routeId: number) => {
+    if (exiting()?.id === routeId) {
+      clearExit();
+    }
+  };
+
   const reset = (path: string) => {
     clearExit();
     stack.set([entry(path)]);
   };
-  const pop = () => {
+
+  const pop = (fromFraction = 0) => {
     const routes = stack();
     if (routes.length === 1) {
-      if (routes[0]?.path === "/watchlist") return false;
-      reset("/watchlist");
+      if (routes[0]?.path === "/markets") return false;
+      reset("/markets");
     } else {
       const leaving = routes.at(-1);
       clearExit();
-      if (leaving && !platformSettings().reduceMotion) {
-        exiting.set(leaving);
-        exitTimer = setTimeout(clearExit, EXIT_MS);
-      }
-      stack.set(routes.slice(0, -1));
+      flush(() => {
+        if (leaving && !platformSettings().reduceMotion) {
+          exitOrigin.set(fromFraction * windowMetrics().width);
+          exiting.set(leaving);
+        }
+        stack.set(routes.slice(0, -1));
+      });
     }
     return true;
   };
-  cleanup(onBack(pop));
+
+  cleanup(onBack(() => pop(0)));
+  cleanup(
+    onBackGesture((phase, value) => {
+      if (stack().length <= 1) return false;
+      const clamped = Math.max(0, Math.min(1, value));
+      if (phase === "start" || phase === "progress") {
+        backProgress.set(clamped);
+        return true;
+      }
+      if (phase === "cancel") {
+        backProgress.set(0);
+        return true;
+      }
+      if (phase === "commit") {
+        const startFraction = backProgress();
+        backProgress.set(0);
+        return pop(startFraction);
+      }
+      return false;
+    }),
+  );
+
   return {
     stack,
     exiting,
+    exitOrigin,
+    backProgress,
+    finishExit,
     depth: () => stack().length,
     reset,
-    pop,
+    pop: () => pop(0),
     push: (path: string) => {
       clearExit();
-      stack.update(routes => [...routes, entry(path)]);
+      stack.update((routes) => [...routes, entry(path)]);
     },
     tabs: { select: (tab: string) => reset(`/${tab}`) },
   };
@@ -61,23 +117,95 @@ export function RouterView(props: { router: Router; render: (path: string) => Ch
     const stack = props.router.stack();
     return exiting && stack.at(-1)?.id !== exiting.id ? [...stack, exiting] : stack;
   };
-  return <Stack class="min-h-0 min-w-0 flex-1">
-    <Each of={routes()} key={route => route.id}>{route => {
-      const active = () => props.router.stack().at(-1)?.id === route().id;
-      const exiting = () => props.router.exiting()?.id === route().id;
-      const node = signal<Node | null>(null);
-      effect(() => {
-        const view = node();
-        if (view && exiting()) {
-          const animation = animate(view, "translateX", 0, windowMetrics().width, 230, 26);
-          cleanup(() => stopAnimation(animation));
-        }
-      });
-      return <View class="absolute inset-0" ref={node}
-        style={{ visibility: active() || exiting() ? "visible" : "hidden", pointerEvents: active() ? "auto" : "none" }}
-        accessibilityElementsHidden={!active()}>
-        <PageActive.Provider value={active}>{props.render(route().path)}</PageActive.Provider>
-      </View>;
-    }}</Each>
-  </Stack>;
+
+  return (
+    <Stack class="min-h-0 min-w-0 flex-1">
+      <Each of={routes()} key={(route) => route.id}>
+        {(route) => {
+          const active = () => props.router.stack().at(-1)?.id === route().id;
+          const exiting = () => props.router.exiting()?.id === route().id;
+          const peeking = () => {
+            const stack = props.router.stack();
+            return (
+              props.router.backProgress() > 0 &&
+              stack.length >= 2 &&
+              stack.at(-2)?.id === route().id
+            );
+          };
+          const node = signal<Node | null>(null);
+          const translateX = motionValue(0);
+          let activeHandle: AnimationHandle | null = null;
+          let gestureActive = false;
+
+          cleanup(() => {
+            activeHandle?.stop();
+            activeHandle = null;
+            translateX.dispose();
+          });
+
+          effect(() => {
+            const view = node();
+            if (!view) return;
+            return bindMotion(view, { translateX });
+          });
+
+          effect(() => {
+            const view = node();
+            const isExiting = exiting();
+            const routeId = route().id;
+            if (view && isExiting) {
+              activeHandle?.stop();
+              translateX.set(props.router.exitOrigin());
+              const handle = play(
+                spring(translateX, windowMetrics().width, {
+                  stiffness: 230,
+                  damping: 26,
+                }),
+              );
+              activeHandle = handle;
+              void handle.finished.then(({ finished }) => {
+                if (activeHandle === handle) activeHandle = null;
+                if (finished) props.router.finishExit(routeId);
+              });
+              return () => {
+                handle.stop();
+                if (activeHandle === handle) activeHandle = null;
+              };
+            }
+          });
+
+          effect(() => {
+            if (!active() || exiting()) return;
+            const progress = props.router.backProgress();
+            if (progress > 0) {
+              activeHandle?.stop();
+              activeHandle = null;
+              gestureActive = true;
+              translateX.set(progress * windowMetrics().width);
+            } else if (gestureActive) {
+              gestureActive = false;
+              activeHandle?.stop();
+              activeHandle = play(
+                spring(translateX, 0, { stiffness: 320, damping: 30 }),
+              );
+            }
+          });
+
+          return (
+            <View
+              class="absolute inset-0"
+              ref={node}
+              style={{
+                visibility: active() || exiting() || peeking() ? "visible" : "hidden",
+                pointerEvents: active() ? "auto" : "none",
+              }}
+              accessibilityElementsHidden={!active()}
+            >
+              <PageActive.Provider value={active}>{props.render(route().path)}</PageActive.Provider>
+            </View>
+          );
+        }}
+      </Each>
+    </Stack>
+  );
 }

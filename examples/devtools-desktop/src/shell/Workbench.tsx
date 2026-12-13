@@ -1,4 +1,4 @@
-import { cleanup, computed, signal, effect, Scroll, View, type Node, bindKeymap, focused, windowMetrics } from "impasto";
+import { cleanup, computed, signal, effect, selector, ErrorBoundary, List, View, type Node, bindKeymap, focused, windowMetrics } from "impasto";
 import * as core from "@app/devtools-core";
 import { ActionToast, Badge, Bar, Dialog, Divider, Empty, Kbd, Label, Menu, Popover, Spacer, StatusPill, Tool, ms } from "../components/ui";
 import { Icon } from "../components/Icons";
@@ -28,6 +28,22 @@ function formatElapsed(seconds: number): string {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
+function formatBoundaryError(error: unknown): string {
+  if (error instanceof Error) return error.message || String(error);
+  if (error && typeof error === "object") {
+    const record = error as { name?: unknown; code?: unknown; message?: unknown };
+    if (typeof record.message === "string" && record.message) {
+      const prefix = typeof record.code === "string" && record.code
+        ? record.code
+        : typeof record.name === "string" && record.name
+          ? record.name
+          : "";
+      return prefix ? `${prefix}: ${record.message}` : record.message;
+    }
+  }
+  return String(error);
+}
+
 export function Workbench() {
   const ws = useWorkspace();
   const targets = signal(false);
@@ -36,6 +52,9 @@ export function Workbench() {
   const targetAnchor = signal<Node | null>(null);
   const profileAnchor = signal<Node | null>(null);
   const state = ws.state;
+  const isActivePage = selector(ws.page);
+  const isActiveProfile = selector(ws.profile);
+  const isCurrentTarget = selector(ws.current);
   const wideNav = computed(() => windowMetrics().width >= 1040);
   const hasSession = computed(() => !!ws.session());
   const name = computed(() => ws.session()?.appName || "");
@@ -46,7 +65,13 @@ export function Workbench() {
     const cadence = ws.cadenceLabel();
     return sample?.idle ? `${cadence} · ${hitch} · P95 ${p95}` : `${hitch} · ${cadence} · P95 ${p95}`;
   });
-  const activeProfile = computed(() => profiles.find(item => item.id === ws.profile()) ?? profiles[1]);
+  const activeProfile = computed(() =>
+    profiles.find(item => item.id === ws.profile()) ?? {
+      id: "",
+      label: "Profile (unverified)",
+      detail: "Target did not report an active telemetry profile",
+    },
+  );
   const connection = () => ws.attachingTarget() ? "Connecting"
     : state() === "connected" ? ws.paused() ? "Paused" : "Live"
     : state() === "connecting" ? "Connecting" : state() === "reconnecting" ? "Reconnecting"
@@ -123,7 +148,7 @@ export function Workbench() {
           profileMenu.set(false);
           targets.set(!targets());
         }}
-        class="h-7 max-w-[240px] rounded-lg border border-border bg-card hover:bg-accent hover:border-input selected:border-primary/45 selected:bg-primary/10 px-2.5 flex-row items-center gap-2 cursor-pointer shadow-2xs disabled:opacity-45 focus-visible:ring-1 focus-visible:ring-ring"
+        class="h-7 max-w-[240px] shrink rounded-lg border border-border bg-card hover:bg-accent hover:border-input selected:border-primary/45 selected:bg-primary/10 px-2.5 flex-row items-center gap-2 cursor-pointer shadow-2xs disabled:opacity-45 focus-visible:ring-1 focus-visible:ring-ring"
       >
         <View
           class="w-1.5 h-1.5 rounded-full shrink-0"
@@ -182,11 +207,14 @@ export function Workbench() {
         accessibilityLabel="Commands"
         state={{ selected: ws.command() }}
         onClick={toggleCommands}
-        class="h-7 w-[184px] rounded-lg border border-border bg-muted/80 hover:bg-accent/70 hover:border-input selected:border-primary/45 px-2.5 flex-row items-center gap-2 cursor-pointer focus-visible:ring-1 focus-visible:ring-ring shrink-0"
+        class="h-7 rounded-lg border border-border bg-muted/80 hover:bg-accent/70 hover:border-input selected:border-primary/45 px-2.5 flex-row items-center gap-2 cursor-pointer focus-visible:ring-1 focus-visible:ring-ring shrink-0"
+        classList={{ "w-[184px]": wideNav() }}
       >
         <Icon name="search" size={13} tone="muted" />
-        <Label size={12} subtle>Commands…</Label>
-        <Spacer />
+        <If when={wideNav()}>
+          <Label size={12} subtle>Commands…</Label>
+          <Spacer />
+        </If>
         <Kbd>⌘K</Kbd>
       </View>
       <View class="flex-row items-center gap-1 shrink-0">
@@ -202,8 +230,18 @@ export function Workbench() {
       <View class="bg-amber-500/10 shrink-0">
         <Bar>
           <Icon name="warning" size={14} tone="warn" />
-          <Label tone="warn">Inspecting this DevTools window · telemetry updates can trigger new frames</Label>
+          <Label tone="warn">
+            {ws.selfSnapshotFrozen()
+              ? "Inspecting this DevTools window · self-echo frames suppressed (live updates active)"
+              : "Inspecting this DevTools window · unfiltered live stream (updates trigger new frames)"}
+          </Label>
           <Spacer />
+          <If when={ws.selfSnapshotFrozen()} else={
+            <Tool label="Suppress echoes" variant="outline" size="sm" onClick={() => ws.setSelfLive(false)} />
+          }>
+            <Tool label="Refresh" icon="refresh" variant="outline" size="sm" onClick={ws.refreshSnapshot} />
+            <Tool label="Stream all" variant="outline" size="sm" onClick={() => ws.setSelfLive(true)} />
+          </If>
           <Tool label="Switch target" variant="outline" size="sm" onClick={() => targets.set(true)} />
         </Bar>
         <Divider />
@@ -231,7 +269,7 @@ export function Workbench() {
       <If when={wideNav()} else={
         <View class="w-[52px] shrink-0 overflow-hidden bg-sidebar py-2.5 flex-col items-center gap-1.5">
           <Each of={pages}>{page => {
-            const active = () => ws.page() === page().id;
+            const active = () => isActivePage(page().id);
             return <View role="button" focusable accessibilityLabel={page().label} onClick={() => ws.nav.go({ kind: page().id })}
               state={{ selected: active() }}
               class="w-9 h-9 rounded-lg items-center justify-center relative bg-transparent cursor-pointer hover:bg-sidebar-accent selected:bg-accent focus-visible:ring-1 focus-visible:ring-ring">
@@ -253,7 +291,7 @@ export function Workbench() {
             <Label size={10} weight={600} subtle uppercase>Workspace</Label>
           </View>
           <Each of={pages}>{page => {
-            const active = () => ws.page() === page().id;
+            const active = () => isActivePage(page().id);
             return <View role="button" focusable accessibilityLabel={page().label} onClick={() => ws.nav.go({ kind: page().id })}
               state={{ selected: active() }}
               class="h-[32px] px-2.5 rounded-lg flex-row items-center gap-2.5 bg-transparent cursor-pointer hover:bg-sidebar-accent selected:bg-accent focus-visible:ring-1 focus-visible:ring-ring">
@@ -298,12 +336,27 @@ export function Workbench() {
       </If>
       <Divider vertical />
       <View class="flex-col flex-1 min-w-0 min-h-0">
-        <If when={ws.page() === "overview"}><OverviewPage /></If>
-        <If when={ws.page() === "frame"}><FramesPage /></If>
-        <If when={ws.page() === "view"}><ViewsPage /></If>
-        <If when={ws.page() === "js"}><JsRuntimePage /></If>
-        <If when={ws.page() === "network"}><NetworkPage /></If>
-        <If when={ws.page() === "resources"}><ResourcesPage /></If>
+        <ErrorBoundary
+          fallback={(error, reset) => (
+            <View class="flex-1 min-h-0 p-6 items-center justify-center">
+              <Empty
+                framed
+                icon="warning"
+                tone="danger"
+                title="Panel encountered an error"
+                hint={formatBoundaryError(error)}
+                action={<Tool label="Retry panel" variant="primary" icon="refresh" onClick={reset} />}
+              />
+            </View>
+          )}
+        >
+          <If when={ws.page() === "overview"}><OverviewPage /></If>
+          <If when={ws.page() === "frame"}><FramesPage /></If>
+          <If when={ws.page() === "view"}><ViewsPage /></If>
+          <If when={ws.page() === "js"}><JsRuntimePage /></If>
+          <If when={ws.page() === "network"}><NetworkPage /></If>
+          <If when={ws.page() === "resources"}><ResourcesPage /></If>
+        </ErrorBoundary>
         <If when={ws.drawer()}>
           <SplitHandle resize={delta => ws.setConsoleHeight(height => Math.max(110, Math.min(360, height + delta)))} />
           <ConsoleDrawer height={ws.consoleHeight()} />
@@ -359,7 +412,7 @@ export function Workbench() {
         <Divider />
         <Each of={[
           { group: "Navigation & Layout", items: [["⌘K", "Command palette"], ["⌘1–6", "Switch panels"], ["⌘[ / ⌘]", "History back / forward"], ["⌘J", "Toggle console"], ["⌘I", "Toggle inspector"], ["⌘F", "Focus search"]] },
-          { group: "Timeline & Frames", items: [["Space", "Pause / resume stream"], ["← / →", "Step frames"], ["J / K", "Jump between jank frames"], ["W / S", "Zoom focused timeline"], ["A / D", "Pan focused timeline"], ["0", "Fit timeline"]] },
+          { group: "Timeline & Frames", items: [["Drag", "Pan timeline / frame strip"], ["⇧ + Drag", "Select range to compare"], ["⌘ + Scroll", "Zoom anchored at cursor"], ["Space", "Pause / resume stream"], ["← / →", "Step frames"], ["J / K", "Jump between jank frames"], ["W / S / A / D", "Zoom & pan focused timeline"], ["0 / Double-click", "Reset / fit view"]] },
           { group: "Actions & Undo", items: [["⌘Z", "Undo last clear or disconnect"], ["⌘C", "Copy selection"], ["⌘O", "Open artifact"], ["⌘E", "Export session"]] },
         ]}>{section => (
           <View class="flex-col gap-1 pt-1">
@@ -385,7 +438,7 @@ export function Workbench() {
         <Divider />
         <View class="flex-col p-1.5 gap-1">
           <Each of={profiles}>{item => {
-            const active = () => ws.profile() === item().id;
+            const active = () => isActiveProfile(item().id);
             return (
               <View
                 role="button"
@@ -418,23 +471,38 @@ export function Workbench() {
         </Bar>
         <Divider />
         <If when={ws.sessions().length > 0} else={<Empty icon="target" title="No running targets" hint="Start a local app with DevTools enabled, or attach an Android or iOS device using the CLI." />}>
-          <Scroll style={{ height: Math.min(ws.sessions().length * 44, 288), minHeight: 0 }}>
-            <View class="flex-col w-full p-1.5 gap-1">
-              <Each of={ws.sessions()} key={target => target.id}>{target =>
-                <View role="button" focusable accessibilityLabel={target().name}
-                  state={{ selected: target().id === ws.current() }}
+          <List
+            physics="clamping"
+            style={{ height: Math.min(ws.sessions().length * 44 + 12, 288), minHeight: 0 }}
+            class="w-full p-1.5"
+            items={ws.sessions()}
+            key={target => target.id}
+            estimatedItemHeight={42}
+            gap={4}
+            itemAnimation={{ stiffness: 420, damping: 34, insert: true, remove: true, move: true }}
+            renderItem={target => {
+              const currentTarget = () => isCurrentTarget(target().id);
+              return (
+                <View
+                  role="button"
+                  focusable
+                  accessibilityLabel={target().name}
+                  state={{ selected: currentTarget() }}
                   onClick={() => { targets.set(false); void ws.attach(target().id); }}
-                  class="h-10 flex-row items-center gap-2.5 px-2.5 rounded-lg border border-transparent bg-popover hover:bg-accent/60 selected:bg-primary/14 selected:border-primary/30 cursor-pointer">
-                  <Icon name="target" size={15} tone={target().id === ws.current() ? "accent" : "muted"} />
-                  <Label weight={target().id === ws.current() ? 600 : 500}>{target().name}</Label>
-                  <Spacer />
-                  <If when={target().id === ws.current()}><StatusPill label="Connected" tone="ok" icon="check" /></If>
+                  class="h-10 flex-row items-center gap-2.5 px-2.5 rounded-lg border border-transparent bg-popover hover:bg-accent/60 selected:bg-primary/14 selected:border-primary/30 cursor-pointer"
+                >
+                  <Icon name="target" size={15} tone={currentTarget() ? "accent" : "muted"} />
+                  <View class="flex-1 min-w-0 flex-col gap-0.5">
+                    <Label weight={currentTarget() ? 600 : 500}>{target().name}</Label>
+                    <Label mono subtle size={10}>{target().platform} · {target().pid == null ? target().id : `PID ${target().pid}`}</Label>
+                  </View>
+                  <If when={currentTarget()}><StatusPill label="Connected" tone="ok" icon="check" /></If>
                   <If when={target().isSelf}><Badge label="This DevTools" tone="warn" /></If>
-                  <Label mono subtle size={10}>{target().platform} · {target().pid == null ? target().id : `PID ${target().pid}`}</Label>
                   <If when={target().hasSourceMap}><Badge label="Symbols" mono /></If>
-                </View>}</Each>
-            </View>
-          </Scroll>
+                </View>
+              );
+            }}
+          />
         </If>
       </View>
     </Popover>

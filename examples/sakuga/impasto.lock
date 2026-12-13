@@ -1,0 +1,13 @@
+version = 2
+roots = [
+    "@impasto/clipboard",
+    "@impasto/haptics",
+    "@impasto/sakuga",
+]
+
+[graph]
+"@impasto/clipboard" = []
+"@impasto/haptics" = []
+"@impasto/sakuga" = []
+
+[packages]
