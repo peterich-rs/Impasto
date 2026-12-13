@@ -1,16 +1,21 @@
 import {
+  bindMotion,
   cleanup,
+  divide,
   effect,
   signal,
   Text,
   View,
   type Child,
+  type MotionBindings,
+  type MotionReadable,
+  type Node,
   type PointerEvent,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
 import { Glass } from "../glass";
-import { createSpring } from "./spring";
+import { createMotionSpring } from "./motion";
 import {
   DARK_BORDER_TOKENS,
   RADIUS,
@@ -45,6 +50,8 @@ export interface MenuCardProps {
   maxHeight?: number;
   scale?: number;
   opacity?: number;
+  scaleMotion?: MotionReadable;
+  opacityMotion?: MotionReadable;
   style?: StyleProp<ViewStyle>;
 }
 
@@ -55,18 +62,42 @@ export interface MenuCardProps {
 export function MenuCard(props: MenuCardProps) {
   const { scheme, tokens, cornerShape, reduceMotion } = useGlisseTheme();
   const activeIdx = signal<number>(-1);
-  const plateTop = signal(0);
-  const plateHeight = signal(ROW_HEIGHT);
-  const plateOpacity = signal(0);
-  const dragOffsetX = signal(0);
-  const dragOffsetY = signal(0);
+  const cardNode = signal<Node | null>(null);
+  const plateNode = signal<Node | null>(null);
 
   const rowRects = new Map<number, { y: number; height: number }>();
-  const topSpring = createSpring(0, ...PLATE_SPRING, (v) => plateTop.set(v), reduceMotion);
-  const heightSpring = createSpring(ROW_HEIGHT, ...PLATE_SPRING, (v) => plateHeight.set(v), reduceMotion);
-  const opacitySpring = createSpring(0, 560, 42, (v) => plateOpacity.set(v), reduceMotion);
-  const dxSpring = createSpring(0, 460, 34, (v) => dragOffsetX.set(v), reduceMotion);
-  const dySpring = createSpring(0, 460, 34, (v) => dragOffsetY.set(v), reduceMotion);
+  const topSpring = createMotionSpring(0, ...PLATE_SPRING, reduceMotion);
+  const heightSpring = createMotionSpring(ROW_HEIGHT, ...PLATE_SPRING, reduceMotion);
+  const heightScale = divide(heightSpring.value, ROW_HEIGHT);
+  const opacitySpring = createMotionSpring(0, 560, 42, reduceMotion);
+  const dxSpring = createMotionSpring(0, 460, 34, reduceMotion);
+  const dySpring = createMotionSpring(0, 460, 34, reduceMotion);
+
+  cleanup(() => heightScale.dispose());
+
+  effect(() => {
+    const node = cardNode();
+    if (!node) return;
+    const bindings: MotionBindings = {};
+    if (!reduceMotion()) {
+      bindings.translateX = dxSpring.value;
+      bindings.translateY = dySpring.value;
+      if (props.scaleMotion) bindings.scale = props.scaleMotion;
+    }
+    if (props.opacityMotion) bindings.opacity = props.opacityMotion;
+    if (Object.keys(bindings).length === 0) return;
+    return bindMotion(node, bindings);
+  });
+
+  effect(() => {
+    const node = plateNode();
+    if (!node) return;
+    return bindMotion(node, {
+      translateY: topSpring.value,
+      scaleY: heightScale,
+      opacity: opacitySpring.value,
+    });
+  });
 
   let dragging = false;
   let pointerMoved = false;
@@ -89,8 +120,8 @@ export function MenuCard(props: MenuCardProps) {
     if (!r) return;
     if (!hasShownPlate) {
       hasShownPlate = true;
-      topSpring.set(r.y, true);
-      heightSpring.set(r.height, true);
+      topSpring.set(r.y, { instant: true });
+      heightSpring.set(r.height, { instant: true });
     } else {
       topSpring.set(r.y);
       heightSpring.set(r.height);
@@ -100,11 +131,6 @@ export function MenuCard(props: MenuCardProps) {
 
   cleanup(() => {
     if (typeTimer !== null) clearTimeout(typeTimer);
-    topSpring.stop();
-    heightSpring.stop();
-    opacitySpring.stop();
-    dxSpring.stop();
-    dySpring.stop();
   });
 
   const hasIcons = () =>
@@ -178,6 +204,7 @@ export function MenuCard(props: MenuCardProps) {
 
   return (
     <View
+      ref={cardNode}
       role={props.role ?? "menu"}
       focusable
       accessibilityLabel={props.accessibilityLabel}
@@ -196,8 +223,8 @@ export function MenuCard(props: MenuCardProps) {
         dragStartX += dx;
         dragStartY += dy;
         if (!reduceMotion()) {
-          dxSpring.set(resistance(dx), true);
-          dySpring.set(resistance(dy), true);
+          dxSpring.set(resistance(dx), { instant: true });
+          dySpring.set(resistance(dy), { instant: true });
         }
       }}
       onDragEnd={() => {
@@ -242,9 +269,10 @@ export function MenuCard(props: MenuCardProps) {
           borderRadius: cardRadius,
           cornerSmoothing: isSquircle(),
           borderCurve: isSquircle() ? "continuous" : "circular",
-          opacity: props.opacity ?? 1,
-          scale: `${reduceMotion() ? 1 : (props.scale ?? 1)} ${reduceMotion() ? 1 : (props.scale ?? 1)}` as `${number} ${number}`,
-          translate: `${reduceMotion() ? 0 : dragOffsetX()}px ${reduceMotion() ? 0 : dragOffsetY()}px` as `${number}px ${number}px`,
+          opacity: props.opacityMotion ? undefined : (props.opacity ?? 1),
+          scale: props.scaleMotion
+            ? undefined
+            : (`${reduceMotion() ? 1 : (props.scale ?? 1)} ${reduceMotion() ? 1 : (props.scale ?? 1)}` as `${number} ${number}`),
           boxShadow:
             scheme() === "dark"
               ? "0px 16px 40px rgba(0, 0, 0, 0.48)"
@@ -268,20 +296,21 @@ export function MenuCard(props: MenuCardProps) {
       >
         <WithinGlassContext.Provider value={() => false}>
           <View style={{ position: "relative", gap: 1 }}>
-            {/* Spring-animated sliding row highlight plate */}
+            {/* Native MotionGraph sliding row highlight plate (zero layout reflow) */}
             <View
+              ref={plateNode}
               pointerEvents="none"
               style={{
                 position: "absolute",
                 left: 0,
                 right: 0,
-                top: plateTop(),
-                height: plateHeight(),
+                top: 0,
+                height: ROW_HEIGHT,
+                transformOrigin: "50% 0%",
                 borderRadius: rowRadius,
                 cornerSmoothing: isSquircle(),
                 borderCurve: isSquircle() ? "continuous" : "circular",
                 backgroundColor: tokens().highlight,
-                opacity: plateOpacity(),
               }}
             />
 
@@ -334,8 +363,8 @@ export function MenuCard(props: MenuCardProps) {
                         const idx = rowIdx();
                         rowRects.set(idx, { y: rect.y, height: rect.height });
                         if (activeIdx() === idx) {
-                          topSpring.set(rect.y, !hasShownPlate);
-                          heightSpring.set(rect.height, !hasShownPlate);
+                          topSpring.set(rect.y, { instant: !hasShownPlate });
+                          heightSpring.set(rect.height, { instant: !hasShownPlate });
                         }
                       }}
                       onHover={() => {

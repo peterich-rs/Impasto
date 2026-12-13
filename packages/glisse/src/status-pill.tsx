@@ -1,6 +1,22 @@
-import { cleanup, effect, signal, split, Text, View, type Ref, type StyleProp, type ViewProps, type ViewStyle } from "impasto";
+import {
+  add,
+  bindMotion,
+  cleanup,
+  effect,
+  multiply,
+  signal,
+  split,
+  Text,
+  View,
+  type MotionBindings,
+  type Node,
+  type Ref,
+  type StyleProp,
+  type ViewProps,
+  type ViewStyle,
+} from "impasto";
 import { forwardNodeRef, Glass } from "./glass";
-import { createSpring } from "./internal/spring";
+import { createMotionSpring } from "./internal/motion";
 import {
   ACCENT_TOKENS,
   CONTROL_SIZES,
@@ -130,8 +146,17 @@ export interface GlassBadgeProps extends ViewProps {
 export function GlassBadge(props: GlassBadgeProps) {
   const [own, rest] = split(props, ["label", "tone", "tint", "solidFallback", "yielded", "style", "ref"]);
   const { reduceMotion } = useGlisseTheme();
-  const vis = signal(own.yielded ? 0 : 1);
-  const visSpring = createSpring(own.yielded ? 0 : 1, 620, 46, (v) => vis.set(v), reduceMotion);
+  const rootNode = signal<Node | null>(null);
+  const visSpring = createMotionSpring(own.yielded ? 0 : 1, 620, 46, reduceMotion);
+  const scaleMV = add(0.86, multiply(visSpring.value, 0.14));
+
+  effect(() => {
+    const node = rootNode();
+    if (!node) return;
+    const bindings: MotionBindings = { opacity: visSpring.value };
+    if (!reduceMotion()) bindings.scale = scaleMV;
+    return bindMotion(node, bindings);
+  });
 
   effect(() => {
     const goal = own.yielded ? 0 : 1;
@@ -139,7 +164,7 @@ export function GlassBadge(props: GlassBadgeProps) {
       visSpring.set(goal);
     }
   });
-  cleanup(() => visSpring.stop());
+  cleanup(() => scaleMV.dispose());
 
   const resolvedTint = () => {
     if (own.tint) return own.tint;
@@ -155,17 +180,16 @@ export function GlassBadge(props: GlassBadgeProps) {
     return toneColor(tone);
   };
 
-  const scale = () => (reduceMotion() ? 1 : 0.86 + 0.14 * vis());
-
   return (
     <View
       {...rest}
-      ref={(node) => forwardNodeRef(own.ref, node)}
+      ref={(node) => {
+        rootNode.set(node);
+        forwardNodeRef(own.ref, node);
+      }}
       style={[
         {
           alignSelf: "flex-start",
-          opacity: vis(),
-          scale: `${scale()} ${scale()}` as `${number} ${number}`,
         },
         own.style,
       ]}

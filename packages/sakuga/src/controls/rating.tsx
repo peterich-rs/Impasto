@@ -1,0 +1,171 @@
+import {
+  type Child,
+  type Node,
+  View,
+  bindMotion,
+  cleanup,
+  multiply,
+  signal,
+  subtract,
+  untracked,
+  type StyleProp,
+  type ViewStyle,
+} from "impasto";
+import {
+  SakugaBackLayer,
+  SakugaIcon,
+  at,
+  burst,
+  clamp,
+  createSakugaSpring,
+  hollow,
+  kira,
+  later,
+  puff,
+  sakugaTokens,
+  sfx,
+  shards,
+  ticks,
+  triggerHaptic,
+  useSakugaBackLayer,
+} from "../core/index.ts";
+
+export interface SakugaRatingProps {
+  value?: number;
+  defaultValue?: number;
+  disabled?: boolean;
+  label?: string;
+  onChange?: (value: number) => void;
+  testID?: string;
+  style?: StyleProp<ViewStyle>;
+}
+
+const STARS = [1, 2, 3, 4, 5] as const;
+const ROT_PER_SCALE_DELTA = (-34 * Math.PI) / 180;
+
+export function SakugaRating(props: SakugaRatingProps): Child {
+  const initialScore = untracked(() => clamp(Math.round(props.defaultValue ?? props.value ?? 0), 0, 5));
+  const internal = signal(initialScore);
+  const score = () =>
+    props.value !== undefined ? clamp(Math.round(props.value), 0, 5) : internal();
+  const litMask = signal(initialScore);
+  const back = useSakugaBackLayer();
+
+  const starNodes: (Node | null)[] = [null, null, null, null, null];
+  const starMotions = STARS.map(() => {
+    const spring = createSakugaSpring(1, 560, 12);
+    const delta = subtract(1, spring.value);
+    const rotateRad = multiply(delta, ROT_PER_SCALE_DELTA);
+    cleanup(() => {
+      rotateRad.dispose();
+      delta.dispose();
+    });
+    return { spring, rotateRad };
+  });
+
+  const setScore = (n: number) => {
+    if (props.disabled) return;
+    const was = score();
+    const target = clamp(Math.round(n), 0, 5);
+    internal.set(target);
+    if (target < was) {
+      litMask.set(target);
+    } else {
+      for (let i = 0; i < 5; i++) {
+        if (i < target && i >= was) {
+          later((i - was) * 60, () => {
+            litMask.set(Math.max(litMask(), i + 1));
+            starMotions[i].spring.to(1, { from: 0.35 });
+            const c = at(starNodes[i]);
+            puff(c.x, c.y + 14, { size: 5, n: 2, life: 0.4 });
+            if (i === target - 1) {
+              ticks(c.x, c.y, {
+                dir: -Math.PI / 2,
+                n: 9,
+                r: 20,
+                len: target === 5 ? 26 : 17,
+                fan: 0.698,
+                life: 0.55,
+              });
+              if (target === 5) {
+                burst(c.x, c.y, { r: 46, life: 0.4, layer: back });
+                shards(c.x, c.y, { n: 6, size: 5, arc: 6.28 });
+                triggerHaptic("heavy");
+              } else {
+                triggerHaptic("light");
+              }
+              sfx("pon", c.x + 20, c.y - 56, {
+                size: target === 5 ? 120 : 92,
+                rot: 0.08,
+                life: 0.85,
+                ...hollow(),
+              });
+              later(300, () => kira(c.x - 22, c.y - 30, { r: 8 }));
+            }
+          });
+        }
+      }
+    }
+    props.onChange?.(target);
+  };
+
+  return (
+    <SakugaBackLayer layer={back} style={props.style}>
+      <View
+        role="radiogroup"
+        testID={props.testID}
+        accessibilityLabel={props.label ?? "Rating"}
+        style={{ flexDirection: "row", alignItems: "center" }}
+      >
+        <Each of={STARS} key={(n) => n}>
+          {(n) => {
+            const idx = n() - 1;
+            const isLit = () => idx < litMask();
+            return (
+              <View
+                ref={(node) => {
+                  starNodes[idx] = node;
+                  bindMotion(node, {
+                    scale: starMotions[idx].spring.value,
+                    rotate: starMotions[idx].rotateRad,
+                  });
+                }}
+                role="radio"
+                focusable={!props.disabled}
+                accessibilityLabel={`${n()} star${n() > 1 ? "s" : ""}`}
+                accessibilityValue={score() === n() ? "selected" : "unselected"}
+                onClick={() => setScore(score() === n() ? 0 : n())}
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setScore(clamp(score() + 1, 1, 5));
+                  } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setScore(clamp((score() || 2) - 1, 1, 5));
+                  }
+                }}
+                style={{
+                  width: 44,
+                  height: 44,
+                  padding: 2,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  opacity: props.disabled ? 0.5 : 1,
+                  cursor: props.disabled ? "not-allowed" : "pointer",
+                }}
+              >
+                <SakugaIcon
+                  name="star"
+                  size={36}
+                  color={sakugaTokens().ink}
+                  fillColor={isLit() ? sakugaTokens().pri : sakugaTokens().card}
+                  strokeWidth={2.2}
+                />
+              </View>
+            );
+          }}
+        </Each>
+      </View>
+    </SakugaBackLayer>
+  );
+}

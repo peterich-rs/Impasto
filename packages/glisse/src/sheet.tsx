@@ -1,4 +1,5 @@
 import {
+  bindMotion,
   cleanup,
   effect,
   onBack,
@@ -10,6 +11,7 @@ import {
   windowMetrics,
   type Child,
   type GestureEvent,
+  type Node,
   type PointerEvent,
   type Ref,
   type StyleProp,
@@ -21,7 +23,7 @@ import { Button } from "./button";
 import { forwardNodeRef, Glass } from "./glass";
 import { useControllable } from "./internal/controllable";
 import { CrossIcon } from "./internal/icons";
-import { createSpring } from "./internal/spring";
+import { createMotionSpring } from "./internal/motion";
 import {
   ControlSizeContext,
   DARK_INK_TOKENS,
@@ -123,7 +125,8 @@ export function Sheet(props: SheetProps) {
 
   const mounted = signal(open());
   const contentHeight = signal(340);
-  const translateY = signal(500);
+  const scrimNode = signal<Node | null>(null);
+  const panelNode = signal<Node | null>(null);
   const draggingSignal = signal(false);
 
   const metrics = () => windowMetrics();
@@ -175,18 +178,33 @@ export function Sheet(props: SheetProps) {
   let dragging = false;
   let dragStartOffset = 0;
 
-  const spring = createSpring(
-    500,
-    ...SETTLE,
-    (v) => {
-      translateY.set(v);
-      if (closing && v >= snapOffsets().closed - 6) {
-        closing = false;
-        mounted.set(false);
-      }
-    },
-    reduceMotion,
-  );
+  const ySpring = createMotionSpring(500, ...SETTLE, reduceMotion);
+
+  effect(() => {
+    const node = panelNode();
+    if (!node) return;
+    return bindMotion(node, { translateY: ySpring.value });
+  });
+
+  effect(() => {
+    const node = scrimNode();
+    if (!node) return;
+    const { closed, rests } = snapOffsets();
+    const fromIdx = Math.min(own.fadeFromIndex ?? rests.length - 1, rests.length - 1);
+    const dimAt = rests[Math.max(0, fromIdx)]?.offset ?? 0;
+    const clearAt = fromIdx > 0 ? rests[fromIdx - 1]!.offset : closed;
+    const high = Math.max(dimAt + 1, clearAt);
+    const scrimOpacity = ySpring.value.interpolate({
+      inputRange: [dimAt, high],
+      outputRange: [1, 0],
+      extrapolate: "clamp",
+    });
+    const unbind = bindMotion(node, { opacity: scrimOpacity });
+    cleanup(() => {
+      unbind();
+      scrimOpacity.dispose();
+    });
+  });
 
   effect(() => {
     const { closed, rests } = snapOffsets();
@@ -196,16 +214,25 @@ export function Sheet(props: SheetProps) {
       mounted.set(true);
       const goal = rests[activeIndex()]?.offset ?? 0;
       if (!wasMounted) {
-        spring.set(closed, true);
+        ySpring.set(closed, { instant: true });
       }
       if (!dragging) {
-        spring.tune(...SETTLE);
-        spring.set(goal);
+        ySpring.tune(...SETTLE);
+        ySpring.set(goal);
       }
     } else if (mounted() && !closing) {
       closing = true;
-      spring.tune(...SETTLE);
-      spring.set(closed);
+      ySpring.tune(...SETTLE);
+      ySpring.set(closed, {
+        restDisplacement: 6,
+        restVelocity: 60,
+        onComplete: (finished) => {
+          if (finished && !open()) {
+            closing = false;
+            mounted.set(false);
+          }
+        },
+      });
     }
   });
 
@@ -218,16 +245,6 @@ export function Sheet(props: SheetProps) {
 
   const forceClose = () => {
     if (open()) setOpen(false);
-  };
-
-  const scrimOpacity = () => {
-    const { closed, rests } = snapOffsets();
-    const y = translateY();
-    const fromIdx = Math.min(own.fadeFromIndex ?? rests.length - 1, rests.length - 1);
-    const dimAt = rests[Math.max(0, fromIdx)]?.offset ?? 0;
-    const clearAt = fromIdx > 0 ? rests[fromIdx - 1]!.offset : closed;
-    const span = Math.max(1, clearAt - dimAt);
-    return Math.max(0, Math.min(1, (clearAt - y) / span));
   };
 
   const sheetWidth = () => {
@@ -371,6 +388,7 @@ export function Sheet(props: SheetProps) {
       <DialogDepthContext.Provider value={() => depth + 1}>
         <ControlSizeContext.Provider value={() => own.size ?? "lg"}>
           <View
+            pointerEvents={open() ? "auto" : "none"}
             role="dialog"
             focusable
             accessibilityLabel={
@@ -400,6 +418,7 @@ export function Sheet(props: SheetProps) {
           >
             {/* Progressive scrim */}
             <View
+              ref={scrimNode}
               pointerEvents="none"
               style={{
                 position: "absolute",
@@ -408,21 +427,23 @@ export function Sheet(props: SheetProps) {
                 bottom: 0,
                 left: 0,
                 backgroundColor: tokens().scrim,
-                opacity: scrimOpacity(),
               }}
             />
 
             {/* Draggable Liquid Glass / Aurora Sheet Panel */}
             <View
               {...rest}
-              ref={(node) => forwardNodeRef(own.ref, node)}
+              ref={(node) => {
+                panelNode.set(node);
+                forwardNodeRef(own.ref, node);
+              }}
               recognizers={{ drag: "vertical", tap: true }}
               onPointerDown={(e: PointerEvent) => e.stopPropagation()}
               onClick={(e: GestureEvent) => e.stopPropagation()}
               onDragBegin={() => {
                 dragging = true;
                 draggingSignal.set(true);
-                dragStartOffset = spring.get();
+                dragStartOffset = ySpring.get();
               }}
               onDragBy={(_, dy) => {
                 if (!dragging) return;
@@ -430,14 +451,14 @@ export function Sheet(props: SheetProps) {
                 const raw = dragStartOffset + dy;
                 dragStartOffset = raw;
                 const offset = raw < 0 ? -rubberBand(-raw, 120) : Math.min(closed, raw);
-                spring.set(offset, true);
+                ySpring.set(offset, { instant: true });
               }}
               onDragEnd={(_, vy) => {
                 if (!dragging) return;
                 dragging = false;
                 draggingSignal.set(false);
                 const { tallest, closed, rests } = snapOffsets();
-                const current = spring.get();
+                const current = ySpring.get();
                 const lowestRest = rests[0]!.offset;
                 const dismissThreshold = lowestRest + tallest * CLOSE_FRAC;
                 if (
@@ -445,8 +466,18 @@ export function Sheet(props: SheetProps) {
                   (vy > FLICK_VELOCITY || (current > dismissThreshold && vy >= -120))
                 ) {
                   closing = true;
-                  spring.tune(...THROWN);
-                  spring.set(closed, false, vy);
+                  ySpring.tune(...THROWN);
+                  ySpring.set(closed, {
+                    velocity: vy,
+                    restDisplacement: 6,
+                    restVelocity: 60,
+                    onComplete: (finished) => {
+                      if (finished && !open()) {
+                        closing = false;
+                        mounted.set(false);
+                      }
+                    },
+                  });
                   setOpen(false);
                   return;
                 }
@@ -462,8 +493,8 @@ export function Sheet(props: SheetProps) {
                 });
                 const chosen = rests[nearestIdx]!;
                 const [stiffness, damping] = Math.abs(vy) > 100 ? THROWN : SETTLE;
-                spring.tune(stiffness, damping);
-                spring.set(chosen.offset, false, vy);
+                ySpring.tune(stiffness, damping);
+                ySpring.set(chosen.offset, { velocity: vy });
                 if (chosen.point !== null) {
                   setActiveSnap(chosen.point);
                 }
@@ -479,7 +510,6 @@ export function Sheet(props: SheetProps) {
                   cornerSmoothing: isSquircle(),
                   borderCurve: isSquircle() ? "continuous" : "circular",
                   overflow: "hidden",
-                  translate: `0px ${translateY()}px` as `${number}px ${number}px`,
                   boxShadow:
                     scheme() === "dark"
                       ? "0px 12px 44px rgba(0, 0, 0, 0.56)"
@@ -532,7 +562,6 @@ export function Sheet(props: SheetProps) {
   ));
 
   cleanup(() => {
-    spring.stop();
     disposeBack();
     disposeTop();
   });

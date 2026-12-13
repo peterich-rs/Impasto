@@ -1,9 +1,16 @@
 import {
+  bindMotion,
+  cleanup,
   computed,
+  effect,
+  multiply,
   ShaderEffect,
   signal,
   split,
   View,
+  type DerivedMotionValue,
+  type Dispose,
+  type MotionReadable,
   type Node,
   type PointerEvent,
   type Ref,
@@ -90,6 +97,8 @@ export interface GlassProps extends ViewProps {
   pointerY?: number;
   /** External press spotlight glow [0..1]. */
   glow?: number;
+  /** Native MotionValue driving Liquid Glass `press_glow` (`uniform:22`) off-thread. */
+  glowMotion?: MotionReadable;
   /** Explicit border radius for the glass capsule/surface. */
   borderRadius?: number;
   /** Whether interactive drag stretches the glass. */
@@ -127,6 +136,7 @@ const GLASS_KEYS = [
   "pointerX",
   "pointerY",
   "glow",
+  "glowMotion",
   "borderRadius",
   "stretch",
   "hoverScale",
@@ -191,6 +201,8 @@ export function Glass(props: GlassProps) {
   } = useGlisseTheme();
   const parentWithin = WithinGlassContext();
   const layoutSize = signal({ width: 0, height: 0 });
+  const rootNode = signal<Node | null>(null);
+  const shaderNode = signal<Node | null>(null);
   const shaderId = getLiquidGlassShader();
 
   const press = createPressController({
@@ -200,6 +212,27 @@ export function Glass(props: GlassProps) {
     hoverScale: own.hoverScale,
     pressScale: own.pressScale,
     reducedMotion: reduceMotion,
+  });
+
+  effect(() => {
+    const node = rootNode();
+    if (!node || !own.interactive) return;
+    return press.bindTransform(node);
+  });
+
+  // Bind Liquid Glass `press_glow` (`uniform:22`) directly to Raster CompositorProgram
+  // so interactive press spotlight animates with zero JS callbacks and zero uniform repacks.
+  effect(() => {
+    const node = shaderNode();
+    const source = own.glowMotion ?? (own.interactive ? press.glow : undefined);
+    if (!node || !source) return;
+    const gain = scheme() === "dark" ? 0.30 : 0.22;
+    const scaled: DerivedMotionValue = multiply(source, gain);
+    const unbind: Dispose = bindMotion(node, { "uniform:22": scaled });
+    cleanup(() => {
+      unbind();
+      scaled.dispose();
+    });
   });
 
   const resolvedShape = (): GlassShape => own.shape ?? "rounded";
@@ -237,8 +270,8 @@ export function Glass(props: GlassProps) {
   };
 
   const activeGlow = (): number => {
+    if (own.glowMotion || own.interactive) return 0;
     if (own.glow !== undefined) return own.glow;
-    if (own.interactive) return press.glow();
     return own.pressed ? 1 : 0;
   };
 
@@ -333,14 +366,6 @@ export function Glass(props: GlassProps) {
     });
   });
 
-  const interactiveTransform = (): ViewStyle => {
-    if (!own.interactive || reduceMotion()) return {};
-    return {
-      scale: `${press.scaleX()} ${press.scaleY()}` as `${number} ${number}`,
-      translate: `${press.translateX()}px ${press.translateY()}px` as `${number}px ${number}px`,
-    };
-  };
-
   const blurStyle = (): ViewStyle => {
     const b = blurPx();
     return {
@@ -412,7 +437,10 @@ export function Glass(props: GlassProps) {
     <WithinGlassContext.Provider value={() => true}>
       <View
         {...rest}
-        ref={(node) => forwardNodeRef(own.ref, node)}
+        ref={(node) => {
+          rootNode.set(node);
+          forwardNodeRef(own.ref, node);
+        }}
         onLayout={(rect) => {
           layoutSize.set({ width: rect.width, height: rect.height });
           own.onLayout?.(rect);
@@ -457,7 +485,6 @@ export function Glass(props: GlassProps) {
             borderCurve: isSquircle() ? "continuous" : "circular",
           },
           outerShadow(),
-          interactiveTransform(),
           own.style,
         ]}
       >
@@ -514,6 +541,7 @@ export function Glass(props: GlassProps) {
             }
           >
             <ShaderEffect
+              ref={shaderNode}
               pointerEvents="none"
               shader={shaderId}
               textures={["backdrop:"]}

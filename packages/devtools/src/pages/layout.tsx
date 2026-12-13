@@ -1,4 +1,4 @@
-import { View, signal, Text, debug } from "impasto";
+import { View, selector, signal, Text, debug } from "impasto";
 import { useTheme } from "../ui.tsx";
 /** Layout page: overflow list with parent/child highlight. */
 
@@ -28,6 +28,7 @@ export function LayoutPage() {
   const theme = useTheme();
   const issues = signal<LayoutIssueLine[]>([]);
   const selected = signal<LayoutIssueLine | null>(null);
+  const isSelectedIssue = selector(selected);
   const note = signal("");
   const refresh = () => {
     issues.set(parseIssues(debug.layoutIssues?.() ?? null));
@@ -128,7 +129,7 @@ export function LayoutPage() {
               <View
                 style={{
                   backgroundColor:
-                    selected() === issue()
+                    isSelectedIssue(issue())
                       ? theme().color.primary
                       : theme().color.surface,
                   borderRadius: 4,

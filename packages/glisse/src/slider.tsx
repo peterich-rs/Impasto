@@ -1,7 +1,7 @@
-import { cleanup, signal, split, View, type GestureEvent, type Ref, type ViewProps } from "impasto";
+import { add, bindMotion, cleanup, effect, multiply, signal, split, subtract, View, type GestureEvent, type Node, type Ref, type ViewProps } from "impasto";
 import { forwardNodeRef, Glass } from "./glass";
 import { useControllable } from "./internal/controllable";
-import { createSpring } from "./internal/spring";
+import { createMotionSpring } from "./internal/motion";
 import {
   ACCENT_TOKENS,
   DARK_BORDER_TOKENS,
@@ -48,8 +48,46 @@ export function Slider(props: SliderProps) {
   const { scheme, tokens, reduceMotion, reduceTransparency, highContrast } = useGlisseTheme();
   const withinGlass = WithinGlassContext();
   const width = signal(260);
-  const lift = signal(0);
-  const liftSpring = createSpring(0, 580, 38, (v) => lift.set(v), reduceMotion);
+  const thumbNode = signal<Node | null>(null);
+  const faceNode = signal<Node | null>(null);
+  const lensMounted = signal(false);
+
+  const liftSpring = createMotionSpring(0, 580, 38, reduceMotion);
+  const scaleX = add(1, multiply(liftSpring.value, 0.45));
+  const scaleY = add(1, multiply(liftSpring.value, 0.48));
+  const faceOpacity = subtract(1, multiply(liftSpring.value, 0.88)).clamp(0, 1);
+
+  effect(() => {
+    const node = thumbNode();
+    if (!node || reduceMotion()) return;
+    return bindMotion(node, { scaleX, scaleY });
+  });
+
+  effect(() => {
+    const node = faceNode();
+    if (!node || reduceMotion()) return;
+    return bindMotion(node, { opacity: faceOpacity });
+  });
+
+  cleanup(() => {
+    scaleX.dispose();
+    scaleY.dispose();
+    faceOpacity.dispose();
+  });
+
+  const liftUp = () => {
+    if (reduceMotion()) return;
+    lensMounted.set(true);
+    liftSpring.set(1);
+  };
+
+  const liftDown = () => {
+    liftSpring.set(0, {
+      onComplete: (finished) => {
+        if (finished && liftSpring.target() === 0) lensMounted.set(false);
+      },
+    });
+  };
 
   const minVal = () => own.min ?? 0;
   const maxVal = () => own.max ?? 100;
@@ -65,8 +103,6 @@ export function Slider(props: SliderProps) {
   let pointerMoved = false;
   let dragStartFrac = 0;
   let dragAccumDx = 0;
-
-  cleanup(() => liftSpring.stop());
 
   const quantize = (raw: number) => {
     const min = minVal();
@@ -94,11 +130,6 @@ export function Slider(props: SliderProps) {
     if (next !== value()) setValue(next);
   };
 
-  const curLift = () => (reduceMotion() ? 0 : lift());
-  const scaleX = () => 1 + 0.45 * curLift();
-  const scaleY = () => 1 + 0.48 * curLift();
-  const faceOpacity = () => Math.max(0, 1 - 0.88 * curLift());
-
   const trackBg = () => {
     if (withinGlass()) return tokens().within;
     if (scheme() === "dark") {
@@ -123,10 +154,10 @@ export function Slider(props: SliderProps) {
       onPress={() => {
         if (own.disabled) return;
         pointerMoved = false;
-        if (!reduceMotion()) liftSpring.set(1);
+        liftUp();
       }}
       onRelease={() => {
-        if (!dragging) liftSpring.set(0);
+        if (!dragging) liftDown();
       }}
       onDragBegin={() => {
         if (own.disabled) return;
@@ -134,7 +165,7 @@ export function Slider(props: SliderProps) {
         pointerMoved = true;
         dragStartFrac = fraction();
         dragAccumDx = 0;
-        if (!reduceMotion()) liftSpring.set(1);
+        liftUp();
       }}
       onDragBy={(dx) => {
         if (!dragging || own.disabled) return;
@@ -143,7 +174,7 @@ export function Slider(props: SliderProps) {
       }}
       onDragEnd={() => {
         dragging = false;
-        liftSpring.set(0);
+        liftDown();
         setTimeout(() => {
           pointerMoved = false;
         }, 50);
@@ -151,7 +182,7 @@ export function Slider(props: SliderProps) {
       onClick={(e: GestureEvent) => {
         if (pointerMoved || own.disabled) return;
         setFromFraction((e.localX - THUMB_WIDTH * 0.5) / travel());
-        liftSpring.set(0);
+        liftDown();
         own.onClick?.(e);
       }}
       onKeyDown={(e) => {
@@ -222,6 +253,7 @@ export function Slider(props: SliderProps) {
 
       {/* Pill thumb lifting into magnifying Liquid Glass lens */}
       <View
+        ref={thumbNode}
         pointerEvents="none"
         style={{
           position: "absolute",
@@ -231,10 +263,9 @@ export function Slider(props: SliderProps) {
           height: THUMB_HEIGHT,
           borderRadius: THUMB_HEIGHT * 0.5,
           translate: `${thumbX()}px 0px` as `${number}px ${number}px`,
-          scale: `${scaleX()} ${scaleY()}` as `${number} ${number}`,
         }}
       >
-        <If when={curLift() > 0.02}>
+        <If when={lensMounted() && !reduceMotion()}>
           <Glass
             variant="clear"
             shape="capsule"
@@ -258,6 +289,7 @@ export function Slider(props: SliderProps) {
           />
         </If>
         <View
+          ref={faceNode}
           pointerEvents="none"
           style={{
             position: "absolute",
@@ -267,7 +299,6 @@ export function Slider(props: SliderProps) {
             left: 0,
             borderRadius: THUMB_HEIGHT * 0.5,
             backgroundColor: "rgba(255, 255, 255, 0.96)",
-            opacity: faceOpacity(),
             boxShadow: "0px 2px 8px rgba(0, 0, 0, 0.25)",
           }}
         />

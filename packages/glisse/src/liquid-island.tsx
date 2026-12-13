@@ -1,19 +1,29 @@
 import {
+  bindMotion,
   Canvas,
   cleanup,
+  delay,
   effect,
+  invalidateCanvas,
+  motionValue,
+  parallel,
+  play,
+  sequence,
   signal,
   split,
+  timing,
   View,
+  type AnimationHandle,
   type Child,
+  type Node,
   type Ref,
   type StyleProp,
   type ViewProps,
   type ViewStyle,
 } from "impasto";
 import { forwardNodeRef, Glass } from "./glass";
+import { createLayoutSpring } from "./internal/motion";
 import { type FeatherGradientConfig } from "./internal/shader";
-import { createSpring } from "./internal/spring";
 import {
   DARK_SURFACE_TOKENS,
   MOTION_SPEC,
@@ -76,27 +86,42 @@ export function LiquidIslandShell(props: LiquidIslandShellProps) {
 
   // Morph progress: 0 = notch (topInset = 0), 1 = pill (floating topInset = 8)
   const morph = signal(targetMode() === "pill" ? 1 : 0);
-  const contentAlpha = signal(1);
-  const contentShiftY = signal(0);
+  const contentNode = signal<Node | null>(null);
+  let earCanvasNode: Node | null = null;
+  const contentAlpha = motionValue(1);
+  const contentShiftY = motionValue(0);
 
-  let phase1Timer: ReturnType<typeof setTimeout> | null = null;
-  let phase2Timer: ReturnType<typeof setTimeout> | null = null;
-  let phase3Timer: ReturnType<typeof setTimeout> | null = null;
+  let phaseHandle: AnimationHandle | null = null;
+  let morphDelayTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const morphSpring = createSpring(
+  const morphSpring = createLayoutSpring(
     targetMode() === "pill" ? 1 : 0,
     ...ADHESION_SPRING,
-    (v) => morph.set(Math.max(0, Math.min(1.06, v))),
+    (v) => {
+      morph.set(Math.max(0, Math.min(1.06, v)));
+      if (earCanvasNode) invalidateCanvas(earCanvasNode);
+    },
     reduceMotion,
   );
 
-  const clearTimers = () => {
-    if (phase1Timer !== null) clearTimeout(phase1Timer);
-    if (phase2Timer !== null) clearTimeout(phase2Timer);
-    if (phase3Timer !== null) clearTimeout(phase3Timer);
-    phase1Timer = null;
-    phase2Timer = null;
-    phase3Timer = null;
+  effect(() => {
+    const node = contentNode();
+    if (!node) return;
+    return bindMotion(node, {
+      opacity: contentAlpha,
+      translateY: contentShiftY,
+    });
+  });
+
+  const clearPhases = () => {
+    if (morphDelayTimer !== null) {
+      clearTimeout(morphDelayTimer);
+      morphDelayTimer = null;
+    }
+    if (phaseHandle) {
+      phaseHandle.stop();
+      phaseHandle = null;
+    }
   };
 
   let prevMode: IslandMode = targetMode();
@@ -105,7 +130,7 @@ export function LiquidIslandShell(props: LiquidIslandShellProps) {
     if (next === prevMode) return;
     prevMode = next;
     const goal = next === "pill" ? 1 : 0;
-    clearTimers();
+    clearPhases();
 
     if (reduceMotion()) {
       morphSpring.set(goal, true);
@@ -114,18 +139,25 @@ export function LiquidIslandShell(props: LiquidIslandShellProps) {
       return;
     }
 
-    // Phase 1 (0 -> 0.10s): fade out interior content
-    contentAlpha.set(0.12);
-    contentShiftY.set(goal === 1 ? -3 : 3);
-    // Phase 2 (delay 0.06s): spring liquid bridge & shell descent/rise
-    phase2Timer = setTimeout(() => {
+    // Native MotionTimeline choreography: fade/shift out -> hold during liquid bridge -> re-emerge.
+    const shift = goal === 1 ? -3 : 3;
+    phaseHandle = play(
+      sequence(
+        parallel(
+          timing(contentAlpha, 0.12, { duration: 100, easing: "easeOut" }),
+          timing(contentShiftY, shift, { duration: 100, easing: "easeOut" }),
+        ),
+        delay(320),
+        parallel(
+          timing(contentAlpha, 1, { duration: 200, easing: "easeOut" }),
+          timing(contentShiftY, 0, { duration: 200, easing: "easeOut" }),
+        ),
+      ),
+    );
+    morphDelayTimer = setTimeout(() => {
+      morphDelayTimer = null;
       morphSpring.set(goal);
     }, MOTION_SPEC.liquidAdhesion.shellStartDelay * 1000);
-    // Phase 3 (0.44 -> 0.64s): re-emerge content cleanly
-    phase3Timer = setTimeout(() => {
-      contentAlpha.set(1);
-      contentShiftY.set(0);
-    }, 420);
   });
 
   const cw = () => own.collapsedWidth ?? 228;
@@ -137,8 +169,8 @@ export function LiquidIslandShell(props: LiquidIslandShellProps) {
   const heightGoal = () => (isExpanded() ? eh() : ch());
   const shellW = signal(widthGoal());
   const shellH = signal(heightGoal());
-  const wSpring = createSpring(widthGoal(), 320, 32, (v) => shellW.set(v), reduceMotion);
-  const hSpring = createSpring(heightGoal(), 320, 32, (v) => shellH.set(v), reduceMotion);
+  const wSpring = createLayoutSpring(widthGoal(), 320, 32, (v) => shellW.set(v), reduceMotion);
+  const hSpring = createLayoutSpring(heightGoal(), 320, 32, (v) => shellH.set(v), reduceMotion);
 
   effect(() => {
     const wg = widthGoal();
@@ -148,10 +180,12 @@ export function LiquidIslandShell(props: LiquidIslandShellProps) {
   });
 
   cleanup(() => {
-    clearTimers();
+    clearPhases();
     morphSpring.stop();
     wSpring.stop();
     hSpring.stop();
+    contentAlpha.dispose();
+    contentShiftY.dispose();
   });
 
   const m = () => morph();
@@ -188,6 +222,9 @@ export function LiquidIslandShell(props: LiquidIslandShellProps) {
       {/* Independent black vector notch ears + Plateau-Rayleigh liquid bridge layer (Spec 2.1, 1.2) */}
       <If when={earVisible()}>
         <Canvas
+          ref={(node) => {
+            earCanvasNode = node;
+          }}
           pointerEvents="none"
           style={{
             position: "absolute",
@@ -296,13 +333,7 @@ export function LiquidIslandShell(props: LiquidIslandShellProps) {
         }}
       >
         <WithinGlassContext.Provider value={() => false}>
-          <View
-            style={{
-              flex: 1,
-              opacity: contentAlpha(),
-              translate: `0px ${contentShiftY()}px` as `${number}px ${number}px`,
-            }}
-          >
+          <View ref={contentNode} style={{ flex: 1 }}>
             {own.children}
           </View>
         </WithinGlassContext.Provider>

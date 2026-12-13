@@ -1,4 +1,19 @@
-import { cleanup, effect, signal, split, View, type ViewProps } from "impasto";
+import {
+  bindMotion,
+  cleanup,
+  effect,
+  keyframes,
+  loop,
+  motionValue,
+  multiply,
+  play,
+  signal,
+  split,
+  View,
+  type AnimationHandle,
+  type Node,
+  type ViewProps,
+} from "impasto";
 import {
   ACCENT_TOKENS,
   DARK_BORDER_TOKENS,
@@ -12,47 +27,29 @@ export interface ProgressProps extends ViewProps {
   max?: number;
 }
 
-/** A progress bar using luminous pastel gradient (`accent.blue → accent.cyan`) over dark inset track. */
+/**
+ * A progress bar using luminous pastel gradient (`accent.blue → accent.cyan`) over dark inset track.
+ * Indeterminate sweep runs natively via `MotionTimeline` (`loop` + `keyframes` + `bindMotion`) with
+ * zero per-frame JS callbacks.
+ */
 export function Progress(props: ProgressProps) {
   const [own, rest] = split(props, ["value", "max", "style", "accessibilityLabel"]);
   const { scheme, tokens, reduceMotion, reduceTransparency, highContrast } = useGlisseTheme();
   const trackWidth = signal(0);
-  const sweep = signal(0);
+  const fillNode = signal<Node | null>(null);
+  const sweep = motionValue(0);
+  let sweepHandle: AnimationHandle | null = null;
 
-  let raf = 0;
-  let startMs = performance.now();
-  const tick = () => {
-    raf = 0;
-    if (own.value !== undefined) return;
-    const reduced = reduceMotion();
-    const elapsed = (performance.now() - startMs) % 1400;
-    const t = elapsed / 1400;
-    if (reduced) {
-      sweep.set(0.5 + 0.35 * Math.sin(t * Math.PI * 2));
-    } else {
-      const ping = t < 0.5 ? t * 2 : 2 - t * 2;
-      const eased = ping * ping * (3 - 2 * ping);
-      sweep.set(eased);
+  const stopSweep = () => {
+    if (sweepHandle) {
+      sweepHandle.stop();
+      sweepHandle = null;
     }
-    raf = requestAnimationFrame(tick);
   };
 
-  effect(() => {
-    if (own.value === undefined) {
-      if (!raf) {
-        startMs = performance.now();
-        raf = requestAnimationFrame(tick);
-      }
-    } else if (raf) {
-      cancelAnimationFrame(raf);
-      raf = 0;
-    }
-  });
   cleanup(() => {
-    if (raf) {
-      cancelAnimationFrame(raf);
-      raf = 0;
-    }
+    stopSweep();
+    sweep.dispose();
   });
 
   const isIndeterminate = () => own.value === undefined;
@@ -62,16 +59,52 @@ export function Progress(props: ProgressProps) {
     return Math.max(0, Math.min(1, own.value / maxVal()));
   };
 
+  effect(() => {
+    const node = fillNode();
+    const w = trackWidth();
+    const indet = isIndeterminate();
+    const reduced = reduceMotion();
+    stopSweep();
+    if (!node || !indet || w <= 0) {
+      sweep.set(0);
+      return;
+    }
+    if (reduced) {
+      sweep.set(0.35);
+      const tx = multiply(sweep, w * 0.6);
+      const unbind = bindMotion(node, { translateX: tx });
+      cleanup(() => {
+        unbind();
+        tx.dispose();
+      });
+      return;
+    }
+    const tx = multiply(sweep, w * 0.6);
+    const unbind = bindMotion(node, { translateX: tx });
+    sweepHandle = play(
+      loop(
+        keyframes(
+          sweep,
+          [
+            { offset: 0, value: 0 },
+            { offset: 0.5, value: 1, easing: "easeInOut" },
+            { offset: 1, value: 0, easing: "easeInOut" },
+          ],
+          { duration: 1400 },
+        ),
+      ),
+    );
+    cleanup(() => {
+      stopSweep();
+      unbind();
+      tx.dispose();
+    });
+  });
+
   const fillWidth = () => {
     const w = trackWidth();
     if (w <= 0) return 0;
     return isIndeterminate() ? w * 0.4 : w * fraction();
-  };
-
-  const fillTranslate = () => {
-    const w = trackWidth();
-    if (!isIndeterminate() || w <= 0) return 0;
-    return sweep() * (w * 0.6);
   };
 
   const trackBg = () => {
@@ -114,14 +147,14 @@ export function Progress(props: ProgressProps) {
       ]}
     >
       <View
+        ref={fillNode}
         style={{
           height: 6,
           width: fillWidth(),
           borderRadius: 3,
           backgroundColor: ACCENT_TOKENS.blue,
           backgroundImage: `linear-gradient(to right, ${ACCENT_TOKENS.blue}, ${ACCENT_TOKENS.cyan})` as `linear-gradient(${string})`,
-          translate: `${fillTranslate()}px 0px` as `${number}px ${number}px`,
-          opacity: isIndeterminate() && reduceMotion() ? sweep() : 1,
+          opacity: isIndeterminate() && reduceMotion() ? 0.72 : 1,
         }}
       />
     </View>

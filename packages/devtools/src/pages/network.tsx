@@ -1,4 +1,4 @@
-import { View, signal, Text } from "impasto";
+import { View, computed, selector, signal, Text } from "impasto";
 import { useTheme } from "../ui.tsx";
 /** Network page: request list with status, timing, and redacted headers. */
 
@@ -24,10 +24,11 @@ function statusColor(
 export function NetworkPage() {
   const theme = useTheme();
   const selected = signal<number>(-1);
+  const isSelectedEntry = selector(selected);
   const onlyFailures = signal(false);
   const onlyStream = signal(false);
-  const current = () => network().find((entry) => entry.seq === selected());
-  const visible = () =>
+  const current = computed(() => network().find((entry) => entry.seq === selected()));
+  const visible = computed(() =>
     network().filter((entry) => {
       if (onlyFailures() && entry.error === null && (entry.status ?? 0) < 400) {
         return false;
@@ -36,7 +37,8 @@ export function NetworkPage() {
         return false;
       }
       return true;
-    });
+    }).slice(-50),
+  );
   return (
     <View
       style={{
@@ -93,12 +95,14 @@ export function NetworkPage() {
           flex: 1,
         }}
       >
-        <Each of={visible().slice(-50)}>
+        <Each of={visible()} key={entry => entry.seq}>
           {(entry) => (
             <View onClick={() => selected.set(entry().seq)}>
               <View
                 style={{
-                  backgroundColor: theme().color.surface,
+                  backgroundColor: isSelectedEntry(entry().seq)
+                    ? theme().color.primary
+                    : theme().color.surface,
                   borderRadius: 4,
                 }}
               >

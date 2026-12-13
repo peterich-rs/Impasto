@@ -1,4 +1,5 @@
 import {
+  bindMotion,
   cleanup,
   effect,
   onBack,
@@ -9,6 +10,8 @@ import {
   View,
   type Child,
   type GestureEvent,
+  type MotionBindings,
+  type Node,
   type PointerEvent,
   type Ref,
   type StyleProp,
@@ -19,7 +22,7 @@ import { AuroraBackdrop } from "./aurora-shell";
 import { forwardNodeRef, Glass } from "./glass";
 import { GlassGroup } from "./glass-group";
 import { useControllable } from "./internal/controllable";
-import { createSpring } from "./internal/spring";
+import { createMotionSpring } from "./internal/motion";
 import {
   ControlSizeContext,
   DARK_INK_TOKENS,
@@ -82,31 +85,42 @@ export function Dialog(props: DialogProps) {
   );
 
   const mounted = signal(open());
-  const animProgress = signal(open() ? 1 : 0);
+  const scrimNode = signal<Node | null>(null);
+  const panelNode = signal<Node | null>(null);
 
-  let closing = false;
-  const spring = createSpring(
-    open() ? 1 : 0,
-    ...DIALOG_SPRING,
-    (v) => {
-      const t = Math.max(0, Math.min(1, v));
-      animProgress.set(t);
-      if (closing && t < 0.03) {
-        closing = false;
-        mounted.set(false);
-      }
-    },
-    reduceMotion,
-  );
+  const spring = createMotionSpring(open() ? 1 : 0, ...DIALOG_SPRING, reduceMotion);
+  const panelScale = spring.value.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.92, 1],
+    extrapolate: "clamp",
+  });
+
+  effect(() => {
+    const node = scrimNode();
+    if (!node) return;
+    return bindMotion(node, { opacity: spring.value });
+  });
+
+  effect(() => {
+    const node = panelNode();
+    if (!node) return;
+    const bindings: MotionBindings = { opacity: spring.value };
+    if (!reduceMotion()) bindings.scale = panelScale;
+    return bindMotion(node, bindings);
+  });
 
   effect(() => {
     if (open()) {
-      closing = false;
       mounted.set(true);
       spring.set(1);
     } else if (mounted()) {
-      closing = true;
-      spring.set(0);
+      spring.set(0, {
+        restDisplacement: 0.025,
+        restVelocity: 0.5,
+        onComplete: (finished) => {
+          if (finished && !open()) mounted.set(false);
+        },
+      });
     }
   });
 
@@ -208,6 +222,8 @@ export function Dialog(props: DialogProps) {
       <DialogDepthContext.Provider value={() => depth + 1}>
         <ControlSizeContext.Provider value={() => own.size ?? "md"}>
           <View
+            ref={scrimNode}
+            pointerEvents={open() ? "auto" : "none"}
             role={isDismissible() ? "dialog" : "alertdialog"}
             focusable
             accessibilityLabel={
@@ -233,7 +249,6 @@ export function Dialog(props: DialogProps) {
               bottom: 0,
               left: 0,
               backgroundColor: tokens().scrim,
-              opacity: animProgress(),
               alignItems: "center",
               justifyContent: "center",
               padding: SPACE[4],
@@ -241,7 +256,10 @@ export function Dialog(props: DialogProps) {
           >
             <View
               {...rest}
-              ref={(node) => forwardNodeRef(own.ref, node)}
+              ref={(node) => {
+                panelNode.set(node);
+                forwardNodeRef(own.ref, node);
+              }}
               onPointerDown={(e: PointerEvent) => e.stopPropagation()}
               onClick={(e: GestureEvent) => e.stopPropagation()}
               style={[
@@ -252,8 +270,6 @@ export function Dialog(props: DialogProps) {
                   cornerSmoothing: isSquircle(),
                   borderCurve: isSquircle() ? "continuous" : "circular",
                   overflow: "hidden",
-                  opacity: animProgress(),
-                  scale: `${reduceMotion() ? 1 : 0.92 + 0.08 * animProgress()} ${reduceMotion() ? 1 : 0.92 + 0.08 * animProgress()}` as `${number} ${number}`,
                   boxShadow:
                     scheme() === "dark"
                       ? "0px 20px 56px rgba(0, 0, 0, 0.56)"
@@ -295,7 +311,7 @@ export function Dialog(props: DialogProps) {
   ));
 
   cleanup(() => {
-    spring.stop();
+    panelScale.dispose();
     disposeBack();
     disposeTop();
   });

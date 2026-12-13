@@ -14,7 +14,7 @@ import {
 } from "impasto";
 import { forwardNodeRef } from "./glass";
 import { MenuCard, type MenuEntry } from "./internal/menu-rows";
-import { createSpring } from "./internal/spring";
+import { createMotionSpring } from "./internal/motion";
 import { useGlisseTheme } from "./internal/tokens";
 
 export interface ContextMenuProps extends ViewProps {
@@ -52,34 +52,27 @@ export function ContextMenu(props: ContextMenuProps) {
   const mounted = signal(false);
   const anchorPoint = signal({ x: 20, y: 20 });
   const cardSize = signal({ width: 200, height: 180 });
-  const animScale = signal(0.5);
-  const animOpacity = signal(0);
 
-  let closing = false;
-  const openSpring = createSpring(
-    0,
-    ...CONTEXT_SPRING,
-    (v) => {
-      const t = Math.max(0, Math.min(1, v));
-      animScale.set(0.5 + 0.5 * t);
-      animOpacity.set(Math.max(0, Math.min(1, t / 0.5)));
-      if (closing && t < 0.03) {
-        closing = false;
-        mounted.set(false);
-      }
-    },
-    reduceMotion,
-  );
+  const openSpring = createMotionSpring(0, ...CONTEXT_SPRING, reduceMotion);
+  const animScale = openSpring.value.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.5, 1],
+    extrapolate: "clamp",
+  });
+  const animOpacity = openSpring.value.interpolate({
+    inputRange: [0, 0.5, 1],
+    outputRange: [0, 1, 1],
+    extrapolate: "clamp",
+  });
 
   const openAt = (sceneX: number, sceneY: number) => {
     if (own.disabled) return;
-    closing = false;
     anchorPoint.set({ x: sceneX, y: sceneY });
     open.set(true);
     mounted.set(true);
     own.onOpenChange?.(true);
-    openSpring.set(0, true);
-    openSpring.set(1, false, 8);
+    openSpring.set(0, { instant: true });
+    openSpring.set(1, { velocity: 8 });
   };
 
   const close = () => {
@@ -88,8 +81,13 @@ export function ContextMenu(props: ContextMenuProps) {
       open.set(false);
       own.onOpenChange?.(false);
     }
-    closing = true;
-    openSpring.set(0);
+    openSpring.set(0, {
+      restDisplacement: 0.025,
+      restVelocity: 0.5,
+      onComplete: (finished) => {
+        if (finished && !open()) mounted.set(false);
+      },
+    });
   };
 
   const label = () => own["aria-label"] ?? own.accessibilityLabel ?? "Context menu";
@@ -110,6 +108,7 @@ export function ContextMenu(props: ContextMenuProps) {
   const disposeTop = registerTopLayer(() => (
     <If when={mounted()}>
       <View
+        pointerEvents={open() ? "auto" : "none"}
         onPointerDown={(e: PointerEvent) => {
           e.stopPropagation();
           close();
@@ -140,8 +139,8 @@ export function ContextMenu(props: ContextMenuProps) {
             entries={own.items ?? []}
             onClose={close}
             accessibilityLabel={label()}
-            scale={animScale()}
-            opacity={animOpacity()}
+            scaleMotion={animScale}
+            opacityMotion={animOpacity}
           />
         </View>
       </View>
@@ -155,7 +154,8 @@ export function ContextMenu(props: ContextMenuProps) {
   });
 
   cleanup(() => {
-    openSpring.stop();
+    animScale.dispose();
+    animOpacity.dispose();
     disposeBack();
     disposeTop();
   });

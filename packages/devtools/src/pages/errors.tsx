@@ -1,4 +1,4 @@
-import { computed, effect, signal, cleanup, Scroll, Text, View } from "impasto";
+import { computed, effect, selector, signal, cleanup, Scroll, Text, View } from "impasto";
 import { Button, Row, SelectableText, SelectionArea, useTheme } from "../ui.tsx";
 import { Clipboard } from "@impasto/clipboard";
 
@@ -12,9 +12,11 @@ const FRAME = /^\s*at\s+(?:\S+\s+)?\(?(.+?):(\d+):(\d+)\)?\s*$/;
 export function ErrorsPage() {
   const theme = useTheme();
   const selected = signal<number | undefined>(undefined);
+  const isSelectedError = selector(selected);
   const copyState = signal<"idle" | "copied">("idle");
   const sourceText = raw.sourceMap?.();
   const source = typeof sourceText === "string" ? SourceMap.load(sourceText) : null;
+  const recentErrors = computed(() => errors().slice(-40));
   const current = computed(() => errors().find(entry => entry.seq === selected()));
   let resetCopied: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => clearTimeout(resetCopied));
@@ -58,10 +60,10 @@ export function ErrorsPage() {
     <View style={{ width: "100%", flex: 1, minWidth: 0, minHeight: 0, gap: 4 }}>
       <Text style={{ fontSize: 11, color: theme().color.textMuted }}>{errors().length} 条错误</Text>
       <Scroll style={current() ? { maxHeight: 132, flexShrink: 0 } : { flex: 1, minHeight: 0 }}>
-        <Each of={errors().slice(-40)}>
+        <Each of={recentErrors()} key={error => error.seq}>
           {error => (
             <Button variant="quiet" size="xs"
-              active={current()?.seq === error().seq}
+              active={isSelectedError(error().seq)}
               label={`[${error().source}] ${error().message.split("\n")[0]}`}
               style={{ justifyContent: "flex-start", minWidth: 0 }}
               onClick={() => { copyState.set("idle"); clearTimeout(resetCopied); selected.set(error().seq); }} />

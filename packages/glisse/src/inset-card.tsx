@@ -1,5 +1,5 @@
 import {
-  cleanup,
+  bindMotion,
   effect,
   signal,
   split,
@@ -7,6 +7,7 @@ import {
   View,
   type Child,
   type GestureEvent,
+  type Node,
   type Ref,
   type StyleProp,
   type ViewProps,
@@ -15,7 +16,7 @@ import {
 import { forwardNodeRef } from "./glass";
 import { useControllable } from "./internal/controllable";
 import { ChevronDownIcon } from "./internal/icons";
-import { createSpring } from "./internal/spring";
+import { createMotionSpring } from "./internal/motion";
 import {
   ACCENT_TOKENS,
   DARK_BORDER_TOKENS,
@@ -261,21 +262,21 @@ export function DisclosureCard(props: DisclosureCardProps) {
     own.defaultOpen ?? true,
     own.onOpenChange,
   );
-  const rotDeg = signal(open() ? 180 : 0);
-  const rotSpring = createSpring(
-    open() ? 180 : 0,
-    ...DISCLOSURE_SPRING,
-    (v) => rotDeg.set(v),
-    reduceMotion,
-  );
+  const chevronNode = signal<Node | null>(null);
+  const rotSpring = createMotionSpring(open() ? Math.PI : 0, ...DISCLOSURE_SPRING, reduceMotion);
 
   effect(() => {
-    const target = open() ? 180 : 0;
-    if (Math.abs(rotSpring.target() - target) > 0.5) {
+    const node = chevronNode();
+    if (!node) return;
+    return bindMotion(node, { rotate: rotSpring.value });
+  });
+
+  effect(() => {
+    const target = open() ? Math.PI : 0;
+    if (Math.abs(rotSpring.target() - target) > 0.01) {
       rotSpring.set(target);
     }
   });
-  cleanup(() => rotSpring.stop());
 
   const accent = () => own.accentColor ?? ACCENT_TOKENS.blue;
   const primaryInk = () => (scheme() === "dark" ? DARK_INK_TOKENS.primary : tokens().foreground);
@@ -343,7 +344,7 @@ export function DisclosureCard(props: DisclosureCardProps) {
             </Text>
           </If>
         </View>
-        <View style={{ rotate: `${rotDeg()}deg` as `${number}deg` }}>
+        <View ref={chevronNode}>
           <ChevronDownIcon size={14} color={secondaryInk()} strokeWidth={1.8} />
         </View>
       </View>
