@@ -43,6 +43,12 @@ impl CanvasFont {
             soft_wrap: false,
             overflow: TextOverflow::Visible,
             slant: self.slant,
+            letter_spacing: 0.0,
+            text_transform: crate::scene::TextTransform::None,
+            decoration_style: crate::scene::TextDecorationStyle::Solid,
+            decoration_color: None,
+            decoration_thickness: None,
+            underline_offset: None,
         }
     }
 }

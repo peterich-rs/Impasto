@@ -76,6 +76,7 @@ impl Surface for CountSurface {
 
 struct RecVsync {
     tokens: Mutex<Vec<FrameToken>>,
+    hints: Mutex<Vec<(FrameToken, crate::FrameRateHint)>>,
     cancels: Mutex<u32>,
 }
 
@@ -83,6 +84,7 @@ impl RecVsync {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             tokens: Mutex::new(Vec::new()),
+            hints: Mutex::new(Vec::new()),
             cancels: Mutex::new(0),
         })
     }
@@ -104,7 +106,12 @@ impl Vsync for RecVsync {
     fn bind(&self, _: Arc<dyn Fn(FrameToken, FrameTime) + Send + Sync>) {}
 
     fn request_frame(&self, token: FrameToken) {
+        self.request_frame_with_rate(token, crate::FrameRateHint::Display);
+    }
+
+    fn request_frame_with_rate(&self, token: FrameToken, hint: crate::FrameRateHint) {
         lock(&self.tokens).push(token);
+        lock(&self.hints).push((token, hint));
     }
 
     fn cancel_if_token(&self, _token: FrameToken) {
@@ -122,6 +129,7 @@ struct SessionLog {
     launch_urls: Vec<String>,
     clipboard: Option<String>,
     idle_gc_needed: bool,
+    frame_rate_policy: Option<engine::session::FrameRatePolicy>,
 }
 
 struct MockSession {
@@ -162,6 +170,17 @@ impl engine::session::Session for MockSession {
         self.log.borrow().wants
     }
 
+    fn frame_rate_policy(&self) -> engine::session::FrameRatePolicy {
+        self.log
+            .borrow()
+            .frame_rate_policy
+            .unwrap_or(engine::session::FrameRatePolicy::High)
+    }
+
+    fn explicit_frame_rate_policy(&self) -> Option<engine::session::FrameRatePolicy> {
+        self.log.borrow().frame_rate_policy
+    }
+
     fn io_event(&mut self, event: IoEvent) {
         self.log.borrow_mut().io.push(event);
     }
@@ -196,6 +215,7 @@ impl TestHarness {
             launch_urls: Vec::new(),
             clipboard: None,
             idle_gc_needed: false,
+            frame_rate_policy: None,
         }));
         let shaper = Rc::new(RefCell::new(raster::SkiaShaper::new(library)));
         let aliases = Arc::default();
@@ -224,6 +244,7 @@ impl TestHarness {
                 device_recoveries: 0,
                 gpu: Gpu::Live,
                 last_step: None,
+                performance_hint: None,
             })),
             frames: FramePipeline::default(),
             inbox: Arc::new(Inbox::new()),
@@ -240,6 +261,7 @@ impl TestHarness {
             input: crate::input::Input::new(),
             scheduler: FrameScheduler::new(),
             vsync: Arc::clone(&vsync) as Arc<dyn Vsync>,
+            power_source: crate::PowerSource::default(),
             last_vsync: None,
             frame_number: 0,
             interaction: None,
@@ -255,6 +277,7 @@ impl TestHarness {
             surface: SurfaceCoordinator::new(),
             accessibility: AccessibilityState::new(true),
             diagnostics: DiagnosticsBridge::new(None, None, None, None, false, Vec::new(), None),
+            performance_hint: None,
         };
         Self {
             runtime,
@@ -332,33 +355,177 @@ fn queued_pointer_uses_the_frame_time_before_dispatch() {
 }
 
 #[test]
-fn a_full_frame_pipeline_runs_ui_and_keeps_the_latest_submission() {
+fn a_full_frame_pipeline_defers_while_one_frame_is_in_flight() {
     let mut harness = TestHarness::new();
     harness.open_dummy();
-    harness.runtime.frames.throughput = true;
-    assert!(harness.runtime.frames.has_room(FramePipeline::MAX_DEPTH));
+    assert!(harness.runtime.frames.admit());
     harness.runtime.frames.submit();
-    assert!(harness.runtime.frames.has_room(FramePipeline::MAX_DEPTH));
-    harness.runtime.frames.submit();
+    assert!(harness.runtime.frames.is_busy());
     let token = harness
         .vsync
         .last_token()
         .expect("surface requests a frame");
     assert!(!harness.command(Command::Frame { token, time: now() }));
-    assert_eq!(harness.frame_count(), 1);
-    assert_eq!(harness.runtime.frames.in_flight, FramePipeline::MAX_DEPTH);
-    assert_eq!(
-        harness
-            .runtime
-            .frames
-            .pending
-            .as_ref()
-            .map(|frame| frame.number),
-        Some(harness.runtime.frame_number)
-    );
+    assert_eq!(harness.frame_count(), 0);
+    assert!(harness.runtime.frames.waiting);
     assert!(harness.runtime.frames.complete());
-    assert!(harness.runtime.frames.has_room(FramePipeline::MAX_DEPTH));
-    assert!(!harness.runtime.frames.complete());
+    assert!(!harness.runtime.frames.is_busy());
+    assert!(harness.runtime.frames.admit());
+}
+
+#[test]
+fn ui_frame_rate_follows_policy_without_unrequested_slow_track_throttling() {
+    use engine::{
+        motion::{AnimProp, Easing, Tween},
+        session::FrameRatePolicy,
+        text::MonoShaper,
+        tree::Tree,
+    };
+
+    let mut tree = Tree::new(MonoShaper::default());
+    let root = tree.column(0.0).unwrap();
+    let node = tree.opacity(200).unwrap();
+    let child = tree.decorated([200, 0, 0, 255], 0.0).unwrap();
+    tree.set_size(child, 40.0, 40.0).unwrap();
+    tree.add_child(node, child).unwrap();
+    tree.add_child(root, node).unwrap();
+    tree.layout().unwrap();
+    tree.animate(
+        node,
+        AnimProp::Opacity,
+        Box::new(Tween {
+            from: 200.0,
+            to: 200.5,
+            duration_ms: 1000.0,
+            easing: Easing::Linear,
+        }),
+    );
+    tree.record_layers().unwrap();
+    let scene = Arc::new(tree.layer_tree());
+    assert_eq!(scene.tracks.len(), 1);
+
+    let mut harness = TestHarness::new();
+    harness.runtime.latest = Some(scene);
+    harness.runtime.last_vsync = Some(now());
+
+    // Default High policy stays Interactive even when idle without pointer activity.
+    assert_eq!(
+        super::ui_frame_rate(&mut harness.runtime),
+        crate::FrameRateHint::Interactive
+    );
+    harness.runtime.interaction = Some(1);
+    assert_eq!(
+        super::ui_frame_rate(&mut harness.runtime),
+        crate::FrameRateHint::Interactive
+    );
+    harness.runtime.interaction = None;
+    for _ in 0..4 {
+        assert_eq!(
+            super::ui_frame_rate(&mut harness.runtime),
+            crate::FrameRateHint::Interactive
+        );
+    }
+
+    // Adaptive policy steps down to Hz30 for slow tracks once idle.
+    harness.session.borrow_mut().frame_rate_policy = Some(FrameRatePolicy::Adaptive);
+    assert_eq!(
+        super::ui_frame_rate(&mut harness.runtime),
+        crate::FrameRateHint::Hz30
+    );
+    harness.runtime.interaction = Some(1);
+    assert_eq!(
+        super::ui_frame_rate(&mut harness.runtime),
+        crate::FrameRateHint::Interactive
+    );
+    harness.runtime.interaction = None;
+    assert_eq!(
+        super::ui_frame_rate(&mut harness.runtime),
+        crate::FrameRateHint::Interactive
+    );
+    assert_eq!(
+        super::ui_frame_rate(&mut harness.runtime),
+        crate::FrameRateHint::Interactive
+    );
+    assert_eq!(
+        super::ui_frame_rate(&mut harness.runtime),
+        crate::FrameRateHint::Hz30
+    );
+
+    // Explicit policies apply immediately even when pointer interaction is active.
+    harness.runtime.interaction = Some(1);
+    harness.session.borrow_mut().frame_rate_policy = Some(FrameRatePolicy::Hz60);
+    assert_eq!(
+        super::ui_frame_rate(&mut harness.runtime),
+        crate::FrameRateHint::Hz60
+    );
+    harness.session.borrow_mut().frame_rate_policy = Some(FrameRatePolicy::Hz30);
+    assert_eq!(
+        super::ui_frame_rate(&mut harness.runtime),
+        crate::FrameRateHint::Hz30
+    );
+    harness.session.borrow_mut().frame_rate_policy = Some(FrameRatePolicy::Hz24);
+    assert_eq!(
+        super::ui_frame_rate(&mut harness.runtime),
+        crate::FrameRateHint::Low
+    );
+}
+
+#[test]
+fn default_frame_rate_policy_follows_power_source_unless_explicitly_overridden() {
+    use engine::session::FrameRatePolicy;
+
+    let mut harness = TestHarness::new();
+    // External power defaults to High (Interactive).
+    assert_eq!(
+        super::effective_frame_rate_policy(&harness.runtime),
+        FrameRatePolicy::High
+    );
+    assert_eq!(
+        super::ui_frame_rate(&mut harness.runtime),
+        crate::FrameRateHint::Interactive
+    );
+
+    // Unplugging switches the default policy to Display without interrupting compositor state.
+    assert!(!harness.command(Command::PowerSource(crate::PowerSource::Battery)));
+    assert_eq!(
+        super::effective_frame_rate_policy(&harness.runtime),
+        FrameRatePolicy::Display
+    );
+    assert_eq!(
+        super::ui_frame_rate(&mut harness.runtime),
+        crate::FrameRateHint::Display
+    );
+    assert_eq!(
+        harness.runtime.compositor.mode.policy(),
+        FrameRatePolicy::Display
+    );
+
+    // Explicit script override wins even on battery.
+    harness.session.borrow_mut().frame_rate_policy = Some(FrameRatePolicy::High);
+    assert_eq!(
+        super::effective_frame_rate_policy(&harness.runtime),
+        FrameRatePolicy::High
+    );
+    assert_eq!(
+        super::ui_frame_rate(&mut harness.runtime),
+        crate::FrameRateHint::Interactive
+    );
+
+    // Clearing the explicit override returns to battery Display, and re-plugging returns to High.
+    harness.session.borrow_mut().frame_rate_policy = None;
+    assert_eq!(
+        super::ui_frame_rate(&mut harness.runtime),
+        crate::FrameRateHint::Display
+    );
+    assert!(!harness.command(Command::PowerSource(crate::PowerSource::External)));
+    assert_eq!(
+        super::ui_frame_rate(&mut harness.runtime),
+        crate::FrameRateHint::Interactive
+    );
+    assert_eq!(
+        harness.runtime.compositor.mode.policy(),
+        FrameRatePolicy::High
+    );
 }
 
 #[test]
@@ -1338,6 +1505,73 @@ fn external_aliases_keep_shared_producer_updates_live_until_unregister() {
         frame: None,
     });
     assert!(!harness.runtime.surface.raster_dirty);
+}
+
+#[test]
+fn performance_hint_receives_presented_frames_interactions_and_lifecycle() {
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct SpyHint {
+        frames: Mutex<Vec<(Duration, Duration)>>,
+        interactions: AtomicUsize,
+        active_transitions: Mutex<Vec<bool>>,
+    }
+
+    impl crate::FramePerformanceHint for SpyHint {
+        fn report_frame(&self, target: Duration, actual_cpu: Duration) {
+            self.frames.lock().unwrap().push((target, actual_cpu));
+        }
+
+        fn notify_interaction(&self) {
+            self.interactions.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn set_active(&self, active: bool) {
+            self.active_transitions.lock().unwrap().push(active);
+        }
+    }
+
+    let spy = Arc::new(SpyHint::default());
+    let mut harness = TestHarness::new();
+    let hint: Arc<dyn crate::FramePerformanceHint> =
+        Arc::clone(&spy) as Arc<dyn crate::FramePerformanceHint>;
+    harness.runtime.performance_hint = Some(Arc::clone(&hint));
+    harness.runtime.graphics.local().performance_hint = Some(hint);
+    harness.runtime.latest = Some(Arc::new(engine::scene::LayerTree::empty()));
+
+    harness.open_dummy();
+    let token = harness.vsync.last_token().expect("vsync token");
+    harness.command(Command::Frame {
+        token,
+        time: FrameTime {
+            vsync_ms: 100.0,
+            target_ms: 116.666,
+            interval_ms: 16.666,
+            mono_ms: 100.0,
+        },
+    });
+    assert_eq!(spy.frames.lock().unwrap().len(), 1);
+    assert!(spy.frames.lock().unwrap()[0].0 >= Duration::from_millis(16));
+
+    harness.command(Command::Pointer(engine::input::PointerEvent::new(
+        engine::input::Phase::Down,
+        10.0,
+        20.0,
+        120.0,
+    )));
+    harness.command(Command::Pointer(engine::input::PointerEvent::new(
+        engine::input::Phase::Move,
+        12.0,
+        20.0,
+        124.0,
+    )));
+    assert_eq!(spy.interactions.load(Ordering::Relaxed), 1);
+
+    harness.command(Command::Lifecycle(engine::session::Lifecycle::Hidden));
+    harness.command(Command::Lifecycle(engine::session::Lifecycle::Resumed));
+    assert_eq!(*spy.active_transitions.lock().unwrap(), vec![false, true]);
 }
 
 mod external_images;

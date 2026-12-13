@@ -103,6 +103,8 @@ pub struct SessionInfo {
     pub dpr: f32,
     pub refresh_rate: Option<f32>,
     pub topology: Option<String>,
+    #[serde(default)]
+    pub telemetry_profile: Option<String>,
 }
 
 /// Private local registration written by a live agent.

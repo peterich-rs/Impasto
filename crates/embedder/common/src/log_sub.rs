@@ -26,6 +26,8 @@ use crate::diagnostics::{DiagnosticsHub, LogEntry, LogSource};
 
 #[cfg(not(target_os = "ios"))]
 const XLOG_QUEUE: usize = 256;
+#[cfg(not(target_os = "android"))]
+const CONSOLE_QUEUE: usize = 1024;
 
 /// One filtered event. Sinks must not filter again.
 pub struct LogRecord {
@@ -282,11 +284,57 @@ impl LogSink for ConsoleSink {
 
 #[cfg(not(target_os = "android"))]
 fn desktop_log(level: Level, line: &str) {
-    if level <= Level::WARN {
+    let is_stderr = level <= Level::WARN;
+    if let Some(tx) = console_sender() {
+        let _ = tx.try_send((is_stderr, line.to_owned()));
+        return;
+    }
+    if is_stderr {
         let _ = writeln!(io::stderr(), "{line}");
     } else {
         let _ = writeln!(io::stdout(), "{line}");
     }
+}
+
+#[cfg(not(target_os = "android"))]
+fn console_sender() -> Option<&'static SyncSender<(bool, String)>> {
+    static SENDER: OnceLock<Option<SyncSender<(bool, String)>>> = OnceLock::new();
+    SENDER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<(bool, String)>(CONSOLE_QUEUE);
+            let spawned = thread::Builder::new()
+                .name("impasto-console".into())
+                .spawn(move || {
+                    impasto::thread::apply_thread_role(impasto::thread::ThreadRole::Background);
+                    let mut out = io::BufWriter::new(io::stdout());
+                    let mut err = io::BufWriter::new(io::stderr());
+                    while let Ok(first) = rx.recv() {
+                        let mut wrote_out = false;
+                        let mut wrote_err = false;
+                        let mut write_one = |(is_stderr, line): (bool, String)| {
+                            if is_stderr {
+                                let _ = writeln!(err, "{line}");
+                                wrote_err = true;
+                            } else {
+                                let _ = writeln!(out, "{line}");
+                                wrote_out = true;
+                            }
+                        };
+                        write_one(first);
+                        while let Ok(next) = rx.try_recv() {
+                            write_one(next);
+                        }
+                        if wrote_out {
+                            let _ = out.flush();
+                        }
+                        if wrote_err {
+                            let _ = err.flush();
+                        }
+                    }
+                });
+            spawned.ok().map(|_| tx)
+        })
+        .as_ref()
 }
 
 #[cfg(target_os = "android")]
@@ -369,6 +417,7 @@ impl XlogSink {
         let spawned = thread::Builder::new()
             .name("impasto-xlog".into())
             .spawn(move || {
+                impasto::thread::apply_thread_role(impasto::thread::ThreadRole::Background);
                 while let Ok(line) = rx.recv() {
                     let missed = dropped_worker.swap(0, Ordering::Relaxed);
                     if missed > 0 {

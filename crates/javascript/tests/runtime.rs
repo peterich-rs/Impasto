@@ -702,10 +702,12 @@ fn bounded_heap_clamps_automatic_gc_threshold_across_cycles()
             ..RuntimeLimits::default()
         })
         .build()?;
-    // 1300 buffers of 4 KiB stay near 6 MiB of live malloc without a JIT
-    // attached, so an unclamped 1.5x automatic GC threshold would exceed the 8 MiB limit.
+    // 1300 buffers of 4032 B (staying <= 4 KiB after QuickJS's block header so
+    // platform allocators such as macOS xzone_malloc do not jump to a 5 KiB size
+    // class) stay near 5.9 MiB of live malloc without a JIT attached, so an
+    // unclamped 1.5x automatic GC threshold would exceed the 8 MiB limit.
     runtime.eval_script(
-        "globalThis.held = Array.from({ length: 1300 }, () => new Uint8Array(4096));",
+        "globalThis.held = Array.from({ length: 1300 }, () => new Uint8Array(4032));",
         "hold.js",
     )?;
     let retained = runtime.memory_detail().expect("open runtime").malloc_size;

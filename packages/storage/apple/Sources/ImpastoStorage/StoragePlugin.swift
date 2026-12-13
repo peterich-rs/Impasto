@@ -74,7 +74,7 @@ private enum KeychainFailure: Error {
 @MainActor
 public final class ImpastoStoragePlugin: ImpastoPlugin {
     public let identifier = "@impasto/storage"
-    private let queue = DispatchQueue(label: "dev.impasto.storage.keychain")
+    private let queue = DispatchQueue(label: "dev.impasto.storage.keychain", qos: .utility)
     private let defaultService = Bundle.main.bundleIdentifier ?? "dev.impasto.storage"
 
     public static func register(with host: ImpastoHost) {

@@ -42,6 +42,9 @@ thread_local! {
 
 pub(super) struct Execution {
     pub deadline: Cell<i64>,
+    /// Monotonic wall-clock lower bound (`monotonic_ms`) before which `thread_cpu_ms()`
+    /// cannot have exceeded `deadline`, because a thread's CPU time never outpaces wall time.
+    pub wall_earliest: Cell<i64>,
     pub interrupted: Cell<bool>,
     pub deadline_checks: Cell<u16>,
     exhausted: Arc<AtomicBool>,
@@ -51,6 +54,7 @@ impl Execution {
     pub fn new(exhausted: Arc<AtomicBool>) -> Self {
         Self {
             deadline: Cell::new(i64::MAX),
+            wall_earliest: Cell::new(i64::MAX),
             interrupted: Cell::new(false),
             deadline_checks: Cell::new(0),
             exhausted,
@@ -67,8 +71,7 @@ impl Execution {
         if self.exhausted() || self.interrupted.get() {
             return true;
         }
-        let deadline = self.deadline.get();
-        if deadline == i64::MAX {
+        if self.deadline.get() == i64::MAX {
             return false;
         }
         let ticks = self.deadline_checks.get().wrapping_add(1);
@@ -76,7 +79,7 @@ impl Execution {
         if (ticks & 127) != 0 {
             return false;
         }
-        if crate::runtime::thread_cpu_ms() > deadline {
+        if self.past_deadline() {
             self.interrupted.set(true);
             return true;
         }
@@ -91,7 +94,23 @@ impl Execution {
     #[inline]
     pub fn past_deadline(&self) -> bool {
         let deadline = self.deadline.get();
-        deadline != i64::MAX && crate::runtime::thread_cpu_ms() > deadline
+        if deadline == i64::MAX {
+            return false;
+        }
+        let wall_now = crate::runtime::monotonic_ms();
+        if wall_now < self.wall_earliest.get() {
+            return false;
+        }
+        let cpu_now = crate::runtime::thread_cpu_ms();
+        if cpu_now > deadline {
+            return true;
+        }
+        // The thread spent wall time sleeping or descheduled; advance the lower bound
+        // by remaining CPU budget minus a 1ms integer-truncation safety margin.
+        let remaining = deadline.saturating_sub(cpu_now);
+        self.wall_earliest
+            .set(wall_now.saturating_add(remaining.saturating_sub(1)));
+        false
     }
 }
 

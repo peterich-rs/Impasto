@@ -16,6 +16,7 @@ mod hit;
 mod layout;
 mod layout_arena;
 pub mod list;
+mod motion_graph;
 mod node;
 #[doc(hidden)]
 pub mod ops;
@@ -66,6 +67,7 @@ pub use dev_error::{DevErrorCategory, DevErrorOverlay};
 pub(crate) use hit::Affine;
 pub use layout::{LayoutCause, LayoutTrace, RootLayoutTrigger, TextProbeTrace};
 pub use layout_arena::{LayoutSpec, MAX_MASONRY_COLUMNS};
+pub use motion_graph::{MotionBindingId, TimelineEndEvent};
 pub use node::{
     Alignment, AxisSize, BoxEdge, Discarded, DragClaim, Edges, FocusDirection, Gesture, GridLine,
     Inset, Justify, PanelAlign, RowCrossAlign, ScrollChainMode, ScrollEdge, SubtreeSpace,

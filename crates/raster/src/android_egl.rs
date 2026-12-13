@@ -212,7 +212,7 @@ impl Drop for EglCore {
 /// Shared Skia Ganesh GL/EGL context for Android fallback.
 pub(crate) struct EglContext {
     // Drop `direct_context` before `core` so Skia GL state tears down while context is alive.
-    direct_context: DirectContext,
+    pub(crate) direct_context: DirectContext,
     core: Arc<EglCore>,
     lost: bool,
 }
@@ -473,6 +473,7 @@ impl Rasterizer {
         let height = i32::try_from(pixels.height).map_err(|_| Status::BadScene)?;
 
         self.render_gpu_views_for_frame(pixels);
+        self.prepare_offscreen_canvases();
 
         let generation = {
             let device = self.device.as_ref().ok_or(Status::NotReady)?;
@@ -524,14 +525,22 @@ impl Rasterizer {
             let encode_start = Instant::now();
             skia_surface.canvas().clear(Color::TRANSPARENT);
             let out = if let Some(frame) = self.frame.as_ref() {
+                let mut pic_cache = device.picture_cache.borrow_mut();
+                pic_cache.begin_frame();
                 playback::render_tree_slice(
                     skia_surface.canvas(),
                     &frame.tree,
+                    Some(&frame.picture_index),
                     &self.fonts,
                     &device.textures.entries,
                     &mut self.effects,
+                    &mut self.path_cache,
+                    &mut device.shadow_cache.borrow_mut(),
+                    Some(&mut pic_cache),
                     &frame.compositor_overrides,
                     &frame.shader_uniform_overrides,
+                    None,
+                    None,
                     None,
                     frame.scale,
                     pixels,

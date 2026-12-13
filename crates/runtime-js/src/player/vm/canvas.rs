@@ -18,13 +18,15 @@ use engine::tree::ops::Op;
 mod controller;
 mod draw_context;
 mod gradient;
+mod offscreen;
 mod path;
+mod pattern;
 
 use engine::canvas::{
     CanvasError, CanvasErrorCode, CanvasSize, Deadline, FillRule, Gradient, LineCap, LineJoin,
-    PaintEnv, Path2D, Recorder, TextAlign, TextBaseline, TextDirection,
+    PaintEnv, Path2D, Pattern, Recorder, TextAlign, TextBaseline, TextDirection,
 };
-use engine::scene::{CanvasComposite, CanvasOp};
+use engine::scene::{CanvasComposite, CanvasOp, PatternRepeat};
 use engine::tree::NodeId;
 
 use super::super::frame::elapsed_ms;
@@ -32,10 +34,12 @@ use controller::Controller;
 use draw_context::DrawContext;
 use gradient::{cloned_gradient, spawn_gradient};
 use path::{cloned_path, is_path};
+use pattern::{cloned_pattern, spawn_pattern};
 
 const PATH_NEW: usize = 256;
 const PATH_STEP: usize = 64;
 const GRADIENT_NEW: usize = 128;
+const PATTERN_NEW: usize = 128;
 const STOP_STEP: usize = 32;
 const MAX_PENDING: usize = 32;
 
@@ -84,14 +88,14 @@ struct Binding {
 }
 
 #[derive(Clone)]
-struct Labels {
-    fill: PaintLabel,
-    stroke: PaintLabel,
-    font: PaintLabel,
+pub(super) struct Labels {
+    pub(super) fill: PaintLabel,
+    pub(super) stroke: PaintLabel,
+    pub(super) font: PaintLabel,
 }
 
 impl Labels {
-    fn fresh() -> Self {
+    pub(super) fn fresh() -> Self {
         Self {
             fill: PaintLabel::Default("#000000"),
             stroke: PaintLabel::Default("#000000"),
@@ -100,15 +104,15 @@ impl Labels {
     }
 }
 
-struct ActiveDraw {
-    index: u32,
-    generation: u32,
-    epoch: u64,
-    node: u64,
-    deadline: Deadline,
-    recorder: Recorder,
-    labels: Labels,
-    stack: Vec<Labels>,
+pub(super) struct ActiveDraw {
+    pub(super) index: u32,
+    pub(super) generation: u32,
+    pub(super) epoch: u64,
+    pub(super) node: u64,
+    pub(super) deadline: Deadline,
+    pub(super) recorder: Recorder,
+    pub(super) labels: Labels,
+    pub(super) stack: Vec<Labels>,
 }
 
 struct PendingError {
@@ -163,7 +167,7 @@ impl CanvasSession {
 }
 
 #[derive(Clone)]
-enum PaintLabel {
+pub(super) enum PaintLabel {
     Default(&'static str),
     Authored(GcRoot),
 }
@@ -953,6 +957,23 @@ pub(in crate::player) fn begin_shutdown(inner: &Inner) {
     }
 }
 
+pub(in crate::player::vm) fn invalidate_node(host: &Host, node: u64) -> bool {
+    let mut found = false;
+    {
+        let mut session = host.inner().canvas.borrow_mut();
+        for binding in &mut session.bindings {
+            if binding.alive && binding.node == node {
+                binding.pending = true;
+                found = true;
+            }
+        }
+    }
+    if found && !host.paused.get() && !host.inner().paused.get() {
+        host.wants_frame.set(true);
+    }
+    found
+}
+
 /// Drop saved callbacks and clear pictures that no owner cleanup released.
 pub(in crate::player) fn finish_shutdown(host: &Host) {
     let inner = host.inner();
@@ -1142,9 +1163,16 @@ pub(super) fn check_side_effect(host: &Host, ctx: &Ctx<'_>) -> js::Result<()> {
 pub(super) fn install_exports<'js>(ctx: &Ctx<'js>, core: &Object<'js>) -> js::Result<()> {
     draw_context::install(ctx)?;
     gradient::install(ctx)?;
+    pattern::install(ctx)?;
+    offscreen::install(ctx)?;
     controller::install(ctx)?;
     let constructor = path::install(ctx)?;
     core.set("Path2D", constructor)?;
+    let offscreen_fn = Function::new(ctx.clone(), |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+        offscreen::create_offscreen_canvas(&ctx, &args.0)
+    })?;
+    offscreen_fn.set_name("createOffscreenCanvas")?;
+    core.set("createOffscreenCanvas", offscreen_fn)?;
     let function = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
         let host = host_from_ctx(&ctx)?;
         host.with_current(&ctx, || bind_canvas(&host, &ctx, &args.0))

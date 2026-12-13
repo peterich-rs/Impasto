@@ -63,6 +63,43 @@ impl Tree {
         Ok(id)
     }
 
+    /// Installs or updates a declarative offscreen 2D canvas on this tree's layer snapshot.
+    pub fn set_offscreen_canvas(&mut self, spec: crate::scene::OffscreenCanvasSpec) {
+        let mut specs = self.scene.layers.offscreen_canvases.to_vec();
+        if let Some(slot) = specs.iter_mut().find(|existing| existing.id == spec.id) {
+            *slot = spec;
+        } else {
+            specs.push(spec);
+        }
+        self.scene.layers.offscreen_canvases = Arc::from(specs);
+        self.scene.bump_layer_epoch();
+        self.mark_paint();
+    }
+
+    /// Removes a declarative offscreen 2D canvas from this tree's layer snapshot.
+    pub fn remove_offscreen_canvas(&mut self, id: &str) {
+        if !self
+            .scene
+            .layers
+            .offscreen_canvases
+            .iter()
+            .any(|spec| spec.id.as_ref() == id)
+        {
+            return;
+        }
+        let specs: Vec<_> = self
+            .scene
+            .layers
+            .offscreen_canvases
+            .iter()
+            .filter(|spec| spec.id.as_ref() != id)
+            .cloned()
+            .collect();
+        self.scene.layers.offscreen_canvases = Arc::from(specs);
+        self.scene.bump_layer_epoch();
+        self.mark_paint();
+    }
+
     /// Assigns an effect to the content box of a node without invalidating layout.
     ///
     /// # Errors
@@ -86,9 +123,10 @@ impl Tree {
         self.node_mut(id)?
             .paint_flags_mut()
             .set(PaintFlags::PICTURE_FROM_SHADER, effect.is_some());
-        self.motion.motions.retain(|motion| {
-            !(motion.node == id && matches!(motion.prop, AnimProp::ShaderUniform(_)))
-        });
+        self.motion
+            .remove_motions_where(crate::motion::MotionEndReason::TargetRemoved, |motion| {
+                motion.node == id && matches!(motion.prop, AnimProp::ShaderUniform(_))
+            });
         let previous = match effect {
             Some(next) => self.scene.shader_effects.insert(id, next),
             None => self.scene.shader_effects.remove(&id),
@@ -372,6 +410,7 @@ mod tests {
         tree.commit_compositor_state(&CompositorSnapshot {
             target_ms: 150.0,
             samples: vec![mid],
+            program_samples: Vec::new(),
         });
         assert_eq!(
             tree.scene.shader_effects[&node].uniforms.as_ref(),

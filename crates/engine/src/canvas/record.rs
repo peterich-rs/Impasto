@@ -9,7 +9,7 @@ use crate::scene::CanvasComposite;
 pub use crate::scene::{LineCap, LineJoin};
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, RoundedRect, RoundedRectRadii, Shape};
 
-use super::paint::{Gradient, PaintSource, alpha_byte, parse_color};
+use super::paint::{Gradient, PaintSource, Pattern, alpha_byte, parse_color};
 use super::path::{
     self, FillRule, Path2D, contains_fill, contains_stroke, corner_radii, curve_segments,
     extend_curve, extend_line, extend_quad, fit_radii, normalize_rect, transform_path,
@@ -99,6 +99,8 @@ pub struct AuthorState {
     pub stroke_color: Option<[u8; 4]>,
     pub fill_gradient: bool,
     pub stroke_gradient: bool,
+    pub fill_pattern: bool,
+    pub stroke_pattern: bool,
     pub line_width: f64,
     pub cap: LineCap,
     pub join: LineJoin,
@@ -117,6 +119,7 @@ pub struct AuthorState {
 enum LivePaint {
     Color([u8; 4]),
     Gradient(Gradient),
+    Pattern(Pattern),
 }
 
 impl LivePaint {
@@ -124,6 +127,7 @@ impl LivePaint {
         match self {
             Self::Color(color) => PaintSource::Color(*color),
             Self::Gradient(gradient) => PaintSource::Gradient(gradient.snapshot()),
+            Self::Pattern(pattern) => PaintSource::Pattern(pattern.snapshot()),
         }
     }
 }
@@ -131,7 +135,15 @@ impl LivePaint {
 fn color_of(source: &LivePaint) -> Option<[u8; 4]> {
     match source {
         LivePaint::Color(color) => Some(*color),
-        LivePaint::Gradient(_) => None,
+        LivePaint::Gradient(_) | LivePaint::Pattern(_) => None,
+    }
+}
+
+fn path_cache_key(key: u64, rule: FillRule) -> u64 {
+    if key == 0 {
+        0
+    } else {
+        (key << 1) | u64::from(matches!(rule, FillRule::EvenOdd))
     }
 }
 
@@ -216,11 +228,13 @@ pub(crate) enum RecOp {
     Clip {
         path: BezPath,
         fill: FillRule,
+        cache_key: u64,
     },
     Fill {
         path: BezPath,
         asset_space: bool,
         fill: FillRule,
+        cache_key: u64,
         paint: PaintSource,
         alpha: f64,
         composite: CanvasComposite,
@@ -263,6 +277,7 @@ pub(crate) enum RecOp {
         direction_rtl: bool,
         font: CanvasFont,
         paint: PaintSource,
+        stroke: Option<StrokeSnap>,
         alpha: f64,
         composite: CanvasComposite,
         ctm: Affine,
@@ -700,6 +715,14 @@ impl Recorder {
         self.state.stroke = LivePaint::Gradient(gradient.clone());
     }
 
+    pub fn set_fill_pattern(&mut self, pattern: &Pattern) {
+        self.state.fill = LivePaint::Pattern(pattern.clone());
+    }
+
+    pub fn set_stroke_pattern(&mut self, pattern: &Pattern) {
+        self.state.stroke = LivePaint::Pattern(pattern.clone());
+    }
+
     pub fn fill_color(&self) -> Option<[u8; 4]> {
         color_of(&self.state.fill)
     }
@@ -715,6 +738,8 @@ impl Recorder {
             stroke_color: color_of(&self.state.stroke),
             fill_gradient: matches!(self.state.fill, LivePaint::Gradient(_)),
             stroke_gradient: matches!(self.state.stroke, LivePaint::Gradient(_)),
+            fill_pattern: matches!(self.state.fill, LivePaint::Pattern(_)),
+            stroke_pattern: matches!(self.state.stroke, LivePaint::Pattern(_)),
             line_width: self.state.line_width,
             cap: self.state.cap,
             join: self.state.join,
@@ -849,6 +874,7 @@ impl Recorder {
             path,
             asset_space: false,
             fill: rule,
+            cache_key: 0,
             paint: self.state.fill.bake(),
             alpha: self.state.alpha,
             composite: self.state.composite,
@@ -864,6 +890,11 @@ impl Recorder {
         let asset_space = path.svg_asset()
             && self.state.composite == CanvasComposite::SourceOver
             && matches!(self.state.fill, LivePaint::Color(_));
+        let cache_key = if asset_space || self.state.ctm == Affine::IDENTITY {
+            path_cache_key(path.cache_key(), rule)
+        } else {
+            0
+        };
         let path = if asset_space {
             path.path().clone()
         } else {
@@ -873,6 +904,7 @@ impl Recorder {
             path,
             asset_space,
             fill: rule,
+            cache_key,
             paint: self.state.fill.bake(),
             alpha: self.state.alpha,
             composite: self.state.composite,
@@ -907,15 +939,22 @@ impl Recorder {
         self.push_only(RecOp::Clip {
             path: self.path.clone(),
             fill: rule,
+            cache_key: 0,
         })
     }
 
     pub fn clip_path(&mut self, path: &Path2D, rule: FillRule) -> Result<(), CanvasError> {
         let bytes = path.segments().saturating_mul(32).max(32);
         self.charge(bytes)?;
+        let cache_key = if self.state.ctm == Affine::IDENTITY {
+            path_cache_key(path.cache_key(), rule)
+        } else {
+            0
+        };
         self.push_only(RecOp::Clip {
             path: transform_path(&self.state.ctm, path.path()),
             fill: rule,
+            cache_key,
         })
     }
 
@@ -1018,12 +1057,42 @@ impl Recorder {
         y: f64,
         max_width: Option<f64>,
     ) -> Result<(), CanvasError> {
+        self.record_text(text, x, y, max_width, None)
+    }
+
+    pub fn stroke_text(
+        &mut self,
+        text: &str,
+        x: f64,
+        y: f64,
+        max_width: Option<f64>,
+    ) -> Result<(), CanvasError> {
+        if !finite(self.state.line_width) || self.state.line_width <= 0.0 {
+            return Ok(());
+        }
+        let stroke = self.state.stroke_snap();
+        self.record_text(text, x, y, max_width, Some(stroke))
+    }
+
+    fn record_text(
+        &mut self,
+        text: &str,
+        x: f64,
+        y: f64,
+        max_width: Option<f64>,
+        stroke: Option<StrokeSnap>,
+    ) -> Result<(), CanvasError> {
         if text.is_empty() || !finite(x) || !finite(y) {
             return Ok(());
         }
         if max_width.is_some_and(|width| !finite(width)) {
             return Ok(());
         }
+        let paint = if stroke.is_some() {
+            self.state.stroke.bake()
+        } else {
+            self.state.fill.bake()
+        };
         self.charge(text.len())?;
         self.push_only(RecOp::Text {
             text: text.to_string(),
@@ -1034,7 +1103,8 @@ impl Recorder {
             baseline: self.state.baseline,
             direction_rtl: self.state.rtl(),
             font: self.state.font.clone(),
-            paint: self.state.fill.bake(),
+            paint,
+            stroke,
             alpha: self.state.alpha,
             composite: self.state.composite,
             ctm: self.state.ctm,
@@ -1158,6 +1228,7 @@ impl Recorder {
             path: transform_path(&self.state.ctm, &rect.to_path(0.1)),
             asset_space: false,
             fill: FillRule::NonZero,
+            cache_key: 0,
             paint: paint.clone(),
             alpha: self.state.alpha,
             composite: self.state.composite,

@@ -46,6 +46,7 @@ pub(super) struct RasterHost {
     pub(super) resource_retry_delay_ms: Option<i64>,
     pub(super) clock: Arc<dyn TaskRunner>,
     pub(super) busy: Arc<crate::watchdog::Busy>,
+    pub(super) performance_hint: Option<Arc<dyn crate::FramePerformanceHint>>,
 }
 
 impl RasterHost {
@@ -133,7 +134,6 @@ pub(super) struct FrameSubmission {
     pub(super) time: FrameTime,
     pub(super) frame_started: Instant,
     pub(super) ui_work: Duration,
-    pub(super) interacting: bool,
     pub(super) schedule: Option<ScheduleTiming>,
     pub(super) telemetry: Option<Arc<TelemetryHub>>,
     pub(super) runtime_sample: Option<engine::session::RuntimeSample>,
@@ -188,7 +188,6 @@ pub(super) struct RasterCompletion {
     pub(super) output: RasterOutput,
     pub(super) surface: Option<SurfaceId>,
     pub(super) retry_at: Option<i64>,
-    pub(super) raster_work: Duration,
     pub(super) image_results: Vec<(
         engine::session::ImageObservation,
         engine::session::ImageLoadStatus,
@@ -201,7 +200,6 @@ pub(super) fn raster_frame(
     _separate: bool,
     before_present: impl FnOnce(),
 ) -> Result<RasterCompletion, BootError> {
-    let raster_started = Instant::now();
     let capture_frame = submission.capture_frame.take();
     let span = tracing::info_span!(
         target: "impasto::render",
@@ -222,9 +220,18 @@ pub(super) fn raster_frame(
         drain_gpu(graphics, hub);
     }
     graphics.busy.enter("frame");
+    let raster_started = Instant::now();
     let output = render_layers(graphics, &mut submission, before_present);
+    let raster_work = raster_started.elapsed();
     graphics.busy.leave();
     let mut output = output?;
+    if output.shown
+        && let Some(hint) = graphics.performance_hint.as_ref()
+        && let Ok(target) = Duration::try_from_secs_f64(submission.time.interval_ms / 1_000.0)
+        && !target.is_zero()
+    {
+        hint.report_frame(target, submission.ui_work.saturating_add(raster_work));
+    }
     if submission.telemetry.is_some() {
         output.gpu_pending = graphics.raster.borrow().gpu_timings_pending();
     }
@@ -240,7 +247,6 @@ pub(super) fn raster_frame(
         output,
         surface: graphics.surfaces.id(),
         retry_at: graphics.frame_retry_at,
-        raster_work: raster_started.elapsed(),
         image_results,
     })
 }
@@ -462,7 +468,9 @@ pub(super) fn images_ready(
     for (source, required) in requirements {
         let source = source.as_ref();
         let required = *required;
-        if source.starts_with(engine::scene::image::EXTERNAL_TEXTURE_PREFIX) {
+        if source.starts_with(engine::scene::image::EXTERNAL_TEXTURE_PREFIX)
+            || source.starts_with(engine::scene::image::OFFSCREEN_TEXTURE_PREFIX)
+        {
             continue;
         }
         if let Some(target) = lock(&graphics.aliases).target(source) {

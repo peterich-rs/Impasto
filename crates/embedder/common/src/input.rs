@@ -1,5 +1,8 @@
 use crate::command::Command;
 use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+const POINTER_ACTIVITY_HOLD: Duration = Duration::from_millis(150);
 
 use engine::input::{Button, Buttons, Phase, PointerEvent, PointerHistory, PointerId};
 use engine::session::{InputEvent, Metrics};
@@ -24,6 +27,7 @@ pub struct Input {
     paused: bool,
     pending_metrics: Option<Metrics>,
     sent_metrics: Option<Metrics>,
+    last_pointer_activity: Option<Instant>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -52,6 +56,7 @@ impl Input {
             paused: false,
             pending_metrics: None,
             sent_metrics: None,
+            last_pointer_activity: None,
         }
     }
 
@@ -151,6 +156,9 @@ impl Input {
         } else {
             self.events.push_back(FrameInput::Pointer(event));
         }
+        if !self.paused {
+            self.last_pointer_activity = Some(Instant::now());
+        }
         !self.paused
     }
 
@@ -158,6 +166,9 @@ impl Input {
     /// Paused input stays queued until resume, matching [`Input::push_pointer`].
     pub fn push_input(&mut self, event: InputEvent) -> bool {
         self.events.push_back(FrameInput::Session(event));
+        if !self.paused {
+            self.last_pointer_activity = Some(Instant::now());
+        }
         !self.paused
     }
 
@@ -165,6 +176,9 @@ impl Input {
     pub fn dismiss_ime(&mut self) -> bool {
         if !matches!(self.events.back(), Some(FrameInput::DismissIme)) {
             self.events.push_back(FrameInput::DismissIme);
+        }
+        if !self.paused {
+            self.last_pointer_activity = Some(Instant::now());
         }
         !self.paused
     }
@@ -174,6 +188,7 @@ impl Input {
     /// queued until [`Input::resume`].
     pub fn pause(&mut self) -> bool {
         self.paused = true;
+        self.last_pointer_activity = None;
         if self.frozen.is_some() || self.active.is_empty() {
             return false;
         }
@@ -212,6 +227,17 @@ impl Input {
             )
     }
 
+    pub(crate) fn has_recent_pointer_activity(&self) -> bool {
+        self.has_recent_pointer_activity_at(Instant::now())
+    }
+
+    pub(crate) fn has_recent_pointer_activity_at(&self, now: Instant) -> bool {
+        self.has_pointer_activity()
+            || self
+                .last_pointer_activity
+                .is_some_and(|at| now.saturating_duration_since(at) < POINTER_ACTIVITY_HOLD)
+    }
+
     pub fn is_paused(&self) -> bool {
         self.paused
     }
@@ -225,6 +251,9 @@ impl Input {
             return false;
         }
         self.pending_metrics = Some(metrics);
+        if !self.paused {
+            self.last_pointer_activity = Some(Instant::now());
+        }
         !self.paused
     }
 
@@ -232,6 +261,7 @@ impl Input {
         self.events.clear();
         self.frozen = None;
         self.active.clear();
+        self.last_pointer_activity = None;
     }
 
     pub fn begin_frame(&mut self) -> FrameIn {
@@ -537,5 +567,22 @@ mod queue_tests {
             Command::Pointer(PointerEvent::wheel(1.0, 2.0, 8.0, 0.0, 6.0)),
         );
         assert_eq!(commands.len(), 2);
+    }
+
+    #[test]
+    fn recent_pointer_activity_holds_across_drained_frames_and_expires() {
+        let mut input = Input::new();
+        assert!(!input.has_recent_pointer_activity());
+
+        assert!(input.push_pointer(move_event(12.0, 4.0)));
+        let _ = input.begin_frame();
+        assert!(!input.has_pointer_activity());
+
+        let recorded = input.last_pointer_activity.expect("recorded timestamp");
+        assert!(input.has_recent_pointer_activity_at(recorded + Duration::from_millis(50)));
+        assert!(!input.has_recent_pointer_activity_at(recorded + POINTER_ACTIVITY_HOLD));
+
+        input.pause();
+        assert!(!input.has_recent_pointer_activity());
     }
 }

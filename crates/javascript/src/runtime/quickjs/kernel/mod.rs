@@ -622,6 +622,26 @@ pub fn value_identity(value: &Value<'_>) -> ValueIdentity {
     ValueIdentity { tag, bits }
 }
 
+/// Returns `true` when `value` is a JS Array or a Proxy wrapping one (such as a store array).
+#[expect(unsafe_code, reason = "`value` is live on `ctx`")]
+pub fn is_array(ctx: &Ctx<'_>, value: &Value<'_>) -> bool {
+    let raw = value.as_raw();
+    // SAFETY: `raw` is a live value on `ctx`.
+    unsafe {
+        if qjs::JS_IsArray(raw) {
+            return true;
+        }
+        if qjs::JS_IsProxy(raw) {
+            let cx = ctx.as_raw().as_ptr();
+            let target = qjs::JS_GetProxyTarget(cx, raw);
+            let matched = qjs::JS_IsArray(target);
+            qjs::JS_FreeValue(cx, target);
+            return matched;
+        }
+        false
+    }
+}
+
 /// Coerces a JS value to boolean via ToBoolean.
 #[expect(unsafe_code, reason = "`value` is live on `ctx`")]
 pub fn to_bool(ctx: &Ctx<'_>, value: &Value<'_>) -> Result<bool> {

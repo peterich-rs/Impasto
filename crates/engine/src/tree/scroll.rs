@@ -86,6 +86,25 @@ impl MotionList {
         }
     }
 
+    pub(super) fn drain_where(
+        &mut self,
+        mut remove: impl FnMut(&ActiveMotion) -> bool,
+    ) -> Vec<ActiveMotion> {
+        let mut removed = Vec::new();
+        let mut i = 0;
+        while i < self.items.len() {
+            if remove(&self.items[i]) {
+                removed.push(self.items.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        if !removed.is_empty() {
+            self.tracks_stale = true;
+        }
+        removed
+    }
+
     #[cfg(test)]
     pub(super) fn clear(&mut self) {
         if !self.items.is_empty() {
@@ -141,12 +160,8 @@ pub(super) struct MotionScrollEngine {
     pub(super) scroll_thresholds: BTreeMap<u32, super::scroll_rules::ThresholdState>,
     pub(super) list_compositor_windows:
         HashMap<NodeId, Option<super::compositor_motion::ListCompositorWindow>>,
-    /// Motions that finished since the last [`Tree::take_motion_ends`].
-    pub(super) motion_ends: Vec<(
-        crate::scene::CompositorTrackId,
-        NodeId,
-        crate::motion::AnimProp,
-    )>,
+    /// Motions that terminated since the last [`Tree::take_motion_end_events`].
+    pub(super) motion_ends: Vec<crate::motion::MotionEndEvent>,
     /// Last timestamp passed to [`Tree::tick_motions`]. New motions start here.
     pub(super) clock_ms: f64,
     /// Set while a sample writes a property, so that write does not rebase itself.
@@ -156,6 +171,8 @@ pub(super) struct MotionScrollEngine {
     pub(super) scroll_paint_updates: u32,
     /// Scroll nodes whose pull threshold committed since the last take.
     pub(super) refresh_pending: Vec<NodeId>,
+    /// Native `MotionGraph`, `MotionBinding`, and `MotionTimeline` engine.
+    pub(super) graph_engine: super::motion_graph::MotionGraphEngine,
 }
 
 impl MotionScrollEngine {
@@ -176,6 +193,7 @@ impl MotionScrollEngine {
             scroll_notices: Vec::new(),
             scroll_paint_updates: 0,
             refresh_pending: Vec::new(),
+            graph_engine: super::motion_graph::MotionGraphEngine::new(),
         }
     }
 
@@ -183,8 +201,36 @@ impl MotionScrollEngine {
         self.scroll_geometry_epoch = self.scroll_geometry_epoch.wrapping_add(1);
     }
 
+    pub(super) fn record_motion_end(
+        &mut self,
+        id: crate::scene::CompositorTrackId,
+        node: NodeId,
+        prop: crate::motion::AnimProp,
+        reason: crate::motion::MotionEndReason,
+    ) {
+        self.motion_ends.push(crate::motion::MotionEndEvent {
+            id,
+            node,
+            prop,
+            reason,
+        });
+    }
+
+    pub(super) fn remove_motions_where(
+        &mut self,
+        reason: crate::motion::MotionEndReason,
+        remove: impl FnMut(&ActiveMotion) -> bool,
+    ) {
+        for removed in self.motions.drain_where(remove) {
+            self.record_motion_end(removed.id, removed.node, removed.prop, reason);
+        }
+    }
+
     pub(super) fn retire_node(&mut self, id: NodeId) {
-        self.motions.retain(|motion| motion.node != id);
+        self.remove_motions_where(crate::motion::MotionEndReason::TargetRemoved, |motion| {
+            motion.node == id
+        });
+        self.graph_engine.retire_node(id);
     }
 }
 
@@ -204,6 +250,7 @@ fn resting_spring(from: f32, to: f32, stiffness: f32, damping: f32) -> crate::mo
         target: to,
         stiffness,
         damping,
+        threshold: crate::motion::RestThreshold::SCROLL,
     }
 }
 
@@ -818,13 +865,14 @@ impl Tree {
             return Err(Error::WrongKind);
         }
         let axis = self.axis_of(id);
-        self.motion.motions.retain(|motion| {
-            motion.node != id
-                || !matches!(
-                    motion.prop,
-                    crate::motion::AnimProp::ScrollX | crate::motion::AnimProp::ScrollY
-                )
-        });
+        self.motion
+            .remove_motions_where(crate::motion::MotionEndReason::Interrupted, |motion| {
+                motion.node == id
+                    && matches!(
+                        motion.prop,
+                        crate::motion::AnimProp::ScrollX | crate::motion::AnimProp::ScrollY
+                    )
+            });
         if axis.allows_x() {
             self.arm_scroll_axis(id, crate::motion::AnimProp::ScrollX, vx);
         }
@@ -911,14 +959,17 @@ impl Tree {
                     )
             });
             if had_motion {
-                self.motion.motions.retain(|motion| {
-                    motion.node != id
-                        || !matches!(
-                            motion.prop,
-                            crate::motion::AnimProp::OverscrollX
-                                | crate::motion::AnimProp::OverscrollY
-                        )
-                });
+                self.motion.remove_motions_where(
+                    crate::motion::MotionEndReason::Cancelled,
+                    |motion| {
+                        motion.node == id
+                            && matches!(
+                                motion.prop,
+                                crate::motion::AnimProp::OverscrollX
+                                    | crate::motion::AnimProp::OverscrollY
+                            )
+                    },
+                );
             }
             if cleared {
                 self.mark_scroll_paint(id);
@@ -1165,12 +1216,13 @@ impl Tree {
     }
 
     pub fn clear_fling(&mut self) {
-        self.motion.motions.retain(|motion| {
-            !matches!(
-                motion.prop,
-                crate::motion::AnimProp::ScrollX | crate::motion::AnimProp::ScrollY
-            )
-        });
+        self.motion
+            .remove_motions_where(crate::motion::MotionEndReason::Cancelled, |motion| {
+                matches!(
+                    motion.prop,
+                    crate::motion::AnimProp::ScrollX | crate::motion::AnimProp::ScrollY
+                )
+            });
     }
 
     /// Advances the clock by `dt_ms` and samples. Tests use this; the session
@@ -1417,6 +1469,7 @@ impl Tree {
                 target: 0.0,
                 stiffness: physics.overscroll_stiffness,
                 damping: physics.overscroll_damping,
+                threshold: crate::motion::RestThreshold::SCROLL,
             }),
         );
     }
@@ -1818,6 +1871,9 @@ impl Tree {
     fn snap_target(&self, id: NodeId, prop: crate::motion::AnimProp) -> Option<f32> {
         if !self.axis_of(id).allows(prop) {
             return None;
+        }
+        if let Some(target) = self.drivers.list_snap_target(self, id, prop) {
+            return Some(target);
         }
         let physics = self.scroll_physics(id)?;
         let grid = match prop {

@@ -16,7 +16,10 @@ use crate::scene::{
 use crate::semantics::SemanticsHint;
 use crate::text::{Edit, InlineAlign, TextEditingValue};
 
-use super::list::{DriverId, DriverSet, ListAxis, ListDiff, ListLayout, ListNodes};
+use super::list::{
+    DriverId, DriverSet, ListAlign, ListAnimationConfig, ListAxis, ListDiff, ListLayout, ListNodes,
+    ListTypePatch, ListViewabilityConfig,
+};
 use super::platform_view::PlatformViewSpec;
 use super::{
     Constraint, DragClaim, FocusOrientation, Gesture, InsetMode, NodeId, NodeState, StateStyle,
@@ -55,6 +58,7 @@ pub struct ListConfiguration {
     pub estimate: f32,
     pub overscan: i32,
     pub blocked: bool,
+    pub max_pool_per_type: u16,
 }
 
 pub enum FocusNotice {
@@ -145,6 +149,13 @@ pub enum Op {
         id: DriverId,
         config: Box<ListConfiguration>,
     },
+    ListSetItemTypes(DriverId, Vec<u16>),
+    ListPatchItemTypes(DriverId, Box<ListTypePatch>),
+    ListSetSpans(DriverId, Vec<u16>),
+    ListPatchSpans(DriverId, Box<ListTypePatch>),
+    ListSetAnimation(DriverId, Box<ListAnimationConfig>),
+    ListSetViewability(DriverId, Box<Option<ListViewabilityConfig>>),
+    ListObserveRange(DriverId, bool),
     ListNoteCellBound {
         id: DriverId,
         slot: u32,
@@ -318,6 +329,12 @@ pub enum SyncOp {
         id: NodeId,
         rule: ScrollThreshold,
     },
+    ListScrollToIndex {
+        viewport: NodeId,
+        index: u32,
+        align: ListAlign,
+        animated: bool,
+    },
 }
 
 pub enum Reply {
@@ -351,6 +368,11 @@ impl Tree {
         let result = run(&mut drivers, self);
         self.drivers = drivers;
         result
+    }
+
+    pub fn list_visible_range(&self, viewport: NodeId) -> Option<std::ops::Range<u32>> {
+        let id = self.drivers.driver_for_viewport(viewport)?;
+        self.drivers.list_visible_range(id, self)
     }
 
     pub fn layout_and_measure_lists(&mut self) -> Result<bool, Error> {
@@ -496,8 +518,32 @@ impl Tree {
                     self.with_drivers(|drivers, tree| drivers.apply_list_diff(tree, id, *diff));
             }
             Op::ListConfigure { id, config } => {
-                self.drivers
-                    .list_configure(id, config.estimate, config.overscan, config.blocked);
+                self.drivers.list_configure(
+                    id,
+                    config.estimate,
+                    config.overscan,
+                    config.blocked,
+                    config.max_pool_per_type,
+                );
+            }
+            Op::ListSetItemTypes(id, types) => {
+                let _ =
+                    self.with_drivers(|drivers, tree| drivers.set_list_item_types(tree, id, types));
+            }
+            Op::ListPatchItemTypes(id, patch) => {
+                let _ = self
+                    .with_drivers(|drivers, tree| drivers.patch_list_item_types(tree, id, *patch));
+            }
+            Op::ListSetSpans(id, spans) => self.drivers.set_list_spans(id, spans),
+            Op::ListPatchSpans(id, patch) => self.drivers.patch_list_spans(id, *patch),
+            Op::ListSetAnimation(id, config) => {
+                self.with_drivers(|drivers, tree| drivers.set_list_animation(tree, id, *config));
+            }
+            Op::ListSetViewability(id, config) => {
+                self.drivers.set_list_viewability(id, *config);
+            }
+            Op::ListObserveRange(id, observe) => {
+                self.drivers.set_list_observe_range(id, observe);
             }
             Op::ListSetPull(viewport, enabled) => {
                 self.configure_list_pull(viewport, enabled)?;
@@ -596,20 +642,21 @@ impl Tree {
                 damping,
                 retarget,
             } => {
-                let x0 = if retarget {
-                    self.motion_position(id, prop).unwrap_or(from)
+                let (x0, v0) = if retarget {
+                    self.motion_state(id, prop).unwrap_or((from, 0.0))
                 } else {
-                    from
+                    (from, 0.0)
                 };
                 Reply::Motion(self.animate(
                     id,
                     prop,
                     Box::new(Spring {
                         x0,
-                        v0: 0.0,
+                        v0,
                         target: to,
                         stiffness,
                         damping,
+                        threshold: crate::motion::RestThreshold::for_prop(prop),
                     }),
                 ))
             }
@@ -627,6 +674,19 @@ impl Tree {
             }
             SyncOp::AddScrollThreshold { id, rule } => {
                 Reply::Threshold(self.add_scroll_threshold(id, rule)?)
+            }
+            SyncOp::ListScrollToIndex {
+                viewport,
+                index,
+                align,
+                animated,
+            } => {
+                if let Some(id) = self.drivers.driver_for_viewport(viewport) {
+                    let _ = self.with_drivers(|drivers, tree| {
+                        drivers.list_scroll_to_index(id, tree, index as usize, align, animated)
+                    });
+                }
+                Reply::Done
             }
         })
     }

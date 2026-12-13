@@ -565,15 +565,27 @@ impl Vm {
         } else {
             self.callback_budget_ms.get()
         };
-        let deadline = thread_cpu_ms()
+        let cpu_now = thread_cpu_ms();
+        let wall_now = crate::runtime::monotonic_ms();
+        let deadline = cpu_now
             .saturating_add(limit)
             .min(self.execution.deadline.get());
+        let remaining_cpu = deadline.saturating_sub(cpu_now);
+        let wall_earliest = if deadline == i64::MAX {
+            i64::MAX
+        } else {
+            wall_now
+                .saturating_add(remaining_cpu.saturating_sub(1))
+                .min(self.execution.wall_earliest.get())
+        };
         let previous_deadline = self.execution.deadline.replace(deadline);
+        let previous_wall_earliest = self.execution.wall_earliest.replace(wall_earliest);
         self.execution.deadline_checks.set(0);
         Budget {
             vm: self,
             previous_entry,
             previous_deadline,
+            previous_wall_earliest,
             previous_interrupt: self.execution.interrupted.get(),
         }
     }
@@ -685,6 +697,7 @@ pub struct Budget<'a> {
     vm: &'a Vm,
     previous_entry: (&'static str, u64),
     previous_deadline: i64,
+    previous_wall_earliest: i64,
     previous_interrupt: bool,
 }
 
@@ -716,6 +729,10 @@ impl Drop for Budget<'_> {
         });
         self.vm.entry.set(self.previous_entry);
         self.vm.execution.deadline.set(self.previous_deadline);
+        self.vm
+            .execution
+            .wall_earliest
+            .set(self.previous_wall_earliest);
     }
 }
 

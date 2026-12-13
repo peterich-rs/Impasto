@@ -106,6 +106,7 @@ pub(in crate::tests) fn vector_asset(index: u16) -> CanvasPath {
     let notch = f32::from(u8::try_from(rng.next() % 10).unwrap()) * 0.35;
     CanvasPath {
         fill: FillRule::EvenOdd,
+        cache_key: 0,
         verbs: Arc::from([
             PathVerb::Move(2.0, 12.0),
             PathVerb::Cubic(3.0, 1.0, 17.0, 1.0, 22.0, 8.0),
@@ -125,6 +126,7 @@ pub(in crate::tests) fn map_path(asset: &CanvasPath, [a, b, c, d, e, f]: [f32; 6
     let point = |x, y| (a * x + c * y + e, b * x + d * y + f);
     CanvasPath {
         fill: asset.fill,
+        cache_key: 0,
         verbs: asset
             .verbs
             .iter()

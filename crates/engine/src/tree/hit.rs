@@ -10,6 +10,7 @@ const SCALE_EPSILON: f32 = 1.0e-4;
 
 enum PaintStep {
     Transform(TransformGeom),
+    TransformMatrix([f32; 16], bool),
     Scroll(f32, f32),
 }
 
@@ -20,6 +21,7 @@ struct AncestorPaint {
 
 impl AncestorPaint {
     fn scene_to_layout(&self, mut x: f32, mut y: f32) -> Option<(f32, f32)> {
+        let mut flipped = false;
         for step in self.steps.iter().rev() {
             match step {
                 PaintStep::Scroll(sx, sy) => {
@@ -27,6 +29,10 @@ impl AncestorPaint {
                     y += sy;
                 }
                 PaintStep::Transform(geom) => {
+                    flipped ^= geom.scale_x * geom.scale_y < 0.0;
+                    if geom.backface_hidden && flipped {
+                        return None;
+                    }
                     (x, y) = inverse_transform(
                         x,
                         y,
@@ -36,6 +42,13 @@ impl AncestorPaint {
                         geom.scale_x,
                         geom.scale_y,
                     )?;
+                }
+                PaintStep::TransformMatrix(matrix, backface_hidden) => {
+                    (x, y) = unproject_point_4x4(matrix, x, y)?;
+                    flipped ^= matrix4_flips_orientation(matrix, x, y);
+                    if *backface_hidden && flipped {
+                        return None;
+                    }
                 }
             }
         }
@@ -59,6 +72,9 @@ impl AncestorPaint {
                         geom.scale_x,
                         geom.scale_y,
                     );
+                }
+                PaintStep::TransformMatrix(matrix, _) => {
+                    (x, y) = project_point_4x4_clamped(matrix, x, y);
                 }
             }
         }
@@ -89,7 +105,8 @@ impl Tree {
                     | super::node::LayoutFlags::LIST_SPARE,
             )
             || self.effective_transform(id).is_some_and(|geom| {
-                geom.scale_x.abs() < SCALE_EPSILON || geom.scale_y.abs() < SCALE_EPSILON
+                geom.matrix4.is_none()
+                    && (geom.scale_x.abs() < SCALE_EPSILON || geom.scale_y.abs() < SCALE_EPSILON)
             })
         {
             return SubtreeHitPolicy::SkipSubtree;
@@ -144,36 +161,63 @@ impl Tree {
             self.hit_path(scene_x, scene_y, &mut path);
             return path.contains(id);
         }
-        let Some((transformed, shaped, w, h, radius, corners, scale_x, scale_y)) =
-            self.get(id).map(|node| {
-                let geom = self
-                    .effective_transform(id)
-                    .unwrap_or_else(|| node.transform());
-                (
-                    !geom.is_identity(),
-                    radius_shapes_hit(node),
-                    node.w(),
-                    node.h(),
-                    node.corner_radius(),
-                    node.corners(),
-                    geom.scale_x,
-                    geom.scale_y,
-                )
-            })
+        let Some((
+            transformed,
+            matrix_or_backface,
+            clipped_shape,
+            shaped,
+            w,
+            h,
+            radius,
+            corners,
+            scale_x,
+            scale_y,
+        )) = self.get(id).map(|node| {
+            let geom = self
+                .effective_transform(id)
+                .unwrap_or_else(|| node.transform());
+            let has_clip_shape = node.clip_shape().is_some();
+            let has_matrix = geom.matrix4.is_some()
+                || geom.backface_hidden
+                || node
+                    .parent()
+                    .and_then(|pid| self.get(pid)?.transform_geom()?.child_perspective)
+                    .is_some();
+            (
+                !geom.is_identity(),
+                has_matrix,
+                has_clip_shape,
+                radius_shapes_hit(node),
+                node.w(),
+                node.h(),
+                node.corner_radius(),
+                node.corners(),
+                geom.scale_x,
+                geom.scale_y,
+            )
+        })
         else {
             return false;
         };
-        if transformed {
+        if transformed && !matrix_or_backface && !clipped_shape {
             return scale_x.abs() >= SCALE_EPSILON
                 && scale_y.abs() >= SCALE_EPSILON
                 && self.transformed_box_contains(id, scene_x, scene_y);
         }
-        let Some((x, y)) = self.scene_to_layout(id, scene_x, scene_y) else {
+        let Some((x, y)) = self
+            .ancestor_paint(id, transformed)
+            .and_then(|paint| paint.scene_to_layout(scene_x, scene_y))
+        else {
             return false;
         };
         let Ok((bx, by)) = self.layout_point(id) else {
             return false;
         };
+        if let Some(shape) = self.get(id).and_then(|node| node.clip_shape())
+            && !point_in_clip_shape(shape, bx, by, w, h, x, y)
+        {
+            return false;
+        }
         if x < bx || y < by || x >= bx + w || y >= by + h {
             return false;
         }
@@ -250,6 +294,23 @@ impl Tree {
         allow_slop: bool,
         path: &mut crate::input::HitPath,
     ) -> Option<NodeId> {
+        self.hit_with_orientation::<PRUNE>(id, query, parent_x, parent_y, allow_slop, false, path)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "hit traversal carries query, parent origin, slop flag, cumulative orientation, and output path"
+    )]
+    fn hit_with_orientation<const PRUNE: bool>(
+        &self,
+        id: NodeId,
+        query: HitQuery,
+        parent_x: f32,
+        parent_y: f32,
+        allow_slop: bool,
+        flipped: bool,
+        path: &mut crate::input::HitPath,
+    ) -> Option<NodeId> {
         let node = self.get(id)?;
         if PRUNE && allow_slop && node.topo().subtree_hit_slop == 0 {
             return None;
@@ -261,27 +322,54 @@ impl Tree {
         let abs_x = parent_x + node.x();
         let abs_y = parent_y + node.y();
         let mut child_query = query;
+        let mut node_flipped = flipped;
         if let Some(geom) = self
             .effective_transform(id)
             .filter(|geom| !geom.is_identity())
         {
-            let geom = geom.placed(abs_x, abs_y, node.w(), node.h());
-            if geom.scale_x.abs() < SCALE_EPSILON || geom.scale_y.abs() < SCALE_EPSILON {
-                return None;
+            let parent_perspective = node.parent().and_then(|pid| {
+                let parent = self.get(pid)?;
+                let d = parent.transform_geom()?.child_perspective?;
+                Some((d, parent_x + parent.w() * 0.5, parent_y + parent.h() * 0.5))
+            });
+            if let Some(matrix) =
+                geom.placed_matrix4(abs_x, abs_y, node.w(), node.h(), parent_perspective)
+            {
+                let (x, y) = unproject_point_4x4(&matrix, query.x, query.y)?;
+                node_flipped ^= matrix4_flips_orientation(&matrix, x, y);
+                if geom.backface_hidden && node_flipped {
+                    return None;
+                }
+                child_query.x = x;
+                child_query.y = y;
+            } else {
+                node_flipped ^= geom.scale_x * geom.scale_y < 0.0;
+                if geom.backface_hidden && node_flipped {
+                    return None;
+                }
+                let geom = geom.placed(abs_x, abs_y, node.w(), node.h());
+                if geom.scale_x.abs() < SCALE_EPSILON || geom.scale_y.abs() < SCALE_EPSILON {
+                    return None;
+                }
+                let (x, y) = inverse_transform(
+                    query.x,
+                    query.y,
+                    geom.translate_x,
+                    geom.translate_y,
+                    geom.rotate_rad,
+                    geom.scale_x,
+                    geom.scale_y,
+                )?;
+                child_query.x = x;
+                child_query.y = y;
             }
-            let (x, y) = inverse_transform(
-                query.x,
-                query.y,
-                geom.translate_x,
-                geom.translate_y,
-                geom.rotate_rad,
-                geom.scale_x,
-                geom.scale_y,
-            )?;
-            child_query.x = x;
-            child_query.y = y;
         }
         let (x, y) = (child_query.x, child_query.y);
+        if node.clip_shape().is_some_and(|shape| {
+            !point_in_clip_shape(shape, abs_x, abs_y, node.w(), node.h(), x, y)
+        }) {
+            return None;
+        }
         let inside = node.w() > 0.0
             && node.h() > 0.0
             && x >= abs_x
@@ -340,17 +428,29 @@ impl Tree {
         }
         if let Some(list) = self.ordered_children(id, true) {
             for current in list {
-                if let Some(hit) =
-                    self.hit::<PRUNE>(current, child_query, abs_x, abs_y, allow_slop, path)
-                {
+                if let Some(hit) = self.hit_with_orientation::<PRUNE>(
+                    current,
+                    child_query,
+                    abs_x,
+                    abs_y,
+                    allow_slop,
+                    node_flipped,
+                    path,
+                ) {
                     return Some(hit);
                 }
             }
         } else if let Some(order) = self.store.list_child_order.get(&id) {
             for &child in order.iter().rev() {
-                if let Some(hit) =
-                    self.hit::<PRUNE>(child, child_query, abs_x, abs_y, allow_slop, path)
-                {
+                if let Some(hit) = self.hit_with_orientation::<PRUNE>(
+                    child,
+                    child_query,
+                    abs_x,
+                    abs_y,
+                    allow_slop,
+                    node_flipped,
+                    path,
+                ) {
                     return Some(hit);
                 }
             }
@@ -358,9 +458,15 @@ impl Tree {
             let mut child = node.last_child();
             while let Some(current) = child {
                 let prev = self.get(current)?.prev();
-                if let Some(hit) =
-                    self.hit::<PRUNE>(current, child_query, abs_x, abs_y, allow_slop, path)
-                {
+                if let Some(hit) = self.hit_with_orientation::<PRUNE>(
+                    current,
+                    child_query,
+                    abs_x,
+                    abs_y,
+                    allow_slop,
+                    node_flipped,
+                    path,
+                ) {
                     return Some(hit);
                 }
                 child = prev;
@@ -445,7 +551,19 @@ impl Tree {
                     .filter(|geom| !geom.is_identity())
             {
                 let (x, y) = self.layout_point(node_id).ok()?;
-                steps.push(PaintStep::Transform(geom.placed(x, y, node.w(), node.h())));
+                let parent_perspective = node.parent().and_then(|pid| {
+                    let parent = self.get(pid)?;
+                    let d = parent.transform_geom()?.child_perspective?;
+                    let (px, py) = self.layout_point(pid).ok()?;
+                    Some((d, px + parent.w() * 0.5, py + parent.h() * 0.5))
+                });
+                if let Some(matrix) =
+                    geom.placed_matrix4(x, y, node.w(), node.h(), parent_perspective)
+                {
+                    steps.push(PaintStep::TransformMatrix(matrix, geom.backface_hidden));
+                } else {
+                    steps.push(PaintStep::Transform(geom.placed(x, y, node.w(), node.h())));
+                }
             }
             current = node.parent();
         }
@@ -882,6 +1000,166 @@ pub(super) fn inverse_transform(
     Some((unrotated_x / scale_x, unrotated_y / scale_y))
 }
 
+fn project_point_4x4_clamped(m: &[f32; 16], x: f32, y: f32) -> (f32, f32) {
+    let xc = x * m[0] + y * m[4] + m[12];
+    let yc = x * m[1] + y * m[5] + m[13];
+    let wc = (x * m[3] + y * m[7] + m[15]).max(1.0e-3);
+    (xc / wc, yc / wc)
+}
+
+fn unproject_point_4x4(m: &[f32; 16], sx: f32, sy: f32) -> Option<(f32, f32)> {
+    // 3x3 planar homography mapping row vector [lx, ly, 1] -> [xc, yc, wc].
+    let (a, b, c) = (f64::from(m[0]), f64::from(m[1]), f64::from(m[3]));
+    let (d, e, f) = (f64::from(m[4]), f64::from(m[5]), f64::from(m[7]));
+    let (g, h, i) = (f64::from(m[12]), f64::from(m[13]), f64::from(m[15]));
+
+    // Cofactors for row-vector inversion ([sx, sy, 1] * adj(H) / det(H)).
+    let c00 = e * i - f * h;
+    let c01 = -(d * i - f * g);
+    let c02 = d * h - e * g;
+    let c10 = -(b * i - c * h);
+    let c11 = a * i - c * g;
+    let c12 = -(a * h - b * g);
+    let c20 = b * f - c * e;
+    let c21 = -(a * f - c * d);
+    let c22 = a * e - b * d;
+
+    let det = a * c00 + b * c01 + c * c02;
+    if !det.is_finite() || det.abs() < 1.0e-12 {
+        return None;
+    }
+    let (sx, sy) = (f64::from(sx), f64::from(sy));
+    let lxq = sx * c00 + sy * c01 + c02;
+    let lyq = sx * c10 + sy * c11 + c12;
+    let q = sx * c20 + sy * c21 + c22;
+    if !q.is_finite() || q.abs() < 1.0e-12 {
+        return None;
+    }
+    let lx = crate::cast::f32_from_f64(lxq / q);
+    let ly = crate::cast::f32_from_f64(lyq / q);
+    let wc = lx * m[3] + ly * m[7] + m[15];
+    if !lx.is_finite() || !ly.is_finite() || !wc.is_finite() || wc <= 1.0e-6 {
+        return None;
+    }
+    Some((lx, ly))
+}
+
+fn matrix4_flips_orientation(m: &[f32; 16], lx: f32, ly: f32) -> bool {
+    let xc = lx * m[0] + ly * m[4] + m[12];
+    let yc = lx * m[1] + ly * m[5] + m[13];
+    let wc = lx * m[3] + ly * m[7] + m[15];
+    if !wc.is_finite() || wc <= 1.0e-6 {
+        return true;
+    }
+    let cx = m[0] * wc - xc * m[3];
+    let cy = m[1] * wc - yc * m[3];
+    let rx = m[4] * wc - xc * m[7];
+    let ry = m[5] * wc - yc * m[7];
+    (cx * ry - cy * rx) <= 0.0
+}
+
+fn resolve_hit_len(len: style::geometry::DefiniteLength, base: f32) -> f32 {
+    len.to_points(
+        style::geometry::AbsoluteLength::Points(style::geometry::px(base)),
+        style::geometry::REM_SIZE,
+    )
+    .0
+}
+
+fn point_in_clip_shape(
+    shape: &style::effects::ClipShape,
+    abs_x: f32,
+    abs_y: f32,
+    w: f32,
+    h: f32,
+    px: f32,
+    py: f32,
+) -> bool {
+    use style::effects::{ClipRadius, ClipShape};
+    let lx = px - abs_x;
+    let ly = py - abs_y;
+    match shape {
+        ClipShape::Inset(inset) => inset.contains(
+            style::geometry::size(style::geometry::px(w), style::geometry::px(h)),
+            style::geometry::point(style::geometry::px(lx), style::geometry::px(ly)),
+        ),
+        ClipShape::Circle { radius, center } => {
+            let cx = resolve_hit_len(center[0], w);
+            let cy = resolve_hit_len(center[1], h);
+            let r = match *radius {
+                ClipRadius::ClosestSide => cx
+                    .abs()
+                    .min((w - cx).abs())
+                    .min(cy.abs())
+                    .min((h - cy).abs()),
+                ClipRadius::FarthestSide => cx
+                    .abs()
+                    .max((w - cx).abs())
+                    .max(cy.abs())
+                    .max((h - cy).abs()),
+                ClipRadius::Length(l) => {
+                    resolve_hit_len(l, w.hypot(h) * std::f32::consts::FRAC_1_SQRT_2)
+                }
+            };
+            if r <= 0.0 {
+                return false;
+            }
+            let (dx, dy) = (lx - cx, ly - cy);
+            dx * dx + dy * dy <= r * r
+        }
+        ClipShape::Ellipse { rx, ry, center } => {
+            let cx = resolve_hit_len(center[0], w);
+            let cy = resolve_hit_len(center[1], h);
+            let rx_pts = match *rx {
+                ClipRadius::ClosestSide => cx.abs().min((w - cx).abs()),
+                ClipRadius::FarthestSide => cx.abs().max((w - cx).abs()),
+                ClipRadius::Length(l) => resolve_hit_len(l, w),
+            };
+            let ry_pts = match *ry {
+                ClipRadius::ClosestSide => cy.abs().min((h - cy).abs()),
+                ClipRadius::FarthestSide => cy.abs().max((h - cy).abs()),
+                ClipRadius::Length(l) => resolve_hit_len(l, h),
+            };
+            if rx_pts <= 0.0 || ry_pts <= 0.0 {
+                return false;
+            }
+            let (nx, ny) = ((lx - cx) / rx_pts, (ly - cy) / ry_pts);
+            nx * nx + ny * ny <= 1.0
+        }
+        ClipShape::Polygon { even_odd, points } => {
+            let mut path = crate::canvas::Path2D::new();
+            if let Some((first, rest)) = points.split_first() {
+                let _ = path.move_to(
+                    f64::from(resolve_hit_len(first.0, w)),
+                    f64::from(resolve_hit_len(first.1, h)),
+                );
+                for &(x, y) in rest {
+                    let _ = path.line_to(
+                        f64::from(resolve_hit_len(x, w)),
+                        f64::from(resolve_hit_len(y, h)),
+                    );
+                }
+                let _ = path.close();
+            }
+            let rule = if *even_odd {
+                crate::canvas::FillRule::EvenOdd
+            } else {
+                crate::canvas::FillRule::NonZero
+            };
+            path.contains_point(f64::from(lx), f64::from(ly), rule)
+        }
+        ClipShape::Path { even_odd, data } => {
+            let path = crate::canvas::Path2D::from_svg(data);
+            let rule = if *even_odd {
+                crate::canvas::FillRule::EvenOdd
+            } else {
+                crate::canvas::FillRule::NonZero
+            };
+            path.contains_point(f64::from(lx), f64::from(ly), rule)
+        }
+    }
+}
+
 #[cfg(test)]
 mod hit_slop_tests {
     use super::super::{Inset, PointerEvents, node::SlotIdx};
@@ -1109,6 +1387,164 @@ mod hit_slop_tests {
         tree.set_hit_slop(high_z_slop, [18.0, 18.0, 18.0, 18.0])?;
         assert_grid_matches_reference(&tree, 200, 200, 5);
 
+        Ok(())
+    }
+
+    #[test]
+    fn clip_path_shapes_prune_hit_testing() -> Result<(), Error> {
+        let mut tree = Tree::new(MonoShaper::new());
+        let root = pressable_box(&mut tree, 200.0, 200.0)?;
+
+        // Circle clip centered at (50, 50), radius 40 in a 100x100 box.
+        let circle_box = pressable_box(&mut tree, 100.0, 100.0)?;
+        tree.set_inline_style(
+            circle_box,
+            Some(
+                style::StylePatch::parse([(
+                    "clipPath",
+                    style::StyleValue::Str("circle(40px at 50px 50px)"),
+                )])
+                .unwrap(),
+            ),
+        )?;
+        tree.add_child(root, circle_box)?;
+
+        // Triangle polygon clip placed at (100, 0).
+        let poly_box = pressable_box(&mut tree, 100.0, 100.0)?;
+        place_at(&mut tree, poly_box, 100.0, 0.0)?;
+        tree.set_inline_style(
+            poly_box,
+            Some(
+                style::StylePatch::parse([(
+                    "clipPath",
+                    style::StyleValue::Str("polygon(50% 0%, 100% 100%, 0% 100%)"),
+                )])
+                .unwrap(),
+            ),
+        )?;
+        tree.add_child(root, poly_box)?;
+        tree.layout()?;
+
+        // Inside circle (50, 50) hits circle_box; corner (5, 5) misses to root.
+        assert_eq!(tree.hit_root(50.0, 50.0), Some(circle_box));
+        assert_eq!(tree.hit_root(5.0, 5.0), Some(root));
+
+        // Inside triangle center (150, 75) hits poly_box; top-left (105, 5) misses to root.
+        assert_eq!(tree.hit_root(150.0, 75.0), Some(poly_box));
+        assert_eq!(tree.hit_root(105.0, 5.0), Some(root));
+
+        Ok(())
+    }
+
+    #[test]
+    fn clip_path_inset_patch_updates_layer_in_place() -> Result<(), Error> {
+        let mut tree = Tree::new(MonoShaper::new());
+        let root = tree.view()?;
+        tree.set_size(root, 100.0, 100.0)?;
+        tree.set_inline_style(
+            root,
+            Some(
+                style::StylePatch::parse([(
+                    "clipPath",
+                    style::StyleValue::Str("inset(10px round 8px)"),
+                )])
+                .unwrap(),
+            ),
+        )?;
+        tree.layout()?;
+        tree.record_layers()?;
+        let _ = tree.take_scene_delta();
+
+        tree.set_inline_style(
+            root,
+            Some(
+                style::StylePatch::parse([(
+                    "clipPath",
+                    style::StyleValue::Str("inset(20px round 4px)"),
+                )])
+                .unwrap(),
+            ),
+        )?;
+        tree.record_layers()?;
+        let delta = tree.take_scene_delta().expect("expected LayerValues delta");
+        assert!(matches!(
+            delta.changes,
+            crate::scene::SceneChanges::LayerValues
+        ));
+        let clipped = tree.layer_tree();
+        assert!(clipped.layers.iter().any(|layer| matches!(
+            layer.kind,
+            crate::scene::LayerKind::ClipPath {
+                bounds: [20.0, 20.0, 60.0, 60.0],
+                ..
+            }
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn transform_matrix_homography_and_backface_cull() -> Result<(), Error> {
+        let mut tree = Tree::new(MonoShaper::new());
+        let root = pressable_box(&mut tree, 200.0, 200.0)?;
+
+        // Flip card rotated 180deg around Y: front face with backfaceVisibility: "hidden" is culled;
+        // back face nested inside rotated another 180deg faces the viewer and is hit!
+        let card = tree.stack()?;
+        tree.set_size(card, 100.0, 100.0)?;
+        place_at(&mut tree, card, 50.0, 50.0)?;
+        tree.set_inline_style(
+            card,
+            Some(
+                style::StylePatch::parse([(
+                    "transform",
+                    style::StyleValue::Str("rotateY(180deg)"),
+                )])
+                .unwrap(),
+            ),
+        )?;
+
+        let front = pressable_box(&mut tree, 100.0, 100.0)?;
+        tree.set_inline_style(
+            front,
+            Some(
+                style::StylePatch::parse([(
+                    "backfaceVisibility",
+                    style::StyleValue::Str("hidden"),
+                )])
+                .unwrap(),
+            ),
+        )?;
+        let back = pressable_box(&mut tree, 100.0, 100.0)?;
+        tree.set_inline_style(
+            back,
+            Some(
+                style::StylePatch::parse([
+                    ("transform", style::StyleValue::Str("rotateY(180deg)")),
+                    ("backfaceVisibility", style::StyleValue::Str("hidden")),
+                ])
+                .unwrap(),
+            ),
+        )?;
+        tree.add_child(card, front)?;
+        tree.add_child(card, back)?;
+        tree.add_child(root, card)?;
+
+        // SkewX(45deg) box at (0, 0) size (40, 40) centered at (20, 20): bottom shifts +20 in x.
+        let skew_box = pressable_box(&mut tree, 40.0, 40.0)?;
+        tree.set_inline_style(
+            skew_box,
+            Some(
+                style::StylePatch::parse([("transform", style::StyleValue::Str("skewX(45deg)"))])
+                    .unwrap(),
+            ),
+        )?;
+        tree.add_child(root, skew_box)?;
+
+        tree.layout()?;
+        // Hit inside flipped card hits `back`, NOT `front` (culled).
+        assert_eq!(tree.hit_root(100.0, 100.0), Some(back));
+        // Inside skewed bottom corner (55, 38) hits `skew_box`!
+        assert_eq!(tree.hit_root(55.0, 38.0), Some(skew_box));
         Ok(())
     }
 }

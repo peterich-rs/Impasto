@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 use super::js::{self, Array, Ctx, Function, Value};
 use super::kernel::{
     AtomId, ClassBuilder, ClassToken, EdgeMut, EdgeSlot, GcAtom, InstanceHandle, ValueIdentity,
-    array_length, bound_fn, define_index, get_index, is_big_int, to_bool, to_number,
+    array_length, bound_fn, define_index, get_index, is_array, is_big_int, to_bool, to_number,
     value_identity,
 };
 use super::{Host, MAX_VALUES, host_from_ctx, reactive, type_error};
@@ -259,7 +259,7 @@ fn update<'js>(
     }
     let length = if items.is_undefined() || items.is_null() {
         0
-    } else if items.is_array() {
+    } else if is_array(ctx, &items) {
         let length_atom = host.dom.fixed_atom(ctx, "length")?;
         array_length(
             ctx,

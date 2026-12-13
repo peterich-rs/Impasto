@@ -6,7 +6,7 @@ use style::{
     Color, EllipsizeMode, ResizeMode, ResolvedClassStyle, StyleKey, StylePatch, ViewStyle,
     effects::{self, GradientKind},
     geometry::{DefiniteLength, Points, REM_SIZE, Size, px, size},
-    transform::{Matrix, TransformKind},
+    transform::TransformKind,
 };
 use taffy::style::{ExpandedLengthPercentage, ExpandedLengthPercentageAuto};
 
@@ -30,6 +30,7 @@ pub(super) struct TextPresentation {
     pub size: f32,
     pub color: [u8; 4],
     pub style: Arc<scene::TextStyle>,
+    pub shadow: Option<scene::TextShadow>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -61,6 +62,7 @@ impl InitialStyle {
                     size: text.font_size,
                     color: text.color,
                     style: Arc::clone(&text.style),
+                    shadow: text.shadow,
                 }));
             }
             return Self::Plain;
@@ -103,6 +105,13 @@ impl InitialStyle {
         }
     }
 
+    pub(super) fn mask_images(&self) -> Arc<[scene::Gradient]> {
+        match self {
+            Self::Full(full) => Arc::clone(&full.paint.mask_images),
+            Self::Plain | Self::Text(_) => Arc::from([]),
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn heap_bytes(&self) -> usize {
         match self {
@@ -131,6 +140,7 @@ impl Presentation {
                 size: text.font_size,
                 color: text.color,
                 style: Arc::clone(&text.style),
+                shadow: text.shadow,
             }),
             image: node.image().map(|image| image.mode),
         }
@@ -194,9 +204,24 @@ pub(super) struct InheritedText {
     italic: Option<bool>,
     direction: Option<bool>,
     decoration: Option<(bool, bool)>,
+    decoration_style: Option<style::DecorationStyle>,
+    decoration_color: Option<Color>,
+    decoration_thickness: Option<f32>,
+    underline_offset: Option<f32>,
+    transform: Option<style::TextTransform>,
+    letter_spacing: Option<LetterSpacing>,
+    shadow_color: Option<Color>,
+    shadow_offset: Option<[f32; 2]>,
+    shadow_radius: Option<f32>,
     align: Option<(style::TextAlign, bool)>,
     height: Option<TextHeight>,
     no_wrap: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LetterSpacing {
+    Points(f32),
+    Em(f32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -218,6 +243,7 @@ impl InheritedText {
             .map(|em| self.size.unwrap_or(base_size) * em)
             .or(text.font_size.map(|size| size.0))
             .or(self.size);
+        let resolved_size = self.size.unwrap_or(base_size);
         self.weight = text.font_weight.or(self.weight);
         self.family = text.font_family.or(self.family);
         self.italic = text.italic.or(self.italic);
@@ -226,6 +252,25 @@ impl InheritedText {
             .decoration
             .map(|d| (d.underline, d.line_through))
             .or(self.decoration);
+        self.decoration_style = text.decoration_style.or(self.decoration_style);
+        self.decoration_color = text.decoration_color.or(self.decoration_color);
+        self.decoration_thickness = text
+            .decoration_thickness
+            .map(|p| p.0)
+            .or(self.decoration_thickness);
+        self.underline_offset = text.underline_offset.map(|p| p.0).or(self.underline_offset);
+        self.transform = text.transform.or(self.transform);
+        self.letter_spacing = text
+            .letter_spacing_em
+            .map(LetterSpacing::Em)
+            .or(text.letter_spacing.map(|p| LetterSpacing::Points(p.0)))
+            .or(self.letter_spacing);
+        self.shadow_color = text.shadow_color.or(self.shadow_color);
+        self.shadow_offset = text
+            .shadow_offset
+            .map(|p| [p.x.0, p.y.0])
+            .or(self.shadow_offset);
+        self.shadow_radius = text.shadow_radius.map(|p| p.0).or(self.shadow_radius);
         self.align = text
             .text_align
             .map(|align| (align, text.text_align_physical))
@@ -235,7 +280,7 @@ impl InheritedText {
             .map(TextHeight::Multiple)
             .or_else(|| {
                 text.line_height_em
-                    .map(|value| TextHeight::Points(value * self.size.unwrap_or(base_size)))
+                    .map(|value| TextHeight::Points(value * resolved_size))
             })
             .or(text.line_height.map(|points| TextHeight::Points(points.0)))
             .or(self.height);
@@ -274,6 +319,39 @@ impl InheritedText {
         if let Some((underline, line_through)) = self.decoration {
             paragraph.underline = underline;
             paragraph.line_through = line_through;
+        }
+        if let Some(style) = self.decoration_style {
+            paragraph.decoration_style = match style {
+                style::DecorationStyle::Solid => scene::TextDecorationStyle::Solid,
+                style::DecorationStyle::Double => scene::TextDecorationStyle::Double,
+                style::DecorationStyle::Dotted => scene::TextDecorationStyle::Dotted,
+                style::DecorationStyle::Dashed => scene::TextDecorationStyle::Dashed,
+                style::DecorationStyle::Wavy => scene::TextDecorationStyle::Wavy,
+            };
+        }
+        if let Some(color) = self.decoration_color {
+            paragraph.decoration_color = Some(color.0.to_be_bytes());
+        }
+        if let Some(thickness) = self.decoration_thickness {
+            paragraph.decoration_thickness = Some(thickness);
+        }
+        if let Some(offset) = self.underline_offset {
+            paragraph.underline_offset = Some(offset);
+        }
+        if let Some(transform) = self.transform {
+            paragraph.text_transform = match transform {
+                style::TextTransform::None => scene::TextTransform::None,
+                style::TextTransform::Uppercase => scene::TextTransform::Uppercase,
+                style::TextTransform::Lowercase => scene::TextTransform::Lowercase,
+                style::TextTransform::Capitalize => scene::TextTransform::Capitalize,
+            };
+        }
+        if let Some(spacing) = self.letter_spacing {
+            let base = self.size.unwrap_or(16.0);
+            paragraph.letter_spacing = match spacing {
+                LetterSpacing::Points(pts) => pts,
+                LetterSpacing::Em(em) => em * base,
+            };
         }
         if let Some(no_wrap) = self.no_wrap {
             paragraph.soft_wrap = !no_wrap;
@@ -340,6 +418,28 @@ pub(super) fn project(
         if let Some(ellipsis) = props.and_then(|props| props.ellipsis.as_deref()) {
             paragraph.ellipsis = Some(ellipsis.to_owned());
         }
+        if let Some(color) = inherited.shadow_color {
+            let offset = inherited.shadow_offset.unwrap_or([0.0, 0.0]);
+            let blur = inherited.shadow_radius.unwrap_or(0.0);
+            text.shadow =
+                (!color.is_transparent() && (offset != [0.0, 0.0] || blur > 0.0)).then(|| {
+                    scene::TextShadow {
+                        offset,
+                        blur_sigma: (blur * 0.5).max(0.0),
+                        color: color.0.to_be_bytes(),
+                    }
+                });
+        } else if inherited.shadow_offset.is_some() || inherited.shadow_radius.is_some() {
+            let offset = inherited.shadow_offset.unwrap_or([0.0, 0.0]);
+            let blur = inherited.shadow_radius.unwrap_or(0.0);
+            if offset != [0.0, 0.0] || blur > 0.0 {
+                text.shadow = Some(scene::TextShadow {
+                    offset,
+                    blur_sigma: (blur * 0.5).max(0.0),
+                    color: text.color,
+                });
+            }
+        }
         if let Some(live) = node.text().filter(|live| *live.style == paragraph) {
             text.style = Arc::clone(&live.style);
         } else if *text.style != paragraph {
@@ -360,6 +460,14 @@ pub(super) fn project(
     project_paint(&mut next.paint, resolved);
     project_geometry(&mut next, resolved, node, slot);
     (next, inherited)
+}
+
+fn project_border_style(border: style::BorderStyle) -> scene::StrokeLineStyle {
+    match border {
+        style::BorderStyle::Dashed => scene::StrokeLineStyle::Dashed,
+        style::BorderStyle::Dotted => scene::StrokeLineStyle::Dotted,
+        style::BorderStyle::Solid => scene::StrokeLineStyle::Solid,
+    }
 }
 
 fn project_paint(paint: &mut PaintProps, style: &ResolvedClassStyle) {
@@ -395,24 +503,44 @@ fn project_paint(paint: &mut PaintProps, style: &ResolvedClassStyle) {
         paint.borders = scene::EdgeBorders {
             widths: view.borders.widths.to_array().map(|width| width.0),
             colors: view.borders.colors.map(|color| color.0.to_be_bytes()),
+            style: project_border_style(view.borders.style),
         };
     }
     if style.was_set(K::OutlineWidth)
         || style.was_set(K::OutlineColor)
         || style.was_set(K::OutlineStyle)
+        || style.was_set(K::OutlineOffset)
         || view.outline != defaults.outline
     {
         paint.outline_width = view.outline.width.0;
         paint.outline_color = view.outline.color.0.to_be_bytes();
+        paint.outline_style = project_border_style(view.outline.style);
+        paint.outline_offset = view.outline.offset.0;
     }
     if style.was_set(K::Opacity) || view.opacity != 1.0 {
         paint.alpha = (view.opacity < 1.0).then(|| opacity_byte(view.opacity));
     }
     if style.was_set(K::MixBlendMode) || view.blend_mode != defaults.blend_mode {
         paint.blend = match view.blend_mode {
+            effects::BlendMode::Normal | effects::BlendMode::PlusDarker => {
+                scene::BlendMode::SrcOver
+            }
             effects::BlendMode::Multiply => scene::BlendMode::Multiply,
             effects::BlendMode::Screen => scene::BlendMode::Screen,
-            _ => scene::BlendMode::SrcOver,
+            effects::BlendMode::Overlay => scene::BlendMode::Overlay,
+            effects::BlendMode::Darken => scene::BlendMode::Darken,
+            effects::BlendMode::Lighten => scene::BlendMode::Lighten,
+            effects::BlendMode::ColorDodge => scene::BlendMode::ColorDodge,
+            effects::BlendMode::ColorBurn => scene::BlendMode::ColorBurn,
+            effects::BlendMode::HardLight => scene::BlendMode::HardLight,
+            effects::BlendMode::SoftLight => scene::BlendMode::SoftLight,
+            effects::BlendMode::Difference => scene::BlendMode::Difference,
+            effects::BlendMode::Exclusion => scene::BlendMode::Exclusion,
+            effects::BlendMode::Hue => scene::BlendMode::Hue,
+            effects::BlendMode::Saturation => scene::BlendMode::Saturation,
+            effects::BlendMode::Color => scene::BlendMode::Color,
+            effects::BlendMode::Luminosity => scene::BlendMode::Luminosity,
+            effects::BlendMode::PlusLighter => scene::BlendMode::PlusLighter,
         };
     }
     let effects = view.effects.as_deref();
@@ -420,12 +548,13 @@ fn project_paint(paint: &mut PaintProps, style: &ResolvedClassStyle) {
         paint.box_shadows = effects
             .into_iter()
             .flat_map(|value| &value.box_shadows)
-            .filter(|shadow| !shadow.inset && shadow.is_visible())
+            .filter(|shadow| shadow.is_visible())
             .map(|shadow| scene::BoxShadow {
                 offset: [shadow.offset_x.0, shadow.offset_y.0],
                 blur_sigma: shadow.blur.0 * 0.5,
                 spread: shadow.spread.0,
                 color: shadow.color.0.to_be_bytes(),
+                inset: shadow.inset,
             })
             .collect();
     }
@@ -437,10 +566,23 @@ fn project_paint(paint: &mut PaintProps, style: &ResolvedClassStyle) {
                 std::array::from_fn(|column| matrix[row * 5 + column])
             }))
         });
+        paint.drop_shadows = effects::drop_shadows(filters)
+            .into_iter()
+            .filter(|(_, _, _, color)| !color.is_transparent())
+            .map(|(ox, oy, blur, color)| scene::DropShadow {
+                offset: [ox.0, oy.0],
+                blur_sigma: blur.0 * 0.5,
+                color: color.0.to_be_bytes(),
+            })
+            .collect();
     }
     let backdrop = effects.map_or(&[][..], |value| value.backdrop_filters.as_slice());
     if style.was_set(K::BackdropFilter) || !backdrop.is_empty() {
         paint.backdrop = effects::blur_radius(backdrop).0;
+    }
+    let clip_path = effects.and_then(|value| value.clip_path.as_ref());
+    if style.was_set(K::ClipPath) || clip_path.is_some() {
+        paint.clip_shape = clip_path.cloned();
     }
 }
 
@@ -449,10 +591,19 @@ pub(super) fn depends_on_size(view: &ViewStyle) -> bool {
         || first_gradient(view).is_some_and(|gradient| {
             gradient.has_lengths() || !matches!(gradient.kind, GradientKind::Conic { .. })
         })
+        || mask_images(view).iter().any(|gradient| {
+            gradient.has_lengths() || !matches!(gradient.kind, GradientKind::Conic { .. })
+        })
 }
 
 fn first_gradient(view: &ViewStyle) -> Option<&effects::Gradient> {
     view.effects.as_ref()?.background_images.first()
+}
+
+fn mask_images(view: &ViewStyle) -> &[effects::Gradient] {
+    view.effects
+        .as_ref()
+        .map_or(&[][..], |effects| effects.mask_images.as_slice())
 }
 
 pub(super) fn project_geometry(
@@ -469,11 +620,20 @@ pub(super) fn project_geometry(
         px(node.h().max(f32::EPSILON)),
     );
     if !view.transform.is_identity()
-        || [K::Transform, K::Translate, K::Rotate, K::Scale]
-            .into_iter()
-            .any(|key| style.was_set(key))
+        || view.backface_hidden
+        || style.perspective.is_some()
+        || [
+            K::Transform,
+            K::Translate,
+            K::Rotate,
+            K::Scale,
+            K::TransformOrigin,
+            K::BackfaceVisibility,
+        ]
+        .into_iter()
+        .any(|key| style.was_set(key))
     {
-        next.transform = project_transform(view, bounds);
+        next.transform = project_transform(view, style.perspective, bounds);
     } else {
         next.transform = slot.initial.transform();
     }
@@ -484,35 +644,55 @@ pub(super) fn project_geometry(
     } else {
         slot.initial.gradient()
     };
+    let masks = mask_images(view);
+    next.paint.mask_images = if style.was_set(K::MaskImage) || !masks.is_empty() {
+        masks
+            .iter()
+            .map(|gradient| project_gradient(gradient, bounds))
+            .collect()
+    } else {
+        slot.initial.mask_images()
+    };
 }
 
 fn apply_translation_inset(next: &mut Presentation, slot: &NodeStyle) {
     if let Some(([top, right, bottom, left], InsetMode::Translate)) = slot.layout_inset() {
         let transform = next.transform_mut();
-        transform.translate_x += left - right;
-        transform.translate_y += top - bottom;
+        let dx = left - right;
+        let dy = top - bottom;
+        transform.translate_x += dx;
+        transform.translate_y += dy;
+        if let Some(ref mut m) = transform.matrix4 {
+            m[12] += dx;
+            m[13] += dy;
+        }
     }
 }
 
-fn project_transform(view: &ViewStyle, bounds: Size<Points>) -> Option<TransformGeom> {
-    if view.transform.is_identity() {
+fn project_transform(
+    view: &ViewStyle,
+    perspective: Option<Points>,
+    bounds: Size<Points>,
+) -> Option<TransformGeom> {
+    if view.transform.is_identity() && !view.backface_hidden && perspective.is_none() {
         return None;
     }
     let transform = view.transform.resolve_fractions(bounds);
-    let mut matrix = transform.matrix(|_| None);
-    if !matrix.is_2d() {
-        // Compose the remaining operations in the original order.
-        matrix = transform.matrix(|index| match transform.ops()[index].kind {
-            TransformKind::RotateX | TransformKind::RotateY | TransformKind::Perspective => {
-                Some(0.0)
-            }
-            _ => None,
-        });
-        if matrix == Matrix::IDENTITY {
-            return None;
-        }
-    }
-    let parts = matrix.decompose()?;
+    let matrix = transform.matrix(|_| None);
+    let has_skew = transform.ops().iter().any(|op| {
+        matches!(op.kind, TransformKind::SkewX | TransformKind::SkewY) && op.value != 0.0
+    });
+    let needs_matrix4 = !matrix.is_2d() || has_skew;
+    let (tx, ty, rotate_rad, scale_x, scale_y) = match matrix.decompose() {
+        Some(parts) => (
+            parts.translate[0].0,
+            parts.translate[1].0,
+            parts.rotate[2].0,
+            f32_from_f64(parts.scale[0]),
+            f32_from_f64(parts.scale[1]),
+        ),
+        None => (0.0, 0.0, 0.0, 1.0, 1.0),
+    };
     let pivot = |len| match len {
         DefiniteLength::Fraction(fraction) => (0.0, fraction.0),
         DefiniteLength::Absolute(length) => (length.to_points(REM_SIZE).0, 0.0),
@@ -520,12 +700,15 @@ fn project_transform(view: &ViewStyle, bounds: Size<Points>) -> Option<Transform
     let (x, ratio_x) = pivot(view.transform_origin.x);
     let (y, ratio_y) = pivot(view.transform_origin.y);
     Some(TransformGeom {
-        translate_x: parts.translate[0].0,
-        translate_y: parts.translate[1].0,
-        rotate_rad: parts.rotate[2].0,
-        scale_x: f32_from_f64(parts.scale[0]),
-        scale_y: f32_from_f64(parts.scale[1]),
+        translate_x: tx,
+        translate_y: ty,
+        rotate_rad,
+        scale_x,
+        scale_y,
         pivot: Some((x, y, ratio_x, ratio_y)),
+        matrix4: needs_matrix4.then(|| matrix.0.map(f32_from_f64)),
+        backface_hidden: view.backface_hidden,
+        child_perspective: perspective.map(|p| p.0),
     })
 }
 

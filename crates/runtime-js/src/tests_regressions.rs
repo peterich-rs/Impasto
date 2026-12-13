@@ -3314,3 +3314,76 @@ fn sync_blur_on_detach_dispatches_after_commit_without_borrow_panic() {
     assert_eq!(texts(&frame), ["blurred"]);
     assert!(app.take_faults().is_empty());
 }
+
+#[test]
+fn range_list_reads_only_the_window_and_follows_until_scrolled_away() {
+    let mut app = launch(
+        r#"
+        import { List, Text, mount, signal, createScrollController } from "impasto";
+        const count = signal(100000);
+        const revision = signal("A");
+        const ctrl = createScrollController();
+        let calls = 0;
+        const query = (offset, limit) => {
+            if (limit > 64 || ++calls > 30) throw Error("unbounded list query " + [offset, limit, calls]);
+            const total = count();
+            const prefix = revision();
+            return { total, rows: Array.from({length: Math.max(0, Math.min(total - offset, limit))},
+                (_, i) => prefix + (offset + i)) };
+        };
+        mount(() => <List style={{height: 80, width: 160}} controller={ctrl}
+            estimatedItemHeight={20} overscan={1} followEnd queryRange={query}
+            empty={<Text>empty list</Text>}
+            renderItem={item => <Text style={{height:20}}>{item()}</Text>}/>);
+        Object.assign(globalThis, { count, revision, ctrl });
+    "#,
+    );
+    let mut tick = 0;
+    for (change, expected) in [
+        ("", "A99999"),
+        ("count.set(100001)", "A100000"),
+        ("revision.set('B')", "B100000"),
+        ("ctrl.scrollTo(0, 5000)", "B250"),
+        ("count.set(100100); revision.set('C')", "C250"),
+        ("ctrl.scrollTo(0, 9999999)", "C100099"),
+        ("count.set(100101)", "C100100"),
+        ("count.set(0)", "empty list"),
+        ("count.set(5)", "C4"),
+    ] {
+        app.test_eval(change).expect("update range");
+        let mut rows = Vec::new();
+        for _ in 0..4 {
+            let frame = app.frame(FrameTime::at(f64::from(tick) * 16.0));
+            tick += 1;
+            rows.extend(texts(&frame));
+        }
+        assert!(
+            rows.iter().any(|row| row == expected),
+            "{expected} after {change}: {rows:?}"
+        );
+        assert!(app.take_faults().is_empty());
+    }
+}
+
+#[test]
+fn range_list_accepts_explicit_count_and_measures_variable_rows() {
+    let mut app = launch(
+        r#"
+        import { List, Text, mount, createScrollController } from "impasto";
+        const ctrl = createScrollController();
+        globalThis.measuredBottom = () => ctrl.offset().y + ctrl.node().rect().height;
+        mount(() => <List style={{height: 80, width: 160}} controller={ctrl}
+            itemCount={10} queryRange={(start, n) => Array.from({length:n}, (_, i) => start + i)}
+            followEnd estimatedItemHeight={20} overscan={10}
+            renderItem={item => <Text style={{height:item() % 2 ? 40 : 20}}>Row {item()}</Text>}/>);
+    "#,
+    );
+    for step in 0..6 {
+        app.frame(FrameTime::at(f64::from(step) * 16.0));
+    }
+    app.test_eval(
+        "if (measuredBottom() !== 300) throw Error('wrong measured end ' + measuredBottom())",
+    )
+    .expect("follow the measured content edge");
+    assert!(app.take_faults().is_empty());
+}

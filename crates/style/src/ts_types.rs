@@ -13,19 +13,24 @@ type Distribute = "flex-start" | "flex-end" | "center" | "stretch" | "space-betw
 type Angle = `${number}${"deg" | "rad" | "grad" | "turn"}`;
 type Length = `${number}${"" | "px" | "rem"}`;
 type Translation = Length | `${number}%`;
-type Transform2D =
+type TransformFn =
   | `translate(${Translation}${"" | `, ${Translation}`})`
   | `${"translateX" | "translateY"}(${Translation})`
-  | `${"rotate" | "rotateZ"}(${Angle})`
+  | `${"rotate" | "rotateZ" | "rotateX" | "rotateY"}(${Angle})`
+  | `skew(${Angle}${"" | `, ${Angle}`})`
+  | `${"skewX" | "skewY"}(${Angle})`
+  | `perspective(${Length})`
   | `scale(${number}${"" | `, ${number}`})`
   | `${"scaleX" | "scaleY"}(${number})`;
 type OuterShadow = `${Length} ${Length}` | `${Length} ${Length} ${Length}` | `${Length} ${Length} ${Length} ${Length}`
   | `${Length} ${Length} ${ColorValue}`
   | `${Length} ${Length} ${Length} ${ColorValue}`
   | `${Length} ${Length} ${Length} ${Length} ${ColorValue}`;
+type BoxShadowItem = OuterShadow | `inset ${OuterShadow}` | `${OuterShadow} inset`;
 type FilterFunction = `blur(${Length})` | `hue-rotate(${Angle})`
+  | `drop-shadow(${Length} ${Length}${"" | ` ${Length}`}${"" | ` ${ColorValue}`})`
   | `${"brightness" | "contrast" | "grayscale" | "invert" | "opacity" | "saturate" | "sepia"}(${number}${"" | "%"})`;
-type TransitionProperty = "none" | "all" | "colors" | "color" | "background-color" | "border-color" | "opacity" | "transform" | "translate" | "rotate" | "scale" | "border-radius";
+type TransitionProperty = "none" | "all" | "colors" | "color" | "background-color" | "border-color" | "opacity" | "transform" | "translate" | "rotate" | "scale" | "border-radius" | "clip-path" | "mask-image";
 "#;
 
 const INTERFACES: &[(StyleGroup, &str)] = &[
@@ -69,9 +74,6 @@ fn supported_type(entry: &StyleType) -> Option<&str> {
         | "animationTimingFunction"
         | "animationIterationCount"
         | "animationFrameRate"
-        | "backfaceVisibility"
-        | "clipPath"
-        | "maskImage"
         | "fill"
         | "stroke"
         | "strokeWidth"
@@ -79,17 +81,9 @@ fn supported_type(entry: &StyleType) -> Option<&str> {
         | "glassEffect"
         | "glassTintColor"
         | "fontVariant"
-        | "letterSpacing"
-        | "textShadow"
         | "textIndent"
-        | "textTransform"
         | "textAlignVertical"
         | "verticalAlign"
-        | "textDecorationStyle"
-        | "textDecorationThickness"
-        | "textDecorationColor"
-        | "textUnderlineOffset"
-        | "outlineOffset"
         | "objectPosition"
         | "placeholderColor"
         | "selectionColor"
@@ -105,23 +99,41 @@ fn supported_type(entry: &StyleType) -> Option<&str> {
         "top" | "left" => "DimensionValue",
         "backgroundColor" | "color" | "borderColor" => "ColorValue",
         "opacity" => "number",
-        "boxShadow" => "\"none\" | OuterShadow",
+        "boxShadow" => "\"none\" | BoxShadowItem | `${BoxShadowItem}, ${string}`",
         "backgroundImage" => {
             "\"none\" | `linear-gradient(${string})` | `radial-gradient(${string})` | `conic-gradient(${string})`"
         }
-        "filter" => "\"none\" | FilterFunction",
+        "filter" => "\"none\" | FilterFunction | `${FilterFunction} ${string}`",
         "backdropFilter" => "\"none\" | `blur(${Length})`",
-        "borderStyle" | "outlineStyle" => "\"solid\" | \"none\" | \"hidden\"",
-        "mixBlendMode" => "\"normal\" | \"multiply\" | \"screen\"",
+        "clipPath" => {
+            "\"none\" | `inset(${string})` | `circle(${string})` | `ellipse(${string})` | `polygon(${string})` | `path(${string})`"
+        }
+        "borderStyle" | "outlineStyle" => {
+            "\"solid\" | \"dashed\" | \"dotted\" | \"none\" | \"hidden\""
+        }
+        "outlineOffset" => "LengthValue",
+        "mixBlendMode" => {
+            "\"normal\" | \"multiply\" | \"screen\" | \"overlay\" | \"darken\" | \"lighten\" | \"color-dodge\" | \"color-burn\" | \"hard-light\" | \"soft-light\" | \"difference\" | \"exclusion\" | \"hue\" | \"saturation\" | \"color\" | \"luminosity\" | \"plus-lighter\""
+        }
         "translate" => "number | Translation | `${Translation} ${Translation}`",
-        "rotate" => "number | Angle",
+        "rotate" => "number | Angle | `${\"x\" | \"y\" | \"z\"} ${Angle}`",
         "scale" => "number | `${number}%` | `${number} ${number}`",
-        "transform" => "\"none\" | Transform2D",
+        "transform" => "\"none\" | TransformFn | `${TransformFn} ${string}`",
         "transformOrigin" => "string",
+        "backfaceVisibility" => "\"visible\" | \"hidden\"",
+        "maskImage" => {
+            "\"none\" | `linear-gradient(${string})` | `radial-gradient(${string})` | `conic-gradient(${string})`"
+        }
         "transitionProperty" => {
             "TransitionProperty | `${TransitionProperty}, ${TransitionProperty}`"
         }
         "textOverflow" => "\"ellipsis\" | \"clip\" | \"visible\"",
+        "textTransform" => "\"none\" | \"uppercase\" | \"lowercase\" | \"capitalize\"",
+        "textDecorationStyle" => "\"solid\" | \"double\" | \"dotted\" | \"dashed\" | \"wavy\"",
+        "textDecorationThickness" | "textUnderlineOffset" => "LengthValue",
+        "textDecorationColor" => "ColorValue",
+        "textShadow" => "\"none\" | OuterShadow",
+        "letterSpacing" => "LengthValue | `${number}em`",
         "textAlign" => "\"auto\" | \"left\" | \"right\" | \"center\" | \"start\" | \"end\"",
         "visibility" => "\"visible\" | \"hidden\"",
         "cursor" => {
@@ -146,21 +158,20 @@ mod tests {
             "cornerSmoothing?: boolean",
             "fontStyle?: \"normal\" | \"italic\"",
             "mixBlendMode?: \"normal\" | \"multiply\" | \"screen\"",
+            "textShadow?: \"none\" | OuterShadow",
+            "clipPath?: \"none\"",
+            "rotateX",
+            "rotateY",
+            "perspective",
+            "backfaceVisibility",
+            "maskImage",
         ] {
             assert!(types.contains(name), "{name}");
         }
         for name in [
-            "rotateX",
-            "rotateY",
             "translateZ",
-            "perspective",
             "matrix3d",
-            "backfaceVisibility",
             "transformStyle",
-            "inset",
-            "textShadow",
-            "clipPath",
-            "maskImage",
             "PaintStyle",
             "AnimatedNode",
         ] {

@@ -190,6 +190,10 @@ pub(super) fn scene_marks_in_commands(
             | crate::scene::Command::PushCornerClip {
                 bounds: [x, y, w, h],
                 ..
+            }
+            | crate::scene::Command::PushClipPath {
+                bounds: [x, y, w, h],
+                ..
             } => {
                 let mut clips = clips;
                 clips.push(SceneClip {
@@ -217,8 +221,12 @@ pub(super) fn scene_marks_in_commands(
             crate::scene::Command::PushOpacity { .. }
             | crate::scene::Command::PushBlur { .. }
             | crate::scene::Command::PushColorFilter { .. }
+            | crate::scene::Command::PushDropShadow { .. }
             | crate::scene::Command::PushBackdropBlur { .. }
             | crate::scene::Command::PushBackdropMaterial { .. }
+            | crate::scene::Command::PushMask { .. }
+            | crate::scene::Command::PushPathClip { .. }
+            | crate::scene::Command::PushTransformMatrix { .. }
             | crate::scene::Command::PushBlend { .. } => {
                 stack.push((ctm, clips));
             }
@@ -304,6 +312,10 @@ pub(super) fn scene_marks_in_layers(tree: &crate::scene::LayerTree) -> Vec<Mark>
                 | crate::scene::LayerKind::CornerClip {
                     bounds: [x, y, w, h],
                     ..
+                }
+                | crate::scene::LayerKind::ClipPath {
+                    bounds: [x, y, w, h],
+                    ..
                 } => {
                     if let Some(child) = child {
                         let mut clips = clips.to_vec();
@@ -314,8 +326,12 @@ pub(super) fn scene_marks_in_layers(tree: &crate::scene::LayerTree) -> Vec<Mark>
                 crate::scene::LayerKind::Opacity { .. }
                 | crate::scene::LayerKind::Blur { .. }
                 | crate::scene::LayerKind::ColorFilter { .. }
+                | crate::scene::LayerKind::DropShadow { .. }
                 | crate::scene::LayerKind::BackdropBlur { .. }
                 | crate::scene::LayerKind::BackdropMaterial { .. }
+                | crate::scene::LayerKind::Mask { .. }
+                | crate::scene::LayerKind::PathClip { .. }
+                | crate::scene::LayerKind::TransformMatrix { .. }
                 | crate::scene::LayerKind::Blend { .. } => {
                     if let Some(child) = child {
                         walk(tree, child, ctm, clips, marks);

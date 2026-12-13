@@ -434,6 +434,7 @@ fn bounds_spring_notifies_on_ticks_and_keeps_velocity_through_both_retargets()
         target: 40.,
         stiffness: 220.,
         damping: 30.,
+        threshold: crate::motion::RestThreshold::POINTS,
     };
     tree.tick_motions(30.);
     tree.solve_post_layout_constraints()?;

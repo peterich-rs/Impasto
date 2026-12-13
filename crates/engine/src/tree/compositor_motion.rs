@@ -29,10 +29,17 @@ pub(super) struct MotionLayers {
     pub(super) linked_effect: bool,
 }
 
+impl MotionLayers {
+    pub(super) fn forces_layer(&self) -> bool {
+        self.linked_transform || self.transition_opacity || self.linked_effect
+    }
+}
+
 /// Geometry exported by a settled list driver after verifying its mounted rows.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct ListCompositorWindow {
     pub bounds: [f32; 2],
+    pub viewability_bounds: Option<[f32; 2]>,
     pub prefetch_edges: [Option<f32>; 2],
     pub horizontal_thumb: Option<ListCompositorLink>,
     pub vertical_thumb: Option<ListCompositorLink>,
@@ -66,7 +73,7 @@ struct ResolvedTrackTarget {
 
 impl Tree {
     pub(super) fn begin_compositor_record(&mut self) {
-        self.scene.motion_layers.clear();
+        let prev = std::mem::take(&mut self.scene.motion_layers);
         for (&node, rules) in &self.motion.scroll_bindings {
             let layers = self.scene.motion_layers.entry(node).or_default();
             for rule in rules.values() {
@@ -114,6 +121,27 @@ impl Tree {
                 }
             }
         }
+        self.mark_motion_graph_layers();
+
+        let mut changed = Vec::new();
+        for (&node, layers) in &prev {
+            let now_forces = self
+                .scene
+                .motion_layers
+                .get(&node)
+                .is_some_and(MotionLayers::forces_layer);
+            if layers.forces_layer() != now_forces {
+                changed.push(node);
+            }
+        }
+        for (&node, layers) in &self.scene.motion_layers {
+            if layers.forces_layer() && !prev.contains_key(&node) {
+                changed.push(node);
+            }
+        }
+        for node in changed {
+            self.invalidate_subtree_layers(node);
+        }
     }
 
     pub(super) fn finish_compositor_record(&mut self) {
@@ -133,11 +161,22 @@ impl Tree {
                 self.scene.retained.tracked_layers.insert(binding.layer);
             }
         }
+        let programs = self.build_compositor_programs();
+        for program in &programs {
+            for binding in program.bindings.iter() {
+                self.scene.retained.tracked_layers.insert(binding.layer);
+            }
+        }
         self.motion.motions.mark_tracks_fresh();
         self.scene.layers.tracks = if tracks.is_empty() {
             Arc::default()
         } else {
             Arc::from(tracks)
+        };
+        self.scene.layers.programs = if programs.is_empty() {
+            Arc::default()
+        } else {
+            Arc::from(programs)
         };
     }
 
@@ -257,12 +296,12 @@ impl Tree {
                     return Some(());
                 };
                 let window = window.as_ref()?;
+                track.scroll_window = Some(window.bounds);
+                track.list_prefetch_edges = window.prefetch_edges;
                 let links = if prop == CompositorProp::ScrollY {
-                    track.scroll_window = Some(window.bounds);
-                    track.list_prefetch_edges = window.prefetch_edges;
                     [window.vertical_thumb, window.sticky]
                 } else {
-                    [window.horizontal_thumb, None]
+                    [window.horizontal_thumb, window.sticky]
                 };
                 let target_prop = if prop == CompositorProp::ScrollX {
                     ScrollTargetProp::TranslateX
@@ -292,11 +331,14 @@ impl Tree {
                 } else {
                     y
                 };
-                if prop == CompositorProp::OverscrollY
-                    && let Some(Some(window)) = window
-                {
+                if let Some(Some(window)) = window {
                     let base = track.overscroll_base;
-                    let limit = self.scroll_limits(motion.node).1;
+                    let (limit_x, limit_y) = self.scroll_limits(motion.node);
+                    let limit = if prop == CompositorProp::OverscrollX {
+                        limit_x
+                    } else {
+                        limit_y
+                    };
                     let low = if base == 0.0 {
                         f32::NEG_INFINITY
                     } else {
@@ -432,6 +474,15 @@ impl Tree {
         self.append_scroll_rule_bindings(motion, prop, &mut bindings)?;
         track.scroll_bindings = bindings.into();
         track.threshold_window = self.scroll_threshold_range(motion.node, prop);
+        if matches!(prop, CompositorProp::ScrollX | CompositorProp::ScrollY)
+            && let Some(Some(window)) = self.motion.list_compositor_windows.get(&motion.node)
+            && let Some(bounds) = window.viewability_bounds
+        {
+            track.threshold_window = Some(match track.threshold_window {
+                Some([a, b]) => [a.max(bounds[0]), b.min(bounds[1])],
+                None => bounds,
+            });
+        }
         track.sample(self.motion.clock_ms)?;
         Some(track)
     }
@@ -469,7 +520,7 @@ impl Tree {
         let list = links
             .into_iter()
             .flat_map(move |window| match prop {
-                AnimProp::ScrollX => [window.horizontal_thumb, None],
+                AnimProp::ScrollX => [window.horizontal_thumb, window.sticky],
                 AnimProp::ScrollY => [window.vertical_thumb, window.sticky],
                 _ => [None, None],
             })
@@ -505,7 +556,7 @@ impl Tree {
         })
     }
 
-    fn platform_view_conflict(&self) -> Option<(NodeId, NodeId)> {
+    pub(super) fn platform_view_conflict(&self) -> Option<(NodeId, NodeId)> {
         let root = self.store.root?;
         if self.store.platform_views.is_empty() || self.motion.motions.is_empty() {
             return None;
@@ -665,7 +716,18 @@ impl Tree {
                 );
             }
         }
-        if self.motion.motions.len() != tracks.len() {
+        let programs = self.scene.layers.programs.as_ref();
+        for entry in &self.motion.graph_engine.timelines {
+            if !programs
+                .iter()
+                .any(|program| program.id == entry.timeline.id)
+            {
+                return Err(CompositorBlockReason::UnsupportedTrack { node: 0 });
+            }
+        }
+        if self.motion.motions.len() != tracks.len()
+            || self.motion.graph_engine.timelines.len() != programs.len()
+        {
             return Err(CompositorBlockReason::PendingUiWork);
         }
         Ok(())
@@ -683,6 +745,7 @@ impl Tree {
     /// Align the tree with the last frame actually shown before delivering input.
     pub fn commit_compositor_state(&mut self, snapshot: &CompositorSnapshot) {
         self.motion.clock_ms = self.motion.clock_ms.max(snapshot.target_ms);
+        self.commit_compositor_programs(snapshot.target_ms, &snapshot.program_samples);
         for sample in &snapshot.samples {
             if let Some(motion) = self
                 .motion
@@ -697,7 +760,7 @@ impl Tree {
                 if let Some(Some(window)) = self.motion.list_compositor_windows.get(&node).copied()
                 {
                     let links = match prop {
-                        AnimProp::ScrollX => [window.horizontal_thumb, None],
+                        AnimProp::ScrollX => [window.horizontal_thumb, window.sticky],
                         AnimProp::ScrollY => [window.vertical_thumb, window.sticky],
                         _ => [None; 2],
                     };
@@ -876,6 +939,7 @@ mod tests {
         tree.commit_compositor_state(&CompositorSnapshot {
             target_ms,
             samples: vec![sample],
+            program_samples: Vec::new(),
         });
         assert_eq!(tree.scroll_offset(scroll)?, (0.0, sample.value));
         assert!(
@@ -1067,6 +1131,53 @@ mod platform_conflicts {
             })
             .expect("sampled PaintSlot color");
         assert!(mid[3] > 100 && mid[3] < 160, "mid alpha {mid:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn clipped_parent_promotes_when_child_has_motion_graph_binding() -> Result<(), Error> {
+        use crate::scene::LayerKind;
+        let mut tree = Tree::new(MonoShaper::default());
+        let root = tree.column(0.0)?;
+        let clip_box = tree.sized(120.0, 20.0)?;
+        let fill = tree.sized(120.0, 20.0)?;
+        tree.set_inline_style(
+            clip_box,
+            Some(style::StylePatch::parse([
+                ("overflow", style::StyleValue::Str("hidden")),
+                ("backgroundColor", style::StyleValue::Str("#ffffff")),
+            ])?),
+        )?;
+        tree.set_inline_style(
+            fill,
+            Some(style::StylePatch::parse([(
+                "backgroundColor",
+                style::StyleValue::Str("#3b82f6"),
+            )])?),
+        )?;
+        tree.add_child(root, clip_box)?;
+        tree.add_child(clip_box, fill)?;
+        tree.layout()?;
+
+        // First record caches clip_box as a settled clip (flat subtree).
+        tree.record_layers()?;
+
+        // Attaching a MotionGraph transform binding to the child must invalidate
+        // clip_box's cached subtree_layers and promote it to a Clip layer so the
+        // child's transform layer does not split a settled clip run.
+        let mv = tree.create_motion_value(0.5);
+        let binding = tree.bind_motion(mv, fill, AnimProp::ScaleX)?;
+        tree.record_layers()?;
+        assert!(
+            tree.layer_tree()
+                .layers
+                .iter()
+                .any(|layer| matches!(layer.kind, LayerKind::Clip { .. })),
+            "clip parent must promote to LayerKind::Clip for motion-bound child",
+        );
+
+        tree.unbind_motion(binding);
+        tree.record_layers()?;
         Ok(())
     }
 }

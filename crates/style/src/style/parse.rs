@@ -1068,7 +1068,7 @@ impl StyleKey {
             }),
             K::ClipPath => PropertyValue::ClipPath(match keyword(value)? {
                 None | Some("none") => None,
-                Some(s) => Some(css::clip_inset(s).ok_or(StyleError::InvalidValue)?),
+                Some(s) => Some(css::clip_shape(s).ok_or(StyleError::InvalidValue)?),
             }),
             K::Filter => PropertyValue::Filters(match keyword(value)? {
                 None => Rc::from([]),

@@ -37,7 +37,7 @@ public final class ImpastoConnectivityPlugin: ImpastoPlugin {
     private var listening = false
     private var recent: State?
     private var requests: [ImpastoNativeRequest] = []
-    private let queue = DispatchQueue(label: "dev.impasto.connectivity")
+    private let queue = DispatchQueue(label: "dev.impasto.connectivity", qos: .utility)
 
     public static func register(with host: ImpastoHost) { host.registerPlugin(Self()) }
     public func installed(in host: ImpastoHost) { self.host = host }

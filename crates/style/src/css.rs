@@ -1310,6 +1310,205 @@ pub(crate) fn position(w: &[&str]) -> Option<(f32, f32)> {
     Some((x, y))
 }
 
+pub(crate) fn clip_shape(s: &str) -> Option<crate::effects::ClipShape> {
+    let trimmed = s.trim();
+    if trimmed.starts_with("inset(") {
+        return clip_inset(trimmed).map(crate::effects::ClipShape::Inset);
+    }
+    if let Some(args) = trimmed
+        .strip_prefix("circle(")
+        .and_then(|v| v.strip_suffix(')'))
+    {
+        return parse_clip_circle(args.trim());
+    }
+    if let Some(args) = trimmed
+        .strip_prefix("ellipse(")
+        .and_then(|v| v.strip_suffix(')'))
+    {
+        return parse_clip_ellipse(args.trim());
+    }
+    if let Some(args) = trimmed
+        .strip_prefix("polygon(")
+        .and_then(|v| v.strip_suffix(')'))
+    {
+        return parse_clip_polygon(args.trim());
+    }
+    if let Some(args) = trimmed
+        .strip_prefix("path(")
+        .and_then(|v| v.strip_suffix(')'))
+    {
+        return parse_clip_path(args.trim());
+    }
+    None
+}
+
+fn parse_clip_radius(token: &str) -> Option<crate::effects::ClipRadius> {
+    match token {
+        "closest-side" => Some(crate::effects::ClipRadius::ClosestSide),
+        "farthest-side" => Some(crate::effects::ClipRadius::FarthestSide),
+        _ => {
+            let l = length_or_percent(token)?;
+            let non_neg = match l {
+                DefiniteLength::Absolute(a) => a.to_points(crate::geometry::REM_SIZE).0 >= 0.0,
+                DefiniteLength::Fraction(p) => p.0 >= 0.0,
+            };
+            non_neg.then_some(crate::effects::ClipRadius::Length(l))
+        }
+    }
+}
+
+fn parse_clip_position(tokens: &[&str]) -> Option<[DefiniteLength; 2]> {
+    let fifty = DefiniteLength::Fraction(Percentage(0.5));
+    let zero = DefiniteLength::Fraction(Percentage(0.0));
+    let hundred = DefiniteLength::Fraction(Percentage(1.0));
+    if tokens.is_empty() {
+        return Some([fifty, fifty]);
+    }
+    let pos_x = |w: &str| match w {
+        "left" => Some(zero),
+        "center" => Some(fifty),
+        "right" => Some(hundred),
+        _ => length_or_percent(w),
+    };
+    let pos_y = |w: &str| match w {
+        "top" => Some(zero),
+        "center" => Some(fifty),
+        "bottom" => Some(hundred),
+        _ => length_or_percent(w),
+    };
+    match tokens {
+        [a] => match *a {
+            "top" => Some([fifty, zero]),
+            "bottom" => Some([fifty, hundred]),
+            "left" => Some([zero, fifty]),
+            "right" => Some([hundred, fifty]),
+            "center" => Some([fifty, fifty]),
+            _ => Some([length_or_percent(a)?, fifty]),
+        },
+        [a, b] => {
+            let swapped = matches!(*a, "top" | "bottom") || matches!(*b, "left" | "right");
+            if swapped {
+                Some([pos_x(b)?, pos_y(a)?])
+            } else {
+                Some([pos_x(a)?, pos_y(b)?])
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_clip_circle(args: &str) -> Option<crate::effects::ClipShape> {
+    let words = words(args);
+    let at = words.iter().position(|w| *w == "at");
+    let (radii, pos) = match at {
+        Some(i) => (&words[..i], Some(&words[i + 1..])),
+        None => (&words[..], None),
+    };
+    let radius = match radii {
+        [] => crate::effects::ClipRadius::ClosestSide,
+        [r] => parse_clip_radius(r)?,
+        _ => return None,
+    };
+    let center = match pos {
+        Some(tokens) => {
+            if tokens.is_empty() {
+                return None;
+            }
+            parse_clip_position(tokens)?
+        }
+        None => [DefiniteLength::Fraction(Percentage(0.5)); 2],
+    };
+    Some(crate::effects::ClipShape::Circle { radius, center })
+}
+
+fn parse_clip_ellipse(args: &str) -> Option<crate::effects::ClipShape> {
+    let words = words(args);
+    let at = words.iter().position(|w| *w == "at");
+    let (radii, pos) = match at {
+        Some(i) => (&words[..i], Some(&words[i + 1..])),
+        None => (&words[..], None),
+    };
+    let (rx, ry) = match radii {
+        [] => (
+            crate::effects::ClipRadius::ClosestSide,
+            crate::effects::ClipRadius::ClosestSide,
+        ),
+        [rx, ry] => (parse_clip_radius(rx)?, parse_clip_radius(ry)?),
+        _ => return None,
+    };
+    let center = match pos {
+        Some(tokens) => {
+            if tokens.is_empty() {
+                return None;
+            }
+            parse_clip_position(tokens)?
+        }
+        None => [DefiniteLength::Fraction(Percentage(0.5)); 2],
+    };
+    Some(crate::effects::ClipShape::Ellipse { rx, ry, center })
+}
+
+fn parse_clip_polygon(args: &str) -> Option<crate::effects::ClipShape> {
+    if args.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<&str> = args.split(',').map(str::trim).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let even_odd = match parts[0] {
+        "evenodd" => {
+            parts.remove(0);
+            true
+        }
+        "nonzero" => {
+            parts.remove(0);
+            false
+        }
+        _ => false,
+    };
+    if parts.is_empty() {
+        return None;
+    }
+    let mut points = Vec::with_capacity(parts.len());
+    for pair in parts {
+        let coords: Vec<&str> = pair.split_whitespace().collect();
+        let [x, y] = coords.as_slice() else {
+            return None;
+        };
+        points.push((length_or_percent(x)?, length_or_percent(y)?));
+    }
+    Some(crate::effects::ClipShape::Polygon {
+        even_odd,
+        points: points.into(),
+    })
+}
+
+fn parse_clip_path(args: &str) -> Option<crate::effects::ClipShape> {
+    let (even_odd, rest) = if let Some(comma) = args.find(',') {
+        let head = args[..comma].trim();
+        let even_odd = match head {
+            "evenodd" => true,
+            "nonzero" => false,
+            _ => return None,
+        };
+        (even_odd, args[comma + 1..].trim())
+    } else {
+        (false, args)
+    };
+    let data = rest
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| rest.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))?;
+    if data.trim().is_empty() {
+        return None;
+    }
+    Some(crate::effects::ClipShape::Path {
+        even_odd,
+        data: std::sync::Arc::from(data.trim()),
+    })
+}
+
 /// A `clip-path` `inset()` shape (CSS Shapes'): one to four lengths or
 /// percentages for the edges, as `margin` takes them, then optionally
 /// `round` and one to four radii, as `border-radius` takes them (in

@@ -920,6 +920,51 @@ impl Host {
         self.back_enabled.take()
     }
 
+    pub(in crate::player) fn effective_frame_rate_policy(
+        &self,
+    ) -> Option<engine::session::FrameRatePolicy> {
+        use engine::session::FrameRatePolicy;
+        let timeline_policy = self
+            .inner()
+            .tree
+            .borrow()
+            .active_timeline_frame_rate_hz()
+            .map(|hz| {
+                if hz <= 24.0 {
+                    FrameRatePolicy::Hz24
+                } else if hz <= 30.0 {
+                    FrameRatePolicy::Hz30
+                } else if hz <= 60.0 {
+                    FrameRatePolicy::Hz60
+                } else {
+                    FrameRatePolicy::High
+                }
+            });
+        let requests = self.frame_rate_requests.borrow();
+        if let Some(policy) = requests
+            .iter()
+            .map(|(_, policy)| *policy)
+            .chain(timeline_policy)
+            .max_by_key(|policy| policy.priority())
+        {
+            Some(policy)
+        } else {
+            self.frame_rate_policy.get()
+        }
+    }
+
+    pub(in crate::player) fn settle_timelines(&self) -> Result<(), String> {
+        if !self.inner().tree.borrow().has_timeline_end_events() {
+            return Ok(());
+        }
+        self.check_exhausted()?;
+        let _budget = self.budget("motion", 0);
+        self.with_turn(|ctx| {
+            let result = dom::motion::settle_timelines(self, &ctx);
+            self.finish(&ctx, "motion", result)
+        })
+    }
+
     pub(in crate::player) fn back_gesture(
         &self,
         event: engine::session::BackGesture,
@@ -1088,19 +1133,18 @@ impl Host {
         let _budget = self.budget("raf", 0);
         let mut output = Ok(());
         let turn = self.runtime.timer_turn();
+        let now_ms = self.runtime.performance_now();
         self.enter_script();
         let result = (|| -> Result<(), String> {
             loop {
                 let callback = poll_raf_timer(&mut self.raf.borrow_mut(), turn);
-                let Some((function, arguments)) = callback else {
+                let Some(function) = callback else {
                     break;
                 };
                 self.with_turn(|ctx| {
-                    let result = arguments
-                        .into_iter()
-                        .map(|value| value.restore(&ctx))
-                        .collect::<js::Result<Vec<_>>>()
-                        .and_then(|values| self.call(&ctx, &function, values));
+                    let result = now_ms
+                        .into_js(&ctx)
+                        .and_then(|timestamp| self.call(&ctx, &function, vec![timestamp]));
                     if let Err(error) = result {
                         self.keep_first_error(&ctx, "timer", error, &mut output);
                     }

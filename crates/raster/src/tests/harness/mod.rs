@@ -22,6 +22,7 @@ pub(in crate::tests) fn rect(bounds: [f32; 4], color: [u8; 4]) -> Command {
         color,
         stroke_width: 0.0,
         stroke_color: [0; 4],
+        stroke_style: engine::scene::StrokeLineStyle::Solid,
         gradient: None,
         shadow: None,
         box_shadows: Arc::from([]),

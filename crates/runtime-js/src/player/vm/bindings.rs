@@ -103,6 +103,22 @@ pub(super) fn string<'js>(ctx: &Ctx<'js>, args: &[Value<'js>], index: usize) -> 
 pub(super) fn boolean<'js>(ctx: &Ctx<'js>, args: &[Value<'js>], index: usize) -> js::Result<bool> {
     Coerced::<bool>::from_js(ctx, value(ctx, args, index)).map(|v| v.0)
 }
+fn parse_frame_rate_policy<'js>(
+    ctx: &Ctx<'js>,
+    args: &[Value<'js>],
+    index: usize,
+) -> js::Result<engine::session::FrameRatePolicy> {
+    value(ctx, args, index)
+        .as_string()
+        .and_then(|s| s.to_string().ok())
+        .and_then(|raw| engine::session::FrameRatePolicy::parse(&raw))
+        .ok_or_else(|| {
+            type_error(
+                ctx,
+                "expected FrameRatePolicy (\"high\" | \"adaptive\" | \"60\" | \"30\" | \"24\")",
+            )
+        })
+}
 pub(super) fn node_id<'js>(
     ctx: &Ctx<'js>,
     args: &[Value<'js>],
@@ -366,6 +382,25 @@ fn native<'js>(
                 .ok_or_else(|| type_error(ctx, "setBackEnabled(enabled)"))?;
             host.back_enabled.set(Some(enabled));
         }
+        "setFrameRatePolicy" => {
+            let policy = parse_frame_rate_policy(ctx, args, 0)?;
+            host.frame_rate_policy.set(Some(policy));
+        }
+        "requestFrameRate" => {
+            let policy = parse_frame_rate_policy(ctx, args, 0)?;
+            let id = host
+                .runtime
+                .allocate_timer_id()
+                .ok_or_else(|| Exception::throw_range(ctx, "frame rate request IDs exhausted"))?;
+            host.frame_rate_requests.borrow_mut().push((id, policy));
+            return (id as f64).into_js(ctx);
+        }
+        "releaseFrameRate" => {
+            let id = handle(ctx, args, 0)?;
+            host.frame_rate_requests
+                .borrow_mut()
+                .retain(|(entry, _)| *entry != id);
+        }
         "onBack" => {
             let callback = saved_function(ctx, args, 0)?;
             let id = host
@@ -542,27 +577,16 @@ fn native<'js>(
         }
         "requestAnimationFrame" => {
             let function = saved_function(ctx, args, 0)?;
-            let _ = optional_num(ctx, args, 1)?;
             let id = host
                 .runtime
                 .allocate_timer_id()
                 .ok_or_else(|| Exception::throw_range(ctx, "callback IDs exhausted"))?;
-            let extra = args
-                .iter()
-                .skip(2)
-                .take(8)
-                .cloned()
-                .map(|v| GcRoot::new(ctx, v))
-                .collect::<js::Result<_>>()?;
             host.raf.borrow_mut().push(RafTimer {
                 id,
-                due: 0,
                 eligible_turn: host.runtime.timer_turn().saturating_add(1),
                 function,
-                extra,
                 active: true,
             });
-            host.wants_frame.set(true);
             return (id as f64).into_js(ctx);
         }
         "cancelAnimationFrame" => {

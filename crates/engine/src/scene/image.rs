@@ -11,6 +11,8 @@ pub const BLURHASH_PREFIX: &str = "blurhash:";
 pub const THUMBHASH_PREFIX: &str = "thumbhash:";
 /// Same-device producers managed by Raster use this external texture namespace.
 pub const GPU_VIEW_TEXTURE_PREFIX: &str = "external:gpuview:";
+/// Declarative offscreen 2D canvases pre-rendered by Raster live in this texture namespace.
+pub const OFFSCREEN_TEXTURE_PREFIX: &str = "impasto-offscreen://";
 
 pub fn is_inline_source(source: &str) -> bool {
     source.starts_with(BLURHASH_PREFIX) || source.starts_with(THUMBHASH_PREFIX)

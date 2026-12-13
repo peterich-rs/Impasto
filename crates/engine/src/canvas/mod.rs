@@ -9,8 +9,9 @@ mod text;
 #[cfg(test)]
 mod tests;
 
-pub use paint::{ColorStop, Gradient, PaintSource};
+pub use paint::{ColorStop, Gradient, PaintSource, Pattern};
 pub use path::{FillRule, Path2D};
+pub(crate) use prepare::path_to_scene;
 pub use prepare::prepare;
 pub use prepare::verb_of as path_verb;
 pub use record::{

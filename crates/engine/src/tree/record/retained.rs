@@ -163,6 +163,38 @@ impl Tree {
         ))
     }
 
+    pub(in crate::tree) fn parent_perspective(
+        &self,
+        id: NodeId,
+        parent_abs: (f32, f32),
+    ) -> Option<(f32, f32, f32)> {
+        let pid = self.get(id)?.parent()?;
+        let parent = self.get(pid)?;
+        let d = parent.transform_geom()?.child_perspective?;
+        Some((
+            d,
+            parent_abs.0 + parent.w() * 0.5,
+            parent_abs.1 + parent.h() * 0.5,
+        ))
+    }
+
+    pub(in crate::tree) fn update_clip_path_slot(&mut self, id: NodeId) -> bool {
+        self.stage_repaint(id, super::super::RepaintReason::CLIP_OR_RADIUS);
+        if self.subtree_has_platform_view(id) {
+            return false;
+        }
+        let Some(&(layer, [x, y, w, h])) = self.scene.retained.clip_paths.get(&id) else {
+            return false;
+        };
+        let Some(style::effects::ClipShape::Inset(inset)) =
+            self.get(id).and_then(|node| node.clip_shape())
+        else {
+            return false;
+        };
+        let (bounds, corners) = super::layers::resolve_clip_inset(inset, x, y, w, h);
+        self.queue_layer_patch(layer, crate::scene::LayerKind::ClipPath { bounds, corners })
+    }
+
     pub(in crate::tree) fn update_transform_slot(&mut self, id: NodeId) -> bool {
         self.stage_repaint(id, super::super::RepaintReason::TRANSFORM_OR_OPACITY);
         if self.subtree_has_platform_view(id) {
@@ -174,7 +206,34 @@ impl Tree {
         let Some(node) = self.get(id) else {
             return false;
         };
-        let geom = node.transform().placed(x, y, w, h);
+        let base = node.transform();
+        let parent_abs = (x - node.x(), y - node.y());
+        let parent_perspective = self.parent_perspective(id, parent_abs);
+        let is_matrix_layer = matches!(
+            self.scene
+                .layers
+                .layers
+                .get(layer.0 as usize)
+                .map(|l| &l.kind),
+            Some(crate::scene::LayerKind::TransformMatrix { .. })
+        );
+        if let Some(matrix) = base.placed_matrix4(x, y, w, h, parent_perspective) {
+            if !is_matrix_layer {
+                return false;
+            }
+            self.canvas_geometry_changed();
+            return self.queue_layer_patch(
+                layer,
+                crate::scene::LayerKind::TransformMatrix {
+                    matrix,
+                    backface_hidden: base.backface_hidden,
+                },
+            );
+        }
+        if is_matrix_layer {
+            return false;
+        }
+        let geom = base.placed(x, y, w, h);
         self.canvas_geometry_changed();
         self.queue_layer_patch(
             layer,
@@ -331,7 +390,9 @@ impl Tree {
     }
 
     fn can_patch_retained_values(&self) -> bool {
-        !self.scene.retained.invalid && !self.motion.motions.tracks_stale()
+        !self.scene.retained.invalid
+            && !self.motion.motions.tracks_stale()
+            && !self.motion.graph_engine.programs_stale
     }
 
     fn queue_layer_patch(
@@ -481,6 +542,7 @@ pub(in crate::tree) struct RetainedLayers {
     pub(super) transforms: FxHashMap<NodeId, (crate::scene::LayerId, [f32; 4])>,
     pub(super) opacity: FxHashMap<NodeId, crate::scene::LayerId>,
     pub(super) clips: FxHashMap<NodeId, (crate::scene::LayerId, [f32; 4])>,
+    pub(super) clip_paths: FxHashMap<NodeId, (crate::scene::LayerId, [f32; 4])>,
     pub(super) scrolls: FxHashMap<NodeId, crate::scene::LayerId>,
     pub(in crate::tree) tracked_layers: FxHashSet<crate::scene::LayerId>,
     pending: FxHashMap<crate::scene::LayerId, crate::scene::LayerKind>,
@@ -533,6 +595,7 @@ impl RetainedLayers {
         self.transforms.clear();
         self.opacity.clear();
         self.clips.clear();
+        self.clip_paths.clear();
         self.scrolls.clear();
         self.tracked_layers.clear();
         self.owners.clear();
@@ -674,6 +737,7 @@ pub(super) fn rect_slot(node: NodeRef<'_>, bounds: [f32; 4]) -> crate::scene::Pa
         color: paint.fill.unwrap_or([0; 4]),
         stroke_width,
         stroke_color,
+        stroke_style: paint.borders.style,
     }
 }
 
@@ -941,6 +1005,7 @@ mod retained_tests {
             scroll,
             Some(ListCompositorWindow {
                 bounds: [0.0, 160.0],
+                viewability_bounds: None,
                 prefetch_edges: [None; 2],
                 horizontal_thumb: None,
                 vertical_thumb: Some(ListCompositorLink {

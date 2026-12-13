@@ -1,13 +1,20 @@
+use super::offscreen::cloned_offscreen_id;
 use super::{
     ActiveDraw, Array, CanvasComposite, CanvasError, ClassBuilder, Ctx, FromJs, GcRoot, Gradient,
-    Inner, IntoJs, LineCap, LineJoin, Object, PaintLabel, Rc, Recorder, TextAlign, TextBaseline,
-    TextDirection, TypedArray, Value, Weak, cloned_gradient, cloned_path, closed_error,
-    host_from_ctx, is_path, js, js_string, numbers, optional_bool, raise, rule_at, spawn_gradient,
+    Inner, IntoJs, LineCap, LineJoin, Object, PaintLabel, Pattern, PatternRepeat, Rc, Recorder,
+    TextAlign, TextBaseline, TextDirection, TypedArray, Value, Weak, cloned_gradient, cloned_path,
+    cloned_pattern, closed_error, host_from_ctx, is_path, js, js_string, numbers, optional_bool,
+    raise, rule_at, spawn_gradient, spawn_pattern,
 };
+
+enum DrawTarget {
+    Session { epoch: u64 },
+    Offscreen(Rc<std::cell::RefCell<Option<ActiveDraw>>>),
+}
 
 pub(super) struct DrawContext {
     inner: Weak<Inner>,
-    epoch: u64,
+    target: DrawTarget,
     scratch_f64: std::cell::Cell<Vec<f64>>,
 }
 
@@ -281,6 +288,10 @@ pub(super) fn install(ctx: &Ctx<'_>) -> js::Result<()> {
             inst.borrow(ctx, |d, _| d.fill_text(ctx, args))?;
             Ok(Value::new_undefined(ctx.clone()))
         })
+        .method("strokeText", |ctx, inst, args| {
+            inst.borrow(ctx, |d, _| d.stroke_text(ctx, args))?;
+            Ok(Value::new_undefined(ctx.clone()))
+        })
         .method("measureText", |ctx, inst, args| {
             inst.borrow(ctx, |d, _| {
                 d.measure_text(ctx, args).map(Object::into_value)
@@ -299,6 +310,9 @@ pub(super) fn install(ctx: &Ctx<'_>) -> js::Result<()> {
         .method("createConicGradient", |ctx, inst, args| {
             inst.borrow(ctx, |d, _| d.create_conic_gradient(ctx, args))
         })
+        .method("createPattern", |ctx, inst, args| {
+            inst.borrow(ctx, |d, _| d.create_pattern(ctx, args))
+        })
         .method("isPointInPath", |ctx, inst, args| {
             inst.borrow(ctx, |d, _| d.is_point_in_path(ctx, args))?
                 .into_js(ctx)
@@ -315,7 +329,18 @@ impl DrawContext {
     pub(super) fn new(inner: &Rc<Inner>, epoch: u64) -> Self {
         Self {
             inner: Rc::downgrade(inner),
-            epoch,
+            target: DrawTarget::Session { epoch },
+            scratch_f64: std::cell::Cell::new(Vec::new()),
+        }
+    }
+
+    pub(super) fn offscreen(
+        inner: &Rc<Inner>,
+        active: Rc<std::cell::RefCell<Option<ActiveDraw>>>,
+    ) -> Self {
+        Self {
+            inner: Rc::downgrade(inner),
+            target: DrawTarget::Offscreen(active),
             scratch_f64: std::cell::Cell::new(Vec::new()),
         }
     }
@@ -329,11 +354,20 @@ impl DrawContext {
             .inner
             .upgrade()
             .ok_or_else(|| raise(ctx, &closed_error()))?;
-        let outcome = {
-            let mut session = inner.canvas.borrow_mut();
-            match session.active.as_mut() {
-                Some(active) if active.epoch == self.epoch => body(active),
-                _ => Err(closed_error()),
+        let outcome = match &self.target {
+            DrawTarget::Session { epoch } => {
+                let mut session = inner.canvas.borrow_mut();
+                match session.active.as_mut() {
+                    Some(active) if active.epoch == *epoch => body(active),
+                    _ => Err(closed_error()),
+                }
+            }
+            DrawTarget::Offscreen(slot) => {
+                let mut slot = slot.borrow_mut();
+                match slot.as_mut() {
+                    Some(active) => body(active),
+                    None => Err(closed_error()),
+                }
             }
         };
         outcome.map_err(|error| raise(ctx, &error))
@@ -405,6 +439,18 @@ impl DrawContext {
                     &mut active.labels.stroke
                 } else {
                     active.recorder.set_fill_gradient(&gradient);
+                    &mut active.labels.fill
+                };
+                Ok(Some(std::mem::replace(label, authored)))
+            })?
+        } else if let Some(pattern) = cloned_pattern(ctx, &value) {
+            let authored = PaintLabel::Authored(GcRoot::new(ctx, value)?);
+            self.edit(ctx, |active| {
+                let label = if stroke {
+                    active.recorder.set_stroke_pattern(&pattern);
+                    &mut active.labels.stroke
+                } else {
+                    active.recorder.set_fill_pattern(&pattern);
                     &mut active.labels.fill
                 };
                 Ok(Some(std::mem::replace(label, authored)))
@@ -853,27 +899,44 @@ impl DrawContext {
     }
 
     fn fill_text<'js>(&self, ctx: &Ctx<'js>, args: &[Value<'js>]) -> js::Result<()> {
+        self.record_text(ctx, args, "fillText", false)
+    }
+
+    fn stroke_text<'js>(&self, ctx: &Ctx<'js>, args: &[Value<'js>]) -> js::Result<()> {
+        self.record_text(ctx, args, "strokeText", true)
+    }
+
+    fn record_text<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        args: &[Value<'js>],
+        api: &'static str,
+        stroke: bool,
+    ) -> js::Result<()> {
         let Some(text) = args.first().and_then(js_string) else {
-            return Err(raise(
-                ctx,
-                &CanvasError::argument("fillText", "expected a string"),
-            ));
+            return Err(raise(ctx, &CanvasError::argument(api, "expected a string")));
         };
-        let nums = numbers::<2>(&args[1..], "fillText").map_err(|error| raise(ctx, &error))?;
+        let nums = numbers::<2>(&args[1..], api).map_err(|error| raise(ctx, &error))?;
         let max_width = match args.get(3) {
             None => None,
             Some(value) if value.is_undefined() => None,
             Some(value) => Some(
                 value
                     .as_number()
-                    .ok_or_else(|| CanvasError::argument("fillText", "expected a number"))
+                    .ok_or_else(|| CanvasError::argument(api, "expected a number"))
                     .map_err(|error| raise(ctx, &error))?,
             ),
         };
         self.edit(ctx, |active| {
-            active
-                .recorder
-                .fill_text(&text, nums[0], nums[1], max_width)
+            if stroke {
+                active
+                    .recorder
+                    .stroke_text(&text, nums[0], nums[1], max_width)
+            } else {
+                active
+                    .recorder
+                    .fill_text(&text, nums[0], nums[1], max_width)
+            }
         })
     }
 
@@ -902,7 +965,7 @@ impl DrawContext {
     }
 
     fn draw_image<'js>(&self, ctx: &Ctx<'js>, args: &[Value<'js>]) -> js::Result<()> {
-        let Some(source) = args.first().and_then(js_string) else {
+        let Some(source) = args.first().and_then(|v| image_source_of(ctx, v)) else {
             return Err(raise(
                 ctx,
                 &CanvasError::argument("drawImage", "expected a source"),
@@ -914,6 +977,33 @@ impl DrawContext {
                 .recorder
                 .draw_image(&source, parsed.src, parsed.x, parsed.y, parsed.w, parsed.h)
         })
+    }
+
+    fn create_pattern<'js>(&self, ctx: &Ctx<'js>, args: &[Value<'js>]) -> js::Result<Value<'js>> {
+        let Some(source) = args.first().and_then(|v| image_source_of(ctx, v)) else {
+            return Err(raise(
+                ctx,
+                &CanvasError::argument("createPattern", "expected a source"),
+            ));
+        };
+        let repeat = match args.get(1) {
+            None => PatternRepeat::Repeat,
+            Some(v) if v.is_undefined() || v.is_null() => PatternRepeat::Repeat,
+            Some(v) => match js_string(v).as_deref() {
+                Some("" | "repeat") => PatternRepeat::Repeat,
+                Some("repeat-x") => PatternRepeat::RepeatX,
+                Some("repeat-y") => PatternRepeat::RepeatY,
+                Some("no-repeat") => PatternRepeat::NoRepeat,
+                _ => {
+                    return Err(raise(
+                        ctx,
+                        &CanvasError::argument("createPattern", "invalid repetition"),
+                    ));
+                }
+            },
+        };
+        self.edit(ctx, |_| Ok(()))?;
+        spawn_pattern(ctx, Pattern::new(source, repeat))
     }
 
     fn create_linear_gradient<'js>(
@@ -1213,6 +1303,10 @@ fn parse_direction(text: &str) -> Option<TextDirection> {
         "rtl" => Some(TextDirection::Rtl),
         _ => None,
     }
+}
+
+pub(super) fn image_source_of(ctx: &Ctx<'_>, value: &Value<'_>) -> Option<String> {
+    cloned_offscreen_id(ctx, value).or_else(|| js_string(value))
 }
 
 pub(super) fn matrix_of(value: &Value<'_>) -> Option<[f64; 6]> {

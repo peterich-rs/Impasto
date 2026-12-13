@@ -185,6 +185,7 @@ fn box_command(rect: Rect, color: [u8; 4], stroke_color: [u8; 4]) -> Command {
         color,
         stroke_width: 1.0,
         stroke_color,
+        stroke_style: crate::scene::StrokeLineStyle::Solid,
         gradient: None,
         shadow: None,
         box_shadows: Default::default(),
@@ -223,6 +224,7 @@ fn draw(
         shaped: metrics.shaped.clone(),
         color,
         span_paints: Default::default(),
+        shadow: None,
     });
     metrics.size.height.max(size)
 }

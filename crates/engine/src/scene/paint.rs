@@ -69,6 +69,15 @@ pub struct BoxShadow {
     pub blur_sigma: f32,
     pub spread: f32,
     pub color: [u8; 4],
+    pub inset: bool,
+}
+
+/// Drop shadow applied via layer `filter: drop-shadow(...)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DropShadow {
+    pub offset: [f32; 2],
+    pub blur_sigma: f32,
+    pub color: [u8; 4],
 }
 
 /// Layer blend. [`BlendMode::SrcOver`] is a no-op at record time.
@@ -78,7 +87,31 @@ pub enum BlendMode {
     SrcOver,
     Multiply,
     Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+    PlusLighter,
 }
+
+/// Stroke dash style for rectangle borders and outlines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StrokeLineStyle {
+    #[default]
+    Solid,
+    Dashed,
+    Dotted,
+}
+
 /// Four rows of straight linear RGBA coefficients, with a bias in each row.
 pub type ColorMatrix = [[f32; 5]; 4];
 
@@ -87,12 +120,14 @@ pub type ColorMatrix = [[f32; 5]; 4];
 pub struct EdgeBorders {
     pub widths: [f32; 4],
     pub colors: [[u8; 4]; 4],
+    pub style: StrokeLineStyle,
 }
 
 impl EdgeBorders {
     pub const NONE: Self = Self {
         widths: [0.0; 4],
         colors: [[0; 4]; 4],
+        style: StrokeLineStyle::Solid,
     };
 
     pub fn is_empty(&self) -> bool {

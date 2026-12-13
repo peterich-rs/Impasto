@@ -1,6 +1,6 @@
 //! Motion parameters that can cross between the UI and raster queues.
 
-use super::{Friction, Simulation, Spring};
+use super::{DecaySimulation, Friction, RestThreshold, Simulation, Spring, spring_is_at_rest};
 
 /// Easing for a fixed-duration motion.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -135,12 +135,21 @@ pub enum MotionCurve {
         target: f32,
         stiffness: f32,
         damping: f32,
+        threshold: RestThreshold,
     },
     Tween {
         from: f32,
         to: f32,
         duration_ms: f64,
         easing: Easing,
+    },
+    Decay {
+        x0: f32,
+        v0: f32,
+        tau_ms: f32,
+        clamp: Option<[f32; 2]>,
+        bounce: bool,
+        threshold: RestThreshold,
     },
 }
 
@@ -158,6 +167,7 @@ impl MotionCurve {
                 target,
                 stiffness,
                 damping,
+                threshold,
             } => {
                 let spring = Spring {
                     x0,
@@ -165,9 +175,10 @@ impl MotionCurve {
                     target,
                     stiffness,
                     damping,
+                    threshold,
                 };
                 let (x, v) = super::spring_sample(&spring, crate::cast::f32_from_f64(elapsed_ms));
-                (x, (x - target).abs() < 0.5 && v.abs() < 0.02)
+                (x, spring_is_at_rest(x, v, target, threshold))
             }
             Self::Tween {
                 from,
@@ -183,6 +194,25 @@ impl MotionCurve {
                 };
                 (curve.x(elapsed_ms), curve.done(elapsed_ms))
             }
+            Self::Decay {
+                x0,
+                v0,
+                tau_ms,
+                clamp,
+                bounce,
+                threshold,
+            } => {
+                let decay = DecaySimulation {
+                    x0,
+                    v0,
+                    tau_ms,
+                    clamp,
+                    bounce,
+                    threshold,
+                };
+                let (x, _, done) = decay.sample_all(elapsed_ms);
+                (x, done)
+            }
         }
     }
 
@@ -195,6 +225,15 @@ impl MotionCurve {
             }
             Self::Spring { .. } => 30_000.0,
             Self::Tween { duration_ms, .. } => duration_ms,
+            Self::Decay {
+                v0,
+                tau_ms,
+                threshold,
+                ..
+            } => {
+                let v_min = threshold.velocity.max(1e-5);
+                f64::from(tau_ms) * f64::from(v0.abs().max(v_min) / v_min).ln() + 1.0
+            }
         }
     }
 }

@@ -1,11 +1,15 @@
-use super::driver::{ListDriver, PIN_SLOT};
+use super::driver::{
+    DEFAULT_MAX_POOL_PER_TYPE, ListAnimationConfig, ListDriver, ListSlotBind,
+    ListViewabilityConfig, PIN_SLOT,
+};
 use super::prefix::PrefixHeights;
 use super::window::{
     FLING_VIEW_FACTOR, REFRESH_THRESHOLD, estimate_height, near_end, pull_delta, stabilize_window,
     sticky_translate, thumb_length, thumb_offset, window_range_for_offset,
 };
 use super::{
-    DriverId, DriverSet, ListAlign, ListAxis, ListConfigError, ListDiff, ListLayout, ListNodes,
+    DriverId, DriverSet, ListAlign, ListAxis, ListConfigError, ListDiff, ListLayout,
+    ListLayoutMode, ListNodes, ListSeparator,
 };
 use crate::{scene::SceneChanges, text::MonoShaper, tree::Tree};
 
@@ -47,6 +51,23 @@ fn fenwick_matches_the_naive_prefix() {
     assert!(close(alternating.item_start(1), heights[999]));
     alternating.add(0, 5.0);
     assert!(close(alternating.height_at(0), heights[999] + 5.0));
+}
+
+#[test]
+fn appended_estimates_preserve_measured_prefix_across_power_of_two_boundaries() {
+    let mut prefix = PrefixHeights::default();
+    prefix.reset_estimate(2, 28.);
+    prefix.extend_estimated(3);
+    assert!(prefix.is_uniform());
+    prefix.add(1, 16.);
+    prefix.extend_estimated(17);
+    prefix.add(8, 8.);
+    for end in 0_u16..=17 {
+        let expected =
+            f32::from(end) * 28. + if end > 1 { 16. } else { 0. } + if end > 8 { 8. } else { 0. };
+        assert!(close(prefix.sum(usize::from(end)), expected));
+        assert_eq!(prefix.find_index(expected), usize::from(end));
+    }
 }
 
 #[test]
@@ -189,12 +210,13 @@ impl Pool {
     fn bind(
         &mut self,
         tree: &mut Tree,
-        binds: impl IntoIterator<Item = (u32, i32)>,
+        binds: impl IntoIterator<Item = ListSlotBind>,
         extent: impl Fn(u32) -> f32,
     ) -> Result<Vec<(u32, crate::NodeId, u32)>, crate::Error> {
         let mut bound = Vec::new();
-        for (slot, index) in binds {
-            let Ok(index) = u32::try_from(index) else {
+        for bind in binds {
+            let slot = bind.slot;
+            let Ok(index) = u32::try_from(bind.index) else {
                 continue;
             };
             let (cell, label) = match self.cells.get(&slot) {
@@ -242,7 +264,11 @@ impl Pool {
             let binds = batch
                 .binds
                 .into_iter()
-                .chain(batch.pin_index.map(|index| (PIN_SLOT, index)));
+                .chain(batch.pin_index.map(|(index, type_id)| ListSlotBind {
+                    slot: PIN_SLOT,
+                    index,
+                    type_id,
+                }));
             for (slot, cell, index) in self.bind(tree, binds, &extent)? {
                 driver.note_cell_bound(slot, cell, index);
             }
@@ -526,6 +552,55 @@ fn list_keeps_the_visible_index_and_offset_across_reorder_and_removal() -> Resul
 }
 
 #[test]
+fn list_at_top_edge_stays_pinned_to_zero_across_reorders_and_prepends() -> Result<(), crate::Error>
+{
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 120., 60., crate::motion::ScrollAxis::Vertical)?;
+    let mut driver = ListDriver::new(1, 20.);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        ..ListNodes::default()
+    });
+    driver.apply_diff(&mut tree, initial(6));
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    assert!(close(tree.scroll_offset(view)?.1, 0.));
+
+    // Reordering item 0 down to index 3 while resting at y=0 must keep y=0.
+    driver.apply_diff(
+        &mut tree,
+        ListDiff::Map {
+            old_indices: vec![3, 1, 2, 0, 4, 5],
+        },
+    );
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    assert!(
+        close(tree.scroll_offset(view)?.1, 0.),
+        "reordering at top edge should not scroll away from 0, got {}",
+        tree.scroll_offset(view)?.1
+    );
+
+    // Prepending at index 0 while resting at y=0 must also stay at y=0.
+    driver.apply_diff(
+        &mut tree,
+        ListDiff::Splice {
+            at: 0,
+            removed: 0,
+            added: 2,
+            new_len: 8,
+        },
+    );
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    assert!(
+        close(tree.scroll_offset(view)?.1, 0.),
+        "prepending at top edge should stay at 0, got {}",
+        tree.scroll_offset(view)?.1
+    );
+    Ok(())
+}
+
+#[test]
 fn horizontal_rtl_columns_and_extras_use_independent_cells() -> Result<(), crate::Error> {
     let mut tree = Tree::new(MonoShaper::default());
     let (view, content) = viewport(&mut tree, 50., 80., crate::motion::ScrollAxis::Horizontal)?;
@@ -612,7 +687,7 @@ fn estimate_only_update_changes_unmeasured_item_offsets() {
     let mut driver = ListDriver::new(0, 10.);
     driver.apply_diff(&mut tree, initial(3));
     assert_eq!(driver.offset_for_index(1, ListAlign::Start, 5.), Some(10.));
-    driver.configure(25., 0, false);
+    driver.configure(25., 0, false, DEFAULT_MAX_POOL_PER_TYPE);
     assert_eq!(driver.offset_for_index(1, ListAlign::Start, 5.), Some(25.));
 }
 
@@ -675,8 +750,8 @@ fn large_leading_offset_does_not_defeat_virtual_window_or_adoption() -> Result<(
     let adopted: Vec<_> = tail
         .binds
         .iter()
-        .filter(|(_, index)| *index >= 0)
-        .map(|&(_, index)| index)
+        .filter(|bind| bind.index >= 0)
+        .map(|bind| bind.index)
         .collect();
     assert!(!adopted.is_empty() && adopted.len() <= 48, "{adopted:?}");
     assert!(
@@ -700,7 +775,7 @@ fn resize_and_text_scale_remeasure_visible_cells() -> Result<(), crate::Error> {
     tree.prepare_list_layout()?;
     driver.layout_and_measure(&mut tree);
     let batch = driver.tick(&mut tree, DRIVER);
-    let (slot, _) = batch.binds[0];
+    let slot = batch.binds[0].slot;
     let cell = tree.create_list_cell(ListAxis::Vertical)?;
     tree.add_child(content, cell)?;
     let label = tree.text(
@@ -818,7 +893,7 @@ fn a_tick_places_columns_using_the_current_viewport_width() -> Result<(), crate:
 
     tree.set_size(view, 180., 80.)?;
     tree.layout()?;
-    driver.configure(20., 1, false);
+    driver.configure(20., 1, false, DEFAULT_MAX_POOL_PER_TYPE);
     driver.tick(&mut tree, DRIVER);
     assert_eq!(tree.rect(second)?.x, 90.);
     Ok(())
@@ -839,9 +914,9 @@ fn repeating_an_invalid_list_estimate_does_not_request_more_frames() -> Result<(
     pool.settle(&mut tree, &mut driver, |_| 1.)?;
     assert_eq!(tree.rect(content)?.h, 40.);
     assert!(!driver.wants_frame(&tree));
-    driver.configure(f32::NAN, 0, false);
+    driver.configure(f32::NAN, 0, false, DEFAULT_MAX_POOL_PER_TYPE);
     assert!(!driver.wants_frame(&tree));
-    driver.configure(2., 0, false);
+    driver.configure(2., 0, false, DEFAULT_MAX_POOL_PER_TYPE);
     assert!(driver.wants_frame(&tree));
     Ok(())
 }
@@ -935,4 +1010,637 @@ fn estimated_prefix_matches_a_materialized_tree_through_updates() {
         dense.add(index, delta);
     }
     check(&estimated, &dense);
+}
+
+#[test]
+fn horizontal_list_exports_compositor_window_and_prefetch_edges() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 80., 60., crate::motion::ScrollAxis::Horizontal)?;
+    let mut driver = ListDriver::new(2, 20.);
+    driver
+        .configure_layout(ListLayout {
+            axis: ListAxis::Horizontal,
+            ..ListLayout::default()
+        })
+        .unwrap();
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        ..ListNodes::default()
+    });
+    driver.apply_diff(&mut tree, initial(100));
+    let mut pool = Pool::new(content, ListAxis::Horizontal);
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    tree.set_scroll_offset(view, 40., 0.)?;
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    tree.arm_fling(view, -1.5, 0.0)?;
+    let window = driver
+        .compositor_window(&tree)
+        .expect("horizontal list compositor window");
+    assert!(window.bounds[0] < window.bounds[1]);
+    assert!(window.prefetch_edges[1].is_some());
+    tree.motion
+        .list_compositor_windows
+        .insert(view, Some(window));
+    tree.record_layers()?;
+    tree.clear_paint();
+    let tracks = tree.layer_tree().tracks;
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].prop, crate::scene::CompositorProp::ScrollX);
+    assert_eq!(tree.compositor_eligibility(&tracks, |_| false), Ok(()));
+    assert!(tracks[0].needs_list_prefetch(48.0, 16.0));
+    Ok(())
+}
+
+#[test]
+fn visible_range_tracks_exact_viewport_items_without_overscan() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 100., 60., crate::motion::ScrollAxis::Vertical)?;
+    let mut driver = ListDriver::new(4, 20.);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        ..ListNodes::default()
+    });
+    driver.apply_diff(&mut tree, initial(50));
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    assert_eq!(driver.visible_range(&tree), Some(0..3));
+    tree.set_scroll_offset(view, 0., 50.)?;
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    assert_eq!(driver.visible_range(&tree), Some(2..6));
+    Ok(())
+}
+
+#[test]
+fn view_type_buckets_reuse_matching_slots_and_retire_overflow() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 100., 40., crate::motion::ScrollAxis::Vertical)?;
+    let mut driver = ListDriver::new(0, 20.);
+    driver.configure(20., 0, false, 1);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        ..ListNodes::default()
+    });
+    driver.apply_diff(&mut tree, initial(12));
+    // Rows 0, 1 are type 0; rows 2..6 are type 1; rows 6..12 are type 0.
+    driver.set_item_types(&mut tree, vec![0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0]);
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    let initial_type0_slots: Vec<_> = pool.cells.keys().copied().collect();
+    assert_eq!(initial_type0_slots.len(), 2);
+
+    // Scroll to rows 2..4 (type 1): type-0 slots go into bucket 0, exceeding max_pool_per_type=1 -> 1 retired!
+    tree.set_scroll_offset(view, 0., 40.)?;
+    driver.layout_and_measure(&mut tree);
+    let batch = driver.tick(&mut tree, DRIVER);
+    assert_eq!(batch.retired.len(), 1);
+    assert!(batch.binds.iter().all(|b| b.index < 0 || b.type_id == 1));
+    let type1_slots: Vec<_> = batch
+        .binds
+        .iter()
+        .filter(|b| b.index >= 0)
+        .map(|b| b.slot)
+        .collect();
+    assert!(
+        type1_slots.iter().all(|s| !initial_type0_slots.contains(s)),
+        "type 1 must not steal type 0 slots"
+    );
+    Ok(())
+}
+
+#[test]
+fn viewability_emits_entered_exited_and_preserves_compositor_eligibility()
+-> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 100., 60., crate::motion::ScrollAxis::Vertical)?;
+    let mut driver = ListDriver::new(2, 20.);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        ..ListNodes::default()
+    });
+    driver.set_viewability(Some(ListViewabilityConfig {
+        item_visible_percent_threshold: 50.0,
+        minimum_view_time_ms: 0.0,
+        wait_for_interaction: false,
+    }));
+    driver.apply_diff(&mut tree, initial(30));
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    tree.prepare_list_layout()?;
+    driver.layout_and_measure(&mut tree);
+    let batch = driver.tick(&mut tree, DRIVER);
+    let v = batch.viewability.expect("initial viewability");
+    assert_eq!(v.viewable, vec![0, 1, 2]);
+    assert_eq!(v.entered, vec![0, 1, 2]);
+    for (slot, cell, index) in pool.bind(&mut tree, batch.binds, |_| 20.)? {
+        driver.note_cell_bound(slot, cell, index);
+    }
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+
+    // Scroll by 12px: item 0 has 8px visible (40% < 50% -> exits), item 3 has 12px visible (60% >= 50% -> enters).
+    tree.set_scroll_offset(view, 0., 12.)?;
+    driver.layout_and_measure(&mut tree);
+    let batch = driver.tick(&mut tree, DRIVER);
+    let v = batch.viewability.expect("crossing viewability");
+    assert_eq!(v.entered, vec![3]);
+    assert_eq!(v.exited, vec![0]);
+    assert_eq!(v.viewable, vec![1, 2, 3]);
+    for (slot, cell, index) in pool.bind(&mut tree, batch.binds, |_| 20.)? {
+        driver.note_cell_bound(slot, cell, index);
+    }
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+
+    // Must remain eligible for compositor-thread scrolling between crossings!
+    tree.arm_fling(view, 0.0, -1.0)?;
+    let window = driver
+        .compositor_window(&tree)
+        .expect("viewability keeps compositor window");
+    assert!(window.viewability_bounds.is_some());
+    tree.motion
+        .list_compositor_windows
+        .insert(view, Some(window));
+    tree.record_layers()?;
+    tree.clear_paint();
+    let tracks = tree.layer_tree().tracks;
+    assert_eq!(tree.compositor_eligibility(&tracks, |_| false), Ok(()));
+    Ok(())
+}
+
+#[test]
+fn viewability_minimum_view_time_defers_confirmation_until_deadline() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 100., 40., crate::motion::ScrollAxis::Vertical)?;
+    let mut driver = ListDriver::new(1, 20.);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        ..ListNodes::default()
+    });
+    driver.set_viewability(Some(ListViewabilityConfig {
+        item_visible_percent_threshold: 50.0,
+        minimum_view_time_ms: 250.0,
+        wait_for_interaction: false,
+    }));
+    driver.apply_diff(&mut tree, initial(10));
+    tree.tick_motions(100.0);
+    tree.prepare_list_layout()?;
+    driver.layout_and_measure(&mut tree);
+    let batch = driver.tick(&mut tree, DRIVER);
+    assert!(batch.viewability.is_none());
+    assert_eq!(driver.next_wake_ms(), Some(350.0));
+    assert!(!driver.wants_frame(&tree));
+
+    // Before deadline: still pending.
+    tree.tick_motions(300.0);
+    assert!(!driver.wants_frame(&tree));
+    assert!(driver.tick(&mut tree, DRIVER).viewability.is_none());
+
+    // At deadline: confirmed.
+    tree.tick_motions(350.0);
+    assert!(driver.wants_frame(&tree));
+    let batch = driver.tick(&mut tree, DRIVER);
+    let v = batch.viewability.expect("confirmed after dwell");
+    assert_eq!(v.viewable, vec![0, 1]);
+    assert_eq!(v.entered, vec![0, 1]);
+    assert_eq!(driver.next_wake_ms(), None);
+    Ok(())
+}
+
+#[test]
+fn range_update_reports_direction_visible_and_prefetch_ranges() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 100., 40., crate::motion::ScrollAxis::Vertical)?;
+    let mut driver = ListDriver::new(2, 20.);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        ..ListNodes::default()
+    });
+    driver.set_observe_range(true);
+    driver.apply_diff(&mut tree, initial(20));
+    tree.prepare_list_layout()?;
+    driver.layout_and_measure(&mut tree);
+    let batch = driver.tick(&mut tree, DRIVER);
+    let r = batch.range_update.expect("initial range");
+    assert_eq!(r.visible, 0..2);
+    assert_eq!(r.mounted, 0..4);
+    assert_eq!(r.prefetch, 2..4);
+    assert_eq!(r.direction, 0);
+
+    tree.set_scroll_offset(view, 0., 120.)?;
+    driver.layout_and_measure(&mut tree);
+    let r = driver
+        .tick(&mut tree, DRIVER)
+        .range_update
+        .expect("forward range");
+    assert_eq!(r.direction, 1);
+    assert_eq!(r.visible, 6..8);
+    assert_eq!(r.prefetch, 8..10);
+
+    tree.set_scroll_offset(view, 0., 80.)?;
+    driver.layout_and_measure(&mut tree);
+    let r = driver
+        .tick(&mut tree, DRIVER)
+        .range_update
+        .expect("backward range");
+    assert_eq!(r.direction, -1);
+    assert_eq!(r.visible, 4..6);
+    assert_eq!(r.prefetch.end, 4);
+    Ok(())
+}
+
+#[test]
+fn list_diff_move_remaps_slots_and_sizes_in_place() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 100., 80., crate::motion::ScrollAxis::Vertical)?;
+    let mut driver = ListDriver::new(0, 20.);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        ..ListNodes::default()
+    });
+    driver.apply_diff(&mut tree, initial(4));
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    pool.settle(&mut tree, &mut driver, |i| if i == 0 { 30. } else { 20. })?;
+    let slot0_cell = pool.cells[&0].0;
+    assert_eq!(tree.rect(slot0_cell)?.y, 0.);
+
+    // Move item 0 (height 30) to index 2 -> item 1 shifts to 0 (h=20), item 2 shifts to 1 (h=20), item 0 lands at 2 (y=40).
+    let shifts = driver.apply_diff(&mut tree, ListDiff::Move { from: 0, to: 2 });
+    assert_eq!(shifts.len(), 3);
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    assert_eq!(tree.rect(slot0_cell)?.y, 40.);
+    assert_eq!(tree.rect(content)?.h, 90.);
+    Ok(())
+}
+
+#[test]
+fn list_item_animation_flips_moved_cells_and_delays_removed_slot_recycling()
+-> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 100., 80., crate::motion::ScrollAxis::Vertical)?;
+    let mut driver = ListDriver::new(0, 20.);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        ..ListNodes::default()
+    });
+    driver.set_animation(
+        &mut tree,
+        ListAnimationConfig {
+            enabled: true,
+            ..ListAnimationConfig::default()
+        },
+    );
+    driver.apply_diff(&mut tree, initial(4));
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    let cell0 = pool.cells[&0].0;
+    let cell1 = pool.cells[&1].0;
+    let cell2 = pool.cells[&2].0;
+
+    // Delete item 1: cell1 enters dying_slots (not spare yet, fades out); cell2 flips up from y=40 to y=20!
+    let shifts = driver.apply_diff(
+        &mut tree,
+        ListDiff::Splice {
+            at: 1,
+            removed: 1,
+            added: 0,
+            new_len: 3,
+        },
+    );
+    assert!(!shifts.iter().any(|&(slot, _)| slot == 1));
+    assert!(
+        !tree
+            .get(cell1)
+            .unwrap()
+            .layout_flags()
+            .contains(super::super::node::LayoutFlags::LIST_SPARE)
+    );
+    driver.layout_and_measure(&mut tree);
+    let _ = driver.tick(&mut tree, DRIVER);
+    assert_eq!(tree.rect(cell0)?.y, 0.);
+    assert_eq!(tree.rect(cell2)?.y, 20.);
+    assert!(
+        tree.motion_position(cell2, crate::motion::AnimProp::TranslateY)
+            .is_some()
+    );
+    assert!(driver.wants_frame(&tree));
+    assert!(driver.compositor_window(&tree).is_none());
+
+    // Finish motions -> dying slot reaps on next tick and returns to pool cleanly.
+    tree.finish_motions();
+    let batch = driver.tick(&mut tree, DRIVER);
+    assert!(batch.binds.iter().any(|b| b.slot == 1 && b.index == -1));
+    assert!(
+        tree.get(cell1)
+            .unwrap()
+            .layout_flags()
+            .contains(super::super::node::LayoutFlags::LIST_SPARE)
+    );
+    Ok(())
+}
+
+#[test]
+fn list_item_animation_interrupts_dying_slots_when_scroll_starts() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 100., 80., crate::motion::ScrollAxis::Vertical)?;
+    let mut driver = ListDriver::new(0, 20.);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        ..ListNodes::default()
+    });
+    driver.set_animation(
+        &mut tree,
+        ListAnimationConfig {
+            enabled: true,
+            ..ListAnimationConfig::default()
+        },
+    );
+    driver.apply_diff(&mut tree, initial(10));
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+
+    driver.apply_diff(
+        &mut tree,
+        ListDiff::Splice {
+            at: 0,
+            removed: 1,
+            added: 0,
+            new_len: 9,
+        },
+    );
+    assert!(driver.wants_frame(&tree));
+
+    // Simulate active coasting -> dying slots are immediately reaped.
+    tree.arm_fling(view, 0.0, -1.0)?;
+    let batch = driver.tick(&mut tree, DRIVER);
+    assert!(batch.binds.iter().any(|b| b.slot == 0 && b.index == -1));
+    Ok(())
+}
+
+#[test]
+fn span_grid_places_full_width_headers_and_multi_column_items() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 100., 120., crate::motion::ScrollAxis::Vertical)?;
+    let mut driver = ListDriver::new(1, 20.);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        ..ListNodes::default()
+    });
+    driver
+        .configure_layout(ListLayout {
+            columns: std::num::NonZeroU16::new(2).unwrap(),
+            main_gap: 5.0,
+            cross_gap: 10.0,
+            ..ListLayout::default()
+        })
+        .expect("valid layout");
+    driver.set_spans(vec![2, 1, 1, 2, 1]);
+    driver.apply_diff(&mut tree, initial(5));
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+
+    let mut origins: Vec<(f32, f32, f32)> = Vec::new();
+    for &(cell, _) in pool.cells.values() {
+        let r = tree.rect(cell)?;
+        origins.push((r.x, r.y, r.w));
+    }
+    // Check mounted cell coordinates directly by (x, y, w).
+    origins.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0)));
+    assert_eq!(
+        origins,
+        vec![
+            (0.0, 0.0, 100.0),
+            (0.0, 25.0, 45.0),
+            (55.0, 25.0, 45.0),
+            (0.0, 50.0, 100.0),
+            (0.0, 75.0, 45.0),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn masonry_places_items_in_shortest_column_and_respects_full_span_barriers()
+-> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 100., 160., crate::motion::ScrollAxis::Vertical)?;
+    let mut driver = ListDriver::new(1, 20.);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        ..ListNodes::default()
+    });
+    driver
+        .configure_layout(ListLayout {
+            columns: std::num::NonZeroU16::new(2).unwrap(),
+            main_gap: 5.0,
+            cross_gap: 10.0,
+            mode: ListLayoutMode::Masonry,
+            ..ListLayout::default()
+        })
+        .expect("valid layout");
+    driver.set_spans(vec![1, 1, 1, 2, 1]);
+    driver.apply_diff(&mut tree, initial(5));
+    let heights = [40.0, 20.0, 25.0, 30.0, 15.0];
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    pool.settle(&mut tree, &mut driver, |idx| heights[idx as usize])?;
+
+    let mut rects: Vec<(f32, f32, f32, f32)> = Vec::new();
+    for &(cell, _) in pool.cells.values() {
+        let r = tree.rect(cell)?;
+        rects.push((r.x, r.y, r.w, r.h));
+    }
+    rects.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0)));
+    assert_eq!(
+        rects,
+        vec![
+            (0.0, 0.0, 45.0, 40.0),
+            (55.0, 0.0, 45.0, 20.0),
+            (55.0, 25.0, 45.0, 25.0),
+            (0.0, 55.0, 100.0, 30.0),
+            (0.0, 90.0, 45.0, 15.0),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn inverted_list_starts_at_bottom_and_anchors_prepends() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 100., 80., crate::motion::ScrollAxis::Vertical)?;
+    let mut driver = ListDriver::new(1, 20.);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        ..ListNodes::default()
+    });
+    driver
+        .configure_layout(ListLayout {
+            inverted: true,
+            ..ListLayout::default()
+        })
+        .expect("valid layout");
+    driver.apply_diff(&mut tree, initial(20));
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+
+    // Physical scroll starts at max_scroll (320) so index 0 is at the visual bottom (y = 380).
+    assert_eq!(tree.scroll_offset(view)?.1, 320.0);
+    let vis = driver.visible_range(&tree).expect("visible range");
+    assert_eq!(vis, 0..4);
+    let mut cell_ys: Vec<f32> = pool
+        .cells
+        .values()
+        .filter_map(|&(cell, _)| {
+            (!tree
+                .get(cell)?
+                .layout_flags()
+                .contains(super::super::node::LayoutFlags::LIST_SPARE))
+            .then(|| tree.rect(cell).ok().map(|r| r.y))
+            .flatten()
+        })
+        .collect();
+    cell_ys.sort_by(f32::total_cmp);
+    assert_eq!(cell_ys.last().copied(), Some(380.0));
+
+    // Append older messages at tail (visual top) -> scroll offset advances by +100 to stay pinned at item 0.
+    driver.apply_diff(
+        &mut tree,
+        ListDiff::Splice {
+            at: 20,
+            removed: 0,
+            added: 5,
+            new_len: 25,
+        },
+    );
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    assert_eq!(tree.scroll_offset(view)?.1, 420.0);
+    Ok(())
+}
+
+#[test]
+fn list_snap_to_item_snaps_after_fling() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 100., 100., crate::motion::ScrollAxis::Vertical)?;
+    tree.drivers.list_install(DRIVER, 1, 40.);
+    tree.drivers.list_bind(
+        DRIVER,
+        ListNodes {
+            viewport: Some(view),
+            content: Some(content),
+            ..ListNodes::default()
+        },
+    );
+    let _ = tree.drivers.list_configure_layout(
+        DRIVER,
+        ListLayout {
+            snap_to_item: Some(ListAlign::Start),
+            ..ListLayout::default()
+        },
+    );
+    let _ = tree.with_drivers(|drivers, tree| drivers.apply_list_diff(tree, DRIVER, initial(10)));
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    loop {
+        tree.with_drivers(|drivers, tree| drivers.layout_and_measure_lists(tree))?;
+        let batches = tree.with_drivers(|drivers, tree| drivers.tick_lists(tree));
+        let mut bound_any = false;
+        for batch in batches {
+            for (slot, cell, index) in pool.bind(&mut tree, batch.binds, |_| 40.)? {
+                tree.drivers.note_cell_bound(DRIVER, slot, cell, index);
+                bound_any = true;
+            }
+        }
+        if !bound_any && !tree.needs_layout() {
+            break;
+        }
+    }
+
+    tree.arm_fling(view, 0.0, -0.3)?;
+    let mut clock = 0.0;
+    for _ in 0..400 {
+        clock += 16.0;
+        let _ = tree.tick_motions(clock);
+        tree.with_drivers(|drivers, tree| drivers.layout_and_measure_lists(tree))?;
+        let batches = tree.with_drivers(|drivers, tree| drivers.tick_lists(tree));
+        for batch in batches {
+            for (slot, cell, index) in pool.bind(&mut tree, batch.binds, |_| 40.)? {
+                tree.drivers.note_cell_bound(DRIVER, slot, cell, index);
+            }
+        }
+        if tree.scroll_phase(view)? == crate::motion::ScrollPhase::Idle && !tree.motion_active() {
+            break;
+        }
+    }
+    let final_y = tree.scroll_offset(view)?.1;
+    assert_eq!(tree.scroll_phase(view)?, crate::motion::ScrollPhase::Idle);
+    assert!(
+        final_y > 155.0,
+        "expected fling + snap to reach ~160, got {final_y}"
+    );
+    let nearest = (final_y / 40.0).round() * 40.0;
+    assert!(
+        (final_y - nearest).abs() <= 0.5,
+        "expected settled snap within 0.5px of {nearest}, got {final_y}"
+    );
+    Ok(())
+}
+
+#[test]
+fn list_separators_emit_rect_commands_without_extra_nodes() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let (view, content) = viewport(&mut tree, 100., 80., crate::motion::ScrollAxis::Vertical)?;
+    let mut driver = ListDriver::new(1, 20.);
+    driver.bind(ListNodes {
+        viewport: Some(view),
+        content: Some(content),
+        ..ListNodes::default()
+    });
+    let sep_color = [10, 20, 30, 255];
+    driver
+        .configure_layout(ListLayout {
+            main_gap: 2.0,
+            separator: Some(ListSeparator {
+                thickness: 2.0,
+                color: sep_color,
+                inset_start: 8.0,
+                inset_end: 4.0,
+            }),
+            ..ListLayout::default()
+        })
+        .expect("valid layout");
+    driver.apply_diff(&mut tree, initial(5));
+    let mut pool = Pool::new(content, ListAxis::Vertical);
+    pool.settle(&mut tree, &mut driver, |_| 20.)?;
+    let child_count_before = tree.live_node_count();
+
+    tree.record_layers()?;
+    tree.clear_paint();
+    tree.assert_full_scene_matches()?;
+    let dl = tree.record()?;
+    let sep_rects: Vec<_> = dl
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            crate::scene::Command::Rect {
+                x, y, w, h, color, ..
+            } if *color == sep_color => Some((*x, *y, *w, *h)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sep_rects,
+        vec![
+            (8.0, 20.0, 88.0, 2.0),
+            (8.0, 42.0, 88.0, 2.0),
+            (8.0, 64.0, 88.0, 2.0),
+        ]
+    );
+    assert_eq!(tree.live_node_count(), child_count_before);
+    Ok(())
 }

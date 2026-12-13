@@ -51,6 +51,7 @@ fn matrix_canvas_2d() {
 fn path(points: &[[f32; 2]]) -> CanvasPath {
     CanvasPath {
         fill: FillRule::NonZero,
+        cache_key: 0,
         verbs: points
             .iter()
             .enumerate()
@@ -305,6 +306,7 @@ fn commands(index: usize, shaper: &mut SkiaShaper) -> Vec<Command> {
                 ctm: [1.0, 0.11, 0.0, 1.0, 12.25, -4.0],
                 shaped,
                 paint: paint(TEAL, SourceOver),
+                stroke: None,
             })]
         }
         14 => vec![CanvasOp::Image(CanvasImageOp {

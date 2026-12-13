@@ -1,8 +1,18 @@
-//! CPU-side BlurHash and ThumbHash placeholder reconstruction into Skia [`GpuImage`]s.
+//! CPU-side inline image decoding (`blurhash:`, `thumbhash:`, and fallback `data:image/*;base64,...`)
+//! into Skia [`GpuImage`]s.
+
+use std::io::Cursor;
 
 use engine::scene::image::{BLURHASH_PREFIX, THUMBHASH_PREFIX};
 
 use crate::GpuImage;
+
+/// Prefix for base64-encoded raster data URIs decoded as a fallback when no host resolver supplies pixels.
+pub(crate) const DATA_IMAGE_PREFIX: &str = "data:image/";
+/// Maximum encoded base64 payload accepted for inline `data:image/*;base64,...` sources (16 MiB).
+const MAX_DATA_IMAGE_BASE64_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum pixel dimension accepted for decoded inline raster images.
+const MAX_DATA_IMAGE_DIM: u32 = 4096;
 
 const ALPHABET: &[u8] =
     b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz#$%*+,-.:;=?@[]^_{|}~";
@@ -168,6 +178,78 @@ fn decode_thumbhash(hash: &str) -> Option<ImageFactors> {
     })
 }
 
+fn decode_webp_rgba(device: u64, encoded: &[u8]) -> Option<GpuImage> {
+    let mut decoder = image_webp::WebPDecoder::new(Cursor::new(encoded)).ok()?;
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 || width > MAX_DATA_IMAGE_DIM || height > MAX_DATA_IMAGE_DIM {
+        return None;
+    }
+    let has_alpha = decoder.has_alpha();
+    let channels: usize = if has_alpha { 4 } else { 3 };
+    let pixel_count = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?;
+    let mut buf = vec![0u8; pixel_count.checked_mul(channels)?];
+    decoder.read_image(&mut buf).ok()?;
+    let rgba = if has_alpha {
+        buf
+    } else {
+        let mut out = Vec::with_capacity(pixel_count.checked_mul(4)?);
+        for &[r, g, b] in buf.as_chunks::<3>().0 {
+            out.extend_from_slice(&[r, g, b, 255]);
+        }
+        out
+    };
+    let mut gpu_img = GpuImage::from_rgba(device, width, height, &rgba)?;
+    gpu_img.upload.render_passes = 1;
+    Some(gpu_img)
+}
+
+/// Decodes a `data:image/<mime>;base64,<payload>` source into a [`GpuImage`].
+/// Used as a synchronous fallback when a host image resolver (e.g. headless GPU tests)
+/// does not supply pre-decoded pixels.
+pub(crate) fn decode_data_uri(device: u64, source: &str) -> Option<GpuImage> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+
+    let rest = source.strip_prefix(DATA_IMAGE_PREFIX)?;
+    let (mime, payload) = rest.split_once(";base64,")?;
+    if mime.is_empty() || payload.is_empty() || payload.len() > MAX_DATA_IMAGE_BASE64_BYTES {
+        return None;
+    }
+    let clean: std::borrow::Cow<'_, str> = if payload.bytes().any(|b| b.is_ascii_whitespace()) {
+        std::borrow::Cow::Owned(
+            payload
+                .bytes()
+                .filter(|b| !b.is_ascii_whitespace())
+                .map(char::from)
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(payload)
+    };
+    let encoded = STANDARD
+        .decode(clean.as_bytes())
+        .or_else(|_| STANDARD_NO_PAD.decode(clean.as_bytes()))
+        .ok()?;
+    if mime.eq_ignore_ascii_case("webp") {
+        return decode_webp_rgba(device, &encoded);
+    }
+    let data = skia_safe::Data::new_copy(&encoded);
+    let image = skia_safe::Image::from_encoded(data)?;
+    let width = u32::try_from(image.width()).ok()?;
+    let height = u32::try_from(image.height()).ok()?;
+    if width == 0 || height == 0 || width > MAX_DATA_IMAGE_DIM || height > MAX_DATA_IMAGE_DIM {
+        return None;
+    }
+    let bytes = u64::from(width)
+        .checked_mul(u64::from(height))?
+        .checked_mul(4)?;
+    let mut gpu_img = GpuImage::from_skia_image(device, image, bytes);
+    gpu_img.upload.render_passes = 1;
+    Some(gpu_img)
+}
+
 /// Decodes a `blurhash:` or `thumbhash:` source string into a CPU-synthesized [`GpuImage`].
 pub(crate) fn decode(device: u64, source: &str) -> Option<GpuImage> {
     let factors = if let Some(hash) = source.strip_prefix(BLURHASH_PREFIX) {
@@ -235,4 +317,28 @@ pub(crate) fn decode(device: u64, source: &str) -> Option<GpuImage> {
     let mut image = GpuImage::from_rgba(device, width, height, &rgba)?;
     image.upload.render_passes = 1;
     Some(image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_inline_png_and_webp_data_uris() {
+        // 1x1 red PNG
+        let png_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let png = decode_data_uri(1, png_uri).expect("decode inline png");
+        assert_eq!(png.width(), 1.0);
+        assert_eq!(png.height(), 1.0);
+
+        // 1x1 lossless WebP (VP8L)
+        let webp_uri =
+            "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=";
+        let webp = decode_data_uri(1, webp_uri).expect("decode inline webp");
+        assert_eq!(webp.width(), 1.0);
+        assert_eq!(webp.height(), 1.0);
+
+        assert!(decode_data_uri(1, "data:image/png;base64,!!!invalid!!!").is_none());
+        assert!(decode_data_uri(1, "data:image/;base64,AAAA").is_none());
+    }
 }

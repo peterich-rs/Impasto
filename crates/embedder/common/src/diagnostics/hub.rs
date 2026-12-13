@@ -485,6 +485,8 @@ pub struct TelemetryHub {
     metrics: Mutex<engine::session::Metrics>,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     refresh_rate: Mutex<Option<f32>>,
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    actual_refresh_rate: Mutex<Option<f32>>,
     /// Overflow report JSON from the last frame that scanned, or `"[]"`.
     layout_report: Mutex<String>,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
@@ -559,6 +561,8 @@ impl TelemetryHub {
             metrics: Mutex::new(engine::session::Metrics::new(0.0, 0.0, 1.0)),
             #[cfg(any(debug_assertions, feature = "devtools-server"))]
             refresh_rate: Mutex::new(None),
+            #[cfg(any(debug_assertions, feature = "devtools-server"))]
+            actual_refresh_rate: Mutex::new(None),
             layout_report: Mutex::new("[]".to_owned()),
             #[cfg(any(debug_assertions, feature = "devtools-server"))]
             inspector_clients: AtomicU64::new(0),
@@ -797,6 +801,10 @@ impl TelemetryHub {
         lock(&self.network).tail(0).cloned().collect()
     }
 
+    pub fn profile(&self) -> TelemetryProfile {
+        TelemetryProfile::from_u8(self.profile.load(Ordering::Relaxed))
+    }
+
     pub fn set_profile(&self, profile: TelemetryProfile) {
         if profile != TelemetryProfile::Off {
             let mut frames = lock(&self.frames);
@@ -817,10 +825,28 @@ impl TelemetryHub {
         *lock(&self.refresh_rate) = refresh_rate;
     }
 
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    pub(crate) fn note_actual_refresh_rate(&self, refresh_rate: Option<f32>) {
+        if refresh_rate.is_some() {
+            *lock(&self.actual_refresh_rate) = refresh_rate;
+        }
+    }
+
     pub(super) fn refresh_rate(&self) -> Option<f32> {
         #[cfg(any(debug_assertions, feature = "devtools-server"))]
         {
             *lock(&self.refresh_rate)
+        }
+        #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
+        {
+            None
+        }
+    }
+
+    pub(super) fn actual_refresh_rate(&self) -> Option<f32> {
+        #[cfg(any(debug_assertions, feature = "devtools-server"))]
+        {
+            *lock(&self.actual_refresh_rate)
         }
         #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
         {

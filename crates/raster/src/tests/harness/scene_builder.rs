@@ -242,6 +242,7 @@ pub(in crate::tests) fn bench_text(
         shaped: metrics.shaped.clone(),
         color: [240, 245, 255, 255],
         span_paints: span_paint,
+        shadow: None,
     }
 }
 

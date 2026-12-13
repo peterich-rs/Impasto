@@ -102,14 +102,19 @@ fn kind_name(kind: &LayerKind) -> &'static str {
         LayerKind::Fill { .. } => "fill",
         LayerKind::Paint(_) => "paint",
         LayerKind::Offset { .. } => "offset",
-        LayerKind::Transform { .. } => "transform",
-        LayerKind::Clip { .. } | LayerKind::CornerClip { .. } => "clip",
+        LayerKind::Transform { .. } | LayerKind::TransformMatrix { .. } => "transform",
+        LayerKind::Clip { .. }
+        | LayerKind::CornerClip { .. }
+        | LayerKind::ClipPath { .. }
+        | LayerKind::PathClip { .. } => "clip",
         LayerKind::Opacity { .. } => "opacity",
         LayerKind::Blur { .. } => "blur",
         LayerKind::ColorFilter { .. } => "colorFilter",
+        LayerKind::DropShadow { .. } => "dropShadow",
         LayerKind::BackdropBlur { .. } => "backdropBlur",
         LayerKind::BackdropMaterial { .. } => "backdropMaterial",
         LayerKind::Blend { .. } => "blend",
+        LayerKind::Mask { .. } => "mask",
         LayerKind::Picture { .. } => "picture",
         LayerKind::PlatformView { .. } => "platformView",
     }

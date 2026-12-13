@@ -2,9 +2,146 @@
 
 use std::{collections::HashMap, sync::Arc};
 
+use rustc_hash::FxHashMap;
+
 use super::{
-    BackdropMaterial, BlendMode, ColorMatrix, Command, ShaderProgram, ShaderProgramId, image,
+    BackdropMaterial, BlendMode, BoxShadow, CanvasOp, CanvasPath, ColorMatrix, Command, DropShadow,
+    Gradient, ShaderProgram, ShaderProgramId, StrokeLineStyle, image,
 };
+
+/// Three-state conservative bounding box distinguishing empty draws from unbounded draws.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum PaintBounds {
+    #[default]
+    Empty,
+    /// Conservative local/world bounding box `[x, y, w, h]` with finite `w > 0 && h > 0`.
+    Finite([f32; 4]),
+    /// Bounds could not be proven finite (never cached; forces full damage if unclipped).
+    Unbounded,
+}
+
+impl PaintBounds {
+    pub fn from_rect(rect: [f32; 4]) -> Self {
+        let [x, y, w, h] = rect;
+        if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+            return Self::Unbounded;
+        }
+        if w <= 0.0 || h <= 0.0 {
+            return Self::Empty;
+        }
+        Self::Finite([x, y, w, h])
+    }
+
+    pub fn from_minmax(x0: f32, y0: f32, x1: f32, y1: f32) -> Self {
+        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+            return Self::Unbounded;
+        }
+        let w = x1 - x0;
+        let h = y1 - y0;
+        if w <= 0.0 || h <= 0.0 {
+            Self::Empty
+        } else {
+            Self::Finite([x0, y0, w, h])
+        }
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unbounded, _) | (_, Self::Unbounded) => Self::Unbounded,
+            (Self::Empty, rhs) => rhs,
+            (lhs, Self::Empty) => lhs,
+            (Self::Finite([ax, ay, aw, ah]), Self::Finite([bx, by, bw, bh])) => {
+                let x0 = ax.min(bx);
+                let y0 = ay.min(by);
+                let x1 = (ax + aw).max(bx + bw);
+                let y1 = (ay + ah).max(by + bh);
+                Self::from_minmax(x0, y0, x1, y1)
+            }
+        }
+    }
+
+    pub fn intersect(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Empty, _) | (_, Self::Empty) => Self::Empty,
+            (Self::Unbounded, rhs) => rhs,
+            (lhs, Self::Unbounded) => lhs,
+            (Self::Finite([ax, ay, aw, ah]), Self::Finite([bx, by, bw, bh])) => {
+                let x0 = ax.max(bx);
+                let y0 = ay.max(by);
+                let x1 = (ax + aw).min(bx + bw);
+                let y1 = (ay + ah).min(by + bh);
+                Self::from_minmax(x0, y0, x1, y1)
+            }
+        }
+    }
+
+    pub fn expand(self, margin: f32) -> Self {
+        if !margin.is_finite() {
+            return Self::Unbounded;
+        }
+        let m = margin.max(0.0);
+        match self {
+            Self::Empty => Self::Empty,
+            Self::Unbounded => Self::Unbounded,
+            Self::Finite([x, y, w, h]) => Self::from_rect([x - m, y - m, w + m * 2.0, h + m * 2.0]),
+        }
+    }
+
+    pub fn translate(self, dx: f32, dy: f32) -> Self {
+        if !dx.is_finite() || !dy.is_finite() {
+            return Self::Unbounded;
+        }
+        match self {
+            Self::Empty => Self::Empty,
+            Self::Unbounded => Self::Unbounded,
+            Self::Finite([x, y, w, h]) => Self::from_rect([x + dx, y + dy, w, h]),
+        }
+    }
+
+    pub fn intersects(self, other: Self) -> bool {
+        !matches!(self.intersect(other), Self::Empty)
+    }
+}
+
+bitflags::bitflags! {
+    /// Static dependency and content flags computed once when recording a [`Picture`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct PictureFlags: u16 {
+        const HAS_TEXT              = 1 << 0;
+        const HAS_IMAGES            = 1 << 1;
+        const HAS_SHADER            = 1 << 2;
+        const READS_BACKDROP        = 1 << 3;
+        const HAS_NON_SRCOVER_BLEND = 1 << 4;
+        const HAS_DYNAMIC_TEXTURE   = 1 << 5;
+        const HAS_COMPLEX_TRANSFORM = 1 << 6;
+        const UNBOUNDED             = 1 << 7;
+    }
+}
+
+/// Static raster-cache metadata derived once in [`Picture::new`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PictureCacheMeta {
+    pub bounds: PaintBounds,
+    pub cost: u32,
+    pub flags: PictureFlags,
+}
+
+impl PictureCacheMeta {
+    /// Strict Phase-1 cache whitelist: static geometry, shadows, static text with
+    /// known ink bounds, and image-free static canvases only.
+    pub const fn is_phase1_cacheable(self) -> bool {
+        matches!(self.bounds, PaintBounds::Finite(_))
+            && !self.flags.intersects(
+                PictureFlags::HAS_IMAGES
+                    .union(PictureFlags::HAS_SHADER)
+                    .union(PictureFlags::READS_BACKDROP)
+                    .union(PictureFlags::HAS_NON_SRCOVER_BLEND)
+                    .union(PictureFlags::HAS_DYNAMIC_TEXTURE)
+                    .union(PictureFlags::HAS_COMPLEX_TRANSFORM)
+                    .union(PictureFlags::UNBOUNDED),
+            )
+    }
+}
 
 /// Distinguishes a node’s own picture from its child picture.
 pub const SELF_PICTURE: u64 = 1 << 63;
@@ -50,6 +187,7 @@ pub struct PaintSlot {
     pub color: [u8; 4],
     pub stroke_width: f32,
     pub stroke_color: [u8; 4],
+    pub stroke_style: StrokeLineStyle,
 }
 
 /// Structural invariant violation discovered in a [`LayerTree`].
@@ -76,12 +214,15 @@ pub struct LayerTree {
     pub layers: Vec<Layer>,
     pub pictures: Vec<Arc<Picture>>,
     pub tracks: Arc<[super::CompositorTrack]>,
+    pub programs: Arc<[super::CompositorProgram]>,
     pub shader_uniforms:
         HashMap<LayerId, [Option<f32>; super::MAX_SHADER_UNIFORM_BYTES / size_of::<f32>()]>,
     pub root: LayerId,
     pub epoch: u64,
     /// Programs in the session that recorded this tree.
     pub shader_programs: Arc<[ShaderProgram]>,
+    /// Declarative offscreen 2D canvases rendered before main scene playback.
+    pub offscreen_canvases: Arc<[super::OffscreenCanvasSpec]>,
 }
 
 /// Decode demand for a laid-out image omitted solely because of its opacity.
@@ -99,10 +240,12 @@ impl LayerTree {
             layers: Vec::new(),
             pictures: Vec::new(),
             tracks: Arc::default(),
+            programs: Arc::default(),
             shader_uniforms: HashMap::new(),
             root: LayerId(0),
             epoch: 0,
             shader_programs: Arc::from([]),
+            offscreen_canvases: Arc::from([]),
         }
     }
 
@@ -158,11 +301,11 @@ impl LayerTree {
         self.collect_picture_scales().map(|_| ())
     }
 
-    fn collect_picture_scales(&self) -> Result<HashMap<PictureId, f32>, LayerTreeError> {
+    fn collect_picture_scales(&self) -> Result<FxHashMap<PictureId, f32>, LayerTreeError> {
         if self.layers.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(FxHashMap::default());
         }
-        let mut scales = HashMap::<PictureId, f32>::new();
+        let mut scales = FxHashMap::<PictureId, f32>::default();
         let mut pending = vec![(self.root, 1.0_f32)];
         let mut visited = vec![false; self.layers.len()];
         while let Some((id, scale)) = pending.pop() {
@@ -179,6 +322,11 @@ impl LayerTree {
                 LayerKind::Transform {
                     scale_x, scale_y, ..
                 } => scale * scale_x.abs().max(scale_y.abs()).max(1.0),
+                LayerKind::TransformMatrix { matrix, .. } => {
+                    let sx = matrix[0].hypot(matrix[1]);
+                    let sy = matrix[4].hypot(matrix[5]);
+                    scale * sx.max(sy).max(1.0)
+                }
                 LayerKind::Picture { picture } => {
                     scales
                         .entry(picture)
@@ -217,7 +365,7 @@ impl LayerTree {
                 matches!(
                     command, Command::PushTransform { scale_x, scale_y, .. }
                     if scale_x.abs() > 1.0 || scale_y.abs() > 1.0
-                )
+                ) || matches!(command, Command::PushTransformMatrix { .. })
             });
             for command in &*picture.commands {
                 for (source, _) in image::uses(command) {
@@ -322,6 +470,11 @@ pub enum LayerKind {
         scale_x: f32,
         scale_y: f32,
     },
+    /// Row-vector 4x4 matrix in scene-point coordinates (supports skew, rotateX/Y, perspective).
+    TransformMatrix {
+        matrix: [f32; 16],
+        backface_hidden: bool,
+    },
     Clip {
         x: f32,
         y: f32,
@@ -332,6 +485,16 @@ pub enum LayerKind {
     CornerClip {
         bounds: [f32; 4],
         corners: super::CornerShape,
+    },
+    /// CSS `clip-path: inset(...)` clipping self + children (distinct from `CornerClip` for `LayerKey`).
+    ClipPath {
+        bounds: [f32; 4],
+        corners: super::CornerShape,
+    },
+    /// CSS `clip-path: circle/ellipse/polygon/path(...)` clipping self + children.
+    PathClip {
+        origin: [f32; 2],
+        path: CanvasPath,
     },
     Opacity {
         alpha: u8,
@@ -349,6 +512,13 @@ pub enum LayerKind {
     },
     ColorFilter {
         matrix: Arc<ColorMatrix>,
+    },
+    DropShadow {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        shadows: Arc<[DropShadow]>,
     },
     BackdropBlur {
         x: f32,
@@ -369,6 +539,10 @@ pub enum LayerKind {
         h: f32,
         mode: BlendMode,
     },
+    Mask {
+        bounds: [f32; 4],
+        gradients: Arc<[Gradient]>,
+    },
     Picture {
         picture: PictureId,
     },
@@ -388,6 +562,7 @@ pub struct Picture {
     pub origin: (f32, f32),
     commands: Arc<[Command]>,
     images: Vec<(Arc<str>, bool)>,
+    meta: PictureCacheMeta,
 }
 
 impl Picture {
@@ -398,12 +573,14 @@ impl Picture {
         commands: Arc<[Command]>,
     ) -> Self {
         let images = image::requirements(commands.iter());
+        let meta = compute_picture_meta(&commands, &images);
         Self {
             id,
             generation,
             origin,
             commands,
             images,
+            meta,
         }
     }
 
@@ -413,6 +590,398 @@ impl Picture {
 
     pub fn images(&self) -> &[(Arc<str>, bool)] {
         &self.images
+    }
+
+    pub fn bounds(&self) -> PaintBounds {
+        self.meta.bounds
+    }
+
+    pub fn cache_meta(&self) -> PictureCacheMeta {
+        self.meta
+    }
+}
+
+fn rect_with_shadows_bounds(
+    rect: [f32; 4],
+    stroke_width: f32,
+    shadow: Option<super::Shadow>,
+    box_shadows: &[BoxShadow],
+) -> PaintBounds {
+    let base = PaintBounds::from_rect(rect);
+    let mut out = if stroke_width.is_finite() && stroke_width > 0.0 {
+        base.expand(stroke_width * 0.5 + 1.0)
+    } else {
+        base
+    };
+    if let Some(sh) = shadow
+        && sh.color[3] > 0
+        && sh.elevation.is_finite()
+        && sh.elevation > 0.0
+    {
+        let sigma = sh.elevation * 0.5;
+        let dy = sh.elevation * 0.25;
+        out = out.union(base.translate(0.0, dy).expand((sigma * 3.0).ceil() + 1.0));
+    }
+    for sh in box_shadows {
+        if sh.inset || sh.color[3] == 0 {
+            continue;
+        }
+        let spread = if sh.spread.is_finite() {
+            sh.spread.max(0.0)
+        } else {
+            return PaintBounds::Unbounded;
+        };
+        let blur = if sh.blur_sigma.is_finite() {
+            (sh.blur_sigma.max(0.0) * 3.0).ceil() + 1.0
+        } else {
+            return PaintBounds::Unbounded;
+        };
+        out = out.union(
+            base.translate(sh.offset[0], sh.offset[1])
+                .expand(spread + blur),
+        );
+    }
+    out
+}
+
+fn compute_picture_meta(commands: &[Command], images: &[(Arc<str>, bool)]) -> PictureCacheMeta {
+    enum ScopeKind {
+        Plain,
+        Clip(PaintBounds),
+        Translate(f32, f32),
+        Blur(f32),
+        DropShadow(Arc<[DropShadow]>),
+        Complex,
+    }
+    struct ScopeFrame {
+        kind: ScopeKind,
+        bounds: PaintBounds,
+    }
+
+    let mut flags = PictureFlags::empty();
+    let mut cost = 0u32;
+    if !images.is_empty() {
+        flags.insert(PictureFlags::HAS_IMAGES);
+        for (source, _) in images {
+            if source.starts_with(image::GPU_VIEW_TEXTURE_PREFIX)
+                || source.starts_with(image::EXTERNAL_TEXTURE_PREFIX)
+                || source.starts_with(image::OFFSCREEN_TEXTURE_PREFIX)
+            {
+                flags.insert(PictureFlags::HAS_DYNAMIC_TEXTURE);
+            }
+        }
+    }
+
+    let mut stack = vec![ScopeFrame {
+        kind: ScopeKind::Plain,
+        bounds: PaintBounds::Empty,
+    }];
+
+    for cmd in commands {
+        match cmd {
+            Command::Fill { .. } => {
+                flags.insert(PictureFlags::UNBOUNDED);
+                cost = cost.saturating_add(1);
+                if let Some(top) = stack.last_mut() {
+                    top.bounds = PaintBounds::Unbounded;
+                }
+            }
+            Command::Rect {
+                x,
+                y,
+                w,
+                h,
+                stroke_width,
+                shadow,
+                box_shadows,
+                ..
+            } => {
+                let b =
+                    rect_with_shadows_bounds([*x, *y, *w, *h], *stroke_width, *shadow, box_shadows);
+                cost = cost.saturating_add(if shadow.is_some() || !box_shadows.is_empty() {
+                    6
+                } else {
+                    1
+                });
+                if let Some(top) = stack.last_mut() {
+                    top.bounds = top.bounds.union(b);
+                }
+            }
+            Command::ShapedRect { bounds, paint, .. } => {
+                let b = rect_with_shadows_bounds(
+                    *bounds,
+                    paint.stroke_width,
+                    paint.shadow,
+                    &paint.box_shadows,
+                );
+                cost = cost.saturating_add(
+                    if paint.shadow.is_some() || !paint.box_shadows.is_empty() {
+                        6
+                    } else {
+                        1
+                    },
+                );
+                if let Some(top) = stack.last_mut() {
+                    top.bounds = top.bounds.union(b);
+                }
+            }
+            Command::BorderRect {
+                bounds, borders, ..
+            } => {
+                let max_w = borders.widths.iter().copied().fold(0.0_f32, f32::max);
+                let b = PaintBounds::from_rect(*bounds).expand(if max_w.is_finite() {
+                    max_w.max(0.0) * 0.5 + 1.0
+                } else {
+                    f32::INFINITY
+                });
+                cost = cost.saturating_add(1);
+                if let Some(top) = stack.last_mut() {
+                    top.bounds = top.bounds.union(b);
+                }
+            }
+            Command::Text {
+                x,
+                y,
+                shaped,
+                shadow,
+                ..
+            } => {
+                flags.insert(PictureFlags::HAS_TEXT);
+                cost = cost.saturating_add(4);
+                if let Some(para) = shaped
+                    && !para.is_empty()
+                {
+                    let base = para.ink_bounds.translate(*x, *y);
+                    let mut b = base;
+                    if let Some(sh) = shadow
+                        && sh.color[3] > 0
+                    {
+                        let blur = if sh.blur_sigma.is_finite() {
+                            (sh.blur_sigma.max(0.0) * 3.0).ceil() + 1.0
+                        } else {
+                            f32::INFINITY
+                        };
+                        b = b.union(base.translate(sh.offset[0], sh.offset[1]).expand(blur));
+                    }
+                    if let Some(top) = stack.last_mut() {
+                        top.bounds = top.bounds.union(b);
+                    }
+                }
+            }
+            Command::Image {
+                x, y, w, h, source, ..
+            } => {
+                flags.insert(PictureFlags::HAS_IMAGES);
+                if source.starts_with(image::GPU_VIEW_TEXTURE_PREFIX)
+                    || source.starts_with(image::EXTERNAL_TEXTURE_PREFIX)
+                    || source.starts_with(image::OFFSCREEN_TEXTURE_PREFIX)
+                {
+                    flags.insert(PictureFlags::HAS_DYNAMIC_TEXTURE);
+                }
+                cost = cost.saturating_add(2);
+                if let Some(top) = stack.last_mut() {
+                    top.bounds = top.bounds.union(PaintBounds::from_rect([*x, *y, *w, *h]));
+                }
+            }
+            Command::Canvas {
+                x,
+                y,
+                width,
+                height,
+                list,
+            } => {
+                cost = cost.saturating_add(6);
+                if list.ops().iter().any(|op| matches!(op, CanvasOp::Text(_))) {
+                    flags.insert(PictureFlags::HAS_TEXT);
+                }
+                if list.ops().iter().any(|op| matches!(op, CanvasOp::Image(_))) {
+                    flags.insert(PictureFlags::HAS_IMAGES);
+                }
+                if let Some(top) = stack.last_mut() {
+                    top.bounds = top
+                        .bounds
+                        .union(PaintBounds::from_rect([*x, *y, *width, *height]));
+                }
+            }
+            Command::ShaderEffect {
+                bounds, textures, ..
+            } => {
+                flags.insert(PictureFlags::HAS_SHADER);
+                if textures
+                    .iter()
+                    .any(|tex| tex.as_ref() == super::BACKDROP_TEXTURE)
+                {
+                    flags.insert(PictureFlags::READS_BACKDROP);
+                }
+                cost = cost.saturating_add(8);
+                if let Some(top) = stack.last_mut() {
+                    top.bounds = top.bounds.union(PaintBounds::from_rect(*bounds));
+                }
+            }
+            Command::PushClip { x, y, w, h, .. } => {
+                stack.push(ScopeFrame {
+                    kind: ScopeKind::Clip(PaintBounds::from_rect([*x, *y, *w, *h])),
+                    bounds: PaintBounds::Empty,
+                });
+            }
+            Command::PushCornerClip { bounds, .. } | Command::PushClipPath { bounds, .. } => {
+                stack.push(ScopeFrame {
+                    kind: ScopeKind::Clip(PaintBounds::from_rect(*bounds)),
+                    bounds: PaintBounds::Empty,
+                });
+            }
+            Command::PushPathClip { .. } => {
+                stack.push(ScopeFrame {
+                    kind: ScopeKind::Plain,
+                    bounds: PaintBounds::Empty,
+                });
+            }
+            Command::PushOpacity { .. } | Command::PushColorFilter { .. } => {
+                cost = cost.saturating_add(2);
+                stack.push(ScopeFrame {
+                    kind: ScopeKind::Plain,
+                    bounds: PaintBounds::Empty,
+                });
+            }
+            Command::PushMask { bounds, .. } => {
+                cost = cost.saturating_add(3);
+                stack.push(ScopeFrame {
+                    kind: ScopeKind::Clip(PaintBounds::from_rect(*bounds)),
+                    bounds: PaintBounds::Empty,
+                });
+            }
+            Command::PushTransform {
+                translate_x,
+                translate_y,
+                rotate_rad,
+                scale_x,
+                scale_y,
+            } => {
+                let is_pure_translate = rotate_rad.abs() < 1e-6
+                    && (*scale_x - 1.0).abs() < 1e-6
+                    && (*scale_y - 1.0).abs() < 1e-6
+                    && translate_x.is_finite()
+                    && translate_y.is_finite();
+                if is_pure_translate {
+                    stack.push(ScopeFrame {
+                        kind: ScopeKind::Translate(*translate_x, *translate_y),
+                        bounds: PaintBounds::Empty,
+                    });
+                } else {
+                    flags.insert(PictureFlags::HAS_COMPLEX_TRANSFORM);
+                    stack.push(ScopeFrame {
+                        kind: ScopeKind::Complex,
+                        bounds: PaintBounds::Empty,
+                    });
+                }
+            }
+            Command::PushTransformMatrix { .. } => {
+                flags.insert(PictureFlags::HAS_COMPLEX_TRANSFORM);
+                stack.push(ScopeFrame {
+                    kind: ScopeKind::Complex,
+                    bounds: PaintBounds::Empty,
+                });
+            }
+            Command::PushBlur { sigma, .. } => {
+                if sigma.is_finite() && *sigma > 0.0 {
+                    cost = cost.saturating_add(5);
+                    stack.push(ScopeFrame {
+                        kind: ScopeKind::Blur(*sigma),
+                        bounds: PaintBounds::Empty,
+                    });
+                }
+            }
+            Command::PushDropShadow { shadows, .. } => {
+                cost = cost.saturating_add(5);
+                stack.push(ScopeFrame {
+                    kind: ScopeKind::DropShadow(Arc::clone(shadows)),
+                    bounds: PaintBounds::Empty,
+                });
+            }
+            Command::PushBackdropBlur { x, y, w, h, .. } => {
+                flags.insert(PictureFlags::READS_BACKDROP);
+                cost = cost.saturating_add(8);
+                stack.push(ScopeFrame {
+                    kind: ScopeKind::Clip(PaintBounds::from_rect([*x, *y, *w, *h])),
+                    bounds: PaintBounds::from_rect([*x, *y, *w, *h]),
+                });
+            }
+            Command::PushBackdropMaterial { bounds, .. } => {
+                flags.insert(PictureFlags::READS_BACKDROP);
+                cost = cost.saturating_add(8);
+                let rect = PaintBounds::from_rect(*bounds);
+                stack.push(ScopeFrame {
+                    kind: ScopeKind::Clip(rect),
+                    bounds: rect,
+                });
+            }
+            Command::PushBlend { mode, .. } => {
+                if *mode != BlendMode::SrcOver {
+                    flags.insert(PictureFlags::HAS_NON_SRCOVER_BLEND);
+                    cost = cost.saturating_add(2);
+                    stack.push(ScopeFrame {
+                        kind: ScopeKind::Plain,
+                        bounds: PaintBounds::Empty,
+                    });
+                }
+            }
+            Command::Pop => {
+                if stack.len() > 1
+                    && let Some(frame) = stack.pop()
+                {
+                    let resolved = match frame.kind {
+                        ScopeKind::Plain => frame.bounds,
+                        ScopeKind::Clip(clip) => frame.bounds.intersect(clip),
+                        ScopeKind::Translate(tx, ty) => frame.bounds.translate(tx, ty),
+                        ScopeKind::Blur(sigma) => frame.bounds.expand((sigma * 3.0).ceil() + 1.0),
+                        ScopeKind::DropShadow(shadows) => {
+                            let mut out = frame.bounds;
+                            for sh in shadows.iter() {
+                                if sh.color[3] == 0 {
+                                    continue;
+                                }
+                                let blur = if sh.blur_sigma.is_finite() {
+                                    (sh.blur_sigma.max(0.0) * 3.0).ceil() + 1.0
+                                } else {
+                                    f32::INFINITY
+                                };
+                                out = out.union(
+                                    frame
+                                        .bounds
+                                        .translate(sh.offset[0], sh.offset[1])
+                                        .expand(blur),
+                                );
+                            }
+                            out
+                        }
+                        ScopeKind::Complex => match frame.bounds {
+                            PaintBounds::Empty => PaintBounds::Empty,
+                            _ => PaintBounds::Unbounded,
+                        },
+                    };
+                    if let Some(parent) = stack.last_mut() {
+                        parent.bounds = parent.bounds.union(resolved);
+                    }
+                }
+            }
+        }
+    }
+
+    while stack.len() > 1 {
+        if let Some(frame) = stack.pop()
+            && let Some(parent) = stack.last_mut()
+        {
+            parent.bounds = parent.bounds.union(frame.bounds);
+        }
+    }
+    let bounds = stack.pop().map_or(PaintBounds::Empty, |f| f.bounds);
+    if matches!(bounds, PaintBounds::Unbounded) {
+        flags.insert(PictureFlags::UNBOUNDED);
+    }
+    PictureCacheMeta {
+        bounds,
+        cost,
+        flags,
     }
 }
 
@@ -552,5 +1121,190 @@ mod tests {
             cyclic.validate_topology(),
             Err(LayerTreeError::Cycle(LayerId(0)))
         );
+    }
+
+    #[test]
+    fn picture_meta_bounds_and_phase1_whitelist() {
+        use super::{PaintBounds, PictureFlags};
+        use crate::scene::{
+            BackdropMaterial, BlendMode, BoxShadow, Command, RectPaint, ShaderProgramId,
+        };
+
+        // Empty picture -> PaintBounds::Empty, not cacheable.
+        let empty = Picture::new(PictureId(1), 1, (0.0, 0.0), Arc::from([]));
+        assert_eq!(empty.bounds(), PaintBounds::Empty);
+        assert!(!empty.cache_meta().is_phase1_cacheable());
+
+        // Rect + BoxShadow expands conservative bounds and is cacheable.
+        let rect_shadow = RectPaint {
+            color: [10, 20, 30, 255],
+            box_shadows: Arc::from([BoxShadow {
+                offset: [4.0, 6.0],
+                blur_sigma: 3.0,
+                spread: 2.0,
+                color: [0, 0, 0, 128],
+                inset: false,
+            }]),
+            ..Default::default()
+        }
+        .command([10.0, 20.0, 40.0, 30.0], 4.0, None);
+        let pic = Picture::new(PictureId(2), 1, (0.0, 0.0), Arc::from([rect_shadow]));
+        let meta = pic.cache_meta();
+        assert!(meta.is_phase1_cacheable());
+        assert_eq!(meta.flags, PictureFlags::empty());
+        let PaintBounds::Finite(b) = meta.bounds else {
+            panic!("expected finite bounds for rect+shadow");
+        };
+        assert!(b[0] < 10.0 && b[1] < 20.0);
+        assert!(b[0] + b[2] > 50.0 && b[1] + b[3] > 50.0);
+
+        // Fill -> Unbounded -> rejected from Phase 1 cache.
+        let fill_pic = Picture::new(
+            PictureId(3),
+            1,
+            (0.0, 0.0),
+            Arc::from([Command::Fill {
+                color: [255, 0, 0, 255],
+            }]),
+        );
+        assert_eq!(fill_pic.bounds(), PaintBounds::Unbounded);
+        assert!(
+            fill_pic
+                .cache_meta()
+                .flags
+                .contains(PictureFlags::UNBOUNDED)
+        );
+        assert!(!fill_pic.cache_meta().is_phase1_cacheable());
+
+        // Image -> HAS_IMAGES -> rejected from Phase 1 cache.
+        let img_pic = Picture::new(
+            PictureId(4),
+            1,
+            (0.0, 0.0),
+            Arc::from([Command::Image {
+                x: 0.0,
+                y: 0.0,
+                w: 32.0,
+                h: 32.0,
+                source: Arc::from("https://example.com/a.png"),
+                mode: ContentMode::Fill,
+                natural_size: None,
+                tint: None,
+                required: false,
+            }]),
+        );
+        assert!(
+            img_pic
+                .cache_meta()
+                .flags
+                .contains(PictureFlags::HAS_IMAGES)
+        );
+        assert!(!img_pic.cache_meta().is_phase1_cacheable());
+
+        // ShaderEffect -> HAS_SHADER -> rejected.
+        let shader_pic = Picture::new(
+            PictureId(5),
+            1,
+            (0.0, 0.0),
+            Arc::from([Command::ShaderEffect {
+                bounds: [0.0, 0.0, 50.0, 50.0],
+                shader: ShaderProgramId(1),
+                uniforms: Arc::from([]),
+                textures: Arc::from([]),
+            }]),
+        );
+        assert!(
+            shader_pic
+                .cache_meta()
+                .flags
+                .contains(PictureFlags::HAS_SHADER)
+        );
+        assert!(!shader_pic.cache_meta().is_phase1_cacheable());
+
+        // PushBackdropBlur / PushBackdropMaterial -> READS_BACKDROP -> rejected.
+        let backdrop_pic = Picture::new(
+            PictureId(6),
+            1,
+            (0.0, 0.0),
+            Arc::from([
+                Command::PushBackdropMaterial {
+                    bounds: [0.0, 0.0, 40.0, 40.0],
+                    corners: None,
+                    material: Arc::new(BackdropMaterial {
+                        sigma: 10.0,
+                        saturation: 1.0,
+                        brightness: 1.0,
+                        tint: [1.0, 1.0, 1.0, 0.2],
+                        taper: 0.0,
+                    }),
+                },
+                Command::Pop,
+            ]),
+        );
+        assert!(
+            backdrop_pic
+                .cache_meta()
+                .flags
+                .contains(PictureFlags::READS_BACKDROP)
+        );
+        assert!(!backdrop_pic.cache_meta().is_phase1_cacheable());
+
+        // Non-SrcOver PushBlend -> rejected.
+        let mul_pic = Picture::new(
+            PictureId(7),
+            1,
+            (0.0, 0.0),
+            Arc::from([
+                Command::PushBlend {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 20.0,
+                    h: 20.0,
+                    mode: BlendMode::Multiply,
+                },
+                RectPaint {
+                    color: [255, 0, 0, 255],
+                    ..Default::default()
+                }
+                .command([0.0, 0.0, 20.0, 20.0], 0.0, None),
+                Command::Pop,
+            ]),
+        );
+        assert!(
+            mul_pic
+                .cache_meta()
+                .flags
+                .contains(PictureFlags::HAS_NON_SRCOVER_BLEND)
+        );
+        assert!(!mul_pic.cache_meta().is_phase1_cacheable());
+
+        // Rotation PushTransform -> HAS_COMPLEX_TRANSFORM -> rejected.
+        let rot_pic = Picture::new(
+            PictureId(8),
+            1,
+            (0.0, 0.0),
+            Arc::from([
+                Command::PushTransform {
+                    translate_x: 0.0,
+                    translate_y: 0.0,
+                    rotate_rad: 0.5,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                },
+                RectPaint {
+                    color: [255, 0, 0, 255],
+                    ..Default::default()
+                }
+                .command([0.0, 0.0, 20.0, 20.0], 0.0, None),
+                Command::Pop,
+            ]),
+        );
+        assert!(
+            rot_pic
+                .cache_meta()
+                .flags
+                .contains(PictureFlags::HAS_COMPLEX_TRANSFORM)
+        );
+        assert!(!rot_pic.cache_meta().is_phase1_cacheable());
     }
 }

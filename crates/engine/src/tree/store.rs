@@ -24,6 +24,12 @@ fn is_flow_attachment(parent_text: bool, child_list_cell: bool, child_active: bo
     !parent_text && !child_list_cell && child_active
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ListSeparatorCommands {
+    pub(super) color: [u8; 4],
+    pub(super) rects: Vec<[f32; 4]>,
+}
+
 /// Arena of live nodes, inline object metadata, free slots, root/discard queues,
 /// list child orderings, platform views, image census, and structure epoch.
 pub(super) struct NodeStore {
@@ -35,6 +41,7 @@ pub(super) struct NodeStore {
     /// the ones that are still parentless.
     pub(super) pending_discard: Vec<NodeId>,
     pub(super) list_child_order: rustc_hash::FxHashMap<NodeId, Vec<NodeId>>,
+    pub(super) list_separators: rustc_hash::FxHashMap<NodeId, ListSeparatorCommands>,
     pub(super) structure_epoch: u64,
     pub(super) platform_views: HashSet<NodeId>,
     /// Image sources still on the tree. Maintained on insert and removal.
@@ -51,6 +58,7 @@ impl NodeStore {
             root: None,
             pending_discard: Vec::new(),
             list_child_order: Default::default(),
+            list_separators: Default::default(),
             structure_epoch: 0,
             platform_views: HashSet::new(),
             image_counts: HashMap::new(),
@@ -209,6 +217,29 @@ impl Tree {
             self.store.list_child_order.insert(parent, order);
             self.mark_semantics_chain(parent);
             self.repaint_ancestors(parent);
+        }
+    }
+
+    pub(super) fn set_list_separators(
+        &mut self,
+        parent: NodeId,
+        separators: Option<ListSeparatorCommands>,
+    ) {
+        let changed = match separators {
+            Some(seps) if !seps.rects.is_empty() => {
+                if self.store.list_separators.get(&parent) == Some(&seps) {
+                    false
+                } else {
+                    self.store.list_separators.insert(parent, seps);
+                    true
+                }
+            }
+            _ => self.store.list_separators.remove(&parent).is_some(),
+        };
+        if changed {
+            self.dirty_picture(parent);
+            self.repaint_ancestors(parent);
+            self.paint_layer_value();
         }
     }
 
@@ -906,6 +937,7 @@ impl Tree {
         self.retire_postorder(id, &mut ids)?;
         for id in &ids {
             self.store.list_child_order.remove(id);
+            self.store.list_separators.remove(id);
             self.style.remove_container(id);
             self.constraints.forget(*id);
             self.debug.test_ids.remove(id);

@@ -115,6 +115,7 @@ impl BoundsMotion {
             target,
             stiffness: self.stiffness,
             damping: self.damping,
+            threshold: crate::motion::RestThreshold::POINTS,
         }
     }
 

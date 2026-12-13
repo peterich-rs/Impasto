@@ -1,11 +1,11 @@
 //! Routes one display-link callback at a time to an idle UI's compositor.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use engine::scene::{CompositorProp, CompositorSnapshot, CompositorTrack};
-use engine::session::FrameTime;
+use engine::session::{FrameRatePolicy, FrameTime};
 
 use super::{
     FrameSubmission, RasterCompletion, RasterHost, UiHost, end_frame, lock, ms_to_ns,
@@ -30,6 +30,7 @@ const RASTER_TOKEN: u64 = 1 << 62;
 pub(super) struct CompositorMode {
     expected: AtomicU64,
     next: AtomicU64,
+    policy: AtomicU8,
     active: Mutex<Option<Active>>,
     callback_gate: Mutex<()>,
 }
@@ -66,12 +67,37 @@ struct Plan {
 
 #[derive(Default)]
 pub(super) struct FrameCadence {
+    policy: FrameRatePolicy,
     requested: FrameRateHint,
     candidate: FrameRateHint,
     frames: u8,
 }
 
 impl FrameCadence {
+    pub(super) fn update_for_policy(
+        &mut self,
+        policy: FrameRatePolicy,
+        hint: FrameRateHint,
+    ) -> FrameRateHint {
+        if policy != self.policy {
+            self.policy = policy;
+            self.candidate = hint;
+            self.frames = 0;
+            if hint != self.requested {
+                self.requested = hint;
+                tracing::event!(
+                    name: "frame_cadence",
+                    target: "impasto::frame",
+                    tracing::Level::DEBUG,
+                    trace_event = true,
+                    cadence = ?hint
+                );
+            }
+            return self.requested;
+        }
+        self.update(hint)
+    }
+
     pub(super) fn update(&mut self, hint: FrameRateHint) -> FrameRateHint {
         if hint != self.candidate {
             self.candidate = hint;
@@ -118,7 +144,36 @@ pub(super) fn frame_rate(tracks: &[CompositorTrack], target_ms: f64) -> FrameRat
         .unwrap_or_default()
 }
 
+pub(super) fn compositor_rate(
+    policy: FrameRatePolicy,
+    tracks: &[CompositorTrack],
+    target_ms: f64,
+) -> FrameRateHint {
+    match policy {
+        FrameRatePolicy::High => {
+            if tracks.is_empty() {
+                FrameRateHint::Display
+            } else {
+                FrameRateHint::Interactive
+            }
+        }
+        FrameRatePolicy::Display => FrameRateHint::Display,
+        FrameRatePolicy::Adaptive => frame_rate(tracks, target_ms),
+        FrameRatePolicy::Hz60 => FrameRateHint::Hz60,
+        FrameRatePolicy::Hz30 => FrameRateHint::Hz30,
+        FrameRatePolicy::Hz24 => FrameRateHint::Low,
+    }
+}
+
 impl CompositorMode {
+    pub(super) fn set_policy(&self, policy: FrameRatePolicy) {
+        self.policy.store(policy.to_u8(), Ordering::Release);
+    }
+
+    pub(super) fn policy(&self) -> FrameRatePolicy {
+        FrameRatePolicy::from_u8(self.policy.load(Ordering::Acquire))
+    }
+
     pub(super) fn is_raster_token(token: FrameToken) -> bool {
         token.0 & RASTER_TOKEN != 0
     }
@@ -127,7 +182,13 @@ impl CompositorMode {
         FrameToken(RASTER_TOKEN | (self.next.fetch_add(1, Ordering::Relaxed) & (RASTER_TOKEN - 1)))
     }
 
-    fn begin(&self, plan: Plan, surface: Option<SurfaceId>) -> FrameToken {
+    fn begin(
+        &self,
+        plan: Plan,
+        surface: Option<SurfaceId>,
+        policy: FrameRatePolicy,
+        initial_rate: FrameRateHint,
+    ) -> FrameToken {
         let token = self.next_token();
         *lock(&self.active) = Some(Active {
             generation: token.0,
@@ -138,8 +199,10 @@ impl CompositorMode {
             surface,
             retry_at: None,
             cadence: FrameCadence {
-                requested: FrameRateHint::Interactive,
-                ..FrameCadence::default()
+                policy,
+                requested: initial_rate,
+                candidate: initial_rate,
+                frames: 0,
             },
         });
         self.expected.store(token.0, Ordering::Release);
@@ -259,6 +322,12 @@ impl CompositorMode {
         {
             self.request_window(inbox, generation, time);
         }
+        if let Some(hub) = &plan.telemetry {
+            #[cfg(any(debug_assertions, feature = "devtools-server"))]
+            hub.note_actual_refresh_rate(crate::snapped_refresh_rate(time.interval_ms));
+            #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
+            let _ = hub;
+        }
         let submission = plan.submission(time, posted_at, raster_started);
         let span = tracing::info_span!(target: "impasto::compositor", "compositor_frame",
             frame_id = submission.number, queue = "raster", active_tracks = plan.tree.tracks.len(),
@@ -284,9 +353,11 @@ impl CompositorMode {
             run.retry_at = completion.retry_at;
             if output.shown {
                 run.last_vsync = Some(time);
-                rate = run
-                    .cadence
-                    .update(frame_rate(&run.plan.tree.tracks, time.target_ms));
+                let policy = self.policy();
+                rate = run.cadence.update_for_policy(
+                    policy,
+                    compositor_rate(policy, &run.plan.tree.tracks, time.target_ms),
+                );
                 if !snapshot.samples.is_empty() {
                     run.latest = Some(Arc::new(snapshot));
                 }
@@ -368,10 +439,15 @@ impl CompositorMode {
             || !self.running()
             || submission.tree.as_ref().is_none_or(|tree| {
                 tree.tracks.len() != run.plan.tree.tracks.len()
+                    || tree.programs.len() != run.plan.tree.programs.len()
                     || tree
                         .tracks
                         .iter()
                         .any(|track| !run.plan.tree.tracks.iter().any(|old| old.id == track.id))
+                    || tree
+                        .programs
+                        .iter()
+                        .any(|prog| !run.plan.tree.programs.iter().any(|old| old.id == prog.id))
             })
         {
             return false;
@@ -526,7 +602,6 @@ impl Plan {
             time,
             frame_started,
             ui_work: std::time::Duration::ZERO,
-            interacting: false,
             schedule,
             telemetry,
             runtime_sample: None,
@@ -567,22 +642,21 @@ pub(super) fn activate(runtime: &mut UiHost, completion: &RasterCompletion) -> b
         || completion.retry_at.is_some()
         || submission.revision != runtime.surface.revision
         || runtime.compositor.generation.is_some()
-        || runtime.frames.in_flight != 0
-        || runtime.frames.pending.is_some()
+        || runtime.frames.is_busy()
         || runtime.input.is_paused()
         || runtime.inbox.has_pending()
     {
         tracing::event!(name: "compositor_deferred", target: "impasto::compositor",
             tracing::Level::DEBUG, trace_event = true, queue = "ui",
             status = "queued_work", shown = completion.output.shown,
-            in_flight = runtime.frames.in_flight, armed = runtime.scheduler.token_armed(),
+            in_flight = usize::from(runtime.frames.is_busy()), armed = runtime.scheduler.token_armed(),
             pending = runtime.inbox.has_pending());
         return false;
     }
     let Some(tree) = submission.tree.clone() else {
         return false;
     };
-    if tree.tracks.is_empty() && !completion.output.renderer_work {
+    if tree.tracks.is_empty() && tree.programs.is_empty() && !completion.output.renderer_work {
         return false;
     }
     // A preceding UI frame may have prearmed the next tick while Raster
@@ -590,6 +664,13 @@ pub(super) fn activate(runtime: &mut UiHost, completion: &RasterCompletion) -> b
     if runtime.scheduler.token_armed() {
         runtime.cancel_vsync();
     }
+    let policy = super::effective_frame_rate_policy(runtime);
+    runtime.compositor.mode.set_policy(policy);
+    let initial_rate = compositor_rate(
+        policy,
+        &tree.tracks,
+        runtime.last_vsync.map_or(0.0, |time| time.target_ms),
+    );
     let token = runtime.compositor.mode.begin(
         Plan {
             platform_views: Arc::clone(&submission.platform_views),
@@ -604,12 +685,12 @@ pub(super) fn activate(runtime: &mut UiHost, completion: &RasterCompletion) -> b
             hub: runtime.diagnostics.hub.clone(),
         },
         completion.surface,
+        policy,
+        initial_rate,
     );
     runtime.compositor.generation = Some(token.0);
     refresh_wake(runtime);
-    runtime
-        .vsync
-        .request_frame_with_rate(token, FrameRateHint::Interactive);
+    runtime.vsync.request_frame_with_rate(token, initial_rate);
     true
 }
 
@@ -628,7 +709,7 @@ pub(super) fn stop(runtime: &mut UiHost, announced: Option<Arc<CompositorSnapsho
         if let Some(last_vsync) = active.last_vsync {
             runtime.last_vsync = Some(last_vsync);
         }
-        if !active.plan.tree.tracks.is_empty() {
+        if !active.plan.tree.tracks.is_empty() || !active.plan.tree.programs.is_empty() {
             // The raster queue invalidates its sampled tree before the next UI submission.
             runtime.surface.raster_dirty = true;
             runtime.graphics.post(|graphics| graphics.installed = None);
@@ -653,8 +734,10 @@ mod tests {
     use std::sync::Arc;
 
     use engine::scene::LayerTree;
+    use engine::session::FrameRatePolicy;
 
-    use super::{CompositorMode, ListWindow, Plan};
+    use super::{CompositorMode, FrameCadence, ListWindow, Plan, compositor_rate};
+    use crate::FrameRateHint;
 
     fn plan() -> Plan {
         Plan {
@@ -681,7 +764,12 @@ mod tests {
             assert!(runtime.scheduler.accept(ui_token));
             assert!(runtime.scheduler.request().is_none());
             let mode = Arc::clone(&runtime.compositor.mode);
-            let raster_token = mode.begin(plan(), active_surface);
+            let raster_token = mode.begin(
+                plan(),
+                active_surface,
+                FrameRatePolicy::High,
+                FrameRateHint::Interactive,
+            );
             runtime.compositor.generation = Some(raster_token.0);
             assert!(mode.prepare_content(raster_token.0));
 
@@ -824,7 +912,12 @@ mod tests {
         use std::time::Instant;
 
         let mode = CompositorMode::default();
-        let first = mode.begin(plan(), None);
+        let first = mode.begin(
+            plan(),
+            None,
+            FrameRatePolicy::High,
+            FrameRateHint::Interactive,
+        );
         let make_window = || {
             let now = Instant::now();
             let mut next = plan().submission(FrameTime::at(100.0), now, now);
@@ -896,8 +989,9 @@ mod tests {
         let mut prepare_window = |tree: &mut Tree, drivers: &mut DriverSet| {
             drivers.layout_and_measure_lists(tree)?;
             for batch in drivers.tick_lists(tree) {
-                for (slot, index) in batch.binds {
-                    let Ok(index) = u32::try_from(index) else {
+                for bind in batch.binds {
+                    let slot = bind.slot;
+                    let Ok(index) = u32::try_from(bind.index) else {
                         continue;
                     };
                     let node = if let Some(&node) = cells.get(&slot) {
@@ -948,6 +1042,8 @@ mod tests {
                 ..plan()
             },
             None,
+            FrameRatePolicy::High,
+            FrameRateHint::Interactive,
         );
         super::lock(&mode.active).as_mut().unwrap().window = ListWindow::Preparing;
 
@@ -975,7 +1071,12 @@ mod tests {
     #[test]
     fn stale_and_cancelled_callbacks_cannot_rearm_raster() {
         let mode = CompositorMode::default();
-        let first = mode.begin(plan(), None);
+        let first = mode.begin(
+            plan(),
+            None,
+            FrameRatePolicy::High,
+            FrameRateHint::Interactive,
+        );
         assert!(CompositorMode::is_raster_token(first));
         assert!(mode.expects(first));
         let second = mode.continue_callback(first).expect("next raster callback");
@@ -985,9 +1086,97 @@ mod tests {
         assert!(!mode.expects(second));
         assert!(mode.continue_callback(second).is_none());
 
-        let resumed = mode.begin(plan(), None);
+        let resumed = mode.begin(
+            plan(),
+            None,
+            FrameRatePolicy::High,
+            FrameRateHint::Interactive,
+        );
         assert_ne!(resumed, second);
         assert!(!mode.cancel_callback(second));
         assert!(mode.expects(resumed));
+    }
+
+    #[test]
+    fn compositor_rate_respects_policy_and_updates_cadence_immediately() {
+        use engine::{
+            motion::{AnimProp, Easing, Tween},
+            text::MonoShaper,
+            tree::Tree,
+        };
+
+        let mut tree = Tree::new(MonoShaper::default());
+        let root = tree.column(0.0).unwrap();
+        let node = tree.opacity(200).unwrap();
+        let child = tree.decorated([200, 0, 0, 255], 0.0).unwrap();
+        tree.set_size(child, 40.0, 40.0).unwrap();
+        tree.add_child(node, child).unwrap();
+        tree.add_child(root, node).unwrap();
+        tree.layout().unwrap();
+        tree.animate(
+            node,
+            AnimProp::Opacity,
+            Box::new(Tween {
+                from: 200.0,
+                to: 200.5,
+                duration_ms: 1000.0,
+                easing: Easing::Linear,
+            }),
+        );
+        tree.record_layers().unwrap();
+        let scene = tree.layer_tree();
+        assert_eq!(scene.tracks.len(), 1);
+
+        assert_eq!(
+            compositor_rate(FrameRatePolicy::High, &scene.tracks, 100.0),
+            FrameRateHint::Interactive
+        );
+        assert_eq!(
+            compositor_rate(FrameRatePolicy::High, &[], 100.0),
+            FrameRateHint::Display
+        );
+        assert_eq!(
+            compositor_rate(FrameRatePolicy::Display, &scene.tracks, 100.0),
+            FrameRateHint::Display
+        );
+        assert_eq!(
+            compositor_rate(FrameRatePolicy::Adaptive, &scene.tracks, 100.0),
+            FrameRateHint::Hz30
+        );
+        assert_eq!(
+            compositor_rate(FrameRatePolicy::Hz60, &scene.tracks, 100.0),
+            FrameRateHint::Hz60
+        );
+        assert_eq!(
+            compositor_rate(FrameRatePolicy::Hz30, &scene.tracks, 100.0),
+            FrameRateHint::Hz30
+        );
+        assert_eq!(
+            compositor_rate(FrameRatePolicy::Hz24, &scene.tracks, 100.0),
+            FrameRateHint::Low
+        );
+
+        let mode = CompositorMode::default();
+        assert_eq!(mode.policy(), FrameRatePolicy::High);
+        mode.set_policy(FrameRatePolicy::Display);
+        assert_eq!(mode.policy(), FrameRatePolicy::Display);
+        mode.set_policy(FrameRatePolicy::Hz30);
+        assert_eq!(mode.policy(), FrameRatePolicy::Hz30);
+
+        let mut cadence = FrameCadence::default();
+        assert_eq!(
+            cadence.update_for_policy(FrameRatePolicy::High, FrameRateHint::Interactive),
+            FrameRateHint::Interactive
+        );
+        // Same policy requires 3 frames to step down.
+        assert_eq!(
+            cadence.update_for_policy(FrameRatePolicy::High, FrameRateHint::Display),
+            FrameRateHint::Interactive
+        );
+        // Policy change takes effect immediately on the first frame.
+        assert_eq!(
+            cadence.update_for_policy(FrameRatePolicy::Hz30, FrameRateHint::Hz30),
+            FrameRateHint::Hz30
+        );
     }
 }

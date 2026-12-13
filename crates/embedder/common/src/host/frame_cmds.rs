@@ -35,6 +35,16 @@ fn wake(runtime: &mut UiHost, acks: &Arc<Acks>) -> Result<bool, BootError> {
         return Ok(false);
     }
     let now = runtime.wake.runner.monotonic_ms();
+    if runtime.surface.active.is_none() && runtime.compositor.generation.is_none() {
+        // Window is occluded/surface-less while runtime remains active: settle elapsed
+        // finite motions directly without firing rAF, onFrame, layout, or GPU submission.
+        let time = wake_time(now, runtime.last_vsync);
+        if let Some(session) = runtime.session.as_mut() {
+            let _ = session.advance_motion_deadline(time);
+        }
+        super::refresh_wake(runtime);
+        return Ok(false);
+    }
     if (runtime.interaction.is_some() || runtime.input.has_pointer_activity())
         && runtime.surface.active.is_some()
         && runtime
@@ -87,6 +97,9 @@ fn frame(
         super::skipped_frame("stale_vsync");
         return Ok(false);
     }
+    runtime
+        .diagnostics
+        .note_actual_refresh_rate(crate::snapped_refresh_rate(time.interval_ms));
     runtime.last_vsync = Some(time);
     on_frame(runtime, time, true, None, acks)
 }

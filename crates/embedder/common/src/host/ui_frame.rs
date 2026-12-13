@@ -18,13 +18,11 @@ use crate::error::BootError;
 use crate::input::FrameInput;
 use crate::timing::{FrameListener, FrameTiming};
 
-fn on_inspector_refresh(runtime: &mut UiHost, raster_admitted: bool) {
+fn on_inspector_refresh(runtime: &mut UiHost) {
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    if raster_admitted {
-        refresh_inspector(runtime);
-    }
+    refresh_inspector(runtime);
     #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
-    let _ = (runtime, raster_admitted);
+    let _ = runtime;
 }
 
 pub(super) fn on_frame(
@@ -42,10 +40,7 @@ pub(super) fn on_frame(
     {
         schedule.trigger = FrameTrigger::Prefetch;
     }
-    let interacting = runtime.interaction.is_some() || runtime.input.has_pointer_activity();
-    let depth = runtime.frames.depth(interacting);
-    let raster_admitted = prefetch_generation.is_some() || runtime.frames.has_room(depth);
-    if !raster_admitted && (depth == 1 || runtime.input.is_paused()) {
+    if prefetch_generation.is_none() && !runtime.frames.admit() {
         note_admission_failure(runtime, schedule, time.interval_ms, "queue_full");
         return Ok(end_frame(runtime, false, false));
     }
@@ -141,7 +136,6 @@ pub(super) fn on_frame(
         time,
         frame_started,
         ui_work: frame_started.elapsed(),
-        interacting,
         schedule,
         telemetry: runtime.diagnostics.telemetry.clone().filter(|_| counters),
         runtime_sample,
@@ -206,9 +200,9 @@ pub(super) fn on_frame(
         arm(runtime);
         return Ok(false);
     }
-    let result = submit_frame(runtime, submission, raster_admitted);
+    let result = submit_frame(runtime, submission);
     if result.is_ok() {
-        on_inspector_refresh(runtime, raster_admitted);
+        on_inspector_refresh(runtime);
     }
     result
 }
@@ -298,14 +292,9 @@ fn raster_needed(runtime: &UiHost, submission: &FrameSubmission) -> bool {
         || submission.gpu_views
         || runtime.surface.raster_dirty
         || runtime.surface.present_retry_at.is_some()
-        || runtime.frames.pending.is_some()
 }
 
-fn submit_frame(
-    runtime: &mut UiHost,
-    submission: FrameSubmission,
-    raster_admitted: bool,
-) -> Result<bool, BootError> {
+fn submit_frame(runtime: &mut UiHost, submission: FrameSubmission) -> Result<bool, BootError> {
     let observations: std::collections::HashSet<_> = submission
         .image_observations
         .iter()
@@ -336,25 +325,8 @@ fn submit_frame(
         skipped_frame("unchanged_ui");
         return Ok(end_frame(runtime, false, false));
     }
-    let again = submission.again;
-    let compositor_epoch = submission.compositor_epoch;
-    if !raster_admitted {
-        skipped_frame("checkpoint_deferred");
-        runtime.frames.keep_latest(submission);
-        return Ok(end_frame(runtime, false, false));
-    }
     runtime.surface.raster_dirty = false;
     runtime.images.status_dirty = false;
-    let submission = if runtime.frames.pending.is_some() {
-        runtime.frames.keep_latest(submission);
-        if let Some(pending) = runtime.frames.pending.take() {
-            *pending
-        } else {
-            return Err(BootError::Panicked);
-        }
-    } else {
-        submission
-    };
     let rate = if matches!(runtime.graphics, RasterPort::Local(_)) {
         super::ui_frame_rate(runtime)
     } else {
@@ -373,16 +345,7 @@ fn submit_frame(
             let first_tree = runtime.queue_placement == "ui-boot" && submission.tree.is_some();
             post_raster_frame(slot, &runtime.inbox, &mut runtime.frames, submission)?;
             runtime.compositor.handoff_ready |= first_tree;
-            Ok(end_frame(
-                runtime,
-                compositor_epoch.is_none()
-                    && again
-                    && runtime.frames.in_flight
-                        < runtime.frames.depth(
-                            runtime.interaction.is_some() || runtime.input.has_pointer_activity(),
-                        ),
-                false,
-            ))
+            Ok(end_frame(runtime, false, false))
         }
     }
 }
@@ -459,19 +422,8 @@ fn finish_raster_frame(
         output,
         surface,
         retry_at,
-        raster_work,
         image_results,
     } = completion;
-    if split && submission.revision == runtime.surface.revision {
-        runtime.frames.observe(
-            submission.time.interval_ms,
-            (submission.ui_work + raster_work).as_secs_f64() * 1_000.0,
-            submission.again && output.shown,
-            submission.interacting
-                || runtime.interaction.is_some()
-                || runtime.input.has_pointer_activity(),
-        );
-    }
     if !activated && output.gpu_pending {
         schedule_gpu_poll(runtime);
     }
@@ -545,24 +497,7 @@ fn finish_raster_frame(
     if activated {
         return Ok(false);
     }
-    if split
-        && !waiting
-        && !runtime.input.is_paused()
-        && runtime.frames.in_flight
-            < runtime
-                .frames
-                .depth(runtime.interaction.is_some() || runtime.input.has_pointer_activity())
-        && runtime.frames.pending.as_ref().is_some_and(|pending| {
-            runtime.interaction.is_none() || pending.interaction == runtime.interaction
-        })
-        && let Some(pending) = runtime.frames.pending.take()
-        && pending.revision == runtime.surface.revision
-        && let RasterPort::Remote(slot) = &runtime.graphics
-    {
-        post_raster_frame(slot, &runtime.inbox, &mut runtime.frames, *pending)?;
-    }
-    let again = (waiting || output.again || delivered_images || runtime.frames.pending.is_some())
-        && !runtime.input.is_paused();
+    let again = (waiting || output.again || delivered_images) && !runtime.input.is_paused();
     if split {
         refresh_wake(runtime);
         if again {
@@ -602,7 +537,7 @@ fn frame_schedule(
             target_present_ns: vsync_ns.and_then(|base_ns| target_present_ns(base_ns, time)),
             ui_start_ns,
             topology: Some(runtime.queue_placement),
-            in_flight_depth: u32::try_from(runtime.frames.in_flight).ok(),
+            in_flight_depth: Some(u32::from(runtime.frames.is_busy())),
             budget_ns: ms_to_ns(time.interval_ms),
             ..ScheduleTiming::default()
         }
@@ -857,6 +792,7 @@ fn evaluate_compositor_handoff(
     };
     use engine::scene::CompositorBlockReason;
     let has_compositor_work = !tree.tracks.is_empty()
+        || !tree.programs.is_empty()
         || runtime.compositor.animated_effects
         || runtime.compositor.gpu_views;
     let topology_ok = if !has_compositor_work || runtime.compositor.enabled {

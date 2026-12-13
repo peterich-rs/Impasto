@@ -10,6 +10,7 @@ import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.Process
 import android.util.Log
 import android.view.Surface
 import java.io.IOException
@@ -218,7 +219,11 @@ class ExternalTexture internal constructor(
 
     private companion object {
         val frames: Handler by lazy {
-            Handler(HandlerThread("Impasto media frames").apply { start() }.looper)
+            Handler(
+                HandlerThread("Impasto media frames", Process.THREAD_PRIORITY_DISPLAY)
+                    .apply { start() }
+                    .looper,
+            )
         }
     }
 }

@@ -545,7 +545,9 @@ fn run_boot(
     if telemetry.is_some() || boot.inspect.is_some() || boot.inspect_dir.is_some() {
         mono_ns();
     }
-    let capture_runner = Arc::clone(&runners.io);
+    let capture_runner = crate::rt::rt()
+        .map(crate::rt::Rt::background_runner)
+        .unwrap_or_else(|_| Arc::clone(&runners.io));
     crate::log_sub::install(boot.log_dir.as_deref(), telemetry.clone());
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     let remote = match (remote, telemetry.clone()) {
@@ -688,6 +690,7 @@ struct RasterSpawnConfig<'a> {
     library: raster::FontLibrary,
     aliases: &'a Arc<Mutex<images::AliasIndex>>,
     links: &'a RenderLinks,
+    performance_hint: Option<Arc<dyn crate::FramePerformanceHint>>,
 }
 
 fn spawn_raster_port(
@@ -703,6 +706,7 @@ fn spawn_raster_port(
         library,
         aliases,
         links,
+        performance_hint,
     } = config;
     let raster_busy = Arc::new(crate::watchdog::Busy::new());
     if split {
@@ -763,6 +767,7 @@ fn spawn_raster_port(
             gpu: Gpu::Live,
             last_step: None,
             busy: raster_busy,
+            performance_hint,
         })
     };
     if split {
@@ -872,6 +877,7 @@ fn open_ui(
     let split = runners.ui.queue_id() != runners.raster.queue_id();
     let (library, shaper) = init_startup_shaper(fonts)?;
     let aliases = Arc::new(Mutex::new(images::AliasIndex::default()));
+    let performance_hint = services.performance_hint();
     let (graphics, raster_ready) = spawn_raster_port(RasterSpawnConfig {
         open: boot.open_raster,
         open_surface: boot.open_surface,
@@ -882,6 +888,7 @@ fn open_ui(
         library,
         aliases: &aliases,
         links: &links,
+        performance_hint: performance_hint.clone(),
     })?;
     startup.checkpoint()?;
     let open = match boot.launch {
@@ -982,6 +989,7 @@ fn open_ui(
         input: Input::new(),
         scheduler: FrameScheduler::new(),
         vsync: boot.vsync,
+        power_source: crate::PowerSource::default(),
         last_vsync: None,
         frame_number: 0,
         interaction: None,
@@ -994,5 +1002,6 @@ fn open_ui(
         surface: SurfaceCoordinator::new(),
         accessibility: AccessibilityState::new(false),
         diagnostics,
+        performance_hint,
     })
 }

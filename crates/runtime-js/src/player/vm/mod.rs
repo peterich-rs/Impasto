@@ -30,19 +30,17 @@ type Saved = GcRoot;
 
 pub(super) struct RafTimer {
     pub(super) id: u64,
-    pub(super) due: i64,
     pub(super) eligible_turn: u64,
     pub(super) function: GcRoot,
-    pub(super) extra: Vec<GcRoot>,
     pub(super) active: bool,
 }
 
-pub(super) fn poll_raf_timer(timers: &mut [RafTimer], turn: u64) -> Option<(GcRoot, Vec<GcRoot>)> {
+pub(super) fn poll_raf_timer(timers: &mut [RafTimer], turn: u64) -> Option<GcRoot> {
     let timer = timers
         .iter_mut()
         .find(|timer| timer.active && timer.eligible_turn <= turn)?;
     timer.active = false;
-    Some((timer.function.clone(), timer.extra.clone()))
+    Some(timer.function.clone())
 }
 
 struct Keymap {
@@ -82,6 +80,8 @@ pub(in crate::player) struct Host {
     wants_frame: Cell<bool>,
     halted: Cell<bool>,
     back_enabled: Cell<Option<bool>>,
+    frame_rate_policy: Cell<Option<engine::session::FrameRatePolicy>>,
+    frame_rate_requests: RefCell<Vec<(u64, engine::session::FrameRatePolicy)>>,
     closing: Cell<bool>,
 }
 
@@ -97,14 +97,13 @@ impl Host {
 
     pub(super) fn resources_snapshot(&self) -> javascript::runtime::JsResourcesSnapshot {
         use javascript::runtime::{TimerKind, TimerSnapshot};
-        let now = self.runtime.clock_ms();
         let raf = self.raf.borrow();
         self.runtime
             .resources_snapshot(raf.iter().filter(|timer| timer.active).map(|timer| {
                 TimerSnapshot {
                     id: timer.id,
                     kind: TimerKind::AnimationFrame,
-                    due_in_ms: timer.due.saturating_sub(now),
+                    due_in_ms: 0,
                     interval_ms: 0,
                 }
             }))
@@ -116,6 +115,11 @@ impl Host {
 
     pub(super) fn downgrade(&self) -> Weak<Self> {
         Weak::clone(&self.weak)
+    }
+
+    #[cfg(test)]
+    pub(in crate::player) fn pending_timeline_resolvers(&self) -> usize {
+        self.dom.timeline_resolvers.borrow().len()
     }
 
     pub(super) fn with_current<R>(&self, ctx: &Ctx<'_>, body: impl FnOnce() -> R) -> R {
@@ -618,6 +622,8 @@ impl JsVm {
             wants_frame: Cell::new(false),
             halted: Cell::new(false),
             back_enabled: Cell::new(None),
+            frame_rate_policy: Cell::new(None),
+            frame_rate_requests: RefCell::new(Vec::new()),
             closing: Cell::new(false),
         });
         kernel::install_loader(
@@ -764,6 +770,7 @@ impl JsVm {
                 drop(ctx.catch());
             }
             self.host.runtime.begin_shutdown();
+            dom::motion::dispose_all_timelines(&self.host, &ctx);
             finish_shutdown(&self.host);
             self.host.dom.clear(&ctx);
             self.host.raf.borrow_mut().clear();

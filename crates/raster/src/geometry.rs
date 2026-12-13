@@ -130,6 +130,20 @@ impl RectShape {
             }
         }
     }
+
+    pub(crate) fn add_to_path_builder(&self, pb: &mut PathBuilder) {
+        match self {
+            Self::Rect(r) => {
+                pb.add_rect(*r, None, None);
+            }
+            Self::RRect(rr) => {
+                pb.add_rrect(*rr, None, None);
+            }
+            Self::Path(p) => {
+                pb.add_path(p, skia_safe::path::AddPathMode::Append);
+            }
+        }
+    }
 }
 
 /// Constructs a closed superellipse path matching Impasto's `sd_shaped_box` contour:

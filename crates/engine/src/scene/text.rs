@@ -1,6 +1,7 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use super::layer::PaintBounds;
 use super::paint::{ColorStop, Gradient};
 
 /// Identity of one font face inside a window's shared font library.
@@ -19,6 +20,9 @@ pub struct FontFaceId(pub u64);
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShapedParagraph {
     pub size: [f32; 2],
+    /// Conservative ink bounds in paragraph-local space, including glyph bearings,
+    /// italic/bold overhang, fallback/emoji bounds, and text decorations.
+    pub ink_bounds: PaintBounds,
     pub runs: Box<[ShapedRun]>,
     pub decorations: Box<[DecorationLine]>,
 }
@@ -66,6 +70,62 @@ pub struct DecorationLine {
     pub rect: [f32; 4],
     pub span_index: Option<u32>,
     pub span_bounds: [f32; 4],
+    pub style: TextDecorationStyle,
+    pub color: Option<[u8; 4]>,
+}
+
+/// Line style for underline and strike-through decorations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextDecorationStyle {
+    #[default]
+    Solid,
+    Double,
+    Dotted,
+    Dashed,
+    Wavy,
+}
+
+/// Case transformation applied to displayed text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextTransform {
+    #[default]
+    None,
+    Uppercase,
+    Lowercase,
+    Capitalize,
+}
+
+impl TextTransform {
+    /// Applies the transform to `s`.
+    pub fn apply<'a>(self, s: &'a str) -> std::borrow::Cow<'a, str> {
+        match self {
+            Self::None => s.into(),
+            Self::Uppercase => s.to_uppercase().into(),
+            Self::Lowercase => s.to_lowercase().into(),
+            Self::Capitalize => {
+                let mut out = String::with_capacity(s.len());
+                let mut start = true;
+                for c in s.chars() {
+                    if start && c.is_alphanumeric() {
+                        out.extend(c.to_uppercase());
+                        start = false;
+                    } else {
+                        out.push(c);
+                        start |= c.is_whitespace();
+                    }
+                }
+                out.into()
+            }
+        }
+    }
+}
+
+/// Drop shadow drawn under text glyphs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextShadow {
+    pub offset: [f32; 2],
+    pub blur_sigma: f32,
+    pub color: [u8; 4],
 }
 
 /// Horizontal alignment of one paragraph. The default is the left edge.
@@ -127,6 +187,13 @@ pub struct TextStyle {
     pub overflow: TextOverflow,
     /// Default is upright. Italic is part of the measurement key.
     pub slant: FontSlant,
+    /// Extra tracking between characters in scene points.
+    pub letter_spacing: f32,
+    pub text_transform: TextTransform,
+    pub decoration_style: TextDecorationStyle,
+    pub decoration_color: Option<[u8; 4]>,
+    pub decoration_thickness: Option<f32>,
+    pub underline_offset: Option<f32>,
 }
 
 impl Default for TextStyle {
@@ -144,6 +211,12 @@ impl Default for TextStyle {
             soft_wrap: true,
             overflow: TextOverflow::Clip,
             slant: FontSlant::Normal,
+            letter_spacing: 0.0,
+            text_transform: TextTransform::None,
+            decoration_style: TextDecorationStyle::Solid,
+            decoration_color: None,
+            decoration_thickness: None,
+            underline_offset: None,
         }
     }
 }
@@ -156,12 +229,18 @@ impl PartialEq for TextStyle {
             && self.align == other.align
             && self.weight == other.weight
             && self.direction_rtl == other.direction_rtl
-            && self.height.to_bits() == other.height.to_bits()
+            && num_bits(self.height) == num_bits(other.height)
             && self.underline == other.underline
             && self.line_through == other.line_through
             && self.soft_wrap == other.soft_wrap
             && self.overflow == other.overflow
             && self.slant == other.slant
+            && num_bits(self.letter_spacing) == num_bits(other.letter_spacing)
+            && self.text_transform == other.text_transform
+            && self.decoration_style == other.decoration_style
+            && self.decoration_color == other.decoration_color
+            && self.decoration_thickness.map(num_bits) == other.decoration_thickness.map(num_bits)
+            && self.underline_offset.map(num_bits) == other.underline_offset.map(num_bits)
     }
 }
 
@@ -175,12 +254,18 @@ impl Hash for TextStyle {
         self.align.hash(state);
         self.weight.hash(state);
         self.direction_rtl.hash(state);
-        self.height.to_bits().hash(state);
+        num_bits(self.height).hash(state);
         self.underline.hash(state);
         self.line_through.hash(state);
         self.soft_wrap.hash(state);
         self.overflow.hash(state);
         self.slant.hash(state);
+        num_bits(self.letter_spacing).hash(state);
+        self.text_transform.hash(state);
+        self.decoration_style.hash(state);
+        self.decoration_color.hash(state);
+        self.decoration_thickness.map(num_bits).hash(state);
+        self.underline_offset.map(num_bits).hash(state);
     }
 }
 

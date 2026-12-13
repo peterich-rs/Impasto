@@ -108,6 +108,7 @@ void impasto_ios_settings(ImpastoIOSHost *host, const char *locale,
                           float text_scale, bool dark, bool reduce_motion,
                           bool bold_text, bool high_contrast);
 void impasto_ios_display(ImpastoIOSHost *host, int32_t display_id, float hz);
+void impasto_ios_power_source(ImpastoIOSHost *host, bool on_external_power);
 void impasto_ios_keyboard_geometry(ImpastoIOSHost *host, uint64_t surface, float bottom,
                                    float x, float y, float w, float h,
                                    uint32_t duration_ms, int32_t curve);

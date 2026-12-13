@@ -35,6 +35,7 @@ fn start(
     let thread = thread::Builder::new()
         .name("impasto-sqlite".into())
         .spawn(move || {
+            impasto::thread::apply_thread_role(impasto::thread::ThreadRole::Utility);
             let _path_lease = path_lease;
             let mut connection = connection;
             while let Ok(work) = receiver.recv() {

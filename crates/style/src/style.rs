@@ -9,9 +9,9 @@ use taffy::{
 use crate::{
     css,
     effects::{
-        BackdropMaterial, BlendMode, BoxShadow, ClipInset, Cursor, Effects, Filter, GlassEffect,
-        Gradient, KeyframeAnimation, Keyframes, MacOsBackdrop, Outline, Transition,
-        TransitionProps,
+        BackdropMaterial, BlendMode, BoxShadow, ClipInset, ClipRadius, ClipShape, Cursor, Effects,
+        Filter, GlassEffect, Gradient, KeyframeAnimation, Keyframes, MacOsBackdrop, Outline,
+        Transition, TransitionProps,
     },
     geometry::{
         AbsoluteLength, Corners, DefiniteLength, Edges, Percentage, Point, Points, REM_SIZE, Size,
@@ -383,8 +383,17 @@ impl ViewStyle {
 
     /// `clipPath`: the shape everything the view draws is clipped to.
     #[inline]
-    pub fn clip_path(&self) -> Option<&ClipInset> {
+    pub fn clip_path(&self) -> Option<&ClipShape> {
         self.effects.as_deref().and_then(|e| e.clip_path.as_ref())
+    }
+
+    /// `clipPath` when it is an `inset()` shape.
+    #[inline]
+    pub fn clip_inset(&self) -> Option<&ClipInset> {
+        match self.clip_path()? {
+            ClipShape::Inset(inset) => Some(inset),
+            _ => None,
+        }
     }
 
     /// The radius of each corner (before fitting them to a size with
@@ -1233,7 +1242,7 @@ impl Style {
                 self.edit_effects(|e| e.mask_images = list);
             }
             (K::ClipPath, V::ClipPath(clip)) => {
-                let clip = *clip;
+                let clip = clip.clone();
                 self.edit_effects(|e| e.clip_path = clip);
             }
             (K::Filter, V::Filters(list)) => {

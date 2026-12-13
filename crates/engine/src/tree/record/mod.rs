@@ -1,7 +1,8 @@
 //! 从已布局的树录制合成层和绘制命令。
 
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::scene::{Command, DrawList};
 
@@ -128,15 +129,15 @@ impl RecordScratch {
 /// Owned scene snapshots, picture caches, shader bindings, repaint flags, and recording scratch.
 pub(super) struct SceneState {
     pub(super) scratch: RecordScratch,
-    pub(super) motion_layers: HashMap<NodeId, super::compositor_motion::MotionLayers>,
+    pub(super) motion_layers: FxHashMap<NodeId, super::compositor_motion::MotionLayers>,
     /// Laid-out images omitted solely because of zero opacity.
-    pub(super) zero_alpha_images: HashSet<NodeId>,
+    pub(super) zero_alpha_images: FxHashSet<NodeId>,
     /// Child picture of a scroll or boundary. Keyed by the owner node.
-    pub(super) pictures: HashMap<NodeId, Arc<crate::scene::Picture>>,
+    pub(super) pictures: FxHashMap<NodeId, Arc<crate::scene::Picture>>,
     /// Runs keyed by the owner that closed them, in paint order.
-    pub(super) runs: HashMap<NodeId, Vec<Arc<crate::scene::Picture>>>,
+    pub(super) runs: FxHashMap<NodeId, Vec<Arc<crate::scene::Picture>>>,
     /// Layer and picture ownership summaries, invalidated along changed paths.
-    pub(super) subtree_layers: HashMap<NodeId, SubtreeLayers>,
+    pub(super) subtree_layers: FxHashMap<NodeId, SubtreeLayers>,
     /// Commands written into pictures by the latest `record`.
     pub(super) picture_writes: usize,
     pub(super) layer_record_visits: u32,
@@ -146,7 +147,7 @@ pub(super) struct SceneState {
     pub(super) layers: crate::scene::LayerTree,
     pub(super) retained: RetainedLayers,
     /// Shader effects are sparse. Regular nodes do not carry a shader slot.
-    pub(super) shader_effects: HashMap<NodeId, crate::scene::ShaderEffect>,
+    pub(super) shader_effects: FxHashMap<NodeId, crate::scene::ShaderEffect>,
     /// Paint changed. Layout boxes stay valid.
     pub(super) needs_paint: bool,
     pub(super) repaint_boundaries_dirtied: u32,
@@ -156,18 +157,18 @@ impl SceneState {
     pub(super) fn new() -> Self {
         Self {
             scratch: RecordScratch::new(),
-            motion_layers: HashMap::new(),
-            zero_alpha_images: HashSet::new(),
-            pictures: HashMap::new(),
-            runs: HashMap::new(),
-            subtree_layers: HashMap::new(),
+            motion_layers: FxHashMap::default(),
+            zero_alpha_images: FxHashSet::default(),
+            pictures: FxHashMap::default(),
+            runs: FxHashMap::default(),
+            subtree_layers: FxHashMap::default(),
             picture_writes: 0,
             layer_record_visits: 0,
             layer_epoch: 0,
             canvas_geometry_epoch: 0,
             layers: crate::scene::LayerTree::empty(),
             retained: RetainedLayers::default(),
-            shader_effects: HashMap::new(),
+            shader_effects: FxHashMap::default(),
             needs_paint: false,
             repaint_boundaries_dirtied: 0,
         }
@@ -257,6 +258,7 @@ impl Tree {
                     || transform.scale_y != 1.0))
                 || node.blur() > 0.0
                 || node.backdrop() > 0.0
+                || !node.drop_shadows().is_empty()
                 || node.blend() != crate::scene::BlendMode::SrcOver
         }) {
             return false;
@@ -497,7 +499,7 @@ impl Tree {
         self.scene.scratch.run.scope = None;
         self.finish_compositor_record();
         if self.debug.repaint.is_some() {
-            let prior: HashMap<_, _> = previous
+            let prior: FxHashMap<_, _> = previous
                 .keys
                 .iter()
                 .zip(&previous.layers)
@@ -672,6 +674,7 @@ impl Tree {
                         0.0
                     }; 4],
                     colors: [color; 4],
+                    style: crate::scene::StrokeLineStyle::Solid,
                 };
             });
         }
@@ -865,7 +868,8 @@ impl Tree {
                     || renders
                     || self.store.platform_views.contains(&current)
                     || self.motion.scroll_bindings.contains_key(&current)
-                    || self.uses_paint_slot(current);
+                    || self.uses_paint_slot(current)
+                    || self.has_compositor_motion_layer(current);
                 owners |= stored.picture_owners || self.is_picture_owner(current);
                 child = self.get(current).and_then(|node| node.next());
             }
@@ -1328,6 +1332,7 @@ struct PaintKind {
     clip: bool,
     opacity: bool,
     transform: bool,
+    clip_path: bool,
 }
 
 fn paint_kind(node: NodeRef<'_>) -> PaintKind {
@@ -1336,6 +1341,7 @@ fn paint_kind(node: NodeRef<'_>) -> PaintKind {
         clip: node.paint_flags().contains(PaintFlags::CLIP),
         opacity: node.pushes_opacity(),
         transform: node.paints_transform(),
+        clip_path: node.clip_shape().is_some(),
     }
 }
 

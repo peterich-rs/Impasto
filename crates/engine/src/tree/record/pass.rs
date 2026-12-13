@@ -59,6 +59,7 @@ pub(super) fn emit_rect(
                 color,
                 stroke_width,
                 stroke_color,
+                stroke_style: borders.style,
                 gradient,
                 shadow,
                 box_shadows,
@@ -74,6 +75,7 @@ pub(super) fn emit_rect(
                 color,
                 stroke_width: 0.0,
                 stroke_color: [0; 4],
+                stroke_style: crate::scene::StrokeLineStyle::Solid,
                 gradient,
                 shadow,
                 box_shadows,
@@ -151,7 +153,9 @@ fn composite_srgb_over(src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
 pub(super) fn outline_bounds(node: NodeRef<'_>, x: f32, y: f32) -> Option<([f32; 4], f32)> {
     let paint = node.paint_props()?;
     let width = paint.outline_width;
+    let offset = paint.outline_offset;
     if !width.is_finite()
+        || !offset.is_finite()
         || width <= 0.0
         || !x.is_finite()
         || !y.is_finite()
@@ -162,7 +166,7 @@ pub(super) fn outline_bounds(node: NodeRef<'_>, x: f32, y: f32) -> Option<([f32;
     {
         return None;
     }
-    let delta = width;
+    let delta = width + offset;
     let bx = x - delta;
     let by = y - delta;
     let bw = node.w() + 2.0 * delta;
@@ -206,6 +210,7 @@ pub(super) fn emit_outline(commands: &mut Vec<Command>, node: NodeRef<'_>, x: f3
             color: [0; 4],
             stroke_width: width,
             stroke_color: paint.outline_color,
+            stroke_style: paint.outline_style,
             gradient: None,
             shadow: None,
             box_shadows: Arc::from([]),
@@ -260,6 +265,7 @@ pub(super) fn emit_text(
         },
         color: text.color,
         span_paints: crate::text::span_paints(&text.spans),
+        shadow: text.shadow,
     });
     for (rect, mark) in marks {
         commands.push(Command::Rect {
@@ -271,6 +277,7 @@ pub(super) fn emit_text(
             color: *mark,
             stroke_width: 0.0,
             stroke_color: [0, 0, 0, 0],
+            stroke_style: crate::scene::StrokeLineStyle::Solid,
             gradient: None,
             shadow: None,
             box_shadows: Arc::from([]),

@@ -339,7 +339,7 @@ impl Tree {
         self.write_alpha(id, alpha)
     }
 
-    pub(super) fn write_alpha(&mut self, id: NodeId, alpha: u8) -> Result<(), Error> {
+    pub(in crate::tree) fn write_alpha(&mut self, id: NodeId, alpha: u8) -> Result<(), Error> {
         if self.node(id)?.alpha().unwrap_or(255) == alpha {
             return Ok(());
         }

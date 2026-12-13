@@ -193,7 +193,7 @@ public final class ImpastoCameraTexture: NSObject, AVCaptureVideoDataOutputSampl
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             kCVPixelBufferMetalCompatibilityKey as String: true,
         ]
-        output.setSampleBufferDelegate(self, queue: DispatchQueue(label: "dev.impasto.camera-texture"))
+        output.setSampleBufferDelegate(self, queue: DispatchQueue(label: "dev.impasto.camera-texture", qos: .userInitiated))
     }
 
     public func captureOutput(

@@ -11,6 +11,7 @@ mod extension;
 pub(crate) use entry::TrustedArchive;
 pub use entry::TrustedBytecode;
 pub mod kernel;
+mod loading;
 pub(crate) mod native_resource;
 mod opaque;
 pub(crate) mod reactive;
@@ -19,6 +20,8 @@ mod resource;
 mod resource_state;
 mod sampling;
 mod sandbox;
+mod selector;
+mod store;
 mod vm;
 
 pub use extension::{ExtensionContext, exception_text, is_uncatchable_error};

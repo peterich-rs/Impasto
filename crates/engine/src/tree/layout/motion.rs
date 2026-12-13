@@ -6,12 +6,15 @@ impl Tree {
     /// Springs land on `target`. Friction lands on `x0 + v0 * tau`, clamped to
     /// the scroll limits. Overscroll lands on zero.
     pub fn finish_motions(&mut self) {
+        self.finish_motions_with(crate::motion::MotionEndReason::Completed);
+    }
+
+    pub fn finish_motions_with(&mut self, reason: crate::motion::MotionEndReason) {
         self.constraints.finish_motions();
         let motions = self.motion.motions.take_all();
         for motion in motions {
             self.motion
-                .motion_ends
-                .push((motion.id, motion.node, motion.prop));
+                .record_motion_end(motion.id, motion.node, motion.prop, reason);
             let value = match motion.prop {
                 crate::motion::AnimProp::OverscrollX | crate::motion::AnimProp::OverscrollY => 0.0,
                 crate::motion::AnimProp::ScrollX | crate::motion::AnimProp::ScrollY => {
@@ -30,25 +33,33 @@ impl Tree {
                 self.settle_style_motion(motion.node, motion.prop);
             }
         }
+        self.finish_motion_graph(reason);
     }
 
-    /// A spring, coast, or overscroll return is still sampling.
+    /// A spring, coast, timeline, or overscroll return is still sampling.
     ///
     /// The session asks for another frame while this is true. Scroll coast is
     /// not the only motion that has to keep moving on a static page.
     pub fn motion_active(&self) -> bool {
-        !self.motion.motions.is_empty() || self.constraints.animating()
+        !self.motion.motions.is_empty()
+            || self.motion.graph_engine.is_active()
+            || self.constraints.animating()
     }
 
     /// Current sample of the motion on this property, if it is still running.
     pub fn motion_position(&self, id: NodeId, prop: crate::motion::AnimProp) -> Option<f32> {
+        self.motion_state(id, prop).map(|(x, _)| x)
+    }
+
+    /// Current `(position, velocity_per_ms)` of an active motion on `(id, prop)`.
+    pub fn motion_state(&self, id: NodeId, prop: crate::motion::AnimProp) -> Option<(f32, f32)> {
         let motion = self
             .motion
             .motions
             .iter()
             .find(|motion| motion.node == id && motion.prop == prop)?;
         let time_ms = (self.motion.clock_ms - motion.started_ms).max(0.0);
-        Some(motion.simulation.x(time_ms))
+        Some((motion.simulation.x(time_ms), motion.simulation.dx(time_ms)))
     }
 
     /// Updates the time base for new motions without sampling existing ones.
@@ -61,7 +72,7 @@ impl Tree {
     /// Samples every active motion at `target_ms`. Returns whether any remain.
     pub fn tick_motions(&mut self, target_ms: f64) -> bool {
         if !target_ms.is_finite() {
-            return !self.motion.motions.is_empty() || self.constraints.animating();
+            return self.motion_active();
         }
         self.motion.clock_ms = target_ms;
         let mut index = 0;
@@ -105,7 +116,12 @@ impl Tree {
                     self.settle_style_motion(node, prop);
                 }
                 let ended = self.motion.motions.remove(index);
-                self.motion.motion_ends.push((ended.id, node, prop));
+                self.motion.record_motion_end(
+                    ended.id,
+                    node,
+                    prop,
+                    crate::motion::MotionEndReason::Completed,
+                );
                 if matches!(
                     prop,
                     crate::motion::AnimProp::ScrollX | crate::motion::AnimProp::ScrollY
@@ -125,14 +141,16 @@ impl Tree {
                 index += 1;
             }
         }
-        !self.motion.motions.is_empty() || self.constraints.animating()
+        self.tick_motion_graph(target_ms);
+        self.motion_active()
     }
 
-    /// Motions removed by [`Tree::tick_motions`] or [`Tree::finish_motions`] since the last take.
+    /// Motions that naturally completed or finished since the last take.
     pub fn take_motion_ends(&mut self) -> Vec<(NodeId, crate::motion::AnimProp)> {
-        self.take_motion_end_ids()
+        self.take_motion_end_events()
             .into_iter()
-            .map(|(_, node, prop)| (node, prop))
+            .filter(|event| event.reason.is_finished())
+            .map(|event| (event.node, event.prop))
             .collect()
     }
 
@@ -144,6 +162,14 @@ impl Tree {
         NodeId,
         crate::motion::AnimProp,
     )> {
+        self.take_motion_end_events()
+            .into_iter()
+            .map(|event| (event.id, event.node, event.prop))
+            .collect()
+    }
+
+    /// All motion termination events (completed, cancelled, interrupted, removed, reduced).
+    pub fn take_motion_end_events(&mut self) -> Vec<crate::motion::MotionEndEvent> {
         std::mem::take(&mut self.motion.motion_ends)
     }
 
@@ -184,8 +210,9 @@ impl Tree {
         color_endpoints: Option<([f32; 4], [f32; 4])>,
     ) -> crate::scene::CompositorTrackId {
         self.motion
-            .motions
-            .retain(|motion| !(motion.node == id && motion.prop.conflicts(prop)));
+            .remove_motions_where(crate::motion::MotionEndReason::Interrupted, |motion| {
+                motion.node == id && motion.prop.conflicts(prop)
+            });
         self.motion.next_motion_id = self.motion.next_motion_id.wrapping_add(1).max(1);
         let track = crate::scene::CompositorTrackId(self.motion.next_motion_id);
         let started_ms = self.motion.clock_ms + delay_ms;
@@ -315,6 +342,12 @@ impl Tree {
             return;
         };
         let removed = self.motion.motions.remove(position);
+        self.motion.record_motion_end(
+            removed.id,
+            removed.node,
+            removed.prop,
+            crate::motion::MotionEndReason::Cancelled,
+        );
         if removed.origin == super::super::MotionOrigin::Transition {
             self.restore_authored_motion_prop(removed.node, removed.prop);
         }

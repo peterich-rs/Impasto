@@ -1,9 +1,13 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::scene::{CanvasBrush, CanvasIsolation, CanvasOp, PathVerb};
+use crate::scene::{
+    CanvasBrush, CanvasIsolation, CanvasOp, LineCap, LineJoin, OffscreenCanvasSpec, PathVerb,
+    PatternRepeat,
+};
 use kurbo::PathEl;
 
+use super::paint::Pattern;
 use super::path::Path2D;
 use super::{
     Budget, CanvasError, CanvasErrorCode, CanvasSize, Deadline, FillRule, MAX_DASH, PaintEnv,
@@ -590,4 +594,137 @@ fn svg_assets_keep_canonical_fill_and_stroke_under_canvas_transforms() {
         assert_ne!(first.0, second.0);
         assert_ne!(first.2, second.2);
     }
+}
+
+#[test]
+fn path2d_length_point_at_and_trim() {
+    let mut path = Path2D::new();
+    ok(path.move_to(0.0, 0.0));
+    ok(path.line_to(100.0, 0.0));
+    ok(path.line_to(100.0, 100.0));
+
+    assert!((path.total_length() - 200.0).abs() < 1e-3);
+    let mid = path.point_at(50.0).expect("midpoint");
+    assert!((mid[0] - 50.0).abs() < 1e-3 && mid[1].abs() < 1e-3);
+    assert!((mid[2] - 1.0).abs() < 1e-3 && mid[3].abs() < 1e-3);
+
+    let trimmed = ok(path.trim(0.25, 0.75));
+    assert!((trimmed.total_length() - 100.0).abs() < 1e-2);
+    let start = trimmed.point_at(0.0).expect("trim start");
+    let end = trimmed.point_at(trimmed.total_length()).expect("trim end");
+    assert!((start[0] - 50.0).abs() < 1e-2 && start[1].abs() < 1e-2);
+    assert!((end[0] - 100.0).abs() < 1e-2 && (end[1] - 50.0).abs() < 1e-2);
+}
+
+#[test]
+fn path2d_cache_key_propagates_with_fill_rule() {
+    let budget = Rc::new(Budget::session());
+    let mut path = Path2D::new();
+    ok(path.rect(0.0, 0.0, 20.0, 20.0));
+    let mut recorder = new_recorder(&budget);
+    ok(recorder.fill_path(&path, FillRule::NonZero));
+    ok(recorder.fill_path(&path, FillRule::EvenOdd));
+    ok(recorder.save());
+    ok(recorder.clip_path(&path, FillRule::NonZero));
+    recorder.restore();
+    let list = finish(recorder, &mut MonoShaper::new());
+    let CanvasOp::Fill { path: p1, .. } = &list.ops()[0] else {
+        panic!("expected fill 1");
+    };
+    let CanvasOp::Fill { path: p2, .. } = &list.ops()[1] else {
+        panic!("expected fill 2");
+    };
+    let CanvasOp::Clip { path: c1 } = &list.ops()[3] else {
+        panic!("expected clip");
+    };
+    assert_ne!(p1.cache_key, 0);
+    assert_ne!(p1.cache_key, p2.cache_key);
+    assert_eq!(p1.cache_key, c1.cache_key);
+}
+
+#[test]
+fn pattern_brush_and_image_census() {
+    let budget = Rc::new(Budget::session());
+    let mut pattern = Pattern::new("asset://tile.png", PatternRepeat::RepeatX);
+    ok(pattern.set_transform([2.0, 0.0, 0.0, 2.0, 4.0, 6.0]));
+    let mut recorder = new_recorder(&budget);
+    recorder.set_fill_pattern(&pattern);
+    recorder.begin_path();
+    ok(recorder.rect(0.0, 0.0, 40.0, 40.0));
+    ok(recorder.fill(FillRule::NonZero));
+    let list = finish(recorder, &mut MonoShaper::new());
+
+    assert!(
+        list.images()
+            .iter()
+            .any(|img| img.source.as_ref() == "asset://tile.png")
+    );
+    let CanvasOp::Fill { paint, .. } = &list.ops()[0] else {
+        panic!("expected fill");
+    };
+    match &paint.brush {
+        CanvasBrush::Pattern {
+            source,
+            repeat,
+            transform,
+        } => {
+            assert_eq!(source.as_ref(), "asset://tile.png");
+            assert_eq!(*repeat, PatternRepeat::RepeatX);
+            assert_eq!(*transform, [2.0, 0.0, 0.0, 2.0, 4.0, 6.0]);
+        }
+        other => panic!("expected pattern brush, got {other:?}"),
+    }
+}
+
+#[test]
+fn offscreen_canvas_spec_updates_layer_tree() {
+    let mut tree = crate::tree::Tree::new(MonoShaper::new());
+    let budget = Rc::new(Budget::session());
+    let mut rec = new_recorder(&budget);
+    ok(rec.fill_rect(0.0, 0.0, 10.0, 10.0));
+    let list = finish(rec, &mut MonoShaper::new());
+    let id: std::sync::Arc<str> = std::sync::Arc::from("impasto-offscreen://1");
+    tree.set_offscreen_canvas(OffscreenCanvasSpec {
+        id: std::sync::Arc::clone(&id),
+        width: 16,
+        height: 16,
+        generation: 1,
+        body: list.body,
+    });
+    assert_eq!(tree.layer_tree().offscreen_canvases.len(), 1);
+    tree.remove_offscreen_canvas(&id);
+    assert!(tree.layer_tree().offscreen_canvases.is_empty());
+}
+
+#[test]
+fn stroke_text_records_stroke_style_and_preserves_fill_text() {
+    let budget = Rc::new(Budget::session());
+    let mut rec = new_recorder(&budget);
+    rec.set_line_width(3.5);
+    rec.set_line_join(LineJoin::Round);
+    rec.set_line_cap(LineCap::Round);
+    rec.set_stroke_style("#ff4632");
+    ok(rec.stroke_text("42", 12.0, 24.0, None));
+    ok(rec.fill_text("42", 12.0, 24.0, None));
+
+    // Empty text is a no-op for strokeText.
+    ok(rec.stroke_text("", 0.0, 0.0, None));
+
+    let list = finish(rec, &mut MonoShaper::new());
+    assert_eq!(list.ops().len(), 2);
+
+    let CanvasOp::Text(stroked) = &list.ops()[0] else {
+        panic!("expected stroked text op");
+    };
+    let stroke = stroked
+        .stroke
+        .expect("stroke_text should set TextStrokeStyle");
+    assert!((stroke.width - 3.5).abs() < 1e-4);
+    assert_eq!(stroke.join, LineJoin::Round);
+    assert_eq!(stroke.cap, LineCap::Round);
+
+    let CanvasOp::Text(filled) = &list.ops()[1] else {
+        panic!("expected filled text op");
+    };
+    assert!(filled.stroke.is_none());
 }

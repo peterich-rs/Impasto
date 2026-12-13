@@ -1,10 +1,13 @@
+use std::hash::Hash;
+
 use super::{
-    AbsoluteLength, AlignContent, AlignItems, Arc, BlendMode, BoxShadow, ClipInset, Color, Corners,
-    Cursor, DecorationStyle, Dimension, Display, Edges, EllipsizeMode, EnvVar, Filter,
-    FlexDirection, FlexWrap, FontFamily, FontVariant, GlassEffect, Gradient, Keyframes,
-    LengthPercentage, LengthPercentageAuto, ObjectPosition, OrderedFloat, Percentage, Points,
-    Position, REM_SIZE, Rc, Size, SvgPaint, TextAlign, TextDecoration, TextShadow, TextTransform,
-    TransformKind, TransformOrigin, TransitionProps, VerticalAlign, grid,
+    AbsoluteLength, AlignContent, AlignItems, Arc, BlendMode, BoxShadow, ClipRadius, ClipShape,
+    Color, Corners, Cursor, DecorationStyle, DefiniteLength, Dimension, Display, Edges,
+    EllipsizeMode, EnvVar, Filter, FlexDirection, FlexWrap, FontFamily, FontVariant, GlassEffect,
+    Gradient, Keyframes, LengthPercentage, LengthPercentageAuto, ObjectPosition, OrderedFloat,
+    Percentage, Points, Position, REM_SIZE, Rc, Size, SvgPaint, TextAlign, TextDecoration,
+    TextShadow, TextTransform, TransformKind, TransformOrigin, TransitionProps, VerticalAlign,
+    grid,
 };
 
 /// [`Corners<Points>`] with the curve they are drawn with.
@@ -355,7 +358,7 @@ pub enum PropertyValue {
     /// `backgroundImage`, `maskImage`.
     Gradients(Rc<[Gradient]>),
     /// `clipPath` (`None`: `none`).
-    ClipPath(Option<ClipInset>),
+    ClipPath(Option<ClipShape>),
     /// `filter`, `backdropFilter`, each with whether a `drop-shadow()`
     /// names its color.
     Filters(Rc<[(Filter, bool)]>),
@@ -417,7 +420,7 @@ impl PropertyValue {
 
 impl Eq for PropertyValue {}
 
-impl std::hash::Hash for PropertyValue {
+impl Hash for PropertyValue {
     /// The variant and its payload: values that compare equal hash alike,
     /// and values that differ (a width's points, a padding's) hash apart,
     /// as the styles of Rust elements key their lowered rules by their
@@ -488,7 +491,36 @@ impl std::hash::Hash for PropertyValue {
             V::TextAlign(a, b) => (a.as_ref().map(discriminant), b).hash(state),
             V::Shadows(l) => l.len().hash(state),
             V::Gradients(l) => l.len().hash(state),
-            V::ClipPath(c) => c.map(|c| (c.offsets, c.fractions, c.radii)).hash(state),
+            V::ClipPath(c) => match c {
+                None => 0u8.hash(state),
+                Some(ClipShape::Inset(c)) => {
+                    1u8.hash(state);
+                    (c.offsets, c.fractions, c.radii).hash(state);
+                }
+                Some(ClipShape::Circle { radius, center }) => {
+                    2u8.hash(state);
+                    hash_clip_radius(*radius, state);
+                    hash_definite_length(center[0], state);
+                    hash_definite_length(center[1], state);
+                }
+                Some(ClipShape::Ellipse { rx, ry, center }) => {
+                    3u8.hash(state);
+                    hash_clip_radius(*rx, state);
+                    hash_clip_radius(*ry, state);
+                    hash_definite_length(center[0], state);
+                    hash_definite_length(center[1], state);
+                }
+                Some(ClipShape::Polygon { even_odd, points }) => {
+                    4u8.hash(state);
+                    even_odd.hash(state);
+                    points.len().hash(state);
+                }
+                Some(ClipShape::Path { even_odd, data }) => {
+                    5u8.hash(state);
+                    even_odd.hash(state);
+                    data.hash(state);
+                }
+            },
             V::Filters(l) => l.len().hash(state),
             V::GlassEffect(g) => discriminant(g).hash(state),
             V::BlendMode(m) => discriminant(m).hash(state),
@@ -518,6 +550,30 @@ impl std::hash::Hash for PropertyValue {
             V::GridAutoFlow(f) => discriminant(f).hash(state),
             V::GridLine(l) => (discriminant(&l.start), discriminant(&l.end)).hash(state),
             V::GridPlacement(p) => discriminant(p).hash(state),
+        }
+    }
+}
+
+fn hash_definite_length<H: std::hash::Hasher>(len: DefiniteLength, state: &mut H) {
+    match len {
+        DefiniteLength::Absolute(a) => {
+            0u8.hash(state);
+            OrderedFloat(a.to_points(REM_SIZE).0).hash(state);
+        }
+        DefiniteLength::Fraction(p) => {
+            1u8.hash(state);
+            OrderedFloat(p.0).hash(state);
+        }
+    }
+}
+
+fn hash_clip_radius<H: std::hash::Hasher>(radius: ClipRadius, state: &mut H) {
+    match radius {
+        ClipRadius::ClosestSide => 0u8.hash(state),
+        ClipRadius::FarthestSide => 1u8.hash(state),
+        ClipRadius::Length(len) => {
+            2u8.hash(state);
+            hash_definite_length(len, state);
         }
     }
 }

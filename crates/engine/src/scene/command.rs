@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use super::{
-    BackdropMaterial, BlendMode, BoxShadow, ColorMatrix, ContentMode, CornerShape, EdgeBorders,
-    Gradient, ShaderProgramId, Shadow, ShapedParagraph, SpanPaint,
+    BackdropMaterial, BlendMode, BoxShadow, CanvasPath, ColorMatrix, ContentMode, CornerShape,
+    DropShadow, EdgeBorders, Gradient, ShaderProgramId, Shadow, ShapedParagraph, SpanPaint,
+    StrokeLineStyle, TextShadow,
 };
 
 /// One paint operation. Coordinates are absolute scene points.
@@ -22,6 +23,7 @@ pub enum Command {
         /// Scene points. Zero, negative, or non-finite means no stroke.
         stroke_width: f32,
         stroke_color: [u8; 4],
+        stroke_style: StrokeLineStyle,
         gradient: Option<Gradient>,
         shadow: Option<Shadow>,
         /// Drawn before the rectangle, in array order. Empty means no box shadow.
@@ -46,6 +48,7 @@ pub enum Command {
         color: [u8; 4],
         /// Foreground of each logical span. Empty means one run with `color`.
         span_paints: Arc<[SpanPaint]>,
+        shadow: Option<TextShadow>,
     },
     Image {
         x: f32,
@@ -73,6 +76,14 @@ pub enum Command {
         bounds: [f32; 4],
         corners: CornerShape,
     },
+    PushClipPath {
+        bounds: [f32; 4],
+        corners: CornerShape,
+    },
+    PushPathClip {
+        origin: [f32; 2],
+        path: CanvasPath,
+    },
     /// Later commands are composited offscreen and drawn back at `alpha` until [`Command::Pop`].
     ///
     /// The box is the layer bounds. `alpha` is 0–255, the same range as a color channel.
@@ -94,6 +105,10 @@ pub enum Command {
         scale_x: f32,
         scale_y: f32,
     },
+    PushTransformMatrix {
+        matrix: [f32; 16],
+        backface_hidden: bool,
+    },
     /// Blur the layer contents. `sigma` is scene points. Non-positive or non-finite
     /// values are ignored: no push and no matching pop.
     PushBlur {
@@ -106,6 +121,14 @@ pub enum Command {
     /// Filters the composited subtree until the next pop.
     PushColorFilter {
         matrix: Arc<ColorMatrix>,
+    },
+    /// Applies filter drop shadows to the composited subtree until the next pop.
+    PushDropShadow {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        shadows: Arc<[DropShadow]>,
     },
     /// Blur the backdrop behind this layer. `sigma` is scene points.
     PushBackdropBlur {
@@ -120,13 +143,17 @@ pub enum Command {
         corners: Option<CornerShape>,
         material: Arc<BackdropMaterial>,
     },
-    /// Composite this layer with Multiply or Screen. [`BlendMode::SrcOver`] is a no-op.
+    /// Composite this layer with a CSS blend mode. [`BlendMode::SrcOver`] is a no-op.
     PushBlend {
         x: f32,
         y: f32,
         w: f32,
         h: f32,
         mode: BlendMode,
+    },
+    PushMask {
+        bounds: [f32; 4],
+        gradients: Arc<[Gradient]>,
     },
     /// Closes the most recent push. Invalid blur and SrcOver blend do not push,
     /// so they also do not consume a pop at record time.
@@ -155,9 +182,24 @@ pub struct RectPaint {
     pub color: [u8; 4],
     pub stroke_width: f32,
     pub stroke_color: [u8; 4],
+    pub stroke_style: StrokeLineStyle,
     pub gradient: Option<Gradient>,
     pub shadow: Option<Shadow>,
     pub box_shadows: Arc<[BoxShadow]>,
+}
+
+impl Default for RectPaint {
+    fn default() -> Self {
+        Self {
+            color: [0; 4],
+            stroke_width: 0.0,
+            stroke_color: [0; 4],
+            stroke_style: StrokeLineStyle::Solid,
+            gradient: None,
+            shadow: None,
+            box_shadows: Arc::from([]),
+        }
+    }
 }
 
 impl RectPaint {
@@ -179,6 +221,7 @@ impl RectPaint {
                 color: self.color,
                 stroke_width: self.stroke_width,
                 stroke_color: self.stroke_color,
+                stroke_style: self.stroke_style,
                 gradient: self.gradient,
                 shadow: self.shadow,
                 box_shadows: self.box_shadows,
