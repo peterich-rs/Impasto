@@ -69,6 +69,20 @@ impl PrefixHeights {
         self.values.is_empty()
     }
 
+    /// Append estimated rows without rebuilding the measured part of the Fenwick tree.
+    pub(super) fn extend_estimated(&mut self, count: usize) {
+        debug_assert!(count >= self.len);
+        if !self.is_uniform() {
+            self.values.resize(count, self.estimate);
+            for index in self.len + 1..=count {
+                let start = index - index.isolate_lowest_one();
+                let block = self.sum_f64(index - 1) - self.sum_f64(start);
+                self.tree.push(block + f64::from(self.estimate));
+            }
+        }
+        self.len = count;
+    }
+
     fn reindex(&mut self) {
         self.tree.clear();
         let count = self.values.len();

@@ -14,7 +14,7 @@ import { Button } from "./button";
 import { forwardNodeRef } from "./glass";
 import { EllipsisIcon } from "./internal/icons";
 import { MenuCard, type MenuEntry } from "./internal/menu-rows";
-import { createSpring } from "./internal/spring";
+import { createMotionSpring } from "./internal/motion";
 import { type ControlSize, useGlisseTheme } from "./internal/tokens";
 
 export interface MenuProps extends Omit<ViewProps, "children"> {
@@ -46,40 +46,41 @@ export function Menu(props: MenuProps) {
   const triggerNode = signal<Node | null>(null);
   const open = signal(false);
   const mounted = signal(false);
-  const animScale = signal(0.5);
-  const animOpacity = signal(0);
 
-  let closing = false;
-  const openSpring = createSpring(
-    0,
-    ...MENU_SPRING,
-    (v) => {
-      const t = Math.max(0, Math.min(1, v));
-      animScale.set(0.5 + 0.5 * t);
-      animOpacity.set(Math.max(0, Math.min(1, t / 0.5)));
-      if (closing && t < 0.03) {
-        closing = false;
-        mounted.set(false);
-      }
-    },
-    reduceMotion,
-  );
+  const openSpring = createMotionSpring(0, ...MENU_SPRING, reduceMotion);
+  const animScale = openSpring.value.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.5, 1],
+    extrapolate: "clamp",
+  });
+  const animOpacity = openSpring.value.interpolate({
+    inputRange: [0, 0.5, 1],
+    outputRange: [0, 1, 1],
+    extrapolate: "clamp",
+  });
 
-  cleanup(() => openSpring.stop());
+  cleanup(() => {
+    animScale.dispose();
+    animOpacity.dispose();
+  });
 
   const show = () => {
-    closing = false;
     open.set(true);
     mounted.set(true);
-    openSpring.set(0, true);
-    openSpring.set(1, false, 8);
+    openSpring.set(0, { instant: true });
+    openSpring.set(1, { velocity: 8 });
   };
 
   const hide = () => {
     if (!open()) return;
     open.set(false);
-    closing = true;
-    openSpring.set(0);
+    openSpring.set(0, {
+      restDisplacement: 0.025,
+      restVelocity: 0.5,
+      onComplete: (finished) => {
+        if (finished && !open()) mounted.set(false);
+      },
+    });
   };
 
   const placement = () => {
@@ -132,8 +133,8 @@ export function Menu(props: MenuProps) {
             entries={own.items ?? []}
             onClose={hide}
             accessibilityLabel={label()}
-            scale={animScale()}
-            opacity={animOpacity()}
+            scaleMotion={animScale}
+            opacityMotion={animOpacity}
           />
         </Overlay>
       </If>

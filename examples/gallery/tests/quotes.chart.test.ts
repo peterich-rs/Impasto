@@ -3,7 +3,7 @@ import { assert } from "impasto:test";
 
 import type { Bar } from "../src/engine/types.ts";
 
-import { buildChartGeometry, paintChart, resolveSelection } from "../src/widgets/stocks/chart-model.ts";
+import { buildChartGeometry, computeChartScale, paintChart, resolveSelection } from "../src/widgets/stocks/chart-model.ts";
 
 function bars(count: number): Bar[] {
   return Array.from({ length: count }, (_, index) => ({
@@ -90,6 +90,7 @@ function recorder(): { ctx: CanvasRenderingContext2D; texts: string[] } {
     setLineDash() {},
     roundRect() {},
     createLinearGradient() { return gradient; },
+    createRadialGradient() { return gradient; },
     arc() {},
   };
   return { ctx: ctx as CanvasRenderingContext2D, texts };
@@ -117,3 +118,62 @@ assert.equal(intraday.hit(-1), null);
 const intradayPaint = recorder();
 paintChart(intradayPaint.ctx, intraday);
 assert.equal(intradayPaint.texts.some((text) => text.startsWith("成交量")), false);
+
+// Continuous fractional startOffset pans smoothly without candle width jitter.
+const halfPanned = buildChartGeometry({
+  bars: sample,
+  period: "1D",
+  startOffset: 20.5,
+  slot,
+  width: 132,
+  height: 180,
+  previous: 100,
+});
+assert.ok(halfPanned);
+assert.equal(halfPanned.maxOffset, 67);
+assert.equal(halfPanned.first, 46);
+assert.equal(halfPanned.end, 60);
+assert.equal(halfPanned.candles[0]!.body, panned.candles[0]!.body);
+assert.ok(Math.abs(halfPanned.xAt(50) - panned.xAt(50) - halfPanned.step * 0.5) < 1e-6);
+
+// Target scale computation & custom animated scale smoothly interpolate candle heights.
+const openScale = computeChartScale({
+  bars: sample,
+  period: "1D",
+  startOffset: 0,
+  slot,
+  width: 132,
+  height: 180,
+  previous: 100,
+});
+const pannedScale = computeChartScale({
+  bars: sample,
+  period: "1D",
+  startOffset: 20,
+  slot,
+  width: 132,
+  height: 180,
+  previous: 100,
+});
+assert.ok(openScale && pannedScale);
+assert.ok(openScale.high > pannedScale.high);
+const midScale = {
+  low: (openScale.low + pannedScale.low) / 2,
+  high: (openScale.high + pannedScale.high) / 2,
+  volumeScale: (openScale.volumeScale + pannedScale.volumeScale) / 2,
+};
+const midGeo = buildChartGeometry({
+  bars: sample,
+  period: "1D",
+  startOffset: 20,
+  slot,
+  width: 132,
+  height: 180,
+  previous: 100,
+  scale: midScale,
+});
+assert.ok(midGeo);
+const bar50 = sample[50]!;
+const settledY = panned.yAt(bar50.c);
+const midY = midGeo.yAt(bar50.c);
+assert.ok(midY > settledY, "mid-animation scale should place candle smoothly between old and target ranges");

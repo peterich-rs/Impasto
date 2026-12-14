@@ -238,11 +238,7 @@ fn inv_asymmetric_continuous_corners_and_shadow() {
             corners,
             paint: RectPaint {
                 color: [255; 4],
-                stroke_width: 0.0,
-                stroke_color: [0; 4],
-                gradient: None,
-                shadow: None,
-                box_shadows: Arc::from([]),
+                ..Default::default()
             },
         }],
         size,
@@ -294,6 +290,7 @@ fn inv_asymmetric_continuous_corners_and_shadow() {
         blur_sigma: 3.0,
         spread: 0.0,
         color: [255; 4],
+        inset: false,
     };
     let mut shadowed = rect([10.0, 10.0, 12.0, 10.0], [0; 4]);
     if let Command::Rect {

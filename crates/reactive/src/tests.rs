@@ -59,8 +59,11 @@ unsafe impl Host for Test {
         *e
     }
     fn free_equals(self, _: Self::Equals) {}
-    fn call(self, f: &Func, prev: i64) -> Option<i64> {
-        f(prev)
+    fn call(self, f: &Func, prev: i64, _token: AsyncToken) -> CallOutcome<i64> {
+        match f(prev) {
+            Some(v) => CallOutcome::Value(v),
+            None => CallOutcome::Failed,
+        }
     }
     fn same(self, a: &i64, b: &i64) -> bool {
         a == b
@@ -539,7 +542,7 @@ fn a_memo_read_while_it_is_disposed_does_not_run_again() {
     let runs = Rc::new(Cell::new(0));
     let r = Rc::clone(&runs);
     with_root(Test, || {
-        computed(move || {
+        let outer = computed(move || {
             get(s);
             let me = Rc::new(Cell::new(NONE));
             let m = Rc::clone(&me);
@@ -565,7 +568,10 @@ fn a_memo_read_while_it_is_disposed_does_not_run_again() {
                 false,
             );
             me.set(inner);
-            0
+            get(inner)
+        });
+        render_effect(move || {
+            get(outer);
         });
     });
     // The outer memo runs first and disposes the stale inner one.
@@ -931,6 +937,33 @@ fn writes_during_paint_are_blocked_and_the_flag_is_consumed() {
     assert!(!graph().take_paint_blocked());
     set(source, 8);
     assert_eq!(get(source), 8);
+}
+
+#[test]
+fn lazy_memo_reads_during_paint_succeed_without_blocking() {
+    let source = signal(2);
+    let derived = memo(
+        Test,
+        func(move |_| get(source) * 10),
+        0,
+        Equals::Default,
+        false,
+    );
+    // Update the signal while the memo has no active observers yet so it stays stale.
+    set(source, 5);
+    let painted = Rc::new(RefCell::new(Vec::new()));
+    let painted_ref = Rc::clone(&painted);
+    paint_effect(
+        Test,
+        func(move |_| {
+            painted_ref.borrow_mut().push(get(derived));
+            0
+        }),
+        0,
+    );
+    run_paints(Test);
+    assert_eq!(*painted.borrow(), [50]);
+    assert!(!graph().take_paint_blocked());
 }
 
 #[test]
@@ -1423,7 +1456,11 @@ fn flush_count_tracks_only_non_empty_flushes() {
 fn deep_dependency_chains_invalidate_and_refresh_without_stack_recursion() {
     let source = signal(1);
     let (root, leaf) = with_root(Test, || {
-        (0..10_000).fold(source, |parent, _| computed(move || get(parent) + 1))
+        (0..10_000).fold(source, |parent, _| {
+            let node = computed(move || get(parent) + 1);
+            let _ = get(node);
+            node
+        })
     });
     flush_with(Test, || {
         set(source, 2);
@@ -1431,6 +1468,67 @@ fn deep_dependency_chains_invalidate_and_refresh_without_stack_recursion() {
     });
     dispose_owner(Test, root);
     assert_eq!(graph().slots().0, 1);
+}
+
+#[test]
+fn lazy_memo_skips_unobserved_runs_and_activates_on_subscription() {
+    let source = signal(1);
+    let runs = Rc::new(Cell::new(0));
+    let r = Rc::clone(&runs);
+    let doubled = computed(move || {
+        r.set(r.get() + 1);
+        get(source) * 2
+    });
+    assert_eq!(runs.get(), 0, "lazy memo must not run at creation");
+
+    let scheduled_before = graph().data.scheduled;
+    set(source, 2);
+    assert_eq!(runs.get(), 0, "unobserved memo does not run on write");
+    assert_eq!(
+        graph().data.scheduled,
+        scheduled_before,
+        "unobserved memo does not schedule a flush"
+    );
+
+    assert_eq!(get(doubled), 4, "first read computes lazily");
+    assert_eq!(runs.get(), 1);
+
+    set(source, 3);
+    flush(Test);
+    assert_eq!(
+        runs.get(),
+        1,
+        "still unobserved after direct read: flush does not eagerly recompute"
+    );
+    assert_eq!(get(doubled), 6, "subsequent direct read pulls latest value");
+    assert_eq!(runs.get(), 2);
+
+    // Subscribing via an effect activates push scheduling; disposing deactivates it.
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let (root, ()) = with_root(Test, || {
+        let seen = Rc::clone(&seen);
+        render_effect(move || seen.borrow_mut().push(get(doubled)));
+    });
+    assert_eq!(*seen.borrow(), [6]);
+    assert_eq!(runs.get(), 2, "reading clean memo reuses cache");
+
+    set(source, 4);
+    flush(Test);
+    assert_eq!(*seen.borrow(), [6, 8]);
+    assert_eq!(runs.get(), 3);
+
+    dispose_owner(Test, root);
+    let scheduled_after_dispose = graph().data.scheduled;
+    set(source, 5);
+    flush(Test);
+    assert_eq!(
+        runs.get(),
+        3,
+        "after observer disposal, memo returns to lazy mode"
+    );
+    assert_eq!(graph().data.scheduled, scheduled_after_dispose);
+    assert_eq!(get(doubled), 10);
+    assert_eq!(runs.get(), 4);
 }
 
 #[test]

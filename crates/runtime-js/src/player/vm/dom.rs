@@ -2,6 +2,7 @@
 
 mod flow;
 pub(super) mod list;
+pub(in crate::player) mod motion;
 pub(super) mod node;
 mod props;
 mod public;
@@ -46,6 +47,7 @@ fn invoke_entry<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> js::Result<Value<
 pub(super) fn install<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<()> {
     node::install(host, ctx)?;
     drivers::install(host, ctx)?;
+    list::install(ctx)?;
     ClassBuilder::<ChildRangeData>::new("ChildRange").build(ctx)?;
     flow::install(ctx)?;
     spread::install(ctx)?;

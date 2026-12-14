@@ -331,6 +331,7 @@ impl Development {
         let worker = thread::Builder::new()
             .name("impasto-development-file".into())
             .spawn(move || {
+                impasto::thread::apply_thread_role(impasto::thread::ThreadRole::Background);
                 let request = directory.join(format!("request-{revision}"));
                 let response = directory.join(format!("reply-{revision}"));
                 let reply = (|| {
@@ -678,6 +679,7 @@ impl Server {
         thread::Builder::new()
             .name("impasto-development-io".into())
             .spawn(move || {
+                impasto::thread::apply_thread_role(impasto::thread::ThreadRole::Background);
                 while !stopped.load(Ordering::Acquire) {
                     if let Ok(stream) = connect()
                         && let Ok(shutdown) = stream.duplicate()

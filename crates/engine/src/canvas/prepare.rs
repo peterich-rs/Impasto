@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::scene::{
     CanvasBrush, CanvasComposite, CanvasImageOp, CanvasImageRef, CanvasIsolation, CanvasList,
     CanvasOp, CanvasPaint, CanvasPath, CanvasTextOp, ColorStop as ProtoStop, DashPattern, LineJoin,
-    PathVerb,
+    PathVerb, TextStrokeStyle,
 };
 use kurbo::{Affine, BezPath, CubicBez, ParamCurve, PathEl, Point, QuadBez, Shape};
 
@@ -54,20 +54,25 @@ fn build(
         match op {
             RecOp::Save => ops.push(CanvasOp::Save),
             RecOp::Restore => ops.push(CanvasOp::Restore),
-            RecOp::Clip { path, fill } => {
-                let path =
-                    path_of(&closed_for_fill(path), *fill, &mut segments)?.unwrap_or_else(|| {
-                        CanvasPath {
-                            verbs: Arc::from([]),
-                            fill: protocol_fill(*fill),
-                        }
+            RecOp::Clip {
+                path,
+                fill,
+                cache_key,
+            } => {
+                let mut path = path_of(&closed_for_fill(path), *fill, &mut segments)?
+                    .unwrap_or_else(|| CanvasPath {
+                        verbs: Arc::from([]),
+                        fill: protocol_fill(*fill),
+                        cache_key: 0,
                     });
+                path.cache_key = *cache_key;
                 ops.push(CanvasOp::Clip { path });
             }
             RecOp::Fill {
                 path,
                 asset_space,
                 fill,
+                cache_key,
                 paint,
                 alpha,
                 composite,
@@ -76,12 +81,16 @@ fn build(
                 if composite.reads_destination() {
                     isolated = true;
                 }
+                if let PaintSource::Pattern(pattern) = paint {
+                    note_image(&mut images, &pattern.source);
+                }
                 let Some(paint) = paint_of(paint, *alpha, *composite, *ctm) else {
                     continue;
                 };
                 ops.extend(filled_path(
                     &closed_for_fill(path),
                     *fill,
+                    *cache_key,
                     paint,
                     asset_space.then_some(*ctm),
                     &mut segments,
@@ -134,6 +143,9 @@ fn build(
                 if composite.reads_destination() {
                     isolated = true;
                 }
+                if let PaintSource::Pattern(pattern) = paint {
+                    note_image(&mut images, &pattern.source);
+                }
                 let Some(paint) = paint_of(paint, *alpha, *composite, *ctm) else {
                     continue;
                 };
@@ -168,6 +180,7 @@ fn build(
                 ops.extend(filled_path(
                     &outline,
                     FillRule::NonZero,
+                    0,
                     paint,
                     asset_space.then_some(*ctm),
                     &mut segments,
@@ -189,12 +202,16 @@ fn build(
                 direction_rtl,
                 font,
                 paint,
+                stroke,
                 alpha,
                 composite,
                 ctm,
             } => {
                 if composite.reads_destination() {
                     isolated = true;
+                }
+                if let PaintSource::Pattern(pattern) = paint {
+                    note_image(&mut images, &pattern.source);
                 }
                 if let Some(op) = text_of(
                     text,
@@ -206,6 +223,7 @@ fn build(
                     *direction_rtl,
                     font,
                     paint,
+                    stroke.as_ref(),
                     *alpha,
                     *composite,
                     *ctm,
@@ -264,6 +282,7 @@ fn build(
 fn filled_path(
     path: &BezPath,
     rule: FillRule,
+    cache_key: u64,
     paint: CanvasPaint,
     asset_transform: Option<Affine>,
     segments: &mut usize,
@@ -275,8 +294,9 @@ fn filled_path(
         if path.elements().len() <= 128
             && let [Some(a), Some(b), Some(c), Some(d), Some(x), Some(y)] =
                 ctm.as_coeffs().map(narrow)
-            && let Some(asset) = path_of(path, rule, segments)?
+            && let Some(mut asset) = path_of(path, rule, segments)?
         {
+            asset.cache_key = cache_key;
             return Ok(Some(CanvasOp::Vector {
                 path: mapped,
                 asset,
@@ -289,7 +309,17 @@ fn filled_path(
             paint,
         }));
     }
-    Ok(path_of(path, rule, segments)?.map(|path| CanvasOp::Fill { path, paint }))
+    Ok(path_of(path, rule, segments)?.map(|mut path| {
+        path.cache_key = cache_key;
+        CanvasOp::Fill { path, paint }
+    }))
+}
+
+pub(crate) fn path_to_scene(path: &super::Path2D, fill: FillRule) -> Option<CanvasPath> {
+    let mut segments = 0_usize;
+    let mut scene = path_of(path.path(), fill, &mut segments).ok()??;
+    scene.cache_key = path.cache_key();
+    Some(scene)
 }
 
 fn path_of(
@@ -317,6 +347,7 @@ fn path_of(
     Ok(Some(CanvasPath {
         verbs: Arc::from(verbs),
         fill: protocol_fill(fill),
+        cache_key: 0,
     }))
 }
 
@@ -365,6 +396,11 @@ fn paint_of(
                 brush_gradient(gradient, ctm)?
             }
         }
+        PaintSource::Pattern(pattern) => CanvasBrush::Pattern {
+            source: Arc::clone(&pattern.source),
+            repeat: pattern.repeat,
+            transform: narrow_affine(ctm * pattern.transform)?,
+        },
     };
     Some(CanvasPaint {
         brush,
@@ -457,6 +493,7 @@ fn text_of(
     direction_rtl: bool,
     font: &super::text::CanvasFont,
     paint: &PaintSource,
+    stroke: Option<&record::StrokeSnap>,
     alpha: f64,
     composite: CanvasComposite,
     ctm: Affine,
@@ -466,14 +503,34 @@ fn text_of(
     if flat.is_empty() {
         return Ok(None);
     }
+    let stroke_style = match stroke {
+        None => None,
+        Some(snap) => {
+            let Some(width) = narrow(snap.width).filter(|w| *w > 0.0) else {
+                return Ok(None);
+            };
+            let miter_limit = narrow(snap.miter_limit).unwrap_or(10.0).max(1.0);
+            Some(TextStrokeStyle {
+                width,
+                cap: snap.cap,
+                join: snap.join,
+                miter_limit,
+            })
+        }
+    };
     let style = font.text_style(direction_rtl);
     let Some(font_size) = narrow(font.size).filter(|size| *size > 0.0) else {
         return Ok(None);
     };
+    let api = if stroke_style.is_some() {
+        "strokeText"
+    } else {
+        "fillText"
+    };
     // One unbreakable layout serves the anchor, the font box, and the glyphs.
     let layout = shaper
         .shape_canvas(&flat, &style, font_size)
-        .ok_or_else(|| text_unavailable("fillText"))?;
+        .ok_or_else(|| text_unavailable(api))?;
     let metrics = layout.metrics;
     let width = f64::from(metrics.width);
     let ascent = f64::from(metrics.ascent);
@@ -521,6 +578,7 @@ fn text_of(
         ctm,
         shaped: layout.shaped,
         paint,
+        stroke: stroke_style,
     }))
 }
 
@@ -800,6 +858,7 @@ fn analytic_stroke_is_disjoint(ops: &[CanvasOp], paint: &CanvasPaint) -> bool {
             CanvasBrush::Linear { stops, .. }
             | CanvasBrush::Radial { stops, .. }
             | CanvasBrush::Conic { stops, .. } => stops.iter().any(|stop| stop.color[3] != u8::MAX),
+            CanvasBrush::Pattern { .. } => true,
         };
     #[derive(Clone, Copy)]
     struct Segment {

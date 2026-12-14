@@ -1,4 +1,4 @@
-import { View, Stack, computed, signal, effect, cleanup, debug, onBack, type Node, Scroll, Text, windowMetrics } from "impasto";
+import { View, Stack, ErrorBoundary, computed, selector, signal, effect, cleanup, debug, onBack, type Node, Scroll, Text, windowMetrics } from "impasto";
 import { Button, Row, useTheme } from "./ui.tsx";
 /**
  * Devtools top layer: floating button, error banner, and the panel shell.
@@ -192,34 +192,45 @@ function ErrorBanner(props: { open(): void }) {
 }
 function Panel(props: { close(): void; page: () => string; selectPage(page: string): void }) {
   const theme = useTheme();
-  const current = () => {
+  const isActivePage = selector(props.page);
+  const current = computed(() => {
     const pages = devtoolPages();
     const page = pages.find(entry => entry.id === props.page()) ?? pages[0];
     return page ? [page] : [];
-  };
+  });
   cleanup(onBack(() => { props.close(); return true; }));
   return <View class="absolute inset-0 p-4" style={{ backgroundColor: theme().color.scrim }}>
     <View class="min-h-0 min-w-0 flex-1 gap-2 rounded-xl p-2" style={{ backgroundColor: theme().color.background }}>
       <Row class="shrink-0 items-start gap-1">
         <Row class="min-w-0 flex-1 flex-wrap gap-1" role="tablist" focusGroup={{ orientation: "horizontal", loop: true }}>
-          <Each of={devtoolPages()} key={entry => entry.id}>{entry =>
-            <View class="rounded-md p-1.5" role="tab" focusable accessibilityLabel={entry().title}
-              state={{ selected: props.page() === entry().id }}
+          <Each of={devtoolPages()} key={entry => entry.id}>{entry => {
+            const active = () => isActivePage(entry().id);
+            return <View class="rounded-md p-1.5" role="tab" focusable accessibilityLabel={entry().title}
+              state={{ selected: active() }}
               style={{ backgroundColor: theme().color.surface }} selectedStyle={{ backgroundColor: theme().color.primary }}
               onClick={() => props.selectPage(entry().id)}>
-              <Text style={{ fontSize: 11, color: props.page() === entry().id ? theme().color.onPrimary : theme().color.text }}>
+              <Text style={{ fontSize: 11, color: active() ? theme().color.onPrimary : theme().color.text }}>
                 {entry().title}
               </Text>
-            </View>
-          }</Each>
+            </View>;
+          }}</Each>
         </Row>
         <Button variant="ghost" label="×" accessibilityLabel="关闭调试面板" onClick={props.close} />
       </Row>
-      <Each of={current()} key={entry => entry.id}>{entry =>
-        entry().id === "errors" || entry().id === "inspector" || entry().id === "performance"
-          ? <View class="min-h-0 flex-1">{entry().render()}</View>
-          : <Scroll class="min-h-0 flex-1">{entry().render()}</Scroll>
-      }</Each>
+      <ErrorBoundary
+        fallback={(error, reset) => (
+          <View class="min-h-0 flex-1 gap-2 p-2">
+            <Text style={{ fontSize: 11, color: theme().color.danger }}>{`页面渲染异常 · ${String(error)}`}</Text>
+            <Button size="xs" label="重试" onClick={reset} />
+          </View>
+        )}
+      >
+        <Each of={current()} key={entry => entry.id}>{entry =>
+          entry().id === "errors" || entry().id === "inspector" || entry().id === "performance"
+            ? <View class="min-h-0 flex-1">{entry().render()}</View>
+            : <Scroll class="min-h-0 flex-1">{entry().render()}</Scroll>
+        }</Each>
+      </ErrorBoundary>
     </View>
   </View>;
 }

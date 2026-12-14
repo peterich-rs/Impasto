@@ -1,4 +1,4 @@
-import { View, computed, signal, cleanup, Scroll, Text } from "impasto";
+import { View, computed, selector, signal, cleanup, Scroll, Text } from "impasto";
 import { Button, Row, useTheme } from "../ui.tsx";
 /** Performance page: frame bars plus the selected frame's phase table. */
 
@@ -69,6 +69,7 @@ function rowsOf(frame: FrameSample, fallback: number): [string, string][] {
 export function PerformancePage() {
   const theme = useTheme();
   const selected = signal<number>(-1);
+  const isSelectedFrame = selector(selected);
   store.sampleFrames();
   const fallbackBudget = computed(() => {
     const hz = frameSnapshot()?.refreshRate;
@@ -79,7 +80,7 @@ export function PerformancePage() {
     return summarizeFrames(snapshot?.entries ?? [], fallbackBudget(), snapshot);
   });
   const chartPeak = computed(() => frames().reduce((peak, frame) => Math.max(peak, frameStageMs(frame)), 0.01));
-  const current = () => frames().find((frame) => frame.seq === selected());
+  const current = computed(() => frames().find((frame) => frame.seq === selected()));
   const gpu = computed(() => {
     const frame = current();
     return frame?.gpuStatus === "ready" ? store.gpuTiming(frame.number) : null;
@@ -127,16 +128,18 @@ export function PerformancePage() {
           alignItems: "end",
         }}
       >
-        <Each of={frames()}>
+        <Each of={frames()} key={frame => frame.seq}>
           {(frame) => {
             const height = () => Math.max(2, Math.round((frameStageMs(frame()) / chartPeak()) * BAR_MAX));
             return (
               <View onClick={() => { selected.set(frame().seq); refreshPending(); }} focusable={false}>
                 <View
                   style={{
-                    backgroundColor: frameStageFlags(frame(), fallbackBudget()).any || !frame().presented
-                      ? theme().color.danger
-                      : theme().color.success,
+                    backgroundColor: isSelectedFrame(frame().seq)
+                      ? theme().color.primary
+                      : frameStageFlags(frame(), fallbackBudget()).any || !frame().presented
+                        ? theme().color.danger
+                        : theme().color.success,
                     borderRadius: 1,
                   }}
                 >

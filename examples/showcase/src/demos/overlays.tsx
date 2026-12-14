@@ -1,5 +1,6 @@
 import {
   cleanup,
+  createMotion,
   Overlay,
   registerTopLayer,
   signal,
@@ -15,6 +16,8 @@ interface ToastItem {
   title: string;
   undoable?: boolean;
 }
+
+const overlayMotion = createMotion();
 
 export function OverlaysDemo() {
   const palette = usePalette();
@@ -50,6 +53,10 @@ export function OverlaysDemo() {
       >
         <If when={modalOpen()}>
           <View
+            ref={(node) => {
+              const handle = overlayMotion.play(overlayMotion.fadeIn(node, { duration: 150 }));
+              cleanup(() => handle.stop());
+            }}
             role="button"
             accessibilityLabel="Modal Backdrop"
             onClick={() => modalOpen.set(false)}
@@ -66,6 +73,10 @@ export function OverlaysDemo() {
             }}
           >
             <View
+              ref={(node) => {
+                const handle = overlayMotion.play(overlayMotion.scaleIn(node));
+                cleanup(() => handle.stop());
+              }}
               style={{
                 width: 340,
                 padding: 20,
@@ -81,7 +92,7 @@ export function OverlaysDemo() {
                 Top-Layer Dialog
               </Text>
               <Text style={{ fontSize: 13, color: palette().muted }}>
-                Mounted via registerTopLayer so focus trapping, scrim dismissal, and stacking stay above every scroll viewport.
+                Mounted via registerTopLayer with native MotionTimeline entrance animations above every scroll viewport.
               </Text>
               <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
                 <ActionButton
@@ -121,6 +132,12 @@ export function OverlaysDemo() {
                 };
                 return (
                   <View
+                    ref={(node) => {
+                      const handle = overlayMotion.play(
+                        overlayMotion.slideIn(node, { distance: 16 }),
+                      );
+                      cleanup(() => handle.stop());
+                    }}
                     style={{
                       flexDirection: "row",
                       alignItems: "center",
@@ -197,6 +214,10 @@ export function OverlaysDemo() {
           </View>
           <If when={popoverOpen()}>
             <Overlay
+              ref={(node) => {
+                const handle = overlayMotion.play(overlayMotion.scaleIn(node));
+                cleanup(() => handle.stop());
+              }}
               anchor={anchorNode()}
               placement={placement()}
               onPressOutside={() => popoverOpen.set(false)}

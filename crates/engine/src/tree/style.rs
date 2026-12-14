@@ -1518,6 +1518,7 @@ impl Tree {
     fn apply_presentation(&mut self, id: NodeId, next: &Presentation) -> Result<(), Error> {
         let node = self.node(id)?;
         let old_paint = live_paint(node);
+        let old_alpha = old_paint.alpha;
         let paint_changed = *old_paint != next.paint;
         let shape_changed = old_paint.fill != next.paint.fill
             || old_paint.borders != next.paint.borders
@@ -1527,15 +1528,29 @@ impl Tree {
         let other_picture_changed = old_paint.tint != next.paint.tint
             || old_paint.outline_width != next.paint.outline_width
             || old_paint.outline_color != next.paint.outline_color
+            || old_paint.outline_style != next.paint.outline_style
+            || old_paint.outline_offset != next.paint.outline_offset
             || old_paint.gradient != next.paint.gradient
             || old_paint.shadow != next.paint.shadow
             || old_paint.box_shadows != next.paint.box_shadows;
         let picture_changed = shape_changed || other_picture_changed;
-        let same_layer_effects = old_paint.blur == next.paint.blur
+        let clip_path_changed = old_paint.clip_shape != next.paint.clip_shape;
+        let clip_path_inset_only = clip_path_changed
+            && matches!(
+                (&old_paint.clip_shape, &next.paint.clip_shape),
+                (
+                    Some(style::effects::ClipShape::Inset(_)),
+                    Some(style::effects::ClipShape::Inset(_))
+                )
+            );
+        let non_clip_layer_effects_same = old_paint.blur == next.paint.blur
             && old_paint.backdrop == next.paint.backdrop
             && old_paint.blend == next.paint.blend
             && old_paint.color_filter == next.paint.color_filter
-            && old_paint.backdrop_material == next.paint.backdrop_material;
+            && old_paint.drop_shadows == next.paint.drop_shadows
+            && old_paint.backdrop_material == next.paint.backdrop_material
+            && old_paint.mask_images == next.paint.mask_images;
+        let same_layer_effects = non_clip_layer_effects_same && !clip_path_changed;
         let alpha = next
             .paint
             .alpha
@@ -1547,6 +1562,11 @@ impl Tree {
             && uniform_borders(&old_paint.borders)
             && uniform_borders(&next.paint.borders)
             && !other_picture_changed;
+        let old_t = node
+            .transform_geom()
+            .copied()
+            .unwrap_or_else(TransformGeom::identity);
+        let new_t = next.transform.unwrap_or_else(TransformGeom::identity);
         let topology_changed = alpha_bucket(old_paint.alpha.unwrap_or(255))
             != alpha_bucket(next.paint.alpha.unwrap_or(255))
             || (old_paint.blur > 0.0) != (next.paint.blur > 0.0)
@@ -1554,12 +1574,14 @@ impl Tree {
             || (old_paint.blend != crate::scene::BlendMode::SrcOver)
                 != (next.paint.blend != crate::scene::BlendMode::SrcOver)
             || old_paint.color_filter.is_some() != next.paint.color_filter.is_some()
+            || old_paint.drop_shadows.is_empty() != next.paint.drop_shadows.is_empty()
             || old_paint.backdrop_material.is_some() != next.paint.backdrop_material.is_some()
-            || node.transform().is_identity()
-                != next
-                    .transform
-                    .unwrap_or_else(TransformGeom::identity)
-                    .is_identity();
+            || (clip_path_changed && !clip_path_inset_only)
+            || old_paint.mask_images != next.paint.mask_images
+            || old_t.is_identity() != new_t.is_identity()
+            || (old_t.matrix4.is_some() || old_t.backface_hidden)
+                != (new_t.matrix4.is_some() || new_t.backface_hidden)
+            || old_t.child_perspective != new_t.child_perspective;
         let clip_only = rect_only
             && old_paint.fill.is_none()
             && next.paint.fill.is_none()
@@ -1579,9 +1601,16 @@ impl Tree {
                     let mut metrics_style = (*text.style).clone();
                     metrics_style.underline = initial.style.underline;
                     metrics_style.line_through = initial.style.line_through;
+                    metrics_style.decoration_style = initial.style.decoration_style;
+                    metrics_style.decoration_color = initial.style.decoration_color;
+                    metrics_style.decoration_thickness = initial.style.decoration_thickness;
+                    metrics_style.underline_offset = initial.style.underline_offset;
                     metrics_style != *initial.style
                 });
-            text_changed = measure_changed || text.color != initial.color || style_changed;
+            text_changed = measure_changed
+                || text.color != initial.color
+                || text.shadow != initial.shadow
+                || style_changed;
         }
         let image_changed = node
             .image()
@@ -1610,6 +1639,7 @@ impl Tree {
         if text_changed && let (Some(text), Some(initial)) = (node.text_mut(), &next.text) {
             text.font_size = initial.size;
             text.color = initial.color;
+            text.shadow = initial.shadow;
             Arc::clone_from(&mut text.style, &initial.style);
         }
         if let (Some(image), Some(mode)) = (node.image_mut(), next.image) {
@@ -1639,6 +1669,11 @@ impl Tree {
         if !topology_changed && !text_changed && !image_changed {
             let patched = if transform_changed {
                 !paint_changed && self.update_transform_slot(id)
+            } else if clip_path_inset_only {
+                !picture_changed
+                    && non_clip_layer_effects_same
+                    && old_alpha == next.paint.alpha
+                    && self.update_clip_path_slot(id)
             } else {
                 rect_only && self.update_rect_slot(id)
                     || clip_only && self.update_clip_radius(id)
@@ -1660,9 +1695,10 @@ impl Tree {
     }
 
     fn cancel_transition_motions(&mut self, id: NodeId) {
-        self.motion.motions.retain(|motion| {
-            !(motion.node == id && motion.origin == super::MotionOrigin::Transition)
-        });
+        self.motion
+            .remove_motions_where(crate::motion::MotionEndReason::Cancelled, |motion| {
+                motion.node == id && motion.origin == super::MotionOrigin::Transition
+            });
     }
 
     fn has_transition_motion(&self, id: NodeId, prop: AnimProp) -> bool {
@@ -1674,11 +1710,12 @@ impl Tree {
     }
 
     fn cancel_transition_prop(&mut self, id: NodeId, prop: AnimProp) {
-        self.motion.motions.retain(|motion| {
-            !(motion.node == id
-                && motion.origin == super::MotionOrigin::Transition
-                && motion.prop.conflicts(prop))
-        });
+        self.motion
+            .remove_motions_where(crate::motion::MotionEndReason::Cancelled, |motion| {
+                motion.node == id
+                    && motion.origin == super::MotionOrigin::Transition
+                    && motion.prop.conflicts(prop)
+            });
     }
 
     #[expect(
@@ -1702,7 +1739,7 @@ impl Tree {
                 self.start_motion_entry(
                     id,
                     anim_prop,
-                    transition_curve(spec, live_v, new_v),
+                    transition_curve(spec, anim_prop, live_v, new_v),
                     f64::from(spec.delay),
                     super::MotionOrigin::Transition,
                     None,
@@ -1900,7 +1937,7 @@ impl Tree {
         self.start_motion_entry(
             id,
             prop,
-            transition_curve(spec, 0.0, 1.0),
+            transition_curve(spec, prop, 0.0, 1.0),
             f64::from(spec.delay),
             super::MotionOrigin::Transition,
             Some(endpoints),
@@ -1941,16 +1978,23 @@ impl Tree {
     }
 }
 
-fn transition_curve(spec: &Transition, from: f32, to: f32) -> Box<dyn crate::motion::Simulation> {
-    use crate::motion::{Easing, Spring, Tween};
+fn transition_curve(
+    spec: &Transition,
+    prop: AnimProp,
+    from: f32,
+    to: f32,
+) -> Box<dyn crate::motion::Simulation> {
+    use crate::motion::{Easing, RestThreshold, Spring, Tween};
     match spec.timing_function() {
-        TimingFunction::Spring(spring) => Box::new(Spring {
-            x0: from,
-            v0: spring.velocity.unwrap_or_default() / 1000.0,
-            target: to,
-            stiffness: spring.stiffness / spring.mass,
-            damping: spring.damping / spring.mass,
-        }),
+        TimingFunction::Spring(spring) => Box::new(Spring::from_params(
+            from,
+            spring.velocity.unwrap_or_default(),
+            to,
+            spring.stiffness,
+            spring.damping,
+            spring.mass,
+            RestThreshold::for_prop(prop),
+        )),
         TimingFunction::CubicBezier(points) => Box::new(Tween {
             from,
             to,
@@ -2092,8 +2136,11 @@ mod tests {
         let card = tree.node(card)?;
         let paint = card.paint_props().unwrap();
         assert_eq!(paint.corner_curve, 5.0);
-        assert_eq!(paint.box_shadows.len(), 1);
+        assert_eq!(paint.box_shadows.len(), 2);
+        assert!(!paint.box_shadows[0].inset);
         assert_eq!(paint.box_shadows[0].blur_sigma, 4.0);
+        assert!(paint.box_shadows[1].inset);
+        assert_eq!(paint.box_shadows[1].blur_sigma, 2.5);
         assert_eq!(paint.blur, 4.0);
         assert_eq!(paint.backdrop, 6.0);
         assert!(paint.color_filter.is_some());

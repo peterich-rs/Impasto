@@ -1,5 +1,6 @@
 import {
   cleanup,
+  effect,
   Overlay,
   signal,
   split,
@@ -17,8 +18,8 @@ import { forwardNodeRef, Glass } from "./glass";
 import { useControllable } from "./internal/controllable";
 import { CheckIcon, ChevronUpDownIcon } from "./internal/icons";
 import { MenuCard, type MenuEntry } from "./internal/menu-rows";
+import { createMotionSpring } from "./internal/motion";
 import { createPressController } from "./internal/press";
-import { createSpring } from "./internal/spring";
 import {
   CONTROL_SIZES,
   GlassText,
@@ -72,8 +73,6 @@ export function Select(props: SelectProps) {
   const layoutSize = signal({ width: 160, height: 44 });
   const open = signal(false);
   const mounted = signal(false);
-  const animScale = signal(0.5);
-  const animOpacity = signal(0);
 
   const items = () => own.items ?? [];
 
@@ -90,38 +89,47 @@ export function Select(props: SelectProps) {
     reducedMotion: reduceMotion,
   });
 
-  let closing = false;
-  const openSpring = createSpring(
-    0,
-    ...SELECT_SPRING,
-    (v) => {
-      const t = Math.max(0, Math.min(1, v));
-      animScale.set(0.5 + 0.5 * t);
-      animOpacity.set(Math.max(0, Math.min(1, t / 0.5)));
-      if (closing && t < 0.03) {
-        closing = false;
-        mounted.set(false);
-      }
-    },
-    reduceMotion,
-  );
+  effect(() => {
+    const node = triggerNode();
+    if (!node) return;
+    return press.bindTransform(node);
+  });
 
-  cleanup(() => openSpring.stop());
+  const openSpring = createMotionSpring(0, ...SELECT_SPRING, reduceMotion);
+  const animScale = openSpring.value.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.5, 1],
+    extrapolate: "clamp",
+  });
+  const animOpacity = openSpring.value.interpolate({
+    inputRange: [0, 0.5, 1],
+    outputRange: [0, 1, 1],
+    extrapolate: "clamp",
+  });
+
+  cleanup(() => {
+    animScale.dispose();
+    animOpacity.dispose();
+  });
 
   const show = () => {
     if (own.disabled) return;
-    closing = false;
     open.set(true);
     mounted.set(true);
-    openSpring.set(0, true);
-    openSpring.set(1, false, 8);
+    openSpring.set(0, { instant: true });
+    openSpring.set(1, { velocity: 8 });
   };
 
   const hide = () => {
     if (!open()) return;
     open.set(false);
-    closing = true;
-    openSpring.set(0);
+    openSpring.set(0, {
+      restDisplacement: 0.025,
+      restVelocity: 0.5,
+      onComplete: (finished) => {
+        if (finished && !open()) mounted.set(false);
+      },
+    });
   };
 
   const sizeKey = () => resolveControlSize(own.size, "lg");
@@ -217,8 +225,6 @@ export function Select(props: SelectProps) {
           cornerSmoothing: isSquircle(),
           borderCurve: isSquircle() ? "continuous" : "circular",
           opacity: own.disabled ? 0.45 : 1,
-          scale: `${press.scaleX()} ${press.scaleY()}` as `${number} ${number}`,
-          translate: `${press.translateX()}px ${press.translateY()}px` as `${number}px ${number}px`,
         },
         own.style,
       ]}
@@ -251,7 +257,7 @@ export function Select(props: SelectProps) {
           pressed={press.pressed()}
           pointerX={press.pointerX()}
           pointerY={press.pointerY()}
-          glow={press.glow()}
+          glowMotion={press.glow}
           blur={3}
           saturation={tokens().fieldSaturate}
           gain={tokens().fieldGain}
@@ -279,8 +285,8 @@ export function Select(props: SelectProps) {
             checkMarkIcon={(c) => <CheckIcon size={14} color={c} strokeWidth={2.2} />}
             width={Math.max(180, layoutSize().width)}
             onClose={hide}
-            scale={animScale()}
-            opacity={animOpacity()}
+            scaleMotion={animScale}
+            opacityMotion={animOpacity}
           />
         </Overlay>
       </If>

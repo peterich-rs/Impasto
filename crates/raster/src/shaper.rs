@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use engine::scene::{
-    DecorationLine, FontFaceId, FontSlant, PositionedGlyph, ShapedParagraph, ShapedRun, TextAlign,
-    TextOverflow, TextStyle,
+    DecorationLine, FontFaceId, FontSlant, PaintBounds, PositionedGlyph, ShapedParagraph,
+    ShapedRun, TextAlign, TextDecorationStyle, TextOverflow, TextStyle,
 };
 use engine::text::{
     Affinity, CanvasMetrics, CanvasTextLayout, Caret, InlineAlign, InlineBoxKey, InlinePlacement,
@@ -153,6 +153,9 @@ impl SkiaShaper {
         let max_width = f32::from_bits(key.max_width);
 
         let mut p_style = ParagraphStyle::new();
+        // Taffy feeds fractional advances back as constraints. Flooring them
+        // would truncate a label even at its own measured width.
+        p_style.set_apply_rounding_hack(false);
         p_style.set_text_align(map_align(key.style.align));
         p_style.set_text_direction(if key.style.direction_rtl {
             SkTextDirection::RTL
@@ -360,6 +363,9 @@ fn make_sk_text_style(
     if style.height.is_finite() && style.height > 0.0 {
         ts.set_height_override(true);
         ts.set_height(style.height);
+    }
+    if style.letter_spacing.is_finite() && style.letter_spacing != 0.0 {
+        ts.set_letter_spacing(style.letter_spacing);
     }
     ts
 }
@@ -575,6 +581,7 @@ fn freeze_paragraph(
     }
 
     let mut collected: Vec<CollectedRun> = Vec::new();
+    let mut ink_bounds = PaintBounds::Empty;
     let placeholder_starts: Vec<u32> = inline_boxes
         .iter()
         .filter_map(|item| u32::try_from(item.byte_index).ok())
@@ -626,6 +633,18 @@ fn freeze_paragraph(
         let glyphs = info.glyphs();
         let positions = info.positions();
         let utf8_starts = info.utf8_starts();
+        let mut glyph_boxes = vec![skia_safe::Rect::new_empty(); count];
+        font.get_bounds(glyphs, &mut glyph_boxes, None);
+        let bold_pad = if embolden {
+            (font_size * 0.08).max(1.0)
+        } else {
+            0.0
+        };
+        let oblique_pad = if skew_degrees.is_some() {
+            (ascent.max(descent) * 0.35).max(1.0)
+        } else {
+            0.0
+        };
 
         let last_visible_span = span_ranges.len().checked_sub(1);
         let mut active_span: Option<Option<u32>> = None;
@@ -685,11 +704,32 @@ fn freeze_paragraph(
                 active_span = Some(span_index);
             }
             let pos = positions[idx];
+            let gx = origin.x + pos.x;
+            let gy = origin.y + pos.y + dy_adjust;
+            let gb = glyph_boxes[idx];
+            if gb.width() > 0.0 && gb.height() > 0.0 {
+                ink_bounds = ink_bounds.union(PaintBounds::from_minmax(
+                    gx + gb.left - bold_pad - oblique_pad,
+                    gy + gb.top - bold_pad,
+                    gx + gb.right + bold_pad + oblique_pad,
+                    gy + gb.bottom + bold_pad,
+                ));
+            }
             active_glyphs.push(PositionedGlyph {
                 id: glyphs[idx],
-                x: origin.x + pos.x,
-                y: origin.y + pos.y + dy_adjust,
+                x: gx,
+                y: gy,
             });
+        }
+        // Conservative run box fallback covers spaces, color emoji, and fallback faces
+        // whose `font.get_bounds` can under-report or return empty bounds.
+        if !collected.is_empty() || !active_glyphs.is_empty() {
+            ink_bounds = ink_bounds.union(PaintBounds::from_minmax(
+                run_min_x - bold_pad - oblique_pad,
+                baseline - ascent - bold_pad,
+                run_max_x + bold_pad + oblique_pad,
+                baseline + descent + bold_pad,
+            ));
         }
         if let Some(prev_span) = active_span {
             flush_group(&mut collected, prev_span, &mut active_glyphs);
@@ -740,28 +780,45 @@ fn freeze_paragraph(
             None => (style.underline, style.line_through),
         };
         let width = (item.max_x - item.min_x).max(0.0);
+        let thickness = style
+            .decoration_thickness
+            .filter(|t| t.is_finite() && *t > 0.0);
         if underline && width > 0.0 {
+            let h = thickness.unwrap_or(item.underline_thickness);
+            let offset = style
+                .underline_offset
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
             decorations.push(DecorationLine {
                 rect: [
                     item.min_x,
-                    item.baseline + item.underline_offset - item.underline_thickness * 0.5,
+                    item.baseline + item.underline_offset + offset - h * 0.5,
                     width,
-                    item.underline_thickness,
+                    h,
                 ],
                 span_index: item.span_index,
                 span_bounds,
+                style: style.decoration_style,
+                color: style.decoration_color,
             });
         }
         if line_through && width > 0.0 {
+            let h = thickness.unwrap_or(item.strike_thickness);
             decorations.push(DecorationLine {
                 rect: [
                     item.min_x,
-                    item.baseline + item.strike_offset - item.strike_thickness * 0.5,
+                    item.baseline + item.strike_offset - h * 0.5,
                     width,
-                    item.strike_thickness,
+                    h,
                 ],
                 span_index: item.span_index,
                 span_bounds,
+                style: if style.decoration_style == TextDecorationStyle::Wavy {
+                    TextDecorationStyle::Solid
+                } else {
+                    style.decoration_style
+                },
+                color: style.decoration_color,
             });
         }
 
@@ -777,8 +834,21 @@ fn freeze_paragraph(
         });
     }
 
+    for dec in &decorations {
+        let base = PaintBounds::from_rect(dec.rect);
+        let expanded = if dec.style == TextDecorationStyle::Wavy {
+            base.expand(dec.rect[3].max(2.0))
+        } else {
+            base.expand(0.5)
+        };
+        ink_bounds = ink_bounds.union(expanded);
+    }
+    // 1.5pt conservative margin covers AA edges and device glyph snapping.
+    let ink_bounds = ink_bounds.expand(1.5);
+
     Some(Arc::new(ShapedParagraph {
         size,
+        ink_bounds,
         runs: runs.into_boxed_slice(),
         decorations: decorations.into_boxed_slice(),
     }))
@@ -1245,6 +1315,26 @@ mod tests {
             assert!(canvas.metrics.width > 10.0);
             assert!(canvas.metrics.ascent > 0.0);
             assert!(canvas.shaped.is_some_and(|s| !s.is_empty()));
+        }
+    }
+
+    #[test]
+    fn single_line_labels_fit_their_measured_width() {
+        let mut shaper = test_shaper();
+        let style = Arc::new(TextStyle {
+            max_lines: Some(1),
+            overflow: TextOverflow::Ellipsis,
+            ..TextStyle::default()
+        });
+        for label in ["Impasto", "Overview", "Go to Frames", "⌘K", "30s"] {
+            let mut key = metrics_key(Arc::from(label), Arc::clone(&style), &[], 12.0, 800.0);
+            let width = shaper.metrics(&key).size.width;
+            key.max_width = width.to_bits();
+            let (paragraph, _, _) = shaper.build_paragraph(&key);
+            assert!(!paragraph.did_exceed_max_lines(), "{label} at {width}");
+            key.max_width = (width * 0.5).to_bits();
+            let (narrow, _, _) = shaper.build_paragraph(&key);
+            assert!(narrow.did_exceed_max_lines(), "{label} at half width");
         }
     }
 

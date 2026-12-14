@@ -1,4 +1,4 @@
-import { signal } from "impasto";
+import { signal, store } from "impasto";
 export type NavigationIntent =
   | { kind: "overview" }
   | { kind: "frame"; frameId?: string; range?: [string, string]; tab?: "breakdown" | "repaints" | "js" }
@@ -45,11 +45,12 @@ export function navLabel(intent: NavigationIntent): string {
 export function navigation(apply: (intent: NavigationIntent) => void, initial: NavigationIntent = { kind: "overview" }) {
   let entries: NavigationIntent[] = [initial];
   let index = 0;
-  const position = signal({ index, total: 1 });
+  const [positionState, setPositionState] = store({ index, total: 1 });
+  const position = () => positionState;
   const current = signal<NavigationIntent>(initial);
   const previous = signal<NavigationIntent | undefined>(undefined);
   function sync(next: NavigationIntent, prev: NavigationIntent | undefined) {
-    position.set({ index, total: entries.length });
+    setPositionState({ index, total: entries.length });
     current.set(next);
     previous.set(prev);
   }

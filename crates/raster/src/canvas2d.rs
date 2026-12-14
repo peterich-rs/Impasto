@@ -2,7 +2,7 @@
 
 use engine::scene::{
     CanvasBrush, CanvasComposite, CanvasImageOp, CanvasIsolation, CanvasOp, CanvasPaint,
-    CanvasPath, CanvasTextOp, ColorStop, LineCap, LineJoin, PathVerb,
+    CanvasPath, CanvasTextOp, ColorStop, LineCap, LineJoin, PathVerb, PatternRepeat,
 };
 use rustc_hash::FxHashMap;
 use skia_safe::canvas::SaveLayerRec;
@@ -60,6 +60,58 @@ pub(crate) fn build_canvas_path(path: &CanvasPath) -> Path {
     pb.detach()
 }
 
+const MAX_CACHED_PATHS: usize = 512;
+
+/// LRU cache mapping `CanvasPath::cache_key` to immutable Skia [`Path`] instances.
+#[derive(Default)]
+pub(crate) struct SkPathCache {
+    entries: FxHashMap<u64, (u64, Path)>,
+    tick: u64,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+}
+
+impl SkPathCache {
+    pub(crate) fn get_or_build(&mut self, path: &CanvasPath) -> Path {
+        if path.cache_key == 0 {
+            #[cfg(test)]
+            {
+                self.misses = self.misses.saturating_add(1);
+            }
+            return build_canvas_path(path);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let stamp = self.tick;
+        if let Some((used, cached)) = self.entries.get_mut(&path.cache_key) {
+            *used = stamp;
+            #[cfg(test)]
+            {
+                self.hits = self.hits.saturating_add(1);
+            }
+            return cached.clone();
+        }
+        #[cfg(test)]
+        {
+            self.misses = self.misses.saturating_add(1);
+        }
+        if self.entries.len() >= MAX_CACHED_PATHS
+            && let Some((&oldest_key, _)) = self.entries.iter().min_by_key(|(_, (u, _))| *u)
+        {
+            self.entries.remove(&oldest_key);
+        }
+        let built = build_canvas_path(path);
+        self.entries.insert(path.cache_key, (stamp, built.clone()));
+        built
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> (u64, u64) {
+        (self.hits, self.misses)
+    }
+}
+
 fn gradient_from_stops(
     stops: &[ColorStop],
     alpha: u8,
@@ -67,7 +119,11 @@ fn gradient_from_stops(
     build_gradient_stops(stops, alpha)
 }
 
-fn build_canvas_brush_shader(brush: &CanvasBrush, alpha: u8) -> Option<Shader> {
+fn build_canvas_brush_shader(
+    brush: &CanvasBrush,
+    alpha: u8,
+    textures: &FxHashMap<std::sync::Arc<str>, GpuImage>,
+) -> Option<Shader> {
     match brush {
         CanvasBrush::Color(_) => None,
         CanvasBrush::Linear { start, end, stops } => {
@@ -132,10 +188,29 @@ fn build_canvas_brush_shader(brush: &CanvasBrush, alpha: u8) -> Option<Shader> {
                 &local,
             )
         }
+        CanvasBrush::Pattern {
+            source,
+            repeat,
+            transform,
+        } => {
+            let img = textures.get(source.as_ref())?;
+            let (tx, ty) = match repeat {
+                PatternRepeat::Repeat => (TileMode::Repeat, TileMode::Repeat),
+                PatternRepeat::RepeatX => (TileMode::Repeat, TileMode::Decal),
+                PatternRepeat::RepeatY => (TileMode::Decal, TileMode::Repeat),
+                PatternRepeat::NoRepeat => (TileMode::Decal, TileMode::Decal),
+            };
+            let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
+            let local = matrix_from_affine(*transform);
+            img.image().to_shader((tx, ty), sampling, Some(&local))
+        }
     }
 }
 
-fn build_canvas_paint(paint_spec: &CanvasPaint) -> Option<Paint> {
+fn build_canvas_paint(
+    paint_spec: &CanvasPaint,
+    textures: &FxHashMap<std::sync::Arc<str>, GpuImage>,
+) -> Option<Paint> {
     if paint_spec.alpha == 0 && paint_spec.composite == CanvasComposite::SourceOver {
         return None;
     }
@@ -147,8 +222,11 @@ fn build_canvas_paint(paint_spec: &CanvasPaint) -> Option<Paint> {
             paint.set_color(srgb_u8_with_alpha(*rgba, paint_spec.alpha));
         }
         other => {
-            let shader = build_canvas_brush_shader(other, paint_spec.alpha)?;
+            let shader = build_canvas_brush_shader(other, paint_spec.alpha, textures)?;
             paint.set_shader(shader);
+            if matches!(other, CanvasBrush::Pattern { .. }) {
+                paint.set_alpha(paint_spec.alpha);
+            }
         }
     }
     Some(paint)
@@ -168,6 +246,7 @@ pub(crate) fn draw_canvas(
     isolation: CanvasIsolation,
     fonts: &FontLibrary,
     textures: &FxHashMap<std::sync::Arc<str>, GpuImage>,
+    path_cache: &mut SkPathCache,
     stats: &mut RenderStats,
     point_scale: f32,
 ) {
@@ -198,16 +277,16 @@ pub(crate) fn draw_canvas(
                 }
             }
             CanvasOp::Clip { path } => {
-                let sk_path = build_canvas_path(path);
+                let sk_path = path_cache.get_or_build(path);
                 canvas.clip_path(&sk_path, ClipOp::Intersect, true);
             }
             CanvasOp::Fill { path, paint } => {
                 if path.verbs.is_empty() {
                     continue;
                 }
-                if let Some(mut sk_paint) = build_canvas_paint(paint) {
+                if let Some(mut sk_paint) = build_canvas_paint(paint, textures) {
                     sk_paint.set_style(PaintStyle::Fill);
-                    let sk_path = build_canvas_path(path);
+                    let sk_path = path_cache.get_or_build(path);
                     canvas.draw_path(&sk_path, &sk_paint);
                     stats.draws = stats.draws.saturating_add(1);
                 }
@@ -218,18 +297,18 @@ pub(crate) fn draw_canvas(
                 transform,
                 paint,
             } => {
-                let Some(mut sk_paint) = build_canvas_paint(paint) else {
+                let Some(mut sk_paint) = build_canvas_paint(paint, textures) else {
                     continue;
                 };
                 sk_paint.set_style(PaintStyle::Fill);
                 if !path.verbs.is_empty() {
-                    let sk_path = build_canvas_path(path);
+                    let sk_path = path_cache.get_or_build(path);
                     canvas.draw_path(&sk_path, &sk_paint);
                     stats.draws = stats.draws.saturating_add(1);
                 } else if !asset.verbs.is_empty() {
                     canvas.save();
                     canvas.concat(&matrix_from_affine(*transform));
-                    let sk_path = build_canvas_path(asset);
+                    let sk_path = path_cache.get_or_build(asset);
                     canvas.draw_path(&sk_path, &sk_paint);
                     canvas.restore();
                     stats.draws = stats.draws.saturating_add(1);
@@ -294,7 +373,7 @@ pub(crate) fn draw_canvas(
                 if points.len() < 2 || !stroke_width.is_finite() || *stroke_width <= 0.0 {
                     continue;
                 }
-                let Some(mut sk_paint) = build_canvas_paint(paint) else {
+                let Some(mut sk_paint) = build_canvas_paint(paint, textures) else {
                     continue;
                 };
                 sk_paint.set_style(PaintStyle::Stroke);
@@ -348,7 +427,7 @@ pub(crate) fn draw_canvas(
                 stats.draws = stats.draws.saturating_add(1);
             }
             CanvasOp::Text(text) => {
-                draw_canvas_text(canvas, text, fonts, stats, point_scale);
+                draw_canvas_text(canvas, text, fonts, textures, stats, point_scale);
             }
             CanvasOp::Image(img) => {
                 draw_canvas_image(canvas, img, textures, stats);
@@ -381,15 +460,34 @@ fn draw_canvas_text(
     canvas: &Canvas,
     text: &CanvasTextOp,
     fonts: &FontLibrary,
+    textures: &FxHashMap<std::sync::Arc<str>, GpuImage>,
     stats: &mut RenderStats,
     point_scale: f32,
 ) {
     let Some(shaped) = text.shaped.as_deref() else {
         return;
     };
-    let Some(paint) = build_canvas_paint(&text.paint) else {
+    let Some(mut paint) = build_canvas_paint(&text.paint, textures) else {
         return;
     };
+    if let Some(stroke) = text.stroke {
+        if !stroke.width.is_finite() || stroke.width <= 0.0 {
+            return;
+        }
+        paint.set_style(PaintStyle::Stroke);
+        paint.set_stroke_width(stroke.width);
+        paint.set_stroke_cap(match stroke.cap {
+            LineCap::Butt => PaintCap::Butt,
+            LineCap::Round => PaintCap::Round,
+            LineCap::Square => PaintCap::Square,
+        });
+        paint.set_stroke_join(match stroke.join {
+            LineJoin::Miter => PaintJoin::Miter,
+            LineJoin::Round => PaintJoin::Round,
+            LineJoin::Bevel => PaintJoin::Bevel,
+        });
+        paint.set_stroke_miter(stroke.miter_limit.max(1.0));
+    }
     let compress = if text.compress.is_finite() && text.compress > 0.0 {
         text.compress
     } else {

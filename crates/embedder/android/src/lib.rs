@@ -26,6 +26,8 @@ mod motion;
 )]
 mod textinput;
 
+#[cfg(any(target_os = "android", test))]
+mod adpf;
 #[cfg(target_os = "android")]
 mod app;
 #[cfg(target_os = "android")]

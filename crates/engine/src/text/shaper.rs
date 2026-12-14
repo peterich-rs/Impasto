@@ -622,6 +622,12 @@ impl Shaper for MonoShaper {
                 .collect();
             Arc::new(crate::scene::ShapedParagraph {
                 size: [laid.size.width, laid.size.height],
+                ink_bounds: crate::scene::PaintBounds::from_rect([
+                    0.0,
+                    0.0,
+                    laid.size.width,
+                    laid.size.height,
+                ]),
                 runs: Box::new([crate::scene::ShapedRun {
                     face: Arc::new(crate::scene::FontFaceId(0)),
                     font_size: f32::from_bits(key.font_size),

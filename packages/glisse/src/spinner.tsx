@@ -1,4 +1,18 @@
-import { Canvas, cleanup, signal, split, type ViewProps } from "impasto";
+import {
+  Canvas,
+  bindMotion,
+  cleanup,
+  effect,
+  loop,
+  motionValue,
+  play,
+  split,
+  timing,
+  type AnimationHandle,
+  type Dispose,
+  type Node,
+  type ViewProps,
+} from "impasto";
 import { parseColorToLinearRgba, useGlisseTheme } from "./internal/tokens";
 
 export interface SpinnerProps extends ViewProps {
@@ -17,29 +31,55 @@ const SPINNER_SIZES = {
 const SPOKE_COUNT = 8;
 
 /**
- * Spokes that light in turn while something of unknown length goes on,
- * honoring `reduceMotion` from `useGlisseTheme()`.
+ * Spokes that rotate smoothly while something of unknown length goes on,
+ * driven natively via `MotionTimeline` (`loop` + `timing` + `bindMotion`) with
+ * zero per-frame JS callbacks and full `reduceMotion` support.
  */
 export function Spinner(props: SpinnerProps) {
   const [own, rest] = split(props, ["size", "color", "style", "accessibilityLabel"]);
   const { tokens, reduceMotion } = useGlisseTheme();
-  const phase = signal(0);
+  const rotation = motionValue(0);
+  let unbind: Dispose | null = null;
+  let handle: AnimationHandle | null = null;
+  let canvasNode: Node | null = null;
 
-  let raf = 0;
-  let last = performance.now();
-  const step = () => {
-    raf = 0;
-    if (reduceMotion()) return;
-    const now = performance.now();
-    const dt = Math.min(100, Math.max(1, now - last));
-    last = now;
-    phase.update((p) => (p + (dt / 800) * SPOKE_COUNT) % SPOKE_COUNT);
-    raf = requestAnimationFrame(step);
+  const stopRotation = () => {
+    if (handle) {
+      handle.stop();
+      handle = null;
+    }
   };
 
-  raf = requestAnimationFrame(step);
+  const syncRotation = () => {
+    if (reduceMotion()) {
+      stopRotation();
+      return;
+    }
+    if (!handle && canvasNode) {
+      handle = play(
+        loop(
+          timing(rotation, [0, Math.PI * 2], {
+            duration: 800,
+            easing: "linear",
+            frameRate: 30,
+          }),
+        ),
+      );
+    }
+  };
+
+  effect(() => {
+    const _reduced = reduceMotion();
+    syncRotation();
+  });
+
   cleanup(() => {
-    if (raf) cancelAnimationFrame(raf);
+    stopRotation();
+    if (unbind) {
+      unbind();
+      unbind = null;
+    }
+    rotation.dispose();
   });
 
   const px = () => SPINNER_SIZES[own.size ?? "md"];
@@ -49,6 +89,12 @@ export function Spinner(props: SpinnerProps) {
       role="progressbar"
       accessibilityLabel={own.accessibilityLabel ?? "Loading"}
       {...rest}
+      ref={(node: Node) => {
+        canvasNode = node;
+        if (unbind) unbind();
+        unbind = bindMotion(node, { rotate: rotation });
+        syncRotation();
+      }}
       style={[{ width: px(), height: px() }, own.style]}
       draw={(ctx, bounds) => {
         const w = bounds.width;
@@ -60,7 +106,6 @@ export function Spinner(props: SpinnerProps) {
         const inner = r * 0.44;
         const outer = r * 0.92;
         const spokeW = Math.max(1.5, r * 0.22);
-        const head = phase();
 
         const [lr, lg, lb] = parseColorToLinearRgba(own.color ?? tokens().foreground);
         const toByte = (lin: number) => {
@@ -75,7 +120,7 @@ export function Spinner(props: SpinnerProps) {
         ctx.lineWidth = spokeW;
         for (let i = 0; i < SPOKE_COUNT; i++) {
           const angle = (i / SPOKE_COUNT) * Math.PI * 2 - Math.PI * 0.5;
-          const dist = ((Math.floor(head) - i + SPOKE_COUNT) % SPOKE_COUNT) / SPOKE_COUNT;
+          const dist = ((SPOKE_COUNT - i) % SPOKE_COUNT) / SPOKE_COUNT;
           const alpha = 0.22 + 0.68 * (1 - dist);
           ctx.strokeStyle = `rgba(${rB}, ${gB}, ${bB}, ${alpha.toFixed(3)})`;
           ctx.beginPath();

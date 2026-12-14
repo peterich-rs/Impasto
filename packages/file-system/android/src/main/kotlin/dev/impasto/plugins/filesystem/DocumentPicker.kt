@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
@@ -189,7 +190,12 @@ internal class DocumentPicker(
 
     companion object {
         private val handler = Handler(Looper.getMainLooper())
-        private val worker = Executors.newFixedThreadPool(2)
+        private val worker = Executors.newFixedThreadPool(2) { task ->
+            Thread({
+                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                task.run()
+            }, "impasto-fs-picker").apply { isDaemon = true }
+        }
         private fun discard(imports: List<File>) {
             if (imports.isNotEmpty()) worker.execute { imports.forEach { it.deleteRecursively() } }
         }

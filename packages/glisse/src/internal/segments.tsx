@@ -1,12 +1,17 @@
 import {
+  add,
+  bindMotion,
   cleanup,
   effect,
+  multiply,
   signal,
   split,
+  subtract,
   Text,
   View,
   type Child,
   type GestureEvent,
+  type Node,
   type Ref,
   type StyleProp,
   type ViewProps,
@@ -14,7 +19,7 @@ import {
 } from "impasto";
 import { forwardNodeRef, Glass } from "../glass";
 import { useControllable } from "./controllable";
-import { createSpring } from "./spring";
+import { createMotionSpring } from "./motion";
 import {
   ACCENT_TOKENS,
   CONTROL_SIZES,
@@ -107,12 +112,15 @@ export function Segments(props: SegmentsProps) {
 
   const activeIndex = () => items().findIndex((item) => item.value === selectedValue());
 
-  const xPos = signal(0);
-  const liftVal = signal(0);
+  const restThumbNode = signal<Node | null>(null);
+  const lensThumbNode = signal<Node | null>(null);
+  const lensMounted = signal(false);
   const initialized = signal(false);
 
-  const xSpring = createSpring(0, ...REST_X, (v) => xPos.set(v), reduceMotion);
-  const liftSpring = createSpring(0, ...REST_LIFT, (v) => liftVal.set(v), reduceMotion);
+  const xSpring = createMotionSpring(0, ...REST_X, reduceMotion);
+  const liftSpring = createMotionSpring(0, ...REST_LIFT, reduceMotion);
+  const restOpacity = subtract(1, multiply(liftSpring.value, 0.85)).clamp(0, 1);
+  const lensOpacity = multiply(liftSpring.value, 1.15).clamp(0, 1);
 
   let dragging = false;
   let pointerMoved = false;
@@ -124,7 +132,7 @@ export function Segments(props: SegmentsProps) {
     const idx = activeIndex();
     const target = targetXForIndex(idx);
     if (!initialized() && barWidth() > 0) {
-      xSpring.set(target, true);
+      xSpring.set(target, { instant: true });
       initialized.set(true);
     } else if (!dragging && Math.abs(xSpring.target() - target) > 0.25) {
       xSpring.tune(...REST_X);
@@ -133,9 +141,25 @@ export function Segments(props: SegmentsProps) {
   });
 
   cleanup(() => {
-    xSpring.stop();
-    liftSpring.stop();
+    restOpacity.dispose();
+    lensOpacity.dispose();
   });
+
+  const liftUp = (tune: readonly [number, number]) => {
+    if (reduceMotion()) return;
+    lensMounted.set(true);
+    liftSpring.tune(tune[0], tune[1]);
+    liftSpring.set(1);
+  };
+
+  const liftDown = () => {
+    liftSpring.tune(...REST_LIFT);
+    liftSpring.set(0, {
+      onComplete: (finished) => {
+        if (finished && liftSpring.target() === 0) lensMounted.set(false);
+      },
+    });
+  };
 
   const commitIndex = (idx: number) => {
     const item = items()[idx];
@@ -158,11 +182,43 @@ export function Segments(props: SegmentsProps) {
 
   const growX = () => (isSegmented() ? 8 : 14);
   const growY = () => (isSegmented() ? 5 : 10);
-  const currentLift = () => (reduceMotion() ? 0 : liftVal());
-  const lensScaleX = () => 1 + (growX() / Math.max(20, thumbWidth())) * currentLift();
-  const lensScaleY = () => 1 + (growY() / Math.max(16, rowHeight())) * currentLift();
-  const isLifted = () => currentLift() > 0.02;
   const isSquircle = () => isSegmented() && cornerShape() === "squircle";
+
+  effect(() => {
+    const restNode = restThumbNode();
+    const lensNode = lensThumbNode();
+    if (!restNode && !lensNode) return;
+    const gx = growX() / Math.max(20, thumbWidth());
+    const gy = growY() / Math.max(16, rowHeight());
+    const sx = add(1, multiply(liftSpring.value, gx));
+    const sy = add(1, multiply(liftSpring.value, gy));
+    const unbinds: (() => void)[] = [];
+    if (restNode) {
+      unbinds.push(
+        bindMotion(
+          restNode,
+          reduceMotion()
+            ? { translateX: xSpring.value }
+            : { translateX: xSpring.value, scaleX: sx, scaleY: sy, opacity: restOpacity },
+        ),
+      );
+    }
+    if (lensNode && !reduceMotion()) {
+      unbinds.push(
+        bindMotion(lensNode, {
+          translateX: xSpring.value,
+          scaleX: sx,
+          scaleY: sy,
+          opacity: lensOpacity,
+        }),
+      );
+    }
+    cleanup(() => {
+      for (const off of unbinds) off();
+      sx.dispose();
+      sy.dispose();
+    });
+  });
 
   const segmentTrackBg = () => {
     if (scheme() === "dark") {
@@ -231,6 +287,7 @@ export function Segments(props: SegmentsProps) {
         {/* Resting Liquid Glass thumb */}
         <If when={activeIndex() >= 0 || dragging}>
           <View
+            ref={restThumbNode}
             pointerEvents="none"
             style={{
               position: "absolute",
@@ -238,9 +295,6 @@ export function Segments(props: SegmentsProps) {
               top: 0,
               width: thumbWidth(),
               height: rowHeight(),
-              opacity: Math.max(0, 1 - currentLift() * 0.85),
-              translate: `${xPos()}px 0px` as `${number}px ${number}px`,
-              scale: `${lensScaleX()} ${lensScaleY()}` as `${number} ${number}`,
             }}
           >
             <Glass
@@ -365,8 +419,9 @@ export function Segments(props: SegmentsProps) {
         </Each>
 
         {/* Lifted Liquid Glass magnifying lens while pressed or dragged */}
-        <If when={isLifted() && (activeIndex() >= 0 || dragging)}>
+        <If when={lensMounted() && !reduceMotion() && (activeIndex() >= 0 || dragging)}>
           <View
+            ref={lensThumbNode}
             pointerEvents="none"
             style={{
               position: "absolute",
@@ -374,9 +429,6 @@ export function Segments(props: SegmentsProps) {
               top: 0,
               width: thumbWidth(),
               height: rowHeight(),
-              translate: `${xPos()}px 0px` as `${number}px ${number}px`,
-              scale: `${lensScaleX()} ${lensScaleY()}` as `${number} ${number}`,
-              opacity: Math.min(1, currentLift() * 1.15),
             }}
           >
             <Glass
@@ -422,26 +474,17 @@ export function Segments(props: SegmentsProps) {
       }}
       onPress={() => {
         pointerMoved = false;
-        if (!reduceMotion()) {
-          liftSpring.tune(...REST_LIFT);
-          liftSpring.set(1);
-        }
+        liftUp(REST_LIFT);
       }}
       onRelease={() => {
-        if (!dragging) {
-          liftSpring.tune(...REST_LIFT);
-          liftSpring.set(0);
-        }
+        if (!dragging) liftDown();
       }}
       onDragBegin={() => {
         dragging = true;
         pointerMoved = true;
         dragStartX = xSpring.get();
         xSpring.tune(...DRAG_X);
-        if (!reduceMotion()) {
-          liftSpring.tune(...DRAG_LIFT);
-          liftSpring.set(1);
-        }
+        liftUp(DRAG_LIFT);
       }}
       onDragBy={(dx) => {
         if (!dragging) return;
@@ -454,9 +497,8 @@ export function Segments(props: SegmentsProps) {
         const projected = clampSlotX(dragStartX + vx * 0.045);
         const nextIdx = indexFromX(projected);
         xSpring.tune(...REST_X);
-        liftSpring.tune(...REST_LIFT);
-        liftSpring.set(0);
-        xSpring.set(targetXForIndex(nextIdx));
+        liftDown();
+        xSpring.set(targetXForIndex(nextIdx), { velocity: vx });
         commitIndex(nextIdx);
         setTimeout(() => {
           pointerMoved = false;

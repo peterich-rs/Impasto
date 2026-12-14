@@ -13,6 +13,7 @@ mod gpu_view;
 mod inline_image;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 mod metal;
+mod picture_cache;
 mod playback;
 mod profiler;
 mod runtime_effect;
@@ -37,10 +38,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use engine::scene::{
-    Command, CompositorSnapshot, Layer, LayerId, LayerTree, SceneChanges, SceneDelta,
-    compositor_layer_samples,
-    image::{GPU_VIEW_TEXTURE_PREFIX, is_inline_source},
+    Command, CompositorSnapshot, Layer, LayerId, LayerTree, PictureId, SceneChanges, SceneDelta,
+    apply_compositor_programs, compositor_layer_samples,
+    image::{GPU_VIEW_TEXTURE_PREFIX, OFFSCREEN_TEXTURE_PREFIX, is_inline_source},
 };
+use rustc_hash::FxHashMap;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 use rustc_hash::FxHashSet;
 
@@ -106,6 +108,41 @@ pub struct AtlasStats {
     pub bytes: usize,
 }
 
+/// Why a frame fell back to full-surface rasterization instead of partial redraw.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FullRedrawReason {
+    #[default]
+    None,
+    FirstFrame,
+    TopologyChange,
+    EpochMismatch,
+    RevisionMismatch,
+    ResizeOrDeviceChange,
+    AreaAboveThreshold,
+    DynamicContent,
+    PlatformViewSlices,
+    UnboundedDamage,
+    ShadowMode,
+}
+
+impl FullRedrawReason {
+    pub fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::FirstFrame => Some("first_frame"),
+            Self::TopologyChange => Some("topology_change"),
+            Self::EpochMismatch => Some("epoch_mismatch"),
+            Self::RevisionMismatch => Some("revision_mismatch"),
+            Self::ResizeOrDeviceChange => Some("resize_or_device_change"),
+            Self::AreaAboveThreshold => Some("area_above_threshold"),
+            Self::DynamicContent => Some("dynamic_content"),
+            Self::PlatformViewSlices => Some("platform_view_slices"),
+            Self::UnboundedDamage => Some("unbounded_damage"),
+            Self::ShadowMode => Some("shadow_mode"),
+        }
+    }
+}
+
 /// CPU-side encoding counters from the last rendered frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RenderStats {
@@ -119,6 +156,19 @@ pub struct RenderStats {
     pub shader_effect_passes: u32,
     pub resident_draws: u32,
     pub streamed_draws: u32,
+    pub picture_cache_hits: u32,
+    pub picture_cache_misses: u32,
+    pub picture_cache_promotions: u32,
+    pub picture_cache_evictions: u32,
+    pub picture_cache_bytes: u64,
+    pub picture_cache_peak_bytes: u64,
+    pub promotion_alloc_bytes: u64,
+    pub shadow_cache_bytes: u64,
+    pub backing_texture_bytes: u64,
+    pub pictures_replayed: u32,
+    pub commands_replayed: u32,
+    pub layers_culled: u32,
+    pub full_redraw_reason: FullRedrawReason,
     pub pooled_texture_bytes: u64,
     pub buffers_created: u32,
     pub bind_groups_created: u32,
@@ -192,6 +242,19 @@ pub(crate) enum GpuBackend {
 }
 
 impl GpuBackend {
+    fn direct_context(&mut self) -> Option<&mut skia_safe::gpu::DirectContext> {
+        match self {
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            Self::Metal(metal) => Some(&mut metal.direct_context),
+            #[cfg(target_os = "android")]
+            Self::Vulkan(vk) => Some(&mut vk.direct_context),
+            #[cfg(target_os = "android")]
+            Self::Gles(egl) => Some(&mut egl.direct_context),
+            #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+            Self::Unsupported => None,
+        }
+    }
+
     fn sync_idle(&mut self) {
         match self {
             #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -209,6 +272,9 @@ impl GpuBackend {
 struct DeviceState {
     generation: u64,
     textures: textures::TextureCache,
+    shadow_cache: RefCell<playback::ShadowCache>,
+    picture_cache: RefCell<picture_cache::PictureCache>,
+    offscreen_generations: HashMap<Arc<str>, (u64, u32, u32)>,
     /// GPU resource leases kept alive across the frames still in flight.
     /// Headless CPU targets drop textures immediately and do not retire frames.
     #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
@@ -233,6 +299,9 @@ impl Drop for DeviceState {
             gpu.sync_idle();
         }
         self.textures.clear();
+        self.picture_cache.get_mut().clear();
+        self.shadow_cache.get_mut().clear();
+        self.offscreen_generations.clear();
         let _ = self.textures.take_retired_leases();
         #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
         self.retired_frames.clear();
@@ -240,8 +309,18 @@ impl Drop for DeviceState {
     }
 }
 
+fn build_picture_index(tree: &LayerTree) -> FxHashMap<PictureId, usize> {
+    let mut index = FxHashMap::with_capacity_and_hasher(tree.pictures.len(), Default::default());
+    for (idx, picture) in tree.pictures.iter().enumerate() {
+        index.insert(picture.id, idx);
+    }
+    index
+}
+
 struct Frame {
     tree: Arc<LayerTree>,
+    picture_index: FxHashMap<PictureId, usize>,
+    bounds: damage::LayerBoundsCache,
     scale: f32,
     views: Arc<[u64]>,
     #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -249,7 +328,10 @@ struct Frame {
     previous_revision: u64,
     revision: u64,
     has_gpu_views: bool,
+    has_animated_shaders: bool,
+    logical_damage: damage::LogicalDamage,
     damage: DamageRect,
+    full_redraw_reason: FullRedrawReason,
     compositor_overrides: HashMap<LayerId, Layer>,
     shader_uniform_overrides: HashMap<LayerId, Vec<(u8, f32)>>,
 }
@@ -259,11 +341,13 @@ pub struct Rasterizer {
     fonts: FontLibrary,
     gpu_views: gpu_view::GpuViews,
     effects: runtime_effect::RuntimeEffectCache,
+    path_cache: canvas2d::SkPathCache,
     device: Option<DeviceState>,
     frame: Option<Frame>,
     stats: SubmitStats,
     effect_failures: Vec<EffectFailure>,
     revision_counter: u64,
+    texture_mutation_epoch: u64,
     gpu_frame: Option<u64>,
     gpu_sample: GpuSample,
     render_time_ms: f64,
@@ -288,11 +372,13 @@ impl Rasterizer {
             fonts,
             gpu_views: gpu_view::GpuViews::default(),
             effects: runtime_effect::RuntimeEffectCache::default(),
+            path_cache: canvas2d::SkPathCache::default(),
             device: None,
             frame: None,
             stats: SubmitStats::default(),
             effect_failures: Vec::new(),
             revision_counter: 0,
+            texture_mutation_epoch: 1,
             gpu_frame: None,
             gpu_sample: GpuSample::default(),
             render_time_ms: 0.0,
@@ -318,6 +404,9 @@ impl Rasterizer {
         self.device = Some(DeviceState {
             generation,
             textures: textures::TextureCache::default(),
+            shadow_cache: RefCell::new(playback::ShadowCache::default()),
+            picture_cache: RefCell::new(picture_cache::PictureCache::default()),
+            offscreen_generations: HashMap::new(),
             #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
             retired_frames: VecDeque::new(),
             gpu: RefCell::new(None),
@@ -419,14 +508,26 @@ impl Rasterizer {
             .map(|device| TextureFactory::new(device.generation))
     }
 
+    fn bump_texture_epoch(&mut self) {
+        self.texture_mutation_epoch = self.texture_mutation_epoch.wrapping_add(1);
+        if self.texture_mutation_epoch == 0 {
+            self.texture_mutation_epoch = 1;
+        }
+    }
+
     pub fn update_texture_geometry(
         &mut self,
         source: &str,
         geometry: impasto::FrameGeometry,
     ) -> bool {
-        self.device
+        let updated = self
+            .device
             .as_mut()
-            .is_some_and(|device| device.textures.update_geometry(source, geometry))
+            .is_some_and(|device| device.textures.update_geometry(source, geometry));
+        if updated {
+            self.bump_texture_epoch();
+        }
+        updated
     }
 
     pub fn install_texture_alias(&mut self, source: &str, image: &GpuImage) {
@@ -434,6 +535,7 @@ impl Rasterizer {
             let mut shared = image.clone();
             shared.upload = ImageUploadStats::default();
             device.textures.install(source, shared);
+            self.bump_texture_epoch();
         }
     }
 
@@ -452,22 +554,29 @@ impl Rasterizer {
     pub fn install_uploaded(&mut self, source: &str, image: &GpuImage) {
         if let Some(device) = self.device.as_mut() {
             device.textures.install(source, image.clone());
+            self.bump_texture_epoch();
         }
     }
 
     pub fn forget_texture(&mut self, source: &str) {
         if let Some(device) = self.device.as_mut() {
             device.textures.forget(source);
+            self.bump_texture_epoch();
         }
     }
 
     pub fn invalidate_textures(&mut self) {
         if let Some(device) = self.device.as_mut() {
             device.textures.clear();
+            self.bump_texture_epoch();
         }
     }
 
-    pub fn invalidate_pictures(&mut self) {}
+    pub fn invalidate_pictures(&mut self) {
+        if let Some(device) = self.device.as_ref() {
+            device.picture_cache.borrow_mut().clear();
+        }
+    }
 
     pub fn set_resource_wake(&mut self, notify: impl Fn() + Send + Sync + 'static) {
         self.resources_ready = Some(Arc::new(notify));
@@ -485,6 +594,9 @@ impl Rasterizer {
 
     pub fn trim(&mut self) {
         self.fonts.sweep();
+        if let Some(device) = self.device.as_ref() {
+            device.picture_cache.borrow_mut().trim(120);
+        }
     }
 
     pub fn submit_stats(&self) -> SubmitStats {
@@ -513,11 +625,19 @@ impl Rasterizer {
         self.submit_scene(tree, point_scale, None, resolve)
     }
 
+    fn next_revision(&mut self) -> u64 {
+        self.revision_counter = self.revision_counter.wrapping_add(1);
+        if self.revision_counter == 0 {
+            self.revision_counter = 1;
+        }
+        self.revision_counter
+    }
+
     pub fn submit_scene<'pixels>(
         &mut self,
         tree: Arc<LayerTree>,
         point_scale: f32,
-        _delta: Option<&SceneDelta>,
+        delta: Option<&SceneDelta>,
         mut resolve: impl FnMut(&str) -> Option<ImagePixels<'pixels>>,
     ) -> Result<SubmitInfo, Status> {
         if !point_scale.is_finite() || point_scale <= 0.0 {
@@ -527,9 +647,13 @@ impl Rasterizer {
         let generation = self.ensure_device();
         let gpu_views = &self.gpu_views;
         let device = self.device.as_mut().ok_or(Status::NotReady)?;
+        let mut uploaded_any_texture = false;
 
         for picture in &tree.pictures {
             for (source, required) in picture.images() {
+                if source.starts_with(OFFSCREEN_TEXTURE_PREFIX) {
+                    continue;
+                }
                 if source.starts_with(GPU_VIEW_TEXTURE_PREFIX) {
                     if *required && !gpu_views.contains(source) {
                         return Err(Status::NotReady);
@@ -545,6 +669,7 @@ impl Rasterizer {
                         let mut cached = img;
                         cached.upload = ImageUploadStats::default();
                         device.textures.entries.insert(Arc::clone(source), cached);
+                        uploaded_any_texture = true;
                     } else if *required {
                         return Err(Status::NotReady);
                     }
@@ -554,6 +679,17 @@ impl Rasterizer {
                     device
                         .textures
                         .upload_from_pixels(generation, source, pixels)?;
+                    uploaded_any_texture = true;
+                } else if source.starts_with(inline_image::DATA_IMAGE_PREFIX) {
+                    if let Some(img) = inline_image::decode_data_uri(generation, source) {
+                        device.textures.pending_upload.accumulate(img.upload);
+                        let mut cached = img;
+                        cached.upload = ImageUploadStats::default();
+                        device.textures.entries.insert(Arc::clone(source), cached);
+                        uploaded_any_texture = true;
+                    } else if *required {
+                        return Err(Status::NotReady);
+                    }
                 } else if *required {
                     return Err(Status::NotReady);
                 }
@@ -562,8 +698,11 @@ impl Rasterizer {
 
         let image_upload = device.textures.take_upload_stats();
         let texture_count = u32::try_from(device.textures.entries.len()).unwrap_or(u32::MAX);
+        if uploaded_any_texture {
+            self.bump_texture_epoch();
+        }
 
-        self.revision_counter = self.revision_counter.wrapping_add(1);
+        let next_rev = self.next_revision();
         let views: Vec<u64> = tree
             .layers
             .iter()
@@ -578,9 +717,69 @@ impl Rasterizer {
                 .iter()
                 .any(|(source, _)| self.gpu_views.contains(source))
         });
+        let has_animated_shaders = tree
+            .shader_programs
+            .iter()
+            .any(|shader| shader.animated || shader.source.contains("iTime"));
         let views: Arc<[u64]> = Arc::from(views);
+        let picture_index = build_picture_index(&tree);
+        let empty_overrides = HashMap::new();
+        let new_bounds = damage::compute_layer_bounds(&tree, &picture_index, &empty_overrides);
+
+        // Evict stale or removed pictures from PictureCache across full/topology submissions.
+        if let (Some(prev), Some(device)) = (self.frame.as_ref(), self.device.as_ref()) {
+            let mut cache = device.picture_cache.borrow_mut();
+            for old_pic in &prev.tree.pictures {
+                let unchanged = picture_index
+                    .get(&old_pic.id)
+                    .and_then(|&slot| tree.pictures.get(slot))
+                    .is_some_and(|new_pic| new_pic.generation == old_pic.generation);
+                if !unchanged {
+                    cache.evict_picture(old_pic.id);
+                }
+            }
+        }
+
+        let (previous_revision, logical_damage, full_redraw_reason) =
+            if let Some(prev) = self.frame.as_ref() {
+                if has_animated_shaders || has_gpu_views || uploaded_any_texture {
+                    (
+                        prev.revision,
+                        damage::LogicalDamage::Full,
+                        FullRedrawReason::DynamicContent,
+                    )
+                } else if (prev.scale - point_scale).abs() > 1e-4 {
+                    (
+                        prev.revision,
+                        damage::LogicalDamage::Full,
+                        FullRedrawReason::ResizeOrDeviceChange,
+                    )
+                } else if let Some(delta) = delta {
+                    let (ld, reason) = damage::compute_scene_damage(
+                        &prev.tree,
+                        &prev.bounds,
+                        &prev.compositor_overrides,
+                        &prev.shader_uniform_overrides,
+                        &tree,
+                        &new_bounds,
+                        &empty_overrides,
+                        delta,
+                    );
+                    (prev.revision, ld, reason)
+                } else {
+                    (
+                        prev.revision,
+                        damage::LogicalDamage::Full,
+                        FullRedrawReason::TopologyChange,
+                    )
+                }
+            } else {
+                (0, damage::LogicalDamage::Full, FullRedrawReason::FirstFrame)
+            };
+
+        let damage_rect = logical_damage.to_unclamped_physical(point_scale);
         let stats = SubmitStats {
-            damage: DamageRect::Full,
+            damage: damage_rect,
             layer_count: u32::try_from(tree.layers.len()).unwrap_or(u32::MAX),
             pictures: u32::try_from(tree.pictures.len()).unwrap_or(u32::MAX),
             textures: texture_count,
@@ -588,20 +787,24 @@ impl Rasterizer {
             picture_prepare: started.elapsed(),
             ..Default::default()
         };
-        let previous_revision = self.frame.as_ref().map_or(0, |frame| frame.revision);
         #[cfg(any(target_os = "ios", target_os = "macos"))]
         let slices = playback::compute_platform_view_slices(&tree);
         self.frame = Some(Frame {
             tree,
+            picture_index,
+            bounds: new_bounds,
             scale: point_scale,
             views: Arc::clone(&views),
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             slices,
             previous_revision,
-            revision: self.revision_counter,
+            revision: next_rev,
             has_gpu_views,
-            damage: DamageRect::Full,
-            compositor_overrides: HashMap::new(),
+            has_animated_shaders,
+            logical_damage,
+            damage: damage_rect,
+            full_redraw_reason,
+            compositor_overrides: empty_overrides,
             shader_uniform_overrides: HashMap::default(),
         });
         self.stats = stats;
@@ -620,37 +823,81 @@ impl Rasterizer {
         if !scale.is_finite() || scale <= 0.0 {
             return Err(Status::BadScene);
         }
-        let Some(frame) = self.frame.as_mut() else {
+        let Some(frame) = self.frame.as_ref() else {
             return Ok(None);
         };
-        if matches!(delta.changes, SceneChanges::Topology) || (frame.scale - scale).abs() > 1e-4 {
+        if matches!(delta.changes, SceneChanges::Topology)
+            || delta.base_epoch != frame.tree.epoch
+            || (frame.scale - scale).abs() > 1e-4
+        {
             return Ok(None);
         }
         let started = Instant::now();
         let picture_rebuilt = match &delta.changes {
             SceneChanges::LayerValues => 0,
-            SceneChanges::Pictures(updates) => u32::try_from(updates.len()).unwrap_or(u32::MAX),
+            SceneChanges::Pictures(updates) => {
+                if let Some(device) = self.device.as_ref() {
+                    let mut cache = device.picture_cache.borrow_mut();
+                    for update in updates.iter() {
+                        cache.evict_picture(update.id);
+                    }
+                }
+                u32::try_from(updates.len()).unwrap_or(u32::MAX)
+            }
             SceneChanges::Topology => return Ok(None),
         };
         let picture_total = u32::try_from(tree.pictures.len()).unwrap_or(u32::MAX);
-        self.revision_counter = self.revision_counter.wrapping_add(1);
+        let next_rev = self.next_revision();
+        let picture_index = build_picture_index(tree);
+        let empty_overrides = HashMap::new();
+        let new_bounds = damage::compute_layer_bounds(tree, &picture_index, &empty_overrides);
+        let has_animated_shaders = tree
+            .shader_programs
+            .iter()
+            .any(|shader| shader.animated || shader.source.contains("iTime"));
+
+        let frame = self.frame.as_mut().ok_or(Status::NotReady)?;
+        let (logical_damage, full_redraw_reason) = if has_animated_shaders || frame.has_gpu_views {
+            (
+                damage::LogicalDamage::Full,
+                FullRedrawReason::DynamicContent,
+            )
+        } else {
+            damage::compute_scene_damage(
+                &frame.tree,
+                &frame.bounds,
+                &frame.compositor_overrides,
+                &frame.shader_uniform_overrides,
+                tree,
+                &new_bounds,
+                &empty_overrides,
+                delta,
+            )
+        };
+        let damage_rect = logical_damage.to_unclamped_physical(scale);
+
         frame.previous_revision = frame.revision;
-        frame.revision = self.revision_counter;
+        frame.revision = next_rev;
         #[cfg(any(target_os = "ios", target_os = "macos"))]
         {
             frame.slices = playback::compute_platform_view_slices(tree);
         }
         frame.tree = Arc::clone(tree);
+        frame.picture_index = picture_index;
+        frame.bounds = new_bounds;
         frame.scale = scale;
+        frame.has_animated_shaders = has_animated_shaders;
         frame.compositor_overrides.clear();
         frame.shader_uniform_overrides.clear();
-        frame.damage = DamageRect::Full;
+        frame.logical_damage = logical_damage;
+        frame.damage = damage_rect;
+        frame.full_redraw_reason = full_redraw_reason;
 
         let stats = SubmitStats {
             delta_applied: true,
             picture_rebuilt,
             picture_reused: picture_total.saturating_sub(picture_rebuilt),
-            damage: DamageRect::Full,
+            damage: damage_rect,
             layer_count: u32::try_from(tree.layers.len()).unwrap_or(u32::MAX),
             pictures: picture_total,
             textures: self.device.as_ref().map_or(0, |d| {
@@ -675,7 +922,9 @@ impl Rasterizer {
         let snapshot = self.sample_compositor_tracks(epoch, target_ms)?;
         if let Some(frame) = self.frame.as_mut() {
             frame.previous_revision = previous;
+            frame.logical_damage = damage::LogicalDamage::Full;
             frame.damage = DamageRect::Full;
+            frame.full_redraw_reason = FullRedrawReason::RevisionMismatch;
             self.stats.damage = frame.damage;
         }
         Some(snapshot)
@@ -694,28 +943,76 @@ impl Rasterizer {
         for track in frame.tree.tracks.iter() {
             samples.push(track.sample(target_ms)?);
         }
-        if !samples.is_empty() {
-            if let Some(overrides) =
+        let mut program_samples = Vec::with_capacity(frame.tree.programs.len());
+        for program in frame.tree.programs.iter() {
+            program_samples.push(program.sample(target_ms)?);
+        }
+        if !samples.is_empty() || !program_samples.is_empty() {
+            let next_rev = self.next_revision();
+            let frame = self
+                .frame
+                .as_mut()
+                .filter(|frame| frame.tree.epoch == epoch)?;
+            let mut new_overrides = if samples.is_empty() {
+                HashMap::default()
+            } else {
                 compositor_layer_samples(&frame.tree.layers, &frame.tree.tracks, &samples)
-            {
-                frame.compositor_overrides = overrides;
-            }
-            frame.shader_uniform_overrides.clear();
+                    .unwrap_or_else(|| frame.compositor_overrides.clone())
+            };
+            let mut new_uniforms: HashMap<LayerId, Vec<(u8, f32)>> = HashMap::default();
             for (track, sample) in frame.tree.tracks.iter().zip(&samples) {
                 if let engine::scene::CompositorProp::ShaderUniform(slot) = track.prop {
-                    frame
-                        .shader_uniform_overrides
+                    new_uniforms
                         .entry(track.layer)
                         .or_default()
                         .push((slot, sample.value));
                 }
             }
-            frame.damage = DamageRect::Full;
+            if !program_samples.is_empty()
+                && !apply_compositor_programs(
+                    &frame.tree.layers,
+                    &frame.tree.programs,
+                    &program_samples,
+                    &mut new_overrides,
+                    &mut new_uniforms,
+                )
+            {
+                return None;
+            }
+            let new_bounds =
+                damage::compute_layer_bounds(&frame.tree, &frame.picture_index, &new_overrides);
+            let (logical_damage, full_redraw_reason) =
+                if frame.has_animated_shaders || frame.has_gpu_views {
+                    (
+                        damage::LogicalDamage::Full,
+                        FullRedrawReason::DynamicContent,
+                    )
+                } else {
+                    damage::compute_compositor_override_damage(
+                        &frame.tree,
+                        &frame.bounds,
+                        &frame.compositor_overrides,
+                        &frame.shader_uniform_overrides,
+                        &new_bounds,
+                        &new_overrides,
+                        &new_uniforms,
+                    )
+                };
+            frame.bounds = new_bounds;
+            frame.compositor_overrides = new_overrides;
+            frame.shader_uniform_overrides = new_uniforms;
+            frame.logical_damage = logical_damage;
+            frame.damage = logical_damage.to_unclamped_physical(frame.scale);
+            frame.full_redraw_reason = full_redraw_reason;
             frame.previous_revision = frame.revision;
-            frame.revision = frame.revision.wrapping_add(1);
+            frame.revision = next_rev;
             self.stats.damage = frame.damage;
         }
-        Some(CompositorSnapshot { target_ms, samples })
+        Some(CompositorSnapshot {
+            target_ms,
+            samples,
+            program_samples,
+        })
     }
 
     fn render_gpu_views_for_frame(&mut self, viewport: PixelSize) {
@@ -755,8 +1052,111 @@ impl Rasterizer {
         let rendered =
             self.gpu_views
                 .render_requested(device.generation, self.render_time_ms, &requests);
+        let updated = !rendered.is_empty();
         for (source, img) in rendered {
             device.textures.install(&source, img);
+        }
+        if updated {
+            self.bump_texture_epoch();
+        }
+    }
+
+    pub(crate) fn prepare_offscreen_canvases(&mut self) {
+        let (Some(device), Some(frame)) = (self.device.as_mut(), self.frame.as_ref()) else {
+            return;
+        };
+        let mut mutated = false;
+        let specs = &frame.tree.offscreen_canvases;
+        let stale: Vec<Arc<str>> = device
+            .offscreen_generations
+            .keys()
+            .filter(|id| !specs.iter().any(|spec| spec.id == **id))
+            .cloned()
+            .collect();
+        for id in stale {
+            device.offscreen_generations.remove(&id);
+            device.textures.forget(&id);
+            mutated = true;
+        }
+        if specs.is_empty() {
+            if mutated {
+                self.bump_texture_epoch();
+            }
+            return;
+        }
+        let mut gpu_ref = device.gpu.borrow_mut();
+        let mut direct_ctx = gpu_ref.as_mut().and_then(GpuBackend::direct_context);
+        let mut stats = RenderStats::default();
+        for spec in specs.iter() {
+            if spec.width == 0 || spec.height == 0 {
+                continue;
+            }
+            if device.offscreen_generations.get(&spec.id).copied()
+                == Some((spec.generation, spec.width, spec.height))
+                && device.textures.entries.contains_key(&spec.id)
+            {
+                continue;
+            }
+            let (Ok(iw), Ok(ih)) = (i32::try_from(spec.width), i32::try_from(spec.height)) else {
+                continue;
+            };
+            let info = skia_safe::ImageInfo::new(
+                (iw, ih),
+                skia_safe::ColorType::RGBA8888,
+                skia_safe::AlphaType::Premul,
+                Some(skia_safe::ColorSpace::new_srgb()),
+            );
+            let mut surface = direct_ctx
+                .as_deref_mut()
+                .and_then(|ctx| {
+                    skia_safe::gpu::surfaces::render_target(
+                        ctx,
+                        skia_safe::gpu::Budgeted::Yes,
+                        &info,
+                        None,
+                        skia_safe::gpu::SurfaceOrigin::TopLeft,
+                        None,
+                        false,
+                        false,
+                    )
+                })
+                .or_else(|| skia_safe::surfaces::raster(&info, None, None));
+            let Some(surface) = surface.as_mut() else {
+                continue;
+            };
+            surface.canvas().clear(skia_safe::Color::TRANSPARENT);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "offscreen canvas dimensions are bounded pixel dimensions"
+            )]
+            let (fw, fh) = (spec.width as f32, spec.height as f32);
+            canvas2d::draw_canvas(
+                surface.canvas(),
+                0.0,
+                0.0,
+                fw,
+                fh,
+                &spec.body.ops,
+                spec.body.isolation,
+                &self.fonts,
+                &device.textures.entries,
+                &mut self.path_cache,
+                &mut stats,
+                1.0,
+            );
+            let snapshot = surface.image_snapshot();
+            let bytes = u64::from(spec.width) * u64::from(spec.height) * 4;
+            let gpu_img = GpuImage::from_skia_image(device.generation, snapshot, bytes);
+            device.textures.install(&spec.id, gpu_img);
+            device.offscreen_generations.insert(
+                Arc::clone(&spec.id),
+                (spec.generation, spec.width, spec.height),
+            );
+            mutated = true;
+        }
+        drop(gpu_ref);
+        if mutated {
+            self.bump_texture_epoch();
         }
     }
 

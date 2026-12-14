@@ -3,13 +3,13 @@ use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use embedder::{
-    Boot, BootError, Command, FrameRateHint, FrameToken, Lifecycle, Link, Restoration, Services,
-    SurfaceId, SurfaceTarget, Vsync, WindowSession,
+    Boot, BootError, Command, FrameRateHint, FrameToken, Lifecycle, Link, PowerSource, Restoration,
+    Services, SurfaceId, SurfaceTarget, Vsync, WindowSession, sanitize_vsync_frame_time,
 };
 use engine::input::{
     Button, Buttons, Modifiers, Phase, PointerEvent, PointerId, PointerKind, ScrollPhase,
@@ -96,24 +96,26 @@ type FrameSink = Arc<dyn Fn(FrameToken, FrameTime) + Send + Sync>;
 struct DisplayLink {
     events: Arc<Events>,
     sink: OnceLock<FrameSink>,
+    maximum_rate: AtomicU32,
 }
 
 impl DisplayLink {
+    fn set_maximum_rate(&self, hz: f32) {
+        if hz.is_finite() && hz >= 1.0 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "clamped positive display rate in 1..=1000 fits in u32"
+            )]
+            let rate = hz.round().clamp(1.0, 1_000.0) as u32;
+            self.maximum_rate.store(rate, Ordering::Relaxed);
+        }
+    }
+
     fn frame(&self, token: FrameToken, seconds: f64, target_seconds: f64) {
-        if let Some(sink) = self.sink.get()
-            && seconds.is_finite()
-            && target_seconds.is_finite()
-            && target_seconds > seconds
-        {
-            sink(
-                token,
-                FrameTime {
-                    vsync_ms: seconds * 1_000.0,
-                    target_ms: target_seconds * 1_000.0,
-                    interval_ms: (target_seconds - seconds) * 1_000.0,
-                    mono_ms: 0.0,
-                },
-            );
+        if let Some(sink) = self.sink.get() {
+            let fallback_hz = f64::from(self.maximum_rate.load(Ordering::Relaxed));
+            let time = sanitize_vsync_frame_time(seconds, target_seconds, 0.0, fallback_hz);
+            sink(token, time);
         }
     }
 }
@@ -128,14 +130,11 @@ impl Vsync for DisplayLink {
     }
 
     fn request_frame_with_rate(&self, token: FrameToken, hint: FrameRateHint) {
-        let message = match hint {
-            FrameRateHint::Display => None,
-            FrameRateHint::Interactive => Some("interactive"),
-            FrameRateHint::Hz60 => Some("60"),
-            FrameRateHint::Hz30 => Some("30"),
-            FrameRateHint::Low => Some("24"),
-        };
-        self.events.send(Event::FrameRequested, token.0, message);
+        let max_hz = self.maximum_rate.load(Ordering::Relaxed) as f32;
+        let [minimum, maximum, preferred] = hint.range(max_hz);
+        let message = format!("{minimum:.1},{maximum:.1},{preferred:.1}");
+        self.events
+            .send(Event::FrameRequested, token.0, Some(&message));
     }
 
     fn cancel_if_token(&self, token: FrameToken) {
@@ -258,6 +257,7 @@ impl ImpastoIOSHost {
         let clock = Arc::new(DisplayLink {
             events: Arc::clone(&events),
             sink: OnceLock::new(),
+            maximum_rate: AtomicU32::new(60),
         });
         let launch_url = engine::session::shared(initial_url);
         let boot_gate = Arc::clone(&gate);
@@ -747,11 +747,29 @@ pub unsafe extern "C" fn impasto_ios_settings(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn impasto_ios_display(host: *mut ImpastoIOSHost, display_id: i32, hz: f32) {
     let work = |host: &ImpastoIOSHost| {
+        host.clock.set_maximum_rate(hz);
         host.link.post(Command::WindowDisplay(WindowDisplay {
             display_id: (display_id >= 0).then_some(display_id),
             refresh_rate: (hz.is_finite() && hz > 0.0).then_some(hz),
             features: Vec::new(),
         }));
+    };
+    // SAFETY: the foreign caller supplies a live host or null.
+    unsafe { with_host(host, work) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn impasto_ios_power_source(
+    host: *mut ImpastoIOSHost,
+    on_external_power: bool,
+) {
+    let work = |host: &ImpastoIOSHost| {
+        let source = if on_external_power {
+            PowerSource::External
+        } else {
+            PowerSource::Battery
+        };
+        host.link.post(Command::PowerSource(source));
     };
     // SAFETY: the foreign caller supplies a live host or null.
     unsafe { with_host(host, work) };

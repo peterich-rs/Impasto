@@ -154,6 +154,9 @@ fn runtime_handle() -> Result<tokio::runtime::Handle, String> {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("impasto-http")
+            .on_thread_start(|| {
+                impasto::thread::apply_thread_role(impasto::thread::ThreadRole::Utility);
+            })
             .enable_all()
             .build()
             .map_err(|error| error.to_string())

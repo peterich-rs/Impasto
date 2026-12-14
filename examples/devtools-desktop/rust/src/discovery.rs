@@ -1,12 +1,37 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use devtools_protocol::{DeviceKind, DeviceSessionEntry, LocalSessionEntry, SessionInfo};
 use impasto::ImpastoType;
 use serde::de::DeserializeOwned;
+
+const STALE_REGISTRATION_GRACE_MS: u64 = 5_000;
+#[cfg(target_os = "macos")]
+const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProcessState {
+    Alive,
+    Dead,
+}
+
+fn app_name_cache() -> &'static Mutex<HashMap<(u32, u64), String>> {
+    static CACHE: OnceLock<Mutex<HashMap<(u32, u64), String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or_default()
+}
 
 #[derive(Clone, PartialEq, Eq, ImpastoType)]
 pub struct TargetSummary {
@@ -140,9 +165,15 @@ pub(crate) fn targets() -> Vec<Target> {
     let root = std::env::var_os("IMPASTO_DEVTOOLS_DISCOVERY_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("impasto-devtools"));
-    if !private_directory(&root) {
+    targets_in(&root)
+}
+
+fn targets_in(root: &Path) -> Vec<Target> {
+    if !private_directory(root) {
         return Vec::new();
     }
+    let now_ms = now_epoch_ms();
+    let mut live_keys = HashSet::new();
     let mut local: Vec<_> =
         registrations::<LocalSessionEntry>(&root.join("sessions"), |path, entry| {
             path.file_stem()
@@ -151,8 +182,15 @@ pub(crate) fn targets() -> Vec<Target> {
                 == Some(entry.pid)
         })
         .into_iter()
-        .filter_map(live_local_entry)
+        .filter_map(|(path, entry)| {
+            let live = live_local_entry(&path, entry, now_ms)?;
+            live_keys.insert((live.pid, live.started_at_ms));
+            Some(live)
+        })
         .collect();
+    if let Ok(mut cache) = app_name_cache().lock() {
+        cache.retain(|key, _| live_keys.contains(key));
+    }
     local.sort_by_key(|entry| std::cmp::Reverse(entry.started_at_ms));
     let devices = registrations::<DeviceSessionEntry>(&root.join("devices"), |_, entry| {
         !entry.serial.is_empty()
@@ -163,30 +201,115 @@ pub(crate) fn targets() -> Vec<Target> {
     local
         .into_iter()
         .map(Target::Local)
-        .chain(devices.into_iter().map(Target::Device))
+        .chain(devices.into_iter().map(|(_, entry)| Target::Device(entry)))
         .collect()
 }
 
-fn live_local_entry(mut entry: LocalSessionEntry) -> Option<LocalSessionEntry> {
-    let process = Command::new("/bin/ps")
-        .args(["-ww", "-p", &entry.pid.to_string(), "-o", "comm="])
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !process.status.success() {
+fn live_local_entry(
+    path: &Path,
+    mut entry: LocalSessionEntry,
+    now_ms: u64,
+) -> Option<LocalSessionEntry> {
+    if process_state(entry.pid) == ProcessState::Dead {
+        maybe_remove_stale_registration(path, &entry, now_ms);
         return None;
     }
     if entry.platform == "macos" && entry.app_name == "impasto" {
-        let executable = std::str::from_utf8(&process.stdout).ok().map(str::trim);
-        if let Some(name) = executable
-            .and_then(|path| macos_bundle_stem(Path::new(path)))
-            .or_else(|| entry.project_root.as_deref().and_then(Path::file_name))
-            .and_then(|name| name.to_str())
-        {
-            entry.app_name = name.to_owned();
+        let key = (entry.pid, entry.started_at_ms);
+        let cached = app_name_cache()
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&key).cloned());
+        let resolved = cached.or_else(|| {
+            let executable = process_executable(entry.pid);
+            let name = executable
+                .as_deref()
+                .and_then(macos_bundle_stem)
+                .or_else(|| entry.project_root.as_deref().and_then(Path::file_name))
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)?;
+            if let Ok(mut cache) = app_name_cache().lock() {
+                cache.insert(key, name.clone());
+            }
+            Some(name)
+        });
+        if let Some(name) = resolved {
+            entry.app_name = name;
         }
     }
     Some(entry)
+}
+
+fn maybe_remove_stale_registration(path: &Path, entry: &LocalSessionEntry, now_ms: u64) {
+    let aged_by_start = entry.started_at_ms > 0
+        && now_ms.saturating_sub(entry.started_at_ms) >= STALE_REGISTRATION_GRACE_MS;
+    let aged_by_mtime = fs::symlink_metadata(path)
+        .ok()
+        .filter(|meta| meta.is_file() && meta.permissions().mode() & 0o777 == 0o600)
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age >= Duration::from_millis(STALE_REGISTRATION_GRACE_MS));
+    if aged_by_start || aged_by_mtime {
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "probes local PID liveness with POSIX kill(pid, 0) instead of spawning /bin/ps"
+)]
+fn process_state(pid: u32) -> ProcessState {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return ProcessState::Dead;
+    };
+    if pid <= 0 {
+        return ProcessState::Dead;
+    }
+    // SAFETY: `kill(pid, 0)` performs a permission/existence probe only and delivers no signal.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return ProcessState::Alive;
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::ESRCH) => ProcessState::Dead,
+        Some(libc::EPERM) | None | Some(_) => ProcessState::Alive,
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[expect(
+    unsafe_code,
+    reason = "reads macOS executable path with libproc proc_pidpath instead of spawning /bin/ps"
+)]
+fn process_executable(pid: u32) -> Option<PathBuf> {
+    unsafe extern "C" {
+        fn proc_pidpath(
+            pid: libc::c_int,
+            buffer: *mut libc::c_void,
+            buffersize: u32,
+        ) -> libc::c_int;
+    }
+    let pid = libc::c_int::try_from(pid).ok()?;
+    if pid <= 0 {
+        return None;
+    }
+    let mut buffer = vec![0u8; PROC_PIDPATHINFO_MAXSIZE];
+    let size = u32::try_from(buffer.len()).ok()?;
+    // SAFETY: `buffer` is valid for writes of `size` bytes and outlives the call.
+    let written = unsafe { proc_pidpath(pid, buffer.as_mut_ptr().cast(), size) };
+    if written <= 0 {
+        return None;
+    }
+    let written = usize::try_from(written).ok()?.min(buffer.len());
+    let text = std::str::from_utf8(&buffer[..written])
+        .ok()?
+        .trim_end_matches('\0');
+    (!text.is_empty()).then(|| PathBuf::from(text))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn process_executable(_pid: u32) -> Option<PathBuf> {
+    None
 }
 
 fn macos_bundle_stem(executable: &Path) -> Option<&std::ffi::OsStr> {
@@ -210,7 +333,7 @@ fn private_directory(path: &Path) -> bool {
 fn registrations<T: DeserializeOwned>(
     directory: &Path,
     validate: impl Fn(&Path, &T) -> bool,
-) -> Vec<T> {
+) -> Vec<(PathBuf, T)> {
     if !private_directory(directory) {
         return Vec::new();
     }
@@ -229,7 +352,7 @@ fn registrations<T: DeserializeOwned>(
                 return None;
             }
             let entry = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
-            validate(&path, &entry).then_some(entry)
+            validate(&path, &entry).then_some((path, entry))
         })
         .collect()
 }
@@ -371,5 +494,88 @@ mod tests {
             );
         }
         assert_eq!(macos_bundle_stem(Path::new("/usr/local/bin/impasto")), None);
+    }
+
+    #[test]
+    fn native_discovery_keeps_live_pid_and_reaps_aged_dead_registration() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().ok();
+        let Some(dir) = dir else {
+            panic!("tempdir");
+        };
+        let root = dir.path().join("discovery");
+        let sessions = root.join("sessions");
+        assert!(fs::create_dir_all(&sessions).is_ok());
+        assert!(fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).is_ok());
+        assert!(fs::set_permissions(&sessions, fs::Permissions::from_mode(0o700)).is_ok());
+
+        let now = now_epoch_ms();
+        let write_entry = |entry: &LocalSessionEntry| {
+            let path = sessions.join(format!("{}.json", entry.pid));
+            let bytes = serde_json::to_vec(entry).ok();
+            let Some(bytes) = bytes else {
+                panic!("serialize entry");
+            };
+            assert!(fs::write(&path, bytes).is_ok());
+            assert!(fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).is_ok());
+            path
+        };
+
+        let live_pid = std::process::id();
+        let live_path = write_entry(&LocalSessionEntry {
+            pid: live_pid,
+            app_name: "devtools-desktop".to_owned(),
+            platform: std::env::consts::OS.to_owned(),
+            port: 12345,
+            token: "0123456789abcdef0123456789abcdef".to_owned(),
+            protocol_version: 2,
+            project_root: None,
+            framework_root: None,
+            source_map: None,
+            started_at_ms: now,
+        });
+
+        // Use a PID outside valid signed pid_t range? Better: use a large unlikely dead PID or u32::MAX.
+        let dead_old_pid = u32::MAX - 1;
+        let dead_old_path = write_entry(&LocalSessionEntry {
+            pid: dead_old_pid,
+            app_name: "stale-app".to_owned(),
+            platform: std::env::consts::OS.to_owned(),
+            port: 12346,
+            token: "0123456789abcdef0123456789abcdef".to_owned(),
+            protocol_version: 2,
+            project_root: None,
+            framework_root: None,
+            source_map: None,
+            started_at_ms: now.saturating_sub(STALE_REGISTRATION_GRACE_MS + 1_000),
+        });
+
+        let dead_fresh_pid = u32::MAX - 2;
+        let dead_fresh_path = write_entry(&LocalSessionEntry {
+            pid: dead_fresh_pid,
+            app_name: "fresh-dead".to_owned(),
+            platform: std::env::consts::OS.to_owned(),
+            port: 12347,
+            token: "0123456789abcdef0123456789abcdef".to_owned(),
+            protocol_version: 2,
+            project_root: None,
+            framework_root: None,
+            source_map: None,
+            started_at_ms: now,
+        });
+
+        let found = targets_in(&root);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].summary().pid, Some(live_pid));
+        assert!(live_path.exists(), "live registration must remain");
+        assert!(
+            !dead_old_path.exists(),
+            "aged dead registration must be reaped"
+        );
+        assert!(
+            dead_fresh_path.exists(),
+            "fresh registration within grace period must not be deleted prematurely"
+        );
     }
 }

@@ -1,94 +1,123 @@
-import { computed, Text, type Node, View } from "impasto";
+import { computed, selector, Text, View, windowMetrics } from "impasto";
 import { Tabs } from "../ui/index.tsx";
 import { type Router } from "../ui/router.tsx";
 import { loc } from "../copy.ts";
+import { GlassBackdrop } from "../shaders/index.tsx";
 import { colors } from "./stocks/theme.ts";
 import { Icon, type IconName } from "./stocks/icons.tsx";
 
+type TabKey = "markets" | "account" | "settings";
+
 type Tab = {
-  key: "watchlist" | "account" | "settings";
-  label: string;
+  key: TabKey;
+  label: () => string;
   icon: IconName;
 };
+
 const TABS: readonly Tab[] = [
-  { key: "watchlist", label: loc("自选", "Watchlist"), icon: "star" },
-  { key: "account", label: loc("账户", "Account"), icon: "wallet" },
-  { key: "settings", label: loc("设置", "Settings"), icon: "gear" },
+  { key: "markets", label: () => loc("行情", "Markets"), icon: "chart" },
+  { key: "account", label: () => loc("账户", "Account"), icon: "wallet" },
+  { key: "settings", label: () => loc("设置", "Settings"), icon: "gear" },
 ];
 
 /**
- * Floating route capsule. Tab selection restores the branch stack without a slide.
- * Hidden while a page is pushed on top so detail screens own the full height.
+ * Floating Liquid Glass navigation capsule backed by an SkSL `iBackdrop` refraction shader.
+ * Uses native O(1) `selector()` for active tab highlights, anchors cleanly inside the left
+ * sidebar rail on wide split-screen desktop viewports, and hides on pushed detail pages.
  */
 export function TabPill(props: { router: Router }) {
-  const top = () => props.router.stack().at(-1);
-  const active = computed(() => {
-    const path = top()?.path ?? "";
-    return TABS.find((tab) => path === `/${tab.key}`) ?? null;
+  const activeKey = computed<TabKey | undefined>(() => {
+    const path = props.router.stack().at(-1)?.path ?? "";
+    return TABS.find((tab) => path === `/${tab.key}`)?.key;
   });
-  const visible = () => active() !== null && props.router.depth() === 1;
+  const isTabActive = selector(activeKey);
+  const visible = computed(() => activeKey() !== undefined && props.router.depth() === 1);
+  const wide = computed(() => windowMetrics().width >= 800);
+  const onSplitBoard = computed(
+    () => wide() && activeKey() === "markets",
+  );
+  // Matches the left QuoteBoard rail width (`flex: 0, minWidth: 280` in pages/stocks.tsx).
+  const splitRailWidth = 280;
+
   return (
     <Tabs.Root
-      value={active()?.key}
+      value={activeKey()}
       onValueChange={(value) => {
         const tab = TABS.find((t) => t.key === value);
-        if (tab) props.router.tabs?.select(tab.key);
+        if (tab) props.router.tabs.select(tab.key);
       }}
+      pointerEvents="box-none"
       style={{
         position: "absolute",
         left: 0,
-        right: 0,
-        bottom: 16,
-        justifySelf: "center",
+        right: onSplitBoard() ? undefined : 0,
+        width: onSplitBoard() ? splitRailWidth : undefined,
+        bottom: onSplitBoard() ? 8 : 14,
+        flexDirection: "row",
+        justifyContent: "center",
         display: visible() ? "flex" : "none",
       }}
     >
       <Tabs.List
+        pointerEvents="auto"
         style={{
+          position: "relative",
+          flexDirection: "row",
           alignItems: "center",
           gap: 2,
-          paddingLeft: 4,
-          paddingRight: 4,
-          height: 56,
-          borderRadius: 28,
-          backgroundColor: colors.bar,
+          paddingLeft: 3,
+          paddingRight: 3,
+          height: 48,
+          borderRadius: 24,
           borderWidth: 1,
-          borderColor: colors.line,
-          boxShadow: "0 4 8 #000000A0",
+          borderColor: `${colors.line}AA`,
+          overflow: "hidden",
+          boxShadow: "0 12 30 #00000060, 0 2 8 #00000038",
         }}
       >
-        <Each of={TABS}>
-          {(tab) => (
-            <Tabs.Trigger
-              selectedStyle={{ backgroundColor: colors.raised }}
-              value={tab().key}
-              accessibilityLabel={tab().label}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 6,
-                height: 44,
-                paddingLeft: 14,
-                paddingRight: 14,
-                borderRadius: 22,
-                backgroundColor: "transparent",
-
-              }}
-            >
-              <View style={{ opacity: active()?.key === tab().key ? 1 : 0.6 }}>
-                <Icon name={tab().icon} size={18} />
-              </View>
-              <Text
+        <GlassBackdrop radius={23} />
+        <Each of={TABS} key={(tab) => tab.key}>
+          {(tab) => {
+            const selected = () => isTabActive(tab().key);
+            return (
+              <Tabs.Trigger
+                value={tab().key}
+                accessibilityLabel={tab().label()}
+                selectedStyle={{ backgroundColor: `${colors.raised}CC` }}
+                hoverStyle={{ backgroundColor: `${colors.raised}66` }}
+                activeStyle={{ opacity: 0.85 }}
                 style={{
-                  fontSize: 14,
-                  fontWeight: 600,
-                  color: active()?.key === tab().key ? colors.ink : colors.dim,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  height: 40,
+                  paddingLeft: onSplitBoard() ? 12 : 14,
+                  paddingRight: onSplitBoard() ? 12 : 14,
+                  borderRadius: 20,
+                  backgroundColor: "transparent",
+                  transitionProperty: "background-color",
+                  transitionDuration: "150ms",
                 }}
               >
-                {tab().label}
-              </Text>
-            </Tabs.Trigger>
-          )}
+                <View style={{ opacity: selected() ? 1 : 0.65 }}>
+                  <Icon
+                    name={tab().icon}
+                    size={15}
+                    color={() => (selected() ? colors.lime : colors.ink)}
+                  />
+                </View>
+                <Text
+                  style={{
+                    fontSize: onSplitBoard() ? 12 : 13,
+                    fontWeight: selected() ? 600 : 500,
+                    color: selected() ? colors.ink : colors.dim,
+                  }}
+                >
+                  {tab().label()}
+                </Text>
+              </Tabs.Trigger>
+            );
+          }}
         </Each>
       </Tabs.List>
     </Tabs.Root>

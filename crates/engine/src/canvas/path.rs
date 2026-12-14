@@ -1,11 +1,16 @@
 //! Path construction, stroking, and hit tests. Coordinates stay in f64 until prepare.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use kurbo::{
-    Affine, BezPath, PathEl, PathSeg, Point, Rect, RoundedRect, RoundedRectRadii, Shape, Vec2,
+    Affine, BezPath, ParamCurve, ParamCurveArclen, ParamCurveDeriv, PathEl, PathSeg, Point, Rect,
+    RoundedRect, RoundedRectRadii, Shape, Vec2,
 };
 
 use super::record::{StrokeSnap, kurbo_stroke};
 use super::{CanvasError, Deadline, MAX_RECORD_BYTES, MAX_SEGMENTS, finite};
+
+static NEXT_PATH_ID: AtomicU64 = AtomicU64::new(1);
 
 const MAX_STROKE_VERBS: usize =
     if MAX_SEGMENTS < MAX_RECORD_BYTES / size_of::<crate::scene::PathVerb>() {
@@ -17,6 +22,7 @@ const MAX_STROKE_VERBS: usize =
 /// A reusable path in its own coordinate space.
 #[derive(Clone, Debug)]
 pub struct Path2D {
+    id: u64,
     path: BezPath,
     generation: u64,
     segments: usize,
@@ -32,6 +38,7 @@ impl Default for Path2D {
 impl Path2D {
     pub fn new() -> Self {
         Self {
+            id: NEXT_PATH_ID.fetch_add(1, Ordering::Relaxed),
             path: BezPath::new(),
             generation: 1,
             segments: 0,
@@ -41,6 +48,7 @@ impl Path2D {
 
     pub fn from_path(other: &Self) -> Self {
         Self {
+            id: NEXT_PATH_ID.fetch_add(1, Ordering::Relaxed),
             path: other.path.clone(),
             generation: 1,
             segments: other.segments,
@@ -55,6 +63,7 @@ impl Path2D {
         };
         let segments = path.elements().len();
         Self {
+            id: NEXT_PATH_ID.fetch_add(1, Ordering::Relaxed),
             path,
             generation: 1,
             segments,
@@ -66,12 +75,103 @@ impl Path2D {
         self.generation
     }
 
+    pub fn cache_key(&self) -> u64 {
+        let h = self.id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ self.generation.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        if h == 0 { 1 } else { h }
+    }
+
     pub fn segments(&self) -> usize {
         self.segments
     }
 
     pub(crate) fn svg_asset(&self) -> bool {
-        self.svg_asset && self.segments <= 128
+        self.svg_asset && self.segments <= 2048
+    }
+
+    pub(crate) fn contains_point(&self, x: f64, y: f64, rule: FillRule) -> bool {
+        contains_fill(&self.path, Point::new(x, y), rule)
+    }
+
+    pub fn total_length(&self) -> f64 {
+        self.path.segments().map(|seg| seg.arclen(1.0e-3)).sum()
+    }
+
+    /// Returns `[x, y, tx, ty]` at `distance` along the path, where `(tx, ty)` is unit tangent.
+    pub fn point_at(&self, distance: f64) -> Option<[f64; 4]> {
+        if !distance.is_finite() {
+            return None;
+        }
+        let mut remaining = distance.max(0.0);
+        let mut last_seg = None;
+        for seg in self.path.segments() {
+            let len = seg.arclen(1.0e-3);
+            last_seg = Some(seg);
+            if remaining <= len || len <= 1.0e-9 {
+                let t = if len <= 1.0e-9 {
+                    0.0
+                } else {
+                    solve_seg_t(seg, remaining, len)
+                };
+                return Some(eval_seg_point_tangent(seg, t));
+            }
+            remaining -= len;
+        }
+        last_seg.map(|seg| eval_seg_point_tangent(seg, 1.0))
+    }
+
+    pub fn trim(&self, start_frac: f64, end_frac: f64) -> Result<Self, CanvasError> {
+        if !start_frac.is_finite() || !end_frac.is_finite() {
+            return Err(CanvasError::argument("trim", "non-finite fraction"));
+        }
+        let s_frac = start_frac.clamp(0.0, 1.0);
+        let e_frac = end_frac.clamp(0.0, 1.0);
+        let mut out = Self::new();
+        if e_frac <= s_frac {
+            return Ok(out);
+        }
+        let total = self.total_length();
+        if total <= 1.0e-9 {
+            return Ok(out);
+        }
+        let target_start = s_frac * total;
+        let target_end = e_frac * total;
+        let mut accum = 0.0;
+        let mut sub = BezPath::new();
+        let mut pen: Option<Point> = None;
+        for seg in self.path.segments() {
+            let len = seg.arclen(1.0e-3);
+            let seg_end = accum + len;
+            if seg_end >= target_start && accum <= target_end && len > 1.0e-9 {
+                let t0 = if target_start <= accum {
+                    0.0
+                } else {
+                    solve_seg_t(seg, target_start - accum, len)
+                };
+                let t1 = if target_end >= seg_end {
+                    1.0
+                } else {
+                    solve_seg_t(seg, target_end - accum, len)
+                };
+                if t1 > t0 {
+                    let piece = seg.subsegment(t0..t1);
+                    let start_pt = piece.start();
+                    if pen.is_none_or(|p| p.distance(start_pt) > 1.0e-4) {
+                        sub.move_to(start_pt);
+                    }
+                    match piece {
+                        PathSeg::Line(l) => sub.line_to(l.p1),
+                        PathSeg::Quad(q) => sub.quad_to(q.p1, q.p2),
+                        PathSeg::Cubic(c) => sub.curve_to(c.p1, c.p2, c.p3),
+                    }
+                    pen = Some(piece.end());
+                }
+            }
+            accum = seg_end;
+        }
+        out.segments = sub.elements().len();
+        out.path = sub;
+        Ok(out)
     }
 
     pub(crate) fn path(&self) -> &BezPath {
@@ -702,4 +802,41 @@ fn tangent_arc(current: Point, corner: Point, next: Point, radius: f64) -> (BezP
         path.push(*element);
     }
     (path, end)
+}
+
+fn solve_seg_t(seg: PathSeg, target_len: f64, total_len: f64) -> f64 {
+    if target_len <= 0.0 {
+        return 0.0;
+    }
+    if target_len >= total_len {
+        return 1.0;
+    }
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    for _ in 0..18 {
+        let mid = 0.5 * (lo + hi);
+        let len = seg.subsegment(0.0..mid).arclen(1.0e-3);
+        if len < target_len {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+fn eval_seg_point_tangent(seg: PathSeg, t: f64) -> [f64; 4] {
+    let pt = seg.eval(t);
+    let d = match seg {
+        PathSeg::Line(l) => l.deriv().eval(t),
+        PathSeg::Quad(q) => q.deriv().eval(t),
+        PathSeg::Cubic(c) => c.deriv().eval(t),
+    };
+    let mag = (d.x * d.x + d.y * d.y).sqrt();
+    let (tx, ty) = if mag > 1.0e-9 {
+        (d.x / mag, d.y / mag)
+    } else {
+        (1.0, 0.0)
+    };
+    [pt.x, pt.y, tx, ty]
 }

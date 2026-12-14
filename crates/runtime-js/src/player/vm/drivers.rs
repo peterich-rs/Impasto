@@ -70,6 +70,84 @@ pub(super) fn install(_host: &Host, ctx: &Ctx<'_>) -> js::Result<()> {
                 Ok(Value::new_undefined(ctx.clone()))
             })
         })
+        .method("scrollToIndex", |ctx, instance, args| {
+            let host = host_from_ctx(ctx)?;
+            host.with_current(ctx, || {
+                canvas::side_effect(ctx)?;
+                let bound = bound_node(ctx, &instance)?;
+                let index_val = args.first().filter(|v| v.is_number()).ok_or_else(|| {
+                    type_error(ctx, "invalid ScrollController.scrollToIndex arguments")
+                })?;
+                let index_num = kernel::to_number(ctx, index_val)?;
+                if !index_num.is_finite()
+                    || index_num.fract() != 0.0
+                    || !(0.0..=f64::from(u32::MAX)).contains(&index_num)
+                {
+                    return Err(type_error(
+                        ctx,
+                        "invalid ScrollController.scrollToIndex index",
+                    ));
+                }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "validated finite non-negative integer within u32 bounds"
+                )]
+                let index = index_num as u32;
+                let mut align = engine::tree::list::ListAlign::Start;
+                let mut animated = false;
+                if let Some(opts) = args.get(1)
+                    && !opts.is_undefined()
+                    && !opts.is_null()
+                {
+                    let opts = Object::from_js(ctx, opts.clone())?;
+                    if let Some(raw_align) = opts.get::<_, Option<String>>("align")? {
+                        align = match raw_align.as_str() {
+                            "start" => engine::tree::list::ListAlign::Start,
+                            "center" => engine::tree::list::ListAlign::Center,
+                            "end" => engine::tree::list::ListAlign::End,
+                            _ => return Err(type_error(ctx, "invalid scrollToIndex align")),
+                        };
+                    }
+                    if let Some(anim) = opts.get::<_, Option<bool>>("animated")? {
+                        animated = anim;
+                    }
+                }
+                if let Some(viewport) = bound {
+                    host.commit_pending()
+                        .map_err(|error| type_error(ctx, &error.to_string()))?;
+                    host.execute_sync(SyncOp::ListScrollToIndex {
+                        viewport,
+                        index,
+                        align,
+                        animated,
+                    })
+                    .map_err(|error| type_error(ctx, &error.to_string()))?;
+                    host.wants_frame.set(true);
+                }
+                Ok(Value::new_undefined(ctx.clone()))
+            })
+        })
+        .method("visibleRange", |ctx, instance, _| {
+            let host = host_from_ctx(ctx)?;
+            host.with_current(ctx, || {
+                let Some(viewport) = bound_node(ctx, &instance)? else {
+                    return Ok(Value::new_null(ctx.clone()));
+                };
+                host.commit_pending()
+                    .map_err(|error| type_error(ctx, &error.to_string()))?;
+                let range = host.inner().tree.borrow().list_visible_range(viewport);
+                match range {
+                    Some(range) => {
+                        let output = Object::new(ctx.clone())?;
+                        output.set("start", range.start)?;
+                        output.set("end", range.end)?;
+                        Ok(output.into_value())
+                    }
+                    None => Ok(Value::new_null(ctx.clone())),
+                }
+            })
+        })
         .method("onThreshold", |ctx, instance, args| {
             let host = host_from_ctx(ctx)?;
             host.with_current(ctx, || {

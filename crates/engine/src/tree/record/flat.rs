@@ -122,6 +122,28 @@ impl Tree {
                 visits += tree.record_node(child, commands, child_at);
             });
         }
+        if let Some(seps) = self.store.list_separators.get(&id) {
+            for &[sx, sy, sw, sh] in &seps.rects {
+                let rx = x + sx;
+                let ry = y + sy;
+                if !outside(child_clip, rx, ry, sw, sh) {
+                    commands.push(Command::Rect {
+                        x: rx,
+                        y: ry,
+                        w: sw,
+                        h: sh,
+                        corner_radius: 0.0,
+                        color: seps.color,
+                        stroke_width: 0.0,
+                        stroke_color: [0; 4],
+                        stroke_style: crate::scene::StrokeLineStyle::Solid,
+                        gradient: None,
+                        shadow: None,
+                        box_shadows: Arc::default(),
+                    });
+                }
+            }
+        }
         frame.pop_content(commands);
         frame.pop_outer(commands);
         visits
@@ -174,6 +196,7 @@ pub(super) fn translate_command(command: &Command, dx: f32, dy: f32) -> Command 
             color,
             stroke_width,
             stroke_color,
+            stroke_style,
             gradient,
             shadow,
             box_shadows,
@@ -186,6 +209,7 @@ pub(super) fn translate_command(command: &Command, dx: f32, dy: f32) -> Command 
             color,
             stroke_width,
             stroke_color,
+            stroke_style,
             gradient,
             shadow,
             box_shadows,
@@ -218,6 +242,49 @@ pub(super) fn translate_command(command: &Command, dx: f32, dy: f32) -> Command 
                 borders,
             }
         }
+        Command::PushClipPath {
+            mut bounds,
+            corners,
+        } => {
+            bounds[0] += dx;
+            bounds[1] += dy;
+            Command::PushClipPath { bounds, corners }
+        }
+        Command::PushPathClip { mut origin, path } => {
+            origin[0] += dx;
+            origin[1] += dy;
+            Command::PushPathClip { origin, path }
+        }
+        Command::PushMask {
+            mut bounds,
+            gradients,
+        } => {
+            bounds[0] += dx;
+            bounds[1] += dy;
+            Command::PushMask { bounds, gradients }
+        }
+        Command::PushTransformMatrix {
+            matrix,
+            backface_hidden,
+        } => {
+            // Conjugate row-vector matrix: T(-dx, -dy) * M * T(dx, dy).
+            let m = matrix;
+            let [tx, ty] = [-dx, -dy];
+            let mut tmp = m;
+            tmp[12] += tx * m[0] + ty * m[4];
+            tmp[13] += tx * m[1] + ty * m[5];
+            tmp[14] += tx * m[2] + ty * m[6];
+            tmp[15] += tx * m[3] + ty * m[7];
+            for row in 0..4 {
+                let w = tmp[row * 4 + 3];
+                tmp[row * 4] += w * dx;
+                tmp[row * 4 + 1] += w * dy;
+            }
+            Command::PushTransformMatrix {
+                matrix: tmp,
+                backface_hidden,
+            }
+        }
         Command::PushCornerClip {
             mut bounds,
             corners,
@@ -232,12 +299,14 @@ pub(super) fn translate_command(command: &Command, dx: f32, dy: f32) -> Command 
             shaped,
             color,
             span_paints,
+            shadow,
         } => Command::Text {
             x: x + dx,
             y: y + dy,
             shaped,
             color,
             span_paints,
+            shadow,
         },
         Command::Image {
             x,
@@ -303,12 +372,18 @@ pub(super) fn translate_command(command: &Command, dx: f32, dy: f32) -> Command 
             h,
             sigma,
         },
-        Command::PushBlend { x, y, w, h, mode } => Command::PushBlend {
+        Command::PushDropShadow {
+            x,
+            y,
+            w,
+            h,
+            shadows,
+        } => Command::PushDropShadow {
             x: x + dx,
             y: y + dy,
             w,
             h,
-            mode,
+            shadows,
         },
         Command::Canvas {
             x,
@@ -373,6 +448,14 @@ fn command_outside(command: &Command, clip: Option<PaintClip>) -> bool {
             bounds: [x, y, w, h],
             ..
         }
+        | Command::PushClipPath {
+            bounds: [x, y, w, h],
+            ..
+        }
+        | Command::PushMask {
+            bounds: [x, y, w, h],
+            ..
+        }
         | Command::PushBackdropMaterial {
             bounds: [x, y, w, h],
             ..
@@ -384,6 +467,30 @@ fn command_outside(command: &Command, clip: Option<PaintClip>) -> bool {
         | Command::PushBlur { x, y, w, h, .. }
         | Command::PushBackdropBlur { x, y, w, h, .. }
         | Command::PushBlend { x, y, w, h, .. } => outside(clip, *x, *y, *w, *h),
+        Command::PushDropShadow {
+            x,
+            y,
+            w,
+            h,
+            shadows,
+        } => {
+            let (mut min_dx, mut min_dy, mut max_dx, mut max_dy) =
+                (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+            for s in shadows.iter() {
+                let pad = s.blur_sigma * 3.0;
+                min_dx = min_dx.min(s.offset[0] - pad);
+                min_dy = min_dy.min(s.offset[1] - pad);
+                max_dx = max_dx.max(s.offset[0] + pad);
+                max_dy = max_dy.max(s.offset[1] + pad);
+            }
+            outside(
+                clip,
+                *x + min_dx,
+                *y + min_dy,
+                *w + (max_dx - min_dx),
+                *h + (max_dy - min_dy),
+            )
+        }
         Command::Text { x, y, shaped, .. } => {
             // Cull on the frozen glyph extent. A paragraph without glyphs
             // paints nothing, so it is always outside the clip.
@@ -406,6 +513,8 @@ fn command_outside(command: &Command, clip: Option<PaintClip>) -> bool {
         } => outside(clip, *x, *y, *width, *height),
         Command::Fill { .. }
         | Command::PushTransform { .. }
+        | Command::PushTransformMatrix { .. }
+        | Command::PushPathClip { .. }
         | Command::PushColorFilter { .. }
         | Command::Pop => false,
     }

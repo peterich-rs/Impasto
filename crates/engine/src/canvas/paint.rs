@@ -43,11 +43,73 @@ pub struct GradientSnap {
     pub stops: Arc<[ColorStop]>,
 }
 
+/// Immutable pattern captured by one drawing call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatternSnap {
+    pub source: Arc<str>,
+    pub repeat: crate::scene::PatternRepeat,
+    pub transform: kurbo::Affine,
+}
+
 /// Fill or stroke source stored on the recorder.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PaintSource {
     Color([u8; 4]),
     Gradient(GradientSnap),
+    Pattern(PatternSnap),
+}
+
+#[derive(Debug)]
+struct PatternBody {
+    source: Arc<str>,
+    repeat: crate::scene::PatternRepeat,
+    transform: kurbo::Affine,
+    generation: u64,
+}
+
+/// A reusable image pattern with an optional local affine matrix.
+#[derive(Clone, Debug)]
+pub struct Pattern {
+    body: Rc<RefCell<PatternBody>>,
+}
+
+impl Pattern {
+    pub fn new(source: impl Into<Arc<str>>, repeat: crate::scene::PatternRepeat) -> Self {
+        Self {
+            body: Rc::new(RefCell::new(PatternBody {
+                source: source.into(),
+                repeat,
+                transform: kurbo::Affine::IDENTITY,
+                generation: 1,
+            })),
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.body.borrow().generation
+    }
+
+    pub fn set_transform(&mut self, coeffs: [f64; 6]) -> Result<(), CanvasError> {
+        if !coeffs.iter().all(|v| finite(*v)) {
+            return Err(CanvasError::argument(
+                "setTransform",
+                "non-finite matrix entry",
+            ));
+        }
+        let mut body = self.body.borrow_mut();
+        body.transform = kurbo::Affine::new(coeffs);
+        body.generation = body.generation.wrapping_add(1);
+        Ok(())
+    }
+
+    pub(crate) fn snapshot(&self) -> PatternSnap {
+        let body = self.body.borrow();
+        PatternSnap {
+            source: Arc::clone(&body.source),
+            repeat: body.repeat,
+            transform: body.transform,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

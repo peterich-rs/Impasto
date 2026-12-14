@@ -281,6 +281,12 @@ impl Tree {
                 || node.alpha() == Some(0)
                 || node.blur() > 0.0
                 || node.backdrop() > 0.0
+                || !node.drop_shadows().is_empty()
+                || node.clip_shape().is_some()
+                || !node.mask_images().is_empty()
+                || node
+                    .transform_geom()
+                    .is_some_and(|t| t.matrix4.is_some() || t.backface_hidden)
                 || node.blend() != crate::scene::BlendMode::SrcOver
             {
                 return None;

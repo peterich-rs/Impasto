@@ -161,6 +161,13 @@ impl Tree {
         }
     }
 
+    pub(in crate::tree) fn has_compositor_motion_layer(&self, id: NodeId) -> bool {
+        self.scene
+            .motion_layers
+            .get(&id)
+            .is_some_and(super::super::compositor_motion::MotionLayers::forces_layer)
+    }
+
     pub(in crate::tree) fn renders_layer_node(&self, id: NodeId) -> bool {
         let subtree = self
             .scene
@@ -173,9 +180,7 @@ impl Tree {
                     .paint_flags()
                     .contains(PaintFlags::PICTURE_FROM_BOUNDARY)
         }) || self.uses_paint_slot(id)
-            || self.scene.motion_layers.get(&id).is_some_and(|layers| {
-                layers.linked_transform || layers.transition_opacity || layers.linked_effect
-            })
+            || self.has_compositor_motion_layer(id)
     }
 
     pub(in crate::tree) fn is_repaint_dirty(&self, id: NodeId) -> bool {

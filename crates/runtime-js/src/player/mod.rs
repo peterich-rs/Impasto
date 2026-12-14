@@ -288,6 +288,8 @@ pub struct JsSession {
     development: bool,
     /// Offset from the host's monotonic clock to the platform event clock.
     gesture_clock_offset_ms: f64,
+    /// Host monotonic timestamp of the last active frame, used to compute truthful `onFrame(dtMs)`.
+    last_frame_mono_ms: Option<f64>,
 }
 
 impl JsSession {
@@ -362,6 +364,7 @@ impl JsSession {
             record_frames: 0,
             development,
             gesture_clock_offset_ms: 0.0,
+            last_frame_mono_ms: None,
         })
     }
 
@@ -401,6 +404,16 @@ impl JsSession {
     #[cfg(test)]
     pub(crate) fn test_motion_active(&self) -> bool {
         self.inner.tree.borrow().motion_active()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_motion_counts(&self) -> (usize, usize, usize) {
+        let tree = self.inner.tree.borrow();
+        (
+            tree.live_motion_value_count(),
+            tree.active_timeline_count(),
+            self.vm.host.pending_timeline_resolvers(),
+        )
     }
 
     #[cfg(test)]
@@ -541,9 +554,17 @@ impl JsSession {
                     tree.layout().map_err(|error| error.to_string())?;
                     laid_out = true;
                 }
-                laid_out |= tree
-                    .layout_and_measure_lists()
-                    .map_err(|error| error.to_string())?;
+                {
+                    let _trace = tracing::debug_span!(
+                        target: "impasto::layout",
+                        "layout_lists",
+                        stage = span
+                    )
+                    .entered();
+                    laid_out |= tree
+                        .layout_and_measure_lists()
+                        .map_err(|error| error.to_string())?;
+                }
                 tree.take_style_gestures()
             };
             if post_layout_notices.is_empty() {
@@ -574,9 +595,17 @@ impl JsSession {
             laid_out = true;
             let _ = tree.take_style_gestures();
         }
-        laid_out |= tree
-            .layout_and_measure_lists()
-            .map_err(|error| error.to_string())?;
+        {
+            let _trace = tracing::debug_span!(
+                target: "impasto::layout",
+                "layout_lists",
+                stage = span
+            )
+            .entered();
+            laid_out |= tree
+                .layout_and_measure_lists()
+                .map_err(|error| error.to_string())?;
+        }
         Ok(laid_out)
     }
 
@@ -725,6 +754,8 @@ impl Session for JsSession {
         if result.is_some() {
             self.inner.nodes_changed_since_gc.set(false);
             sweep_detached(&self.vm.host);
+            let _ = self.vm.host.settle_timelines();
+            let _ = self.vm.host.drain_jobs();
         }
         result
     }
@@ -904,7 +935,10 @@ impl Session for JsSession {
                     phase: Phase::Cancel,
                     ..event
                 })
-        } else if prevented && matches!(event.phase, Phase::Down | Phase::Move | Phase::Wheel) {
+        } else if prevented && event.phase == Phase::Wheel {
+            inner.tree.borrow_mut().cancel_wheel_scroll();
+            Vec::new()
+        } else if prevented && matches!(event.phase, Phase::Down | Phase::Move) {
             Vec::new()
         } else {
             inner.tree.borrow_mut().pointer_with_history(event, history)
@@ -917,6 +951,17 @@ impl Session for JsSession {
 
     fn take_back_enabled(&mut self) -> Option<bool> {
         self.vm.host.take_back_enabled()
+    }
+
+    fn frame_rate_policy(&self) -> engine::session::FrameRatePolicy {
+        self.vm
+            .host
+            .effective_frame_rate_policy()
+            .unwrap_or(engine::session::FrameRatePolicy::High)
+    }
+
+    fn explicit_frame_rate_policy(&self) -> Option<engine::session::FrameRatePolicy> {
+        self.vm.host.effective_frame_rate_policy()
     }
 
     fn back_gesture(&mut self, event: engine::session::BackGesture) -> bool {
@@ -1433,6 +1478,7 @@ impl Session for JsSession {
         }
         if prior.paused.get() {
             candidate.inner.paused.set(true);
+            candidate.last_frame_mono_ms = None;
         }
         candidate.reload_frame = Some(output);
         *self = candidate;
@@ -1488,6 +1534,7 @@ impl Session for JsSession {
         let vm_host = Rc::clone(&self.vm.host);
         let host = &*vm_host;
         let inner = host.inner();
+        inner.settings_frame.set(false);
         let script = match self.run_script_stage(host, inner, time) {
             Ok(timing) => timing,
             Err(hold) => return hold.into_output(self),
@@ -1525,6 +1572,10 @@ impl Session for JsSession {
             || tree
                 .next_gesture_deadline_ms()
                 .is_some_and(|deadline| deadline - self.gesture_clock_offset_ms <= mono_ms as f64)
+            || tree
+                .drivers
+                .next_wake_ms()
+                .is_some_and(|deadline| deadline - self.gesture_clock_offset_ms <= mono_ms as f64)
             || inner.driver_frame.get()
             || inner.settings_frame.get()
             || host.jobs_pending()
@@ -1536,6 +1587,48 @@ impl Session for JsSession {
             ScriptInvalidation::Content
         } else {
             ScriptInvalidation::Unchanged
+        }
+    }
+
+    fn next_motion_deadline_ms(&self) -> Option<f64> {
+        if self.script_halted() || self.inner.paused.get() {
+            return None;
+        }
+        self.inner.tree.borrow().next_motion_deadline_ms()
+    }
+
+    fn advance_motion_deadline(
+        &mut self,
+        time: engine::session::FrameTime,
+    ) -> engine::session::MotionInvalidation {
+        use engine::session::MotionInvalidation;
+        if self.script_halted() || self.inner.paused.get() {
+            return MotionInvalidation::Unchanged;
+        }
+        let inner = &self.inner;
+        let had_active = inner.tree.borrow().motion_active();
+        if !had_active {
+            return MotionInvalidation::Unchanged;
+        }
+        {
+            let mut tree = inner.tree.borrow_mut();
+            if inner.reduce_motion.get() {
+                tree.finish_motions_with(engine::motion::MotionEndReason::ReducedMotion);
+            } else {
+                tree.tick_motions(time.target_ms);
+            }
+            drop(tree.take_motion_end_events());
+        }
+        let settled = inner.tree.borrow().has_timeline_end_events();
+        if settled {
+            let host = Rc::clone(&self.vm.host);
+            if let Err(message) = host.settle_timelines() {
+                self.note_script_error(message);
+            }
+            let _ = host.drain_jobs();
+            MotionInvalidation::Settled
+        } else {
+            MotionInvalidation::Unchanged
         }
     }
 
@@ -1648,6 +1741,7 @@ impl Session for JsSession {
             self.note_script_error(error);
         } else {
             sweep_detached(&self.vm.host);
+            let _ = self.vm.host.settle_timelines();
         }
     }
 
@@ -1659,6 +1753,7 @@ impl Session for JsSession {
         );
         inner.paused.set(paused);
         if paused {
+            self.last_frame_mono_ms = None;
             self.window_focus(false);
         }
     }
@@ -1726,12 +1821,19 @@ impl Session for JsSession {
             .borrow()
             .next_gesture_deadline_ms()
             .map(|deadline| (deadline - self.gesture_clock_offset_ms).ceil());
+        let list_wake = inner
+            .tree
+            .borrow()
+            .drivers
+            .next_wake_ms()
+            .map(|deadline| (deadline - self.gesture_clock_offset_ms).ceil());
         self.vm
             .host
             .next_deadline()
             .map(|deadline| deadline as f64)
             .into_iter()
             .chain(gesture)
+            .chain(list_wake)
             .min_by(f64::total_cmp)
     }
 
@@ -1823,7 +1925,7 @@ impl JsSession {
         tree.prepare_sync_stats();
         inner.ime.borrow_mut().sync_editor(&mut tree);
         if inner.reduce_motion.get() {
-            tree.finish_motions();
+            tree.finish_motions_with(engine::motion::MotionEndReason::ReducedMotion);
         } else {
             tree.tick_motions(time.target_ms);
         }
@@ -1886,8 +1988,12 @@ impl JsSession {
             return Err(FrameHold::Frame(message));
         }
 
-        // Consume the tree's completion queue even without JavaScript listeners.
-        drop(inner.tree.borrow_mut().take_motion_end_ids());
+        // Settle completed/interrupted native timelines into JS Promises (zero JS cost if empty).
+        if let Err(message) = host.settle_timelines() {
+            self.note_script_error(message);
+        }
+        // Consume the tree's legacy completion queue even without JavaScript listeners.
+        drop(inner.tree.borrow_mut().take_motion_end_events());
         // Frame listeners can read the graph updated by input, timers, and rAF.
         {
             let _trace = tracing::debug_span!(target: "impasto::script", "reactive").entered();
@@ -1898,11 +2004,23 @@ impl JsSession {
             }
         }
 
+        let frame_dt_ms = if paused {
+            self.last_frame_mono_ms = None;
+            time.interval_ms
+        } else {
+            let elapsed = self
+                .last_frame_mono_ms
+                .map(|previous| time.mono_ms - previous)
+                .filter(|dt| dt.is_finite() && *dt > 0.0)
+                .unwrap_or(time.interval_ms);
+            self.last_frame_mono_ms = Some(time.mono_ms);
+            elapsed
+        };
         let mut callback_ms = 0.;
         if let Err(message) = measure_script(&inner.marks, &mut callback_ms, || {
             let _trace =
                 tracing::debug_span!(target: "impasto::script", "frame_callbacks").entered();
-            host.frame(time.target_ms, time.interval_ms)
+            host.frame(time.target_ms, frame_dt_ms)
         }) {
             return Err(FrameHold::Frame(message));
         }
@@ -1924,6 +2042,9 @@ impl JsSession {
         measure_script(&inner.marks, &mut cleanup_ms, || {
             let _span = tracing::trace_span!(target: "impasto::script", "sweep_detached").entered();
             sweep_detached(host);
+            if let Err(message) = host.settle_timelines() {
+                self.note_script_error(message);
+            }
         });
         let script_ms = elapsed_ms(script_started);
         let script_sync_layout_ms = inner.marks.sync_layout_ms.get() - input_sync_layout_ms;

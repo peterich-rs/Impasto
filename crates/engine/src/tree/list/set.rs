@@ -5,7 +5,10 @@ use std::rc::Rc;
 
 use crate::tree::{NodeId, Tree};
 
-use super::driver::{ListDiff, ListDriver, ListNodes};
+use super::driver::{
+    ListAnimationConfig, ListDiff, ListDriver, ListNodes, ListRangeUpdate, ListSlotBind,
+    ListTypePatch, ListViewabilityConfig, ListViewabilityUpdate,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DriverId {
@@ -21,14 +24,23 @@ pub enum DriverEvent {
 #[derive(Debug)]
 pub struct ListBindBatch {
     pub id: DriverId,
-    pub binds: Vec<(u32, i32)>,
-    pub pin_index: Option<i32>,
+    pub window: std::ops::Range<u32>,
+    pub binds: Vec<ListSlotBind>,
+    pub pin_index: Option<(i32, u16)>,
+    pub retired: Vec<u32>,
     pub end_reached: bool,
+    pub range_update: Option<ListRangeUpdate>,
+    pub viewability: Option<ListViewabilityUpdate>,
 }
 
 impl ListBindBatch {
     pub fn is_empty(&self) -> bool {
-        self.binds.is_empty() && self.pin_index.is_none() && !self.end_reached
+        self.binds.is_empty()
+            && self.pin_index.is_none()
+            && self.retired.is_empty()
+            && !self.end_reached
+            && self.range_update.is_none()
+            && self.viewability.is_none()
     }
 }
 
@@ -93,6 +105,13 @@ impl DriverSet {
             .any(|driver| driver.wants_frame(tree))
     }
 
+    pub fn next_wake_ms(&self) -> Option<f64> {
+        self.lists
+            .iter()
+            .filter_map(|entry| entry.value.as_ref()?.next_wake_ms())
+            .min_by(f64::total_cmp)
+    }
+
     pub fn take_events(&mut self) -> Vec<DriverEvent> {
         std::mem::take(&mut self.events)
     }
@@ -136,13 +155,85 @@ impl DriverSet {
         estimate: f32,
         overscan: i32,
         blocked: bool,
+        max_pool_per_type: u16,
     ) -> bool {
         let Some(driver) = get_mut(&mut self.lists, id) else {
             return false;
         };
-        driver.configure(estimate, overscan, blocked);
+        driver.configure(estimate, overscan, blocked, max_pool_per_type);
         self.dirty = true;
         true
+    }
+
+    pub fn set_list_item_types(
+        &mut self,
+        tree: &mut Tree,
+        id: DriverId,
+        types: Vec<u16>,
+    ) -> Vec<(u32, i32)> {
+        self.dirty = true;
+        get_mut(&mut self.lists, id)
+            .map_or_else(Vec::new, |driver| driver.set_item_types(tree, types))
+    }
+
+    pub fn patch_list_item_types(
+        &mut self,
+        tree: &mut Tree,
+        id: DriverId,
+        patch: ListTypePatch,
+    ) -> Vec<(u32, i32)> {
+        self.dirty = true;
+        get_mut(&mut self.lists, id)
+            .map_or_else(Vec::new, |driver| driver.patch_item_types(tree, patch))
+    }
+
+    pub fn set_list_spans(&mut self, id: DriverId, spans: Vec<u16>) {
+        if let Some(driver) = get_mut(&mut self.lists, id) {
+            self.dirty |= driver.set_spans(spans);
+        }
+    }
+
+    pub fn patch_list_spans(&mut self, id: DriverId, patch: ListTypePatch) {
+        if let Some(driver) = get_mut(&mut self.lists, id) {
+            self.dirty |= driver.patch_spans(patch);
+        }
+    }
+
+    pub fn list_snap_target(
+        &self,
+        tree: &Tree,
+        viewport: NodeId,
+        prop: crate::motion::AnimProp,
+    ) -> Option<f32> {
+        let id = self.driver_for_viewport(viewport)?;
+        let entry = self.lists.get(id.index as usize)?;
+        if entry.generation != id.generation {
+            return None;
+        }
+        entry.value.as_ref()?.snap_target(tree, prop)
+    }
+
+    pub fn set_list_animation(
+        &mut self,
+        tree: &mut Tree,
+        id: DriverId,
+        config: ListAnimationConfig,
+    ) {
+        if let Some(driver) = get_mut(&mut self.lists, id) {
+            self.dirty |= driver.set_animation(tree, config);
+        }
+    }
+
+    pub fn set_list_viewability(&mut self, id: DriverId, config: Option<ListViewabilityConfig>) {
+        if let Some(driver) = get_mut(&mut self.lists, id) {
+            self.dirty |= driver.set_viewability(config);
+        }
+    }
+
+    pub fn set_list_observe_range(&mut self, id: DriverId, observe: bool) {
+        if let Some(driver) = get_mut(&mut self.lists, id) {
+            self.dirty |= driver.set_observe_range(observe);
+        }
     }
 
     pub fn apply_list_diff(
@@ -210,8 +301,8 @@ impl DriverSet {
     pub fn hide_failed_list_binds(&mut self, tree: &mut Tree, batches: &[ListBindBatch]) {
         for batch in batches {
             if let Some(driver) = get_mut(&mut self.lists, batch.id) {
-                for &(slot, _) in &batch.binds {
-                    driver.hide_failed_bind(tree, slot);
+                for bind in &batch.binds {
+                    driver.hide_failed_bind(tree, bind.slot);
                 }
             }
         }
@@ -228,6 +319,24 @@ impl DriverSet {
         driver.configure_layout(layout)?;
         self.dirty = true;
         Ok(true)
+    }
+
+    pub fn driver_for_viewport(&self, viewport: NodeId) -> Option<DriverId> {
+        self.lists.iter().enumerate().find_map(|(index, entry)| {
+            let driver = entry.value.as_ref()?;
+            (driver.viewport() == Some(viewport)).then_some(DriverId {
+                index: crate::cast::u32_from_usize(index),
+                generation: entry.generation,
+            })
+        })
+    }
+
+    pub fn list_visible_range(&self, id: DriverId, tree: &Tree) -> Option<std::ops::Range<u32>> {
+        let entry = self.lists.get(id.index as usize)?;
+        if entry.generation != id.generation {
+            return None;
+        }
+        entry.value.as_ref()?.visible_range(tree)
     }
 
     pub fn list_scroll_to_index(

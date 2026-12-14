@@ -5124,6 +5124,7 @@ dependencies = [
  "ash",
  "base64 0.22.1",
  "engine",
+ "image-webp",
  "impasto",
  "libloading",
  "objc2",

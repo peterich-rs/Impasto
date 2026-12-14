@@ -22,6 +22,24 @@ impl TelemetryProfile {
             _ => Self::Off,
         }
     }
+
+    pub fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Counters,
+            2 => Self::GpuAndTimeline,
+            3 => Self::DeepInspect,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Counters => "counters",
+            Self::GpuAndTimeline => "gpu_timeline",
+            Self::DeepInspect => "deep_inspect",
+        }
+    }
 }
 
 /// Source that scheduled the frame.

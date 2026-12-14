@@ -48,6 +48,7 @@ pub struct ResolvedClassStyle {
     pub props: Option<Rc<ClassProps>>,
     pub object_fit: Option<ResizeMode>,
     pub z_index: i32,
+    pub perspective: Option<crate::geometry::Points>,
     pub uses_environment: bool,
     authored: AuthoredProperties,
 }
@@ -165,6 +166,7 @@ impl ResolvedStyleCache {
             text: (style.text != TextStyle::DEFAULT).then(|| Rc::new(style.text)),
             props: (props != ClassProps::default()).then(|| Rc::new(props)),
             z_index: style.z_index,
+            perspective: style.perspective,
             uses_environment: !style.pending.env.is_empty(),
             authored: style.pending.authored,
         });

@@ -403,6 +403,13 @@ impl Tree {
         }
     }
 
+    /// Cancels an active trackpad wheel scroll session (for example when a JS
+    /// `onWheel` listener calls `preventDefault()` mid-gesture) so ancestor
+    /// scroll containers release dragging state and settle any overscroll.
+    pub fn cancel_wheel_scroll(&mut self) {
+        self.finish_wheel_scroll();
+    }
+
     fn step_wheel(&mut self, event: PointerEvent) -> Option<Gesture> {
         let hit = self.hit_root(event.x, event.y)?;
         let id = self.scroll_for(hit, -event.dx, -event.dy, None, false)?;

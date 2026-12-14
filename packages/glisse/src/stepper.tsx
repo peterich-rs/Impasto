@@ -1,4 +1,4 @@
-import { cleanup, signal, split, View, type PointerEvent, type Ref, type ViewProps } from "impasto";
+import { cleanup, effect, signal, split, View, type Node, type PointerEvent, type Ref, type ViewProps } from "impasto";
 import { forwardNodeRef, Glass } from "./glass";
 import { useControllable } from "./internal/controllable";
 import { MinusIcon, PlusIcon } from "./internal/icons";
@@ -50,6 +50,7 @@ export function Stepper(props: StepperProps) {
   const { scheme, tokens, reduceMotion, highContrast } = useGlisseTheme();
   const withinGlass = WithinGlassContext();
   const layoutSize = signal({ width: 92, height: 36 });
+  const rootNode = signal<Node | null>(null);
   const decPressed = signal(false);
   const incPressed = signal(false);
 
@@ -64,6 +65,12 @@ export function Stepper(props: StepperProps) {
     disabled: () => Boolean(own.disabled),
     size: layoutSize,
     reducedMotion: reduceMotion,
+  });
+
+  effect(() => {
+    const node = rootNode();
+    if (!node) return;
+    return press.bindTransform(node);
   });
 
   const minVal = () => own.min ?? -Infinity;
@@ -229,15 +236,16 @@ export function Stepper(props: StepperProps) {
       role="group"
       accessibilityValue={String(value())}
       {...rest}
-      ref={(node) => forwardNodeRef(own.ref, node)}
+      ref={(node) => {
+        rootNode.set(node);
+        forwardNodeRef(own.ref, node);
+      }}
       onLayout={(rect) => layoutSize.set({ width: rect.width, height: rect.height })}
       style={[
         {
           alignSelf: "flex-start",
           borderRadius: radius(),
           opacity: own.disabled ? 0.45 : 1,
-          scale: `${press.scaleX()} ${press.scaleY()}` as `${number} ${number}`,
-          translate: `${press.translateX()}px ${press.translateY()}px` as `${number}px ${number}px`,
         },
         own.style,
       ]}
@@ -269,7 +277,7 @@ export function Stepper(props: StepperProps) {
           pressed={press.pressed()}
           pointerX={press.pointerX()}
           pointerY={press.pointerY()}
-          glow={press.glow()}
+          glowMotion={press.glow}
           blur={3}
           saturation={tokens().fieldSaturate}
           gain={tokens().fieldGain}

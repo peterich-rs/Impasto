@@ -71,6 +71,7 @@ pub(super) async fn search_profile(
             path: tree.path(id),
             detail: String::new(),
             fields: Vec::new(),
+            highlight: None,
         }))
 }
 

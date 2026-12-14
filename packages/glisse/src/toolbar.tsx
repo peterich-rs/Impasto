@@ -1,4 +1,5 @@
 import {
+  effect,
   signal,
   split,
   Text,
@@ -118,6 +119,7 @@ function isToolbarGroup(entry: ToolbarEntry): entry is readonly ToolbarItem[] {
 function ToolbarGroup(props: { items: readonly ToolbarItem[] }) {
   const { scheme, tokens, reduceMotion } = useGlisseTheme();
   const groupSize = signal({ width: 80, height: 28 });
+  const groupNode = signal<Node | null>(null);
 
   const press = createPressController({
     active: () => true,
@@ -125,10 +127,17 @@ function ToolbarGroup(props: { items: readonly ToolbarItem[] }) {
     reducedMotion: reduceMotion,
   });
 
+  effect(() => {
+    const node = groupNode();
+    if (!node) return;
+    return press.bindTransform(node);
+  });
+
   const single = () => props.items.length === 1;
 
   return (
     <View
+      ref={groupNode}
       role="group"
       onLayout={(rect) => groupSize.set({ width: rect.width, height: rect.height })}
       onHover={() => press.onHover()}
@@ -142,8 +151,6 @@ function ToolbarGroup(props: { items: readonly ToolbarItem[] }) {
       style={{
         alignSelf: "center",
         borderRadius: 14,
-        scale: `${press.scaleX()} ${press.scaleY()}` as `${number} ${number}`,
-        translate: `${press.translateX()}px ${press.translateY()}px` as `${number}px ${number}px`,
       }}
     >
       <Glass
@@ -157,7 +164,7 @@ function ToolbarGroup(props: { items: readonly ToolbarItem[] }) {
         pressed={press.pressed()}
         pointerX={press.pointerX()}
         pointerY={press.pointerY()}
-        glow={press.glow()}
+        glowMotion={press.glow}
         blur={3}
         saturation={tokens().fieldSaturate}
         gain={tokens().fieldGain}

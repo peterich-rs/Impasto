@@ -336,6 +336,9 @@ impl Tree {
             scale_x: transform.scale[0],
             scale_y: transform.scale[1],
             pivot: geometry.pivot,
+            matrix4: geometry.matrix4,
+            backface_hidden: geometry.backface_hidden,
+            child_perspective: geometry.child_perspective,
         })
     }
 
@@ -444,6 +447,7 @@ mod tests {
             scroll,
             Some(ListCompositorWindow {
                 bounds: [70.0, 350.0],
+                viewability_bounds: None,
                 prefetch_edges: [None; 2],
                 horizontal_thumb: None,
                 vertical_thumb: None,

@@ -185,11 +185,39 @@ pub struct RasterBreakdownRecord {
     pub image_resident_bytes: u64,
     pub offscreen_peak_bytes: u64,
     pub offscreen_passes: u32,
+    #[serde(default)]
+    pub backdrop_passes: u32,
     pub direct_present: bool,
     #[serde(default)]
     pub partial_redraw: bool,
     #[serde(default)]
     pub damage_area_pct: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_redraw_reason: Option<String>,
+    #[serde(default)]
+    pub picture_cache_hits: u32,
+    #[serde(default)]
+    pub picture_cache_misses: u32,
+    #[serde(default)]
+    pub picture_cache_promotions: u32,
+    #[serde(default)]
+    pub picture_cache_evictions: u32,
+    #[serde(default)]
+    pub picture_cache_bytes: u64,
+    #[serde(default)]
+    pub picture_cache_peak_bytes: u64,
+    #[serde(default)]
+    pub promotion_alloc_bytes: u64,
+    #[serde(default)]
+    pub shadow_cache_bytes: u64,
+    #[serde(default)]
+    pub backing_texture_bytes: u64,
+    #[serde(default)]
+    pub pictures_replayed: u32,
+    #[serde(default)]
+    pub commands_replayed: u32,
+    #[serde(default)]
+    pub layers_culled: u32,
     #[serde(default)]
     pub unbounded_glyph_runs: u32,
 }

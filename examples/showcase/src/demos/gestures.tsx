@@ -1,16 +1,51 @@
-import { signal, Text, View } from "impasto";
+import {
+  bindMotion,
+  cleanup,
+  decay,
+  effect,
+  motionValue,
+  parallel,
+  play,
+  signal,
+  spring,
+  Text,
+  View,
+  type AnimationHandle,
+  type Node,
+} from "impasto";
 import { ActionButton, Card, MonoLabel, PageHeader, Section, usePalette } from "../components/chrome";
 
 export function GesturesDemo() {
   const palette = usePalette();
+  const puckNode = signal<Node | null>(null);
   const puckX = signal(0);
   const puckY = signal(0);
+  const puckXMV = motionValue(0);
+  const puckYMV = motionValue(0);
   const wheelScale = signal(1);
   const wheelOffset = signal({ x: 0, y: 0 });
   const hovered = signal(false);
   const hitSlopCount = signal(0);
   const events = signal<readonly { id: number; text: string }[]>([]);
   let nextId = 1;
+  let puckHandle: AnimationHandle | null = null;
+
+  const stopPuck = () => {
+    puckHandle?.stop();
+    puckHandle = null;
+  };
+
+  effect(() => {
+    const node = puckNode();
+    if (!node) return;
+    return bindMotion(node, { translateX: puckXMV, translateY: puckYMV });
+  });
+
+  cleanup(() => {
+    stopPuck();
+    puckXMV.dispose();
+    puckYMV.dispose();
+  });
 
   const logEvent = (text: string) => {
     const id = nextId++;
@@ -21,7 +56,7 @@ export function GesturesDemo() {
     <View style={{ gap: 18 }}>
       <PageHeader
         title="Gestures & Hit Testing"
-        subtitle="Multi-recognizer drag/tap/double-tap/long-press/swipe, hitSlop expansion, pointer hover/wheel, and accessibility labels."
+        subtitle="Multi-recognizer drag/tap/double-tap/long-press/swipe, decay fling bounce, hitSlop expansion, and pointer hover/wheel."
         badge="Interaction"
       />
 
@@ -34,8 +69,15 @@ export function GesturesDemo() {
             <ActionButton
               label="Center Puck"
               onClick={() => {
+                stopPuck();
                 puckX.set(0);
                 puckY.set(0);
+                puckHandle = play(
+                  parallel(
+                    spring(puckXMV, 0, { stiffness: 320, damping: 24 }),
+                    spring(puckYMV, 0, { stiffness: 320, damping: 24 }),
+                  ),
+                );
                 logEvent("reset puck");
               }}
             />
@@ -53,6 +95,7 @@ export function GesturesDemo() {
             }}
           >
             <View
+              ref={puckNode}
               role="button"
               accessibilityLabel="Gesture Puck"
               dragClaim="free"
@@ -67,12 +110,36 @@ export function GesturesDemo() {
               onDoubleTap={() => logEvent("doubleTap")}
               onLongPress={() => logEvent("longPress")}
               onSwipe={(e) => logEvent(`swipe ${e.direction} (vx=${Math.round(e.vx)})`)}
-              onDragBegin={() => logEvent("dragBegin")}
-              onDragBy={(dx, dy) => {
-                puckX.update((x) => Math.max(-110, Math.min(110, x + dx)));
-                puckY.update((y) => Math.max(-48, Math.min(48, y + dy)));
+              onDragBegin={() => {
+                stopPuck();
+                logEvent("dragBegin");
               }}
-              onDragEnd={() => logEvent("dragEnd")}
+              onDragBy={(dx, dy) => {
+                const nx = Math.max(-110, Math.min(110, puckXMV.get() + dx));
+                const ny = Math.max(-48, Math.min(48, puckYMV.get() + dy));
+                puckXMV.set(nx);
+                puckYMV.set(ny);
+                puckX.set(nx);
+                puckY.set(ny);
+              }}
+              onDragEnd={(vx, vy) => {
+                logEvent("dragEnd");
+                if (Math.hypot(vx, vy) > 80) {
+                  stopPuck();
+                  const handle = play(
+                    parallel(
+                      decay(puckXMV, { velocity: vx, deceleration: 0.994, clamp: [-110, 110], bounce: true }),
+                      decay(puckYMV, { velocity: vy, deceleration: 0.994, clamp: [-48, 48], bounce: true }),
+                    ),
+                  );
+                  puckHandle = handle;
+                  void handle.finished.then(() => {
+                    if (puckHandle === handle) puckHandle = null;
+                    puckX.set(puckXMV.get());
+                    puckY.set(puckYMV.get());
+                  });
+                }
+              }}
               style={{
                 width: 96,
                 height: 54,
@@ -80,7 +147,6 @@ export function GesturesDemo() {
                 backgroundColor: palette().accent,
                 alignItems: "center",
                 justifyContent: "center",
-                translate: `${puckX()}px ${puckY()}px`,
               }}
             >
               <Text style={{ fontSize: 12, fontWeight: "700", color: palette().accentText }}>

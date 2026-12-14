@@ -3,6 +3,13 @@ version = "0.1.0"
 targets = ["macos", "android", "ios"]
 assets = "assets"
 
+[macos.window]
+title = "Impasto Gallery"
+width = 1280
+height = 820
+min_width = 390
+min_height = 640
+
 [android]
 application_id = "dev.impasto.gallery"
 

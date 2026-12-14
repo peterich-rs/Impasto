@@ -284,6 +284,7 @@ pub struct CompositorSample {
 pub struct CompositorSnapshot {
     pub target_ms: f64,
     pub samples: Vec<CompositorSample>,
+    pub program_samples: Vec<super::CompositorProgramSample>,
 }
 
 /// Writes sorted tracks grouped by target layer. The original transform state avoids

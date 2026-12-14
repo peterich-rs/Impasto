@@ -12,13 +12,17 @@ pub(in crate::player::vm) fn populate_public<'js>(
 ) -> js::Result<()> {
     let host = host_from_ctx(ctx)?;
     let path = host.dom.path_constructor.borrow().clone();
-    if let Some(path) = path {
+    let offscreen = host.dom.offscreen_constructor.borrow().clone();
+    if let (Some(path), Some(offscreen)) = (path, offscreen) {
         api.set("Path2D", path.restore(ctx)?)?;
+        api.set("createOffscreenCanvas", offscreen.restore(ctx)?)?;
     } else {
         canvas::install_exports(ctx, api)?;
         api.remove("bindCanvas")?;
         let path: Value = api.get("Path2D")?;
         *host.dom.path_constructor.borrow_mut() = Some(GcRoot::new(ctx, path)?);
+        let offscreen: Value = api.get("createOffscreenCanvas")?;
+        *host.dom.offscreen_constructor.borrow_mut() = Some(GcRoot::new(ctx, offscreen)?);
     }
     for &name in impasto_api::IMPASTO_EXPORTS {
         if api.contains_key(name)? {
@@ -249,17 +253,17 @@ fn call<'js>(
         "onFrame" | "onLayout" | "onBackGesture" => {
             subscribe(host, ctx, name, Function::from_value(arg(0))?)
         }
-        "onBack" | "bindKeymap" => {
+        "onBack" | "bindKeymap" | "requestFrameRate" => {
             let native_args = if name == "bindKeymap" {
                 vec![node::number(ctx, id(host, ctx, &arg(0))?), arg(1), arg(2)]
             } else {
                 args.to_vec()
             };
             let token = dispatch(host, ctx, name, &native_args)?;
-            let off = if name == "onBack" {
-                "offBack"
-            } else {
-                "unbindKeymap"
+            let off = match name {
+                "onBack" => "offBack",
+                "bindKeymap" => "unbindKeymap",
+                _ => "releaseFrameRate",
             };
             let dispose = bound_fn(ctx, &[token], move |ctx, _this, _args, data| {
                 let host = host_from_ctx(ctx)?;
@@ -271,19 +275,69 @@ fn call<'js>(
             }
             Ok(dispose.into_value())
         }
-        "createScrollController" => drivers::scroll(host, ctx),
-        "requestFrame" | "setBackEnabled" | "pointerPosition" | "compositionCapabilities" => {
-            dispatch(host, ctx, name, args)
+        "createFrameClock" => {
+            let api = frame_clock_api(host, ctx)?;
+            let create: Function = api.get("createFrameClock")?;
+            create.call((arg(0),))
         }
+        "createAnimationLoop" => {
+            let api = frame_clock_api(host, ctx)?;
+            let create: Function = api.get("createAnimationLoop")?;
+            let loop_obj: Object = create.call((arg(0), arg(1)))?;
+            if reactive::owner_handle(ctx)?.is_some() {
+                let stop: Function = loop_obj.get("stop")?;
+                reactive::on_cleanup(ctx, &stop)?;
+            }
+            Ok(loop_obj.into_value())
+        }
+        "createScrollController" => drivers::scroll(host, ctx),
+        "createListPool" => list::create_pool(host, ctx, args.first().cloned()),
+        "createListStore" => list::create_store(host, ctx, Rest(args.to_vec())),
+        "requestFrame"
+        | "setBackEnabled"
+        | "setFrameRatePolicy"
+        | "pointerPosition"
+        | "compositionCapabilities" => dispatch(host, ctx, name, args),
         "animate" => {
-            let mut args = args.to_vec();
-            let node = id(host, ctx, &arg(0))?;
-            args[0] = node::number(ctx, node);
-            dispatch(host, ctx, name, &args)
+            if args.len() >= 2 && args[1].is_object() {
+                let api = motion::motion_api(host, ctx)?;
+                let func: Function = api.get("animateV2")?;
+                func.call((arg(0), arg(1), arg(2)))
+            } else {
+                let mut args = args.to_vec();
+                let node = id(host, ctx, &arg(0))?;
+                args[0] = node::number(ctx, node);
+                dispatch(host, ctx, name, &args)
+            }
         }
         "stopAnimation" => {
             let raw = bindings::handle(ctx, args, 0)?;
             host.enqueue(Op::StopAnimation(engine::scene::CompositorTrackId(raw)));
+            Ok(undefined())
+        }
+        "motionValue" | "add" | "subtract" | "multiply" | "divide" | "modulo" | "interpolate"
+        | "diffClamp" | "timing" | "spring" | "decay" | "keyframes" | "delay" | "sequence"
+        | "parallel" | "stagger" | "loop" | "play" | "createMotion" => {
+            let api = motion::motion_api(host, ctx)?;
+            let func: Function = api.get(name)?;
+            let mut call_args = Args::new(ctx.clone(), args.len());
+            call_args.push_args(args.iter().cloned())?;
+            func.call_arg(call_args)
+        }
+        "bindMotion" | "bindScroll" => {
+            let api = motion::motion_api(host, ctx)?;
+            let func: Function = api.get(name)?;
+            let mut call_args = Args::new(ctx.clone(), args.len());
+            call_args.push_args(args.iter().cloned())?;
+            let dispose: Value = func.call_arg(call_args)?;
+            if reactive::owner_handle(ctx)?.is_some() {
+                reactive::on_cleanup_value(ctx, &dispose)?;
+            }
+            Ok(dispose)
+        }
+        "invalidateCanvas" => {
+            let node = id(host, ctx, &arg(0))?;
+            canvas::invalidate_node(host, node.to_raw());
             Ok(undefined())
         }
         "registerShaderProgram" => {
@@ -548,6 +602,30 @@ fn debug<'js>(ctx: &Ctx<'js>) -> js::Result<Object<'js>> {
         )?;
     }
     Ok(debug)
+}
+
+fn frame_clock_api<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<Object<'js>> {
+    if let Some(saved) = host.dom.frame_clock_api.borrow().clone() {
+        return saved.restore(ctx).and_then(Object::from_value);
+    }
+    let factory: Function = ctx.eval(include_str!("frame_clock.js"))?;
+    let acquire_frame_rate = Function::new(ctx.clone(), |ctx: Ctx<'js>, policy: Value<'js>| {
+        let host = host_from_ctx(&ctx)?;
+        let token = dispatch(&host, &ctx, "requestFrameRate", &[policy])?;
+        let release = bound_fn(&ctx, &[token], |ctx, _this, _args, data| {
+            let host = host_from_ctx(ctx)?;
+            let token = data.first().cloned().ok_or(js::Error::Unknown)?;
+            dispatch(&host, ctx, "releaseFrameRate", &[token])
+        })?;
+        Ok::<_, js::Error>(release)
+    })?;
+    let is_reduce_motion = Function::new(ctx.clone(), |ctx: Ctx<'js>| {
+        let host = host_from_ctx(&ctx)?;
+        Ok::<_, js::Error>(host.inner().reduce_motion.get())
+    })?;
+    let api: Object = factory.call((acquire_frame_rate, is_reduce_motion))?;
+    *host.dom.frame_clock_api.borrow_mut() = Some(GcRoot::new(ctx, api.clone().into_value())?);
+    Ok(api)
 }
 
 fn cached_function<'js>(

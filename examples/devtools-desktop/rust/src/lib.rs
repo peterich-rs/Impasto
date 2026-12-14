@@ -373,32 +373,15 @@ impl Desktop {
         session::set_profile(self, profile, repaint_tracking).await
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the viewport projection export takes canvas coordinates and selected records"
-    )]
     pub fn project_frame_strip(
         &self,
         width: f64,
         height: f64,
         start_index: u32,
         visible_count: u32,
-        selected: Option<String>,
-        range_start: Option<String>,
-        range_end: Option<String>,
         problem: Option<String>,
     ) -> ProjectedCanvas {
-        session::project_frame_strip(
-            self,
-            width,
-            height,
-            start_index,
-            visible_count,
-            selected,
-            range_start,
-            range_end,
-            problem,
-        )
+        session::project_frame_strip(self, width, height, start_index, visible_count, problem)
     }
 
     pub fn hit_test_frame_strip(
@@ -861,6 +844,18 @@ impl Desktop {
         network_inspection::project_network_waterfall(self, token, hop, width, height)
     }
 
+    pub fn hit_test_network_waterfall(
+        &self,
+        token: String,
+        hop: Option<u32>,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> Option<Hit> {
+        network_inspection::hit_test_network_waterfall(self, token, hop, x, y, width, height)
+    }
+
     pub async fn fetch_network_body(
         &self,
         token: String,
@@ -955,6 +950,10 @@ impl Desktop {
 
     pub fn format_curl(&self, token: String) -> Result<String, DesktopError> {
         network_inspection::format_curl(self, token)
+    }
+
+    pub fn overview_window_start(&self, track: u32) -> Option<f64> {
+        projection::overview_start(&self.read().data, track)
     }
 
     pub fn overview_window_end(&self, track: u32) -> f64 {

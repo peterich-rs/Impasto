@@ -396,7 +396,7 @@ fn watchlist_publishes_quotes_during_drag_and_coast() {
     let mut time = 0.0;
     let first = wait_for_text(session.as_mut(), &mut time, "腾讯控股");
     let start = visible_watch_rows(&first);
-    let (x, y) = text_spot(&first, "宁德时代");
+    let (x, y) = text_spot(&first, "小米集团");
     session.pointer(PointerEvent::new(Phase::Down, x, y, time));
     let mut dragged = first;
     for step in 1u16..=3 {
@@ -514,7 +514,7 @@ fn scrolled_watch_rows_stay_in_order() {
         "need visible rows, texts {:?}",
         texts(&shown)
     );
-    let (x, y) = text_spot(&shown, "宁德时代");
+    let (x, y) = text_spot(&shown, "小米集团");
     for step in 0..6 {
         let time = 200.0 + f64::from(step) * 80.0;
         session.pointer(PointerEvent::new(Phase::Down, x, y, time));
@@ -557,7 +557,7 @@ fn settings_tab_renders_preferences_and_returns_to_the_watchlist() {
             "{expected} missing {labels:?}"
         );
     }
-    click_label(session.as_mut(), "自选");
+    click_label(session.as_mut(), "行情");
     let mut back = session.frame(session::FrameTime::at(160.0));
     for step in 0..6 {
         let next = session.frame(session::FrameTime::at(176.0 + f64::from(step) * 16.0));
@@ -592,14 +592,14 @@ fn stocks_desktop_switches_symbols_and_keeps_chart_and_book_inline() {
         "chart {chart_x}, book {book_x}"
     );
 
-    // Apple sits near the top of the saved list so it stays mounted at this height.
-    let (x, y) = text_spot(&first, "Apple");
+    // Alibaba sits near the top of the markets list so it stays mounted at this height.
+    let (x, y) = text_spot(&first, "阿里巴巴");
     click(session.as_mut(), x, y);
-    let changed = wait_for_text(session.as_mut(), &mut time, "Apple");
+    let changed = wait_for_text(session.as_mut(), &mut time, "阿里巴巴");
     assert_eq!(
         texts(&changed)
             .iter()
-            .filter(|text| **text == "AAPL")
+            .filter(|text| **text == "09988")
             .count(),
         2,
         "selected symbol should appear in both panes"
@@ -890,7 +890,7 @@ fn stocks_phone_reopens_during_exit_without_leaving_a_detail() {
     let mut time = 0.0;
     let home = wait_for_text(session.as_mut(), &mut time, "腾讯控股");
     let (x, y) = text_spot(&home, "腾讯控股");
-    let (other_x, other_y) = text_spot(&home, "Apple");
+    let (other_x, other_y) = text_spot(&home, "阿里巴巴");
     click(session.as_mut(), x, y);
     wait_for_label(session.as_mut(), &mut time, "返回");
     click(session.as_mut(), other_x, other_y);
@@ -915,7 +915,7 @@ fn stocks_phone_reopens_during_exit_without_leaving_a_detail() {
     click(session.as_mut(), other_x, other_y);
     let mut reopened = wait_for_text(session.as_mut(), &mut time, "价格区间");
     let labels = texts(&reopened);
-    assert_eq!(labels.iter().filter(|label| **label == "AAPL").count(), 1);
+    assert_eq!(labels.iter().filter(|label| **label == "09988").count(), 1);
     assert!(!labels.iter().any(|label| label == "00700"), "{labels:?}");
     session.input(InputEvent::Back);
     for _ in 0..48 {
@@ -1006,5 +1006,226 @@ fn repeated_stock_navigation_releases_reactive_nodes_and_quickjs_heap() {
         "heap grew from {} to {} bytes",
         before.malloc_size,
         after.malloc_size,
+    );
+}
+
+#[test]
+fn stock_chart_horizontal_wheel_pans_immediately_without_vertical_scroll_and_settles_scale() {
+    use engine::input::ScrollPhase;
+    let Some(mut session) = open_gallery() else {
+        return;
+    };
+    session.metrics(&Metrics::new(1280.0, 800.0, 2.0));
+    let mut time = 0.0;
+    let first = wait_for_text(session.as_mut(), &mut time, "分时");
+    let (daily_x, daily_y) = text_spot(&first, "1D");
+    click(session.as_mut(), daily_x, daily_y);
+    wait_for_text(session.as_mut(), &mut time, "MA5");
+    click_label(session.as_mut(), "暂停行情");
+
+    // Settle initial frame after switching to 1D and pausing quotes.
+    let mut chart_spot = None;
+    let mut baseline_pictures = None;
+    let mut before_y = None;
+    for _ in 0..10 {
+        time += 16.0;
+        let frame = session.frame(session::FrameTime::at(time));
+        let faults = session.take_faults();
+        assert!(faults.is_empty(), "{faults:?}");
+        if let Some(spot) = chart_origin(&frame, 320.0) {
+            chart_spot = Some(spot);
+            baseline_pictures = Some(chart_pictures(&frame, 320.0));
+            if texts(&frame).iter().any(|t| t == "分时") {
+                before_y = Some(text_spot(&frame, "分时").1);
+            }
+        }
+        if chart_spot.is_some() && redraws(&frame) == 0 {
+            break;
+        }
+    }
+    let (plot_x, plot_y) = chart_spot.expect("desktop 1D chart canvas origin");
+    let baseline_pictures = baseline_pictures.expect("baseline chart picture");
+    let before_y = before_y.expect("分时 tab y before wheel");
+    let cx = plot_x + 120.0;
+    let cy = plot_y + 100.0;
+
+    // Small trackpad horizontal swipe (< slot/2 per sample) with minor vertical noise:
+    // must immediately redraw/pan on the very first sample and must NOT scroll vertically.
+    session.pointer(PointerEvent::wheel_with_phase(
+        cx,
+        cy,
+        time,
+        -1.6,
+        0.5,
+        ScrollPhase::Began,
+    ));
+    time += 16.0;
+    let first_pan = session.frame(session::FrameTime::at(time));
+    let faults = session.take_faults();
+    assert!(faults.is_empty(), "{faults:?}");
+    assert!(
+        redraws(&first_pan) > 0,
+        "small horizontal wheel delta (-1.6pt) must pan immediately without waiting for slot/2 threshold"
+    );
+    assert_ne!(
+        chart_pictures(&first_pan, 320.0),
+        baseline_pictures,
+        "chart picture should update immediately on first horizontal wheel sample"
+    );
+    let after_first_y = text_spot(&first_pan, "分时").1;
+    assert!(
+        (after_first_y - before_y).abs() < 0.5,
+        "horizontal chart wheel must not scroll page vertically: before={before_y}, after={after_first_y}"
+    );
+
+    // Continue panning left into historical bars with different price range, then end gesture.
+    for _ in 0..18 {
+        session.pointer(PointerEvent::wheel_with_phase(
+            cx,
+            cy,
+            time,
+            -12.0,
+            0.8,
+            ScrollPhase::Changed,
+        ));
+        time += 16.0;
+        let frame = session.frame(session::FrameTime::at(time));
+        let faults = session.take_faults();
+        assert!(faults.is_empty(), "{faults:?}");
+        if texts(&frame).iter().any(|t| t == "分时") {
+            let y = text_spot(&frame, "分时").1;
+            assert!(
+                (y - before_y).abs() < 0.5,
+                "page scrolled vertically mid-horizontal pan: before={before_y}, after={y}"
+            );
+        }
+    }
+    session.pointer(PointerEvent::wheel_with_phase(
+        cx,
+        cy,
+        time,
+        0.0,
+        0.0,
+        ScrollPhase::Ended,
+    ));
+
+    // Scale micro-animation should run across multiple frames after panning ends,
+    // actually update the rendered chart picture to the new price range, and settle cleanly.
+    let mut animating_frames = 0u32;
+    let mut settled = false;
+    let mut settled_pictures = None;
+    let mut pan_end_pictures = None;
+    for step in 0..80 {
+        time += 16.0;
+        let frame = session.frame(session::FrameTime::at(time));
+        let faults = session.take_faults();
+        assert!(faults.is_empty(), "{faults:?}");
+        if step == 0 {
+            pan_end_pictures = Some(chart_pictures(&frame, 320.0));
+        }
+        if redraws(&frame) > 0 {
+            animating_frames += 1;
+            settled_pictures = Some(chart_pictures(&frame, 320.0));
+        } else {
+            settled = true;
+            break;
+        }
+    }
+    assert!(
+        animating_frames >= 2,
+        "Y-axis scale micro-animation should ease across multiple frames after pan ends, got {animating_frames}"
+    );
+    assert_ne!(
+        settled_pictures, pan_end_pictures,
+        "animated Y-axis scale must converge to the new visible high/low instead of freezing"
+    );
+    assert!(
+        settled,
+        "animated chart scale should settle cleanly to 0 redraws when idle"
+    );
+}
+
+#[test]
+fn gallery_market_tick_scene_delta_distribution() {
+    use engine::scene::SceneChanges;
+
+    let Some(mut session) = open_gallery() else {
+        return;
+    };
+    session.metrics(&phone());
+    let mut time = 0.0;
+    let first = wait_for_text(session.as_mut(), &mut time, "综合指数");
+    let faults = session.take_faults();
+    assert!(faults.is_empty(), "{faults:?}");
+
+    let mut total_layers = 0usize;
+    let mut total_pictures = 0usize;
+    let mut cacheable_pictures = 0usize;
+    if let Some(tree) = first.layers.as_deref() {
+        total_layers = tree.layers.len();
+        total_pictures = tree.pictures.len();
+        cacheable_pictures = tree
+            .pictures
+            .iter()
+            .filter(|p| p.cache_meta().is_phase1_cacheable())
+            .count();
+    }
+
+    let mut submitted_frames = 0u32;
+    let mut pictures_deltas = 0u32;
+    let mut layer_value_deltas = 0u32;
+    let mut topology_deltas = 0u32;
+    let mut no_delta_frames = 0u32;
+    let mut changed_layers_sum = 0usize;
+    let mut changed_layers_max = 0usize;
+    let mut updated_pics_sum = 0usize;
+
+    // Step 25 ticks at 200ms intervals (~5s of live market updates on Watchlist).
+    for _ in 0..25 {
+        time += 200.0;
+        let frame = session.frame(session::FrameTime::at(time));
+        let faults = session.take_faults();
+        assert!(faults.is_empty(), "{faults:?}");
+        if let Some(tree) = frame.layers.as_deref() {
+            submitted_frames += 1;
+            total_layers = tree.layers.len();
+            total_pictures = tree.pictures.len();
+            match frame.scene_delta.as_ref() {
+                None => no_delta_frames += 1,
+                Some(delta) => {
+                    let changed = delta
+                        .removed_or_changed
+                        .len()
+                        .max(delta.inserted_or_changed.len());
+                    changed_layers_sum += changed;
+                    changed_layers_max = changed_layers_max.max(changed);
+                    match &delta.changes {
+                        SceneChanges::Pictures(updates) => {
+                            pictures_deltas += 1;
+                            updated_pics_sum += updates.len();
+                        }
+                        SceneChanges::LayerValues => layer_value_deltas += 1,
+                        SceneChanges::Topology => topology_deltas += 1,
+                    }
+                }
+            }
+        }
+    }
+
+    eprintln!(
+        "GALLERY_BASELINE: total_layers={total_layers} total_pictures={total_pictures} \
+         cacheable_pictures={cacheable_pictures} submitted={submitted_frames} \
+         pictures_deltas={pictures_deltas} layer_value_deltas={layer_value_deltas} \
+         topology_deltas={topology_deltas} no_delta={no_delta_frames} \
+         changed_layers_sum={changed_layers_sum} changed_layers_max={changed_layers_max} \
+         updated_pics_sum={updated_pics_sum}"
+    );
+    assert!(
+        submitted_frames > 0,
+        "expected live market ticks to submit frames"
+    );
+    assert_eq!(
+        no_delta_frames, 0,
+        "live market ticks should produce SceneDelta"
     );
 }

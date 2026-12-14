@@ -1,8 +1,8 @@
-import { signal, cleanup } from "impasto";
+import { signal, cleanup, store as createStore, reconcile, unwrap, type Accessor } from "impasto";
 /**
- * Devtools state: Impasto signals over the `@impasto/devtools` module.
- * Pulls are cursor-based (each channel tracks the last `seq` it saw) and
- * gated on the hub revision. Frame samples are pulled on demand.
+ * Devtools state: fine-grained Impasto store + signals over the `@impasto/devtools` module.
+ * Pulls are cursor-based (each channel tracks the last `seq` it saw), gated on the hub
+ * revision, and reconciled by `seq` so unchanged rows keep their reactive identity.
  */
 
 import { appendCapped } from "./cursor.ts";
@@ -19,11 +19,25 @@ export type {
   PhaseSample,
 } from "@impasto/devtools/native";
 
-export const logs = signal<LogLine[]>([]);
-export const errors = signal<DiagError[]>([]);
-export const network = signal<NetEntry[]>([]);
+type ChannelsState = {
+  logs: LogLine[];
+  errors: DiagError[];
+  network: NetEntry[];
+  frames: FrameSample[];
+};
+
+const [channels, setChannels] = createStore<ChannelsState>({
+  logs: [],
+  errors: [],
+  network: [],
+  frames: [],
+});
+
+export const logs: Accessor<readonly LogLine[]> = () => channels.logs;
+export const errors: Accessor<readonly DiagError[]> = () => channels.errors;
+export const network: Accessor<readonly NetEntry[]> = () => channels.network;
+export const frames: Accessor<readonly FrameSample[]> = () => channels.frames;
 export const frameSnapshot = signal<FramePage | undefined>(undefined);
-export const frames = signal<FrameSample[]>([]);
 export const traceRecording = signal(false);
 export const traceResult = signal<string | null>(null);
 export const unseenErrors = signal(0);
@@ -44,9 +58,23 @@ function tailOf<
   T extends {
     seq: number;
   },
->(current: T[], fresh: T[], cap = 400): T[] {
-  return appendCapped(current, fresh, cap);
+>(current: readonly T[], fresh: readonly T[], cap = 400): T[] {
+  return appendCapped(current as T[], fresh as T[], cap);
 }
+
+/** Reconciles a batch of incoming network entries into the fine-grained store by `seq`. */
+export function reconcileNetworkEntries(incoming: readonly NetEntry[]): void {
+  if (incoming.length === 0) return;
+  const rows = new Map(unwrap(channels.network).map((entry) => [entry.seq, entry]));
+  for (const entry of incoming) rows.set(entry.seq, entry);
+  setChannels("network", reconcile(Array.from(rows.values()).slice(-150), { key: "seq" }));
+}
+
+/** Reconciles frame samples into the fine-grained store by `seq`. */
+export function reconcileFrameSamples(incoming: readonly FrameSample[]): void {
+  setChannels("frames", reconcile(incoming.slice(-120), { key: "seq" }));
+}
+
 function pull(force = false): void {
   const revision = raw.revision();
   if (!force && revision === lastRevision) {
@@ -56,24 +84,18 @@ function pull(force = false): void {
   const errorLines = raw.errors(cursors.errors).entries;
   if (errorLines.length > 0) {
     cursors.errors = errorLines[errorLines.length - 1].seq;
-    errors.update((prev) => tailOf(prev, errorLines));
+    setChannels("errors", reconcile(tailOf(unwrap(channels.errors), errorLines), { key: "seq" }));
     unseenErrors.update((n) => n + errorLines.length);
   }
   if (!pageOpen()) return;
   const logLines = raw.logs(cursors.logs).entries;
   if (logLines.length > 0) {
     cursors.logs = logLines[logLines.length - 1].seq;
-    logs.update((prev) => tailOf(prev, logLines));
+    setChannels("logs", reconcile(tailOf(unwrap(channels.logs), logLines), { key: "seq" }));
   }
   const netPage = raw.network(cursors.network);
   cursors.network = netPage.revision;
-  if (netPage.entries.length > 0) {
-    network.update((prev) => {
-      const rows = new Map(prev.map((entry) => [entry.seq, entry]));
-      for (const entry of netPage.entries) rows.set(entry.seq, entry);
-      return Array.from(rows.values()).slice(-150);
-    });
-  }
+  reconcileNetworkEntries(netPage.entries);
 }
 
 /** Latest listener/rejection error the banner should surface, if any. */
@@ -99,8 +121,8 @@ export const store = {
   },
   clear(): void {
     raw.clear();
-    logs.set([]);
-    errors.set([]);
+    setChannels("logs", reconcile([], { key: "seq" }));
+    setChannels("errors", reconcile([], { key: "seq" }));
     unseenErrors.set(0);
   },
   sampleFrames(): void {
@@ -108,7 +130,7 @@ export const store = {
     frameSnapshot.set(page);
     if (page.revision !== framesRevision) {
       framesRevision = page.revision;
-      frames.set(page.entries.slice(-120));
+      reconcileFrameSamples(page.entries);
     }
   },
   gpuTiming(frame: number): GpuFrameTiming | null {

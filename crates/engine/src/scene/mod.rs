@@ -2,6 +2,7 @@
 
 mod canvas;
 mod command;
+mod compositor_program;
 mod compositor_track;
 mod scroll;
 pub use scroll::{
@@ -19,9 +20,12 @@ pub mod text;
 pub use canvas::{
     CanvasBody, CanvasBrush, CanvasComposite, CanvasImageOp, CanvasImageRef, CanvasIsolation,
     CanvasList, CanvasOp, CanvasPaint, CanvasPath, CanvasTextOp, DashPattern, FillRule, LineCap,
-    LineJoin, PathVerb,
+    LineJoin, OffscreenCanvasSpec, PathVerb, PatternRepeat, TextStrokeStyle,
 };
 pub use command::{Command, DrawList, RectPaint};
+pub use compositor_program::{
+    CompositorProgram, CompositorProgramSample, ProgramBinding, apply_compositor_programs,
+};
 pub use compositor_track::{
     CompositorBlockReason, CompositorEligibility, CompositorProp, CompositorSample,
     CompositorSnapshot, CompositorTrack, CompositorTrackId, CompositorTransform,
@@ -31,12 +35,13 @@ pub(crate) use compositor_track::{compositor_alpha, list_scroll_prediction};
 pub use corners::CornerShape;
 pub use image::ContentMode;
 pub use layer::{
-    HiddenImageDemand, Layer, LayerId, LayerKind, LayerTree, LayerTreeError, PaintSlot, Picture,
-    PictureId, PictureUpdate, SELF_PICTURE, SceneChanges, SceneDelta,
+    HiddenImageDemand, Layer, LayerId, LayerKind, LayerTree, LayerTreeError, PaintBounds,
+    PaintSlot, Picture, PictureCacheMeta, PictureFlags, PictureId, PictureUpdate, SELF_PICTURE,
+    SceneChanges, SceneDelta,
 };
 pub use paint::{
-    BackdropMaterial, BlendMode, BoxShadow, ColorMatrix, ColorSpace, ColorStop, EdgeBorders,
-    Gradient, Shadow,
+    BackdropMaterial, BlendMode, BoxShadow, ColorMatrix, ColorSpace, ColorStop, DropShadow,
+    EdgeBorders, Gradient, Shadow, StrokeLineStyle,
 };
 pub use shader::{
     BACKDROP_TEXTURE, MAX_SHADER_SOURCE_BYTES, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES,
@@ -44,5 +49,5 @@ pub use shader::{
 };
 pub use text::{
     DecorationLine, FontFaceId, FontSlant, PositionedGlyph, ShapedParagraph, ShapedRun, SpanPaint,
-    TextAlign, TextOverflow, TextSpan, TextStyle,
+    TextAlign, TextDecorationStyle, TextOverflow, TextShadow, TextSpan, TextStyle, TextTransform,
 };

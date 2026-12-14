@@ -13,6 +13,7 @@ mod os_plugin;
 
 mod runtime;
 mod texture;
+pub mod thread;
 mod value;
 
 use std::{collections::BTreeMap, fmt};

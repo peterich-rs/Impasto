@@ -108,6 +108,7 @@ impl CookieJar {
         std::thread::Builder::new()
             .name("impasto-http-cookies".into())
             .spawn(move || {
+                impasto::thread::apply_thread_role(impasto::thread::ThreadRole::Background);
                 while let Ok(jar) = writes.recv() {
                     std::thread::sleep(Duration::from_millis(250));
                     while writes.try_recv().is_ok() {}

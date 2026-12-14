@@ -19,9 +19,9 @@ pub use color::Hsla;
 pub use effects::Cursor;
 pub use resolve::{ResolveContext, ResolveInput, ResolvedClassStyle, ResolvedStyleCache};
 pub use style::{
-    BorderStyle, Borders, Color, CornerRadii, EllipsizeMode, FontFamily, LineHeight, PropertyValue,
-    Style, StyleDecl, StyleError, StyleKey, StylePatch, StyleValue, TextAlign, TextStyle,
-    TransformOrigin, ViewStyle,
+    BorderStyle, Borders, Color, CornerRadii, DecorationStyle, EllipsizeMode, FontFamily,
+    LineHeight, PropertyValue, Style, StyleDecl, StyleError, StyleKey, StylePatch, StyleValue,
+    TextAlign, TextStyle, TextTransform, TransformOrigin, ViewStyle,
 };
 pub use style::{
     FamilyName, css_font_families, font_families, for_each_font_family, unstyled_layout,

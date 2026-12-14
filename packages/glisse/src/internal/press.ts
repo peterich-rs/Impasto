@@ -1,5 +1,21 @@
-import { cleanup, signal, type Accessor, type GestureEvent, type PointerEvent } from "impasto";
-import { createSpring } from "./spring";
+import {
+  bindMotion,
+  cleanup,
+  delay,
+  motionValue,
+  parallel,
+  play,
+  sequence,
+  signal,
+  spring,
+  type Accessor,
+  type AnimationHandle,
+  type Dispose,
+  type GestureEvent,
+  type MotionValue,
+  type Node,
+  type PointerEvent,
+} from "impasto";
 import { MOTION_SPEC } from "./tokens";
 
 interface PressFeel {
@@ -35,13 +51,14 @@ export interface PressOptions {
 export interface PressController {
   pressed: Accessor<boolean>;
   hovered: Accessor<boolean>;
-  scaleX: Accessor<number>;
-  scaleY: Accessor<number>;
-  translateX: Accessor<number>;
-  translateY: Accessor<number>;
   pointerX: Accessor<number>;
   pointerY: Accessor<number>;
-  glow: Accessor<number>;
+  readonly scaleX: MotionValue;
+  readonly scaleY: MotionValue;
+  readonly translateX: MotionValue;
+  readonly translateY: MotionValue;
+  readonly glow: MotionValue;
+  bindTransform: (node: Node) => Dispose;
   onHover: () => void;
   onLeave: () => void;
   onPointerDown: (event: PointerEvent) => void;
@@ -54,31 +71,26 @@ export interface PressController {
 }
 
 /**
- * Spring-driven elastic hover/press and drag-stretch physics calibrated to
- * `MOTION_SPEC` (`hover 1.01`, `press 0.985`, `iconHover 1.04`, `iconPress 0.96`),
- * locking scale to `1.0` when `reducedMotion` is active.
+ * Native `MotionGraph` + `MotionTimeline` hover/press and drag-stretch controller calibrated to
+ * `MOTION_SPEC` (`hover 1.01`, `press 0.985`, `iconHover 1.04`, `iconPress 0.96`).
+ * Zero per-frame JS callbacks; binds transforms and Liquid Glass `uniform:22` press glow off-thread.
  */
 export function createPressController(options: PressOptions = {}): PressController {
   const pressed = signal(false);
   const hovered = signal(false);
-  const scaleX = signal(1);
-  const scaleY = signal(1);
-  const translateX = signal(0);
-  const translateY = signal(0);
   const pointerX = signal(0.5);
   const pointerY = signal(0.5);
-  const glow = signal(0);
+
+  const scaleX = motionValue(1);
+  const scaleY = motionValue(1);
+  const translateX = motionValue(0);
+  const translateY = motionValue(0);
+  const glow = motionValue(0);
 
   const reduced = () => Boolean(options.reducedMotion?.());
   const hoverTargetScale = () => (reduced() ? 1 : (options.hoverScale ?? MOTION_SPEC.hover.scale));
   const pressTargetScale = (feel: PressFeel) =>
     reduced() ? 1 : (options.pressScale ?? feel.pressScale);
-
-  const sxSpring = createSpring(1, ...POINTER_FEEL.press, (v) => scaleX.set(v), options.reducedMotion);
-  const sySpring = createSpring(1, ...POINTER_FEEL.press, (v) => scaleY.set(v), options.reducedMotion);
-  const txSpring = createSpring(0, ...POINTER_FEEL.press, (v) => translateX.set(v), options.reducedMotion);
-  const tySpring = createSpring(0, ...POINTER_FEEL.press, (v) => translateY.set(v), options.reducedMotion);
-  const glowSpring = createSpring(0, 480, 34, (v) => glow.set(v), options.reducedMotion);
 
   let activePointer: {
     id: number;
@@ -89,9 +101,18 @@ export function createPressController(options: PressOptions = {}): PressControll
     feel: typeof POINTER_FEEL;
     stretch: boolean;
   } | null = null;
-  let keyTimer: ReturnType<typeof setTimeout> | null = null;
+  let activeHandle: AnimationHandle | null = null;
+  let boundUnbind: Dispose | null = null;
 
   const isEnabled = () => (options.active?.() ?? true) && !(options.disabled?.() ?? false);
+
+  const stopActive = () => {
+    if (activeHandle) {
+      const h = activeHandle;
+      activeHandle = null;
+      h.stop();
+    }
+  };
 
   const setTarget = (
     sx: number,
@@ -101,29 +122,36 @@ export function createPressController(options: PressOptions = {}): PressControll
     g: number,
     tune: readonly [number, number],
   ) => {
-    const finalSx = reduced() ? 1 : sx;
-    const finalSy = reduced() ? 1 : sy;
-    const finalTx = reduced() ? 0 : tx;
-    const finalTy = reduced() ? 0 : ty;
-    sxSpring.tune(tune[0], tune[1]);
-    sySpring.tune(tune[0], tune[1]);
-    txSpring.tune(tune[0], tune[1]);
-    tySpring.tune(tune[0], tune[1]);
-    sxSpring.set(finalSx);
-    sySpring.set(finalSy);
-    txSpring.set(finalTx);
-    tySpring.set(finalTy);
-    glowSpring.set(g);
+    const isReduced = reduced();
+    const finalSx = isReduced ? 1 : sx;
+    const finalSy = isReduced ? 1 : sy;
+    const finalTx = isReduced ? 0 : tx;
+    const finalTy = isReduced ? 0 : ty;
+    stopActive();
+    if (isReduced) {
+      scaleX.set(finalSx);
+      scaleY.set(finalSy);
+      translateX.set(finalTx);
+      translateY.set(finalTy);
+      glow.set(g);
+      return;
+    }
+    const [stiffness, damping] = tune;
+    activeHandle = play(
+      parallel(
+        spring(scaleX, finalSx, { stiffness, damping }),
+        spring(scaleY, finalSy, { stiffness, damping }),
+        spring(translateX, finalTx, { stiffness, damping }),
+        spring(translateY, finalTy, { stiffness, damping }),
+        spring(glow, g, { stiffness: 480, damping: 34 }),
+      ),
+    );
   };
 
   const restScale = () => (hovered() && isEnabled() ? hoverTargetScale() : 1);
 
   const releaseAll = () => {
     activePointer = null;
-    if (keyTimer !== null) {
-      clearTimeout(keyTimer);
-      keyTimer = null;
-    }
     pressed.set(false);
     const r = restScale();
     setTarget(r, r, 0, 0, 0, POINTER_FEEL.release);
@@ -153,10 +181,6 @@ export function createPressController(options: PressOptions = {}): PressControll
   const onPointerDown = (event: PointerEvent) => {
     if (!isEnabled()) return;
     if (event.pointerType === "mouse" && event.button !== 0) return;
-    if (keyTimer !== null) {
-      clearTimeout(keyTimer);
-      keyTimer = null;
-    }
     const sz = options.size?.() ?? { width: 80, height: 40 };
     const w = Math.max(sz.width, 1);
     const h = Math.max(sz.height, 1);
@@ -225,41 +249,83 @@ export function createPressController(options: PressOptions = {}): PressControll
 
   const triggerKeyPress = () => {
     if (!isEnabled() || activePointer) return;
-    const ps = pressTargetScale(POINTER_FEEL);
     pointerX.set(0.5);
     pointerY.set(0.5);
     pressed.set(true);
-    setTarget(ps, ps, 0, 0, 1, POINTER_FEEL.press);
-    if (keyTimer !== null) clearTimeout(keyTimer);
-    keyTimer = setTimeout(() => {
-      keyTimer = null;
-      if (!activePointer) {
-        pressed.set(false);
-        const r = restScale();
-        setTarget(r, r, 0, 0, 0, POINTER_FEEL.release);
+    stopActive();
+    if (reduced()) {
+      pressed.set(false);
+      return;
+    }
+    const ps = pressTargetScale(POINTER_FEEL);
+    const r = restScale();
+    const [pk, pd] = POINTER_FEEL.press;
+    const [rk, rd] = POINTER_FEEL.release;
+    const handle = play(
+      sequence(
+        parallel(
+          spring(scaleX, ps, { stiffness: pk, damping: pd }),
+          spring(scaleY, ps, { stiffness: pk, damping: pd }),
+          spring(glow, 1, { stiffness: 480, damping: 34 }),
+        ),
+        delay(HELD_MS),
+        parallel(
+          spring(scaleX, r, { stiffness: rk, damping: rd }),
+          spring(scaleY, r, { stiffness: rk, damping: rd }),
+          spring(glow, 0, { stiffness: 480, damping: 34 }),
+        ),
+      ),
+    );
+    activeHandle = handle;
+    void handle.finished.then(() => {
+      if (activeHandle === handle) activeHandle = null;
+      if (!activePointer) pressed.set(false);
+    });
+  };
+
+  const bindTransform = (node: Node): Dispose => {
+    if (boundUnbind) {
+      boundUnbind();
+      boundUnbind = null;
+    }
+    boundUnbind = bindMotion(node, {
+      scaleX,
+      scaleY,
+      translateX,
+      translateY,
+    });
+    return () => {
+      if (boundUnbind) {
+        boundUnbind();
+        boundUnbind = null;
       }
-    }, HELD_MS);
+    };
   };
 
   cleanup(() => {
-    if (keyTimer !== null) clearTimeout(keyTimer);
-    sxSpring.stop();
-    sySpring.stop();
-    txSpring.stop();
-    tySpring.stop();
-    glowSpring.stop();
+    stopActive();
+    if (boundUnbind) {
+      boundUnbind();
+      boundUnbind = null;
+    }
+    scaleX.dispose();
+    scaleY.dispose();
+    translateX.dispose();
+    translateY.dispose();
+    glow.dispose();
   });
 
   return {
     pressed,
     hovered,
-    scaleX: () => (reduced() ? 1 : scaleX()),
-    scaleY: () => (reduced() ? 1 : scaleY()),
-    translateX: () => (reduced() ? 0 : translateX()),
-    translateY: () => (reduced() ? 0 : translateY()),
     pointerX,
     pointerY,
+    scaleX,
+    scaleY,
+    translateX,
+    translateY,
     glow,
+    bindTransform,
     onHover,
     onLeave,
     onPointerDown,

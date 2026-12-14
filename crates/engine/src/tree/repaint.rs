@@ -1,6 +1,6 @@
 //! Opt-in accounting for scene recording and remote diagnostic overlays.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use super::{NodeId, Rect, Tree};
 use crate::input::{Phase, PointerEvent};
@@ -118,9 +118,9 @@ pub(super) const OVERLAY_PICTURE_ID: PictureId = PictureId(u64::MAX - 1);
 #[derive(Default)]
 pub(super) struct RepaintTracker {
     frame: u64,
-    nodes: HashMap<NodeId, NodeRepaintStats>,
-    staged: HashMap<NodeId, RepaintReason>,
-    events: HashMap<NodeId, (PaintPath, Option<PictureId>, usize)>,
+    nodes: FxHashMap<NodeId, NodeRepaintStats>,
+    staged: FxHashMap<NodeId, RepaintReason>,
+    events: FxHashMap<NodeId, (PaintPath, Option<PictureId>, usize)>,
     /// Nodes contributing commands to the current sequential picture run.
     pub(super) run_members: Vec<NodeId>,
     batch: Option<FrameRepaintBatch>,
@@ -489,6 +489,7 @@ fn outline(rect: Rect, color: [u8; 4], stroke_color: [u8; 4]) -> Command {
         color,
         stroke_width: 1.5,
         stroke_color,
+        stroke_style: crate::scene::StrokeLineStyle::Solid,
         gradient: None,
         shadow: None,
         box_shadows: Default::default(),

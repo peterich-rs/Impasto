@@ -36,6 +36,7 @@ mod accessibility;
 mod clipboard;
 mod content_view;
 mod main_thread;
+mod power;
 mod settings;
 mod window_surface;
 
@@ -74,6 +75,7 @@ struct HostState {
     native: RefCell<Option<crate::native::Host>>,
     compositor: Option<Arc<crate::compositor::Compositor>>,
     accessibility: AccessibilitySubscription,
+    power_source: Cell<Option<embedder::PowerSource>>,
     detached: Cell<bool>,
     launched: Cell<bool>,
 }
@@ -138,6 +140,8 @@ define_class!(
             self.ivars()
                 .link
                 .post(Command::Lifecycle(engine::session::Lifecycle::Resumed));
+            self.refresh_display();
+            self.refresh_power_source();
             self.post_settings();
         }
 
@@ -315,7 +319,6 @@ impl Host {
 
     fn refresh_display(&self) {
         let state = self.ivars();
-        state.vsync.attach(&state.window, self.mtm());
         let screen = state
             .window
             .screen()
@@ -328,21 +331,40 @@ impl Host {
                 .ok()?;
             Some(number.as_i32())
         });
-        let refresh_rate = screen.as_ref().and_then(|screen| {
+        let raw_rate = screen.as_ref().and_then(|screen| {
             if available!(macos = 12.0) {
-                let rate = screen.maximumFramesPerSecond();
-                (rate > 0).then_some(rate as f32)
+                u32::try_from(screen.maximumFramesPerSecond())
+                    .ok()
+                    .filter(|&rate| rate > 0)
             } else {
                 None
             }
         });
+        let effective_rate = raw_rate.map(|rate| {
+            if power::is_low_power_mode() {
+                rate.min(60)
+            } else {
+                rate
+            }
+        });
+        state
+            .vsync
+            .attach_or_update(&state.window, self.mtm(), effective_rate.unwrap_or(60));
         state
             .link
             .post(Command::WindowDisplay(engine::session::WindowDisplay {
                 display_id,
-                refresh_rate,
+                refresh_rate: effective_rate.map(|rate| rate as f32),
                 features: Vec::new(),
             }));
+    }
+
+    fn refresh_power_source(&self) {
+        let current = power::current_power_source();
+        let state = self.ivars();
+        if state.power_source.replace(Some(current)) != Some(current) {
+            state.link.post(Command::PowerSource(current));
+        }
     }
 
     fn post_settings(&self) {
@@ -767,6 +789,7 @@ pub fn run(
             native: RefCell::new(Some(native)),
             compositor,
             accessibility: view.accessibility(),
+            power_source: Cell::new(None),
             detached: Cell::new(false),
             launched: Cell::new(false),
         },
@@ -776,7 +799,15 @@ pub fn run(
         .setDelegate(Some(ProtocolObject::from_ref(&*host)));
     app.setDelegate(Some(ProtocolObject::from_ref(&*host)));
     host.refresh_display();
+    host.refresh_power_source();
     watch_appearance(&host);
+    let power_observer = {
+        let host = Retained::clone(&host);
+        power::PowerObserver::watch(move || {
+            host.refresh_power_source();
+            host.refresh_display();
+        })
+    };
     let accessibility = AccessibilityObserver::watch(host.ivars().accessibility.clone());
     host.ivars().accessibility.refresh();
     if !exit.requested.load(Ordering::Acquire) {
@@ -787,6 +818,7 @@ pub fn run(
     exit.loop_state
         .store(LoopState::Finished as u8, Ordering::Release);
     accessibility.unwatch();
+    drop(power_observer);
     unwatch_appearance(&host);
     host.ivars().window.setDelegate(None);
     app.setDelegate(None);

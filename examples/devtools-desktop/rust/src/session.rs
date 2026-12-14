@@ -96,19 +96,12 @@ pub(super) async fn set_profile(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the viewport projection export takes canvas coordinates and selected records"
-)]
 pub(super) fn project_frame_strip(
     desktop: &Desktop,
     width: f64,
     height: f64,
     start_index: u32,
     visible_count: u32,
-    selected: Option<String>,
-    range_start: Option<String>,
-    range_end: Option<String>,
     problem: Option<String>,
 ) -> ProjectedCanvas {
     projection::frame_strip(
@@ -117,10 +110,6 @@ pub(super) fn project_frame_strip(
         height,
         start_index,
         visible_count,
-        selected.and_then(|id| id.parse().ok()),
-        range_start
-            .and_then(|id| id.parse().ok())
-            .zip(range_end.and_then(|id| id.parse().ok())),
         problem.as_deref(),
     )
 }

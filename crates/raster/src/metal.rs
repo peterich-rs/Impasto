@@ -10,18 +10,24 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_core_foundation::CGSize;
 use objc2_metal::{
-    MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue, MTLCreateSystemDefaultDevice,
-    MTLDevice, MTLDrawable, MTLPixelFormat, MTLResource, MTLTexture, MTLTextureType,
-    MTLTextureUsage,
+    MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable, MTLOrigin,
+    MTLPixelFormat, MTLResource, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
+    MTLTextureType, MTLTextureUsage,
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use skia_safe::gpu::{self, DirectContext, Mipmapped, SurfaceOrigin, ganesh, mtl};
 use skia_safe::yuva_info::{PlaneConfig, Subsampling};
-use skia_safe::{AlphaType, Color, ColorSpace, ColorType, Surface, YUVAInfo, YUVColorSpace};
+use skia_safe::{
+    AlphaType, ClipOp, Color, ColorSpace, ColorType, Surface, YUVAInfo, YUVColorSpace,
+};
 
 use crate::playback::{self, PlaybackOutput};
 use crate::runtime_effect::EffectFailure;
-use crate::{GpuImage, PixelSize, RasterBackend, Rasterizer, RenderStats, RenderSurface, Status};
+use crate::{
+    DamageRect, FullRedrawReason, GpuImage, PixelSize, RasterBackend, Rasterizer, RenderStats,
+    RenderSurface, Status,
+};
 
 type Texture = ProtocolObject<dyn MTLTexture>;
 type Drawable = ProtocolObject<dyn CAMetalDrawable>;
@@ -29,7 +35,7 @@ type Drawable = ProtocolObject<dyn CAMetalDrawable>;
 /// Shared Skia Ganesh Metal context for macOS and iOS.
 pub(crate) struct MetalContext {
     // Drop `direct_context` before `queue` and `device` so Skia releases Metal resources first.
-    direct_context: DirectContext,
+    pub(crate) direct_context: DirectContext,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     max_texture_size: u32,
@@ -121,12 +127,83 @@ impl MetalContext {
         )
         .ok_or(Status::PresentFailed)
     }
+
+    fn create_backing_texture(&self, pixels: PixelSize) -> Result<Retained<Texture>, Status> {
+        self.check_size(pixels)?;
+        let width = usize::try_from(pixels.width).map_err(|_| Status::BadScene)?;
+        let height = usize::try_from(pixels.height).map_err(|_| Status::BadScene)?;
+        #[expect(
+            unsafe_code,
+            reason = "allocating a validated 2D BGRA8Unorm Metal backing texture descriptor"
+        )]
+        // SAFETY: `width` and `height` were checked against `1..=max_texture_size`.
+        let desc = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                MTLPixelFormat::BGRA8Unorm,
+                width,
+                height,
+                false,
+            )
+        };
+        desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        desc.setStorageMode(MTLStorageMode::Private);
+        self.device
+            .newTextureWithDescriptor(&desc)
+            .ok_or(Status::OutOfMemory)
+    }
+
+    fn blit_and_present(
+        &self,
+        src: &Texture,
+        dst: &Texture,
+        drawable: &Drawable,
+        pixels: PixelSize,
+    ) -> Result<(Duration, Instant), Status> {
+        let submit_start = Instant::now();
+        let command_buffer = self.queue.commandBuffer().ok_or(Status::PresentFailed)?;
+        let blit = command_buffer
+            .blitCommandEncoder()
+            .ok_or(Status::PresentFailed)?;
+        let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+        let size = MTLSize {
+            width: pixels.width as usize,
+            height: pixels.height as usize,
+            depth: 1,
+        };
+        #[expect(
+            unsafe_code,
+            reason = "copying full matched-size BGRA8 backing texture into CAMetalDrawable texture"
+        )]
+        // SAFETY: `src` and `dst` are live 2D BGRA8Unorm textures of exact dimensions `pixels`
+        // belonging to `self.device`, with slice 0 and mip level 0.
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                src, 0, 0, origin, size, dst, 0, 0, origin,
+            );
+        }
+        blit.endEncoding();
+        let mtl_drawable: Retained<ProtocolObject<dyn MTLDrawable>> = drawable.into();
+        command_buffer.presentDrawable(&mtl_drawable);
+        command_buffer.commit();
+        let done = Instant::now();
+        Ok((done.duration_since(submit_start), done))
+    }
+}
+
+/// Persistent private GPU backing texture enabling clipped partial redraws on Metal.
+struct MetalBackingSurface {
+    texture: Retained<Texture>,
+    pixels: PixelSize,
+    device_generation: u64,
+    valid_revision: Option<u64>,
+    valid_texture_epoch: u64,
 }
 
 /// Core Animation `CAMetalLayer` window target bound to a [`MetalContext`].
 pub(crate) struct MetalWindowSurface {
     layer: Retained<CAMetalLayer>,
     configured_size: PixelSize,
+    backing: Option<MetalBackingSurface>,
 }
 
 impl MetalWindowSurface {
@@ -151,6 +228,7 @@ impl MetalWindowSurface {
         let mut surface = Self {
             layer,
             configured_size: PixelSize::default(),
+            backing: None,
         };
         surface.configure(metal, pixels)?;
         Ok(surface)
@@ -168,6 +246,7 @@ impl MetalWindowSurface {
             .is_none_or(|d| !std::ptr::eq(&*d, &*metal.device));
         if needs_device {
             self.layer.setDevice(Some(&metal.device));
+            self.backing = None;
         }
         if self.layer.pixelFormat() != MTLPixelFormat::BGRA8Unorm {
             self.layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
@@ -182,8 +261,33 @@ impl MetalWindowSurface {
                 f64::from(pixels.height),
             ));
             self.configured_size = pixels;
+            self.backing = None;
         }
         Ok(())
+    }
+
+    fn ensure_backing(
+        &mut self,
+        metal: &MetalContext,
+        pixels: PixelSize,
+        device_generation: u64,
+    ) -> Result<(&mut MetalBackingSurface, bool), Status> {
+        let needs_alloc = self
+            .backing
+            .as_ref()
+            .is_none_or(|b| b.pixels != pixels || b.device_generation != device_generation);
+        if needs_alloc {
+            let texture = metal.create_backing_texture(pixels)?;
+            self.backing = Some(MetalBackingSurface {
+                texture,
+                pixels,
+                device_generation,
+                valid_revision: None,
+                valid_texture_epoch: 0,
+            });
+        }
+        let backing = self.backing.as_mut().ok_or(Status::OutOfMemory)?;
+        Ok((backing, needs_alloc))
     }
 }
 
@@ -304,6 +408,7 @@ impl Rasterizer {
     ) -> Result<(), Status> {
         let present_total_start = Instant::now();
         self.render_gpu_views_for_frame(pixels);
+        self.prepare_offscreen_canvases();
 
         let generation = {
             let device = self.device.as_mut().ok_or(Status::NotReady)?;
@@ -338,8 +443,9 @@ impl Rasterizer {
             drawable
         };
 
-        let texture = drawable.texture();
-        let (playback_out, flush_elapsed, queue_submit_elapsed, submit_done) = {
+        let drawable_texture = drawable.texture();
+        let tex_epoch = self.texture_mutation_epoch;
+        let (playback_out, resolved_damage, flush_elapsed, queue_submit_elapsed, submit_done) = {
             let device = self.device.as_ref().ok_or(Status::NotReady)?;
             let elapsed_secs = self.elapsed_shader_time_secs();
             let mut gpu_ref = device.gpu.borrow_mut();
@@ -347,53 +453,243 @@ impl Rasterizer {
                 Some(crate::GpuBackend::Metal(metal)) => metal,
                 None => return Err(Status::NotReady),
             };
-            let mut skia_surface =
-                metal.wrap_render_target(&texture, pixels, ColorType::BGRA8888)?;
-            let encode_start = Instant::now();
-            skia_surface.canvas().clear(Color::TRANSPARENT);
-            let out = if let Some(frame) = self.frame.as_ref() {
-                playback::render_tree_slice(
-                    skia_surface.canvas(),
-                    &frame.tree,
-                    &self.fonts,
-                    &device.textures.entries,
-                    &mut self.effects,
-                    &frame.compositor_overrides,
-                    &frame.shader_uniform_overrides,
-                    None,
-                    frame.scale,
+            let crate::surface::SurfaceBackend::Metal(metal_surface) = &mut surface.backend;
+
+            if let Some(frame) = self.frame.as_ref() {
+                let (backing, recreated) =
+                    metal_surface.ensure_backing(metal, pixels, generation)?;
+                let backing_usable = !recreated
+                    && backing.valid_revision.is_some()
+                    && backing.valid_texture_epoch == tex_epoch
+                    && !frame.has_animated_shaders
+                    && !frame.has_gpu_views;
+                let same_revision =
+                    backing_usable && backing.valid_revision == Some(frame.revision);
+                let contiguous_revision =
+                    backing_usable && backing.valid_revision == Some(frame.previous_revision);
+
+                let (resolved_damage, full_reason) = if same_revision {
+                    (DamageRect::Empty, FullRedrawReason::None)
+                } else if contiguous_revision {
+                    frame
+                        .logical_damage
+                        .to_physical(frame.scale, pixels, frame.full_redraw_reason)
+                } else {
+                    let reason = if recreated {
+                        if frame.previous_revision == 0 {
+                            FullRedrawReason::FirstFrame
+                        } else {
+                            FullRedrawReason::ResizeOrDeviceChange
+                        }
+                    } else if backing.valid_texture_epoch != tex_epoch
+                        || frame.has_animated_shaders
+                        || frame.has_gpu_views
+                    {
+                        FullRedrawReason::DynamicContent
+                    } else {
+                        FullRedrawReason::RevisionMismatch
+                    };
+                    (DamageRect::Full, reason)
+                };
+
+                let backing_bytes = u64::from(pixels.width) * u64::from(pixels.height) * 4;
+                let encode_start = Instant::now();
+                let (mut out, encode_elapsed, flush_elapsed) = match resolved_damage {
+                    DamageRect::Empty => {
+                        let pic_cache = device.picture_cache.borrow();
+                        let mut stats = RenderStats {
+                            partial_redraw: true,
+                            damage_area_pct: 0.0,
+                            full_redraw_reason: FullRedrawReason::None,
+                            picture_cache_bytes: pic_cache.bytes() as u64,
+                            picture_cache_peak_bytes: pic_cache.peak_bytes() as u64,
+                            shadow_cache_bytes: device.shadow_cache.borrow().bytes() as u64,
+                            backing_texture_bytes: backing_bytes,
+                            ..Default::default()
+                        };
+                        stats.pooled_texture_bytes = stats.picture_cache_bytes;
+                        (
+                            PlaybackOutput {
+                                stats,
+                                effect_failures: Vec::new(),
+                            },
+                            encode_start.elapsed(),
+                            Duration::ZERO,
+                        )
+                    }
+                    DamageRect::Rect(_) => {
+                        let mut skia_surface = metal.wrap_render_target(
+                            &backing.texture,
+                            pixels,
+                            ColorType::BGRA8888,
+                        )?;
+                        let mut pic_cache = device.picture_cache.borrow_mut();
+                        pic_cache.begin_frame();
+                        let mut out = if let Some(sk_clip) = resolved_damage.to_physical_sk_rect() {
+                            let canvas = skia_surface.canvas();
+                            let saved = canvas.save();
+                            canvas.clip_rect(sk_clip, ClipOp::Intersect, false);
+                            canvas.clear(Color::TRANSPARENT);
+                            let res = playback::render_tree_slice(
+                                canvas,
+                                &frame.tree,
+                                Some(&frame.picture_index),
+                                &self.fonts,
+                                &device.textures.entries,
+                                &mut self.effects,
+                                &mut self.path_cache,
+                                &mut device.shadow_cache.borrow_mut(),
+                                Some(&mut pic_cache),
+                                &frame.compositor_overrides,
+                                &frame.shader_uniform_overrides,
+                                None,
+                                resolved_damage.to_logical_rect(frame.scale),
+                                Some(&frame.bounds.world_bounds),
+                                frame.scale,
+                                pixels,
+                                elapsed_secs,
+                            );
+                            canvas.restore_to_count(saved);
+                            res
+                        } else {
+                            skia_surface.canvas().clear(Color::TRANSPARENT);
+                            playback::render_tree_slice(
+                                skia_surface.canvas(),
+                                &frame.tree,
+                                Some(&frame.picture_index),
+                                &self.fonts,
+                                &device.textures.entries,
+                                &mut self.effects,
+                                &mut self.path_cache,
+                                &mut device.shadow_cache.borrow_mut(),
+                                Some(&mut pic_cache),
+                                &frame.compositor_overrides,
+                                &frame.shader_uniform_overrides,
+                                None,
+                                None,
+                                None,
+                                frame.scale,
+                                pixels,
+                                elapsed_secs,
+                            )
+                        };
+                        drop(pic_cache);
+                        let encode_elapsed = encode_start.elapsed();
+                        out.stats.partial_redraw = true;
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "percentage in 0.0..=100.0 fits cleanly in f32"
+                        )]
+                        {
+                            out.stats.damage_area_pct =
+                                (resolved_damage.fraction(pixels) * 100.0) as f32;
+                        }
+                        out.stats.full_redraw_reason = FullRedrawReason::None;
+                        out.stats.backing_texture_bytes = backing_bytes;
+                        let flush_start = Instant::now();
+                        metal
+                            .direct_context
+                            .flush_and_submit()
+                            .map_err(|_| Status::PresentFailed)?;
+                        drop(skia_surface);
+                        (out, encode_elapsed, flush_start.elapsed())
+                    }
+                    DamageRect::Full => {
+                        let mut skia_surface = metal.wrap_render_target(
+                            &backing.texture,
+                            pixels,
+                            ColorType::BGRA8888,
+                        )?;
+                        let mut pic_cache = device.picture_cache.borrow_mut();
+                        pic_cache.begin_frame();
+                        skia_surface.canvas().clear(Color::TRANSPARENT);
+                        let mut out = playback::render_tree_slice(
+                            skia_surface.canvas(),
+                            &frame.tree,
+                            Some(&frame.picture_index),
+                            &self.fonts,
+                            &device.textures.entries,
+                            &mut self.effects,
+                            &mut self.path_cache,
+                            &mut device.shadow_cache.borrow_mut(),
+                            Some(&mut pic_cache),
+                            &frame.compositor_overrides,
+                            &frame.shader_uniform_overrides,
+                            None,
+                            None,
+                            None,
+                            frame.scale,
+                            pixels,
+                            elapsed_secs,
+                        );
+                        drop(pic_cache);
+                        let encode_elapsed = encode_start.elapsed();
+                        out.stats.partial_redraw = false;
+                        out.stats.damage_area_pct = 100.0;
+                        out.stats.full_redraw_reason = full_reason;
+                        out.stats.backing_texture_bytes = backing_bytes;
+                        let flush_start = Instant::now();
+                        metal
+                            .direct_context
+                            .flush_and_submit()
+                            .map_err(|_| Status::PresentFailed)?;
+                        drop(skia_surface);
+                        (out, encode_elapsed, flush_start.elapsed())
+                    }
+                };
+                out.stats.direct_present = false;
+                let (queue_submit_elapsed, done) = metal.blit_and_present(
+                    &backing.texture,
+                    &drawable_texture,
+                    &drawable,
                     pixels,
-                    elapsed_secs,
+                )?;
+                backing.valid_revision = Some(frame.revision);
+                backing.valid_texture_epoch = tex_epoch;
+                self.stats.encode = encode_elapsed;
+                (
+                    out,
+                    resolved_damage,
+                    flush_elapsed,
+                    queue_submit_elapsed,
+                    done,
                 )
             } else {
-                PlaybackOutput::default()
-            };
-            let encode_elapsed = encode_start.elapsed();
-
-            let flush_start = Instant::now();
-            metal
-                .direct_context
-                .flush_and_submit()
-                .map_err(|_| Status::PresentFailed)?;
-            drop(skia_surface);
-            let flush_elapsed = flush_start.elapsed();
-
-            let submit_start = Instant::now();
-            let command_buffer = metal.queue.commandBuffer().ok_or(Status::PresentFailed)?;
-            let mtl_drawable: Retained<ProtocolObject<dyn MTLDrawable>> = (&drawable).into();
-            command_buffer.presentDrawable(&mtl_drawable);
-            command_buffer.commit();
-            let done = Instant::now();
-            let queue_submit_elapsed = done.duration_since(submit_start);
-
-            self.stats.encode = encode_elapsed;
-            (out, flush_elapsed, queue_submit_elapsed, done)
+                let mut skia_surface =
+                    metal.wrap_render_target(&drawable_texture, pixels, ColorType::BGRA8888)?;
+                let encode_start = Instant::now();
+                skia_surface.canvas().clear(Color::TRANSPARENT);
+                let encode_elapsed = encode_start.elapsed();
+                let flush_start = Instant::now();
+                metal
+                    .direct_context
+                    .flush_and_submit()
+                    .map_err(|_| Status::PresentFailed)?;
+                drop(skia_surface);
+                let flush_elapsed = flush_start.elapsed();
+                let submit_start = Instant::now();
+                let command_buffer = metal.queue.commandBuffer().ok_or(Status::PresentFailed)?;
+                let mtl_drawable: Retained<ProtocolObject<dyn MTLDrawable>> = (&drawable).into();
+                command_buffer.presentDrawable(&mtl_drawable);
+                command_buffer.commit();
+                let done = Instant::now();
+                let queue_submit_elapsed = done.duration_since(submit_start);
+                self.stats.encode = encode_elapsed;
+                (
+                    PlaybackOutput::default(),
+                    DamageRect::Full,
+                    flush_elapsed,
+                    queue_submit_elapsed,
+                    done,
+                )
+            }
         };
 
         surface.pixels = pixels;
         if let Some(device) = self.device.as_mut() {
             device.advance_retired_frames();
         }
+        self.stats.damage = resolved_damage;
         self.stats.render = playback_out.stats;
         self.stats.flush = flush_elapsed;
         self.stats.queue_submit = queue_submit_elapsed;
@@ -429,6 +725,10 @@ impl Rasterizer {
             return Err(Status::NotReady);
         };
         self.render_gpu_views_for_frame(surface.pixels);
+        self.prepare_offscreen_canvases();
+        if let Some(device) = self.device.as_ref() {
+            device.picture_cache.borrow_mut().begin_frame();
+        }
         Ok(MetalSliceBatch {
             generation,
             frame_revision,
@@ -495,12 +795,18 @@ impl Rasterizer {
         let out = playback::render_tree_slice(
             skia_surface.canvas(),
             &frame.tree,
+            Some(&frame.picture_index),
             &self.fonts,
             &device.textures.entries,
             &mut self.effects,
+            &mut self.path_cache,
+            &mut device.shadow_cache.borrow_mut(),
+            Some(&mut device.picture_cache.borrow_mut()),
             &frame.compositor_overrides,
             &frame.shader_uniform_overrides,
             subset,
+            None,
+            None,
             frame.scale,
             pixels,
             elapsed_secs,
@@ -513,7 +819,11 @@ impl Rasterizer {
         batch.encode += encode_start.elapsed();
         batch.encoded_any = true;
         batch.render_stats.draws = batch.render_stats.draws.saturating_add(out.stats.draws);
-        batch.render_stats.passes = batch.render_stats.passes.saturating_add(1);
+        batch.render_stats.passes = batch.render_stats.passes.saturating_add(out.stats.passes);
+        batch.render_stats.offscreen_passes = batch
+            .render_stats
+            .offscreen_passes
+            .saturating_add(out.stats.offscreen_passes);
         batch.render_stats.main_passes = batch.render_stats.main_passes.saturating_add(1);
         batch.render_stats.clip_masks = batch
             .render_stats
@@ -986,5 +1296,469 @@ mod tests {
         drop(nv12);
         raster.discard_device();
         assert!(released.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn metal_backing_partial_redraw_and_blit_match_full() {
+        let Ok(mut metal) = MetalContext::new() else {
+            return;
+        };
+        let pixels = PixelSize::new(64, 64);
+        let Ok(backing) = metal.create_backing_texture(pixels) else {
+            panic!("failed to allocate private Metal backing texture");
+        };
+
+        let make_shared_tex = |metal: &MetalContext| {
+            #[expect(unsafe_code, reason = "create shared BGRA readback texture in test")]
+            // SAFETY: 64x64 is valid positive texture size.
+            let desc = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    MTLPixelFormat::BGRA8Unorm,
+                    64,
+                    64,
+                    false,
+                )
+            };
+            desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+            desc.setStorageMode(MTLStorageMode::Shared);
+            metal
+                .device
+                .newTextureWithDescriptor(&desc)
+                .unwrap_or_else(|| panic!("failed to allocate shared readback texture"))
+        };
+        let blit_dst = make_shared_tex(&metal);
+
+        // Frame 1: Full draw into private backing (blue background + green bottom bar + red top bar).
+        {
+            let Ok(mut surf) = metal.wrap_render_target(&backing, pixels, ColorType::BGRA8888)
+            else {
+                panic!("wrap backing failed");
+            };
+            let c = surf.canvas();
+            c.clear(Color::from_argb(255, 16, 24, 40));
+            let mut red = Paint::default();
+            red.set_color(Color::from_argb(255, 220, 60, 60));
+            c.draw_rect(Rect::from_xywh(4.0, 4.0, 56.0, 12.0), &red);
+            let mut green = Paint::default();
+            green.set_color(Color::from_argb(255, 50, 210, 120));
+            c.draw_rect(Rect::from_xywh(4.0, 44.0, 56.0, 14.0), &green);
+            assert!(metal.direct_context.flush_and_submit().is_ok());
+        }
+
+        // Frame 2: Partial clipped redraw of ONLY the top bar [0..64, 0..20] into yellow!
+        {
+            let Ok(mut surf) = metal.wrap_render_target(&backing, pixels, ColorType::BGRA8888)
+            else {
+                panic!("wrap backing frame 2 failed");
+            };
+            let c = surf.canvas();
+            let saved = c.save();
+            c.clip_rect(
+                Rect::from_xywh(0.0, 0.0, 64.0, 20.0),
+                ClipOp::Intersect,
+                false,
+            );
+            c.clear(Color::from_argb(255, 16, 24, 40));
+            let mut yellow = Paint::default();
+            yellow.set_color(Color::from_argb(255, 240, 200, 40));
+            c.draw_rect(Rect::from_xywh(4.0, 4.0, 56.0, 12.0), &yellow);
+            c.restore_to_count(saved);
+            assert!(metal.direct_context.flush_and_submit().is_ok());
+        }
+
+        // Blit private backing -> shared readback texture on the same Metal queue and wait.
+        let Some(cmd) = metal.queue.commandBuffer() else {
+            panic!("failed to allocate command buffer");
+        };
+        let Some(blit) = cmd.blitCommandEncoder() else {
+            panic!("failed to allocate blit encoder");
+        };
+        let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+        let size = MTLSize {
+            width: 64,
+            height: 64,
+            depth: 1,
+        };
+        #[expect(unsafe_code, reason = "test blit between matched 64x64 BGRA8 textures")]
+        // SAFETY: both textures are live 64x64 BGRA8Unorm textures on `metal.device`.
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                &backing, 0, 0, origin, size, &blit_dst, 0, 0, origin,
+            );
+        }
+        blit.endEncoding();
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+
+        let mut readback = vec![0u8; 64 * 64 * 4];
+        #[expect(unsafe_code, reason = "read back blitted shared Metal texture in test")]
+        // SAFETY: `readback` holds 64x64x4 bytes for the 64x64 BGRA8Unorm region.
+        unsafe {
+            blit_dst.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                NonNull::new(readback.as_mut_ptr().cast()).unwrap_or_else(|| panic!("null ptr")),
+                64 * 4,
+                MTLRegion { origin, size },
+                0,
+            );
+        }
+        let px = |x: usize, y: usize| {
+            let off = (y * 64 + x) * 4;
+            [
+                readback[off + 2],
+                readback[off + 1],
+                readback[off],
+                readback[off + 3],
+            ]
+        };
+        // Top bar updated to yellow via partial redraw:
+        assert_eq!(px(32, 10), [240, 200, 40, 255]);
+        // Middle untouched background preserved:
+        assert_eq!(px(32, 30), [16, 24, 40, 255]);
+        // Bottom untouched green bar preserved across partial redraw + blit:
+        assert_eq!(px(32, 50), [50, 210, 120, 255]);
+    }
+
+    #[test]
+    fn metal_watchlist_direct_vs_backing_partial_blit_benchmark() {
+        use engine::scene::{BackdropMaterial, LayerId, LayerKind, RectPaint};
+
+        let Ok(mut metal) = MetalContext::new() else {
+            return;
+        };
+        // 420x860 @ 2x Retina (840x1720) Watchlist with 12 rows + bottom BackdropMaterial(sigma=20).
+        let pixels = PixelSize::new(840, 1720);
+        let scale = 2.0_f32;
+        let Ok(backing) = metal.create_backing_texture(pixels) else {
+            panic!("backing alloc failed");
+        };
+        let Ok(drawable_sim) = metal.create_backing_texture(pixels) else {
+            panic!("drawable sim alloc failed");
+        };
+
+        let build_scene = |epoch: u64, header_color: [u8; 4]| {
+            let mut layers = vec![engine::scene::Layer {
+                kind: LayerKind::Offset { x: 0.0, y: 0.0 },
+                parent: None,
+                first_child: None,
+                next: None,
+            }];
+            let mut pictures = Vec::new();
+            let mut last_child: Option<LayerId> = None;
+            let mut push_child = |kind: LayerKind| {
+                let id = LayerId(u32::try_from(layers.len()).unwrap_or(0));
+                if let Some(prev) = last_child {
+                    layers[prev.0 as usize].next = Some(id);
+                } else {
+                    layers[0].first_child = Some(id);
+                }
+                last_child = Some(id);
+                layers.push(engine::scene::Layer {
+                    kind,
+                    parent: Some(LayerId(0)),
+                    first_child: None,
+                    next: None,
+                });
+            };
+            push_child(LayerKind::Fill {
+                bounds: [0.0, 0.0, 420.0, 860.0],
+                radius: 0.0,
+                corners: None,
+                color: [0.05, 0.06, 0.09, 1.0],
+            });
+            let mut push_pic = |commands: Vec<engine::scene::Command>| {
+                let pid = engine::scene::PictureId(pictures.len() as u64 + 1);
+                pictures.push(Arc::new(engine::scene::Picture::new(
+                    pid,
+                    epoch,
+                    (0.0, 0.0),
+                    commands.into(),
+                )));
+                push_child(LayerKind::Picture { picture: pid });
+            };
+            // Top BoardHeader (y=0..56).
+            push_pic(vec![
+                RectPaint {
+                    color: [18, 22, 30, 255],
+                    ..Default::default()
+                }
+                .command([0.0, 0.0, 420.0, 56.0], 0.0, None),
+                RectPaint {
+                    color: header_color,
+                    ..Default::default()
+                }
+                .command([16.0, 14.0, 160.0, 28.0], 6.0, None),
+            ]);
+            // 12 StockRows (y=64..784).
+            for i in 0..12u16 {
+                let y = 64.0 + f32::from(i) * 60.0;
+                push_pic(vec![
+                    RectPaint {
+                        color: [22, 26, 36, 255],
+                        stroke_width: 1.0,
+                        stroke_color: [38, 46, 62, 255],
+                        ..Default::default()
+                    }
+                    .command([12.0, y, 396.0, 52.0], 10.0, None),
+                    RectPaint {
+                        color: if i % 2 == 0 {
+                            [28, 196, 130, 255]
+                        } else {
+                            [230, 72, 92, 255]
+                        },
+                        ..Default::default()
+                    }
+                    .command([310.0, y + 12.0, 84.0, 28.0], 6.0, None),
+                    RectPaint {
+                        color: [190, 200, 215, 255],
+                        ..Default::default()
+                    }
+                    .command([24.0, y + 12.0, 96.0, 12.0], 3.0, None),
+                    RectPaint {
+                        color: [120, 132, 150, 255],
+                        ..Default::default()
+                    }
+                    .command([24.0, y + 30.0, 68.0, 10.0], 3.0, None),
+                ]);
+            }
+            // Bottom floating glass TabPill (y=792..844, BackdropMaterial sigma=20).
+            push_child(LayerKind::BackdropMaterial {
+                bounds: [60.0, 792.0, 300.0, 52.0],
+                corners: None,
+                material: Arc::new(BackdropMaterial {
+                    sigma: 20.0,
+                    saturation: 1.4,
+                    brightness: 1.05,
+                    tint: [1.0, 1.0, 1.0, 0.14],
+                    taper: 0.0,
+                }),
+            });
+            Arc::new(engine::scene::LayerTree {
+                layers,
+                pictures,
+                root: LayerId(0),
+                epoch,
+                ..engine::scene::LayerTree::empty()
+            })
+        };
+
+        let fonts = FontLibrary::new();
+        let textures = rustc_hash::FxHashMap::default();
+        let mut effects = crate::runtime_effect::RuntimeEffectCache::default();
+        let mut path_cache = crate::canvas2d::SkPathCache::default();
+        let mut shadows = playback::ShadowCache::default();
+        let mut pic_cache = crate::picture_cache::PictureCache::default();
+        let empty_overrides = std::collections::HashMap::new();
+        let empty_uniforms = std::collections::HashMap::new();
+
+        let tree_a = build_scene(1, [40, 210, 130, 255]);
+        let idx_a = crate::build_picture_index(&tree_a);
+        let bounds_a = crate::damage::compute_layer_bounds(&tree_a, &idx_a, &empty_overrides);
+
+        let blit_sync = |metal: &MetalContext, src: &Texture, dst: &Texture| {
+            let Some(cmd) = metal.queue.commandBuffer() else {
+                panic!("cmd buf failed");
+            };
+            let Some(blit) = cmd.blitCommandEncoder() else {
+                panic!("blit encoder failed");
+            };
+            let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+            let size = MTLSize {
+                width: pixels.width as usize,
+                height: pixels.height as usize,
+                depth: 1,
+            };
+            #[expect(unsafe_code, reason = "benchmark blit between matched BGRA8 textures")]
+            // SAFETY: matched 840x1720 BGRA8Unorm private textures on `metal.device`.
+            unsafe {
+                blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    src, 0, 0, origin, size, dst, 0, 0, origin,
+                );
+            }
+            blit.endEncoding();
+            cmd.commit();
+            cmd.waitUntilCompleted();
+        };
+
+        let header_damage = DamageRect::Rect([0, 0, 840, 114]);
+        let header_sk = header_damage
+            .to_physical_sk_rect()
+            .unwrap_or_else(|| panic!("bad damage rect"));
+        let header_logical = header_damage.to_logical_rect(scale);
+
+        // Warm up GPU shaders and PictureCache (5 frames).
+        for _ in 0..5 {
+            let Ok(mut surf) = metal.wrap_render_target(&backing, pixels, ColorType::BGRA8888)
+            else {
+                panic!("wrap failed");
+            };
+            pic_cache.begin_frame();
+            surf.canvas().clear(Color::TRANSPARENT);
+            let _ = playback::render_tree_slice(
+                surf.canvas(),
+                &tree_a,
+                Some(&idx_a),
+                &fonts,
+                &textures,
+                &mut effects,
+                &mut path_cache,
+                &mut shadows,
+                Some(&mut pic_cache),
+                &empty_overrides,
+                &empty_uniforms,
+                None,
+                None,
+                None,
+                scale,
+                pixels,
+                0.0,
+            );
+            assert!(metal.direct_context.flush_submit_and_sync_cpu().is_ok());
+        }
+
+        const N: usize = 20;
+        // 1. Direct Full Render (no PictureCache, no partial redraw — baseline before optimization).
+        let mut direct_ms = Vec::with_capacity(N);
+        for _ in 0..N {
+            let t0 = Instant::now();
+            let Ok(mut surf) = metal.wrap_render_target(&drawable_sim, pixels, ColorType::BGRA8888)
+            else {
+                panic!("wrap failed");
+            };
+            surf.canvas().clear(Color::TRANSPARENT);
+            let _ = playback::render_tree_slice(
+                surf.canvas(),
+                &tree_a,
+                Some(&idx_a),
+                &fonts,
+                &textures,
+                &mut effects,
+                &mut path_cache,
+                &mut shadows,
+                None,
+                &empty_overrides,
+                &empty_uniforms,
+                None,
+                None,
+                None,
+                scale,
+                pixels,
+                0.0,
+            );
+            assert!(metal.direct_context.flush_submit_and_sync_cpu().is_ok());
+            direct_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        // 2. Backing Full + PictureCache + Blit.
+        let mut full_blit_ms = Vec::with_capacity(N);
+        for _ in 0..N {
+            let t0 = Instant::now();
+            let Ok(mut surf) = metal.wrap_render_target(&backing, pixels, ColorType::BGRA8888)
+            else {
+                panic!("wrap failed");
+            };
+            pic_cache.begin_frame();
+            surf.canvas().clear(Color::TRANSPARENT);
+            let _ = playback::render_tree_slice(
+                surf.canvas(),
+                &tree_a,
+                Some(&idx_a),
+                &fonts,
+                &textures,
+                &mut effects,
+                &mut path_cache,
+                &mut shadows,
+                Some(&mut pic_cache),
+                &empty_overrides,
+                &empty_uniforms,
+                None,
+                None,
+                None,
+                scale,
+                pixels,
+                0.0,
+            );
+            assert!(metal.direct_context.flush_and_submit().is_ok());
+            drop(surf);
+            blit_sync(&metal, &backing, &drawable_sim);
+            full_blit_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        // 3. Backing Partial (top BoardHeader only, culling 12 rows + bottom BackdropMaterial) + Blit.
+        let mut partial_blit_ms = Vec::with_capacity(N);
+        let mut last_partial_stats = RenderStats::default();
+        for i in 0..N {
+            let color = if i % 2 == 0 {
+                [235, 80, 95, 255]
+            } else {
+                [40, 210, 130, 255]
+            };
+            let tree = build_scene(2 + i as u64, color);
+            let idx = crate::build_picture_index(&tree);
+            let t0 = Instant::now();
+            let Ok(mut surf) = metal.wrap_render_target(&backing, pixels, ColorType::BGRA8888)
+            else {
+                panic!("wrap failed");
+            };
+            pic_cache.begin_frame();
+            let canvas = surf.canvas();
+            let saved = canvas.save();
+            canvas.clip_rect(header_sk, ClipOp::Intersect, false);
+            canvas.clear(Color::TRANSPARENT);
+            let out = playback::render_tree_slice(
+                canvas,
+                &tree,
+                Some(&idx),
+                &fonts,
+                &textures,
+                &mut effects,
+                &mut path_cache,
+                &mut shadows,
+                Some(&mut pic_cache),
+                &empty_overrides,
+                &empty_uniforms,
+                None,
+                header_logical,
+                Some(&bounds_a.world_bounds),
+                scale,
+                pixels,
+                0.0,
+            );
+            canvas.restore_to_count(saved);
+            last_partial_stats = out.stats;
+            assert!(metal.direct_context.flush_and_submit().is_ok());
+            drop(surf);
+            blit_sync(&metal, &backing, &drawable_sim);
+            partial_blit_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let mut blit_only_ms = Vec::with_capacity(N);
+        for _ in 0..N {
+            let t0 = Instant::now();
+            blit_sync(&metal, &backing, &drawable_sim);
+            blit_only_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let p50 = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let p95 = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[(v.len() * 95) / 100]
+        };
+
+        assert_eq!(last_partial_stats.backdrop_passes, 0);
+        assert!(last_partial_stats.layers_culled >= 13);
+        let _ = (
+            p50(&mut direct_ms),
+            p95(&mut direct_ms),
+            p50(&mut full_blit_ms),
+            p95(&mut full_blit_ms),
+            p50(&mut partial_blit_ms),
+            p95(&mut partial_blit_ms),
+            p50(&mut blit_only_ms),
+            p95(&mut blit_only_ms),
+        );
     }
 }

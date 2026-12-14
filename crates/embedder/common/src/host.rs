@@ -613,6 +613,15 @@ impl DiagnosticsBridge {
         let _ = refresh_rate;
     }
 
+    pub(super) fn note_actual_refresh_rate(&self, refresh_rate: Option<f32>) {
+        #[cfg(any(debug_assertions, feature = "devtools-server"))]
+        if let Some(hub) = &self.telemetry {
+            hub.note_actual_refresh_rate(refresh_rate);
+        }
+        #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
+        let _ = refresh_rate;
+    }
+
     fn should_sample_runtime(&self, counters: bool) -> bool {
         (counters || self.reads_runtime() || self.reads_resources())
             && self
@@ -666,6 +675,7 @@ pub(crate) struct UiHost {
     input: Input,
     scheduler: FrameScheduler,
     vsync: Arc<dyn crate::Vsync>,
+    power_source: crate::PowerSource,
     last_vsync: Option<FrameTime>,
     frame_number: u64,
     interaction: Option<u64>,
@@ -678,6 +688,7 @@ pub(crate) struct UiHost {
     surface: SurfaceCoordinator,
     accessibility: AccessibilityState,
     diagnostics: DiagnosticsBridge,
+    performance_hint: Option<Arc<dyn crate::FramePerformanceHint>>,
 }
 
 impl UiHost {
@@ -739,85 +750,32 @@ impl Drop for UiHost {
 
 #[derive(Default)]
 struct FramePipeline {
-    in_flight: usize,
+    in_flight: bool,
     waiting: bool,
-    pending: Option<Box<FrameSubmission>>,
-    throughput: bool,
-    heavy_frames: u8,
-    light_frames: u8,
 }
 
 impl FramePipeline {
-    const MAX_DEPTH: usize = 2;
+    fn is_busy(&self) -> bool {
+        self.in_flight
+    }
 
-    fn depth(&self, interacting: bool) -> usize {
-        if self.throughput && !interacting {
-            Self::MAX_DEPTH
+    fn admit(&mut self) -> bool {
+        if self.in_flight {
+            self.waiting = true;
+            false
         } else {
-            1
+            true
         }
-    }
-
-    fn observe(&mut self, budget_ms: f64, work_ms: f64, animating: bool, interacting: bool) {
-        if !animating || interacting || budget_ms <= 0.0 {
-            self.throughput = false;
-            self.heavy_frames = 0;
-            self.light_frames = 0;
-            return;
-        }
-        if self.throughput {
-            self.light_frames = if work_ms < budget_ms * 0.70 {
-                self.light_frames + 1
-            } else {
-                0
-            };
-            if self.light_frames == 10 {
-                self.throughput = false;
-                self.light_frames = 0;
-            }
-        } else {
-            self.heavy_frames = if work_ms > budget_ms * 0.80 {
-                self.heavy_frames + 1
-            } else {
-                0
-            };
-            if self.heavy_frames == 3 {
-                self.throughput = true;
-                self.heavy_frames = 0;
-            }
-        }
-    }
-
-    fn has_room(&mut self, depth: usize) -> bool {
-        let room = self.in_flight < depth;
-        self.waiting |= !room;
-        room
-    }
-
-    fn keep_latest(&mut self, mut next: FrameSubmission) {
-        if let Some(mut previous) = self.pending.take() {
-            next.layers_changed |= previous.layers_changed;
-            next.placements_changed |= previous.placements_changed;
-            if next.census.is_none() {
-                next.census = previous.census.take();
-            }
-            if previous.layers_changed {
-                next.scene_delta = None;
-            }
-            previous.reloads.extend(next.reloads);
-            previous.reloads.sort_unstable();
-            previous.reloads.dedup();
-            next.reloads = previous.reloads;
-        }
-        self.pending = Some(Box::new(next));
     }
 
     fn submit(&mut self) {
-        self.in_flight += 1;
+        debug_assert!(!self.in_flight);
+        self.in_flight = true;
     }
 
     fn complete(&mut self) -> bool {
-        self.in_flight -= 1;
+        debug_assert!(self.in_flight);
+        self.in_flight = false;
         std::mem::take(&mut self.waiting)
     }
 }
@@ -976,9 +934,11 @@ fn on_command(runtime: &mut UiHost, command: Command, acks: &Arc<Acks>) -> Resul
             use engine::session::ScriptInvalidation;
 
             let now = runtime.wake.runner.monotonic_ms();
-            match session_call_result(|| {
-                session.advance_script_deadline(crate::timing::ms_i64(now))
-            }) {
+            let invalidation =
+                session_call_result(|| session.advance_script_deadline(crate::timing::ms_i64(now)));
+            let policy = effective_frame_rate_policy(runtime);
+            runtime.compositor.mode.set_policy(policy);
+            match invalidation {
                 Some(ScriptInvalidation::Unchanged) => {
                     refresh_wake(runtime);
                     runtime.busy.leave();
@@ -1025,6 +985,7 @@ fn on_command(runtime: &mut UiHost, command: Command, acks: &Arc<Acks>) -> Resul
         || matches!(
             command,
             Command::Frame { .. }
+                | Command::PowerSource(_)
                 | Command::CommitCompositorState { .. }
                 | Command::PrefetchCompositorWindow { .. }
         ) {
@@ -1071,6 +1032,7 @@ fn dispatch_command(
         | Command::ImeDismissed
         | Command::Metrics(_)
         | Command::WindowDisplay(_)
+        | Command::PowerSource(_)
         | Command::WindowStateChanged(_)
         | Command::Lifecycle(_)
         | Command::Settings(_)
@@ -1193,11 +1155,35 @@ fn end_frame(runtime: &mut UiHost, again: bool, stop: bool) -> bool {
 }
 
 fn refresh_wake(runtime: &mut UiHost) {
+    /// Grace window before firing a background motion deadline when display frames stall.
+    const OCCLUDED_MOTION_GRACE_MS: f64 = 50.0;
+    let last_vsync = runtime.last_vsync;
+    let can_arm_motion_deadline = !runtime.input.is_paused()
+        && !runtime.frames.waiting
+        && !runtime.scheduler.token_armed()
+        && runtime.compositor.generation.is_none();
     let session_deadline = runtime.session.as_mut().and_then(|session| {
         if runtime.input.is_paused() {
             None
         } else {
-            session.next_wake_ms().map(crate::timing::ms_i64)
+            let script = session.next_wake_ms().map(crate::timing::ms_i64);
+            let motion = if can_arm_motion_deadline {
+                session.next_motion_deadline_ms().map(|deadline_target_ms| {
+                    let mono_deadline = match last_vsync {
+                        Some(last) => last.mono_ms + (deadline_target_ms - last.target_ms).max(0.0),
+                        None => deadline_target_ms,
+                    };
+                    crate::timing::ms_i64(mono_deadline + OCCLUDED_MOTION_GRACE_MS)
+                })
+            } else {
+                None
+            };
+            match (script, motion) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
         }
     });
     let retry = runtime
@@ -1293,20 +1279,43 @@ fn arm(runtime: &mut UiHost) {
     }
 }
 
-fn ui_frame_rate(runtime: &mut UiHost) -> crate::FrameRateHint {
-    let hint = if runtime.queue_placement == "ui-boot"
-        || runtime.interaction.is_some()
-        || runtime.input.has_pointer_activity()
-        || runtime.compositor.animated_effects
-    {
-        crate::FrameRateHint::Interactive
-    } else if let Some(scene) = &runtime.latest {
-        let target = runtime.last_vsync.map_or(0.0, |time| time.target_ms);
-        compositor_animation::frame_rate(&scene.tracks, target)
-    } else {
-        crate::FrameRateHint::Display
+pub(super) fn effective_frame_rate_policy(runtime: &UiHost) -> engine::session::FrameRatePolicy {
+    let default_policy = match runtime.power_source {
+        crate::PowerSource::External => engine::session::FrameRatePolicy::High,
+        crate::PowerSource::Battery => engine::session::FrameRatePolicy::Display,
     };
-    runtime.compositor.cadence.update(hint)
+    runtime
+        .session
+        .as_ref()
+        .and_then(|session| session.explicit_frame_rate_policy())
+        .unwrap_or(default_policy)
+}
+
+fn ui_frame_rate(runtime: &mut UiHost) -> crate::FrameRateHint {
+    let policy = effective_frame_rate_policy(runtime);
+    runtime.compositor.mode.set_policy(policy);
+    let interactive = runtime.queue_placement == "ui-boot"
+        || runtime.interaction.is_some()
+        || runtime.input.has_recent_pointer_activity()
+        || runtime.compositor.animated_effects;
+    let hint = match policy {
+        engine::session::FrameRatePolicy::High => crate::FrameRateHint::Interactive,
+        engine::session::FrameRatePolicy::Display => crate::FrameRateHint::Display,
+        engine::session::FrameRatePolicy::Adaptive => {
+            if interactive {
+                crate::FrameRateHint::Interactive
+            } else if let Some(scene) = &runtime.latest {
+                let target = runtime.last_vsync.map_or(0.0, |time| time.target_ms);
+                compositor_animation::frame_rate(&scene.tracks, target)
+            } else {
+                crate::FrameRateHint::Display
+            }
+        }
+        engine::session::FrameRatePolicy::Hz60 => crate::FrameRateHint::Hz60,
+        engine::session::FrameRatePolicy::Hz30 => crate::FrameRateHint::Hz30,
+        engine::session::FrameRatePolicy::Hz24 => crate::FrameRateHint::Low,
+    };
+    runtime.compositor.cadence.update_for_policy(policy, hint)
 }
 
 fn frame_listeners() -> Vec<Box<dyn crate::timing::FrameListener>> {

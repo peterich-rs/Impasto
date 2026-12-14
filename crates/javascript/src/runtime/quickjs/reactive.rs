@@ -28,7 +28,7 @@ use ::reactive::{self as r, Equals, Kind, UNOWNED};
 use rquickjs::{Ctx, Object, Value, qjs};
 
 use super::kernel::SafeApplyBinding;
-use super::{opaque, resource};
+use super::{loading, opaque, resource, selector, store};
 
 type JsValue = qjs::JSValue;
 type JsContext = qjs::JSContext;
@@ -47,6 +47,22 @@ pub(crate) enum JsFunc {
     // Live effects are graph-owned roots. These references are independent
     // QuickJS roots, with no JS wrapper whose edges need a class mark hook.
     Binding(Binding),
+    /// Driver memo for a `Selector` object (weak back-reference avoids cycles).
+    SelectorDriver(std::rc::Weak<std::cell::RefCell<selector::SelectorData>>),
+}
+
+pub(crate) enum JsCleanup {
+    /// A JS callback registered via `cleanup(fn)` or effect return.
+    Script(JsValue),
+    /// Zero-JS-allocation unsubscribe hook for `selector(source)`.
+    SelectorUnsub {
+        selector: std::rc::Weak<std::cell::RefCell<selector::SelectorData>>,
+        key: selector::SelectorKey,
+    },
+    /// Releases a selector's active subscriptions when its owning scope is disposed.
+    SelectorDispose {
+        selector: std::rc::Weak<std::cell::RefCell<selector::SelectorData>>,
+    },
 }
 
 impl From<JsValue> for JsFunc {
@@ -76,12 +92,21 @@ pub enum FlushMode {
 /// What the JS host keeps in the graph.
 pub(crate) struct JsData {
     classes: Classes,
+    pub(super) store: Option<store::StoreClasses>,
     flush_mode: FlushMode,
     /// The first exception of a round, thrown when the round ends.
     error: Option<JsValue>,
     /// The context key of error boundaries (`ErrorBoundary`): its value is
     /// the boundary's signal of the error it shows (owned).
     boundary_key: JsValue,
+    /// The context key of async loading boundaries (`Loading`).
+    pub(super) loading_key: JsValue,
+    /// Internal sentinel thrown when a computation reads an unsettled async node.
+    suspended_sentinel: JsValue,
+    /// Stored rejection values for failed async memos, keyed by `(id, generation)`.
+    async_errors: rustc_hash::FxHashMap<(u32, u32), JsValue>,
+    /// True while re-throwing a stored async rejection so intermediate memos can forward it.
+    propagating_async_error: bool,
     /// Exceptions error boundaries caught, with the boundary's signal
     /// (owned): delivered once no computation runs ([`finish`]), as a
     /// boundary shows its fallback by running again.
@@ -122,7 +147,7 @@ unsafe impl r::Host for JsHost {
     type Value = JsValue;
     type Func = JsFunc;
     type Equals = JsValue;
-    type Cleanup = JsValue;
+    type Cleanup = JsCleanup;
     type Context = JsFrame;
     type Data = JsData;
 
@@ -170,6 +195,7 @@ unsafe impl r::Host for JsHost {
                 name: unsafe { qjs::JS_DupAtom(self.0, binding.name) },
                 apply: binding.apply,
             }),
+            JsFunc::SelectorDriver(weak) => JsFunc::SelectorDriver(std::rc::Weak::clone(weak)),
         }
     }
 
@@ -184,6 +210,7 @@ unsafe impl r::Host for JsHost {
                 self.free(binding.target);
                 self.free(binding.getter);
             }
+            JsFunc::SelectorDriver(weak) => drop(weak),
         }
     }
 
@@ -208,11 +235,33 @@ unsafe impl r::Host for JsHost {
         unsafe_code,
         reason = "the graph is borrowed only before and after the call"
     )]
-    fn call(self, f: &JsFunc, prev: JsValue) -> Option<JsValue> {
+    fn call(self, f: &JsFunc, prev: JsValue, token: r::AsyncToken) -> r::CallOutcome<JsValue> {
         let cx = self.0;
+        // Clear any previous async rejection stored for this node before re-running.
+        // SAFETY: short borrow of the installed graph on `cx`.
+        if let Some(old_err) = unsafe { graph(cx) }
+            .data
+            .async_errors
+            .remove(&(token.id, token.generation))
+        {
+            // SAFETY: `old_err` was owned by `async_errors` on `cx`.
+            unsafe { qjs::JS_FreeValue(cx, old_err) };
+        }
         if self.should_abort() {
             self.free(prev);
-            return None;
+            return r::CallOutcome::Failed;
+        }
+        if let JsFunc::SelectorDriver(weak) = f {
+            self.free(prev);
+            // SAFETY: short borrow to increment running counter before driver call.
+            unsafe { graph(cx).data.running += 1 };
+            let out = selector::run_driver(cx, weak);
+            // SAFETY: short borrow to decrement running counter after driver call.
+            unsafe { graph(cx).data.running -= 1 };
+            return match out {
+                Some(v) => r::CallOutcome::Value(v),
+                None => r::CallOutcome::Failed,
+            };
         }
         // Keep the identity across a re-entrant rerun that disposes the current owner.
         let owner = owner_handle(cx);
@@ -231,6 +280,7 @@ unsafe impl r::Host for JsHost {
                     binding.getter,
                     binding.apply,
                 ),
+                JsFunc::SelectorDriver(_) => unreachable!("handled above"),
             };
             graph(cx).data.running -= 1;
             qjs::JS_FreeValue(cx, prev);
@@ -240,28 +290,99 @@ unsafe impl r::Host for JsHost {
         unsafe {
             if qjs::JS_IsException(result) {
                 let exception = qjs::JS_GetException(cx);
+                let from_async =
+                    std::mem::replace(&mut graph(cx).data.propagating_async_error, false);
+                let sentinel = graph(cx).data.suspended_sentinel;
+                if qjs::JS_IsStrictEqual(cx, exception, sentinel) {
+                    qjs::JS_FreeValue(cx, exception);
+                    return r::CallOutcome::Suspended;
+                }
                 if qjs::JS_IsUncatchableError(exception) || self.should_abort() {
                     keep_abort(cx, exception);
                 } else if let Some(boundary) = boundary_of(cx, owner) {
                     catch(cx, boundary, exception);
+                } else if from_async && graph(cx).is_memo_with_observers(token.id, token.generation)
+                {
+                    let old = graph(cx)
+                        .data
+                        .async_errors
+                        .insert((token.id, token.generation), exception);
+                    if let Some(old) = old {
+                        qjs::JS_FreeValue(cx, old);
+                    }
+                    r::propagate_async_error(self, token.id, token.generation);
                 } else {
                     keep_error(cx, exception);
                 }
-                None
-            } else if self.should_abort() {
-                qjs::JS_FreeValue(cx, result);
-                None
-            } else {
-                Some(result)
+                return r::CallOutcome::Failed;
             }
+            if self.should_abort() {
+                qjs::JS_FreeValue(cx, result);
+                return r::CallOutcome::Failed;
+            }
+            // Only Memo nodes treat returned Promises / thenables as async graph values.
+            let is_memo = graph(cx).live(token.id, token.generation, u32::MAX)
+                && graph(cx).kind(token.id) == Kind::Memo;
+            if is_memo && qjs::JS_IsObject(result) {
+                if qjs::JS_IsPromise(result) {
+                    match qjs::JS_PromiseState(cx, result) {
+                        qjs::JSPromiseStateEnum_JS_PROMISE_FULFILLED => {
+                            let settled = qjs::JS_PromiseResult(cx, result);
+                            qjs::JS_FreeValue(cx, result);
+                            return r::CallOutcome::Value(settled);
+                        }
+                        qjs::JSPromiseStateEnum_JS_PROMISE_REJECTED => {
+                            qjs::JS_PromiseMarkAsHandled(cx, result);
+                            let err = qjs::JS_PromiseResult(cx, result);
+                            qjs::JS_FreeValue(cx, result);
+                            if let Some(boundary) = boundary_of(cx, owner) {
+                                catch(cx, boundary, err);
+                            } else {
+                                keep_error(cx, err);
+                            }
+                            return r::CallOutcome::Failed;
+                        }
+                        _ => {
+                            return attach_async_memo(cx, result, token, owner);
+                        }
+                    }
+                }
+                // Generic thenable check (skip reactive store proxies so we never track `.then`).
+                if !store::is_store_proxy(cx, result) {
+                    let then = r::untracked(self, || {
+                        qjs::JS_GetPropertyStr(cx, result, c"then".as_ptr())
+                    });
+                    if qjs::JS_IsException(then) {
+                        qjs::JS_FreeValue(cx, result);
+                        let exception = qjs::JS_GetException(cx);
+                        if qjs::JS_IsUncatchableError(exception) || self.should_abort() {
+                            keep_abort(cx, exception);
+                        } else if let Some(boundary) = boundary_of(cx, owner) {
+                            catch(cx, boundary, exception);
+                        } else {
+                            keep_error(cx, exception);
+                        }
+                        return r::CallOutcome::Failed;
+                    }
+                    if qjs::JS_IsFunction(cx, then) {
+                        return attach_async_thenable(cx, result, then, token, owner);
+                    }
+                    qjs::JS_FreeValue(cx, then);
+                }
+            }
+            r::CallOutcome::Value(result)
         }
     }
 
+    fn on_suspend_change(self, id: u32, generation: u32, suspended: bool) {
+        loading::notify_suspend(self.0, id, generation, suspended);
+    }
+
     #[inline]
-    #[expect(unsafe_code, reason = "live values; strict equality runs no JS")]
+    #[expect(unsafe_code, reason = "live values; SameValue runs no JS")]
     fn same(self, a: &JsValue, b: &JsValue) -> bool {
-        // SAFETY: live values; strict equality runs no JS.
-        unsafe { qjs::JS_IsStrictEqual(self.0, *a, *b) }
+        // SAFETY: live values; JS_IsSameValue implements Object.is without invoking JS.
+        unsafe { qjs::JS_IsSameValue(self.0, *a, *b) }
     }
 
     #[inline]
@@ -287,17 +408,30 @@ unsafe impl r::Host for JsHost {
         }
     }
 
-    fn run_cleanup(self, f: JsValue) {
-        if !self.should_abort()
-            && let Ok(r) = call(self.0, f, &mut [])
-        {
-            self.free(r);
+    fn run_cleanup(self, cleanup: JsCleanup) {
+        match cleanup {
+            JsCleanup::Script(f) => {
+                if !self.should_abort()
+                    && let Ok(r) = call(self.0, f, &mut [])
+                {
+                    self.free(r);
+                }
+                self.free(f);
+            }
+            JsCleanup::SelectorUnsub { selector, key } => {
+                selector::run_unsub(self.0, selector, key);
+            }
+            JsCleanup::SelectorDispose { selector } => {
+                selector::run_dispose(self.0, selector);
+            }
         }
-        self.free(f);
     }
 
-    fn free_cleanup(self, f: JsValue) {
-        self.free(f);
+    fn free_cleanup(self, cleanup: JsCleanup) {
+        match cleanup {
+            JsCleanup::Script(f) => self.free(f),
+            JsCleanup::SelectorUnsub { .. } | JsCleanup::SelectorDispose { .. } => {}
+        }
     }
 
     #[expect(
@@ -351,6 +485,8 @@ struct Classes {
     signal: qjs::JSClassID,
     memo: qjs::JSClassID,
     resource: qjs::JSClassID,
+    selector: qjs::JSClassID,
+    loading: qjs::JSClassID,
 }
 
 /// The graph of `cx`.
@@ -641,8 +777,43 @@ unsafe extern "C" fn signal_call(
         unsafe { node_of(cx, func, classes.signal).or_else(|| node_of(cx, func, classes.memo)) };
     match id {
         Some(id) => {
-            let value = r::read(JsHost(cx), id);
-            finish(cx, value)
+            // If this memo is clean and holds a stored async rejection, re-throw it to the
+            // reader's ErrorBoundary without re-triggering the async fetcher (unless probing).
+            // SAFETY: short borrow of the installed graph on `cx`.
+            let stored_err = unsafe {
+                let g = graph(cx);
+                let outdated = g.kind(id) == Kind::Memo && g.outdated(id);
+                if !outdated && !g.is_probing_pending() {
+                    let generation = g.generation(id);
+                    g.data
+                        .async_errors
+                        .get(&(id, generation))
+                        .map(|&e| qjs::JS_DupValue(cx, e))
+                } else {
+                    None
+                }
+            };
+            if let Some(err) = stored_err {
+                // Still track dependency so upstream writes wake the reader to recover,
+                // without re-triggering the failed async fetcher.
+                // SAFETY: short borrow of graph followed by throwing owned `err` on `cx`.
+                unsafe {
+                    let g = graph(cx);
+                    g.track_node(id);
+                    g.data.propagating_async_error = true;
+                    return qjs::JS_Throw(cx, err);
+                }
+            }
+            match r::read_outcome(JsHost(cx), id) {
+                r::ReadOutcome::Value(value) => finish(cx, value),
+                r::ReadOutcome::Suspended => {
+                    // SAFETY: `suspended_sentinel` is a live graph-owned object on `cx`.
+                    unsafe {
+                        let sentinel = qjs::JS_DupValue(cx, graph(cx).data.suspended_sentinel);
+                        qjs::JS_Throw(cx, sentinel)
+                    }
+                }
+            }
         }
         None => UNDEFINED,
     }
@@ -859,7 +1030,7 @@ fn signal_object(cx: *mut JsContext, value: JsValue, equals: Equals<JsValue>) ->
     unsafe_code,
     reason = "all values belong to this runtime and have left the graph"
 )]
-fn release_held(held: r::Held<JsHost>, rt: *mut qjs::JSRuntime) {
+pub(super) fn release_held(held: r::Held<JsHost>, rt: *mut qjs::JSRuntime) {
     let r::Held {
         value,
         func,
@@ -879,6 +1050,7 @@ fn release_held(held: r::Held<JsHost>, rt: *mut qjs::JSRuntime) {
                     qjs::JS_FreeValueRT(rt, binding.target);
                     qjs::JS_FreeValueRT(rt, binding.getter);
                 }
+                JsFunc::SelectorDriver(weak) => drop(weak),
             }
         }
     }
@@ -963,17 +1135,6 @@ fn make_memo(
         graph(cx).set_handle(id);
         if gone {
             r::dispose(JsHost(cx), id);
-        } else {
-            r::update_computation(JsHost(cx), id);
-            if exhausted(cx) {
-                r::rollback_computation(JsHost(cx), id);
-                qjs::JS_FreeValue(cx, obj);
-                let error = graph(cx).data.error.take();
-                if let Some(error) = error {
-                    qjs::JS_FreeValue(cx, error);
-                }
-                return throw_abort(cx);
-            }
         }
         obj
     }
@@ -1170,7 +1331,8 @@ pub(crate) unsafe extern "C" fn on_cleanup(
     // SAFETY: The cleanup is live on the callback stack and the graph needs a reference.
     let owned = unsafe { qjs::JS_DupValue(cx, f) };
     // SAFETY: The context owns the graph and this access runs no JS.
-    if let Err(owned) = unsafe { graph(cx) }.on_cleanup(owned) {
+    if let Err(JsCleanup::Script(owned)) = unsafe { graph(cx) }.on_cleanup(JsCleanup::Script(owned))
+    {
         // SAFETY: The graph returned ownership of an unregistered cleanup.
         unsafe { qjs::JS_FreeValue(cx, owned) };
     }
@@ -1330,16 +1492,34 @@ pub(super) unsafe fn new_graph(raw: *mut JsContext) -> rquickjs::Result<Graph> {
                     qjs::JS_DupValue(raw, function_proto),
                 )?,
                 resource: resource::register(raw)?,
+                selector: selector::register(raw)?,
+                loading: loading::register(raw)?,
             };
             let boundary_key = qjs::JS_NewObject(raw);
             if qjs::JS_IsException(boundary_key) {
                 return Err(rquickjs::Error::Exception);
             }
+            let loading_key = qjs::JS_NewObject(raw);
+            if qjs::JS_IsException(loading_key) {
+                qjs::JS_FreeValue(raw, boundary_key);
+                return Err(rquickjs::Error::Exception);
+            }
+            let suspended_sentinel = qjs::JS_NewObject(raw);
+            if qjs::JS_IsException(suspended_sentinel) {
+                qjs::JS_FreeValue(raw, boundary_key);
+                qjs::JS_FreeValue(raw, loading_key);
+                return Err(rquickjs::Error::Exception);
+            }
             Ok(Graph::new(JsData {
                 classes,
+                store: None,
                 flush_mode: FlushMode::Microtask,
                 error: None,
                 boundary_key,
+                loading_key,
+                suspended_sentinel,
+                async_errors: rustc_hash::FxHashMap::default(),
+                propagating_async_error: false,
                 caught: Vec::new(),
                 running: 0,
             }))
@@ -1366,8 +1546,21 @@ pub(crate) fn free_all(graph: &mut Graph, raw: *mut JsContext) {
         }
     }
     let key = std::mem::replace(&mut graph.data.boundary_key, UNDEFINED);
-    // SAFETY: the graph's own value.
-    unsafe { qjs::JS_FreeValue(raw, key) };
+    let loading_key = std::mem::replace(&mut graph.data.loading_key, UNDEFINED);
+    let sentinel = std::mem::replace(&mut graph.data.suspended_sentinel, UNDEFINED);
+    let async_errors = std::mem::take(&mut graph.data.async_errors);
+    // SAFETY: the graph's own values.
+    unsafe {
+        qjs::JS_FreeValue(raw, key);
+        qjs::JS_FreeValue(raw, loading_key);
+        qjs::JS_FreeValue(raw, sentinel);
+        for (_, err) in async_errors {
+            qjs::JS_FreeValue(raw, err);
+        }
+    }
+    if let Some(store) = graph.data.store.take() {
+        store.free_all(raw);
+    }
 }
 
 /// A native function named `name`.
@@ -1397,8 +1590,15 @@ pub(super) const EXPORTS: &[(&CStr, Native, c_int)] = &[
     (c"untracked", untrack, 1),
     (c"cleanup", on_cleanup, 1),
     (c"resource", resource::resource, 2),
+    (c"selector", selector::create_selector, 2),
+    (c"store", store::create_store, 1),
+    (c"reconcile", store::reconcile_fn, 2),
+    (c"produce", store::produce_fn, 1),
+    (c"unwrap", store::unwrap_fn, 1),
     (c"context", context, 1),
     (c"ErrorBoundary", error_boundary, 1),
+    (c"Loading", loading::loading_boundary, 1),
+    (c"isPending", is_pending, 1),
 ];
 
 pub(super) fn api_object<'js>(cx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
@@ -1708,19 +1908,243 @@ pub(crate) unsafe extern "C" fn computed(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let equals = match equals_option(cx, arg(argc, argv, 1)) {
+    let options = arg(argc, argv, 1);
+    let equals = match equals_option(cx, options) {
         Ok(equals) => equals,
         Err(exception) => return exception,
     };
+    // SAFETY: inspects the optional options object on the live context.
+    let (initial_value, has_initial) = unsafe {
+        if qjs::JS_IsObject(options) {
+            let atom = qjs::JS_NewAtom(cx, c"initialValue".as_ptr());
+            let present = qjs::JS_HasProperty(cx, options, atom);
+            if present > 0 {
+                let v = qjs::JS_GetProperty(cx, options, atom);
+                qjs::JS_FreeAtom(cx, atom);
+                if qjs::JS_IsException(v) {
+                    if let Equals::Custom(eq) = equals {
+                        qjs::JS_FreeValue(cx, eq);
+                    }
+                    return v;
+                }
+                (v, true)
+            } else {
+                qjs::JS_FreeAtom(cx, atom);
+                if present < 0 {
+                    if let Equals::Custom(eq) = equals {
+                        qjs::JS_FreeValue(cx, eq);
+                    }
+                    return qjs::JS_EXCEPTION;
+                }
+                (UNDEFINED, false)
+            }
+        } else {
+            (UNDEFINED, false)
+        }
+    };
     // SAFETY: Duplicate the borrowed callback before storing it in the graph.
     let func = unsafe { qjs::JS_DupValue(cx, arg(argc, argv, 0)) };
-    let obj = make_memo(cx, func, UNDEFINED, equals);
+    let obj = make_memo(cx, func, initial_value, equals);
     // SAFETY: Inspecting the tag preserves the exception, if any.
     if unsafe { qjs::JS_IsException(obj) } {
         obj
     } else {
+        if has_initial {
+            // SAFETY: short borrow of graph to mark the newly created memo as settled.
+            unsafe {
+                let class = graph(cx).data.classes.memo;
+                if let Some(id) = node_of(cx, obj, class) {
+                    graph(cx).mark_settled(id);
+                }
+            }
+        }
         finish(cx, obj)
     }
+}
+
+/// `isPending(read)`: runs `read()` without suspending and returns whether any
+/// read touches an in-flight async computation.
+///
+/// # Safety
+///
+/// QuickJS supplies the live context and its borrowed callback arguments.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on values owned by the live context"
+)]
+pub(crate) unsafe extern "C" fn is_pending(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let read_fn = arg(argc, argv, 0);
+    // SAFETY: validates and duplicates the borrowed callback on `cx`.
+    let dup = unsafe {
+        if !qjs::JS_IsFunction(cx, read_fn) {
+            return qjs::JS_ThrowTypeError(cx, c"isPending expects a function".as_ptr());
+        }
+        qjs::JS_DupValue(cx, read_fn)
+    };
+    let (res, saw_pending) = r::probe_pending(JsHost(cx), || call(cx, dup, &mut []));
+    // SAFETY: releases the duplicate kept across `probe_pending`.
+    unsafe { qjs::JS_FreeValue(cx, dup) };
+    match res {
+        Ok(val) => {
+            // SAFETY: releases the discarded return value of `read_fn`.
+            unsafe { qjs::JS_FreeValue(cx, val) };
+            finish(
+                cx,
+                if saw_pending {
+                    qjs::JS_TRUE
+                } else {
+                    qjs::JS_FALSE
+                },
+            )
+        }
+        Err(()) => finish(cx, UNDEFINED),
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "attaches native settlement handlers to a pending QuickJS Promise"
+)]
+fn attach_async_memo(
+    cx: *mut JsContext,
+    promise: JsValue,
+    token: r::AsyncToken,
+    owner: (u32, u32),
+) -> r::CallOutcome<JsValue> {
+    // SAFETY: `promise` is an owned live Promise on `cx`.
+    let then = unsafe {
+        let then = qjs::JS_GetPropertyStr(cx, promise, c"then".as_ptr());
+        if qjs::JS_IsException(then) {
+            qjs::JS_FreeValue(cx, promise);
+            let exc = qjs::JS_GetException(cx);
+            if qjs::JS_IsUncatchableError(exc) || should_abort(cx) {
+                keep_abort(cx, exc);
+            } else if let Some(boundary) = boundary_of(cx, owner) {
+                catch(cx, boundary, exc);
+            } else {
+                keep_error(cx, exc);
+            }
+            return r::CallOutcome::Failed;
+        }
+        if !qjs::JS_IsFunction(cx, then) {
+            qjs::JS_FreeValue(cx, then);
+            return r::CallOutcome::Value(promise);
+        }
+        then
+    };
+    attach_async_thenable(cx, promise, then, token, owner)
+}
+
+#[expect(
+    unsafe_code,
+    reason = "invokes then(onFulfilled, onRejected) with native CFunctionData callbacks"
+)]
+fn attach_async_thenable(
+    cx: *mut JsContext,
+    thenable: JsValue,
+    then: JsValue,
+    token: r::AsyncToken,
+    owner: (u32, u32),
+) -> r::CallOutcome<JsValue> {
+    // SAFETY: `thenable` and `then` are owned live values on `cx`.
+    unsafe {
+        let epoch_val = qjs::JS_NewBigUint64(cx, token.epoch);
+        let mut data = [
+            qjs::JS_NewFloat64(f64::from(token.id)),
+            qjs::JS_NewFloat64(f64::from(token.generation)),
+            epoch_val,
+        ];
+        let mut handlers = [UNDEFINED; 2];
+        let call_res = if qjs::JS_IsException(epoch_val) {
+            epoch_val
+        } else {
+            handlers = [
+                qjs::JS_NewCFunctionData(cx, Some(async_memo_settled), 1, 0, 3, data.as_mut_ptr()),
+                qjs::JS_NewCFunctionData(cx, Some(async_memo_settled), 1, 1, 3, data.as_mut_ptr()),
+            ];
+            if handlers.iter().any(|&v| qjs::JS_IsException(v)) {
+                qjs::JS_EXCEPTION
+            } else {
+                qjs::JS_Call(cx, then, thenable, 2, handlers.as_mut_ptr())
+            }
+        };
+        for v in [then, thenable, epoch_val, handlers[0], handlers[1]] {
+            qjs::JS_FreeValue(cx, v);
+        }
+        if qjs::JS_IsException(call_res) {
+            let exc = qjs::JS_GetException(cx);
+            if qjs::JS_IsUncatchableError(exc) || should_abort(cx) {
+                keep_abort(cx, exc);
+            } else if let Some(boundary) = boundary_of(cx, owner) {
+                catch(cx, boundary, exc);
+            } else {
+                keep_error(cx, exc);
+            }
+            r::CallOutcome::Failed
+        } else {
+            qjs::JS_FreeValue(cx, call_res);
+            r::CallOutcome::Pending
+        }
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "node id and generation are stored as exact u32 values"
+)]
+#[expect(
+    unsafe_code,
+    reason = "QuickJS invokes this promise reaction handler on the live context"
+)]
+unsafe extern "C" fn async_memo_settled(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+    magic: c_int,
+    bound: *mut JsValue,
+) -> JsValue {
+    let (mut id_f, mut gen_f, mut epoch) = (0.0, 0.0, 0u64);
+    // SAFETY: `bound` contains the three numeric token values passed by `attach_async_thenable`.
+    unsafe {
+        qjs::JS_ToFloat64(cx, &mut id_f, *bound);
+        qjs::JS_ToFloat64(cx, &mut gen_f, *bound.add(1));
+        let _ = qjs::JS_ToBigUint64(cx, &mut epoch, *bound.add(2));
+    }
+    let token = r::AsyncToken {
+        id: id_f as u32,
+        generation: gen_f as u32,
+        epoch,
+    };
+    let val = arg(argc, argv, 0);
+    if magic == 0 {
+        // SAFETY: duplicates the borrowed fulfillment value for the graph.
+        let owned = unsafe { qjs::JS_DupValue(cx, val) };
+        r::resolve_async(JsHost(cx), token, owned);
+    } else {
+        // SAFETY: short borrow to check token liveness and record the rejection value.
+        let live = unsafe { graph(cx).is_async_token_live(token) };
+        if live {
+            // SAFETY: duplicates `val` into `async_errors` and frees any replaced error on `cx`.
+            unsafe {
+                let err = qjs::JS_DupValue(cx, val);
+                if let Some(old) = graph(cx)
+                    .data
+                    .async_errors
+                    .insert((token.id, token.generation), err)
+                {
+                    qjs::JS_FreeValue(cx, old);
+                }
+            }
+            let _ = r::reject_async(JsHost(cx), token);
+        }
+    }
+    finish(cx, UNDEFINED)
 }
 
 /// `effect(fn)`: runs `fn` after rendering, and again when what it read
@@ -1909,6 +2333,56 @@ pub(crate) fn resource_class(cx: *mut JsContext) -> qjs::JSClassID {
     unsafe { graph(cx) }.data.classes.resource
 }
 
+/// The class of selector objects (`crate::selector`).
+#[expect(unsafe_code, reason = "Copy the class ID from the installed context")]
+pub(super) fn selector_class(cx: *mut JsContext) -> qjs::JSClassID {
+    // SAFETY: Copy the class ID from the installed context.
+    unsafe { graph(cx) }.data.classes.selector
+}
+
+/// The class of `<Loading>` state objects (`crate::loading`).
+#[expect(unsafe_code, reason = "Copy the class ID from the installed context")]
+pub(super) fn loading_class(cx: *mut JsContext) -> qjs::JSClassID {
+    // SAFETY: Copy the class ID from the installed context.
+    unsafe { graph(cx) }.data.classes.loading
+}
+
+/// Looks up the nearest enclosing `<Loading>` boundary handle for node `(id, generation)`.
+#[expect(unsafe_code, reason = "short borrow of the installed graph")]
+pub(super) fn loading_boundary_of(cx: *mut JsContext, id: u32, generation: u32) -> Option<JsValue> {
+    // SAFETY: short borrow of the installed graph.
+    let g = unsafe { graph(cx) };
+    if !g.live(id, generation, u32::MAX) {
+        return None;
+    }
+    let key = g.data.loading_key;
+    find(cx, g.context_of(id), key)
+}
+
+/// Routes a pending QuickJS exception to the active error boundary or round error.
+#[expect(unsafe_code, reason = "an exception is pending on this live context")]
+pub(super) fn route_current_exception(cx: *mut JsContext) {
+    let owner = owner_handle(cx);
+    // SAFETY: an exception is pending on `cx`.
+    unsafe {
+        let exception = qjs::JS_GetException(cx);
+        if qjs::JS_IsUncatchableError(exception) || should_abort(cx) {
+            keep_abort(cx, exception);
+        } else if let Some(boundary) = boundary_of(cx, owner) {
+            catch(cx, boundary, exception);
+        } else {
+            keep_error(cx, exception);
+        }
+    }
+}
+
+/// Whether the current graph already recorded an error or abort.
+#[expect(unsafe_code, reason = "short borrow of the installed graph")]
+pub(super) fn has_pending_round_error(cx: *mut JsContext) -> bool {
+    // SAFETY: short borrow of the installed graph.
+    unsafe { graph(cx) }.data.error.is_some() || should_abort(cx)
+}
+
 /// Registers `f` (owned) to run before the current owner runs again or is
 /// disposed (freed at once with no owner).
 #[expect(
@@ -1917,7 +2391,7 @@ pub(crate) fn resource_class(cx: *mut JsContext) -> qjs::JSClassID {
 )]
 pub(crate) fn add_cleanup(cx: *mut JsContext, f: JsValue) {
     // SAFETY: The context owns the graph and this access runs no JS.
-    if let Err(f) = unsafe { graph(cx) }.on_cleanup(f) {
+    if let Err(JsCleanup::Script(f)) = unsafe { graph(cx) }.on_cleanup(JsCleanup::Script(f)) {
         // SAFETY: The failed registration returned ownership of the cleanup.
         unsafe { qjs::JS_FreeValue(cx, f) };
     }
@@ -1983,6 +2457,56 @@ pub(crate) fn memo(cx: *mut JsContext, func: JsValue, equals_truthy: bool) -> Js
         Equals::Default
     };
     make_memo(cx, func, UNDEFINED, equals)
+}
+
+/// Makes an eager, active-pinned memo for UI boundaries (such as `ErrorBoundary`)
+/// that must mount immediately and respond to internal boundary signals even
+/// when read outside an enclosing render effect.
+#[expect(
+    unsafe_code,
+    reason = "the class is registered and the values are owned by this call"
+)]
+pub(crate) fn memo_pinned(cx: *mut JsContext, func: JsValue) -> JsValue {
+    // SAFETY: the class is registered and the values are owned by this call.
+    unsafe {
+        let class = graph(cx).data.classes.memo;
+        let obj = match new_object(cx, class) {
+            Ok(obj) => obj,
+            Err(exception) => {
+                qjs::JS_FreeValue(cx, func);
+                return exception;
+            }
+        };
+        let g = graph(cx);
+        let gone = g.owner() == r::DISPOSED;
+        let id = g.computation(Kind::Memo, func.into(), UNDEFINED);
+        g.set_equals(id, Equals::Default);
+        let obj = match attach(cx, obj, id) {
+            Ok(obj) => obj,
+            Err(exception) => {
+                r::rollback_computation(JsHost(cx), id);
+                return exception;
+            }
+        };
+        let g = graph(cx);
+        g.set_handle(id);
+        g.pin_active(id);
+        if gone {
+            r::dispose(JsHost(cx), id);
+        } else {
+            r::update_computation(JsHost(cx), id);
+            if exhausted(cx) {
+                r::rollback_computation(JsHost(cx), id);
+                qjs::JS_FreeValue(cx, obj);
+                let error = graph(cx).data.error.take();
+                if let Some(error) = error {
+                    qjs::JS_FreeValue(cx, error);
+                }
+                return throw_abort(cx);
+            }
+        }
+        obj
+    }
 }
 
 /// Configures how out-of-round reactive writes schedule their flush.
@@ -2261,7 +2785,7 @@ unsafe extern "C" fn error_boundary(
         if qjs::JS_IsException(run) {
             return run;
         }
-        let value = memo(cx, run, false);
+        let value = memo_pinned(cx, run);
         finish(cx, value)
     }
 }
@@ -2383,7 +2907,7 @@ unsafe extern "C" fn boundary_reset(
 }
 
 #[expect(unsafe_code, reason = "props is live and the property result is owned")]
-fn read_children(cx: *mut JsContext, props: JsValue) -> JsValue {
+pub(super) fn read_children(cx: *mut JsContext, props: JsValue) -> JsValue {
     // SAFETY: props is live and the property result is owned.
     unsafe {
         let children = qjs::JS_GetPropertyStr(cx, props, c"children".as_ptr());

@@ -553,11 +553,90 @@ impl Worker {
         }
     }
 
+    fn attach_target(&mut self, candidate: Target) -> Result<SessionOverview, DesktopError> {
+        let was_idle = {
+            let mut store = self
+                .store
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            if store.state == ConnectionState::Idle {
+                store.state = ConnectionState::Connecting;
+                store.message = None;
+                store.touch();
+                true
+            } else {
+                false
+            }
+        };
+        if was_idle {
+            self.publish();
+        }
+        let opened = Connection::open(&candidate);
+        let (connection, mut info, capabilities) = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                if was_idle {
+                    let mut store = self
+                        .store
+                        .write()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if store.state == ConnectionState::Connecting {
+                        store.state = ConnectionState::Idle;
+                        store.message = Some(error.to_string());
+                        store.touch();
+                    }
+                }
+                return Err(error);
+            }
+        };
+        candidate.label_legacy_session(&mut info);
+        let (project, framework) = candidate.roots();
+        let target = candidate.summary();
+        let symbols = candidate
+            .symbol_path()
+            .and_then(|path| SymbolTable::load(path).ok());
+
+        self.connection = None;
+        self.target = None;
+        self.next_retry = None;
+        self.next_layout = None;
+        self.failed_at = None;
+        self.attempt = 0;
+        self.cursors = ChannelCursors::default();
+
+        let overview = SessionOverview::from(&info);
+        let reported_profile = info.telemetry_profile.clone().unwrap_or_default();
+        let mut store = self
+            .store
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        store.replace(Recording::default());
+        if let Some(symbols) = symbols {
+            store.install_symbols(Arc::new(symbols));
+        }
+        store.set_session_info(info);
+        store.state = ConnectionState::Connected;
+        store.set_capabilities(capabilities);
+        store.profile = reported_profile;
+        store.project_root = project;
+        store.framework_root = framework;
+        store.target_id = Some(target.id);
+        store.inspecting_self = target.is_self;
+        store.reconnected_new_pid = false;
+        store.reconnect_attempt = 0;
+        store.message = None;
+        store.touch();
+        self.connection = Some(connection);
+        self.target = Some(candidate);
+        Ok(overview)
+    }
+
     fn connect(&mut self, candidate: Target) -> Result<SessionOverview, DesktopError> {
         let (connection, mut info, capabilities) = Connection::open(&candidate)?;
         candidate.label_legacy_session(&mut info);
         let (project, framework) = candidate.roots();
         let target = candidate.summary();
+        let reported_profile = info.telemetry_profile.clone();
         let mut store = self
             .store
             .write()
@@ -590,8 +669,10 @@ impl Worker {
         store.set_session_info(info);
         store.state = ConnectionState::Connected;
         store.set_capabilities(capabilities);
-        if store.profile.is_empty() {
-            store.profile = "counters".to_owned();
+        if let Some(profile) = reported_profile {
+            store.profile = profile;
+        } else if new_process {
+            store.profile.clear();
         }
         store.project_root = project;
         store.framework_root = framework;
@@ -692,27 +773,8 @@ impl Worker {
                     let _ = reply.send(Err(DesktopError::new("Target session is unavailable")));
                     return;
                 };
-                self.clear_connection(Recording::default(), None);
-                {
-                    let mut store = self
-                        .store
-                        .write()
-                        .unwrap_or_else(|error| error.into_inner());
-                    store.state = ConnectionState::Connecting;
-                    store.target_id = Some(id);
-                    store.touch();
-                }
+                let result = self.attach_target(target);
                 self.publish();
-                let result = self.connect(target);
-                if let Err(error) = &result {
-                    let mut store = self
-                        .store
-                        .write()
-                        .unwrap_or_else(|error| error.into_inner());
-                    store.state = ConnectionState::Idle;
-                    store.message = Some(error.to_string());
-                    store.touch();
-                }
                 let _ = reply.send(result);
             }
             Command::Disconnect(reply) => {
@@ -869,11 +931,15 @@ impl Worker {
         };
         match message {
             Some(Message::Text(message)) => {
-                let mut value: Value = serde_json::from_str(&message)?;
-                if let Some(id) = value["id"].as_u64() {
-                    self.complete(connection, id, response(&mut value))?;
-                } else if value["method"] == "stream.batch" {
-                    self.ingest(value["params"].take());
+                if let Some(batch) = crate::store::decode_stream_batch_str(&message) {
+                    self.ingest_decoded(batch);
+                } else {
+                    let mut value: Value = serde_json::from_str(&message)?;
+                    if let Some(id) = value["id"].as_u64() {
+                        self.complete(connection, id, response(&mut value))?;
+                    } else if value["method"] == "stream.batch" {
+                        self.ingest(value["params"].take());
+                    }
                 }
             }
             Some(Message::Binary(bytes)) => {
@@ -937,11 +1003,18 @@ impl Worker {
                     if let Some(target) = &self.target {
                         target.label_legacy_session(&mut info);
                     }
+                    let reported_profile = info.telemetry_profile.clone();
                     let mut state = self
                         .store
                         .write()
                         .unwrap_or_else(|error| error.into_inner());
                     state.set_session_info(info);
+                    if let Some(profile) = reported_profile
+                        && state.profile != profile
+                    {
+                        state.profile = profile;
+                        state.touch();
+                    }
                 }
             }
             Some(Action::Layout) => {
@@ -964,7 +1037,10 @@ impl Worker {
     }
 
     fn ingest(&mut self, batch: Value) {
-        let batch = crate::store::decode_batch(batch);
+        self.ingest_decoded(crate::store::decode_batch(batch));
+    }
+
+    fn ingest_decoded(&mut self, batch: Vec<crate::store::Incoming>) {
         let mut resolved = std::collections::BTreeMap::new();
         let symbols = self
             .store
@@ -1220,6 +1296,105 @@ mod tests {
         drop(send);
         run.join()
             .map_err(|_| DesktopError::new("Client thread panicked"))?;
+        agent
+            .join()
+            .map_err(|_| DesktopError::new("Agent thread panicked"))??;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_attach_preserves_active_session_and_syncs_real_profile() -> Result<(), DesktopError> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port();
+        // Bind and immediately drop a second listener to get a guaranteed-refused port.
+        let dead_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+            .local_addr()?
+            .port();
+        let agent = thread::spawn(move || -> Result<(), DesktopError> {
+            let (stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(RPC_TIMEOUT))?;
+            let mut socket = tungstenite::accept(stream)
+                .map_err(|error| DesktopError::new(error.to_string()))?;
+            let hello = take_text(&mut socket)?;
+            assert_eq!(hello["method"], "authenticate");
+            reply(
+                &mut socket,
+                &hello["id"],
+                json!({
+                    "version": 2,
+                    "capabilities": ["binary_frames"],
+                    "session": {
+                        "pid": 11,
+                        "app_name": "AppA",
+                        "platform": "macos",
+                        "os": "macOS",
+                        "framework_version": "test",
+                        "width": 400,
+                        "height": 300,
+                        "dpr": 2,
+                        "telemetry_profile": "off"
+                    }
+                }),
+            )?;
+            let _ = socket.close(None);
+            Ok(())
+        });
+
+        let store = Shared::default();
+        let (_send, receive) = mpsc::sync_channel(8);
+        let mut worker = Worker::new(Arc::clone(&store), receive);
+        let target_a = Target::Local(LocalSessionEntry {
+            pid: 11,
+            app_name: "AppA".to_owned(),
+            platform: "macos".to_owned(),
+            port,
+            token: "0123456789abcdef0123456789abcdef".to_owned(),
+            protocol_version: 2,
+            project_root: None,
+            framework_root: None,
+            source_map: None,
+            started_at_ms: 1,
+        });
+        let expected_id = target_a.summary().id;
+        worker.attach_target(target_a)?;
+
+        {
+            let mut state = store.write().unwrap_or_else(|error| error.into_inner());
+            assert_eq!(state.profile, "off");
+            assert_eq!(state.state, ConnectionState::Connected);
+            assert_eq!(state.target_id.as_deref(), Some(expected_id.as_str()));
+            state
+                .data
+                .logs
+                .push_back(json!({"seq": 1, "message": "keep me"}));
+        }
+        let gen_before = store
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .generation;
+
+        let target_b = Target::Local(LocalSessionEntry {
+            pid: 22,
+            app_name: "AppB".to_owned(),
+            platform: "macos".to_owned(),
+            port: dead_port,
+            token: "fedcba9876543210fedcba9876543210".to_owned(),
+            protocol_version: 2,
+            project_root: None,
+            framework_root: None,
+            source_map: None,
+            started_at_ms: 2,
+        });
+        assert!(worker.attach_target(target_b).is_err());
+
+        let state = store.read().unwrap_or_else(|error| error.into_inner());
+        assert_eq!(state.state, ConnectionState::Connected);
+        assert_eq!(state.target_id.as_deref(), Some(expected_id.as_str()));
+        assert_eq!(state.generation, gen_before);
+        assert_eq!(state.data.logs.len(), 1);
+        assert_eq!(state.profile, "off");
+        drop(state);
+
         agent
             .join()
             .map_err(|_| DesktopError::new("Agent thread panicked"))??;

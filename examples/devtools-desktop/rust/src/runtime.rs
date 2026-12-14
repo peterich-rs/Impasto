@@ -6,7 +6,7 @@ use super::{
 };
 
 fn log_rows<'a>(
-    entries: impl Iterator<Item = &'a Value>,
+    entries: impl ExactSizeIterator<Item = &'a Value>,
     search: &str,
     level: &str,
     source: &str,
@@ -14,6 +14,25 @@ fn log_rows<'a>(
     offset: u32,
     limit: u32,
 ) -> RowSlice {
+    let log_row = |entry: &Value| Row {
+        id: id(&entry["seq"]),
+        name: types::clip(string(entry, "message"), 320),
+        kind: string(entry, "level").to_owned(),
+        detail: string(entry, "source").to_owned(),
+        meta: id(&entry["frame"]),
+        at_ms: number(entry, "at_ms"),
+        ..Row::default()
+    };
+    if level.is_empty() && source.is_empty() && frame.is_empty() && search.is_empty() {
+        return RowSlice {
+            total: u32::try_from(entries.len()).unwrap_or(u32::MAX),
+            rows: entries
+                .skip(offset as usize)
+                .take(limit.min(256) as usize)
+                .map(log_row)
+                .collect(),
+        };
+    }
     let search = search.to_lowercase();
     let entries = entries.filter(|entry| {
         (level.is_empty()
@@ -26,15 +45,7 @@ fn log_rows<'a>(
                 || matches(string(entry, "target"), &search)
                 || matches(string(entry, "stack"), &search))
     });
-    RowSlice::page(entries, offset, limit, |entry| Row {
-        id: id(&entry["seq"]),
-        name: types::clip(string(entry, "message"), 320),
-        kind: string(entry, "level").to_owned(),
-        detail: string(entry, "source").to_owned(),
-        meta: id(&entry["frame"]),
-        at_ms: number(entry, "at_ms"),
-        ..Row::default()
-    })
+    RowSlice::page(entries, offset, limit, log_row)
 }
 
 fn gc_fields(value: &Value) -> Vec<DetailField> {
@@ -394,4 +405,29 @@ pub(super) fn console_stack(desktop: &Desktop, key: String, raw: bool) -> Option
         .find(|entry| id(&entry["seq"]) == key)
         .and_then(|entry| entry["stack"].as_str())
         .map(|stack| types::clip(stack, 32_768))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_pages_report_the_total_even_for_count_only_and_out_of_bounds_reads() {
+        let entries = (0..600)
+            .map(|seq| json!({"seq": seq, "level": if seq % 2 == 0 { "INFO" } else { "WARN" }}))
+            .collect::<std::collections::VecDeque<_>>();
+        let query =
+            |level, offset, limit| log_rows(entries.iter(), "", level, "", "", offset, limit);
+        let count = query("", 0, 0);
+        assert_eq!(count.total, 600);
+        assert!(count.rows.is_empty());
+        assert_eq!(query("", 0, 600).rows.len(), 256);
+        let tail = query("", 599, 20);
+        assert_eq!(tail.rows.len(), 1);
+        assert_eq!(tail.rows[0].id, "599");
+        let filtered = query("WARN", 299, 10);
+        assert_eq!(filtered.total, 300);
+        assert_eq!(filtered.rows[0].id, "599");
+        assert!(query("WARN", 599, 20).rows.is_empty());
+    }
 }

@@ -9,7 +9,7 @@ import {
   resolveFeatherGradient,
   sampleFeatherOpacity,
 } from "./shader";
-import { createSpring } from "./spring";
+import { createLayoutSpring, createMotionSpring } from "./motion";
 import {
   ACCENT_TOKENS,
   CONTROL_SIZES,
@@ -51,26 +51,24 @@ test("parseColorToLinearRgba converts hex, rgb, rgba, and named colors to linear
   assert.equal(concentricRadius(RADIUS.sm, 2), RADIUS.xs);
 });
 
-test("createSpring converges cleanly across underdamped, critically damped, and instant modes", async () => {
-  let latest = 0;
-  const underdamped = createSpring(0, 420, 26, (v) => {
-    latest = v;
-  });
-  underdamped.set(100);
+test("createMotionSpring and createLayoutSpring converge cleanly across instant and damped modes", async () => {
+  const nativeSpring = createMotionSpring(0, 420, 26);
+  nativeSpring.set(100);
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
-  underdamped.set(42, true);
-  assert.equal(latest, 42);
-  assert.equal(underdamped.get(), 42);
-  underdamped.stop();
+  nativeSpring.set(42, { instant: true });
+  assert.equal(nativeSpring.get(), 42);
+  assert.equal(nativeSpring.target(), 42);
+  nativeSpring.dispose();
 
   const [stiffness, damping] = springParamsFromResponse(0.54, 0.8);
   let critVal = 0;
-  const critical = createSpring(0, stiffness, damping, (v) => {
+  const layoutSpring = createLayoutSpring(0, stiffness, damping, (v) => {
     critVal = v;
   });
-  critical.set(1, true);
+  layoutSpring.set(1, true);
   assert.equal(critVal, 1);
-  critical.stop();
+  assert.equal(layoutSpring.get(), 1);
+  layoutSpring.stop();
 });
 
 test("resolveFeatherGradient interpolates spec presets and clamps bounds cleanly", () => {

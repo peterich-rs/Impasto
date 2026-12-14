@@ -1,4 +1,4 @@
-import { View, effect, signal, Text, windowMetrics, debug } from "impasto";
+import { View, computed, Text, windowMetrics, debug } from "impasto";
 import { useTheme } from "../ui.tsx";
 /** Info page: platform, versions, memory. */
 
@@ -13,60 +13,57 @@ function readIfAvailable<T>(read: () => T): T | null {
 }
 export function InfoPage() {
   const theme = useTheme();
-  const rows = signal<Row[]>([]);
-  effect(() => {
-      const metrics = windowMetrics();
-      let memory = "-";
-      try {
-        const text = debug.memory?.() ?? null;
-        if (typeof text === "string") {
-          const parsed = JSON.parse(text) as {
-            mallocBytes?: number;
-            objects?: number;
-          };
-          memory = `${((parsed.mallocBytes ?? 0) / 1024).toFixed(0)}KB / ${parsed.objects ?? 0} objects`;
-        }
-      } catch {
-        /* scene without the debug binding keeps the dash */
+  const rows = computed<Row[]>(() => {
+    const metrics = windowMetrics();
+    let memory = "-";
+    try {
+      const text = debug.memory?.() ?? null;
+      if (typeof text === "string") {
+        const parsed = JSON.parse(text) as {
+          mallocBytes?: number;
+          objects?: number;
+        };
+        memory = `${((parsed.mallocBytes ?? 0) / 1024).toFixed(0)}KB / ${parsed.objects ?? 0} objects`;
       }
-      const platform = readIfAvailable(() => raw.platform());
-      const versions = readIfAvailable(() => raw.versions());
-      const viewport = platform?.viewport;
-      const out: Row[] = [
-        [
-          "os",
-          (platform?.os ?? "") +
-            (platform?.osVersion
-              ? ` ${platform.osVersion}`
-              : ""),
-        ],
-        [
-          "viewport",
-          viewport
-            ? `${viewport.w ?? "-"}×${viewport.h ?? "-"} @${viewport.dpr ?? "-"}`
-            : metrics
-              ? `${metrics.width}×${metrics.height}`
-              : "-",
-        ],
-        [
-          "insets",
-          metrics
-            ? `t${metrics.viewInsets.top} b${metrics.viewInsets.bottom}`
+    } catch {
+      /* scene without the debug binding keeps the dash */
+    }
+    const platform = readIfAvailable(() => raw.platform());
+    const versions = readIfAvailable(() => raw.versions());
+    const viewport = platform?.viewport;
+    return [
+      [
+        "os",
+        (platform?.os ?? "") +
+          (platform?.osVersion
+            ? ` ${platform.osVersion}`
+            : ""),
+      ],
+      [
+        "viewport",
+        viewport
+          ? `${viewport.w ?? "-"}×${viewport.h ?? "-"} @${viewport.dpr ?? "-"}`
+          : metrics
+            ? `${metrics.width}×${metrics.height}`
             : "-",
-        ],
-        ["app", platform?.appState ?? ""],
-        ["log", platform?.log || "info"],
-        ["devtools", platform?.devtools === true ? "1" : platform ? "0" : "-"],
-        ["dump", platform?.dump || "-"],
-        ["shell", versions?.shell ?? ""],
-        ["skia-safe", versions?.skiaSafe ?? ""],
-        ["quickjs", versions?.quickjsPin ?? ""],
-        ["memory", memory],
-        ["sourcemap", "见错误页堆栈"],
-      ];
-      rows.set(out);
-    },
-  );
+      ],
+      [
+        "insets",
+        metrics
+          ? `t${metrics.viewInsets.top} b${metrics.viewInsets.bottom}`
+          : "-",
+      ],
+      ["app", platform?.appState ?? ""],
+      ["log", platform?.log || "info"],
+      ["devtools", platform?.devtools === true ? "1" : platform ? "0" : "-"],
+      ["dump", platform?.dump || "-"],
+      ["shell", versions?.shell ?? ""],
+      ["skia-safe", versions?.skiaSafe ?? ""],
+      ["quickjs", versions?.quickjsPin ?? ""],
+      ["memory", memory],
+      ["sourcemap", "见错误页堆栈"],
+    ];
+  });
   return (
     <View
       style={{

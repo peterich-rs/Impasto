@@ -64,16 +64,171 @@ impl Simulation for Friction {
     }
 }
 
+/// Convergence tolerances shared by UI [`Spring::done`] and Raster [`MotionCurve::sample`].
+///
+/// `velocity` is expressed in units per millisecond, matching [`Simulation::dx`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RestThreshold {
+    pub displacement: f32,
+    pub velocity: f32,
+}
+
+impl RestThreshold {
+    /// Scroll and rubber-band overscroll tolerance (`0.5 pt`, `20 pt/s`).
+    pub const SCROLL: Self = Self {
+        displacement: 0.5,
+        velocity: 0.02,
+    };
+
+    /// Default pixel/point tolerance (`0.25 pt`, `20 pt/s`).
+    pub const POINTS: Self = Self {
+        displacement: 0.25,
+        velocity: 0.02,
+    };
+
+    /// Angular tolerance (`0.002 rad`, `0.5 rad/s`).
+    pub const ANGLE: Self = Self {
+        displacement: 0.002,
+        velocity: 0.0005,
+    };
+
+    /// Normalized scalar tolerance (`0.001`, `0.5 unit/s`) for scale, 0..1 opacity, colors, uniforms.
+    pub const UNIT: Self = Self {
+        displacement: 0.001,
+        velocity: 0.0005,
+    };
+
+    /// Default threshold for engine [`AnimProp`] values (where `AnimProp::Opacity` is 0..=255).
+    pub const fn for_prop(prop: AnimProp) -> Self {
+        match prop {
+            AnimProp::Rotate => Self::ANGLE,
+            AnimProp::Scale
+            | AnimProp::ScaleX
+            | AnimProp::ScaleY
+            | AnimProp::BackgroundColor
+            | AnimProp::BorderColor
+            | AnimProp::Color
+            | AnimProp::ShaderUniform(_) => Self::UNIT,
+            AnimProp::ScrollX
+            | AnimProp::ScrollY
+            | AnimProp::OverscrollX
+            | AnimProp::OverscrollY => Self::SCROLL,
+            AnimProp::TranslateX
+            | AnimProp::TranslateY
+            | AnimProp::BorderRadius
+            | AnimProp::Opacity => Self::POINTS,
+        }
+    }
+
+    /// Threshold for public API normalized units (where `opacity` is `0.0..=1.0`).
+    pub const fn for_normalized_prop(prop: AnimProp) -> Self {
+        match prop {
+            AnimProp::Opacity => Self::UNIT,
+            other => Self::for_prop(other),
+        }
+    }
+
+    pub fn is_valid(self) -> bool {
+        self.displacement.is_finite()
+            && self.displacement > 0.0
+            && self.velocity.is_finite()
+            && self.velocity > 0.0
+    }
+}
+
+impl Default for RestThreshold {
+    fn default() -> Self {
+        Self::POINTS
+    }
+}
+
+/// Unified termination reason for every native motion and animation timeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotionEndReason {
+    Completed,
+    Cancelled,
+    Interrupted,
+    TargetRemoved,
+    ReducedMotion,
+    RuntimeDisposed,
+}
+
+impl MotionEndReason {
+    /// Whether this termination represents a completed terminal state for finite animations.
+    pub const fn is_finished(self) -> bool {
+        matches!(self, Self::Completed | Self::ReducedMotion)
+    }
+
+    /// Stable JS string identifier exposed on `AnimationHandle.finished`.
+    pub const fn script_name(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Interrupted => "interrupted",
+            Self::TargetRemoved => "targetRemoved",
+            Self::ReducedMotion => "reducedMotion",
+            Self::RuntimeDisposed => "runtimeDisposed",
+        }
+    }
+}
+
+/// Termination record emitted whenever a tree motion leaves the active set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MotionEndEvent {
+    pub id: crate::scene::CompositorTrackId,
+    pub node: crate::NodeId,
+    pub prop: AnimProp,
+    pub reason: MotionEndReason,
+}
+
+/// Shared rest check used by both [`Spring::done`] and [`MotionCurve::sample`].
+pub(crate) fn spring_is_at_rest(
+    x: f32,
+    v_per_ms: f32,
+    target: f32,
+    threshold: RestThreshold,
+) -> bool {
+    (x - target).abs() < threshold.displacement && v_per_ms.abs() < threshold.velocity
+}
+
 /// Damped spring toward `target`. `stiffness` is per second squared and
-/// `damping` is per second. `v0` and [`Simulation::dx`] stay in scene points
-/// per millisecond, matching [`Friction`].
-#[derive(Clone, Copy, Debug)]
+/// `damping` is per second (already divided by mass). `v0` and [`Simulation::dx`]
+/// stay in scene units per millisecond, matching [`Friction`].
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spring {
     pub x0: f32,
     pub v0: f32,
     pub target: f32,
     pub stiffness: f32,
     pub damping: f32,
+    pub threshold: RestThreshold,
+}
+
+impl Spring {
+    /// Normalizes public-API physics parameters (`velocity_per_sec` in units/s, `mass > 0`).
+    pub fn from_params(
+        x0: f32,
+        velocity_per_sec: f32,
+        target: f32,
+        stiffness: f32,
+        damping: f32,
+        mass: f32,
+        threshold: RestThreshold,
+    ) -> Self {
+        let m = if mass.is_finite() && mass > 0.0 {
+            mass
+        } else {
+            1.0
+        };
+        Self {
+            x0,
+            v0: velocity_per_sec / 1000.0,
+            target,
+            stiffness: stiffness / m,
+            damping: damping / m,
+            threshold,
+        }
+    }
 }
 
 impl Simulation for Spring {
@@ -87,7 +242,7 @@ impl Simulation for Spring {
 
     fn done(&self, t_ms: f64) -> bool {
         let (x, v) = spring_sample(self, crate::cast::f32_from_f64(t_ms));
-        (x - self.target).abs() < 0.5 && v.abs() < 0.02
+        spring_is_at_rest(x, v, self.target, self.threshold)
     }
 
     fn terminal(&self) -> f32 {
@@ -99,20 +254,171 @@ impl Simulation for Spring {
             .into_iter()
             .all(f32::is_finite)
             && self.stiffness > 0.0
-            && self.damping > 0.0)
-            .then_some(MotionCurve::Spring {
-                x0: self.x0,
-                v0: self.v0,
-                target: self.target,
-                stiffness: self.stiffness,
-                damping: self.damping,
-            })
+            && self.damping > 0.0
+            && self.threshold.is_valid())
+        .then_some(MotionCurve::Spring {
+            x0: self.x0,
+            v0: self.v0,
+            target: self.target,
+            stiffness: self.stiffness,
+            damping: self.damping,
+            threshold: self.threshold,
+        })
+    }
+}
+
+/// Exponential inertial decay with optional clamping and elastic boundary bounce.
+///
+/// `v0` is in units per millisecond; use [`DecaySimulation::from_params`] for units/second.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecaySimulation {
+    pub x0: f32,
+    pub v0: f32,
+    pub tau_ms: f32,
+    pub clamp: Option<[f32; 2]>,
+    pub bounce: bool,
+    pub threshold: RestThreshold,
+}
+
+impl DecaySimulation {
+    /// Creates a decay simulation from public-API `velocity_per_sec` (units/s) and `deceleration`
+    /// rate per millisecond (default `0.998`, matching iOS normal scroll).
+    pub fn from_params(
+        x0: f32,
+        velocity_per_sec: f32,
+        deceleration: f64,
+        clamp: Option<[f32; 2]>,
+        bounce: bool,
+        threshold: RestThreshold,
+    ) -> Self {
+        let tau = Decay::Rate(deceleration).tau_ms();
+        Self {
+            x0,
+            v0: velocity_per_sec / 1000.0,
+            tau_ms: crate::cast::f32_from_f64(if tau > 0.0 { tau } else { 500.0 }),
+            clamp,
+            bounce,
+            threshold,
+        }
+    }
+
+    fn raw_x(&self, t_ms: f64) -> f32 {
+        if !(self.tau_ms.is_finite() && self.tau_ms > 0.0) || !t_ms.is_finite() || t_ms <= 0.0 {
+            return self.x0;
+        }
+        let t = crate::cast::f32_from_f64(t_ms);
+        self.x0 + self.v0 * self.tau_ms * (1.0 - (-t / self.tau_ms).exp())
+    }
+
+    fn raw_dx(&self, t_ms: f64) -> f32 {
+        if !(self.tau_ms.is_finite() && self.tau_ms > 0.0) || !t_ms.is_finite() || t_ms < 0.0 {
+            return 0.0;
+        }
+        let t = crate::cast::f32_from_f64(t_ms);
+        self.v0 * (-t / self.tau_ms).exp()
+    }
+
+    /// Samples `(x, v_per_ms, done)` handling optional clamp and boundary bounce.
+    pub fn sample_all(&self, t_ms: f64) -> (f32, f32, bool) {
+        let raw_x = self.raw_x(t_ms);
+        let raw_v = self.raw_dx(t_ms);
+        if let Some([min, max]) = self.clamp
+            && min <= max
+            && min.is_finite()
+            && max.is_finite()
+        {
+            if raw_x < min {
+                if self.bounce {
+                    let over = min - raw_x;
+                    let damped =
+                        min + over * 0.35 * (-crate::cast::f32_from_f64(t_ms) / 180.0).exp();
+                    let settled = (damped - min).abs() < self.threshold.displacement
+                        && raw_v.abs() < self.threshold.velocity;
+                    return (
+                        if settled { min } else { damped },
+                        if settled { 0.0 } else { -raw_v * 0.35 },
+                        settled,
+                    );
+                }
+                return (min, 0.0, true);
+            }
+            if raw_x > max {
+                if self.bounce {
+                    let over = raw_x - max;
+                    let damped =
+                        max - over * 0.35 * (-crate::cast::f32_from_f64(t_ms) / 180.0).exp();
+                    let settled = (damped - max).abs() < self.threshold.displacement
+                        && raw_v.abs() < self.threshold.velocity;
+                    return (
+                        if settled { max } else { damped },
+                        if settled { 0.0 } else { -raw_v * 0.35 },
+                        settled,
+                    );
+                }
+                return (max, 0.0, true);
+            }
+        }
+        let done = raw_v.abs() < self.threshold.velocity;
+        (raw_x, raw_v, done)
+    }
+}
+
+impl Simulation for DecaySimulation {
+    fn x(&self, t_ms: f64) -> f32 {
+        self.sample_all(t_ms).0
+    }
+
+    fn dx(&self, t_ms: f64) -> f32 {
+        self.sample_all(t_ms).1
+    }
+
+    fn done(&self, t_ms: f64) -> bool {
+        self.sample_all(t_ms).2
+    }
+
+    fn terminal(&self) -> f32 {
+        let end = if self.tau_ms.is_finite() && self.tau_ms > 0.0 {
+            self.x0 + self.v0 * self.tau_ms
+        } else {
+            self.x0
+        };
+        if let Some([min, max]) = self.clamp
+            && min <= max
+            && min.is_finite()
+            && max.is_finite()
+        {
+            end.clamp(min, max)
+        } else {
+            end
+        }
+    }
+
+    fn compositor_curve(&self) -> Option<MotionCurve> {
+        (self.x0.is_finite()
+            && self.v0.is_finite()
+            && self.tau_ms.is_finite()
+            && self.tau_ms > 0.0
+            && self.threshold.is_valid())
+        .then_some(MotionCurve::Decay {
+            x0: self.x0,
+            v0: self.v0,
+            tau_ms: self.tau_ms,
+            clamp: self.clamp,
+            bounce: self.bounce,
+            threshold: self.threshold,
+        })
     }
 }
 
 mod curve;
+pub mod graph;
+pub mod timeline;
 
 pub use curve::{Easing, MotionCurve, Tween};
+pub use graph::{DerivedOp, Extrapolate, MotionGraph, ValueId};
+pub use timeline::{
+    ActiveTimeline, KeyframeStop, StartPolicy, TimelineId, TimelineSpec, TimelineTick,
+};
 
 fn spring_sample(spring: &Spring, t_ms: f32) -> (f32, f32) {
     if !(spring.stiffness.is_finite() && spring.stiffness > 0.0) || !t_ms.is_finite() || t_ms <= 0.0
@@ -647,6 +953,7 @@ mod tests {
             target: 10.0,
             stiffness: OVERSCROLL_STIFFNESS,
             damping: OVERSCROLL_DAMPING,
+            threshold: RestThreshold::POINTS,
         };
         assert!(
             (spring.x(16.0) - 10.0).abs() > 1.0,
@@ -655,6 +962,42 @@ mod tests {
         );
         assert!(spring.done(400.0));
         assert!((spring.x(400.0) - 10.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn small_amplitude_scale_and_opacity_springs_do_not_finish_at_t_zero() {
+        let scale_spring = Spring::from_params(
+            1.05,
+            0.0,
+            1.0,
+            320.0,
+            24.0,
+            1.0,
+            RestThreshold::for_normalized_prop(AnimProp::Scale),
+        );
+        assert!(
+            !scale_spring.done(0.0),
+            "scale 1.05->1.0 must not terminate at t=0"
+        );
+        assert!(!scale_spring.done(16.0));
+        let curve = scale_spring.compositor_curve().expect("curve");
+        assert_eq!(curve.sample(0.0).1, scale_spring.done(0.0));
+        assert_eq!(curve.sample(16.0).1, scale_spring.done(16.0));
+        assert!(scale_spring.done(1500.0));
+        assert!(curve.sample(1500.0).1);
+
+        let opacity_spring = Spring::from_params(
+            0.0,
+            0.0,
+            1.0,
+            260.0,
+            26.0,
+            1.0,
+            RestThreshold::for_normalized_prop(AnimProp::Opacity),
+        );
+        assert!(!opacity_spring.done(0.0));
+        assert!(!opacity_spring.done(16.0));
+        assert!(opacity_spring.done(1500.0));
     }
 
     #[test]

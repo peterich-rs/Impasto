@@ -26,6 +26,69 @@ pub use modules::{
     shared_read, shared_write,
 };
 
+/// Developer-selected or default frame rate preference for UI and compositor vsync scheduling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FrameRatePolicy {
+    #[default]
+    High = 0,
+    Adaptive = 1,
+    Hz60 = 2,
+    Hz30 = 3,
+    Hz24 = 4,
+    Display = 5,
+}
+
+impl FrameRatePolicy {
+    /// Parses a JavaScript `FrameRatePolicy` string literal.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "high" => Some(Self::High),
+            "adaptive" => Some(Self::Adaptive),
+            "60" => Some(Self::Hz60),
+            "30" => Some(Self::Hz30),
+            "24" => Some(Self::Hz24),
+            _ => None,
+        }
+    }
+
+    /// Resolution priority when merging multiple active `requestFrameRate` scopes.
+    pub const fn priority(self) -> u8 {
+        match self {
+            Self::Hz24 => 0,
+            Self::Hz30 => 1,
+            Self::Hz60 => 2,
+            Self::Adaptive => 3,
+            Self::Display => 4,
+            Self::High => 5,
+        }
+    }
+
+    /// Encodes the policy into a single byte for atomic storage.
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a policy byte, falling back to [`FrameRatePolicy::High`] for unknown values.
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Adaptive,
+            2 => Self::Hz60,
+            3 => Self::Hz30,
+            4 => Self::Hz24,
+            5 => Self::Display,
+            _ => Self::High,
+        }
+    }
+}
+
+/// Result of settling a due motion deadline while occluded or off-screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotionInvalidation {
+    Unchanged,
+    Settled,
+}
+
 /// Work required after running jobs and timers while Raster owns vsync.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScriptInvalidation {
@@ -337,6 +400,16 @@ pub trait Session {
     fn advance_script_deadline(&mut self, _mono_ms: i64) -> ScriptInvalidation {
         ScriptInvalidation::Ui
     }
+    /// Earliest finite motion completion deadline in the motion clock domain.
+    /// Returns `None` when paused or when only infinite loops are active.
+    fn next_motion_deadline_ms(&self) -> Option<f64> {
+        None
+    }
+    /// Settles elapsed finite motion deadlines without triggering `rAF`, `onFrame`, or GPU work.
+    /// Callers must hand off `CompositorMode` ownership first so UI and Raster never double-advance.
+    fn advance_motion_deadline(&mut self, _time: FrameTime) -> MotionInvalidation {
+        MotionInvalidation::Unchanged
+    }
     /// Prepares a replacement list window while the installed scene keeps presenting.
     fn prefetch_compositor_window(&mut self, time: FrameTime) -> FrameOutput {
         self.frame(time)
@@ -395,6 +468,15 @@ pub trait Session {
     /// Ownership advertised to the platform before it begins a back gesture.
     fn take_back_enabled(&mut self) -> Option<bool> {
         None
+    }
+    /// Effective frame rate policy requested by the session.
+    fn frame_rate_policy(&self) -> FrameRatePolicy {
+        FrameRatePolicy::High
+    }
+    /// Explicit policy set by script or a scoped request, or `None` to use the
+    /// host's power-aware default.
+    fn explicit_frame_rate_policy(&self) -> Option<FrameRatePolicy> {
+        Some(self.frame_rate_policy())
     }
     /// Takes a changed pointer cursor after processing input and style updates.
     fn take_cursor(&mut self) -> Option<style::Cursor> {

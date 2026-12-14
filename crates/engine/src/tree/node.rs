@@ -312,6 +312,7 @@ pub(super) struct TextPayload {
     masked: Arc<str>,
     pub(super) font_size: f32,
     pub(super) color: [u8; 4],
+    pub(super) shadow: Option<crate::scene::TextShadow>,
     /// Paragraph constraint passed to [`crate::text::Shaper::metrics`] for this layout.
     pub(super) max_width: Cell<f32>,
     pub(super) style: Arc<TextStyle>,
@@ -379,6 +380,7 @@ impl TextPayload {
             masked: Arc::from(""),
             font_size,
             color,
+            shadow: None,
             max_width: Cell::new(0.0),
             style: Arc::new(TextStyle::default()),
             spans: Arc::from([]),
@@ -416,9 +418,14 @@ pub(super) struct PaintProps {
     pub(super) borders: crate::scene::EdgeBorders,
     pub(super) outline_width: f32,
     pub(super) outline_color: [u8; 4],
+    pub(super) outline_style: crate::scene::StrokeLineStyle,
+    pub(super) outline_offset: f32,
     pub(super) gradient: Option<crate::scene::Gradient>,
     pub(super) shadow: Option<crate::scene::Shadow>,
     pub(super) box_shadows: Arc<[crate::scene::BoxShadow]>,
+    pub(super) drop_shadows: Arc<[crate::scene::DropShadow]>,
+    pub(super) clip_shape: Option<style::effects::ClipShape>,
+    pub(super) mask_images: Arc<[crate::scene::Gradient]>,
     pub(super) blur: f32,
     pub(super) backdrop: f32,
     pub(super) backdrop_material: Option<Arc<crate::scene::BackdropMaterial>>,
@@ -436,9 +443,14 @@ impl PaintProps {
             && self.corner_curve == 2.0
             && self.borders.is_empty()
             && !(self.outline_width.is_finite() && self.outline_width > 0.0)
+            && self.outline_style == crate::scene::StrokeLineStyle::Solid
+            && self.outline_offset == 0.0
             && self.gradient.is_none()
             && self.shadow.is_none()
             && self.box_shadows.is_empty()
+            && self.drop_shadows.is_empty()
+            && self.clip_shape.is_none()
+            && self.mask_images.is_empty()
             && !(self.blur.is_finite() && self.blur > 0.0)
             && !(self.backdrop.is_finite() && self.backdrop > 0.0)
             && self.backdrop_material.is_none()
@@ -459,9 +471,14 @@ impl Default for PaintProps {
             borders: crate::scene::EdgeBorders::NONE,
             outline_width: 0.0,
             outline_color: [0, 0, 0, 0],
+            outline_style: crate::scene::StrokeLineStyle::Solid,
+            outline_offset: 0.0,
             gradient: None,
             shadow: None,
             box_shadows: Arc::from([]),
+            drop_shadows: Arc::from([]),
+            clip_shape: None,
+            mask_images: Arc::from([]),
             blur: 0.0,
             backdrop: 0.0,
             backdrop_material: None,
@@ -517,6 +534,10 @@ pub(super) struct TransformGeom {
     /// Scene pivot. `None` keeps the constructor origin at the canvas origin.
     /// `Some((points_x, points_y, ratio_x, ratio_y))` is the node border box.
     pub(super) pivot: Option<(f32, f32, f32, f32)>,
+    /// Row-vector 4x4 local transform around the pivot when skew, 3D rotation, or perspective is used.
+    pub(super) matrix4: Option<[f32; 16]>,
+    pub(super) backface_hidden: bool,
+    pub(super) child_perspective: Option<f32>,
 }
 
 impl ScrollGeom {
@@ -559,6 +580,9 @@ impl TransformGeom {
             scale_x: 1.0,
             scale_y: 1.0,
             pivot: None,
+            matrix4: None,
+            backface_hidden: false,
+            child_perspective: None,
         }
     }
 
@@ -575,6 +599,85 @@ impl TransformGeom {
             pivot: None,
             ..*self
         }
+    }
+
+    /// Scene-space row-vector 4x4 matrix if this node requires 3D/skew/perspective rendering.
+    pub(super) fn placed_matrix4(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        parent_perspective: Option<(f32, f32, f32)>,
+    ) -> Option<[f32; 16]> {
+        if self.matrix4.is_none()
+            && !self.backface_hidden
+            && (parent_perspective.is_none() || self.is_identity())
+        {
+            return None;
+        }
+        let (px, py) = self.pivot.map_or((x, y), |(ox, oy, rx, ry)| {
+            (x + ox + rx * w, y + oy + ry * h)
+        });
+        let local = self.matrix4.unwrap_or_else(|| {
+            use crate::cast::f32_from_f64;
+            let (sin, cos) = f64::from(self.rotate_rad).sin_cos();
+            let (sx, sy) = (f64::from(self.scale_x), f64::from(self.scale_y));
+            let (tx, ty) = (f64::from(self.translate_x), f64::from(self.translate_y));
+            [
+                f32_from_f64(sx * cos),
+                f32_from_f64(sx * sin),
+                0.0,
+                0.0,
+                f32_from_f64(-sy * sin),
+                f32_from_f64(sy * cos),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                f32_from_f64(tx),
+                f32_from_f64(ty),
+                0.0,
+                1.0,
+            ]
+        });
+        let m = mul_row4(
+            &mul_row4(&translate4(-px, -py), &local),
+            &translate4(px, py),
+        );
+        let m = if let Some((d, pcx, pcy)) = parent_perspective
+            && d.is_finite()
+            && d > 0.0
+        {
+            let p = [
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                -1.0 / d,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+            ];
+            let persp = mul_row4(
+                &mul_row4(&translate4(-pcx, -pcy), &p),
+                &translate4(pcx, pcy),
+            );
+            mul_row4(&m, &persp)
+        } else {
+            m
+        };
+        Some(m)
     }
 
     pub(super) fn compositor_transform(
@@ -595,12 +698,30 @@ impl TransformGeom {
     }
 
     pub(super) fn is_identity(&self) -> bool {
-        self.translate_x == 0.0
+        self.matrix4.is_none()
+            && !self.backface_hidden
+            && self.translate_x == 0.0
             && self.translate_y == 0.0
             && self.rotate_rad == 0.0
             && self.scale_x == 1.0
             && self.scale_y == 1.0
     }
+}
+
+fn translate4(tx: f32, ty: f32) -> [f32; 16] {
+    [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, tx, ty, 0.0, 1.0,
+    ]
+}
+
+fn mul_row4(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    let mut out = [0.0_f32; 16];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[r * 4 + c] = (0..4).map(|k| a[r * 4 + k] * b[k * 4 + c]).sum();
+        }
+    }
+    out
 }
 
 /// Compact 1-based slot index so `Option<SlotIdx>` occupies 4 bytes.
@@ -1445,6 +1566,9 @@ impl<'a> NodeRef<'a> {
             || live(self.backdrop())
             || self.backdrop_material().is_some()
             || self.color_filter().is_some()
+            || !self.drop_shadows().is_empty()
+            || self.clip_shape().is_some()
+            || !self.mask_images().is_empty()
             || self.blend() != crate::scene::BlendMode::SrcOver
     }
 
@@ -1515,6 +1639,22 @@ impl<'a> NodeRef<'a> {
     pub(super) fn box_shadows(self) -> Arc<[crate::scene::BoxShadow]> {
         self.paint_props()
             .map(|paint| Arc::clone(&paint.box_shadows))
+            .unwrap_or_else(|| Arc::from([]))
+    }
+
+    pub(super) fn drop_shadows(self) -> Arc<[crate::scene::DropShadow]> {
+        self.paint_props()
+            .map(|paint| Arc::clone(&paint.drop_shadows))
+            .unwrap_or_else(|| Arc::from([]))
+    }
+
+    pub(super) fn clip_shape(self) -> Option<&'a style::effects::ClipShape> {
+        self.paint_props()?.clip_shape.as_ref()
+    }
+
+    pub(super) fn mask_images(self) -> Arc<[crate::scene::Gradient]> {
+        self.paint_props()
+            .map(|paint| Arc::clone(&paint.mask_images))
             .unwrap_or_else(|| Arc::from([]))
     }
 

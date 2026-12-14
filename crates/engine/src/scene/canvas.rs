@@ -38,6 +38,8 @@ pub enum PathVerb {
 pub struct CanvasPath {
     pub verbs: Arc<[PathVerb]>,
     pub fill: FillRule,
+    /// Stable non-zero identity/generation key when reused from a `Path2D`.
+    pub cache_key: u64,
 }
 
 /// Porter-Duff and separable blends the screen canvas implements.
@@ -57,6 +59,25 @@ impl CanvasComposite {
     pub const fn reads_destination(self) -> bool {
         !matches!(self, Self::SourceOver)
     }
+}
+
+/// How a [`CanvasBrush::Pattern`] tiles outside its source image bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PatternRepeat {
+    Repeat,
+    RepeatX,
+    RepeatY,
+    NoRepeat,
+}
+
+/// Declarative offscreen 2D canvas rendered into a texture before main playback.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OffscreenCanvasSpec {
+    pub id: Arc<str>,
+    pub width: u32,
+    pub height: u32,
+    pub generation: u64,
+    pub body: Arc<CanvasBody>,
 }
 
 /// A paint resolved into canvas space.
@@ -81,6 +102,11 @@ pub enum CanvasBrush {
         center: [f32; 2],
         angle: f32,
         stops: Arc<[ColorStop]>,
+    },
+    Pattern {
+        source: Arc<str>,
+        repeat: PatternRepeat,
+        transform: [f32; 6],
     },
 }
 
@@ -110,6 +136,15 @@ pub struct CanvasImageOp {
     pub ctm: [f32; 6],
 }
 
+/// Stroke attributes applied when a [`CanvasTextOp`] comes from `strokeText`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextStrokeStyle {
+    pub width: f32,
+    pub cap: LineCap,
+    pub join: LineJoin,
+    pub miter_limit: f32,
+}
+
 /// One text run. `(x, y)` is the top-left of the unscaled line box in user space.
 /// `ctm` maps that point into the canvas content box. `anchor_x` stays fixed
 /// when `compress` squeezes the run.
@@ -127,6 +162,8 @@ pub struct CanvasTextOp {
     /// Frozen glyphs relative to `(x, y)`. `None` draws nothing.
     pub shaped: Option<Arc<ShapedParagraph>>,
     pub paint: CanvasPaint,
+    /// Present for `strokeText`; `None` fills the glyphs (`fillText`).
+    pub stroke: Option<TextStrokeStyle>,
 }
 
 /// Shape of an open stroke endpoint or dash.

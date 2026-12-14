@@ -151,7 +151,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 private enum SceneRestorationStorage {
     static let maxSize = 32 * 1024
     static let activityType = "dev.impasto.scene-restoration"
-    static let writes = DispatchQueue(label: "dev.impasto.scene-restoration")
+    static let writes = DispatchQueue(label: "dev.impasto.scene-restoration", qos: .background)
 
     static func restore(_ activity: NSUserActivity?, identifier: String) -> String? {
         guard let activity,

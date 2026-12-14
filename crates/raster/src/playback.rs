@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use engine::scene::{
     BackdropMaterial, BlendMode, BoxShadow, ColorMatrix, Command, ContentMode, CornerShape,
-    EdgeBorders, Gradient, Layer, LayerId, LayerKind, LayerTree, PaintSlot, ShaderProgramId,
-    Shadow, ShapedParagraph, SpanPaint,
+    DropShadow, EdgeBorders, Gradient, Layer, LayerId, LayerKind, LayerTree, PaintBounds,
+    PaintSlot, Picture, PictureFlags, PictureId, ShaderProgramId, Shadow, ShapedParagraph,
+    SpanPaint, StrokeLineStyle, TextDecorationStyle, TextShadow,
 };
 use impasto::Rotation;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -14,28 +15,124 @@ use skia_safe::canvas::SaveLayerRec;
 use skia_safe::gradient::{Colors, Gradient as SkGradient, Interpolation, shaders};
 use skia_safe::runtime_effect::RuntimeShaderBuilder;
 use skia_safe::{
-    BlendMode as SkBlendMode, Canvas, ClipOp, Color, Color4f, ColorSpace, FilterMode, Font,
-    FontHinting, Matrix, MipmapMode, Paint, PaintStyle, PathBuilder, Point, Rect, SamplingOptions,
-    TileMode, color_filters, font, image_filters, shaders as sk_shaders,
+    AlphaType, BlendMode as SkBlendMode, BlurStyle, Canvas, ClipOp, Color, Color4f, ColorSpace,
+    FilterMode, Font, FontHinting, Image, MaskFilter, Matrix, MipmapMode, Paint, PaintCap,
+    PaintStyle, PathBuilder, PathFillType, Point, Rect, SamplingOptions, TileMode, color_filters,
+    dash_path_effect, font, image_filters, shaders as sk_shaders,
 };
 
 use crate::color::{build_gradient_shader, premul_linear_to_color4f, srgb_u8_to_color};
 use crate::fonts::FontLibrary;
 use crate::geometry::{RectShape, clamped_radius, rect_from_array};
+use crate::picture_cache::{CachedPicture, PictureCache, PictureCacheKey, PromotionSpec};
 use crate::runtime_effect::{EffectFailure, RuntimeEffectCache};
 use crate::{GpuImage, PixelSize, RenderStats};
 
 const LAYER_FLAG_MASK: u32 = 0;
+const MAX_SHADOW_CACHE_ENTRIES: usize = 128;
+const MAX_SHADOW_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CACHED_SHADOW_DIM: i32 = 2048;
+const MAX_CACHED_SHADOW_PIXELS: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ShadowKey {
+    w_bits: u32,
+    h_bits: u32,
+    radius_bits: u32,
+    corners_bits: Option<([u32; 4], u32)>,
+    color: [u8; 4],
+    sigma_bits: u32,
+    scale_x_bits: u32,
+    scale_y_bits: u32,
+}
+
+struct CachedShadow {
+    image: Image,
+    bytes: usize,
+    last_used: u64,
+}
+
+/// Device-scoped LRU cache of pre-blurred Gaussian shadow images.
+///
+/// Reuses identical `(size, corner shape, color, sigma, scale)` blurred shadow
+/// textures across frames so static UI box shadows avoid per-frame `save_layer`
+/// allocations and repeated Gaussian blur passes.
+#[derive(Default)]
+pub(crate) struct ShadowCache {
+    entries: FxHashMap<ShadowKey, CachedShadow>,
+    bytes: usize,
+    clock: u64,
+}
+
+impl ShadowCache {
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+        self.clock = 0;
+    }
+
+    fn get(&mut self, key: &ShadowKey) -> Option<Image> {
+        let entry = self.entries.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        Some(entry.image.clone())
+    }
+
+    fn insert(&mut self, key: ShadowKey, image: Image, bytes: usize) {
+        if bytes > MAX_SHADOW_CACHE_BYTES {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= MAX_SHADOW_CACHE_ENTRIES
+                || self.bytes.saturating_add(bytes) > MAX_SHADOW_CACHE_BYTES)
+        {
+            let Some(&evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k)
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&evict_key) {
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.entries.insert(
+            key,
+            CachedShadow {
+                image,
+                bytes,
+                last_used: self.clock,
+            },
+        );
+    }
+}
 
 struct Playback<'a> {
     canvas: &'a Canvas,
     tree: &'a LayerTree,
+    picture_index: Option<&'a FxHashMap<PictureId, usize>>,
     fonts: &'a FontLibrary,
     textures: &'a FxHashMap<Arc<str>, GpuImage>,
     effects: &'a mut RuntimeEffectCache,
+    path_cache: &'a mut crate::canvas2d::SkPathCache,
+    shadows: &'a mut ShadowCache,
+    picture_cache: Option<&'a mut PictureCache>,
     overrides: &'a HashMap<LayerId, Layer>,
     shader_uniform_overrides: &'a HashMap<LayerId, Vec<(u8, f32)>>,
     subset: Option<&'a FxHashSet<LayerId>>,
+    damage_logical: Option<Rect>,
+    layer_bounds: Option<&'a [PaintBounds]>,
     point_scale: f32,
     pixels: PixelSize,
     elapsed_secs: f32,
@@ -45,6 +142,11 @@ struct Playback<'a> {
 
 enum PushEntry {
     Restored(usize),
+    Mask {
+        saved: usize,
+        rect: Rect,
+        gradients: Arc<[Gradient]>,
+    },
     Skipped,
 }
 
@@ -131,11 +233,17 @@ pub(crate) fn compute_platform_view_slices(tree: &LayerTree) -> Vec<FxHashSet<La
 pub(crate) fn render_tree(
     canvas: &Canvas,
     tree: &LayerTree,
+    picture_index: Option<&FxHashMap<PictureId, usize>>,
     fonts: &FontLibrary,
     textures: &FxHashMap<Arc<str>, GpuImage>,
     effects: &mut RuntimeEffectCache,
+    path_cache: &mut crate::canvas2d::SkPathCache,
+    shadows: &mut ShadowCache,
+    picture_cache: Option<&mut PictureCache>,
     overrides: &HashMap<LayerId, Layer>,
     shader_uniform_overrides: &HashMap<LayerId, Vec<(u8, f32)>>,
+    damage_logical: Option<Rect>,
+    layer_bounds: Option<&[PaintBounds]>,
     point_scale: f32,
     pixels: PixelSize,
     elapsed_secs: f32,
@@ -143,12 +251,18 @@ pub(crate) fn render_tree(
     render_tree_slice(
         canvas,
         tree,
+        picture_index,
         fonts,
         textures,
         effects,
+        path_cache,
+        shadows,
+        picture_cache,
         overrides,
         shader_uniform_overrides,
         None,
+        damage_logical,
+        layer_bounds,
         point_scale,
         pixels,
         elapsed_secs,
@@ -163,12 +277,18 @@ pub(crate) fn render_tree(
 pub(crate) fn render_tree_slice(
     canvas: &Canvas,
     tree: &LayerTree,
+    picture_index: Option<&FxHashMap<PictureId, usize>>,
     fonts: &FontLibrary,
     textures: &FxHashMap<Arc<str>, GpuImage>,
     effects: &mut RuntimeEffectCache,
+    path_cache: &mut crate::canvas2d::SkPathCache,
+    shadows: &mut ShadowCache,
+    picture_cache: Option<&mut PictureCache>,
     overrides: &HashMap<LayerId, Layer>,
     shader_uniform_overrides: &HashMap<LayerId, Vec<(u8, f32)>>,
     subset: Option<&FxHashSet<LayerId>>,
+    damage_logical: Option<Rect>,
+    layer_bounds: Option<&[PaintBounds]>,
     point_scale: f32,
     pixels: PixelSize,
     elapsed_secs: f32,
@@ -179,12 +299,18 @@ pub(crate) fn render_tree_slice(
     let mut ctx = Playback {
         canvas,
         tree,
+        picture_index,
         fonts,
         textures,
         effects,
+        path_cache,
+        shadows,
+        picture_cache,
         overrides,
         shader_uniform_overrides,
         subset,
+        damage_logical,
+        layer_bounds,
         point_scale,
         pixels,
         elapsed_secs,
@@ -211,6 +337,18 @@ pub(crate) fn render_tree_slice(
     }
 
     canvas.restore_to_count(root_save);
+    ctx.stats.shadow_cache_bytes = ctx.shadows.bytes() as u64;
+    if let Some(cache) = ctx.picture_cache.as_ref() {
+        ctx.stats.picture_cache_bytes = cache.bytes() as u64;
+        ctx.stats.picture_cache_peak_bytes = cache.peak_bytes() as u64;
+        ctx.stats.promotion_alloc_bytes = cache.promotion_alloc_bytes() as u64;
+        ctx.stats.picture_cache_evictions = cache.evictions_this_frame();
+        ctx.stats.pooled_texture_bytes = cache.bytes() as u64;
+        ctx.stats.offscreen_peak_bytes = ctx
+            .stats
+            .offscreen_peak_bytes
+            .max((cache.peak_bytes().saturating_add(ctx.shadows.bytes())) as u64);
+    }
     PlaybackOutput {
         stats: ctx.stats,
         effect_failures: ctx.effect_failures,
@@ -218,6 +356,17 @@ pub(crate) fn render_tree_slice(
 }
 
 impl<'a> Playback<'a> {
+    fn picture(&self, id: PictureId) -> Option<&'a Picture> {
+        if let Some(index) = self.picture_index {
+            index
+                .get(&id)
+                .and_then(|&slot| self.tree.pictures.get(slot))
+                .map(Arc::as_ref)
+        } else {
+            self.tree.picture(id)
+        }
+    }
+
     fn layer(&self, id: LayerId) -> Option<&'a Layer> {
         self.overrides
             .get(&id)
@@ -240,6 +389,27 @@ impl<'a> Playback<'a> {
     fn render_layer(&mut self, id: LayerId) {
         if self.subset.is_some_and(|set| !set.contains(&id)) {
             return;
+        }
+        if let (Some(dmg), Some(bounds_slice)) = (self.damage_logical, self.layer_bounds)
+            && let Some(wb) = bounds_slice.get(id.0 as usize)
+        {
+            match wb {
+                PaintBounds::Empty => {
+                    self.stats.layers_culled = self.stats.layers_culled.saturating_add(1);
+                    return;
+                }
+                PaintBounds::Finite([x, y, w, h]) => {
+                    if *x + *w <= dmg.left
+                        || *x >= dmg.right
+                        || *y + *h <= dmg.top
+                        || *y >= dmg.bottom
+                    {
+                        self.stats.layers_culled = self.stats.layers_culled.saturating_add(1);
+                        return;
+                    }
+                }
+                PaintBounds::Unbounded => {}
+            }
         }
         let Some(layer) = self.layer(id) else {
             return;
@@ -360,7 +530,11 @@ impl<'a> Playback<'a> {
                 let saved = self.canvas.save_layer(&rec);
                 self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
                 self.stats.passes = self.stats.passes.saturating_add(1);
+                // Disable culling inside an active Blur so neighbor geometry within 3*sigma
+                // of the damage clip still contributes to the Gaussian kernel.
+                let prev_damage = self.damage_logical.take();
                 self.render_children(layer);
+                self.damage_logical = prev_damage;
                 self.canvas.restore_to_count(saved);
             }
             LayerKind::ColorFilter { matrix } => {
@@ -374,6 +548,31 @@ impl<'a> Playback<'a> {
                 self.render_children(layer);
                 self.canvas.restore_to_count(saved);
             }
+            LayerKind::DropShadow {
+                x: _,
+                y: _,
+                w: _,
+                h: _,
+                shadows,
+            } => {
+                if shadows.is_empty() {
+                    self.render_children(layer);
+                    return;
+                }
+                let mut paint = Paint::default();
+                if let Some(filter) = build_drop_shadow_filter(shadows) {
+                    paint.set_image_filter(filter);
+                }
+                let rec = SaveLayerRec::default().paint(&paint);
+                let saved = self.canvas.save_layer(&rec);
+                self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
+                self.stats.passes = self.stats.passes.saturating_add(1);
+                // Disable culling inside DropShadow so offset/blurred child shadows remain complete.
+                let prev_damage = self.damage_logical.take();
+                self.render_children(layer);
+                self.damage_logical = prev_damage;
+                self.canvas.restore_to_count(saved);
+            }
             LayerKind::BackdropBlur { x, y, w, h, sigma } => {
                 let Some(rect) = rect_from_array([*x, *y, *w, *h]) else {
                     return;
@@ -385,7 +584,9 @@ impl<'a> Playback<'a> {
                     self.stats.backdrop_passes = self.stats.backdrop_passes.saturating_add(1);
                     self.stats.passes = self.stats.passes.saturating_add(1);
                 }
+                let prev_damage = self.damage_logical.take();
                 self.render_children(layer);
+                self.damage_logical = prev_damage;
                 self.canvas.restore_to_count(saved);
             }
             LayerKind::BackdropMaterial {
@@ -404,7 +605,9 @@ impl<'a> Playback<'a> {
                     self.stats.backdrop_passes = self.stats.backdrop_passes.saturating_add(1);
                     self.stats.passes = self.stats.passes.saturating_add(1);
                 }
+                let prev_damage = self.damage_logical.take();
                 self.render_children(layer);
+                self.damage_logical = prev_damage;
                 self.canvas.restore_to_count(saved);
             }
             LayerKind::Blend { x, y, w, h, mode } => {
@@ -413,11 +616,7 @@ impl<'a> Playback<'a> {
                     return;
                 }
                 let mut paint = Paint::default();
-                paint.set_blend_mode(match mode {
-                    BlendMode::SrcOver => SkBlendMode::SrcOver,
-                    BlendMode::Multiply => SkBlendMode::Multiply,
-                    BlendMode::Screen => SkBlendMode::Screen,
-                });
+                paint.set_blend_mode(blend_mode_to_sk(*mode));
                 let bounds = rect_from_array([*x, *y, *w, *h]);
                 let rec = match bounds.as_ref() {
                     Some(bounds) => SaveLayerRec::default().bounds(bounds).paint(&paint),
@@ -426,16 +625,63 @@ impl<'a> Playback<'a> {
                 let saved = self.canvas.save_layer(&rec);
                 self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
                 self.stats.passes = self.stats.passes.saturating_add(1);
+                // Disable culling inside an active Blur so neighbor geometry within 3*sigma
+                // of the damage clip still contributes to the Gaussian kernel.
+                let prev_damage = self.damage_logical.take();
+                self.render_children(layer);
+                self.damage_logical = prev_damage;
+                self.canvas.restore_to_count(saved);
+            }
+            LayerKind::TransformMatrix {
+                matrix,
+                backface_hidden,
+            } => {
+                let saved = self.canvas.save();
+                self.canvas.concat_44(&skia_safe::M44::col_major(matrix));
+                if !(*backface_hidden && is_backface_culled(self.canvas)) {
+                    self.render_children(layer);
+                }
+                self.canvas.restore_to_count(saved);
+            }
+            LayerKind::ClipPath { bounds, corners } => {
+                let Some(rect) = rect_from_array(*bounds) else {
+                    self.stats.occluded_siblings = self.stats.occluded_siblings.saturating_add(1);
+                    return;
+                };
+                let saved = self.canvas.save();
+                let shape = RectShape::from_corner_shape(rect, 0.0, Some(*corners));
+                shape.clip(self.canvas, ClipOp::Intersect, true);
                 self.render_children(layer);
                 self.canvas.restore_to_count(saved);
             }
+            LayerKind::PathClip { origin, path } => {
+                let saved = self.canvas.save();
+                let sk_path = self.path_cache.get_or_build(path);
+                self.canvas.translate((origin[0], origin[1]));
+                self.canvas.clip_path(&sk_path, ClipOp::Intersect, true);
+                self.canvas.translate((-origin[0], -origin[1]));
+                self.render_children(layer);
+                self.canvas.restore_to_count(saved);
+            }
+            LayerKind::Mask { bounds, gradients } => {
+                if gradients.is_empty() {
+                    self.render_children(layer);
+                    return;
+                }
+                let Some(rect) = rect_from_array(*bounds) else {
+                    return;
+                };
+                let rec = SaveLayerRec::default().bounds(&rect);
+                let saved = self.canvas.save_layer(&rec);
+                self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
+                self.stats.passes = self.stats.passes.saturating_add(1);
+                self.render_children(layer);
+                apply_gradient_masks(self.canvas, rect, gradients, &mut self.stats);
+                self.canvas.restore_to_count(saved);
+            }
             LayerKind::Picture { picture } => {
-                if let Some(pic) = self.tree.picture(*picture) {
-                    let saved = self.canvas.save();
-                    self.canvas.translate(pic.origin);
-                    let layer_uniforms = self.shader_uniform_overrides.get(&id).map(Vec::as_slice);
-                    self.replay_commands(pic.commands(), layer_uniforms);
-                    self.canvas.restore_to_count(saved);
+                if let Some(pic) = self.picture(*picture) {
+                    self.render_picture_layer(id, pic);
                 }
                 self.render_children(layer);
             }
@@ -463,6 +709,127 @@ impl<'a> Playback<'a> {
         }
     }
 
+    fn render_picture_layer(&mut self, id: LayerId, pic: &'a Picture) {
+        let saved = self.canvas.save();
+        self.canvas.translate(pic.origin);
+        let layer_uniforms = self.shader_uniform_overrides.get(&id).map(Vec::as_slice);
+        let meta = pic.cache_meta();
+
+        if self.picture_cache.is_some() && layer_uniforms.is_none() && meta.is_phase1_cacheable() {
+            let ctm = self.canvas.local_to_device_as_3x3();
+            if let Some((eff_scale, is_int_tx)) =
+                extract_exact_cache_transform(&ctm, meta.flags.contains(PictureFlags::HAS_TEXT))
+                && let Some(key) = PictureCacheKey::new(pic.id, pic.generation, eff_scale)
+            {
+                if let Some(cache) = self.picture_cache.as_deref_mut()
+                    && let Some(cached) = cache.get(key)
+                {
+                    draw_cached_picture(self.canvas, cached, &ctm, is_int_tx);
+                    self.stats.picture_cache_hits = self.stats.picture_cache_hits.saturating_add(1);
+                    self.stats.resident_draws = self.stats.resident_draws.saturating_add(1);
+                    self.stats.draws = self.stats.draws.saturating_add(1);
+                    self.canvas.restore_to_count(saved);
+                    return;
+                }
+
+                self.stats.picture_cache_misses = self.stats.picture_cache_misses.saturating_add(1);
+
+                let promoted = self
+                    .picture_cache
+                    .as_deref_mut()
+                    .and_then(|cache| cache.try_admit(pic, eff_scale));
+                if let Some(spec) = promoted {
+                    if let Some(image) = self.rasterize_picture_offscreen(pic, &spec) {
+                        if let Some(cache) = self.picture_cache.as_deref_mut() {
+                            cache.insert(spec, image);
+                            self.stats.picture_cache_promotions =
+                                self.stats.picture_cache_promotions.saturating_add(1);
+                            if let Some(cached) = cache.get(spec.key) {
+                                draw_cached_picture(self.canvas, cached, &ctm, is_int_tx);
+                                self.stats.resident_draws =
+                                    self.stats.resident_draws.saturating_add(1);
+                                self.stats.draws = self.stats.draws.saturating_add(1);
+                                self.canvas.restore_to_count(saved);
+                                return;
+                            }
+                        }
+                    } else if let Some(cache) = self.picture_cache.as_deref_mut() {
+                        cache.rollback_promotion(spec.bytes);
+                    }
+                }
+            }
+        }
+
+        self.stats.pictures_replayed = self.stats.pictures_replayed.saturating_add(1);
+        self.stats.commands_replayed = self
+            .stats
+            .commands_replayed
+            .saturating_add(u32::try_from(pic.commands().len()).unwrap_or(u32::MAX));
+        self.replay_commands(pic.commands(), layer_uniforms);
+        self.canvas.restore_to_count(saved);
+    }
+
+    fn rasterize_picture_offscreen(
+        &mut self,
+        pic: &'a Picture,
+        spec: &PromotionSpec,
+    ) -> Option<Image> {
+        let info = self
+            .canvas
+            .image_info()
+            .with_dimensions((spec.size_px[0], spec.size_px[1]))
+            .with_alpha_type(AlphaType::Premul);
+        let mut surface = self.canvas.new_surface(&info, None)?;
+        {
+            let off_canvas = surface.canvas();
+            off_canvas.clear(Color::TRANSPARENT);
+            off_canvas.translate((-spec.origin_px[0] as f32, -spec.origin_px[1] as f32));
+            off_canvas.scale((spec.scale, spec.scale));
+            let mut sub = Playback {
+                canvas: off_canvas,
+                tree: self.tree,
+                picture_index: self.picture_index,
+                fonts: self.fonts,
+                textures: self.textures,
+                effects: self.effects,
+                path_cache: self.path_cache,
+                shadows: self.shadows,
+                picture_cache: None,
+                overrides: self.overrides,
+                shader_uniform_overrides: self.shader_uniform_overrides,
+                subset: None,
+                damage_logical: None,
+                layer_bounds: None,
+                point_scale: spec.scale,
+                pixels: PixelSize::new(
+                    u32::try_from(spec.size_px[0]).unwrap_or(1),
+                    u32::try_from(spec.size_px[1]).unwrap_or(1),
+                ),
+                elapsed_secs: self.elapsed_secs,
+                stats: RenderStats::default(),
+                effect_failures: Vec::new(),
+            };
+            sub.replay_commands(pic.commands(), None);
+            self.stats.offscreen_passes = self
+                .stats
+                .offscreen_passes
+                .saturating_add(1)
+                .saturating_add(sub.stats.offscreen_passes);
+            self.stats.passes = self
+                .stats
+                .passes
+                .saturating_add(1)
+                .saturating_add(sub.stats.offscreen_passes);
+            self.stats.pictures_replayed = self.stats.pictures_replayed.saturating_add(1);
+            self.stats.commands_replayed = self
+                .stats
+                .commands_replayed
+                .saturating_add(u32::try_from(pic.commands().len()).unwrap_or(u32::MAX));
+            self.effect_failures.extend(sub.effect_failures);
+        }
+        Some(surface.image_snapshot())
+    }
+
     fn draw_paint_slot(&mut self, slot: &PaintSlot) {
         self.draw_rect_full(
             slot.bounds,
@@ -471,6 +838,7 @@ impl<'a> Playback<'a> {
             slot.color,
             slot.stroke_width,
             slot.stroke_color,
+            slot.stroke_style,
             None,
             None,
             &[],
@@ -490,23 +858,146 @@ impl<'a> Playback<'a> {
         }
 
         while let Some(entry) = stack.pop() {
-            if let PushEntry::Restored(saved) = entry {
-                self.canvas.restore_to_count(saved);
+            match entry {
+                PushEntry::Restored(saved) => {
+                    self.canvas.restore_to_count(saved);
+                }
+                PushEntry::Mask {
+                    saved,
+                    rect,
+                    gradients,
+                } => {
+                    apply_gradient_masks(self.canvas, rect, &gradients, &mut self.stats);
+                    self.canvas.restore_to_count(saved);
+                }
+                PushEntry::Skipped => {}
             }
         }
     }
 
     /// Drop shadow using the same Gaussian image filter as layer blurs.
     /// `MaskFilter` uses a different kernel than that sigma.
-    fn draw_gaussian_shape(&mut self, shape: &RectShape, color: [u8; 4], sigma: f32) {
+    ///
+    /// For axis-aligned transforms, caches the blurred shadow image per
+    /// `(size, corners, color, sigma, scale)` so subsequent frames draw a single
+    /// textured quad without allocating a `save_layer` or re-running the blur.
+    fn draw_gaussian_shape(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        corners: Option<CornerShape>,
+        color: [u8; 4],
+        sigma: f32,
+    ) {
         let mut paint = Paint::default();
         paint.set_anti_alias(true);
         paint.set_color(srgb_u8_to_color(color));
         if !(sigma.is_finite() && sigma > 0.0) {
+            let shape = RectShape::from_corner_shape(rect, radius, corners);
             shape.draw(self.canvas, &paint);
             return;
         }
         let margin = sigma * 3.0;
+        let m = self.canvas.local_to_device_as_3x3();
+        let axis_aligned = m.skew_x() == 0.0
+            && m.skew_y() == 0.0
+            && m.persp_x() == 0.0
+            && m.persp_y() == 0.0
+            && m.scale_x().is_finite()
+            && m.scale_y().is_finite()
+            && m.scale_x() > 0.0
+            && m.scale_y() > 0.0;
+        if axis_aligned {
+            let scale_x = m.scale_x();
+            let scale_y = m.scale_y();
+            let logical_w = rect.width() + margin * 2.0;
+            let logical_h = rect.height() + margin * 2.0;
+            let pw_f = (logical_w * scale_x).ceil();
+            let ph_f = (logical_h * scale_y).ceil();
+            if pw_f >= 1.0
+                && ph_f >= 1.0
+                && pw_f <= MAX_CACHED_SHADOW_DIM as f32
+                && ph_f <= MAX_CACHED_SHADOW_DIM as f32
+            {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "pw_f and ph_f are finite integers bounded to 1..=MAX_CACHED_SHADOW_DIM"
+                )]
+                let (pw, ph) = (pw_f as i32, ph_f as i32);
+                let pixels = usize::try_from(pw)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(usize::try_from(ph).unwrap_or(usize::MAX));
+                if pixels <= MAX_CACHED_SHADOW_PIXELS {
+                    let key = ShadowKey {
+                        w_bits: rect.width().to_bits(),
+                        h_bits: rect.height().to_bits(),
+                        radius_bits: radius.to_bits(),
+                        corners_bits: corners
+                            .map(|c| (c.radii.map(f32::to_bits), c.curve.to_bits())),
+                        color,
+                        sigma_bits: sigma.to_bits(),
+                        scale_x_bits: scale_x.to_bits(),
+                        scale_y_bits: scale_y.to_bits(),
+                    };
+                    let cached = if let Some(image) = self.shadows.get(&key) {
+                        Some(image)
+                    } else {
+                        let info = self
+                            .canvas
+                            .image_info()
+                            .with_dimensions((pw, ph))
+                            .with_alpha_type(AlphaType::Premul);
+                        self.canvas.new_surface(&info, None).map(|mut surface| {
+                            let sc = surface.canvas();
+                            sc.clear(Color::TRANSPARENT);
+                            sc.scale((scale_x, scale_y));
+                            let local_rect =
+                                Rect::from_xywh(margin, margin, rect.width(), rect.height());
+                            let local_bounds = Rect::from_xywh(0.0, 0.0, logical_w, logical_h);
+                            let mut layer_paint = Paint::default();
+                            if let Some(filter) =
+                                image_filters::blur((sigma, sigma), TileMode::Decal, None, None)
+                            {
+                                layer_paint.set_image_filter(filter);
+                            }
+                            let rec = SaveLayerRec::default()
+                                .bounds(&local_bounds)
+                                .paint(&layer_paint);
+                            let saved = sc.save_layer(&rec);
+                            let local_shape =
+                                RectShape::from_corner_shape(local_rect, radius, corners);
+                            local_shape.draw(sc, &paint);
+                            sc.restore_to_count(saved);
+                            self.stats.offscreen_passes =
+                                self.stats.offscreen_passes.saturating_add(1);
+                            self.stats.passes = self.stats.passes.saturating_add(1);
+                            let image = surface.image_snapshot();
+                            let bytes = pixels.saturating_mul(4);
+                            self.shadows.insert(key, image.clone(), bytes);
+                            image
+                        })
+                    };
+                    if let Some(image) = cached {
+                        let dst = Rect::from_xywh(
+                            rect.left - margin,
+                            rect.top - margin,
+                            pw as f32 / scale_x,
+                            ph as f32 / scale_y,
+                        );
+                        let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
+                        self.canvas.draw_image_rect_with_sampling_options(
+                            &image,
+                            None,
+                            dst,
+                            sampling,
+                            &Paint::default(),
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+        let shape = RectShape::from_corner_shape(rect, radius, corners);
         let bounds = shape.bounds();
         let layer_bounds = Rect::from_ltrb(
             bounds.left - margin,
@@ -523,18 +1014,29 @@ impl<'a> Playback<'a> {
             .paint(&layer_paint);
         let saved = self.canvas.save_layer(&rec);
         self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
+        self.stats.passes = self.stats.passes.saturating_add(1);
         shape.draw(self.canvas, &paint);
         self.canvas.restore_to_count(saved);
     }
 
-    fn skip_command(&self, stack: &mut Vec<PushEntry>, skip_depth: &mut usize, command: &Command) {
+    fn skip_command(
+        &mut self,
+        stack: &mut Vec<PushEntry>,
+        skip_depth: &mut usize,
+        command: &Command,
+    ) {
         match command {
             Command::PushClip { .. }
             | Command::PushCornerClip { .. }
+            | Command::PushClipPath { .. }
+            | Command::PushPathClip { .. }
             | Command::PushOpacity { .. }
             | Command::PushTransform { .. }
+            | Command::PushTransformMatrix { .. }
+            | Command::PushMask { .. }
             | Command::PushBlur { .. }
             | Command::PushColorFilter { .. }
+            | Command::PushDropShadow { .. }
             | Command::PushBackdropBlur { .. }
             | Command::PushBackdropMaterial { .. }
             | Command::PushBlend { .. } => {
@@ -543,11 +1045,23 @@ impl<'a> Playback<'a> {
             }
             Command::Pop => {
                 if let Some(entry) = stack.pop() {
-                    if matches!(entry, PushEntry::Skipped) {
-                        *skip_depth -= 1;
-                    } else if let PushEntry::Restored(saved) = entry {
-                        *skip_depth = 0;
-                        self.canvas.restore_to_count(saved);
+                    match entry {
+                        PushEntry::Skipped => {
+                            *skip_depth -= 1;
+                        }
+                        PushEntry::Restored(saved) => {
+                            *skip_depth = 0;
+                            self.canvas.restore_to_count(saved);
+                        }
+                        PushEntry::Mask {
+                            saved,
+                            rect,
+                            gradients,
+                        } => {
+                            *skip_depth = 0;
+                            apply_gradient_masks(self.canvas, rect, &gradients, &mut self.stats);
+                            self.canvas.restore_to_count(saved);
+                        }
                     }
                 }
             }
@@ -603,6 +1117,7 @@ impl<'a> Playback<'a> {
                 color,
                 stroke_width,
                 stroke_color,
+                stroke_style,
                 gradient,
                 shadow,
                 box_shadows,
@@ -614,6 +1129,7 @@ impl<'a> Playback<'a> {
                     *color,
                     *stroke_width,
                     *stroke_color,
+                    *stroke_style,
                     gradient.as_ref(),
                     shadow.as_ref(),
                     box_shadows,
@@ -631,6 +1147,7 @@ impl<'a> Playback<'a> {
                     paint.color,
                     paint.stroke_width,
                     paint.stroke_color,
+                    paint.stroke_style,
                     paint.gradient.as_ref(),
                     paint.shadow.as_ref(),
                     &paint.box_shadows,
@@ -650,6 +1167,7 @@ impl<'a> Playback<'a> {
                 shaped,
                 color,
                 span_paints,
+                shadow,
             } => {
                 if let Some(shaped) = shaped.as_deref() {
                     draw_shaped_paragraph(
@@ -660,6 +1178,7 @@ impl<'a> Playback<'a> {
                         self.fonts,
                         *color,
                         span_paints,
+                        *shadow,
                         &mut self.stats,
                         self.point_scale,
                     );
@@ -695,12 +1214,54 @@ impl<'a> Playback<'a> {
                     stack.push(PushEntry::Skipped);
                 }
             }
-            Command::PushCornerClip { bounds, corners } => {
+            Command::PushCornerClip { bounds, corners }
+            | Command::PushClipPath { bounds, corners } => {
                 if let Some(rect) = rect_from_array(*bounds) {
                     let saved = self.canvas.save();
                     let shape = RectShape::from_corner_shape(rect, 0.0, Some(*corners));
                     shape.clip(self.canvas, ClipOp::Intersect, true);
                     stack.push(PushEntry::Restored(saved));
+                } else {
+                    *skip_depth = 1;
+                    stack.push(PushEntry::Skipped);
+                }
+            }
+            Command::PushPathClip { origin, path } => {
+                let saved = self.canvas.save();
+                let sk_path = self.path_cache.get_or_build(path);
+                self.canvas.translate((origin[0], origin[1]));
+                self.canvas.clip_path(&sk_path, ClipOp::Intersect, true);
+                self.canvas.translate((-origin[0], -origin[1]));
+                stack.push(PushEntry::Restored(saved));
+            }
+            Command::PushTransformMatrix {
+                matrix,
+                backface_hidden,
+            } => {
+                let saved = self.canvas.save();
+                self.canvas.concat_44(&skia_safe::M44::col_major(matrix));
+                if *backface_hidden && is_backface_culled(self.canvas) {
+                    self.canvas.restore_to_count(saved);
+                    *skip_depth = 1;
+                    stack.push(PushEntry::Skipped);
+                } else {
+                    stack.push(PushEntry::Restored(saved));
+                }
+            }
+            Command::PushMask { bounds, gradients } => {
+                if gradients.is_empty() {
+                    let saved = self.canvas.save();
+                    stack.push(PushEntry::Restored(saved));
+                } else if let Some(rect) = rect_from_array(*bounds) {
+                    let rec = SaveLayerRec::default().bounds(&rect);
+                    let saved = self.canvas.save_layer(&rec);
+                    self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
+                    self.stats.passes = self.stats.passes.saturating_add(1);
+                    stack.push(PushEntry::Mask {
+                        saved,
+                        rect,
+                        gradients: Arc::clone(gradients),
+                    });
                 } else {
                     *skip_depth = 1;
                     stack.push(PushEntry::Skipped);
@@ -762,6 +1323,24 @@ impl<'a> Playback<'a> {
                 paint.set_color_filter(linear_color_matrix_filter(matrix));
                 self.push_offscreen_layer(stack, None, &paint);
             }
+            Command::PushDropShadow {
+                x: _,
+                y: _,
+                w: _,
+                h: _,
+                shadows,
+            } => {
+                if shadows.is_empty() {
+                    let saved = self.canvas.save();
+                    stack.push(PushEntry::Restored(saved));
+                    return;
+                }
+                let mut paint = Paint::default();
+                if let Some(filter) = build_drop_shadow_filter(shadows) {
+                    paint.set_image_filter(filter);
+                }
+                self.push_offscreen_layer(stack, None, &paint);
+            }
             Command::PushBackdropBlur { x, y, w, h, sigma } => {
                 if let Some(rect) = rect_from_array([*x, *y, *w, *h]) {
                     let saved = self.canvas.save();
@@ -802,19 +1381,24 @@ impl<'a> Playback<'a> {
                     return;
                 }
                 let mut paint = Paint::default();
-                paint.set_blend_mode(match mode {
-                    BlendMode::SrcOver => SkBlendMode::SrcOver,
-                    BlendMode::Multiply => SkBlendMode::Multiply,
-                    BlendMode::Screen => SkBlendMode::Screen,
-                });
+                paint.set_blend_mode(blend_mode_to_sk(*mode));
                 let bounds = rect_from_array([*x, *y, *w, *h]);
                 self.push_offscreen_layer(stack, bounds, &paint);
             }
-            Command::Pop => {
-                if let Some(PushEntry::Restored(saved)) = stack.pop() {
+            Command::Pop => match stack.pop() {
+                Some(PushEntry::Restored(saved)) => {
                     self.canvas.restore_to_count(saved);
                 }
-            }
+                Some(PushEntry::Mask {
+                    saved,
+                    rect,
+                    gradients,
+                }) => {
+                    apply_gradient_masks(self.canvas, rect, &gradients, &mut self.stats);
+                    self.canvas.restore_to_count(saved);
+                }
+                Some(PushEntry::Skipped) | None => {}
+            },
             Command::Canvas {
                 x,
                 y,
@@ -832,6 +1416,7 @@ impl<'a> Playback<'a> {
                     list.isolation(),
                     self.fonts,
                     self.textures,
+                    self.path_cache,
                     &mut self.stats,
                     self.point_scale,
                 );
@@ -859,6 +1444,7 @@ impl<'a> Playback<'a> {
         color: [u8; 4],
         stroke_width: f32,
         stroke_color: [u8; 4],
+        stroke_style: StrokeLineStyle,
         gradient: Option<&Gradient>,
         shadow: Option<&Shadow>,
         box_shadows: &[BoxShadow],
@@ -868,8 +1454,8 @@ impl<'a> Playback<'a> {
         };
         let shape = RectShape::from_corner_shape(rect, corner_radius, corners);
 
-        // 1. Box shadows
-        for bs in box_shadows {
+        // 1. Outer box shadows
+        for bs in box_shadows.iter().filter(|bs| !bs.inset) {
             if bs.color[3] == 0 {
                 continue;
             }
@@ -889,9 +1475,13 @@ impl<'a> Playback<'a> {
             } else {
                 0.0
             };
-            let shadow_shape =
-                RectShape::from_corner_shape(shadow_rect, shadow_radius, shadow_corners);
-            self.draw_gaussian_shape(&shadow_shape, bs.color, bs.blur_sigma);
+            self.draw_gaussian_shape(
+                shadow_rect,
+                shadow_radius,
+                shadow_corners,
+                bs.color,
+                bs.blur_sigma,
+            );
             self.stats.draws = self.stats.draws.saturating_add(1);
         }
 
@@ -904,8 +1494,7 @@ impl<'a> Playback<'a> {
             let sigma = sh.elevation * 0.5;
             let dy = sh.elevation * 0.25;
             let srect = Rect::from_xywh(bounds[0], bounds[1] + dy, bounds[2], bounds[3]);
-            let sshape = RectShape::from_corner_shape(srect, corner_radius, corners);
-            self.draw_gaussian_shape(&sshape, sh.color, sigma);
+            self.draw_gaussian_shape(srect, corner_radius, corners, sh.color, sigma);
             self.stats.draws = self.stats.draws.saturating_add(1);
         }
 
@@ -930,19 +1519,95 @@ impl<'a> Playback<'a> {
             }
         }
 
+        // 3b. Inset box shadows (over background fill, under borders)
+        for bs in box_shadows.iter().filter(|bs| bs.inset) {
+            if bs.color[3] == 0 {
+                continue;
+            }
+            self.draw_inset_box_shadow(&shape, bounds, corner_radius, corners, bs);
+            self.stats.draws = self.stats.draws.saturating_add(1);
+        }
+
         // 4. Inset stroke inside `bounds` matching Impasto UI SDF stroke convention.
         if stroke_width.is_finite() && stroke_width > 0.0 && stroke_color[3] > 0 {
             let mut stroke_paint = Paint::default();
             stroke_paint.set_anti_alias(true);
             stroke_paint.set_color(srgb_u8_to_color(stroke_color));
+            stroke_paint.set_style(PaintStyle::Stroke);
             let saved = self.canvas.save();
             shape.clip(self.canvas, ClipOp::Intersect, true);
-            stroke_paint.set_style(PaintStyle::Stroke);
-            stroke_paint.set_stroke_width(stroke_width * 2.0);
-            shape.draw(self.canvas, &stroke_paint);
+            if stroke_style == StrokeLineStyle::Solid {
+                stroke_paint.set_stroke_width(stroke_width * 2.0);
+                shape.draw(self.canvas, &stroke_paint);
+            } else {
+                let half = stroke_width * 0.5;
+                if let Some(inset_shape) = shape.inset([half; 4], corner_radius, corners) {
+                    stroke_paint.set_stroke_width(stroke_width);
+                    apply_stroke_line_style(&mut stroke_paint, stroke_style, stroke_width);
+                    inset_shape.draw(self.canvas, &stroke_paint);
+                }
+            }
             self.canvas.restore_to_count(saved);
             self.stats.draws = self.stats.draws.saturating_add(1);
         }
+    }
+
+    fn draw_inset_box_shadow(
+        &mut self,
+        outer_shape: &RectShape,
+        bounds: [f32; 4],
+        corner_radius: f32,
+        corners: Option<CornerShape>,
+        bs: &BoxShadow,
+    ) {
+        let sigma = if bs.blur_sigma.is_finite() && bs.blur_sigma > 0.0 {
+            bs.blur_sigma
+        } else {
+            0.0
+        };
+        let pad = sigma * 4.0 + bs.offset[0].abs() + bs.offset[1].abs() + bs.spread.abs() + 64.0;
+        let outer_ring = Rect::from_xywh(
+            bounds[0] - pad,
+            bounds[1] - pad,
+            bounds[2] + pad * 2.0,
+            bounds[3] + pad * 2.0,
+        );
+        let mut pb = PathBuilder::new();
+        pb.set_fill_type(PathFillType::EvenOdd);
+        pb.add_rect(outer_ring, None, None);
+
+        let ix = bounds[0] + bs.offset[0] + bs.spread;
+        let iy = bounds[1] + bs.offset[1] + bs.spread;
+        let iw = bounds[2] - 2.0 * bs.spread;
+        let ih = bounds[3] - 2.0 * bs.spread;
+        if let Some(inner_rect) = rect_from_array([ix, iy, iw, ih]) {
+            let inner_corners = corners.map(|mut shape_c| {
+                shape_c.radii = shape_c.radii.map(|r| (r - bs.spread).max(0.0));
+                shape_c
+            });
+            let inner_radius = if corners.is_none() {
+                (clamped_radius(corner_radius, bounds[2], bounds[3]) - bs.spread).max(0.0)
+            } else {
+                0.0
+            };
+            let inner_shape = RectShape::from_corner_shape(inner_rect, inner_radius, inner_corners);
+            inner_shape.add_to_path_builder(&mut pb);
+        }
+        let ring_path = pb.detach();
+
+        let mut paint = Paint::default();
+        paint.set_anti_alias(true);
+        paint.set_style(PaintStyle::Fill);
+        paint.set_color(srgb_u8_to_color(bs.color));
+        if sigma > 0.0
+            && let Some(filter) = MaskFilter::blur(BlurStyle::Normal, sigma, false)
+        {
+            paint.set_mask_filter(filter);
+        }
+        let saved = self.canvas.save();
+        outer_shape.clip(self.canvas, ClipOp::Intersect, true);
+        self.canvas.draw_path(&ring_path, &paint);
+        self.canvas.restore_to_count(saved);
     }
 
     fn draw_border_rect(
@@ -969,6 +1634,7 @@ impl<'a> Playback<'a> {
                 [0; 4],
                 uniform_w,
                 uniform_c,
+                borders.style,
                 None,
                 None,
                 &[],
@@ -983,7 +1649,6 @@ impl<'a> Playback<'a> {
             inner.clip(self.canvas, ClipOp::Difference, true);
         }
 
-        // Partition the border ring into 4 mitered trapezoids for [top, right, bottom, left].
         let (l, t, r, b) = (
             outer_rect.left,
             outer_rect.top,
@@ -991,32 +1656,56 @@ impl<'a> Playback<'a> {
             outer_rect.bottom,
         );
         let [wt, wr, wb, wl] = widths;
-        let ix0 = (l + wl).min(r);
-        let iy0 = (t + wt).min(b);
-        let ix1 = (r - wr).max(l);
-        let iy1 = (b - wb).max(t);
-        let quads = [
-            [(l, t), (r, t), (ix1, iy0), (ix0, iy0)],
-            [(r, t), (r, b), (ix1, iy1), (ix1, iy0)],
-            [(l, b), (r, b), (ix1, iy1), (ix0, iy1)],
-            [(l, t), (l, b), (ix0, iy1), (ix0, iy0)],
-        ];
-        for (idx, pts) in quads.into_iter().enumerate() {
-            if widths[idx] <= 0.0 || borders.colors[idx][3] == 0 {
-                continue;
+        if borders.style == StrokeLineStyle::Solid {
+            // Partition the border ring into 4 mitered trapezoids for [top, right, bottom, left].
+            let ix0 = (l + wl).min(r);
+            let iy0 = (t + wt).min(b);
+            let ix1 = (r - wr).max(l);
+            let iy1 = (b - wb).max(t);
+            let quads = [
+                [(l, t), (r, t), (ix1, iy0), (ix0, iy0)],
+                [(r, t), (r, b), (ix1, iy1), (ix1, iy0)],
+                [(l, b), (r, b), (ix1, iy1), (ix0, iy1)],
+                [(l, t), (l, b), (ix0, iy1), (ix0, iy0)],
+            ];
+            for (idx, pts) in quads.into_iter().enumerate() {
+                if widths[idx] <= 0.0 || borders.colors[idx][3] == 0 {
+                    continue;
+                }
+                let mut pb = PathBuilder::new();
+                pb.move_to(pts[0]);
+                pb.line_to(pts[1]);
+                pb.line_to(pts[2]);
+                pb.line_to(pts[3]);
+                pb.close();
+                let path = pb.detach();
+                let mut paint = Paint::default();
+                paint.set_anti_alias(true);
+                paint.set_color(srgb_u8_to_color(borders.colors[idx]));
+                self.canvas.draw_path(&path, &paint);
+                self.stats.draws = self.stats.draws.saturating_add(1);
             }
-            let mut pb = PathBuilder::new();
-            pb.move_to(pts[0]);
-            pb.line_to(pts[1]);
-            pb.line_to(pts[2]);
-            pb.line_to(pts[3]);
-            pb.close();
-            let path = pb.detach();
-            let mut paint = Paint::default();
-            paint.set_anti_alias(true);
-            paint.set_color(srgb_u8_to_color(borders.colors[idx]));
-            self.canvas.draw_path(&path, &paint);
-            self.stats.draws = self.stats.draws.saturating_add(1);
+        } else {
+            let sides = [
+                ((l, t + wt * 0.5), (r, t + wt * 0.5)),
+                ((r - wr * 0.5, t), (r - wr * 0.5, b)),
+                ((l, b - wb * 0.5), (r, b - wb * 0.5)),
+                ((l + wl * 0.5, t), (l + wl * 0.5, b)),
+            ];
+            for (idx, (p0, p1)) in sides.into_iter().enumerate() {
+                let w = widths[idx];
+                if w <= 0.0 || borders.colors[idx][3] == 0 {
+                    continue;
+                }
+                let mut paint = Paint::default();
+                paint.set_anti_alias(true);
+                paint.set_style(PaintStyle::Stroke);
+                paint.set_stroke_width(w);
+                paint.set_color(srgb_u8_to_color(borders.colors[idx]));
+                apply_stroke_line_style(&mut paint, borders.style, w);
+                self.canvas.draw_line(p0, p1, &paint);
+                self.stats.draws = self.stats.draws.saturating_add(1);
+            }
         }
 
         self.canvas.restore_to_count(saved);
@@ -1307,6 +1996,7 @@ pub(crate) fn draw_shaped_paragraph(
     fonts: &FontLibrary,
     color: [u8; 4],
     span_paints: &[SpanPaint],
+    shadow: Option<TextShadow>,
     stats: &mut RenderStats,
     point_scale: f32,
 ) {
@@ -1320,6 +2010,7 @@ pub(crate) fn draw_shaped_paragraph(
         shaped,
         fonts,
         ParagraphInk::Spans { color, span_paints },
+        shadow,
         stats,
         point_scale,
     );
@@ -1343,6 +2034,7 @@ pub(crate) fn draw_shaped_paragraph_with_paint(
         shaped,
         fonts,
         ParagraphInk::Paint(paint),
+        None,
         stats,
         point_scale,
     );
@@ -1370,6 +2062,7 @@ fn paint_shaped(
     shaped: &ShapedParagraph,
     fonts: &FontLibrary,
     ink: ParagraphInk<'_>,
+    shadow: Option<TextShadow>,
     stats: &mut RenderStats,
     point_scale: f32,
 ) {
@@ -1379,15 +2072,82 @@ fn paint_shaped(
     } else {
         GlyphGrid::Local
     };
-    emit_shaped(canvas, shaped, fonts, &ink, stats, grid);
+    emit_shaped(canvas, shaped, fonts, &ink, shadow, stats, grid);
 }
 
 fn glyphs_follow_device_grid(matrix: &Matrix, point_scale: f32) -> bool {
     let tolerance = 0.001 * point_scale.abs().max(1.0);
-    matrix.skew_x().abs() <= 1e-3
+    !matrix.has_perspective()
+        && matrix.skew_x().abs() <= 1e-3
         && matrix.skew_y().abs() <= 1e-3
         && (matrix.scale_x() - point_scale).abs() <= tolerance
         && (matrix.scale_y() - point_scale).abs() <= tolerance
+}
+
+/// Validates that `ctm` is a pure 2D translation + uniform positive scale.
+/// Text-bearing pictures additionally require integer device-pixel translation so
+/// `snap_device_glyph` phase matches uncached vector playback bit-for-bit.
+fn extract_exact_cache_transform(ctm: &Matrix, has_text: bool) -> Option<(f32, bool)> {
+    if ctm.has_perspective() || ctm.skew_x().abs() > 1e-6 || ctm.skew_y().abs() > 1e-6 {
+        return None;
+    }
+    let sx = ctm.scale_x();
+    let sy = ctm.scale_y();
+    if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || (sx - sy).abs() > 1e-5 {
+        return None;
+    }
+    let tx = ctm.translate_x();
+    let ty = ctm.translate_y();
+    if !tx.is_finite() || !ty.is_finite() {
+        return None;
+    }
+    let is_int_tx = (tx - tx.round()).abs() < 1e-3 && (ty - ty.round()).abs() < 1e-3;
+    if has_text && !is_int_tx {
+        return None;
+    }
+    Some((sx, is_int_tx))
+}
+
+/// Draws a cached physical-pixel snapshot directly in device space so the active CTM
+/// does not double-scale the image while preserving all active clip stacks.
+fn draw_cached_picture(canvas: &Canvas, cached: &CachedPicture, ctm: &Matrix, is_int_tx: bool) {
+    let saved = canvas.save();
+    let dst_x = ctm.translate_x() + cached.origin_px[0] as f32;
+    let dst_y = ctm.translate_y() + cached.origin_px[1] as f32;
+    canvas.reset_matrix();
+    let sampling = if is_int_tx {
+        SamplingOptions::new(FilterMode::Nearest, MipmapMode::None)
+    } else {
+        SamplingOptions::new(FilterMode::Linear, MipmapMode::None)
+    };
+    canvas.draw_image_with_sampling_options(&cached.image, (dst_x, dst_y), sampling, None);
+    canvas.restore_to_count(saved);
+}
+
+fn is_backface_culled(canvas: &Canvas) -> bool {
+    let m = canvas.local_to_device_as_3x3();
+    let (a, b, c) = (f64::from(m[0]), f64::from(m[1]), f64::from(m[2]));
+    let (d, e, f) = (f64::from(m[3]), f64::from(m[4]), f64::from(m[5]));
+    let (g, h, i) = (f64::from(m[6]), f64::from(m[7]), f64::from(m[8]));
+    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    !det.is_finite() || det <= 0.0
+}
+
+fn apply_gradient_masks(
+    canvas: &Canvas,
+    rect: Rect,
+    gradients: &[Gradient],
+    stats: &mut RenderStats,
+) {
+    for gradient in gradients {
+        if let Some(shader) = build_gradient_shader(gradient, rect, 255) {
+            let mut paint = Paint::default();
+            paint.set_blend_mode(SkBlendMode::DstIn);
+            paint.set_shader(shader);
+            canvas.draw_rect(rect, &paint);
+            stats.draws = stats.draws.saturating_add(1);
+        }
+    }
 }
 
 fn emit_shaped(
@@ -1395,9 +2155,33 @@ fn emit_shaped(
     shaped: &ShapedParagraph,
     fonts: &FontLibrary,
     ink: &ParagraphInk<'_>,
+    shadow: Option<TextShadow>,
     stats: &mut RenderStats,
     grid: GlyphGrid,
 ) {
+    if let Some(sh) = shadow
+        && sh.color[3] > 0
+    {
+        let mut sh_paint = Paint::default();
+        sh_paint.set_anti_alias(true);
+        sh_paint.set_color(srgb_u8_to_color(sh.color));
+        if sh.blur_sigma.is_finite()
+            && sh.blur_sigma > 0.0
+            && let Some(filter) = MaskFilter::blur(BlurStyle::Normal, sh.blur_sigma, false)
+        {
+            sh_paint.set_mask_filter(filter);
+        }
+        let saved = canvas.save();
+        canvas.translate((sh.offset[0], sh.offset[1]));
+        for run in &shaped.runs {
+            let Some(typeface) = fonts.typeface(&run.face) else {
+                continue;
+            };
+            draw_glyph_run(canvas, typeface, run, &sh_paint, GlyphGrid::Local);
+            stats.draws = stats.draws.saturating_add(1);
+        }
+        canvas.restore_to_count(saved);
+    }
     for run in &shaped.runs {
         let Some(typeface) = fonts.typeface(&run.face) else {
             continue;
@@ -1429,24 +2213,105 @@ fn emit_shaped(
         let Some(rect) = rect_from_array(line.rect) else {
             continue;
         };
-        match ink {
+        let mut owned_paint;
+        let paint: &Paint = match ink {
             ParagraphInk::Paint(paint) => {
-                canvas.draw_rect(rect, paint);
+                if let Some(col) = line.color {
+                    owned_paint = (*paint).clone();
+                    owned_paint.set_shader(None);
+                    owned_paint.set_color(srgb_u8_to_color(col));
+                    &owned_paint
+                } else {
+                    paint
+                }
             }
             ParagraphInk::Spans { color, span_paints } => {
-                let mut paint = Paint::default();
-                paint.set_anti_alias(true);
-                apply_span_paint(
-                    &mut paint,
-                    line.span_index,
-                    line.span_bounds,
-                    *color,
-                    span_paints,
-                );
-                canvas.draw_rect(rect, &paint);
+                owned_paint = Paint::default();
+                owned_paint.set_anti_alias(true);
+                if let Some(col) = line.color {
+                    owned_paint.set_color(srgb_u8_to_color(col));
+                } else {
+                    apply_span_paint(
+                        &mut owned_paint,
+                        line.span_index,
+                        line.span_bounds,
+                        *color,
+                        span_paints,
+                    );
+                }
+                &owned_paint
             }
-        }
+        };
+        draw_decoration_line(canvas, rect, line.style, paint);
         stats.draws = stats.draws.saturating_add(1);
+    }
+}
+
+fn draw_decoration_line(
+    canvas: &Canvas,
+    rect: Rect,
+    style: TextDecorationStyle,
+    base_paint: &Paint,
+) {
+    let h = rect.height().max(0.5);
+    match style {
+        TextDecorationStyle::Solid => {
+            canvas.draw_rect(rect, base_paint);
+        }
+        TextDecorationStyle::Double => {
+            let gap = (h * 1.4).max(1.5);
+            let r1 = Rect::from_xywh(rect.left, rect.top - gap * 0.5, rect.width(), h);
+            let r2 = Rect::from_xywh(rect.left, rect.top + gap * 0.5, rect.width(), h);
+            canvas.draw_rect(r1, base_paint);
+            canvas.draw_rect(r2, base_paint);
+        }
+        TextDecorationStyle::Dashed => {
+            let mut paint = base_paint.clone();
+            paint.set_style(PaintStyle::Stroke);
+            paint.set_stroke_width(h);
+            paint.set_stroke_cap(PaintCap::Butt);
+            if let Some(effect) =
+                dash_path_effect::new(&[(h * 3.0).max(2.0), (h * 2.0).max(1.5)], 0.0)
+            {
+                let _: &mut Paint = paint.set_path_effect(effect);
+            }
+            let cy = rect.center_y();
+            canvas.draw_line((rect.left, cy), (rect.right, cy), &paint);
+        }
+        TextDecorationStyle::Dotted => {
+            let mut paint = base_paint.clone();
+            paint.set_style(PaintStyle::Stroke);
+            paint.set_stroke_width(h);
+            paint.set_stroke_cap(PaintCap::Round);
+            if let Some(effect) = dash_path_effect::new(&[0.01, (h * 2.0).max(2.0)], 0.0) {
+                let _: &mut Paint = paint.set_path_effect(effect);
+            }
+            let cy = rect.center_y();
+            canvas.draw_line((rect.left, cy), (rect.right, cy), &paint);
+        }
+        TextDecorationStyle::Wavy => {
+            let mut paint = base_paint.clone();
+            paint.set_style(PaintStyle::Stroke);
+            paint.set_stroke_width(h);
+            paint.set_stroke_cap(PaintCap::Round);
+            let cy = rect.center_y();
+            let half_wave = (h * 2.0).max(2.5);
+            let amp = (h * 1.3).max(1.5);
+            let mut pb = PathBuilder::new();
+            pb.move_to((rect.left, cy));
+            let mut x = rect.left;
+            let mut sign = 1.0_f32;
+            while x < rect.right {
+                let next_x = (x + half_wave).min(rect.right);
+                let frac = (next_x - x) / half_wave;
+                let mid_x = (x + next_x) * 0.5;
+                pb.quad_to((mid_x, cy + sign * amp * frac), (next_x, cy));
+                x = next_x;
+                sign = -sign;
+            }
+            let path = pb.detach();
+            canvas.draw_path(&path, &paint);
+        }
     }
 }
 
@@ -1536,6 +2401,90 @@ fn apply_span_paint(
             paint.set_color(srgb_u8_to_color(default_color));
         }
     }
+}
+
+fn blend_mode_to_sk(mode: BlendMode) -> SkBlendMode {
+    match mode {
+        BlendMode::SrcOver => SkBlendMode::SrcOver,
+        BlendMode::Multiply => SkBlendMode::Multiply,
+        BlendMode::Screen => SkBlendMode::Screen,
+        BlendMode::Overlay => SkBlendMode::Overlay,
+        BlendMode::Darken => SkBlendMode::Darken,
+        BlendMode::Lighten => SkBlendMode::Lighten,
+        BlendMode::ColorDodge => SkBlendMode::ColorDodge,
+        BlendMode::ColorBurn => SkBlendMode::ColorBurn,
+        BlendMode::HardLight => SkBlendMode::HardLight,
+        BlendMode::SoftLight => SkBlendMode::SoftLight,
+        BlendMode::Difference => SkBlendMode::Difference,
+        BlendMode::Exclusion => SkBlendMode::Exclusion,
+        BlendMode::Hue => SkBlendMode::Hue,
+        BlendMode::Saturation => SkBlendMode::Saturation,
+        BlendMode::Color => SkBlendMode::Color,
+        BlendMode::Luminosity => SkBlendMode::Luminosity,
+        BlendMode::PlusLighter => SkBlendMode::Plus,
+    }
+}
+
+fn apply_stroke_line_style(paint: &mut Paint, style: StrokeLineStyle, width: f32) {
+    match style {
+        StrokeLineStyle::Solid => {}
+        StrokeLineStyle::Dashed => {
+            paint.set_stroke_cap(PaintCap::Butt);
+            let on = (width * 3.0).max(2.0);
+            let off = (width * 2.0).max(1.5);
+            if let Some(effect) = dash_path_effect::new(&[on, off], 0.0) {
+                let _: &mut Paint = paint.set_path_effect(effect);
+            }
+        }
+        StrokeLineStyle::Dotted => {
+            paint.set_stroke_cap(PaintCap::Round);
+            let gap = (width * 2.0).max(2.0);
+            if let Some(effect) = dash_path_effect::new(&[0.01, gap], 0.0) {
+                let _: &mut Paint = paint.set_path_effect(effect);
+            }
+        }
+    }
+}
+
+fn build_drop_shadow_filter(shadows: &[DropShadow]) -> Option<skia_safe::ImageFilter> {
+    let valid: Vec<_> = shadows
+        .iter()
+        .filter(|s| s.color[3] > 0 && s.blur_sigma.is_finite())
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    if valid.len() == 1 {
+        let s = valid[0];
+        let sigma = s.blur_sigma.max(0.0);
+        return image_filters::drop_shadow(
+            (s.offset[0], s.offset[1]),
+            (sigma, sigma),
+            srgb_u8_to_color(s.color),
+            None,
+            None,
+            None,
+        );
+    }
+    let mut filters = Vec::with_capacity(valid.len() + 1);
+    for s in valid {
+        let sigma = s.blur_sigma.max(0.0);
+        if let Some(f) = image_filters::drop_shadow_only(
+            (s.offset[0], s.offset[1]),
+            (sigma, sigma),
+            srgb_u8_to_color(s.color),
+            None,
+            None,
+            None,
+        ) {
+            filters.push(f);
+        }
+    }
+    // `merge` composites input filters in order; passing `None` at the end draws the original source over all shadows.
+    let mut filter_opts: Vec<Option<skia_safe::ImageFilter>> =
+        filters.into_iter().map(Some).collect();
+    filter_opts.push(None);
+    image_filters::merge(filter_opts, None)
 }
 
 fn linear_color_matrix_filter(matrix: &ColorMatrix) -> skia_safe::ColorFilter {
@@ -1961,5 +2910,101 @@ mod tests {
         assert!(slices[2].contains(&root));
         assert!(slices[2].contains(&front));
         assert!(!slices[2].contains(&group));
+    }
+
+    #[test]
+    fn gaussian_shadow_cache_reuses_blurred_image_and_tracks_passes() {
+        let Some(mut surface) = skia_safe::surfaces::raster_n32_premul((128, 128)) else {
+            panic!("failed to create raster test surface");
+        };
+        let fonts = FontLibrary::default();
+        let textures = FxHashMap::default();
+        let mut effects = RuntimeEffectCache::default();
+        let mut path_cache = crate::canvas2d::SkPathCache::default();
+        let mut shadows = ShadowCache::default();
+        let overrides = HashMap::new();
+        let uniforms = HashMap::new();
+
+        let make_tree = |x: f32, y: f32| {
+            let mut tree = LayerTree::empty();
+            let picture_id = PictureId(1);
+            tree.pictures.push(Arc::new(Picture::new(
+                picture_id,
+                1,
+                (0.0, 0.0),
+                Arc::from([Command::Rect {
+                    x,
+                    y,
+                    w: 40.0,
+                    h: 24.0,
+                    corner_radius: 6.0,
+                    color: [255, 255, 255, 255],
+                    stroke_width: 0.0,
+                    stroke_color: [0, 0, 0, 0],
+                    stroke_style: StrokeLineStyle::Solid,
+                    gradient: None,
+                    shadow: None,
+                    box_shadows: Arc::from([BoxShadow {
+                        offset: [0.0, 2.0],
+                        blur_sigma: 2.0,
+                        spread: 0.0,
+                        color: [0, 0, 0, 80],
+                        inset: false,
+                    }]),
+                }]),
+            )));
+            tree.layers.push(Layer {
+                kind: LayerKind::Picture {
+                    picture: picture_id,
+                },
+                parent: None,
+                first_child: None,
+                next: None,
+            });
+            tree
+        };
+
+        let first = render_tree(
+            surface.canvas(),
+            &make_tree(16.0, 16.0),
+            None,
+            &fonts,
+            &textures,
+            &mut effects,
+            &mut path_cache,
+            &mut shadows,
+            None,
+            &overrides,
+            &uniforms,
+            None,
+            None,
+            1.0,
+            PixelSize::new(128, 128),
+            0.0,
+        );
+        assert_eq!(first.stats.offscreen_passes, 1);
+        assert_eq!(first.stats.passes, 2);
+
+        // Second render at a different (x, y) position with identical shape/sigma/color hits cache.
+        let second = render_tree(
+            surface.canvas(),
+            &make_tree(40.0, 48.0),
+            None,
+            &fonts,
+            &textures,
+            &mut effects,
+            &mut path_cache,
+            &mut shadows,
+            None,
+            &overrides,
+            &uniforms,
+            None,
+            None,
+            1.0,
+            PixelSize::new(128, 128),
+            0.0,
+        );
+        assert_eq!(second.stats.offscreen_passes, 0);
+        assert_eq!(second.stats.passes, 1);
     }
 }

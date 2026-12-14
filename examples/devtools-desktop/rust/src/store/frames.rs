@@ -53,7 +53,8 @@ fn is_monotonic(entries: &VecDeque<FrameRecord>) -> bool {
 }
 
 impl Frames {
-    pub(crate) fn update(&mut self, reset: bool, entries: Vec<FrameRecord>) {
+    pub(crate) fn update(&mut self, reset: bool, entries: Vec<FrameRecord>) -> usize {
+        let mut inserted = 0;
         if reset {
             self.entries.clear();
             self.monotonic_at = true;
@@ -83,12 +84,14 @@ impl Frames {
                         self.monotonic_at = false;
                     }
                     self.entries.insert(index, frame);
+                    inserted += 1;
                     if self.entries.len() > CAPACITY {
                         self.entries.pop_front();
                     }
                 }
             }
         }
+        inserted
     }
 
     pub(crate) fn get(&self, id: u64) -> Option<&FrameRecord> {
@@ -328,8 +331,13 @@ fn summarize<'a>(
     let mut work = Vec::with_capacity(entries.len());
     let mut latency = Vec::with_capacity(entries.len());
     let mut composited = 0;
+    let mut worst: Option<(u64, f64)> = None;
     for frame in &entries {
-        work.push(stage_duration(frame));
+        let stage = stage_duration(frame);
+        if worst.is_none_or(|(_, best)| stage > best) {
+            worst = Some((frame.id, stage));
+        }
+        work.push(stage);
         latency.push(frame.timing.e2e_ms);
         let flags = stage_flags(frame, fallback_budget);
         let dropped = dropped_with_flags(frame, fallback_budget, flags);
@@ -357,7 +365,9 @@ fn summarize<'a>(
     stats.max_ms = percentile(&work, 100);
     stats.p95_e2e_ms = percentile(&latency, 95);
     stats.hitch_ms_per_sec = stats.hitch_ms / window_sec;
-    stats.on_time_pct = f64::from(stats.count - stats.jank_count) / count * 100.;
+    stats.on_time_count = stats.count.saturating_sub(stats.jank_count);
+    stats.worst_frame_id = worst.map(|(id, _)| id.to_string());
+    stats.on_time_pct = f64::from(stats.on_time_count) / count * 100.;
     stats.compositor_pct = f64::from(composited) / count * 100.;
     if !idle {
         stats.present_rate_hz = f64::from(stats.presented_count) / window_sec;
@@ -585,5 +595,37 @@ mod tests {
         assert!(frames.monotonic_at);
         assert_eq!(frames.start_index_since(20.), Some(1));
         assert_eq!(frames.near_time(39.).map(|f| f.id), Some(4));
+    }
+
+    #[test]
+    fn on_time_count_matches_on_time_pct_and_tracks_window_worst_frame() {
+        let mut records: Vec<FrameRecord> = (1_u64..=10)
+            .map(|id| FrameRecord {
+                id,
+                at_ms: id as f64 * 10.,
+                timing: devtools_protocol::FrameTimingRecord {
+                    presented: true,
+                    budget_ms: 10.,
+                    ui_ms: if id == 7 { 25. } else { 4. },
+                    e2e_ms: if id == 7 { 25. } else { 4. },
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .collect();
+        let summary = stats(records.iter(), 10.);
+        assert_eq!(summary.count, 10);
+        assert_eq!(summary.jank_count, 1);
+        assert_eq!(summary.on_time_count, 9);
+        assert_eq!(summary.dropped_frames, 2);
+        assert!((summary.on_time_pct - 90.0).abs() < 0.01);
+        assert_eq!(summary.worst_frame_id.as_deref(), Some("7"));
+        // Dropped problem filter matches the same over-budget frame.
+        assert!(crate::analyzer::gantt::matches_problem(
+            &records[6],
+            10.,
+            "dropped"
+        ));
+        records.clear();
     }
 }

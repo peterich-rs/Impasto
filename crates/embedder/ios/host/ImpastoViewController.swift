@@ -223,6 +223,13 @@ public final class ImpastoViewController: UIViewController {
         notifications.addObserver(
             self, selector: #selector(screenModeChanged(_:)), name: UIScreen.modeDidChangeNotification, object: nil
         )
+        for name in [
+            Notification.Name.NSProcessInfoPowerStateDidChange,
+            ProcessInfo.thermalStateDidChangeNotification,
+            UIDevice.batteryStateDidChangeNotification,
+        ] {
+            notifications.addObserver(self, selector: #selector(powerStateChanged), name: name, object: nil)
+        }
         for name in [UIResponder.keyboardWillChangeFrameNotification, UIResponder.keyboardDidChangeFrameNotification] {
             notifications.addObserver(self, selector: #selector(keyboardChanged(_:)), name: name, object: nil)
         }
@@ -511,6 +518,16 @@ public final class ImpastoViewController: UIViewController {
               notification.object as? UIScreen === screen
         else { return }
         host.inspect(self)
+    }
+
+    @objc nonisolated private func powerStateChanged() {
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.host.updatePowerSource()
+                self.host.inspect(self)
+            }
+        }
     }
 
     @objc private func settingsChanged() {

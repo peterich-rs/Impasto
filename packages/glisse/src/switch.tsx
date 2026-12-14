@@ -1,7 +1,7 @@
-import { cleanup, effect, signal, split, View, type Ref, type ViewProps } from "impasto";
+import { add, bindMotion, cleanup, effect, multiply, signal, split, subtract, View, type Node, type Ref, type ViewProps } from "impasto";
 import { forwardNodeRef, Glass } from "./glass";
 import { useControllable } from "./internal/controllable";
-import { createSpring } from "./internal/spring";
+import { createMotionSpring } from "./internal/motion";
 import {
   ACCENT_TOKENS,
   DARK_BORDER_TOKENS,
@@ -49,22 +49,39 @@ export function Switch(props: SwitchProps) {
     own.onCheckedChange,
   );
 
-  const thumbX = signal(checked() ? TRAVEL : 0);
-  const lift = signal(0);
+  const thumbNode = signal<Node | null>(null);
+  const faceNode = signal<Node | null>(null);
+  const lensMounted = signal(false);
   const dragPreview = signal<boolean | null>(null);
 
-  const xSpring = createSpring(
-    checked() ? TRAVEL : 0,
-    560,
-    38,
-    (v) => thumbX.set(v),
-    reduceMotion,
-  );
-  const liftSpring = createSpring(0, 620, 40, (v) => lift.set(v), reduceMotion);
+  const xSpring = createMotionSpring(checked() ? TRAVEL : 0, 560, 38, reduceMotion);
+  const liftSpring = createMotionSpring(0, 620, 40, reduceMotion);
+  const scaleX = add(1, multiply(liftSpring.value, 0.42));
+  const scaleY = add(1, multiply(liftSpring.value, 0.48));
+  const faceOpacity = subtract(1, multiply(liftSpring.value, 0.88)).clamp(0, 1);
 
   let dragging = false;
   let pointerMoved = false;
   let dragOffset = 0;
+
+  effect(() => {
+    const node = thumbNode();
+    if (!node) return;
+    if (reduceMotion()) {
+      return bindMotion(node, { translateX: xSpring.value });
+    }
+    return bindMotion(node, {
+      translateX: xSpring.value,
+      scaleX,
+      scaleY,
+    });
+  });
+
+  effect(() => {
+    const node = faceNode();
+    if (!node || reduceMotion()) return;
+    return bindMotion(node, { opacity: faceOpacity });
+  });
 
   effect(() => {
     const goal = checked() ? TRAVEL : 0;
@@ -74,9 +91,24 @@ export function Switch(props: SwitchProps) {
   });
 
   cleanup(() => {
-    xSpring.stop();
-    liftSpring.stop();
+    scaleX.dispose();
+    scaleY.dispose();
+    faceOpacity.dispose();
   });
+
+  const liftUp = () => {
+    if (reduceMotion()) return;
+    lensMounted.set(true);
+    liftSpring.set(1);
+  };
+
+  const liftDown = () => {
+    liftSpring.set(0, {
+      onComplete: (finished) => {
+        if (finished && liftSpring.target() === 0) lensMounted.set(false);
+      },
+    });
+  };
 
   const effectiveChecked = () => dragPreview() ?? checked();
 
@@ -86,11 +118,6 @@ export function Switch(props: SwitchProps) {
     setChecked(next);
     xSpring.set(next ? TRAVEL : 0);
   };
-
-  const curLift = () => (reduceMotion() ? 0 : lift());
-  const scaleX = () => 1 + 0.42 * curLift();
-  const scaleY = () => 1 + 0.48 * curLift();
-  const faceOpacity = () => Math.max(0, 1 - 0.88 * curLift());
 
   const trackBg = () => {
     if (effectiveChecked()) return ACCENT_TOKENS.emerald;
@@ -115,22 +142,22 @@ export function Switch(props: SwitchProps) {
       onPress={() => {
         if (own.disabled) return;
         pointerMoved = false;
-        if (!reduceMotion()) liftSpring.set(1);
+        liftUp();
       }}
       onRelease={() => {
-        if (!dragging) liftSpring.set(0);
+        if (!dragging) liftDown();
       }}
       onDragBegin={() => {
         if (own.disabled) return;
         dragging = true;
         pointerMoved = true;
         dragOffset = xSpring.get();
-        if (!reduceMotion()) liftSpring.set(1);
+        liftUp();
       }}
       onDragBy={(dx) => {
         if (!dragging || own.disabled) return;
         dragOffset = Math.max(0, Math.min(TRAVEL, dragOffset + dx));
-        xSpring.set(dragOffset, true);
+        xSpring.set(dragOffset, { instant: true });
         dragPreview.set(dragOffset > TRAVEL * 0.5);
       }}
       onDragEnd={(vx) => {
@@ -140,8 +167,8 @@ export function Switch(props: SwitchProps) {
         const pos = xSpring.get();
         const next = vx > 160 ? true : vx < -160 ? false : pos > TRAVEL * 0.5;
         setChecked(next);
-        xSpring.set(next ? TRAVEL : 0);
-        liftSpring.set(0);
+        xSpring.set(next ? TRAVEL : 0, { velocity: vx });
+        liftDown();
         setTimeout(() => {
           pointerMoved = false;
         }, 50);
@@ -149,7 +176,7 @@ export function Switch(props: SwitchProps) {
       onClick={(e) => {
         if (pointerMoved || own.disabled) return;
         toggle();
-        liftSpring.set(0);
+        liftDown();
         own.onClick?.(e);
       }}
       onKeyDown={(e) => {
@@ -197,6 +224,7 @@ export function Switch(props: SwitchProps) {
 
       {/* Lifted refractive Liquid Glass thumb */}
       <View
+        ref={thumbNode}
         pointerEvents="none"
         style={{
           position: "absolute",
@@ -205,11 +233,9 @@ export function Switch(props: SwitchProps) {
           width: THUMB_WIDTH,
           height: THUMB_HEIGHT,
           borderRadius: THUMB_HEIGHT * 0.5,
-          translate: `${thumbX()}px 0px` as `${number}px ${number}px`,
-          scale: `${scaleX()} ${scaleY()}` as `${number} ${number}`,
         }}
       >
-        <If when={curLift() > 0.02}>
+        <If when={lensMounted() && !reduceMotion()}>
           <Glass
             variant="clear"
             shape="capsule"
@@ -234,6 +260,7 @@ export function Switch(props: SwitchProps) {
           />
         </If>
         <View
+          ref={faceNode}
           pointerEvents="none"
           style={{
             position: "absolute",
@@ -243,7 +270,6 @@ export function Switch(props: SwitchProps) {
             left: 0,
             borderRadius: THUMB_HEIGHT * 0.5,
             backgroundColor: "rgba(255, 255, 255, 0.96)",
-            opacity: faceOpacity(),
             boxShadow: "0px 2px 6px rgba(0, 0, 0, 0.25)",
           }}
         />

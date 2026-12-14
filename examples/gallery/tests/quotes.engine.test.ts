@@ -1,4 +1,4 @@
-import { mount } from "impasto";
+import { effect, flush, mount } from "impasto";
 import { advanceFrames, assert, test } from "impasto:test";
 
 import { mulberry32, hashString, gauss } from "../src/engine/rng.ts";
@@ -7,6 +7,8 @@ import { book, series } from "../src/engine/analytics.ts";
 import { stockSnapshot } from "../src/engine/stock-snapshot.ts";
 import { createAccount } from "../src/state/account.ts";
 import { marketPulse, useQuotes, wireQuotes } from "../src/state/quotes-provider.tsx";
+import { settings, updateSettings } from "../src/state/settings.ts";
+import { inWatchlist, toggleWatch } from "../src/state/watchlist.ts";
 import { TickRing } from "../src/engine/types.ts";
 
 test("live quotes publish again after an interrupted market tick", async () => {
@@ -179,14 +181,38 @@ test("reserves cash and lots until cancellation or fill", async () => {
   assert.equal(ring.at(7).price, 19);
 }
 
-// Step scaling: real dt maps to sim dt.
+// Step scaling: real dt maps to sim dt and high timeScale emits multiple live ticks per publication.
 {
-  const e = new QuoteEngine({ timeScale: 60, seed: 1 });
-  e.step(1000);
+  const e = new QuoteEngine({ timeScale: 60, seed: 1, warmupMinutes: 50 });
+  const beforeRev = e.quote("00700.HK").revision;
+  const beforeMinutes = e.analytics("00700.HK").minutes.length;
+  for (let i = 0; i < 5; i++) e.step(200);
   assert.equal(e.simNow(), 60_000);
+  assert.ok(
+    e.quote("00700.HK").revision - beforeRev >= 20,
+    `60x should emit multiple ticks across 60s sim window, got ${e.quote("00700.HK").revision - beforeRev}`,
+  );
+  // Step once more past the 60s boundary to ensure the next minute bucket opens.
+  e.step(200);
+  assert.equal(e.simNow(), 72_000);
+  assert.ok(
+    e.analytics("00700.HK").minutes.length > beforeMinutes,
+    "crossing 60s of simulated time should append a new intraday minute bar",
+  );
+  // Low-priced stocks should not get trapped on a flat rounded price.
+  const lowPriced = e.ring("00939.HK");
+  let minP = Infinity;
+  let maxP = -Infinity;
+  for (let i = 0; i < lowPriced.length; i++) {
+    const p = lowPriced.at(i).price;
+    if (p < minP) minP = p;
+    if (p > maxP) maxP = p;
+  }
+  assert.ok(maxP > minP, `low-priced 00939.HK should vary instead of flat-lining at ${minP}`);
+
   e.setTimeScale(1);
   e.step(1000);
-  assert.equal(e.simNow(), 61_000);
+  assert.equal(e.simNow(), 73_000);
 }
 
 // mulberry32 reproducibility and gauss spare usage.
@@ -201,5 +227,41 @@ test("reserves cash and lots until cancellation or fill", async () => {
   assert.equal(vals.every((v) => Number.isFinite(v)), true);
   assert.equal(hashString("00700.HK") > 0, true);
 }
+
+// Solid2 fine-grained store isolation on settings and O(1) watchlist membership.
+test("Solid2 stores isolate unrelated settings fields and watchlist symbols", async () => {
+  let localeRuns = 0;
+  let tencentRuns = 0;
+  const prevScale = settings.timeScale;
+  const release = mount(() => {
+    effect(() => {
+      void settings.locale;
+      localeRuns++;
+    });
+    effect(() => {
+      void inWatchlist("00700.HK");
+      tencentRuns++;
+    });
+    return null;
+  });
+  try {
+    await advanceFrames(2);
+    const localeBefore = localeRuns;
+    const tencentBefore = tencentRuns;
+    flush(() => updateSettings({ timeScale: prevScale === 60 ? 240 : 60 }));
+    await advanceFrames(2);
+    assert.equal(localeRuns, localeBefore, "changing timeScale must not re-run locale observers");
+
+    toggleWatch("TSLA.US");
+    await advanceFrames(2);
+    assert.equal(tencentRuns, tencentBefore, "toggling TSLA.US must not re-run 00700.HK observers");
+
+    toggleWatch("TSLA.US");
+    await advanceFrames(2);
+  } finally {
+    updateSettings({ timeScale: prevScale });
+    release();
+  }
+});
 
 console.log("engine tests ok");

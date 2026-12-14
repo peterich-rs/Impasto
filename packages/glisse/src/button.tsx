@@ -1,5 +1,5 @@
 import {
-  cleanup,
+  bindMotion,
   effect,
   signal,
   split,
@@ -7,6 +7,7 @@ import {
   View,
   type Child,
   type GestureEvent,
+  type Node,
   type PointerEvent,
   type Ref,
   type StyleProp,
@@ -14,8 +15,8 @@ import {
   type ViewStyle,
 } from "impasto";
 import { forwardNodeRef, Glass } from "./glass";
+import { createMotionSpring } from "./internal/motion";
 import { createPressController } from "./internal/press";
-import { createSpring } from "./internal/spring";
 import {
   ACCENT_TOKENS,
   CONTROL_SIZES,
@@ -98,8 +99,9 @@ export function Button(props: ButtonProps) {
   const { scheme, tokens, cornerShape, reduceMotion, highContrast, resolvedTier } = useGlisseTheme();
   const withinGlass = WithinGlassContext();
   const layoutSize = signal({ width: 88, height: 44 });
+  const rootNode = signal<Node | null>(null);
+  const spinNode = signal<Node | null>(null);
   const hovered = signal(false);
-  const spinOpacity = signal(own.loading ? 1 : 0);
 
   const isIconOnly = () => (own.icon != null || Boolean(own.loading)) && own.children == null;
   const sizeKey = () => resolveControlSize(own.size, "lg");
@@ -114,13 +116,7 @@ export function Button(props: ButtonProps) {
   const isFilledTinted = () => rawVariant() === "filled" && Boolean(own.tint) && !own.destructive;
   const isNative = () => rawVariant() === "native";
 
-  const spinSpring = createSpring(
-    own.loading ? 1 : 0,
-    600,
-    46,
-    (v) => spinOpacity.set(Math.max(0, Math.min(1, v))),
-    reduceMotion,
-  );
+  const spinSpring = createMotionSpring(own.loading ? 1 : 0, 600, 46, reduceMotion);
 
   const press = createPressController({
     active: () => !(own.loading || own.disabled),
@@ -132,12 +128,23 @@ export function Button(props: ButtonProps) {
   });
 
   effect(() => {
+    const node = rootNode();
+    if (!node) return;
+    return press.bindTransform(node);
+  });
+
+  effect(() => {
+    const node = spinNode();
+    if (!node) return;
+    return bindMotion(node, { opacity: spinSpring.value });
+  });
+
+  effect(() => {
     const target = isLoading() ? 1 : 0;
     if (spinSpring.target() !== target) {
       spinSpring.set(target);
     }
   });
-  cleanup(() => spinSpring.stop());
 
   const resolvedShape = (): "capsule" | "rounded" | "circle" =>
     isIconOnly() ? "circle" : (own.shape ?? "capsule");
@@ -296,7 +303,7 @@ export function Button(props: ButtonProps) {
       }}
     >
       <If when={isLoading()} else={own.icon}>
-        <View style={{ opacity: spinOpacity(), alignItems: "center", justifyContent: "center" }}>
+        <View ref={spinNode} style={{ alignItems: "center", justifyContent: "center" }}>
           <Spinner size="sm" color={labelColor()} />
         </View>
       </If>
@@ -333,7 +340,10 @@ export function Button(props: ButtonProps) {
       accessibilityValue={own.accessibilityValue ?? (isLoading() ? "busy" : undefined)}
       state={{ disabled: isDisabled() }}
       {...rest}
-      ref={(node) => forwardNodeRef(own.ref, node)}
+      ref={(node) => {
+        rootNode.set(node);
+        forwardNodeRef(own.ref, node);
+      }}
       onLayout={(rect) => {
         layoutSize.set({ width: rect.width, height: rect.height });
         own.onLayout?.(rect);
@@ -386,8 +396,6 @@ export function Button(props: ButtonProps) {
           cornerSmoothing: isSquircle(),
           borderCurve: isSquircle() ? "continuous" : "circular",
           opacity: isDisabled() && !isPrimaryWhite() ? 0.52 : 1,
-          scale: `${press.scaleX()} ${press.scaleY()}` as `${number} ${number}`,
-          translate: `${press.translateX()}px ${press.translateY()}px` as `${number}px ${number}px`,
         },
         buttonShadow(),
         own.style,
@@ -428,7 +436,7 @@ export function Button(props: ButtonProps) {
           pressed={press.pressed()}
           pointerX={press.pointerX()}
           pointerY={press.pointerY()}
-          glow={press.glow()}
+          glowMotion={press.glow}
           blur={isPrimaryWhite() ? 0 : 3}
           saturation={tokens().fieldSaturate}
           gain={tokens().fieldGain}

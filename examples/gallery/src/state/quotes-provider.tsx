@@ -1,14 +1,14 @@
-import { signal, effect, cleanup, untracked } from "impasto";
+import { cleanup, context, effect, flush, signal, untracked } from "impasto";
 import { QuoteEngine } from "../engine/engine.ts";
-import { settingsSig } from "./settings.ts";
+import { settings } from "./settings.ts";
+
 const PUBLICATION_MS = 200;
 
 /**
- * App-scope engine. One instance per boot; the gallery app is a
- * single-window process so module scope replaces context here. Pages call
- * `useQuotes()` to keep the market stepping; when the count drops to zero the
- * pipeline stops scheduling market ticks. Timer deadlines wake the UI queue
- * for new data and leave scroll animation free to run between publications.
+ * App-scope quote engine & reactive publication pulse.
+ * Pages call `useQuotes()` to keep the market stepping; when the count drops to
+ * zero the pipeline stops scheduling market ticks. Timer deadlines wake the UI
+ * queue for new data and leave scroll animation free to run between publications.
  */
 let engine: QuoteEngine | null = null;
 let refs = 0;
@@ -16,8 +16,15 @@ const running = signal(true);
 const pulse = signal(0);
 let timer: ReturnType<typeof setInterval> | undefined;
 let lastTick: number | undefined;
+
 export const marketRunning = running;
 export const marketPulse = pulse;
+
+export type QuotesApi = {
+  engine: QuoteEngine;
+};
+
+export const QuotesContext = context<QuotesApi | null>(null);
 
 /** Delivers new publications while the consumer is active, without replaying missed ticks. */
 export function useMarketPulse(active: () => boolean): () => number {
@@ -30,9 +37,20 @@ export function useMarketPulse(active: () => boolean): () => number {
 }
 
 export function toggleMarket(): void {
-  pulse.update((value) => value + 1);
-  running.update((value) => !value);
+  flush(() => {
+    pulse.update((value) => value + 1);
+    running.update((value) => !value);
+  });
   syncMarketTimer();
+}
+
+/** Triggers an immediate simulation step and publication pulse (used by pull-to-refresh). */
+export function refreshMarketNow(): void {
+  if (engine === null) return;
+  engine.setTimeScale(untracked(() => settings.timeScale));
+  engine.step(PUBLICATION_MS);
+  lastTick = performance.now();
+  pulse.update((value) => value + 1);
 }
 
 function tickMarket(): void {
@@ -40,7 +58,7 @@ function tickMarket(): void {
   const now = performance.now();
   const elapsed = lastTick === undefined ? PUBLICATION_MS : now - lastTick;
   lastTick = now;
-  engine.setTimeScale(untracked(() => settingsSig().timeScale));
+  engine.setTimeScale(untracked(() => settings.timeScale));
   // Skip catch-up bursts when the app wakes late.
   engine.step(Math.min(PUBLICATION_MS + 100, elapsed));
   pulse.update((value) => value + 1);
@@ -56,27 +74,22 @@ function syncMarketTimer(): void {
     lastTick = undefined;
   }
 }
-export type QuotesApi = {
-  engine: QuoteEngine;
-};
 
 /** Creates the market. Called once by the app shell before pages mount. */
 export function wireQuotes(): QuotesApi {
   if (engine === null) {
     engine = new QuoteEngine({
-      timeScale: untracked(() => settingsSig().timeScale),
+      timeScale: untracked(() => settings.timeScale),
       warmupMinutes: 50,
       dayMs: 6.5 * 3_600_000,
     });
   }
-  return {
-    engine: engine!,
-  };
+  return { engine };
 }
 
 /** Marks this page as a live quote consumer; the market runs while any page needs it. */
 export function useQuotes(): QuotesApi {
-  const api = wireQuotes();
+  const api = QuotesContext() ?? wireQuotes();
   refs++;
   syncMarketTimer();
   cleanup(() => {
@@ -88,5 +101,5 @@ export function useQuotes(): QuotesApi {
 
 /** Engine access for pages that read quotes on demand rather than per tick. */
 export function useBinder(): QuotesApi {
-  return wireQuotes();
+  return QuotesContext() ?? wireQuotes();
 }

@@ -938,10 +938,37 @@ impl Tree {
     pub(super) fn text_key(&self, id: NodeId) -> Result<crate::text::MetricsKey, Error> {
         let node = self.node(id)?;
         let text = node.text().ok_or(Error::NotText)?;
+        let transform = text.style.text_transform;
+        let apply_transform =
+            text.editor.is_none() && transform != crate::scene::TextTransform::None;
+        let transformed_spans: Option<Vec<crate::scene::TextSpan>> =
+            (apply_transform && !text.spans.is_empty()).then(|| {
+                text.spans
+                    .iter()
+                    .map(|span| {
+                        let mut span = span.clone();
+                        span.utf8 = transform.apply(&span.utf8).into_owned();
+                        span
+                    })
+                    .collect()
+            });
+        let display: Arc<str> = if let Some(ref spans) = transformed_spans {
+            Arc::from(
+                spans
+                    .iter()
+                    .map(|span| span.utf8.as_str())
+                    .collect::<String>(),
+            )
+        } else if apply_transform {
+            Arc::from(transform.apply(text.display_text()).as_ref())
+        } else {
+            Arc::clone(text.display_text())
+        };
+        let spans_slice = transformed_spans.as_deref().unwrap_or(text.spans.as_ref());
         let mut key = crate::text::metrics_key(
-            Arc::clone(text.display_text()),
+            display,
             Arc::clone(&text.style),
-            text.spans.as_ref(),
+            spans_slice,
             text.font_size * self.viewport.text_scale(),
             text.max_width.get(),
         );

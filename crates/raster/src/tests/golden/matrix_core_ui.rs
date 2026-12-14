@@ -57,11 +57,8 @@ fn commands(index: usize, shaper: &mut SkiaShaper) -> Vec<Command> {
     };
     let paint = |color| RectPaint {
         color,
-        stroke_width: 0.0,
         stroke_color: GOLD,
-        gradient: None,
-        shadow: None,
-        box_shadows: [].into(),
+        ..Default::default()
     };
     let (x, y, w, h) = (18.0, 18.0, 124.0, 84.0);
     match index {
@@ -161,12 +158,14 @@ fn commands(index: usize, shaper: &mut SkiaShaper) -> Vec<Command> {
                         blur_sigma: 5.0,
                         spread: 3.0,
                         color: CORAL,
+                        inset: false,
                     },
                     BoxShadow {
                         offset: [-9.0, -8.0],
                         blur_sigma: 2.0,
                         spread: -2.0,
                         color: TEAL,
+                        inset: false,
                     },
                 ]
                 .into(),
@@ -411,6 +410,7 @@ fn matrix_inline_objects() {
                 shaped: metrics.shaped.clone(),
                 color: [250, 250, 255, 255],
                 span_paints: Arc::default(),
+                shadow: None,
             }];
             commands.extend(visible.into_iter().map(|item| {
                 let color = if item.id == 1 { TEAL } else { GOLD };

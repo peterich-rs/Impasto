@@ -11,6 +11,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
@@ -33,7 +34,12 @@ class ImagePickerFileProvider : FileProvider()
 object ImagePickerPlugin {
     private const val name = "@impasto/image-picker"
     private val main = Handler(Looper.getMainLooper())
-    private val worker = Executors.newFixedThreadPool(2)
+    private val worker = Executors.newFixedThreadPool(2) { task ->
+        Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            task.run()
+        }, "impasto-image-picker").apply { isDaemon = true }
+    }
 
     private data class Pending(val id: Long, val operation: String, val directory: File, val limit: Int, val capture: File? = null, val process: Boolean = false)
     private data class Capture(val uri: Uri, val video: Boolean, val duration: Int, val quality: String, val front: Boolean)

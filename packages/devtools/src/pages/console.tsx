@@ -1,4 +1,4 @@
-import { View, signal, Text } from "impasto";
+import { View, computed, signal, Text } from "impasto";
 import { Field, useTheme } from "../ui.tsx";
 /** Console page: filterable log list. */
 
@@ -11,14 +11,15 @@ export function ConsolePage() {
   const query = signal("");
   const source = signal("");
   const target = signal("");
-  const visible = () =>
+  const visible = computed(() =>
     logs().filter(
       line =>
         (level() === "" || line.level === level()) &&
         (source() === "" || line.source === source()) &&
         (target() === "" || line.target.startsWith(target())) &&
         (query() === "" || line.text.includes(query())),
-    );
+    ).slice(-60),
+  );
   return (
     <View
       style={{
@@ -98,7 +99,7 @@ export function ConsolePage() {
           flex: 1,
         }}
       >
-        <Each of={visible().slice(-60)}>
+        <Each of={visible()} key={line => line.seq}>
           {line => (
             <View
               style={{

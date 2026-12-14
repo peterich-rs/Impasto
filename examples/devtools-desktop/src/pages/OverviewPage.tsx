@@ -1,8 +1,9 @@
-import { colorScheme, computed, signal, View } from "impasto";
+import { colorScheme, computed, effect, selector, signal, View } from "impasto";
 import * as core from "@app/devtools-core";
 import { PageLayout } from "../shell/PageLayout";
 import { Badge, Bar, Card, Divider, Empty, KeyValues, Label, MetricCard, Pane, ProportionBar, Section, Spacer, StatusPill, Tabs, TileMatrix, Tool, bytes, ms } from "../components/ui";
 import { Tracks, type Track } from "../charts/Tracks";
+import type { TimeWindow } from "../charts/viewport";
 import { useWorkspace } from "../state/workspace";
 import { Icon } from "../components/Icons";
 import { canvasPalette, type Tone } from "../theme/tokens";
@@ -25,6 +26,14 @@ export function OverviewPage() {
   const [window, setWindow] = ws.preference("overview.window", "30");
   const auditFilter = signal<"all" | "critical" | "warning">("all");
   const selected = signal("");
+  const isSelectedAudit = selector(selected);
+  let generation = ws.generation();
+  effect(() => {
+    const nextGen = ws.generation();
+    if (nextGen === generation) return;
+    generation = nextGen;
+    selected.set("");
+  });
   const audits = computed(() => { ws.audit(); return core.getLiveAudits(); });
   const visibleAudits = computed(() => {
     const f = auditFilter();
@@ -32,7 +41,7 @@ export function OverviewPage() {
     if (f === "all") return all;
     return all.filter(item => item.severity === f);
   });
-  const finding = () => audits().find(item => item.id === selected());
+  const finding = computed(() => audits().find(item => item.id === selected()));
   const evidence = computed(() => {
     const issue = finding();
     if (!issue) return [];
@@ -70,14 +79,14 @@ export function OverviewPage() {
       value: ws.hitchLabel,
       note: hitchNote,
       tone: (): Tone => ws.hitchTone() ?? "default",
-      act: () => ws.nav.go({ kind: "frame", frameId: core.worstFrame() ?? ws.latestFrame(), tab: "breakdown" }),
+      act: () => ws.nav.go({ kind: "frame", frameId: stats()?.worstFrameId ?? core.worstFrame() ?? ws.latestFrame(), tab: "breakdown" }),
     },
     {
       title: "Frame P95",
       value: computed(() => stats()?.count ? ms(stats()?.p95Ms) : "—"),
       note: frameNote,
       tone: (): Tone => (stats()?.jankCount ?? 0) > 0 ? "warn" : "default",
-      act: () => ws.nav.go({ kind: "frame", frameId: core.worstFrame() ?? ws.latestFrame(), tab: "breakdown" }),
+      act: () => ws.nav.go({ kind: "frame", frameId: stats()?.worstFrameId ?? core.worstFrame() ?? ws.latestFrame(), tab: "breakdown" }),
     },
     {
       title: "Compositor only",
@@ -114,6 +123,21 @@ export function OverviewPage() {
   const heapEnd = computed(() => { ws.runtime(); ws.generation(); return core.overviewWindowEnd(2); });
   const networkEnd = computed(() => { ws.networkRecords(); ws.generation(); return core.overviewWindowEnd(3); });
   const end = computed(() => Math.ceil(Math.max(frameEnd(), heapEnd(), networkEnd()) / 1000) * 1000);
+  const frameStart = computed(() => { ws.frame(); ws.generation(); return core.overviewWindowStart(0); });
+  const heapStart = computed(() => { ws.runtime(); ws.generation(); return core.overviewWindowStart(2); });
+  const networkStart = computed(() => { ws.networkRecords(); ws.generation(); return core.overviewWindowStart(3); });
+  const spanMs = computed(() => Number(window()) * 1000);
+  const defaultStart = computed(() => Math.max(0, end() - spanMs()));
+  const activityDomain = computed<TimeWindow | undefined>(() => {
+    const hi = end();
+    if (hi <= 0) return undefined;
+    const starts = [frameStart(), heapStart(), networkStart()].filter(
+      (value): value is number => value != null && Number.isFinite(value),
+    );
+    const earliest = starts.length > 0 ? Math.max(0, Math.floor(Math.min(...starts) / 1000) * 1000) : defaultStart();
+    const lo = Math.min(defaultStart(), earliest);
+    return hi > lo ? [lo, hi] : undefined;
+  });
   function inspect(issue: core.Finding) {
     if (issue.page === "frame") ws.nav.go({ kind: "frame", frameId: issue.selection, tab: "breakdown" });
     if (issue.page === "view") ws.nav.go({ kind: "view", nodeId: issue.selection || undefined,
@@ -154,13 +178,14 @@ export function OverviewPage() {
     const sample = stats();
     const pal = canvasPalette(colorScheme());
     if (!sample?.count) return [];
-    const onTime = Math.max(0, sample.count - sample.jankCount - sample.droppedFrames);
+    const onTime = sample.onTimeCount;
+    const failed = sample.failedPresentCount;
     return [
       { label: "On budget", value: onTime, formatted: String(onTime), color: pal.ok },
       { label: "UI jank", value: sample.uiJankCount, formatted: String(sample.uiJankCount), color: pal.buckets[0] },
       { label: "Raster jank", value: sample.rasterJankCount, formatted: String(sample.rasterJankCount), color: pal.buckets[4] },
       { label: "GPU jank", value: sample.gpuJankCount, formatted: String(sample.gpuJankCount), color: pal.buckets[1] },
-      { label: "Dropped", value: sample.droppedFrames, formatted: String(sample.droppedFrames), color: pal.danger },
+      ...(failed > 0 ? [{ label: "Failed present", value: failed, formatted: String(failed), color: pal.danger }] : []),
     ];
   });
 
@@ -283,20 +308,23 @@ export function OverviewPage() {
                   <Label size={13} weight={600}>Activity</Label>
                   <Badge label={`Last ${window()}s`} mono />
                 </View>
-                <Label size={11} subtle>Drag to select frame range · Click to inspect</Label>
+                <Label size={11} subtle>Drag to pan · Shift+Drag to select range · ⌘+Scroll to zoom</Label>
               </View>
               <Tracks
                 tracks={tracks}
                 columns={2}
                 overview
                 reset={`${ws.generation()}|${window()}`}
+                domain={activityDomain()}
+                live={ws.live() && !ws.paused()}
+                defaultSpan={Math.min(spanMs(), end())}
                 onRange={ws.framesInTime}
                 projectTrack={(index, w, h, range) => {
                   ws.generation();
                   if (index < 2) ws.frame();
                   else if (index === 2) ws.runtime();
                   else ws.networkRecords();
-                  return core.projectOverviewTrack(index, w, h, range?.[0] ?? end() - Number(window()) * 1000, range?.[1] ?? end()) ?? undefined;
+                  return core.projectOverviewTrack(index, w, h, range?.[0] ?? defaultStart(), range?.[1] ?? end()) ?? undefined;
                 }}
                 onClick={(time, index) => {
                   if (index <= 1) {
@@ -336,7 +364,7 @@ export function OverviewPage() {
                       <View
                         class="rounded-xl border border-border bg-secondary/40 p-3 flex-col gap-2"
                         classList={{
-                          "bg-accent/70 border-input": selected() === issue().id,
+                          "bg-accent/70 border-input": isSelectedAudit(issue().id),
                         }}
                       >
                         <View class="flex-row items-center gap-2 min-w-0">
@@ -387,18 +415,19 @@ export function OverviewPage() {
                       </Card>
                       <TileMatrix
                         title="Frame budget health"
-                        summary={`${sample().count} frames`}
+                        summary={`${sample().count} frames · ${sample().onTimeCount} on budget`}
                         buckets={budgetMatrixBuckets()}
                         capacity={sample().count}
-                        thresholdFraction={0.85}
-                        footerHint={sample().jankCount > 0 ? `${sample().jankCount} frame(s) exceeded ${ms(sample().budgetMs)} budget` : "All sampled frames met target cadence"}
+                        footerHint={sample().jankCount > 0
+                          ? `${sample().jankCount} frame(s) exceeded ${ms(sample().budgetMs)} budget · est. ${sample().droppedFrames} missed refresh interval(s)`
+                          : "All sampled frames met target cadence"}
                         action={
                           <Tool
                             size="sm"
                             label={sample().jankCount > 0 ? "Inspect worst frame" : "Open Frames"}
                             variant="outline"
                             icon="arrowRight"
-                            onClick={() => ws.nav.go({ kind: "frame", frameId: core.worstFrame() ?? ws.latestFrame(), tab: "breakdown" })}
+                            onClick={() => ws.nav.go({ kind: "frame", frameId: sample().worstFrameId ?? core.worstFrame() ?? ws.latestFrame(), tab: "breakdown" })}
                           />
                         }
                       />

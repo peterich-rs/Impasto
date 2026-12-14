@@ -1,5 +1,6 @@
 import {
   bindKeymap,
+  bindMotion,
   cleanup,
   context,
   effect,
@@ -25,7 +26,7 @@ import { Button, type ButtonProps } from "./button";
 import { forwardNodeRef, Glass } from "./glass";
 import { useControllable } from "./internal/controllable";
 import { ChevronRightIcon, SidebarIcon } from "./internal/icons";
-import { createSpring } from "./internal/spring";
+import { createLayoutSpring, createMotionSpring } from "./internal/motion";
 import {
   DARK_BORDER_TOKENS,
   DARK_INK_TOKENS,
@@ -264,7 +265,7 @@ export function Sidebar(props: SidebarProps) {
   };
 
   const animWidth = signal(targetWidth());
-  const widthSpring = createSpring(
+  const widthSpring = createLayoutSpring(
     targetWidth(),
     440,
     38,
@@ -288,31 +289,46 @@ export function Sidebar(props: SidebarProps) {
   });
 
   const mobileMounted = signal(false);
-  const mobileProgress = signal(0);
-  let mobileClosing = false;
-  const mobileSpring = createSpring(
-    0,
-    440,
-    38,
-    (v) => {
-      const t = Math.max(0, Math.min(1, v));
-      mobileProgress.set(t);
-      if (mobileClosing && t < 0.03) {
-        mobileClosing = false;
-        mobileMounted.set(false);
-      }
-    },
-    reduceMotion,
-  );
+  const mobileScrimNode = signal<Node | null>(null);
+  const mobilePanelNode = signal<Node | null>(null);
+  const mobileSpring = createMotionSpring(0, 440, 38, reduceMotion);
+
+  effect(() => {
+    const node = mobileScrimNode();
+    if (!node) return;
+    return bindMotion(node, { opacity: mobileSpring.value });
+  });
+
+  effect(() => {
+    const node = mobilePanelNode();
+    if (!node) return;
+    const offX = (isEnd() ? 1 : -1) * (sidebarW() + 24);
+    const drawerX = mobileSpring.value.interpolate({
+      inputRange: [0, 1],
+      outputRange: [offX, 0],
+      extrapolate: "clamp",
+    });
+    const unbind = bindMotion(node, { translateX: drawerX });
+    cleanup(() => {
+      unbind();
+      drawerX.dispose();
+    });
+  });
 
   effect(() => {
     if (ctx.isMobile() && ctx.openMobile()) {
-      mobileClosing = false;
       mobileMounted.set(true);
       mobileSpring.set(1);
     } else if (mobileMounted()) {
-      mobileClosing = true;
-      mobileSpring.set(0);
+      mobileSpring.set(0, {
+        restDisplacement: 0.025,
+        restVelocity: 0.5,
+        onComplete: (finished) => {
+          if (finished && !(ctx.isMobile() && ctx.openMobile())) {
+            mobileMounted.set(false);
+          }
+        },
+      });
     }
   });
 
@@ -370,6 +386,8 @@ export function Sidebar(props: SidebarProps) {
         <SidebarModeCtx.Provider value={() => "offcanvas"}>
           <SidebarSelectionCtx.Provider value={selectionCtx}>
             <View
+              ref={mobileScrimNode}
+              pointerEvents={ctx.openMobile() ? "auto" : "none"}
               onPointerDown={(e: PointerEvent) => {
                 e.stopPropagation();
                 ctx.setOpenMobile(false);
@@ -391,10 +409,10 @@ export function Sidebar(props: SidebarProps) {
                 justifyContent: isEnd() ? "flex-end" : "flex-start",
                 padding: SIDEBAR_INSET,
                 backgroundColor: tokens().scrim,
-                opacity: mobileProgress(),
               }}
             >
               <View
+                ref={mobilePanelNode}
                 onPointerDown={(e: PointerEvent) => e.stopPropagation()}
                 onClick={(e: GestureEvent) => e.stopPropagation()}
                 style={{
@@ -402,7 +420,6 @@ export function Sidebar(props: SidebarProps) {
                   height: "100%",
                   borderRadius: RADIUS.xl,
                   cornerSmoothing: cornerShape() === "squircle",
-                  translate: `${(isEnd() ? 1 : -1) * (1 - mobileProgress()) * (sidebarW() + 24)}px 0px` as `${number}px ${number}px`,
                 }}
               >
                 {panelGlass(true)}
@@ -416,7 +433,6 @@ export function Sidebar(props: SidebarProps) {
 
   cleanup(() => {
     widthSpring.stop();
-    mobileSpring.stop();
     disposeBack();
     disposeTop();
   });

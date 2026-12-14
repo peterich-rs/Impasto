@@ -1,0 +1,345 @@
+import {
+  type CanvasRenderingContext2D,
+  type Dispose,
+  type FrameClock,
+  type Node,
+  createFrameClock,
+  invalidateCanvas,
+  platformSettings,
+  untracked,
+} from "impasto";
+import { clamp } from "./math.ts";
+import { tune } from "./theme.ts";
+
+/** Per-frame callback on the shared Sakuga clock. Return `false` to auto-unsubscribe once settled. */
+export type SakugaFrameFn = (dt: number) => boolean | void;
+
+export type ParticleDrawFn = (
+  g: CanvasRenderingContext2D,
+  k: number,
+  t: number,
+  dt: number,
+) => void;
+
+export interface SakugaParticle {
+  t: number;
+  life: number;
+  dt: number;
+  dead: boolean;
+  draw: ParticleDrawFn;
+}
+
+export interface SakugaLayer {
+  readonly id: number;
+  live: SakugaParticle[];
+  dirty: boolean;
+  connected: boolean;
+  readonly canvases: Set<Node>;
+}
+
+interface ScheduledTimer {
+  at: number;
+  fn: () => void;
+}
+
+let nextLayerId = 1;
+const layers = new Set<SakugaLayer>();
+const frameCallbacks = new Set<SakugaFrameFn>();
+const timers: ScheduledTimer[] = [];
+
+// Demand-driven shared FrameClock: single rAF, auto requestFrameRate("high"), 0 FPS idle sleep.
+const frameClock: FrameClock = createFrameClock({
+  maxDtMs: 34,
+  frameRate: "high",
+});
+
+let clockNow = 0;
+let clockPaused = false;
+let unsubscribeClock: Dispose | null = null;
+
+function invalidateLayer(layer: SakugaLayer): void {
+  if (!layer.connected) return;
+  for (const node of layer.canvases) {
+    try {
+      invalidateCanvas(node);
+    } catch {
+      // Ignore detached/disposed canvas nodes during teardown.
+    }
+  }
+}
+
+export function attachSakugaLayerCanvas(layer: SakugaLayer, node: Node): Dispose {
+  layer.canvases.add(node);
+  return () => {
+    layer.canvases.delete(node);
+  };
+}
+
+export function createSakugaLayer(): SakugaLayer {
+  const layer: SakugaLayer = {
+    id: nextLayerId++,
+    live: [],
+    dirty: false,
+    connected: true,
+    canvases: new Set(),
+  };
+  layers.add(layer);
+  return layer;
+}
+
+export function disposeSakugaLayer(layer: SakugaLayer): void {
+  layer.connected = false;
+  layer.live.length = 0;
+  layer.dirty = false;
+  layer.canvases.clear();
+  layers.delete(layer);
+  if (!hasActiveWork()) {
+    stopLoop();
+  }
+}
+
+/** The global top-most VFX layer shared across all controls. */
+export const frontLayer: SakugaLayer = createSakugaLayer();
+
+export function isCalm(): boolean {
+  if (tune.forceCalm) return true;
+  try {
+    return untracked(() => platformSettings().reduceMotion);
+  } catch {
+    return false;
+  }
+}
+
+export function getClockNow(): number {
+  return clockNow;
+}
+
+export function isClockPaused(): boolean {
+  return clockPaused;
+}
+
+export function isClockRunning(): boolean {
+  return !clockPaused && unsubscribeClock !== null && frameClock.running;
+}
+
+export function hasActiveSakugaWork(): boolean {
+  return hasActiveWork();
+}
+
+export function pauseClock(): void {
+  clockPaused = true;
+  frameClock.pause();
+  stopLoop();
+}
+
+export function resumeClock(): void {
+  clockPaused = false;
+  frameClock.resume();
+  ensureRunning();
+}
+
+function hasActiveWork(): boolean {
+  if (timers.length > 0 || frameCallbacks.size > 0) return true;
+  for (const L of layers) {
+    if (L.live.length > 0 || L.dirty) return true;
+  }
+  return false;
+}
+
+function stopLoop(): void {
+  if (unsubscribeClock !== null) {
+    const off = unsubscribeClock;
+    unsubscribeClock = null;
+    off();
+  }
+}
+
+function ensureRunning(): void {
+  if (clockPaused || !hasActiveWork()) return;
+  if (unsubscribeClock === null) {
+    unsubscribeClock = frameClock.subscribe((dtMs) => {
+      if (clockPaused) {
+        unsubscribeClock = null;
+        return false;
+      }
+      const stepMs = Number.isFinite(dtMs) && dtMs > 0 ? dtMs : 16.6667;
+      const dt = clamp(stepMs / 1000, 0, 0.034);
+      advanceClock(dt);
+      if (clockPaused || !hasActiveWork()) {
+        unsubscribeClock = null;
+        return false;
+      }
+      return true;
+    });
+  }
+}
+
+/**
+ * Advances timers, per-component frame callbacks, and all active VFX layers deterministically.
+ * Safe to invoke directly from GPU frame-sheet tests after `pauseClock()`.
+ */
+export function advanceClock(dt: number): void {
+  if (!(dt >= 0)) return;
+  clockNow += dt;
+
+  // Fire due timers in chronological order.
+  if (timers.length > 0) {
+    const due: ScheduledTimer[] = [];
+    for (let i = timers.length - 1; i >= 0; i--) {
+      if (timers[i].at <= clockNow) {
+        due.push(timers[i]);
+        timers.splice(i, 1);
+      }
+    }
+    due.sort((a, b) => a.at - b.at);
+    for (const q of due) q.fn();
+  }
+
+  for (const cb of Array.from(frameCallbacks)) {
+    if (!frameCallbacks.has(cb)) continue;
+    if (cb(dt) === false) {
+      frameCallbacks.delete(cb);
+    }
+  }
+
+  for (const L of layers) {
+    if (!L.connected) {
+      L.live.length = 0;
+      L.dirty = false;
+      continue;
+    }
+    if (L.live.length === 0 && !L.dirty) continue;
+
+    let write = 0;
+    for (let i = 0; i < L.live.length; i++) {
+      const p = L.live[i];
+      p.t += dt;
+      p.dt = dt;
+      if (!p.dead && p.t < p.life) {
+        L.live[write++] = p;
+      }
+    }
+    L.live.length = write;
+    L.dirty = L.live.length > 0;
+    invalidateLayer(L);
+  }
+}
+
+/** Schedules a callback on the shared Sakuga clock (deterministic under pause/advance). */
+export function later(ms: number, fn: () => void): () => void {
+  const entry: ScheduledTimer = { at: clockNow + ms / 1000, fn };
+  timers.push(entry);
+  ensureRunning();
+  return () => {
+    const idx = timers.indexOf(entry);
+    if (idx !== -1) timers.splice(idx, 1);
+    if (!hasActiveWork()) {
+      stopLoop();
+    }
+  };
+}
+
+/** Registers a per-frame callback on the shared Sakuga FrameClock. */
+export function registerFrame(fn: SakugaFrameFn): () => void {
+  frameCallbacks.add(fn);
+  ensureRunning();
+  return () => {
+    frameCallbacks.delete(fn);
+    if (!hasActiveWork()) {
+      stopLoop();
+    }
+  };
+}
+
+/** Spawns a timed particle on `layer` (defaults to the global top-most `frontLayer`). */
+export function add(
+  life: number,
+  draw: ParticleDrawFn,
+  layer?: SakugaLayer | null,
+): SakugaParticle {
+  const p: SakugaParticle = { t: 0, life, dt: 0, dead: false, draw };
+  if (!isCalm()) {
+    const target = layer ?? frontLayer;
+    if (target.connected) {
+      target.live.push(p);
+      target.dirty = true;
+      invalidateLayer(target);
+      ensureRunning();
+    }
+  } else {
+    p.dead = true;
+  }
+  return p;
+}
+
+/** Spawns an infinite-lifetime particle until `handle.dead = true` or `removeParticle()` is called. */
+export function persist(
+  draw: ParticleDrawFn,
+  layer?: SakugaLayer | null,
+): SakugaParticle {
+  return add(Number.POSITIVE_INFINITY, draw, layer);
+}
+
+/** Immediately removes a particle, triggers a single clean redraw if present, and stops the clock if idle. */
+export function removeParticle(
+  particle: SakugaParticle | null | undefined,
+  layer?: SakugaLayer | null,
+): void {
+  if (!particle) return;
+  particle.dead = true;
+  const target = layer ?? frontLayer;
+  const idx = target.live.indexOf(particle);
+  if (idx !== -1) {
+    target.live.splice(idx, 1);
+    target.dirty = target.live.length > 0;
+    invalidateLayer(target);
+  }
+  if (!hasActiveWork()) {
+    stopLoop();
+  }
+}
+
+/** Clears all active particles and pending timers (useful between isolated tests). */
+export function clearAllFx(): void {
+  timers.length = 0;
+  for (const L of layers) {
+    L.live.length = 0;
+    L.dirty = false;
+    invalidateLayer(L);
+  }
+  if (!hasActiveWork()) {
+    stopLoop();
+  }
+}
+
+/**
+ * Pure Skia draw pass invoked inside `<Canvas draw={(ctx, size) => ...} />`.
+ * Mutates zero reactive signals (strictly satisfies Impasto DrawSideEffect purity).
+ */
+export function renderSakugaLayer(
+  layer: SakugaLayer,
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  originX = 0,
+  originY = 0,
+): void {
+  ctx.clearRect(0, 0, width, height);
+  if (layer.live.length === 0) return;
+
+  ctx.save();
+  if (originX !== 0 || originY !== 0) {
+    ctx.translate(-originX, -originY);
+  }
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+  for (let i = 0; i < layer.live.length; i++) {
+    const p = layer.live[i];
+    if (p.dead) continue;
+    const k = Number.isFinite(p.life) && p.life > 0 ? clamp(p.t / p.life) : 0;
+    ctx.save();
+    p.draw(ctx, k, p.t, p.dt);
+    ctx.restore();
+  }
+  ctx.restore();
+}

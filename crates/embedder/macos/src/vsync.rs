@@ -11,11 +11,11 @@ use std::sync::{Arc, Mutex};
 
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, available, define_class, sel};
-use objc2_app_kit::{NSScreen, NSWindow};
+use objc2_app_kit::NSWindow;
 use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
-use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
+use objc2_quartz_core::{CACurrentMediaTime, CADisplayLink, CAFrameRateRange};
 
-use embedder::{FrameRateHint, FrameTime, FrameToken, Vsync};
+use embedder::{FrameRateHint, FrameTime, FrameToken, Vsync, sanitize_vsync_frame_time};
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::{
     CVDisplayLink, CVDisplayLinkOutputCallback, CVGetHostClockFrequency, CVTimeStamp,
@@ -38,9 +38,9 @@ impl DisplayLink {
         }
     }
 
-    pub fn attach(&self, window: &NSWindow, mtm: MainThreadMarker) {
+    pub fn attach_or_update(&self, window: &NSWindow, mtm: MainThreadMarker, max_rate: u32) {
         if let Self::Window(clock) = self {
-            clock.attach(window, mtm);
+            clock.attach_or_update(window, mtm, max_rate);
         }
     }
 
@@ -72,11 +72,17 @@ impl Vsync for DisplayLink {
 
 const IDLE_TICKS: u8 = 4;
 
+#[derive(Clone, Copy, Default)]
+struct PendingLink {
+    request: Option<(FrameToken, FrameRateHint)>,
+    last_hint: FrameRateHint,
+}
+
 struct WindowState {
     id: u64,
     maximum_rate: AtomicU32,
     post: Mutex<Option<FrameSink>>,
-    pending: Mutex<Option<(FrameToken, FrameRateHint)>>,
+    pending: Mutex<PendingLink>,
 }
 
 pub struct WindowClock(Arc<WindowState>);
@@ -104,7 +110,12 @@ define_class!(
         fn tick(&self, link: &CADisplayLink) {
             let target = self.ivars();
             let state = &target.clock;
-            let request = state.pending.lock().unwrap_or_else(|error| error.into_inner()).take();
+            let request = state
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .request
+                .take();
             let Some((token, _)) = request else {
                 let remaining = target.idle_ticks.get().saturating_sub(1);
                 target.idle_ticks.set(remaining);
@@ -116,9 +127,14 @@ define_class!(
             target.idle_ticks.set(IDLE_TICKS);
             let sink = state.post.lock().unwrap_or_else(|error| error.into_inner()).clone();
             if let Some(sink) = sink {
-                let vsync_ms = link.timestamp() * 1000.0;
-                let target_ms = link.targetTimestamp() * 1000.0;
-                sink(token, FrameTime { vsync_ms, target_ms, interval_ms: target_ms - vsync_ms, mono_ms: 0.0 });
+                let fallback_hz = f64::from(state.maximum_rate.load(Ordering::Relaxed));
+                let time = sanitize_vsync_frame_time(
+                    link.timestamp(),
+                    link.targetTimestamp(),
+                    CACurrentMediaTime(),
+                    fallback_hz,
+                );
+                sink(token, time);
             }
         }
     }
@@ -131,32 +147,32 @@ impl WindowClock {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             maximum_rate: AtomicU32::new(60),
             post: Mutex::new(None),
-            pending: Mutex::new(None),
+            pending: Mutex::new(PendingLink::default()),
         }))
     }
 
-    fn attach(&self, window: &NSWindow, mtm: MainThreadMarker) {
-        let rate = window
-            .screen()
-            .or_else(|| NSScreen::mainScreen(mtm))
-            .and_then(|screen| u32::try_from(screen.maximumFramesPerSecond()).ok())
-            .filter(|&rate| rate > 0)
-            .unwrap_or(60);
-        self.0.maximum_rate.store(rate, Ordering::Relaxed);
-        let target = WindowTarget::alloc(mtm).set_ivars(WindowTargetState {
-            clock: Arc::clone(&self.0),
-            idle_ticks: Cell::new(0),
-        });
-        // SAFETY: WindowTarget is a valid NSObject subclass and its tick selector accepts CADisplayLink.
-        let target: Retained<WindowTarget> = unsafe { objc2::msg_send![super(target), init] };
-        // SAFETY: the target is retained by the display link for this selector.
-        let link = unsafe { window.displayLinkWithTarget_selector(&target, sel!(tick:)) };
-        link.setPaused(true);
-        // SAFETY: This code runs on the main thread and the AppKit link is scoped to its window.
-        unsafe { link.addToRunLoop_forMode(&NSRunLoop::currentRunLoop(), NSRunLoopCommonModes) };
-        if let Some(previous) = WINDOW_LINKS.with_borrow_mut(|links| links.insert(self.0.id, link))
-        {
-            previous.invalidate();
+    fn attach_or_update(&self, window: &NSWindow, mtm: MainThreadMarker, max_rate: u32) {
+        self.0
+            .maximum_rate
+            .store(max_rate.max(1), Ordering::Relaxed);
+        let already_attached = WINDOW_LINKS.with_borrow(|links| links.contains_key(&self.0.id));
+        if !already_attached {
+            let target = WindowTarget::alloc(mtm).set_ivars(WindowTargetState {
+                clock: Arc::clone(&self.0),
+                idle_ticks: Cell::new(0),
+            });
+            // SAFETY: WindowTarget is a valid NSObject subclass and its tick selector accepts CADisplayLink.
+            let target: Retained<WindowTarget> = unsafe { objc2::msg_send![super(target), init] };
+            // SAFETY: the target is retained by the display link for this selector.
+            let link = unsafe { window.displayLinkWithTarget_selector(&target, sel!(tick:)) };
+            link.setPaused(true);
+            // SAFETY: This code runs on the main thread and the AppKit link is scoped to its window.
+            unsafe {
+                link.addToRunLoop_forMode(&NSRunLoop::currentRunLoop(), NSRunLoopCommonModes)
+            };
+            WINDOW_LINKS.with_borrow_mut(|links| {
+                links.insert(self.0.id, link);
+            });
         }
         self.0.update_link();
     }
@@ -169,7 +185,7 @@ impl WindowClock {
 
 impl WindowState {
     fn update_link(&self) {
-        let request = *self
+        let state = *self
             .pending
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -177,20 +193,21 @@ impl WindowState {
             let Some(link) = links.get(&self.id) else {
                 return;
             };
-            if let Some((_, hint)) = request {
-                let [minimum, maximum, preferred] =
-                    hint.range(self.maximum_rate.load(Ordering::Relaxed) as f32);
-                let range = CAFrameRateRange {
-                    minimum,
-                    maximum,
-                    preferred,
-                };
-                if link.preferredFrameRateRange() != range {
-                    link.setPreferredFrameRateRange(range);
-                }
-                if link.isPaused() {
-                    link.setPaused(false);
-                }
+            let hint = state
+                .request
+                .map_or(state.last_hint, |(_, requested)| requested);
+            let [minimum, maximum, preferred] =
+                hint.range(self.maximum_rate.load(Ordering::Relaxed) as f32);
+            let range = CAFrameRateRange {
+                minimum,
+                maximum,
+                preferred,
+            };
+            if link.preferredFrameRateRange() != range {
+                link.setPreferredFrameRateRange(range);
+            }
+            if state.request.is_some() && link.isPaused() {
+                link.setPaused(false);
             }
         });
     }
@@ -210,11 +227,15 @@ impl Vsync for WindowClock {
     }
 
     fn request_frame_with_rate(&self, token: FrameToken, hint: FrameRateHint) {
-        *self
-            .0
-            .pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some((token, hint));
+        {
+            let mut pending = self
+                .0
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            pending.request = Some((token, hint));
+            pending.last_hint = hint;
+        }
         self.dispatch_update();
     }
 
@@ -226,12 +247,13 @@ impl Vsync for WindowClock {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             if pending
+                .request
                 .as_ref()
                 .is_none_or(|(current, _)| *current != token)
             {
                 return;
             }
-            *pending = None;
+            pending.request = None;
         }
         self.dispatch_update();
     }
@@ -394,12 +416,11 @@ unsafe extern "C-unwind" fn on_frame(
         let now = unsafe { _now.as_ref() };
         // SAFETY: `output` is the frame timestamp CoreVideo passes beside `_now`.
         let shown = unsafe { output.as_ref() };
-        let time = FrameTime {
-            vsync_ms: host_ms(now, frequency),
-            target_ms: host_ms(shown, frequency),
-            interval_ms: refresh_ms(shown),
-            mono_ms: 0.0,
-        };
+        let now_secs = host_secs(now, frequency);
+        let target_secs = host_secs(shown, frequency);
+        let nominal_hz = refresh_hz(shown).unwrap_or(60.0);
+        let time =
+            sanitize_vsync_frame_time(now_secs, target_secs, CACurrentMediaTime(), nominal_hz);
         let post = callback
             .post
             .lock()
@@ -415,19 +436,19 @@ unsafe extern "C-unwind" fn on_frame(
     kCVReturnSuccess
 }
 
-fn host_ms(stamp: &CVTimeStamp, frequency: f64) -> f64 {
+fn host_secs(stamp: &CVTimeStamp, frequency: f64) -> f64 {
     if frequency > 0.0 {
-        stamp.hostTime as f64 / frequency * 1000.0
+        stamp.hostTime as f64 / frequency
     } else {
         0.0
     }
 }
 
-fn refresh_ms(stamp: &CVTimeStamp) -> f64 {
-    if stamp.videoTimeScale <= 0 {
-        return 0.0;
+fn refresh_hz(stamp: &CVTimeStamp) -> Option<f64> {
+    if stamp.videoTimeScale <= 0 || stamp.videoRefreshPeriod <= 0 {
+        return None;
     }
-    stamp.videoRefreshPeriod as f64 / f64::from(stamp.videoTimeScale) * 1000.0
+    Some(f64::from(stamp.videoTimeScale) / stamp.videoRefreshPeriod as f64)
 }
 
 // The generated binding's callback alias includes `CVOptionFlags`.

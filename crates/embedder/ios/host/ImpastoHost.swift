@@ -58,6 +58,8 @@ public final class ImpastoHost {
     private weak var display: UIScreen?
     private var displayID: Int32 = 0
     private var refreshRate: Int?
+    private var onExternalPower: Bool?
+    private let proMotionEnabledOnPhone: Bool
     private var surface: Surface?
     private var retiring: Surface?
     private var retirementPollScheduled = false
@@ -79,6 +81,9 @@ public final class ImpastoHost {
         self.initialURL = initialURL
         self.restoredState = restoredState
         self.windowGroup = windowGroup
+        self.proMotionEnabledOnPhone =
+            (Bundle.main.object(forInfoDictionaryKey: "CADisableMinimumFrameDurationOnPhone") as? Bool) ?? false
+        UIDevice.current.isBatteryMonitoringEnabled = true
     }
 
     public func restorationSnapshot() -> String? {
@@ -245,6 +250,8 @@ public final class ImpastoHost {
         retiring = nil
         lifecycle = nil
         focused = nil
+        refreshRate = nil
+        onExternalPower = nil
         backEnabled = false
         transition(.idle)
         if let controller {
@@ -346,12 +353,19 @@ public final class ImpastoHost {
             frameClock.bind(to: scene)
             refreshRate = nil
         }
-        let rate = scene.screen.maximumFramesPerSecond
+        let rawRate = scene.screen.maximumFramesPerSecond
+        let phoneUnlocked = UIDevice.current.userInterfaceIdiom != .phone || proMotionEnabledOnPhone
+        var rate = phoneUnlocked ? rawRate : min(rawRate, 60)
+        if ProcessInfo.processInfo.isLowPowerModeEnabled {
+            rate = min(rate, 60)
+        }
+        rate = max(rate, 1)
         if refreshRate != rate {
             refreshRate = rate
             frameClock.updateMaximumRate(rate)
             impasto_ios_display(handle, displayID, Float(rate))
         }
+        updatePowerSource()
 
         if let surface {
             if surface.metrics != metrics {
@@ -393,6 +407,15 @@ public final class ImpastoHost {
         impasto_ios_invalidate(handle)
     }
 
+    func updatePowerSource() {
+        guard state == .ready, let handle = connection.handle else { return }
+        let external = UIDevice.current.batteryState != .unplugged
+        if onExternalPower != external {
+            onExternalPower = external
+            impasto_ios_power_source(handle, external)
+        }
+    }
+
     func updateSemanticsDemand(_ candidate: ImpastoViewController) {
         guard controller === candidate, let handle = connection.handle else { return }
         impasto_ios_semantics_enabled(handle, candidate.needsAccessibility, candidate.textInput.hasClient)
@@ -426,7 +449,10 @@ public final class ImpastoHost {
         switch Int(kind) {
         case IMPASTO_IOS_EVENT_READY:
             guard state == .preparing else { return }
+            onExternalPower = nil
+            refreshRate = nil
             transition(.ready)
+            updatePowerSource()
 #if DEBUG
             ImpastoDevelopmentSession.current?.attach(owner: self) { [weak self] revision in
                 guard let self, state == .ready, let handle = connection.handle else { return }
@@ -606,6 +632,9 @@ public final class ImpastoHost {
     ) -> Bool {
         guard controller === candidate, let handle = connection.handle, let surface else { return false }
         if sample.phase != .cancel && lifecycle != .resumed { return false }
+        if sample.phase == .down {
+            frameClock.notePointerDown()
+        }
         if !history.isEmpty {
             let point = ImpastoIOSPointerPoint(
                 x: Float(sample.point.x), y: Float(sample.point.y), seconds: sample.time
@@ -922,9 +951,12 @@ private func receiveImpastoEvent(
     let message = bytes.map {
         String(decoding: UnsafeBufferPointer(start: $0, count: length), as: UTF8.self)
     } ?? ""
-    // These updates only touch the current UIKit view. The session may
+    // These updates only touch the current UIKit view or CADisplayLink. The session may
     // already be on the main actor when the UI and platform queues are shared.
-    if Thread.isMainThread && (8...11).contains(kind) {
+    if Thread.isMainThread
+        && (kind == UInt32(IMPASTO_IOS_EVENT_FRAME_REQUESTED)
+            || kind == UInt32(IMPASTO_IOS_EVENT_FRAME_CANCELLED)
+            || (8...11).contains(kind)) {
         MainActor.assumeIsolated {
             context.host?.receive(kind, value: value, message: message, generation: context.generation)
         }
@@ -944,7 +976,10 @@ private func releaseImpastoContext(_ rawContext: UnsafeMutableRawPointer?) {
 private final class FrameClock: NSObject {
     private var lifetime: DisplayLinkLifetime?
     private var token: UInt64?
+    private var shortCircuitToken: UInt64?
+    private var pendingPointerDown = false
     private var maximumRate: Float = 60
+    private var actualRate: Double = 60
     private var cadence = ""
     private var idleTicks = 0
     private static let idleTickLimit = 4
@@ -978,24 +1013,40 @@ private final class FrameClock: NSObject {
     }
 
     func updateMaximumRate(_ rate: Int) {
-        maximumRate = Float(rate)
+        maximumRate = max(Float(rate), 1)
+        actualRate = Double(maximumRate)
         configureRate()
     }
 
-    private func configureRate() {
-        let rate = min(Float(cadence) ?? maximumRate, maximumRate)
-        let minimum: Float = switch cadence {
-        case "interactive": 80
-        case "60": 30
-        case "24": 10
-        default: 24
+    func notePointerDown() {
+        if lifetime?.link?.isPaused == true {
+            pendingPointerDown = true
         }
-        lifetime?.link?.preferredFrameRateRange = CAFrameRateRange(
-            minimum: min(minimum, rate), maximum: rate, preferred: rate)
+    }
+
+    private func parsedRange() -> CAFrameRateRange {
+        let cap = max(maximumRate, 1)
+        let parts = cadence.split(separator: ",").compactMap { Float($0) }
+        if parts.count == 3, parts.allSatisfy({ $0.isFinite && $0 > 0 }) {
+            let maxRate = min(parts[1], cap)
+            let minRate = min(parts[0], maxRate)
+            let prefRate = min(max(parts[2], minRate), maxRate)
+            return CAFrameRateRange(minimum: minRate, maximum: maxRate, preferred: prefRate)
+        }
+        let minRate = min(max(cap * 0.5, 60), cap)
+        return CAFrameRateRange(minimum: minRate, maximum: cap, preferred: cap)
+    }
+
+    private func configureRate() {
+        guard let link = lifetime?.link else { return }
+        let range = parsedRange()
+        if link.preferredFrameRateRange != range {
+            link.preferredFrameRateRange = range
+        }
     }
 
     func request(_ token: UInt64, cadence: String) {
-        self.token = token
+        shortCircuitToken = nil
         idleTicks = Self.idleTickLimit
         if self.cadence != cadence {
             self.cadence = cadence
@@ -1003,16 +1054,38 @@ private final class FrameClock: NSObject {
         }
         if let link = lifetime?.link, link.isPaused {
             link.isPaused = false
+            if pendingPointerDown {
+                pendingPointerDown = false
+                self.token = nil
+                shortCircuitToken = token
+                let start = CACurrentMediaTime()
+                let hz = max(Double(maximumRate), 1.0)
+                let target = start + 1.0 / hz
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.shortCircuitToken == token else { return }
+                    self.shortCircuitToken = nil
+                    self.pulse(token, start, target)
+                }
+                return
+            }
         }
+        pendingPointerDown = false
+        self.token = token
     }
 
     func cancel(_ request: UInt64) {
-        guard token == request else { return }
-        token = nil
+        if token == request {
+            token = nil
+        }
+        if shortCircuitToken == request {
+            shortCircuitToken = nil
+        }
     }
 
     func disconnect() {
         token = nil
+        shortCircuitToken = nil
+        pendingPointerDown = false
         lifetime?.invalidate()
         lifetime = nil
     }
@@ -1026,8 +1099,23 @@ private final class FrameClock: NSObject {
         }
         idleTicks = Self.idleTickLimit
         self.token = nil
-        os_signpost(.event, log: renderLog, name: "Display Link", "token=%llu period_ms=%.2f", token, (link.targetTimestamp - link.timestamp) * 1000)
-        pulse(token, link.timestamp, link.targetTimestamp)
+        let rawTimestamp = link.timestamp
+        let start = (rawTimestamp.isFinite && rawTimestamp > 0) ? rawTimestamp : CACurrentMediaTime()
+        let fallbackHz = max(actualRate, 1.0)
+        let rawTarget = link.targetTimestamp
+        let rawDuration: Double
+        if rawTarget.isFinite && rawTarget > start {
+            let delta = rawTarget - start
+            rawDuration = (delta >= 1.0 / 1000.0 && delta <= 1.0) ? delta : 1.0 / fallbackHz
+        } else {
+            rawDuration = 1.0 / fallbackHz
+        }
+        let snappedHz = min(max((1.0 / rawDuration).rounded(), 1.0), 1000.0)
+        actualRate = snappedHz
+        let duration = 1.0 / snappedHz
+        let target = start + duration
+        os_signpost(.event, log: renderLog, name: "Display Link", "token=%llu period_ms=%.2f hz=%.0f", token, duration * 1000, snappedHz)
+        pulse(token, start, target)
     }
 }
 

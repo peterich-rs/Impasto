@@ -28,7 +28,7 @@ pub(crate) const CHANNELS: [(Channel, &str); 7] = [
     (Channel::Resources, "resources"),
 ];
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ConnectionState {
     #[default]
     Idle,
@@ -67,6 +67,8 @@ pub(crate) struct Recording {
     #[serde(skip)]
     pub stacks_by_frame: HashMap<u64, VecDeque<Arc<Value>>>,
     pub spans: BTreeMap<u64, Value>,
+    #[serde(skip)]
+    pub spans_order: VecDeque<u64>,
     pub view: views::ViewIndex,
     pub layouts: Value,
     pub leaderboard: Value,
@@ -128,6 +130,7 @@ impl Recording {
         trim_map(&mut self.repaints, 480);
         trim_map(&mut self.network, 2000);
         trim_map(&mut self.spans, 96);
+        self.spans_order = self.spans.keys().copied().collect();
         trim_map(&mut self.ws, 32);
         for frames in self.ws.values_mut() {
             trim(frames, 2000);
@@ -141,6 +144,31 @@ impl Recording {
         self.rebuild_stack_index();
         trim(&mut self.gc, 16);
         self.view.reindex();
+    }
+
+    pub(crate) fn insert_spans(&mut self, frame_id: u64, value: Value) {
+        self.spans.insert(frame_id, value);
+        self.spans_order.retain(|&id| id != frame_id);
+        self.spans_order.push_back(frame_id);
+        while self.spans.len() > 96 {
+            if let Some(oldest) = self.spans_order.pop_front() {
+                self.spans.remove(&oldest);
+            } else {
+                self.spans.pop_first();
+            }
+        }
+    }
+
+    pub(crate) fn touch_spans(&mut self, frame_id: u64) {
+        if self.spans.contains_key(&frame_id) {
+            self.spans_order.retain(|&id| id != frame_id);
+            self.spans_order.push_back(frame_id);
+        }
+    }
+
+    pub(crate) fn clear_spans(&mut self) {
+        self.spans.clear();
+        self.spans_order.clear();
     }
 
     pub(crate) fn clear_stacks(&mut self) {
@@ -267,6 +295,72 @@ pub(crate) fn decode_batch(batch: Value) -> Vec<Incoming> {
         .collect()
 }
 
+#[derive(Deserialize)]
+struct FramesBatchWire {
+    sampled_at_ms: f64,
+    revision: u64,
+    reset: bool,
+    entries: Vec<FrameRecord>,
+}
+
+#[derive(Deserialize)]
+struct StreamBatchParamsWire {
+    frames: Option<FramesBatchWire>,
+    repaints: Option<ChannelUpdate<Value>>,
+    network: Option<ChannelUpdate<Value>>,
+    logs: Option<ChannelUpdate<Value>>,
+    errors: Option<ChannelUpdate<Value>>,
+    runtime: Option<ChannelUpdate<Value>>,
+    resources: Option<ChannelUpdate<Value>>,
+}
+
+#[derive(Deserialize)]
+struct StreamBatchNotificationWire<'a> {
+    method: &'a str,
+    params: StreamBatchParamsWire,
+}
+
+/// Fast-path single-pass deserializer for `stream.batch` notifications that
+/// decodes `FrameRecord`s directly from the JSON text without constructing an
+/// intermediate `serde_json::Value` tree.
+pub(crate) fn decode_stream_batch_str(raw: &str) -> Option<Vec<Incoming>> {
+    let envelope: StreamBatchNotificationWire<'_> = serde_json::from_str(raw).ok()?;
+    if envelope.method != "stream.batch" {
+        return None;
+    }
+    let p = envelope.params;
+    let mut out = Vec::with_capacity(7);
+    if let Some(frames) = p.frames {
+        out.push(Incoming::Frames {
+            update: ChannelUpdate {
+                revision: frames.revision,
+                reset: frames.reset,
+                entries: frames.entries,
+            },
+            sampled_at_ms: frames.sampled_at_ms,
+        });
+    }
+    if let Some(update) = p.repaints {
+        out.push(Incoming::Channel(Channel::Repaints, update));
+    }
+    if let Some(update) = p.network {
+        out.push(Incoming::Channel(Channel::Network, update));
+    }
+    if let Some(update) = p.logs {
+        out.push(Incoming::Channel(Channel::Logs, update));
+    }
+    if let Some(update) = p.errors {
+        out.push(Incoming::Channel(Channel::Errors, update));
+    }
+    if let Some(update) = p.runtime {
+        out.push(Incoming::Channel(Channel::Runtime, update));
+    }
+    if let Some(update) = p.resources {
+        out.push(Incoming::Channel(Channel::Resources, update));
+    }
+    Some(out)
+}
+
 fn advance<T>(cursor: &mut Option<u64>, update: &ChannelUpdate<T>) -> Option<Option<u64>> {
     if cursor.is_some_and(|previous| {
         update.revision < previous || update.revision == previous && !update.reset
@@ -331,6 +425,9 @@ pub(crate) struct Store {
     session_rev: u32,
     pub targets_rev: u32,
     pub inspecting_self: bool,
+    user_frames_rev: u32,
+    user_logs_rev: u32,
+    total_frames: u64,
     network_records_rev: u32,
     revisions: [u32; 7],
 }
@@ -577,6 +674,9 @@ impl Store {
         if channel == Channel::Network {
             self.network_records_rev = self.network_records_rev.wrapping_add(1);
         }
+        if channel == Channel::Logs {
+            self.user_logs_rev = self.user_logs_rev.wrapping_add(1);
+        }
         self.invalidate_channel(channel);
     }
 
@@ -629,7 +729,13 @@ impl Store {
                             self.frame_clock = Some((sampled_at_ms, Instant::now()));
                         }
                         resources::note(&mut self.data.resource_samples, &update.entries);
-                        self.data.frames.update(update.reset, update.entries);
+                        if update.entries.iter().any(|frame| {
+                            frame.timing.input_events > 0 || frame.timing.compositor_only
+                        }) {
+                            self.user_frames_rev = self.user_frames_rev.wrapping_add(1);
+                        }
+                        let inserted = self.data.frames.update(update.reset, update.entries);
+                        self.total_frames = self.total_frames.saturating_add(inserted as u64);
                         self.changed(Channel::Frames);
                     }
                 }
@@ -658,8 +764,21 @@ impl Store {
                     {
                         self.observe_time(time);
                     }
+                    let has_user_logs = channel == Channel::Logs
+                        && (update.reset
+                            || update
+                                .entries
+                                .iter()
+                                .any(|entry| !is_engine_frame_diagnostic_log(entry)));
                     self.update(channel, update, &mut resolved);
-                    self.changed(channel);
+                    if channel == Channel::Logs {
+                        if has_user_logs {
+                            self.user_logs_rev = self.user_logs_rev.wrapping_add(1);
+                        }
+                        self.invalidate_channel(Channel::Logs);
+                    } else {
+                        self.changed(channel);
+                    }
                 }
             }
         }
@@ -813,10 +932,13 @@ impl Store {
             rtt_ms: self.rtt_ms,
             profile: self.profile.clone(),
             frames_rev,
+            user_frames_rev: f64::from(self.user_frames_rev),
+            total_frames: self.total_frames as f64,
             repaints_rev,
             network_rev,
             network_records_rev: f64::from(self.network_records_rev),
             logs_rev,
+            user_logs_rev: f64::from(self.user_logs_rev),
             errors_rev,
             runtime_rev,
             resources_rev,
@@ -845,12 +967,38 @@ impl Store {
             latest_capture: data.capture["id"].as_u64().map(|id| id.to_string()),
             bundle_loaded: data.bundle.is_some(),
             symbols_loaded: self.symbols.is_some(),
+            can_undo_clear: self
+                .last_clear
+                .as_ref()
+                .is_some_and(|snap| snap.generation == self.generation),
+            has_perfetto_trace: self.trace.is_some()
+                || (self.state == ConnectionState::Connected
+                    && data.capture["id"].as_u64().is_some()),
         }
     }
 }
 
 pub(crate) fn trim<T>(entries: &mut VecDeque<T>, capacity: usize) {
     entries.drain(..entries.len().saturating_sub(capacity));
+}
+
+/// Routine engine `DEBUG`/`TRACE` frame-pipeline diagnostics (`impasto::frame`,
+/// `impasto::render`, `impasto::layout`, `impasto::canvas`, `impasto::script`,
+/// etc.) are still collected and stored in `Recording.logs`, but do not count
+/// as user/application log activity that should wake frozen self-inspection UI.
+pub(crate) fn is_engine_frame_diagnostic_log(entry: &Value) -> bool {
+    let level = string(entry, "level");
+    if !matches!(level, "DEBUG" | "TRACE") {
+        return false;
+    }
+    let target = string(entry, "target");
+    if target.is_empty()
+        || target.starts_with("impasto::script::console")
+        || target.starts_with("impasto::script::promise")
+    {
+        return false;
+    }
+    target == "impasto" || target.starts_with("impasto::")
 }
 
 pub(crate) fn trim_map<K: Ord, T>(entries: &mut BTreeMap<K, T>, capacity: usize) {
@@ -1141,8 +1289,6 @@ mod tests {
                 2250,
                 150,
                 None,
-                None,
-                None,
             ));
         }
         let strip_us = t1.elapsed().as_secs_f64() * 1e6 / 200.0;
@@ -1175,5 +1321,252 @@ mod tests {
         eprintln!(
             "devtools-core release bench: tick={tick_us:.1}us strip={strip_us:.1}us gantt={gantt_us:.1}us frame_summary+g0={fields_us:.1}us"
         );
+    }
+
+    #[test]
+    fn spans_lru_eviction_retains_recently_loaded_historical_frame() {
+        let mut recording = Recording::default();
+        for id in 101_u64..=196 {
+            recording.insert_spans(id, json!({"capture_id": 1, "spans": [{"id": id}]}));
+        }
+        assert_eq!(recording.spans.len(), 96);
+        // Inspecting an earlier historical frame must not be evicted immediately.
+        recording.insert_spans(10, json!({"capture_id": 1, "spans": [{"id": 10}]}));
+        assert_eq!(recording.spans.len(), 96);
+        assert!(recording.spans.contains_key(&10));
+        assert!(!recording.spans.contains_key(&101));
+    }
+
+    #[test]
+    fn offline_tick_only_reports_perfetto_trace_when_bytes_are_present() {
+        let mut store = Store {
+            state: ConnectionState::Offline,
+            ..Store::default()
+        };
+        store.data.capture = json!({"id": 7, "frame_ids": [1, 2]});
+        assert!(!store.tick().has_perfetto_trace);
+        store.trace = Some((7, vec![10, 1, 20].into()));
+        assert!(store.tick().has_perfetto_trace);
+    }
+
+    #[test]
+    fn user_frames_rev_tracks_only_input_and_compositor_frames() {
+        let mut store = Store::default();
+        let mut cursors = ChannelCursors::default();
+        let make_frame = |id: u64, input_events: u32, compositor_only: bool| FrameRecord {
+            id,
+            at_ms: id as f64 * 16.0,
+            timing: devtools_protocol::FrameTimingRecord {
+                presented: true,
+                input_events,
+                compositor_only,
+                ..Default::default()
+            },
+            ..FrameRecord::default()
+        };
+
+        store.ingest(
+            vec![Incoming::Frames {
+                update: ChannelUpdate {
+                    revision: 1,
+                    reset: false,
+                    entries: vec![make_frame(1, 0, false)],
+                },
+                sampled_at_ms: 16.0,
+            }],
+            &mut cursors,
+            BTreeMap::new(),
+        );
+        assert_eq!(store.tick().user_frames_rev, 0.0);
+
+        store.ingest(
+            vec![Incoming::Frames {
+                update: ChannelUpdate {
+                    revision: 2,
+                    reset: false,
+                    entries: vec![make_frame(2, 1, false)],
+                },
+                sampled_at_ms: 32.0,
+            }],
+            &mut cursors,
+            BTreeMap::new(),
+        );
+        assert_eq!(store.tick().user_frames_rev, 1.0);
+
+        store.ingest(
+            vec![Incoming::Frames {
+                update: ChannelUpdate {
+                    revision: 3,
+                    reset: false,
+                    entries: vec![make_frame(3, 0, false)],
+                },
+                sampled_at_ms: 48.0,
+            }],
+            &mut cursors,
+            BTreeMap::new(),
+        );
+        assert_eq!(store.tick().user_frames_rev, 1.0);
+
+        store.ingest(
+            vec![Incoming::Frames {
+                update: ChannelUpdate {
+                    revision: 4,
+                    reset: false,
+                    entries: vec![make_frame(4, 0, true)],
+                },
+                sampled_at_ms: 64.0,
+            }],
+            &mut cursors,
+            BTreeMap::new(),
+        );
+        assert_eq!(store.tick().user_frames_rev, 2.0);
+        assert_eq!(store.tick().total_frames, 4.0);
+
+        // Revision backfill for an existing frame ID must not increment total_frames.
+        let mut backfill = make_frame(4, 0, true);
+        backfill.revision = 2;
+        store.ingest(
+            vec![Incoming::Frames {
+                update: ChannelUpdate {
+                    revision: 5,
+                    reset: false,
+                    entries: vec![backfill],
+                },
+                sampled_at_ms: 66.0,
+            }],
+            &mut cursors,
+            BTreeMap::new(),
+        );
+        assert_eq!(store.tick().total_frames, 4.0);
+    }
+
+    #[test]
+    fn engine_diagnostic_logs_are_stored_without_bumping_user_logs_rev() {
+        let mut store = Store {
+            state: ConnectionState::Connected,
+            ..Store::default()
+        };
+        let mut cursors = ChannelCursors::default();
+
+        // Routine engine DEBUG/TRACE frame diagnostics advance logs_rev and stay stored,
+        // but must not bump user_logs_rev.
+        store.ingest(
+            vec![Incoming::Channel(
+                Channel::Logs,
+                ChannelUpdate {
+                    revision: 1,
+                    reset: false,
+                    entries: vec![
+                        json!({"seq": 1, "at_ms": 10.0, "level": "DEBUG", "target": "impasto::frame", "message": "Impasto frame"}),
+                        json!({"seq": 2, "at_ms": 11.0, "level": "DEBUG", "target": "impasto::render", "message": "Impasto raster"}),
+                        json!({"seq": 3, "at_ms": 12.0, "level": "TRACE", "target": "impasto::layout", "message": "layout_work"}),
+                        json!({"seq": 4, "at_ms": 13.0, "level": "DEBUG", "target": "impasto::script", "message": "script_work"}),
+                        json!({"seq": 5, "at_ms": 14.0, "level": "DEBUG", "target": "impasto::canvas", "message": "canvas_commit"}),
+                        json!({"seq": 6, "at_ms": 15.0, "level": "DEBUG", "target": "impasto::render::record", "message": "record"}),
+                    ],
+                },
+            )],
+            &mut cursors,
+            BTreeMap::new(),
+        );
+        let tick = store.tick();
+        assert_eq!(tick.log_count, 6);
+        assert_eq!(tick.logs_rev, 1.0);
+        assert_eq!(tick.user_logs_rev, 0.0);
+
+        // JS console.debug / console.log must bump user_logs_rev.
+        store.ingest(
+            vec![Incoming::Channel(
+                Channel::Logs,
+                ChannelUpdate {
+                    revision: 2,
+                    reset: false,
+                    entries: vec![json!({
+                        "seq": 7, "at_ms": 20.0, "level": "DEBUG",
+                        "target": "impasto::script::console", "message": "hello from app"
+                    })],
+                },
+            )],
+            &mut cursors,
+            BTreeMap::new(),
+        );
+        let tick = store.tick();
+        assert_eq!(tick.log_count, 7);
+        assert_eq!(tick.logs_rev, 2.0);
+        assert_eq!(tick.user_logs_rev, 1.0);
+
+        // Engine WARN/ERROR must also bump user_logs_rev.
+        store.ingest(
+            vec![Incoming::Channel(
+                Channel::Logs,
+                ChannelUpdate {
+                    revision: 3,
+                    reset: false,
+                    entries: vec![json!({
+                        "seq": 8, "at_ms": 30.0, "level": "WARN",
+                        "target": "impasto::render", "message": "slow upload"
+                    })],
+                },
+            )],
+            &mut cursors,
+            BTreeMap::new(),
+        );
+        let tick = store.tick();
+        assert_eq!(tick.log_count, 8);
+        assert_eq!(tick.logs_rev, 3.0);
+        assert_eq!(tick.user_logs_rev, 2.0);
+    }
+
+    #[test]
+    fn decode_stream_batch_str_decodes_frames_and_channels_directly() {
+        let frame = FrameRecord {
+            id: 7,
+            revision: 1,
+            at_ms: 123.5,
+            ..FrameRecord::default()
+        };
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": "stream.batch",
+            "params": {
+                "frames": {
+                    "revision": 9,
+                    "reset": false,
+                    "sampled_at_ms": 123.5,
+                    "entries": [frame],
+                },
+                "logs": {
+                    "revision": 4,
+                    "reset": false,
+                    "entries": [{"seq": 1, "at_ms": 120.0, "level": "INFO", "target": "app", "message": "hi"}],
+                }
+            }
+        });
+        let raw = payload.to_string();
+        let Some(incoming) = decode_stream_batch_str(&raw) else {
+            panic!("expected stream.batch notification to decode");
+        };
+        assert_eq!(incoming.len(), 2);
+        match &incoming[0] {
+            Incoming::Frames {
+                update,
+                sampled_at_ms,
+            } => {
+                assert_eq!(update.revision, 9);
+                assert!(!update.reset);
+                assert!((*sampled_at_ms - 123.5).abs() < 1e-6);
+                assert_eq!(update.entries.len(), 1);
+                assert_eq!(update.entries[0].id, 7);
+            }
+            Incoming::Channel(_, _) => panic!("expected Frames first"),
+        }
+        match &incoming[1] {
+            Incoming::Channel(Channel::Logs, update) => {
+                assert_eq!(update.revision, 4);
+                assert_eq!(update.entries.len(), 1);
+            }
+            _ => panic!("expected Logs channel second"),
+        }
+        assert!(decode_stream_batch_str(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#).is_none());
     }
 }

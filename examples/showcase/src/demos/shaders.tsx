@@ -1,12 +1,17 @@
 import {
+  animate,
+  cleanup,
   computed,
+  platformSettings,
   registerShaderProgram,
   ShaderEffect,
   signal,
   Text,
   View,
+  type AnimationHandle,
+  type Node,
 } from "impasto";
-import { Card, Chip, PageHeader, Section, usePalette } from "../components/chrome";
+import { ActionButton, Card, Chip, PageHeader, Section, usePalette } from "../components/chrome";
 
 const PLASMA_SKSL = `
 uniform float2 iResolution;
@@ -64,6 +69,7 @@ uniform float2 iResolution;
 uniform float iTime;
 uniform float speed;
 uniform float freq;
+uniform float pulse;
 
 half4 main(float2 pos) {
   float2 size = max(iResolution, float2(1.0));
@@ -75,29 +81,50 @@ half4 main(float2 pos) {
   float f = max(freq, 2.0);
   float ring = 0.5 + 0.5 * cos(dist * f * 4.5 - t * 3.0);
   float fade = exp(-2.0 * dist);
+  float burst = pulse > 0.001 ? exp(-26.0 * pow(dist - pulse * 0.75, 2.0)) * (1.0 - pulse) : 0.0;
   float3 base = float3(0.08, 0.12, 0.20);
-  float3 tint = float3(0.24, 0.66, 0.98) * ring * fade;
+  float3 tint = float3(0.24, 0.66, 0.98) * ring * fade + float3(0.55, 0.92, 1.0) * burst;
   return half4(half3(clamp(base + tint, float3(0.0), float3(1.0))), 1.0);
 }
 `;
 
-let cachedPrograms: { plasma: number; orbs: number; ripple: number } | null = null;
-function shaderPrograms() {
-  if (!cachedPrograms) {
-    cachedPrograms = {
-      plasma: registerShaderProgram("showcase-plasma", PLASMA_SKSL, true),
-      orbs: registerShaderProgram("showcase-orbs", ORBS_SKSL, true),
-      ripple: registerShaderProgram("showcase-ripple", RIPPLE_SKSL, true),
+type ProgramSet = { plasma: number; orbs: number; ripple: number };
+let livePrograms: ProgramSet | null = null;
+let staticPrograms: ProgramSet | null = null;
+
+function shaderPrograms(animated: boolean): ProgramSet {
+  if (animated) {
+    if (!livePrograms) {
+      livePrograms = {
+        plasma: registerShaderProgram("showcase-plasma-live", PLASMA_SKSL, true),
+        orbs: registerShaderProgram("showcase-orbs-live", ORBS_SKSL, true),
+        ripple: registerShaderProgram("showcase-ripple-live", RIPPLE_SKSL, true),
+      };
+    }
+    return livePrograms;
+  }
+  if (!staticPrograms) {
+    staticPrograms = {
+      plasma: registerShaderProgram("showcase-plasma-static", PLASMA_SKSL, false),
+      orbs: registerShaderProgram("showcase-orbs-static", ORBS_SKSL, false),
+      ripple: registerShaderProgram("showcase-ripple-static", RIPPLE_SKSL, false),
     };
   }
-  return cachedPrograms;
+  return staticPrograms;
 }
 
 export function ShadersDemo() {
   const palette = usePalette();
-  const programs = shaderPrograms();
+  const programs = () => shaderPrograms(!platformSettings().reduceMotion);
   const speed = signal(1.0);
   const frequency = signal(5.0);
+  const rippleNode = signal<Node | null>(null);
+  let pulseHandle: AnimationHandle | null = null;
+
+  cleanup(() => {
+    pulseHandle?.stop();
+    pulseHandle = null;
+  });
 
   const uniforms = computed(() => {
     const buf = new ArrayBuffer(16);
@@ -109,11 +136,23 @@ export function ShadersDemo() {
     return new Uint8Array(buf);
   });
 
+  const triggerRipplePulse = () => {
+    const node = rippleNode();
+    if (!node) return;
+    pulseHandle?.stop();
+    // Off-thread Raster CompositorProgram animating uniform:2 (pulse) with zero JS callbacks.
+    pulseHandle = animate(
+      node,
+      { "uniform:2": [0, 1] },
+      { type: "timing", duration: 750, easing: "easeOut" },
+    );
+  };
+
   return (
     <View style={{ gap: 18 }}>
       <PageHeader
         title="SkSL Shaders"
-        subtitle="Skia RuntimeEffect SkSL fragments driven by frame clock and packed Float32 uniforms."
+        subtitle="Skia RuntimeEffect SkSL fragments with reduceMotion gating and off-thread Raster ShaderUniform animation."
         badge="Graphics"
       />
 
@@ -140,6 +179,7 @@ export function ShadersDemo() {
                 />
               )}
             </Each>
+            <ActionButton label="Pulse Ripple" variant="primary" onClick={triggerRipplePulse} />
           </View>
         </Card>
       </Section>
@@ -150,7 +190,7 @@ export function ShadersDemo() {
             Cosine Plasma
           </Text>
           <ShaderEffect
-            shader={programs.plasma}
+            shader={programs().plasma}
             uniforms={uniforms()}
             style={{ height: 160, borderRadius: 10, overflow: "hidden" }}
           />
@@ -161,7 +201,7 @@ export function ShadersDemo() {
             Soft Orbs Glow
           </Text>
           <ShaderEffect
-            shader={programs.orbs}
+            shader={programs().orbs}
             uniforms={uniforms()}
             style={{ height: 160, borderRadius: 10, overflow: "hidden" }}
           />
@@ -172,7 +212,8 @@ export function ShadersDemo() {
             Uniform Ripple
           </Text>
           <ShaderEffect
-            shader={programs.ripple}
+            ref={rippleNode}
+            shader={programs().ripple}
             uniforms={uniforms()}
             style={{ height: 160, borderRadius: 10, overflow: "hidden" }}
           />

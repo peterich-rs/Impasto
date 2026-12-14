@@ -1,6 +1,6 @@
-import { settingsSig } from "./state/settings.ts";
+import { settings } from "./state/settings.ts";
 
-/** App copy. Settings `locale` picks the side; missing keys stay Chinese. */
+/** App copy. Subscribes only to `settings.locale` via the native Solid2 store. */
 export function loc(zh: string, en: string): string {
-  return settingsSig().locale === "en" ? en : zh;
+  return settings.locale === "en" ? en : zh;
 }

@@ -1,7 +1,8 @@
 use super::draw_context::{matrix_of, radii_of};
 use super::{
-    CanvasError, ClassBuilder, ClassToken, Ctx, Inner, InstanceHandle, PATH_NEW, PATH_STEP, Path2D,
-    Rc, Value, Weak, host_from_ctx, js, js_string, numbers, optional_bool, raise,
+    CanvasError, ClassBuilder, ClassToken, Ctx, Inner, InstanceHandle, IntoJs, Object, PATH_NEW,
+    PATH_STEP, Path2D, Rc, Value, Weak, host_from_ctx, js, js_string, numbers, optional_bool,
+    raise,
 };
 
 pub(super) struct JsPath {
@@ -121,8 +122,56 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>) -> js::Result<Value<'js>> {
             })?;
             Ok(Value::new_undefined(ctx.clone()))
         })
+        .getter("totalLength", |ctx, instance| {
+            instance
+                .borrow(ctx, |state, _| Ok(state.path.total_length()))?
+                .into_js(ctx)
+        })
+        .method("pointAt", |ctx, instance, args| {
+            let dist = numbers::<1>(args, "pointAt").map_err(|error| raise(ctx, &error))?[0];
+            let pt = instance.borrow(ctx, |state, _| Ok(state.path.point_at(dist)))?;
+            let Some([x, y, tx, ty]) = pt else {
+                return Ok(Value::new_null(ctx.clone()));
+            };
+            let object = Object::new(ctx.clone())?;
+            object.set("x", x)?;
+            object.set("y", y)?;
+            object.set("tx", tx)?;
+            object.set("ty", ty)?;
+            Ok(object.into_value())
+        })
+        .method("trim", |ctx, instance, args| {
+            let nums = numbers::<2>(args, "trim").map_err(|error| raise(ctx, &error))?;
+            let trimmed = instance
+                .borrow(ctx, |state, _| Ok(state.path.trim(nums[0], nums[1])))?
+                .map_err(|error| raise(ctx, &error))?;
+            spawn_path(ctx, trimmed)
+        })
         .build_with_constructor(ctx, |ctx, args| construct(ctx, args.first()))?;
     Ok(ctor)
+}
+
+fn spawn_path<'js>(ctx: &Ctx<'js>, path: Path2D) -> js::Result<Value<'js>> {
+    let host = host_from_ctx(ctx)?;
+    let budget = &host.inner().canvas_budget;
+    budget
+        .reserve(PATH_NEW)
+        .map_err(|error| raise(ctx, &error))?;
+    let token = match ClassToken::<JsPath>::of(ctx) {
+        Ok(token) => token,
+        Err(error) => {
+            budget.refund(PATH_NEW);
+            return Err(error);
+        }
+    };
+    token.instantiate(
+        ctx,
+        JsPath {
+            inner: Rc::downgrade(&host.inner),
+            path,
+            charged: PATH_NEW,
+        },
+    )
 }
 
 fn construct(ctx: &Ctx<'_>, source: Option<&Value<'_>>) -> js::Result<JsPath> {

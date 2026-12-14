@@ -25,7 +25,7 @@ VARIABLES
 
     \* UiHost & FramePipeline (crates/embedder/common/src/host.rs:958-1061)
     uiCompGen,         \* UiHost::compositor_generation
-    uiFramesInFlight,  \* FramePipeline::in_flight (0..2)
+    uiFramesInFlight,  \* FramePipeline::in_flight (0..1)
     uiPaused,          \* Input::is_paused()
     uiSurfaceOpen,     \* UiHost::active_surface.is_some()
 
@@ -34,6 +34,7 @@ VARIABLES
     compNext,          \* CompositorMode::next
     compActiveGen,     \* CompositorMode::active.generation
     prefetch,          \* ListWindow and its requested UI turn
+    motionDeadline,    \* "idle" or "armed": occluded finite motion deadline timer (host.rs refresh_wake)
 
     \* Raster thread state (compositor_animation.rs:202-307, surface.rs)
     rasterPc,          \* "idle" or "rendering" inside CompositorMode::frame
@@ -46,10 +47,10 @@ VARIABLES
     inboxCommits,      \* SUBSET RasterToks: Command::CommitCompositorState in Inbox::commands
     inboxWakes,        \* BOOLEAN: coalesced Command::Wake in Inbox::commands
     inboxInterrupt,    \* BOOLEAN: coalesced interrupting Command (Pointer/Input/Invalidate)
-    inboxCompletions,  \* 0..2: finish_raster_frame closures in Inbox::completions
+    inboxCompletions,  \* 0..1: finish_raster_frame closures in Inbox::completions
     inboxRetire,       \* BOOLEAN: surface_cmds::did_retire closure in Inbox::completions
     inboxOpen,         \* BOOLEAN: surface_cmds::apply(Opened) closure in Inbox::completions
-    rasterUiFrames,    \* 0..2: raster_frame closures queued on Raster runner
+    rasterUiFrames,    \* 0..1: raster_frame closures queued on Raster runner
     rasterCompQueue    \* SUBSET RasterToks: CompositorMode::frame closures queued on Raster runner
 
 coreVars == <<
@@ -63,7 +64,7 @@ coreVars == <<
     rasterUiFrames, rasterCompQueue
 >>
 
-vars == << coreVars, prefetch >>
+vars == << coreVars, prefetch, motionDeadline >>
 
 TypeOK ==
     /\ vsyncPending \in AllToks
@@ -73,7 +74,7 @@ TypeOK ==
     /\ schedInFlight \in BOOLEAN
     /\ schedPending \in BOOLEAN
     /\ uiCompGen \in ({NONE} \cup RasterToks)
-    /\ uiFramesInFlight \in 0..2
+    /\ uiFramesInFlight \in 0..1
     /\ uiPaused \in BOOLEAN
     /\ uiSurfaceOpen \in BOOLEAN
     /\ compExpected \in ({NONE} \cup RasterToks)
@@ -81,6 +82,7 @@ TypeOK ==
     /\ compActiveGen \in ({NONE} \cup RasterToks)
     /\ prefetch \in [window: {"idle", "preparing", "ready"}, pending: BOOLEAN,
                       lastToken: ({NONE} \cup RasterToks)]
+    /\ motionDeadline \in {"idle", "armed"}
     /\ rasterPc \in {"idle", "rendering"}
     /\ rasterTok \in ({NONE} \cup RasterToks)
     /\ rasterGen \in ({NONE} \cup RasterToks)
@@ -89,10 +91,10 @@ TypeOK ==
     /\ inboxCommits \subseteq RasterToks
     /\ inboxWakes \in BOOLEAN
     /\ inboxInterrupt \in BOOLEAN
-    /\ inboxCompletions \in 0..2
+    /\ inboxCompletions \in 0..1
     /\ inboxRetire \in BOOLEAN
     /\ inboxOpen \in BOOLEAN
-    /\ rasterUiFrames \in 0..2
+    /\ rasterUiFrames \in 0..1
     /\ rasterCompQueue \subseteq RasterToks
 
 EmptyPrefetch == [window |-> "idle", pending |-> FALSE, lastToken |-> NONE]
@@ -112,6 +114,7 @@ Init ==
     /\ compNext = 0
     /\ compActiveGen = NONE
     /\ prefetch = EmptyPrefetch
+    /\ motionDeadline = "idle"
     /\ rasterPc = "idle"
     /\ rasterTok = NONE
     /\ rasterGen = NONE
@@ -317,7 +320,7 @@ UiHandleFrame ==
                             rasterUiFrames, rasterCompQueue >>
            ELSE
                \* Accept t (schedArmed := NONE, schedInFlight := TRUE), then run on_frame -> end_frame
-               \/ /\ (uiPaused \/ ~uiSurfaceOpen \/ uiFramesInFlight >= 2)
+               \/ /\ (uiPaused \/ ~uiSurfaceOpen \/ uiFramesInFlight >= 1)
                   /\ CanEndFrameFromInFlight(NONE, schedPending, FALSE)
                   /\ LET ef == EndFrameFromInFlight(NONE, schedPending, vsyncPending, FALSE) IN
                      /\ schedNext' = ef.next
@@ -328,12 +331,12 @@ UiHandleFrame ==
                   /\ UNCHANGED << uiFramesInFlight, rasterUiFrames >>
                \/ /\ ~uiPaused
                   /\ uiSurfaceOpen
-                  /\ uiFramesInFlight < 2
+                  /\ uiFramesInFlight < 1
                   \* Either unchanged/not admitted (end_frame(FALSE)), or submitted to Raster
                   /\ \E submitted \in BOOLEAN, wantAgain \in BOOLEAN :
                         /\ (~submitted => ~wantAgain)
                         /\ LET newInFlight == IF submitted THEN uiFramesInFlight + 1 ELSE uiFramesInFlight
-                               efAgain == submitted /\ wantAgain /\ newInFlight < 2
+                               efAgain == FALSE
                            IN
                            /\ CanEndFrameFromInFlight(NONE, schedPending, efAgain)
                            /\ LET ef == EndFrameFromInFlight(NONE, schedPending, vsyncPending, efAgain) IN
@@ -383,9 +386,9 @@ UiHandleWake ==
               /\ LET nextAfterAccept == schedNext + 1 IN
                  \E submitted \in BOOLEAN, wantAgain \in BOOLEAN :
                     /\ (~submitted => ~wantAgain)
-                    /\ (submitted => (~uiPaused /\ uiSurfaceOpen /\ uiFramesInFlight < 2))
+                    /\ (submitted => (~uiPaused /\ uiSurfaceOpen /\ uiFramesInFlight < 1))
                     /\ LET newInFlight == IF submitted THEN uiFramesInFlight + 1 ELSE uiFramesInFlight
-                           efAgain == submitted /\ wantAgain /\ newInFlight < 2
+                           efAgain == FALSE
                            needArm == efAgain \/ FALSE
                        IN
                        /\ (needArm => nextAfterAccept < MaxUiTok)
@@ -566,7 +569,7 @@ UiApplySurfaceOpened ==
 
 RasterRunUiFrame ==
     /\ rasterUiFrames > 0
-    /\ inboxCompletions < 2
+    /\ inboxCompletions < 1
     /\ rasterUiFrames' = rasterUiFrames - 1
     /\ inboxCompletions' = inboxCompletions + 1
     /\ UNCHANGED << vsyncPending, vsyncInFlight,
@@ -738,9 +741,9 @@ UiHandleCommitCompositorState ==
                          /\ LET nextAfterAccept == schedNext + 1 IN
                             \E submitted \in BOOLEAN, wantAgain \in BOOLEAN :
                                /\ (~submitted => ~wantAgain)
-                               /\ (submitted => (~uiPaused /\ uiSurfaceOpen /\ uiFramesInFlight < 2))
+                               /\ (submitted => (~uiPaused /\ uiSurfaceOpen /\ uiFramesInFlight < 1))
                                /\ LET newInFlight == IF submitted THEN uiFramesInFlight + 1 ELSE uiFramesInFlight
-                                      efAgain == submitted /\ wantAgain /\ newInFlight < 2
+                                      efAgain == FALSE
                                   IN
                                   /\ (efAgain => nextAfterAccept < MaxUiTok)
                                   /\ IF efAgain THEN
@@ -838,14 +841,38 @@ RasterInstallPrefetch ==
     /\ prefetch' = [prefetch EXCEPT !.window = "idle"]
     /\ UNCHANGED coreVars
 
+\* Occluded finite motion deadline arms only when unpaused and neither UI nor Raster owns vsync.
+UiArmMotionDeadline ==
+    /\ ~uiPaused
+    /\ schedArmed = NONE
+    /\ compExpected = NONE
+    /\ uiCompGen = NONE
+    /\ motionDeadline = "idle"
+    /\ motionDeadline' = "armed"
+    /\ UNCHANGED << coreVars, prefetch >>
+
+\* Motion deadline fires without touching vsync tokens or CompositorMode; only runs while unpaused
+\* and when CompositorMode does not hold ownership (never double-advances with Raster).
+UiSettleMotionDeadline ==
+    /\ motionDeadline = "armed"
+    /\ ~uiPaused
+    /\ compExpected = NONE
+    /\ uiCompGen = NONE
+    /\ motionDeadline' = "idle"
+    /\ UNCHANGED << coreVars, prefetch >>
+
 Next ==
     \/ /\ CoreNext
        /\ prefetch' = IF compExpected' = NONE \/ compActiveGen' /= compActiveGen
                       THEN EmptyPrefetch ELSE prefetch
-    \/ UiPrepareContent
-    \/ UiAbortPrefetch
-    \/ UiPublishPrefetch
-    \/ RasterInstallPrefetch
+       /\ motionDeadline' = IF uiPaused' \/ schedArmed' /= NONE \/ compExpected' /= NONE \/ uiCompGen' /= NONE
+                            THEN "idle" ELSE motionDeadline
+    \/ /\ UiPrepareContent /\ UNCHANGED motionDeadline
+    \/ /\ UiAbortPrefetch /\ UNCHANGED motionDeadline
+    \/ /\ UiPublishPrefetch /\ UNCHANGED motionDeadline
+    \/ /\ RasterInstallPrefetch /\ UNCHANGED motionDeadline
+    \/ UiArmMotionDeadline
+    \/ UiSettleMotionDeadline
 
 Spec == Init /\ [][Next]_vars
 
@@ -882,5 +909,10 @@ CompositorOwnershipConsistent ==
 \* A window in Preparing has a live UI turn that can publish or clear it.
 NoOrphanedPrefetch ==
     (prefetch.window = "preparing") = prefetch.pending
+
+\* Occluded motion deadline never coexists with pause, armed UI vsync, or Raster CompositorMode.
+MotionDeadlineSingleOwner ==
+    motionDeadline = "armed" =>
+        (~uiPaused /\ schedArmed = NONE /\ compExpected = NONE /\ uiCompGen = NONE)
 
 ====

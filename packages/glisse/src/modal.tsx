@@ -1,4 +1,5 @@
 import {
+  bindMotion,
   cleanup,
   context,
   effect,
@@ -12,6 +13,8 @@ import {
   type Accessor,
   type Child,
   type GestureEvent,
+  type MotionBindings,
+  type Node,
   type PointerEvent,
   type Ref,
   type StyleProp,
@@ -24,7 +27,7 @@ import { forwardNodeRef, Glass } from "./glass";
 import { GlassGroup } from "./glass-group";
 import { useControllable } from "./internal/controllable";
 import { CrossIcon } from "./internal/icons";
-import { createSpring } from "./internal/spring";
+import { createMotionSpring } from "./internal/motion";
 import {
   ControlSizeContext,
   DARK_INK_TOKENS,
@@ -253,34 +256,45 @@ function ModalRoot(props: ModalProps) {
   );
 
   const mounted = signal(open());
-  const animProgress = signal(open() ? 1 : 0);
+  const scrimNode = signal<Node | null>(null);
+  const panelNode = signal<Node | null>(null);
   const hasCustomHeader = signal(false);
   const hasCustomBody = signal(false);
   const hasCustomFooter = signal(false);
 
-  let closing = false;
-  const spring = createSpring(
-    open() ? 1 : 0,
-    ...MODAL_SPRING,
-    (v) => {
-      const t = Math.max(0, Math.min(1, v));
-      animProgress.set(t);
-      if (closing && t < 0.03) {
-        closing = false;
-        mounted.set(false);
-      }
-    },
-    reduceMotion,
-  );
+  const spring = createMotionSpring(open() ? 1 : 0, ...MODAL_SPRING, reduceMotion);
+  const panelScale = spring.value.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.94, 1],
+    extrapolate: "clamp",
+  });
+
+  effect(() => {
+    const node = scrimNode();
+    if (!node) return;
+    return bindMotion(node, { opacity: spring.value });
+  });
+
+  effect(() => {
+    const node = panelNode();
+    if (!node) return;
+    const bindings: MotionBindings = { opacity: spring.value };
+    if (!reduceMotion()) bindings.scale = panelScale;
+    return bindMotion(node, bindings);
+  });
 
   effect(() => {
     if (open()) {
-      closing = false;
       mounted.set(true);
       spring.set(1);
     } else if (mounted()) {
-      closing = true;
-      spring.set(0);
+      spring.set(0, {
+        restDisplacement: 0.025,
+        restVelocity: 0.5,
+        onComplete: (finished) => {
+          if (finished && !open()) mounted.set(false);
+        },
+      });
     }
   });
 
@@ -379,6 +393,8 @@ function ModalRoot(props: ModalProps) {
         <ControlSizeContext.Provider value={() => own.size}>
           <ModalContext.Provider value={modalCtx}>
             <View
+              ref={scrimNode}
+              pointerEvents={open() ? "auto" : "none"}
               role="dialog"
               focusable
               accessibilityLabel={
@@ -402,7 +418,6 @@ function ModalRoot(props: ModalProps) {
                 bottom: 0,
                 left: 0,
                 backgroundColor: tokens().scrim,
-                opacity: animProgress(),
                 alignItems: "center",
                 justifyContent: "center",
                 padding: SPACE[4],
@@ -410,7 +425,10 @@ function ModalRoot(props: ModalProps) {
             >
               <View
                 {...rest}
-                ref={(node) => forwardNodeRef(own.ref, node)}
+                ref={(node) => {
+                  panelNode.set(node);
+                  forwardNodeRef(own.ref, node);
+                }}
                 onPointerDown={(e: PointerEvent) => e.stopPropagation()}
                 onClick={(e: GestureEvent) => e.stopPropagation()}
                 style={[
@@ -421,8 +439,6 @@ function ModalRoot(props: ModalProps) {
                     cornerSmoothing: isSquircle(),
                     borderCurve: isSquircle() ? "continuous" : "circular",
                     overflow: "hidden",
-                    opacity: animProgress(),
-                    scale: `${reduceMotion() ? 1 : 0.94 + 0.06 * animProgress()} ${reduceMotion() ? 1 : 0.94 + 0.06 * animProgress()}` as `${number} ${number}`,
                     boxShadow:
                       scheme() === "dark"
                         ? "0px 20px 56px rgba(0, 0, 0, 0.56)"
@@ -471,7 +487,7 @@ function ModalRoot(props: ModalProps) {
   ));
 
   cleanup(() => {
-    spring.stop();
+    panelScale.dispose();
     disposeBack();
     disposeTop();
   });

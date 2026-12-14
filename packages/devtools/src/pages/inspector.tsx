@@ -1,4 +1,4 @@
-import { View, signal, Scroll, Text, cleanup, onFrame, requestFrame, debug } from "impasto";
+import { View, computed, createAnimationLoop, selector, signal, Scroll, Text, cleanup, debug } from "impasto";
 import { Button, Row, useTheme } from "../ui.tsx";
 /** Inspector page: tree snapshot plus pointer probe with breadcrumbs. */
 
@@ -42,12 +42,11 @@ export function InspectorPage() {
   const theme = useTheme();
   const rows = signal<FlatRow[]>([]);
   const selected = signal<number | null>(null);
+  const isSelectedNode = selector(selected);
   const probing = signal(false);
   const chain = signal<string>("");
-  let stopProbeFrame: (() => void) | undefined;
   const stopProbe = () => {
-    stopProbeFrame?.();
-    stopProbeFrame = undefined;
+    probeLoop.stop();
     if (probing()) {
       debug.setPointerTrace?.(false, false);
       probing.set(false);
@@ -87,14 +86,11 @@ export function InspectorPage() {
       highlights.set([]);
     }
   };
-  const startProbe = () => {
-    debug.setPointerTrace?.(true, true);
-    probing.set(true);
-    chain.set("");
-    stopProbeFrame = onFrame(() => {
+  const probeLoop = createAnimationLoop(
+    () => {
       const last = debug.lastPointer?.() ?? "null";
       if (typeof last !== "string") {
-        return;
+        return true;
       }
       try {
         const parsed = JSON.parse(last) as {
@@ -117,16 +113,24 @@ export function InspectorPage() {
             boxOf(leaf.id, "#ff3b30");
           }
           stopProbe();
+          return false;
         }
       } catch {
         /* keep probing until a clean tap */
       }
-      requestFrame();
-    });
-    requestFrame();
+      return true;
+    },
+    { frameRate: false, respectReduceMotion: false },
+  );
+  const startProbe = () => {
+    debug.setPointerTrace?.(true, true);
+    probing.set(true);
+    chain.set("");
+    probeLoop.start();
   };
-  const current = () =>
-    rows().find((row) => row.node.id === selected()) ?? null;
+  const current = computed(() =>
+    rows().find((row) => row.node.id === selected()) ?? null,
+  );
   return (
     <View
       style={{
@@ -154,7 +158,7 @@ export function InspectorPage() {
         </Text>
       </If>
       <Scroll style={{ flex: 1, minHeight: 0 }}><View class="gap-[1px]">
-        <Each of={rows().slice(0, 200)}>
+        <Each of={rows().slice(0, 200)} key={row => row.node.id}>
           {(row) => (
             <View
               onClick={() => {
@@ -165,7 +169,7 @@ export function InspectorPage() {
               <View
                 style={{
                   backgroundColor:
-                    selected() === row().node.id
+                    isSelectedNode(row().node.id)
                       ? theme().color.primary
                       : theme().color.surface,
                   borderRadius: 4,

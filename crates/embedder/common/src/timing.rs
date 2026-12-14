@@ -691,16 +691,20 @@ fn num(value: f64) -> String {
 fn layer_kind(kind: &engine::scene::LayerKind) -> &'static str {
     match kind {
         engine::scene::LayerKind::Offset { .. } => "offset",
-        engine::scene::LayerKind::Transform { .. } => "transform",
-        engine::scene::LayerKind::Clip { .. } | engine::scene::LayerKind::CornerClip { .. } => {
-            "clip"
-        }
+        engine::scene::LayerKind::Transform { .. }
+        | engine::scene::LayerKind::TransformMatrix { .. } => "transform",
+        engine::scene::LayerKind::Clip { .. }
+        | engine::scene::LayerKind::CornerClip { .. }
+        | engine::scene::LayerKind::ClipPath { .. }
+        | engine::scene::LayerKind::PathClip { .. } => "clip",
         engine::scene::LayerKind::Opacity { .. } => "opacity",
         engine::scene::LayerKind::Blur { .. } => "blur",
         engine::scene::LayerKind::ColorFilter { .. } => "colorFilter",
+        engine::scene::LayerKind::DropShadow { .. } => "dropShadow",
         engine::scene::LayerKind::BackdropBlur { .. } => "backdrop",
         engine::scene::LayerKind::BackdropMaterial { .. } => "backdropMaterial",
         engine::scene::LayerKind::Blend { .. } => "blend",
+        engine::scene::LayerKind::Mask { .. } => "mask",
         engine::scene::LayerKind::Picture { .. } => "picture",
         engine::scene::LayerKind::PlatformView { .. } => "platformView",
         engine::scene::LayerKind::Fill { .. } => "fill",

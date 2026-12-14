@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use embedder::{
-    Boot, BootError, Command, FrameRateHint, Launch, NativePtr, Services, SessionError, SurfaceId,
-    SurfaceTarget, Vsync,
+    Boot, BootError, Command, FramePerformanceHint, FrameRateHint, Launch, NativePtr, Services,
+    SessionError, SurfaceId, SurfaceTarget, Vsync,
 };
 use engine::scene::PathVerb;
 use engine::session::{InputEvent as EditEvent, Key, Metrics};
@@ -19,6 +19,7 @@ use jni::sys::jlong;
 use ndk::asset::AssetManager;
 use ndk::native_window::NativeWindow;
 
+use crate::adpf::AdpfHint;
 use crate::decode;
 use crate::insets::{insets_in_points, scene_point};
 use crate::motion;
@@ -63,6 +64,7 @@ struct Bridge {
     window_session: embedder::WindowSession,
     back_enabled: AtomicBool,
     hardware_buffers: Arc<AtomicBool>,
+    adpf: Arc<AdpfHint>,
 }
 
 impl Bridge {
@@ -616,6 +618,10 @@ impl Services for Shared {
         };
         self.0.apply_ime(call);
     }
+
+    fn performance_hint(&self) -> Option<Arc<dyn FramePerformanceHint>> {
+        Some(Arc::clone(&self.0.adpf) as Arc<dyn FramePerformanceHint>)
+    }
 }
 
 struct Viewport {
@@ -904,6 +910,9 @@ fn attach(env: &mut Env, request: Attach) -> Result<jlong, String> {
         .launch_url
         .filter(|_| !request.replayed_intent || !restoration.has_entries());
     let vm = env.get_java_vm().map_err(|error| error.to_string())?;
+    let _ = ANDROID_VM.set(vm.clone());
+    impasto::thread::register_android_priority_setter(set_process_thread_priority);
+    let adpf = AdpfHint::new(impasto::thread::current_tid());
     let bridge = Arc::new_cyclic(|bridge: &std::sync::Weak<Bridge>| {
         let native_channel = impasto::os::NativeChannel::new({
             let bridge = std::sync::Weak::clone(bridge);
@@ -951,6 +960,7 @@ fn attach(env: &mut Env, request: Attach) -> Result<jlong, String> {
             window_session: request.window_session,
             back_enabled: AtomicBool::new(false),
             hardware_buffers: Arc::default(),
+            adpf,
         }
     });
     let bridge_for_clock = Arc::clone(&bridge);
@@ -1026,10 +1036,8 @@ fn android_boot(
         .as_ref()
         .is_none_or(|enabled| enabled.iter().any(|name| name == "devtools"));
     let trace = decode::read_bytes(&script_assets, c"app.trace").is_some();
-    let ui_vm = bridge.vm.clone();
-    let raster_vm = bridge.vm.clone();
+    let adpf_for_raster = Arc::clone(&bridge.adpf);
     let factory: embedder::SessionFactory = Box::new(move |open, host| {
-        set_display_priority(&ui_vm, jni::jni_str!("ui-boot"));
         // ActivityHost publishes the first focused resume after the view is attached.
         let host = if let Some(modules) = modules {
             host.restrict(&modules)
@@ -1085,7 +1093,7 @@ fn android_boot(
         platform_runner: Some(platform_runner),
         launch_url: Arc::clone(&launch_url),
         open_raster: Box::new(move |fonts| {
-            set_display_priority(&raster_vm, jni::jni_str!("raster"));
+            adpf_for_raster.register_raster_thread(impasto::thread::current_tid());
             let mut raster = renderer.create_raster(fonts)?;
             if let Some(directory) = &pipeline_cache {
                 // SAFETY: cache_log_dir derives this directory from Context.getCacheDir().
@@ -1105,27 +1113,33 @@ fn android_boot(
     })
 }
 
-fn set_display_priority(vm: &jni::JavaVM, name: &jni::strings::JNIStr) {
-    const THREAD_PRIORITY_DISPLAY: i32 = -4;
-    let result = vm.attach_current_thread_with_config(
-        || jni::AttachConfig::default().thread_name(name),
-        Some(8),
-        |env| {
-            let result = env.call_static_method(
-                jni::jni_str!("android/os/Process"),
-                jni::jni_str!("setThreadPriority"),
-                jni::jni_sig!("(I)V"),
-                &[jni::objects::JValue::Int(THREAD_PRIORITY_DISPLAY)],
-            );
-            if result.is_err() && env.exception_check() {
-                env.exception_clear();
-            }
-            result.map(|_| ())
-        },
-    );
-    if let Err(error) = result {
-        tracing::debug!(target: "impasto::shell", %error, "display thread priority unavailable");
+static ANDROID_VM: OnceLock<jni::JavaVM> = OnceLock::new();
+
+fn set_process_thread_priority(nice: i32) -> bool {
+    let Some(vm) = ANDROID_VM.get() else {
+        return false;
+    };
+    let result = vm.attach_current_thread_for_scope(|env| {
+        let result = env.call_static_method(
+            jni::jni_str!("android/os/Process"),
+            jni::jni_str!("setThreadPriority"),
+            jni::jni_sig!("(I)V"),
+            &[jni::objects::JValue::Int(nice)],
+        );
+        if result.is_err() && env.exception_check() {
+            env.exception_clear();
+        }
+        result.map(|_| ())
+    });
+    if let Err(error) = &result {
+        tracing::debug!(
+            target: "impasto::shell",
+            nice,
+            %error,
+            "Android Process.setThreadPriority unavailable"
+        );
     }
+    result.is_ok()
 }
 
 fn detach(handle: jlong) {
@@ -1136,6 +1150,7 @@ fn detach(handle: jlong) {
     else {
         return;
     };
+    host.bridge.adpf.set_active(false);
     host.bridge.native_events.close();
     host.bridge.native_channel.close();
     host.link
@@ -1173,6 +1188,7 @@ fn release_window(host: &Host, keep_plugin_state: bool) {
 }
 
 fn destroy_surface(host: &Host) {
+    host.bridge.adpf.set_active(false);
     let Some(window) = host.ui(|ui| ui.window.take()) else {
         return;
     };
@@ -1187,6 +1203,7 @@ fn destroy_surface(host: &Host) {
 
 fn open_surface(host: &Host, window: NativeWindow) {
     destroy_surface(host);
+    host.bridge.adpf.set_active(true);
     let width = window.width();
     let height = window.height();
     host.ui(|ui| {

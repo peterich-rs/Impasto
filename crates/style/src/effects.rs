@@ -13,6 +13,38 @@ use crate::{
     style::{BorderStyle, Color, CornerRadii},
 };
 
+/// Radius specification for `clip-path: circle(...)` and `ellipse(...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum ClipRadius {
+    Length(DefiniteLength),
+    #[default]
+    ClosestSide,
+    FarthestSide,
+}
+
+/// Supported CSS `clip-path` shapes (`inset()`, `circle()`, `ellipse()`, `polygon()`, `path()`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClipShape {
+    Inset(ClipInset),
+    Circle {
+        radius: ClipRadius,
+        center: [DefiniteLength; 2],
+    },
+    Ellipse {
+        rx: ClipRadius,
+        ry: ClipRadius,
+        center: [DefiniteLength; 2],
+    },
+    Polygon {
+        even_odd: bool,
+        points: Arc<[(DefiniteLength, DefiniteLength)]>,
+    },
+    Path {
+        even_odd: bool,
+        data: Arc<str>,
+    },
+}
+
 /// `clipPath`: CSS's `inset()` shape, a rectangle inset from the view's
 /// border box, its corners rounded (`inset(8px 0 0 50% round 12px)`).
 /// Everything the view draws shows only inside it (its background, borders,
@@ -904,6 +936,22 @@ pub fn blur_radius(filters: &[Filter]) -> Points {
         .sum()
 }
 
+/// Drop shadows extracted from `filters` in declaration order.
+pub fn drop_shadows(filters: &[Filter]) -> Vec<(Points, Points, Points, Color)> {
+    filters
+        .iter()
+        .filter_map(|f| match *f {
+            Filter::DropShadow {
+                offset_x,
+                offset_y,
+                blur,
+                color,
+            } => Some((offset_x, offset_y, blur, color)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// `ios={{ backdropMaterial }}`: the system material a `backdropFilter` blur draws.
 ///
 /// iOS blurs a backdrop with a material rather than a plain Gaussian blur:
@@ -1469,9 +1517,9 @@ pub struct Effects {
     /// drawn, top layer first (CSS order). Only gradients: CSS also takes
     /// images and shapes here, which no platform of Impasto draws yet.
     pub mask_images: Vec<Gradient>,
-    /// `clipPath`: the inset rounded rectangle everything the view draws is
-    /// clipped to, and outside which nothing of it is hit.
-    pub clip_path: Option<ClipInset>,
+    /// `clipPath`: the shape everything the view draws is clipped to, and
+    /// outside which nothing of it is hit.
+    pub clip_path: Option<ClipShape>,
 }
 
 impl Effects {

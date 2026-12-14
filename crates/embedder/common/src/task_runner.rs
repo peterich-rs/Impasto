@@ -116,46 +116,7 @@ struct ThreadQueue {
     changed: Condvar,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ThreadRole {
-    Render,
-    UiBoot,
-    Background,
-}
-
-impl ThreadRole {
-    #[cfg(target_vendor = "apple")]
-    #[expect(unsafe_code, reason = "sets the QoS of the calling Apple thread")]
-    pub(crate) fn apply(self) {
-        use libc::qos_class_t::{QOS_CLASS_USER_INTERACTIVE, QOS_CLASS_UTILITY};
-        let class = match self {
-            Self::Render | Self::UiBoot => QOS_CLASS_USER_INTERACTIVE,
-            Self::Background => QOS_CLASS_UTILITY,
-        };
-        // SAFETY: this call takes only a valid QoS enum and the default relative priority.
-        let status = unsafe { libc::pthread_set_qos_class_self_np(class, 0) };
-        if status != 0 {
-            tracing::debug!(?self, status, "could not set thread QoS");
-        }
-    }
-
-    #[cfg(target_os = "android")]
-    #[expect(
-        unsafe_code,
-        reason = "sets the display priority of the calling Android thread"
-    )]
-    pub(crate) fn apply(self) {
-        if matches!(self, Self::Render) {
-            // SAFETY: PRIO_PROCESS with id zero addresses the calling Linux thread.
-            if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -4) } != 0 {
-                tracing::debug!(error = %std::io::Error::last_os_error(), "could not set display priority");
-            }
-        }
-    }
-
-    #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
-    pub(crate) fn apply(self) {}
-}
+pub use impasto::thread::ThreadRole;
 
 pub struct ThreadTaskRunner {
     id: TaskQueueId,

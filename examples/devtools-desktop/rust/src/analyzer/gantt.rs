@@ -142,7 +142,7 @@ pub(crate) fn matches_problem(frame: &FrameRecord, budget: f64, kind: &str) -> b
         }
         "raster" => flags.raster,
         "gpu" => flags.gpu,
-        "dropped" => frames::failed_or_skipped(frame) || frame.timing.missed_vsync,
+        "dropped" => frames::dropped_vsyncs(frame, budget) > 0 || frame.timing.missed_vsync,
         _ => flags.any() || frames::failed_or_skipped(frame) || frame.timing.missed_vsync,
     }
 }

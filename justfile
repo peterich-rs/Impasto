@@ -95,6 +95,18 @@ glisse-test:
     cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/glisse" analyze --platform macos --deny-warnings
     cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/glisse" test
 
+# Build and run the Sakuga VFX anime-reactive component library showcase and tests.
+sakuga-dist:
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/sakuga" pack src/main.tsx dist/sakuga.js
+
+sakuga: sakuga-dist
+    cargo run --manifest-path "{{root}}/Cargo.toml" -p embedder-macos -- --title "Sakuga VFX — Anime-Reactive UI for Impasto" --width 1280 --height 860 --js "{{root}}/examples/sakuga/dist/sakuga.js"
+
+sakuga-test:
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/sakuga" sync --platform macos
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/sakuga" analyze --platform macos --deny-warnings
+    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/sakuga" test
+
 # Unified benchmark suite and release microbenchmarks.
 bench-test:
     cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p cli -- --project "{{root}}/examples/bench" sync --platform macos

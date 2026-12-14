@@ -29,6 +29,7 @@ pub(super) fn handle(runtime: &mut UiHost, command: Command) -> Result<bool, Boo
         command @ (Command::Lifecycle(_)
         | Command::BackGesture(_)
         | Command::WindowDisplay(_)
+        | Command::PowerSource(_)
         | Command::WindowStateChanged(_)
         | Command::Settings(_)
         | Command::PointerExit(_)
@@ -52,6 +53,11 @@ pub(super) fn handle(runtime: &mut UiHost, command: Command) -> Result<bool, Boo
 fn input(runtime: &mut UiHost, command: Command) -> Result<bool, BootError> {
     match command {
         Command::Pointer(event) => {
+            if matches!(event.phase, engine::input::Phase::Down)
+                && let Some(hint) = runtime.performance_hint.as_ref()
+            {
+                hint.notify_interaction();
+            }
             if runtime.input.push_pointer(event) {
                 arm(runtime);
             }
@@ -96,6 +102,11 @@ fn session(runtime: &mut UiHost, command: Command) -> Result<bool, BootError> {
                 session_call(|| session.window_display(display));
                 arm(runtime);
             }
+        }
+        Command::PowerSource(source) => {
+            runtime.power_source = source;
+            let policy = super::effective_frame_rate_policy(runtime);
+            runtime.compositor.mode.set_policy(policy);
         }
         Command::Settings(settings) => settings_cmd(runtime, &settings),
         Command::WindowStateChanged(key) => {
@@ -169,6 +180,9 @@ fn lifecycle(runtime: &mut UiHost, state: engine::session::Lifecycle) {
     }
     let arm_frame = match (state, runtime.input.is_paused()) {
         (engine::session::Lifecycle::Hidden | engine::session::Lifecycle::Paused, _) => {
+            if let Some(hint) = runtime.performance_hint.as_ref() {
+                hint.set_active(false);
+            }
             if let Some(service) = runtime.images.service.as_ref() {
                 service.pause_animations();
             }
@@ -177,6 +191,9 @@ fn lifecycle(runtime: &mut UiHost, state: engine::session::Lifecycle) {
             runtime.input.pause()
         }
         (engine::session::Lifecycle::Resumed, _) | (engine::session::Lifecycle::Inactive, true) => {
+            if let Some(hint) = runtime.performance_hint.as_ref() {
+                hint.set_active(true);
+            }
             let resumed_animations = runtime
                 .images
                 .service
@@ -219,8 +236,13 @@ fn lifecycle(runtime: &mut UiHost, state: engine::session::Lifecycle) {
             super::idle_gc::resume(runtime, std::time::Instant::now());
             arm
         }
-        (engine::session::Lifecycle::Inactive, false)
-        | (engine::session::Lifecycle::Detached, _) => false,
+        (engine::session::Lifecycle::Inactive, false) => false,
+        (engine::session::Lifecycle::Detached, _) => {
+            if let Some(hint) = runtime.performance_hint.as_ref() {
+                hint.set_active(false);
+            }
+            false
+        }
     };
     if arm_frame {
         arm(runtime);

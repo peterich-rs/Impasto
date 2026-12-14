@@ -1113,11 +1113,16 @@ fn mask_image_parses() {
 
 #[test]
 fn clip_path_parses_css_inset_shapes() {
+    use crate::effects::ClipShape;
     use crate::geometry::{Corners, Edges, px};
     let clip = |v: &str| {
         let mut s = Style::default();
-        s.set("clipPath", StyleValue::Str(v))
-            .map(|()| s.view.clip_path().copied())
+        s.set("clipPath", StyleValue::Str(v)).map(|()| {
+            s.view.clip_path().map(|shape| match shape {
+                ClipShape::Inset(inset) => *inset,
+                _ => panic!("expected inset"),
+            })
+        })
     };
     let insets = |c: ClipInset| (c.offsets, c.fractions.map(|f| f.0), c.radii);
     // One to four edges as `margin` takes them, lengths and percentages.
@@ -1176,7 +1181,20 @@ fn clip_path_parses_css_inset_shapes() {
     s.set("clipPath", StyleValue::Null).unwrap();
     assert!(s.view.clip_path().is_none());
     assert!(s.view.effects.is_none());
-    // Other shapes and forms Impasto does not draw are rejected.
+    // Circle, ellipse, polygon, and path shapes are accepted.
+    for good in [
+        "circle(10px)",
+        "circle(closest-side at 25% 75%)",
+        "ellipse(40% 50% at center)",
+        "polygon(0 0, 100% 0, 50% 100%)",
+        "polygon(evenodd, 0 0, 10px 0, 10px 10px)",
+        "path(\"M0 0 L10 0 L10 10 Z\")",
+    ] {
+        let mut st = Style::default();
+        assert!(st.set("clipPath", StyleValue::Str(good)).is_ok(), "{good}");
+        assert!(st.view.clip_path().is_some(), "{good}");
+    }
+    // Malformed shapes and unsupported references are rejected.
     for bad in [
         "inset()",
         "inset(1px 2px 3px 4px 5px)",
@@ -1187,8 +1205,10 @@ fn clip_path_parses_css_inset_shapes() {
         "inset(1px round 2px / 4px)",
         "inset(1px",
         "inset(red)",
-        "circle(10px)",
-        "polygon(0 0, 10px 0, 0 10px)",
+        "circle(10px 20px)",
+        "ellipse(10px)",
+        "polygon()",
+        "path(\"\")",
         "url(#clip)",
     ] {
         assert_eq!(clip(bad), Err(StyleError::InvalidValue), "{bad}");

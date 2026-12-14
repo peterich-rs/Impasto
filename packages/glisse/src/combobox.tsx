@@ -1,4 +1,5 @@
 import {
+  bindMotion,
   cleanup,
   effect,
   Overlay,
@@ -9,6 +10,7 @@ import {
   View,
   windowMetrics,
   type Child,
+  type MotionBindings,
   type Node,
   type Ref,
   type StyleProp,
@@ -19,7 +21,7 @@ import { forwardNodeRef, Glass } from "./glass";
 import { Input } from "./input";
 import { useControllable } from "./internal/controllable";
 import { CheckIcon, ChevronDownIcon } from "./internal/icons";
-import { createSpring } from "./internal/spring";
+import { createMotionSpring } from "./internal/motion";
 import {
   CONTROL_SIZES,
   RADIUS,
@@ -85,13 +87,12 @@ export function Combobox(props: ComboboxProps) {
   const { scheme, tokens, cornerShape, reduceMotion } = useGlisseTheme();
   const rootNode = signal<Node | null>(null);
   const inputNode = signal<Node | null>(null);
+  const popupNode = signal<Node | null>(null);
   const fieldSize = signal({ width: 280, height: 44 });
   const open = signal(false);
   const mounted = signal(false);
   const typed = signal(false);
   const activeValue = signal<string | null>(null);
-  const animScale = signal(0.5);
-  const animOpacity = signal(0);
 
   const [value, setValue] = useControllable<string | null>(
     () => own.value,
@@ -109,23 +110,30 @@ export function Combobox(props: ComboboxProps) {
     own.onInputValueChange,
   );
 
-  let closing = false;
-  const openSpring = createSpring(
-    0,
-    ...COMBOBOX_SPRING,
-    (v) => {
-      const t = Math.max(0, Math.min(1, v));
-      animScale.set(0.5 + 0.5 * t);
-      animOpacity.set(Math.max(0, Math.min(1, t / 0.5)));
-      if (closing && t < 0.03) {
-        closing = false;
-        mounted.set(false);
-      }
-    },
-    reduceMotion,
-  );
+  const openSpring = createMotionSpring(0, ...COMBOBOX_SPRING, reduceMotion);
+  const animScale = openSpring.value.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.5, 1],
+    extrapolate: "clamp",
+  });
+  const animOpacity = openSpring.value.interpolate({
+    inputRange: [0, 0.5, 1],
+    outputRange: [0, 1, 1],
+    extrapolate: "clamp",
+  });
 
-  cleanup(() => openSpring.stop());
+  effect(() => {
+    const node = popupNode();
+    if (!node) return;
+    const bindings: MotionBindings = { opacity: animOpacity };
+    if (!reduceMotion()) bindings.scale = animScale;
+    return bindMotion(node, bindings);
+  });
+
+  cleanup(() => {
+    animScale.dispose();
+    animOpacity.dispose();
+  });
 
   effect(() => {
     if (!open()) {
@@ -152,18 +160,22 @@ export function Combobox(props: ComboboxProps) {
     if (own.disabled) return;
     const c = chosenItem();
     activeValue.set(c && !c.disabled ? c.value : reachable()[0]?.value ?? null);
-    closing = false;
     open.set(true);
     mounted.set(true);
-    openSpring.set(0, true);
-    openSpring.set(1, false, 8);
+    openSpring.set(0, { instant: true });
+    openSpring.set(1, { velocity: 8 });
   };
 
   const hide = () => {
     if (!open()) return;
     open.set(false);
-    closing = true;
-    openSpring.set(0);
+    openSpring.set(0, {
+      restDisplacement: 0.025,
+      restVelocity: 0.5,
+      onComplete: (finished) => {
+        if (finished && !open()) mounted.set(false);
+      },
+    });
   };
 
   const choose = (item: ComboboxItem) => {
@@ -289,13 +301,12 @@ export function Combobox(props: ComboboxProps) {
           style={{ paddingTop: 6, paddingBottom: 6 }}
         >
           <View
+            ref={popupNode}
             style={{
               width: Math.max(200, fieldSize().width),
               borderRadius: cardRadius,
               cornerSmoothing: isSquircle(),
               borderCurve: isSquircle() ? "continuous" : "circular",
-              opacity: animOpacity(),
-              scale: `${reduceMotion() ? 1 : animScale()} ${reduceMotion() ? 1 : animScale()}` as `${number} ${number}`,
               boxShadow:
                 scheme() === "dark"
                   ? "0px 16px 40px rgba(0, 0, 0, 0.48)"

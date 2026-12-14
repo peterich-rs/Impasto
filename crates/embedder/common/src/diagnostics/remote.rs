@@ -198,6 +198,7 @@ impl Agent {
             topology: frame
                 .and_then(|frame| frame.schedule.topology)
                 .map(str::to_owned),
+            telemetry_profile: Some(self.hub.profile().as_str().to_owned()),
         }
     }
 }
@@ -409,7 +410,9 @@ async fn serve(stream: TcpStream, agent: Arc<Agent>) {
             Next::Incoming(Some(Ok(Message::Pong(_)))) => continue,
             Next::Incoming(_) => break,
             Next::Finished(result) => result,
-            Next::Update if v2 => subscription.update(hub).map(text),
+            Next::Update if v2 => subscription
+                .update_text(hub)
+                .map(|body| Message::Text(body.into())),
             Next::Update => cursor.and_then(|since| {
                 let (revision, reset, samples) = hub.frame_updates(since);
                 if revision == since {

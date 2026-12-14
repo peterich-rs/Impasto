@@ -205,8 +205,13 @@ pub(in crate::player::vm) struct Dom {
     index: Rc<RefCell<NodeIndex>>,
     pub(super) hot_invoke: RefCell<Option<Saved>>,
     pub(super) split: RefCell<Option<Saved>>,
+    pub(super) frame_clock_api: RefCell<Option<Saved>>,
+    pub(super) motion_api: RefCell<Option<Saved>>,
+    pub(in crate::player::vm) timeline_resolvers:
+        RefCell<HashMap<engine::motion::TimelineId, Saved>>,
     pub(super) vector_factory: RefCell<Option<Saved>>,
     pub(super) path_constructor: RefCell<Option<Saved>>,
+    pub(super) offscreen_constructor: RefCell<Option<Saved>>,
     pub(super) root: RefCell<Option<Saved>>,
     pub(super) overlay: RefCell<Option<Saved>>,
     pub(super) overlay_id: Cell<Option<engine::NodeId>>,
@@ -338,8 +343,12 @@ impl Dom {
         self.index.borrow_mut().slots.clear();
         self.hot_invoke.take();
         self.split.take();
+        self.frame_clock_api.take();
+        self.motion_api.take();
+        self.timeline_resolvers.borrow_mut().clear();
         self.vector_factory.take();
         self.path_constructor.take();
+        self.offscreen_constructor.take();
         self.class_strings.borrow_mut().clear();
         self.atoms.take();
     }

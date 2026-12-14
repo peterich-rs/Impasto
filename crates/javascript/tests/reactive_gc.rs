@@ -145,8 +145,10 @@ fn interrupt_escapes_error_boundary_and_aborts_memo_and_effect_drains() {
                 globalThis.trigger = N.signal(false);
                 N.ErrorBoundary({{
                     children() {{
-                        N.{first}(() => {{ if (trigger() && spin) for (;;) {{}} }});
-                        N.{first}(() => {{ if (trigger()) trace += 'second'; }});
+                        const a = N.{first}(() => {{ if (trigger() && spin) for (;;) {{}} }});
+                        const b = N.{first}(() => {{ if (trigger()) trace += 'second'; }});
+                        if (typeof a === 'function') N.renderEffect(() => a());
+                        if (typeof b === 'function') N.renderEffect(() => b());
                         N.effect(() => {{ if (trigger()) trace += 'effect'; }});
                     }},
                     fallback() {{ trace += 'fallback'; }},
@@ -486,7 +488,7 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 });
                 m();
             });
-            try { N.flush(() => a.set(1)); } catch (_) {}
+            try { a.set(1); m(); } catch (_) {}
             return [m(), m()];
         "#),
         "[1,1]"
@@ -509,7 +511,7 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 });
                 m();
             });
-            try { N.flush(() => x.set(1)); } catch (_) {}
+            try { x.set(1); m(); } catch (_) {}
             const log = [];
             N.flush(() => {
                 x.set(3);
@@ -525,8 +527,9 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
         run(r#"
             const s = N.signal(0);
             const log = [];
+            let m;
             N.root(() => {
-                const m = N.computed(() => {
+                m = N.computed(() => {
                     const n = s();
                     log.push("run");
                     if (n === 1) {
@@ -542,7 +545,7 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 });
                 m();
             });
-            try { N.flush(() => s.set(1)); } catch (e) { log.push(e.message); }
+            try { s.set(1); m(); } catch (e) { log.push(e.message); }
             return log;
         "#),
         r#"["run","run","cleanup","boom"]"#
@@ -606,7 +609,7 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 });
                 m();
             });
-            try { N.flush(() => s.set(1)); } catch (_) {}
+            try { N.flush(() => { s.set(1); m(); }); } catch (_) {}
             return [log, m(), m()];
         "#),
         "[[2],2,2]"
@@ -632,7 +635,7 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 m();
             });
             const log = [];
-            try { N.flush(() => s.set(1)); } catch (e) { log.push("set:" + e.message); }
+            try { N.flush(() => { s.set(1); m(); }); } catch (e) { log.push("set:" + e.message); }
             try { log.push("read:" + m()); } catch (e) { log.push("read:" + e.message); }
             return log;
         "#),
@@ -663,7 +666,7 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 });
                 m();
             });
-            try { N.flush(() => s.set(1)); } catch (e) { log.push("set:" + e.message); }
+            try { N.flush(() => { s.set(1); m(); }); } catch (e) { log.push("set:" + e.message); }
             N.flush(() => tick.set(1));
             log.push("val:" + m());
             return log;
@@ -737,7 +740,7 @@ fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
                 c = N.computed(() => b() + 10);
                 c();
             });
-            try { N.flush(() => x.set(1)); } catch (_) {}
+            try { x.set(1); m(); } catch (_) {}
             let readInside;
             N.flush(() => {
                 x.set(2);
@@ -919,6 +922,7 @@ fn cyclic_custom_equality_reenters_the_graph_and_is_collected() {
                         return previous === next;
                     },
                 });
+                if (memo() !== 3) throw Error("initial memo");
                 signal.set(1);
                 if (signal() !== 1 || signalCalls !== 2) throw Error("nested signal write");
                 source.set(4);
@@ -955,6 +959,7 @@ fn reentrant_memo_equality_keeps_the_value_from_the_newer_computation() {
                     return previous === next;
                 },
             });
+            if (memo() !== 0) throw Error("initial memo");
             source.set(1);
             return memo();
         "#),
@@ -1029,7 +1034,7 @@ fn resource_settlement_flushes_error_boundary_before_the_next_js_entry() {
 }
 
 #[test]
-fn default_equality_matches_javascript_strict_equality() {
+fn default_equality_matches_javascript_same_value() {
     assert_eq!(
         run(r#"
             const signal = N.signal(+0);
@@ -1038,7 +1043,7 @@ fn default_equality_matches_javascript_strict_equality() {
             const dispose = N.root(dispose => {
                 N.renderEffect(() => {
                     const value = signal();
-                    values.push(Object.is(value, +0) ? "+0" : String(value));
+                    values.push(Object.is(value, +0) ? "+0" : Object.is(value, -0) ? "-0" : String(value));
                 });
                 return dispose;
             });
@@ -1049,7 +1054,7 @@ fn default_equality_matches_javascript_strict_equality() {
             dispose();
             return values;
         "#),
-        r#"["+0","NaN","NaN","9007199254740993","9007199254740994","Symbol(same)","Symbol(same)"]"#
+        r#"["+0","-0","NaN","9007199254740993","9007199254740994","Symbol(same)","Symbol(same)"]"#
     );
 }
 
@@ -1303,4 +1308,358 @@ fn synchronous_error_boundary_resets_stop_and_report_an_error() {
     runtime
         .eval_script("N.flush()", "recover.js")
         .expect("the boundary queue was drained");
+}
+
+#[test]
+fn selector_notifies_only_previous_and_next_keys_and_collects_cleanly() {
+    let mut runtime = boot(RuntimeLimits::default());
+    let (before, _) = slots(&runtime);
+    runtime
+        .eval_script(
+            r#"
+            N.root(dispose => {
+                globalThis.dispose = dispose;
+                const selected = N.signal(0);
+                const isSelected = N.selector(selected);
+                globalThis.selected = selected;
+                globalThis.isSelected = isSelected;
+                globalThis.runs = 0;
+                const states = [];
+                for (let i = 0; i < 200; i++) {
+                    const key = i;
+                    N.renderEffect(() => {
+                        runs++;
+                        states[key] = isSelected(key);
+                    });
+                }
+                globalThis.states = states;
+                globalThis.weakSel = new WeakRef(isSelected);
+            });
+            "#,
+            "selector-setup.js",
+        )
+        .expect("setup selector");
+    assert_eq!(eval::<u32>(&runtime, "runs"), 200);
+    assert!(eval::<bool>(
+        &runtime,
+        "states[0] === true && states[42] === false"
+    ));
+
+    // Changing 0 -> 42 must re-run ONLY keys 0 and 42 (2 runs, not 200!).
+    runtime
+        .eval_script("N.flush(() => selected.set(42));", "select-42.js")
+        .expect("select 42");
+    assert_eq!(eval::<u32>(&runtime, "runs"), 202);
+    assert!(eval::<bool>(
+        &runtime,
+        "states[0] === false && states[42] === true"
+    ));
+
+    // Writing same key 42 again notifies 0 subscribers.
+    runtime
+        .eval_script("N.flush(() => selected.set(42));", "select-42-again.js")
+        .expect("select 42 again");
+    assert_eq!(eval::<u32>(&runtime, "runs"), 202);
+
+    // Glitch-free pull before flush reflects new selection synchronously.
+    assert!(eval::<bool>(
+        &runtime,
+        "(() => { selected.set(99); return !isSelected(42) && isSelected(99); })()"
+    ));
+    runtime
+        .eval_script("N.flush();", "flush-99.js")
+        .expect("flush 99");
+    assert!(eval::<bool>(
+        &runtime,
+        "states[42] === false && states[99] === true"
+    ));
+
+    // String vs BigInt key distinction ("1" != 1n) and custom comparator.
+    assert_eq!(
+        run(r#"
+            const cur = N.signal("1");
+            const is = N.selector(cur);
+            const log = [];
+            const stop = N.root(stop => {
+                N.renderEffect(() => log.push("str:" + is("1")));
+                N.renderEffect(() => log.push("big:" + is(1n)));
+                return stop;
+            });
+            N.flush(() => cur.set(1n));
+            stop();
+            return log;
+        "#),
+        r#"["str:true","big:false","str:false","big:true"]"#
+    );
+
+    // Disposing the root releases all per-key signals and allows GC of the selector.
+    runtime
+        .eval_script(
+            "dispose(); globalThis.isSelected = null; globalThis.selected = null;",
+            "selector-dispose.js",
+        )
+        .expect("dispose selector");
+    runtime.run_gc().expect("collect selector");
+    assert!(eval::<bool>(&runtime, "weakSel.deref() === undefined"));
+    assert_eq!(slots(&runtime).0, before);
+}
+
+#[test]
+fn store_tracks_leaf_fields_reconciles_keyed_arrays_produces_and_collects() {
+    let mut runtime = boot(RuntimeLimits::default());
+    let (before, _) = slots(&runtime);
+    runtime
+        .eval_script(
+            r#"
+            N.root(dispose => {
+                globalThis.dispose = dispose;
+                const [state, setState] = N.store({
+                    user: { name: "Alice", age: 30 },
+                    items: [
+                        { id: 1, title: "One", unread: 0 },
+                        { id: 2, title: "Two", unread: 1 },
+                        { id: 3, title: "Three", unread: 2 },
+                    ],
+                });
+                globalThis.state = state;
+                globalThis.setState = setState;
+                globalThis.counts = { name: 0, age: 0, item2Title: 0, item2Unread: 0, len: 0 };
+
+                N.renderEffect(() => { state.user.name; counts.name++; });
+                N.renderEffect(() => { state.user.age; counts.age++; });
+                N.renderEffect(() => { state.items[1].title; counts.item2Title++; });
+                N.renderEffect(() => { state.items[1].unread; counts.item2Unread++; });
+                N.renderEffect(() => { state.items.length; counts.len++; });
+
+                if (!Array.isArray(state.items)) throw Error("store array must pass Array.isArray");
+                if (state.user !== state.user) throw Error("child proxy must be referentially stable");
+                if (JSON.stringify(state.user) !== '{"name":"Alice","age":30}') {
+                    throw Error("JSON.stringify failed: " + JSON.stringify(state.user));
+                }
+                if (N.unwrap(state).user.name !== "Alice") throw Error("unwrap failed");
+                globalThis.weakStore = new WeakRef(state);
+            });
+
+            // Setting equal value must NOT trigger any effect.
+            N.flush(() => setState("user", "name", "Alice"));
+            if (counts.name !== 1) throw Error("equal store set notified");
+
+            // Updating only `user.name` must NOT notify `user.age`.
+            N.flush(() => setState("user", "name", "Bob"));
+            if (counts.name !== 2 || counts.age !== 1) {
+                throw Error("sibling field notified: " + JSON.stringify(counts));
+            }
+
+            // Reconcile array where ONLY item id=2 unread changes:
+            // title & length must NOT re-run!
+            N.flush(() => setState("items", N.reconcile([
+                { id: 1, title: "One", unread: 0 },
+                { id: 2, title: "Two", unread: 5 },
+                { id: 3, title: "Three", unread: 2 },
+            ])));
+            if (counts.item2Unread !== 2 || counts.item2Title !== 1 || counts.len !== 1) {
+                throw Error("reconcile over-notified: " + JSON.stringify(counts));
+            }
+
+            // Produce draft mutation (including array push & nested write) batches cleanly.
+            N.flush(() => setState(N.produce(draft => {
+                draft.user.age = 31;
+                draft.items.push({ id: 4, title: "Four", unread: 0 });
+            })));
+            if (counts.age !== 2 || counts.len !== 2 || state.items.length !== 4) {
+                throw Error("produce failed: " + JSON.stringify(counts));
+            }
+
+            // Predicate path update:
+            N.flush(() => setState("items", item => item.id === 2, "title", "Two!"));
+            if (counts.item2Title !== 2 || state.items[1].title !== "Two!") {
+                throw Error("predicate setStore failed");
+            }
+
+            // Direct mutation on read-only proxy is rejected in strict mode.
+            let threw = false;
+            try { "use strict"; state.user.name = "Hack"; } catch (_) { threw = true; }
+            if (!threw || state.user.name !== "Bob") throw Error("readonly guard failed");
+            "#,
+            "store-test.js",
+        )
+        .expect("store test script");
+
+    runtime
+        .eval_script(
+            "dispose(); globalThis.state = null; globalThis.setState = null;",
+            "store-dispose.js",
+        )
+        .expect("dispose store");
+    runtime.run_gc().expect("collect store");
+    assert!(eval::<bool>(&runtime, "weakStore.deref() === undefined"));
+    assert_eq!(slots(&runtime).0, before);
+}
+
+#[test]
+fn async_computed_loading_boundary_is_pending_and_error_boundary() {
+    let mut runtime = boot(RuntimeLimits::default());
+    runtime
+        .eval_script(
+            r#"
+            globalThis.resolvers = [];
+            globalThis.aborted = [];
+            globalThis.pendingLog = [];
+            globalThis.textLog = [];
+
+            N.root(dispose => {
+                globalThis.dispose = dispose;
+                const userId = N.signal(1);
+                globalThis.userId = userId;
+
+                const user = N.computed(() => {
+                    const id = userId();
+                    let cancelled = false;
+                    N.cleanup(() => { cancelled = true; aborted.push(id); });
+                    return new Promise((resolve, reject) => {
+                        resolvers.push({ id, resolve, reject, cancelled: () => cancelled });
+                    });
+                });
+
+                const greeting = N.computed(() => "Hello " + user().name);
+                globalThis.greeting = greeting;
+
+                globalThis.view = N.ErrorBoundary({
+                    fallback(err, reset) {
+                        globalThis.resetBoundary = reset;
+                        return "ERR:" + err.message;
+                    },
+                    children() {
+                        const loaded = N.Loading({
+                            fallback: "LOADING",
+                            children() {
+                                return greeting();
+                            },
+                        });
+                        return loaded;
+                    },
+                });
+                globalThis.readView = () => {
+                    let v = view();
+                    while (typeof v === "function") v = v();
+                    return v;
+                };
+
+                N.renderEffect(() => {
+                    pendingLog.push(N.isPending(() => greeting()));
+                });
+                N.renderEffect(() => {
+                    textLog.push(readView());
+                });
+            });
+            "#,
+            "async-setup.js",
+        )
+        .expect("setup async memo + Loading + isPending");
+
+    // 1. Initial load suspends into <Loading fallback="LOADING"> and isPending() is true.
+    assert_eq!(eval::<String>(&runtime, "readView()"), "LOADING");
+    assert_eq!(
+        eval::<String>(&runtime, "JSON.stringify(pendingLog)"),
+        "[true]"
+    );
+
+    // 2. Resolving first load atomically reveals children and flips isPending to false.
+    runtime
+        .eval_script("resolvers[0].resolve({ name: 'Alice' });", "resolve-1.js")
+        .expect("resolve 1");
+    runtime
+        .checkpoint(|ctx| panic!("checkpoint 1: {:?}", ctx.catch()))
+        .expect("flush 1");
+    assert_eq!(eval::<String>(&runtime, "readView()"), "Hello Alice");
+    assert_eq!(
+        eval::<String>(&runtime, "JSON.stringify(pendingLog)"),
+        "[true,false]"
+    );
+
+    // 3. Refreshing (userId 1 -> 2): keeps previous view ("Hello Alice", NO Loading flash!)
+    //    while isPending flips to true, and cleanup aborts previous run.
+    runtime
+        .eval_script("N.flush(() => userId.set(2));", "refresh-2.js")
+        .expect("refresh 2");
+    assert_eq!(eval::<String>(&runtime, "readView()"), "Hello Alice");
+    assert_eq!(
+        eval::<String>(&runtime, "JSON.stringify(pendingLog)"),
+        "[true,false,true]"
+    );
+    assert_eq!(eval::<String>(&runtime, "JSON.stringify(aborted)"), "[1]");
+
+    // 4. Superseding with userId 3 before userId 2 settles:
+    //    resolving stale request 2 must be ignored; resolving 3 updates view & flips isPending to false.
+    runtime
+        .eval_script("N.flush(() => userId.set(3));", "refresh-3.js")
+        .expect("refresh 3");
+    runtime
+        .eval_script(
+            "resolvers[1].resolve({ name: 'StaleBob' }); resolvers[2].resolve({ name: 'Carol' });",
+            "resolve-stale-and-fresh.js",
+        )
+        .expect("resolve 2 and 3");
+    runtime
+        .checkpoint(|ctx| panic!("checkpoint 2: {:?}", ctx.catch()))
+        .expect("flush 2");
+    assert_eq!(eval::<String>(&runtime, "readView()"), "Hello Carol");
+    assert_eq!(
+        eval::<String>(&runtime, "JSON.stringify(pendingLog)"),
+        "[true,false,true,false]"
+    );
+
+    // 5. Async rejection releases Loading and is caught by enclosing ErrorBoundary.
+    runtime
+        .eval_script("N.flush(() => userId.set(4));", "refresh-4.js")
+        .expect("refresh 4");
+    runtime
+        .eval_script(
+            "resolvers[3].reject(new Error('network boom'));",
+            "reject-4.js",
+        )
+        .expect("reject 4");
+    runtime
+        .checkpoint(|ctx| panic!("checkpoint 3: {:?}", ctx.catch()))
+        .expect("flush 3");
+    assert_eq!(eval::<String>(&runtime, "readView()"), "ERR:network boom");
+
+    // 6. Fast path: already-resolved Promise settles synchronously without suspending!
+    assert_eq!(
+        run(r#"
+            const fast = N.computed(() => Promise.resolve(123));
+            return [N.isPending(() => fast()), fast()];
+        "#),
+        "[false,123]"
+    );
+
+    runtime
+        .eval_script("dispose();", "async-dispose.js")
+        .expect("dispose async test");
+}
+
+#[test]
+fn store_produce_unshift_unwraps_draft_elements_and_tears_down_cleanly() {
+    let mut runtime = boot(RuntimeLimits::default());
+    runtime
+        .eval_script(
+            r#"
+            const [state, setState] = N.store({
+                items: [{ id: 1, status: "pending" }],
+            });
+            N.flush(() => {
+                setState(N.produce((draft) => {
+                    draft.items.unshift({ id: 2, status: "pending" });
+                }));
+            });
+            globalThis.readResult = state.items.map((item) => `${item.id}:${item.status}`).join(",");
+            "#,
+            "store-produce-unshift.js",
+        )
+        .expect("unshift inside produce should not store revoked draft proxies");
+    assert_eq!(
+        eval::<String>(&runtime, "readResult"),
+        "2:pending,1:pending"
+    );
+    runtime.run_gc().expect("gc after produce unshift");
 }
