@@ -8,10 +8,6 @@ type IconSpec = {
 };
 
 const icons = {
-  brand: {
-    stroke: "M12 3.5 L20 8 L12 12.5 L4 8 Z M4 12.5 L12 17 L20 12.5 M4 16.5 L12 20.5 L20 16.5",
-    strokeWidth: 1.85,
-  },
   overview: {
     stroke: "M3 12 H7 L9.8 5.5 L14.2 18.5 L17 12 H21",
   },

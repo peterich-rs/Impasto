@@ -370,6 +370,19 @@ FLAVOR_VALUE = "'production'"
         let mut sandbox = Sandbox::new();
         success(sandbox.cli(&["create", "sample"]));
         sandbox.0.push("sample");
+        assert_eq!(
+            image::image_dimensions(sandbox.0.join("assets/logo.png")).expect("starter icon"),
+            (1024, 1024)
+        );
+        let android = sandbox.0.join(".impasto/android");
+        let manifest = fs::read_to_string(android.join("permissions/src/main/AndroidManifest.xml"))
+            .expect("generated Android manifest");
+        assert!(manifest.contains(r#"android:icon="@mipmap/impasto_brand_icon""#));
+        assert!(
+            android
+                .join("branding/mipmap-anydpi-v26/impasto_brand_icon.xml")
+                .is_file()
+        );
         let mut names = fs::read_dir(&sandbox.0)
             .expect("app")
             .map(|entry| {

@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="crates/embedder/macos/assets/logo.png" alt="Impasto logo" width="72" />
+<img src="docs/assets/impasto.svg" alt="Impasto logo" width="72" />
 
 # Impasto
 

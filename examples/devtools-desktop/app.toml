@@ -2,6 +2,9 @@ name = "devtools-desktop"
 version = "0.1.0"
 targets = ["macos"]
 
+[branding]
+icon = "assets/logo.png"
+
 [macos.window]
 title = "Impasto DevTools"
 width = 1400

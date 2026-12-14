@@ -2,6 +2,9 @@ name = "media-webview-acceptance"
 version = "0.1.0"
 targets = ["macos", "android", "ios"]
 
+[branding]
+icon = "assets/logo.png"
+
 [ios]
 bundle_id = "dev.impasto.media-acceptance"
 

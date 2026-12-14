@@ -2,6 +2,9 @@ name = "glisse"
 version = "0.1.0"
 targets = ["macos"]
 
+[branding]
+icon = "assets/logo.png"
+
 [macos.window]
 title = "Glisse — Liquid Glass for Impasto"
 width = 1240
