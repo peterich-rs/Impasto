@@ -6,10 +6,12 @@ use std::fmt::Write as _;
 use std::io::{self, Write as _};
 #[cfg(not(target_os = "ios"))]
 use std::sync::atomic::{AtomicU64, Ordering};
+// The console worker runs on every host except Android, including iOS.
+// The xlog worker runs on every host except iOS. Atomics and `TrySendError` are xlog-only.
 #[cfg(not(target_os = "ios"))]
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::mpsc::TrySendError;
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
-#[cfg(not(target_os = "ios"))]
 use std::thread;
 
 use tracing::field::{Field, Visit};
