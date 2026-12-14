@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 
-use engine::session::{
+use impasto_engine::session::{
     ImmediateExec, Invoke, IoEvent, Method, MethodExec, Module, ModuleConfig, ModuleRegistry,
     PluginResult, PluginValue, Settle, Work, document_relative, module_not_linked, shared,
     shared_read, shared_write,

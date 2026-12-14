@@ -9,10 +9,26 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-UI_CRATES = {"engine", "raster", "embedder", "runtime-js", "runtime_js"}
+UI_CRATES = {
+    "engine",
+    "raster",
+    "embedder",
+    "runtime-js",
+    "runtime_js",
+    "impasto-engine",
+    "impasto-raster",
+    "impasto-embedder",
+    "impasto-runtime-js",
+    "impasto_engine",
+    "impasto_raster",
+    "impasto_embedder",
+    "impasto_runtime_js",
+}
 RASTER_PREFIXES = ("skia",)
 UI_IMPORT = re.compile(
-    r"\b(?:(?:crate|super)::(?:ui|js|session)|embedder_\w+|" + "|".join(sorted(UI_CRATES)) + r")::"
+    r"\b(?:(?:crate|super)::(?:ui|js|session)|(?:impasto_)?embedder_\w+|"
+    + "|".join(sorted(UI_CRATES))
+    + r")::"
 )
 
 # Surface configuration is one diagnostics group with separate inputs.
@@ -188,10 +204,12 @@ def check_plugin_conventions(
                 for dep_name, dep_spec in table.items():
                     if not dep_name.startswith("impasto-"):
                         continue
-                    if not isinstance(dep_spec, dict) or dep_spec.get("registry") != "impasto":
+                    uses_registry = isinstance(dep_spec, dict) and dep_spec.get("registry") == "impasto"
+                    uses_workspace = isinstance(dep_spec, dict) and dep_spec.get("workspace") is True
+                    if not (uses_registry or uses_workspace):
                         raise SystemExit(
                             f"{checked_manifest.relative_to(root)} dependency '{dep_name}' must use "
-                            '`registry = "impasto"`'
+                            '`workspace = true` or `registry = "impasto"`'
                         )
 
 
@@ -421,33 +439,39 @@ def main():
     if api_deps := dependencies("impasto-api"):
         raise SystemExit(f"impasto-api must remain dependency-free: {sorted(api_deps)}")
 
-    host_deps = dependencies("javascript")
+    host_deps = dependencies("impasto-javascript")
     if host_deps:
         raise SystemExit(f"host contracts must stay std-only: {sorted(host_deps)}")
 
-    runtime_deps = dependencies("javascript", "--features", "runtime")
+    runtime_deps = dependencies("impasto-javascript", "--features", "runtime")
     if forbidden := {
-        name for name in runtime_deps if name in UI_CRATES or name.startswith(("embedder-", *RASTER_PREFIXES))
+        name
+        for name in runtime_deps
+        if name in UI_CRATES or name.startswith(("embedder-", "impasto-embedder-", *RASTER_PREFIXES))
     }:
         raise SystemExit(f"standalone JavaScript runtime reaches UI crates: {sorted(forbidden)}")
     check_javascript_no_networking(runtime_deps)
 
-    if unexpected := dependencies("reactive") - {"rustc-hash"}:
+    if unexpected := dependencies("impasto-reactive") - {"rustc-hash"}:
         raise SystemExit(f"reactive reaches dependencies beyond rustc-hash: {sorted(unexpected)}")
 
-    style_deps = dependencies("style")
+    style_deps = dependencies("impasto-style")
     if forbidden := {
         name
         for name in style_deps
-        if name in UI_CRATES | {"shader", "kurbo", "raw-window-handle"}
+        if name in UI_CRATES | {"shader", "impasto-shader", "kurbo", "raw-window-handle"}
         or name.startswith(
-            ("embedder", "rquickjs", "quickjs-jit", "skia", "vello", "metal", *RASTER_PREFIXES)
+            ("embedder", "impasto-embedder", "rquickjs", "quickjs-jit", "skia", "vello", "metal", *RASTER_PREFIXES)
         )
     }:
         raise SystemExit(f"standalone style reaches VM, renderer or host crates: {sorted(forbidden)}")
 
-    engine_deps = dependencies("engine")
-    if forbidden := {name for name in engine_deps if name in {"reactive", "runtime-js"}}:
+    engine_deps = dependencies("impasto-engine")
+    if forbidden := {
+        name
+        for name in engine_deps
+        if name in {"reactive", "runtime-js", "impasto-reactive", "impasto-runtime-js"}
+    }:
         raise SystemExit(f"engine reaches JavaScript runtime/adapter crates: {sorted(forbidden)}")
     engine_manifest = tomllib.loads((ROOT / "crates/engine/Cargo.toml").read_text())
     engine_js_dep = engine_manifest.get("dependencies", {}).get("javascript", {})
@@ -467,9 +491,9 @@ def main():
         if "#![forbid(unsafe_code)]" not in (ROOT / forbid_target).read_text():
             raise SystemExit(f"{forbid_target} must declare #![forbid(unsafe_code)]")
 
-    raster_deps = dependencies("raster")
+    raster_deps = dependencies("impasto-raster")
     check_raster_architecture(raster_deps, ROOT)
-    for package, package_deps in (("engine", engine_deps), ("raster", raster_deps)):
+    for package, package_deps in (("impasto-engine", engine_deps), ("impasto-raster", raster_deps)):
         if forbidden := {
             name for name in package_deps if name.startswith(("rquickjs", "quickjs-jit"))
         }:
@@ -478,9 +502,8 @@ def main():
     if forbidden := {
         name
         for name in engine_deps
-        if name in {"khronos-egl", "libloading", "jni"}
-        or name.startswith(("ndk", "objc", "embedder", "windows", "android", *RASTER_PREFIXES))
-        or name == "raster"
+        if name in {"khronos-egl", "libloading", "jni", "raster", "impasto-raster"}
+        or name.startswith(("ndk", "objc", "embedder", "impasto-embedder", "windows", "android", *RASTER_PREFIXES))
     }:
         raise SystemExit(f"engine reaches platform or raster crates: {sorted(forbidden)}")
 
@@ -489,7 +512,7 @@ def main():
         name
         for name in sdk_deps
         if name in UI_CRATES
-        or name.startswith(("embedder-", "rquickjs", "quickjs-jit", "tokio", *RASTER_PREFIXES))
+        or name.startswith(("embedder-", "impasto-embedder-", "rquickjs", "quickjs-jit", "tokio", *RASTER_PREFIXES))
     }:
         raise SystemExit(f"Impasto plugin SDK reaches its host implementation: {sorted(forbidden)}")
 
@@ -504,27 +527,30 @@ def main():
     for plugin_dir, manifest in discover_plugin_rust_projects(ROOT):
         resolved_manifest = manifest.resolve()
         if resolved_manifest not in crates:
-            raise SystemExit(f"{manifest.relative_to(ROOT)} is missing from the workspace")
+            raise SystemExit(f"{manifest.relative_to(root)} is missing from the workspace")
         name = crates[resolved_manifest]
         if forbidden := {
             dep
             for dep in dependencies(name, default_features=True)
-            if dep in UI_CRATES or dep.startswith(("embedder-", "rquickjs", "quickjs-jit", *RASTER_PREFIXES))
+            if dep in UI_CRATES
+            or dep.startswith(("embedder-", "impasto-embedder-", "rquickjs", "quickjs-jit", *RASTER_PREFIXES))
         }:
             raise SystemExit(f"{name} reaches VM, renderer or host crates: {sorted(forbidden)}")
     check_plugin_conventions(ROOT, crates)
 
-    toolchain_crates = {"bundler", "testing"}
+    toolchain_crates = {"impasto-bundler", "impasto-testing", "impasto-cli"}
     runtime_crates = UI_CRATES | {
         "impasto-api",
-        "javascript",
-        "reactive",
-        "style",
+        "impasto-javascript",
+        "impasto-reactive",
+        "impasto-style",
         "impasto",
         "impasto-macros",
     }
     for pkg_manifest, package in sorted(crates.items()):
-        if package in runtime_crates or package.startswith(("embedder-", "impasto-")):
+        if package in toolchain_crates:
+            continue
+        if package in runtime_crates or package.startswith(("embedder-", "impasto-embedder-", "impasto-")):
             if forbidden := dependencies(package, default_features=True) & toolchain_crates:
                 raise SystemExit(f"{package} reaches host-only tools: {sorted(forbidden)}")
 

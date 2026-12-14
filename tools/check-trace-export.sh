@@ -6,7 +6,7 @@ processor="${IMPASTO_TRACE_PROCESSOR:-trace_processor}"
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 trace="$scratch/impasto.pftrace"
-IMPASTO_TEST_TRACE="$trace" cargo test --locked --manifest-path "$root/Cargo.toml" -p embedder --lib \
+IMPASTO_TEST_TRACE="$trace" cargo test --locked --manifest-path "$root/Cargo.toml" -p impasto-embedder --lib \
   diagnostics::trace_export::tests::encodes_nested_spans_flows_counters_and_frame_relative_gpu -- --exact
 
 query="

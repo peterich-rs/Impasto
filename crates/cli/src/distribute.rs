@@ -4,6 +4,22 @@ use std::{env, fs, path::Path, process::Command};
 use anyhow::{Context, Result, bail};
 
 const SOURCE_DIRS: [&str; 3] = ["crates", "packages", "examples/devtools-desktop"];
+const SKIP_ENTRIES: [&str; 14] = [
+    ".DS_Store",
+    ".cargo",
+    "node_modules",
+    "target",
+    "build",
+    "dist",
+    ".impasto",
+    ".build",
+    ".swiftpm",
+    ".gradle",
+    ".kotlin",
+    ".git",
+    "local.properties",
+    "xcuserdata",
+];
 
 pub(crate) fn write(output: &Path) -> Result<()> {
     let framework = crate::toolchain::framework()?;
@@ -27,49 +43,17 @@ pub(crate) fn write(output: &Path) -> Result<()> {
     fs::create_dir_all(root.join("impasto-tools"))?;
     crate::typescript::write_archive(&root.join("impasto-tools/typescript.tgz"))?;
     let exe = env::current_exe()?;
-    let binary = if cfg!(windows) {
-        "impasto.exe"
+    let (binary, cargo_binary) = if cfg!(windows) {
+        ("impasto.exe", "cargo-impasto.exe")
     } else {
-        "impasto"
+        ("impasto", "cargo-impasto")
     };
-    fs::copy(exe, root.join(binary))?;
-    let destination = root.join("impasto-tools/framework");
-    fs::create_dir_all(&destination)?;
-    let skip = [
-        ".DS_Store",
-        ".cargo",
-        "node_modules",
-        "target",
-        "build",
-        "dist",
-        ".impasto",
-        ".build",
-        ".swiftpm",
-        ".gradle",
-        ".kotlin",
-        ".git",
-        "local.properties",
-        "xcuserdata",
-    ];
-    for directory in SOURCE_DIRS {
-        copy_sources(
-            &framework,
-            &framework.join(directory),
-            &destination.join(directory),
-            &skip,
-        )?;
-    }
-    for file in [
-        "Cargo.toml",
-        "Cargo.lock",
-        "rust-toolchain.toml",
-        "LICENSE",
-        "NOTICE",
-    ] {
-        fs::copy(framework.join(file), destination.join(file))?;
-    }
-    let compiler = root.join("impasto-tools/compiler");
-    package_compiler(&framework, &compiler, staging.path())?;
+    fs::copy(&exe, root.join(binary))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(binary, root.join(cargo_binary))?;
+    #[cfg(windows)]
+    fs::copy(&exe, root.join(cargo_binary))?;
+    stage_sdk_tools(&framework, &root.join("impasto-tools"), staging.path())?;
     let previous = staging.path().join("previous");
     if output.exists() {
         if !output.join(binary).is_file() || !output.join("impasto-tools").is_dir() {
@@ -85,6 +69,63 @@ pub(crate) fn write(output: &Path) -> Result<()> {
     }
     println!("{}", output.display());
     Ok(())
+}
+
+/// Write a platform-independent `.tar.gz` archive containing `impasto-tools/framework`
+/// and `impasto-tools/compiler` for release distribution and `cargo impasto sdk install`.
+pub(crate) fn write_sdk_archive(output: &Path) -> Result<()> {
+    let framework = crate::toolchain::framework()?;
+    let cwd = env::current_dir()?;
+    let output = cwd.join(output);
+    let parent = output
+        .parent()
+        .context("SDK archive needs a parent directory")?;
+    fs::create_dir_all(parent)?;
+    let parent = parent.canonicalize()?;
+    let output = parent.join(output.file_name().context("invalid SDK archive path")?);
+
+    let staging = tempfile::tempdir_in(parent)?;
+    let tools_dir = staging.path().join("impasto-tools");
+    fs::create_dir_all(&tools_dir)?;
+    stage_sdk_tools(&framework, &tools_dir, staging.path())?;
+
+    let tmp_archive = staging.path().join("sdk.tar.gz");
+    {
+        let file = fs::File::create(&tmp_archive)?;
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::best());
+        let mut tar = tar::Builder::new(encoder);
+        tar.follow_symlinks(false);
+        tar.append_dir_all("impasto-tools", &tools_dir)?;
+        let encoder = tar.into_inner()?;
+        encoder.finish()?;
+    }
+    fs::rename(&tmp_archive, &output)?;
+    println!("{}", output.display());
+    Ok(())
+}
+
+fn stage_sdk_tools(framework: &Path, tools_dir: &Path, staging: &Path) -> Result<()> {
+    let destination = tools_dir.join("framework");
+    fs::create_dir_all(&destination)?;
+    for directory in SOURCE_DIRS {
+        copy_sources(
+            framework,
+            &framework.join(directory),
+            &destination.join(directory),
+            &SKIP_ENTRIES,
+        )?;
+    }
+    for file in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+        "LICENSE",
+        "NOTICE",
+    ] {
+        fs::copy(framework.join(file), destination.join(file))?;
+    }
+    let compiler = tools_dir.join("compiler");
+    package_compiler(framework, &compiler, staging)
 }
 
 fn package_compiler(framework: &Path, output: &Path, staging: &Path) -> Result<()> {
@@ -111,7 +152,7 @@ fn package_compiler(framework: &Path, output: &Path, staging: &Path) -> Result<(
             "rustc",
             "--locked",
             "-p",
-            "bundler",
+            "impasto-bundler",
             "--lib",
             "--crate-type",
             "cdylib",
@@ -172,7 +213,7 @@ fn package_compiler(framework: &Path, output: &Path, staging: &Path) -> Result<(
             "--out-dir",
         ])
         .arg(output)
-        .arg(target_dir.join(TARGET).join("release/bundler.wasm"));
+        .arg(target_dir.join(TARGET).join("release/impasto_bundler.wasm"));
     crate::toolchain::run(bindgen, "Generate DevTools browser bindings")
 }
 

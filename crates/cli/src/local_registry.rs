@@ -44,7 +44,10 @@ pub(crate) fn configure(
             file.parent()
                 .context("The index file has no parent directory")?,
         )?;
-        write(&file, &(entry(path, framework, &url)?.to_string() + "\n"))?;
+        write(
+            &file,
+            &(entry(path, framework, &url, sources)?.to_string() + "\n"),
+        )?;
         entries.insert(file);
 
         use std::fmt::Write as _;
@@ -190,7 +193,12 @@ pub(crate) fn package_version(path: &Path) -> Result<String> {
     bail!("{} is missing a Cargo package version", path.display())
 }
 
-fn entry(path: &Path, framework: &Path, index: &str) -> Result<Value> {
+fn entry(
+    path: &Path,
+    framework: &Path,
+    index: &str,
+    sources: &BTreeMap<String, PathBuf>,
+) -> Result<Value> {
     let config = manifest(path)?;
     let package = config
         .get("package")
@@ -227,13 +235,16 @@ fn entry(path: &Path, framework: &Path, index: &str) -> Result<Value> {
                     .flatten();
                 let source = inherited_value.unwrap_or(value);
                 let get = |key| value.get(key).or_else(|| source.get(key));
+                let resolved_name = get("package")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or(alias.as_str());
                 let registry = match get("registry").and_then(toml::Value::as_str) {
                     Some("impasto") => Some(index),
                     _ if get("path").is_some()
-                        && matches!(
-                            alias.as_str(),
-                            "impasto" | "impasto-macros" | "javascript"
-                        ) =>
+                        && (matches!(
+                            resolved_name,
+                            "impasto" | "impasto-macros" | "javascript" | "impasto-javascript"
+                        ) || sources.contains_key(resolved_name)) =>
                     {
                         Some(index)
                     }
@@ -346,7 +357,13 @@ mod tests {
         .expect("entry manifest");
 
         assert_eq!(package_version(&entry_dir).expect("version"), "0.2.3");
-        let record = entry(&entry_dir, &framework, "file:///tmp/index").expect("index entry");
+        let record = entry(
+            &entry_dir,
+            &framework,
+            "file:///tmp/index",
+            &BTreeMap::new(),
+        )
+        .expect("index entry");
         assert_eq!(record["vers"], "0.2.3");
         let deps = record["deps"].as_array().expect("deps array");
         let names = deps

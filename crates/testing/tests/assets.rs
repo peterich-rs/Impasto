@@ -70,7 +70,7 @@ fn links_shader_uniforms_and_draws_build_time_svg_paths() {
         framework: Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
         ..Default::default()
     };
-    testing::install(&mut options);
+    impasto_testing::install(&mut options);
     let bundle = bundler::bundle(options).unwrap();
     assert!(bundle.code.contains("\"M2 3L14 3L14 15Z\""));
     assert!(bundle.code.contains("[\"#0197e3\"]"));
@@ -79,7 +79,7 @@ fn links_shader_uniforms_and_draws_build_time_svg_paths() {
     assert!(bundle.code.contains("rgba(255,0,0,1)"));
     assert!(bundle.code.contains("rgba(0,0,255,1)"));
     assert!(bundle.code.contains(r#"["M2 2L9 9", "M18 6L21 9"]"#));
-    let report = testing::run(&bundle.code, "test.js", Vec::new(), None).unwrap();
+    let report = impasto_testing::run(&bundle.code, "test.js", Vec::new(), None).unwrap();
     assert_eq!(report.passed, 1);
 }
 
@@ -116,12 +116,13 @@ fn imported_fonts_use_the_packaged_asset_reader() {
         framework,
         ..Default::default()
     };
-    testing::install(&mut options);
+    impasto_testing::install(&mut options);
     let bundle = bundler::bundle(options).unwrap();
     assert!(bundle.code.contains("asset:fonts/Sans.ttf"));
     assert!(bundle.code.len() < 100_000, "font bytes were embedded");
     let report =
-        testing::run_with_assets(&bundle.code, "test.js", Vec::new(), None, Some(assets)).unwrap();
+        impasto_testing::run_with_assets(&bundle.code, "test.js", Vec::new(), None, Some(assets))
+            .unwrap();
     assert_eq!(report.passed, 1);
 }
 
@@ -179,9 +180,9 @@ fn resolves_reexported_style_constants_across_components() {
         framework: Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
         ..Default::default()
     };
-    testing::install(&mut options);
+    impasto_testing::install(&mut options);
     let bundle = bundler::bundle(options).unwrap();
-    let report = testing::run(&bundle.code, "test.js", Vec::new(), None).unwrap();
+    let report = impasto_testing::run(&bundle.code, "test.js", Vec::new(), None).unwrap();
     assert_eq!(report.passed, 1);
 }
 

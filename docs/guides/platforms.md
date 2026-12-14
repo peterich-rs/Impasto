@@ -13,8 +13,8 @@ Impasto currently targets macOS 13+ (Metal), iOS 15+ (UIKit / Metal), and Androi
   ```
 - **Repository verification**:
   ```sh
-  cargo clippy --locked -p embedder-macos --all-targets -- -D warnings
-  cargo test --locked -p embedder-macos
+  cargo clippy --locked -p impasto-embedder-macos --all-targets -- -D warnings
+  cargo test --locked -p impasto-embedder-macos
   just host
   ```
 

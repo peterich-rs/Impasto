@@ -448,7 +448,7 @@ def summarize_tree(snapshot: dict[str, Any]) -> dict[str, Any]:
 
 def cmd_build(args: argparse.Namespace) -> int:
     root = repo_root()
-    cargo_cmd = ["cargo", "build", "--locked", "-p", "cli", "-p", "embedder-macos"]
+    cargo_cmd = ["cargo", "build", "--locked", "-p", "impasto-cli", "-p", "impasto-embedder-macos"]
     proc = subprocess.run(cargo_cmd, cwd=root, check=False)
     if proc.returncode != 0:
         return proc.returncode

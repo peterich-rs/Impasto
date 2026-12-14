@@ -1,10 +1,12 @@
 [package]
-name = "mmkv-sys"
-version = "0.1.0"
+name = "impasto-mmkv-sys"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
 links = "mmkv"
+repository.workspace = true
+rust-version.workspace = true
+description = "Internal MMKV C++ bindings for impasto-storage."
 
 [dependencies]
 cxx = "1.0"

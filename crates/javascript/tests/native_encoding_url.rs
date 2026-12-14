@@ -1,7 +1,7 @@
 #![cfg(feature = "runtime")]
 
-use javascript::runtime::Runtime;
-use javascript::standard::StandardProfile;
+use impasto_javascript::runtime::Runtime;
+use impasto_javascript::standard::StandardProfile;
 
 #[test]
 fn native_web_constructors_keep_subclass_and_live_iterator_semantics() {

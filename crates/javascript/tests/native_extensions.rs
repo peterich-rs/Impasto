@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use javascript::host::{
+use impasto_javascript::host::{
     CancelToken, Method, ModuleRegistry, NativeExtension, NativeResource, PluginValue,
 };
-use javascript::runtime::{ModuleCatalog, ModuleOutcome, Runtime};
-use javascript::standard::EntropySource;
+use impasto_javascript::runtime::{ModuleCatalog, ModuleOutcome, Runtime};
+use impasto_javascript::standard::EntropySource;
 
 #[test]
 fn managed_resource_close_gc_and_shutdown_release_on_the_owner() {
@@ -90,14 +90,14 @@ fn extension_stream_carries_structured_values_credit_and_abort() {
         .map_err(|error| error.to_string())?;
         assert!(matches!(
             sink.send(PluginValue::Str("later".into()), Duration::ZERO),
-            Err(javascript::host::StreamSendError::Backpressure)
+            Err(impasto_javascript::host::StreamSendError::Backpressure)
         ));
         aborted
             .send(sink.cancellation())
             .map_err(|error| error.to_string())
     });
     let mut runtime = Runtime::builder()
-        .limits(javascript::runtime::RuntimeLimits {
+        .limits(impasto_javascript::runtime::RuntimeLimits {
             stream_events: 1,
             ..Default::default()
         })
@@ -322,7 +322,7 @@ fn readable_stream_runs_start_pull_and_cancel_on_the_vm() {
 
 #[test]
 fn signal_abort_unblocks_a_native_producer_waiting_for_credit() {
-    use javascript::host::{MethodExec, PluginResult, Settle, StreamSendError, Work};
+    use impasto_javascript::host::{MethodExec, PluginResult, Settle, StreamSendError, Work};
 
     struct Background;
     impl MethodExec for Background {
@@ -348,7 +348,7 @@ fn signal_abort_unblocks_a_native_producer_waiting_for_credit() {
     });
     let mut runtime = Runtime::builder()
         .executor(Arc::new(Background))
-        .limits(javascript::runtime::RuntimeLimits {
+        .limits(impasto_javascript::runtime::RuntimeLimits {
             stream_events: 1,
             ..Default::default()
         })
@@ -446,7 +446,7 @@ fn stream_with_exec_drives_async_sink_and_cancels_cleanly() {
         });
     });
     let mut runtime = Runtime::builder()
-        .limits(javascript::runtime::RuntimeLimits {
+        .limits(impasto_javascript::runtime::RuntimeLimits {
             stream_events: 1,
             ..Default::default()
         })
@@ -522,7 +522,7 @@ fn dropping_a_cancel_wait_releases_its_task_before_the_scope_closes() {
 
 #[test]
 fn native_stream_delivers_without_installing_web_globals() -> rquickjs::Result<()> {
-    use javascript::runtime::extension::{ModuleBindings, declare_host_module};
+    use impasto_javascript::runtime::extension::{ModuleBindings, declare_host_module};
     use rquickjs::{Function, Promise};
 
     let catalog = catalog(Method::stream("open", |_, sink| {
@@ -531,7 +531,7 @@ fn native_stream_delivers_without_installing_web_globals() -> rquickjs::Result<(
     }));
     let native = ModuleBindings::new(
         catalog.registry().clone(),
-        Arc::new(javascript::host::ImmediateExec),
+        Arc::new(impasto_javascript::host::ImmediateExec),
     );
     let mut runtime = Runtime::builder()
         .modules(catalog)

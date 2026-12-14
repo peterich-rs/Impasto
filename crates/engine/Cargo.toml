@@ -1,8 +1,11 @@
 [package]
-name = "engine"
+name = "impasto-engine"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Internal layout, scene, and UI engine for Impasto; depend on impasto instead."
 
 [lib]
 doctest = false
@@ -20,7 +23,7 @@ unicode-segmentation = "1"
 kurbo = { version = "=0.13.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-bundler = { path = "../bundler" }
+bundler.workspace = true
 
 [lints]
 workspace = true

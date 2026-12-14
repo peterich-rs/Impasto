@@ -8,7 +8,7 @@
 
 #include "MMBuffer.h"
 #include "MMKV.h"
-#include "mmkv-sys/src/lib.rs.h"
+#include "impasto-mmkv-sys/src/lib.rs.h"
 
 namespace impasto_mmkv {
 

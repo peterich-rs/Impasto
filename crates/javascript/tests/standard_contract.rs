@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use javascript::{runtime::Runtime, standard::StandardProfile};
+use impasto_javascript::{runtime::Runtime, standard::StandardProfile};
 use oxc::{
     allocator::Allocator,
     ast::ast::{

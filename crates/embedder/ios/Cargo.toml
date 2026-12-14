@@ -1,8 +1,12 @@
 [package]
-name = "embedder-ios"
+name = "impasto-embedder-ios"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "iOS native embedder host for Impasto."
+publish = false
 
 [lib]
 crate-type = ["staticlib", "rlib"]
@@ -12,7 +16,7 @@ default = ["bundled-plugins"]
 bundled-plugins = ["dep:impasto-bundled-plugins"]
 
 [target.'cfg(target_os = "ios")'.dependencies]
-impasto-bundled-plugins = { path = "../bundled", optional = true }
+impasto-bundled-plugins = { workspace = true, optional = true }
 embedder.workspace = true
 impasto.workspace = true
 raster = { workspace = true }

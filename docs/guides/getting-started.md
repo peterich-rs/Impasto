@@ -18,12 +18,29 @@ impasto doctor
 impasto devices
 ```
 
-## Creating an Application
+## Installing the CLI
 
-Build the CLI from the repository (`cargo build -p cli`, or `just cli-dist` to assemble a standalone SDK under `target/cli-dist`), then scaffold a project:
+Install both `impasto` and the `cargo impasto` Cargo subcommand:
 
 ```sh
-cargo run -p cli -- create my-app
+# Prebuilt binary via cargo-binstall (recommended)
+cargo binstall impasto-cli
+
+# Or build from crates.io
+cargo install impasto-cli
+
+# Or install from a local checkout
+cargo install --path crates/cli --locked
+```
+
+On first use outside a repository checkout, `cargo impasto` downloads and verifies the matching Framework SDK into `~/.impasto/sdk/v<version>/`. Manage it with `cargo impasto sdk path`, `cargo impasto sdk install [--archive <path>]`, or point `IMPASTO_SDK` to a local checkout.
+
+## Creating an Application
+
+Create a project with the installed CLI (or from a checkout via `cargo run -p impasto-cli -- create my-app`; `just cli-dist` assembles a portable SDK under `target/cli-dist`):
+
+```sh
+cargo impasto create my-app
 cd my-app
 ```
 

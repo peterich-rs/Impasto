@@ -1,11 +1,11 @@
 //! Standalone JavaScript host demonstrating compilation, events, resources, and streams.
 
-use javascript::compiler;
-use javascript::host::{
+use impasto_javascript::compiler;
+use impasto_javascript::host::{
     CancelToken, EventType, HostEvent, Method, Module, ModuleExports, ModuleRegistry,
     NativeResource, PluginResult, PluginValue,
 };
-use javascript::runtime::{ModuleCatalog, ModuleOutcome, Runtime};
+use impasto_javascript::runtime::{ModuleCatalog, ModuleOutcome, Runtime};
 
 const MAIN: &str = "example:main";
 
@@ -81,7 +81,7 @@ fn main() -> Result<(), String> {
                     _ => Vec::new(),
                 };
                 exec.worker(
-                    javascript::host::Settle::new(|_| {}),
+                    impasto_javascript::host::Settle::new(|_| {}),
                     Box::new(move || {
                         let _ = sink.send(
                             PluginValue::Bytes(bytes),
@@ -163,8 +163,8 @@ fn main() -> Result<(), String> {
     Ok(())
 }
 
-fn host_change_event() -> javascript::host::IoEvent {
-    javascript::host::IoEvent::Host(HostEvent {
+fn host_change_event() -> impasto_javascript::host::IoEvent {
+    impasto_javascript::host::IoEvent::Host(HostEvent {
         module: "Echo".to_owned(),
         event: "change".to_owned(),
         payload: PluginValue::Map(vec![("name".to_owned(), PluginValue::Str("ready".into()))]),

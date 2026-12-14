@@ -54,7 +54,7 @@ cp "$fixture/src/main.tsx" "$app/src/main.tsx"
 printf '\n[ios]\nbundle_id = "%s"\n' "$bundle" >> "$app/app.toml"
 (
     cd "$app"
-    cargo run --locked --manifest-path "$root/Cargo.toml" -p cli -- build ios --ios-simulator --debug
+    cargo run --locked --manifest-path "$root/Cargo.toml" -p impasto-cli -- build ios --ios-simulator --debug
 )
 
 project="$app/build/ios/iphonesimulator/debug"

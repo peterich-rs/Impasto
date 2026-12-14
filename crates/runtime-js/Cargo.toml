@@ -1,8 +1,11 @@
 [package]
-name = "runtime-js"
+name = "impasto-runtime-js"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Internal JavaScript UI runtime adapter for Impasto."
 
 [features]
 default = []
@@ -20,7 +23,7 @@ thiserror = { workspace = true }
 tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
 
 [dev-dependencies]
-bundler = { path = "../bundler" }
+bundler.workspace = true
 
 [lints]
 workspace = true

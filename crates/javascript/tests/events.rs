@@ -4,8 +4,8 @@
     reason = "assertions report native event regressions"
 )]
 
-use javascript::runtime::RuntimeBuilder;
-use javascript::standard::StandardProfile;
+use impasto_javascript::runtime::RuntimeBuilder;
+use impasto_javascript::standard::StandardProfile;
 
 #[test]
 fn event_constructors_preserve_subclass_identity_and_native_brand() {

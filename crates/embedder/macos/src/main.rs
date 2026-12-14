@@ -4,5 +4,5 @@ fn main() -> std::process::ExitCode {
         eprintln!("{error}");
         return std::process::ExitCode::FAILURE;
     }
-    embedder_macos::main()
+    impasto_embedder_macos::main()
 }

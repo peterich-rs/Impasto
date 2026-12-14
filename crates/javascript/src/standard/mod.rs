@@ -28,6 +28,9 @@ pub use profile::{StandardModule, StandardProfile};
 pub use web::install_web;
 pub(crate) use web::install_with_entropy;
 
+/// TypeScript contract fixture covering the standard runtime surface.
+pub const STANDARD_FIXTURE: &str = include_str!("../../tests/fixtures/standard.ts");
+
 pub fn install_console<'js>(
     ctx: &Ctx<'js>,
     log: impl Fn(u8, &str) + Clone + 'static,

@@ -90,20 +90,30 @@ fn cargo_graph(workspace: &Path, triple: &str) -> Result<CargoGraph> {
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
-const ALLOWED_FRAMEWORK_CRATES: &[&str] = &["impasto", "impasto-macros", "javascript"];
-const DEVTOOLS_CLIENT_CRATES: &[&str] = &["devtools-protocol", "devtools-symbols"];
-const FORBIDDEN_INTERNAL_PREFIXES: &[&str] = &["rquickjs", "quickjs-jit", "skia", "embedder-"];
+const ALLOWED_FRAMEWORK_CRATES: &[(&str, &str)] = &[
+    ("impasto", "impasto"),
+    ("impasto-macros", "impasto-macros"),
+    ("impasto-javascript", "javascript"),
+];
+const DEVTOOLS_CLIENT_CRATES: &[&str] = &["impasto-devtools-protocol", "impasto-devtools-symbols"];
+const FORBIDDEN_INTERNAL_PREFIXES: &[&str] = &[
+    "rquickjs",
+    "quickjs-jit",
+    "skia",
+    "embedder-",
+    "impasto-embedder-",
+];
 const FORBIDDEN_INTERNAL_CRATES: &[&str] = &[
-    "engine",
-    "raster",
-    "embedder",
-    "bundler",
-    "testing",
-    "cli",
-    "shader",
-    "dev-protocol",
-    "devtools-protocol",
-    "devtools-symbols",
+    "impasto-engine",
+    "impasto-raster",
+    "impasto-embedder",
+    "impasto-bundler",
+    "impasto-testing",
+    "impasto-cli",
+    "impasto-shader",
+    "impasto-dev-protocol",
+    "impasto-devtools-protocol",
+    "impasto-devtools-symbols",
 ];
 
 fn check_forbidden_dependency(
@@ -120,7 +130,10 @@ fn check_forbidden_dependency(
     {
         return Ok(());
     }
-    if (manifest.starts_with(framework_crates) && !ALLOWED_FRAMEWORK_CRATES.contains(&name))
+    if (manifest.starts_with(framework_crates)
+        && !ALLOWED_FRAMEWORK_CRATES
+            .iter()
+            .any(|(allowed, _)| *allowed == name))
         || FORBIDDEN_INTERNAL_CRATES.contains(&name)
         || FORBIDDEN_INTERNAL_PREFIXES
             .iter()
@@ -145,9 +158,9 @@ fn validate_cargo_graph(
         .join("examples/devtools-desktop/rust/Cargo.toml")
         .canonicalize()
         .ok();
-    for &name in ALLOWED_FRAMEWORK_CRATES {
+    for &(name, dir) in ALLOWED_FRAMEWORK_CRATES {
         let expected = framework_crates
-            .join(name)
+            .join(dir)
             .join("Cargo.toml")
             .canonicalize()?;
         for package in graph.packages.iter().filter(|package| package.name == name) {

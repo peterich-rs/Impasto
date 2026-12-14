@@ -37,7 +37,7 @@ The recipe runs these ignored Rust tests.
 Uses `IMPASTO_FPS=1` (`impasto::startup first_frame` and 1-second `impasto::fps` summaries) with an awake macOS display:
 
 ```sh
-cargo build --release -p cli -p embedder-macos
+cargo build --release -p impasto-cli -p impasto-embedder-macos
 just bench-jank --runs 3 --write
 just bench-jank --runs 3
 ```
