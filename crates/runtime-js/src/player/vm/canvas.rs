@@ -375,7 +375,7 @@ fn queue_parts(
     message: &str,
     stop: bool,
 ) {
-    let paused = host.paused.get() || host.inner().paused.get();
+    let paused = host.is_paused();
     {
         let mut session = host.inner().canvas.borrow_mut();
         if stop {
@@ -647,7 +647,7 @@ fn finish_turn(host: &Host) -> CanvasStats {
         session.stats.reused = alive.saturating_sub(session.stats.redraws);
         (session.stats, request)
     };
-    if request && !host.paused.get() && !host.inner().paused.get() {
+    if request && !host.is_paused() {
         host.wants_frame.set(true);
     }
     let _ = host.inner().canvas_budget.used();
@@ -909,11 +909,7 @@ pub(in crate::player) fn compositor_observer(
 
 /// Run invalidated screen canvases. A paused or closed session does not paint.
 pub(in crate::player) fn paint(host: &Host) -> CanvasStats {
-    if host.paused.get()
-        || host.inner().paused.get()
-        || host.inner().canvas.borrow().closed
-        || host.commit_pending().is_err()
-    {
+    if host.is_paused() || host.inner().canvas.borrow().closed || host.commit_pending().is_err() {
         return CanvasStats::default();
     }
     let _turn = host.budget("canvas", 0);
@@ -968,7 +964,7 @@ pub(in crate::player::vm) fn invalidate_node(host: &Host, node: u64) -> bool {
             }
         }
     }
-    if found && !host.paused.get() && !host.inner().paused.get() {
+    if found && !host.is_paused() {
         host.wants_frame.set(true);
     }
     found

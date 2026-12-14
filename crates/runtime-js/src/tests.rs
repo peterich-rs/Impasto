@@ -4402,3 +4402,199 @@ fn motion_timeline_single_fire_promises_all_reasons_reduce_motion_deadline_and_z
     let faults = session.take_faults();
     assert!(faults.is_empty(), "faults: {faults:?}");
 }
+
+#[test]
+fn lifecycle_pause_and_resume_between_frames_controls_timers_raf_and_canvas() {
+    let source = tsx(r#"
+        import { Canvas, Path2D, invalidateCanvas, mount } from "impasto";
+        const path = new Path2D("M0 0H8V8H0Z");
+        let canvasNode = null;
+        let draws = 0;
+        let rafs = 0;
+        let timers = 0;
+        mount(() => (
+            <Canvas
+                ref={(n) => { canvasNode = n; }}
+                style={{ width: 64, height: 40 }}
+                draw={(ctx) => {
+                    ctx.fill(path);
+                    draws += 1;
+                }}
+            />
+        ));
+        globalThis.armCallbacks = (delayMs) => {
+            requestAnimationFrame(() => { rafs += 1; });
+            setTimeout(() => { timers += 1; }, delayMs);
+        };
+        globalThis.armTimerOnly = (delayMs) => {
+            setTimeout(() => { timers += 1; }, delayMs);
+        };
+        globalThis.pingCanvas = () => invalidateCanvas(canvasNode);
+        globalThis.counts = () => `${draws}:${rafs}:${timers}`;
+    "#);
+    let mut session = super::JsSession::open(
+        &source,
+        "paused-lifecycle.js",
+        engine::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("open");
+    session.metrics(&metrics());
+    let first = session.frame(session::FrameTime::at(100.0));
+    assert!(!first.again);
+    session
+        .test_eval("if (counts() !== '1:0:0') throw Error(counts()); armCallbacks(80);")
+        .expect("arm callbacks");
+    assert!(session.wants_frame(), "active rAF must demand a frame");
+    assert_eq!(session.next_wake_ms(), Some(180.0));
+
+    // Pause between frames: pending rAF/timers and canvas invalidation must immediately stop demanding work.
+    session.lifecycle(session::Lifecycle::Paused);
+    assert!(
+        !session.wants_frame(),
+        "pausing between frames must suppress frame demand immediately"
+    );
+    assert_eq!(session.next_wake_ms(), None);
+    session.test_eval("pingCanvas();").expect("ping paused");
+    assert!(
+        !session.wants_frame(),
+        "canvas invalidation while paused must not request a frame"
+    );
+
+    // Paused frame advances clock to 150 without running timers, rAF, or canvas draw callbacks.
+    let paused = session.frame(session::FrameTime::at(150.0));
+    assert!(!paused.again);
+    session
+        .test_eval("if (counts() !== '1:0:0') throw Error('ran while paused: ' + counts());")
+        .expect("paused counts");
+
+    // Resume between frames (after a paused frame): both rAF demand and future timer deadline must be visible.
+    session.lifecycle(session::Lifecycle::Resumed);
+    assert!(
+        session.wants_frame(),
+        "resuming between frames must restore frame demand immediately"
+    );
+    assert_eq!(
+        session.next_wake_ms(),
+        Some(180.0),
+        "resuming between frames must expose pending timer deadline immediately"
+    );
+
+    // Next active frame at 200 delivers timer, rAF, and queued canvas redraw.
+    let resumed = session.frame(session::FrameTime::at(200.0));
+    assert!(!resumed.again);
+    session
+        .test_eval("if (counts() !== '2:1:1') throw Error('after resume: ' + counts());")
+        .expect("resumed counts");
+
+    // Overdue timer while paused must immediately demand a frame on resume even without rAF.
+    session.test_eval("armTimerOnly(10);").expect("arm timer");
+    session.lifecycle(session::Lifecycle::Paused);
+    let _ = session.frame(session::FrameTime::at(220.0));
+    session.lifecycle(session::Lifecycle::Resumed);
+    assert!(
+        session.wants_frame(),
+        "overdue timer after resume must immediately request a frame"
+    );
+    let _ = session.frame(session::FrameTime::at(225.0));
+    session
+        .test_eval("if (counts() !== '2:1:2') throw Error('overdue timer: ' + counts());")
+        .expect("overdue timer counts");
+
+    // Canvas invalidation immediately after resume (before next frame) must arm wants_frame.
+    session.lifecycle(session::Lifecycle::Paused);
+    let _ = session.frame(session::FrameTime::at(240.0));
+    session.lifecycle(session::Lifecycle::Resumed);
+    assert!(!session.wants_frame());
+    session.test_eval("pingCanvas();").expect("ping resumed");
+    assert!(
+        session.wants_frame(),
+        "canvas invalidation immediately after resume must request a frame"
+    );
+    let _ = session.frame(session::FrameTime::at(256.0));
+    session
+        .test_eval("if (counts() !== '3:1:2') throw Error('after canvas ping: ' + counts());")
+        .expect("canvas ping counts");
+}
+
+#[test]
+fn reload_while_paused_keeps_timers_raf_and_canvas_paused_until_resume() {
+    let initial = tsx(r#"
+        import { View, mount } from "impasto";
+        mount(() => <View style={{ width: 64, height: 40 }} />);
+    "#);
+    let reloaded = tsx(r#"
+        import { Canvas, Path2D, invalidateCanvas, mount } from "impasto";
+        const path = new Path2D("M0 0H8V8H0Z");
+        let canvasNode = null;
+        let draws = 0;
+        let rafs = 0;
+        let timers = 0;
+        mount(() => (
+            <Canvas
+                ref={(n) => { canvasNode = n; }}
+                style={{ width: 64, height: 40 }}
+                draw={(ctx) => {
+                    ctx.fill(path);
+                    draws += 1;
+                }}
+            />
+        ));
+        requestAnimationFrame(() => {
+            rafs += 1;
+            requestAnimationFrame(() => { rafs += 1; });
+            setTimeout(() => { timers += 1; }, 25);
+        });
+        globalThis.pingCanvas = () => invalidateCanvas(canvasNode);
+        globalThis.counts = () => `${draws}:${rafs}:${timers}`;
+    "#);
+    let mut session = super::JsSession::open(
+        &initial,
+        "reload-paused.js",
+        engine::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("open");
+    session.metrics(&metrics());
+    let _ = session.frame(session::FrameTime::at(50.0));
+    session.lifecycle(session::Lifecycle::Paused);
+
+    session
+        .update_source(
+            &reloaded,
+            Box::new(engine::text::MonoShaper::default()),
+            session::FrameTime::at(100.0),
+        )
+        .expect("reload while paused");
+    assert!(
+        !session.wants_frame(),
+        "reloaded paused session must not demand extra frames"
+    );
+    assert_eq!(session.next_wake_ms(), None);
+
+    // First frame returns the cached reload scene without re-arming animation loops.
+    let delivered = session.frame(session::FrameTime::at(110.0));
+    assert!(delivered.layers.is_some());
+    assert!(
+        !delivered.again,
+        "reload frame delivered while paused must not request another frame"
+    );
+
+    // Subsequent paused frame and canvas invalidation stay idle.
+    session.test_eval("pingCanvas();").expect("ping paused");
+    assert!(!session.wants_frame());
+    let still_paused = session.frame(session::FrameTime::at(115.0));
+    assert!(!still_paused.again);
+    session
+        .test_eval("if (counts() !== '1:1:0') throw Error('ran while paused: ' + counts());")
+        .expect("reloaded paused counts");
+
+    // Resuming immediately exposes the pending follow-up rAF, timer, and canvas invalidation.
+    session.lifecycle(session::Lifecycle::Resumed);
+    assert!(session.wants_frame());
+    assert_eq!(session.next_wake_ms(), Some(125.0));
+    let _ = session.frame(session::FrameTime::at(130.0));
+    session
+        .test_eval("if (counts() !== '2:2:1') throw Error('after resume: ' + counts());")
+        .expect("reloaded resumed counts");
+}

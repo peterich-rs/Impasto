@@ -52,7 +52,7 @@ fn invalidate(ctx: &Ctx<'_>, instance: &InstanceHandle<Controller>) -> js::Resul
             false
         }
     };
-    if request && !host.paused.get() && !host.inner().paused.get() {
+    if request && !host.is_paused() {
         host.wants_frame.set(true);
     }
     Ok(())

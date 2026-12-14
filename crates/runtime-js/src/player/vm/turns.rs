@@ -1076,10 +1076,9 @@ impl Host {
         self.with_turn(|ctx| self.finish(&ctx, "window metrics", self.refresh_native_signals(&ctx)))
     }
 
-    pub(in crate::player) fn set_clock(&self, mono: i64, paused: bool) {
+    pub(in crate::player) fn set_clock(&self, mono: i64) {
         self.runtime.set_clock(mono);
         self.runtime.begin_timer_turn();
-        self.paused.set(paused);
     }
 
     fn keep_first_error(
@@ -1100,7 +1099,7 @@ impl Host {
 
     pub(in crate::player) fn fire_timers(&self) -> Result<(), String> {
         self.check_exhausted()?;
-        if self.paused.get() {
+        if self.is_paused() {
             return Ok(());
         }
         let mut result = Ok(());
@@ -1127,7 +1126,7 @@ impl Host {
 
     pub(in crate::player) fn fire_raf(&self) -> Result<(), String> {
         self.check_exhausted()?;
-        if self.paused.get() {
+        if self.is_paused() {
             return Ok(());
         }
         let _budget = self.budget("raf", 0);
@@ -1161,14 +1160,14 @@ impl Host {
 
     pub(in crate::player) fn needs_frame(&self) -> bool {
         !self.is_halted()
-            && !self.paused.get()
+            && !self.is_paused()
             && (self.raf.borrow().iter().any(|timer| timer.active)
                 || self.runtime.due_timer_next_turn()
                 || self.has_deferred())
     }
 
     pub(in crate::player) fn next_deadline(&self) -> Option<i64> {
-        if self.is_halted() || self.paused.get() {
+        if self.is_halted() || self.is_paused() {
             return None;
         }
         let deadline = if matches!(

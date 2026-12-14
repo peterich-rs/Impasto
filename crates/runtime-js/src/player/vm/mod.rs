@@ -76,7 +76,6 @@ pub(in crate::player) struct Host {
     roots: RefCell<Vec<(u64, reactive::Owner)>>,
     dom: dom::Dom,
     raf: RefCell<Vec<RafTimer>>,
-    paused: Cell<bool>,
     wants_frame: Cell<bool>,
     halted: Cell<bool>,
     back_enabled: Cell<Option<bool>>,
@@ -86,6 +85,10 @@ pub(in crate::player) struct Host {
 }
 
 impl Host {
+    pub(in crate::player) fn is_paused(&self) -> bool {
+        self.inner.paused.get()
+    }
+
     pub(super) fn take_node_releases(&self) -> Vec<engine::NodeId> {
         let lists = self.dom.list_releases.take();
         for id in lists {
@@ -618,7 +621,6 @@ impl JsVm {
             roots: RefCell::default(),
             dom: dom::Dom::default(),
             raf: RefCell::new(Vec::new()),
-            paused: Cell::new(false),
             wants_frame: Cell::new(false),
             halted: Cell::new(false),
             back_enabled: Cell::new(None),
