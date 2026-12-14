@@ -458,7 +458,7 @@ fn write_entry(
         _ => bail!("Unknown native entry for {target}"),
     };
     let config = format!(
-        "[package]\nname = {package:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n{product}\n\n[dependencies]\nhost = {{ package = \"embedder-{target}\", path = {host}, default-features = false{extra} }}\nplugins = {{ package = {registry_name:?}, path = {registry} }}\n"
+        "[package]\nname = {package:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n{product}\n\n[dependencies]\nhost = {{ package = \"impasto-embedder-{target}\", path = {host}, default-features = false{extra} }}\nplugins = {{ package = {registry_name:?}, path = {registry} }}\n"
     );
     write(&entry.join("Cargo.toml"), &config)?;
     let install = format!(
@@ -495,18 +495,19 @@ pub unsafe extern "C" fn impasto_macos_run_host(callbacks: *const host::Callback
                 "#[unsafe(no_mangle)]\npub extern \"C\" fn impasto_install_app_plugins() -> bool {{\n    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();\n    *INSTALLED.get_or_init(|| {install}.is_ok())\n}}\n"
             ),
         ),
-        "android" => ("lib.rs", android_entry(&install)?),
+        "android" => ("lib.rs", android_entry(framework, &install)?),
         _ => bail!("Unknown native entry for {target}"),
     };
     write(&entry.join("src").join(file), &source)
 }
 
-fn android_entry(install: &str) -> Result<String> {
+fn android_entry(framework: &Path, install: &str) -> Result<String> {
     use quote::{ToTokens, quote};
     use std::fmt::Write as _;
-    let entry = syn::parse_file(include_str!(
-        "../../../embedder/android/src/app/entrypoints.rs"
-    ))?;
+    let entrypoints_path = framework.join("crates/embedder/android/src/app/entrypoints.rs");
+    let entrypoints_src = fs::read_to_string(&entrypoints_path)
+        .with_context(|| format!("Read {}", entrypoints_path.display()))?;
+    let entry = syn::parse_file(&entrypoints_src)?;
     let mut source = format!(
         r#"use host::app_jni::*;
 

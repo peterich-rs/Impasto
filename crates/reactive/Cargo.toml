@@ -1,8 +1,11 @@
 [package]
-name = "reactive"
+name = "impasto-reactive"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Internal fine-grained reactive signal graph for Impasto."
 
 [dependencies]
 rustc-hash = "2"

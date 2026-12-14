@@ -6,9 +6,9 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use javascript::compiler::compile;
-use javascript::host::{Method, Module, ModuleRegistry, PluginValue};
-use javascript::runtime::{ModuleCatalog, ModuleOutcome, Runtime};
+use impasto_javascript::compiler::compile;
+use impasto_javascript::host::{Method, Module, ModuleRegistry, PluginValue};
+use impasto_javascript::runtime::{ModuleCatalog, ModuleOutcome, Runtime};
 
 #[test]
 fn compiler_checks_metadata_without_running_javascript_or_host_methods() {

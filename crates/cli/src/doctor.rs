@@ -5,6 +5,18 @@ use std::process::Command;
 
 pub(crate) fn run() {
     check(
+        "Impasto CLI",
+        Some(crate::sdk::CLI_VERSION.to_owned()),
+        "Install impasto-cli with `cargo binstall impasto-cli`",
+    );
+    let impasto_sdk = crate::sdk::locate_existing()
+        .map(|sdk| format!("{} ({})", sdk.framework.display(), sdk.origin));
+    check(
+        "Impasto SDK",
+        impasto_sdk,
+        "Run `cargo impasto sdk install` or set IMPASTO_SDK",
+    );
+    check(
         "Rust",
         output("rustc", &["--version"]),
         "Install Rust from https://rustup.rs",

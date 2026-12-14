@@ -1,8 +1,11 @@
 [package]
-name = "javascript"
+name = "impasto-javascript"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Internal QuickJS host contract and runtime for Impasto."
 
 [features]
 default = ["runtime"]

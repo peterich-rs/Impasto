@@ -19,16 +19,19 @@ pub(crate) fn standard(tsc: Option<&Path>) -> Result<()> {
     )?;
     fs::write(
         &fixture,
-        concat!(
-            include_str!("../../javascript/tests/fixtures/standard.ts"),
-            "\nfunction checkHostPackages() {\n",
-            "  // @ts-expect-error AbortSignal uses the controller or its factory.\n",
-            "  new AbortSignal();\n",
-            "  // @ts-expect-error fetch lives in @impasto/http.\n",
-            "  fetch('https://example.test/');\n",
-            "  // @ts-expect-error WebSocket lives in @impasto/websocket.\n",
-            "  new WebSocket('wss://example.test/');\n",
-            "}\n",
+        format!(
+            "{}{}",
+            javascript::standard::STANDARD_FIXTURE,
+            concat!(
+                "\nfunction checkHostPackages() {\n",
+                "  // @ts-expect-error AbortSignal uses the controller or its factory.\n",
+                "  new AbortSignal();\n",
+                "  // @ts-expect-error fetch lives in @impasto/http.\n",
+                "  fetch('https://example.test/');\n",
+                "  // @ts-expect-error WebSocket lives in @impasto/websocket.\n",
+                "  new WebSocket('wss://example.test/');\n",
+                "}\n",
+            ),
         ),
     )?;
     let mut command = Command::new(tsc);

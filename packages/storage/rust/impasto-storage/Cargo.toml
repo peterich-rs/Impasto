@@ -1,13 +1,15 @@
 [package]
 name = "impasto-storage"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Official Impasto storage native plugin."
 
 [dependencies]
-impasto = { version = "0.1.0", path = "../../../../crates/impasto" }
-mmkv-sys = { path = "../mmkv-sys" }
+impasto.workspace = true
+mmkv-sys = { package = "impasto-mmkv-sys", version = "0.1.0", path = "../mmkv-sys" }
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 

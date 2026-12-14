@@ -55,33 +55,60 @@ exclude = [
 ]
 
 [workspace.package]
+version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-publish = false
+repository = "https://github.com/peterich-rs/Impasto"
+rust-version = "1.97"
 
 [workspace.dependencies]
 oxc = { version = "=0.153.0", features = ["ast_visit", "codegen", "semantic", "transformer"] }
 rolldown = "=1.2.13"
 rolldown_common = "=1.2.13"
 thiserror = "2"
-impasto = { path = "crates/impasto" }
-engine = { path = "crates/engine" }
-runtime-js = { path = "crates/runtime-js" }
-impasto-api = { path = "crates/impasto-api" }
-style = { path = "crates/style" }
-devtools-protocol = { path = "crates/devtools-protocol" }
-devtools-symbols = { path = "crates/devtools-symbols" }
-raster = { path = "crates/raster" }
-javascript = { path = "crates/javascript", default-features = false }
-reactive = { path = "crates/reactive" }
-embedder = { path = "crates/embedder/common" }
+impasto = { version = "0.1.0", path = "crates/impasto" }
+impasto-macros = { version = "0.1.0", path = "crates/impasto-macros" }
+impasto-api = { version = "0.1.0", path = "crates/impasto-api" }
+engine = { package = "impasto-engine", version = "0.1.0", path = "crates/engine" }
+runtime-js = { package = "impasto-runtime-js", version = "0.1.0", path = "crates/runtime-js" }
+style = { package = "impasto-style", version = "0.1.0", path = "crates/style" }
+shader = { package = "impasto-shader", version = "0.1.0", path = "crates/shader" }
+dev-protocol = { package = "impasto-dev-protocol", version = "0.1.0", path = "crates/dev-protocol" }
+devtools-protocol = { package = "impasto-devtools-protocol", version = "0.1.0", path = "crates/devtools-protocol" }
+devtools-symbols = { package = "impasto-devtools-symbols", version = "0.1.0", path = "crates/devtools-symbols" }
+raster = { package = "impasto-raster", version = "0.1.0", path = "crates/raster" }
+javascript = { package = "impasto-javascript", version = "0.1.0", path = "crates/javascript", default-features = false }
+reactive = { package = "impasto-reactive", version = "0.1.0", path = "crates/reactive" }
+bundler = { package = "impasto-bundler", version = "0.1.0", path = "crates/bundler" }
+testing = { package = "impasto-testing", version = "0.1.0", path = "crates/testing" }
+embedder = { package = "impasto-embedder", version = "0.1.0", path = "crates/embedder/common" }
+impasto-bundled-plugins = { version = "0.1.0", path = "crates/embedder/bundled" }
+impasto-app-state = { version = "0.1.0", path = "packages/app-state/rust" }
+impasto-audio = { version = "0.1.0", path = "packages/audio/rust" }
+impasto-biometrics = { version = "0.1.0", path = "packages/biometrics/rust" }
+impasto-camera = { version = "0.1.0", path = "packages/camera/rust" }
+impasto-clipboard = { version = "0.1.0", path = "packages/clipboard/rust" }
+impasto-connectivity = { version = "0.1.0", path = "packages/connectivity/rust" }
+impasto-crypto = { version = "0.1.0", path = "packages/crypto/rust" }
+impasto-devtools = { version = "0.1.0", path = "packages/devtools/rust" }
+impasto-file-system = { version = "0.1.0", path = "packages/file-system/rust" }
+impasto-geolocator = { version = "0.1.0", path = "packages/geolocator/rust" }
+impasto-haptics = { version = "0.1.0", path = "packages/haptics/rust" }
+impasto-http = { version = "0.1.0", path = "packages/http/rust" }
+impasto-image-picker = { version = "0.1.0", path = "packages/image-picker/rust" }
+impasto-intl = { version = "0.1.0", path = "packages/intl/rust" }
+impasto-linking = { version = "0.1.0", path = "packages/linking/rust" }
+impasto-media-session = { version = "0.1.0", path = "packages/media-session/rust" }
+impasto-notifications = { version = "0.1.0", path = "packages/notifications/rust" }
+impasto-permissions = { version = "0.1.0", path = "packages/permissions/rust" }
+impasto-share = { version = "0.1.0", path = "packages/share/rust" }
+impasto-sqlite = { version = "0.1.0", path = "packages/sqlite/rust" }
+impasto-storage = { version = "0.1.0", path = "packages/storage/rust/impasto-storage" }
+impasto-system-info = { version = "0.1.0", path = "packages/system-info/rust" }
+impasto-video = { version = "0.1.0", path = "packages/video/rust" }
+impasto-websocket = { version = "0.1.0", path = "packages/websocket/rust" }
+impasto-webview = { version = "0.1.0", path = "packages/webview/rust" }
 rquickjs = { package = "quickjs-jit", version = "=0.14.2", default-features = false, features = ["std", "loader", "macro", "bindgen"] }
-
-[patch.impasto]
-impasto-media-session = { path = "packages/media-session/rust" }
-impasto-permissions = { path = "packages/permissions/rust" }
-impasto-crypto = { path = "packages/crypto/rust" }
-impasto-file-system = { path = "packages/file-system/rust" }
 
 # Keep the UI and rendering hot paths usable in debuggable builds.
 [profile.dev.package."*"]
@@ -90,16 +117,16 @@ opt-level = 2
 [profile.dev.package.quickjs-jit-sys]
 opt-level = 3
 
-[profile.dev.package.javascript]
+[profile.dev.package.impasto-javascript]
 opt-level = 2
 
-[profile.dev.package.engine]
+[profile.dev.package.impasto-engine]
 opt-level = 2
 
-[profile.dev.package.raster]
+[profile.dev.package.impasto-raster]
 opt-level = 2
 
-[profile.dev.package.embedder]
+[profile.dev.package.impasto-embedder]
 opt-level = 2
 
 [profile.release]

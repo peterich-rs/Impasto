@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub fn distribution() -> Option<PathBuf> {
+    if let Some(tools) = crate::sdk::locate_existing().and_then(|sdk| sdk.tools) {
+        return Some(tools);
+    }
     let root = std::env::current_exe()
         .ok()?
         .parent()?
@@ -13,14 +16,7 @@ pub fn distribution() -> Option<PathBuf> {
     root.is_dir().then_some(root)
 }
 pub fn framework() -> Result<PathBuf> {
-    if let Some(root) = distribution()
-        .map(|p| p.join("framework"))
-        .filter(|p| p.join("Cargo.toml").is_file())
-    {
-        return Ok(root);
-    }
-    crate::framework_root()
-        .context("The CLI installation is missing the framework. Rebuild the CLI distribution")
+    crate::sdk::resolve_or_install().map(|sdk| sdk.framework)
 }
 pub fn target_dir(default: &Path) -> Result<PathBuf> {
     match std::env::var_os("CARGO_TARGET_DIR") {

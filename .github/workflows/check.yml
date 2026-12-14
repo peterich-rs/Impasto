@@ -68,7 +68,7 @@ jobs:
         run: just typecheck
       - name: Rust logic tests
         id: logic-tests
-        run: cargo test --locked --workspace --exclude embedder-macos --exclude raster
+        run: cargo test --locked --workspace --exclude impasto-embedder-macos --exclude impasto-raster
       - name: QuickJS framework and Gallery tests
         run: just test-ts gallery-test gallery-tests
       - name: Showcase and benchmark examples
@@ -76,7 +76,7 @@ jobs:
       - name: Native Order example
         run: |
           app="examples/native-order"
-          cargo run --locked -p cli -- --project "$app" test
+          cargo run --locked -p impasto-cli -- --project "$app" test
           config="$app/.impasto/cargo"
           export CARGO_TARGET_DIR="$PWD/target/native-order"
           cargo clippy --manifest-path "$app/rust/Cargo.toml" --config "$config/.cargo/config.toml" --config "$config/Cargo.toml" --all-targets -- -D warnings
@@ -95,8 +95,8 @@ jobs:
             exit 1
           fi
           export VK_DRIVER_FILES="${icds[0]}"
-          cargo test --locked -p raster -- --test-threads=1
-          cargo test --locked -p testing --features headless-gpu -- gallery_gpu::gpu_tests:: --test-threads=1
+          cargo test --locked -p impasto-raster -- --test-threads=1
+          cargo test --locked -p impasto-testing --features headless-gpu -- gallery_gpu::gpu_tests:: --test-threads=1
       - name: Upload raster golden differences
         if: failure()
         uses: actions/upload-artifact@v4
@@ -117,9 +117,9 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: clippy macOS host
-        run: cargo clippy --locked -p embedder-macos --all-targets -- -D warnings
+        run: cargo clippy --locked -p impasto-embedder-macos --all-targets -- -D warnings
       - name: test macOS host
-        run: cargo test --locked -p embedder-macos
+        run: cargo test --locked -p impasto-embedder-macos
       - name: AppKit composition fixture
         run: tools/macos-composition-test.sh
       - name: Build media acceptance apps
@@ -143,7 +143,7 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           just ios-build-check
-          cargo run --locked -p cli -- --project examples/native-camera build ios --ios-simulator --debug
+          cargo run --locked -p impasto-cli -- --project examples/native-camera build ios --ios-simulator --debug
       - name: Analyze and link media acceptance apps in Release
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target

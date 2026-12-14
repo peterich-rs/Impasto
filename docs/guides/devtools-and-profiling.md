@@ -77,7 +77,7 @@ Impasto separates performance measurement into three tiers:
 
 | Tier | What It Measures | How to Run |
 |---|---|---|
-| **L1 Structural** | Deterministic draw calls, render passes, buffer/bind-group creations, upload bytes, layout & shaping counts | Automated assertions in `cargo test -p raster` and `just test-ts` |
+| **L1 Structural** | Deterministic draw calls, render passes, buffer/bind-group creations, upload bytes, layout & shaping counts | Automated assertions in `cargo test -p impasto-raster` and `just test-ts` |
 | **L2 Paired A/B** | Headless CPU encode p50/p95 and draw counts for matched full and partial redraw | `python3 tools/bench-compare.py --rounds 5 --out /tmp/ab.json` |
 | **L3 Device Traces** | Cold start, 120 Hz scroll cadence, input-to-present latency, and mobile thermals | `tools/android-frame-trace.sh` (Perfetto) on Android; Xcode Instruments on macOS/iOS |
 

@@ -5,7 +5,7 @@
 //! The bound is only a guard against a hung runtime. The printed median is the
 //! observation for this process, profile, and machine.
 
-use javascript::runtime::RuntimeBuilder;
+use impasto_javascript::runtime::RuntimeBuilder;
 
 #[test]
 fn eval_drive_shutdown_median() {

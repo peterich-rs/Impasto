@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use embedder::{DiagnosticsHub, NetKind};
 use futures_util::future::{Either, select};
 use futures_util::{SinkExt as _, StreamExt as _};
+use impasto_embedder::{DiagnosticsHub, NetKind};
 use javascript::host::{MethodExec, ModuleRegistry, PluginResult, Settle, Work};
 use javascript::runtime::{ModuleCatalog, ModuleOutcome, Runtime, monotonic_ms};
 use tokio::net::TcpListener as TokioTcpListener;
@@ -368,7 +368,7 @@ if (!abortedOk) throw new Error("AbortController did not cancel in-flight HTTP r
         .expect("/post entry recorded");
     assert_eq!(post_entry.status, Some(200));
     assert_eq!(post_entry.initiator, "fetch");
-    assert_eq!(post_entry.state, embedder::NetState::Completed);
+    assert_eq!(post_entry.state, impasto_embedder::NetState::Completed);
     assert!(
         post_entry
             .timing

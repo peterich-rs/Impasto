@@ -3,10 +3,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use javascript::host::{
+use impasto_javascript::host::{
     HostEvent, IoEvent, Method, Module, ModuleRegistry, PluginValue, StreamSink,
 };
-use javascript::runtime::{ModuleCatalog, ModuleStatus, RuntimeBuilder, RuntimeCounts};
+use impasto_javascript::runtime::{ModuleCatalog, ModuleStatus, RuntimeBuilder, RuntimeCounts};
 
 #[test]
 fn headless_script_promise_and_timer_share_the_runtime() {
@@ -28,8 +28,8 @@ fn headless_script_promise_and_timer_share_the_runtime() {
 
 #[test]
 fn user_interaction_remains_pending_after_the_transport_deadline() {
-    use javascript::host::{Method, Module, ModuleRegistry, PluginResult, PluginValue};
-    use javascript::runtime::{ModuleCatalog, ModuleOutcome};
+    use impasto_javascript::host::{Method, Module, ModuleRegistry, PluginResult, PluginValue};
+    use impasto_javascript::runtime::{ModuleCatalog, ModuleOutcome};
 
     let (send, receive) = std::sync::mpsc::channel();
     let module = Module {
@@ -225,7 +225,7 @@ fn weak_runtime_tracks_identity_and_shutdown_drops_roots() {
 
 struct AnswerFactory;
 
-impl javascript::runtime::NativeFactory for AnswerFactory {
+impl impasto_javascript::runtime::NativeFactory for AnswerFactory {
     fn load<'js>(
         &self,
         ctx: &rquickjs::Ctx<'js>,
@@ -255,10 +255,10 @@ impl rquickjs::module::ModuleDef for Answer {
 #[test]
 fn timer_extra_arguments_and_yielding_follow_turns() {
     let mut runtime = RuntimeBuilder::new()
-        .drive_policy(javascript::runtime::DrivePolicy::Yielding)
-        .limits(javascript::runtime::RuntimeLimits {
+        .drive_policy(impasto_javascript::runtime::DrivePolicy::Yielding)
+        .limits(impasto_javascript::runtime::RuntimeLimits {
             job_batch: 2,
-            ..javascript::runtime::RuntimeLimits::default()
+            ..impasto_javascript::runtime::RuntimeLimits::default()
         })
         .build()
         .expect("runtime");
@@ -314,9 +314,9 @@ fn missing_plugin_terminal_times_out_from_the_first_clock_sample() {
             "app:timeout",
             "import { hang } from '@impasto/timeout-probe'; globalThis.error = undefined; hang().catch(value => { globalThis.error = String(value); });",
         )
-        .limits(javascript::runtime::RuntimeLimits {
+        .limits(impasto_javascript::runtime::RuntimeLimits {
             request_timeout_ms: 50,
-            ..javascript::runtime::RuntimeLimits::default()
+            ..impasto_javascript::runtime::RuntimeLimits::default()
         })
         .build()
         .expect("runtime");
@@ -358,7 +358,7 @@ fn ticket_result_is_consumed_and_observation_can_be_abandoned() {
     runtime.eval_script("finish()", "release").expect("release");
     runtime.drive(20).expect("drive");
     let outcome = runtime.take_module_result(rejected).expect("consume");
-    let Some(javascript::runtime::ModuleOutcome::Rejected(error)) = outcome else {
+    let Some(impasto_javascript::runtime::ModuleOutcome::Rejected(error)) = outcome else {
         panic!("{outcome:?}")
     };
     assert!(error.message.contains("module failure"));
@@ -368,7 +368,7 @@ fn ticket_result_is_consumed_and_observation_can_be_abandoned() {
             .take_module_result(rejected)
             .expect_err("taken")
             .kind,
-        javascript::runtime::ErrorKind::UnknownTicket
+        impasto_javascript::runtime::ErrorKind::UnknownTicket
     );
     assert_eq!(runtime.counts().tickets, 0);
     runtime
@@ -399,12 +399,12 @@ fn a_full_data_queue_keeps_space_for_the_terminal() {
             "app:queue",
             "import { open } from '@impasto/stream-probe'; globalThis.opened = open();",
         )
-        .limits(javascript::runtime::RuntimeLimits {
+        .limits(impasto_javascript::runtime::RuntimeLimits {
             queue_events: 1,
             stream_events: 1,
             queue_bytes: 4,
             stream_bytes: 4,
-            ..javascript::runtime::RuntimeLimits::default()
+            ..impasto_javascript::runtime::RuntimeLimits::default()
         })
         .build()
         .expect("runtime");
@@ -421,7 +421,7 @@ fn a_full_data_queue_keeps_space_for_the_terminal() {
         .expect_err("ordinary event needs admission");
     assert!(matches!(
         blocked,
-        javascript::runtime::EnqueueError::QueueFull(_)
+        impasto_javascript::runtime::EnqueueError::QueueFull(_)
     ));
     sink.finish();
     runtime.drive(2).expect("finish");
@@ -516,13 +516,13 @@ fn repeated_completion_and_cancellation_release_requests() {
 
 #[test]
 fn user_timing_uses_the_runtime_clock_and_notifies_the_owner() {
-    use javascript::runtime::UserTimingKind;
+    use impasto_javascript::runtime::UserTimingKind;
     use std::cell::RefCell;
     use std::rc::Rc;
 
     let entries = Rc::new(RefCell::new(Vec::new()));
     let observed = Rc::clone(&entries);
-    let mut runtime = javascript::runtime::Runtime::builder()
+    let mut runtime = impasto_javascript::runtime::Runtime::builder()
         .user_timing(move |entry| {
             observed
                 .borrow_mut()
@@ -558,7 +558,7 @@ fn user_timing_uses_the_runtime_clock_and_notifies_the_owner() {
 
 #[test]
 fn quickjs_interrupt_checkpoints_capture_bounded_source_stacks() {
-    let mut runtime = javascript::runtime::Runtime::builder()
+    let mut runtime = impasto_javascript::runtime::Runtime::builder()
         .stack_sampling(|| true)
         .build()
         .unwrap();
@@ -595,7 +595,7 @@ fn quickjs_interrupt_checkpoints_capture_bounded_source_stacks() {
 
 #[test]
 fn handoff_preserves_jobs_and_refreshes_quickjs_stack() {
-    use javascript::runtime::{Runtime, RuntimeLimits};
+    use impasto_javascript::runtime::{Runtime, RuntimeLimits};
 
     struct IdleRuntime(Runtime);
 
@@ -632,7 +632,7 @@ fn handoff_preserves_jobs_and_refreshes_quickjs_stack() {
 
 #[test]
 fn runtime_diagnostics_report_heap_timers_and_gc() -> Result<(), Box<dyn std::error::Error>> {
-    use javascript::runtime::TimerKind;
+    use impasto_javascript::runtime::TimerKind;
 
     let mut runtime = RuntimeBuilder::new().build()?;
     let before = runtime.memory_detail().expect("open runtime");
@@ -665,7 +665,7 @@ fn runtime_diagnostics_report_heap_timers_and_gc() -> Result<(), Box<dyn std::er
 #[test]
 fn sampler_configuration_caps_entries_and_labels_script_turn()
 -> Result<(), Box<dyn std::error::Error>> {
-    use javascript::runtime::SamplerConfig;
+    use impasto_javascript::runtime::SamplerConfig;
 
     let mut runtime = RuntimeBuilder::new().stack_sampling(|| false).build()?;
     assert!(runtime.set_sampler_config(SamplerConfig {
@@ -692,7 +692,7 @@ fn sampler_configuration_caps_entries_and_labels_script_turn()
 #[test]
 fn bounded_heap_clamps_automatic_gc_threshold_across_cycles()
 -> Result<(), Box<dyn std::error::Error>> {
-    use javascript::runtime::{Runtime, RuntimeLimits};
+    use impasto_javascript::runtime::{Runtime, RuntimeLimits};
 
     let mut runtime = Runtime::builder()
         .limits(RuntimeLimits {
@@ -737,7 +737,7 @@ fn bounded_heap_clamps_automatic_gc_threshold_across_cycles()
 
 #[test]
 fn checkpoint_reports_out_of_memory_when_a_job_catches_the_allocator_error() {
-    use javascript::runtime::{RuntimeLimits, extension};
+    use impasto_javascript::runtime::{RuntimeLimits, extension};
 
     let mut runtime = RuntimeBuilder::new()
         .limits(RuntimeLimits {
@@ -770,7 +770,7 @@ fn checkpoint_reports_out_of_memory_when_a_job_catches_the_allocator_error() {
 #[test]
 fn single_callback_collects_cycles_under_tight_heap_limit() -> Result<(), Box<dyn std::error::Error>>
 {
-    use javascript::runtime::{Runtime, RuntimeLimits};
+    use impasto_javascript::runtime::{Runtime, RuntimeLimits};
 
     let mut runtime = Runtime::builder()
         .limits(RuntimeLimits {
@@ -802,7 +802,7 @@ fn single_callback_collects_cycles_under_tight_heap_limit() -> Result<(), Box<dy
 
 struct RecordingEntropy(Arc<Mutex<Vec<usize>>>);
 
-impl javascript::standard::EntropySource for RecordingEntropy {
+impl impasto_javascript::standard::EntropySource for RecordingEntropy {
     fn fill(&self, bytes: &mut [u8]) -> std::io::Result<()> {
         self.0
             .lock()
@@ -876,7 +876,7 @@ fn crypto_random_and_sparse_array_handling_do_not_panic_or_overread()
     let ticket = runtime.start_module("app:safety")?;
     runtime.drive(0)?;
     match runtime.take_module_result(ticket)? {
-        Some(javascript::runtime::ModuleOutcome::Fulfilled) => {
+        Some(impasto_javascript::runtime::ModuleOutcome::Fulfilled) => {
             let lens = entropy_lens
                 .lock()
                 .map_err(|_| "recording entropy lock poisoned")?;
@@ -978,7 +978,7 @@ fn resizable_clone_transfer_cap_and_url_search_params_do_not_panic()
     let ticket = runtime.start_module("app:bounds")?;
     runtime.drive(0)?;
     match runtime.take_module_result(ticket)? {
-        Some(javascript::runtime::ModuleOutcome::Fulfilled) => Ok(()),
+        Some(impasto_javascript::runtime::ModuleOutcome::Fulfilled) => Ok(()),
         other => Err(format!("unexpected module outcome: {other:?}").into()),
     }
 }
@@ -1024,7 +1024,7 @@ fn standalone_user_timing_installs_without_dom_exception() {
     let context =
         rquickjs::Context::custom::<rquickjs::context::intrinsic::Eval>(&runtime).expect("context");
     context.with(|ctx| {
-        javascript::standard::install_performance(&ctx, || 42.0).expect("install performance");
+        impasto_javascript::standard::install_performance(&ctx, || 42.0).expect("install performance");
         ctx.eval::<(), _>(
             "globalThis.DOMException = function() { throw new Error('tampered DOMException called'); };",
         )

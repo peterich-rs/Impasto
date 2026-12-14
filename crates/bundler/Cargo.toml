@@ -1,8 +1,11 @@
 [package]
-name = "bundler"
+name = "impasto-bundler"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Internal TSX/JS bundler and compiler for Impasto; install impasto-cli or depend on impasto."
 
 [features]
 default = ["bundle", "sksl"]
@@ -19,7 +22,7 @@ rolldown = { workspace = true, optional = true, features = ["experimental"] }
 rolldown_common = { workspace = true, optional = true }
 tokio = { version = "1", features = ["rt", "rt-multi-thread"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
-shader = { path = "../shader", optional = true }
+shader = { workspace = true, optional = true }
 style = { workspace = true }
 impasto-api = { workspace = true }
 imagesize = { version = "0.15", optional = true }

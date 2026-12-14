@@ -7,7 +7,7 @@
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use javascript::runtime::{ErrorKind, ModuleOutcome, Runtime, RuntimeLimits};
+use impasto_javascript::runtime::{ErrorKind, ModuleOutcome, Runtime, RuntimeLimits};
 
 #[test]
 fn execution_entry_has_a_budget() {
@@ -123,8 +123,8 @@ fn nested_execution_cannot_extend_parent_budget() {
         let _outer = extension.budget("listener", 7);
         {
             let _inner = extension.budget("eval", 0);
-            let start = javascript::runtime::thread_cpu_ms();
-            while javascript::runtime::thread_cpu_ms() - start < 45 {
+            let start = impasto_javascript::runtime::thread_cpu_ms();
+            while impasto_javascript::runtime::thread_cpu_ms() - start < 45 {
                 std::hint::spin_loop();
             }
             assert!(extension.past_deadline());
@@ -132,9 +132,7 @@ fn nested_execution_cannot_extend_parent_budget() {
                 let err = ctx.eval::<(), _>("for (;;) {}").unwrap_err();
                 assert!(err.is_exception());
                 let caught = ctx.catch();
-                assert!(javascript::runtime::extension::is_uncatchable_error(
-                    &caught
-                ));
+                assert!(impasto_javascript::runtime::extension::is_uncatchable_error(&caught));
             });
             assert!(extension.was_interrupted());
         }
@@ -193,7 +191,7 @@ fn uncatchable_errors_and_throw_interrupted_cannot_be_caught_in_js() {
                 let err = ctx.eval::<(), _>("throw new Error('ordinary');").unwrap_err();
                 assert!(err.is_exception());
                 let caught = ctx.catch();
-                assert!(!javascript::runtime::extension::is_uncatchable_error(
+                assert!(!impasto_javascript::runtime::extension::is_uncatchable_error(
                     &caught
                 ));
             });
@@ -221,7 +219,7 @@ fn uncatchable_errors_and_throw_interrupted_cannot_be_caught_in_js() {
                 let caught_flag: bool = ctx.globals().get("__caught").expect("read __caught");
                 assert!(!caught_flag, "JS try/catch must not catch throw_interrupted");
                 let exc = ctx.catch();
-                assert!(javascript::runtime::extension::is_uncatchable_error(&exc));
+                assert!(impasto_javascript::runtime::extension::is_uncatchable_error(&exc));
             });
             assert!(extension.was_interrupted());
         }
@@ -239,7 +237,7 @@ fn copy_buffer_or_typed_array_handles_tampered_prototypes_and_rejects_dataview()
             .eval("new Uint8Array([1, 2, 3, 4]).buffer")
             .expect("arraybuffer");
         assert_eq!(
-            javascript::runtime::extension::copy_buffer_or_typed_array(&ctx, &buffer_val)
+            impasto_javascript::runtime::extension::copy_buffer_or_typed_array(&ctx, &buffer_val)
                 .expect("copy arraybuffer"),
             Some(vec![1, 2, 3, 4])
         );
@@ -254,7 +252,7 @@ fn copy_buffer_or_typed_array_handles_tampered_prototypes_and_rejects_dataview()
             )
             .expect("tampered subarray");
         assert_eq!(
-            javascript::runtime::extension::copy_buffer_or_typed_array(&ctx, &sub_val)
+            impasto_javascript::runtime::extension::copy_buffer_or_typed_array(&ctx, &sub_val)
                 .expect("copy tampered typed array"),
             Some(vec![11, 12])
         );
@@ -263,7 +261,7 @@ fn copy_buffer_or_typed_array_handles_tampered_prototypes_and_rejects_dataview()
             .eval("new DataView(new ArrayBuffer(4))")
             .expect("dataview");
         assert_eq!(
-            javascript::runtime::extension::copy_buffer_or_typed_array(&ctx, &dv_val)
+            impasto_javascript::runtime::extension::copy_buffer_or_typed_array(&ctx, &dv_val)
                 .expect("reject dataview"),
             None
         );
@@ -278,7 +276,7 @@ fn copy_buffer_or_typed_array_handles_tampered_prototypes_and_rejects_dataview()
                 })()"#,
             )
             .expect("resizable arraybuffer");
-        let fixed = javascript::runtime::extension::fixed_byte_view(&ctx, resizable)
+        let fixed = impasto_javascript::runtime::extension::fixed_byte_view(&ctx, resizable)
             .expect("fixed byte view");
         ctx.eval::<(), _>(
             "__resizableAb.resize(16); new Uint8Array(__resizableAb).set([9, 9, 9, 9], 4);",
@@ -293,7 +291,7 @@ fn copy_buffer_or_typed_array_handles_tampered_prototypes_and_rejects_dataview()
         );
         assert_eq!(fixed.as_raw().expect("raw").len(), 4);
         assert_eq!(
-            javascript::runtime::extension::copy_buffer_or_typed_array(&ctx, fixed.as_value())
+            impasto_javascript::runtime::extension::copy_buffer_or_typed_array(&ctx, fixed.as_value())
                 .expect("copy fixed view"),
             Some(vec![1, 2, 3, 4])
         );
@@ -307,7 +305,7 @@ fn copy_buffer_or_typed_array_handles_tampered_prototypes_and_rejects_dataview()
                 })()"#,
             )
             .expect("empty resizable arraybuffer");
-        let fixed_empty = javascript::runtime::extension::fixed_byte_view(&ctx, empty_resizable)
+        let fixed_empty = impasto_javascript::runtime::extension::fixed_byte_view(&ctx, empty_resizable)
             .expect("fixed zero-byte view");
         ctx.eval::<(), _>("__emptyResizableAb.resize(8);")
             .expect("grow empty resizable buffer");
@@ -324,7 +322,7 @@ fn copy_buffer_or_typed_array_handles_tampered_prototypes_and_rejects_dataview()
 
 #[test]
 fn copy_bytes_and_f64_into_handle_views_rab_oob_detach_and_shared() {
-    use javascript::standard::StandardProfile;
+    use impasto_javascript::standard::StandardProfile;
 
     let runtime = Runtime::builder()
         .standard(StandardProfile)
@@ -341,7 +339,7 @@ fn copy_bytes_and_f64_into_handle_views_rab_oob_detach_and_shared() {
             .eval("new Uint8Array([5, 6, 7, 8]).buffer")
             .expect("ab");
         assert!(
-            javascript::runtime::extension::copy_bytes_into(&ctx, &ab, 16, "limit", &mut bytes)
+            impasto_javascript::runtime::extension::copy_bytes_into(&ctx, &ab, 16, "limit", &mut bytes)
                 .expect("copy ab")
         );
         assert_eq!(bytes, vec![5, 6, 7, 8]);
@@ -350,7 +348,7 @@ fn copy_bytes_and_f64_into_handle_views_rab_oob_detach_and_shared() {
             .eval("new Uint8Array([10, 20, 30, 40, 50]).subarray(2, 4)")
             .expect("sub");
         assert!(
-            javascript::runtime::extension::copy_bytes_into(&ctx, &sub, 16, "limit", &mut bytes)
+            impasto_javascript::runtime::extension::copy_bytes_into(&ctx, &sub, 16, "limit", &mut bytes)
                 .expect("copy sub")
         );
         assert_eq!(bytes, vec![30, 40]);
@@ -358,7 +356,7 @@ fn copy_bytes_and_f64_into_handle_views_rab_oob_detach_and_shared() {
         let f64_sub: rquickjs::TypedArray<'_, f64> = ctx
             .eval("new Float64Array([1.5, 2.5, 3.5, 4.5]).subarray(1, 3)")
             .expect("f64 sub");
-        javascript::runtime::extension::copy_f64_typed_array_into(&ctx, &f64_sub, &mut floats)
+        impasto_javascript::runtime::extension::copy_f64_typed_array_into(&ctx, &f64_sub, &mut floats)
             .expect("copy f64 sub");
         assert_eq!(floats, vec![2.5, 3.5]);
 
@@ -366,7 +364,7 @@ fn copy_bytes_and_f64_into_handle_views_rab_oob_detach_and_shared() {
         // JS Float64Array enforces byteOffset % 8 == 0, so also test empty 0-len Float64Array.
         let f64_empty: rquickjs::TypedArray<'_, f64> =
             ctx.eval("new Float64Array(0)").expect("f64 empty");
-        javascript::runtime::extension::copy_f64_typed_array_into(&ctx, &f64_empty, &mut floats)
+        impasto_javascript::runtime::extension::copy_f64_typed_array_into(&ctx, &f64_empty, &mut floats)
             .expect("copy f64 empty");
         assert!(floats.is_empty());
 
@@ -375,7 +373,7 @@ fn copy_bytes_and_f64_into_handle_views_rab_oob_detach_and_shared() {
             .eval("new DataView(new Uint8Array([104, 105, 33]).buffer, 1, 2)")
             .expect("dv");
         assert!(
-            !javascript::runtime::extension::copy_bytes_into(&ctx, &dv, 16, "limit", &mut bytes)
+            !impasto_javascript::runtime::extension::copy_bytes_into(&ctx, &dv, 16, "limit", &mut bytes)
                 .expect("reject dv")
         );
         let decoded: String = ctx
@@ -395,7 +393,7 @@ fn copy_bytes_and_f64_into_handle_views_rab_oob_detach_and_shared() {
             )
             .expect("rab tracking view");
         assert!(
-            javascript::runtime::extension::copy_bytes_into(
+            impasto_javascript::runtime::extension::copy_bytes_into(
                 &ctx,
                 &rab_view,
                 16,
@@ -412,7 +410,7 @@ fn copy_bytes_and_f64_into_handle_views_rab_oob_detach_and_shared() {
         )
         .expect("grow rab");
         assert!(
-            javascript::runtime::extension::copy_bytes_into(
+            impasto_javascript::runtime::extension::copy_bytes_into(
                 &ctx,
                 &rab_view,
                 16,
@@ -430,7 +428,7 @@ fn copy_bytes_and_f64_into_handle_views_rab_oob_detach_and_shared() {
         // Shrink RAB: length-tracking view shrinks; fixed offset-4 view goes OOB!
         ctx.eval::<(), _>("__rab.resize(3);").expect("shrink rab");
         assert!(
-            javascript::runtime::extension::copy_bytes_into(
+            impasto_javascript::runtime::extension::copy_bytes_into(
                 &ctx,
                 &rab_view,
                 16,
@@ -442,7 +440,7 @@ fn copy_bytes_and_f64_into_handle_views_rab_oob_detach_and_shared() {
         assert_eq!(bytes, vec![65, 66, 67]);
         let fixed_oob: rquickjs::Value = ctx.eval("__rabFixed").expect("oob view");
         assert!(
-            javascript::runtime::extension::copy_bytes_into(
+            impasto_javascript::runtime::extension::copy_bytes_into(
                 &ctx,
                 &fixed_oob,
                 16,
@@ -468,7 +466,7 @@ fn copy_bytes_and_f64_into_handle_views_rab_oob_detach_and_shared() {
             )
             .expect("detached ta");
         assert!(
-            javascript::runtime::extension::copy_bytes_into(
+            impasto_javascript::runtime::extension::copy_bytes_into(
                 &ctx,
                 &detached,
                 16,
@@ -493,7 +491,7 @@ fn copy_bytes_and_f64_into_handle_views_rab_oob_detach_and_shared() {
                 .eval("new Uint8Array(new SharedArrayBuffer(4))")
                 .expect("sab view");
             assert!(
-                javascript::runtime::extension::copy_bytes_into(
+                impasto_javascript::runtime::extension::copy_bytes_into(
                     &ctx,
                     &sab_view,
                     16,

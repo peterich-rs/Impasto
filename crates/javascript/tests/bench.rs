@@ -4,7 +4,7 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use javascript::runtime::{RuntimeBuilder, RuntimeLimits};
+use impasto_javascript::runtime::{RuntimeBuilder, RuntimeLimits};
 use rquickjs::CatchResultExt;
 
 const WARMUP_ITERS: usize = 64;

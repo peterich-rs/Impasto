@@ -140,9 +140,9 @@ fn released_tests_render_reactive_jsx_and_clear_the_screen_between_cases() {
         release: true,
         ..Default::default()
     };
-    testing::install(&mut options);
+    impasto_testing::install(&mut options);
     let bundle = bundler::bundle(options).unwrap();
-    let report = testing::run(&bundle.code, "test.js", Vec::new(), None).unwrap();
+    let report = impasto_testing::run(&bundle.code, "test.js", Vec::new(), None).unwrap();
     assert_eq!(report.passed, 2);
 }
 
@@ -180,9 +180,9 @@ fn filtered_tests_and_virtual_clock_run_without_wall_clock_waits() {
         framework: framework(),
         ..Default::default()
     };
-    testing::install(&mut options);
+    impasto_testing::install(&mut options);
     let bundle = bundler::bundle(options).unwrap();
-    let report = testing::run_filtered(
+    let report = impasto_testing::run_filtered(
         &bundle.code,
         "test.js",
         Vec::new(),
@@ -219,8 +219,8 @@ fn rotate_caps_the_number_of_pointer_moves() {
         framework: framework(),
         ..Default::default()
     };
-    testing::install(&mut options);
+    impasto_testing::install(&mut options);
     let bundle = bundler::bundle(options).unwrap();
-    let report = testing::run(&bundle.code, "test.js", Vec::new(), None).unwrap();
+    let report = impasto_testing::run(&bundle.code, "test.js", Vec::new(), None).unwrap();
     assert_eq!(report.passed, 1);
 }

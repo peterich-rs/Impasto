@@ -1,8 +1,11 @@
 [package]
-name = "shader"
+name = "impasto-shader"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Internal SkSL shader validation and metadata for Impasto."
 
 [lints]
 workspace = true

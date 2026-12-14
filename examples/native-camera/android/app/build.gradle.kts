@@ -187,7 +187,7 @@ androidComponents {
                 ndkOverride.set(File(envNdk))
             }
             manifestPath.set(if (generatedApp) glue.resolve("../cargo/Cargo.toml").path else repoRoot.resolve("Cargo.toml").path)
-            packageName.set(if (generatedApp) "impasto-app-android" else "embedder-android")
+            packageName.set(if (generatedApp) "impasto-app-android" else "impasto-embedder-android")
             val defaultCargoOutput = if (generatedApp) rootProject.file("../build/target") else repoRoot.resolve("target")
             cargoOutput.set(providers.gradleProperty("impastoCargoTargetDir").orNull?.let(::file)
                 ?: providers.environmentVariable("CARGO_TARGET_DIR").orNull?.let(::file)

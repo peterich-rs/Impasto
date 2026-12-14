@@ -419,7 +419,7 @@ impl NativeBuild {
             ""
         };
         let manifest = format!(
-            "[package]\nname = {name:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nimpasto = {{ path = {} }}\nregistry = {{ path = {:?}, package = {:?} }}\ntesting = {{ path = {}, default-features = false{features} }}\ntempfile = \"3\"\n",
+            "[package]\nname = {name:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nimpasto = {{ path = {} }}\nregistry = {{ path = {:?}, package = {:?} }}\ntesting = {{ package = \"impasto-testing\", path = {}, default-features = false{features} }}\ntempfile = \"3\"\n",
             path_literal(&framework.join("crates/impasto"))?,
             format!("../{registry}"),
             format!("impasto-{registry}"),

@@ -82,6 +82,12 @@ class RepoInvariantChecksTest(unittest.TestCase):
             )
             boundaries.check_plugin_conventions(root, {manifest: "impasto-sample-api"})
 
+            manifest.write_text(
+                '[package]\nname = "impasto-sample-api"\n[dependencies]\n'
+                'impasto-file-system = { workspace = true }\n'
+            )
+            boundaries.check_plugin_conventions(root, {manifest: "impasto-sample-api"})
+
             manifest.write_text('[package]\nname = "wrong-name"\n')
             with self.assertRaises(SystemExit) as ctx:
                 boundaries.check_plugin_conventions(root, {manifest: "wrong-name"})

@@ -1,8 +1,11 @@
 [package]
-name = "testing"
+name = "impasto-testing"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Internal headless and GPU test runner for Impasto."
 
 [features]
 default = ["linker"]
@@ -11,7 +14,7 @@ headless-gpu = ["dep:raster", "dep:png"]
 
 [dependencies]
 anyhow = "1"
-bundler = { path = "../bundler", optional = true }
+bundler = { workspace = true, optional = true }
 engine = { workspace = true }
 runtime-js = { workspace = true }
 raster = { workspace = true, optional = true }

@@ -1,14 +1,16 @@
 [package]
 name = "impasto-sqlite"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Official Impasto sqlite native plugin."
 
 [dependencies]
 impasto.workspace = true
-impasto-file-system = { version = "0.1.0", registry = "impasto" }
-impasto-crypto = { version = "0.1.0", registry = "impasto" }
+impasto-file-system.workspace = true
+impasto-crypto.workspace = true
 
 hex = "0.4"
 rusqlite = { version = "0.37", features = ["bundled", "backup", "functions", "vtab", "array", "limits", "hooks"] }

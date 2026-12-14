@@ -1,0 +1,217 @@
+# Build precompiled `impasto-cli` binaries (for `cargo-binstall`), the
+# platform-independent Framework SDK archive, and publish workspace crates
+# to crates.io in topological dependency order.
+
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (e.g. 0.1.0)'
+        required: true
+        type: string
+      publish_crates:
+        description: 'Publish crates to crates.io (requires CARGO_REGISTRY_TOKEN)'
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: 'Run packaging dry-run without publishing to GitHub Release or crates.io'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    name: resolve release version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      dry_run: ${{ steps.ver.outputs.dry_run }}
+      publish_crates: ${{ steps.ver.outputs.publish_crates }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ver
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            tag="${GITHUB_REF_NAME}"
+            version="${tag#v}"
+            dry_run="false"
+            publish_crates="true"
+          else
+            version="${{ inputs.version }}"
+            version="${version#v}"
+            tag="v${version}"
+            dry_run="${{ inputs.dry_run }}"
+            publish_crates="${{ inputs.publish_crates }}"
+          fi
+          manifest_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ "$manifest_version" != "$version" ]]; then
+            echo "Release version ($version) does not match Cargo.toml [workspace.package].version ($manifest_version)" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "dry_run=${dry_run}" >> "$GITHUB_OUTPUT"
+          echo "publish_crates=${publish_crates}" >> "$GITHUB_OUTPUT"
+
+  build-cli:
+    name: build cli (${{ matrix.target }})
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-14
+            archive: tar.gz
+            ext: ""
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            archive: tar.gz
+            ext: ""
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            archive: tar.gz
+            ext: ""
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            ext: ""
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            ext: ".exe"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig-dev
+      - name: Build impasto and cargo-impasto
+        run: cargo build --release --locked -p impasto-cli --bins --target ${{ matrix.target }}
+      - name: Package Unix archive
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          version="${{ needs.meta.outputs.version }}"
+          target="${{ matrix.target }}"
+          pkg="impasto-cli-${target}-v${version}"
+          mkdir -p "dist/${pkg}"
+          cp "target/${target}/release/impasto" "dist/${pkg}/impasto"
+          cp "target/${target}/release/cargo-impasto" "dist/${pkg}/cargo-impasto"
+          cp LICENSE NOTICE "dist/${pkg}/"
+          tar -C dist -czf "${pkg}.tar.gz" "${pkg}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
+          else
+            shasum -a 256 "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
+          fi
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = "${{ needs.meta.outputs.version }}"
+          $target = "${{ matrix.target }}"
+          $pkg = "impasto-cli-$target-v$version"
+          New-Item -ItemType Directory -Force -Path "dist/$pkg" | Out-Null
+          Copy-Item "target/$target/release/impasto.exe" "dist/$pkg/impasto.exe"
+          Copy-Item "target/$target/release/cargo-impasto.exe" "dist/$pkg/cargo-impasto.exe"
+          Copy-Item LICENSE, NOTICE "dist/$pkg/"
+          Compress-Archive -Path "dist/$pkg" -DestinationPath "$pkg.zip"
+          $hash = (Get-FileHash "$pkg.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $pkg.zip" | Out-File -Encoding ascii -NoNewline "$pkg.zip.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: |
+            impasto-cli-${{ matrix.target }}-v${{ needs.meta.outputs.version }}.${{ matrix.archive }}
+            impasto-cli-${{ matrix.target }}-v${{ needs.meta.outputs.version }}.${{ matrix.archive }}.sha256
+
+  build-sdk:
+    name: build framework sdk archive
+    needs: meta
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig-dev
+      - name: Build platform-independent SDK archive
+        shell: bash
+        run: |
+          version="${{ needs.meta.outputs.version }}"
+          archive="impasto-sdk-v${version}.tar.gz"
+          cargo run --release --locked -p impasto-cli -- sdk-dist --archive "${archive}"
+          sha256sum "${archive}" > "${archive}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: framework-sdk
+          path: |
+            impasto-sdk-v${{ needs.meta.outputs.version }}.tar.gz
+            impasto-sdk-v${{ needs.meta.outputs.version }}.tar.gz.sha256
+
+  github-release:
+    name: publish github release
+    needs: [meta, build-cli, build-sdk]
+    if: needs.meta.outputs.dry_run != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          generate_release_notes: true
+          files: release-assets/*
+
+  publish-crates:
+    name: publish crates.io closure
+    needs: [meta, build-cli, build-sdk, github-release]
+    if: always() && needs.meta.outputs.publish_crates == 'true' && (needs.meta.outputs.dry_run == 'true' || needs.github-release.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig-dev
+      - name: Dry-run package verification
+        if: needs.meta.outputs.dry_run == 'true'
+        run: python3 tools/publish-crates.py --dry-run
+      - name: Publish crates in topological order
+        if: needs.meta.outputs.dry_run != 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: python3 tools/publish-crates.py --execute

@@ -6,7 +6,7 @@
     reason = "test assertions and an exclusive VM handoff"
 )]
 
-use javascript::runtime::{Runtime, RuntimeLimits, extension::reactive as r};
+use impasto_javascript::runtime::{Runtime, RuntimeLimits, extension::reactive as r};
 use rquickjs::{FromJs, Function, Object, Value};
 
 fn boot(limits: RuntimeLimits) -> Runtime {
@@ -1092,7 +1092,7 @@ fn bound_methods_of_a_collected_signal_ignore_reused_slots() {
 
 #[test]
 fn host_slot_checks_the_pointee_type_and_clears() {
-    use javascript::runtime::kernel;
+    use impasto_javascript::runtime::kernel;
     use std::rc::Rc;
     let runtime = boot(RuntimeLimits::default());
     let state = Rc::new(17_u32);

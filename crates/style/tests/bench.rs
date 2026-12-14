@@ -2,9 +2,11 @@ use std::hint::black_box;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use style::geometry::size_pt;
-use style::tailwind::{self, ClassEnvironment, Context, Theme, position, state};
-use style::{ResolveContext, ResolveInput, ResolvedStyleCache, Style, StylePatch, StyleValue};
+use impasto_style::geometry::size_pt;
+use impasto_style::tailwind::{self, ClassEnvironment, Context, Theme, position, state};
+use impasto_style::{
+    ResolveContext, ResolveInput, ResolvedStyleCache, Style, StylePatch, StyleValue,
+};
 
 fn fmt_dur(d: Duration) -> String {
     let ns = d.as_secs_f64() * 1e9;

@@ -4,9 +4,9 @@
     reason = "test assertions identify the failed step"
 )]
 
-use javascript::host::{Method, Module, ModuleRegistry, PluginValue};
-use javascript::runtime::{ModuleCatalog, Runtime};
-use javascript::standard::StandardProfile;
+use impasto_javascript::host::{Method, Module, ModuleRegistry, PluginValue};
+use impasto_javascript::runtime::{ModuleCatalog, Runtime};
+use impasto_javascript::standard::StandardProfile;
 
 fn portable() -> Runtime {
     Runtime::builder()
@@ -280,7 +280,7 @@ send(view);
     runtime.drive(0).expect("drive");
     assert_eq!(
         runtime.take_module_result(ticket).expect("result"),
-        Some(javascript::runtime::ModuleOutcome::Fulfilled)
+        Some(impasto_javascript::runtime::ModuleOutcome::Fulfilled)
     );
     assert_eq!(*captured.lock().expect("lock"), vec![4, 3, 2, 1]);
 }

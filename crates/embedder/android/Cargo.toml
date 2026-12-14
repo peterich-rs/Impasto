@@ -1,8 +1,13 @@
 [package]
-name = "embedder-android"
+name = "impasto-embedder-android"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Android native embedder host for Impasto."
+exclude = ["apk/"]
+publish = false
 
 [lib]
 name = "impasto"
@@ -20,7 +25,7 @@ engine = { workspace = true }
 embedder.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
-impasto-bundled-plugins = { path = "../bundled", optional = true }
+impasto-bundled-plugins = { workspace = true, optional = true }
 ndk = { version = "=0.9.0", default-features = false }
 ndk-sys = { version = "=0.6.0" }
 libc = "0.2"

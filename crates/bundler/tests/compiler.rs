@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use bundler::compile_module;
+use impasto_bundler::compile_module;
 
 #[test]
 fn rejects_lowercase_and_namespaced_props() {
@@ -329,7 +329,7 @@ fn ignores_classes_on_locally_shadowed_primitive_names() {
 
 #[cfg(feature = "bundle")]
 mod linker {
-    use bundler::{BundleOptions, PluginManifest, WatchLinker, bundle};
+    use impasto_bundler::{BundleOptions, PluginManifest, WatchLinker, bundle};
     use std::{
         fs,
         path::{Path, PathBuf},

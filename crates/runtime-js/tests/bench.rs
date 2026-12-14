@@ -12,7 +12,7 @@ use engine::session::{
     ModuleExports, ModuleRegistry, PluginResult, PluginValue, Session, Settle,
 };
 use engine::text::MonoShaper;
-use runtime_js::JsSession;
+use impasto_runtime_js::JsSession;
 
 fn mono_text_of(shaped: &ShapedParagraph) -> Option<String> {
     if shaped.runs.iter().any(|run| run.face.0 != 0) {
@@ -41,7 +41,7 @@ fn framework_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn silent_log() -> runtime_js::ConsoleLog {
+fn silent_log() -> impasto_runtime_js::ConsoleLog {
     Box::new(|_level, _line| {})
 }
 
@@ -284,14 +284,14 @@ fn bench_cold_start_bytecode() {
         ("RowsTs.tsx", "src/rows.tsx", "rows.js"),
     ] {
         let code = bundle_bench(entry);
-        let compiled = runtime_js::compile(&code, name, true).expect("compile bytecode");
+        let compiled = impasto_runtime_js::compile(&code, name, true).expect("compile bytecode");
         let mut open_times = Vec::with_capacity(8);
         let mut first_frame_times = Vec::with_capacity(8);
         let mut total_times = Vec::with_capacity(8);
 
         for round in 0..9 {
             let start = Instant::now();
-            let mut session = runtime_js::open_compiled(
+            let mut session = impasto_runtime_js::open_compiled(
                 &compiled,
                 name,
                 MonoShaper::default(),
@@ -659,8 +659,8 @@ fn bench_list_scroll() {
 #[ignore]
 fn bench_list_scroll_8px() {
     let rows_code = bundle_bench("src/rows.tsx");
-    let compiled = runtime_js::compile(&rows_code, "rows.js", true).expect("compile rows");
-    let mut session = runtime_js::open_compiled(
+    let compiled = impasto_runtime_js::compile(&rows_code, "rows.js", true).expect("compile rows");
+    let mut session = impasto_runtime_js::open_compiled(
         &compiled,
         "rows.js",
         MonoShaper::default(),

@@ -7,8 +7,8 @@ publish = false
 [dependencies]
 impasto = { version = "0.1.0", registry = "impasto" }
 impasto-file-system = { version = "0.1.0", registry = "impasto" }
-devtools-protocol = { path = "../../../crates/devtools-protocol" }
-devtools-symbols = { path = "../../../crates/devtools-symbols" }
+devtools-protocol = { package = "impasto-devtools-protocol", path = "../../../crates/devtools-protocol" }
+devtools-symbols = { package = "impasto-devtools-symbols", path = "../../../crates/devtools-symbols" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"

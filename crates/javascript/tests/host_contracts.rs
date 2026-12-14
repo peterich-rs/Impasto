@@ -3,7 +3,7 @@
 use std::sync::{Arc, mpsc};
 use std::thread;
 
-use javascript::host::{
+use impasto_javascript::host::{
     ImmediateExec, Invoke, IoEvent, Method, MethodExec, Module, ModuleRegistry, PluginResult,
     PluginValue, Settle, StreamEvent, Work,
 };
@@ -167,7 +167,7 @@ fn host_contracts_are_send() {
 
 #[test]
 fn strict_module_registry_validates_shared_export_metadata() {
-    use javascript::host::{EventType, ModuleExports, RegistryError};
+    use impasto_javascript::host::{EventType, ModuleExports, RegistryError};
 
     let module = Module {
         name: "Storage",
