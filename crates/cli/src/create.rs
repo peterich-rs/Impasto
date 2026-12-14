@@ -19,9 +19,13 @@ pub fn create(name: &str, with_rust: bool) -> Result<()> {
     fs::create_dir(root.join("tests"))?;
     fs::create_dir(root.join("assets"))?;
     fs::write(
+        root.join("assets/logo.png"),
+        include_bytes!("../templates/app/logo.png"),
+    )?;
+    fs::write(
         root.join("app.toml"),
         format!(
-            "name = \"{name}\"\nversion = \"0.1.0\"\ntargets = [\"macos\", \"android\", \"ios\"]\n\n[dependencies]\n"
+            "name = \"{name}\"\nversion = \"0.1.0\"\ntargets = [\"macos\", \"android\", \"ios\"]\n\n[branding]\nicon = \"assets/logo.png\"\n\n[dependencies]\n"
         ),
     )?;
     fs::write(

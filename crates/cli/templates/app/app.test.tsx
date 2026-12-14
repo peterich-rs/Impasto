@@ -4,6 +4,7 @@ import { App } from "../src/App.tsx";
 
 test("mounts the home screen", async () => {
   await screen.mount(App);
+  expect(await screen.byLabel("Impasto")).toBeVisible();
   expect(await screen.byText("Welcome")).toBeVisible();
 });
 

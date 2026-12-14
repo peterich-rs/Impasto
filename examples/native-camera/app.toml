@@ -2,6 +2,9 @@ name = "native-camera"
 version = "0.1.0"
 targets = ["ios", "android", "macos"]
 
+[branding]
+icon = "assets/logo.png"
+
 [ios]
 bundle_id = "dev.impasto.native-camera"
 

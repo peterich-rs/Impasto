@@ -1,5 +1,6 @@
-import { cleanup, computed, signal, effect, selector, ErrorBoundary, List, View, type Node, bindKeymap, focused, windowMetrics } from "impasto";
+import { cleanup, computed, signal, effect, selector, ErrorBoundary, Image, List, View, type Node, bindKeymap, focused, windowMetrics } from "impasto";
 import * as core from "@app/devtools-core";
+import logo from "../../assets/logo.png";
 import { ActionToast, Badge, Bar, Dialog, Divider, Empty, Kbd, Label, Menu, Popover, Spacer, StatusPill, Tool, ms } from "../components/ui";
 import { Icon } from "../components/Icons";
 import { SplitHandle } from "../components/SplitPane";
@@ -127,9 +128,7 @@ export function Workbench() {
     }}>
     <View class="flex-row h-[44px] px-3 shrink-0 bg-sidebar items-center gap-2">
       <View class="flex-row items-center gap-2 shrink-0">
-        <View class="w-6 h-6 rounded-md bg-secondary border border-border items-center justify-center shrink-0">
-          <Icon name="brand" size={14} tone="accent" />
-        </View>
+        <Image source={logo} class="w-6 h-6 shrink-0" />
         <View class="flex-row items-baseline gap-1.5">
           <Label size={13} weight={600}>Impasto</Label>
           <Label size={12} weight={500} subtle>DevTools</Label>

@@ -113,6 +113,8 @@ impasto clean                       # Remove .impasto/ and build/
 
 ### Build flavors and native branding
 
+New apps use `assets/logo.png` for the welcome screen and the Android, iOS, and macOS app icons. Replace this file to change both. To use a separate launcher icon, change `branding.icon` in `app.toml`. Run `impasto sync` and rebuild the app after changing the icon.
+
 Put build-time expressions and native branding in `app.toml`. Select a flavor with `--flavor` in `run`, `build`, `pack`, `sync`, or `analyze`.
 
 ```toml
@@ -120,7 +122,7 @@ Put build-time expressions and native branding in `app.toml`. Select a flavor wi
 APP_ENV = '"production"'
 
 [branding]
-icon = "brand/icon.png"
+icon = "assets/logo.png"
 icon_background = "#f3f1ec"
 launch_background = "#f3f1ec"
 launch_background_dark = "#171a20"

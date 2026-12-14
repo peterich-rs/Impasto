@@ -3,6 +3,9 @@ version = "0.1.0"
 targets = ["macos", "android", "ios"]
 assets = "assets"
 
+[branding]
+icon = "assets/logo.png"
+
 [macos.window]
 title = "Impasto Gallery"
 width = 1280

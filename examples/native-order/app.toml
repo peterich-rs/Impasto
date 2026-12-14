@@ -2,6 +2,9 @@ name = "native-order"
 version = "0.1.0"
 targets = ["macos", "ios", "android"]
 
+[branding]
+icon = "assets/logo.png"
+
 [ios]
 bundle_id = "dev.impasto.native-order"
 

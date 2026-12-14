@@ -2,6 +2,9 @@ name = "bench"
 version = "0.1.0"
 targets = ["macos"]
 
+[branding]
+icon = "assets/logo.png"
+
 [macos.window]
 title = "Impasto Benchmarks"
 width = 800
