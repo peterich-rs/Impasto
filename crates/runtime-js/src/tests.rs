@@ -4598,3 +4598,159 @@ fn reload_while_paused_keeps_timers_raf_and_canvas_paused_until_resume() {
         .test_eval("if (counts() !== '2:2:1') throw Error('after resume: ' + counts());")
         .expect("reloaded resumed counts");
 }
+
+#[test]
+fn hiding_pressed_inline_child_dispatches_cancel_once_without_next_input() {
+    let logs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let record = std::rc::Rc::clone(&logs);
+    let source = tsx(r#"
+        import { Text, View, mount, signal } from "impasto";
+        const clamped = signal(false);
+        let chip = null;
+        let presses = 0;
+        let releases = 0;
+        mount(() => (
+            <View style={{ width: 240, height: 120 }}>
+                <Text
+                    class={clamped() ? "line-clamp-1" : ""}
+                    style={{ width: clamped() ? 48 : 220 }}
+                >
+                    alpha beta{" "}
+                    <View
+                        ref={(n) => { chip = n; }}
+                        style={{ width: 24, height: 16 }}
+                        onPress={() => { presses += 1; }}
+                        onRelease={() => { releases += 1; }}
+                    />
+                </Text>
+            </View>
+        ));
+        globalThis.logChipCenter = () => {
+            const r = chip.sceneRect();
+            console.log(`${r.x + r.width / 2},${r.y + r.height / 2}`);
+        };
+        globalThis.clampText = () => clamped.set(true);
+        globalThis.counts = () => `${presses}:${releases}`;
+    "#);
+    let mut session = super::JsSession::open(
+        &source,
+        "inline-hide-cancel.js",
+        engine::text::MonoShaper::default(),
+        Box::new(move |_level, text| record.borrow_mut().push(text.to_owned())),
+    )
+    .expect("open");
+    session.metrics(&metrics());
+    let _ = session.frame(session::FrameTime::at(0.0));
+
+    session.test_eval("logChipCenter()").expect("chip center");
+    let center = logs.borrow().last().cloned().expect("logged center");
+    let (x, y) = center.split_once(',').expect("coords");
+    let x: f32 = x.parse().expect("x");
+    let y: f32 = y.parse().expect("y");
+
+    let mut down = engine::input::PointerEvent::new(engine::input::Phase::Down, x, y, 10.0);
+    down.kind = engine::input::PointerKind::Touch;
+    session.pointer(down);
+    let _ = session.frame(session::FrameTime::at(16.0));
+    session
+        .test_eval("if (counts() !== '1:0') throw Error('after down: ' + counts()); clampText();")
+        .expect("clamp text");
+
+    // Layout hides the pressed inline child; release/cancel must dispatch this frame with no further input.
+    let _ = session.frame(session::FrameTime::at(32.0));
+    session
+        .test_eval("if (counts() !== '1:1') throw Error('after inline hide: ' + counts());")
+        .expect("cancel dispatched immediately");
+
+    // Subsequent frame and unrelated pointer move must not emit a duplicate cancel.
+    let mut move_away =
+        engine::input::PointerEvent::new(engine::input::Phase::Move, 200.0, 100.0, 48.0);
+    move_away.kind = engine::input::PointerKind::Mouse;
+    session.pointer(move_away);
+    let _ = session.frame(session::FrameTime::at(48.0));
+    session
+        .test_eval("if (counts() !== '1:1') throw Error('duplicate cancel: ' + counts());")
+        .expect("single cancel only");
+}
+
+#[test]
+fn settle_pass_cap_preserves_pending_interaction_gestures() {
+    let source = tsx(r#"
+        import { View, mount, signal } from "impasto";
+        const step = signal(0);
+        const shifted = signal(false);
+        let leaves = 0;
+        let blurs = 0;
+        const nodes = [];
+        mount(() => (
+            <View style={{ width: 300, height: 200 }}>
+                <View style={{ flexDirection: "row" }}>
+                    {shifted() ? <View style={{ width: 100, height: 24 }} /> : null}
+                    <View
+                        style={{ width: 50, height: 24 }}
+                        onPointerLeave={() => { leaves += 1; }}
+                    />
+                </View>
+                {[0, 1, 2, 3, 4].map((index) => (
+                    <View
+                        ref={(n) => { nodes[index] = n; }}
+                        focusable={true}
+                        class={step() > index ? "hidden" : ""}
+                        style={{ width: 40, height: 16 }}
+                        onBlur={() => {
+                            blurs += 1;
+                            if (index + 1 < nodes.length) {
+                                nodes[index + 1].focus();
+                                step.set(index + 2);
+                            }
+                        }}
+                    />
+                ))}
+            </View>
+        ));
+        globalThis.startChain = () => {
+            nodes[0].focus();
+        };
+        globalThis.shiftHoverTarget = () => shifted.set(true);
+        globalThis.triggerCap = () => step.set(1);
+        globalThis.counts = () => `${blurs}:${leaves}`;
+    "#);
+    let mut session = super::JsSession::open(
+        &source,
+        "settle-cap-pending.js",
+        engine::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("open");
+    session.metrics(&metrics());
+    let _ = session.frame(session::FrameTime::at(0.0));
+
+    // Hover the target at (15, 10) and focus node 0.
+    let mut hover = engine::input::PointerEvent::new(engine::input::Phase::Move, 15.0, 10.0, 10.0);
+    hover.kind = engine::input::PointerKind::Mouse;
+    session.pointer(hover);
+    session.test_eval("startChain();").expect("focus node 0");
+    let _ = session.frame(session::FrameTime::at(16.0));
+
+    // Shift hover target away and queue its Leave in interaction.pending via take_cursor().
+    session
+        .test_eval("shiftHoverTarget();")
+        .expect("shift hover target");
+    let _ = session.frame(session::FrameTime::at(32.0));
+    let _ = session.take_cursor();
+
+    // Trigger a 5-step blur-hide cascade exceeding MAX_SETTLE_PASSES (= 4).
+    session.test_eval("triggerCap();").expect("trigger cap");
+    let _ = session.frame(session::FrameTime::at(48.0));
+
+    // Pending hover Leave from take_cursor() must survive the post-cap style queue discard.
+    let mut probe = engine::input::PointerEvent::new(engine::input::Phase::Move, 15.0, 10.0, 64.0);
+    probe.kind = engine::input::PointerKind::Mouse;
+    session.pointer(probe);
+    let _ = session.frame(session::FrameTime::at(64.0));
+    session
+        .test_eval(
+            "const [b, l] = counts().split(':').map(Number); if (b < 4 || l !== 1) throw Error('unexpected counts: ' + counts());",
+        )
+        .expect("pending hover leave preserved across settle cap");
+}

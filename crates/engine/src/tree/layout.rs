@@ -628,7 +628,7 @@ impl Tree {
                     self.mark_semantics_chain(current);
                     if placed.is_none() {
                         let gestures = self.conceal(current);
-                        self.interaction.push_pending(gestures);
+                        self.style.push_gestures(gestures);
                     }
                 }
                 if let Some(placement) = placed {
