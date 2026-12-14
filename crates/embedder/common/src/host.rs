@@ -392,7 +392,6 @@ pub(super) struct SurfaceCoordinator {
     point_scale: f32,
     present_retry_at: Option<i64>,
     raster_dirty: bool,
-    gpu_poll: bool,
 }
 
 impl SurfaceCoordinator {
@@ -404,7 +403,6 @@ impl SurfaceCoordinator {
             point_scale: 1.0,
             present_retry_at: None,
             raster_dirty: true,
-            gpu_poll: false,
         }
     }
 }
@@ -1200,17 +1198,6 @@ fn refresh_wake(runtime: &mut UiHost) {
         .set(deadline.filter(|_| !runtime.frames.waiting));
 }
 
-fn resource_ready(runtime: &mut UiHost, ready: bool) {
-    if ready {
-        runtime.surface.raster_dirty = true;
-        runtime.surface.present_retry_at = None;
-        refresh_wake(runtime);
-        if !runtime.input.is_paused() {
-            arm(runtime);
-        }
-    }
-}
-
 struct WakeTimer {
     runner: Arc<dyn TaskRunner>,
     inbox: Arc<Inbox>,
@@ -1323,40 +1310,6 @@ fn frame_listeners() -> Vec<Box<dyn crate::timing::FrameListener>> {
         Box::new(crate::timing::BudgetEdge::default()),
         Box::new(crate::timing::WorkEdge::default()),
     ]
-}
-
-fn schedule_gpu_poll(runtime: &mut UiHost) {
-    let Some(hub) = runtime.diagnostics.telemetry.clone() else {
-        return;
-    };
-    if let RasterPort::Remote(slot) = &runtime.graphics {
-        raster_host::schedule_gpu_poll(Arc::clone(slot), hub);
-        return;
-    }
-    if runtime.surface.gpu_poll {
-        return;
-    }
-    runtime.surface.gpu_poll = true;
-    let inbox = Arc::downgrade(&runtime.inbox);
-    runtime.wake.runner.post_delayed(
-        Duration::from_millis(8),
-        Box::new(move || {
-            if let Some(inbox) = inbox.upgrade() {
-                inbox.complete(Box::new(move |runtime| {
-                    runtime.update_raster(
-                        move |graphics| raster_host::drain_gpu(graphics, &hub),
-                        |runtime, pending| {
-                            runtime.surface.gpu_poll = false;
-                            if pending {
-                                schedule_gpu_poll(runtime);
-                            }
-                        },
-                    );
-                    Ok(false)
-                }));
-            }
-        }),
-    );
 }
 
 /// Releases GPU caches and refuses acquire until a later submit rebuilds them.

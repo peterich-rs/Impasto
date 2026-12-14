@@ -28,8 +28,6 @@ pub(super) struct RasterHost {
     pub(super) aliases: Arc<Mutex<images::AliasIndex>>,
     pub(super) alias_guards: HashMap<Arc<str>, Option<Arc<dyn std::any::Any + Send + Sync>>>,
     pub(super) raster: Rc<RefCell<raster::Rasterizer>>,
-    pub(super) telemetry: Option<Arc<TelemetryHub>>,
-    pub(super) gpu_poll_pending: bool,
     pub(super) external_gpu: HashMap<String, images::ExternalGpuFrame>,
     pub(super) surfaces: SurfaceHost,
     pub(super) open_surface: crate::OpenSurface,
@@ -166,7 +164,6 @@ pub(super) struct RasterOutput {
     pub(super) stop: bool,
     pub(super) shown: bool,
     pub(super) timing: Option<FrameTiming>,
-    pub(super) gpu_pending: bool,
     pub(super) renderer_work: bool,
 }
 
@@ -177,7 +174,6 @@ impl RasterOutput {
             stop: false,
             shown: false,
             timing: None,
-            gpu_pending: false,
             renderer_work: false,
         }
     }
@@ -216,24 +212,18 @@ pub(super) fn raster_frame(
     {
         schedule.raster_start_ns = mono_ns();
     }
-    if let Some(hub) = &submission.telemetry {
-        drain_gpu(graphics, hub);
-    }
     graphics.busy.enter("frame");
     let raster_started = Instant::now();
     let output = render_layers(graphics, &mut submission, before_present);
     let raster_work = raster_started.elapsed();
     graphics.busy.leave();
-    let mut output = output?;
+    let output = output?;
     if output.shown
         && let Some(hint) = graphics.performance_hint.as_ref()
         && let Ok(target) = Duration::try_from_secs_f64(submission.time.interval_ms / 1_000.0)
         && !target.is_zero()
     {
         hint.report_frame(target, submission.ui_work.saturating_add(raster_work));
-    }
-    if submission.telemetry.is_some() {
-        output.gpu_pending = graphics.raster.borrow().gpu_timings_pending();
     }
     let image_results = image_statuses(
         graphics,
@@ -284,60 +274,9 @@ pub(super) fn image_statuses(
         .collect()
 }
 
-pub(super) fn drain_gpu(graphics: &mut RasterHost, hub: &TelemetryHub) -> bool {
-    let mut raster = graphics.raster.borrow_mut();
-    if raster.gpu_timings_pending() {
-        for update in raster.drain_gpu_timings() {
-            hub.patch_gpu_timing(update);
-        }
-    }
-    raster.gpu_timings_pending()
-}
-
-/// Profiling must complete on Raster in split hosts, including between UI turns.
-pub(super) fn schedule_gpu_poll(slot: Arc<RunnerSlot<RasterHost>>, hub: Arc<TelemetryHub>) {
-    Arc::clone(slot.runner()).post(Box::new(move || {
-        let armed = slot.with(|graphics| {
-            if graphics.gpu_poll_pending || !graphics.raster.borrow().gpu_timings_pending() {
-                return false;
-            }
-            graphics.gpu_poll_pending = true;
-            true
-        });
-        if armed == Some(true) {
-            poll_gpu_later(&slot, hub, 8);
-        }
-    }));
-}
-
-fn poll_gpu_later(slot: &Arc<RunnerSlot<RasterHost>>, hub: Arc<TelemetryHub>, delay_ms: u64) {
-    let pending_slot = Arc::downgrade(slot);
-    slot.runner().post_delayed(
-        Duration::from_millis(delay_ms),
-        Box::new(move || {
-            let Some(slot) = pending_slot.upgrade() else {
-                return;
-            };
-            let pending = slot.with(|graphics| {
-                let pending = drain_gpu(graphics, &hub);
-                graphics.gpu_poll_pending = pending;
-                pending
-            });
-            if pending == Some(true) {
-                poll_gpu_later(&slot, hub, (delay_ms * 2).min(64));
-            }
-        }),
-    );
-}
-
 fn recover_device(graphics: &mut RasterHost) -> Result<(), BootError> {
     if graphics.device_recoveries >= 2 {
         return Err(BootError::Engine(raster::Status::DeviceLost));
-    }
-    if let Some(hub) = &graphics.telemetry {
-        for update in graphics.raster.borrow_mut().retire_gpu_timings() {
-            hub.patch_gpu_timing(update);
-        }
     }
     graphics.device_recoveries += 1;
     tracing::warn!(target: "impasto::render::gpu", attempts = graphics.device_recoveries, "graphics device lost, rebuilding");

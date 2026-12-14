@@ -223,8 +223,6 @@ impl TestHarness {
             shaper,
             graphics: RasterPort::Local(Box::new(RasterHost {
                 raster,
-                telemetry: None,
-                gpu_poll_pending: false,
                 load_image: Arc::new(|_| true),
                 busy: Arc::new(crate::watchdog::Busy::new()),
                 frame_retry_at: None,
@@ -1342,38 +1340,6 @@ fn noop_pointer_move_does_not_record_telemetry_frame_or_present() {
     assert_eq!(seq_after_move, seq_after_first);
     assert!(new_frames.is_empty(), "unexpected frames: {new_frames:?}");
     assert_eq!(presents.load(Ordering::Relaxed), presents_after_first);
-}
-
-#[test]
-fn prepared_resources_present_an_unchanged_scene_without_waiting_for_retry() {
-    let presents = Arc::new(AtomicU32::new(0));
-    let counted = Arc::clone(&presents);
-    let mut harness = TestHarness::new();
-    harness.runtime.graphics.local().open_surface = Box::new(move |_, _| {
-        Ok(Box::new(CountSurface {
-            presents: Arc::clone(&counted),
-            pixels: Arc::new(Mutex::new(raster::PixelSize::default())),
-        }))
-    });
-    harness.open_dummy();
-    harness.runtime.cancel_vsync();
-    harness.runtime.latest = Some(Arc::new(engine::scene::LayerTree::empty()));
-    harness.runtime.surface.raster_dirty = false;
-    harness.runtime.surface.present_retry_at = Some(i64::MAX);
-    let graphics = harness.runtime.graphics.local();
-    graphics.installed = Some(Installed { scale: 2.0 });
-    // This is the raster-side result of collecting a completed resource.
-    graphics.needs_present = true;
-
-    super::resource_ready(&mut harness.runtime, true);
-    assert!(harness.runtime.surface.present_retry_at.is_none());
-    let token = harness
-        .vsync
-        .last_token()
-        .expect("resource completion arms vsync");
-    assert!(!harness.command(Command::Frame { token, time: now() }));
-    assert_eq!(presents.load(Ordering::Relaxed), 1);
-    assert!(!harness.runtime.surface.raster_dirty);
 }
 
 #[test]

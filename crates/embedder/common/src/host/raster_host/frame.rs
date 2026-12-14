@@ -49,16 +49,6 @@ pub(super) fn render_layers(
     let Some(tree) = submission.tree.as_ref() else {
         return Ok(RasterOutput::finish(again));
     };
-    let prepare_deadline = Duration::try_from_secs_f64(time.interval_ms / 1_000.0)
-        .ok()
-        .filter(|interval| !interval.is_zero())
-        .and_then(|interval| {
-            frame_started.checked_add(interval.saturating_sub(Duration::from_millis(2)))
-        });
-    graphics
-        .raster
-        .borrow_mut()
-        .set_resource_prepare_deadline(prepare_deadline);
     let scene_delta = submission.scene_delta.as_ref().filter(|_| {
         layers_changed
             && !reloaded
@@ -109,7 +99,6 @@ pub(super) fn render_layers(
             .installed
             .as_ref()
             .is_some_and(|installed| installed.scale == scale);
-    graphics.needs_present |= graphics.raster.borrow_mut().collect_resources();
     let mut submit_ms = 0.0;
     let step = scheduler::frame_step(&FrameView {
         surface_open: graphics.surfaces.is_open(),
@@ -312,7 +301,6 @@ pub(super) fn render_layers(
         stop: false,
         shown: presented.is_ok(),
         timing: Some(timing),
-        gpu_pending: false,
         renderer_work,
     };
     if let Some(hub) = &submission.telemetry {

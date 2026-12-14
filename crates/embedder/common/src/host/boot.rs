@@ -6,7 +6,7 @@ use super::{
     SurfaceId, SwitchableTaskRunner, TaskRunner, TaskRunners, TelemetryHub, TelemetryProfile,
     ThreadRole, ThreadTaskRunner, UiHost, WakeTimer, WorkerTaskRunner, compositor_animation,
     console_log, frame_listeners, idle_gc, image_loader, images, lock, mono_ns, mpsc, on_command,
-    publish_back_ownership, resource_ready, surface_cmds,
+    publish_back_ownership, surface_cmds,
 };
 
 /// Panics reach the hub before the default hook so Android logcat and the
@@ -713,8 +713,6 @@ fn spawn_raster_port(
         crate::watchdog::spawn("raster", Arc::downgrade(&raster_busy), devtools);
     }
     let raster_clock = Arc::clone(&runners.raster);
-    let raster_telemetry = links.telemetry.clone();
-    let resource_inbox = Arc::downgrade(inbox);
     let surface_gate = inbox.surface_gate();
     let raster_aliases = Arc::clone(aliases);
     let enable_gpu_timing = links.enable_gpu_timing;
@@ -722,33 +720,11 @@ fn spawn_raster_port(
     let upload = Arc::clone(&links.upload);
     let create = move || {
         let mut raster = open(library).map_err(BootError::Engine)?;
-        raster.set_resource_wake(move || {
-            if let Some(inbox) = resource_inbox.upgrade() {
-                inbox.complete(Box::new(|runtime| {
-                    runtime.update_raster(
-                        |graphics| {
-                            let ready = graphics.surfaces.is_open()
-                                && graphics.raster.borrow_mut().collect_resources();
-                            if ready {
-                                graphics.needs_present = true;
-                                graphics.frame_retry_at = None;
-                                graphics.resource_retry_delay_ms = None;
-                            }
-                            ready
-                        },
-                        resource_ready,
-                    );
-                    Ok(false)
-                }));
-            }
-        });
         if enable_gpu_timing {
             raster.enable_gpu_timing();
         }
         Ok::<_, BootError>(RasterHost {
             raster: Rc::new(RefCell::new(raster)),
-            telemetry: raster_telemetry,
-            gpu_poll_pending: false,
             surfaces: SurfaceHost::with_gate(surface_gate),
             open_surface,
             aliases: raster_aliases,
