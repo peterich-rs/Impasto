@@ -1076,6 +1076,7 @@ impl TelemetryHub {
         self.bump();
     }
 
+    #[cfg(test)]
     pub(crate) fn patch_gpu_timing(&self, update: raster::GpuTimingUpdate) {
         let timing = update.timing.map(Arc::new);
         let patch = |frame: &mut FrameSample| {

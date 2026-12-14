@@ -1479,6 +1479,7 @@ impl Session for JsSession {
         if prior.paused.get() {
             candidate.inner.paused.set(true);
             candidate.last_frame_mono_ms = None;
+            output.again = candidate.wants_frame();
         }
         candidate.reload_frame = Some(output);
         *self = candidate;
@@ -1554,7 +1555,7 @@ impl Session for JsSession {
         if self.script_halted() || self.inner.paused.get() {
             return ScriptInvalidation::Unchanged;
         }
-        host.set_clock(mono_ms, false);
+        host.set_clock(mono_ms);
         self.vm.drain_local_io();
         let result = host
             .fire_timers()
@@ -1946,7 +1947,7 @@ impl JsSession {
         }
 
         let paused = inner.paused.get();
-        host.set_clock(time.mono_ms as i64, paused);
+        host.set_clock(time.mono_ms as i64);
         measure_script(&inner.marks, &mut io_ms, || {
             let _span = tracing::trace_span!(target: "impasto::script", "local_io").entered();
             if !paused {

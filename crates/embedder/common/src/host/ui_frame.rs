@@ -6,7 +6,6 @@ use std::time::Instant;
 use engine::scene::SceneDelta;
 use engine::session::{FrameOutput, FramePhases, FrameTime, RuntimeSample};
 
-use super::schedule_gpu_poll;
 use super::{
     Acks, FramePipeline, FrameSubmission, Inbox, RasterCompletion, RasterHost, RasterPort,
     RunnerSlot, UiHost, arm, compositor_animation, elapsed_ms, end_frame, layer_tree_line,
@@ -378,9 +377,6 @@ fn finish_raster_frame(
         retry_at,
         image_results,
     } = completion;
-    if !activated && output.gpu_pending {
-        schedule_gpu_poll(runtime);
-    }
     if let Some(timing) = output.timing {
         for listener in &mut runtime.diagnostics.listeners {
             listener.on_frame(&timing, &submission.phases);
@@ -425,7 +421,7 @@ fn finish_raster_frame(
         }
     }
     runtime.surface.present_retry_at = retry_at;
-    if output.again || output.gpu_pending || retry_at.is_some() {
+    if output.again || retry_at.is_some() {
         runtime.surface.raster_dirty = true;
     }
     if output.shown {

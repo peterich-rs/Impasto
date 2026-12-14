@@ -40,7 +40,6 @@ fn render_sheet(sheet: &Sheet, mut tile: impl FnMut(usize, &mut SkiaShaper) -> T
     let mut raster = super::harness::headless(fonts);
     let images = ImageLibrary::standard();
     let size = PixelSize::new(160, 120);
-    raster.set_resource_viewport(Some(size));
     sheet.check(|index| {
         let tile = tile(index, &mut shaper);
         let bounds = [0.0, 0.0, 160.0 / sheet.dpr, 120.0 / sheet.dpr];

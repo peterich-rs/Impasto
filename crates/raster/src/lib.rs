@@ -352,8 +352,6 @@ pub struct Rasterizer {
     gpu_sample: GpuSample,
     render_time_ms: f64,
     first_render_ms: Option<f64>,
-    resources_ready: Option<Arc<dyn Fn() + Send + Sync>>,
-    resource_prepare_deadline: Option<Instant>,
     pipeline_cache_dir: Option<std::path::PathBuf>,
 }
 
@@ -383,8 +381,6 @@ impl Rasterizer {
             gpu_sample: GpuSample::default(),
             render_time_ms: 0.0,
             first_render_ms: None,
-            resources_ready: None,
-            resource_prepare_deadline: None,
             pipeline_cache_dir: None,
         })
     }
@@ -490,18 +486,6 @@ impl Rasterizer {
         self.gpu_sample
     }
 
-    pub fn gpu_timings_pending(&self) -> bool {
-        false
-    }
-
-    pub fn drain_gpu_timings(&mut self) -> Vec<GpuTimingUpdate> {
-        Vec::new()
-    }
-
-    pub fn retire_gpu_timings(&mut self) -> Vec<GpuTimingUpdate> {
-        Vec::new()
-    }
-
     pub fn texture_factory(&self) -> Option<TextureFactory> {
         self.device
             .as_ref()
@@ -576,20 +560,6 @@ impl Rasterizer {
         if let Some(device) = self.device.as_ref() {
             device.picture_cache.borrow_mut().clear();
         }
-    }
-
-    pub fn set_resource_wake(&mut self, notify: impl Fn() + Send + Sync + 'static) {
-        self.resources_ready = Some(Arc::new(notify));
-    }
-
-    pub fn set_resource_prepare_deadline(&mut self, deadline: Option<Instant>) {
-        self.resource_prepare_deadline = deadline;
-    }
-
-    pub fn set_resource_viewport(&mut self, _pixels: Option<PixelSize>) {}
-
-    pub fn collect_resources(&mut self) -> bool {
-        false
     }
 
     pub fn trim(&mut self) {

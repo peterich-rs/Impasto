@@ -4402,3 +4402,355 @@ fn motion_timeline_single_fire_promises_all_reasons_reduce_motion_deadline_and_z
     let faults = session.take_faults();
     assert!(faults.is_empty(), "faults: {faults:?}");
 }
+
+#[test]
+fn lifecycle_pause_and_resume_between_frames_controls_timers_raf_and_canvas() {
+    let source = tsx(r#"
+        import { Canvas, Path2D, invalidateCanvas, mount } from "impasto";
+        const path = new Path2D("M0 0H8V8H0Z");
+        let canvasNode = null;
+        let draws = 0;
+        let rafs = 0;
+        let timers = 0;
+        mount(() => (
+            <Canvas
+                ref={(n) => { canvasNode = n; }}
+                style={{ width: 64, height: 40 }}
+                draw={(ctx) => {
+                    ctx.fill(path);
+                    draws += 1;
+                }}
+            />
+        ));
+        globalThis.armCallbacks = (delayMs) => {
+            requestAnimationFrame(() => { rafs += 1; });
+            setTimeout(() => { timers += 1; }, delayMs);
+        };
+        globalThis.armTimerOnly = (delayMs) => {
+            setTimeout(() => { timers += 1; }, delayMs);
+        };
+        globalThis.pingCanvas = () => invalidateCanvas(canvasNode);
+        globalThis.counts = () => `${draws}:${rafs}:${timers}`;
+    "#);
+    let mut session = super::JsSession::open(
+        &source,
+        "paused-lifecycle.js",
+        engine::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("open");
+    session.metrics(&metrics());
+    let first = session.frame(session::FrameTime::at(100.0));
+    assert!(!first.again);
+    session
+        .test_eval("if (counts() !== '1:0:0') throw Error(counts()); armCallbacks(80);")
+        .expect("arm callbacks");
+    assert!(session.wants_frame(), "active rAF must demand a frame");
+    assert_eq!(session.next_wake_ms(), Some(180.0));
+
+    // Pause between frames: pending rAF/timers and canvas invalidation must immediately stop demanding work.
+    session.lifecycle(session::Lifecycle::Paused);
+    assert!(
+        !session.wants_frame(),
+        "pausing between frames must suppress frame demand immediately"
+    );
+    assert_eq!(session.next_wake_ms(), None);
+    session.test_eval("pingCanvas();").expect("ping paused");
+    assert!(
+        !session.wants_frame(),
+        "canvas invalidation while paused must not request a frame"
+    );
+
+    // Paused frame advances clock to 150 without running timers, rAF, or canvas draw callbacks.
+    let paused = session.frame(session::FrameTime::at(150.0));
+    assert!(!paused.again);
+    session
+        .test_eval("if (counts() !== '1:0:0') throw Error('ran while paused: ' + counts());")
+        .expect("paused counts");
+
+    // Resume between frames (after a paused frame): both rAF demand and future timer deadline must be visible.
+    session.lifecycle(session::Lifecycle::Resumed);
+    assert!(
+        session.wants_frame(),
+        "resuming between frames must restore frame demand immediately"
+    );
+    assert_eq!(
+        session.next_wake_ms(),
+        Some(180.0),
+        "resuming between frames must expose pending timer deadline immediately"
+    );
+
+    // Next active frame at 200 delivers timer, rAF, and queued canvas redraw.
+    let resumed = session.frame(session::FrameTime::at(200.0));
+    assert!(!resumed.again);
+    session
+        .test_eval("if (counts() !== '2:1:1') throw Error('after resume: ' + counts());")
+        .expect("resumed counts");
+
+    // Overdue timer while paused must immediately demand a frame on resume even without rAF.
+    session.test_eval("armTimerOnly(10);").expect("arm timer");
+    session.lifecycle(session::Lifecycle::Paused);
+    let _ = session.frame(session::FrameTime::at(220.0));
+    session.lifecycle(session::Lifecycle::Resumed);
+    assert!(
+        session.wants_frame(),
+        "overdue timer after resume must immediately request a frame"
+    );
+    let _ = session.frame(session::FrameTime::at(225.0));
+    session
+        .test_eval("if (counts() !== '2:1:2') throw Error('overdue timer: ' + counts());")
+        .expect("overdue timer counts");
+
+    // Canvas invalidation immediately after resume (before next frame) must arm wants_frame.
+    session.lifecycle(session::Lifecycle::Paused);
+    let _ = session.frame(session::FrameTime::at(240.0));
+    session.lifecycle(session::Lifecycle::Resumed);
+    assert!(!session.wants_frame());
+    session.test_eval("pingCanvas();").expect("ping resumed");
+    assert!(
+        session.wants_frame(),
+        "canvas invalidation immediately after resume must request a frame"
+    );
+    let _ = session.frame(session::FrameTime::at(256.0));
+    session
+        .test_eval("if (counts() !== '3:1:2') throw Error('after canvas ping: ' + counts());")
+        .expect("canvas ping counts");
+}
+
+#[test]
+fn reload_while_paused_keeps_timers_raf_and_canvas_paused_until_resume() {
+    let initial = tsx(r#"
+        import { View, mount } from "impasto";
+        mount(() => <View style={{ width: 64, height: 40 }} />);
+    "#);
+    let reloaded = tsx(r#"
+        import { Canvas, Path2D, invalidateCanvas, mount } from "impasto";
+        const path = new Path2D("M0 0H8V8H0Z");
+        let canvasNode = null;
+        let draws = 0;
+        let rafs = 0;
+        let timers = 0;
+        mount(() => (
+            <Canvas
+                ref={(n) => { canvasNode = n; }}
+                style={{ width: 64, height: 40 }}
+                draw={(ctx) => {
+                    ctx.fill(path);
+                    draws += 1;
+                }}
+            />
+        ));
+        requestAnimationFrame(() => {
+            rafs += 1;
+            requestAnimationFrame(() => { rafs += 1; });
+            setTimeout(() => { timers += 1; }, 25);
+        });
+        globalThis.pingCanvas = () => invalidateCanvas(canvasNode);
+        globalThis.counts = () => `${draws}:${rafs}:${timers}`;
+    "#);
+    let mut session = super::JsSession::open(
+        &initial,
+        "reload-paused.js",
+        engine::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("open");
+    session.metrics(&metrics());
+    let _ = session.frame(session::FrameTime::at(50.0));
+    session.lifecycle(session::Lifecycle::Paused);
+
+    session
+        .update_source(
+            &reloaded,
+            Box::new(engine::text::MonoShaper::default()),
+            session::FrameTime::at(100.0),
+        )
+        .expect("reload while paused");
+    assert!(
+        !session.wants_frame(),
+        "reloaded paused session must not demand extra frames"
+    );
+    assert_eq!(session.next_wake_ms(), None);
+
+    // First frame returns the cached reload scene without re-arming animation loops.
+    let delivered = session.frame(session::FrameTime::at(110.0));
+    assert!(delivered.layers.is_some());
+    assert!(
+        !delivered.again,
+        "reload frame delivered while paused must not request another frame"
+    );
+
+    // Subsequent paused frame and canvas invalidation stay idle.
+    session.test_eval("pingCanvas();").expect("ping paused");
+    assert!(!session.wants_frame());
+    let still_paused = session.frame(session::FrameTime::at(115.0));
+    assert!(!still_paused.again);
+    session
+        .test_eval("if (counts() !== '1:1:0') throw Error('ran while paused: ' + counts());")
+        .expect("reloaded paused counts");
+
+    // Resuming immediately exposes the pending follow-up rAF, timer, and canvas invalidation.
+    session.lifecycle(session::Lifecycle::Resumed);
+    assert!(session.wants_frame());
+    assert_eq!(session.next_wake_ms(), Some(125.0));
+    let _ = session.frame(session::FrameTime::at(130.0));
+    session
+        .test_eval("if (counts() !== '2:2:1') throw Error('after resume: ' + counts());")
+        .expect("reloaded resumed counts");
+}
+
+#[test]
+fn hiding_pressed_inline_child_dispatches_cancel_once_without_next_input() {
+    let logs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let record = std::rc::Rc::clone(&logs);
+    let source = tsx(r#"
+        import { Text, View, mount, signal } from "impasto";
+        const clamped = signal(false);
+        let chip = null;
+        let presses = 0;
+        let releases = 0;
+        mount(() => (
+            <View style={{ width: 240, height: 120 }}>
+                <Text
+                    class={clamped() ? "line-clamp-1" : ""}
+                    style={{ width: clamped() ? 48 : 220 }}
+                >
+                    alpha beta{" "}
+                    <View
+                        ref={(n) => { chip = n; }}
+                        style={{ width: 24, height: 16 }}
+                        onPress={() => { presses += 1; }}
+                        onRelease={() => { releases += 1; }}
+                    />
+                </Text>
+            </View>
+        ));
+        globalThis.logChipCenter = () => {
+            const r = chip.sceneRect();
+            console.log(`${r.x + r.width / 2},${r.y + r.height / 2}`);
+        };
+        globalThis.clampText = () => clamped.set(true);
+        globalThis.counts = () => `${presses}:${releases}`;
+    "#);
+    let mut session = super::JsSession::open(
+        &source,
+        "inline-hide-cancel.js",
+        engine::text::MonoShaper::default(),
+        Box::new(move |_level, text| record.borrow_mut().push(text.to_owned())),
+    )
+    .expect("open");
+    session.metrics(&metrics());
+    let _ = session.frame(session::FrameTime::at(0.0));
+
+    session.test_eval("logChipCenter()").expect("chip center");
+    let center = logs.borrow().last().cloned().expect("logged center");
+    let (x, y) = center.split_once(',').expect("coords");
+    let x: f32 = x.parse().expect("x");
+    let y: f32 = y.parse().expect("y");
+
+    let mut down = engine::input::PointerEvent::new(engine::input::Phase::Down, x, y, 10.0);
+    down.kind = engine::input::PointerKind::Touch;
+    session.pointer(down);
+    let _ = session.frame(session::FrameTime::at(16.0));
+    session
+        .test_eval("if (counts() !== '1:0') throw Error('after down: ' + counts()); clampText();")
+        .expect("clamp text");
+
+    // Layout hides the pressed inline child; release/cancel must dispatch this frame with no further input.
+    let _ = session.frame(session::FrameTime::at(32.0));
+    session
+        .test_eval("if (counts() !== '1:1') throw Error('after inline hide: ' + counts());")
+        .expect("cancel dispatched immediately");
+
+    // Subsequent frame and unrelated pointer move must not emit a duplicate cancel.
+    let mut move_away =
+        engine::input::PointerEvent::new(engine::input::Phase::Move, 200.0, 100.0, 48.0);
+    move_away.kind = engine::input::PointerKind::Mouse;
+    session.pointer(move_away);
+    let _ = session.frame(session::FrameTime::at(48.0));
+    session
+        .test_eval("if (counts() !== '1:1') throw Error('duplicate cancel: ' + counts());")
+        .expect("single cancel only");
+}
+
+#[test]
+fn settle_pass_cap_preserves_pending_interaction_gestures() {
+    let source = tsx(r#"
+        import { View, mount, signal } from "impasto";
+        const step = signal(0);
+        const shifted = signal(false);
+        let leaves = 0;
+        let blurs = 0;
+        const nodes = [];
+        mount(() => (
+            <View style={{ width: 300, height: 200 }}>
+                <View style={{ flexDirection: "row" }}>
+                    {shifted() ? <View style={{ width: 100, height: 24 }} /> : null}
+                    <View
+                        style={{ width: 50, height: 24 }}
+                        onPointerLeave={() => { leaves += 1; }}
+                    />
+                </View>
+                {[0, 1, 2, 3, 4].map((index) => (
+                    <View
+                        ref={(n) => { nodes[index] = n; }}
+                        focusable={true}
+                        class={step() > index ? "hidden" : ""}
+                        style={{ width: 40, height: 16 }}
+                        onBlur={() => {
+                            blurs += 1;
+                            if (index + 1 < nodes.length) {
+                                nodes[index + 1].focus();
+                                step.set(index + 2);
+                            }
+                        }}
+                    />
+                ))}
+            </View>
+        ));
+        globalThis.startChain = () => {
+            nodes[0].focus();
+        };
+        globalThis.shiftHoverTarget = () => shifted.set(true);
+        globalThis.triggerCap = () => step.set(1);
+        globalThis.counts = () => `${blurs}:${leaves}`;
+    "#);
+    let mut session = super::JsSession::open(
+        &source,
+        "settle-cap-pending.js",
+        engine::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("open");
+    session.metrics(&metrics());
+    let _ = session.frame(session::FrameTime::at(0.0));
+
+    // Hover the target at (15, 10) and focus node 0.
+    let mut hover = engine::input::PointerEvent::new(engine::input::Phase::Move, 15.0, 10.0, 10.0);
+    hover.kind = engine::input::PointerKind::Mouse;
+    session.pointer(hover);
+    session.test_eval("startChain();").expect("focus node 0");
+    let _ = session.frame(session::FrameTime::at(16.0));
+
+    // Shift hover target away and queue its Leave in interaction.pending via take_cursor().
+    session
+        .test_eval("shiftHoverTarget();")
+        .expect("shift hover target");
+    let _ = session.frame(session::FrameTime::at(32.0));
+    let _ = session.take_cursor();
+
+    // Trigger a 5-step blur-hide cascade exceeding MAX_SETTLE_PASSES (= 4).
+    session.test_eval("triggerCap();").expect("trigger cap");
+    let _ = session.frame(session::FrameTime::at(48.0));
+
+    // Pending hover Leave from take_cursor() must survive the post-cap style queue discard.
+    let mut probe = engine::input::PointerEvent::new(engine::input::Phase::Move, 15.0, 10.0, 64.0);
+    probe.kind = engine::input::PointerKind::Mouse;
+    session.pointer(probe);
+    let _ = session.frame(session::FrameTime::at(64.0));
+    session
+        .test_eval(
+            "const [b, l] = counts().split(':').map(Number); if (b < 4 || l !== 1) throw Error('unexpected counts: ' + counts());",
+        )
+        .expect("pending hover leave preserved across settle cap");
+}

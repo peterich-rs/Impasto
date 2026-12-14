@@ -43,7 +43,6 @@ pub(super) fn retire(graphics: &mut RasterHost, id: SurfaceId) -> bool {
     .entered();
     graphics.surfaces.drop_pending(id);
     if graphics.surfaces.destroyed(id) == Destroyed::Dropped {
-        graphics.raster.borrow_mut().set_resource_viewport(None);
         graphics.installed = None;
         graphics.needs_present = crate::scheduler::surface_lost().needs_present;
         graphics.frame_retry_at = None;
@@ -131,8 +130,6 @@ fn open(graphics: &mut RasterHost, target: SurfaceTarget, attempts: u32) -> Open
         .ready(target, &mut raster, graphics.open_surface.as_mut())
     {
         Ready::Opened { replaced, .. } => {
-            raster.set_resource_viewport(None);
-            raster.set_resource_viewport(Some(pixels));
             for frame in graphics.external_gpu.values_mut() {
                 if frame.image.is_none() {
                     frame.import(&mut raster);
@@ -222,12 +219,6 @@ fn changed(
             let changed = graphics.surfaces.changed(id, metrics, pixels);
             let pending = if let Changed::Staged { resized } = changed {
                 graphics.needs_present |= resized;
-                if resized {
-                    graphics
-                        .raster
-                        .borrow_mut()
-                        .set_resource_viewport(Some(pixels));
-                }
                 PendingMetrics::Absent
             } else {
                 graphics.surfaces.retarget(id, metrics, pixels)

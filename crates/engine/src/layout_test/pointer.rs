@@ -1306,3 +1306,84 @@ fn unrelated_tree_mutation_keeps_stationary_hover() -> Result<(), crate::Error> 
     );
     Ok(())
 }
+
+#[test]
+fn hiding_inline_attachment_queues_style_cancel_without_draining_pending_queue()
+-> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    tree.set_viewport(0.0, 0.0, 240.0, 140.0)?;
+    let root = tree.column(4.0)?;
+    let top_row = tree.row(0.0)?;
+    let hover_target = tree.pointer_region()?;
+    tree.set_size(hover_target, 40.0, 20.0)?;
+    tree.add_child(top_row, hover_target)?;
+
+    let box_wrap = tree.column(0.0)?;
+    tree.set_size(box_wrap, 220.0, 40.0)?;
+    let paragraph = tree.text("alpha beta \u{fffc}", 12.0, [0, 0, 0, 255])?;
+    let inline = tree.pointer_region()?;
+    tree.set_size(inline, 20.0, 16.0)?;
+    tree.add_child(paragraph, inline)?;
+    tree.set_text_inline_boxes(
+        paragraph,
+        vec![crate::tree::InlineAnchor {
+            node: inline,
+            utf16_index: 11,
+            align: crate::text::InlineAlign::Middle,
+            alt_text: String::new(),
+        }],
+    )?;
+    tree.add_child(box_wrap, paragraph)?;
+
+    tree.add_child(root, top_row)?;
+    tree.add_child(root, box_wrap)?;
+    tree.layout()?;
+
+    // Hover hover_target, then press the inline attachment with a touch pointer.
+    assert!(
+        tree.pointer(event(Phase::Move, 10.0, 10.0))
+            .contains(&Gesture::Hover(hover_target))
+    );
+    let rect = tree.scene_rect(inline)?;
+    assert!(
+        tree.pointer(touch(
+            Phase::Down,
+            rect.x + rect.w * 0.5,
+            rect.y + rect.h * 0.5,
+            10.0,
+        ))
+        .contains(&Gesture::Press(inline))
+    );
+
+    // Shift hover_target away and queue its Leave in interaction.pending via take_cursor().
+    let spacer = tree.sized(80.0, 20.0)?;
+    tree.insert(top_row, spacer, Some(hover_target))?;
+    tree.layout()?;
+    let _ = tree.take_cursor();
+
+    // Clamp the paragraph to 1 narrow line so the inline child wraps out of inline_placements.
+    tree.set_size(box_wrap, 48.0, 40.0)?;
+    tree.set_class_str(paragraph, "line-clamp-1")?;
+    tree.layout()?;
+
+    let style_gestures = tree.take_style_gestures();
+    assert_eq!(
+        style_gestures,
+        vec![Gesture::Release(inline)],
+        "hiding an inline attachment must emit its cancel through the style queue immediately"
+    );
+    assert!(tree.take_style_gestures().is_empty());
+
+    // Ordinary pending hover Leave must survive take_style_gestures() and deliver on next pointer input,
+    // without re-emitting a duplicate Release for the hidden inline attachment.
+    let delivered = tree.pointer(event(Phase::Move, 10.0, 10.0));
+    assert!(
+        delivered.contains(&Gesture::Leave(hover_target)),
+        "pending interaction gesture must survive style queue drain: {delivered:?}"
+    );
+    assert!(
+        !delivered.contains(&Gesture::Release(inline)),
+        "inline cancel must not fire a second time: {delivered:?}"
+    );
+    Ok(())
+}
