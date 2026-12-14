@@ -1,13 +1,13 @@
 use std::collections::HashMap;
-use std::io::{self, Read};
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use devtools_protocol::{
-    BINARY_FLAG_ZSTD, BINARY_HEADER_LEN, BinaryEnvelopeHeader, BinaryMsgType, Channel,
-    ChannelCursors, MAX_BINARY_PAYLOAD, PROTOCOL_VERSION_V2, SessionInfo,
+    BINARY_HEADER_LEN, BinaryEnvelopeHeader, BinaryMsgType, Channel, ChannelCursors,
+    MAX_BINARY_PAYLOAD, PROTOCOL_VERSION, SessionInfo,
 };
 use devtools_symbols::SymbolTable;
 use futures_channel::oneshot;
@@ -249,7 +249,7 @@ impl Connection {
         };
         let auth_id = connection.send(
             "authenticate",
-            json!({"token": token, "version": PROTOCOL_VERSION_V2}),
+            json!({"token": token, "version": PROTOCOL_VERSION}),
         )?;
         let Message::Text(message) = connection.socket.read().map_err(ws_error)? else {
             return Err(DesktopError::with_code(
@@ -265,10 +265,10 @@ impl Connection {
             ));
         }
         let mut result = response(&mut envelope)?.json(None)?;
-        if result["version"].as_u64() != Some(u64::from(PROTOCOL_VERSION_V2)) {
+        if result["version"].as_u64() != Some(u64::from(PROTOCOL_VERSION)) {
             return Err(DesktopError::with_code(
                 "protocol",
-                "Target does not support protocol v2",
+                "Incompatible DevTools protocol version",
             ));
         }
         let info = serde_json::from_value(result["session"].take())?;
@@ -366,22 +366,10 @@ fn response(value: &mut Value) -> Result<Payload, DesktopError> {
 fn binary(bytes: &[u8]) -> Result<(u64, Payload), DesktopError> {
     let (header, payload) = BinaryEnvelopeHeader::decode(bytes)
         .map_err(|error| DesktopError::with_code("protocol", error))?;
-    let payload = if header.flags & BINARY_FLAG_ZSTD == 0 {
-        payload.to_vec()
-    } else {
-        let mut decoded = Vec::new();
-        zstd::stream::read::Decoder::new(payload)?
-            .take((MAX_BINARY_PAYLOAD + 1) as u64)
-            .read_to_end(&mut decoded)?;
-        if decoded.len() > MAX_BINARY_PAYLOAD {
-            return Err(DesktopError::with_code(
-                "protocol",
-                "Expanded binary response exceeds limit",
-            ));
-        }
-        decoded
-    };
-    Ok((header.request_id, Payload::Binary(header.msg_type, payload)))
+    Ok((
+        header.request_id,
+        Payload::Binary(header.msg_type, payload.to_vec()),
+    ))
 }
 
 struct Watch {
@@ -572,7 +560,7 @@ impl Worker {
             self.publish();
         }
         let opened = Connection::open(&candidate);
-        let (connection, mut info, capabilities) = match opened {
+        let (connection, info, capabilities) = match opened {
             Ok(opened) => opened,
             Err(error) => {
                 if was_idle {
@@ -589,7 +577,6 @@ impl Worker {
                 return Err(error);
             }
         };
-        candidate.label_legacy_session(&mut info);
         let (project, framework) = candidate.roots();
         let target = candidate.summary();
         let symbols = candidate
@@ -632,8 +619,7 @@ impl Worker {
     }
 
     fn connect(&mut self, candidate: Target) -> Result<SessionOverview, DesktopError> {
-        let (connection, mut info, capabilities) = Connection::open(&candidate)?;
-        candidate.label_legacy_session(&mut info);
+        let (connection, info, capabilities) = Connection::open(&candidate)?;
         let (project, framework) = candidate.roots();
         let target = candidate.summary();
         let reported_profile = info.telemetry_profile.clone();
@@ -993,16 +979,13 @@ impl Worker {
             }
             Some(Action::Subscribe) => self.ingest(payload?.json(None)?),
             Some(Action::SessionInfo) => {
-                if let Ok(mut info) =
+                if let Ok(info) =
                     payload
                         .and_then(|payload| payload.json(None))
                         .and_then(|value| {
                             serde_json::from_value::<SessionInfo>(value).map_err(Into::into)
                         })
                 {
-                    if let Some(target) = &self.target {
-                        target.label_legacy_session(&mut info);
-                    }
                     let reported_profile = info.telemetry_profile.clone();
                     let mut state = self
                         .store
@@ -1147,9 +1130,9 @@ mod tests {
             &mut socket,
             &hello["id"],
             json!({
-                "version": 2, "capabilities": ["binary_frames"], "session": {
+                "version": PROTOCOL_VERSION, "capabilities": [], "session": {
                     "pid": pid, "app_name": "Mock", "platform": "macos", "os": "macOS", "framework_version": "test",
-                    "width": 400, "height": 300, "dpr": 2
+                    "width": 400, "height": 300, "dpr": 2, "telemetry_profile": null
                 }
             }),
         )?;
@@ -1244,7 +1227,7 @@ mod tests {
             platform: "macos".to_owned(),
             port,
             token: "0123456789abcdef0123456789abcdef".to_owned(),
-            protocol_version: 2,
+            protocol_version: PROTOCOL_VERSION,
             project_root: None,
             framework_root: None,
             source_map: None,
@@ -1321,8 +1304,8 @@ mod tests {
                 &mut socket,
                 &hello["id"],
                 json!({
-                    "version": 2,
-                    "capabilities": ["binary_frames"],
+                    "version": PROTOCOL_VERSION,
+                    "capabilities": [],
                     "session": {
                         "pid": 11,
                         "app_name": "AppA",
@@ -1349,7 +1332,7 @@ mod tests {
             platform: "macos".to_owned(),
             port,
             token: "0123456789abcdef0123456789abcdef".to_owned(),
-            protocol_version: 2,
+            protocol_version: PROTOCOL_VERSION,
             project_root: None,
             framework_root: None,
             source_map: None,
@@ -1379,7 +1362,7 @@ mod tests {
             platform: "macos".to_owned(),
             port: dead_port,
             token: "fedcba9876543210fedcba9876543210".to_owned(),
-            protocol_version: 2,
+            protocol_version: PROTOCOL_VERSION,
             project_root: None,
             framework_root: None,
             source_map: None,

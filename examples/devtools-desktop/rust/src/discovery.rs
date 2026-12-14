@@ -1,28 +1,19 @@
-use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use devtools_protocol::{DeviceKind, DeviceSessionEntry, LocalSessionEntry, SessionInfo};
+use devtools_protocol::{DeviceKind, DeviceSessionEntry, LocalSessionEntry};
 use impasto::ImpastoType;
 use serde::de::DeserializeOwned;
 
 const STALE_REGISTRATION_GRACE_MS: u64 = 5_000;
-#[cfg(target_os = "macos")]
-const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProcessState {
     Alive,
     Dead,
-}
-
-fn app_name_cache() -> &'static Mutex<HashMap<(u32, u64), String>> {
-    static CACHE: OnceLock<Mutex<HashMap<(u32, u64), String>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn now_epoch_ms() -> u64 {
@@ -86,16 +77,6 @@ impl Target {
                     is_self: false,
                 }
             }
-        }
-    }
-
-    pub(crate) fn label_legacy_session(&self, info: &mut SessionInfo) {
-        if let Self::Local(entry) = self
-            && info.pid == entry.pid
-            && info.platform == "macos"
-            && info.app_name == "impasto"
-        {
-            info.app_name.clone_from(&entry.app_name);
         }
     }
 
@@ -173,7 +154,6 @@ fn targets_in(root: &Path) -> Vec<Target> {
         return Vec::new();
     }
     let now_ms = now_epoch_ms();
-    let mut live_keys = HashSet::new();
     let mut local: Vec<_> =
         registrations::<LocalSessionEntry>(&root.join("sessions"), |path, entry| {
             path.file_stem()
@@ -182,15 +162,8 @@ fn targets_in(root: &Path) -> Vec<Target> {
                 == Some(entry.pid)
         })
         .into_iter()
-        .filter_map(|(path, entry)| {
-            let live = live_local_entry(&path, entry, now_ms)?;
-            live_keys.insert((live.pid, live.started_at_ms));
-            Some(live)
-        })
+        .filter_map(|(path, entry)| live_local_entry(&path, entry, now_ms))
         .collect();
-    if let Ok(mut cache) = app_name_cache().lock() {
-        cache.retain(|key, _| live_keys.contains(key));
-    }
     local.sort_by_key(|entry| std::cmp::Reverse(entry.started_at_ms));
     let devices = registrations::<DeviceSessionEntry>(&root.join("devices"), |_, entry| {
         !entry.serial.is_empty()
@@ -207,35 +180,12 @@ fn targets_in(root: &Path) -> Vec<Target> {
 
 fn live_local_entry(
     path: &Path,
-    mut entry: LocalSessionEntry,
+    entry: LocalSessionEntry,
     now_ms: u64,
 ) -> Option<LocalSessionEntry> {
     if process_state(entry.pid) == ProcessState::Dead {
         maybe_remove_stale_registration(path, &entry, now_ms);
         return None;
-    }
-    if entry.platform == "macos" && entry.app_name == "impasto" {
-        let key = (entry.pid, entry.started_at_ms);
-        let cached = app_name_cache()
-            .lock()
-            .ok()
-            .and_then(|cache| cache.get(&key).cloned());
-        let resolved = cached.or_else(|| {
-            let executable = process_executable(entry.pid);
-            let name = executable
-                .as_deref()
-                .and_then(macos_bundle_stem)
-                .or_else(|| entry.project_root.as_deref().and_then(Path::file_name))
-                .and_then(|name| name.to_str())
-                .map(str::to_owned)?;
-            if let Ok(mut cache) = app_name_cache().lock() {
-                cache.insert(key, name.clone());
-            }
-            Some(name)
-        });
-        if let Some(name) = resolved {
-            entry.app_name = name;
-        }
     }
     Some(entry)
 }
@@ -274,55 +224,6 @@ fn process_state(pid: u32) -> ProcessState {
         Some(libc::ESRCH) => ProcessState::Dead,
         Some(libc::EPERM) | None | Some(_) => ProcessState::Alive,
     }
-}
-
-#[cfg(target_os = "macos")]
-#[expect(
-    unsafe_code,
-    reason = "reads macOS executable path with libproc proc_pidpath instead of spawning /bin/ps"
-)]
-fn process_executable(pid: u32) -> Option<PathBuf> {
-    unsafe extern "C" {
-        fn proc_pidpath(
-            pid: libc::c_int,
-            buffer: *mut libc::c_void,
-            buffersize: u32,
-        ) -> libc::c_int;
-    }
-    let pid = libc::c_int::try_from(pid).ok()?;
-    if pid <= 0 {
-        return None;
-    }
-    let mut buffer = vec![0u8; PROC_PIDPATHINFO_MAXSIZE];
-    let size = u32::try_from(buffer.len()).ok()?;
-    // SAFETY: `buffer` is valid for writes of `size` bytes and outlives the call.
-    let written = unsafe { proc_pidpath(pid, buffer.as_mut_ptr().cast(), size) };
-    if written <= 0 {
-        return None;
-    }
-    let written = usize::try_from(written).ok()?.min(buffer.len());
-    let text = std::str::from_utf8(&buffer[..written])
-        .ok()?
-        .trim_end_matches('\0');
-    (!text.is_empty()).then(|| PathBuf::from(text))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn process_executable(_pid: u32) -> Option<PathBuf> {
-    None
-}
-
-fn macos_bundle_stem(executable: &Path) -> Option<&std::ffi::OsStr> {
-    let macos = executable.parent()?;
-    let contents = macos.parent()?;
-    let bundle = contents.parent()?;
-    if macos.file_name()? != "MacOS"
-        || contents.file_name()? != "Contents"
-        || bundle.extension()? != "app"
-    {
-        return None;
-    }
-    bundle.file_stem()
 }
 
 fn private_directory(path: &Path) -> bool {
@@ -480,21 +381,7 @@ impl Drop for Tunnel {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsStr;
-
     use super::*;
-
-    #[test]
-    fn distinguishes_legacy_agents_by_their_macos_bundle() {
-        for name in ["Impasto Gallery", "Impasto DevTools"] {
-            let executable = format!("/Applications/{name}.app/Contents/MacOS/impasto");
-            assert_eq!(
-                macos_bundle_stem(Path::new(&executable)),
-                Some(OsStr::new(name))
-            );
-        }
-        assert_eq!(macos_bundle_stem(Path::new("/usr/local/bin/impasto")), None);
-    }
 
     #[test]
     fn native_discovery_keeps_live_pid_and_reaps_aged_dead_registration() {
@@ -529,7 +416,7 @@ mod tests {
             platform: std::env::consts::OS.to_owned(),
             port: 12345,
             token: "0123456789abcdef0123456789abcdef".to_owned(),
-            protocol_version: 2,
+            protocol_version: devtools_protocol::PROTOCOL_VERSION,
             project_root: None,
             framework_root: None,
             source_map: None,
@@ -544,7 +431,7 @@ mod tests {
             platform: std::env::consts::OS.to_owned(),
             port: 12346,
             token: "0123456789abcdef0123456789abcdef".to_owned(),
-            protocol_version: 2,
+            protocol_version: devtools_protocol::PROTOCOL_VERSION,
             project_root: None,
             framework_root: None,
             source_map: None,
@@ -558,7 +445,7 @@ mod tests {
             platform: std::env::consts::OS.to_owned(),
             port: 12347,
             token: "0123456789abcdef0123456789abcdef".to_owned(),
-            protocol_version: 2,
+            protocol_version: devtools_protocol::PROTOCOL_VERSION,
             project_root: None,
             framework_root: None,
             source_map: None,

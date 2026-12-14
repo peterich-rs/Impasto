@@ -32,34 +32,20 @@ DEFAULT_RELEASE_BIN = (
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 BINARY_MAGIC = b"IMDT"
 BINARY_HEADER_LEN = 20
-BINARY_FLAG_ZSTD = 1
-PROTOCOL_VERSION_V2 = 2
-
-
-def maybe_decompress_zstd(payload: bytes) -> bytes:
-    try:
-        from compression import zstd  # type: ignore[attr-defined]
-        return zstd.decompress(payload)
-    except ImportError:
-        pass
-    try:
-        import zstandard  # type: ignore[import-not-found]
-        return zstandard.ZstdDecompressor().decompress(payload)
-    except ImportError as exc:
-        raise RuntimeError("zstd decoder unavailable for IMDT frame") from exc
+PROTOCOL_VERSION = 1
 
 
 def decode_imdt_frame(raw: bytes) -> tuple[int, int, bytes]:
     if len(raw) < BINARY_HEADER_LEN:
         raise RuntimeError(f"Truncated IMDT header ({len(raw)} bytes)")
     magic, version, msg_type, flags, request_id, payload_len = struct.unpack("<4sBBHQI", raw[:BINARY_HEADER_LEN])
-    if magic != BINARY_MAGIC or version != PROTOCOL_VERSION_V2:
+    if magic != BINARY_MAGIC or version != PROTOCOL_VERSION:
         raise RuntimeError(f"Unexpected IMDT header: magic={magic!r}, version={version}")
+    if flags != 0:
+        raise RuntimeError(f"Unsupported IMDT flags: {flags:#x}")
     payload = raw[BINARY_HEADER_LEN:]
     if len(payload) != payload_len:
         raise RuntimeError(f"IMDT length mismatch: {payload_len} != {len(payload)}")
-    if flags & BINARY_FLAG_ZSTD:
-        payload = maybe_decompress_zstd(payload)
     return request_id, msg_type, payload
 
 
@@ -174,13 +160,24 @@ def make_frame(fid: int, t_ms: float) -> dict[str, Any]:
         "flush_before_callbacks_ms": 0.18,
         "io_ms": 0.0,
         "microtask_ms": 0.04,
+        "job_checkpoints_ms": [0.01, 0.01, 0.01, 0.01],
         "cleanup_ms": 0.01,
+        "input_sync_layout_ms": 0.0,
+        "script_sync_layout_ms": 0.0,
+        "layout_cb_sync_ms": 0.0,
         "style_flush_ms": 0.12,
         "driver_ms": 0.04,
         "mutation_ms": 0.09,
+        "sync_layout_ms": 0.0,
+        "sync_layout_work_ms": 0.0,
+        "sync_layout_count": 0,
         "layout_cb_ms": 0.03,
         "sync_ms": 0.04,
         "semantics_ms": 0.05,
+        "platform_views_ms": 0.0,
+        "accessibility_ms": 0.0,
+        "semantics_mode": "Off",
+        "semantics_nodes": 0,
         "laywork_ms": 0.42,
         "canvas_record_ms": 0.09,
         "canvas_prepare_ms": 0.08,
@@ -192,6 +189,7 @@ def make_frame(fid: int, t_ms: float) -> dict[str, Any]:
         "repaint_boundaries_dirtied": 1,
         "text_reused": 24,
         "text_shaped": 2,
+        "text_ascii_fast_hits": 20,
         "canvas_ops": 14,
         "canvas_segments": 4,
         "canvas_redraws": 1,
@@ -233,10 +231,30 @@ def make_frame(fid: int, t_ms: float) -> dict[str, Any]:
         "atlas_misses": 0,
         "atlas_evictions": 0,
         "atlas_bytes": 262144,
+        "external_direct_import": 0,
+        "external_gpu_convert": 0,
+        "external_cpu_readback": 0,
+        "external_rejected": 0,
         "image_resident_bytes": 0,
         "offscreen_peak_bytes": 0,
         "offscreen_passes": 0,
+        "backdrop_passes": 0,
         "direct_present": True,
+        "partial_redraw": False,
+        "damage_area_pct": 100.0,
+        "picture_cache_hits": 0,
+        "picture_cache_misses": 0,
+        "picture_cache_promotions": 0,
+        "picture_cache_evictions": 0,
+        "picture_cache_bytes": 0,
+        "picture_cache_peak_bytes": 0,
+        "promotion_alloc_bytes": 0,
+        "shadow_cache_bytes": 0,
+        "backing_texture_bytes": 0,
+        "pictures_replayed": 0,
+        "commands_replayed": 0,
+        "layers_culled": 0,
+        "unbounded_glyph_runs": 0,
     }
 
 
@@ -376,6 +394,7 @@ def run_soak(binary: Path, page: str, duration: float, batch_ms: int, frames_per
         "dpr": 2.0,
         "refresh_rate": 120.0,
         "topology": "split",
+        "telemetry_profile": "counters",
     }
 
     mock_stats = {"sent_frames": 0}
@@ -422,17 +441,9 @@ def run_soak(binary: Path, page: str, duration: float, batch_ms: int, frames_per
                             method = msg.get("method")
                             if method == "authenticate":
                                 reply = {
-                                    "version": 2,
+                                    "version": PROTOCOL_VERSION,
                                     "session": session_info,
-                                    "capabilities": [
-                                        "frames",
-                                        "repaints",
-                                        "network",
-                                        "logs",
-                                        "errors",
-                                        "runtime",
-                                        "resources",
-                                    ],
+                                    "capabilities": [],
                                 }
                             elif method == "session.info":
                                 reply = session_info
@@ -497,7 +508,7 @@ def run_soak(binary: Path, page: str, duration: float, batch_ms: int, frames_per
                 "platform": "macos",
                 "port": mock_port,
                 "token": mock_token,
-                "protocolVersion": 2,
+                "protocolVersion": PROTOCOL_VERSION,
                 "startedAtMs": int(time.time() * 1000),
             }
         )
@@ -575,7 +586,7 @@ def run_soak(binary: Path, page: str, duration: float, batch_ms: int, frames_per
             )
             return drain_until_id(rid)
 
-        rpc("authenticate", {"token": info["token"], "version": 2})
+        rpc("authenticate", {"token": info["token"], "version": PROTOCOL_VERSION})
         sub_res = rpc("subscribe", {"channels": ["frames", "errors"], "cursors": {}})
         warmup_entries: list[dict[str, Any]] = list((sub_res.get("frames") or {}).get("entries") or [])
 

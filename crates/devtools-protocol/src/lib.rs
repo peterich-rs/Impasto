@@ -4,8 +4,7 @@ mod binary;
 mod frame;
 
 pub use binary::{
-    BINARY_FLAG_ZSTD, BINARY_HEADER_LEN, BINARY_MAGIC, BinaryEnvelopeHeader, BinaryError,
-    BinaryMsgType,
+    BINARY_HEADER_LEN, BINARY_MAGIC, BinaryEnvelopeHeader, BinaryError, BinaryMsgType,
 };
 pub use frame::{
     CompositorBlock, FrameRecord, FrameTimingRecord, GpuPass, GpuTiming, LayoutMetricsRecord,
@@ -15,30 +14,15 @@ pub use frame::{
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// Legacy frames and inline trace capture.
-pub const PROTOCOL_VERSION_V1: u8 = 1;
-/// Multi-channel telemetry, UI queries and correlated binary payloads.
-pub const PROTOCOL_VERSION_V2: u8 = 2;
+/// Wire protocol version for multi-channel telemetry, UI queries, and binary frames.
+pub const PROTOCOL_VERSION: u8 = 1;
 /// Largest payload sent in a single binary message.
 pub const MAX_BINARY_PAYLOAD: usize = 16 * 1024 * 1024;
 
-/// Negotiated features of a specific agent.
+/// Optional runtime features enabled on a specific agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
-    FrameSpans,
-    CaptureStatus,
-    TraceDetail,
-    CaptureGpu,
-    Inspector,
-    MultiChannelSubscribe,
-    BinaryFrames,
-    ViewRepaintTracker,
-    RemoteOverlay,
-    NetworkTimings,
-    NetworkBodies,
-    JsRuntimeDetail,
-    SourceMapSymbols,
     JsEval,
 }
 
@@ -103,7 +87,6 @@ pub struct SessionInfo {
     pub dpr: f32,
     pub refresh_rate: Option<f32>,
     pub topology: Option<String>,
-    #[serde(default)]
     pub telemetry_profile: Option<String>,
 }
 
@@ -133,7 +116,6 @@ pub struct DeviceSessionEntry {
     pub remote_port: u16,
     pub token: String,
     pub project_root: PathBuf,
-    #[serde(default)]
     pub source_map: Option<PathBuf>,
 }
 
@@ -153,19 +135,4 @@ pub struct OverlayConfig {
     pub pick_mode: bool,
     pub repaint_rainbow: bool,
     pub layout_scan: bool,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn older_device_registrations_default_to_no_source_map() -> Result<(), serde_json::Error> {
-        let wire = r#"{"deviceKind":"android","serial":"emulator-5554","package":"dev.impasto",
-            "remotePort":8765,"token":"test","projectRoot":"/project"}"#;
-        let entry: DeviceSessionEntry = serde_json::from_str(wire)?;
-        assert_eq!(entry.serial, "emulator-5554");
-        assert_eq!(entry.source_map, None);
-        Ok(())
-    }
 }

@@ -487,31 +487,8 @@ pub struct TelemetryHub {
     refresh_rate: Mutex<Option<f32>>,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     actual_refresh_rate: Mutex<Option<f32>>,
-    /// Overflow report JSON from the last frame that scanned, or `"[]"`.
+    /// Overflow report JSON from the last frame that scanned, or `{"issues":[]}`.
     layout_report: Mutex<String>,
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    inspector_clients: AtomicU64,
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    inspector: Mutex<Option<InspectorSnapshot>>,
-}
-
-#[cfg(any(debug_assertions, feature = "devtools-server"))]
-struct InspectorSnapshot {
-    updated: std::time::Instant,
-    revision: (u64, u64, u64),
-    json: Arc<str>,
-}
-
-#[cfg(any(debug_assertions, feature = "devtools-server"))]
-pub(super) struct InspectorClient<'a>(&'a TelemetryHub);
-
-#[cfg(any(debug_assertions, feature = "devtools-server"))]
-impl Drop for InspectorClient<'_> {
-    fn drop(&mut self) {
-        if self.0.inspector_clients.fetch_sub(1, Ordering::Relaxed) == 1 {
-            lock(&self.0.inspector).take();
-        }
-    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -563,59 +540,8 @@ impl TelemetryHub {
             refresh_rate: Mutex::new(None),
             #[cfg(any(debug_assertions, feature = "devtools-server"))]
             actual_refresh_rate: Mutex::new(None),
-            layout_report: Mutex::new("[]".to_owned()),
-            #[cfg(any(debug_assertions, feature = "devtools-server"))]
-            inspector_clients: AtomicU64::new(0),
-            #[cfg(any(debug_assertions, feature = "devtools-server"))]
-            inspector: Mutex::new(None),
+            layout_report: Mutex::new(r#"{"issues":[]}"#.to_owned()),
         }
-    }
-
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    pub(super) fn inspect_remote(&self) -> InspectorClient<'_> {
-        self.inspector_clients.fetch_add(1, Ordering::Relaxed);
-        InspectorClient(self)
-    }
-
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    pub(crate) fn inspector_refresh_delay(&self, revision: (u64, u64, u64)) -> Option<Duration> {
-        if self.inspector_clients.load(Ordering::Relaxed) == 0 {
-            return None;
-        }
-        match lock(&self.inspector).as_ref() {
-            Some(stored) if stored.revision == revision => None,
-            Some(stored) => {
-                Some(Duration::from_millis(200).saturating_sub(stored.updated.elapsed()))
-            }
-            None => Some(Duration::ZERO),
-        }
-    }
-
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    pub(crate) fn refresh_inspector(
-        &self,
-        revision: (u64, u64, u64),
-        snapshot: impl FnOnce() -> Option<String>,
-    ) {
-        if self.inspector_refresh_delay(revision) == Some(Duration::ZERO)
-            && let Some(snapshot) = snapshot()
-        {
-            let mut stored = lock(&self.inspector);
-            if self.inspector_clients.load(Ordering::Relaxed) != 0 {
-                *stored = Some(InspectorSnapshot {
-                    updated: std::time::Instant::now(),
-                    revision,
-                    json: snapshot.into(),
-                });
-            }
-        }
-    }
-
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    pub(crate) fn inspector(&self) -> Option<Arc<str>> {
-        lock(&self.inspector)
-            .as_ref()
-            .map(|stored| Arc::clone(&stored.json))
     }
 
     pub fn note_metrics(&self, metrics: engine::session::Metrics) {
@@ -1128,29 +1054,6 @@ impl TelemetryHub {
         lock(&self.latest_capture).clone()
     }
 
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    pub(super) fn capture_status(&self) -> Option<(u64, bool)> {
-        lock(&self.capture)
-            .as_ref()
-            .map(|capture| (capture.archive.id, capture.timeline.id_active()))
-    }
-
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    pub(super) fn frame_updates(&self, since: u64) -> (u64, bool, Vec<FrameSample>) {
-        let frames = lock(&self.frames);
-        let reset = since == 0
-            || since > frames.seq
-            || frames
-                .buf
-                .front()
-                .is_some_and(|oldest| since < oldest.seq.saturating_sub(1));
-        let samples = frames
-            .tail(if reset { 0 } else { since })
-            .cloned()
-            .collect();
-        (frames.seq, reset, samples)
-    }
-
     pub fn push_frame(&self, mut sample: FrameSample) {
         {
             let mut frames = lock(&self.frames);
@@ -1461,27 +1364,6 @@ mod tests {
         assert_eq!(updated[0].seq, 1);
         assert_eq!(updated[0].number, 42);
         assert_eq!(updated[0].gpu.status, GpuTimingStatus::StaleDevice);
-    }
-
-    #[test]
-    fn inspector_throttles_changes_and_skips_equal_revisions() {
-        let hub = DiagnosticsHub::new();
-        let client = hub.inspect_remote();
-        let initial = (1, 1, 1);
-        let newer = (1, 1, 2);
-        hub.refresh_inspector(initial, || Some("initial".to_owned()));
-        assert!(
-            hub.inspector_refresh_delay(newer)
-                .is_some_and(|delay| !delay.is_zero())
-        );
-        hub.refresh_inspector(newer, || panic!("refresh is throttled"));
-        assert_eq!(hub.inspector_refresh_delay(initial), None);
-        lock(&hub.inspector).as_mut().unwrap().updated -= Duration::from_millis(200);
-        hub.refresh_inspector(newer, || Some("settled".to_owned()));
-        assert_eq!(hub.inspector().as_deref(), Some("settled"));
-        drop(client);
-        hub.refresh_inspector(newer, || panic!("disconnected inspection should not run"));
-        assert!(hub.inspector().is_none());
     }
 
     #[test]

@@ -437,8 +437,6 @@ pub(super) struct DiagnosticsBridge {
     overlay_owner: Option<u64>,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     sampler_owner: Option<u64>,
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    inspector_refresh_pending: bool,
     last_runtime_sample: Option<Instant>,
     inspect: Option<std::path::PathBuf>,
     hub: Option<Arc<crate::diagnostics::DiagnosticsHub>>,
@@ -469,8 +467,6 @@ impl DiagnosticsBridge {
             overlay_owner: None,
             #[cfg(any(debug_assertions, feature = "devtools-server"))]
             sampler_owner: None,
-            #[cfg(any(debug_assertions, feature = "devtools-server"))]
-            inspector_refresh_pending: false,
             last_runtime_sample: None,
             inspect,
             hub,

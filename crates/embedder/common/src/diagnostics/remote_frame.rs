@@ -75,7 +75,7 @@ pub(super) fn record(
             flush_before_callbacks_ms: phase.flush_before_callbacks_ms,
             io_ms: phase.io_ms,
             microtask_ms: phase.microtask_ms,
-            job_checkpoints_ms: Some(phase.job_checkpoints_ms),
+            job_checkpoints_ms: phase.job_checkpoints_ms,
             cleanup_ms: phase.cleanup_ms,
             input_sync_layout_ms: phase.input_sync_layout_ms,
             script_sync_layout_ms: phase.script_sync_layout_ms,

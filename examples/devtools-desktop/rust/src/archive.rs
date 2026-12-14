@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, Read};
 use std::io::{Seek, Write};
 use std::path::Path;
 
@@ -13,7 +13,7 @@ use crate::store::Recording;
 
 use crate::DesktopError;
 
-const SESSION_SCHEMA_VERSION: u32 = 2;
+const SESSION_SCHEMA_VERSION: u32 = 1;
 
 const MAX_ARTIFACT_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -69,12 +69,7 @@ pub(crate) fn read(path: &Path, file: File) -> Result<(ArtifactSummary, Artifact
             )
         }
         "impasto-session" => {
-            let mut file = BufReader::new(file);
-            let bytes = if file.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
-                read_limited(GzDecoder::new(file))?
-            } else {
-                read_limited(file)?
-            };
+            let bytes = read_limited(GzDecoder::new(file))?;
             (
                 "Session recording",
                 None,

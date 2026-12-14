@@ -278,11 +278,7 @@ fn write_bundle(
     if !options.debug
         && let Some(source_map) = &linked.source_map
     {
-        if linked.chunks.is_empty() {
-            crate::symbols::write(&directory.join("app.sym"), source_map)?;
-        } else {
-            crate::symbols::write_chunks(&directory.join("app.sym"), source_map, &linked.chunks)?;
-        }
+        crate::symbols::write(&directory.join("app.sym"), source_map, &linked.chunks)?;
     } else {
         remove_file_if_exists(&directory.join("app.sym"))?;
     }

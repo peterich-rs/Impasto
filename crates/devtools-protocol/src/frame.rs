@@ -69,33 +69,19 @@ pub struct ScriptBreakdownRecord {
     pub raf_ms: f64,
     pub callback_ms: f64,
     pub flush_ms: f64,
-    #[serde(default)]
     pub flush_before_callbacks_ms: f64,
-    #[serde(default)]
     pub io_ms: f64,
-    #[serde(default)]
     pub microtask_ms: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub job_checkpoints_ms: Option<[f64; 4]>,
-    #[serde(default)]
+    pub job_checkpoints_ms: [f64; 4],
     pub cleanup_ms: f64,
-    #[serde(default)]
     pub input_sync_layout_ms: f64,
-    #[serde(default)]
     pub script_sync_layout_ms: f64,
-    #[serde(default)]
     pub layout_cb_sync_ms: f64,
-    #[serde(default)]
     pub style_flush_ms: f64,
-    #[serde(default)]
     pub driver_ms: f64,
-    #[serde(default)]
     pub mutation_ms: f64,
-    #[serde(default)]
     pub sync_layout_ms: f64,
-    #[serde(default)]
     pub sync_layout_work_ms: f64,
-    #[serde(default)]
     pub sync_layout_count: u32,
     pub layout_cb_ms: f64,
     pub sync_ms: f64,
@@ -105,13 +91,9 @@ pub struct ScriptBreakdownRecord {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SemanticsRecord {
     pub semantics_ms: f64,
-    #[serde(default)]
     pub platform_views_ms: f64,
-    #[serde(default)]
     pub accessibility_ms: f64,
-    #[serde(default = "semantics_off")]
     pub semantics_mode: String,
-    #[serde(default)]
     pub semantics_nodes: u32,
 }
 
@@ -129,7 +111,6 @@ pub struct LayoutMetricsRecord {
     pub repaint_boundaries_dirtied: u32,
     pub text_reused: u32,
     pub text_shaped: u32,
-    #[serde(default)]
     pub text_ascii_fast_hits: u32,
     pub canvas_ops: u32,
     pub canvas_segments: u32,
@@ -174,56 +155,32 @@ pub struct RasterBreakdownRecord {
     pub atlas_misses: u32,
     pub atlas_evictions: u32,
     pub atlas_bytes: u64,
-    #[serde(default)]
     pub external_direct_import: u64,
-    #[serde(default)]
     pub external_gpu_convert: u64,
-    #[serde(default)]
     pub external_cpu_readback: u64,
-    #[serde(default)]
     pub external_rejected: u64,
     pub image_resident_bytes: u64,
     pub offscreen_peak_bytes: u64,
     pub offscreen_passes: u32,
-    #[serde(default)]
     pub backdrop_passes: u32,
     pub direct_present: bool,
-    #[serde(default)]
     pub partial_redraw: bool,
-    #[serde(default)]
     pub damage_area_pct: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_redraw_reason: Option<String>,
-    #[serde(default)]
     pub picture_cache_hits: u32,
-    #[serde(default)]
     pub picture_cache_misses: u32,
-    #[serde(default)]
     pub picture_cache_promotions: u32,
-    #[serde(default)]
     pub picture_cache_evictions: u32,
-    #[serde(default)]
     pub picture_cache_bytes: u64,
-    #[serde(default)]
     pub picture_cache_peak_bytes: u64,
-    #[serde(default)]
     pub promotion_alloc_bytes: u64,
-    #[serde(default)]
     pub shadow_cache_bytes: u64,
-    #[serde(default)]
     pub backing_texture_bytes: u64,
-    #[serde(default)]
     pub pictures_replayed: u32,
-    #[serde(default)]
     pub commands_replayed: u32,
-    #[serde(default)]
     pub layers_culled: u32,
-    #[serde(default)]
     pub unbounded_glyph_runs: u32,
-}
-
-fn semantics_off() -> String {
-    "Off".to_owned()
 }
 
 /// Cause and optional node that blocked a compositor-only frame.
@@ -305,12 +262,6 @@ mod tests {
         assert_eq!(wire["raster_flush_ms"], 0.5);
         let decoded: FrameRecord = serde_json::from_value(wire.clone())?;
         assert_eq!(serde_json::to_value(decoded)?, wire);
-        let mut wire_without_mode = wire;
-        if let Some(obj) = wire_without_mode.as_object_mut() {
-            obj.remove("semantics_mode");
-        }
-        let minimal: FrameRecord = serde_json::from_value(wire_without_mode)?;
-        assert_eq!(minimal.semantics.semantics_mode, "Off");
         Ok(())
     }
 }

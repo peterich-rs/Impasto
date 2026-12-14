@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use devtools_protocol::{LocalSessionEntry, PROTOCOL_VERSION_V2};
+use devtools_protocol::{LocalSessionEntry, PROTOCOL_VERSION};
 
 pub(super) struct Registration(PathBuf);
 
@@ -18,7 +18,7 @@ impl Registration {
             platform: std::env::consts::OS.to_owned(),
             port,
             token: token.to_owned(),
-            protocol_version: PROTOCOL_VERSION_V2,
+            protocol_version: PROTOCOL_VERSION,
             project_root: std::env::var_os("IMPASTO_DEVTOOLS_PROJECT").map(PathBuf::from),
             framework_root: std::env::var_os("IMPASTO_DEVTOOLS_FRAMEWORK").map(PathBuf::from),
             source_map: std::env::var_os("IMPASTO_DEVTOOLS_SOURCE_MAP").map(PathBuf::from),
@@ -124,7 +124,7 @@ mod tests {
             platform: "macos".to_owned(),
             port: 1234,
             token: token().unwrap(),
-            protocol_version: PROTOCOL_VERSION_V2,
+            protocol_version: PROTOCOL_VERSION,
             project_root: None,
             framework_root: None,
             source_map: None,

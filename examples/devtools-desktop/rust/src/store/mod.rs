@@ -88,9 +88,7 @@ impl Recording {
             return Some(std::borrow::Cow::Borrowed(frame));
         }
         let item = self.captured_frame(id)?;
-        let mut full = serde_json::to_value(FrameRecord::default()).ok()?;
-        full.as_object_mut()?.extend(item.as_object()?.clone());
-        let record = serde_json::from_value(full).ok()?;
+        let record = serde_json::from_value(item.clone()).ok()?;
         Some(std::borrow::Cow::Owned(record))
     }
 

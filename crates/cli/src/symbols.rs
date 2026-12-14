@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 mod trace;
 
 const FORMAT: &[u8] = b"IMPSYM\x01";
-const CHUNK_FORMAT: &[u8] = b"IMPSYM\x02";
 
 type FunctionRange = (String, [u32; 4]);
 
@@ -25,11 +24,7 @@ struct FunctionNames {
     functions: Vec<Vec<FunctionRange>>,
 }
 
-pub(crate) fn write(path: &Path, source_map: &str) -> Result<()> {
-    write_data(path, FORMAT, &strip_symbols(source_map)?)
-}
-
-pub(crate) fn write_chunks(
+pub(crate) fn write(
     path: &Path,
     source_map: &str,
     chunks: &BTreeMap<String, bundler::ChunkOutput>,
@@ -40,7 +35,7 @@ pub(crate) fn write_chunks(
             maps.insert(name, strip_symbols(map)?);
         }
     }
-    write_data(path, CHUNK_FORMAT, &serde_json::to_string(&maps)?)
+    write_data(path, &serde_json::to_string(&maps)?)
 }
 
 fn strip_symbols(source_map: &str) -> Result<String> {
@@ -65,10 +60,10 @@ fn strip_symbols(source_map: &str) -> Result<String> {
     Ok(data)
 }
 
-fn write_data(path: &Path, format: &[u8], data: &str) -> Result<()> {
+fn write_data(path: &Path, data: &str) -> Result<()> {
     let mut output =
         tempfile::NamedTempFile::new_in(path.parent().context("symbol file has no directory")?)?;
-    output.write_all(format)?;
+    output.write_all(FORMAT)?;
     let mut compressed = GzEncoder::new(output.as_file_mut(), Compression::default());
     compressed.write_all(data.as_bytes())?;
     compressed.finish()?;
