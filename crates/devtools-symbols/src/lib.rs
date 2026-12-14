@@ -13,7 +13,6 @@ use oxc_sourcemap::{SourceMap, Token};
 use serde::Deserialize;
 
 const FORMAT: &[u8] = b"IMPSYM\x01";
-const CHUNK_FORMAT: &[u8] = b"IMPSYM\x02";
 const MAX_SOURCE_MAP: u64 = 128 * 1024 * 1024;
 
 type FunctionRange = (String, [u32; 4]);
@@ -84,7 +83,8 @@ fn read(path: &Path) -> Result<ModuleSymbols> {
     let mut header = [0; FORMAT.len()];
     file.read_exact(&mut header)?;
     let mut json = String::new();
-    if header == FORMAT || header == CHUNK_FORMAT {
+    let is_sidecar = header == FORMAT;
+    if is_sidecar {
         GzDecoder::new(file)
             .take(MAX_SOURCE_MAP + 1)
             .read_to_string(&mut json)?;
@@ -99,7 +99,7 @@ fn read(path: &Path) -> Result<ModuleSymbols> {
         bail!("source map exceeds the symbolication size limit");
     }
 
-    if header != CHUNK_FORMAT {
+    if !is_sidecar {
         return Ok(BTreeMap::from([("app.js".to_owned(), parse_map(&json)?)]));
     }
     serde_json::from_str::<BTreeMap<String, String>>(&json)?

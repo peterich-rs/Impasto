@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-contained verification harness for Impasto (macOS Metal host, DevTools v2 RPC, CLI)."""
+"""Self-contained verification harness for Impasto (macOS Metal host, DevTools RPC, CLI)."""
 
 from __future__ import annotations
 
@@ -21,14 +21,12 @@ from typing import Any
 
 BINARY_MAGIC = b"IMDT"
 BINARY_HEADER_LEN = 20
-BINARY_FLAG_ZSTD = 1
-PROTOCOL_VERSION_V2 = 2
+PROTOCOL_VERSION = 1
 BINARY_MSG_TYPES = {
-    1: "RpcResponse",
-    2: "TraceExport",
-    3: "NetBody",
-    4: "ViewSnapshot",
-    5: "FrameRepaints",
+    1: "TraceExport",
+    2: "NetBody",
+    3: "ViewSnapshot",
+    4: "FrameRepaints",
 }
 
 HOST_BIN_NAME = "macos"
@@ -179,36 +177,19 @@ def tail_text(path: Path, lines: int = 40) -> str:
     return "\n".join(content[-lines:])
 
 
-def maybe_decompress_zstd(payload: bytes) -> bytes:
-    try:
-        from compression import zstd  # type: ignore[attr-defined]
-
-        return zstd.decompress(payload)
-    except ImportError:
-        pass
-    try:
-        import zstandard  # type: ignore[import-not-found]
-
-        return zstandard.ZstdDecompressor().decompress(payload)
-    except ImportError as exc:
-        raise ControlError("Received zstd-compressed IMDT frame but no zstd decoder is available") from exc
-
-
 def decode_imdt_frame(raw: bytes) -> tuple[int, str, bytes]:
     if len(raw) < BINARY_HEADER_LEN:
         raise ControlError(f"Truncated IMDT header ({len(raw)} bytes)")
     magic, version, msg_type, flags, request_id, payload_len = struct.unpack(
         "<4sBBHQI", raw[:BINARY_HEADER_LEN]
     )
-    if magic != BINARY_MAGIC or version != PROTOCOL_VERSION_V2:
+    if magic != BINARY_MAGIC or version != PROTOCOL_VERSION:
         raise ControlError(f"Unexpected IMDT header: magic={magic!r}, version={version}")
-    if flags & ~BINARY_FLAG_ZSTD:
+    if flags != 0:
         raise ControlError(f"Unsupported IMDT flags: {flags:#x}")
     payload = raw[BINARY_HEADER_LEN:]
     if len(payload) != payload_len:
         raise ControlError(f"IMDT length mismatch: header={payload_len}, actual={len(payload)}")
-    if flags & BINARY_FLAG_ZSTD:
-        payload = maybe_decompress_zstd(payload)
     kind = BINARY_MSG_TYPES.get(msg_type)
     if kind is None:
         raise ControlError(f"Unknown IMDT message type: {msg_type}")
@@ -378,13 +359,13 @@ class LoopbackWebSocket:
                 frame_id, kind, data = decode_imdt_frame(payload)
                 if frame_id != req_id:
                     continue
-                if kind in ("RpcResponse", "ViewSnapshot", "FrameRepaints"):
+                if kind in ("ViewSnapshot", "FrameRepaints"):
                     return kind, json.loads(data.decode("utf-8"))
                 return kind, data
 
     def authenticate(self, token: str) -> dict[str, Any]:
-        _, result = self.rpc("authenticate", {"version": PROTOCOL_VERSION_V2, "token": token})
-        if not isinstance(result, dict) or result.get("version") != PROTOCOL_VERSION_V2:
+        _, result = self.rpc("authenticate", {"version": PROTOCOL_VERSION, "token": token})
+        if not isinstance(result, dict) or result.get("version") != PROTOCOL_VERSION:
             raise ControlError(f"Unexpected authenticate reply: {result}")
         return result
 

@@ -260,9 +260,6 @@ export function InteractiveCanvas(props: {
   onPan?: (dx: number, dy: number, size: PlotSize) => boolean | void;
   /** Unified Shift+Drag brush selection handler (normalized 0..1 fractions). */
   onBrush?: (startFrac: number, endFrac: number, done: boolean) => void;
-  /** Legacy drag callback preserved for custom consumers & tests. */
-  onDrag?: (point: Position, dx: number, dy: number) => void;
-  onDragEnd?: () => void;
   onWheel?: (dx: number, dy: number, size: PlotSize, event?: GestureEvent) => void;
   onZoom?: (scale: number, point: Position) => void;
   onViewport?: (start: number, end: number) => void;
@@ -495,7 +492,7 @@ export function InteractiveCanvas(props: {
     },
   );
 
-  const hasDrag = () => Boolean(props.onPan || props.onBrush || props.onDrag);
+  const hasDrag = () => Boolean(props.onPan || props.onBrush);
 
   return (
     <View
@@ -549,7 +546,6 @@ export function InteractiveCanvas(props: {
       }}
       onPointerCancel={() => {
         resetGesture();
-        props.onDragEnd?.();
       }}
       onClick={event => {
         if (draggedDuringGesture) {
@@ -609,10 +605,6 @@ export function InteractiveCanvas(props: {
             previewShiftX.update(prev => prev + dx);
           }
           props.onPan(dx, dy, s);
-          return;
-        }
-        if (pt && props.onDrag) {
-          props.onDrag(pt, dx, dy);
         }
       }}
       onDragEnd={() => {
@@ -629,7 +621,6 @@ export function InteractiveCanvas(props: {
         } else if (currentMode === "pan") {
           startInertia();
         }
-        props.onDragEnd?.();
       }}
       onWheel={(dx, dy, event) => {
         cancelInertia();

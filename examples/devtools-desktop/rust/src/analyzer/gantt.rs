@@ -25,10 +25,7 @@ fn clamp_ui_stages(frame: &FrameRecord) -> [(&'static str, f64, u16); 29] {
         .script_sync_layout_ms
         .clamp(0., frame.timing.script_ms.max(0.));
     let script = (frame.timing.script_ms - scripted_sync).max(0.);
-    let [dispatch_jobs, timer_jobs, raf_jobs, callback_jobs] = frame
-        .script
-        .job_checkpoints_ms
-        .unwrap_or([0., 0., 0., frame.script.microtask_ms]);
+    let [dispatch_jobs, timer_jobs, raf_jobs, callback_jobs] = frame.script.job_checkpoints_ms;
     let mut scripted = [
         ("Motion", frame.script.motion_ms),
         ("Dispatch", frame.script.dispatch_ms),
@@ -365,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_script_residual_keeps_layout_and_raster_queue_in_place() {
+    fn script_residual_keeps_layout_and_raster_queue_in_place() {
         let frame = FrameRecord {
             timing: devtools_protocol::FrameTimingRecord {
                 ui_ms: 18.2,
@@ -467,7 +464,7 @@ mod tests {
                 },
                 script: devtools_protocol::ScriptBreakdownRecord {
                     script_sync_layout_ms: 1.5,
-                    job_checkpoints_ms: Some([0.3, 0.2, 0.4, 0.5]),
+                    job_checkpoints_ms: [0.3, 0.2, 0.4, 0.5],
                     motion_ms: 1.2,
                     dispatch_ms: 0.9,
                     flush_before_callbacks_ms: 0.6,

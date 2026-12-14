@@ -267,11 +267,9 @@ fn visit_group(
             e.u32("ffi calls", frame.layout.ffi_calls);
             e.u32("updates", frame.layout.updates);
             e.u32("sets", frame.layout.sets);
-            if let Some(cp) = frame.script.job_checkpoints_ms {
-                for (idx, val) in cp.into_iter().enumerate() {
-                    if !(hide_zero && val == 0.0) {
-                        e.emit(1, &format!("job checkpoint {idx}"), || format!("{val:.3}"));
-                    }
+            for (idx, val) in frame.script.job_checkpoints_ms.into_iter().enumerate() {
+                if !(hide_zero && val == 0.0) {
+                    e.emit(1, &format!("job checkpoint {idx}"), || format!("{val:.3}"));
                 }
             }
         }

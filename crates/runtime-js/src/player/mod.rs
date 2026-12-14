@@ -1861,11 +1861,6 @@ impl Session for JsSession {
         self.inner.tree.borrow_mut().take_picked_view()
     }
 
-    fn inspector_revision(&self) -> Option<(u64, u64)> {
-        let tree = self.inner.tree.borrow();
-        Some((tree.layer_epoch(), tree.canvas_geometry_epoch()))
-    }
-
     fn inspector_snapshot(&self) -> Option<String> {
         Some(self.inner.tree.borrow().debug_snapshot_limited(512))
     }

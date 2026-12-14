@@ -8,10 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use base64::Engine as _;
 use devtools_protocol::{
-    BinaryEnvelopeHeader, BinaryMsgType, Capability, MAX_BINARY_PAYLOAD, PROTOCOL_VERSION_V1,
-    PROTOCOL_VERSION_V2, SessionInfo,
+    BinaryEnvelopeHeader, BinaryMsgType, Capability, MAX_BINARY_PAYLOAD, PROTOCOL_VERSION,
+    SessionInfo,
 };
 use subtle::ConstantTimeEq;
 
@@ -23,7 +22,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{interval, sleep, timeout};
+use tokio::time::{interval, timeout};
 use tokio_tungstenite::{
     WebSocketStream, accept_hdr_async_with_config,
     tungstenite::{
@@ -218,14 +217,7 @@ async fn listen(listener: TcpListener, agent: Arc<Agent>) {
     reason = "the WebSocket handshake callback fixes its response type"
 )]
 fn handshake(request: &Request, response: Response) -> Result<Response, ErrorResponse> {
-    // Native clients omit Origin. The independent file:// client sends null.
-    if request.uri().path() == "/devtools"
-        && request.headers().get_all("origin").iter().count() <= 1
-        && request
-            .headers()
-            .get("origin")
-            .is_none_or(|origin| origin == "null")
-    {
+    if request.uri().path() == "/devtools" && request.headers().get("origin").is_none() {
         Ok(response)
     } else {
         let mut denial = ErrorResponse::new(None);
@@ -301,7 +293,7 @@ async fn serve(stream: TcpStream, agent: Arc<Agent>) {
     if auth["jsonrpc"] != "2.0"
         || id.is_none()
         || auth["method"] != "authenticate"
-        || !matches!(version, Some(PROTOCOL_VERSION_V1 | PROTOCOL_VERSION_V2))
+        || version != Some(PROTOCOL_VERSION)
         || !auth["params"]["token"]
             .as_str()
             .is_some_and(|given| matches_token(&agent.token, given))
@@ -313,46 +305,23 @@ async fn serve(stream: TcpStream, agent: Arc<Agent>) {
         .await;
         return;
     }
-    let v2 = version == Some(PROTOCOL_VERSION_V2);
-    let mut capabilities = vec![
-        Capability::FrameSpans,
-        Capability::CaptureStatus,
-        Capability::TraceDetail,
-        Capability::CaptureGpu,
-        Capability::Inspector,
-    ];
-    if v2 && console_eval_enabled() {
+    let mut capabilities = Vec::new();
+    if console_eval_enabled() {
         capabilities.push(Capability::JsEval);
     }
-    let result = if v2 {
-        capabilities.extend([
-            Capability::MultiChannelSubscribe,
-            Capability::BinaryFrames,
-            Capability::ViewRepaintTracker,
-            Capability::RemoteOverlay,
-            Capability::NetworkTimings,
-            Capability::NetworkBodies,
-            Capability::JsRuntimeDetail,
-            Capability::SourceMapSymbols,
-        ]);
-        json!({"version": PROTOCOL_VERSION_V2, "capabilities": capabilities, "session": agent.info()})
-    } else {
-        json!({"version": PROTOCOL_VERSION_V1, "capabilities": capabilities})
-    };
+    let result = json!({
+        "version": PROTOCOL_VERSION,
+        "capabilities": capabilities,
+        "session": agent.info(),
+    });
     if !send(&mut socket, text(response(id, result))).await {
         return;
     }
-    let _inspector = (!v2).then(|| hub.inspect_remote());
-    let mut cursor = None;
     let mut subscription = Subscription::new(Arc::clone(hub));
     let mut lease = UiLease::default();
     let mut recording = None;
     let mut captures = JoinSet::new();
-    let mut updates = interval(if v2 {
-        UPDATE_INTERVAL
-    } else {
-        Duration::from_millis(250)
-    });
+    let mut updates = interval(UPDATE_INTERVAL);
     updates.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     enum Next {
         Incoming(Option<Result<Message, SocketError>>),
@@ -377,27 +346,14 @@ async fn serve(stream: TcpStream, agent: Arc<Agent>) {
             }
         };
         let result = match next {
-            Next::Incoming(Some(Ok(Message::Text(message)))) => {
-                if v2 {
-                    request_v2(
-                        &agent,
-                        &message,
-                        &mut subscription,
-                        &mut recording,
-                        &mut lease,
-                        &mut captures,
-                    )
-                } else {
-                    request(
-                        hub,
-                        agent.poster.as_ref(),
-                        &message,
-                        &mut cursor,
-                        &mut captures,
-                    )
-                    .map(text)
-                }
-            }
+            Next::Incoming(Some(Ok(Message::Text(message)))) => handle_request(
+                &agent,
+                &message,
+                &mut subscription,
+                &mut recording,
+                &mut lease,
+                &mut captures,
+            ),
             Next::Incoming(Some(Ok(Message::Ping(data)))) => {
                 if !timeout(IO_TIMEOUT, socket.send(Message::Pong(data)))
                     .await
@@ -410,20 +366,9 @@ async fn serve(stream: TcpStream, agent: Arc<Agent>) {
             Next::Incoming(Some(Ok(Message::Pong(_)))) => continue,
             Next::Incoming(_) => break,
             Next::Finished(result) => result,
-            Next::Update if v2 => subscription
+            Next::Update => subscription
                 .update_text(hub)
                 .map(|body| Message::Text(body.into())),
-            Next::Update => cursor.and_then(|since| {
-                let (revision, reset, samples) = hub.frame_updates(since);
-                if revision == since {
-                    return None;
-                }
-                cursor = Some(revision);
-                Some(text(json!({
-                    "jsonrpc": "2.0", "method": "frames",
-                    "params": frame_update(revision, reset, &samples),
-                })))
-            }),
         };
         if let Some(result) = result
             && !send(&mut socket, result).await
@@ -433,124 +378,7 @@ async fn serve(stream: TcpStream, agent: Arc<Agent>) {
     }
 }
 
-fn request(
-    hub: &Arc<TelemetryHub>,
-    poster: Option<&Poster>,
-    message: &str,
-    cursor: &mut Option<u64>,
-    captures: &mut JoinSet<Message>,
-) -> Option<Value> {
-    let Ok(rpc) = serde_json::from_str::<Value>(message) else {
-        return Some(error(None, -32700, "invalid JSON"));
-    };
-    let id = rpc["id"].as_u64();
-    if rpc["jsonrpc"] != "2.0" || id.is_none() || !rpc["method"].is_string() {
-        return Some(error(id, -32600, "invalid request"));
-    }
-    let params = &rpc["params"];
-    Some(match rpc["method"].as_str() {
-        Some("inspector") => {
-            let cached = hub
-                .inspector()
-                .and_then(|snapshot| serde_json::from_str(&snapshot).ok());
-            if cached.is_none()
-                && let (Some(id), Some(poster)) = (id, poster)
-                && captures.len() < PENDING_RPC_LIMIT
-            {
-                let (reply, done) = tokio::sync::oneshot::channel();
-                if poster.post_devtools(Command::Devtools {
-                    query: DevtoolsQuery::ViewSnapshot { max_nodes: 512 },
-                    reply,
-                }) {
-                    captures.spawn(ui_reply(id, None, done));
-                    return None;
-                }
-            }
-            response(id, cached.unwrap_or(Value::Null))
-        }
-        Some("subscribe") => {
-            let since = params["since"].as_u64().unwrap_or_default();
-            let (revision, reset, samples) = hub.frame_updates(since);
-            *cursor = Some(revision);
-            response(id, frame_update(revision, reset, &samples))
-        }
-        Some("capture_status") => {
-            let last = hub.latest_capture();
-            response(
-                id,
-                json!({
-                    "active": hub.capture_status().map(|(id, recording)| json!({
-                        "id": id, "state": if recording { "recording" } else { "stopping" },
-                    })),
-                    "latest": last.as_ref().map(|archive| capture_summary(archive)),
-                }),
-            )
-        }
-        Some("get_frame_spans") => {
-            match (params["capture_id"].as_u64(), params["frame_id"].as_u64()) {
-                (Some(capture_id), Some(frame_id)) => {
-                    if let Some(capture) = hub
-                        .latest_capture()
-                        .filter(|capture| capture.id == capture_id)
-                        && let Some(details) = frame_spans(&capture, frame_id)
-                    {
-                        response(id, details)
-                    } else {
-                        error(id, -32003, "frame is outside the retained capture")
-                    }
-                }
-                _ => error(id, -32602, "expected capture_id and frame_id"),
-            }
-        }
-        Some("capture") => {
-            let duration = params["duration_ms"].as_u64().unwrap_or(5000);
-            if !(100..=5000).contains(&duration) {
-                return Some(error(
-                    id,
-                    -32602,
-                    "capture must run for 100 to 5000 milliseconds",
-                ));
-            }
-            let detail = match params["detail"].as_str() {
-                Some("detailed") => TraceDetail::Detailed,
-                Some("stages") | None => TraceDetail::Stages,
-                _ => return Some(error(id, -32602, "detail must be stages or detailed")),
-            };
-            if !captures.is_empty() {
-                return Some(error(id, -32002, "trace capture busy"));
-            }
-            let gpu = match params["gpu"] {
-                Value::Bool(gpu) => gpu,
-                Value::Null => true,
-                _ => return Some(error(id, -32602, "gpu must be boolean")),
-            };
-            let Some(capture_id) = hub.begin_capture(
-                None,
-                CaptureOptions {
-                    detail,
-                    gpu,
-                    js_sampling: detail == TraceDetail::Detailed,
-                },
-            ) else {
-                return Some(error(id, -32002, "trace capture busy"));
-            };
-            let capture = Capture {
-                hub: Arc::clone(hub),
-                id: capture_id,
-            };
-            captures.spawn(async move {
-                match capture.finish(Duration::from_millis(duration)).await {
-                    Some(trace) => text(response(id, trace)),
-                    None => text(error(id, -32002, "trace capture unavailable")),
-                }
-            });
-            return None;
-        }
-        _ => error(id, -32601, "unknown method"),
-    })
-}
-
-fn request_v2(
+fn handle_request(
     agent: &Agent,
     message: &str,
     subscription: &mut Subscription,
@@ -646,7 +474,6 @@ fn request_v2(
         "view.layout_issues" if params["inspect"].as_bool() != Some(true) => {
             match serde_json::from_str::<Value>(&hub.layout_report()) {
                 Ok(report) if report["issues"].is_array() => ok(report),
-                Ok(report) if report.is_array() => ok(json!({"issues": report})),
                 _ => fail(-32603, "invalid layout report"),
             }
         }
@@ -720,13 +547,7 @@ fn request_v2(
                     }
                 }
                 _ => {
-                    let mut params = params.clone();
-                    if let Some(node) = params.get_mut("highlight_node")
-                        && let Some(raw) = node.as_u64()
-                    {
-                        *node = json!(raw.to_string());
-                    }
-                    let Ok(config) = serde_json::from_value(params) else {
+                    let Ok(config) = serde_json::from_value(params.clone()) else {
                         return Some(fail(-32602, "invalid overlay configuration"));
                     };
                     DevtoolsQuery::ViewSetOverlay {
@@ -744,7 +565,7 @@ fn request_v2(
             return None;
         }
         "net.get_body" => {
-            let Some(token) = network_token(params) else {
+            let Some(token) = params["token"].as_u64() else {
                 return Some(fail(-32602, "expected network token"));
             };
             let side = match (params["side"].as_str(), params["frame_seq"].as_u64()) {
@@ -759,7 +580,7 @@ fn request_v2(
             }
         }
         "net.get_ws_frames" => {
-            let Some(token) = network_token(params) else {
+            let Some(token) = params["token"].as_u64() else {
                 return Some(fail(-32602, "expected network token"));
             };
             ok(json!(hub.ws_updates(token, params["since"].as_u64())))
@@ -819,12 +640,6 @@ fn request_v2(
         },
         _ => fail(-32601, "unknown method"),
     })
-}
-
-fn network_token(params: &Value) -> Option<u64> {
-    params["token"]
-        .as_u64()
-        .or_else(|| params["token"].as_str()?.parse().ok())
 }
 
 #[derive(Default)]
@@ -925,7 +740,7 @@ fn capture_summary(capture: &TraceCapture) -> Value {
         "id": capture.id,
         "frame_ids": capture.frames.iter().map(|frame| frame.number).collect::<Vec<_>>(),
         "frames": capture.frames.iter().map(|frame| {
-            frame_value(frame, FrameFields::Summary)
+            remote_frame::record(frame, None)
         }).collect::<Vec<_>>(),
         "overwritten_frames": capture.overwritten_frames,
         "unfinished_frames": capture.unfinished_frames,
@@ -984,78 +799,6 @@ impl Drop for Capture {
     }
 }
 
-impl Capture {
-    async fn finish(self, duration: Duration) -> Option<Value> {
-        sleep(duration).await;
-        tokio::task::spawn_blocking(move || {
-            let capture = self.hub.take_capture(self.id)?;
-            let bytes = super::trace_export::encode(&capture);
-            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            let summary = capture_summary(&capture);
-            Some(json!({
-                "format": "pftrace", "encoding": "base64", "bytes": bytes.len(),
-                "data": encoded, "capture": summary,
-            }))
-        })
-        .await
-        .ok()?
-    }
-}
-
-fn frame_update(revision: u64, reset: bool, samples: &[super::FrameSample]) -> Value {
-    let frames: Vec<_> = samples
-        .iter()
-        .map(|frame| frame_value(frame, FrameFields::Full))
-        .collect();
-    json!({ "cursor": revision, "reset": reset, "frames": frames })
-}
-
-#[derive(Clone, Copy)]
-enum FrameFields {
-    Summary,
-    Full,
-}
-
-fn frame_value(frame: &super::FrameSample, fields: FrameFields) -> Value {
-    let render = frame.raster.render;
-    let passes = frame
-        .gpu_timing
-        .as_ref()
-        .filter(|_| matches!(fields, FrameFields::Full))
-        .map(|gpu| {
-            gpu.passes.iter().map(|pass| json!({
-            "kind": format!("{:?}", pass.kind), "slice": pass.slice_index,
-            "draws": pass.draws, "start_us": pass.start_us, "duration_us": pass.duration_us,
-            "shader_id": pass.shader_id().map(|id| id.0), "view_id": pass.view_id(),
-        })).collect::<Vec<_>>()
-        });
-    json!({
-        "id": frame.number, "revision": frame.changed_at, "budget_ms": frame.budget_ms,
-        "at_ms": frame.at_ms, "presented": frame.presented, "present_ms": frame.present_ms,
-        "present_error": frame.present_error.map(|status| status.to_string()),
-        "surface_present_ms": frame.raster.surface_present.as_secs_f64() * 1_000.0,
-        "ui_ms": frame.schedule.ui_ms(), "raster_ms": frame.schedule.raster_ms(),
-        "queue_ms": frame.schedule.queue_ms(), "e2e_ms": frame.schedule.e2e_ms(),
-        "work_ms": frame.work_ms, "skip_reason": frame.schedule.skip_reason,
-        "topology": frame.schedule.topology, "missed_vsync": frame.schedule.missed_vsync,
-        "trigger": frame.schedule.trigger.name(),
-        "target_lead_ms": frame.schedule.target_lead_ms(),
-        "deadline_overrun_ms": frame.schedule.deadline_overrun_ms(),
-        "ui_over_budget": frame.ui_over_budget, "raster_over_budget": frame.raster_over_budget,
-        "gpu_over_budget": frame.gpu_over_budget, "input_events": frame.input_events(),
-        "compositor_only": frame.schedule.compositor_only,
-        "compositor_block": frame.schedule.compositor_block.map(|reason| json!({
-            "reason": reason.name(), "node": reason.node().map(|id| id.to_string()),
-        })),
-        "over_budget": frame.over_budget, "draws": render.draws, "passes": render.passes,
-        "gpu": {
-            "state": frame.gpu.status.name(), "generation": frame.gpu.device_generation,
-            "frame_span_us": frame.gpu_timing.as_ref().map(|gpu| gpu.frame_span_us),
-            "passes_sum_us": frame.gpu_timing.as_ref().map(|gpu| gpu.passes_sum_us), "passes": passes,
-        },
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1075,12 +818,16 @@ mod tests {
         })
     }
 
-    async fn read(socket: &mut Client) -> Value {
-        let message = timeout(Duration::from_secs(2), socket.next())
+    async fn read_message(socket: &mut Client) -> Message {
+        timeout(Duration::from_secs(2), socket.next())
             .await
             .unwrap()
             .unwrap()
-            .unwrap();
+            .unwrap()
+    }
+
+    async fn read(socket: &mut Client) -> Value {
+        let message = read_message(socket).await;
         serde_json::from_str(message.to_text().unwrap()).unwrap()
     }
 
@@ -1103,8 +850,34 @@ mod tests {
         }
     }
 
+    async fn call_binary(
+        socket: &mut Client,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> (BinaryEnvelopeHeader, Vec<u8>) {
+        socket
+            .send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0", "id": id, "method": method, "params": params
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        loop {
+            if let Message::Binary(bytes) = read_message(socket).await {
+                let (header, payload) = BinaryEnvelopeHeader::decode(&bytes).unwrap();
+                if header.request_id == id {
+                    return (header, payload.to_vec());
+                }
+            }
+        }
+    }
+
     #[test]
-    fn v2_batches_channels_with_independent_resets_and_returns_binary_replies() {
+    fn batches_channels_with_independent_resets_and_returns_binary_replies() {
         crate::rt::rt().unwrap().handle().block_on(async {
             let hub = Arc::new(TelemetryHub::new());
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1118,7 +891,7 @@ mod tests {
                 &mut client,
                 1,
                 "authenticate",
-                json!({"version": 2, "token": TOKEN}),
+                json!({"version": PROTOCOL_VERSION, "token": TOKEN}),
             )
             .await;
             assert_eq!(auth["result"]["session"]["app_name"], "Example");
@@ -1177,9 +950,7 @@ mod tests {
                 &mut incompatible,
                 1,
                 "authenticate",
-                json!({
-                    "token": TOKEN, "version": 99
-                }),
+                json!({ "token": TOKEN, "version": 99 }),
             )
             .await;
             assert_eq!(denied["error"]["code"], -32001);
@@ -1190,12 +961,10 @@ mod tests {
                 &mut client,
                 2,
                 "authenticate",
-                json!({
-                    "token": TOKEN, "version": 1
-                }),
+                json!({ "token": TOKEN, "version": PROTOCOL_VERSION }),
             )
             .await;
-            assert_eq!(auth["result"]["version"], 1);
+            assert_eq!(auth["result"]["version"], PROTOCOL_VERSION);
             hub.push_frame(super::super::FrameSample {
                 number: 42,
                 gpu: GpuSample {
@@ -1205,9 +974,18 @@ mod tests {
                 },
                 ..Default::default()
             });
-            let reply = call(&mut client, 3, "subscribe", json!({})).await;
-            assert_eq!(reply["result"]["frames"][0]["gpu"]["state"], "pending");
-            let revision = reply["result"]["cursor"].as_u64().unwrap();
+            let reply = call(
+                &mut client,
+                3,
+                "subscribe",
+                json!({ "channels": ["frames"] }),
+            )
+            .await;
+            assert_eq!(
+                reply["result"]["frames"]["entries"][0]["gpu"]["state"],
+                "pending"
+            );
+            let revision = reply["result"]["frames"]["revision"].as_u64().unwrap();
             hub.patch_gpu_timing(GpuTimingUpdate {
                 sample: GpuSample {
                     frame_id: 42,
@@ -1222,16 +1000,16 @@ mod tests {
                 }),
             });
             let update = read(&mut client).await;
-            assert_eq!(update["method"], "frames");
-            assert_eq!(update["params"]["cursor"], revision + 1);
-            assert_eq!(update["params"]["frames"][0]["id"], 42);
-            assert_eq!(update["params"]["frames"][0]["gpu"]["frame_span_us"], 20.0);
+            assert_eq!(update["method"], "stream.batch");
+            assert_eq!(update["params"]["frames"]["revision"], revision + 1);
+            assert_eq!(update["params"]["frames"]["entries"][0]["id"], 42);
+            assert_eq!(
+                update["params"]["frames"]["entries"][0]["gpu"]["frame_span_us"],
+                20.0
+            );
 
-            client.send(Message::Text(json!({
-                "jsonrpc": "2.0", "id": 4, "method": "capture", "params": { "duration_ms": 500 }
-            }).to_string().into())).await.unwrap();
-            let status = call(&mut client, 5, "capture_status", json!({})).await;
-            assert_eq!(status["result"]["active"]["state"], "recording");
+            let started = call(&mut client, 4, "trace.start", json!({})).await;
+            let capture_id = started["result"]["id"].as_u64().unwrap();
             hub.push_frame(super::super::FrameSample {
                 number: 43,
                 schedule: super::super::telemetry::ScheduleTiming {
@@ -1240,33 +1018,25 @@ mod tests {
                 },
                 ..Default::default()
             });
-            let update = read(&mut client).await;
-            assert_eq!(update["method"], "frames");
-            assert_eq!(update["params"]["frames"][0]["id"], 43);
-            let reply = read(&mut client).await;
-            assert_eq!(reply["id"], 4);
-            let trace = &reply["result"];
-            assert_eq!(trace["format"], "pftrace");
-            assert_eq!(trace["capture"]["frame_ids"], json!([43]));
+            let stopped = call(&mut client, 5, "trace.stop", json!({})).await;
+            assert_eq!(stopped["result"]["id"], capture_id);
+            assert_eq!(stopped["result"]["frame_ids"], json!([43]));
             let detail = call(
                 &mut client,
                 6,
-                "get_frame_spans",
-                json!({
-                    "capture_id": trace["capture"]["id"], "frame_id": 43,
-                }),
+                "trace.get_frame_spans",
+                json!({ "capture_id": capture_id, "frame_id": 43 }),
             )
             .await;
             assert_eq!(detail["result"]["frame"]["id"], 43);
-            assert_eq!(reply["result"]["encoding"], "base64");
-            let encoded = reply["result"]["data"].as_str().unwrap();
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(encoded)
-                .unwrap();
-            assert_eq!(
-                reply["result"]["bytes"].as_u64().unwrap(),
-                bytes.len() as u64
-            );
+            let (header, bytes) = call_binary(
+                &mut client,
+                7,
+                "trace.export_pftrace",
+                json!({ "capture_id": capture_id }),
+            )
+            .await;
+            assert_eq!(header.msg_type, BinaryMsgType::TraceExport);
             let decoded =
                 <super::super::pftrace::Trace as prost::Message>::decode(&bytes[..]).unwrap();
             assert!(!decoded.packet.is_empty());
@@ -1277,6 +1047,7 @@ mod tests {
                     .any(|packet| packet.track_descriptor.is_some())
             );
             assert!(!hub.recording());
+
             for number in 43..400 {
                 hub.push_frame(super::super::FrameSample {
                     number,
@@ -1288,12 +1059,18 @@ mod tests {
                 &mut reconnect,
                 1,
                 "authenticate",
-                json!({ "token": TOKEN, "version": 1 }),
+                json!({ "token": TOKEN, "version": PROTOCOL_VERSION }),
             )
             .await;
-            let reply = call(&mut reconnect, 2, "subscribe", json!({ "since": revision })).await;
-            assert_eq!(reply["result"]["reset"], true);
-            let retained = reply["result"]["frames"].as_array().unwrap();
+            let reply = call(
+                &mut reconnect,
+                2,
+                "subscribe",
+                json!({ "channels": ["frames"], "cursors": { "frames": revision } }),
+            )
+            .await;
+            assert_eq!(reply["result"]["frames"]["reset"], true);
+            let retained = reply["result"]["frames"]["entries"].as_array().unwrap();
             assert_eq!(retained.len(), 240);
             assert_eq!(retained.last().unwrap()["id"], 399);
             drop(server);

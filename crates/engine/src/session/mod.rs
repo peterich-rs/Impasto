@@ -598,11 +598,6 @@ pub trait Session {
         None
     }
 
-    /// Scene changes relevant to caching the inspector snapshot.
-    fn inspector_revision(&self) -> Option<(u64, u64)> {
-        None
-    }
-
     fn inspector_snapshot(&self) -> Option<String> {
         None
     }

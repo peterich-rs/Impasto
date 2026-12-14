@@ -564,12 +564,7 @@ pub(crate) fn har_entry(record: &Value, origin: f64) -> Value {
     let wait = phase("waiting_ttfb_ms").unwrap_or(0.);
     let receive = phase("download_ms").unwrap_or(0.);
     let total = blocked + dns.unwrap_or(0.) + connect.unwrap_or(0.) + send + wait + receive;
-    let conn_http = string(&record["connection"], "protocol");
-    let http = if conn_http.is_empty() {
-        string(record, "protocol")
-    } else {
-        conn_http
-    };
+    let http = string(&record["connection"], "protocol");
     let response_bytes = record["response_bytes"].as_u64();
     json!({
         "startedDateTime": iso, "time": total,

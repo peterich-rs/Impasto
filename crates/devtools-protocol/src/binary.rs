@@ -2,21 +2,19 @@
 
 use std::{error::Error, fmt};
 
-use crate::{MAX_BINARY_PAYLOAD, PROTOCOL_VERSION_V2};
+use crate::{MAX_BINARY_PAYLOAD, PROTOCOL_VERSION};
 
 pub const BINARY_MAGIC: [u8; 4] = *b"IMDT";
-pub const BINARY_FLAG_ZSTD: u16 = 1;
 pub const BINARY_HEADER_LEN: usize = 20;
 
 /// Payload interpretation, independent of the originating RPC.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BinaryMsgType {
-    RpcResponse = 1,
-    TraceExport = 2,
-    NetBody = 3,
-    ViewSnapshot = 4,
-    FrameRepaints = 5,
+    TraceExport = 1,
+    NetBody = 2,
+    ViewSnapshot = 3,
+    FrameRepaints = 4,
 }
 
 /// Parsed header of a single complete WebSocket binary message.
@@ -55,7 +53,7 @@ impl BinaryEnvelopeHeader {
     pub fn encode(self) -> [u8; BINARY_HEADER_LEN] {
         let mut bytes = [0; BINARY_HEADER_LEN];
         bytes[..4].copy_from_slice(&BINARY_MAGIC);
-        bytes[4] = PROTOCOL_VERSION_V2;
+        bytes[4] = PROTOCOL_VERSION;
         bytes[5] = self.msg_type as u8;
         bytes[6..8].copy_from_slice(&self.flags.to_le_bytes());
         bytes[8..16].copy_from_slice(&self.request_id.to_le_bytes());
@@ -73,7 +71,7 @@ impl BinaryEnvelopeHeader {
             b'M',
             b'D',
             b'T',
-            PROTOCOL_VERSION_V2,
+            PROTOCOL_VERSION,
             kind,
             f0,
             f1,
@@ -94,15 +92,14 @@ impl BinaryEnvelopeHeader {
             return Err(BinaryError::Header);
         };
         let msg_type = match kind {
-            1 => BinaryMsgType::RpcResponse,
-            2 => BinaryMsgType::TraceExport,
-            3 => BinaryMsgType::NetBody,
-            4 => BinaryMsgType::ViewSnapshot,
-            5 => BinaryMsgType::FrameRepaints,
+            1 => BinaryMsgType::TraceExport,
+            2 => BinaryMsgType::NetBody,
+            3 => BinaryMsgType::ViewSnapshot,
+            4 => BinaryMsgType::FrameRepaints,
             _ => return Err(BinaryError::MessageType),
         };
         let flags = u16::from_le_bytes([f0, f1]);
-        if flags & !BINARY_FLAG_ZSTD != 0 {
+        if flags != 0 {
             return Err(BinaryError::Flags);
         }
         let request_id = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
@@ -130,13 +127,13 @@ mod tests {
     fn checks_wire_bytes_and_payload_length() {
         let header = BinaryEnvelopeHeader {
             msg_type: BinaryMsgType::NetBody,
-            flags: BINARY_FLAG_ZSTD,
+            flags: 0,
             request_id: 0x0807_0605_0403_0201,
             payload_len: 2,
         };
         assert_eq!(
             header.encode(),
-            *b"IMDT\x02\x03\x01\0\x01\x02\x03\x04\x05\x06\x07\x08\x02\0\0\0"
+            *b"IMDT\x01\x02\0\0\x01\x02\x03\x04\x05\x06\x07\x08\x02\0\0\0"
         );
         let mut frame = header.encode().to_vec();
         frame.extend([11, 22]);
@@ -147,6 +144,11 @@ mod tests {
         assert_eq!(
             BinaryEnvelopeHeader::decode(&frame[..21]),
             Err(BinaryError::PayloadLength)
+        );
+        frame[6] = 1;
+        assert_eq!(
+            BinaryEnvelopeHeader::decode(&frame),
+            Err(BinaryError::Flags)
         );
     }
 }

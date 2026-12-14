@@ -18,13 +18,6 @@ use crate::error::BootError;
 use crate::input::FrameInput;
 use crate::timing::{FrameListener, FrameTiming};
 
-fn on_inspector_refresh(runtime: &mut UiHost) {
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    refresh_inspector(runtime);
-    #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
-    let _ = runtime;
-}
-
 pub(super) fn on_frame(
     runtime: &mut UiHost,
     time: FrameTime,
@@ -200,11 +193,7 @@ pub(super) fn on_frame(
         arm(runtime);
         return Ok(false);
     }
-    let result = submit_frame(runtime, submission);
-    if result.is_ok() {
-        on_inspector_refresh(runtime);
-    }
-    result
+    submit_frame(runtime, submission)
 }
 
 fn abort_prepared_frame(runtime: &mut UiHost, generation: Option<u64>) -> bool {
@@ -245,41 +234,6 @@ fn note_prefetch(submission: &FrameSubmission) {
         },
         &phases,
     );
-}
-
-#[cfg(any(debug_assertions, feature = "devtools-server"))]
-fn refresh_inspector(runtime: &mut UiHost) {
-    let (Some(hub), Some(session)) = (&runtime.diagnostics.telemetry, &runtime.session) else {
-        return;
-    };
-    let (layers, geometry) = session
-        .inspector_revision()
-        .unwrap_or((runtime.frame_number, 0));
-    let revision = (runtime.surface.revision, layers, geometry);
-    match hub.inspector_refresh_delay(revision) {
-        Some(delay) if delay.is_zero() => {
-            let _span =
-                tracing::debug_span!(target: "impasto::frame", "inspector_snapshot").entered();
-            hub.refresh_inspector(revision, || session.inspector_snapshot());
-        }
-        Some(delay) if !runtime.diagnostics.inspector_refresh_pending => {
-            runtime.diagnostics.inspector_refresh_pending = true;
-            let inbox = Arc::downgrade(&runtime.inbox);
-            runtime.wake.runner.post_delayed(
-                delay,
-                Box::new(move || {
-                    if let Some(inbox) = inbox.upgrade() {
-                        inbox.complete(Box::new(|runtime| {
-                            runtime.diagnostics.inspector_refresh_pending = false;
-                            refresh_inspector(runtime);
-                            Ok(false)
-                        }));
-                    }
-                }),
-            );
-        }
-        _ => {}
-    }
 }
 
 fn raster_needed(runtime: &UiHost, submission: &FrameSubmission) -> bool {
