@@ -68,24 +68,9 @@ pub struct RuntimeInfo {
     pub is_low_power_mode: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, ImpastoError)]
+#[impasto(scope = "system-info", codes("host-unavailable"))]
 pub struct SystemInfoError(NativePluginError);
-
-impl ImpastoError for SystemInfoError {
-    fn scope(&self) -> &'static str {
-        "system-info"
-    }
-    fn code(&self) -> &'static str {
-        if self.0.code == "host-unavailable" {
-            "host-unavailable"
-        } else {
-            "platform"
-        }
-    }
-    fn message(&self) -> String {
-        self.0.message.clone()
-    }
-}
 
 struct Info {
     native: NativePlugin,

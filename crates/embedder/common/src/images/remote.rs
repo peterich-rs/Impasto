@@ -60,7 +60,7 @@ async fn fetch_with_policy(
     };
     let cache = cache.zip(cache_key);
     let _fetch = match &cache {
-        Some((_, key)) => Some(key.fetch_guard().await),
+        Some((cache, key)) => Some(cache.fetch_guard(key).await),
         None => None,
     };
     let expected_gen = cache.as_ref().map_or(0, |(cache, _)| cache.generation());

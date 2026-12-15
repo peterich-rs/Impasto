@@ -1,9 +1,11 @@
-//! Process-wide tokio runtime. HTTP and module workers share it.
+//! Explicitly owned Tokio runtime, decode semaphore, and background runner
+//! shared across the windows of a host application.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Weak};
 
 use impasto::thread::{CpuTopology, ThreadRole};
 
+use crate::error::BootError;
 use crate::task_runner::{TaskRunner, ThreadTaskRunner};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,16 +55,61 @@ impl RuntimeLimits {
     }
 }
 
-pub struct Rt {
-    pub(crate) decode_slots: Arc<tokio::sync::Semaphore>,
-    runtime: tokio::runtime::Runtime,
+struct HostRuntimeInner {
+    decode_slots: Arc<tokio::sync::Semaphore>,
+    handle: tokio::runtime::Handle,
+    runtime: Option<tokio::runtime::Runtime>,
     background: Arc<ThreadTaskRunner>,
 }
 
-impl Rt {
-    fn create() -> Result<Self, String> {
+impl Drop for HostRuntimeInner {
+    fn drop(&mut self) {
+        self.background.close();
+        if let Some(runtime) = self.runtime.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                runtime.shutdown_background();
+            } else {
+                runtime.shutdown_timeout(std::time::Duration::from_millis(250));
+            }
+        }
+    }
+}
+
+/// Shared worker pool, image decode semaphore, and low-priority background
+/// runner owned by the platform host and shared across its windows.
+///
+/// Cloning is cheap and keeps the pool alive until the last window and host
+/// handle drop.
+#[derive(Clone)]
+pub struct HostRuntime {
+    inner: Arc<HostRuntimeInner>,
+}
+
+/// Non-owning reference to a [`HostRuntime`], allowing platform registries to
+/// share one runtime across active windows and shut it down when the last
+/// window exits.
+#[derive(Clone, Default)]
+pub struct WeakHostRuntime {
+    inner: Weak<HostRuntimeInner>,
+}
+
+impl WeakHostRuntime {
+    pub const fn new() -> Self {
+        Self { inner: Weak::new() }
+    }
+
+    pub fn upgrade(&self) -> Option<HostRuntime> {
+        self.inner.upgrade().map(|inner| HostRuntime { inner })
+    }
+}
+
+impl HostRuntime {
+    pub fn new() -> Result<Self, BootError> {
+        Self::with_limits(RuntimeLimits::for_host())
+    }
+
+    pub fn with_limits(limits: RuntimeLimits) -> Result<Self, BootError> {
         let topology = CpuTopology::current();
-        let limits = RuntimeLimits::for_host();
         tracing::debug!(
             target: "impasto::rt",
             logical_cores = topology.logical_cores,
@@ -71,7 +118,7 @@ impl Rt {
             async_workers = limits.async_workers,
             max_blocking_threads = limits.max_blocking_threads,
             cpu_decode_permits = limits.cpu_decode_permits,
-            "initialized shared runtime"
+            "initialized host runtime"
         );
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(limits.async_workers)
@@ -81,35 +128,37 @@ impl Rt {
             .thread_name("rt")
             .on_thread_start(|| ThreadRole::Utility.apply())
             .build()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| BootError::Platform(error.to_string()))?;
         let background = ThreadTaskRunner::start_with_role("rt-bg", ThreadRole::Background)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| BootError::Platform(error.to_string()))?;
+        let handle = runtime.handle().clone();
         Ok(Self {
-            runtime,
-            decode_slots: Arc::new(tokio::sync::Semaphore::new(limits.cpu_decode_permits)),
-            background,
+            inner: Arc::new(HostRuntimeInner {
+                handle,
+                runtime: Some(runtime),
+                decode_slots: Arc::new(tokio::sync::Semaphore::new(limits.cpu_decode_permits)),
+                background,
+            }),
         })
     }
 
     pub fn handle(&self) -> tokio::runtime::Handle {
-        self.runtime.handle().clone()
+        self.inner.handle.clone()
+    }
+
+    pub fn downgrade(&self) -> WeakHostRuntime {
+        WeakHostRuntime {
+            inner: Arc::downgrade(&self.inner),
+        }
+    }
+
+    pub(crate) fn decode_slots(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.inner.decode_slots)
     }
 
     pub(crate) fn background_runner(&self) -> Arc<dyn TaskRunner> {
-        Arc::clone(&self.background) as Arc<dyn TaskRunner>
+        Arc::clone(&self.inner.background) as Arc<dyn TaskRunner>
     }
-}
-
-pub fn rt() -> Result<&'static Rt, String> {
-    static RT: OnceLock<Result<Rt, String>> = OnceLock::new();
-    match RT.get_or_init(Rt::create) {
-        Ok(rt) => Ok(rt),
-        Err(message) => Err(message.clone()),
-    }
-}
-
-pub fn handle() -> Result<tokio::runtime::Handle, String> {
-    Ok(rt()?.handle())
 }
 
 #[cfg(test)]

@@ -49,8 +49,13 @@ impl MockPermissions {
                 };
                 let result = state
                     .lock()
-                    .map_err(|error| error.to_string())
-                    .and_then(|mut state| state.reply(operation, payload).map(Some));
+                    .map_err(|error| impasto::os::ChannelError::Platform(error.to_string()))
+                    .and_then(|mut state| {
+                        state
+                            .reply(operation, payload)
+                            .map(Some)
+                            .map_err(impasto::os::ChannelError::Platform)
+                    });
                 reply.complete(id, result)
             })
         });

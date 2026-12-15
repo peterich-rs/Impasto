@@ -119,8 +119,14 @@ impl Runtime {
     }
 
     fn task<T>(&self) -> (Task<T>, oneshot::Sender<T>, Option<Lease>) {
+        self.task_with_cancel(CancelToken::new())
+    }
+
+    fn task_with_cancel<T>(
+        &self,
+        cancel: CancelToken,
+    ) -> (Task<T>, oneshot::Sender<T>, Option<Lease>) {
         let (sender, result) = oneshot::channel();
-        let cancel = CancelToken::new();
         let cancelled = cancel.clone();
         let task = Task {
             result,
@@ -129,7 +135,9 @@ impl Runtime {
         };
         let mut scope = self.scope.lock().unwrap_or_else(|error| error.into_inner());
         let id = scope.next;
-        let lease = if let Some(next) = id.checked_add(1).filter(|_| !scope.closed) {
+        let lease = if !cancel.is_cancelled()
+            && let Some(next) = id.checked_add(1).filter(|_| !scope.closed)
+        {
             scope.next = next;
             scope.tasks.insert(id, cancel);
             Some(Lease {
@@ -171,22 +179,38 @@ impl Runtime {
         &self,
         work: impl FnOnce(CancelToken) -> T + Send + 'static,
     ) -> Task<T> {
-        self.dispatch(work, RuntimeBackend::spawn_blocking)
+        self.dispatch_with_cancel(CancelToken::new(), work, RuntimeBackend::spawn_blocking)
+    }
+
+    /// Runs blocking work linked to both a caller cancellation token and this
+    /// runtime's session lifetime. Either caller cancellation or `Runtime::close`
+    /// cancels the token passed to `work`.
+    pub fn spawn_blocking_linked<T: Send + 'static>(
+        &self,
+        cancel: CancelToken,
+        work: impl FnOnce(CancelToken) -> T + Send + 'static,
+    ) -> Task<T> {
+        self.dispatch_with_cancel(cancel, work, RuntimeBackend::spawn_blocking)
     }
 
     pub fn spawn_main<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Task<T> {
-        self.dispatch(move |_| work(), RuntimeBackend::spawn_main)
+        self.dispatch_with_cancel(
+            CancelToken::new(),
+            move |_| work(),
+            RuntimeBackend::spawn_main,
+        )
     }
 
-    fn dispatch<T: Send + 'static>(
+    fn dispatch_with_cancel<T: Send + 'static>(
         &self,
+        cancel: CancelToken,
         work: impl FnOnce(CancelToken) -> T + Send + 'static,
         dispatch: fn(&dyn RuntimeBackend, BlockingTask),
     ) -> Task<T> {
-        let (task, sender, lease) = self.task();
+        let (task, sender, lease) = self.task_with_cancel(cancel);
         let cancel = task.cancel.clone();
         if let (Some(backend), Some(lease)) = (&self.backend, lease) {
             dispatch(
@@ -214,7 +238,7 @@ impl Runtime {
     }
 }
 
-async fn until_cancelled<F: Future>(work: F, cancel: CancelToken) -> Option<F::Output> {
+pub async fn until_cancelled<F: Future>(work: F, cancel: CancelToken) -> Option<F::Output> {
     let mut work = pin!(work);
     let mut cancellation = pin!(cancel.cancelled());
     poll_fn(|context| {
@@ -238,5 +262,121 @@ pub async fn scoped<F: Future>(
             .flatten()
     } else {
         until_cancelled(work, request).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Barrier, Mutex};
+    use std::task::Waker;
+
+    #[derive(Default)]
+    struct QueuedBackend {
+        blocking: Mutex<VecDeque<BlockingTask>>,
+    }
+
+    impl QueuedBackend {
+        fn drain_one(&self) -> bool {
+            let task = self.blocking.lock().unwrap().pop_front();
+            if let Some(task) = task {
+                task();
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    impl RuntimeBackend for QueuedBackend {
+        fn spawn(&self, _: FutureTask) {}
+        fn spawn_blocking(&self, task: BlockingTask) {
+            self.blocking.lock().unwrap().push_back(task);
+        }
+        fn spawn_main(&self, task: BlockingTask) {
+            self.blocking.lock().unwrap().push_back(task);
+        }
+    }
+
+    #[test]
+    fn queued_blocking_task_skips_body_when_closed_before_execution() {
+        let backend = Arc::new(QueuedBackend::default());
+        struct SharedBackend(Arc<QueuedBackend>);
+        impl RuntimeBackend for SharedBackend {
+            fn spawn(&self, task: FutureTask) {
+                self.0.spawn(task);
+            }
+            fn spawn_blocking(&self, task: BlockingTask) {
+                self.0.spawn_blocking(task);
+            }
+            fn spawn_main(&self, task: BlockingTask) {
+                self.0.spawn_main(task);
+            }
+        }
+
+        let runtime = Runtime::new(SharedBackend(Arc::clone(&backend)));
+        let caller_cancel = CancelToken::new();
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_clone = Arc::clone(&entered);
+
+        let mut task = runtime.spawn_blocking_linked(caller_cancel.clone(), move |_| {
+            entered_clone.store(true, Ordering::SeqCst);
+            42u32
+        });
+
+        runtime.close();
+        assert!(caller_cancel.is_cancelled());
+        assert!(backend.drain_one());
+        assert!(
+            !entered.load(Ordering::SeqCst),
+            "queued blocking task must not run after runtime close"
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(
+            Pin::new(&mut task).poll(&mut cx),
+            Poll::Ready(Err(TaskError::Cancelled))
+        );
+    }
+
+    #[test]
+    fn in_progress_blocking_task_observes_cooperative_cancel_on_close() {
+        struct ThreadBackend;
+        impl RuntimeBackend for ThreadBackend {
+            fn spawn(&self, _: FutureTask) {}
+            fn spawn_blocking(&self, task: BlockingTask) {
+                std::thread::spawn(task);
+            }
+            fn spawn_main(&self, task: BlockingTask) {
+                std::thread::spawn(task);
+            }
+        }
+
+        let runtime = Runtime::new(ThreadBackend);
+        let caller_cancel = CancelToken::new();
+        let started = Arc::new(Barrier::new(2));
+        let proceed = Arc::new(Barrier::new(2));
+        let done = Arc::new(Barrier::new(2));
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+
+        let started_t = Arc::clone(&started);
+        let proceed_t = Arc::clone(&proceed);
+        let done_t = Arc::clone(&done);
+        let saw_t = Arc::clone(&saw_cancel);
+
+        let _task = runtime.spawn_blocking_linked(caller_cancel.clone(), move |cancel| {
+            started_t.wait();
+            proceed_t.wait();
+            saw_t.store(cancel.is_cancelled(), Ordering::SeqCst);
+            done_t.wait();
+        });
+
+        started.wait();
+        runtime.close();
+        assert!(caller_cancel.is_cancelled());
+        proceed.wait();
+        done.wait();
+        assert!(saw_cancel.load(Ordering::SeqCst));
     }
 }

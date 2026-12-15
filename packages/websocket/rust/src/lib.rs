@@ -17,14 +17,12 @@ mod trace;
 
 use socket::{SocketSession, SocketSlotTracker, WebSocketSettings, WebSocketTransport};
 
-#[derive(Debug)]
+#[derive(Debug, ImpastoError)]
+#[impasto(scope = "websocket", code_fn = "Self::classify")]
 struct SocketError(String);
 
-impl ImpastoError for SocketError {
-    fn scope(&self) -> &'static str {
-        "websocket"
-    }
-    fn code(&self) -> &'static str {
+impl SocketError {
+    fn classify(&self) -> &'static str {
         if self.0.contains("timed out") {
             "timeout"
         } else if self.0.starts_with("too many") {
@@ -38,9 +36,6 @@ impl ImpastoError for SocketError {
         } else {
             "network"
         }
-    }
-    fn message(&self) -> String {
-        self.0.clone()
     }
 }
 
@@ -152,12 +147,12 @@ impl NativeWebSocketHandle {
 
 #[impasto::module(name = "WebSocket", specifier = "@impasto/websocket/native", init = init, object = true)]
 struct WebSocketPlugin {
+    context: PluginContext,
     registry: Sessions,
     tracker: SocketSlotTracker,
     transport: Option<Arc<dyn WebSocketTransport>>,
     diagnostics: Option<Arc<dyn DiagnosticsSink>>,
     hosted: bool,
-    connectivity: impasto::os::NativePlugin,
 }
 
 impl WebSocketPlugin {
@@ -167,12 +162,12 @@ impl WebSocketPlugin {
         #[cfg(target_os = "ios")]
         let transport = Some(Arc::new(ios::WebSocket) as Arc<dyn WebSocketTransport>);
         Ok(Self {
+            context: ctx.clone(),
             registry: Arc::default(),
             tracker: SocketSlotTracker::default(),
             transport,
             diagnostics: ctx.diagnostics_sink(),
             hosted: ctx.is_hosted(),
-            connectivity: impasto::os::NativePlugin::new(ctx, "@impasto/connectivity"),
         })
     }
 }
@@ -187,13 +182,36 @@ struct OnlineStatus {
 impl WebSocketPlugin {
     pub async fn watch_online(
         &self,
-        sink: TypedSink<OnlineStatus>,
+        mut sink: TypedSink<OnlineStatus>,
         cancel: CancelToken,
     ) -> Result<(), SocketError> {
-        self.connectivity
-            .watch("status", sink, cancel)
+        use futures_util::StreamExt as _;
+
+        let stream = impasto_connectivity::watch_status(&self.context)
             .await
-            .map_err(|error| SocketError(error.message))
+            .map_err(|error| SocketError(error.message()))?;
+        let mut stream = std::pin::pin!(stream);
+        let mut last = None;
+        while let Some(item) = impasto::runtime::until_cancelled(stream.next(), cancel.clone())
+            .await
+            .flatten()
+        {
+            let state = item.map_err(|error| SocketError(error.message()))?;
+            if last == Some(state.is_connected) {
+                continue;
+            }
+            last = Some(state.is_connected);
+            if sink
+                .send(OnlineStatus {
+                    is_connected: state.is_connected,
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub fn is_websocket_host_available(&self) -> bool {

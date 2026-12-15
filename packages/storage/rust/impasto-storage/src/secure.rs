@@ -12,14 +12,18 @@ const MASTER_KEY_BYTES: usize = 32;
 
 impl From<NativePluginError> for StorageError {
     fn from(error: NativePluginError) -> Self {
-        let code = match error.code.as_str() {
-            "host-unavailable" => "host-unavailable",
-            "invalid-argument" => "invalid-argument",
-            "not-found" => "not-found",
-            "cancelled" => "cancelled",
-            _ => "platform",
-        };
-        Self::new(code, error.message)
+        Self::new(
+            error.map_code(
+                &[
+                    "host-unavailable",
+                    "invalid-argument",
+                    "not-found",
+                    "cancelled",
+                ],
+                "platform",
+            ),
+            error.message,
+        )
     }
 }
 

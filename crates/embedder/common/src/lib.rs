@@ -6,6 +6,7 @@ mod apple_frame;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 pub use apple_frame::NativeMetalFrame;
 mod command;
+mod config;
 #[cfg(debug_assertions)]
 pub mod dev_channel;
 mod diagnostics;
@@ -36,7 +37,11 @@ use std::sync::Arc;
 use engine::session::Metrics;
 
 pub use command::{Command, FrameToken, SurfaceId, SurfaceTarget};
+pub use config::{
+    DevtoolsConfig, DevtoolsMode, EditorConfig, EditorScheme, HostConfig, TraceCaptureConfig,
+};
 pub use diagnostics::telemetry::{ScheduleTiming, TelemetryProfile, mono_ns};
+pub use diagnostics::timeline::TraceDetail;
 pub use diagnostics::{
     DiagnosticsHub, FrameSample, LogEntry, LogSource, NetEntry, NetKind, NetState, PhaseSample,
     TelemetryHub,
@@ -60,10 +65,11 @@ pub use log_sub::install as install_log;
 pub use log_sub::{log_filter_text, set_log_targets};
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 pub use plugins::metal_frame;
-pub use plugins::{PluginServices, install_bundled_plugins, install_plugins};
+pub use plugins::{PluginBundle, PluginServices};
 pub use present::{AfterPresent, after_present};
 pub use ptr::NativePtr;
 pub use restoration::Restoration;
+pub use rt::{HostRuntime, RuntimeLimits, WeakHostRuntime};
 pub use semantics::{ProjectedNode, content_extent, project, scroll_step};
 pub use surface::pixel_size;
 pub use task_runner::{
@@ -170,7 +176,8 @@ pub trait Services: Send {
         false
     }
     /// Placement from the most recently submitted frame for a specific surface.
-    fn platform_views(&self, _surface: SurfaceId, _views: &[engine::tree::PlatformViewPlacement]) {}
+    fn platform_views(&self, _surface: SurfaceId, _views: &[engine::scene::PlatformViewPlacement]) {
+    }
     /// Optional capability query for dynamic native composition views.
     fn platform_view_capabilities_fn(&self) -> Option<engine::session::PlatformViewCapabilitiesFn> {
         None
@@ -218,7 +225,7 @@ pub trait Surface {
         &mut self,
         raster: &mut raster::Rasterizer,
         pixels: raster::PixelSize,
-        _views: &[engine::tree::PlatformViewPlacement],
+        _views: &[engine::scene::PlatformViewPlacement],
     ) -> Result<Presented, raster::Status> {
         self.present(raster, pixels)
     }
@@ -350,6 +357,7 @@ pub struct Boot {
     pub vsync: Arc<dyn Vsync>,
     pub decoder: Arc<dyn ImageDecoder>,
     pub modules: Vec<engine::session::Module>,
+    pub plugins: Option<PluginBundle>,
     pub plugin_services: PluginServices,
     pub platform_runner: Option<Arc<dyn TaskRunner>>,
     /// Written before `start` so `Linking.getInitialURL` is visible during eval.
@@ -372,6 +380,8 @@ pub struct Boot {
     /// Directory for one richer `frame.json` after the first successful present.
     /// `IMPASTO_INSPECT`. `None` writes nothing.
     pub inspect_dir: Option<std::path::PathBuf>,
+    /// Explicit host, telemetry, tracing, and DevTools configuration.
+    pub config: HostConfig,
 }
 
 impl Boot {

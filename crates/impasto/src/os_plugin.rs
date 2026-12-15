@@ -3,14 +3,12 @@
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::sync::Arc;
-use std::task::Poll;
 
 use futures_core::Stream;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::os::{NativeChannel, NativeEventChannel, NativeEventStream};
-use crate::os_channel::WINDOW_DETACHED;
-use crate::{CancelToken, IntoPluginValue, PluginContext, TypedSink};
+use crate::os::{ChannelError, NativeChannel, NativeEventChannel, NativeEventStream};
+use crate::{CancelToken, IntoPluginValue, Lifecycle, PluginContext, Subscription, TypedSink};
 
 /// The request and event channels of one capability in a window session.
 #[derive(Clone, Debug)]
@@ -44,6 +42,16 @@ impl NativePluginError {
         }
     }
 
+    /// Maps the native wire error code against a package's allowlist, returning
+    /// `fallback` for codes outside the package's public error contract.
+    pub fn map_code(&self, allowed: &[&'static str], fallback: &'static str) -> &'static str {
+        allowed
+            .iter()
+            .copied()
+            .find(|&code| code == self.code)
+            .unwrap_or(fallback)
+    }
+
     fn host_unavailable(message: &str) -> Self {
         Self {
             code: "host-unavailable".into(),
@@ -51,18 +59,24 @@ impl NativePluginError {
         }
     }
 
-    fn decode(message: String) -> Self {
-        match message.as_str() {
-            "the platform session is closed" | WINDOW_DETACHED => Self {
+    fn from_channel(error: ChannelError) -> Self {
+        match error {
+            ChannelError::SessionClosed | ChannelError::WindowDetached => Self {
                 code: "cancelled".into(),
-                message,
+                message: error.to_string(),
             },
-            text if text.eq_ignore_ascii_case("platform window is detached") => Self {
-                code: "cancelled".into(),
-                message,
-            },
-            "the platform window is unavailable" => Self::host_unavailable(&message),
-            _ => serde_json::from_str(&message).unwrap_or_else(|_| Self::platform(message)),
+            ChannelError::WindowUnavailable => Self::host_unavailable(&error.to_string()),
+            ChannelError::Exhausted => Self::platform(error),
+            ChannelError::Platform(message) => {
+                if message.eq_ignore_ascii_case("platform window is detached") {
+                    Self {
+                        code: "cancelled".into(),
+                        message,
+                    }
+                } else {
+                    serde_json::from_str(&message).unwrap_or_else(|_| Self::platform(message))
+                }
+            }
         }
     }
 }
@@ -104,9 +118,34 @@ impl NativePlugin {
         let reply = channel
             .request(&operation, &payload)
             .await
-            .map_err(NativePluginError::decode)?;
+            .map_err(NativePluginError::from_channel)?;
         serde_json::from_str(reply.as_deref().unwrap_or("null"))
             .map_err(NativePluginError::platform)
+    }
+
+    /// Returns whether the window lifecycle is currently suspended (`Hidden`, `Paused`, or `Detached`).
+    pub fn is_suspended(ctx: &PluginContext) -> bool {
+        matches!(
+            ctx.lifecycle(),
+            Lifecycle::Hidden | Lifecycle::Paused | Lifecycle::Detached
+        )
+    }
+
+    /// Bridges window lifecycle changes onto `"suspend"` notifications carrying
+    /// `{"id": id, "value": bool}`, ignoring transient `Inactive` transitions.
+    pub fn on_suspend(&self, ctx: &PluginContext, id: u64) -> Subscription {
+        let native = self.clone();
+        ctx.on_lifecycle(move |state| {
+            let suspended = match state {
+                Lifecycle::Resumed => false,
+                Lifecycle::Hidden | Lifecycle::Paused | Lifecycle::Detached => true,
+                Lifecycle::Inactive => return,
+            };
+            let _ = native.notify(
+                "suspend",
+                &serde_json::json!({ "id": id, "value": suspended }),
+            );
+        })
     }
 
     /// Enqueues a lifecycle or release notification before returning to the caller.
@@ -121,7 +160,7 @@ impl NativePlugin {
         let payload = serde_json::to_string(payload).map_err(NativePluginError::platform)?;
         channel
             .notify(&operation, &payload, Box::new(|_| {}))
-            .map_err(NativePluginError::decode)
+            .map_err(NativePluginError::from_channel)
     }
 
     /// Subscribes to a bounded topic that carries the latest available state.
@@ -132,7 +171,7 @@ impl NativePlugin {
         self.event_channel()?
             .subscribe_latest(format!("{}/{event}", self.namespace), "", 4)
             .await
-            .map_err(NativePluginError::decode)
+            .map_err(NativePluginError::from_channel)
     }
 
     fn event_channel(&self) -> Result<&NativeEventChannel, NativePluginError> {
@@ -172,7 +211,7 @@ impl NativePlugin {
             self.event_channel()?
                 .subscribe(format!("{}/{event}", self.namespace), "", 16)
                 .await
-                .map_err(NativePluginError::decode)
+                .map_err(NativePluginError::from_channel)
         };
         Self::forward(subscription, sink, cancel, |_| true).await
     }
@@ -183,7 +222,7 @@ impl NativePlugin {
         cancel: CancelToken,
         mut should_send: impl FnMut(&T) -> bool,
     ) -> Result<(), NativePluginError> {
-        let mut forwarding = pin!(async {
+        let forwarding = async {
             let mut stream = pin!(subscription.await?);
             while let Some(payload) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
                 let value: T =
@@ -193,16 +232,10 @@ impl NativePlugin {
                 }
             }
             Ok(())
-        });
-        let mut cancelled = pin!(cancel.cancelled());
-        poll_fn(|cx| {
-            if cancelled.as_mut().poll(cx).is_ready() {
-                Poll::Ready(Ok(()))
-            } else {
-                forwarding.as_mut().poll(cx)
-            }
-        })
-        .await
+        };
+        crate::runtime::until_cancelled(forwarding, cancel)
+            .await
+            .unwrap_or(Ok(()))
     }
 }
 
@@ -212,18 +245,30 @@ mod tests {
 
     #[test]
     fn detached_platform_errors_preserve_the_message_and_cancel() {
-        for message in [
-            WINDOW_DETACHED,
-            "Platform window is detached",
-            "platform window is detached",
-            "the platform session is closed",
+        for (channel_error, expected_message) in [
+            (ChannelError::WindowDetached, "the platform window detached"),
+            (
+                ChannelError::SessionClosed,
+                "the platform session is closed",
+            ),
+            (
+                ChannelError::Platform("Platform window is detached".into()),
+                "Platform window is detached",
+            ),
+            (
+                ChannelError::Platform("platform window is detached".into()),
+                "platform window is detached",
+            ),
         ] {
-            let error = NativePluginError::decode(message.into());
+            let error = NativePluginError::from_channel(channel_error);
             assert_eq!(error.code, "cancelled");
-            assert_eq!(error.message, message);
+            assert_eq!(error.message, expected_message);
         }
-        let error =
-            NativePluginError::decode(r#"{"code":"denied","message":"permission denied"}"#.into());
+        let unavailable = NativePluginError::from_channel(ChannelError::WindowUnavailable);
+        assert_eq!(unavailable.code, "host-unavailable");
+        let error = NativePluginError::from_channel(ChannelError::Platform(
+            r#"{"code":"denied","message":"permission denied"}"#.into(),
+        ));
         assert_eq!(error.code, "denied");
     }
 }

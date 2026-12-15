@@ -10,6 +10,7 @@ description = "Internal bundled first-party plugin registry for Impasto."
 [dependencies]
 impasto.workspace = true
 impasto-audio.workspace = true
+impasto-camera.workspace = true
 impasto-video.workspace = true
 impasto-webview.workspace = true
 impasto-app-state.workspace = true

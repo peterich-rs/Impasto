@@ -131,7 +131,7 @@ impl Compositor {
         surface: u64,
         drawables: Vec<Retained<Drawable>>,
         resets: bool,
-        views: &[engine::tree::PlatformViewPlacement],
+        views: &[engine::scene::PlatformViewPlacement],
         events: &Events,
     ) -> Result<(), Status> {
         let mut state = self.lock();

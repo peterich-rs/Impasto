@@ -10,7 +10,8 @@ use mmkv_sys::{MmkvError, MmkvStore, StoreConfig};
 use tempfile::TempDir;
 
 /// Errors surfaced by `@impasto/storage`.
-#[derive(Debug)]
+#[derive(Debug, ImpastoError)]
+#[impasto(scope = "storage")]
 pub struct StorageError {
     pub(crate) code: &'static str,
     pub(crate) message: String,
@@ -40,20 +41,6 @@ impl fmt::Display for StorageError {
 }
 
 impl std::error::Error for StorageError {}
-
-impl ImpastoError for StorageError {
-    fn scope(&self) -> &'static str {
-        "storage"
-    }
-
-    fn code(&self) -> &'static str {
-        self.code
-    }
-
-    fn message(&self) -> String {
-        self.message.clone()
-    }
-}
 
 impl From<MmkvError> for StorageError {
     fn from(error: MmkvError) -> Self {

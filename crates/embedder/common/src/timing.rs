@@ -261,14 +261,6 @@ impl FpsReporter {
         }
     }
 
-    /// Returns a reporter when `IMPASTO_FPS` is set to a truthy value.
-    pub fn from_env() -> Option<Self> {
-        std::env::var("IMPASTO_FPS")
-            .ok()
-            .filter(|value| !value.is_empty() && value != "0")
-            .map(|_| Self::new())
-    }
-
     fn observe_at(&mut self, timing: &FrameTiming, now: Instant) -> (Option<u64>, Option<String>) {
         if !timing.presented {
             return (None, None);

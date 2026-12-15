@@ -631,7 +631,7 @@ fn apply_fault_overlay(
             return false;
         };
         let changed = session.set_dev_error(Some(crate::dev_channel::runtime_overlay(
-            engine::tree::DevErrorCategory::Runtime,
+            engine::session::DevErrorCategory::Runtime,
             "Script error",
             &fault.message,
             &fault.stack,

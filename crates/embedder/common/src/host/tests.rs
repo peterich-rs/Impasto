@@ -964,7 +964,9 @@ fn closing_during_preparation_reports_cancelled_once() {
     let (proceed, released) = mpsc::channel();
     let (report, ready) = mpsc::channel();
     let timeout = Duration::from_secs(5);
+    let host_runtime = crate::HostRuntime::new().expect("host runtime");
     let link = start_async(
+        host_runtime,
         move || {
             entered.send(()).unwrap();
             released.recv_timeout(timeout).unwrap();
@@ -1021,6 +1023,7 @@ fn platform_shutdown_joins_ui_boot_and_raster_with_or_without_pending_handoff() 
                 pending: Mutex::default(),
             }),
             owned_threads: Some((Arc::clone(&boot), Arc::clone(&raster))),
+            host_runtime: Mutex::new(None),
             cancelled: startup.cancelled,
             queued: Default::default(),
             draining: Default::default(),

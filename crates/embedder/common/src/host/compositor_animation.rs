@@ -53,7 +53,7 @@ enum ListWindow {
 }
 
 struct Plan {
-    platform_views: Arc<[engine::tree::PlatformViewPlacement]>,
+    platform_views: Arc<[engine::scene::PlatformViewPlacement]>,
     tree: Arc<engine::scene::LayerTree>,
     revision: u64,
     requirements: Arc<[(Arc<str>, bool)]>,

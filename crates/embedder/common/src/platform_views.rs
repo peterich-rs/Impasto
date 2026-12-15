@@ -1,8 +1,8 @@
-use engine::tree::Rect;
+use engine::Rect;
 use serde_json::{Value, json};
 
 /// Encodes native composition geometry in logical scene coordinates.
-pub fn platform_views_value(views: &[engine::tree::PlatformViewPlacement]) -> Value {
+pub fn platform_views_value(views: &[engine::scene::PlatformViewPlacement]) -> Value {
     let rect = |rect: Rect| json!({"x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h});
     Value::Array(
         views

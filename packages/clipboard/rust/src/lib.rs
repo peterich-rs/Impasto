@@ -53,7 +53,8 @@ struct WireContent {
     image_png: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, ImpastoError)]
+#[impasto(scope = "clipboard")]
 struct ClipboardError {
     code: &'static str,
     message: String,
@@ -70,28 +71,13 @@ impl ClipboardError {
 
 impl From<NativePluginError> for ClipboardError {
     fn from(error: NativePluginError) -> Self {
-        let code = match error.code.as_str() {
-            "host-unavailable" => "host-unavailable",
-            "empty-content" => "empty-content",
-            "invalid-image" => "invalid-image",
-            _ => "platform",
-        };
         Self {
-            code,
+            code: error.map_code(
+                &["host-unavailable", "empty-content", "invalid-image"],
+                "platform",
+            ),
             message: error.message,
         }
-    }
-}
-
-impl ImpastoError for ClipboardError {
-    fn scope(&self) -> &'static str {
-        "clipboard"
-    }
-    fn code(&self) -> &'static str {
-        self.code
-    }
-    fn message(&self) -> String {
-        self.message.clone()
     }
 }
 

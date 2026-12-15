@@ -190,6 +190,12 @@ fn close<T>(signal: &Signal<T>) -> Option<BTreeMap<u64, Handler<T>>> {
 /// Receives package telemetry on behalf of a window.
 pub trait DiagnosticsSink: Send + Sync + 'static {
     fn record(&self, source: &str, event: &str, payload: crate::abi::PluginValue);
+
+    /// Whether debug builds may record unredacted sensitive HTTP headers.
+    /// Release builds always redact credentials regardless of this return value.
+    fn capture_raw_headers(&self) -> bool {
+        false
+    }
 }
 
 /// A key-value store owned by a platform window or window group.
@@ -201,6 +207,7 @@ pub trait WindowState: Send + Sync + 'static {
 #[derive(Clone, Default)]
 pub struct PluginContext {
     runtime: Runtime,
+    hosted: bool,
     paths: AppPaths,
     lifecycle: Arc<Signal<Lifecycle>>,
     lifecycle_state: Arc<Mutex<Lifecycle>>,
@@ -245,8 +252,27 @@ impl PluginContext {
         paths: AppPaths,
         post: impl Fn(HostEvent) -> bool + Send + Sync + 'static,
     ) -> Self {
+        let hosted = runtime.has_backend();
         Self {
             runtime,
+            hosted,
+            paths,
+            post: Some(Arc::new(post)),
+            ..Self::default()
+        }
+    }
+
+    /// Creates a test/unhosted context backed by a real task runtime while
+    /// reporting `is_hosted() == false` so test mocks remain enabled.
+    #[doc(hidden)]
+    pub fn new_unhosted(
+        runtime: Runtime,
+        paths: AppPaths,
+        post: impl Fn(HostEvent) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            runtime,
+            hosted: false,
             paths,
             post: Some(Arc::new(post)),
             ..Self::default()
@@ -325,7 +351,7 @@ impl PluginContext {
 
     /// Indicates whether this context belongs to an attached application host.
     pub fn is_hosted(&self) -> bool {
-        self.runtime.has_backend()
+        self.hosted
     }
 
     #[doc(hidden)]

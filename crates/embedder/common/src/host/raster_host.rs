@@ -147,7 +147,7 @@ pub(super) struct FrameSubmission {
     pub(super) scene_delta: Option<engine::scene::SceneDelta>,
     pub(super) requirements: Arc<[(Arc<str>, bool)]>,
     pub(super) image_observations: Vec<engine::session::ImageObservation>,
-    pub(super) platform_views: Arc<[engine::tree::PlatformViewPlacement]>,
+    pub(super) platform_views: Arc<[engine::scene::PlatformViewPlacement]>,
     pub(super) placements_changed: bool,
     pub(super) layers_changed: bool,
     pub(super) reloads: Vec<String>,

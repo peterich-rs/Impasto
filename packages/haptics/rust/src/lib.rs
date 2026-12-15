@@ -26,7 +26,8 @@ pub enum NotificationFeedbackType {
     Error,
 }
 
-#[derive(Debug)]
+#[derive(Debug, ImpastoError)]
+#[impasto(scope = "haptics")]
 struct HapticsError {
     code: &'static str,
     message: String,
@@ -44,25 +45,9 @@ impl HapticsError {
 impl From<NativePluginError> for HapticsError {
     fn from(value: NativePluginError) -> Self {
         Self {
-            code: if value.code == "host-unavailable" {
-                "host-unavailable"
-            } else {
-                "platform"
-            },
+            code: value.map_code(&["host-unavailable"], "platform"),
             message: value.message,
         }
-    }
-}
-
-impl ImpastoError for HapticsError {
-    fn scope(&self) -> &'static str {
-        "haptics"
-    }
-    fn code(&self) -> &'static str {
-        self.code
-    }
-    fn message(&self) -> String {
-        self.message.clone()
     }
 }
 

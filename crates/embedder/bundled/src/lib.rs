@@ -4,6 +4,7 @@
 pub fn register(registrar: &mut impasto::PluginRegistrar) {
     impasto_app_state::register(registrar);
     impasto_audio::register(registrar);
+    impasto_camera::register(registrar);
     impasto_video::register(registrar);
     impasto_webview::register(registrar);
     impasto_storage::register(registrar);

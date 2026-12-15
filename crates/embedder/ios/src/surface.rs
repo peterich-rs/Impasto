@@ -160,7 +160,7 @@ impl MetalSurface {
         &mut self,
         engine: &mut Rasterizer,
         pixels: PixelSize,
-        views: &[engine::tree::PlatformViewPlacement],
+        views: &[engine::scene::PlatformViewPlacement],
     ) -> Result<Presented, Status> {
         let id = self.target.id;
         if !self.gate.allows(id) {
@@ -236,7 +236,7 @@ impl Surface for MetalSurface {
         &mut self,
         engine: &mut Rasterizer,
         pixels: PixelSize,
-        views: &[engine::tree::PlatformViewPlacement],
+        views: &[engine::scene::PlatformViewPlacement],
     ) -> Result<Presented, Status> {
         objc2::rc::autoreleasepool(|_| self.compose(engine, pixels, views))
     }

@@ -1,8 +1,57 @@
-use super::{UiHost, arm, flush_gpu};
+use super::{Inbox, UiHost, arm, flush_gpu};
 use crate::command::Command;
 use crate::error::BootError;
-use crate::images::ImageReady;
-use std::sync::Arc;
+use crate::images::{ImageHandle, ImageReady, ImageSink};
+use std::sync::{Arc, Weak};
+
+pub(super) struct HostImageSink(Weak<Inbox>);
+
+impl HostImageSink {
+    pub(super) fn new(inbox: Weak<Inbox>) -> Self {
+        Self(inbox)
+    }
+}
+
+impl ImageSink for HostImageSink {
+    fn on_image_ready(&self, ready: ImageReady) {
+        if let Some(inbox) = self.0.upgrade() {
+            inbox.post(Command::ImageReady(ready));
+        }
+    }
+
+    fn on_prefetch_ready(&self, source: Arc<str>, bucket: u8, ready: ImageReady) {
+        if let Some(inbox) = self.0.upgrade() {
+            inbox.post(Command::PrefetchReady {
+                source,
+                bucket,
+                ready,
+            });
+        }
+    }
+
+    fn on_disk_cache_cleared(&self, id: u64, scope: engine::session::ImageCacheScope) {
+        if let Some(inbox) = self.0.upgrade() {
+            inbox.post(Command::DiskCacheCleared(id, scope));
+        }
+    }
+
+    fn on_animation_frame(
+        &self,
+        bucket: u8,
+        handle: ImageHandle,
+        playback: Arc<impasto::CancelToken>,
+    ) -> bool {
+        let Some(inbox) = self.0.upgrade() else {
+            return false;
+        };
+        inbox.post(Command::AnimationFrame {
+            bucket,
+            handle,
+            playback,
+        });
+        true
+    }
+}
 
 pub(super) fn handle(runtime: &mut UiHost, command: Command) -> Result<bool, BootError> {
     match command {
@@ -203,7 +252,7 @@ fn prefetch_ready(runtime: &mut UiHost, source: Arc<str>, bucket: u8, ready: Ima
 fn animation_frame(
     runtime: &mut UiHost,
     bucket: u8,
-    handle: crate::images::ImageHandle,
+    handle: ImageHandle,
     playback: Arc<impasto::CancelToken>,
 ) {
     if playback.is_cancelled() {

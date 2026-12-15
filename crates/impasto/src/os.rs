@@ -1,6 +1,6 @@
 //! Access to window-specific services on their platform queue.
 
-pub use crate::os_channel::NativeChannel;
+pub use crate::os_channel::{ChannelError, NativeChannel};
 pub use crate::os_events::{NativeEventChannel, NativeEventStream};
 pub use crate::os_plugin::{NativePlugin, NativePluginError};
 

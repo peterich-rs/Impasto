@@ -1,8 +1,11 @@
 fn main() -> std::process::ExitCode {
     #[cfg(feature = "bundled-plugins")]
-    if let Err(error) = embedder::install_bundled_plugins(impasto_bundled_plugins::register) {
-        eprintln!("{error}");
-        return std::process::ExitCode::FAILURE;
-    }
-    impasto_embedder_macos::main()
+    let plugins = Some(impasto_embedder_macos::PluginBundle::bundled(
+        impasto_bundled_plugins::register,
+    ));
+    #[cfg(not(feature = "bundled-plugins"))]
+    let plugins = None;
+    std::process::ExitCode::from(impasto_embedder_macos::exit_status_with_plugins(
+        None, None, plugins,
+    ))
 }

@@ -7,7 +7,7 @@ use super::FrameSample;
 
 pub(super) fn record(
     frame: &FrameSample,
-    repaints: Option<&engine::tree::FrameRepaintBatch>,
+    repaints: Option<&engine::session::FrameRepaintBatch>,
 ) -> FrameRecord {
     let timing = frame.schedule;
     let raster = &frame.raster;

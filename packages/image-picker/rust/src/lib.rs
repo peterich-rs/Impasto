@@ -130,7 +130,8 @@ struct PickedMedia {
     duration_ms: Option<f64>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, ImpastoError)]
+#[impasto(scope = "image-picker")]
 struct MediaError(&'static str, String);
 impl MediaError {
     fn new(code: &'static str, message: &str) -> Self {
@@ -146,31 +147,22 @@ impl MediaError {
         )
     }
 }
-impl ImpastoError for MediaError {
-    fn scope(&self) -> &'static str {
-        "image-picker"
-    }
-    fn code(&self) -> &'static str {
-        self.0
-    }
-    fn message(&self) -> String {
-        self.1.clone()
-    }
-}
 impl From<NativePluginError> for MediaError {
     fn from(error: NativePluginError) -> Self {
         Self(
-            match error.code.as_str() {
-                "permission-denied" => "permission-denied",
-                "camera-unavailable" => "camera-unavailable",
-                "unsupported-media" => "unsupported-media",
-                "not-supported" => "not-supported",
-                "cancelled" => "cancelled",
-                "busy" => "busy",
-                "outside-scope" => "outside-scope",
-                "host-unavailable" => "host-unavailable",
-                _ => "io",
-            },
+            error.map_code(
+                &[
+                    "permission-denied",
+                    "camera-unavailable",
+                    "unsupported-media",
+                    "not-supported",
+                    "cancelled",
+                    "busy",
+                    "outside-scope",
+                    "host-unavailable",
+                ],
+                "io",
+            ),
             error.message,
         )
     }
@@ -575,34 +567,66 @@ impl ImagePicker {
         }
         validated(process.as_ref())?;
         let ctx = self.ctx.clone();
-        let staging = tokio::task::spawn_blocking(move || staging(&ctx))
+        let staging = self
+            .ctx
+            .runtime()
+            .spawn_blocking_with_cancel(move |cancel| {
+                if cancel.is_cancelled() {
+                    return Err(MediaError::new("cancelled", "Media selection cancelled"));
+                }
+                staging(&ctx)
+            })
             .await
-            .map_err(|_| MediaError::io())??;
+            .map_err(|error| match error {
+                impasto::TaskError::Cancelled => {
+                    MediaError::new("cancelled", "Media selection cancelled")
+                }
+                impasto::TaskError::Unavailable => MediaError::io(),
+            })??;
         let mut payload = serde_json::to_value(options).map_err(|_| MediaError::unsupported())?;
         payload["staging"] = staging.path().to_string_lossy().into_owned().into();
         let selected: Vec<Staged> = self.native.request(operation, &payload).await?;
         let ctx = self.ctx.clone();
         static DECODERS: Semaphore = Semaphore::const_new(2);
         let permit = DECODERS.acquire().await.map_err(|_| MediaError::io())?;
-        let result = tokio::task::spawn_blocking(move || {
-            let mut imported = Vec::new();
-            for staged in selected {
-                match finish(&ctx, staging.path(), scope, process.as_ref(), staged) {
-                    Ok(file) => imported.push(file),
-                    Err(e) => {
-                        for file in imported {
-                            if let Ok(path) = path(&ctx, file.scope.into(), &file.relative_path) {
-                                let _ = fs::remove_file(path);
-                            }
+        let result = self
+            .ctx
+            .runtime()
+            .spawn_blocking_with_cancel(move |cancel| {
+                let mut imported: Vec<PickedMedia> = Vec::new();
+                let rollback = |files: Vec<PickedMedia>| {
+                    for file in files {
+                        if let Ok(path) = path(&ctx, file.scope.into(), &file.relative_path) {
+                            let _ = fs::remove_file(path);
                         }
-                        return Err(e);
+                    }
+                };
+                for staged in selected {
+                    if cancel.is_cancelled() {
+                        rollback(imported);
+                        return Err(MediaError::new("cancelled", "Media selection cancelled"));
+                    }
+                    match finish(&ctx, staging.path(), scope, process.as_ref(), staged) {
+                        Ok(file) => imported.push(file),
+                        Err(e) => {
+                            rollback(imported);
+                            return Err(e);
+                        }
                     }
                 }
-            }
-            Ok(imported)
-        })
-        .await
-        .map_err(|_| MediaError::io())?;
+                if cancel.is_cancelled() {
+                    rollback(imported);
+                    return Err(MediaError::new("cancelled", "Media selection cancelled"));
+                }
+                Ok(imported)
+            })
+            .await
+            .map_err(|error| match error {
+                impasto::TaskError::Cancelled => {
+                    MediaError::new("cancelled", "Media selection cancelled")
+                }
+                impasto::TaskError::Unavailable => MediaError::io(),
+            })?;
         drop(permit);
         result
     }

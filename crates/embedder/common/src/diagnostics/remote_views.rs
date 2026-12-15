@@ -1,5 +1,5 @@
 use engine::scene::{LayerKind, LayerTree};
-use engine::tree::{FrameRepaintBatch, NodeRepaintStats, PickedViewEvent};
+use engine::session::{FrameRepaintBatch, NodeRepaintStats, PickedViewEvent};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -60,7 +60,7 @@ pub(super) fn repaints_view(batch: &FrameRepaintBatch) -> RepaintBatchView<'_> {
             reason: entry.reason.bits(),
             caused_layout: entry
                 .reason
-                .contains(engine::tree::RepaintReason::LAYOUT_GEOMETRY),
+                .contains(engine::session::RepaintReason::LAYOUT_GEOMETRY),
             picture_id: entry.picture_id.map(|id| id.0.to_string()),
             command_count: entry.command_count,
             source: entry

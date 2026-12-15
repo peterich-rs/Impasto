@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use dev_protocol::{
     ErrorOverlay, Frame, Hello, HelloAck, Kind, LogBatch, LogEntry, Receipt, VERSION,
 };
-use engine::tree::{DevErrorCategory, DevErrorOverlay};
+use engine::session::{DevErrorCategory, DevErrorOverlay};
 use subtle::ConstantTimeEq;
 
 use crate::{Command, Poster};

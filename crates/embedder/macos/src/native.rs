@@ -234,7 +234,9 @@ unsafe extern "C" fn impasto_macos_service_result(
     let result = if status == 0 {
         Ok(payload)
     } else {
-        Err(payload.unwrap_or_else(|| "the platform request failed".into()))
+        Err(impasto::os::ChannelError::Platform(
+            payload.unwrap_or_else(|| "the platform request failed".into()),
+        ))
     };
     channel.complete(id, result)
 }

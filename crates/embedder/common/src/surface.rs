@@ -245,7 +245,7 @@ impl SurfaceHost {
     pub fn present(
         &mut self,
         raster: &mut raster::Rasterizer,
-        views: &[engine::tree::PlatformViewPlacement],
+        views: &[engine::scene::PlatformViewPlacement],
     ) -> Result<Presented, raster::Status> {
         if !self.is_open() {
             return Err(raster::Status::NotReady);

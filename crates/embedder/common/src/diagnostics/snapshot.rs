@@ -1,8 +1,11 @@
 //! Host-side telemetry snapshots and capture commands.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use impasto::{DiagnosticsSource, PluginContext, abi::PluginValue};
+
+use crate::config::{EditorConfig, TraceCaptureConfig};
 
 use super::{DiagnosticsHub, PhaseSample};
 
@@ -18,6 +21,10 @@ struct DevtoolsContext {
     os_version: String,
     /// `IMPASTO_DUMP` path, when set.
     dump: Option<String>,
+    project_root: Option<PathBuf>,
+    framework_root: Option<PathBuf>,
+    editor: EditorConfig,
+    trace_capture: TraceCaptureConfig,
 }
 
 fn map(pairs: Vec<(&str, PluginValue)>) -> PluginValue {
@@ -436,11 +443,14 @@ fn gpu_timing(hub: &DiagnosticsHub, args: &[PluginValue]) -> Result<PluginValue,
     ]))
 }
 
-fn start_trace(hub: &Arc<DiagnosticsHub>) -> Result<PluginValue, String> {
+fn start_trace(
+    hub: &Arc<DiagnosticsHub>,
+    trace_capture: TraceCaptureConfig,
+) -> Result<PluginValue, String> {
     let at = super::telemetry::mono_ns();
     let path =
         std::env::temp_dir().join(format!("impasto-trace-{}-{at}.pftrace", std::process::id()));
-    hub.start_trace(path, false)
+    hub.begin_capture(Some((path, false)), trace_capture.to_capture_options())
         .map(num)
         .ok_or_else(|| "trace recording already active".into())
 }
@@ -598,23 +608,35 @@ fn clear_logs(hub: &DiagnosticsHub) -> Result<PluginValue, String> {
     Ok(PluginValue::Null)
 }
 
+pub(crate) struct SnapshotConfig {
+    pub(crate) source_map: Option<Arc<String>>,
+    pub(crate) os_version: String,
+    pub(crate) dump: Option<String>,
+    pub(crate) project_root: Option<PathBuf>,
+    pub(crate) framework_root: Option<PathBuf>,
+    pub(crate) editor: EditorConfig,
+    pub(crate) trace_capture: TraceCaptureConfig,
+}
+
 pub(crate) fn source(
     hub: Arc<DiagnosticsHub>,
-    source_map: Option<Arc<String>>,
     context: PluginContext,
-    os_version: String,
-    dump: Option<String>,
+    config: SnapshotConfig,
 ) -> DiagnosticsSource {
     let context = DevtoolsContext {
         enabled: true,
-        source_map,
+        source_map: config.source_map,
         app_state: context,
         os: std::env::consts::OS,
-        os_version,
-        dump,
+        os_version: config.os_version,
+        dump: config.dump,
+        project_root: config.project_root,
+        framework_root: config.framework_root,
+        editor: config.editor,
+        trace_capture: config.trace_capture,
     };
     DiagnosticsSource::new(move |operation, args| match operation {
-        "openSource" => open_source(args),
+        "openSource" => open_source(&context, args),
         "sourceMap" => Ok(context
             .source_map
             .as_deref()
@@ -626,7 +648,7 @@ pub(crate) fn source(
         "network" => network_channel(&hub, args),
         "frames" => frames_channel(&hub, args),
         "gpuTiming" => gpu_timing(&hub, args),
-        "startTrace" => start_trace(&hub),
+        "startTrace" => start_trace(&hub, context.trace_capture),
         "finishTrace" => finish_trace(&hub, args),
         "flags" => flags_pair(&hub),
         "setFlags" => set_flags(&hub, args),
@@ -637,7 +659,7 @@ pub(crate) fn source(
     })
 }
 
-fn open_source(args: &[PluginValue]) -> Result<PluginValue, String> {
+fn open_source(context: &DevtoolsContext, args: &[PluginValue]) -> Result<PluginValue, String> {
     let [
         PluginValue::Str(path),
         PluginValue::F64(line),
@@ -649,12 +671,12 @@ fn open_source(args: &[PluginValue]) -> Result<PluginValue, String> {
     if !cfg!(target_os = "macos") {
         return Ok(PluginValue::Bool(false));
     }
-    let (key, path) = if let Some(path) = path.strip_prefix("@framework/") {
-        ("IMPASTO_DEVTOOLS_FRAMEWORK", path)
+    let (root, path) = if let Some(path) = path.strip_prefix("@framework/") {
+        (context.framework_root.as_ref(), path)
     } else {
-        ("IMPASTO_DEVTOOLS_PROJECT", path.as_str())
+        (context.project_root.as_ref(), path.as_str())
     };
-    let Some(root) = std::env::var_os(key).map(std::path::PathBuf::from) else {
+    let Some(root) = root else {
         return Ok(PluginValue::Bool(false));
     };
     if ![line, column]
@@ -672,15 +694,11 @@ fn open_source(args: &[PluginValue]) -> Result<PluginValue, String> {
         return Err("source must be inside the project".to_owned());
     }
     let mut command;
-    if let Some(editor) = std::env::var_os("VISUAL") {
+    if let Some(editor) = &context.editor.visual {
         command = std::process::Command::new(editor);
         command.arg(format!("{}:{line}:{column}", file.display()));
     } else {
-        let scheme = match std::env::var("IMPASTO_EDITOR").as_deref() {
-            Ok("cursor") => "cursor",
-            Ok("zed") => "zed",
-            _ => "vscode",
-        };
+        let scheme = context.editor.scheme.as_str();
         let absolute =
             url::Url::from_file_path(file).map_err(|()| "invalid source URL".to_owned())?;
         command = std::process::Command::new("open");

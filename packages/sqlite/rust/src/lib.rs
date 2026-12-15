@@ -21,7 +21,8 @@ use rusqlite::{
 use wire::{Cell, Column, IntMode, Params};
 use worker::Worker;
 
-#[derive(Debug)]
+#[derive(Debug, ImpastoError)]
+#[impasto(scope = "sqlite")]
 struct SqlError(&'static str, &'static str);
 impl SqlError {
     fn io() -> Self {
@@ -44,17 +45,6 @@ impl SqlError {
             "migration-checksum",
             "Recorded migration differs from the supplied history",
         )
-    }
-}
-impl ImpastoError for SqlError {
-    fn scope(&self) -> &'static str {
-        "sqlite"
-    }
-    fn code(&self) -> &'static str {
-        self.0
-    }
-    fn message(&self) -> String {
-        self.1.to_owned()
     }
 }
 impl From<rusqlite::Error> for SqlError {
@@ -338,6 +328,7 @@ fn open(ctx: &PluginContext, options: OpenOptions) -> Result<Database, SqlError>
         return Ok(Database {
             worker: Worker::new(writer, Vec::new(), None)?,
             mode,
+            runtime: ctx.runtime().clone(),
         });
     }
     let path = canonical_destination(&path(ctx, &options.name, options.scope)?)?;
@@ -388,6 +379,7 @@ fn open(ctx: &PluginContext, options: OpenOptions) -> Result<Database, SqlError>
     Ok(Database {
         worker: Worker::new(writer, readers, Some(lease))?,
         mode,
+        runtime: ctx.runtime().clone(),
     })
 }
 
@@ -395,6 +387,7 @@ fn open(ctx: &PluginContext, options: OpenOptions) -> Result<Database, SqlError>
 struct Database {
     worker: Arc<Worker>,
     mode: IntMode,
+    runtime: impasto::Runtime,
 }
 
 #[impasto::export]
@@ -440,16 +433,25 @@ impl Database {
         // A lease waits on its own worker, independent of the JavaScript queue.
         let worker = Arc::clone(&self.worker);
         let mode = self.mode;
-        tokio::task::spawn_blocking(move || {
-            Ok(SqlTransaction {
-                lease: worker.begin()?,
-                worker,
-                mode,
-                sequence: AtomicU32::new(0),
+        self.runtime
+            .spawn_blocking_with_cancel(move |cancel| {
+                if cancel.is_cancelled() {
+                    return Err(SqlError::closed());
+                }
+                let lease = worker.begin()?;
+                if cancel.is_cancelled() {
+                    worker.drop_lease(lease);
+                    return Err(SqlError::closed());
+                }
+                Ok(SqlTransaction {
+                    lease,
+                    worker,
+                    mode,
+                    sequence: AtomicU32::new(0),
+                })
             })
-        })
-        .await
-        .map_err(|_| SqlError::closed())?
+            .await
+            .map_err(|_| SqlError::closed())?
     }
     #[impasto::method(blocking)]
     pub fn migrate(&self, migrations: Vec<Migration>) -> Result<MigrationReport, SqlError> {
@@ -622,7 +624,14 @@ impl Sqlite {
     #[impasto::method(resource)]
     pub async fn open_database(&self, options: OpenOptions) -> Result<Database, SqlError> {
         let ctx = self.0.clone();
-        tokio::task::spawn_blocking(move || open(&ctx, options))
+        self.0
+            .runtime()
+            .spawn_blocking_with_cancel(move |cancel| {
+                if cancel.is_cancelled() {
+                    return Err(SqlError::closed());
+                }
+                open(&ctx, options)
+            })
             .await
             .map_err(|_| SqlError::closed())?
     }
@@ -721,6 +730,65 @@ mod tests {
         assert_eq!(pool.write(None, count)?, 0);
         pool.close()?;
         assert!(pool.read(count).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn two_contexts_coordinate_canonical_path_leases_while_distinct_dirs_stay_independent()
+    -> Result<(), SqlError> {
+        let shared_dir = tempfile::tempdir().map_err(|_| SqlError::io())?;
+        let other_dir = tempfile::tempdir().map_err(|_| SqlError::io())?;
+
+        let ctx_a = PluginContext::new_unhosted(
+            impasto::Runtime::default(),
+            impasto::AppPaths::isolated(shared_dir.path()).map_err(|_| SqlError::io())?,
+            |_| false,
+        );
+        let ctx_b = PluginContext::new_unhosted(
+            impasto::Runtime::default(),
+            impasto::AppPaths::isolated(shared_dir.path()).map_err(|_| SqlError::io())?,
+            |_| false,
+        );
+        let ctx_other = PluginContext::new_unhosted(
+            impasto::Runtime::default(),
+            impasto::AppPaths::isolated(other_dir.path()).map_err(|_| SqlError::io())?,
+            |_| false,
+        );
+
+        let options = || OpenOptions {
+            name: "shared-window.sqlite".into(),
+            scope: None,
+            read_only: None,
+            wal: Some(true),
+            foreign_keys: None,
+            busy_timeout_ms: None,
+            read_pool_size: Some(1),
+            int64_mode: None,
+            encryption_key: None,
+        };
+
+        // Window A opens the database; Window B cannot delete it while open.
+        let db_a = open(&ctx_a, options())?;
+        db_a.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)".into(), None)?;
+        let sqlite_b = Sqlite::init(&ctx_b).map_err(|_| SqlError::io())?;
+        let busy_err = sqlite_b
+            .delete_database("shared-window.sqlite".into(), None)
+            .expect_err("second window must get busy while first holds DB lease");
+        assert_eq!(busy_err.code(), "busy");
+
+        // A same-named database in a different directory is independent and deletable.
+        let db_other = open(&ctx_other, options())?;
+        db_other.dispose()?;
+        drop(db_other);
+        let sqlite_other = Sqlite::init(&ctx_other).map_err(|_| SqlError::io())?;
+        sqlite_other.delete_database("shared-window.sqlite".into(), None)?;
+
+        // Once Window A closes and drops its handle, Window B can delete DB + WAL/SHM sidecars.
+        db_a.dispose()?;
+        drop(db_a);
+        sqlite_b.delete_database("shared-window.sqlite".into(), None)?;
+        let db_path = path(&ctx_b, "shared-window.sqlite", None)?;
+        assert!(!db_path.exists());
         Ok(())
     }
 }

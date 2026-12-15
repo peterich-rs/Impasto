@@ -53,10 +53,12 @@ pub(crate) fn stalled(armed: bool, since_ms: u64, now_ms: u64) -> bool {
     armed && since_ms != 0 && now_ms.saturating_sub(since_ms) >= STALL_MS
 }
 
-pub(crate) fn spawn(role: &'static str, busy: Weak<Busy>, hub: Option<Arc<DiagnosticsHub>>) {
-    let Ok(runtime) = crate::rt::handle() else {
-        return;
-    };
+pub(crate) fn spawn(
+    runtime: &tokio::runtime::Handle,
+    role: &'static str,
+    busy: Weak<Busy>,
+    hub: Option<Arc<DiagnosticsHub>>,
+) {
     runtime.spawn(async move {
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

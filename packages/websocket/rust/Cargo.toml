@@ -9,6 +9,7 @@ description = "Official Impasto websocket native plugin."
 
 [dependencies]
 impasto.workspace = true
+impasto-connectivity.workspace = true
 
 bytes = "1"
 serde = { version = "1", features = ["derive"] }

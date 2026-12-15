@@ -585,7 +585,7 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativePlatformResult<'
             return Ok(false);
         };
         let result = if let Some(error) = java_string(env, &error)? {
-            Err(error)
+            Err(impasto::os::ChannelError::Platform(error))
         } else {
             Ok(java_string(env, &payload)?)
         };

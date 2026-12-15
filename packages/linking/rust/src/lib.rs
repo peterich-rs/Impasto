@@ -13,7 +13,8 @@ use impasto::{
 use serde::Serialize;
 use url::Url;
 
-#[derive(Debug)]
+#[derive(Debug, ImpastoError)]
+#[impasto(scope = "linking")]
 struct LinkError {
     code: &'static str,
     message: String,
@@ -30,24 +31,10 @@ impl LinkError {
 
 impl From<NativePluginError> for LinkError {
     fn from(error: NativePluginError) -> Self {
-        let code = match error.code.as_str() {
-            "host-unavailable" => "host-unavailable",
-            "cannot-open" => "cannot-open",
-            _ => "platform",
-        };
-        Self::new(code, error.message)
-    }
-}
-
-impl ImpastoError for LinkError {
-    fn scope(&self) -> &'static str {
-        "linking"
-    }
-    fn code(&self) -> &'static str {
-        self.code
-    }
-    fn message(&self) -> String {
-        self.message.clone()
+        Self::new(
+            error.map_code(&["host-unavailable", "cannot-open"], "platform"),
+            error.message,
+        )
     }
 }
 

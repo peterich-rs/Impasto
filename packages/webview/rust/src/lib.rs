@@ -66,24 +66,9 @@ pub struct WebViewEvent {
     pub can_go_back: Option<bool>,
     pub can_go_forward: Option<bool>,
 }
-#[derive(Debug)]
+#[derive(Debug, ImpastoError)]
+#[impasto(scope = "webview", codes("host-unavailable", "unsupported", "closed"))]
 pub struct WebViewError(NativePluginError);
-impl ImpastoError for WebViewError {
-    fn scope(&self) -> &'static str {
-        "webview"
-    }
-    fn code(&self) -> &'static str {
-        match self.0.code.as_str() {
-            "host-unavailable" => "host-unavailable",
-            "unsupported" => "unsupported",
-            "closed" => "closed",
-            _ => "platform",
-        }
-    }
-    fn message(&self) -> String {
-        self.0.message.clone()
-    }
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

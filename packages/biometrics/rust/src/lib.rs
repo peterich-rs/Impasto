@@ -75,33 +75,25 @@ pub struct Authentication {
     pub message: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, ImpastoError)]
+#[impasto(scope = "biometrics")]
 pub struct BiometricsError {
     code: &'static str,
     message: String,
 }
 
-impl ImpastoError for BiometricsError {
-    fn scope(&self) -> &'static str {
-        "biometrics"
-    }
-    fn code(&self) -> &'static str {
-        self.code
-    }
-    fn message(&self) -> String {
-        self.message.clone()
-    }
-}
 impl From<NativePluginError> for BiometricsError {
     fn from(error: NativePluginError) -> Self {
         Self {
-            code: match error.code.as_str() {
-                "host-unavailable" => "host-unavailable",
-                "invalid-argument" => "invalid-argument",
-                "missing-config" => "missing-config",
-                "busy" => "busy",
-                _ => "platform",
-            },
+            code: error.map_code(
+                &[
+                    "host-unavailable",
+                    "invalid-argument",
+                    "missing-config",
+                    "busy",
+                ],
+                "platform",
+            ),
             message: error.message,
         }
     }

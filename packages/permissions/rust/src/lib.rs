@@ -97,7 +97,8 @@ pub struct NotificationPermissionOptions {
 }
 
 /// Failure to perform a permission operation.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, ImpastoError)]
+#[impasto(scope = "permissions")]
 #[non_exhaustive]
 pub enum PermissionError {
     #[error("{0}")]
@@ -115,48 +116,32 @@ pub enum PermissionError {
 }
 
 impl PermissionError {
-    fn from_reply(message: String) -> Self {
-        if let Ok(reply) = serde_json::from_str::<serde_json::Value>(&message)
-            && let (Some(code), Some(message)) = (reply["code"].as_str(), reply["message"].as_str())
-        {
-            let message = message.to_owned();
-            return match code {
-                "not-enabled" => Self::NotEnabled(message),
-                "missing-config" => Self::MissingConfig(message),
-                "already-requesting" => Self::AlreadyRequesting(message),
-                "host-unavailable" => Self::HostUnavailable(message),
-                "cancelled" => Self::Cancelled(message),
-                _ => Self::Platform(message),
-            };
-        }
-        match message.as_str() {
-            "the platform session is closed" | "the platform window detached" => {
-                Self::Cancelled(message)
+    fn from_channel(error: impasto::os::ChannelError) -> Self {
+        use impasto::os::ChannelError;
+        match error {
+            ChannelError::SessionClosed | ChannelError::WindowDetached => {
+                Self::Cancelled(error.to_string())
             }
-            "the platform window is unavailable" => Self::HostUnavailable(message),
-            _ => Self::Platform(message),
+            ChannelError::WindowUnavailable => Self::HostUnavailable(error.to_string()),
+            ChannelError::Exhausted => Self::Platform(error.to_string()),
+            ChannelError::Platform(message) => {
+                if let Ok(reply) = serde_json::from_str::<serde_json::Value>(&message)
+                    && let (Some(code), Some(message)) =
+                        (reply["code"].as_str(), reply["message"].as_str())
+                {
+                    let message = message.to_owned();
+                    return match code {
+                        "not-enabled" => Self::NotEnabled(message),
+                        "missing-config" => Self::MissingConfig(message),
+                        "already-requesting" => Self::AlreadyRequesting(message),
+                        "host-unavailable" => Self::HostUnavailable(message),
+                        "cancelled" => Self::Cancelled(message),
+                        _ => Self::Platform(message),
+                    };
+                }
+                Self::Platform(message)
+            }
         }
-    }
-}
-
-impl ImpastoError for PermissionError {
-    fn scope(&self) -> &'static str {
-        "permissions"
-    }
-
-    fn code(&self) -> &'static str {
-        match self {
-            Self::NotEnabled(_) => "not-enabled",
-            Self::MissingConfig(_) => "missing-config",
-            Self::AlreadyRequesting(_) => "already-requesting",
-            Self::HostUnavailable(_) => "host-unavailable",
-            Self::Cancelled(_) => "cancelled",
-            Self::Platform(_) => "platform",
-        }
-    }
-
-    fn message(&self) -> String {
-        self.to_string()
     }
 }
 
@@ -240,7 +225,7 @@ impl PermissionClient {
         channel
             .request(&operation, payload)
             .await
-            .map_err(PermissionError::from_reply)?
+            .map_err(PermissionError::from_channel)?
             .map(Some)
             .ok_or_else(|| PermissionError::Platform("missing permission response".into()))
     }
@@ -516,13 +501,17 @@ mod tests {
             "platform",
         ] {
             let message = serde_json::json!({ "code": code, "message": "details" }).to_string();
-            let error = PermissionError::from_reply(message);
+            let error = PermissionError::from_channel(impasto::os::ChannelError::Platform(message));
             assert_eq!(error.code(), code);
             assert_eq!(error.message(), "details");
         }
         assert_eq!(
-            PermissionError::from_reply("the platform window detached".into()).code(),
+            PermissionError::from_channel(impasto::os::ChannelError::WindowDetached).code(),
             "cancelled"
+        );
+        assert_eq!(
+            PermissionError::from_channel(impasto::os::ChannelError::WindowUnavailable).code(),
+            "host-unavailable"
         );
     }
 
