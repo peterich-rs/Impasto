@@ -28,7 +28,12 @@ pub use impasto_macros::{
 };
 pub use javascript::host::CancelToken;
 pub use runtime::{BlockingTask, FutureTask, Runtime, RuntimeBackend, Task, TaskError};
-pub use texture::{ExternalFrame, ExternalTexture, ExternalTextureRegistry, TextureError};
+#[cfg(target_os = "android")]
+pub use texture::{AndroidHardwareBuffer, HardwareBufferRelease};
+pub use texture::{
+    ExternalFrame, ExternalTexture, ExternalTextureRegistry, HardwareBufferCapabilities,
+    TextureError,
+};
 #[doc(hidden)]
 pub use texture::{ExternalTextureOp, TextureFrame};
 pub use texture::{FrameGeometry, Rotation, SurfaceTransform, YuvMatrix};

@@ -99,8 +99,8 @@ android {
         versionName = config.getProperty("versionName", "0.1.0")
         versionCode = config.getProperty("versionCode", "1").toInt()
         manifestPlaceholders["impastoAppLabel"] = config.getProperty("appName", "Impasto")
-        // libvulkan.so requires 24. The Cargo linker uses this same API level.
-        minSdk = 24
+        // AHardwareBuffer and libvulkan.so require API 26+. The Cargo linker uses this same API level.
+        minSdk = 26
         targetSdk = 35
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
@@ -145,7 +145,7 @@ androidComponents {
             else -> throw GradleException("unsupported Android build type ${variant.buildType}")
         }
         val capital = variant.name.replaceFirstChar { it.uppercase() }
-        val api = android.defaultConfig.minSdk ?: 24
+        val api = android.defaultConfig.minSdk ?: 26
         val sdk = android.sdkDirectory
         val envNdk = System.getenv("ANDROID_NDK_HOME") ?: System.getenv("ANDROID_NDK_ROOT")
         variant.packaging.jniLibs.useLegacyPackaging.set(!cargoRelease)

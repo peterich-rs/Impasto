@@ -1,6 +1,6 @@
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Clockwise quarter turns from producer storage to display.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -114,6 +114,43 @@ pub struct MetalNv12Chroma {
     pub full_range: bool,
 }
 
+/// Versioned snapshot of the host GPU's Android `AHardwareBuffer` import
+/// capabilities.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HardwareBufferCapabilities {
+    pub generation: u64,
+    pub rgba8: bool,
+    pub yuv: bool,
+    pub native_fence: bool,
+}
+
+/// Outcome delivered to an Android `AHardwareBuffer` producer when Impasto
+/// releases its lease on a published frame.
+///
+/// Release callbacks must remain lightweight and non-blocking: update atomic
+/// slot state or notify the producer's render thread rather than destroying
+/// GL/Vulkan objects or synchronously calling back into [`ExternalTexture`].
+#[cfg(target_os = "android")]
+#[derive(Debug)]
+pub enum HardwareBufferRelease {
+    /// The frame was never sampled by the consumer GPU (for example, it was
+    /// evicted during queue coalescing, rejected on import, or cleared before
+    /// drawing). The producer must still ensure its own write completed before
+    /// overwriting the buffer.
+    Unused,
+    /// The consumer finished its last GPU read and released external ownership
+    /// back to the foreign queue family; the producer may reuse the buffer.
+    Completed,
+    /// The consumer submitted its last GPU read and external ownership release
+    /// with the attached Android sync_file fence fd. The producer must wait for
+    /// this fence before overwriting the buffer.
+    Fence(std::os::fd::OwnedFd),
+    /// The consumer GPU device or context was lost. Normal synchronization
+    /// cannot be guaranteed; the producer must verify its own write finished or
+    /// reallocate the slot.
+    DeviceLost,
+}
+
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ExternalTextureOp {
@@ -142,6 +179,106 @@ pub enum TextureFrame {
         size: [u32; 2],
         geometry: FrameGeometry,
     },
+    #[cfg(target_os = "android")]
+    HardwareBuffer {
+        buffer: AndroidHardwareBuffer,
+        acquire_fence: Option<Arc<std::os::fd::OwnedFd>>,
+        size: [u32; 2],
+        geometry: FrameGeometry,
+    },
+}
+
+#[cfg(target_os = "android")]
+#[derive(Clone)]
+pub struct AndroidHardwareBuffer(Arc<HardwareBufferOwner>);
+
+#[cfg(target_os = "android")]
+struct HardwareBufferReleaseState {
+    outcome: HardwareBufferRelease,
+    callback: Option<Box<dyn FnOnce(HardwareBufferRelease) + Send + Sync>>,
+}
+
+#[cfg(target_os = "android")]
+struct HardwareBufferOwner {
+    address: usize,
+    release: Mutex<HardwareBufferReleaseState>,
+}
+
+#[cfg(target_os = "android")]
+impl Drop for HardwareBufferOwner {
+    fn drop(&mut self) {
+        let (callback, outcome) = {
+            let mut state = self
+                .release
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                state.callback.take(),
+                std::mem::replace(&mut state.outcome, HardwareBufferRelease::Unused),
+            )
+        };
+        if let Some(callback) = callback {
+            callback(outcome);
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+impl AndroidHardwareBuffer {
+    /// Wraps a producer-owned Android `AHardwareBuffer` published to Impasto.
+    ///
+    /// # Safety
+    ///
+    /// `buffer` must name a live `AHardwareBuffer` with
+    /// `AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE` and without
+    /// `AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT`. All producer writes must be
+    /// submitted before publication (synchronized by any supplied acquire fence)
+    /// and the backing storage must remain immutable until `release` runs.
+    #[expect(
+        unsafe_code,
+        reason = "the platform producer establishes the AHardwareBuffer lifetime and synchronization contract"
+    )]
+    pub unsafe fn from_raw(
+        buffer: std::ptr::NonNull<std::ffi::c_void>,
+        release: impl FnOnce(HardwareBufferRelease) + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(HardwareBufferOwner {
+            address: buffer.as_ptr().expose_provenance(),
+            release: Mutex::new(HardwareBufferReleaseState {
+                outcome: HardwareBufferRelease::Unused,
+                callback: Some(Box::new(release)),
+            }),
+        }))
+    }
+
+    #[doc(hidden)]
+    pub fn as_ptr(&self) -> *const std::ffi::c_void {
+        std::ptr::with_exposed_provenance(self.0.address)
+    }
+
+    #[doc(hidden)]
+    pub fn set_release(&self, next: HardwareBufferRelease) {
+        let mut state = self
+            .0
+            .release
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let terminal = matches!(
+            state.outcome,
+            HardwareBufferRelease::Completed | HardwareBufferRelease::Fence(_)
+        );
+        if !terminal {
+            state.outcome = next;
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+impl fmt::Debug for AndroidHardwareBuffer {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("AndroidHardwareBuffer")
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -204,6 +341,7 @@ type Post = Arc<dyn Fn(&str, ExternalTextureOp) -> bool + Send + Sync>;
 pub struct ExternalTextureRegistry {
     post: Option<Post>,
     closed: Arc<AtomicBool>,
+    capabilities: Arc<Mutex<HardwareBufferCapabilities>>,
 }
 
 impl fmt::Debug for ExternalTextureRegistry {
@@ -213,6 +351,7 @@ impl fmt::Debug for ExternalTextureRegistry {
                 "available",
                 &(self.post.is_some() && !self.closed.load(Ordering::Acquire)),
             )
+            .field("capabilities", &self.hardware_buffer_capabilities())
             .finish_non_exhaustive()
     }
 }
@@ -223,7 +362,27 @@ impl ExternalTextureRegistry {
         Self {
             post: Some(Arc::new(post)),
             closed: Arc::default(),
+            capabilities: Arc::default(),
         }
+    }
+
+    pub fn hardware_buffer_capabilities(&self) -> HardwareBufferCapabilities {
+        *self
+            .capabilities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn supports_hardware_buffers(&self) -> bool {
+        self.hardware_buffer_capabilities().rgba8
+    }
+
+    #[doc(hidden)]
+    pub fn update_hardware_buffer_capabilities(&self, capabilities: HardwareBufferCapabilities) {
+        *self
+            .capabilities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = capabilities;
     }
 
     pub fn allocate(&self) -> Result<ExternalTexture, TextureError> {
@@ -302,6 +461,25 @@ impl ExternalTexture {
         }))
     }
 
+    #[cfg(target_os = "android")]
+    pub fn publish_hardware_buffer(
+        &self,
+        buffer: AndroidHardwareBuffer,
+        acquire_fence: Option<std::os::fd::OwnedFd>,
+        size: [u32; 2],
+        geometry: FrameGeometry,
+    ) -> Result<(), TextureError> {
+        if !geometry.is_valid() || size.contains(&0) || size.iter().any(|d| *d > 16384) {
+            return Err(TextureError::InvalidFrame);
+        }
+        self.publish(ExternalTextureOp::Publish(TextureFrame::HardwareBuffer {
+            buffer,
+            acquire_fence: acquire_fence.map(Arc::new),
+            size,
+            geometry,
+        }))
+    }
+
     pub fn set_geometry(&self, geometry: FrameGeometry) -> Result<(), TextureError> {
         if !geometry.is_valid() {
             return Err(TextureError::InvalidFrame);
@@ -364,3 +542,30 @@ impl fmt::Display for TextureError {
 }
 
 impl std::error::Error for TextureError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hardware_buffer_capabilities_default_disabled_and_update_across_clones() {
+        let registry = ExternalTextureRegistry::new(|_, _| true);
+        let peer = registry.clone();
+
+        assert_eq!(
+            registry.hardware_buffer_capabilities(),
+            HardwareBufferCapabilities::default()
+        );
+        assert!(!registry.supports_hardware_buffers());
+
+        let caps = HardwareBufferCapabilities {
+            generation: 3,
+            rgba8: true,
+            yuv: true,
+            native_fence: true,
+        };
+        registry.update_hardware_buffer_capabilities(caps);
+        assert_eq!(peer.hardware_buffer_capabilities(), caps);
+        assert!(peer.supports_hardware_buffers());
+    }
+}

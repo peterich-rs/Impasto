@@ -9,7 +9,7 @@ android {
     namespace = "dev.impasto.plugins.storage"
     compileSdk = 35
     defaultConfig {
-        minSdk = 24
+        minSdk = 26
         consumerProguardFiles("consumer-rules.pro")
     }
     compileOptions {

@@ -59,7 +59,11 @@ impl RasterHost {
 
 impl Drop for RasterHost {
     fn drop(&mut self) {
+        self.external_gpu.clear();
+        self.alias_guards.clear();
+        self.images = ImageCache::new();
         self.surfaces.clear();
+        let _ = self.raster.borrow_mut().poll_retired_leases();
         *lock(&self.upload) = None;
     }
 }

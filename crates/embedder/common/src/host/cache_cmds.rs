@@ -90,6 +90,11 @@ pub(super) fn handle(runtime: &mut UiHost, command: Command) -> Result<bool, Boo
         Command::ExternalGpuTexture { source, frame } => {
             external_gpu_texture(runtime, source, frame)
         }
+        Command::PollRetiredTextures => {
+            runtime.graphics.post(|g| {
+                let _ = g.raster.borrow_mut().poll_retired_leases();
+            });
+        }
         Command::ReloadImage(source) => {
             if let Some(service) = runtime.images.service.as_ref() {
                 service.forget_animation(&source);

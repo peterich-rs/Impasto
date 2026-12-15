@@ -59,10 +59,15 @@ impl Inbox {
     // The platform is already executing the only consumer. It drains the
     // commands queued before this tick together with the tick itself.
     pub(crate) fn post_inline_frame(&self, command: Command) {
-        let mut state = lock(&self.state);
-        if !state.closed {
-            push_coalesced(&mut state.commands, command);
-        }
+        let dropped = {
+            let mut state = lock(&self.state);
+            if state.closed {
+                Some(command)
+            } else {
+                push_coalesced(&mut state.commands, command)
+            }
+        };
+        drop(dropped);
     }
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
@@ -113,32 +118,36 @@ impl Inbox {
     }
 
     fn post_if(&self, command: Command, accept: impl FnOnce(&State) -> bool) -> bool {
-        let notify = {
+        let (accepted, notify, dropped) = {
             let mut state = lock(&self.state);
             if state.closed || !accept(&state) {
-                return false;
+                (false, None, Some(command))
+            } else {
+                let notify = (state.commands.is_empty() && state.completions.is_empty())
+                    .then(|| state.notify.clone())
+                    .flatten();
+                let evicted = push_coalesced(&mut state.commands, command);
+                (true, notify, evicted)
             }
-            let notify = (state.commands.is_empty() && state.completions.is_empty())
-                .then(|| state.notify.clone())
-                .flatten();
-            push_coalesced(&mut state.commands, command);
-            notify
         };
+        drop(dropped);
         if let Some(notify) = notify {
             notify();
         }
-        true
+        accepted
     }
 
     pub(crate) fn complete(&self, completion: Completion) {
-        let notify = {
+        let (notify, dropped) = {
             let mut state = lock(&self.state);
             if state.closed {
-                return;
+                (None, Some(completion))
+            } else {
+                state.completions.push_back(completion);
+                (state.notify.clone(), None)
             }
-            state.completions.push_back(completion);
-            state.notify.clone()
         };
+        drop(dropped);
         if let Some(notify) = notify {
             notify();
         }
@@ -210,4 +219,74 @@ impl Inbox {
 
 fn lock(mutex: &Mutex<State>) -> MutexGuard<'_, State> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    struct DropGuard(Option<Box<dyn FnOnce() + Send>>);
+
+    impl Drop for DropGuard {
+        fn drop(&mut self) {
+            if let Some(cb) = self.0.take() {
+                cb();
+            }
+        }
+    }
+
+    #[test]
+    fn coalesced_external_gpu_texture_drops_outside_inbox_lock() {
+        let inbox = Arc::new(Inbox::new());
+        let unlocked_on_drop = Arc::new(AtomicBool::new(false));
+        let inbox_in_drop = Arc::clone(&inbox);
+        let flag = Arc::clone(&unlocked_on_drop);
+        let guard = DropGuard(Some(Box::new(move || {
+            let can_lock = inbox_in_drop.state.try_lock().is_ok();
+            flag.store(can_lock, Ordering::Release);
+            inbox_in_drop.post(Command::ExternalTextureRejected);
+        })));
+
+        inbox.post(Command::ExternalGpuTexture {
+            source: "external:rive_0".into(),
+            frame: Some(Box::new(move |_raster| {
+                let _keep = &guard;
+                None
+            })),
+        });
+        inbox.post(Command::ExternalGpuTexture {
+            source: "external:rive_0".into(),
+            frame: None,
+        });
+
+        assert!(
+            unlocked_on_drop.load(Ordering::Acquire),
+            "evicted command dropped while Inbox mutex was still held"
+        );
+    }
+
+    #[test]
+    fn closed_inbox_drops_rejected_command_outside_lock() {
+        let inbox = Arc::new(Inbox::new());
+        inbox.close();
+        let unlocked_on_drop = Arc::new(AtomicBool::new(false));
+        let inbox_in_drop = Arc::clone(&inbox);
+        let flag = Arc::clone(&unlocked_on_drop);
+        let guard = DropGuard(Some(Box::new(move || {
+            flag.store(inbox_in_drop.state.try_lock().is_ok(), Ordering::Release);
+        })));
+
+        inbox.post(Command::ExternalGpuTexture {
+            source: "external:rive_closed".into(),
+            frame: Some(Box::new(move |_raster| {
+                let _keep = &guard;
+                None
+            })),
+        });
+
+        assert!(unlocked_on_drop.load(Ordering::Acquire));
+    }
 }

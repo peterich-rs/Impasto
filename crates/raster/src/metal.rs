@@ -45,6 +45,24 @@ pub(crate) struct MetalContext {
     max_texture_size: u32,
 }
 
+type CommandBuffer = ProtocolObject<dyn MTLCommandBuffer>;
+
+struct SendCommandBuffer(Retained<CommandBuffer>);
+
+#[expect(
+    unsafe_code,
+    reason = "MTLCommandBuffer::waitUntilCompleted and Retained release are thread-safe once committed"
+)]
+// SAFETY: Apple documents `-[MTLCommandBuffer waitUntilCompleted]` and releasing a retained
+// committed command buffer as thread-safe across threads.
+unsafe impl Send for SendCommandBuffer {}
+
+impl SendCommandBuffer {
+    fn wait(self) {
+        self.0.waitUntilCompleted();
+    }
+}
+
 impl MetalContext {
     pub(crate) fn new(cache_dir: Option<&Path>) -> Result<Self, Status> {
         objc2::rc::autoreleasepool(|_| {
@@ -196,7 +214,7 @@ impl MetalContext {
         dst: &Texture,
         drawable: &Drawable,
         pixels: PixelSize,
-    ) -> Result<(Duration, Instant), Status> {
+    ) -> Result<(Duration, Instant, Retained<CommandBuffer>), Status> {
         let submit_start = Instant::now();
         let command_buffer = self.queue.commandBuffer().ok_or(Status::PresentFailed)?;
         let blit = command_buffer
@@ -224,7 +242,7 @@ impl MetalContext {
         command_buffer.presentDrawable(&mtl_drawable);
         command_buffer.commit();
         let done = Instant::now();
-        Ok((done.duration_since(submit_start), done))
+        Ok((done.duration_since(submit_start), done, command_buffer))
     }
 }
 
@@ -485,7 +503,14 @@ impl Rasterizer {
 
         let drawable_texture = drawable.texture();
         let tex_epoch = self.texture_mutation_epoch;
-        let (playback_out, resolved_damage, flush_elapsed, queue_submit_elapsed, submit_done) = {
+        let (
+            playback_out,
+            resolved_damage,
+            flush_elapsed,
+            queue_submit_elapsed,
+            submit_done,
+            committed_cmd,
+        ) = {
             let device = self.device.as_ref().ok_or(Status::NotReady)?;
             let elapsed_secs = self.elapsed_shader_time_secs();
             let mut gpu_ref = device.gpu.borrow_mut();
@@ -678,7 +703,7 @@ impl Rasterizer {
                     }
                 };
                 out.stats.direct_present = false;
-                let (queue_submit_elapsed, done) = metal.blit_and_present(
+                let (queue_submit_elapsed, done, command_buffer) = metal.blit_and_present(
                     &backing.texture,
                     &drawable_texture,
                     &drawable,
@@ -693,6 +718,7 @@ impl Rasterizer {
                     flush_elapsed,
                     queue_submit_elapsed,
                     done,
+                    command_buffer,
                 )
             } else {
                 let mut skia_surface =
@@ -721,13 +747,20 @@ impl Rasterizer {
                     flush_elapsed,
                     queue_submit_elapsed,
                     done,
+                    command_buffer,
                 )
             }
         };
 
         surface.pixels = pixels;
         if let Some(device) = self.device.as_mut() {
-            device.advance_retired_frames();
+            if device.needs_async_frame_completion() {
+                let cmd = SendCommandBuffer(committed_cmd);
+                let done = device.retirements.schedule_wait(move || cmd.wait());
+                device.finish_frame(crate::retire::FrameCompletion::Async(done));
+            } else {
+                device.finish_frame(crate::retire::FrameCompletion::Immediate);
+            }
         }
         self.stats.damage = resolved_damage;
         self.stats.render = playback_out.stats;
@@ -884,7 +917,7 @@ impl Rasterizer {
     /// Submits the whole batch and waits for Metal to schedule its tail.
     pub fn wait_for_metal_schedule(&mut self, batch: MetalSliceBatch) -> Result<(), Status> {
         let frame_revision = self.frame.as_ref().map_or(0, |f| f.revision);
-        {
+        let committed_tail = {
             let device = self.device.as_ref().ok_or(Status::NotReady)?;
             if batch.generation != device.generation || batch.frame_revision != frame_revision {
                 return Err(Status::NotReady);
@@ -925,9 +958,16 @@ impl Rasterizer {
             self.stats.queue_submit = queue_submit_elapsed;
             self.stats.submit_done = Some(submit_done);
             self.stats.surface_present = wait_start.elapsed();
-        }
+            tail
+        };
         if let Some(device) = self.device.as_mut() {
-            device.advance_retired_frames();
+            if device.needs_async_frame_completion() {
+                let cmd = SendCommandBuffer(committed_tail);
+                let done = device.retirements.schedule_wait(move || cmd.wait());
+                device.finish_frame(crate::retire::FrameCompletion::Async(done));
+            } else {
+                device.finish_frame(crate::retire::FrameCompletion::Immediate);
+            }
         }
         self.stats.encode = batch.encode;
         self.stats.render = batch.render_stats;

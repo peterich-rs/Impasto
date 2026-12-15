@@ -154,6 +154,8 @@ pub enum Command {
         source: String,
         frame: Option<crate::images::ImportExternalFrame>,
     },
+    /// Reclaim retired external GPU texture leases after GPU frame completion.
+    PollRetiredTextures,
     /// Drop one cache key and ask the render thread for another frame.
     ReloadImage(String),
     ImageSchemeChanged(String),
@@ -215,7 +217,8 @@ pub(crate) fn command_tag(command: &Command) -> &'static str {
         | Command::ExternalTexture { .. }
         | Command::ExternalTextureRejected
         | Command::ExternalTextureGeometry { .. }
-        | Command::ExternalGpuTexture { .. } => "image",
+        | Command::ExternalGpuTexture { .. }
+        | Command::PollRetiredTextures => "image",
         Command::ReloadImage(_) | Command::ImageSchemeChanged(_) => "reload",
         Command::JsIo(_) => "js io",
         Command::Io(IoEvent::Plugin { .. }) => "plugin",
