@@ -9,7 +9,7 @@ use super::{
     AndroidPermissionAttributes, Descriptor, NativeProject, PermissionMethod, Platform,
     PlatformProject, SwiftFeature, under, valid_package_name,
 };
-use crate::app::{App, PluginOptions};
+use crate::project::app::{App, PluginOptions};
 
 impl Platform {
     pub(super) fn resolve_permission_attributes(&mut self) -> Result<()> {

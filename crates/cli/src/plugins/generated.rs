@@ -12,7 +12,7 @@ use sha2::{Digest as _, Sha256};
 use super::cargo::local_dependencies;
 use super::resolution::{resolve, validate_specifier};
 use super::{BuildIdentity, Descriptor, Manifest, NativeBuild, SCRIPT_ABI, path_literal, write};
-use crate::{app::App, toolchain};
+use crate::{project::app::App, project::toolchain};
 
 pub fn prepare(app: &App, target: &str, verbose: bool) -> Result<NativeBuild> {
     let mut resolved = resolve(app, target)?;
@@ -29,7 +29,7 @@ pub fn prepare(app: &App, target: &str, verbose: bool) -> Result<NativeBuild> {
         .write(true)
         .open(glue.join("plugins.lock"))?;
     lock.lock()?;
-    crate::sync::platform(app, target, &framework, &resolved.platform)?;
+    crate::project::sync::platform(app, target, &framework, &resolved.platform)?;
     fs::create_dir_all(registry.join("src/bin"))?;
     fs::create_dir_all(entry.join("src"))?;
     sync_workspace_lockfile(&workspace, &framework)?;
@@ -63,9 +63,9 @@ pub fn prepare(app: &App, target: &str, verbose: bool) -> Result<NativeBuild> {
     let mut sources = resolved.installed.clone();
     sources.insert("impasto".into(), framework.join("crates/impasto"));
     for (path, _) in &resolved.crates {
-        crate::local_registry::check_registry_dependencies(path, &sources)?;
+        crate::plugins::local_registry::check_registry_dependencies(path, &sources)?;
     }
-    let patches = crate::local_registry::configure(app, &workspace, &sources, &framework)?;
+    let patches = crate::plugins::local_registry::configure(app, &workspace, &sources, &framework)?;
     let signature = {
         let mut hasher = std::hash::DefaultHasher::new();
         sources.hash(&mut hasher);
@@ -213,7 +213,7 @@ pub fn prepare(app: &App, target: &str, verbose: bool) -> Result<NativeBuild> {
     };
     write_runtime_exports(&registry, &data.modules)?;
     write(&manifest, &serde_json::to_string(&data)?)?;
-    crate::sync::typescript(app, &framework, &data.entries, &data.types)?;
+    crate::project::sync::typescript(app, &framework, &data.entries, &data.types)?;
     Ok(NativeBuild {
         workspace,
         package,
@@ -461,19 +461,15 @@ fn write_entry(
         "[package]\nname = {package:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n{product}\n\n[dependencies]\nhost = {{ package = \"impasto-embedder-{target}\", path = {host}, default-features = false{extra} }}\nplugins = {{ package = {registry_name:?}, path = {registry} }}\n"
     );
     write(&entry.join("Cargo.toml"), &config)?;
-    let install = format!(
-        "host::install_plugins(plugins::register, include_str!(\"../../registry-{target}/exports.json\"))"
+    let bundle = format!(
+        "host::PluginBundle::verified(plugins::register, include_str!(\"../../registry-{target}/exports.json\"))"
     );
     let (file, source) = match target {
         "macos" => (
             "lib.rs",
             format!(
                 r#"fn run(open_url: Option<host::OpenUrl>, callbacks: Option<host::Callbacks>) -> u8 {{
-    if let Err(error) = {install} {{
-        eprintln!("{{error}}");
-        return 1;
-    }}
-    host::exit_status_with_callbacks(open_url, callbacks)
+    host::exit_status_with_plugins(open_url, callbacks, Some({bundle}))
 }}
 
 #[unsafe(no_mangle)]
@@ -492,10 +488,13 @@ pub unsafe extern "C" fn impasto_macos_run_host(callbacks: *const host::Callback
         "ios" => (
             "lib.rs",
             format!(
-                "#[unsafe(no_mangle)]\npub extern \"C\" fn impasto_install_app_plugins() -> bool {{\n    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();\n    *INSTALLED.get_or_init(|| {install}.is_ok())\n}}\n"
+                "#[unsafe(no_mangle)]\npub extern \"C\" fn impasto_install_app_plugins() -> bool {{\n    host::install_plugins({bundle})\n}}\n"
             ),
         ),
-        "android" => ("lib.rs", android_entry(framework, &install)?),
+        "android" => (
+            "lib.rs",
+            android_entry(framework, &format!("host::install_plugins({bundle})"))?,
+        ),
         _ => bail!("Unknown native entry for {target}"),
     };
     write(&entry.join("src").join(file), &source)
@@ -513,7 +512,7 @@ fn android_entry(framework: &Path, install: &str) -> Result<String> {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn JNI_OnLoad(_: *mut std::ffi::c_void, _: *mut std::ffi::c_void) -> jint {{
-    if {install}.is_ok() {{ 0x0001_0006 }} else {{ -1 }}
+    if {install} {{ 0x0001_0006 }} else {{ -1 }}
 }}
 "#
     );

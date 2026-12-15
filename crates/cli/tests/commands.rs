@@ -567,6 +567,7 @@ test("click re-renders text", async () => {
         success(sandbox.cli(&["test", "--trace"]));
     }
 
+    #[cfg(feature = "bundled-plugins")]
     #[test]
     fn native_capabilities_typecheck_and_link_from_the_public_packages() {
         let mut sandbox = Sandbox::new();

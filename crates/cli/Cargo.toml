@@ -17,6 +17,8 @@ name = "cargo-impasto"
 path = "src/bin/cargo-impasto.rs"
 
 [features]
+default = ["bundled-plugins"]
+bundled-plugins = ["dep:impasto-bundled-plugins"]
 headless-gpu = ["testing/headless-gpu"]
 
 [dependencies]
@@ -43,8 +45,7 @@ runtime-js = { workspace = true }
 javascript = { workspace = true, features = ["runtime"] }
 bundler.workspace = true
 testing.workspace = true
-impasto-bundled-plugins.workspace = true
-impasto-camera.workspace = true
+impasto-bundled-plugins = { workspace = true, optional = true }
 impasto-intl = { workspace = true, features = ["datagen"] }
 base64 = "0.22"
 oxc_sourcemap = "9"

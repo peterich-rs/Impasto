@@ -9,12 +9,12 @@ use anyhow::{Context, Result, bail};
 use super::{
     Dependency, Discovery, JavaScriptPackage, Local, Plugin, Resolved, cargo_package, under,
 };
-use crate::{app::App, toolchain};
+use crate::{project::app::App, project::toolchain};
 
 pub(crate) fn discover(root: &Path, refresh: Option<Option<&str>>) -> Result<Discovery> {
     let framework = toolchain::framework()?;
     let root = root.canonicalize()?;
-    let mut resolver = crate::dependencies::Resolver::new(&root, &framework, refresh)?;
+    let mut resolver = crate::plugins::dependencies::Resolver::new(&root, &framework, refresh)?;
     let mut found = BTreeMap::<String, Dependency>::new();
     let mut edges = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
     let mut pending = vec![root.clone()];
