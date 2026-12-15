@@ -13,10 +13,10 @@ mod bundle;
 )]
 mod surface;
 
-#[cfg(not(feature = "bundled-plugins"))]
-static APP_PLUGINS: std::sync::OnceLock<embedder::PluginBundle> = std::sync::OnceLock::new();
-
 pub use embedder::PluginBundle;
+
+#[cfg(not(feature = "bundled-plugins"))]
+static APP_PLUGINS: std::sync::OnceLock<PluginBundle> = std::sync::OnceLock::new();
 
 /// Installs the linked application plugin bundle at the iOS C ABI boundary.
 /// Calling more than once with the same registration is idempotent.

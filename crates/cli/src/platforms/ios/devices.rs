@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
+#[cfg(target_os = "macos")]
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+#[cfg(target_os = "macos")]
 use serde_json::Value;
 
 use super::{bundle_id, require_output, watch};

@@ -77,17 +77,17 @@ mod tests {
 pub use embedder::PluginBundle;
 
 #[cfg(all(target_os = "android", feature = "app-entry"))]
-static APP_PLUGINS: std::sync::OnceLock<embedder::PluginBundle> = std::sync::OnceLock::new();
+static APP_PLUGINS: std::sync::OnceLock<PluginBundle> = std::sync::OnceLock::new();
 
 #[cfg(all(target_os = "android", feature = "app-entry"))]
-pub fn install_plugins(bundle: embedder::PluginBundle) -> bool {
+pub fn install_plugins(bundle: PluginBundle) -> bool {
     let installed = APP_PLUGINS.get_or_init(|| bundle);
     std::ptr::fn_addr_eq(installed.register, bundle.register)
         && installed.expected == bundle.expected
 }
 
 #[cfg(all(target_os = "android", feature = "app-entry"))]
-pub(crate) fn installed_plugins() -> Option<embedder::PluginBundle> {
+pub(crate) fn installed_plugins() -> Option<PluginBundle> {
     APP_PLUGINS.get().copied()
 }
 

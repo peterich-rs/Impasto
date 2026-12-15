@@ -16,7 +16,10 @@ mod watch;
 
 pub(crate) use crate::project::ios_config::IosPlatform;
 pub(crate) use delivery::{archive, export_ipa, xcframework};
-use devices::{RunDevice, choose_device, launch_physical};
+#[cfg(target_os = "macos")]
+use devices::launch_physical;
+use devices::{RunDevice, choose_device};
+#[cfg(target_os = "macos")]
 pub(crate) use devices::{physical_devices, simulators};
 pub(crate) use manifest::{
     app_plist, bundle_id, plist_xml, verify_runner_entitlements, verify_runner_privacy,
