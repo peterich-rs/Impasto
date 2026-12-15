@@ -1074,6 +1074,7 @@ fn dispatch_command(
         | Command::ExternalTextureRejected
         | Command::ExternalTextureGeometry { .. }
         | Command::ExternalGpuTexture { .. }
+        | Command::PollRetiredTextures
         | Command::ImageSchemeChanged(_)
         | Command::ReloadImage(_)) => cache_cmds::handle(runtime, command),
         command @ (Command::Wake | Command::Frame { .. }) => {

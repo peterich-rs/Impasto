@@ -323,7 +323,7 @@ fn android(app: &App, framework: &Path, inputs: &Platform) -> Result<()> {
 android {
     namespace = "dev.impasto.generated.permissions"
     compileSdk = 35
-    defaultConfig { minSdk = 24 }
+    defaultConfig { minSdk = 26 }
     sourceSets.getByName("main").res.srcDir("../branding")
 }
 "#,

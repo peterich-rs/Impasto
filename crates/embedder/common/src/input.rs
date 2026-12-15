@@ -508,31 +508,46 @@ mod tests {
     }
 }
 
-pub(crate) fn push_coalesced(commands: &mut VecDeque<Command>, command: Command) {
+pub(crate) fn push_coalesced(
+    commands: &mut VecDeque<Command>,
+    command: Command,
+) -> Option<Command> {
     if let Command::BackGesture(engine::session::BackGesture::Progress(next)) = command
         && let Some(Command::BackGesture(engine::session::BackGesture::Progress(previous))) =
             commands.back_mut()
     {
         *previous = next;
-        return;
+        return None;
     }
-    if let Command::WindowStateChanged(key) = &command
-        && let Some(index) = commands.iter().rposition(
-            |queued| matches!(queued, Command::WindowStateChanged(queued) if key == queued),
-        )
+    if matches!(command, Command::PollRetiredTextures)
+        && commands
+            .iter()
+            .any(|queued| matches!(queued, Command::PollRetiredTextures))
     {
-        commands.remove(index);
+        return None;
     }
-    if let Command::ExternalTexture { source, .. } | Command::ExternalGpuTexture { source, .. } =
-        &command
-        && let Some(index) = commands.iter().rposition(|queued| {
-            matches!(queued, Command::ExternalTexture { source: queued, .. }
-                | Command::ExternalGpuTexture { source: queued, .. } if source == queued)
-        })
+    let evicted = if let Command::WindowStateChanged(key) = &command {
+        commands
+            .iter()
+            .rposition(
+                |queued| matches!(queued, Command::WindowStateChanged(queued) if key == queued),
+            )
+            .and_then(|index| commands.remove(index))
+    } else if let Command::ExternalTexture { source, .. }
+    | Command::ExternalGpuTexture { source, .. } = &command
     {
-        commands.remove(index);
-    }
+        commands
+            .iter()
+            .rposition(|queued| {
+                matches!(queued, Command::ExternalTexture { source: queued, .. }
+                    | Command::ExternalGpuTexture { source: queued, .. } if source == queued)
+            })
+            .and_then(|index| commands.remove(index))
+    } else {
+        None
+    };
     commands.push_back(command);
+    evicted
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! Dynamic EGL + OpenGL ES 3.0 fallback backend for Android API 24+ via Skia Ganesh GL.
+//! Dynamic EGL + OpenGL ES 3.0 fallback backend for Android API 26+ via Skia Ganesh GL.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::path::Path;
@@ -18,6 +18,7 @@ type EglDisplay = *mut c_void;
 type EglConfig = *mut c_void;
 type EglContextHandle = *mut c_void;
 type EglSurface = *mut c_void;
+type EglSync = *mut c_void;
 type EglNativeWindowType = *mut c_void;
 type EglNativeDisplayType = *mut c_void;
 type EglBool = c_uint;
@@ -26,7 +27,11 @@ const EGL_FALSE: EglBool = 0;
 const EGL_NO_DISPLAY: EglDisplay = null_mut();
 const EGL_NO_CONTEXT: EglContextHandle = null_mut();
 const EGL_NO_SURFACE: EglSurface = null_mut();
+const EGL_NO_SYNC_KHR: EglSync = null_mut();
 const EGL_DEFAULT_DISPLAY: EglNativeDisplayType = null_mut();
+const EGL_SYNC_FENCE_KHR: c_uint = 0x30F9;
+const EGL_SYNC_FLUSH_COMMANDS_BIT_KHR: c_int = 0x0001;
+const EGL_FOREVER_KHR: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 
 const EGL_NONE: c_int = 0x3038;
 const EGL_RED_SIZE: c_int = 0x3024;
@@ -87,6 +92,9 @@ struct EglApi {
     destroy_context: unsafe extern "C" fn(EglDisplay, EglContextHandle) -> EglBool,
     terminate: unsafe extern "C" fn(EglDisplay) -> EglBool,
     get_proc_address: unsafe extern "C" fn(*const c_char) -> *const c_void,
+    create_sync_khr: Option<unsafe extern "C" fn(EglDisplay, c_uint, *const c_int) -> EglSync>,
+    destroy_sync_khr: Option<unsafe extern "C" fn(EglDisplay, EglSync) -> EglBool>,
+    client_wait_sync_khr: Option<unsafe extern "C" fn(EglDisplay, EglSync, c_int, u64) -> c_int>,
 }
 
 impl EglApi {
@@ -111,6 +119,16 @@ impl EglApi {
                         return None;
                     }
                     std::mem::transmute::<*const c_void, $ty>(ptr)
+                }};
+            }
+            let get_proc_address = load_fn!(
+                "eglGetProcAddress",
+                unsafe extern "C" fn(*const c_char) -> *const c_void
+            );
+            macro_rules! load_ext_fn {
+                ($name:expr, $ty:ty) => {{
+                    let ptr = (get_proc_address)($name.as_ptr());
+                    (!ptr.is_null()).then(|| std::mem::transmute::<*const c_void, $ty>(ptr))
                 }};
             }
             Some(Self {
@@ -181,9 +199,18 @@ impl EglApi {
                     unsafe extern "C" fn(EglDisplay, EglContextHandle) -> EglBool
                 ),
                 terminate: load_fn!("eglTerminate", unsafe extern "C" fn(EglDisplay) -> EglBool),
-                get_proc_address: load_fn!(
-                    "eglGetProcAddress",
-                    unsafe extern "C" fn(*const c_char) -> *const c_void
+                get_proc_address,
+                create_sync_khr: load_ext_fn!(
+                    c"eglCreateSyncKHR",
+                    unsafe extern "C" fn(EglDisplay, c_uint, *const c_int) -> EglSync
+                ),
+                destroy_sync_khr: load_ext_fn!(
+                    c"eglDestroySyncKHR",
+                    unsafe extern "C" fn(EglDisplay, EglSync) -> EglBool
+                ),
+                client_wait_sync_khr: load_ext_fn!(
+                    c"eglClientWaitSyncKHR",
+                    unsafe extern "C" fn(EglDisplay, EglSync, c_int, u64) -> c_int
                 ),
                 _lib: lib,
             })
@@ -778,7 +805,7 @@ impl Rasterizer {
         }
 
         let present_start = Instant::now();
-        let (out, flush_elapsed, submit_elapsed, submit_done) = {
+        let (out, flush_elapsed, submit_elapsed, submit_done, completion_sync) = {
             let device = self.device.as_ref().ok_or(Status::NotReady)?;
             let mut gpu_ref = device.gpu.borrow_mut();
             let egl = match gpu_ref.as_mut() {
@@ -869,12 +896,54 @@ impl Rasterizer {
                 }
                 return Err(err);
             }
-            (out, flush_elapsed, submit_elapsed, done)
+            let completion_sync = if device.needs_async_frame_completion()
+                && let (Some(create_sync), Some(_), Some(_)) = (
+                    egl.core.api.create_sync_khr,
+                    egl.core.api.client_wait_sync_khr,
+                    egl.core.api.destroy_sync_khr,
+                ) {
+                #[expect(
+                    unsafe_code,
+                    reason = "creating EGL_KHR_fence_sync on current context for GPU completion retirement"
+                )]
+                // SAFETY: `egl.core.context` is current on this thread and `egl.core.display` is live.
+                let sync = unsafe { create_sync(egl.core.display, EGL_SYNC_FENCE_KHR, null()) };
+                (sync != EGL_NO_SYNC_KHR).then(|| (Arc::clone(&egl.core), sync.expose_provenance()))
+            } else {
+                None
+            };
+            (out, flush_elapsed, submit_elapsed, done, completion_sync)
         };
 
         surface.pixels = pixels;
         if let Some(device) = self.device.as_mut() {
-            device.advance_retired_frames();
+            if let Some((core, sync_addr)) = completion_sync {
+                let done = device.retirements.schedule_wait(move || {
+                    if let (Some(wait_sync), Some(destroy_sync)) =
+                        (core.api.client_wait_sync_khr, core.api.destroy_sync_khr)
+                    {
+                        let sync = std::ptr::with_exposed_provenance_mut(sync_addr);
+                        #[expect(
+                            unsafe_code,
+                            reason = "waiting on EGL_KHR_fence_sync from retirement thread per EGL spec"
+                        )]
+                        // SAFETY: `core` retains `EGLDisplay`; `eglClientWaitSyncKHR` and `eglDestroySyncKHR`
+                        // are thread-safe display operations per EGL_KHR_fence_sync.
+                        unsafe {
+                            let _ = wait_sync(
+                                core.display,
+                                sync,
+                                EGL_SYNC_FLUSH_COMMANDS_BIT_KHR,
+                                EGL_FOREVER_KHR,
+                            );
+                            let _ = destroy_sync(core.display, sync);
+                        }
+                    }
+                });
+                device.finish_frame(crate::retire::FrameCompletion::Async(done));
+            } else {
+                device.finish_frame(crate::retire::FrameCompletion::Immediate);
+            }
         }
         self.stats.render = out.stats;
         self.stats.flush = flush_elapsed;

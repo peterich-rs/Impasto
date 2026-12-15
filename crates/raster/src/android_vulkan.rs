@@ -236,6 +236,19 @@ impl VulkanContext {
         self.core.ahb_supported && !self.is_lost()
     }
 
+    pub(crate) fn hardware_buffer_capabilities(
+        &mut self,
+        generation: u64,
+    ) -> impasto::HardwareBufferCapabilities {
+        let alive = !self.is_lost();
+        impasto::HardwareBufferCapabilities {
+            generation,
+            rgba8: alive && self.core.ahb_supported,
+            yuv: alive && self.core.ycbcr_supported,
+            native_fence: false,
+        }
+    }
+
     pub(crate) fn check_size(&self, size: PixelSize) -> Result<(), Status> {
         if !size.is_usable() {
             return Err(Status::NotReady);
@@ -1434,7 +1447,7 @@ impl Rasterizer {
             (out, flush_elapsed, queue_submit_elapsed, done)
         };
 
-        {
+        let completion_fence = {
             let device = self.device.as_ref().ok_or(Status::NotReady)?;
             let mut gpu_ref = device.gpu.borrow_mut();
             let vk_ctx = match gpu_ref.as_mut() {
@@ -1486,11 +1499,53 @@ impl Rasterizer {
                 Err(_) => return Err(Status::PresentFailed),
             }
             vk_surface.frame_slot = (vk_surface.frame_slot + 1) % MAX_FRAMES_IN_FLIGHT;
-        }
+            if device.needs_async_frame_completion() {
+                let core = Arc::clone(&vk_ctx.core);
+                let _guard = core
+                    .queue_gate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                #[expect(
+                    unsafe_code,
+                    reason = "signaling a dedicated retirement fence after prior Vulkan queue submissions"
+                )]
+                // SAFETY: `core.device` and `core.queue` are live and serialized under `core.queue_gate`.
+                unsafe {
+                    core.device
+                        .create_fence(&vk::FenceCreateInfo::default(), None)
+                        .ok()
+                        .and_then(|fence| {
+                            if core.device.queue_submit(core.queue, &[], fence).is_ok() {
+                                Some((Arc::clone(&core), fence))
+                            } else {
+                                core.device.destroy_fence(fence, None);
+                                None
+                            }
+                        })
+                }
+            } else {
+                None
+            }
+        };
 
         surface.pixels = render_pixels;
         if let Some(device) = self.device.as_mut() {
-            device.advance_retired_frames();
+            if let Some((core, fence)) = completion_fence {
+                let done = device.retirements.schedule_wait(move || {
+                    #[expect(
+                        unsafe_code,
+                        reason = "waiting on owned Vulkan frame completion fence on retirement thread"
+                    )]
+                    // SAFETY: `core` retains `vk::Device` until `fence` is waited and destroyed.
+                    unsafe {
+                        let _ = core.device.wait_for_fences(&[fence], true, u64::MAX);
+                        core.device.destroy_fence(fence, None);
+                    }
+                });
+                device.finish_frame(crate::retire::FrameCompletion::Async(done));
+            } else {
+                device.finish_frame(crate::retire::FrameCompletion::Immediate);
+            }
         }
         self.stats.render = out.stats;
         self.stats.flush = flush_elapsed;

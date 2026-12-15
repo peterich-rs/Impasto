@@ -38,6 +38,13 @@ export function createAccount(engine: QuoteEngine) {
   const feeOf = (amount: number): number =>
     Math.max(MIN_FEE, round2(amount * FEE_RATE));
 
+  // Hydration reads disk after an await. A submit, fill, cancel, or reset that
+  // already changed this book must win over that in-flight snapshot.
+  let revision = 0;
+  function touch(): void {
+    revision += 1;
+  }
+
   function holding(symbol: string): number {
     return state.positions.find((p) => p.symbol === symbol)?.qty ?? 0;
   }
@@ -201,6 +208,7 @@ export function createAccount(engine: QuoteEngine) {
       createdAt: engine.simNow(),
     };
     let submitted = order;
+    touch();
     flush(() => {
       setState(
         produce((draft) => {
@@ -215,6 +223,7 @@ export function createAccount(engine: QuoteEngine) {
   }
 
   function fill(orderId: string, price: number): void {
+    touch();
     flush(() => {
       setState(
         produce((draft) => {
@@ -247,6 +256,7 @@ export function createAccount(engine: QuoteEngine) {
   });
 
   function cancel(id: string): void {
+    touch();
     flush(() => {
       setState(
         produce((draft) => {
@@ -262,6 +272,7 @@ export function createAccount(engine: QuoteEngine) {
 
   /** Back to the opening book. Watchlist and settings are untouched. */
   function reset(): void {
+    touch();
     flush(() => {
       setState("cash", SEED_CASH);
       setState(
@@ -292,10 +303,12 @@ export function createAccount(engine: QuoteEngine) {
   }
 
   async function hydrate(): Promise<void> {
+    const ticket = revision;
     try {
       const { asyncStorage } = await import("@impasto/storage");
+      if (ticket !== revision) return;
       const raw = await asyncStorage.getItem(KEY);
-      if (!raw) return;
+      if (ticket !== revision || !raw) return;
       const parsed = JSON.parse(raw) as Partial<Snapshot>;
       flush(() => {
         if (typeof parsed.cash === "number" && Number.isFinite(parsed.cash)) {

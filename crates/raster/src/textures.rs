@@ -57,6 +57,8 @@ pub struct GpuImage {
     /// Bumped when the producer publishes a new frame for the same source.
     pub revision: u64,
     pub upload: ImageUploadStats,
+    /// Monotonic frame sequence submitted before this image entered `TextureCache`.
+    pub(crate) installed_after_seq: u64,
 }
 
 impl std::fmt::Debug for GpuImage {
@@ -103,6 +105,7 @@ impl GpuImage {
                 resident_bytes: bytes,
                 ..Default::default()
             },
+            installed_after_seq: 0,
         })
     }
 
@@ -123,6 +126,7 @@ impl GpuImage {
                 resident_bytes: bytes,
                 ..Default::default()
             },
+            installed_after_seq: 0,
         }
     }
 
@@ -158,6 +162,7 @@ impl GpuImage {
                 resident_bytes: bytes,
                 ..Default::default()
             },
+            installed_after_seq: 0,
         }
     }
 
@@ -257,15 +262,25 @@ impl TextureFactory {
 pub(crate) struct TextureCache {
     pub(crate) entries: FxHashMap<Arc<str>, GpuImage>,
     pub(crate) pending_upload: ImageUploadStats,
-    retired: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+    external_lease_count: usize,
+    retired: Vec<(u64, Arc<dyn std::any::Any + Send + Sync>)>,
 }
 
 impl TextureCache {
-    pub(crate) fn install(&mut self, source: &str, image: GpuImage) {
+    pub(crate) fn has_external_leases(&self) -> bool {
+        self.external_lease_count > 0
+    }
+
+    pub(crate) fn install(&mut self, source: &str, mut image: GpuImage, submitted_seq: u64) {
+        image.installed_after_seq = submitted_seq;
+        if image.lease.is_some() {
+            self.external_lease_count = self.external_lease_count.saturating_add(1);
+        }
         if let Some(old) = self.entries.insert(Arc::from(source), image)
             && let Some(lease) = old.lease
         {
-            self.retired.push(lease);
+            self.external_lease_count = self.external_lease_count.saturating_sub(1);
+            self.retired.push((old.installed_after_seq, lease));
         }
     }
 
@@ -283,19 +298,23 @@ impl TextureCache {
         if let Some(old) = self.entries.remove(source)
             && let Some(lease) = old.lease
         {
-            self.retired.push(lease);
+            self.external_lease_count = self.external_lease_count.saturating_sub(1);
+            self.retired.push((old.installed_after_seq, lease));
         }
     }
 
     pub(crate) fn clear(&mut self) {
         for (_, old) in self.entries.drain() {
             if let Some(lease) = old.lease {
-                self.retired.push(lease);
+                self.retired.push((old.installed_after_seq, lease));
             }
         }
+        self.external_lease_count = 0;
     }
 
-    pub(crate) fn take_retired_leases(&mut self) -> Vec<Arc<dyn std::any::Any + Send + Sync>> {
+    pub(crate) fn take_retired_leases(
+        &mut self,
+    ) -> Vec<(u64, Arc<dyn std::any::Any + Send + Sync>)> {
         std::mem::take(&mut self.retired)
     }
 

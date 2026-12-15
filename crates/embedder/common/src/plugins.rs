@@ -243,6 +243,18 @@ pub(crate) fn external_textures(inbox: &Arc<Inbox>) -> impasto::ExternalTextureR
                     frame: Some(metal_frame(texture, chroma, size, geometry, false)),
                 });
             }
+            #[cfg(target_os = "android")]
+            impasto::ExternalTextureOp::Publish(impasto::TextureFrame::HardwareBuffer {
+                buffer,
+                acquire_fence,
+                size,
+                geometry,
+            }) => {
+                queue.post(Command::ExternalGpuTexture {
+                    source,
+                    frame: Some(hardware_buffer_frame(buffer, acquire_fence, size, geometry)),
+                });
+            }
             impasto::ExternalTextureOp::Publish(impasto::TextureFrame::Rgba(frame)) => {
                 let frame = Some(crate::ExternalFrame {
                     cpu_readback: false,
@@ -293,6 +305,40 @@ pub fn metal_frame(
             image.upload.external_direct_import = 0;
             image.upload.external_gpu_convert = 1;
         }
+        Some(image)
+    })
+}
+
+#[cfg(target_os = "android")]
+#[expect(
+    unsafe_code,
+    reason = "the SDK retains immutable AndroidHardwareBuffer leases until GPU retirement"
+)]
+fn hardware_buffer_frame(
+    buffer: impasto::AndroidHardwareBuffer,
+    acquire_fence: Option<Arc<std::os::fd::OwnedFd>>,
+    size: [u32; 2],
+    geometry: impasto::FrameGeometry,
+) -> crate::ImportExternalFrame {
+    Box::new(move |raster| {
+        // Asynchronous acquire_fence GPU import lands in Phase 1B; reject fenced
+        // frames until then rather than sampling an unsynchronized buffer.
+        if acquire_fence.is_some() {
+            return None;
+        }
+        let ptr = std::ptr::NonNull::new(buffer.as_ptr().cast_mut())?;
+        let lease = buffer.clone();
+        // SAFETY: the SDK constructor guarantees a live, GPU-sampleable AHardwareBuffer
+        // whose backing storage remains immutable until `lease` drops after GPU retirement.
+        let mut image = unsafe {
+            raster
+                .import_android_texture(ptr, raster::PixelSize::new(size[0], size[1]), move || {
+                    lease.set_release(impasto::HardwareBufferRelease::Completed);
+                    drop(lease);
+                })
+                .ok()??
+        };
+        image.geometry = geometry;
         Some(image)
     })
 }

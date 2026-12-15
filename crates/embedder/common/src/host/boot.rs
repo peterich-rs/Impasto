@@ -828,11 +828,33 @@ fn spawn_raster_port(
         ))
     };
     if split {
-        let slot = Arc::new(RunnerSlot::new(Arc::clone(&runners.raster)));
+        let slot = Arc::new(RunnerSlot::<RasterHost>::new(Arc::clone(&runners.raster)));
         let target = Arc::clone(&slot);
+        let wakeup_slot = Arc::downgrade(&slot);
+        let wakeup_runner = Arc::clone(&runners.raster);
+        let pending_poll = Arc::new(AtomicBool::new(false));
+        let wakeup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if pending_poll.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let Some(slot) = wakeup_slot.upgrade() else {
+                return;
+            };
+            let flag = Arc::clone(&pending_poll);
+            wakeup_runner.post(Box::new(move || {
+                flag.store(false, Ordering::Release);
+                slot.with(|graphics| {
+                    let _ = graphics.raster.borrow_mut().poll_retired_leases();
+                });
+            }));
+        });
         let (ready, response) = mpsc::sync_channel(1);
         runners.raster.post(Box::new(move || {
             let result = create().map(|(raster, open_ms)| {
+                raster
+                    .raster
+                    .borrow_mut()
+                    .set_retirement_wakeup(Some(wakeup));
                 target.install(raster);
                 open_ms
             });
@@ -841,6 +863,15 @@ fn spawn_raster_port(
         Ok((RasterPort::Remote(slot), Some(response), None))
     } else {
         let (raster, open_ms) = create()?;
+        let queue = Arc::downgrade(inbox);
+        raster
+            .raster
+            .borrow_mut()
+            .set_retirement_wakeup(Some(Arc::new(move || {
+                if let Some(queue) = queue.upgrade() {
+                    queue.post(Command::PollRetiredTextures);
+                }
+            })));
         Ok((RasterPort::Local(Box::new(raster)), None, Some(open_ms)))
     }
 }

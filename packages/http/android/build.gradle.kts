@@ -5,5 +5,5 @@ plugins {
 android {
     namespace = "dev.impasto.plugins.http"
     compileSdk = 35
-    defaultConfig { minSdk = 24 }
+    defaultConfig { minSdk = 26 }
 }

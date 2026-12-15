@@ -17,6 +17,7 @@ mod picture_cache;
 mod pipeline_cache;
 mod playback;
 mod profiler;
+mod retire;
 mod runtime_effect;
 mod shaper;
 mod status;
@@ -26,12 +27,8 @@ mod textures;
 #[cfg(test)]
 mod tests;
 
-#[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
-use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashMap;
-#[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
-use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -316,21 +313,65 @@ struct DeviceState {
     shadow_cache: RefCell<playback::ShadowCache>,
     picture_cache: RefCell<picture_cache::PictureCache>,
     offscreen_generations: HashMap<Arc<str>, (u64, u32, u32)>,
-    /// GPU resource leases kept alive across the frames still in flight.
-    /// Headless CPU targets drop textures immediately and do not retire frames.
-    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
-    retired_frames: VecDeque<Vec<Arc<dyn Any + Send + Sync>>>,
+    /// GPU completion-driven retirement queue for external texture leases.
+    retirements: retire::RetirementQueue,
     gpu: RefCell<Option<GpuBackend>>,
 }
 
 impl DeviceState {
-    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
-    fn advance_retired_frames(&mut self) {
-        let newly_retired = self.textures.take_retired_leases();
-        self.retired_frames.push_back(newly_retired);
-        while self.retired_frames.len() > 2 {
-            self.retired_frames.pop_front();
+    fn install_texture(&mut self, source: &str, image: GpuImage) {
+        let submitted_seq = self.retirements.current_submitted_seq();
+        self.textures.install(source, image, submitted_seq);
+        self.flush_evicted_leases();
+    }
+
+    fn forget_texture(&mut self, source: &str) {
+        self.textures.forget(source);
+        self.flush_evicted_leases();
+    }
+
+    fn clear_textures(&mut self) {
+        self.textures.clear();
+        self.flush_evicted_leases();
+    }
+
+    fn flush_evicted_leases(&mut self) {
+        let mut ready = self.retirements.poll();
+        for (installed_after_seq, lease) in self.textures.take_retired_leases() {
+            ready.extend(self.retirements.retire_lease(installed_after_seq, lease));
         }
+        drop(ready);
+    }
+
+    #[cfg_attr(
+        not(any(target_os = "ios", target_os = "macos", target_os = "android")),
+        expect(
+            dead_code,
+            reason = "async frame completion is queried by Apple and Android GPU present paths"
+        )
+    )]
+    fn needs_async_frame_completion(&self) -> bool {
+        self.textures.has_external_leases() || self.retirements.has_pending()
+    }
+
+    #[cfg_attr(
+        not(any(target_os = "ios", target_os = "macos", target_os = "android")),
+        expect(
+            dead_code,
+            reason = "frame completion is invoked by Apple and Android GPU present paths"
+        )
+    )]
+    fn finish_frame(&mut self, completion: retire::FrameCompletion) {
+        let mut ready = self.retirements.on_frame_submitted(completion);
+        for (installed_after_seq, lease) in self.textures.take_retired_leases() {
+            ready.extend(self.retirements.retire_lease(installed_after_seq, lease));
+        }
+        drop(ready);
+    }
+
+    fn poll_retired_leases(&mut self) -> bool {
+        self.flush_evicted_leases();
+        self.retirements.has_pending()
     }
 }
 
@@ -344,9 +385,10 @@ impl Drop for DeviceState {
         self.picture_cache.get_mut().clear();
         self.shadow_cache.get_mut().clear();
         self.offscreen_generations.clear();
-        let _ = self.textures.take_retired_leases();
-        #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
-        self.retired_frames.clear();
+        let evicted = self.textures.take_retired_leases();
+        let retired = self.retirements.mark_all_completed();
+        drop(evicted);
+        drop(retired);
         *self.gpu.get_mut() = None;
     }
 }
@@ -394,6 +436,7 @@ pub struct Rasterizer {
     gpu_sample: GpuSample,
     render_time_ms: f64,
     first_render_ms: Option<f64>,
+    retirement_wakeup: Option<retire::Wakeup>,
     #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
     pipeline_cache_dir: Option<std::path::PathBuf>,
 }
@@ -424,6 +467,7 @@ impl Rasterizer {
             gpu_sample: GpuSample::default(),
             render_time_ms: 0.0,
             first_render_ms: None,
+            retirement_wakeup: None,
             #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
             pipeline_cache_dir: None,
         })
@@ -447,11 +491,32 @@ impl Rasterizer {
             shadow_cache: RefCell::new(playback::ShadowCache::default()),
             picture_cache: RefCell::new(picture_cache::PictureCache::default()),
             offscreen_generations: HashMap::new(),
-            #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
-            retired_frames: VecDeque::new(),
+            retirements: retire::RetirementQueue::new(
+                self.retirement_wakeup.as_ref().map(Arc::clone),
+            ),
             gpu: RefCell::new(None),
         });
         generation
+    }
+
+    /// Registers a wakeup callback invoked when background GPU frame completion
+    /// frees retired external texture leases, so the raster queue can drain
+    /// them without waiting for a subsequent `present()`.
+    pub fn set_retirement_wakeup(&mut self, wakeup: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.retirement_wakeup = wakeup;
+        if let Some(device) = self.device.as_mut() {
+            device
+                .retirements
+                .set_wakeup(self.retirement_wakeup.as_ref().map(Arc::clone));
+        }
+    }
+
+    /// Drains any retired external texture leases whose GPU frames have
+    /// completed. Returns `true` if more retirements remain in flight.
+    pub fn poll_retired_leases(&mut self) -> bool {
+        self.device
+            .as_mut()
+            .is_some_and(DeviceState::poll_retired_leases)
     }
 
     pub fn options(&self) -> RasterOptions {
@@ -569,7 +634,7 @@ impl Rasterizer {
         if let Some(device) = self.device.as_mut() {
             let mut shared = image.clone();
             shared.upload = ImageUploadStats::default();
-            device.textures.install(source, shared);
+            device.install_texture(source, shared);
             self.bump_texture_epoch();
         }
     }
@@ -588,21 +653,21 @@ impl Rasterizer {
 
     pub fn install_uploaded(&mut self, source: &str, image: &GpuImage) {
         if let Some(device) = self.device.as_mut() {
-            device.textures.install(source, image.clone());
+            device.install_texture(source, image.clone());
             self.bump_texture_epoch();
         }
     }
 
     pub fn forget_texture(&mut self, source: &str) {
         if let Some(device) = self.device.as_mut() {
-            device.textures.forget(source);
+            device.forget_texture(source);
             self.bump_texture_epoch();
         }
     }
 
     pub fn invalidate_textures(&mut self) {
         if let Some(device) = self.device.as_mut() {
-            device.textures.clear();
+            device.clear_textures();
             self.bump_texture_epoch();
         }
     }
@@ -1101,7 +1166,7 @@ impl Rasterizer {
                 .render_requested(device.generation, self.render_time_ms, &requests);
         let updated = !rendered.is_empty();
         for (source, img) in rendered {
-            device.textures.install(&source, img);
+            device.install_texture(&source, img);
         }
         if updated {
             self.bump_texture_epoch();
@@ -1122,7 +1187,7 @@ impl Rasterizer {
             .collect();
         for id in stale {
             device.offscreen_generations.remove(&id);
-            device.textures.forget(&id);
+            device.forget_texture(&id);
             mutated = true;
         }
         if specs.is_empty() {
@@ -1194,7 +1259,8 @@ impl Rasterizer {
             let snapshot = surface.image_snapshot();
             let bytes = u64::from(spec.width) * u64::from(spec.height) * 4;
             let gpu_img = GpuImage::from_skia_image(device.generation, snapshot, bytes);
-            device.textures.install(&spec.id, gpu_img);
+            let submitted_seq = device.retirements.current_submitted_seq();
+            device.textures.install(&spec.id, gpu_img, submitted_seq);
             device.offscreen_generations.insert(
                 Arc::clone(&spec.id),
                 (spec.generation, spec.width, spec.height),
@@ -1203,24 +1269,40 @@ impl Rasterizer {
         }
         drop(gpu_ref);
         if mutated {
+            if let Some(device) = self.device.as_mut() {
+                device.flush_evicted_leases();
+            }
             self.bump_texture_epoch();
         }
     }
 
-    pub fn supports_hardware_buffers(&self) -> bool {
+    pub fn hardware_buffer_capabilities(&self) -> impasto::HardwareBufferCapabilities {
         #[cfg(target_os = "android")]
         {
-            self.device
-                .as_ref()
-                .is_some_and(|device| match device.gpu.borrow_mut().as_mut() {
-                    Some(GpuBackend::Vulkan(vk_ctx)) => vk_ctx.ahb_supported(),
-                    _ => false,
-                })
+            self.device.as_ref().map_or_else(
+                impasto::HardwareBufferCapabilities::default,
+                |device| match device.gpu.borrow_mut().as_mut() {
+                    Some(GpuBackend::Vulkan(vk_ctx)) => {
+                        vk_ctx.hardware_buffer_capabilities(device.generation)
+                    }
+                    Some(GpuBackend::Gles(_)) => impasto::HardwareBufferCapabilities {
+                        generation: device.generation,
+                        rgba8: false,
+                        yuv: false,
+                        native_fence: false,
+                    },
+                    None => impasto::HardwareBufferCapabilities::default(),
+                },
+            )
         }
         #[cfg(not(target_os = "android"))]
         {
-            false
+            impasto::HardwareBufferCapabilities::default()
         }
+    }
+
+    pub fn supports_hardware_buffers(&self) -> bool {
+        self.hardware_buffer_capabilities().rgba8
     }
 
     /// Imports an Android hardware buffer frame.
