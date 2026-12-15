@@ -67,8 +67,15 @@ pub fn build(app: &App, options: BuildOptions, target: BuildTarget<'_>) -> Resul
             let platform = plugins::standalone(app, platform)?;
             let descriptor_target = platform.or_else(|| app.targets.first().map(String::as_str));
             let native = descriptor_target
-                .map(|target| plugins::prepare(app, target, options.verbose))
+                .map(|target| {
+                    let step = toolchain::Step::start(format!("Preparing {target} plugins"));
+                    let native = plugins::prepare(app, target, options.verbose)?;
+                    step.finish();
+                    Ok::<_, anyhow::Error>(native)
+                })
                 .transpose()?;
+            let step =
+                toolchain::Step::start(format!("Bundling application ({})", profile(&options)));
             let mut directory = app.build_dir();
             if let Some(platform) = platform {
                 directory = directory
@@ -116,6 +123,7 @@ pub fn build(app: &App, options: BuildOptions, target: BuildTarget<'_>) -> Resul
             if let Some(contract) = contract {
                 fs::write(directory.join("plugins-manifest.json"), contract)?;
             }
+            step.finish();
         }
         "apk" => {
             android(app, &options, AndroidArtifact::Apk, false)?;
@@ -431,8 +439,14 @@ fn android(
     app.require("android")?;
     let framework = toolchain::framework()?;
     crate::project::create::scaffold(app)?;
+    let step = toolchain::Step::start("Preparing Android plugins");
     let mut native = plugins::prepare(app, "android", options.verbose)?;
+    step.finish();
 
+    let step = toolchain::Step::start(format!(
+        "Bundling Android application ({})",
+        profile(options)
+    ));
     let bundle = bundle_for_host(
         app,
         options,
@@ -442,6 +456,7 @@ fn android(
             .join(profile(options)),
         &mut native,
     )?;
+    step.finish();
     let project = app.root.join("android");
     let generated = app.generated_dir().join("android");
     let gradle_output = app.build_dir().join("android/gradle");
@@ -508,7 +523,19 @@ fn android(
             command.arg(format!(":{module}:assemble{mode}"));
         }
     }
-    toolchain::run(command, "Build Android application")?;
+    if options.verbose {
+        command.arg("--info");
+    }
+    let artifact_label = match artifact {
+        AndroidArtifact::Apk => "APK",
+        AndroidArtifact::Bundle => "App Bundle",
+        AndroidArtifact::Library => "AAR",
+    };
+    let step = toolchain::Step::start(format!(
+        "Building Android {artifact_label} with Gradle ({mode})"
+    ));
+    toolchain::run_verbose(command, "Build Android application", options.verbose)?;
+    step.finish();
     let profile = mode.to_lowercase();
     let output = gradle_output;
     let artifacts = app.build_dir().join("android");
@@ -649,14 +676,18 @@ pub fn macos(app: &App, options: &BuildOptions) -> Result<PlatformArtifact> {
     }
     let framework = toolchain::framework()?;
     crate::project::create::scaffold(app)?;
+    let step = toolchain::Step::start("Preparing macOS plugins");
     let mut native = plugins::prepare(app, "macos", options.verbose)?;
+    step.finish();
     crate::platforms::ios::verify_runner_entitlements(
         &app.root.join("macos/Runner/Runner.entitlements"),
         &native.inputs().required_entitlements,
     )?;
     let profile = profile(options);
     let project = app.build_dir().join("macos").join(profile);
+    let step = toolchain::Step::start(format!("Bundling macOS application ({profile})"));
     let bundle = bundle_for_host(app, options, "macos", &project.join("bundle"), &mut native)?;
+    step.finish();
     let rust_target_dir = toolchain::target_dir(&framework.join("target"))?;
     let archive_lock =
         crate::platforms::ios::lock_directory(&rust_target_dir.join(".impasto-macos"))?;
@@ -665,6 +696,7 @@ pub fn macos(app: &App, options: &BuildOptions) -> Result<PlatformArtifact> {
         "x86_64" => ("x86_64-apple-darwin", "x86_64"),
         arch => bail!("Unsupported macOS host architecture {arch}"),
     };
+    let step = toolchain::Step::start(format!("Compiling macOS Rust host ({target}, {profile})"));
     let flags = crate::platforms::ios::build_rust(
         &native.workspace,
         &rust_target_dir,
@@ -674,6 +706,7 @@ pub fn macos(app: &App, options: &BuildOptions) -> Result<PlatformArtifact> {
         "13.0",
         native.native_exports(),
     )?;
+    step.finish();
     let library = project.join("libimpasto_app.a");
     fs::copy(
         rust_target_dir.join(profile).join("libimpasto_app.a"),
@@ -737,7 +770,9 @@ pub fn macos(app: &App, options: &BuildOptions) -> Result<PlatformArtifact> {
         command.arg("-quiet");
     }
     command.arg("build");
-    toolchain::run(command, "Build macOS application")?;
+    let step = toolchain::Step::start(format!("Building macOS app with Xcode ({configuration})"));
+    toolchain::run_verbose(command, "Build macOS application", options.verbose)?;
+    step.finish();
     if !application.join("Contents/MacOS/impasto").is_file() {
         bail!("Incomplete macOS app at {}", application.display());
     }

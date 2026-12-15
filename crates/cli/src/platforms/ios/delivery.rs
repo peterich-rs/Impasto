@@ -24,7 +24,9 @@ pub(crate) fn archive(app: &App, options: &BuildOptions) -> Result<PathBuf> {
     let archive = output.join("Impasto.xcarchive");
     let mut command = prepared.xcodebuild();
     command.arg("-archivePath").arg(&archive).arg("archive");
-    toolchain::run(command, "Archive the iOS application")?;
+    let step = toolchain::Step::start("Archiving iOS application with Xcode");
+    toolchain::run_verbose(command, "Archive the iOS application", prepared.verbose)?;
+    step.finish();
     let application = archive.join("Products/Applications/Impasto.app");
     crate::project::branding::verify_bundle_id(
         app,
@@ -91,7 +93,12 @@ pub(crate) fn export_ipa(
         .arg(export_options)
         .arg("-exportPath")
         .arg(&destination);
-    toolchain::run(command, "Export iOS IPA")?;
+    if !options.verbose {
+        command.arg("-quiet");
+    }
+    let step = toolchain::Step::start("Exporting iOS IPA with Xcode");
+    toolchain::run_verbose(command, "Export iOS IPA", options.verbose)?;
+    step.finish();
     let mut ipas = fs::read_dir(&destination)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -249,8 +256,12 @@ pub(crate) fn xcframework(app: &App, options: &BuildOptions) -> Result<PathBuf> 
     let output = app.build_dir().join("ios/sdk");
     let _lock = lock_directory(&output)?;
     let staging = unique_directory(&output)?;
+    let step = toolchain::Step::start("Preparing iOS plugins");
     let mut native = plugins::prepare(app, "ios", options.verbose)?;
+    step.finish();
+    let step = toolchain::Step::start("Bundling iOS application (release)");
     let app_bundle = bundle_for_host(app, options, "ios", &staging.join("Bundle"), &mut native)?;
+    step.finish();
     crate::workflow::build::stage_assets(
         app,
         &framework,
@@ -289,7 +300,9 @@ pub(crate) fn xcframework(app: &App, options: &BuildOptions) -> Result<PathBuf> 
         .arg(&simulator)
         .arg("-output")
         .arg(&result);
-    toolchain::run(command, "Assemble ImpastoHost.xcframework")?;
+    let step = toolchain::Step::start("Assembling ImpastoHost.xcframework");
+    toolchain::run_verbose(command, "Assemble ImpastoHost.xcframework", options.verbose)?;
+    step.finish();
     verify_xcframework(&result)?;
     write_integration(app, &staging, &native, &flags)?;
     Ok(result)

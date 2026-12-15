@@ -261,17 +261,12 @@ fn export_descriptors(
     verbose: bool,
 ) -> Result<Vec<Descriptor>> {
     let mut command = Command::new("cargo");
+    command.current_dir(workspace).arg("run");
+    if !verbose {
+        command.arg("--quiet");
+    }
     command
-        .current_dir(workspace)
-        .args([
-            "run",
-            "--quiet",
-            "--locked",
-            "-p",
-            registry_name,
-            "--bin",
-            descriptor_bin,
-        ])
+        .args(["--locked", "-p", registry_name, "--bin", descriptor_bin])
         .arg("--target-dir")
         .arg(toolchain::target_dir(&framework.join("target"))?);
     if target == "macos" && has_platform_projects {
@@ -297,14 +292,19 @@ fn export_descriptors(
         .join("\x1f");
         command.env("CARGO_ENCODED_RUSTFLAGS", flags);
     }
-    if verbose {
-        eprintln!("Export {target} plugin declarations: {command:?}");
-    }
-    let output = command
-        .env_remove("IMPASTO_NATIVE_EXPORTS")
-        .output()
-        .context("Start the Rust plugin declaration exporter")?;
+    command.env_remove("IMPASTO_NATIVE_EXPORTS");
+    let output = toolchain::run_capture(
+        command,
+        &format!("Export {target} plugin declarations"),
+        verbose,
+    )?;
     if !output.status.success() {
+        if verbose {
+            bail!(
+                "Exporting {target} plugin declarations failed ({})",
+                output.status
+            );
+        }
         bail!(
             "Exporting {target} plugin declarations failed\n{}",
             String::from_utf8_lossy(&output.stderr)

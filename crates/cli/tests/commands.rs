@@ -1071,4 +1071,131 @@ fn builds_dependency_first() {
         }
         assert!(!sandbox.0.join("build").exists());
     }
+
+    #[test]
+    fn create_plugin_scaffolds_runnable_example_app() {
+        let sandbox = Sandbox::new();
+        success(sandbox.cli(&[
+            "create",
+            "demo-plugin",
+            "--plugin",
+            "--platforms",
+            "ios,macos",
+        ]));
+
+        let plugin = sandbox.0.join("demo-plugin");
+        let example = plugin.join("example");
+        let manifest = fs::read_to_string(example.join("app.toml")).expect("example manifest");
+        assert!(
+            manifest.contains("name = \"demo-plugin-example\""),
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains("targets = [\"ios\", \"macos\"]"),
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains("\"@plugins/demo-plugin\" = { path = \"..\" }"),
+            "{manifest}"
+        );
+        assert!(
+            example
+                .join("ios/Runner.xcodeproj/project.pbxproj")
+                .is_file()
+        );
+        assert!(
+            example
+                .join("macos/Runner.xcodeproj/project.pbxproj")
+                .is_file()
+        );
+        assert!(!example.join("android").exists());
+
+        for target in ["ios", "macos"] {
+            let swift_pkg = fs::read_to_string(
+                example
+                    .join(".impasto/darwin")
+                    .join(target)
+                    .join("ImpastoGeneratedPlugins/Package.swift"),
+            )
+            .expect("generated SwiftPM umbrella");
+            assert!(swift_pkg.contains("ImpastoDemoPlugin"), "{swift_pkg}");
+
+            let plugin_manifest = fs::read_to_string(
+                example.join(format!(".impasto/plugins-manifest.{target}.json")),
+            )
+            .expect("example plugin manifest");
+            assert!(
+                plugin_manifest.contains("@plugins/demo-plugin"),
+                "{plugin_manifest}"
+            );
+        }
+
+        let run_in = |dir: &PathBuf, args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_impasto"))
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("impasto")
+        };
+
+        success(run_in(&plugin, &["test"]));
+        success(run_in(&example, &["test"]));
+        success(run_in(
+            &plugin,
+            &["analyze", "--all-targets", "--deny-warnings"],
+        ));
+        success(run_in(
+            &example,
+            &["analyze", "--all-targets", "--deny-warnings"],
+        ));
+    }
+
+    #[test]
+    fn build_bundle_reports_stage_progress_and_verbose_output_on_stderr() {
+        let sandbox = Sandbox::new();
+        fs::create_dir(sandbox.0.join("src")).expect("src");
+        fs::create_dir(sandbox.0.join("assets")).expect("assets");
+        fs::write(
+            sandbox.0.join("src/main.tsx"),
+            "export const value = 'progress-fixture';",
+        )
+        .expect("entry");
+        fs::write(
+            sandbox.0.join("app.toml"),
+            "name = 'progress-fixture'\nversion = '1.0.0'\ntargets = ['macos']\n",
+        )
+        .expect("manifest");
+
+        let normal = sandbox.cli(&["build", "bundle", "--debug"]);
+        assert!(
+            normal.status.success(),
+            "{}",
+            String::from_utf8_lossy(&normal.stderr)
+        );
+        assert!(
+            normal.stdout.is_empty(),
+            "stdout must stay clean: {}",
+            String::from_utf8_lossy(&normal.stdout)
+        );
+        let normal_err = String::from_utf8_lossy(&normal.stderr);
+        assert!(
+            normal_err.contains("impasto: Preparing macos plugins...")
+                && normal_err.contains("impasto: Bundling application (debug)..."),
+            "{normal_err}"
+        );
+        assert!(!normal_err.contains("impasto: + "), "{normal_err}");
+
+        let verbose = sandbox.cli(&["build", "bundle", "--debug", "-v"]);
+        assert!(
+            verbose.status.success(),
+            "{}",
+            String::from_utf8_lossy(&verbose.stderr)
+        );
+        let verbose_err = String::from_utf8_lossy(&verbose.stderr);
+        assert!(
+            verbose_err.contains("impasto: Oxc + Rolldown")
+                && verbose_err.contains("impasto: + cargo run"),
+            "{verbose_err}"
+        );
+    }
 }

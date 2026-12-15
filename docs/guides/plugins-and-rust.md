@@ -7,7 +7,7 @@ Use `impasto` for app UI and reactive state. Declare plugins in `app.toml` when 
 
 ## Application vs. Plugin Structure
 
-Run `impasto create demo --with-rust` (or `impasto init-rust` inside an existing app) to add an application Rust crate. Run `impasto create my-plugin --plugin --platforms ios,android` to scaffold a standalone plugin with Rust bindings and runnable headless tests.
+Run `impasto create demo --with-rust` (or `impasto init-rust` inside an existing app) to add an application Rust crate. Run `impasto create my-plugin --plugin --platforms ios,android` to scaffold a standalone plugin with Rust bindings, runnable headless tests, and a host `example/` app wired to `{ path = ".." }` for end-to-end native verification (`cd my-plugin/example && impasto run`).
 
 The camera plugin has Android, iOS, and macOS projects. See [`packages/camera`](../../packages/camera).
 
