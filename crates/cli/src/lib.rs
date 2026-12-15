@@ -43,7 +43,7 @@ enum Command {
         name: String,
         #[arg(long)]
         with_rust: bool,
-        /// Generate a native plugin instead of an application.
+        /// Generate a native plugin with an `example/` host app instead of an application.
         #[arg(long, conflicts_with = "with_rust")]
         plugin: bool,
         /// Platform projects to generate for a plugin.

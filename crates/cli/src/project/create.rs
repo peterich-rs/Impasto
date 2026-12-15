@@ -356,7 +356,86 @@ pub(crate) fn plugin(name: &str, platforms: &[String]) -> Result<()> {
             "import {{ assert, test }} from \"impasto:test\";\nimport {{ greet }} from \"../src/index.ts\";\n\ntest(\"native greet\", () => assert.equal(greet(), \"Hello from {name}\"));\n"
         ),
     )?;
-    sync::sync(&App::for_plugin(root.to_path_buf())?, None)
+    sync::sync(&App::for_plugin(root.to_path_buf())?, None)?;
+    plugin_example(root, name, &package, platforms)
+}
+
+fn plugin_example(root: &Path, name: &str, package: &str, platforms: &[String]) -> Result<()> {
+    let example = root.join("example");
+    fs::create_dir(&example)?;
+    fs::create_dir(example.join("src"))?;
+    fs::create_dir(example.join("tests"))?;
+    fs::create_dir(example.join("assets"))?;
+    fs::write(
+        example.join("assets/logo.png"),
+        include_bytes!("../../templates/app/logo.png"),
+    )?;
+    fs::write(
+        example.join("app.toml"),
+        format!(
+            "name = \"{name}-example\"\nversion = \"0.1.0\"\ntargets = {platforms:?}\n\n[branding]\nicon = \"assets/logo.png\"\n\n[dependencies]\n{package:?} = {{ path = \"..\" }}\n"
+        ),
+    )?;
+    fs::write(
+        example.join("src/main.tsx"),
+        include_str!("../../templates/app/main.tsx"),
+    )?;
+    fs::write(
+        example.join("src/App.tsx"),
+        format!(
+            r#"import {{ Image, signal, Text, View }} from "impasto";
+import {{ greet }} from {package:?};
+import logo from "../assets/logo.png";
+
+export function App() {{
+  const message = signal(greet());
+  const calls = signal(1);
+
+  const callPlugin = () => {{
+    calls.update((count) => count + 1);
+    message.set(greet());
+  }};
+
+  return (
+    <View class="flex-1 items-center justify-center gap-3 p-4">
+      <Image accessibilityLabel="Impasto" source={{logo}} style={{{{ width: 72, height: 72 }}}} />
+      <Text class="text-lg">{{message()}}</Text>
+      <Text>{{`Calls: ${{calls()}}`}}</Text>
+      <View
+        class="rounded-md bg-blue-600 px-4 py-2"
+        role="button"
+        focusable
+        onClick={{callPlugin}}
+      >
+        <Text class="text-white">Call greet()</Text>
+      </View>
+    </View>
+  );
+}}
+"#
+        ),
+    )?;
+    fs::write(
+        example.join("tests/app.test.tsx"),
+        format!(
+            r#"import {{ expect, fire, screen, test }} from "impasto:test";
+import {{ App }} from "../src/App.tsx";
+
+test("renders plugin greeting and invokes native export", async () => {{
+  await screen.mount(App);
+  expect(await screen.byLabel("Impasto")).toBeVisible();
+  expect(await screen.byText("Hello from {name}")).toBeVisible();
+  expect(await screen.byText("Calls: 1")).toBeVisible();
+
+  await fire.click(await screen.byRole("button", {{ name: "Call greet()" }}));
+  expect(await screen.byText("Calls: 2")).toBeVisible();
+}});
+"#
+        ),
+    )?;
+    let app = App::load(&example)?;
+    scaffold(&app)?;
+    sync::sync(&app, None)
 }
 
 fn plugin_swift(root: &Path, target: &str, module: &str, package: &str) -> Result<()> {

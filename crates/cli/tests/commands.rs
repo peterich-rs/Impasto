@@ -1071,4 +1071,82 @@ fn builds_dependency_first() {
         }
         assert!(!sandbox.0.join("build").exists());
     }
+
+    #[test]
+    fn create_plugin_scaffolds_runnable_example_app() {
+        let sandbox = Sandbox::new();
+        success(sandbox.cli(&[
+            "create",
+            "demo-plugin",
+            "--plugin",
+            "--platforms",
+            "ios,macos",
+        ]));
+
+        let plugin = sandbox.0.join("demo-plugin");
+        let example = plugin.join("example");
+        let manifest = fs::read_to_string(example.join("app.toml")).expect("example manifest");
+        assert!(
+            manifest.contains("name = \"demo-plugin-example\""),
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains("targets = [\"ios\", \"macos\"]"),
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains("\"@plugins/demo-plugin\" = { path = \"..\" }"),
+            "{manifest}"
+        );
+        assert!(
+            example
+                .join("ios/Runner.xcodeproj/project.pbxproj")
+                .is_file()
+        );
+        assert!(
+            example
+                .join("macos/Runner.xcodeproj/project.pbxproj")
+                .is_file()
+        );
+        assert!(!example.join("android").exists());
+
+        for target in ["ios", "macos"] {
+            let swift_pkg = fs::read_to_string(
+                example
+                    .join(".impasto/darwin")
+                    .join(target)
+                    .join("ImpastoGeneratedPlugins/Package.swift"),
+            )
+            .expect("generated SwiftPM umbrella");
+            assert!(swift_pkg.contains("ImpastoDemoPlugin"), "{swift_pkg}");
+
+            let plugin_manifest = fs::read_to_string(
+                example.join(format!(".impasto/plugins-manifest.{target}.json")),
+            )
+            .expect("example plugin manifest");
+            assert!(
+                plugin_manifest.contains("@plugins/demo-plugin"),
+                "{plugin_manifest}"
+            );
+        }
+
+        let run_in = |dir: &PathBuf, args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_impasto"))
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("impasto")
+        };
+
+        success(run_in(&plugin, &["test"]));
+        success(run_in(&example, &["test"]));
+        success(run_in(
+            &plugin,
+            &["analyze", "--all-targets", "--deny-warnings"],
+        ));
+        success(run_in(
+            &example,
+            &["analyze", "--all-targets", "--deny-warnings"],
+        ));
+    }
 }
