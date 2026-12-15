@@ -4,7 +4,7 @@ This plan is grounded in a workspace-wide source audit (21 crates under `crates/
 
 ---
 
-## 1. Core Engineering Principles (Especially for Rust / QuickJS FFI)
+## 1. Core Engineering Principles (Especially for Rust / QuickJS FFI & Crate Boundaries)
 
 1. **Correctness first, measured performance for selection**: Prove functional, memory, and ownership correctness first; then select among equivalent implementations using measured release A/B data on the same machine, toolchain, and interleaved runs. When performance is equivalent (within noise), prefer the simpler implementation with clearer ownership.
 2. **Do not migrate solely to remove `unsafe`, remove global tables, or add wrappers**: Necessary `unsafe`, bare function pointers, and raw QuickJS APIs are acceptable. Keep the current implementation as baseline unless measured gains justify migration.
@@ -12,6 +12,10 @@ This plan is grounded in a workspace-wide source audit (21 crates under `crates/
 4. **FFI change verification baseline**:
    - **Correctness**: Cover exception propagation, getter re-entrancy, GC/finalizers, foreign-context isolation, VM teardown and recreation, thread handoff, shutdown cleanup, and early-return release paths.
    - **Performance and counters**: Measure allocations, value/atom dup counts, and free counts in separate runs (so instrumentation does not skew timing); reuse [bench_calls](../../crates/runtime-js/tests/bench.rs#L418), [bench_list_scroll](../../crates/runtime-js/tests/bench.rs#L611), and [bench_gc_animation](../../crates/runtime-js/tests/bench.rs#L706) plus targeted benchmarks for binding creation, repeated updates, and disposal; verify median and tail frame times on real UI scenes.
+5. **Crate-creation discipline (0–1 new crate policy)**: The workspace already contains 47 crates (21 under `crates/` and 26 under `packages/`), and `tools/publish-crates.py` publishes the entire `impasto-cli` transitive closure to crates.io. **Do not create a new crate for internal organization alone.** Prefer submodules, narrow visibility, Cargo features, and CI boundary guards in [check-javascript-boundaries.py](../../tools/check-javascript-boundaries.py). Only extract a new crate when **all three** hold:
+   - It breaks a measured `dev` `opt-level = 2` serial rebuild critical path (or removes heavy transitive dependencies);
+   - It serves ≥ 2 distinct upstream consumers that do not need the rest of the crate;
+   - Submodules + Cargo features cannot achieve equivalent isolation.
 
 ---
 
@@ -29,58 +33,47 @@ flowchart LR
 
 ---
 
-## 3. Batch 1 — First Batch of PRs (Low-Risk, Independently Verifiable)
+## 3. Batch 1 — First Batch of PRs (Completed in `d1251818`)
 
-The initial stabilization work is split into three tightly scoped changes. Environment config migration folds into Phase 1A, cache coordination moves to its own PR keyed by shared scope, and scroll-physics / API changes are verified separately.
+The initial stabilization work landed in three tightly scoped fixes (PR 1–3). Environment config migration folds into Phase 1A, cache coordination moves to its own PR keyed by shared scope, and scroll-physics / API changes are verified separately.
 
-### PR 1: Fix `Host.paused` / `Inner.paused` State Drift
-- **Change**: Remove `Host.paused` from [vm/mod.rs](../../crates/runtime-js/src/player/vm/mod.rs#L79) and read `host.inner().paused.get()` as the single source of truth across `turns.rs`, `canvas.rs`, `canvas/controller.rs`, and `player/mod.rs` (eliminating lag between `lifecycle()`/`update_source()` and the next `frame()`).
-- **Verification**: Add regression tests covering pause and resume between frames, reload while paused, timer/rAF callbacks, and Canvas callbacks.
-- **Gate**: `just check`.
+### PR 1 (Done): Fix `Host.paused` / `Inner.paused` State Drift
+- **Change**: Removed `Host.paused` from [vm/mod.rs](../../crates/runtime-js/src/player/vm/mod.rs) and read `host.inner().paused.get()` as the single source of truth across `turns.rs`, `canvas.rs`, `canvas/controller.rs`, and `player/mod.rs`.
+- **Verification**: Regression tests covering pause/resume between frames, reload while paused, timer/rAF callbacks, and Canvas callbacks.
 
-### PR 2: Fix Inline-Hidden Gesture Dispatch (Keep Both Queues)
-- **Change**: Keep `StyleEngine.gestures` and `InteractionState.pending` as separate queues so the post-`MAX_SETTLE_PASSES` discard path (`let _ = tree.take_style_gestures();`) cannot swallow ordinary pointer, unlink, or cursor gestures. Route inline-hidden cancellation in [layout.rs:629-632](../../crates/engine/src/tree/layout.rs#L629-L632) to `self.style.push_gestures(gestures)`, matching [layout.rs:326-329](../../crates/engine/src/tree/layout.rs#L326-L329).
-- **Verification**: Test that hiding a pressed inline child dispatches exactly one cancel immediately without requiring another input event, and that ordinary pending events still deliver when layout hits `MAX_SETTLE_PASSES`.
-- **Gate**: `just check`.
+### PR 2 (Done): Fix Inline-Hidden Gesture Dispatch (Keep Both Queues)
+- **Change**: Kept `StyleEngine.gestures` and `InteractionState.pending` as separate queues and routed inline-hidden cancellation in [layout.rs](../../crates/engine/src/tree/layout.rs) to `self.style.push_gestures(gestures)`.
+- **Verification**: Tests verifying immediate single cancel without further input and preserving ordinary pending events when layout hits `MAX_SETTLE_PASSES`.
 
-### PR 3: Remove Dead `crates/raster` Legacy Stubs
-- **Change**:
-  - Remove constant/no-op stubs in [raster/src/lib.rs](../../crates/raster/src/lib.rs#L493-L593): `gpu_timings_pending`, `drain_gpu_timings`, `retire_gpu_timings`, `collect_resources`, `set_resource_wake`, `set_resource_prepare_deadline`, `set_resource_viewport`, and their unread fields (keep `TelemetryHub`'s `GpuSample` wire fields for DevTools v2 compatibility).
-  - Clean up all callers: [raster_host.rs](../../crates/embedder/common/src/host/raster_host.rs), [boot.rs](../../crates/embedder/common/src/host/boot.rs), [surface_cmds.rs](../../crates/embedder/common/src/host/surface_cmds.rs), [raster_host/frame.rs:58-61,112](../../crates/embedder/common/src/host/raster_host/frame.rs#L58-L61) (including unused `prepare_deadline` computation), and [crates/raster/src/tests/golden/mod.rs:40-44](../../crates/raster/src/tests/golden/mod.rs#L40-L44).
-- **Gate**: `just check` + `just raster-golden` (plus `just vsync-check` if surface retirement or scheduling is touched).
+### PR 3 (Done): Remove Dead `crates/raster` Legacy Stubs
+- **Change**: Removed constant/no-op `gpu_timings_*` and `resource_*` stubs in [raster/src/lib.rs](../../crates/raster/src/lib.rs) and cleaned up all callers in `embedder/common` and `crates/raster/src/tests/golden/mod.rs`.
 
 ---
 
 ## 4. Phase 1 — Rule 2 Embedder Boundary Cleanup & CI Guards (P0, 4 PRs)
 
-### PR 1A: Eliminate All Production Library `IMPASTO_*` Env Reads + Add CI Guard
-- **`embedder/common` (all 20 production reads)**: Cover `host/boot.rs`, `timing.rs`, `plugins.rs`, and `diagnostics/{hub,telemetry,remote,discovery,snapshot}.rs` via explicit configuration structs attached to `Boot` (only 4 construction sites workspace-wide: `macos/app.rs:639`, `android/app.rs:1069`, `ios/bridge.rs:292`, `macos/app/tests.rs:159`). Remove `diagnostics/hub.rs::start_trace` and have callers pass explicit `CaptureOptions` to `begin_capture`.
-- **`runtime-js`**: Remove `IMPASTO_TRACE` from [player/mod.rs:144](../../crates/runtime-js/src/player/mod.rs#L144); hosts inject tracing explicitly via `Session::set_trace`.
-- **`impasto` network header redaction (keep release-build safety guard)**:
-  - Inject the default redaction policy into `RequestTrace`, covering both producers ([packages/http/rust/src/trace.rs:16](../../packages/http/rust/src/trace.rs#L16) and [embedder/common/src/images/remote.rs:77](../../crates/embedder/common/src/images/remote.rs#L77)).
-  - **Release safety invariant**: Retain `cfg!(debug_assertions)` inside [crates/impasto/src/network/mod.rs:249-261](../../crates/impasto/src/network/mod.rs#L249-L261) so release builds never emit raw credentials even if configured.
-  - **Verification**: Test both producers for request and response headers covering mixed header casing, default redaction, explicit debug opt-in, and forced release redaction.
-- **CI guard**: Extend [check-javascript-boundaries.py](../../tools/check-javascript-boundaries.py) to forbid `std::env::var`/`var_os` in non-test source of `reactive`, `style`, `engine`, `javascript`, `runtime-js`, `impasto`, and `embedder/common` (except an explicit boundary helper if needed), with unit coverage in [test-repo-invariants.py](../../tools/test-repo-invariants.py).
+### PR 1A (Done): Eliminate All Production Library `IMPASTO_*` Env Reads + Add CI Guard
+- **`embedder/common`**: Replaced all 20 production env reads across `host/boot.rs`, `timing.rs`, `plugins.rs`, and `diagnostics/{hub,telemetry,remote,discovery,snapshot}.rs` with explicit [`HostConfig`](../../crates/embedder/common/src/config.rs) (parsed at the platform boundary via `HostConfig::from_lookup(|k| std::env::var_os(k))`) attached to `Boot`. Removed `diagnostics/hub.rs::start_trace` and `FpsReporter::from_env`.
+- **`runtime-js`**: Removed `IMPASTO_TRACE` from [player/mod.rs](../../crates/runtime-js/src/player/mod.rs); macOS, iOS, and Android hosts inject tracing explicitly via `Session::set_trace`.
+- **`impasto` network header redaction (kept release-build safety guard)**: Added `DiagnosticsSink::capture_raw_headers()` (default `false`) read by `RequestTrace` (covering both `packages/http` and `embedder/common/src/images/remote.rs`), while retaining `cfg!(debug_assertions)` inside [crates/impasto/src/network/mod.rs](../../crates/impasto/src/network/mod.rs) with tests covering mixed header casing, default redaction, debug opt-in, and forced release redaction.
+- **CI guard**: Extended [check-javascript-boundaries.py](../../tools/check-javascript-boundaries.py) (`check_no_library_env_reads`) to forbid `std::env::var`/`var_os` in non-test source of `reactive`, `style`, `engine`, `javascript`, `runtime-js`, `impasto`, and `embedder/common`, with unit coverage in [test-repo-invariants.py](../../tools/test-repo-invariants.py).
 
-### PR 1B: Inject Pre-Boot Runtime Owner (X8) & Fix `install_panic_hook`
+### PR 1B (Done): Inject Pre-Boot Runtime Owner (X8) & Fix `install_panic_hook`
 - **X8 (pre-boot ownership and shutdown order)**:
-  - The Android async startup path in [host/boot.rs:150-157](../../crates/embedder/common/src/host/boot.rs#L150-L157) requires `rt::handle()` *before* `prepare()` builds `Boot`.
-  - Create or inject a `HostRuntime` owner ahead of the async startup entrypoint (owning `tokio::runtime::Runtime`, `decode_slots: Arc<Semaphore>`, and `background: Arc<ThreadTaskRunner>`), defining which windows share the pool and decode semaphore and which thread performs runtime shutdown when the last window exits.
-  - Replace all 9 `rt()` call sites in `embedder/common`.
-  - **Verification**: Cover startup cancellation, startup failure, and continuing task execution on surviving windows after closing one window.
-- **Panic hook**: Replace `OnceLock<Option<Arc<DiagnosticsHub>>>` in [host/boot.rs:15-35](../../crates/embedder/common/src/host/boot.rs#L15-L35) with `RwLock<Vec<Weak<DiagnosticsHub>>>` so the first hub is not leaked and multiple hosts receive panic events.
+  - Replaced `static RT: OnceLock` / `rt()` / `handle()` in [rt.rs](../../crates/embedder/common/src/rt.rs) with an explicitly owned `HostRuntime` + `WeakHostRuntime` + `RuntimeLimits`, with deterministic `Drop` shutdown (`shutdown_background` on Tokio threads, `shutdown_timeout(250ms)` otherwise) in `Shell::finish` after UI/raster threads exit.
+  - Replaced all 9 `rt()` call sites across `exec.rs`, `watchdog.rs`, `plugins.rs`, `host/image_loader.rs`, `diagnostics/remote.rs`, and `host/boot.rs`, and updated macOS, iOS (`ImpastoIOSWindowGroup` shares `WeakHostRuntime`), and Android (`shared_host_runtime()`).
+  - **Verification**: Covered startup cancellation, startup failure, and continuing task execution on surviving windows after closing one window (`host::boot::tests`, `host::tests::closing_during_preparation`, and `impasto-embedder-macos`).
+- **Panic hook**: Replaced `OnceLock<Option<Arc<DiagnosticsHub>>>` in [host/boot.rs](../../crates/embedder/common/src/host/boot.rs) with `RwLock<Vec<Weak<DiagnosticsHub>>>` + `Once` so hubs are never leaked and multiple hosts receive panic events.
 
-### PR 1C: Deduplicate Platform Script Entry (X6, Keeping Bytecode Trust Boundary) & `Boot.plugins` (X7)
+### PR 1C (Done): Deduplicate Platform Script Entry (X6, Keeping Bytecode Trust Boundary) & `Boot.plugins` (X7)
 - **X6 (in `crates/runtime-js`, preserving `TrustedBytecode<'a>`)**:
-  - `crates/runtime-js` declares `#![forbid(unsafe_code)]` (enforced by [check-javascript-boundaries.py:490-492](../../tools/check-javascript-boundaries.py#L490-L492)), and platform entrypoints attest bytecode provenance (e.g., iOS verifies the file resides inside the installed app bundle).
-  - Define a borrowed enum `pub enum ScriptProgram<'a> { Source(&'a [u8]), Bytecode(TrustedBytecode<'a>) }` so no bytes are copied and platforms continue validating provenance and calling `TrustedBytecode::from_bytes` inside their factory closures.
-  - **Semantics & tests**: Note that [modules.rs:62-70](../../crates/engine/src/session/modules.rs#L62-L70) `restrict(&[])` still keeps extension modules; test missing, empty, and non-empty module lists and reconcile platform error logging and trace flags explicitly.
-- **X7**: Move `PLUGINS: OnceLock<Installed>` onto `Boot.plugins`, updating [cli/src/plugins/generated.rs:465](../../crates/cli/src/plugins/generated.rs#L465) and all three platform entrypoints (eliminating the duplicate `INSTALLED: OnceLock` wrapper on iOS).
+  - Added borrowed `ScriptProgram<'a>`, `ScriptEntryOptions<'a>`, and `open_script_session(...)` in [crates/runtime-js/src/lib.rs](../../crates/runtime-js/src/lib.rs) while preserving `#![forbid(unsafe_code)]` and platform bytecode provenance checks.
+  - Added `open_script_session_handles_missing_empty_and_non_empty_module_lists` in [runtime_modules.rs](../../crates/runtime-js/src/tests/runtime_modules.rs) verifying `None`, `Some(&[])` (retains extensions, blocks built-ins for source and bytecode), and `Some(&["demo"])`.
+- **X7**: Removed `PLUGINS: OnceLock<Installed>` from `embedder/common` and the duplicate `INSTALLED: OnceLock` wrapper on iOS; introduced `PluginBundle` (`verified` / `bundled`) on `Boot.plugins` across macOS, iOS, Android, and [cli/src/plugins/generated.rs](../../crates/cli/src/plugins/generated.rs). Also added `impasto-camera` to `crates/embedder/bundled`, removed the redundant direct `impasto-camera` dependency from `crates/cli`, and enforced bundled-plugin completeness via `check_bundled_plugins_complete` in [check-javascript-boundaries.py](../../tools/check-javascript-boundaries.py).
 
-### PR 1D (Dedicated Cache PR): Coordinate `DiskImageCache` by Canonical Directory & Move `COLOR_CACHE`
-- **`DiskImageCache`** ([disk_cache.rs:21-23](../../crates/embedder/common/src/images/disk_cache.rs#L21-L23)): Do **not** isolate `IO`/`FETCH` per cache instance (multiple `ImageLoader` instances targeting the same cache directory would lose serialization, and `clear_gen` already lacks cross-instance sharing). Share the I/O lock, fetch deduplication, and `clear_gen` keyed by **canonicalized cache directory** (with poison recovery).
-  - **Verification**: Test concurrent cache clearing and late write-back across two instances sharing one directory, plus independent concurrency across distinct directories.
-- **`COLOR_CACHE`** ([paint.rs:302](../../crates/engine/src/canvas/paint.rs#L302)): Move `thread_local! COLOR_CACHE` to a field on `Recorder`; have `Gradient::add_color_stop` parse directly via `style::css::parse_color`.
+### PR 1D (Done): Coordinate `DiskImageCache` by Canonical Directory & Move `COLOR_CACHE`
+- **`DiskImageCache`** ([disk_cache.rs](../../crates/embedder/common/src/images/disk_cache.rs)): Coordinated the I/O lock, 32 fetch stripes, and `clear_gen` by **canonicalized cache directory** (`Weak<DirectoryCoordinator>`) with poison recovery, verified with concurrent clear/late write-back across two instances sharing one directory and independent concurrency across distinct directories.
+- **`COLOR_CACHE`** ([paint.rs](../../crates/engine/src/canvas/paint.rs), [record.rs](../../crates/engine/src/canvas/record.rs)): Removed `thread_local! COLOR_CACHE`, moved `ColorCache` onto `Recorder`, and parsed `Gradient::add_color_stop` directly via `parse_color`.
 
 - **Gate**: `just check` + `just devtools-desktop` + (when toolchains are available) `just ios-build-check` / `just android-build-check`.
 
@@ -88,29 +81,26 @@ The initial stabilization work is split into three tightly scoped changes. Envir
 
 ## 5. Phase 2 — Plugin SDK & 24-Package Boundary Cleanup (P1, 3 PRs)
 
-### PR 2A: Decouple Test Executor from `is_hosted()` & Migrate Blocking Tasks with Cooperative Cancellation (X3)
-1. **Prerequisite — Separate execution backend from host identity**:
-   - Currently [context.rs:326-329](../../crates/impasto/src/context.rs#L326-L329) implements `is_hosted()` as `self.runtime.has_backend()`. Injecting a `RuntimeBackend` into headless tests makes `is_hosted()` return `true`, breaking `mockHttp()` ([testing.ts:15-18](../../packages/http/src/testing.ts#L15-L18)) and similar test helpers. Moreover, [testing/src/lib.rs:151-166](../../crates/testing/src/lib.rs#L151-L166) creates `TestExecutor` only *after* receiving pre-built `modules`.
-   - **Solution**: Distinguish task execution capability (`RuntimeBackend`) from application host identity (`hosted: bool`) on `PluginContext`, and expose a runtime-owning test session or module-builder closure `FnOnce(&TestRuntime) -> Vec<Module>` in `impasto-testing` so both `cli/src/test.rs` and `cli/templates/test_host.rs` acquire the backend before constructing modules.
-   - **Verification**: On both entrypoints, verify blocking tasks execute, `is_hosted()` remains `false`, HTTP/SQLite mocks work, and teardown triggers cancellation.
-2. **Cooperative cancellation (beyond swapping `spawn_blocking`)**:
-   - Plain `Runtime::spawn_blocking` ([runtime.rs:163-199](../../crates/impasto/src/runtime.rs#L163-L199)) only checks cancellation once before entering the closure and cannot stop already-started side effects (such as file commit/rename in [transfer.rs:488-497](../../packages/http/rust/src/transfer.rs#L488-L497)).
-   - Migrate side-effectful blocking work to `spawn_blocking_with_cancel` (linking request cancellation with session shutdown), explicitly defining ordering between request cancel, session close, and atomic commit. Use synchronization barriers to test close while **queued**, **in progress**, and **pre-commit** (verifying return values, disk state, and resource cleanup).
-   - Cover `packages/http` (5 sites), `packages/image-picker` (2 sites), and `packages/sqlite` (2 sites); make `wire::HttpClient::stream` async (or supply an injected async driver) to remove `packages/http`'s `static RT` and `openwire_transport.rs:335`'s `block_on`.
+### PR 2A (Done): Decouple Test Executor from `is_hosted()` & Migrate Blocking Tasks with Cooperative Cancellation (X3)
+1. **Separated execution backend from host identity**:
+   - Added explicit `hosted: bool` and `PluginContext::new_unhosted(...)` in [context.rs](../../crates/impasto/src/context.rs) so `is_hosted()` no longer conflates a live `RuntimeBackend` with an application window host.
+   - Implemented `RuntimeBackend` for `AsyncMethods` and exposed `testing::run_filtered_with_modules` (with `CloseOnDrop` calling `plugin_runtime.close()`) in [crates/testing/src/lib.rs](../../crates/testing/src/lib.rs), wiring both [quality/test/mod.rs](../../crates/cli/src/quality/test/mod.rs) and [cli/templates/test_host.rs](../../crates/cli/templates/test_host.rs) to construct modules with `PluginContext::new_unhosted`.
+2. **Cooperative cancellation**:
+   - Added `Runtime::spawn_blocking_linked` (linking request `CancelToken` with `Runtime::close()`) and exported `impasto::runtime::until_cancelled` in [runtime.rs](../../crates/impasto/src/runtime.rs), verified with `Barrier` tests for queued and in-progress cancellation.
+   - Migrated all blocking sites in `packages/http` (5 sites, plus async `OpenWireStream` / `transfer::stream_async` / `download_async` with pre-commit `Barrier` cancel test, removing `static RT` and non-iOS `block_on` / `pollster`), `packages/image-picker` (2 sites), and `packages/sqlite` (2 sites, releasing transaction lease via `worker.drop_lease` on cancel).
 
-### PR 2B: Typed Channel Errors (X5), `websocket` Coupling (X4), `intl` Static Removal, and Shared Path Leases
-- **X5**: Introduce `ChannelError` in [os_channel.rs](../../crates/impasto/src/os_channel.rs#L11-L67), updating both production callers of `NativeChannel::request` (`os_plugin.rs:105`, `permissions/lib.rs:241`) and all 3 platform `complete` handlers to remove string error matching.
-- **X4**: Add a dependency from `packages/websocket` to `impasto-connectivity` and consume its typed Rust API (adding unhosted handling in `connectivity` as needed and verifying `plugin.toml`).
-- **`packages/intl`**: Store `&'static [u8]` on the plugin instance inside `register_with_data` and remove `CONFIGURED: OnceLock` from [data.rs:9](../../packages/intl/rust/src/data.rs#L9).
-- **Shared path leases & ID counters (P0/P1 invariants)**:
-  - **SQLite `OPEN_DATABASES`** ([sqlite/rust/src/lib.rs:343,631](../../packages/sqlite/rust/src/lib.rs#L343)): **Never split per session/window** — otherwise window B's `delete_database()` can delete main DB, WAL, SHM, and journal files still open in window A. Keep a canonical-path-keyed shared lease coordinator across all contexts accessing the same path. Extend `packages/sqlite/tests/sqlite.test.ts:23-35` with two independent contexts verifying `busy` while open, deletable after close, and non-blocking behavior for same-named files in different directories.
-  - **HTTP `DOWNLOADS`** ([transfer.rs:245-257](../../packages/http/rust/src/transfer.rs#L245-L257)) & **`JARS`**: Keep canonical-path-keyed cross-window coordination so two windows cannot corrupt shared `.part`/`.part.validator` files; add two-window contention tests.
-  - **Exclude `camera` `NEXT` counter**: [packages/camera/rust/src/lib.rs:401](../../packages/camera/rust/src/lib.rs#L401) generates the sole key into global `SESSIONS`; **defer to Phase 5B** alongside Swift/JNI/Rust callback routing so multi-window instances cannot collide on ID `1`. Audit the remaining 6 counters individually against their consumer lookup scope (e.g. `network::NEXT_TOKEN` intentionally spans native producers) before moving any to instance fields.
+### PR 2B (Done): Typed Channel Errors (X5), `websocket` Coupling (X4), `intl` Static Removal, and Shared Path Leases
+- **X5**: Introduced typed `ChannelError` in [os_channel.rs](../../crates/impasto/src/os_channel.rs), removing `WINDOW_DETACHED` string matching across `os_plugin.rs`, `packages/permissions`, and all 3 platform `complete` handlers (`embedder/macos`, `embedder/ios`, `embedder/android`).
+- **X4**: Added `impasto-connectivity` dependency to `packages/websocket/{rust/Cargo.toml, plugin.toml}` and replaced the raw `@impasto/connectivity` `NativePlugin` call with `impasto_connectivity::watch_status(&self.context)`.
+- **`packages/intl`**: Removed `CONFIGURED` and `DECODED` `OnceLock` statics from [data.rs](../../packages/intl/rust/src/data.rs), storing decoded data per `Intl` instance (`IntlWithData` wrapper in `register_with_data`).
+- **Shared path leases & ID counters**: Kept canonical-path shared leases for SQLite `OPEN_DATABASES` and HTTP `DOWNLOADS`/`JARS` with two-context contention tests (`packages/sqlite` and `packages/http`); moved instance-local `NEXT` onto `HttpPlugin.next_client_id` while keeping cross-native-boundary counters (and deferring `camera`'s `NEXT` to Phase 5B).
 
-### PR 2C: SDK Derive Macro & Shared Helpers
-- Add `#[derive(ImpastoError)]` in `crates/impasto-macros` to replace 22 boilerplate implementations.
-- Export `impasto::runtime::until_cancelled` to replace 3 duplicated `poll_fn` loops; extract a shared lifecycle-to-suspend bridge helper for `camera:425` and `media-session:108`.
-- After auditing JS/TS error-code contracts for `"cancelled"` across the 11 packages (5 preserve `"cancelled"`, 5 map to `"platform"`, `share` maps to `"host-unavailable"`), unify `From<NativePluginError>` cleanly.
+### PR 2C (Done): SDK Derive Macro & Shared Helpers
+- Added `#[derive(ImpastoError)]` in [crates/impasto-macros/src/error.rs](../../crates/impasto-macros/src/error.rs) and replaced all 22 hand-written `impl ImpastoError` blocks across `packages/*`.
+- Replaced all 3 duplicated `poll_fn` cancellation loops (`os_plugin.rs` + `packages/geolocator` 2 sites) with `impasto::runtime::until_cancelled`.
+- Extracted `NativePlugin::is_suspended` / `NativePlugin::on_suspend` in [os_plugin.rs](../../crates/impasto/src/os_plugin.rs) for `packages/camera` and `packages/media-session`.
+- Unified `From<NativePluginError>` via `NativePluginError::map_code` while preserving each package's JS/TS error-code contract (`"cancelled"`, `"platform"`, `"host-unavailable"`, `"io"`).
+- **CLI plugin closure**: Gated `impasto-bundled-plugins` in [crates/cli/Cargo.toml](../../crates/cli/Cargo.toml) behind a default-enabled `bundled-plugins` Cargo feature (`--no-default-features` builds a slim CLI without compiling all 24 native plugins while keeping default workflows and `tools/publish-crates.py` intact).
 
 - **Gate**: `just check` + `just showcase-test` + `just media-build-check macos`.
 
@@ -118,13 +108,13 @@ The initial stabilization work is split into three tightly scoped changes. Envir
 
 ## 6. Phase 3 — `runtime-js` Model Cleanup + Benchmark-Gated FFI Track (P1)
 
-### PR 3A (Committed, High-Confidence): Typed `EventKind` & Split `References`
-- **Typed event kinds**: Define a shared `#[repr(u8)] enum EventKind` + `EventPhase { Bubble, Capture }` across `crates/engine` and `crates/runtime-js`, replacing hardcoded bit masks ([node.rs:1481](../../crates/engine/src/tree/node.rs#L1481) `POINTER_KINDS`, `press.rs:55` bit 29, `wheel.rs:100` bit 30) and raw `i32` arithmetic in `turns.rs`/`bindings.rs` (`kind + 32`, `kind % 32`, `75/76`, `15 -> 22`).
-- **Split `References`** ([vm/mod.rs:53-64](../../crates/runtime-js/src/player/vm/mod.rs#L53-L64)): Break the 10-field struct into cohesive sub-structs (`EventRouter`, `ImagePipeline`, `NavigationHooks`, `ShaderRegistry`) across its 32 access sites.
+### PR 3A (Done): Typed `EventKind` & Split `References`
+- **Typed event kinds**: Added shared `#[repr(u8)] enum EventKind`, `EventPhase { Bubble, Capture }`, and `EventMask(u64)` in [event_kind.rs](../../crates/engine/src/input/event_kind.rs), replacing hardcoded bit masks ([node/view.rs](../../crates/engine/src/tree/node/view.rs) `POINTER_KINDS`, `press.rs` bit 29, `wheel.rs` bit 30) and raw `i32` arithmetic in `turns.rs`/`bindings.rs` (`EventRoute` replacing `kind + 32`, `kind % 32`, `75/76`, `15 -> 22`).
+- **Split `References`** ([vm/mod.rs](../../crates/runtime-js/src/player/vm/mod.rs)): Broke the 10-field struct into four cohesive sub-structs (`EventRouter`, `ImagePipeline`, `NavigationHooks`, `ShaderRegistry`) across all 32 access sites.
 
 ### Track 3B (Benchmark-Gated FFI Experiments — Keep Baselines by Default)
 Following Section 1, **defer** full migration of these three items unless a dedicated PR proves correctness and measured release A/B improvement:
-1. **X1 host lookup (`install_host` / `SafeApplyBinding`)**: Retain the host slot and bare `fn` pointer as baseline. Any experiment must time the full hot property-binding path ([reactive.rs:2257-2284](../../crates/javascript/src/runtime/quickjs/reactive.rs#L2257-L2284) -> [props.rs:99-110](../../crates/runtime-js/src/player/vm/dom/props.rs#L99-L110)) comparing current lookup, direct host context passing, and shared capturing callbacks. **Never gate upgrade on `closing`**: [vm/mod.rs:757-778](../../crates/runtime-js/src/player/vm/mod.rs#L757-L778) sets `closing` *before* `reactive::dispose_owner` (where JS cleanups call `dispose()` -> `releaseValue`); invalidation must remain aligned with the existing `clear_host` point and be covered by a JS cleanup regression test.
+1. **X1 host lookup (`install_host` / `SafeApplyBinding`)**: Retain the host slot and bare `fn` pointer as baseline. Any experiment must time the full hot property-binding path ([reactive/renderer.rs](../../crates/javascript/src/runtime/quickjs/reactive/renderer.rs) -> [props.rs:99-110](../../crates/runtime-js/src/player/vm/dom/props.rs#L99-L110)) comparing current lookup, direct host context passing, and shared capturing callbacks. **Never gate upgrade on `closing`**: [vm/mod.rs:757-778](../../crates/runtime-js/src/player/vm/mod.rs#L757-L778) sets `closing` *before* `reactive::dispose_owner` (where JS cleanups call `dispose()` -> `releaseValue`); invalidation must remain aligned with the existing `clear_host` point and be covered by a JS cleanup regression test.
 2. **X2 context lookup (`RUNTIME_STATES` / `owned_context`)**: Retain foreign-context validation and the GC registry ([opaque.rs:267-278](../../crates/javascript/src/runtime/quickjs/opaque.rs#L267-L278) hits the thread-local cache without taking a global lock). Only evaluate direct opaque access on internal paths that prove primary-context ownership and lifetime, benchmarking single-VM hits, multi-VM switches, and post-teardown invalidation separately.
 3. **`store.rs::reconcile_array_keyed` RAII wrappers**: Retain manual `JS_FreeValue`/`JS_FreeAtom` as baseline; only experiment with local RAII after verifying zero extra `JS_DupValue`/`JS_DupAtom`, heap allocations, or per-item footprint across exception exits, ownership transfers, release order, and duplicate-key reconciliation.
 
@@ -134,18 +124,23 @@ Following Section 1, **defer** full migration of these three items unless a dedi
 
 ### 4A (Standalone API Sign-Off PR): Scroll Physics & `scroll_to`
 - [engine/src/motion/mod.rs:863-877](../../crates/engine/src/motion/mod.rs#L863-L877) `ScrollPhysics::for_trackpad`: Replace equality-with-default checks with explicit `Option` fields or an override bitmask.
-- [engine/src/tree/scroll.rs:1041-1091](../../crates/engine/src/tree/scroll.rs#L1041-L1091) `scroll_to`: Replace `(Option<f32>, Option<f32>)` and the `stiffness <= 0.0` instant-scroll sentinel with `ScrollMotion::{Instant, DefaultSpring, Spring { stiffness, damping }}` (updating `list/driver.rs`, `ops.rs`, `runtime-js`, `scroll_test.rs`, and the misplaced doc comment at `:1032`).
+- [scroll/program.rs](../../crates/engine/src/tree/scroll/program.rs) `scroll_to`: Replace `(Option<f32>, Option<f32>)` and the `stiffness <= 0.0` instant-scroll sentinel with `ScrollMotion::{Instant, DefaultSpring, Spring { stiffness, damping }}` (updating `list/driver/`, `ops.rs`, `runtime-js`, `scroll_test.rs`).
 
-### 4B: `crates/style` & `crates/engine` Control Flow and `AuthoredProperties`
-- Complete `crates/style` authored tracking first (8 corner radius + 12 border side longhands, `StyleDecl::Transform` in `patch.rs:32-41`, `clear_background_images()` in `tailwind/mod.rs:903`, and `perspective`), then remove `|| view.x != defaults.x` fallback heuristics in [projection.rs:473-655](../../crates/engine/src/tree/style/projection.rs#L473-L655).
-- Decompose deep/long functions: `compositor_motion.rs:360-442` (`scroll_target_blocked`), `text_measure.rs:27-147` (4 focused helpers), `list/driver.rs` (`DiffPlan` in `apply_diff`, stage helpers in `tick`), and `gesture.rs` (early-return winner in `pointer_move`, shared helper for `drag_by:748` / `lock_drag:809`).
+### 4B: `crates/style` & `crates/engine` Control Flow, Internal Contract Boundary, and `AuthoredProperties`
+- **Engine contract/IR unidirectional boundary (done; 0 new crates; timing-gated `crates/scene` prerequisite)**:
+  - `crates/engine/src/{scene,motion,text,session,input,semantics}` are strictly free of `crate::tree` dependencies (`PlatformViewPlacement`, `FrameRepaintBatch`, `NodeRepaintStats`, `RemoteOverlayConfig`, `PickedViewEvent`, `DevErrorOverlay` relocated into `scene`/`session` with `tree` re-exports preserved) and non-test `crates/raster/src` + `crates/embedder/*/src` are free of `engine::tree`, enforced in [check-javascript-boundaries.py](../../tools/check-javascript-boundaries.py).
+  - Only extract a single `crates/scene` crate later if `cargo build --timings` demonstrates that modifying `engine::tree` triggers unacceptable `opt-level = 2` serial rebuilds of `raster` and `embedder`.
+- **Style & Engine structural decomposition (progress)**: Split `crates/style/src/{css.rs, effects.rs, tailwind/mod.rs}` into focused submodules (`css/{mod,color,gradient,clip_filter,tests}.rs`, `effects/{mod,clip,gradient,filters,motion,tests}.rs`, `tailwind/{mod,class_list,parser}.rs`), split `crates/engine/src/tree/style.rs` into `tree/style/{mod,resolve,transitions,projection,tests}.rs`, and sank pure subsystem methods onto `RepaintTracker`/`RemoteOverlayState` (`repaint.rs`) and `MotionScrollEngine` (`scroll_rules.rs`).
+- Complete `crates/style` authored tracking first (8 corner radius + 12 border side longhands, `StyleDecl::Transform` in `patch.rs:32-41`, `clear_background_images()` in `tailwind/class_list.rs`, and `perspective`), then remove `|| view.x != defaults.x` fallback heuristics in [projection.rs:473-655](../../crates/engine/src/tree/style/projection.rs#L473-L655).
+- Continue sinking remaining pure subsystem methods off `impl Tree` onto `StyleEngine`, `MotionScrollEngine`, `InteractionState`, `SceneState`, and decompose deep/long functions: `compositor_motion.rs:360-442` (`scroll_target_blocked`), `text_measure.rs:27-147` (4 focused helpers), `list/driver.rs` (`DiffPlan` in `apply_diff`, stage helpers in `tick`), and `gesture.rs` (early-return winner in `pointer_move`, shared helper for `drag_by:748` / `lock_drag:809`).
 
-### 4C: `crates/reactive`, `crates/javascript`, & `crates/runtime-js` Control Flow
-- Split `crates/reactive/src/lib.rs` (2,663 lines) into `graph/{arena,owner,schedule,async_ops}.rs` and factor shared preamble in `run_computation`.
-- In `crates/javascript/src/runtime/quickjs/reactive.rs:238-375` (`Host::call`), deduplicate exception routing via `route_current_exception` and audit `:338-342` for a possible missing `keep_abort` check.
-- Decompose `runtime-js` `JsSession::input` (moving the 28-line `matches!` to `engine::Edit::is_read_only_safe()`) and `dom/list.rs::update`.
+### 4C: `crates/reactive`, `crates/javascript`, & `crates/runtime-js` Control Flow & File Decomposition
+- Split `crates/reactive/src/lib.rs` (2,663 lines) into `graph/{mod,arena,owner,schedule,async_ops}.rs` (done); remaining: factor shared preamble in `run_computation`.
+- Performed zero-semantic-change submodule splits for `crates/javascript/src/runtime/quickjs/reactive/` (`mod.rs`, `objects.rs`, `natives.rs`, `renderer.rs`) and `store/` (`mod.rs`, `proxy.rs`, `mutate.rs`, `reconcile.rs`, `produce.rs`, `gc.rs`) (done); remaining: in `reactive/mod.rs` (`Host::call`), deduplicate exception routing via `route_current_exception` and audit for a possible missing `keep_abort` check.
+- Decompose `runtime-js`: split [player/mod.rs](../../crates/runtime-js/src/player/mod.rs) (`ime.rs`, `input.rs`, `session.rs`, `pipeline.rs`), [vm/protocol/mod.rs](../../crates/runtime-js/src/player/vm/protocol/mod.rs) (`style.rs`, `props.rs`, `media_input.rs`, `physics.rs`), and [tests/mod.rs](../../crates/runtime-js/src/tests/mod.rs) (`runtime_modules.rs`, `dom_and_canvas.rs`, `list_and_scheduling.rs`, `motion_and_lifecycle.rs`, `regressions/{mod,dom_input_overlay,spread_canvas_errors,list_and_focus,scroll_and_ranges}.rs`), and moved `JsSession::input`'s read-only guard to `engine::text::Edit::is_read_only_safe()` (done); remaining: simplify `dom/list.rs::update`.
 
-### 4D: `crates/raster` Concrete Shared Helpers & Vulkan Decomposition
+### 4D: `crates/raster` Playback Decomposition, Concrete Shared Helpers & Vulkan Cleanup
+- Split `crates/raster/src/playback.rs` (3,010 lines) into cohesive submodules under `crates/raster/src/playback/` (`mod.rs`, `shadow_cache.rs`, `commands.rs`, `primitives.rs`, `text.rs`, `filters.rs`, `tests.rs`) preserving all `pub(crate)` entry points (done).
 - Extract concrete shared helpers on `Rasterizer` (damage resolution and fallback, pre-present preparation, post-present stats/retire) across `present_metal`, `render_offscreen`, `present_android_vulkan`, and `present_android_egl` without forcing a leaky `GpuBackend` trait.
 - Refactor `android_vulkan.rs:910-1290`: extract `vk_result_to_status()` and replace the 10-tuple with a named `AcquiredFrame` struct (verify with `just android-build-check`).
 
@@ -154,6 +149,35 @@ Following Section 1, **defer** full migration of these three items unless a dedi
 - Replace implicit `use super::` imports in `host.rs` submodules and move the two inline arms in `dispatch_command:1058-1087` into their command modules.
 - Any change touching `host.rs`, `compositor_animation.rs`, `scheduler.rs`, or `surface_cmds.rs` must preserve the TLA+ vsync ownership model, pass `just vsync-check`, and keep file references in `.agents/skills/verify-vsync-ownership/SKILL.md` valid.
 - Split `diagnostics/remote.rs:381-643` (22 RPCs by domain) and `trace_export.rs:536-824`; tighten `note_layers`/`set_profile` synchronization in `diagnostics/hub.rs`.
+
+### 4F: Module-Level Hotspot Decomposition & `impl Tree` Convergence (Waves 1–4)
+
+To eliminate the remaining 1,500–2,400-line monoliths and the cognitive load of **37 `impl Tree` blocks** (0 new crates; submodules + narrow re-exports + split-borrow contexts):
+
+- **Convergence pattern for `impl Tree`**:
+  1. Sink pure single-subsystem methods off `impl Tree` onto `MotionScrollEngine`, `DebugState`/`RepaintTracker`, `InteractionState`, `SceneState`, and `StyleEngine`.
+  2. Replace internal cross-field `impl Tree` helpers with explicit split-borrow contexts (`HitCtx<'a>`, `RecordCtx<'a>`, `ScrollCtx<'a>`) so read/write field boundaries are enforced by Rust's borrow checker.
+  3. Merge duplicate `impl Tree` blocks within the same file (`scroll.rs`, `text.rs`, `semantics.rs`, `scroll_rules.rs`, `record/retained.rs`) and restrict `impl Tree` to outer facade methods (target: ≤ 12 facade `impl Tree` blocks).
+
+- **Wave 1 (Foundations — Done)**:
+  - **PR-A (Done — Phase 3A)**: Added typed `#[repr(u8)] enum EventKind` + `EventPhase` + `EventMask(u64)` in [event_kind.rs](../../crates/engine/src/input/event_kind.rs) and `EventRoute` in [bindings.rs](../../crates/runtime-js/src/player/vm/bindings.rs); split `References` in [vm/mod.rs](../../crates/runtime-js/src/player/vm/mod.rs) into `EventRouter`, `ImagePipeline`, `NavigationHooks`, and `ShaderRegistry`.
+  - **PR-B (Done — `embedder/common` image pipeline convergence)**: Split `images.rs` into [images/mod.rs](../../crates/embedder/common/src/images/mod.rs) (`types`, `assets`, `cache`, `upload`, `disk_cache`, `remote`, `animated`, `aliases`), migrated `host/image_loader.rs` into [images/service/mod.rs](../../crates/embedder/common/src/images/service/mod.rs) (`jobs`, `pipeline`, `tests`) behind `ImageSink` (zero `crate::host` imports in `images/`), and wired `HostImageSink` in [host/cache_cmds.rs](../../crates/embedder/common/src/host/cache_cmds.rs).
+  - **PR-C (Done — `crates/cli` domain layout)**: Reorganized the 38 flat files under `crates/cli/src/` into acyclic domain directories (`project/`, `plugins/`, `platforms/{android,ios}/`, `workflow/`, `quality/`, `diagnostics/`), extracting `project/ios_config.rs` to break the `ios` ↔ `app`/`sync`/`build` cycle.
+
+- **Wave 2 (`crates/engine/src/tree/` hotspot decomposition & `impl Tree` reduction — Done)**:
+  - **PR-D (Done — `tree/node/` + `tree/hit/`)**: Split `node.rs` (1,872 lines) into [node/mod.rs](../../crates/engine/src/tree/node/mod.rs) (`types`, `payload`, `geom`, `arena`, `view`); split `hit.rs` (1,550 lines) into [hit/mod.rs](../../crates/engine/src/tree/hit/mod.rs) (`math`, `traversal`, `ancestors`, `tests`) using read-only `HitCtx<'a>`.
+  - **PR-E (Done — `tree/store/`)**: Split `store.rs` (1,646 lines) into [store/mod.rs](../../crates/engine/src/tree/store/mod.rs) (`create`, `mutate`, `reconcile`, `retire`, `query`) with a single facade `impl Tree`.
+  - **PR-F (Done — `tree/scroll/`)**: Consolidated `scroll.rs` (2,036 lines) + `scroll_rules.rs` (508 lines) into [scroll/mod.rs](../../crates/engine/src/tree/scroll/mod.rs) (`motion_list`, `physics`, `chain`, `pull`, `program`, `tick`, `rules`), reducing 4 `impl Tree` blocks to 1 (and merging duplicate `impl Tree` blocks in `text.rs` and `semantics.rs`).
+  - **PR-G (Done — `tree/record/`)**: Moved the 10 node paint-property setters out of `record/mod.rs` (1,618 lines) into [paint_props.rs](../../crates/engine/src/tree/paint_props.rs); split `record/{state,paint_prep,pictures,tests}.rs` and converted `flat.rs`, `layers.rs`, `retained.rs`, and `pictures.rs` off `impl Tree`, reducing 5 `impl Tree` blocks in `record/` to 1 (overall `impl Tree` count reduced from 37 to 29, with zero 1,500+ line monoliths left in `engine/tree`).
+  - **PR-H (Done — `tree/list/driver/`)**: Split `tree/list/driver.rs` (2,388 lines) into [driver/mod.rs](../../crates/engine/src/tree/list/driver/mod.rs) (`types`, `diff`, `window`, `layout`, `viewability`) and extracted 4 linear stage helpers in `tick` (`refresh_window`, `reconcile_slots`, `sync_sticky_pin`, `record_range_and_viewability`).
+
+- **Wave 3 (`runtime-js` list & mobile embedder alignment)**:
+  - **PR-I (`runtime-js/dom/list/`)**: Split `dom/list.rs` (1,938 lines) into `dom/list/{mod,state,parse,diff,update,bind}.rs` and linearize `update()` with zero extra QuickJS value/atom dups or heap allocations (verified via `bench_list_scroll`).
+  - **PR-J (`embedder/android` alignment with `embedder/macos`)**: Split `app.rs` (1,556 lines) into `app/{mod,bridge,services,lifecycle,surface_state,ime,assets,hardware_frame}.rs` and `app/entrypoints.rs` (1,532 lines) into `app/jni/{mod,lifecycle,surface,input,ime,textures,dev,a11y}.rs` (preserving `android/src/vsync.rs` path for `just vsync-check`).
+  - **PR-K (`embedder/ios` alignment with `embedder/macos`)**: Split `bridge.rs` (1,287 lines) into `vsync.rs`, `events.rs`, `services.rs`, `textures.rs`, `dev.rs`, `host.rs`, and a thin `ffi.rs` matching `include/impasto_ios.h`.
+
+- **Wave 4 (Regression prevention & documentation)**:
+  - **PR-L**: Add CI boundary guards in [check-javascript-boundaries.py](../../tools/check-javascript-boundaries.py) (`check_impl_tree_budget`, `check_embedder_images_boundary`, and non-test monolith ceiling baseline) and update [entropy-reduction.md](./entropy-reduction.md).
 
 ---
 
@@ -180,3 +204,7 @@ Following Section 1, **defer** full migration of these three items unless a dedi
 | **`crates/impasto-api` rename** | Keep name; clarify in rustdoc | CI enforces zero-dependency leaf crate shared by `bundler`, `engine`, and `runtime-js` |
 | **`crates/raster` heavy `GpuBackend` trait** | Use concrete shared helpers on `Rasterizer` | Avoids leaking Metal/Vulkan/EGL/Offscreen differences into a trait |
 | **SQLite `OPEN_DATABASES` / HTTP `DOWNLOADS` / `DiskImageCache`** | **Never split per session**; coordinate by canonical path | Prevents cross-window DB deletion, `.part` corruption, and cache write races |
+| **`crates/js-host` new crate** | Do not split; keep in `crates/javascript` | Top-level `#[cfg(feature = "runtime")]` already isolates `dep-info` rebuilds; splitting adds a crates.io package with zero build win |
+| **`crates/embedder-{diagnostics,images}` new crates** | Do not split; keep as submodules in `crates/embedder/common` | Single consumer family (3 platform hosts); note `devtools-server` cannot make `tokio-tungstenite`/`devtools-protocol` Cargo-optional while `#[cfg(any(debug_assertions, feature = "devtools-server"))]` auto-enables them in debug builds without changing dev CLI/build flags |
+| **`crates/plugin-build` new crate** | Defer until a second consumer exists | Currently consumed only by `crates/cli`; keep as cohesive internal modules |
+| **`crates/scene` new crate** | **Do not extract (measured)** | `cargo build -p impasto-embedder-macos --timings` measured `engine::tree` body edit (8.10s total: `engine` 7.24s, pipelined `raster` 0.42s / `embedder` 1.22s / `embedder-macos` lib 0.53s all finish by 2.61s) and `.rmeta` edit (13.20s total: `engine` 12.02s, pipelined `raster` 0.38s / `embedder` 1.39s / `embedder-macos` lib 0.71s all finish by 3.06s). Extracting `crates/scene` saves 0.0s on the critical path; keep the CI-enforced unidirectional boundary (`check_engine_tree_boundaries`) inside `crates/engine` with 0 new crates |

@@ -260,6 +260,113 @@ class RepoInvariantChecksTest(unittest.TestCase):
                 boundaries.check_vsync_tla_spec_integrity(root)
             self.assertIn("crates/embedder/common/src/scheduler.rs", str(ctx.exception))
 
+    def test_no_library_env_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            embedder_dir = root / "crates/embedder/common/src"
+            runtime_dir = root / "crates/runtime-js/src"
+            for d in (embedder_dir, runtime_dir):
+                d.mkdir(parents=True)
+            (embedder_dir / "config.rs").write_text(
+                "pub fn ok() {}\n#[cfg(test)]\nmod tests {\n    fn t() { let _ = std::env::var_os(\"IMPASTO_TEST\"); }\n}\n"
+            )
+            (runtime_dir / "tests.rs").write_text(
+                "fn t() { let _ = std::env::var(\"IMPASTO_TEST_LOG\"); }\n"
+            )
+            boundaries.check_no_library_env_reads(root)
+
+            (embedder_dir / "bad.rs").write_text(
+                "pub fn bad() { let _ = std::env::var(\"IMPASTO_FPS\"); }\n"
+            )
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_no_library_env_reads(root)
+            self.assertIn("std::env::var", str(ctx.exception))
+
+            (embedder_dir / "bad.rs").unlink()
+            (runtime_dir / "bad2.rs").write_text(
+                "use std::env;\npub fn bad() { let _ = env::var_os(\"IMPASTO_TRACE\"); }\n"
+            )
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_no_library_env_reads(root)
+            self.assertIn("env::var_os", str(ctx.exception))
+
+    def test_engine_tree_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            session_dir = root / "crates/engine/src/session"
+            raster_dir = root / "crates/raster/src"
+            embedder_dir = root / "crates/embedder/common/src"
+            for d in (session_dir, raster_dir, embedder_dir):
+                d.mkdir(parents=True)
+            (session_dir / "mod.rs").write_text("use crate::scene::LayerTree;\n")
+            (raster_dir / "shaper.rs").write_text("use engine::Rect;\n")
+            (embedder_dir / "host.rs").write_text("use engine::session::Session;\n")
+            # Tests may still construct engine::tree::Tree directly.
+            (raster_dir / "tests").mkdir()
+            (raster_dir / "tests/partial.rs").write_text("use engine::tree::Tree;\n")
+            boundaries.check_engine_tree_boundaries(root)
+
+            (session_dir / "mod.rs").write_text("use crate::tree::PlatformViewPlacement;\n")
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_engine_tree_boundaries(root)
+            self.assertIn("crate::tree", str(ctx.exception))
+
+            (session_dir / "mod.rs").write_text("use crate::scene::PlatformViewPlacement;\n")
+            (raster_dir / "shaper.rs").write_text("use engine::tree::Rect;\n")
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_engine_tree_boundaries(root)
+            self.assertIn("engine::tree", str(ctx.exception))
+
+            (raster_dir / "shaper.rs").write_text("use engine::Rect;\n")
+            (embedder_dir / "host.rs").write_text("use engine::tree::DevErrorOverlay;\n")
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_engine_tree_boundaries(root)
+            self.assertIn("engine::tree", str(ctx.exception))
+
+    def test_bundled_plugins_complete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundled_dir = root / "crates/embedder/bundled/src"
+            bundled_dir.mkdir(parents=True)
+            bundled_manifest = root / "crates/embedder/bundled/Cargo.toml"
+            bundled_lib = bundled_dir / "lib.rs"
+
+            # Plugin that registers a JS module.
+            cam_src = root / "packages/camera/rust/src"
+            cam_src.mkdir(parents=True)
+            (root / "packages/camera/plugin.toml").write_text('[rust]\npath = "rust"\n')
+            (root / "packages/camera/rust/Cargo.toml").write_text('[package]\nname = "impasto-camera"\n')
+            (cam_src / "lib.rs").write_text("pub fn register(r: &mut R) { registrar.add(X); }\n")
+
+            # Helper plugin with no registered JS module (like media-session).
+            helper_src = root / "packages/media-session/rust/src"
+            helper_src.mkdir(parents=True)
+            (root / "packages/media-session/plugin.toml").write_text('[rust]\npath = "rust"\n')
+            (root / "packages/media-session/rust/Cargo.toml").write_text(
+                '[package]\nname = "impasto-media-session"\n'
+            )
+            (helper_src / "lib.rs").write_text("pub fn register(_: &mut R) {}\n")
+
+            bundled_manifest.write_text(
+                '[package]\nname = "impasto-bundled-plugins"\n[dependencies]\nimpasto-camera.workspace = true\n'
+            )
+            bundled_lib.write_text(
+                "pub fn register(registrar: &mut R) { impasto_camera::register(registrar); }\n"
+            )
+            boundaries.check_bundled_plugins_complete(root)
+
+            # Missing lib.rs registration fails.
+            bundled_lib.write_text("pub fn register(_: &mut R) {}\n")
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_bundled_plugins_complete(root)
+            self.assertIn("impasto-camera", str(ctx.exception))
+
+            # Missing Cargo.toml dep fails.
+            bundled_manifest.write_text('[package]\nname = "impasto-bundled-plugins"\n[dependencies]\n')
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_bundled_plugins_complete(root)
+            self.assertIn("impasto-camera", str(ctx.exception))
+
     def test_commit_message_validation(self):
         commit_msg.validate_commit_message(
             "fix(engine): clamp outline corner radii\n\n- pass.rs: clamp negative offset\n"
