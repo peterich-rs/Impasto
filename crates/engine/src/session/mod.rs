@@ -8,11 +8,18 @@ use std::sync::Arc;
 
 pub use javascript::host::{Credit, CreditPool, Delivery, RequestKey, Route, RuntimeKey};
 
+mod diagnostics;
 mod input;
 mod io;
 mod metrics;
 mod modules;
 
+#[cfg(debug_assertions)]
+pub use diagnostics::{DevErrorCategory, DevErrorOverlay};
+pub use diagnostics::{
+    FRAME_REPAINT_CAP, FrameRepaintBatch, FrameRepaintRecord, NodeRepaintStats, PaintPath,
+    PickedViewEvent, RemoteOverlayConfig, RepaintReason,
+};
 pub use input::*;
 pub use io::{document_relative, read_asset_bytes};
 pub use metrics::*;
@@ -214,7 +221,7 @@ pub struct FrameOutput {
     pub again: bool,
     pub ime: Option<ImeUpdate>,
     pub semantics: Option<crate::semantics::SemanticsPatch>,
-    pub platform_views: Option<Arc<[crate::tree::PlatformViewPlacement]>>,
+    pub platform_views: Option<Arc<[crate::scene::PlatformViewPlacement]>>,
     pub reloads: Vec<String>,
     pub clipboard: Option<String>,
     pub exit: bool,
@@ -225,7 +232,7 @@ pub struct FrameOutput {
     /// Current overflow report as JSON, when the debug scan is on.
     pub layout_report: Option<String>,
     /// Optional per-view recording work for the current UI frame.
-    pub repaints: Option<crate::tree::FrameRepaintBatch>,
+    pub repaints: Option<FrameRepaintBatch>,
 }
 
 /// A node subscription to the result of the image source it currently displays.
@@ -501,7 +508,7 @@ pub trait Session {
     fn semantics_action(&mut self, _action: crate::semantics::SemanticsAction) {}
     /// Replaces the development error picture for the current session.
     #[cfg(debug_assertions)]
-    fn set_dev_error(&mut self, _overlay: Option<crate::tree::DevErrorOverlay>) -> bool {
+    fn set_dev_error(&mut self, _overlay: Option<DevErrorOverlay>) -> bool {
         false
     }
 
@@ -571,15 +578,15 @@ pub trait Session {
     fn begin_repaint_frame(&mut self, _enabled: bool, _frame_number: u64) {}
 
     /// Updates the diagnostic overlay and picker.
-    fn set_remote_overlay(&mut self, _config: crate::tree::RemoteOverlayConfig) {}
+    fn set_remote_overlay(&mut self, _config: RemoteOverlayConfig) {}
 
     /// Returns retained per-view repaint statistics for this session.
-    fn repaint_leaderboard(&self, _limit: usize) -> Vec<crate::tree::NodeRepaintStats> {
+    fn repaint_leaderboard(&self, _limit: usize) -> Vec<NodeRepaintStats> {
         Vec::new()
     }
 
     /// Takes the most recent remote pointer selection.
-    fn take_picked_view(&mut self) -> Option<crate::tree::PickedViewEvent> {
+    fn take_picked_view(&mut self) -> Option<PickedViewEvent> {
         None
     }
 

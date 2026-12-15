@@ -122,7 +122,12 @@ pub enum Op {
         enabled: bool,
         notice: FocusNotice,
     },
-    EventListener(NodeId, u32, bool),
+    EventListener(
+        NodeId,
+        crate::input::EventKind,
+        crate::input::EventPhase,
+        bool,
+    ),
     ListCreate {
         id: DriverId,
         overscan: i32,
@@ -498,7 +503,9 @@ impl Tree {
                 }
                 batch.sets += 1;
             }
-            Op::EventListener(id, kind, enabled) => self.set_event_listener(id, kind, enabled)?,
+            Op::EventListener(id, kind, phase, enabled) => {
+                self.set_event_listener(id, kind, phase, enabled)?
+            }
             Op::ListCreate {
                 id,
                 overscan,

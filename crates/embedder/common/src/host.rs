@@ -14,7 +14,7 @@ use crate::command::{Command, SurfaceId};
 use crate::diagnostics::TelemetryHub;
 use crate::diagnostics::telemetry::{TelemetryProfile, mono_ns};
 use crate::error::BootError;
-use crate::images::{self, ImageCache, ImageDecoder, ImageError, ImageReady, ImageRequest};
+use crate::images::{self, ImageCache, ImageDecoder, ImageLoader, ImageService};
 use crate::input::Input;
 use crate::queue::Inbox;
 use crate::scheduler::{FrameScheduler, Gpu};
@@ -39,7 +39,6 @@ mod cache_cmds;
 mod compositor_animation;
 mod frame_cmds;
 mod idle_gc;
-mod image_loader;
 mod raster_host;
 use raster_host::{FrameSubmission, RasterCompletion, RasterHost, RasterPort, raster_frame};
 mod session_cmds;
@@ -320,8 +319,6 @@ impl Drop for ExitGuard {
     }
 }
 
-type ImageLoader = Arc<dyn Fn(ImageRequest) -> bool + Send + Sync>;
-
 struct Installed {
     scale: f32,
 }
@@ -339,14 +336,11 @@ pub(super) struct ImageCoordinator {
     next_cache_clear_id: u64,
     pending_cache_clears: BTreeMap<u64, PendingCacheClear>,
     aliases: Arc<Mutex<images::AliasIndex>>,
-    service: Option<Arc<image_loader::ImageService>>,
+    service: Option<Arc<ImageService>>,
 }
 
 impl ImageCoordinator {
-    fn new(
-        aliases: Arc<Mutex<images::AliasIndex>>,
-        service: Option<Arc<image_loader::ImageService>>,
-    ) -> Self {
+    fn new(aliases: Arc<Mutex<images::AliasIndex>>, service: Option<Arc<ImageService>>) -> Self {
         Self {
             requirements: Arc::default(),
             observations: HashSet::new(),
@@ -411,8 +405,8 @@ pub(super) struct AccessibilityState {
     semantics: Option<crate::semantics::Projection>,
     semantics_enabled: bool,
     autofill_enabled: bool,
-    platform_views: Arc<[engine::tree::PlatformViewPlacement]>,
-    published_views: Option<(SurfaceId, Arc<[engine::tree::PlatformViewPlacement]>)>,
+    platform_views: Arc<[engine::scene::PlatformViewPlacement]>,
+    published_views: Option<(SurfaceId, Arc<[engine::scene::PlatformViewPlacement]>)>,
 }
 
 impl AccessibilityState {
@@ -431,6 +425,8 @@ pub(super) struct DiagnosticsBridge {
     telemetry: Option<Arc<TelemetryHub>>,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     _remote: Option<crate::diagnostics::remote::Server>,
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    console_eval: bool,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     overlay_owner: Option<u64>,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
@@ -462,6 +458,8 @@ impl DiagnosticsBridge {
             #[cfg(any(debug_assertions, feature = "devtools-server"))]
             _remote: None,
             #[cfg(any(debug_assertions, feature = "devtools-server"))]
+            console_eval: false,
+            #[cfg(any(debug_assertions, feature = "devtools-server"))]
             overlay_owner: None,
             #[cfg(any(debug_assertions, feature = "devtools-server"))]
             sampler_owner: None,
@@ -478,8 +476,18 @@ impl DiagnosticsBridge {
     }
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    fn attach_remote(&mut self, remote: Option<crate::diagnostics::remote::Server>) {
+    fn attach_remote(
+        &mut self,
+        remote: Option<crate::diagnostics::remote::Server>,
+        console_eval: bool,
+    ) {
         self._remote = remote;
+        self.console_eval = cfg!(debug_assertions) && console_eval;
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    fn console_eval_enabled(&self) -> bool {
+        self.console_eval
     }
 
     fn collects_frames(&self) -> bool {
@@ -833,7 +841,7 @@ fn development(
     action: crate::dev_channel::Action,
 ) -> Result<&'static str, String> {
     use crate::dev_channel::{Action, runtime_overlay};
-    use engine::tree::DevErrorCategory;
+    use engine::session::DevErrorCategory;
 
     match action {
         Action::Source { patch, code } => {

@@ -9,27 +9,7 @@ use crate::text::{Shaper, metrics_key};
 
 use super::Tree;
 
-/// Origin of an error displayed in a debug application.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DevErrorCategory {
-    Build,
-    Linker,
-    Native,
-    HmrRejected,
-    Runtime,
-}
-
-/// Error details owned by the UI session and recorded in the existing overlay picture.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DevErrorOverlay {
-    pub category: DevErrorCategory,
-    pub title: String,
-    pub message: String,
-    pub location: Option<String>,
-    pub stack: Vec<String>,
-    pub snippet: Option<String>,
-    pub collapsed: bool,
-}
+pub use crate::session::{DevErrorCategory, DevErrorOverlay};
 
 impl Tree {
     pub fn set_dev_error(&mut self, mut overlay: Option<DevErrorOverlay>) -> bool {

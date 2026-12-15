@@ -2438,6 +2438,7 @@ dependencies = [
  "impasto-app-state",
  "impasto-audio",
  "impasto-biometrics",
+ "impasto-camera",
  "impasto-clipboard",
  "impasto-connectivity",
  "impasto-crypto",
@@ -2509,7 +2510,6 @@ dependencies = [
  "impasto",
  "impasto-bundled-plugins",
  "impasto-bundler",
- "impasto-camera",
  "impasto-dev-protocol",
  "impasto-devtools-protocol",
  "impasto-devtools-symbols",
@@ -3054,6 +3054,7 @@ name = "impasto-testing"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "impasto",
  "impasto-bundler",
  "impasto-engine",
  "impasto-raster",
@@ -3084,6 +3085,7 @@ dependencies = [
  "futures-util",
  "http",
  "impasto",
+ "impasto-connectivity",
  "objc2",
  "objc2-foundation",
  "serde",

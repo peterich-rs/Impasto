@@ -57,7 +57,8 @@ struct ShareOptions {
     anchor: Option<ShareAnchor>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, ImpastoError)]
+#[impasto(scope = "share")]
 struct ShareError {
     code: &'static str,
     message: String,
@@ -75,24 +76,12 @@ impl ShareError {
     }
 }
 
-impl ImpastoError for ShareError {
-    fn scope(&self) -> &'static str {
-        "share"
-    }
-    fn code(&self) -> &'static str {
-        self.code
-    }
-    fn message(&self) -> String {
-        self.message.clone()
-    }
-}
-
 impl From<NativePluginError> for ShareError {
     fn from(error: NativePluginError) -> Self {
-        let code = match error.code.as_str() {
-            "host-unavailable" | "cancelled" => "host-unavailable",
-            "busy" => "busy",
-            _ => "platform",
+        let code = if error.code == "cancelled" {
+            "host-unavailable"
+        } else {
+            error.map_code(&["host-unavailable", "busy"], "platform")
         };
         Self::new(code, error.message)
     }

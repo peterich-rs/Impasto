@@ -11,7 +11,7 @@ mod os_channel;
 mod os_events;
 mod os_plugin;
 
-mod runtime;
+pub mod runtime;
 mod texture;
 pub mod thread;
 mod value;
@@ -23,7 +23,9 @@ pub use context::{
     WindowState,
 };
 pub use diagnostics::DiagnosticsSource;
-pub use impasto_macros::{ImpastoEvents, ImpastoType, export, method, module, object};
+pub use impasto_macros::{
+    ImpastoError, ImpastoEvents, ImpastoType, export, method, module, object,
+};
 pub use javascript::host::CancelToken;
 pub use runtime::{BlockingTask, FutureTask, Runtime, RuntimeBackend, Task, TaskError};
 pub use texture::{ExternalFrame, ExternalTexture, ExternalTextureRegistry, TextureError};

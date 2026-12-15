@@ -51,7 +51,9 @@ fn cold_start_close_with_exit_callback_records_no_error_on_cancellation() {
     let (done_tx, done_rx) = mpsc::channel();
     let timeout = Duration::from_secs(5);
     let exit_cb = Arc::clone(&exit);
+    let host_runtime = embedder::HostRuntime::new().expect("host runtime");
     let link = embedder::start_async_with_exit(
+        host_runtime,
         move || {
             let _ = entered.send(());
             let _ = released.recv_timeout(timeout);
@@ -163,6 +165,7 @@ fn cold_start_close_during_migrating_session_open_records_no_error() {
         vsync: Arc::new(TestVsync),
         decoder: Arc::new(TestDecoder),
         modules: Vec::new(),
+        plugins: None,
         plugin_services: PluginServices {
             paths: AppPaths::new(None, None, None),
             ..PluginServices::default()
@@ -181,11 +184,14 @@ fn cold_start_close_during_migrating_session_open_records_no_error() {
         devtools_source_map: None,
         inspect_dir: None,
         log_dir: None,
+        config: embedder::HostConfig::default(),
     };
 
+    let host_runtime = embedder::HostRuntime::new().expect("host runtime");
     let shutdown_slot: Arc<OnceLock<Weak<embedder::Link>>> = Arc::default();
     let link = Arc::new(
         embedder::start_async_with_exit(
+            host_runtime,
             move || Ok(boot),
             |_| {},
             move |result| {

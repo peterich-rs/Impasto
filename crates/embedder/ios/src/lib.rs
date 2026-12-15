@@ -13,9 +13,26 @@ mod bundle;
 )]
 mod surface;
 
-pub fn install_plugins(
-    register: embedder::PluginRegister,
-    expected: &'static str,
-) -> Result<(), embedder::BootError> {
-    embedder::install_plugins(register, expected)
+pub use embedder::PluginBundle;
+
+#[cfg(not(feature = "bundled-plugins"))]
+static APP_PLUGINS: std::sync::OnceLock<PluginBundle> = std::sync::OnceLock::new();
+
+/// Installs the linked application plugin bundle at the iOS C ABI boundary.
+/// Calling more than once with the same registration is idempotent.
+#[cfg(not(feature = "bundled-plugins"))]
+pub fn install_plugins(bundle: PluginBundle) -> bool {
+    let installed = APP_PLUGINS.get_or_init(|| bundle);
+    std::ptr::fn_addr_eq(installed.register, bundle.register)
+        && installed.expected == bundle.expected
+}
+
+#[cfg(feature = "bundled-plugins")]
+pub fn install_plugins(_bundle: PluginBundle) -> bool {
+    true
+}
+
+#[cfg(not(feature = "bundled-plugins"))]
+pub(crate) fn installed_plugins() -> Option<PluginBundle> {
+    APP_PLUGINS.get().copied()
 }

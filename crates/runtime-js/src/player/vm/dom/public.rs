@@ -472,7 +472,7 @@ fn subscribe<'js>(
                     "onLayout" => "layout",
                     _ => "backGesture",
                 };
-                host.refs.borrow_mut().hooks.remove(hook);
+                host.nav.borrow_mut().hooks.remove(hook);
             }
         }
         Ok::<_, js::Error>(())

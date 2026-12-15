@@ -16,7 +16,6 @@ use std::{
         Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    task::Poll,
 };
 
 #[derive(Clone, Debug, ImpastoType, Deserialize)]
@@ -89,36 +88,30 @@ enum PermissionScope {
     Always,
 }
 
-#[derive(Debug)]
+#[derive(Debug, ImpastoError)]
+#[impasto(scope = "geolocator")]
 struct LocationError(&'static str, String);
 impl LocationError {
     fn new(code: &'static str, message: &str) -> Self {
         Self(code, message.to_owned())
     }
 }
-impl ImpastoError for LocationError {
-    fn scope(&self) -> &'static str {
-        "geolocator"
-    }
-    fn code(&self) -> &'static str {
-        self.0
-    }
-    fn message(&self) -> String {
-        self.1.clone()
-    }
-}
 impl From<NativePluginError> for LocationError {
     fn from(error: NativePluginError) -> Self {
-        let code = match error.code.as_str() {
-            "timeout" => "timeout",
-            "cancelled" => "cancelled",
-            "service-disabled" => "service-disabled",
-            "permission-denied" => "permission-denied",
-            "host-unavailable" => "host-unavailable",
-            "position-unavailable" => "position-unavailable",
-            _ => "platform",
-        };
-        Self(code, error.message)
+        Self(
+            error.map_code(
+                &[
+                    "timeout",
+                    "cancelled",
+                    "service-disabled",
+                    "permission-denied",
+                    "host-unavailable",
+                    "position-unavailable",
+                ],
+                "platform",
+            ),
+            error.message,
+        )
     }
 }
 
@@ -247,7 +240,7 @@ impl Geolocator {
         cancel: CancelToken,
         prepare: impl Future<Output = Result<(), LocationError>>,
     ) -> Result<(), LocationError> {
-        let mut watch = pin!(async {
+        let watch = async {
             prepare.await?;
             let channel = self.ctx.extension::<NativeEventChannel>().ok_or_else(|| {
                 LocationError::new(
@@ -259,7 +252,7 @@ impl Geolocator {
                 channel
                     .subscribe_latest(format!("@impasto/geolocator/{topic}"), parameters, 8)
                     .await
-                    .map_err(|message| LocationError("platform", message))?
+                    .map_err(|error| LocationError("platform", error.to_string()))?
             );
             while let Some(item) = poll_fn(|context| events.as_mut().poll_next(context)).await {
                 let result = serde_json::from_str(&item).map_err(|_| {
@@ -270,16 +263,10 @@ impl Geolocator {
                 }
             }
             Ok(())
-        });
-        let mut cancelled = pin!(cancel.cancelled());
-        poll_fn(|ctx| {
-            if cancelled.as_mut().poll(ctx).is_ready() {
-                Poll::Ready(Ok(()))
-            } else {
-                watch.as_mut().poll(ctx)
-            }
-        })
-        .await
+        };
+        impasto::runtime::until_cancelled(watch, cancel)
+            .await
+            .unwrap_or(Ok(()))
     }
 }
 
@@ -337,7 +324,7 @@ impl Geolocator {
             .get(&id)
             .cloned()
             .ok_or_else(request_cancelled)?;
-        let mut operation = pin!(async {
+        let operation = async {
             let options = options.unwrap_or_default();
             authorize(&self.ctx, false, options.ensure_permission.unwrap_or(true)).await?;
             if cancel.is_cancelled() {
@@ -347,16 +334,10 @@ impl Geolocator {
                 .map_err(|_| LocationError::new("platform", "Invalid location options"))?;
             payload["id"] = id.into();
             Ok(self.platform.request("current", &payload).await?)
-        });
-        let mut cancelled = pin!(cancel.cancelled());
-        let result = poll_fn(|context| {
-            if cancelled.as_mut().poll(context).is_ready() {
-                Poll::Ready(Err(request_cancelled()))
-            } else {
-                operation.as_mut().poll(context)
-            }
-        })
-        .await;
+        };
+        let result = impasto::runtime::until_cancelled(operation, cancel.clone())
+            .await
+            .unwrap_or_else(|| Err(request_cancelled()));
         if let Ok(mut pending) = self.requests.lock() {
             pending.remove(&id);
         }

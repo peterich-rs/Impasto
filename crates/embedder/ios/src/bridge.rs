@@ -213,7 +213,7 @@ impl Services for HostServices {
         self.unhandled_back();
     }
 
-    fn platform_views(&self, surface: SurfaceId, views: &[engine::tree::PlatformViewPlacement]) {
+    fn platform_views(&self, surface: SurfaceId, views: &[engine::scene::PlatformViewPlacement]) {
         if self.compositor.configured(surface.0) {
             return;
         }
@@ -239,7 +239,25 @@ pub struct ImpastoIOSHost {
     development: Option<IosDevelopment>,
 }
 
-pub struct ImpastoIOSWindowGroup(WindowSession);
+pub struct ImpastoIOSWindowGroup {
+    session: WindowSession,
+    runtime: Mutex<embedder::WeakHostRuntime>,
+}
+
+impl ImpastoIOSWindowGroup {
+    fn runtime(&self) -> Result<embedder::HostRuntime, BootError> {
+        let mut slot = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = slot.upgrade() {
+            return Ok(existing);
+        }
+        let created = embedder::HostRuntime::new()?;
+        *slot = created.downgrade();
+        Ok(created)
+    }
+}
 
 impl ImpastoIOSHost {
     fn start(
@@ -247,6 +265,7 @@ impl ImpastoIOSHost {
         initial_url: Option<String>,
         saved: Option<String>,
         window_group: WindowSession,
+        host_runtime: embedder::HostRuntime,
         events: Arc<Events>,
     ) -> Result<Self, BootError> {
         #[cfg(debug_assertions)]
@@ -287,6 +306,7 @@ impl ImpastoIOSHost {
         let boot_native_events = native_events.clone();
         let exit_native_events = native_events.clone();
         let link = embedder::start_async_with_exit(
+            host_runtime,
             move || {
                 let app = bundle::prepare(root, boot_platform, boot_native_events)?;
                 Ok(Boot {
@@ -307,6 +327,7 @@ impl ImpastoIOSHost {
                     vsync: boot_clock,
                     decoder: app.decoder,
                     modules: app.modules,
+                    plugins: app.plugins,
                     plugin_services: app.plugin_services,
                     platform_runner: Some(embedder::PlatformTaskRunner::new(
                         Arc::new(|work| DispatchQueue::main().exec_async(work)),
@@ -338,6 +359,7 @@ impl ImpastoIOSHost {
                         .then(|| Arc::new(embedder::DiagnosticsHub::new())),
                     devtools_source_map: None,
                     inspect_dir: None,
+                    config: embedder::HostConfig::from_lookup(|key| std::env::var_os(key)),
                 })
             },
             move |result| match result {
@@ -490,10 +512,30 @@ pub unsafe extern "C" fn impasto_ios_start_restored(
         return ptr::null_mut();
     };
     // SAFETY: native host owns the optional group through this synchronous call.
-    let group = unsafe { group.as_ref() }
-        .map(|group| group.0.clone())
-        .unwrap_or_default();
-    match ImpastoIOSHost::start(PathBuf::from(root), url, saved, group, Arc::clone(&events)) {
+    let (group, host_runtime) = match unsafe { group.as_ref() } {
+        Some(group) => match group.runtime() {
+            Ok(runtime) => (group.session.clone(), runtime),
+            Err(error) => {
+                events.failed(&error);
+                return ptr::null_mut();
+            }
+        },
+        None => match embedder::HostRuntime::new() {
+            Ok(runtime) => (WindowSession::default(), runtime),
+            Err(error) => {
+                events.failed(&error);
+                return ptr::null_mut();
+            }
+        },
+    };
+    match ImpastoIOSHost::start(
+        PathBuf::from(root),
+        url,
+        saved,
+        group,
+        host_runtime,
+        Arc::clone(&events),
+    ) {
         Ok(host) => Box::into_raw(Box::new(host)),
         Err(error) => {
             events.failed(&error);
@@ -851,7 +893,10 @@ pub unsafe extern "C" fn impasto_ios_pointer(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn impasto_ios_window_group_new() -> *mut ImpastoIOSWindowGroup {
-    Box::into_raw(Box::new(ImpastoIOSWindowGroup(WindowSession::default())))
+    Box::into_raw(Box::new(ImpastoIOSWindowGroup {
+        session: WindowSession::default(),
+        runtime: Mutex::new(embedder::WeakHostRuntime::new()),
+    }))
 }
 
 #[unsafe(no_mangle)]
@@ -904,7 +949,9 @@ pub unsafe extern "C" fn impasto_ios_service_result(
         let result = if status == 0 {
             Ok(payload)
         } else {
-            Err(payload.unwrap_or_else(|| "iOS platform request failed".into()))
+            Err(impasto::os::ChannelError::Platform(
+                payload.unwrap_or_else(|| "iOS platform request failed".into()),
+            ))
         };
         host.platform.complete(request, result)
     };

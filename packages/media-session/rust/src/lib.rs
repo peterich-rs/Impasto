@@ -2,8 +2,7 @@
 
 use impasto::os::{NativePlugin, NativePluginError};
 use impasto::{
-    CancelToken, ImpastoError, ImpastoType, Lifecycle, PluginContext, PluginRegistrar,
-    Subscription, TypedSink,
+    CancelToken, ImpastoError, ImpastoType, PluginContext, PluginRegistrar, Subscription, TypedSink,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -59,31 +58,22 @@ pub struct PlaybackEvent {
     pub error: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, ImpastoError)]
+#[impasto(
+    scope = "media",
+    codes(
+        "cancelled",
+        "host-unavailable",
+        "invalid-source",
+        "invalid-value",
+        "closed"
+    )
+)]
 pub struct MediaError(pub NativePluginError);
 
 impl From<NativePluginError> for MediaError {
     fn from(error: NativePluginError) -> Self {
         Self(error)
-    }
-}
-
-impl ImpastoError for MediaError {
-    fn scope(&self) -> &'static str {
-        "media"
-    }
-    fn code(&self) -> &'static str {
-        match self.0.code.as_str() {
-            "cancelled" => "cancelled",
-            "host-unavailable" => "host-unavailable",
-            "invalid-source" => "invalid-source",
-            "invalid-value" => "invalid-value",
-            "closed" => "closed",
-            _ => "platform",
-        }
-    }
-    fn message(&self) -> String {
-        self.0.message.clone()
     }
 }
 
@@ -105,24 +95,20 @@ impl Session {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| NativePluginError::platform("Player identifiers exhausted"))?;
         let native = NativePlugin::new(ctx, name);
-        let lifecycle = ctx.on_lifecycle({
-            let native = native.clone();
-            move |state| {
-                let suspended = match state {
-                    Lifecycle::Resumed => false,
-                    Lifecycle::Hidden | Lifecycle::Paused | Lifecycle::Detached => true,
-                    Lifecycle::Inactive => return,
-                };
-                let _ = native.notify("suspend", &json!({"id": id, "value": suspended}));
-            }
-        });
+        let lifecycle = native.on_suspend(ctx, id);
         let session = Self {
             id,
             native,
             _lifecycle: lifecycle,
         };
-        session.native.request::<()>("create", &json!({"id":id, "options":options, "texture":texture,
-            "suspended":matches!(ctx.lifecycle(),Lifecycle::Hidden|Lifecycle::Paused|Lifecycle::Detached)})).await?;
+        session
+            .native
+            .request::<()>(
+                "create",
+                &json!({"id":id, "options":options, "texture":texture,
+            "suspended": NativePlugin::is_suspended(ctx)}),
+            )
+            .await?;
         Ok(session)
     }
 
@@ -160,6 +146,7 @@ pub fn register(_: &mut PluginRegistrar) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use impasto::Lifecycle;
     use impasto::os::NativeChannel;
     use std::future::Future;
     use std::pin::pin;

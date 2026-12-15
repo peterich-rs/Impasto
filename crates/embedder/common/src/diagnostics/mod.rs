@@ -2,7 +2,7 @@
 
 #[cfg(any(debug_assertions, feature = "devtools-server"))]
 mod discovery;
-mod hub;
+pub(crate) mod hub;
 mod inspect;
 mod net_bodies;
 mod plugin_record;

@@ -9,7 +9,7 @@ use std::task::{Context, Poll, Waker};
 use futures_channel::oneshot;
 use futures_core::Stream;
 
-use crate::os_channel::NativeChannel;
+use crate::os_channel::{ChannelError, NativeChannel};
 
 const START: &str = "@impasto/events/start";
 const STOP: &str = "@impasto/events/stop";
@@ -44,7 +44,7 @@ struct Topic {
     generation: u64,
     params: String,
     subscribers: HashMap<u64, Arc<Subscriber>>,
-    starting: Option<HashMap<u64, oneshot::Sender<Result<(), String>>>>,
+    starting: Option<HashMap<u64, oneshot::Sender<Result<(), ChannelError>>>>,
     overflow_reported: bool,
     latest: Option<String>,
 }
@@ -96,7 +96,7 @@ impl NativeEventChannel {
         topic: impl Into<String>,
         params: &str,
         capacity: usize,
-    ) -> Result<NativeEventStream, String> {
+    ) -> Result<NativeEventStream, ChannelError> {
         self.open(topic.into(), params, capacity, false).await
     }
 
@@ -106,7 +106,7 @@ impl NativeEventChannel {
         topic: impl Into<String>,
         params: &str,
         capacity: usize,
-    ) -> Result<NativeEventStream, String> {
+    ) -> Result<NativeEventStream, ChannelError> {
         self.open(topic.into(), params, capacity, true).await
     }
 
@@ -116,9 +116,11 @@ impl NativeEventChannel {
         params: &str,
         capacity: usize,
         latest: bool,
-    ) -> Result<NativeEventStream, String> {
+    ) -> Result<NativeEventStream, ChannelError> {
         if topic.is_empty() || topic.chars().any(char::is_control) || capacity == 0 {
-            return Err("invalid native event topic or capacity".into());
+            return Err(ChannelError::Platform(
+                "invalid native event topic or capacity".into(),
+            ));
         }
         let subscriber = Arc::new(Subscriber {
             capacity,
@@ -133,9 +135,7 @@ impl NativeEventChannel {
             subscriber,
         };
         if let Some(ready) = ready {
-            ready
-                .await
-                .map_err(|_| "native event subscription detached".to_owned())??;
+            ready.await.map_err(|_| ChannelError::WindowDetached)??;
         }
         Ok(stream)
     }
@@ -219,12 +219,12 @@ impl NativeEventChannel {
         }
         drop(control);
         for (_, topic) in topics {
-            topic.close("native event channel detached");
+            topic.close(ChannelError::WindowDetached);
         }
     }
 }
 
-type Ready = oneshot::Receiver<Result<(), String>>;
+type Ready = oneshot::Receiver<Result<(), ChannelError>>;
 
 impl Channel {
     fn register(
@@ -232,7 +232,7 @@ impl Channel {
         topic: &str,
         params: &str,
         subscriber: Arc<Subscriber>,
-    ) -> Result<(u64, Option<Ready>), String> {
+    ) -> Result<(u64, Option<Ready>), ChannelError> {
         let control = self
             .control
             .lock()
@@ -240,12 +240,9 @@ impl Channel {
         let (id, ready, start) = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             if state.closed {
-                return Err("native event channel detached".into());
+                return Err(ChannelError::SessionClosed);
             }
-            state.next = state
-                .next
-                .checked_add(1)
-                .ok_or("native event subscriber identifiers exhausted")?;
+            state.next = state.next.checked_add(1).ok_or(ChannelError::Exhausted)?;
             let id = state.next;
             let entry = state
                 .topics
@@ -259,9 +256,9 @@ impl Channel {
                     latest: None,
                 });
             if entry.params != params {
-                return Err(format!(
+                return Err(ChannelError::Platform(format!(
                     "native event topic {topic} is in use with different parameters"
-                ));
+                )));
             }
             if subscriber.latest
                 && let Some(latest) = &entry.latest
@@ -302,7 +299,7 @@ impl Channel {
         Ok((id, ready))
     }
 
-    fn started(&self, name: &str, generation: u64, result: Result<(), String>) {
+    fn started(&self, name: &str, generation: u64, result: Result<(), ChannelError>) {
         let (waiters, removed, idle) = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             let Some(topic) = state
@@ -322,7 +319,9 @@ impl Channel {
             (waiters, removed, idle)
         };
         if let Some(topic) = removed {
-            topic.close("native event listener could not start");
+            topic.close(ChannelError::Platform(
+                "native event listener could not start".into(),
+            ));
         }
         for waiter in waiters.into_values() {
             let _ = waiter.send(result.clone());
@@ -384,9 +383,9 @@ impl Channel {
 }
 
 impl Topic {
-    fn close(self, error: &str) {
+    fn close(self, error: ChannelError) {
         for waiter in self.starting.into_iter().flat_map(HashMap::into_values) {
-            let _ = waiter.send(Err(error.to_owned()));
+            let _ = waiter.send(Err(error.clone()));
         }
         for subscriber in self.subscribers.into_values() {
             let waker = {

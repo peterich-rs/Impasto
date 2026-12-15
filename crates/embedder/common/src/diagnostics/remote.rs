@@ -15,6 +15,7 @@ use devtools_protocol::{
 use subtle::ConstantTimeEq;
 
 use crate::command::{Command, DevtoolsQuery};
+use crate::config::{DevtoolsConfig, DevtoolsMode};
 use crate::host::Poster;
 
 use futures_util::future::{self, Either};
@@ -44,10 +45,6 @@ const FRAME_SPAN_LIMIT: usize = 512;
 const REQUEST_LIMIT: usize = 64 * 1024;
 const CLIENT_LIMIT: usize = 4;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
-pub(crate) fn console_eval_enabled() -> bool {
-    cfg!(debug_assertions)
-        && std::env::var_os("IMPASTO_DEVTOOLS_EVAL").as_deref() == Some(std::ffi::OsStr::new("1"))
-}
 
 const UPDATE_INTERVAL: Duration = Duration::from_millis(100);
 const PENDING_RPC_LIMIT: usize = 8;
@@ -70,9 +67,8 @@ impl Config {
         })
     }
 
-    pub(crate) fn configured(_log_dir: Option<&Path>) -> Option<Self> {
-        let mode = std::env::var("IMPASTO_DEVTOOLS");
-        if mode.as_deref() == Ok("0") {
+    pub(crate) fn configured(devtools: &DevtoolsConfig, _log_dir: Option<&Path>) -> Option<Self> {
+        if devtools.mode == DevtoolsMode::Disabled {
             return None;
         }
         #[cfg(target_os = "android")]
@@ -89,14 +85,9 @@ impl Config {
             let (port, token) = config.trim_end().split_once('\n')?;
             return Self::parse(port, token);
         }
-        match (
-            std::env::var("IMPASTO_DEVTOOLS_PORT"),
-            std::env::var("IMPASTO_DEVTOOLS_TOKEN"),
-        ) {
-            (Ok(port), Ok(token)) => Self::parse(&port, &token),
-            (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent))
-                if cfg!(debug_assertions) || mode.as_deref() == Ok("1") =>
-            {
+        match (devtools.port.as_deref(), devtools.token.as_deref()) {
+            (Some(port), Some(token)) => Self::parse(port, token),
+            (None, None) if cfg!(debug_assertions) || devtools.mode == DevtoolsMode::Enabled => {
                 #[cfg(target_os = "android")]
                 return None; // The CLI allocates the remotely forwarded port.
                 #[cfg(not(target_os = "android"))]
@@ -117,23 +108,23 @@ pub(crate) struct Server {
 
 impl Server {
     pub(crate) fn start(
+        runtime: tokio::runtime::Handle,
         config: Config,
+        devtools: &DevtoolsConfig,
         bundle_name: Option<&str>,
         hub: Arc<TelemetryHub>,
         poster: Poster,
     ) -> io::Result<Self> {
-        let runtime = crate::rt::rt().map_err(io::Error::other)?.handle();
         let _enter = runtime.enter();
         let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, config.port);
         let socket = std::net::TcpListener::bind(address)?;
         socket.set_nonblocking(true)?;
         let listener = TcpListener::from_std(socket)?;
         let address = listener.local_addr()?;
-        let name = discovery::app_name(bundle_name);
-        let register = cfg!(target_os = "macos")
-            || std::env::var_os("IMPASTO_DEVTOOLS_DISCOVERY_DIR").is_some();
+        let name = discovery::app_name(bundle_name, devtools.app_name.as_deref());
+        let register = cfg!(target_os = "macos") || devtools.discovery_dir.is_some();
         let registration = if register {
-            match discovery::Registration::publish(address.port(), &config.token, &name) {
+            match discovery::Registration::publish(address.port(), &config.token, &name, devtools) {
                 Ok(registration) => Some(registration),
                 Err(error) => {
                     tracing::warn!(target: "impasto::devtools", %error, "DevTools discovery unavailable");
@@ -150,6 +141,7 @@ impl Server {
             poster: Some(poster),
             name,
             os: crate::host::host_os_version(),
+            console_eval: cfg!(debug_assertions) && devtools.console_eval,
         });
         Ok(Self {
             task: runtime.spawn(listen(listener, state)),
@@ -170,6 +162,7 @@ struct Agent {
     poster: Option<Poster>,
     name: String,
     os: String,
+    console_eval: bool,
 }
 
 impl Agent {
@@ -306,7 +299,7 @@ async fn serve(stream: TcpStream, agent: Arc<Agent>) {
         return;
     }
     let mut capabilities = Vec::new();
-    if console_eval_enabled() {
+    if agent.console_eval {
         capabilities.push(Capability::JsEval);
     }
     let result = json!({
@@ -524,7 +517,7 @@ fn handle_request(
                 "js.resources" => DevtoolsQuery::JsResources,
                 "js.run_gc" => DevtoolsQuery::JsRunGc,
                 "js.eval" => {
-                    if !console_eval_enabled() {
+                    if !agent.console_eval {
                         return Some(fail(-32601, "Console evaluation is disabled"));
                     }
                     let Some(source) = params["source"]
@@ -815,6 +808,7 @@ mod tests {
             poster: None,
             name: "Example".to_owned(),
             os: String::new(),
+            console_eval: false,
         })
     }
 
@@ -878,7 +872,8 @@ mod tests {
 
     #[test]
     fn batches_channels_with_independent_resets_and_returns_binary_replies() {
-        crate::rt::rt().unwrap().handle().block_on(async {
+        let runtime = crate::HostRuntime::new().unwrap();
+        runtime.handle().block_on(async {
             let hub = Arc::new(TelemetryHub::new());
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("ws://{}/devtools", listener.local_addr().unwrap());
@@ -936,7 +931,8 @@ mod tests {
     #[test]
     fn subscription_backfills_gpu_and_exports_a_trace() {
         let _capture = super::super::hub::CAPTURE_TEST_LOCK.lock().unwrap();
-        crate::rt::rt().unwrap().handle().block_on(async {
+        let runtime = crate::HostRuntime::new().unwrap();
+        runtime.handle().block_on(async {
             let hub = Arc::new(TelemetryHub::new());
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("ws://{}/devtools", listener.local_addr().unwrap());

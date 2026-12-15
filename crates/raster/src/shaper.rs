@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use engine::Rect as EngineRect;
 use engine::scene::{
     DecorationLine, FontFaceId, FontSlant, PaintBounds, PositionedGlyph, ShapedParagraph,
     ShapedRun, TextAlign, TextDecorationStyle, TextOverflow, TextStyle,
@@ -10,7 +11,6 @@ use engine::text::{
     Affinity, CanvasMetrics, CanvasTextLayout, Caret, InlineAlign, InlineBoxKey, InlinePlacement,
     MetricsKey, ParagraphMetrics, Shaper, SpanMetrics, TextLine, TextSize, resolved_line_height,
 };
-use engine::tree::Rect as EngineRect;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use skia_safe::textlayout::{
     Affinity as SkAffinity, FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle,

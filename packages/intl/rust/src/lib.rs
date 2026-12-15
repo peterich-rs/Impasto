@@ -24,7 +24,8 @@ use icu::{
 use impasto::{ImpastoError, ImpastoType, PluginContext, PluginInitError, PluginRegistrar};
 use lru::LruCache;
 
-#[derive(Debug)]
+#[derive(Debug, ImpastoError)]
+#[impasto(scope = "intl")]
 struct IntlError(&'static str, &'static str);
 impl IntlError {
     fn invalid() -> Self {
@@ -35,17 +36,6 @@ impl IntlError {
             "missing-locale-data",
             "The requested locale data is unavailable",
         )
-    }
-}
-impl ImpastoError for IntlError {
-    fn scope(&self) -> &'static str {
-        "intl"
-    }
-    fn code(&self) -> &'static str {
-        self.0
-    }
-    fn message(&self) -> String {
-        self.1.to_owned()
     }
 }
 
@@ -137,9 +127,12 @@ impl<K: Eq + std::hash::Hash, V> Cache<K, V> {
     }
 }
 
+#[cfg(feature = "embedded-data")]
+struct EmbeddedIcuData(&'static [u8]);
+
 #[impasto::module(name = "Intl", specifier = "@impasto/intl/native", init = init)]
 struct Intl {
-    data: Option<&'static data::Data>,
+    data: Option<data::Data>,
     hosted: bool,
     plurals: Cache<(String, bool), PluralRules>,
     collators: Cache<(String, CompareOptions), Collator>,
@@ -150,7 +143,11 @@ struct Intl {
 impl Intl {
     fn init(ctx: &PluginContext) -> Result<Self, PluginInitError> {
         #[cfg(feature = "embedded-data")]
-        let data = data::configured().map_err(PluginInitError::new)?;
+        let data = ctx
+            .extension::<EmbeddedIcuData>()
+            .map(|embedded| data::decode(embedded.0))
+            .transpose()
+            .map_err(PluginInitError::new)?;
         #[cfg(not(feature = "embedded-data"))]
         let data = None;
         Ok(Self {
@@ -194,7 +191,7 @@ impl Intl {
                 #[cfg(feature = "embedded-data")]
                 {
                     Collator::try_new_with_buffer_provider(
-                        self.data.ok_or_else(IntlError::data)?,
+                        self.data.as_ref().ok_or_else(IntlError::data)?,
                         prefs,
                         icu_options,
                     )
@@ -265,14 +262,14 @@ impl Intl {
                 let prefs = (&locale).into();
                 if ordinal {
                     data::construct!(
-                        self.data,
+                        self.data.as_ref(),
                         PluralRules::try_new_ordinal,
                         try_new_ordinal_with_buffer_provider,
                         prefs
                     )
                 } else {
                     data::construct!(
-                        self.data,
+                        self.data.as_ref(),
                         PluralRules::try_new_cardinal,
                         try_new_cardinal_with_buffer_provider,
                         prefs
@@ -294,7 +291,7 @@ impl Intl {
         let value = numbers::value(value, &options)?;
         self.numbers.get(
             (locale.to_string(), options.clone()),
-            || numbers::Formatter::new(self.data, &locale, &options),
+            || numbers::Formatter::new(self.data.as_ref(), &locale, &options),
             |formatter| formatter.format(&value),
         )
     }
@@ -304,8 +301,12 @@ impl Intl {
         epoch: i64,
         options: Option<temporal::DateOptions>,
     ) -> Result<String, IntlError> {
-        self.temporal
-            .date(self.data, locale(&tag)?, epoch, options.unwrap_or_default())
+        self.temporal.date(
+            self.data.as_ref(),
+            locale(&tag)?,
+            epoch,
+            options.unwrap_or_default(),
+        )
     }
     pub fn format_relative_time(
         &self,
@@ -314,7 +315,7 @@ impl Intl {
         options: temporal::RelativeOptions,
     ) -> Result<String, IntlError> {
         self.temporal
-            .relative(self.data, locale(&tag)?, decimal(value)?, options)
+            .relative(self.data.as_ref(), locale(&tag)?, decimal(value)?, options)
     }
     pub fn compare_strings(
         &self,
@@ -373,6 +374,21 @@ pub fn register(registrar: &mut PluginRegistrar) {
 /// Registers a generated application with its own embedded ICU data.
 #[cfg(feature = "embedded-data")]
 pub fn register_with_data(registrar: &mut PluginRegistrar, data: &'static [u8]) {
-    let _ = data::CONFIGURED.set(data);
-    register(registrar);
+    struct IntlWithData(&'static [u8]);
+
+    impl impasto::ImpastoPlugin for IntlWithData {
+        fn describe(&self) -> Result<impasto::ModuleDescriptor, PluginInitError> {
+            Intl::plugin().describe()
+        }
+
+        fn build_module(
+            &self,
+            ctx: &PluginContext,
+        ) -> Result<impasto::abi::Module, PluginInitError> {
+            ctx.insert_extension(EmbeddedIcuData(self.0));
+            Intl::plugin().build_module(ctx)
+        }
+    }
+
+    registrar.add(IntlWithData(data));
 }

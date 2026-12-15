@@ -29,24 +29,9 @@ pub struct ConnectivityState {
     pub is_constrained: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, ImpastoError)]
+#[impasto(scope = "connectivity", codes("host-unavailable"))]
 pub struct ConnectivityError(NativePluginError);
-
-impl ImpastoError for ConnectivityError {
-    fn scope(&self) -> &'static str {
-        "connectivity"
-    }
-    fn code(&self) -> &'static str {
-        if self.0.code == "host-unavailable" {
-            "host-unavailable"
-        } else {
-            "platform"
-        }
-    }
-    fn message(&self) -> String {
-        self.0.message.clone()
-    }
-}
 
 fn platform(ctx: &PluginContext) -> NativePlugin {
     NativePlugin::new(ctx, "@impasto/connectivity")

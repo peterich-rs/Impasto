@@ -10,15 +10,14 @@ use crate::queue::Inbox;
 use crate::TaskRunner;
 
 pub struct RtExec {
+    pub runtime: tokio::runtime::Handle,
     pub io: Arc<dyn TaskRunner>,
     pub main: Option<Arc<dyn TaskRunner>>,
 }
 
 impl MethodExec for RtExec {
     fn spawn(&self, task: engine::session::HostFuture) {
-        if let Ok(handle) = crate::rt::handle() {
-            drop(handle.spawn(task));
-        }
+        drop(self.runtime.spawn(task));
     }
 
     fn worker(&self, settle: Settle, work: Work) {

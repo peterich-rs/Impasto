@@ -2,35 +2,16 @@ use icu_provider::buf::BufferMarker;
 use icu_provider::prelude::*;
 use icu_provider_blob::BlobDataProvider;
 
-#[cfg(feature = "embedded-data")]
-use std::sync::OnceLock;
-
-#[cfg(feature = "embedded-data")]
-pub(crate) static CONFIGURED: OnceLock<&'static [u8]> = OnceLock::new();
-
 pub(crate) struct Data(BlobDataProvider);
 
 #[cfg(feature = "embedded-data")]
-pub(crate) fn configured() -> Result<Option<&'static Data>, String> {
-    static DECODED: OnceLock<Result<Data, String>> = OnceLock::new();
-    CONFIGURED
-        .get()
-        .map(|compressed| {
-            DECODED
-                .get_or_init(|| {
-                    let bytes = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(
-                        compressed,
-                        64 * 1024 * 1024,
-                    )
-                    .map_err(|_| "Invalid compressed ICU data".to_owned())?;
-                    BlobDataProvider::try_new_from_blob(bytes.into_boxed_slice())
-                        .map(Data)
-                        .map_err(|error| error.to_string())
-                })
-                .as_ref()
-                .map_err(Clone::clone)
-        })
-        .transpose()
+pub(crate) fn decode(compressed: &'static [u8]) -> Result<Data, String> {
+    let bytes =
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(compressed, 64 * 1024 * 1024)
+            .map_err(|_| "Invalid compressed ICU data".to_owned())?;
+    BlobDataProvider::try_new_from_blob(bytes.into_boxed_slice())
+        .map(Data)
+        .map_err(|error| error.to_string())
 }
 
 impl DynamicDataProvider<BufferMarker> for Data {

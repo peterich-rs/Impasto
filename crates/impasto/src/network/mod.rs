@@ -128,6 +128,7 @@ pub struct RequestInfo<'a> {
 /// Emits each stage once, including cancellation when the owner drops a transfer.
 pub struct RequestTrace {
     sink: Arc<dyn DiagnosticsSink>,
+    raw_headers: bool,
     start: Instant,
     token: String,
     hops: HopLog,
@@ -140,6 +141,7 @@ pub struct RequestTrace {
 impl RequestTrace {
     /// Publishes a new pending network row.
     pub fn new(sink: Arc<dyn DiagnosticsSink>, request: RequestInfo<'_>) -> Self {
+        let raw_headers = sink.capture_raw_headers();
         let start = Instant::now();
         let token = next_token().to_string();
         let capture = request.initiator != "image";
@@ -149,7 +151,7 @@ impl RequestTrace {
             initiator: Some(request.initiator.to_owned()),
             method: Some(request.method.to_owned()),
             url: Some(request.url.to_owned()),
-            request_headers: Some(redact_headers(request.headers)),
+            request_headers: Some(redact_headers_with_policy(request.headers, raw_headers)),
             request_body: (!bytes.is_empty())
                 .then(|| Bytes(bytes[..bytes.len().min(PREVIEW_LIMIT)].to_vec())),
             request_body_full: (capture && !bytes.is_empty())
@@ -160,6 +162,7 @@ impl RequestTrace {
         .emit(sink.as_ref(), "http", "network.start");
         Self {
             sink,
+            raw_headers,
             start,
             token,
             hops: HopLog::default(),
@@ -182,7 +185,7 @@ impl RequestTrace {
             status: Some(status),
             final_url: Some(url.to_owned()),
             redirected: Some(redirected),
-            response_headers: Some(redact_headers(headers)),
+            response_headers: Some(redact_headers_with_policy(headers, self.raw_headers)),
             head_elapsed_ms: Some(self.elapsed_ms()),
             ..Default::default()
         }
@@ -246,10 +249,27 @@ impl Drop for RequestTrace {
     }
 }
 
-/// Copies headers with credentials masked unless debug capture explicitly opts in.
+/// Copies headers with credentials masked.
 pub fn redact_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
-    let raw = cfg!(debug_assertions)
-        && std::env::var("IMPASTO_DEVTOOLS_RAW_HEADERS").as_deref() == Ok("1");
+    redact_headers_with_policy(headers, false)
+}
+
+/// Copies headers with credentials masked unless a debug build explicitly opts in.
+///
+/// Release builds always redact sensitive headers regardless of `allow_raw_in_debug`.
+pub fn redact_headers_with_policy(
+    headers: &[(String, String)],
+    allow_raw_in_debug: bool,
+) -> Vec<(String, String)> {
+    redact_headers_for_build(headers, allow_raw_in_debug, cfg!(debug_assertions))
+}
+
+fn redact_headers_for_build(
+    headers: &[(String, String)],
+    allow_raw_in_debug: bool,
+    is_debug_build: bool,
+) -> Vec<(String, String)> {
+    let raw = is_debug_build && allow_raw_in_debug;
     headers
         .iter()
         .map(|(name, value)| {
@@ -271,4 +291,169 @@ pub fn redact_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::{
+        DiagnosticsSink, RequestInfo, RequestTrace, redact_headers, redact_headers_for_build,
+    };
+    use crate::abi::PluginValue;
+
+    struct RecordingSink {
+        raw_headers: bool,
+        events: Mutex<Vec<(String, PluginValue)>>,
+    }
+
+    impl RecordingSink {
+        fn new(raw_headers: bool) -> Arc<Self> {
+            Arc::new(Self {
+                raw_headers,
+                events: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn headers_for(&self, event_name: &str, field: &str) -> Vec<(String, String)> {
+            let events = self.events.lock().unwrap_or_else(|e| e.into_inner());
+            let payload = events
+                .iter()
+                .find_map(|(name, value)| (name == event_name).then_some(value))
+                .expect("expected recorded network event");
+            let PluginValue::Map(map) = payload else {
+                panic!("expected map payload");
+            };
+            let PluginValue::List(items) = map
+                .iter()
+                .find_map(|(k, v)| (k == field).then_some(v))
+                .expect("expected headers field")
+            else {
+                panic!("expected header list");
+            };
+            items
+                .iter()
+                .map(|pair| {
+                    let PluginValue::List(kv) = pair else {
+                        panic!("expected header pair");
+                    };
+                    let (PluginValue::Str(k), PluginValue::Str(v)) = (&kv[0], &kv[1]) else {
+                        panic!("expected string header pair");
+                    };
+                    (k.clone(), v.clone())
+                })
+                .collect()
+        }
+    }
+
+    impl DiagnosticsSink for RecordingSink {
+        fn record(&self, _source: &str, event: &str, payload: PluginValue) {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((event.to_owned(), payload));
+        }
+
+        fn capture_raw_headers(&self) -> bool {
+            self.raw_headers
+        }
+    }
+
+    #[test]
+    fn redacts_mixed_case_credentials_by_default_and_always_in_release() {
+        let headers = vec![
+            ("AUTHORIZATION".to_owned(), "Bearer secret".to_owned()),
+            ("Proxy-Authorization".to_owned(), "Basic abc".to_owned()),
+            ("cOoKiE".to_owned(), "sid=123".to_owned()),
+            ("Set-Cookie".to_owned(), "sid=456".to_owned()),
+            ("X-Trace-Id".to_owned(), "ok".to_owned()),
+        ];
+
+        let default_redacted = redact_headers(&headers);
+        assert_eq!(default_redacted[0].1, "***");
+        assert_eq!(default_redacted[1].1, "***");
+        assert_eq!(default_redacted[2].1, "***");
+        assert_eq!(default_redacted[3].1, "***");
+        assert_eq!(default_redacted[4].1, "ok");
+
+        let debug_raw = redact_headers_for_build(&headers, true, true);
+        assert_eq!(debug_raw, headers);
+
+        let release_forced = redact_headers_for_build(&headers, true, false);
+        assert_eq!(release_forced, default_redacted);
+    }
+
+    #[test]
+    fn request_trace_applies_sink_redaction_to_request_and_response_headers() {
+        let req_headers = vec![
+            ("Authorization".to_owned(), "Bearer req".to_owned()),
+            ("Accept".to_owned(), "application/json".to_owned()),
+        ];
+        let resp_headers = vec![
+            ("SET-COOKIE".to_owned(), "session=xyz".to_owned()),
+            ("Content-Type".to_owned(), "image/png".to_owned()),
+        ];
+
+        for initiator in ["http", "image"] {
+            let redacted_sink = RecordingSink::new(false);
+            let mut trace = RequestTrace::new(
+                Arc::clone(&redacted_sink) as Arc<dyn DiagnosticsSink>,
+                RequestInfo {
+                    initiator,
+                    method: "GET",
+                    url: "https://example.test/resource",
+                    headers: &req_headers,
+                    body: &[],
+                },
+            );
+            trace.head(200, "https://example.test/resource", false, &resp_headers);
+            trace.finish(None, false);
+            assert_eq!(
+                redacted_sink.headers_for("network.start", "requestHeaders"),
+                vec![
+                    ("Authorization".to_owned(), "***".to_owned()),
+                    ("Accept".to_owned(), "application/json".to_owned()),
+                ]
+            );
+            assert_eq!(
+                redacted_sink.headers_for("network.head", "responseHeaders"),
+                vec![
+                    ("SET-COOKIE".to_owned(), "***".to_owned()),
+                    ("Content-Type".to_owned(), "image/png".to_owned()),
+                ]
+            );
+
+            let raw_sink = RecordingSink::new(true);
+            let mut raw_trace = RequestTrace::new(
+                Arc::clone(&raw_sink) as Arc<dyn DiagnosticsSink>,
+                RequestInfo {
+                    initiator,
+                    method: "GET",
+                    url: "https://example.test/resource",
+                    headers: &req_headers,
+                    body: &[],
+                },
+            );
+            raw_trace.head(200, "https://example.test/resource", false, &resp_headers);
+            raw_trace.finish(None, false);
+            let expected_req = if cfg!(debug_assertions) {
+                "Bearer req"
+            } else {
+                "***"
+            };
+            let expected_resp = if cfg!(debug_assertions) {
+                "session=xyz"
+            } else {
+                "***"
+            };
+            assert_eq!(
+                raw_sink.headers_for("network.start", "requestHeaders")[0].1,
+                expected_req
+            );
+            assert_eq!(
+                raw_sink.headers_for("network.head", "responseHeaders")[0].1,
+                expected_resp
+            );
+        }
+    }
 }

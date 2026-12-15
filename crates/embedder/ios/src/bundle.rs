@@ -21,6 +21,7 @@ pub(crate) struct Bundle {
     pub font: Vec<u8>,
     pub decoder: Arc<dyn ImageDecoder>,
     pub modules: Vec<Module>,
+    pub plugins: Option<embedder::PluginBundle>,
     pub devtools: bool,
     pub plugin_services: embedder::PluginServices,
 }
@@ -38,41 +39,42 @@ pub(crate) fn prepare(
         let enabled = enabled_modules(&root)?;
         let devtools = is_enabled(&enabled, "devtools");
         #[cfg(feature = "bundled-plugins")]
-        {
-            static INSTALLED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
-            INSTALLED
-                .get_or_init(|| {
-                    embedder::install_bundled_plugins(impasto_bundled_plugins::register)
-                        .map_err(|error| error.to_string())
-                })
-                .as_ref()
-                .map_err(|error| BootError::Platform(error.clone()))?;
-        }
+        let plugins = Some(embedder::PluginBundle::bundled(
+            impasto_bundled_plugins::register,
+        ));
+        #[cfg(not(feature = "bundled-plugins"))]
+        let plugins = crate::installed_plugins();
         let program = load_program(&root)?;
 
+        let trace = std::env::var("IMPASTO_TRACE").as_deref() == Ok("1");
         let factory: embedder::SessionFactory = Box::new(move |open, host| {
-            let host = host.restrict(&enabled);
-            match program {
-                Program::Source(bytes) => {
-                    runtime_js::open_program(&bytes, "app.js", open.shaper, open.log, host)
-                }
+            let program = match &program {
+                Program::Source(bytes) => runtime_js::ScriptProgram::Source(bytes),
                 Program::Bytecode(bytes) => {
                     // SAFETY: load_program accepts bytecode only from the installed
                     // app bundle, where the packaging tool stores its compiler output.
                     let trusted =
-                        unsafe { javascript::runtime::TrustedBytecode::from_bytes(&bytes) };
-                    runtime_js::open_trusted_bytecode(
-                        trusted,
-                        "app.js",
-                        open.shaper,
-                        open.log,
-                        host,
-                    )
+                        unsafe { javascript::runtime::TrustedBytecode::from_bytes(bytes) };
+                    runtime_js::ScriptProgram::Bytecode(trusted)
                 }
-            }
+            };
+            runtime_js::open_script_session(
+                program,
+                "app.js",
+                open.shaper,
+                open.log,
+                host,
+                runtime_js::ScriptEntryOptions {
+                    modules: Some(&enabled),
+                    trace,
+                },
+            )
             .map_err(|error| match error {
                 runtime_js::Error::Runtime => SessionError::Runtime,
-                runtime_js::Error::Script(text) => SessionError::Script(text),
+                runtime_js::Error::Script(text) => {
+                    tracing::error!(target: "impasto::script", "{text}");
+                    SessionError::Script(text)
+                }
             })
         });
         // SAFETY: The factory keeps the shaper, VM and log callback in the JS session.
@@ -84,6 +86,7 @@ pub(crate) fn prepare(
             font: FONT.to_vec(),
             decoder: Arc::new(decode::Decoder::new(root.join("assets"))),
             modules: Vec::new(),
+            plugins,
             devtools,
             plugin_services: embedder::PluginServices {
                 initial_lifecycle: Default::default(),

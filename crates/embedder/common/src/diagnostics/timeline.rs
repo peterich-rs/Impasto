@@ -25,7 +25,7 @@ const RECORDING: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
-pub(crate) enum TraceDetail {
+pub enum TraceDetail {
     #[default]
     Stages = 1,
     Detailed = 2,

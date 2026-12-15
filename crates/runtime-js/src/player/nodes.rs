@@ -1,5 +1,6 @@
 //! Tree-building callbacks used by the Rust VM bindings.
 
+use engine::input::EventKind;
 use engine::tree::NodeId;
 
 use super::*;
@@ -15,31 +16,47 @@ pub(super) fn sweep_detached(host: &Host) {
     let _ = host.commit_pending();
 }
 
-pub(super) fn gesture_parts(gesture: engine::tree::Gesture) -> (NodeId, i32, f64, f64) {
+pub(super) fn gesture_parts(gesture: engine::tree::Gesture) -> (NodeId, EventKind, f64, f64) {
     match gesture {
-        engine::tree::Gesture::Click(id) => (id, 0, 0.0, 0.0),
-        engine::tree::Gesture::Press(id) => (id, 1, 0.0, 0.0),
-        engine::tree::Gesture::Release(id) => (id, 2, 0.0, 0.0),
-        engine::tree::Gesture::DragBegin(id) => (id, 3, 0.0, 0.0),
-        engine::tree::Gesture::DragBy(id, dx, dy) => (id, 4, f64::from(dx), f64::from(dy)),
-        engine::tree::Gesture::DragEnd(id, vx, vy) => (id, 5, f64::from(vx), f64::from(vy)),
-        engine::tree::Gesture::Focus(id) => (id, 6, 0.0, 0.0),
-        engine::tree::Gesture::Blur(id) => (id, 7, 0.0, 0.0),
-        engine::tree::Gesture::Hover(id) => (id, 11, 0.0, 0.0),
-        engine::tree::Gesture::Leave(id) => (id, 12, 0.0, 0.0),
-        engine::tree::Gesture::Wheel(id, dx, dy) => (id, 13, f64::from(dx), f64::from(dy)),
-        engine::tree::Gesture::SecondaryClick(id) => (id, 14, 0.0, 0.0),
-        engine::tree::Gesture::Scroll(id, x, y) => (id, 15, f64::from(x), f64::from(y)),
-        engine::tree::Gesture::TextReplaced(id) => (id, 16, 0.0, 0.0),
-        engine::tree::Gesture::ActivateLink { id, link } => (id, 17, f64::from(link), 0.0),
-        engine::tree::Gesture::LongPress(id, _) => (id, 18, 0.0, 0.0),
-        engine::tree::Gesture::DoubleTap(id) => (id, 19, 0.0, 0.0),
-        engine::tree::Gesture::Zoom { id, scale, .. } => (id, 20, f64::from(scale), 0.0),
-        engine::tree::Gesture::ScrollPhaseChanged { id, .. } => (id, 21, 0.0, 0.0),
-        engine::tree::Gesture::Swipe { id, vx, vy, .. } => (id, 29, f64::from(vx), f64::from(vy)),
+        engine::tree::Gesture::Click(id) => (id, EventKind::Click, 0.0, 0.0),
+        engine::tree::Gesture::Press(id) => (id, EventKind::Press, 0.0, 0.0),
+        engine::tree::Gesture::Release(id) => (id, EventKind::Release, 0.0, 0.0),
+        engine::tree::Gesture::DragBegin(id) => (id, EventKind::DragBegin, 0.0, 0.0),
+        engine::tree::Gesture::DragBy(id, dx, dy) => {
+            (id, EventKind::DragBy, f64::from(dx), f64::from(dy))
+        }
+        engine::tree::Gesture::DragEnd(id, vx, vy) => {
+            (id, EventKind::DragEnd, f64::from(vx), f64::from(vy))
+        }
+        engine::tree::Gesture::Focus(id) => (id, EventKind::Focus, 0.0, 0.0),
+        engine::tree::Gesture::Blur(id) => (id, EventKind::Blur, 0.0, 0.0),
+        engine::tree::Gesture::Hover(id) => (id, EventKind::Hover, 0.0, 0.0),
+        engine::tree::Gesture::Leave(id) => (id, EventKind::Leave, 0.0, 0.0),
+        engine::tree::Gesture::Wheel(id, dx, dy) => {
+            (id, EventKind::Wheel, f64::from(dx), f64::from(dy))
+        }
+        engine::tree::Gesture::SecondaryClick(id) => (id, EventKind::SecondaryClick, 0.0, 0.0),
+        engine::tree::Gesture::Scroll(id, x, y) => {
+            (id, EventKind::Scroll, f64::from(x), f64::from(y))
+        }
+        engine::tree::Gesture::TextReplaced(id) => (id, EventKind::TextReplaced, 0.0, 0.0),
+        engine::tree::Gesture::ActivateLink { id, link } => {
+            (id, EventKind::Link, f64::from(link), 0.0)
+        }
+        engine::tree::Gesture::LongPress(id, _) => (id, EventKind::LongPress, 0.0, 0.0),
+        engine::tree::Gesture::DoubleTap(id) => (id, EventKind::DoubleTap, 0.0, 0.0),
+        engine::tree::Gesture::Zoom { id, scale, .. } => {
+            (id, EventKind::Zoom, f64::from(scale), 0.0)
+        }
+        engine::tree::Gesture::ScrollPhaseChanged { id, .. } => {
+            (id, EventKind::ScrollPhase, 0.0, 0.0)
+        }
+        engine::tree::Gesture::Swipe { id, vx, vy, .. } => {
+            (id, EventKind::Swipe, f64::from(vx), f64::from(vy))
+        }
         engine::tree::Gesture::Rotate {
             id, angle, delta, ..
-        } => (id, 30, f64::from(angle), f64::from(delta)),
+        } => (id, EventKind::Rotate, f64::from(angle), f64::from(delta)),
     }
 }
 
@@ -116,11 +133,11 @@ fn dispatch_gesture_list(host: &Host, gestures: Vec<engine::tree::Gesture>) -> R
         note_gesture(&inner.marks, &gesture);
         match gesture {
             engine::tree::Gesture::Focus(id) => {
-                dispatch_kind(host, id, 6, 0.0, 0.0)?;
+                dispatch_kind(host, id, EventKind::Focus, 0.0, 0.0)?;
                 host.focus_changed()?;
             }
             engine::tree::Gesture::Blur(id) => {
-                dispatch_kind(host, id, 7, 0.0, 0.0)?;
+                dispatch_kind(host, id, EventKind::Blur, 0.0, 0.0)?;
                 if inner.tree.borrow().focused().is_none() {
                     host.focus_changed()?;
                 }
@@ -137,7 +154,7 @@ fn dispatch_gesture_list(host: &Host, gestures: Vec<engine::tree::Gesture>) -> R
                     dispatch_input(
                         host,
                         id,
-                        16,
+                        EventKind::TextReplaced,
                         Some(&value.text),
                         Some((
                             unit(value.selection.base),
@@ -150,24 +167,24 @@ fn dispatch_gesture_list(host: &Host, gestures: Vec<engine::tree::Gesture>) -> R
                 continue;
             }
             engine::tree::Gesture::ActivateLink { id, link } => {
-                dispatch_kind(host, id, 17, f64::from(link), 0.0)?;
+                dispatch_kind(host, id, EventKind::Link, f64::from(link), 0.0)?;
                 continue;
             }
             engine::tree::Gesture::LongPress(id, sample) => {
                 let previous = inner.tree.borrow_mut().set_dispatch_pointer(Some(sample));
-                let result = dispatch_kind(host, id, 18, 0.0, 0.0);
+                let result = dispatch_kind(host, id, EventKind::LongPress, 0.0, 0.0);
                 inner.tree.borrow_mut().set_dispatch_pointer(previous);
                 result?;
                 continue;
             }
             engine::tree::Gesture::DragBegin(id) => {
                 tracing::debug!(target: "impasto::gesture", kind = "drag-begin", "gesture");
-                dispatch_kind(host, id, 3, 0.0, 0.0)?;
+                dispatch_kind(host, id, EventKind::DragBegin, 0.0, 0.0)?;
                 continue;
             }
             engine::tree::Gesture::DragEnd(id, vx, vy) => {
                 tracing::debug!(target: "impasto::gesture", kind = "drag-end", "gesture");
-                dispatch_kind(host, id, 5, f64::from(vx), f64::from(vy))?;
+                dispatch_kind(host, id, EventKind::DragEnd, f64::from(vx), f64::from(vy))?;
                 continue;
             }
             engine::tree::Gesture::ScrollPhaseChanged { phase, .. } => {
@@ -212,18 +229,18 @@ fn dispatch_gesture_list(host: &Host, gestures: Vec<engine::tree::Gesture>) -> R
     Ok(())
 }
 
-fn dispatch_kind(host: &Host, id: NodeId, kind: i32, a: f64, b: f64) -> Result<(), String> {
+fn dispatch_kind(host: &Host, id: NodeId, kind: EventKind, a: f64, b: f64) -> Result<(), String> {
     host.dispatch(id.to_raw(), kind, a, b)
 }
 
 pub(super) fn dispatch_text(host: &Host, id: NodeId, text: &str) -> Result<(), String> {
-    host.dispatch_input(id.to_raw(), 16, Some(text), None)
+    host.dispatch_input(id.to_raw(), EventKind::TextReplaced, Some(text), None)
 }
 
 pub(super) fn dispatch_input(
     host: &Host,
     id: NodeId,
-    kind: i32,
+    kind: EventKind,
     text: Option<&str>,
     span: Option<(i32, i32, i32, i32)>,
 ) -> Result<(), String> {

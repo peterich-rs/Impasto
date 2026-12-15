@@ -62,6 +62,20 @@ RASTER_FORBIDDEN_PATH = re.compile(
 )
 DENY_WARNINGS = re.compile(r"#!\[deny\(warnings\)\]")
 ABS_PATH_DEP = re.compile(r'path\s*=\s*"(?:/|[A-Za-z]:[/\\])')
+ENGINE_CONTRACT_MODULES = ("scene", "motion", "text", "session", "input", "semantics")
+ENGINE_INTERNAL_TREE_REF = re.compile(r"\b(?:crate|super)::tree\b")
+EXTERNAL_ENGINE_TREE_REF = re.compile(r"\b(?:impasto_)?engine::tree\b")
+NO_ENV_LIBRARY_ROOTS = (
+    "crates/reactive/src",
+    "crates/style/src",
+    "crates/engine/src",
+    "crates/javascript/src",
+    "crates/runtime-js/src",
+    "crates/impasto/src",
+    "crates/embedder/common/src",
+)
+ENV_VAR_READ = re.compile(r"\b(?:std::)?env::var(?:_os)?\s*\(")
+CFG_TEST_ATTR = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 FENCED_CODE = re.compile(r"```.*?```|~~~.*?~~~", re.S)
 INLINE_CODE = re.compile(r"`[^`\n]+`")
 MD_LINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
@@ -88,6 +102,104 @@ def check_raster_single_path(root: Path) -> None:
                 f"{path.relative_to(root)} introduces competing raster path '{match[0]}'; "
                 "use the single Skia playback pipeline"
             )
+
+
+def _strip_cfg_test_blocks(text: str) -> str:
+    """Remove `#[cfg(test)]` items (brace-delimited or semicolon-terminated) from Rust source."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    for match in CFG_TEST_ATTR.finditer(text):
+        if match.start() < pos:
+            continue
+        out.append(text[pos : match.start()])
+        idx = match.end()
+        # Skip whitespace, comments, and stacked attributes until item start.
+        while idx < n:
+            if text[idx].isspace():
+                idx += 1
+            elif text.startswith("//", idx):
+                nl = text.find("\n", idx)
+                idx = n if nl == -1 else nl + 1
+            elif text[idx] == "#":
+                bracket = text.find("]", idx)
+                idx = n if bracket == -1 else bracket + 1
+            else:
+                break
+        # Find the first `{` or `;` ending the item header.
+        depth = 0
+        seen_brace = False
+        while idx < n:
+            ch = text[idx]
+            if ch == ";" and depth == 0:
+                idx += 1
+                break
+            if ch == "{":
+                depth += 1
+                seen_brace = True
+            elif ch == "}" and seen_brace:
+                depth -= 1
+                if depth == 0:
+                    idx += 1
+                    break
+            idx += 1
+        pos = idx
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def check_no_library_env_reads(root: Path) -> None:
+    """Forbid `std::env::var`/`var_os` in non-test source of core library crates."""
+    for rel_root in NO_ENV_LIBRARY_ROOTS:
+        src_root = root / rel_root
+        if not src_root.exists():
+            continue
+        for path in sorted(src_root.rglob("*.rs")):
+            if path.name == "tests.rs" or path.name.endswith("_test.rs") or "tests" in path.parts:
+                continue
+            prod_source = _strip_cfg_test_blocks(path.read_text())
+            code_only = "\n".join(line.split("//", 1)[0] for line in prod_source.splitlines())
+            if match := ENV_VAR_READ.search(code_only):
+                raise SystemExit(
+                    f"{path.relative_to(root)} reads process environment via `{match[0].strip()}`; "
+                    "inject explicit configuration from the host boundary instead"
+                )
+
+
+def check_engine_tree_boundaries(root: Path) -> None:
+    """Keep engine contract/IR modules and raster/embedder hosts free of engine::tree coupling."""
+    engine_src = root / "crates/engine/src"
+    for module in ENGINE_CONTRACT_MODULES:
+        mod_dir = engine_src / module
+        if not mod_dir.exists():
+            continue
+        for path in sorted(mod_dir.rglob("*.rs")):
+            if path.name == "tests.rs" or "tests" in path.parts:
+                continue
+            if match := ENGINE_INTERNAL_TREE_REF.search(path.read_text()):
+                raise SystemExit(
+                    f"{path.relative_to(root)} references `{match[0]}`; "
+                    "keep engine contract/IR modules independent of `tree`"
+                )
+
+    host_src_roots = [
+        root / "crates/raster/src",
+        root / "crates/embedder/common/src",
+        root / "crates/embedder/macos/src",
+        root / "crates/embedder/ios/src",
+        root / "crates/embedder/android/src",
+    ]
+    for src_root in host_src_roots:
+        if not src_root.exists():
+            continue
+        for path in sorted(src_root.rglob("*.rs")):
+            if path.name == "tests.rs" or "tests" in path.parts:
+                continue
+            if match := EXTERNAL_ENGINE_TREE_REF.search(path.read_text()):
+                raise SystemExit(
+                    f"{path.relative_to(root)} references `{match[0]}`; "
+                    "import scene/session/root contracts from `engine` instead of `engine::tree`"
+                )
 
 
 def check_raster_architecture(raster_deps: set[str], root: Path = ROOT) -> None:
@@ -211,6 +323,48 @@ def check_plugin_conventions(
                             f"{checked_manifest.relative_to(root)} dependency '{dep_name}' must use "
                             '`workspace = true` or `registry = "impasto"`'
                         )
+
+
+def check_bundled_plugins_complete(root: Path) -> None:
+    """Ensure every first-party plugin that registers a JS module is wired into impasto-bundled-plugins."""
+    bundled_manifest = root / "crates/embedder/bundled/Cargo.toml"
+    bundled_lib = root / "crates/embedder/bundled/src/lib.rs"
+    if not bundled_manifest.is_file() or not bundled_lib.is_file():
+        return
+
+    bundled_deps = set(tomllib.loads(bundled_manifest.read_text()).get("dependencies", {}).keys())
+    bundled_src = bundled_lib.read_text()
+
+    expected: set[str] = set()
+    for plugin_dir, manifest in discover_plugin_rust_projects(root):
+        src_dir = manifest.parent / "src"
+        if not src_dir.is_dir():
+            continue
+        registers_module = any(
+            "registrar.add" in rs.read_text() or "impl ImpastoPlugin" in rs.read_text()
+            for rs in src_dir.rglob("*.rs")
+        )
+        if not registers_module:
+            continue
+        crate_name = tomllib.loads(manifest.read_text()).get("package", {}).get("name")
+        if crate_name:
+            expected.add(crate_name)
+
+    missing_deps = sorted(expected - bundled_deps)
+    if missing_deps:
+        raise SystemExit(
+            "crates/embedder/bundled/Cargo.toml is missing first-party plugins: "
+            f"{missing_deps}"
+        )
+
+    missing_registrations = sorted(
+        name for name in expected if f"{name.replace('-', '_')}::register(registrar)" not in bundled_src
+    )
+    if missing_registrations:
+        raise SystemExit(
+            "crates/embedder/bundled/src/lib.rs is missing `::register(registrar)` calls for: "
+            f"{missing_registrations}"
+        )
 
 
 def check_repo_hygiene(root: Path, tracked_files: list[str]) -> None:
@@ -537,6 +691,7 @@ def main():
         }:
             raise SystemExit(f"{name} reaches VM, renderer or host crates: {sorted(forbidden)}")
     check_plugin_conventions(ROOT, crates)
+    check_bundled_plugins_complete(ROOT)
 
     toolchain_crates = {"impasto-bundler", "impasto-testing", "impasto-cli"}
     runtime_crates = UI_CRATES | {
@@ -586,6 +741,8 @@ def main():
     check_repo_hygiene(ROOT, sorted(set(tracked_files) | untracked_manifests))
     check_no_directory_shells(ROOT, working_files)
     check_generated_paths_exist(ROOT)
+    check_no_library_env_reads(ROOT)
+    check_engine_tree_boundaries(ROOT)
     check_vsync_token_api(ROOT)
     check_vsync_tla_spec_integrity(ROOT)
     check_markdown_links(ROOT, working_files)

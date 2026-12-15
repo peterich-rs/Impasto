@@ -308,7 +308,7 @@ pub(super) fn scene_call<'js>(
             else {
                 return Err(error());
             };
-            host.refs.borrow_mut().shader_ids.insert(id);
+            host.shaders.borrow_mut().ids.insert(id);
             return (id.0 as f64).into_js(ctx);
         }
         "setShaderEffect" => {
@@ -319,7 +319,7 @@ pub(super) fn scene_call<'js>(
                 effect
                     .validate()
                     .map_err(|error| type_error(ctx, &error.to_string()))?;
-                if !host.refs.borrow().shader_ids.contains(&effect.shader) {
+                if !host.shaders.borrow().ids.contains(&effect.shader) {
                     return Err(type_error(
                         ctx,
                         &engine::scene::ShaderError::UnknownProgram.to_string(),

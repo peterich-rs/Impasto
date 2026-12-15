@@ -270,37 +270,36 @@ pub(crate) fn parse_color(input: &str) -> Option<[u8; 4]> {
     if lower.contains("currentcolor") || lower.contains("var(") {
         return None;
     }
-    if let Some(cached) = cached_color(&lower) {
-        return Some(cached);
-    }
     let parsed = style::css::parse_color(trimmed)?;
-    let color = parsed.0.to_be_bytes();
-    store_color(lower, color);
-    Some(color)
+    Some(parsed.0.to_be_bytes())
 }
 
-fn cached_color(key: &str) -> Option<[u8; 4]> {
-    COLOR_CACHE.with(|cache| {
-        cache
-            .borrow()
-            .iter()
-            .find(|(stored, _)| stored == key)
-            .map(|(_, color)| *color)
-    })
+#[derive(Default)]
+pub(crate) struct ColorCache {
+    entries: Vec<(String, [u8; 4])>,
 }
 
-fn store_color(key: String, color: [u8; 4]) {
-    COLOR_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= 256 {
-            cache.remove(0);
+impl ColorCache {
+    pub(crate) fn parse(&mut self, input: &str) -> Option<[u8; 4]> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return None;
         }
-        cache.push((key, color));
-    });
-}
-
-thread_local! {
-    static COLOR_CACHE: RefCell<Vec<(String, [u8; 4])>> = const { RefCell::new(Vec::new()) };
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("currentcolor") || lower.contains("var(") {
+            return None;
+        }
+        if let Some((_, color)) = self.entries.iter().find(|(stored, _)| *stored == lower) {
+            return Some(*color);
+        }
+        let parsed = style::css::parse_color(trimmed)?;
+        let color = parsed.0.to_be_bytes();
+        if self.entries.len() >= 256 {
+            self.entries.remove(0);
+        }
+        self.entries.push((lower, color));
+        Some(color)
+    }
 }
 
 pub(crate) fn alpha_byte(alpha: f64) -> u8 {

@@ -185,7 +185,7 @@ impl Bridge {
     fn place_platform_views(
         &self,
         surface: SurfaceId,
-        placements: &[engine::tree::PlatformViewPlacement],
+        placements: &[engine::scene::PlatformViewPlacement],
     ) {
         self.call(|env, view| {
             use jni::objects::{JFloatArray, JIntArray, JLongArray, JObjectArray, JValue};
@@ -558,7 +558,7 @@ impl Services for Shared {
     fn platform_views(
         &self,
         surface: SurfaceId,
-        placements: &[engine::tree::PlatformViewPlacement],
+        placements: &[engine::scene::PlatformViewPlacement],
     ) {
         self.0.place_platform_views(surface, placements);
     }
@@ -972,7 +972,9 @@ fn attach(env: &mut Env, request: Attach) -> Result<jlong, String> {
     let callback = Arc::clone(&bridge);
     let boot_bridge = Arc::clone(&bridge);
     let boot_clock = Arc::clone(&clock);
+    let host_runtime = shared_host_runtime().map_err(|error| error.to_string())?;
     let link = embedder::start_async(
+        host_runtime,
         move || {
             android_boot(
                 boot_bridge,
@@ -1004,6 +1006,20 @@ fn attach(env: &mut Env, request: Attach) -> Result<jlong, String> {
             }),
         );
     Ok(handle)
+}
+
+fn shared_host_runtime() -> Result<embedder::HostRuntime, BootError> {
+    static SHARED_RUNTIME: Mutex<embedder::WeakHostRuntime> =
+        Mutex::new(embedder::WeakHostRuntime::new());
+    let mut slot = SHARED_RUNTIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = slot.upgrade() {
+        return Ok(existing);
+    }
+    let created = embedder::HostRuntime::new()?;
+    *slot = created.downgrade();
+    Ok(created)
 }
 
 fn android_boot(
@@ -1039,33 +1055,45 @@ fn android_boot(
     let adpf_for_raster = Arc::clone(&bridge.adpf);
     let factory: embedder::SessionFactory = Box::new(move |open, host| {
         // ActivityHost publishes the first focused resume after the view is attached.
-        let host = if let Some(modules) = modules {
-            host.restrict(&modules)
-        } else {
-            host
-        };
-        let mut session = if name.ends_with(".bin") {
+        let program = if name.ends_with(".bin") {
             // SAFETY: `script` is an asset named `*.bin`. The host packages
             // that file from `impasto build`, which writes this toolchain's
             // `compile` output. It is not network input. The envelope does
             // not prove the payload is valid bytecode.
             let trusted = unsafe { javascript::runtime::TrustedBytecode::from_bytes(&script) };
-            runtime_js::open_trusted_bytecode(trusted, &name, open.shaper, open.log, host)
+            runtime_js::ScriptProgram::Bytecode(trusted)
         } else {
-            runtime_js::open_program(&script, &name, open.shaper, open.log, host)
-        }
+            runtime_js::ScriptProgram::Source(&script)
+        };
+        runtime_js::open_script_session(
+            program,
+            &name,
+            open.shaper,
+            open.log,
+            host,
+            runtime_js::ScriptEntryOptions {
+                modules: modules.as_deref(),
+                trace,
+            },
+        )
         .map_err(|error| match error {
             runtime_js::Error::Runtime => SessionError::Runtime,
             runtime_js::Error::Script(text) => {
                 tracing::error!(target: "impasto::script", "{text}");
                 SessionError::Script(text)
             }
-        })?;
-        session.set_trace(trace);
-        Ok(session)
+        })
     });
     // SAFETY: The factory keeps the shaper, VM and log callback in the JS session.
     let launch = unsafe { Launch::migrating(factory) };
+    #[cfg(feature = "app-entry")]
+    let plugins = crate::installed_plugins();
+    #[cfg(all(feature = "bundled-plugins", not(feature = "app-entry")))]
+    let plugins = Some(embedder::PluginBundle::bundled(
+        impasto_bundled_plugins::register,
+    ));
+    #[cfg(not(any(feature = "app-entry", feature = "bundled-plugins")))]
+    let plugins = None;
     Ok(Boot {
         font_family: FONT_FAMILY.to_string(),
         launch,
@@ -1075,6 +1103,7 @@ fn android_boot(
             assets: Arc::clone(&bridge.assets),
         }),
         modules: Vec::new(),
+        plugins,
         plugin_services: embedder::PluginServices {
             android: Some(embedder::AndroidContext::new(bridge.vm.clone(), {
                 let bridge = Arc::downgrade(&bridge);
@@ -1110,6 +1139,7 @@ fn android_boot(
         devtools_source_map: None,
         inspect_dir: None,
         log_dir,
+        config: embedder::HostConfig::from_lookup(|key| std::env::var_os(key)),
     })
 }
 

@@ -9,7 +9,7 @@ use crate::scene::CanvasComposite;
 pub use crate::scene::{LineCap, LineJoin};
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, RoundedRect, RoundedRectRadii, Shape};
 
-use super::paint::{Gradient, PaintSource, Pattern, alpha_byte, parse_color};
+use super::paint::{ColorCache, Gradient, PaintSource, Pattern, alpha_byte};
 use super::path::{
     self, FillRule, Path2D, contains_fill, contains_stroke, corner_radii, curve_segments,
     extend_curve, extend_line, extend_quad, fit_radii, normalize_rect, transform_path,
@@ -331,6 +331,7 @@ pub struct Recorder {
     env: PaintEnv,
     budget: Rc<Budget>,
     charged: usize,
+    color_cache: ColorCache,
 }
 
 impl Drop for Recorder {
@@ -352,6 +353,7 @@ impl Recorder {
             env,
             budget,
             charged: 0,
+            color_cache: ColorCache::default(),
         }
     }
 
@@ -696,13 +698,13 @@ impl Recorder {
     }
 
     pub fn set_fill_style(&mut self, style: &str) {
-        if let Some(color) = parse_color(style) {
+        if let Some(color) = self.color_cache.parse(style) {
             self.state.fill = LivePaint::Color(color);
         }
     }
 
     pub fn set_stroke_style(&mut self, style: &str) {
-        if let Some(color) = parse_color(style) {
+        if let Some(color) = self.color_cache.parse(style) {
             self.state.stroke = LivePaint::Color(color);
         }
     }

@@ -257,11 +257,11 @@ fn on_threshold<'js>(
         node::HandlerId::Threshold(id),
         callback.as_value(),
     )?;
-    host.refs.borrow_mut().scroll_thresholds.insert(id, node);
+    host.events.borrow_mut().scroll_thresholds.insert(id, node);
     host.wants_frame.set(true);
     let dispose = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
         let host = host_from_ctx(&ctx)?;
-        let previous = host.refs.borrow_mut().scroll_thresholds.remove(&id);
+        let previous = host.events.borrow_mut().scroll_thresholds.remove(&id);
         if let Some(previous) = previous {
             let node = node::lookup(&host, &ctx, previous)?;
             node::replace_handler(

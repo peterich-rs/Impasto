@@ -30,7 +30,8 @@ pub enum HashAlgorithm {
     Blake3,
 }
 
-#[derive(Debug)]
+#[derive(Debug, ImpastoError)]
+#[impasto(scope = "crypto")]
 pub struct CryptoError {
     code: &'static str,
     message: &'static str,
@@ -54,18 +55,6 @@ impl CryptoError {
             "io",
             "Cryptographic operation could not access its resource",
         )
-    }
-}
-
-impl ImpastoError for CryptoError {
-    fn scope(&self) -> &'static str {
-        "crypto"
-    }
-    fn code(&self) -> &'static str {
-        self.code
-    }
-    fn message(&self) -> String {
-        self.message.to_owned()
     }
 }
 

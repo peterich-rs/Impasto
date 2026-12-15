@@ -13,13 +13,21 @@ pub enum TelemetryProfile {
 }
 
 impl TelemetryProfile {
-    pub(crate) fn configured(devtools: bool) -> Self {
-        match std::env::var("IMPASTO_TELEMETRY").as_deref() {
-            Ok("off") => Self::Off,
-            Ok("counters") => Self::Counters,
-            Ok("gpu") => Self::GpuAndTimeline,
-            _ if devtools && cfg!(debug_assertions) => Self::Counters,
-            _ => Self::Off,
+    pub(crate) fn resolve(
+        explicit: Option<Self>,
+        explicit_present: bool,
+        devtools: bool,
+        remote_enabled: bool,
+    ) -> Self {
+        let base = match explicit {
+            Some(profile) => profile,
+            None if devtools && cfg!(debug_assertions) => Self::Counters,
+            None => Self::Off,
+        };
+        if remote_enabled && !explicit_present {
+            base.max(Self::Counters)
+        } else {
+            base
         }
     }
 

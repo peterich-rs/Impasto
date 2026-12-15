@@ -79,7 +79,7 @@ pub(in crate::player::vm) struct SemanticsProps {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::player::vm) enum HandlerId {
     Prop(PropId),
-    Route(i32),
+    Route(bindings::EventRoute),
     Keymap(u64),
     Threshold(u32),
 }
@@ -121,7 +121,7 @@ const STATE_KEYS: [&str; 8] = [
 struct AtomCatalog {
     states: Option<[GcAtom; 8]>,
     props: FxHashMap<AtomId, PropId>,
-    routes: FxHashMap<AtomId, i32>,
+    routes: FxHashMap<AtomId, bindings::EventRoute>,
     styles: FxHashMap<AtomId, style::StyleKey>,
     fixed: FxHashMap<&'static str, GcAtom>,
     pinned: Vec<GcAtom>,
@@ -285,7 +285,7 @@ impl Dom {
         std::mem::take(&mut self.index.borrow_mut().releases)
     }
 
-    pub(in crate::player::vm) fn route_kind(&self, atom: AtomId) -> Option<i32> {
+    pub(in crate::player::vm) fn route_kind(&self, atom: AtomId) -> Option<bindings::EventRoute> {
         self.atoms.borrow().routes.get(&atom).copied()
     }
 

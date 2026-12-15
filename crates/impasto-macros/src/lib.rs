@@ -1,5 +1,6 @@
 //! Expansions for the Impasto Rust SDK.
 
+mod error;
 mod exports;
 mod types;
 
@@ -15,6 +16,11 @@ pub fn impasto_type(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(ImpastoEvents, attributes(impasto))]
 pub fn impasto_events(input: TokenStream) -> TokenStream {
     expand(types::derive_events(parse_macro_input!(input)))
+}
+
+#[proc_macro_derive(ImpastoError, attributes(impasto))]
+pub fn impasto_error(input: TokenStream) -> TokenStream {
+    expand(error::derive_error(parse_macro_input!(input)))
 }
 
 #[proc_macro_attribute]

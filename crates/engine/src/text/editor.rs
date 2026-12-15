@@ -138,6 +138,40 @@ pub enum Edit {
     },
 }
 
+impl Edit {
+    /// Returns `true` for navigation, selection, and copy operations that are safe on read-only inputs.
+    pub fn is_read_only_safe(&self) -> bool {
+        matches!(
+            self,
+            Self::Copy
+                | Self::SelectAll
+                | Self::Left
+                | Self::Right
+                | Self::ExtendLeft
+                | Self::ExtendRight
+                | Self::Up
+                | Self::Down
+                | Self::ExtendUp
+                | Self::ExtendDown
+                | Self::LineStart
+                | Self::LineEnd
+                | Self::ExtendLineStart
+                | Self::ExtendLineEnd
+                | Self::WordLeft
+                | Self::WordRight
+                | Self::ExtendWordLeft
+                | Self::ExtendWordRight
+                | Self::DocumentStart
+                | Self::DocumentEnd
+                | Self::ExtendDocumentStart
+                | Self::ExtendDocumentEnd
+                | Self::SetCaret(_)
+                | Self::ExtendCaret(_)
+                | Self::SetSelection { .. }
+        )
+    }
+}
+
 /// Grapheme-aware edits and a fixed-depth undo stack.
 #[derive(Clone, Debug)]
 pub struct TextEditor {

@@ -1,33 +1,18 @@
 //! Impasto application commands. Debug ESM for run, release bytecode for build.
 
-mod analyze;
-mod android_watch;
-mod app;
-mod branding;
-mod build;
-mod clean;
-mod create;
-mod dependencies;
-mod dev;
-mod devices;
-mod devtools;
-mod distribute;
-mod doctor;
-mod ios;
-mod local_registry;
-mod packages;
+mod diagnostics;
+mod platforms;
 mod plugins;
-mod run;
-mod sdk;
-mod size;
-mod symbols;
-mod sync;
-mod test;
-mod toolchain;
-mod typescript;
-#[cfg(target_os = "macos")]
-mod usbmuxd;
-mod watch;
+mod project;
+mod quality;
+mod workflow;
+
+use diagnostics::{devtools, symbols};
+use platforms::devices;
+use plugins::packages;
+use project::{app, clean, create, sdk, sync};
+use quality::{analyze, doctor, size, test};
+use workflow::{build, distribute, run};
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

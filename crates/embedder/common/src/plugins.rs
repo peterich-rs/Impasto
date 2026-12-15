@@ -1,6 +1,6 @@
 //! Attaches the native plugin registry to a window session.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use impasto::{
     AppPaths, BlockingTask, FutureTask, PluginContext, PluginRegistrar, Register, Runtime,
@@ -10,31 +10,29 @@ use serde_json::{Value, json};
 
 use crate::{BootError, Command, TaskRunner, queue::Inbox};
 
-struct Installed {
-    register: Register,
-    expected: Option<&'static str>,
+/// Linked native plugin registrar and optional build-time descriptor snapshot.
+#[derive(Clone, Copy)]
+pub struct PluginBundle {
+    pub register: Register,
+    pub expected: Option<&'static str>,
 }
 
-static PLUGINS: OnceLock<Installed> = OnceLock::new();
-
-/// Process entry points install their linked registrar before creating windows.
-pub fn install_plugins(register: Register, expected: &'static str) -> Result<(), BootError> {
-    PLUGINS
-        .set(Installed {
+impl PluginBundle {
+    /// App-generated plugin bundle verified against the build-time descriptor snapshot.
+    pub const fn verified(register: Register, expected: &'static str) -> Self {
+        Self {
             register,
             expected: Some(expected),
-        })
-        .map_err(|_| BootError::Platform("native plugins are already installed".into()))
-}
+        }
+    }
 
-/// Installs plugins for a framework-owned development host that loads source directly.
-pub fn install_bundled_plugins(register: Register) -> Result<(), BootError> {
-    PLUGINS
-        .set(Installed {
+    /// Framework development host plugin bundle without a build-time manifest check.
+    pub const fn bundled(register: Register) -> Self {
+        Self {
             register,
             expected: None,
-        })
-        .map_err(|_| BootError::Platform("native plugins are already installed".into()))
+        }
+    }
 }
 
 #[derive(Default)]
@@ -53,20 +51,18 @@ pub(crate) struct WindowBindings {
     pub(crate) session: crate::WindowSession,
     pub(crate) restoration: Option<crate::Restoration>,
     pub(crate) diagnostics: Option<Arc<crate::DiagnosticsHub>>,
-    pub(crate) source_map: Option<Arc<String>>,
-    pub(crate) os_version: String,
+    pub(crate) snapshot: crate::diagnostics::snapshot::SnapshotConfig,
 }
 
 struct Backend {
+    runtime: tokio::runtime::Handle,
     io: Arc<dyn TaskRunner>,
     main: Option<Arc<dyn TaskRunner>>,
 }
 
 impl RuntimeBackend for Backend {
     fn spawn(&self, task: FutureTask) {
-        if let Ok(handle) = crate::rt::handle() {
-            drop(handle.spawn(task));
-        }
+        drop(self.runtime.spawn(task));
     }
 
     fn spawn_blocking(&self, task: BlockingTask) {
@@ -122,15 +118,31 @@ impl Drop for PluginSession {
     }
 }
 
+pub(crate) struct AttachPlugins<'a> {
+    pub(crate) plugins: Option<PluginBundle>,
+    pub(crate) modules: Vec<impasto::abi::Module>,
+    pub(crate) services: PluginServices,
+    pub(crate) bindings: WindowBindings,
+    pub(crate) inbox: &'a Arc<Inbox>,
+    pub(crate) runtime_handle: tokio::runtime::Handle,
+    pub(crate) io: Arc<dyn TaskRunner>,
+    pub(crate) main: Option<Arc<dyn TaskRunner>>,
+}
+
 pub(crate) fn attach(
-    modules: Vec<impasto::abi::Module>,
-    services: PluginServices,
-    bindings: WindowBindings,
-    inbox: &Arc<Inbox>,
-    io: Arc<dyn TaskRunner>,
-    main: Option<Arc<dyn TaskRunner>>,
+    args: AttachPlugins<'_>,
 ) -> Result<(impasto::abi::ModuleRegistry, Option<PluginSession>), BootError> {
-    let Some(plugins) = PLUGINS.get() else {
+    let AttachPlugins {
+        plugins,
+        modules,
+        services,
+        bindings,
+        inbox,
+        runtime_handle,
+        io,
+        main,
+    } = args;
+    let Some(plugins) = plugins else {
         return Ok((impasto::abi::ModuleRegistry::new(modules), None));
     };
     let mut registrar = PluginRegistrar::default();
@@ -161,7 +173,11 @@ pub(crate) fn attach(
             )));
         }
     }
-    let runtime = Runtime::new(Backend { io, main });
+    let runtime = Runtime::new(Backend {
+        runtime: runtime_handle,
+        io,
+        main,
+    });
     let queue = Arc::downgrade(inbox);
     let mut context = PluginContext::new(runtime, services.paths, move |event| {
         let Some(queue) = queue.upgrade() else {
@@ -177,10 +193,8 @@ pub(crate) fn attach(
         context = context.with_diagnostics(Arc::clone(&hub) as _);
         context.insert_extension(crate::diagnostics::snapshot::source(
             hub,
-            bindings.source_map,
             context.clone(),
-            bindings.os_version,
-            std::env::var("IMPASTO_DUMP").ok(),
+            bindings.snapshot,
         ));
     }
     if let Some(channel) = services.native_channel {

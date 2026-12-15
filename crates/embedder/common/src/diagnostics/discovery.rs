@@ -5,12 +5,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use devtools_protocol::{LocalSessionEntry, PROTOCOL_VERSION};
 
+use crate::config::DevtoolsConfig;
+
 pub(super) struct Registration(PathBuf);
 
 impl Registration {
-    pub(super) fn publish(port: u16, token: &str, app_name: &str) -> io::Result<Self> {
-        let root = std::env::var_os("IMPASTO_DEVTOOLS_DISCOVERY_DIR")
-            .map(PathBuf::from)
+    pub(super) fn publish(
+        port: u16,
+        token: &str,
+        app_name: &str,
+        config: &DevtoolsConfig,
+    ) -> io::Result<Self> {
+        let root = config
+            .discovery_dir
+            .clone()
             .unwrap_or_else(|| std::env::temp_dir().join("impasto-devtools"));
         let entry = LocalSessionEntry {
             pid: std::process::id(),
@@ -19,9 +27,9 @@ impl Registration {
             port,
             token: token.to_owned(),
             protocol_version: PROTOCOL_VERSION,
-            project_root: std::env::var_os("IMPASTO_DEVTOOLS_PROJECT").map(PathBuf::from),
-            framework_root: std::env::var_os("IMPASTO_DEVTOOLS_FRAMEWORK").map(PathBuf::from),
-            source_map: std::env::var_os("IMPASTO_DEVTOOLS_SOURCE_MAP").map(PathBuf::from),
+            project_root: config.project_root.clone(),
+            framework_root: config.framework_root.clone(),
+            source_map: config.source_map.clone(),
             started_at_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .ok()
@@ -79,10 +87,11 @@ fn private_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn app_name(bundle_name: Option<&str>) -> String {
-    std::env::var("IMPASTO_DEVTOOLS_APP_NAME")
-        .ok()
-        .filter(|name| !name.trim().is_empty())
+pub(super) fn app_name(bundle_name: Option<&str>, configured_name: Option<&str>) -> String {
+    configured_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
         .or_else(|| {
             bundle_name
                 .map(str::trim)

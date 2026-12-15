@@ -151,11 +151,39 @@ pub fn run_with_assets(
 pub fn run_filtered(
     code: &str,
     name: &str,
-    mut modules: Vec<Module>,
+    modules: Vec<Module>,
     snapshots: Option<SnapshotOptions>,
     assets: Option<PathBuf>,
     filter: Option<String>,
 ) -> Result<Report> {
+    run_filtered_with_modules(
+        code,
+        name,
+        move |_| Ok::<_, std::convert::Infallible>(modules),
+        snapshots,
+        assets,
+        filter,
+    )
+}
+
+/// Run a test entry whose native modules are constructed against a live
+/// headless [`impasto::Runtime`]. The runtime closes automatically on teardown
+/// so blocking tasks observe cooperative cancellation.
+///
+/// # Errors
+/// Returns module construction, script, or driver failures.
+pub fn run_filtered_with_modules<F, E>(
+    code: &str,
+    name: &str,
+    build_modules: F,
+    snapshots: Option<SnapshotOptions>,
+    assets: Option<PathBuf>,
+    filter: Option<String>,
+) -> Result<Report>
+where
+    F: FnOnce(&impasto::Runtime) -> std::result::Result<Vec<Module>, E>,
+    E: std::fmt::Display,
+{
     #[cfg(not(feature = "headless-gpu"))]
     if snapshots.is_some() {
         bail!("GPU snapshots require the headless-gpu feature");
@@ -164,6 +192,15 @@ pub fn run_filtered(
     let io = actions.clone();
     let routed = actions.clone();
     let (_runtime, methods) = TestExecutor::new()?;
+    let plugin_runtime = impasto::Runtime::new(methods.clone());
+    struct CloseOnDrop(impasto::Runtime);
+    impl Drop for CloseOnDrop {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let _close_plugins = CloseOnDrop(plugin_runtime.clone());
+    let mut modules = build_modules(&plugin_runtime).map_err(|error| anyhow::anyhow!("{error}"))?;
     let report = actions.clone();
     modules.push(Module {
         name: "ImpastoTestDriver",
@@ -376,7 +413,22 @@ impl Drop for TestExecutor {
     }
 }
 
+#[derive(Clone)]
 struct AsyncMethods(tokio::runtime::Handle);
+
+impl impasto::RuntimeBackend for AsyncMethods {
+    fn spawn(&self, task: impasto::FutureTask) {
+        drop(self.0.spawn(task));
+    }
+
+    fn spawn_blocking(&self, task: impasto::BlockingTask) {
+        drop(self.0.spawn_blocking(task));
+    }
+
+    fn spawn_main(&self, task: impasto::BlockingTask) {
+        drop(self.0.spawn_blocking(task));
+    }
+}
 
 impl MethodExec for AsyncMethods {
     fn spawn(&self, task: HostFuture) {
@@ -1062,4 +1114,86 @@ fn trace_values(now: &FrameTrace, before: &FrameTrace) -> PluginValue {
         .map(|(name, value)| (name.to_owned(), PluginValue::F64(f64::from(value))))
         .collect(),
     )
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn unhosted_test_runtime_runs_blocking_tasks_keeps_mocks_enabled_and_cancels_on_teardown() {
+        let dir = tempfile::tempdir().unwrap();
+        let executed_blocking = Arc::new(AtomicBool::new(false));
+        let was_hosted = Arc::new(AtomicBool::new(true));
+        let cancelled_on_teardown = Arc::new(AtomicBool::new(false));
+        let mut observed_cancel: Option<impasto::CancelToken> = None;
+        let (hold_tx, hold_rx) = mpsc::channel::<()>();
+        let hold_rx = Mutex::new(Some(hold_rx));
+
+        let executed_clone = Arc::clone(&executed_blocking);
+        let hosted_clone = Arc::clone(&was_hosted);
+        let cancel_clone = Arc::clone(&cancelled_on_teardown);
+
+        let report = run_filtered_with_modules(
+            r#"
+                import { report } from "impasto:test/driver";
+                report("start", "");
+                report("case", "blocking-and-unhosted");
+                report("pass", "");
+                report("done", "");
+            "#,
+            "runtime_check.js",
+            |runtime| -> Result<Vec<Module>> {
+                let ctx = impasto::PluginContext::new_unhosted(
+                    runtime.clone(),
+                    impasto::AppPaths::isolated(dir.path())?,
+                    |_| false,
+                );
+                hosted_clone.store(ctx.is_hosted(), Ordering::SeqCst);
+
+                // Verify blocking tasks execute on the test runtime.
+                let (tx, rx) = mpsc::channel();
+                let flag = Arc::clone(&executed_clone);
+                let _task = ctx.runtime().spawn_blocking_with_cancel(move |_| {
+                    flag.store(true, Ordering::SeqCst);
+                    let _ = tx.send(());
+                });
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("blocking task ran on test runtime");
+
+                // Register a linked token to verify teardown triggers runtime.close().
+                let token = impasto::CancelToken::new();
+                observed_cancel = Some(token.clone());
+                let rx = hold_rx.lock().unwrap().take().unwrap();
+                let cancel_flag = Arc::clone(&cancel_clone);
+                let _long = ctx.runtime().spawn_blocking_linked(token, move |c| {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                    if c.is_cancelled() {
+                        cancel_flag.store(true, Ordering::SeqCst);
+                    }
+                });
+                Ok(Vec::new())
+            },
+            None,
+            None,
+            None,
+        )
+        .expect("headless run");
+        drop(hold_tx);
+
+        assert_eq!(report.passed, 1);
+        assert!(executed_blocking.load(Ordering::SeqCst));
+        assert!(
+            !was_hosted.load(Ordering::SeqCst),
+            "unhosted test context must report is_hosted() == false so mocks work"
+        );
+        assert!(
+            observed_cancel
+                .as_ref()
+                .is_some_and(impasto::CancelToken::is_cancelled),
+            "teardown must call runtime.close() and cancel linked tokens"
+        );
+    }
 }

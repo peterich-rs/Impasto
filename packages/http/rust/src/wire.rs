@@ -109,12 +109,16 @@ pub enum HttpPiece<'a> {
         redirected: bool,
         headers: &'a [(String, String)],
     },
-    Chunk(&'a [u8], bool),
+    Chunk(
+        &'a [u8],
+        #[cfg_attr(
+            not(target_os = "ios"),
+            expect(dead_code, reason = "used by iOS blocking stream sink")
+        )]
+        bool,
+    ),
     #[cfg(target_os = "ios")]
-    Upload {
-        loaded: u64,
-        total: Option<u64>,
-    },
+    Upload { loaded: u64, total: Option<u64> },
 }
 
 pub(crate) struct ResponseSink {
@@ -249,6 +253,7 @@ impl ResponseSink {
     }
 }
 
+#[cfg(target_os = "ios")]
 pub(crate) trait HttpClient: Send + Sync + 'static {
     fn perform(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError>;
 
@@ -271,6 +276,7 @@ pub(crate) trait HttpClient: Send + Sync + 'static {
     }
 }
 
+#[cfg(target_os = "ios")]
 pub(crate) fn collect_response(
     request: &HttpRequest,
     stream: impl FnOnce(&mut dyn FnMut(HttpPiece<'_>) -> bool) -> Result<(), HttpError>,

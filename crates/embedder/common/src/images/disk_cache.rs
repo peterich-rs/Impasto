@@ -1,11 +1,12 @@
 //! App-private cache of explicitly cacheable, complete HTTP image bodies.
 
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -18,14 +19,72 @@ use super::IMAGE_BODY_LIMIT;
 const BUDGET: u64 = 128 * 1024 * 1024;
 const MAX_METADATA: usize = 4096;
 const LOCKS: usize = 32;
-static IO: Mutex<()> = Mutex::new(());
-static FETCH: [tokio::sync::Mutex<()>; LOCKS] =
-    [const { tokio::sync::Mutex::const_new(()) }; LOCKS];
+
+struct DirectoryCoordinator {
+    io: Mutex<()>,
+    fetch: [Arc<tokio::sync::Mutex<()>>; LOCKS],
+    clear_gen: AtomicU64,
+}
+
+impl DirectoryCoordinator {
+    fn new() -> Self {
+        Self {
+            io: Mutex::new(()),
+            fetch: std::array::from_fn(|_| Arc::new(tokio::sync::Mutex::new(()))),
+            clear_gen: AtomicU64::new(0),
+        }
+    }
+}
+
+static COORDINATORS: LazyLock<Mutex<HashMap<PathBuf, Weak<DirectoryCoordinator>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Canonicalizes a target directory even if the leaf directory does not exist yet,
+/// resolving symlinks on the longest existing ancestor so distinct instances
+/// targeting the same physical cache share one coordinator.
+fn canonical_directory_key(directory: &Path) -> PathBuf {
+    if let Ok(canonical) = directory.canonicalize() {
+        return canonical;
+    }
+    let mut existing = directory;
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+    let mut base = existing
+        .canonicalize()
+        .unwrap_or_else(|_| existing.to_path_buf());
+    for part in tail.into_iter().rev() {
+        base.push(part);
+    }
+    base
+}
+
+fn coordinator_for(directory: &Path) -> Arc<DirectoryCoordinator> {
+    let key = canonical_directory_key(directory);
+    let mut table = COORDINATORS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    table.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = table.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let coordinator = Arc::new(DirectoryCoordinator::new());
+    table.insert(key, Arc::downgrade(&coordinator));
+    coordinator
+}
 
 #[derive(Clone)]
 pub(crate) struct DiskImageCache {
     directory: PathBuf,
-    clear_gen: Arc<AtomicU64>,
+    coordinator: Arc<DirectoryCoordinator>,
 }
 
 #[derive(Clone)]
@@ -60,8 +119,8 @@ impl CacheKey {
         })
     }
 
-    pub(super) async fn fetch_guard(&self) -> tokio::sync::MutexGuard<'static, ()> {
-        FETCH[self.stripe].lock().await
+    fn stripe(&self) -> usize {
+        self.stripe
     }
 }
 
@@ -102,23 +161,33 @@ impl CachedImage {
 
 impl DiskImageCache {
     pub(crate) fn new(root: &Path) -> Self {
+        let directory = root.join("impasto-images-v1");
+        let coordinator = coordinator_for(&directory);
         Self {
-            directory: root.join("impasto-images-v1"),
-            clear_gen: Arc::new(AtomicU64::new(0)),
+            directory,
+            coordinator,
         }
     }
 
     pub(crate) fn generation(&self) -> u64 {
-        self.clear_gen.load(Ordering::Acquire)
+        self.coordinator.clear_gen.load(Ordering::Acquire)
+    }
+
+    pub(super) async fn fetch_guard(&self, key: &CacheKey) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.coordinator.fetch[key.stripe()])
+            .lock_owned()
+            .await
     }
 
     pub(crate) async fn clear(&self) -> Result<(), String> {
         let cache = self.clone();
         tokio::task::spawn_blocking(move || -> io::Result<()> {
-            let _guard = IO
+            let _guard = cache
+                .coordinator
+                .io
                 .lock()
-                .map_err(|_| io::Error::other("image cache lock"))?;
-            cache.clear_gen.fetch_add(1, Ordering::AcqRel);
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.coordinator.clear_gen.fetch_add(1, Ordering::AcqRel);
             if !cache.directory.exists() {
                 return Ok(());
             }
@@ -139,7 +208,11 @@ impl DiskImageCache {
     pub(super) async fn lookup(&self, key: CacheKey) -> Option<CachedImage> {
         let cache = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _guard = IO.lock().ok()?;
+            let _guard = cache
+                .coordinator
+                .io
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let path = cache.directory.join(key.name);
             match read(&path) {
                 Ok(entry) => Some(entry),
@@ -169,10 +242,14 @@ impl DiskImageCache {
     ) {
         let cache = self.clone();
         let _ = tokio::task::spawn_blocking(move || -> io::Result<()> {
-            let _guard = IO
+            let _guard = cache
+                .coordinator
+                .io
                 .lock()
-                .map_err(|_| io::Error::other("image cache lock"))?;
-            if entry.is_some() && cache.clear_gen.load(Ordering::Acquire) != expected_gen {
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if entry.is_some()
+                && cache.coordinator.clear_gen.load(Ordering::Acquire) != expected_gen
+            {
                 return Ok(());
             }
             let path = cache.directory.join(key.name);
@@ -290,5 +367,74 @@ mod tests {
         assert!(cache.lookup(key.clone()).await.is_none());
         assert!(!cache.directory.join(key.name).exists());
         assert!(CacheKey::new(&url.join("?signature=value").unwrap()).is_none());
+    }
+
+    #[tokio::test]
+    async fn two_instances_sharing_a_directory_coordinate_clear_and_late_writeback() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = DiskImageCache::new(dir.path());
+        // Construct a second instance via an unnormalized path pointing to the same physical directory.
+        let unnormalized = dir.path().join(".");
+        let second = DiskImageCache::new(&unnormalized);
+        assert!(Arc::ptr_eq(&first.coordinator, &second.coordinator));
+
+        let url = url::Url::parse("https://example.test/shared.png").unwrap();
+        let key = CacheKey::new(&url).unwrap();
+        let bytes: Arc<[u8]> = Arc::from([1, 2, 3, 4]);
+        let metadata = Metadata::new(Some("\"v1\"".to_owned()), 60, 0, &bytes);
+
+        // Snapshot generation on `first`, then clear through `second` before `first` writes back.
+        let expected_gen = first.generation();
+        second.clear().await.unwrap();
+        assert_eq!(first.generation(), expected_gen + 1);
+        assert_eq!(second.generation(), expected_gen + 1);
+
+        first
+            .store_if_gen(
+                key.clone(),
+                expected_gen,
+                Some((metadata.clone(), Arc::clone(&bytes))),
+            )
+            .await;
+        assert!(
+            second.lookup(key.clone()).await.is_none(),
+            "stale write-back from sibling instance must be dropped after clear"
+        );
+
+        // A fresh write using the post-clear generation succeeds and is visible to both instances.
+        let post_clear_gen = first.generation();
+        first
+            .store_if_gen(
+                key.clone(),
+                post_clear_gen,
+                Some((metadata, Arc::clone(&bytes))),
+            )
+            .await;
+        let loaded = second.lookup(key).await.expect("post-clear entry visible");
+        assert_eq!(loaded.bytes, bytes);
+    }
+
+    #[tokio::test]
+    async fn distinct_directories_have_independent_fetch_concurrency() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let cache_a = DiskImageCache::new(dir_a.path());
+        let cache_b = DiskImageCache::new(dir_b.path());
+        assert!(!Arc::ptr_eq(&cache_a.coordinator, &cache_b.coordinator));
+
+        let url = url::Url::parse("https://example.test/same-stripe.png").unwrap();
+        let key = CacheKey::new(&url).unwrap();
+
+        // Holding the stripe fetch guard on `cache_a` must not block `cache_b` on the same URL stripe.
+        let _guard_a = cache_a.fetch_guard(&key).await;
+        let acquired_b = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            cache_b.fetch_guard(&key),
+        )
+        .await;
+        assert!(
+            acquired_b.is_ok(),
+            "distinct cache directories must not serialize on each other's fetch stripes"
+        );
     }
 }

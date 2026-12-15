@@ -15,15 +15,62 @@ use impasto::CancelToken;
 use impasto::network::{OpenWireHop, OpenWireObserver};
 
 use super::{
-    HTTP_BODY_LIMIT, HttpClient, HttpError, HttpFailure, HttpPiece, HttpRequest, HttpResponse,
-    PublicError, RedirectMode, ResponseSink,
+    HTTP_BODY_LIMIT, HttpError, HttpFailure, HttpPiece, HttpRequest, HttpResponse, PublicError,
+    RedirectMode, ResponseSink,
 };
 
 const MAX_REDIRECTS: usize = 20;
 type ResponseHead = (Response<ResponseBody>, String, bool, Option<OpenWireHop>);
 
+pub(crate) struct OpenWireHead {
+    pub(crate) status: u16,
+    pub(crate) url: String,
+    pub(crate) redirected: bool,
+    pub(crate) headers: Vec<(String, String)>,
+}
+
+pub(crate) struct OpenWireStream {
+    pub(crate) head: OpenWireHead,
+    body: ResponseBody,
+    cancel: CancelToken,
+    deadline: Option<Instant>,
+    limit: usize,
+    received: usize,
+}
+
+impl OpenWireStream {
+    pub(crate) async fn next_chunk(&mut self) -> Result<Option<Bytes>, HttpError> {
+        loop {
+            if self.cancel.is_cancelled() {
+                return Err(HttpError::new(HttpFailure::Canceled, "AbortError"));
+            }
+            let next_frame = race_with_cancel_and_deadline(
+                &self.cancel,
+                self.deadline,
+                || {},
+                self.body.frame(),
+            )
+            .await?;
+            let Some(frame_result) = next_frame else {
+                return Ok(None);
+            };
+            let frame = frame_result.map_err(map_wire_error)?;
+            let Some(data) = frame.into_data().ok() else {
+                continue;
+            };
+            self.received = self.received.saturating_add(data.len());
+            if self.received > self.limit {
+                return Err(HttpError::new(
+                    HttpFailure::TooLarge,
+                    "response body exceeds limit",
+                ));
+            }
+            return Ok(Some(data));
+        }
+    }
+}
+
 pub(crate) struct OpenWireClient {
-    handle: tokio::runtime::Handle,
     client: Client,
     pins: Option<Arc<Pins>>,
 }
@@ -37,8 +84,6 @@ impl OpenWireClient {
         proxy: Option<&ProxyOptions>,
         pins: Option<Arc<Pins>>,
     ) -> Result<Self, crate::HttpError> {
-        let handle =
-            crate::runtime_handle().map_err(|_| error("network", "HTTP runtime is unavailable"))?;
         let mut builder = Client::builder().follow_redirects(false);
         if let Some(proxy) = proxy {
             use openwire::Proxy;
@@ -69,11 +114,7 @@ impl OpenWireClient {
             .event_listener_factory(OpenWireObserver)
             .build()
             .map_err(|_| error("network", "HTTP transport is unavailable"))?;
-        Ok(Self {
-            handle,
-            client,
-            pins,
-        })
+        Ok(Self { client, pins })
     }
 
     async fn open_head(&self, request: &HttpRequest) -> Result<ResponseHead, HttpError> {
@@ -269,70 +310,59 @@ impl OpenWireClient {
         Ok(())
     }
 
-    async fn stream_sync(
+    pub(crate) async fn open_stream(
         &self,
         request: &HttpRequest,
-        sink: &mut dyn FnMut(HttpPiece<'_>) -> bool,
-    ) -> Result<(), HttpError> {
-        let limit = request.max_body_bytes.unwrap_or(HTTP_BODY_LIMIT);
+    ) -> Result<OpenWireStream, HttpError> {
         let deadline = request
             .timeout_ms
             .map(|ms| Instant::now() + Duration::from_millis(ms));
+        let limit = request.max_body_bytes.unwrap_or(HTTP_BODY_LIMIT);
         let (response, final_url, redirected, _hop) = self.open_head(request).await?;
         let status = response.status().as_u16();
         let headers = collect_headers(response.headers());
-        if !sink(HttpPiece::Head {
-            status,
-            url: &final_url,
-            redirected,
-            headers: &headers,
-        }) {
-            return Err(HttpError::new(HttpFailure::Canceled, "AbortError"));
-        }
-
-        let (_, mut body) = response.into_parts();
-        let mut received: usize = 0;
-        loop {
-            if request.cancel.is_cancelled() {
-                return Err(HttpError::new(HttpFailure::Canceled, "AbortError"));
-            }
-            let next_frame =
-                race_with_cancel_and_deadline(&request.cancel, deadline, || {}, body.frame())
-                    .await?;
-            let Some(frame_result) = next_frame else {
-                break;
-            };
-            let frame = frame_result.map_err(map_wire_error)?;
-            let Some(data) = frame.data_ref() else {
-                continue;
-            };
-            received = received.saturating_add(data.len());
-            if received > limit {
-                return Err(HttpError::new(
-                    HttpFailure::TooLarge,
-                    "response body exceeds limit",
-                ));
-            }
-            if !sink(HttpPiece::Chunk(data, false)) {
-                return Err(HttpError::new(HttpFailure::Canceled, "AbortError"));
-            }
-        }
-        sink(HttpPiece::Chunk(&[], true));
-        Ok(())
-    }
-}
-
-impl HttpClient for OpenWireClient {
-    fn perform(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
-        super::collect_response(request, |sink| self.stream(request, sink))
+        Ok(OpenWireStream {
+            head: OpenWireHead {
+                status,
+                url: final_url,
+                redirected,
+                headers,
+            },
+            body: response.into_body(),
+            cancel: request.cancel.clone(),
+            deadline,
+            limit,
+            received: 0,
+        })
     }
 
-    fn stream(
+    pub(crate) async fn perform_async(
         &self,
         request: &HttpRequest,
-        sink: &mut dyn FnMut(HttpPiece<'_>) -> bool,
-    ) -> Result<(), HttpError> {
-        self.handle.block_on(self.stream_sync(request, sink))
+        trace: &mut Option<impasto::network::RequestTrace>,
+    ) -> Result<HttpResponse, HttpError> {
+        let mut stream = self.open_stream(request).await?;
+        crate::trace::piece(
+            trace,
+            &HttpPiece::Head {
+                status: stream.head.status,
+                url: &stream.head.url,
+                redirected: stream.head.redirected,
+                headers: &stream.head.headers,
+            },
+        );
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next_chunk().await? {
+            crate::trace::piece(trace, &HttpPiece::Chunk(&chunk, false));
+            body.extend_from_slice(&chunk);
+        }
+        Ok(HttpResponse {
+            status: stream.head.status,
+            url: stream.head.url,
+            redirected: stream.head.redirected,
+            headers: stream.head.headers,
+            body,
+        })
     }
 }
 
@@ -788,26 +818,34 @@ mod redirect_tests {
             }
         });
 
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let client = OpenWireClient::new().unwrap_or_else(|e| panic!("{e}"));
         let url = format!("http://127.0.0.1:{redirect_port}/start");
 
-        let manual = client
-            .perform(&get_request(url.clone(), RedirectMode::Manual))
+        let manual = rt
+            .block_on(
+                client.perform_async(&get_request(url.clone(), RedirectMode::Manual), &mut None),
+            )
             .unwrap_or_else(|e| panic!("{}", e.message));
         assert_eq!(manual.status, 302);
         assert!(!manual.redirected);
         assert_eq!(manual.url, url);
 
-        let err = client
-            .perform(&get_request(url.clone(), RedirectMode::Error))
+        let err = rt
+            .block_on(
+                client.perform_async(&get_request(url.clone(), RedirectMode::Error), &mut None),
+            )
             .expect_err("redirect error mode must fail");
         assert_eq!(err.kind, HttpFailure::Network);
 
         let trace_sink = Arc::new(RedirectTrace::default());
         let diagnostics: Arc<dyn DiagnosticsSink> = Arc::clone(&trace_sink) as _;
         let mut request = get_request(url.clone(), RedirectMode::Follow);
-        let trace = crate::trace::start(Some(&diagnostics), &mut request, "fetch");
-        let followed = client.perform(&request);
+        let mut trace = crate::trace::start(Some(&diagnostics), &mut request, "fetch");
+        let followed = rt.block_on(client.perform_async(&request, &mut trace));
         crate::trace::finish(trace, &followed);
         let followed = followed.unwrap_or_else(|e| panic!("{}", e.message));
         assert_eq!(followed.status, 200);
@@ -857,8 +895,12 @@ mod tests {
 
     #[test]
     fn ftp_is_rejected_before_a_connection() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let client = OpenWireClient::new().unwrap_or_else(|error| panic!("{error}"));
-        match client.perform(&request("ftp://example.test")) {
+        match rt.block_on(client.perform_async(&request("ftp://example.test"), &mut None)) {
             Err(error) => assert_eq!(error.kind, HttpFailure::BadUrl),
             Ok(_) => panic!("ftp should fail"),
         }
@@ -866,6 +908,10 @@ mod tests {
 
     #[test]
     fn http_get_reads_a_local_response() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|error| panic!("{error}"));
         let port = listener.local_addr().map(|addr| addr.port()).unwrap_or(0);
         let server = std::thread::spawn(move || {
@@ -883,8 +929,10 @@ mod tests {
             let _ = stream.write_all(body);
         });
         let client = OpenWireClient::new().unwrap_or_else(|error| panic!("{error}"));
-        let response = client
-            .perform(&request(&format!("http://127.0.0.1:{port}/")))
+        let response = rt
+            .block_on(
+                client.perform_async(&request(&format!("http://127.0.0.1:{port}/")), &mut None),
+            )
             .unwrap_or_else(|error| panic!("{}", error.message));
         assert_eq!(response.status, 200);
         assert_eq!(response.body, b"hello");
@@ -894,6 +942,10 @@ mod tests {
 
     #[test]
     fn streamed_pieces_join_into_the_full_body() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|error| panic!("{error}"));
         let port = listener.local_addr().map(|addr| addr.port()).unwrap_or(0);
         let server = std::thread::spawn(move || {
@@ -913,27 +965,24 @@ mod tests {
             let _ = stream.write_all(response.as_bytes());
         });
         let client = OpenWireClient::new().unwrap_or_else(|error| panic!("{error}"));
-        let mut head: Option<u16> = None;
-        let mut body = Vec::new();
-        let mut closed = false;
-        let outcome = client.stream(
-            &request(&format!("http://127.0.0.1:{port}/")),
-            &mut |piece| {
-                match piece {
-                    HttpPiece::Head { status, .. } => head = Some(status),
-                    HttpPiece::Chunk(bytes, done) => {
-                        body.extend_from_slice(bytes);
-                        if done {
-                            closed = true;
-                        }
-                    }
-                }
-                true
-            },
-        );
+        let (head, body, closed) = rt.block_on(async {
+            let mut stream = client
+                .open_stream(&request(&format!("http://127.0.0.1:{port}/")))
+                .await
+                .unwrap_or_else(|error| panic!("{}", error.message));
+            let head = stream.head.status;
+            let mut body = Vec::new();
+            while let Some(chunk) = stream
+                .next_chunk()
+                .await
+                .unwrap_or_else(|error| panic!("{}", error.message))
+            {
+                body.extend_from_slice(&chunk);
+            }
+            (head, body, true)
+        });
         let _ = server.join();
-        assert!(outcome.is_ok(), "{outcome:?}");
-        assert_eq!(head, Some(200));
+        assert_eq!(head, 200);
         assert_eq!(body, b"hello world");
         assert!(closed, "the final chunk must close the stream");
     }

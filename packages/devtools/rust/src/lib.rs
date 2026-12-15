@@ -52,20 +52,9 @@ impl<T: ImpastoType> ImpastoType for Page<T> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, ImpastoError)]
+#[impasto(scope = "devtools", code = "diagnostics")]
 struct DevtoolsError(String);
-
-impl ImpastoError for DevtoolsError {
-    fn scope(&self) -> &'static str {
-        "devtools"
-    }
-    fn code(&self) -> &'static str {
-        "diagnostics"
-    }
-    fn message(&self) -> String {
-        self.0.clone()
-    }
-}
 
 #[impasto::module(name = "Devtools", specifier = "@impasto/devtools/native", init = init)]
 struct DevtoolsPlugin {

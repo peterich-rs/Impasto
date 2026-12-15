@@ -1,0 +1,758 @@
+//! Native fine-grained reactive `store`, `reconcile`, `produce`, and `unwrap`.
+//!
+//! Plain objects use a QuickJS exotic class (`JSClassExoticMethods`) for direct
+//! Rust dispatch with zero JS Proxy overhead. Arrays use `JS_NewProxy` backed by
+//! a lightweight native handler instance sharing a single CFunction prototype,
+//! preserving 100% `Array.isArray`, `<Each>`, and `JSON.stringify` compatibility.
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    ffi::c_int,
+    ptr,
+    rc::Rc,
+};
+
+use ::reactive::{self as r, Equals};
+use rquickjs::qjs;
+use rustc_hash::FxHashMap;
+
+use super::{
+    opaque,
+    reactive::{self, JsHost, finish, graph, new_function, release_held},
+    selector::{SelectorKey, make_key},
+};
+
+type JsValue = qjs::JSValue;
+type JsContext = qjs::JSContext;
+
+const UNDEFINED: JsValue = qjs::JS_UNDEFINED;
+
+#[inline]
+fn js_bool(v: bool) -> JsValue {
+    if v { qjs::JS_TRUE } else { qjs::JS_FALSE }
+}
+
+#[inline]
+fn js_i32(v: i32) -> JsValue {
+    qjs::JS_NewFloat64(f64::from(v))
+}
+
+#[inline]
+fn js_u32(v: u32) -> JsValue {
+    qjs::JS_NewFloat64(f64::from(v))
+}
+
+#[inline]
+fn clamp_array_len(len: i64) -> u32 {
+    u32::try_from(len.clamp(0, i64::from(u32::MAX))).unwrap_or(0)
+}
+
+/// Context-scoped class IDs, prototype intrinsics, and private symbols for stores.
+#[derive(Clone, Copy)]
+pub(crate) struct StoreClasses {
+    pub(crate) object: qjs::JSClassID,
+    pub(crate) array_handler: qjs::JSClassID,
+    pub(crate) draft_handler: qjs::JSClassID,
+    pub(crate) modifier: qjs::JSClassID,
+    pub(crate) plain_object_class_id: qjs::JSClassID,
+    pub(crate) object_proto: JsValue,
+    pub(crate) array_handler_proto: JsValue,
+    pub(crate) draft_handler_proto: JsValue,
+    pub(crate) raw_symbol: qjs::JSAtom,
+    pub(crate) handler_symbol: qjs::JSAtom,
+    pub(crate) length_atom: qjs::JSAtom,
+    pub(crate) iterator_atom: qjs::JSAtom,
+    pub(crate) id_atom: qjs::JSAtom,
+}
+
+impl StoreClasses {
+    /// Releases owned QuickJS values and atoms during context teardown.
+    #[expect(
+        unsafe_code,
+        reason = "releasing context-owned intrinsics during teardown"
+    )]
+    pub(super) fn free_all(self, cx: *mut JsContext) {
+        // SAFETY: these intrinsics belong to `cx` and are freed once at teardown.
+        unsafe {
+            qjs::JS_FreeValue(cx, self.object_proto);
+            qjs::JS_FreeValue(cx, self.array_handler_proto);
+            qjs::JS_FreeValue(cx, self.draft_handler_proto);
+            qjs::JS_FreeAtom(cx, self.raw_symbol);
+            qjs::JS_FreeAtom(cx, self.handler_symbol);
+            qjs::JS_FreeAtom(cx, self.length_atom);
+            qjs::JS_FreeAtom(cx, self.iterator_atom);
+            qjs::JS_FreeAtom(cx, self.id_atom);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct VersionSignal {
+    id: u32,
+    generation: u32,
+    version: i32,
+}
+
+/// Reactive metadata associated with one wrapped plain object or array.
+struct StoreNode {
+    raw: JsValue,
+    is_array: bool,
+    /// Per-property lazy version signals; keys are owned `JSAtom`s.
+    props: FxHashMap<qjs::JSAtom, VersionSignal>,
+    /// Structural / key-set / array-length version signal.
+    own_keys: Option<VersionSignal>,
+    /// Cached child proxies keyed by owned `JSAtom` so `state.a === state.a`.
+    children: FxHashMap<qjs::JSAtom, JsValue>,
+}
+
+impl StoreNode {
+    fn new(raw: JsValue, is_array: bool) -> Self {
+        Self {
+            raw,
+            is_array,
+            props: FxHashMap::default(),
+            own_keys: None,
+            children: FxHashMap::default(),
+        }
+    }
+}
+
+struct DraftData {
+    node: Rc<RefCell<StoreNode>>,
+    revoked: Rc<Cell<bool>>,
+}
+
+struct ReconcileOpts {
+    key: Option<qjs::JSAtom>,
+    merge: bool,
+}
+
+enum Modifier {
+    Reconcile {
+        target: JsValue,
+        key: Option<qjs::JSAtom>,
+        merge: bool,
+    },
+    Produce {
+        func: JsValue,
+    },
+}
+
+static STORE_OBJECT_EXOTIC: qjs::JSClassExoticMethods = qjs::JSClassExoticMethods {
+    get_own_property: Some(exotic_get_own_property),
+    get_own_property_names: Some(exotic_get_own_property_names),
+    delete_property: Some(exotic_delete_property),
+    define_own_property: Some(exotic_define_own_property),
+    has_property: Some(exotic_has_property),
+    get_property: Some(exotic_get_property),
+    set_property: Some(exotic_set_property),
+};
+
+/// Registers all store native classes, handler prototypes, and private symbols.
+#[expect(
+    unsafe_code,
+    reason = "registering native classes and symbols on the live QuickJS context"
+)]
+pub(super) fn register(cx: *mut JsContext) -> rquickjs::Result<StoreClasses> {
+    // SAFETY: `cx` is the live primary context being initialized.
+    unsafe {
+        let rt = qjs::JS_GetRuntime(cx);
+
+        let sample = qjs::JS_NewObject(cx);
+        if qjs::JS_IsException(sample) {
+            return Err(rquickjs::Error::Exception);
+        }
+        let plain_object_class_id = qjs::JS_GetClassID(sample);
+        let object_proto = qjs::JS_GetPrototype(cx, sample);
+        qjs::JS_FreeValue(cx, sample);
+        if qjs::JS_IsException(object_proto) {
+            return Err(rquickjs::Error::Exception);
+        }
+
+        let reg_class = |name: &'static std::ffi::CStr,
+                         finalizer: qjs::JSClassFinalizer,
+                         gc_mark: qjs::JSClassGCMark,
+                         exotic: *mut qjs::JSClassExoticMethods,
+                         proto: JsValue|
+         -> rquickjs::Result<qjs::JSClassID> {
+            let mut id: qjs::JSClassID = 0;
+            qjs::JS_NewClassID(rt, &mut id);
+            let def = qjs::JSClassDef {
+                class_name: name.as_ptr(),
+                finalizer,
+                gc_mark,
+                call: None,
+                exotic,
+            };
+            if qjs::JS_NewClass(rt, id, &def) < 0 {
+                qjs::JS_FreeValue(cx, proto);
+                return Err(rquickjs::Error::Allocation);
+            }
+            qjs::JS_SetClassProto(cx, id, proto);
+            Ok(id)
+        };
+
+        let object = reg_class(
+            c"StoreObject",
+            Some(store_node_finalize),
+            Some(store_node_mark),
+            ptr::from_ref(&STORE_OBJECT_EXOTIC).cast_mut(),
+            qjs::JS_DupValue(cx, object_proto),
+        )?;
+
+        let array_handler_proto = build_handler_proto(
+            cx,
+            &[
+                (c"get", array_trap_get, 3),
+                (c"has", array_trap_has, 2),
+                (c"ownKeys", array_trap_own_keys, 1),
+                (c"getOwnPropertyDescriptor", array_trap_get_own_prop_desc, 2),
+                (c"set", trap_readonly_false, 4),
+                (c"defineProperty", trap_readonly_false, 3),
+                (c"deleteProperty", trap_readonly_false, 2),
+            ],
+        )?;
+        let array_handler = reg_class(
+            c"StoreArrayHandler",
+            Some(store_node_finalize),
+            Some(store_node_mark),
+            ptr::null_mut(),
+            qjs::JS_DupValue(cx, array_handler_proto),
+        )?;
+
+        let draft_handler_proto = build_handler_proto(
+            cx,
+            &[
+                (c"get", draft_trap_get, 3),
+                (c"set", draft_trap_set, 4),
+                (c"deleteProperty", draft_trap_delete, 2),
+            ],
+        )?;
+        let draft_handler = reg_class(
+            c"StoreDraftHandler",
+            Some(draft_finalize),
+            Some(draft_mark),
+            ptr::null_mut(),
+            qjs::JS_DupValue(cx, draft_handler_proto),
+        )?;
+
+        let modifier = reg_class(
+            c"StoreModifier",
+            Some(modifier_finalize),
+            Some(modifier_mark),
+            ptr::null_mut(),
+            qjs::JS_DupValue(cx, object_proto),
+        )?;
+
+        let raw_sym_val = qjs::JS_NewSymbol(cx, c"impasto.store.raw".as_ptr(), false);
+        let raw_symbol = qjs::JS_ValueToAtom(cx, raw_sym_val);
+        qjs::JS_FreeValue(cx, raw_sym_val);
+
+        let handler_sym_val = qjs::JS_NewSymbol(cx, c"impasto.store.handler".as_ptr(), false);
+        let handler_symbol = qjs::JS_ValueToAtom(cx, handler_sym_val);
+        qjs::JS_FreeValue(cx, handler_sym_val);
+
+        let length_atom = qjs::JS_NewAtom(cx, c"length".as_ptr());
+        let id_atom = qjs::JS_NewAtom(cx, c"id".as_ptr());
+
+        let global = qjs::JS_GetGlobalObject(cx);
+        let sym_ctor = qjs::JS_GetPropertyStr(cx, global, c"Symbol".as_ptr());
+        let iter_sym = qjs::JS_GetPropertyStr(cx, sym_ctor, c"iterator".as_ptr());
+        let iterator_atom = qjs::JS_ValueToAtom(cx, iter_sym);
+        qjs::JS_FreeValue(cx, iter_sym);
+        qjs::JS_FreeValue(cx, sym_ctor);
+        qjs::JS_FreeValue(cx, global);
+
+        Ok(StoreClasses {
+            object,
+            array_handler,
+            draft_handler,
+            modifier,
+            plain_object_class_id,
+            object_proto,
+            array_handler_proto,
+            draft_handler_proto,
+            raw_symbol,
+            handler_symbol,
+            length_atom,
+            iterator_atom,
+            id_atom,
+        })
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "constructs a prototype object populated with native traps"
+)]
+fn build_handler_proto(
+    cx: *mut JsContext,
+    methods: &[(&'static std::ffi::CStr, reactive::Native, c_int)],
+) -> rquickjs::Result<JsValue> {
+    // SAFETY: `cx` is live and all methods are static C functions.
+    unsafe {
+        let proto = qjs::JS_NewObject(cx);
+        if qjs::JS_IsException(proto) {
+            return Err(rquickjs::Error::Exception);
+        }
+        for &(name, func, length) in methods {
+            let f = new_function(cx, name, func, length);
+            if qjs::JS_IsException(f) || qjs::JS_SetPropertyStr(cx, proto, name.as_ptr(), f) < 0 {
+                qjs::JS_FreeValue(cx, proto);
+                return Err(rquickjs::Error::Exception);
+            }
+        }
+        Ok(proto)
+    }
+}
+
+#[inline]
+#[expect(
+    unsafe_code,
+    reason = "short read of optional context store class metadata"
+)]
+fn classes_opt(cx: *mut JsContext) -> Option<StoreClasses> {
+    // SAFETY: `StoreClasses` is Copy and lives inside the installed graph.
+    unsafe { graph(cx) }.data.store
+}
+
+#[inline]
+#[expect(unsafe_code, reason = "initializes store classes lazily on first use")]
+fn ensure_classes(cx: *mut JsContext) -> Result<StoreClasses, JsValue> {
+    if let Some(sc) = classes_opt(cx) {
+        return Ok(sc);
+    }
+    let sc = register(cx).map_err(|_| {
+        // SAFETY: throws on live `cx` when lazy initialization fails.
+        unsafe { qjs::JS_ThrowInternalError(cx, c"store initialization failed".as_ptr()) }
+    })?;
+    // SAFETY: short borrow to cache initialized `StoreClasses` on the installed graph.
+    unsafe { graph(cx) }.data.store = Some(sc);
+    Ok(sc)
+}
+
+#[inline]
+fn classes(cx: *mut JsContext) -> StoreClasses {
+    classes_opt(cx).unwrap_or_else(|| unreachable!("store classes must be initialized"))
+}
+
+/// Whether `val` is a reactive store proxy (`StoreObject` or `StoreArray`).
+#[expect(unsafe_code, reason = "checks native class opaque on a live JSValue")]
+pub(super) fn is_store_proxy(cx: *mut JsContext, val: JsValue) -> bool {
+    let Some(sc) = classes_opt(cx) else {
+        return false;
+    };
+    // SAFETY: `val` is live on `cx`.
+    unsafe {
+        if !qjs::JS_IsObject(val) {
+            return false;
+        }
+        if !qjs::JS_GetOpaque(val, sc.object).is_null() {
+            return true;
+        }
+        if qjs::JS_IsProxy(val) {
+            let handler = qjs::JS_GetProxyHandler(cx, val);
+            let matched = !qjs::JS_GetOpaque(handler, sc.array_handler).is_null();
+            qjs::JS_FreeValue(cx, handler);
+            return matched;
+        }
+        false
+    }
+}
+
+/// Checks whether `val` is a plain object or array eligible for fine-grained wrapping.
+#[expect(
+    unsafe_code,
+    reason = "inspects QuickJS class ID and prototype of live value"
+)]
+fn is_wrappable(cx: *mut JsContext, val: JsValue) -> bool {
+    // SAFETY: `val` is a live JSValue on `cx`.
+    unsafe {
+        if !qjs::JS_IsObject(val) || qjs::JS_IsFunction(cx, val) {
+            return false;
+        }
+        let sc = classes(cx);
+        let cid = qjs::JS_GetClassID(val);
+        if cid == sc.object
+            || cid == sc.array_handler
+            || cid == sc.modifier
+            || cid == sc.draft_handler
+        {
+            return false;
+        }
+        if qjs::JS_IsArray(val) {
+            return true;
+        }
+        if cid != sc.plain_object_class_id {
+            return false;
+        }
+        let proto = qjs::JS_GetPrototype(cx, val);
+        if qjs::JS_IsException(proto) {
+            qjs::JS_FreeValue(cx, qjs::JS_GetException(cx));
+            return false;
+        }
+        let plain = qjs::JS_IsNull(proto) || qjs::JS_IsStrictEqual(cx, proto, sc.object_proto);
+        qjs::JS_FreeValue(cx, proto);
+        plain
+    }
+}
+
+/// Unwraps a store proxy back to its raw target (returns an owned `JsValue`).
+#[expect(
+    unsafe_code,
+    reason = "reads the raw target of a live store proxy or dups val"
+)]
+fn unwrap_raw_owned(cx: *mut JsContext, val: JsValue) -> JsValue {
+    // SAFETY: `val` is live on `cx`.
+    unsafe {
+        let Some(sc) = classes_opt(cx) else {
+            return qjs::JS_DupValue(cx, val);
+        };
+        if !qjs::JS_IsObject(val) {
+            return qjs::JS_DupValue(cx, val);
+        }
+        let obj_ptr = qjs::JS_GetOpaque(val, sc.object).cast::<RefCell<StoreNode>>();
+        if !obj_ptr.is_null() {
+            return qjs::JS_DupValue(cx, (*obj_ptr).borrow().raw);
+        }
+        if qjs::JS_IsProxy(val) {
+            let handler = qjs::JS_GetProxyHandler(cx, val);
+            let is_store_arr = !qjs::JS_GetOpaque(handler, sc.array_handler).is_null();
+            let is_draft = !qjs::JS_GetOpaque(handler, sc.draft_handler).is_null();
+            qjs::JS_FreeValue(cx, handler);
+            if is_store_arr || is_draft {
+                return qjs::JS_GetProxyTarget(cx, val);
+            }
+        }
+        qjs::JS_DupValue(cx, val)
+    }
+}
+
+/// Extracts a cloned `Rc<RefCell<StoreNode>>` from a `StoreObject` or `StoreArray` proxy.
+#[expect(unsafe_code, reason = "extracts StoreNode Rc from a live store proxy")]
+fn node_of_proxy(cx: *mut JsContext, val: JsValue) -> Option<Rc<RefCell<StoreNode>>> {
+    // SAFETY: `val` is live on `cx`.
+    unsafe {
+        if !qjs::JS_IsObject(val) {
+            return None;
+        }
+        let sc = classes(cx);
+        let obj_ptr = qjs::JS_GetOpaque(val, sc.object).cast::<RefCell<StoreNode>>();
+        if !obj_ptr.is_null() {
+            Rc::increment_strong_count(obj_ptr);
+            return Some(Rc::from_raw(obj_ptr));
+        }
+        if qjs::JS_IsProxy(val) {
+            let handler = qjs::JS_GetProxyHandler(cx, val);
+            let out = rc_from_opaque(handler, sc.array_handler);
+            qjs::JS_FreeValue(cx, handler);
+            return out;
+        }
+        None
+    }
+}
+
+/// Extracts `Rc<RefCell<StoreNode>>` from a `StoreObject` or `StoreArrayHandler` directly via opaque.
+#[expect(
+    unsafe_code,
+    reason = "extracts StoreNode Rc from a verified class opaque"
+)]
+fn rc_from_opaque(obj: JsValue, class: qjs::JSClassID) -> Option<Rc<RefCell<StoreNode>>> {
+    // SAFETY: `obj` is live and `class` matches `StoreObject` or `StoreArrayHandler`.
+    unsafe {
+        let ptr = qjs::JS_GetOpaque(obj, class).cast::<RefCell<StoreNode>>();
+        if ptr.is_null() {
+            return None;
+        }
+        Rc::increment_strong_count(ptr);
+        Some(Rc::from_raw(ptr))
+    }
+}
+
+/// Wraps a raw plain object or array (`raw`, owned) into a reactive store proxy.
+#[expect(
+    unsafe_code,
+    reason = "creates a StoreObject or native-backed Array Proxy"
+)]
+fn wrap_raw(cx: *mut JsContext, raw: JsValue) -> Result<JsValue, JsValue> {
+    // SAFETY: `raw` is an owned live object/array on `cx`.
+    unsafe {
+        let sc = classes(cx);
+        let is_array = qjs::JS_IsArray(raw);
+        let node = Rc::new(RefCell::new(StoreNode::new(raw, is_array)));
+        if is_array {
+            let handler = qjs::JS_NewObjectClass(cx, sc.array_handler);
+            if qjs::JS_IsException(handler) {
+                return Err(handler);
+            }
+            let ptr = Rc::into_raw(Rc::clone(&node)).cast_mut().cast();
+            if qjs::JS_SetOpaque(handler, ptr) != 0 {
+                let _ = Rc::from_raw(ptr.cast::<RefCell<StoreNode>>());
+                qjs::JS_FreeValue(cx, handler);
+                return Err(qjs::JS_ThrowInternalError(
+                    cx,
+                    c"store array handler init failed".as_ptr(),
+                ));
+            }
+            let proxy = qjs::JS_NewProxy(cx, raw, handler);
+            qjs::JS_FreeValue(cx, handler);
+            if qjs::JS_IsException(proxy) {
+                return Err(proxy);
+            }
+            Ok(proxy)
+        } else {
+            let obj = qjs::JS_NewObjectClass(cx, sc.object);
+            if qjs::JS_IsException(obj) {
+                return Err(obj);
+            }
+            let ptr = Rc::into_raw(Rc::clone(&node)).cast_mut().cast();
+            if qjs::JS_SetOpaque(obj, ptr) != 0 {
+                let _ = Rc::from_raw(ptr.cast::<RefCell<StoreNode>>());
+                qjs::JS_FreeValue(cx, obj);
+                return Err(qjs::JS_ThrowInternalError(
+                    cx,
+                    c"store object init failed".as_ptr(),
+                ));
+            }
+            Ok(obj)
+        }
+    }
+}
+
+/// Tracks a per-property version signal if a reactive listener is active.
+#[expect(
+    unsafe_code,
+    reason = "accesses the installed reactive graph and dups atom"
+)]
+fn track_prop(cx: *mut JsContext, node: &Rc<RefCell<StoreNode>>, atom: qjs::JSAtom) {
+    // SAFETY: short borrow of the installed graph and live QuickJS context.
+    let sig_id = unsafe {
+        let listener = graph(cx).listener();
+        if listener == r::NONE || listener == r::UNOWNED {
+            return;
+        }
+        let mut state = node.borrow_mut();
+        if let Some(sig) = state.props.get(&atom) {
+            sig.id
+        } else {
+            let g = graph(cx);
+            let id = g.signal(js_i32(0), Equals::Default);
+            let generation = g.generation(id);
+            let owned_atom = qjs::JS_DupAtom(cx, atom);
+            state.props.insert(
+                owned_atom,
+                VersionSignal {
+                    id,
+                    generation,
+                    version: 0,
+                },
+            );
+            id
+        }
+    };
+    let v = r::read(JsHost(cx), sig_id);
+    // SAFETY: `v` is the owned inline version value returned by `r::read`.
+    unsafe { qjs::JS_FreeValue(cx, v) };
+}
+
+/// Tracks the structural / ownKeys / length version signal if a reactive listener is active.
+#[expect(unsafe_code, reason = "accesses the installed reactive graph")]
+fn track_own_keys(cx: *mut JsContext, node: &Rc<RefCell<StoreNode>>) {
+    // SAFETY: short borrow of the installed graph on `cx`.
+    let sig_id = unsafe {
+        let listener = graph(cx).listener();
+        if listener == r::NONE || listener == r::UNOWNED {
+            return;
+        }
+        let mut state = node.borrow_mut();
+        if let Some(sig) = state.own_keys {
+            sig.id
+        } else {
+            let g = graph(cx);
+            let id = g.signal(js_i32(0), Equals::Default);
+            let generation = g.generation(id);
+            state.own_keys = Some(VersionSignal {
+                id,
+                generation,
+                version: 0,
+            });
+            id
+        }
+    };
+    let v = r::read(JsHost(cx), sig_id);
+    // SAFETY: `v` is the owned inline version value returned by `r::read`.
+    unsafe { qjs::JS_FreeValue(cx, v) };
+}
+
+/// Increments a property's version signal (if anyone ever subscribed to it).
+#[expect(
+    unsafe_code,
+    reason = "writes inline version number to live signal node"
+)]
+fn bump_prop(cx: *mut JsContext, node: &Rc<RefCell<StoreNode>>, atom: qjs::JSAtom) {
+    let target = {
+        let mut state = node.borrow_mut();
+        state.props.get_mut(&atom).map(|sig| {
+            sig.version = sig.version.wrapping_add(1);
+            (sig.id, sig.generation, sig.version)
+        })
+    };
+    if let Some((id, generation, version)) = target
+        // SAFETY: short borrow to verify signal liveness.
+        && unsafe { graph(cx) }.live(id, generation, u32::MAX)
+    {
+        r::write(JsHost(cx), id, js_i32(version));
+    }
+}
+
+/// Increments the structural / ownKeys / length signal (if anyone ever subscribed to it).
+#[expect(
+    unsafe_code,
+    reason = "writes inline version number to live signal node"
+)]
+fn bump_own_keys(cx: *mut JsContext, node: &Rc<RefCell<StoreNode>>) {
+    let target = {
+        let mut state = node.borrow_mut();
+        state.own_keys.as_mut().map(|sig| {
+            sig.version = sig.version.wrapping_add(1);
+            (sig.id, sig.generation, sig.version)
+        })
+    };
+    if let Some((id, generation, version)) = target
+        // SAFETY: short borrow to verify signal liveness.
+        && unsafe { graph(cx) }.live(id, generation, u32::MAX)
+    {
+        r::write(JsHost(cx), id, js_i32(version));
+    }
+}
+
+/// Evicts and frees any cached child proxy stored under `atom`.
+#[expect(unsafe_code, reason = "frees cached QuickJS proxy and owned atom")]
+fn evict_child(cx: *mut JsContext, node: &Rc<RefCell<StoreNode>>, atom: qjs::JSAtom) {
+    let evicted = node.borrow_mut().children.remove_entry(&atom);
+    if let Some((owned_atom, proxy)) = evicted {
+        // SAFETY: `owned_atom` and `proxy` were owned by `children`.
+        unsafe {
+            qjs::JS_FreeAtom(cx, owned_atom);
+            qjs::JS_FreeValue(cx, proxy);
+        }
+    }
+}
+
+/// Returns a cached child proxy for `val` (consuming `val`) or wraps and caches it.
+#[expect(
+    unsafe_code,
+    reason = "wraps and caches a wrappable child value on StoreNode"
+)]
+fn wrap_child(
+    cx: *mut JsContext,
+    node: &Rc<RefCell<StoreNode>>,
+    atom: qjs::JSAtom,
+    val: JsValue,
+) -> JsValue {
+    if !is_wrappable(cx, val) {
+        return val;
+    }
+    // SAFETY: operates on live QuickJS values and atoms belonging to `cx`.
+    unsafe {
+        let cached = node
+            .borrow()
+            .children
+            .get(&atom)
+            .map(|&proxy| qjs::JS_DupValue(cx, proxy));
+        if let Some(proxy) = cached {
+            let cached_raw = unwrap_raw_owned(cx, proxy);
+            let same = qjs::JS_IsStrictEqual(cx, cached_raw, val);
+            qjs::JS_FreeValue(cx, cached_raw);
+            if same {
+                qjs::JS_FreeValue(cx, val);
+                return proxy;
+            }
+            qjs::JS_FreeValue(cx, proxy);
+            evict_child(cx, node, atom);
+        }
+        match wrap_raw(cx, val) {
+            Ok(proxy) => {
+                let owned_atom = qjs::JS_DupAtom(cx, atom);
+                let cache_dup = qjs::JS_DupValue(cx, proxy);
+                if let Some(prev_proxy) = node.borrow_mut().children.insert(owned_atom, cache_dup) {
+                    qjs::JS_FreeAtom(cx, owned_atom);
+                    qjs::JS_FreeValue(cx, prev_proxy);
+                }
+                proxy
+            }
+            Err(exc) => exc,
+        }
+    }
+}
+
+/// Core property read shared by `StoreObject` exotic callback and `StoreArray` proxy trap.
+#[expect(
+    unsafe_code,
+    reason = "reads property from raw target with fine-grained tracking"
+)]
+fn read_prop(cx: *mut JsContext, node: &Rc<RefCell<StoreNode>>, atom: qjs::JSAtom) -> JsValue {
+    let sc = classes(cx);
+    // SAFETY: `cx` is live and `node.raw` is rooted by `StoreNode`.
+    unsafe {
+        let (raw, is_array) = {
+            let state = node.borrow();
+            (qjs::JS_DupValue(cx, state.raw), state.is_array)
+        };
+        if atom == sc.raw_symbol {
+            return raw;
+        }
+        if is_array && (atom == sc.length_atom || atom == sc.iterator_atom) {
+            track_own_keys(cx, node);
+            let val = qjs::JS_GetProperty(cx, raw, atom);
+            qjs::JS_FreeValue(cx, raw);
+            return val;
+        }
+        let is_own = qjs::JS_GetOwnProperty(cx, ptr::null_mut(), raw, atom);
+        if is_own < 0 {
+            qjs::JS_FreeValue(cx, raw);
+            return qjs::JS_EXCEPTION;
+        }
+        if is_own == 0 {
+            let proto = qjs::JS_GetPrototype(cx, raw);
+            if !qjs::JS_IsException(proto) && qjs::JS_IsObject(proto) {
+                let on_proto = qjs::JS_HasProperty(cx, proto, atom);
+                if on_proto > 0 {
+                    let val = qjs::JS_GetProperty(cx, proto, atom);
+                    qjs::JS_FreeValue(cx, proto);
+                    qjs::JS_FreeValue(cx, raw);
+                    return val;
+                }
+            }
+            if qjs::JS_IsException(proto) {
+                qjs::JS_FreeValue(cx, qjs::JS_GetException(cx));
+            } else {
+                qjs::JS_FreeValue(cx, proto);
+            }
+            qjs::JS_FreeValue(cx, raw);
+            track_prop(cx, node, atom);
+            return UNDEFINED;
+        }
+        track_prop(cx, node, atom);
+        let val = qjs::JS_GetProperty(cx, raw, atom);
+        qjs::JS_FreeValue(cx, raw);
+        if qjs::JS_IsException(val) {
+            return val;
+        }
+        wrap_child(cx, node, atom, val)
+    }
+}
+
+mod gc;
+mod mutate;
+mod produce;
+mod proxy;
+mod reconcile;
+
+use gc::*;
+use mutate::*;
+use produce::*;
+pub(super) use produce::{create_store, produce_fn, reconcile_fn, unwrap_fn};
+use proxy::*;
+use reconcile::*;

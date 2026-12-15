@@ -305,7 +305,7 @@ fn devtools(runtime: &mut UiHost, query: crate::command::DevtoolsQuery) -> Resul
                 .map(|snapshot| remote_runtime::resources(snapshot).to_string());
         }),
         DevtoolsQuery::JsEval { source } => {
-            if !crate::diagnostics::remote::console_eval_enabled() {
+            if !runtime.diagnostics.console_eval_enabled() {
                 return Err("Console evaluation is disabled".to_owned());
             }
             let mut output = Err("Console evaluation interrupted".to_owned());
@@ -351,9 +351,9 @@ fn devtools(runtime: &mut UiHost, query: crate::command::DevtoolsQuery) -> Resul
                 .map(str::parse::<u64>)
                 .transpose()
                 .map_err(|_| "invalid highlight node")?
-                .map(engine::tree::NodeId::from_raw);
+                .map(engine::NodeId::from_raw);
             session_call(|| {
-                session.set_remote_overlay(engine::tree::RemoteOverlayConfig {
+                session.set_remote_overlay(engine::session::RemoteOverlayConfig {
                     highlight,
                     pick_mode: config.pick_mode,
                     repaint_rainbow: config.repaint_rainbow,
@@ -367,7 +367,7 @@ fn devtools(runtime: &mut UiHost, query: crate::command::DevtoolsQuery) -> Resul
         DevtoolsQuery::ClearOverlay { owner } => {
             if runtime.diagnostics.clear_overlay_owner(owner) {
                 session_call(|| {
-                    session.set_remote_overlay(engine::tree::RemoteOverlayConfig::default())
+                    session.set_remote_overlay(engine::session::RemoteOverlayConfig::default())
                 });
                 arm(runtime);
             }

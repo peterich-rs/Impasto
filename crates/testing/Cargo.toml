@@ -16,6 +16,7 @@ headless-gpu = ["dep:raster", "dep:png"]
 anyhow = "1"
 bundler = { workspace = true, optional = true }
 engine = { workspace = true }
+impasto = { workspace = true }
 runtime-js = { workspace = true }
 raster = { workspace = true, optional = true }
 png = { version = "0.18", optional = true }

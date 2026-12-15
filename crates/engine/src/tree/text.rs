@@ -1106,9 +1106,7 @@ impl Tree {
     pub fn sync_stats(&self) -> (u32, u32) {
         self.layout.metrics.sync_counts()
     }
-}
 
-impl Tree {
     fn is_paragraph(&self, id: NodeId) -> bool {
         self.get(id)
             .and_then(|node| node.text())

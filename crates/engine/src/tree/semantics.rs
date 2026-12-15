@@ -227,6 +227,22 @@ impl SemanticsGeometry {
     }
 }
 
+struct Snapshot<'a> {
+    pointer: bool,
+    role: SemanticsRole,
+    text: &'a str,
+    hint_label: Option<&'a str>,
+    value: Option<&'a str>,
+    selection: Option<(u32, u32)>,
+    description: Option<&'a str>,
+    autofill: Option<&'a crate::semantics::AutofillField>,
+    live: crate::semantics::LiveRegion,
+    scroll_content: Option<(f32, f32)>,
+    actions: SemanticsActions,
+    flags: SemanticsFlags,
+    scroll: Option<(f32, f32)>,
+}
+
 impl Tree {
     pub fn semantics_pending(&self) -> bool {
         self.semantics.pending()
@@ -414,25 +430,7 @@ impl Tree {
         append(self, id, &mut output);
         output
     }
-}
 
-struct Snapshot<'a> {
-    pointer: bool,
-    role: SemanticsRole,
-    text: &'a str,
-    hint_label: Option<&'a str>,
-    value: Option<&'a str>,
-    selection: Option<(u32, u32)>,
-    description: Option<&'a str>,
-    autofill: Option<&'a crate::semantics::AutofillField>,
-    live: crate::semantics::LiveRegion,
-    scroll_content: Option<(f32, f32)>,
-    actions: SemanticsActions,
-    flags: SemanticsFlags,
-    scroll: Option<(f32, f32)>,
-}
-
-impl Tree {
     pub fn set_semantics_hidden(&mut self, id: NodeId, hidden: bool) -> Result<(), crate::Error> {
         let mut node = self.node_mut(id)?;
         if node.as_ref().behavior().is_some_and(|b| b.semantics_hidden) != hidden {

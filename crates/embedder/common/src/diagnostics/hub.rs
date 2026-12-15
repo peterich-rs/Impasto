@@ -431,8 +431,8 @@ pub const FRAME_CAP: usize = 240;
 #[derive(Clone)]
 pub(super) struct RepaintUpdate {
     pub seq: u64,
-    pub batch: Option<Arc<engine::tree::FrameRepaintBatch>>,
-    pub picked: Option<engine::tree::PickedViewEvent>,
+    pub batch: Option<Arc<engine::session::FrameRepaintBatch>>,
+    pub picked: Option<engine::session::PickedViewEvent>,
 }
 
 #[cfg(any(debug_assertions, feature = "devtools-server"))]
@@ -466,6 +466,7 @@ pub struct TelemetryHub {
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     resource_readers: AtomicU64,
     profile: AtomicU8,
+    raw_headers: AtomicBool,
     capture_phase: AtomicU8,
     capture_gpu: AtomicBool,
     capture: Mutex<Option<CaptureSlot>>,
@@ -521,6 +522,7 @@ impl TelemetryHub {
             #[cfg(any(debug_assertions, feature = "devtools-server"))]
             resource_readers: AtomicU64::new(0),
             profile: AtomicU8::new(TelemetryProfile::Counters as u8),
+            raw_headers: AtomicBool::new(false),
             capture_phase: AtomicU8::new(CAPTURE_IDLE),
             capture_gpu: AtomicBool::new(false),
             capture: Mutex::new(None),
@@ -811,8 +813,8 @@ impl TelemetryHub {
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(crate) fn note_repaints(
         &self,
-        batch: Option<engine::tree::FrameRepaintBatch>,
-        picked: Option<engine::tree::PickedViewEvent>,
+        batch: Option<engine::session::FrameRepaintBatch>,
+        picked: Option<engine::session::PickedViewEvent>,
     ) {
         if batch.is_some() || picked.is_some() {
             lock(&self.repaints).push(|seq| RepaintUpdate {
@@ -825,7 +827,10 @@ impl TelemetryHub {
     }
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    pub(super) fn frame_repaints(&self, id: u64) -> Option<Arc<engine::tree::FrameRepaintBatch>> {
+    pub(super) fn frame_repaints(
+        &self,
+        id: u64,
+    ) -> Option<Arc<engine::session::FrameRepaintBatch>> {
         lock(&self.repaints)
             .buf
             .iter()
@@ -933,27 +938,15 @@ impl TelemetryHub {
             || (self.recording() && self.capture_gpu.load(Ordering::Relaxed))
     }
 
+    pub(crate) fn set_raw_headers(&self, enabled: bool) {
+        self.raw_headers.store(enabled, Ordering::Relaxed);
+    }
+
     pub(crate) fn recording(&self) -> bool {
         self.capture_phase.load(Ordering::Acquire) == CAPTURE_RECORDING
     }
 
-    pub fn start_trace(self: &Arc<Self>, path: PathBuf, overwrite: bool) -> Option<u64> {
-        let detail = match std::env::var("IMPASTO_TRACE_DETAIL").as_deref() {
-            Ok("detailed") => TraceDetail::Detailed,
-            _ => TraceDetail::Stages,
-        };
-        let gpu = std::env::var("IMPASTO_TRACE_GPU").as_deref() != Ok("0");
-        self.begin_capture(
-            Some((path, overwrite)),
-            CaptureOptions {
-                detail,
-                gpu,
-                js_sampling: detail == TraceDetail::Detailed,
-            },
-        )
-    }
-
-    pub(super) fn begin_capture(
+    pub(crate) fn begin_capture(
         &self,
         destination: Option<(PathBuf, bool)>,
         options: CaptureOptions,
@@ -1127,6 +1120,10 @@ impl TelemetryHub {
 pub type DiagnosticsHub = TelemetryHub;
 
 impl impasto::DiagnosticsSink for TelemetryHub {
+    fn capture_raw_headers(&self) -> bool {
+        self.raw_headers.load(Ordering::Relaxed)
+    }
+
     fn record(&self, source: &str, event: &str, payload: impasto::abi::PluginValue) {
         match event {
             "network" | "network.start" | "network.head" | "network.finish" => {
@@ -1161,7 +1158,7 @@ pub(super) static CAPTURE_TEST_LOCK: Mutex<()> = Mutex::new(());
 const TRACE_FRAME_CAP: usize = 1024;
 const TRACE_DRAIN: Duration = Duration::from_millis(80);
 
-pub(super) struct CaptureOptions {
+pub(crate) struct CaptureOptions {
     pub detail: TraceDetail,
     pub gpu: bool,
     pub js_sampling: bool,

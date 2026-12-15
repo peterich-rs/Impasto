@@ -4,18 +4,22 @@ use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use impasto::{Bytes, CancelToken, DiagnosticsSink, ImpastoType, PluginContext, TypedSink};
 use impasto_file_system::{Scope, resolve_path};
 
+#[cfg(target_os = "ios")]
+use crate::wire::HttpClient;
+#[cfg(not(target_os = "ios"))]
+use crate::wire::OpenWireClient;
 use crate::{
     HttpError, NativeHttpEvent,
     options::error,
     trace,
-    wire::{HttpClient, HttpPiece, HttpRequest, ResponseSink},
+    wire::{HttpPiece, HttpRequest, ResponseSink},
 };
 
 #[derive(ImpastoType)]
@@ -32,6 +36,7 @@ pub(crate) struct UploadOptions {
     content_type: Option<String>,
 }
 
+#[cfg(target_os = "ios")]
 const WAIT: Duration = Duration::from_secs(30);
 const PROGRESS_BYTES: u64 = 64 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
@@ -73,6 +78,7 @@ fn scoped(ctx: &PluginContext, scope: Scope, path: &str) -> Result<PathBuf, Http
         .map_err(|_| error("outside-scope", "HTTP file path is outside its scope"))
 }
 
+#[cfg(target_os = "ios")]
 pub(crate) fn stream(
     transport: &dyn HttpClient,
     mut request: HttpRequest,
@@ -101,20 +107,6 @@ pub(crate) fn stream(
         )?;
     }
     let sink = Arc::new(Mutex::new(sink));
-    #[cfg(not(target_os = "ios"))]
-    if upload_progress && request.extra.upload.is_some() {
-        let sink = Arc::clone(&sink);
-        request.extra.upload_reporter = Some(Arc::new(move |loaded, total| {
-            if loaded < total
-                && let Ok(mut sink) = sink.try_lock()
-            {
-                let _ = sink.try_send(NativeHttpEvent::UploadProgress {
-                    loaded,
-                    total: Some(total),
-                });
-            }
-        }));
-    }
     let mut trace = trace::start(diagnostics, &mut request, "fetch");
     let mut delivery_error = None;
     let result = transport.stream(&request, &mut |piece| {
@@ -196,6 +188,7 @@ struct Progress {
     total: Option<u64>,
     previous: u64,
     last: Instant,
+    #[cfg(target_os = "ios")]
     upload_received: bool,
 }
 impl Progress {
@@ -205,9 +198,11 @@ impl Progress {
             total: None,
             previous: offset,
             last: Instant::now(),
+            #[cfg(target_os = "ios")]
             upload_received: false,
         }
     }
+    #[cfg(target_os = "ios")]
     fn emit(
         &mut self,
         sink: &mut TypedSink<NativeHttpEvent>,
@@ -229,10 +224,45 @@ impl Progress {
         }
         Ok(())
     }
+
+    #[cfg(not(target_os = "ios"))]
+    async fn emit_async(
+        &mut self,
+        sink: &mut TypedSink<NativeHttpEvent>,
+        force: bool,
+    ) -> Result<(), HttpError> {
+        if force
+            || self.loaded.saturating_sub(self.previous) >= PROGRESS_BYTES
+            || self.last.elapsed() >= PROGRESS_INTERVAL
+        {
+            self.previous = self.loaded;
+            self.last = Instant::now();
+            send_async(
+                sink,
+                NativeHttpEvent::DownloadProgress {
+                    loaded: self.loaded,
+                    total: self.total,
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
 }
 
+#[cfg(target_os = "ios")]
 fn send(sink: &mut TypedSink<NativeHttpEvent>, event: NativeHttpEvent) -> Result<(), HttpError> {
     sink.send_blocking(event, WAIT)
+        .map_err(|_| error("canceled", "AbortError"))
+}
+
+#[cfg(not(target_os = "ios"))]
+async fn send_async(
+    sink: &mut TypedSink<NativeHttpEvent>,
+    event: NativeHttpEvent,
+) -> Result<(), HttpError> {
+    sink.send(event)
+        .await
         .map_err(|_| error("canceled", "AbortError"))
 }
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -293,6 +323,458 @@ fn url_identity(url: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(url))
 }
 
+#[cfg(not(target_os = "ios"))]
+fn map_task_error(err: impasto::TaskError) -> HttpError {
+    match err {
+        impasto::TaskError::Cancelled => error("canceled", "AbortError"),
+        impasto::TaskError::Unavailable => error("network", "HTTP worker unavailable"),
+    }
+}
+
+fn commit_partial(
+    partial: &mut Partial,
+    path: &Path,
+    expected: Option<u64>,
+    loaded: u64,
+    overwrite: bool,
+    keep: bool,
+    cancel: &CancelToken,
+) -> Result<(), HttpError> {
+    check_cancel(cancel)?;
+    if expected.is_some_and(|size| loaded != size) {
+        return Err(error("io", "Server ended before the promised byte range"));
+    }
+    partial.file.flush().map_err(io_error)?;
+    partial.file.sync_all().map_err(io_error)?;
+    check_cancel(cancel)?;
+    if overwrite {
+        fs::rename(&partial.path, path).map_err(io_error)?;
+    } else {
+        fs::hard_link(&partial.path, path).map_err(io_error)?;
+        let _ = fs::remove_file(&partial.path);
+    }
+    partial.retain = false;
+    if keep {
+        let _ = fs::remove_file(&partial.validator);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "ios"))]
+pub(crate) async fn stream_async(
+    transport: &OpenWireClient,
+    mut request: HttpRequest,
+    sink: TypedSink<NativeHttpEvent>,
+    diagnostics: Option<&Arc<dyn DiagnosticsSink>>,
+) -> Result<(), HttpError> {
+    let limit = sink
+        .max_piece_bytes()
+        .saturating_sub(128)
+        .clamp(1, 64 * 1024);
+    let upload_size = request
+        .extra
+        .upload
+        .as_ref()
+        .and_then(|file| file.metadata().ok())
+        .map_or(request.body.len() as u64, |metadata| metadata.len());
+    let upload_progress = request.extra.progress && upload_size > 0;
+    let mut progress = Progress::new(0);
+    let sink = Arc::new(tokio::sync::Mutex::new(sink));
+    if upload_progress {
+        let mut guard = sink.lock().await;
+        send_async(
+            &mut guard,
+            NativeHttpEvent::UploadProgress {
+                loaded: 0,
+                total: Some(upload_size),
+            },
+        )
+        .await?;
+    }
+    if upload_progress && request.extra.upload.is_some() {
+        let sink_clone = Arc::clone(&sink);
+        request.extra.upload_reporter = Some(Arc::new(move |loaded, total| {
+            if loaded < total
+                && let Ok(mut guard) = sink_clone.try_lock()
+            {
+                let _ = guard.try_send(NativeHttpEvent::UploadProgress {
+                    loaded,
+                    total: Some(total),
+                });
+            }
+        }));
+    }
+    let mut trace = trace::start(diagnostics, &mut request, "fetch");
+    let outcome = async {
+        let mut response = transport.open_stream(&request).await?;
+        let head = &response.head;
+        trace::piece(
+            &mut trace,
+            &HttpPiece::Head {
+                status: head.status,
+                url: &head.url,
+                redirected: head.redirected,
+                headers: &head.headers,
+            },
+        );
+        progress.total =
+            header(&head.headers, "content-length").and_then(|value| value.parse().ok());
+        {
+            let mut guard = sink.lock().await;
+            send_async(
+                &mut guard,
+                ResponseSink::head(head.status, &head.url, head.redirected, &head.headers),
+            )
+            .await?;
+            if upload_progress {
+                send_async(
+                    &mut guard,
+                    NativeHttpEvent::UploadProgress {
+                        loaded: upload_size,
+                        total: Some(upload_size),
+                    },
+                )
+                .await?;
+            }
+            if request.extra.progress {
+                progress.emit_async(&mut guard, true).await?;
+            }
+        }
+        while let Some(chunk) = response.next_chunk().await? {
+            trace::piece(&mut trace, &HttpPiece::Chunk(&chunk, false));
+            progress.loaded += chunk.len() as u64;
+            let mut guard = sink.lock().await;
+            for piece in chunk.chunks(limit) {
+                send_async(
+                    &mut guard,
+                    NativeHttpEvent::Chunk {
+                        data: Bytes(piece.to_vec()),
+                    },
+                )
+                .await?;
+            }
+            if request.extra.progress {
+                progress.emit_async(&mut guard, false).await?;
+            }
+        }
+        if request.extra.progress {
+            let mut guard = sink.lock().await;
+            progress.emit_async(&mut guard, true).await?;
+        }
+        Ok::<(), HttpError>(())
+    }
+    .await;
+    trace::finish_transfer(trace, &outcome);
+    outcome
+}
+
+#[cfg(not(target_os = "ios"))]
+struct PreparedDownload {
+    destination: Destination,
+    partial: Partial,
+    root: PathBuf,
+    offset: u64,
+    overwrite: bool,
+    keep: bool,
+    requested: String,
+    validator: Option<ResumeValidator>,
+}
+
+#[cfg(not(target_os = "ios"))]
+fn prepare_download(
+    ctx: &PluginContext,
+    request_url: &str,
+    options: &DownloadOptions,
+    cancel: &CancelToken,
+) -> Result<PreparedDownload, HttpError> {
+    check_cancel(cancel)?;
+    let scope = options.scope.unwrap_or(Scope::Cache);
+    let destination = Destination::reserve(scoped(ctx, scope, &options.destination_path)?)?;
+    let path = &destination.0;
+    let overwrite = options.overwrite.unwrap_or(true);
+    if !overwrite && path.exists() {
+        return Err(error("io", "Download destination already exists"));
+    }
+    let root = path
+        .parent()
+        .ok_or_else(|| error("io", "Download directory is unavailable"))?
+        .to_path_buf();
+    fs::create_dir_all(&root).map_err(io_error)?;
+    let keep = options.resume.unwrap_or(false);
+    let (file, partial, validator_path, temporary) = if keep {
+        let partial = scoped(ctx, scope, &format!("{}.part", options.destination_path))?;
+        let validator = scoped(
+            ctx,
+            scope,
+            &format!("{}.part.validator", options.destination_path),
+        )?;
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&partial)
+            .map_err(io_error)?;
+        (file, partial, validator, None)
+    } else {
+        let temp = tempfile::Builder::new()
+            .suffix(".part")
+            .tempfile_in(&root)
+            .map_err(io_error)?;
+        let (file, temporary) = temp.into_parts();
+        (
+            file,
+            temporary.to_path_buf(),
+            PathBuf::new(),
+            Some(temporary),
+        )
+    };
+    let partial = Partial {
+        file,
+        path: partial,
+        validator: validator_path,
+        retain: keep,
+        temporary,
+    };
+    let offset = partial.file.metadata().map_err(io_error)?.len();
+    let requested = url_identity(request_url);
+    let validator = if keep && offset > 0 {
+        File::open(&partial.validator)
+            .ok()
+            .and_then(|file| serde_json::from_reader::<_, ResumeValidator>(file.take(4096)).ok())
+            .filter(|validator| {
+                validator.requested == requested
+                    && !validator.value.is_empty()
+                    && validator.value.len() < 1024
+            })
+    } else {
+        None
+    };
+    let offset = if validator.is_some() { offset } else { 0 };
+    check_cancel(cancel)?;
+    Ok(PreparedDownload {
+        destination,
+        partial,
+        root,
+        offset,
+        overwrite,
+        keep,
+        requested,
+        validator,
+    })
+}
+
+#[cfg(not(target_os = "ios"))]
+pub(crate) async fn download_async(
+    ctx: &PluginContext,
+    transport: &OpenWireClient,
+    mut request: HttpRequest,
+    options: DownloadOptions,
+    mut sink: TypedSink<NativeHttpEvent>,
+    diagnostics: Option<&Arc<dyn DiagnosticsSink>>,
+) -> Result<(), HttpError> {
+    use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
+
+    let cancel = request.cancel.clone();
+    let dest_path = options.destination_path.clone();
+    let ctx_for_prep = ctx.clone();
+    let req_url = request.url.clone();
+    let prepared = ctx
+        .runtime()
+        .spawn_blocking_linked(cancel.clone(), move |cancel| {
+            prepare_download(&ctx_for_prep, &req_url, &options, &cancel)
+        })
+        .await
+        .map_err(map_task_error)??;
+    let PreparedDownload {
+        destination,
+        mut partial,
+        root,
+        offset,
+        overwrite,
+        keep,
+        requested,
+        validator,
+    } = prepared;
+
+    request.headers.retain(|(name, _)| {
+        !(name.eq_ignore_ascii_case("range") || name.eq_ignore_ascii_case("if-range"))
+    });
+    if let Some(validator) = &validator {
+        request
+            .headers
+            .push(("range".into(), format!("bytes={offset}-")));
+        request
+            .headers
+            .push(("if-range".into(), validator.value.clone()));
+    }
+    request.max_body_bytes = Some(usize::MAX);
+    request
+        .headers
+        .retain(|(name, _)| !name.eq_ignore_ascii_case("accept-encoding"));
+    request
+        .headers
+        .push(("accept-encoding".into(), "identity".into()));
+
+    let mut progress = Progress::new(offset);
+    let mut saved = false;
+    let mut resumed = false;
+    let mut expected = None;
+    let mut trace = trace::start(diagnostics, &mut request, "fetch");
+
+    let mut async_file = Some(tokio::fs::File::from_std(
+        partial.file.try_clone().map_err(io_error)?,
+    ));
+
+    let transfer_outcome: Result<(), HttpError> = async {
+        let mut response = transport.open_stream(&request).await?;
+        let status = response.head.status;
+        let url = response.head.url.clone();
+        let redirected = response.head.redirected;
+        let headers = response.head.headers.clone();
+        trace::piece(
+            &mut trace,
+            &HttpPiece::Head {
+                status,
+                url: &url,
+                redirected,
+                headers: &headers,
+            },
+        );
+        send_async(
+            &mut sink,
+            ResponseSink::head(status, &url, redirected, &headers),
+        )
+        .await?;
+        if !(200..300).contains(&status) {
+            return Ok(());
+        }
+        let file = async_file
+            .as_mut()
+            .ok_or_else(|| error("io", "Download file unavailable"))?;
+        if status == 206 {
+            expected =
+                header(&headers, "content-range").and_then(|value| range_size(value, offset));
+            if offset == 0
+                || expected.is_none()
+                || validator
+                    .as_ref()
+                    .is_none_or(|token| token.received != url_identity(&url))
+            {
+                partial.retain = false;
+                return Err(error("io", "Server returned an unexpected byte range"));
+            }
+            resumed = true;
+            file.seek(std::io::SeekFrom::Start(offset))
+                .await
+                .map_err(io_error)?;
+        } else {
+            progress.loaded = 0;
+            file.set_len(0).await.map_err(io_error)?;
+            if keep {
+                let next = header(&headers, "etag")
+                    .filter(|value| !value.starts_with("W/"))
+                    .or_else(|| header(&headers, "last-modified"))
+                    .filter(|value| value.len() < 1024)
+                    .map(str::to_owned);
+                let validator_path = partial.validator.clone();
+                let root_dir = root.clone();
+                let requested = requested.clone();
+                let received = url_identity(&url);
+                let retained = ctx
+                    .runtime()
+                    .spawn_blocking_linked(
+                        cancel.clone(),
+                        move |cancel| -> Result<bool, HttpError> {
+                            check_cancel(&cancel)?;
+                            if let Some(next) = next {
+                                let mut metadata =
+                                    tempfile::NamedTempFile::new_in(&root_dir).map_err(io_error)?;
+                                let validator = ResumeValidator {
+                                    requested,
+                                    received,
+                                    value: next,
+                                };
+                                serde_json::to_writer(metadata.as_file_mut(), &validator).map_err(
+                                    |_| error("io", "Cannot store download resume metadata"),
+                                )?;
+                                metadata
+                                    .persist(&validator_path)
+                                    .map_err(|failure| io_error(failure.error))?;
+                                Ok(true)
+                            } else {
+                                let _ = fs::remove_file(&validator_path);
+                                Ok(false)
+                            }
+                        },
+                    )
+                    .await
+                    .map_err(map_task_error)??;
+                if !retained {
+                    partial.retain = false;
+                }
+            }
+        }
+        progress.total = expected.or_else(|| {
+            header(&headers, "content-length")
+                .and_then(|value| value.parse::<u64>().ok())
+                .map(|length| progress.loaded.saturating_add(length))
+        });
+        saved = true;
+        progress.emit_async(&mut sink, true).await?;
+
+        while let Some(chunk) = response.next_chunk().await? {
+            trace::piece(&mut trace, &HttpPiece::Chunk(&chunk, false));
+            progress.loaded = progress.loaded.saturating_add(chunk.len() as u64);
+            if expected.is_some_and(|size| progress.loaded > size) {
+                partial.retain = false;
+                return Err(error("io", "Server exceeded the promised byte range"));
+            }
+            file.write_all(&chunk).await.map_err(io_error)?;
+            progress.emit_async(&mut sink, false).await?;
+        }
+        file.flush().await.map_err(io_error)?;
+        progress.emit_async(&mut sink, true).await?;
+        Ok(())
+    }
+    .await;
+
+    drop(async_file);
+    trace::finish_transfer(trace, &transfer_outcome);
+    transfer_outcome?;
+    if !saved {
+        return Ok(());
+    }
+
+    let loaded = progress.loaded;
+    ctx.runtime()
+        .spawn_blocking_linked(cancel, move |cancel| {
+            let _destination = destination;
+            commit_partial(
+                &mut partial,
+                &_destination.0,
+                expected,
+                loaded,
+                overwrite,
+                keep,
+                &cancel,
+            )
+        })
+        .await
+        .map_err(map_task_error)??;
+
+    send_async(
+        &mut sink,
+        NativeHttpEvent::File {
+            bytes_written: loaded,
+            resumed,
+            path: dest_path,
+        },
+    )
+    .await
+}
+
+#[cfg(target_os = "ios")]
 pub(crate) fn download(
     ctx: &PluginContext,
     transport: &dyn HttpClient,
@@ -485,22 +967,15 @@ pub(crate) fn download(
     if !saved {
         return Ok(());
     }
-    check_cancel(&request.cancel)?;
-    if expected.is_some_and(|size| progress.loaded != size) {
-        return Err(error("io", "Server ended before the promised byte range"));
-    }
-    partial.file.flush().map_err(io_error)?;
-    partial.file.sync_all().map_err(io_error)?;
-    if overwrite {
-        fs::rename(&partial.path, path).map_err(io_error)?;
-    } else {
-        fs::hard_link(&partial.path, path).map_err(io_error)?;
-        let _ = fs::remove_file(&partial.path);
-    }
-    partial.retain = false;
-    if keep {
-        let _ = fs::remove_file(&partial.validator);
-    }
+    commit_partial(
+        &mut partial,
+        path,
+        expected,
+        progress.loaded,
+        overwrite,
+        keep,
+        &request.cancel,
+    )?;
     send(
         &mut sink,
         NativeHttpEvent::File {
@@ -534,5 +1009,124 @@ fn check_cancel(cancel: &CancelToken) -> Result<(), HttpError> {
         Err(error("canceled", "AbortError"))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn pre_commit_session_close_aborts_before_atomic_rename_and_cleans_partial() {
+        struct ThreadBackend;
+        impl impasto::RuntimeBackend for ThreadBackend {
+            fn spawn(&self, _: impasto::FutureTask) {}
+            fn spawn_blocking(&self, task: impasto::BlockingTask) {
+                std::thread::spawn(task);
+            }
+            fn spawn_main(&self, task: impasto::BlockingTask) {
+                std::thread::spawn(task);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = impasto::Runtime::new(ThreadBackend);
+        let ctx = PluginContext::new_unhosted(
+            runtime.clone(),
+            impasto::AppPaths::isolated(dir.path()).unwrap(),
+            |_| false,
+        );
+        assert!(!ctx.is_hosted());
+
+        let dest_path = scoped(&ctx, Scope::Cache, "download.bin").unwrap();
+        let dest = Destination::reserve(dest_path.clone()).unwrap();
+        let temp = tempfile::Builder::new()
+            .suffix(".part")
+            .tempfile_in(dest_path.parent().unwrap())
+            .unwrap();
+        let (mut file, temp_path) = temp.into_parts();
+        file.write_all(b"payload").unwrap();
+        let partial_path = temp_path.to_path_buf();
+        let mut partial = Partial {
+            file,
+            path: partial_path.clone(),
+            validator: PathBuf::new(),
+            retain: false,
+            temporary: Some(temp_path),
+        };
+
+        let at_commit = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let done = Arc::new(Barrier::new(2));
+        let outcome = Arc::new(Mutex::new(None));
+
+        let at_commit_t = Arc::clone(&at_commit);
+        let release_t = Arc::clone(&release);
+        let done_t = Arc::clone(&done);
+        let outcome_t = Arc::clone(&outcome);
+        let caller_cancel = CancelToken::new();
+
+        let _task = ctx
+            .runtime()
+            .spawn_blocking_linked(caller_cancel.clone(), move |cancel| {
+                let _dest = dest;
+                at_commit_t.wait();
+                release_t.wait();
+                let res = commit_partial(&mut partial, &_dest.0, Some(7), 7, true, false, &cancel);
+                *outcome_t.lock().unwrap() = Some(res.map_err(|e| e.code));
+                drop(partial);
+                drop(_dest);
+                done_t.wait();
+            });
+
+        // Wait until worker reaches the commit boundary, then close the session before commit runs.
+        at_commit.wait();
+        runtime.close();
+        assert!(caller_cancel.is_cancelled());
+        release.wait();
+        done.wait();
+
+        assert_eq!(*outcome.lock().unwrap(), Some(Err("canceled")));
+        assert!(
+            !dest_path.exists(),
+            "destination file must not be created when cancelled pre-commit"
+        );
+        assert!(
+            !partial_path.exists(),
+            "temporary partial file must be cleaned up on pre-commit cancel"
+        );
+        // Destination lock was released, so a new reservation succeeds.
+        assert!(Destination::reserve(dest_path).is_ok());
+    }
+
+    #[test]
+    fn two_contexts_sharing_canonical_path_cannot_reserve_same_download_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx_a = PluginContext::new_unhosted(
+            impasto::Runtime::default(),
+            impasto::AppPaths::isolated(dir.path()).unwrap(),
+            |_| false,
+        );
+        let ctx_b = PluginContext::new_unhosted(
+            impasto::Runtime::default(),
+            impasto::AppPaths::isolated(dir.path()).unwrap(),
+            |_| false,
+        );
+        let path_a = scoped(&ctx_a, Scope::Cache, "shared.bin").unwrap();
+        let path_b = scoped(&ctx_b, Scope::Cache, "shared.bin").unwrap();
+        assert_eq!(path_a, path_b);
+
+        let first = Destination::reserve(path_a).unwrap();
+        let second = Destination::reserve(path_b.clone());
+        assert!(
+            second.is_err(),
+            "second window targeting the same canonical path must be rejected while first is active"
+        );
+        drop(first);
+        assert!(
+            Destination::reserve(path_b).is_ok(),
+            "destination must be reservable after the first transfer completes"
+        );
     }
 }

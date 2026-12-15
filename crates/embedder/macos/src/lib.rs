@@ -61,7 +61,17 @@ pub use native::Callbacks;
 /// Launches the host with native plugin callbacks on the AppKit main thread.
 #[doc(hidden)]
 pub fn exit_status_with_callbacks(open_url: Option<OpenUrl>, callbacks: Option<Callbacks>) -> u8 {
-    match launch(open_url, callbacks) {
+    exit_status_with_plugins(open_url, callbacks, None)
+}
+
+/// Launches the host with native plugin callbacks and an explicit plugin bundle on the AppKit main thread.
+#[doc(hidden)]
+pub fn exit_status_with_plugins(
+    open_url: Option<OpenUrl>,
+    callbacks: Option<Callbacks>,
+    plugins: Option<PluginBundle>,
+) -> u8 {
+    match launch(open_url, callbacks, plugins) {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("{error}");
@@ -70,20 +80,25 @@ pub fn exit_status_with_callbacks(open_url: Option<OpenUrl>, callbacks: Option<C
     }
 }
 
-fn launch(open_url: Option<OpenUrl>, callbacks: Option<Callbacks>) -> Result<(), app::RunError> {
+fn launch(
+    open_url: Option<OpenUrl>,
+    callbacks: Option<Callbacks>,
+    plugins: Option<PluginBundle>,
+) -> Result<(), app::RunError> {
     let _ = embedder::mono_ns();
     let native = native::Host::new(open_url, callbacks);
     let loaded = load().map_err(app::RunError::Window)?;
     objc2::rc::autoreleasepool(|_| {
-        app::run(
-            loaded.launch,
-            loaded.assets,
-            &loaded.font,
-            loaded.dump_list,
-            loaded.url,
+        app::run(app::RunConfig {
+            launch: loaded.launch,
+            assets: loaded.assets,
+            font: &loaded.font,
+            dump_list: loaded.dump_list,
+            initial_url: loaded.url,
             native,
-            loaded.window,
-        )
+            options: loaded.window,
+            plugins,
+        })
     })
 }
 
@@ -217,4 +232,4 @@ impl Paths {
     }
 }
 
-pub use embedder::install_plugins;
+pub use embedder::PluginBundle;

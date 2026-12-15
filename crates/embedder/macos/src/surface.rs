@@ -59,7 +59,7 @@ impl Surface for MetalSurface {
         &mut self,
         raster: &mut Rasterizer,
         pixels: PixelSize,
-        views: &[engine::tree::PlatformViewPlacement],
+        views: &[engine::scene::PlatformViewPlacement],
     ) -> Result<Presented, Status> {
         let Some(compositor) = self.compositor.as_ref() else {
             return self.present(raster, pixels);

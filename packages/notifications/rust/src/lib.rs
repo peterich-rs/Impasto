@@ -9,7 +9,8 @@ use impasto_permissions::{Permission, PermissionStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-#[derive(Debug)]
+#[derive(Debug, ImpastoError)]
+#[impasto(scope = "notifications")]
 struct NotificationError(&'static str, String);
 impl NotificationError {
     fn new(code: &'static str, message: &str) -> Self {
@@ -19,29 +20,22 @@ impl NotificationError {
         Self::new("invalid-argument", "Invalid notification options")
     }
 }
-impl ImpastoError for NotificationError {
-    fn scope(&self) -> &'static str {
-        "notifications"
-    }
-    fn code(&self) -> &'static str {
-        self.0
-    }
-    fn message(&self) -> String {
-        self.1.clone()
-    }
-}
 impl From<NativePluginError> for NotificationError {
     fn from(error: NativePluginError) -> Self {
-        let code = match error.code.as_str() {
-            "permission-denied" => "permission-denied",
-            "exact-alarm-denied" => "exact-alarm-denied",
-            "invalid-argument" => "invalid-argument",
-            "outside-scope" => "outside-scope",
-            "file-not-found" => "file-not-found",
-            "host-unavailable" => "host-unavailable",
-            _ => "platform",
-        };
-        Self(code, error.message)
+        Self(
+            error.map_code(
+                &[
+                    "permission-denied",
+                    "exact-alarm-denied",
+                    "invalid-argument",
+                    "outside-scope",
+                    "file-not-found",
+                    "host-unavailable",
+                ],
+                "platform",
+            ),
+            error.message,
+        )
     }
 }
 

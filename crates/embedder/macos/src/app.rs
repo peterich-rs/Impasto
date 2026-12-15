@@ -568,15 +568,28 @@ pub fn exit_code(error: &RunError) -> u8 {
     }
 }
 
-pub fn run(
-    launch: Launch,
-    assets: PathBuf,
-    font: &[u8],
-    dump_list: bool,
-    initial_url: Option<String>,
-    native: crate::native::Host,
-    options: WindowOptions,
-) -> Result<(), RunError> {
+pub struct RunConfig<'a> {
+    pub launch: Launch,
+    pub assets: PathBuf,
+    pub font: &'a [u8],
+    pub dump_list: bool,
+    pub initial_url: Option<String>,
+    pub native: crate::native::Host,
+    pub options: WindowOptions,
+    pub plugins: Option<embedder::PluginBundle>,
+}
+
+pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
+    let RunConfig {
+        launch,
+        assets,
+        font,
+        dump_list,
+        initial_url,
+        native,
+        options,
+        plugins,
+    } = config;
     let Some(mtm) = MainThreadMarker::new() else {
         return Err(RunError::Window(anyhow::anyhow!(
             "AppKit must start on the main thread"
@@ -606,23 +619,35 @@ pub fn run(
     let diagnostics = modules
         .as_ref()
         .is_none_or(|enabled| enabled.iter().any(|name| name == "devtools"));
+    let trace = std::env::var("IMPASTO_TRACE").as_deref() == Ok("1");
     let factory: embedder::SessionFactory = Box::new(move |open, host| {
-        let host = modules
-            .as_ref()
-            .map_or_else(|| host.clone(), |modules| host.clone().restrict(modules));
-        if bytecode {
+        let program = if bytecode {
             // SAFETY: `source` is the app file the host selected. A bytecode
             // launch is `app.bin` written by `impasto build` with this
             // toolchain's `compile`. It is not network input. The envelope
             // does not prove the payload is valid bytecode.
             let trusted = unsafe { javascript::runtime::TrustedBytecode::from_bytes(&source) };
-            runtime_js::open_trusted_bytecode(trusted, &name, open.shaper, open.log, host)
+            runtime_js::ScriptProgram::Bytecode(trusted)
         } else {
-            runtime_js::open_program(&source, &name, open.shaper, open.log, host)
-        }
+            runtime_js::ScriptProgram::Source(&source)
+        };
+        runtime_js::open_script_session(
+            program,
+            &name,
+            open.shaper,
+            open.log,
+            host,
+            runtime_js::ScriptEntryOptions {
+                modules: modules.as_deref(),
+                trace,
+            },
+        )
         .map_err(|error| match error {
             runtime_js::Error::Runtime => SessionError::Runtime,
-            runtime_js::Error::Script(text) => SessionError::Script(text),
+            runtime_js::Error::Script(text) => {
+                tracing::error!(target: "impasto::script", "{text}");
+                SessionError::Script(text)
+            }
         })
     });
     // SAFETY: The factory keeps the shaper, VM and log callback in the JS session.
@@ -650,6 +675,7 @@ pub fn run(
         vsync: Arc::clone(&vsync) as Arc<dyn embedder::Vsync>,
         decoder,
         modules: Vec::new(),
+        plugins,
         plugin_services: embedder::PluginServices {
             initial_lifecycle: Default::default(),
             native_channel: native.channel(),
@@ -690,9 +716,11 @@ pub fn run(
         devtools_source_map,
         inspect_dir,
         log_dir: log_directory(),
+        config: embedder::HostConfig::from_lookup(|key| std::env::var_os(key)),
     };
+    let host_runtime = embedder::HostRuntime::new().map_err(startup_failure)?;
     let link = Arc::new(
-        embedder::start_async_with_exit(move || Ok(boot), |_| {}, {
+        embedder::start_async_with_exit(host_runtime, move || Ok(boot), |_| {}, {
             let exit = Arc::clone(&exit);
             move |result| {
                 if let Err(error) = result {

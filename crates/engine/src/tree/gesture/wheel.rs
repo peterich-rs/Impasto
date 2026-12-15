@@ -97,7 +97,12 @@ impl Tree {
         let mut current = self.hit_root(x, y);
         while let Some(id) = current {
             let node = self.get(id)?;
-            if node.recognizers().rotate || node.has_listener(30) {
+            if node.recognizers().rotate
+                || node.has_listener(
+                    crate::input::EventKind::Rotate,
+                    crate::input::EventPhase::Bubble,
+                )
+            {
                 return Some(id);
             }
             current = node.parent();

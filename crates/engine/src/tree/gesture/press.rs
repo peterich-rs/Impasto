@@ -50,10 +50,13 @@ impl Tree {
             {
                 enter(Recognizer::Drag(axis));
             }
-            if let Some(swipe) = set
-                .swipe
-                .or_else(|| node.has_listener(29).then(SwipeConfig::default))
-            {
+            if let Some(swipe) = set.swipe.or_else(|| {
+                node.has_listener(
+                    crate::input::EventKind::Swipe,
+                    crate::input::EventPhase::Bubble,
+                )
+                .then(SwipeConfig::default)
+            }) {
                 route.swipe_candidates.push((id, swipe));
             }
             if node.is_scroll() {

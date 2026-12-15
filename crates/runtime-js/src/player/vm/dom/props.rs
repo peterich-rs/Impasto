@@ -181,11 +181,11 @@ fn set_route<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
     parent: &Value<'js>,
-    kind: i32,
+    route: bindings::EventRoute,
     value: &Value<'js>,
 ) -> js::Result<()> {
     let id = node::id(host, ctx, parent)?;
-    bindings::set_route(host, ctx, parent, id, kind, value)
+    bindings::set_route(host, ctx, parent, id, route, value)
 }
 
 pub(super) fn reference<'js>(

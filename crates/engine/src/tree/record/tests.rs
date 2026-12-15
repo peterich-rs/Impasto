@@ -1,0 +1,537 @@
+use crate::motion::ScrollAxis;
+use crate::scene::{SceneChanges, ScrollCurve, ScrollSource, ScrollTargetProp};
+use crate::text::MonoShaper;
+use crate::tree::Tree;
+
+#[test]
+fn scroll_offset_only_moves_layers_and_refreshes_hidden_image_demand() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::new());
+    let viewport = tree.scroll_with(ScrollAxis::Vertical)?;
+    tree.set_viewport(0.0, 0.0, 80.0, 40.0)?;
+    tree.set_size(viewport, 80.0, 40.0)?;
+    let content = tree.column(0.0)?;
+    let layer = tree.opacity(128)?;
+    let spacer = tree.sized(80.0, 100.0)?;
+    let image = tree.image("hidden.png", 12.0, 12.0)?;
+    tree.set_class_str(image, "opacity-0")?;
+    tree.add_child(viewport, content)?;
+    tree.add_child(content, layer)?;
+    tree.add_child(layer, spacer)?;
+    tree.add_child(content, image)?;
+    tree.layout()?;
+    tree.record_layers()?;
+    let before = tree.layer_tree();
+    assert!(before.hidden_image_demands.is_empty());
+
+    tree.set_scroll_offset(viewport, 0.0, 80.0)?;
+    tree.record_layers()?;
+    let delta = tree.take_scene_delta().expect("scroll layer delta");
+    assert_eq!(delta.changes, SceneChanges::LayerValues);
+    assert_eq!(delta.inserted_or_changed.len(), 1);
+    assert_eq!(delta.base_epoch, before.epoch);
+    assert_eq!(tree.layer_record_visits(), 0);
+    assert_eq!(
+        tree.layer_tree().hidden_image_demands[0].source.as_ref(),
+        "hidden.png"
+    );
+    tree.assert_full_scene_matches()
+}
+
+#[test]
+fn scroll_with_cached_content_or_a_scroll_binding_rebuilds_scene() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::new());
+    let viewport = tree.scroll_with(ScrollAxis::Vertical)?;
+    tree.set_viewport(0.0, 0.0, 80.0, 40.0)?;
+    tree.set_size(viewport, 80.0, 40.0)?;
+    let content = tree.sized(80.0, 100.0)?;
+    tree.set_class_str(content, "bg-blue-500")?;
+    tree.add_child(viewport, content)?;
+    tree.layout()?;
+    tree.record_layers()?;
+    tree.set_scroll_offset(viewport, 0.0, 10.0)?;
+    tree.record_layers()?;
+    assert!(tree.layer_record_visits() > 0);
+    tree.assert_full_scene_matches()?;
+
+    tree.add_scroll_binding(
+        viewport,
+        ScrollSource::Y,
+        content,
+        ScrollTargetProp::TranslateY,
+        ScrollCurve::Linear {
+            factor: -0.5,
+            offset: 0.0,
+            maximum: None,
+        },
+    )?;
+    tree.record_layers()?;
+    let before = tree.layer_tree();
+    tree.set_scroll_offset(viewport, 0.0, 20.0)?;
+    tree.record_layers()?;
+    assert!(tree.layer_record_visits() > 0);
+    let after = tree.layer_tree();
+    assert!(
+        before
+            .layers
+            .iter()
+            .zip(&after.layers)
+            .any(|(before, after)| {
+                matches!(after.kind, crate::scene::LayerKind::Transform { .. })
+                    && before.kind != after.kind
+            })
+    );
+    tree.assert_full_scene_matches()
+}
+
+#[test]
+fn changed_picture_owner_records_only_its_own_commands() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::new());
+    let root = tree.stack()?;
+    let first = tree.text("first", 16.0, [0, 0, 0, 255])?;
+    let second = tree.text("second", 16.0, [0, 0, 0, 255])?;
+    for row in [first, second] {
+        tree.add_child(root, row)?;
+        tree.set_picture_owner(row, true)?;
+    }
+    tree.layout()?;
+    tree.record_layers()?;
+    tree.clear_paint();
+    let before = tree.layer_tree();
+    tree.set_color(second, [0, 0, 255, 255])?;
+    tree.record_layers()?;
+    let delta = tree.take_scene_delta().expect("picture delta");
+    let SceneChanges::Pictures(updates) = delta.changes else {
+        panic!("expected a picture replacement");
+    };
+    assert_eq!(updates.len(), 1);
+    assert_eq!(delta.base_epoch, before.epoch);
+    assert_eq!(tree.layer_record_visits(), 1);
+    let after = tree.layer_tree();
+    assert!(std::sync::Arc::ptr_eq(
+        &before.pictures[0],
+        &after.pictures[0]
+    ));
+    assert!(!std::sync::Arc::ptr_eq(
+        &before.pictures[1],
+        &after.pictures[1]
+    ));
+
+    let third = tree.text("third", 16.0, [0, 0, 0, 255])?;
+    tree.add_child(root, third)?;
+    tree.layout()?;
+    tree.record_layers()?;
+    let delta = tree.take_scene_delta().expect("topology delta");
+    assert_eq!(delta.changes, SceneChanges::Topology);
+    Ok(())
+}
+
+#[test]
+fn same_size_text_replaces_only_its_standalone_picture() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::new());
+    tree.set_viewport(0.0, 0.0, 200.0, 80.0)?;
+    let root = tree.column(0.0)?;
+    let card = tree.decorated([10, 20, 30, 255], 4.0)?;
+    let title = tree.text("One", 14.0, [255; 4])?;
+    tree.add_child(card, title)?;
+    tree.add_child(root, card)?;
+    for _ in 0..20 {
+        let sibling = tree.text("Sibling", 14.0, [255; 4])?;
+        tree.add_child(root, sibling)?;
+    }
+    tree.layout()?;
+    tree.record_layers()?;
+    tree.set_color(card, [30, 20, 10, 255])?;
+    tree.record_layers()?;
+    let before = tree.layer_tree();
+    let title_bounds = tree.rect(title)?;
+
+    tree.set_text(title, "Two")?;
+    tree.layout()?;
+    tree.record_layers()?;
+    let Some(delta) = tree.take_scene_delta() else {
+        panic!("same-size text produced no scene change");
+    };
+    let SceneChanges::Pictures(pictures) = delta.changes else {
+        panic!("same-size text must replace its picture");
+    };
+    assert_eq!(pictures.len(), 1);
+    assert_eq!(delta.base_epoch, before.epoch);
+    assert_eq!(tree.layer_record_visits(), 1);
+    assert_eq!(tree.rect(title)?, title_bounds);
+    tree.assert_full_scene_matches()?;
+
+    tree.set_text(title, "Six")?;
+    let inserted = tree.sized(24.0, 24.0)?;
+    tree.add_child(root, inserted)?;
+    tree.layout()?;
+    tree.record_layers()?;
+    assert!(tree.layer_record_visits() > 1);
+    tree.assert_full_scene_matches()?;
+
+    tree.set_text(title, "Text that wraps onto the next line")?;
+    tree.layout()?;
+    tree.record_layers()?;
+    assert_ne!(tree.rect(title)?, title_bounds);
+    assert!(tree.layer_record_visits() > 1);
+    tree.assert_full_scene_matches()
+}
+
+#[test]
+fn unrelated_node_fast_patches_while_compositor_track_active() -> Result<(), crate::Error> {
+    use crate::motion::{AnimProp, Easing, Tween};
+
+    let mut tree = Tree::new(MonoShaper::new());
+    let root = tree.column(8.0)?;
+    let animated = tree.sized(60.0, 40.0)?;
+    tree.set_class_str(animated, "opacity-50")?;
+    let sibling = tree.sized(60.0, 40.0)?;
+    tree.set_class_str(sibling, "bg-red-500")?;
+    tree.add_child(root, animated)?;
+    tree.add_child(root, sibling)?;
+    tree.layout()?;
+    tree.animate(
+        animated,
+        AnimProp::Opacity,
+        Box::new(Tween {
+            from: 0.5,
+            to: 1.0,
+            duration_ms: 300.0,
+            easing: Easing::Linear,
+        }),
+    );
+    tree.record_layers()?;
+    tree.set_color(sibling, [10, 20, 30, 255])?;
+    tree.record_layers()?;
+    let before = tree.layer_tree();
+    assert!(!before.tracks.is_empty());
+
+    tree.set_color(sibling, [0, 0, 255, 255])?;
+    tree.record_layers()?;
+    let delta = tree.take_scene_delta().expect("sibling fast patch delta");
+    assert_eq!(delta.changes, SceneChanges::LayerValues);
+    assert_eq!(tree.layer_record_visits(), 0);
+    assert_eq!(delta.base_epoch, before.epoch);
+    tree.assert_full_scene_matches()
+}
+
+#[test]
+fn tracked_layer_and_binding_target_fall_back_to_full_record() -> Result<(), crate::Error> {
+    use crate::motion::{AnimProp, Easing, Tween};
+    use crate::tree::compositor_motion::{ListCompositorLink, ListCompositorWindow};
+
+    let mut tree = Tree::new(MonoShaper::new());
+    let root = tree.column(8.0)?;
+    let animated = tree.sized(60.0, 40.0)?;
+    tree.set_class_str(animated, "opacity-50")?;
+    let scroll = tree.scroll_with(ScrollAxis::Vertical)?;
+    tree.set_size(scroll, 80.0, 40.0)?;
+    let content = tree.sized(80.0, 200.0)?;
+    let thumb = tree.sized(6.0, 20.0)?;
+    tree.add_child(root, animated)?;
+    tree.add_child(root, scroll)?;
+    tree.add_child(scroll, content)?;
+    tree.add_child(root, thumb)?;
+    tree.layout()?;
+    tree.set_scroll_offset(scroll, 0.0, 10.0)?;
+    tree.set_transform(thumb, 1.0, 0.0, 0.0, 1.0)?;
+
+    tree.motion.list_compositor_windows.insert(
+        scroll,
+        Some(ListCompositorWindow {
+            bounds: [0.0, 160.0],
+            viewability_bounds: None,
+            prefetch_edges: [None; 2],
+            horizontal_thumb: None,
+            vertical_thumb: Some(ListCompositorLink {
+                node: thumb,
+                factor: 0.25,
+                offset: 0.0,
+                maximum: Some(20.0),
+            }),
+            sticky: None,
+        }),
+    );
+    tree.animate(
+        animated,
+        AnimProp::Opacity,
+        Box::new(Tween {
+            from: 0.5,
+            to: 1.0,
+            duration_ms: 300.0,
+            easing: Easing::Linear,
+        }),
+    );
+    tree.animate(
+        scroll,
+        AnimProp::ScrollY,
+        Box::new(Tween {
+            from: 10.0,
+            to: 120.0,
+            duration_ms: 400.0,
+            easing: Easing::Linear,
+        }),
+    );
+    tree.record_layers()?;
+    let scene = tree.layer_tree();
+    assert_eq!(scene.tracks.len(), 2);
+    let binding_layer = scene
+        .tracks
+        .iter()
+        .find_map(|track| track.scroll_bindings.first().map(|b| b.layer))
+        .expect("list compositor thumb binding");
+    assert!(tree.scene.retained.tracked_layers.contains(&binding_layer));
+
+    // Mutating the node whose own layer is tracked must fall back to full rebuild.
+    tree.set_alpha(animated, 190)?;
+    tree.record_layers()?;
+    assert!(tree.layer_record_visits() > 0);
+    tree.assert_full_scene_matches()?;
+
+    // Mutating the scroll_bindings target node must also fall back to full rebuild.
+    tree.set_transform(thumb, 12.0, 0.0, 0.0, 1.0)?;
+    tree.record_layers()?;
+    assert!(tree.layer_record_visits() > 0);
+    tree.assert_full_scene_matches()
+}
+
+#[test]
+fn platform_view_allows_unrelated_fast_patch_but_blocks_ancestor_clip_or_transform()
+-> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::new());
+    let root = tree.column(8.0)?;
+    let container = tree.decorated([20, 40, 60, 255], 4.0)?;
+    tree.set_class_str(container, "overflow-hidden")?;
+    tree.set_size(container, 80.0, 40.0)?;
+    let view = tree.sized(60.0, 20.0)?;
+    let sibling = tree.sized(80.0, 40.0)?;
+    tree.set_class_str(sibling, "bg-red-500")?;
+    tree.add_child(root, container)?;
+    tree.add_child(container, view)?;
+    tree.add_child(root, sibling)?;
+    tree.set_platform_view(view, "native")?;
+    tree.layout()?;
+    tree.record_layers()?;
+    tree.set_color(sibling, [10, 20, 30, 255])?;
+    tree.record_layers()?;
+
+    // Unrelated sibling uses fast patch despite the PlatformView elsewhere in the tree.
+    tree.set_color(sibling, [0, 255, 0, 255])?;
+    tree.record_layers()?;
+    let delta = tree.take_scene_delta().expect("sibling fast patch delta");
+    assert_eq!(delta.changes, SceneChanges::LayerValues);
+    assert_eq!(tree.layer_record_visits(), 0);
+    tree.assert_full_scene_matches()?;
+
+    // Ancestor clip-radius change containing the PlatformView must fall back to full rebuild.
+    tree.set_radius(container, 12.0)?;
+    tree.record_layers()?;
+    assert!(tree.layer_record_visits() > 0);
+    tree.assert_full_scene_matches()?;
+
+    // Ancestor transform change containing the PlatformView must fall back to full rebuild.
+    tree.set_transform(container, 10.0, 0.0, 0.0, 1.0)?;
+    tree.record_layers()?;
+    assert!(tree.layer_record_visits() > 0);
+    tree.set_transform(container, 20.0, 0.0, 0.0, 1.0)?;
+    tree.record_layers()?;
+    assert!(tree.layer_record_visits() > 0);
+    tree.assert_full_scene_matches()
+}
+
+#[test]
+fn removing_motion_mid_frame_invalidates_pending_patch_and_rebuilds_tracks()
+-> Result<(), crate::Error> {
+    use crate::motion::{AnimProp, Easing, Tween};
+
+    let mut tree = Tree::new(MonoShaper::new());
+    let root = tree.column(8.0)?;
+    let scroll = tree.scroll_with(ScrollAxis::Vertical)?;
+    tree.set_size(scroll, 80.0, 40.0)?;
+    let content = tree.sized(80.0, 200.0)?;
+    let sibling = tree.sized(80.0, 40.0)?;
+    tree.set_class_str(sibling, "bg-blue-500")?;
+    tree.add_child(root, scroll)?;
+    tree.add_child(scroll, content)?;
+    tree.add_child(root, sibling)?;
+    tree.layout()?;
+    tree.record_layers()?;
+    tree.set_color(sibling, [10, 20, 30, 255])?;
+    tree.record_layers()?;
+    tree.animate(
+        scroll,
+        AnimProp::ScrollY,
+        Box::new(Tween {
+            from: 0.0,
+            to: 100.0,
+            duration_ms: 400.0,
+            easing: Easing::Linear,
+        }),
+    );
+    tree.record_layers()?;
+    assert!(!tree.layer_tree().tracks.is_empty());
+
+    // Queue a valid fast patch for sibling, then remove the scroll motion before recording.
+    tree.set_color(sibling, [255, 0, 0, 255])?;
+    assert!(!tree.scene.retained.pending.is_empty());
+    tree.clear_fling();
+    tree.record_layers()?;
+    assert!(tree.layer_record_visits() > 0);
+    assert!(tree.layer_tree().tracks.is_empty());
+    tree.assert_full_scene_matches()
+}
+
+#[test]
+fn scroll_picture_cache_localized_around_platform_views() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::new());
+    tree.set_viewport(0.0, 0.0, 200.0, 100.0)?;
+    let root = tree.column(0.0)?;
+
+    let cached_scroll = tree.scroll_with(ScrollAxis::Vertical)?;
+    tree.set_size(cached_scroll, 80.0, 40.0)?;
+    let cached_content = tree.sized(80.0, 120.0)?;
+    tree.set_class_str(cached_content, "bg-blue-500")?;
+    tree.add_child(cached_scroll, cached_content)?;
+
+    let pv_scroll = tree.scroll_with(ScrollAxis::Vertical)?;
+    tree.set_size(pv_scroll, 80.0, 40.0)?;
+    let pv_content = tree.column(0.0)?;
+    let pv = tree.sized(80.0, 40.0)?;
+    let pv_child = tree.sized(80.0, 80.0)?;
+    tree.set_class_str(pv_child, "bg-red-500")?;
+    tree.add_child(pv_content, pv)?;
+    tree.add_child(pv_content, pv_child)?;
+    tree.add_child(pv_scroll, pv_content)?;
+    tree.set_platform_view(pv, "native")?;
+
+    tree.add_child(root, cached_scroll)?;
+    tree.add_child(root, pv_scroll)?;
+    tree.layout()?;
+    tree.record_layers()?;
+    assert!(tree.scene.pictures.contains_key(&cached_scroll));
+    assert!(!tree.scene.pictures.contains_key(&pv_scroll));
+
+    // Seed a stale picture entry to prove `fresh` alone does not bypass the platform-view check.
+    if let Some(picture) = tree.scene.pictures.get(&cached_scroll).cloned() {
+        tree.scene.pictures.insert(pv_scroll, picture);
+    }
+    tree.set_scroll_offset(cached_scroll, 0.0, 12.0)?;
+    tree.record_layers()?;
+    assert!(tree.scene.pictures.contains_key(&cached_scroll));
+    assert!(!tree.scene.pictures.contains_key(&pv_scroll));
+    tree.assert_full_scene_matches()
+}
+
+mod bench {
+    use crate::Error;
+    use crate::scene::DrawList;
+    use crate::text::MonoShaper;
+    use crate::tree::NodeId;
+    use crate::tree::Tree;
+    use std::hint::black_box;
+    use std::time::{Duration, Instant};
+
+    const WARMUP: usize = 10;
+    const SAMPLES: usize = 40;
+    const P95_INDEX: usize = 37;
+
+    fn build_rows(n: usize, scrolled: bool) -> Result<(Tree, Option<NodeId>, NodeId), Error> {
+        let mut tree = Tree::new(MonoShaper::default());
+        let scroll = if scrolled { Some(tree.scroll()?) } else { None };
+        let column = tree.column(0.0)?;
+        for index in 0..n {
+            let row = tree.pointer_region()?;
+            let pad = tree.padding(4.0)?;
+            let deco = tree.decorated([20, 20, 20, 255], 0.0)?;
+            let text = tree.text(format!("Row {index}"), 16.0, [240, 240, 240, 255])?;
+            tree.add_child(deco, text)?;
+            tree.add_child(pad, deco)?;
+            tree.add_child(row, pad)?;
+            tree.add_child(column, row)?;
+        }
+        if let Some(scroll) = scroll {
+            tree.add_child(scroll, column)?;
+        }
+        Ok((tree, scroll, column))
+    }
+
+    fn p95(samples: &mut [Duration]) -> Duration {
+        samples.sort();
+        samples[P95_INDEX]
+    }
+
+    fn sample_pass(tree: &mut Tree, previous: &DrawList) -> (Duration, Duration, Duration) {
+        let started = Instant::now();
+        tree.layout().unwrap();
+        let layout = started.elapsed();
+        let started = Instant::now();
+        let list = tree.record().unwrap();
+        let record = started.elapsed();
+        let started = Instant::now();
+        let _ = black_box(previous == &list);
+        let compare = started.elapsed();
+        black_box(list);
+        (layout, record, compare)
+    }
+
+    fn run_samples(n: usize, viewport_h: f32) -> Result<(Duration, Duration, Duration), Error> {
+        let (mut tree, _, _) = build_rows(n, false)?;
+        tree.set_viewport(0.0, 0.0, 360.0, viewport_h)?;
+        tree.layout()?;
+        let mut previous = tree.record()?;
+        let mut layouts = Vec::with_capacity(SAMPLES);
+        let mut records = Vec::with_capacity(SAMPLES);
+        let mut compares = Vec::with_capacity(SAMPLES);
+        for index in 0..WARMUP + SAMPLES {
+            let (layout, record, compare) = sample_pass(&mut tree, &previous);
+            previous = tree.record()?;
+            if index >= WARMUP {
+                layouts.push(layout);
+                records.push(record);
+                compares.push(compare);
+            }
+        }
+        Ok((p95(&mut layouts), p95(&mut records), p95(&mut compares)))
+    }
+
+    #[test]
+    #[ignore]
+    fn record_bench() {
+        for n in [100usize, 1000, 5000] {
+            let height = 1_000_000.0;
+            let (layout, record, compare) = run_samples(n, height).expect("bench tree");
+            println!(
+                "visible n={n} layout_p95={:.3}ms record_p95={:.3}ms compare_p95={:.3}ms",
+                layout.as_secs_f64() * 1000.0,
+                record.as_secs_f64() * 1000.0,
+                compare.as_secs_f64() * 1000.0
+            );
+            if n == 5000 && cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                assert!(
+                    record.as_secs_f64() * 1000.0 <= 2.0,
+                    "record p95 {}ms",
+                    record.as_secs_f64() * 1000.0
+                );
+                assert!(
+                    compare.as_secs_f64() * 1000.0 <= 1.0,
+                    "compare p95 {}ms",
+                    compare.as_secs_f64() * 1000.0
+                );
+            }
+        }
+
+        let (mut tree, scroll, column) = build_rows(5000, true).expect("scroll tree");
+        let scroll = scroll.expect("scroll");
+        tree.set_viewport(0.0, 0.0, 360.0, 640.0).expect("viewport");
+        tree.layout().expect("layout");
+        let content = tree.rect(column).expect("content");
+        tree.set_scroll_offset(scroll, 0.0, (content.h * 0.5 - 320.0).max(0.0))
+            .expect("offset");
+        let started = Instant::now();
+        let visits = tree.record_visit_count().expect("visits");
+        let record = started.elapsed();
+        println!(
+            "scroll 5000 visits={visits} record={:.3}ms",
+            record.as_secs_f64() * 1000.0
+        );
+    }
+}

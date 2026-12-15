@@ -2,8 +2,8 @@
 
 use impasto::os::{NativePlugin, NativePluginError};
 use impasto::{
-    Bytes, CancelToken, ExternalTexture, ImpastoError, ImpastoType, Lifecycle, PluginContext,
-    PluginInitError, PluginRegistrar, Subscription, TypedSink,
+    Bytes, CancelToken, ExternalTexture, ImpastoError, ImpastoType, PluginContext, PluginInitError,
+    PluginRegistrar, Subscription, TypedSink,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -95,7 +95,8 @@ pub struct CapturedPhoto {
 pub struct QrCode {
     pub text: String,
 }
-#[derive(Debug)]
+#[derive(Debug, ImpastoError)]
+#[impasto(scope = "camera")]
 pub struct CameraError {
     code: &'static str,
     message: String,
@@ -116,27 +117,18 @@ impl From<std::io::Error> for CameraError {
 impl From<NativePluginError> for CameraError {
     fn from(e: NativePluginError) -> Self {
         Self::new(
-            match e.code.as_str() {
-                "host-unavailable" => "host-unavailable",
-                "permission-denied" => "permission-denied",
-                "closed" => "closed",
-                "unsupported" => "unsupported",
-                "cancelled" => "cancelled",
-                _ => "platform",
-            },
+            e.map_code(
+                &[
+                    "host-unavailable",
+                    "permission-denied",
+                    "closed",
+                    "unsupported",
+                    "cancelled",
+                ],
+                "platform",
+            ),
             e.message,
         )
-    }
-}
-impl ImpastoError for CameraError {
-    fn scope(&self) -> &'static str {
-        "camera"
-    }
-    fn code(&self) -> &'static str {
-        self.code
-    }
-    fn message(&self) -> String {
-        self.message.clone()
     }
 }
 
@@ -422,17 +414,7 @@ impl CameraModule {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, Arc::downgrade(&metrics));
-        let lifecycle = self.context.on_lifecycle({
-            let native = native.clone();
-            move |event| {
-                let suspend = match event {
-                    Lifecycle::Hidden | Lifecycle::Paused | Lifecycle::Detached => true,
-                    Lifecycle::Resumed => false,
-                    Lifecycle::Inactive => return,
-                };
-                let _ = native.notify("suspend", &json!({"id": id, "value": suspend}));
-            }
-        });
+        let lifecycle = native.on_suspend(&self.context, id);
         let session = CameraSession {
             id,
             texture,

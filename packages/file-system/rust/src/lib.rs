@@ -64,7 +64,8 @@ pub struct DirEntry {
 }
 
 /// A path, filesystem, or native document picker failure.
-#[derive(Debug)]
+#[derive(Debug, ImpastoError)]
+#[impasto(scope = "file-system")]
 pub struct FileError {
     code: &'static str,
     message: String,
@@ -96,18 +97,6 @@ impl fmt::Display for FileError {
 
 impl std::error::Error for FileError {}
 
-impl ImpastoError for FileError {
-    fn scope(&self) -> &'static str {
-        "file-system"
-    }
-    fn code(&self) -> &'static str {
-        self.code
-    }
-    fn message(&self) -> String {
-        self.message.clone()
-    }
-}
-
 impl From<io::Error> for FileError {
     fn from(error: io::Error) -> Self {
         let code = match error.kind() {
@@ -124,13 +113,13 @@ impl From<io::Error> for FileError {
 
 impl From<NativePluginError> for FileError {
     fn from(error: NativePluginError) -> Self {
-        let code = match error.code.as_str() {
-            "cancelled" => "cancelled",
-            "host-unavailable" => "host-unavailable",
-            "permission-denied" => "permission-denied",
-            _ => "io",
-        };
-        Self::new(code, error.message)
+        Self::new(
+            error.map_code(
+                &["cancelled", "host-unavailable", "permission-denied"],
+                "io",
+            ),
+            error.message,
+        )
     }
 }
 

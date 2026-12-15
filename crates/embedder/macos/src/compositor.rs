@@ -160,7 +160,7 @@ impl Compositor {
     pub(super) fn publish(
         self: &Arc<Self>,
         drawables: Vec<Retained<Drawable>>,
-        views: &[engine::tree::PlatformViewPlacement],
+        views: &[engine::scene::PlatformViewPlacement],
     ) -> Result<(), Status> {
         let resets = views.is_empty();
         let mut state = self.state();

@@ -10,8 +10,7 @@ use crate::scene::{
 
 use super::node::PaintFlags;
 use super::picture_id::child_picture_id;
-use super::scroll::ActiveMotion;
-use super::scroll_rules::BindingSource;
+use super::scroll::{ActiveMotion, BindingSource};
 use super::{NodeId, Tree};
 
 /// Links a motion's node to the actual outer/content layers emitted by recording.
