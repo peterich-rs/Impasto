@@ -7,8 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/pipeline_cache/skia_headers/MANIFEST.sha256");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    if target_arch == "wasm32" {
+    if !matches!(target_os.as_str(), "macos" | "ios" | "android") {
         return;
     }
 
@@ -36,12 +35,7 @@ fn main() {
         "android" => {
             build.define("SK_BUILD_FOR_ANDROID", None);
         }
-        "windows" => {
-            build.define("SK_BUILD_FOR_WIN", None);
-        }
-        _ => {
-            build.define("SK_BUILD_FOR_UNIX", None);
-        }
+        _ => unreachable!(),
     }
 
     build.compile("impasto_skia_persistent_cache");

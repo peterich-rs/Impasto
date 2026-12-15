@@ -394,6 +394,7 @@ pub struct Rasterizer {
     gpu_sample: GpuSample,
     render_time_ms: f64,
     first_render_ms: Option<f64>,
+    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
     pipeline_cache_dir: Option<std::path::PathBuf>,
 }
 
@@ -423,6 +424,7 @@ impl Rasterizer {
             gpu_sample: GpuSample::default(),
             render_time_ms: 0.0,
             first_render_ms: None,
+            #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
             pipeline_cache_dir: None,
         })
     }
@@ -466,7 +468,14 @@ impl Rasterizer {
         reason = "retains the public cache-directory contract for embedders"
     )]
     pub unsafe fn set_pipeline_cache_directory(&mut self, directory: std::path::PathBuf) {
-        self.pipeline_cache_dir = Some(directory);
+        #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+        {
+            self.pipeline_cache_dir = Some(directory);
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+        {
+            let _ = directory;
+        }
     }
 
     pub fn enable_gpu_timing(&mut self) {

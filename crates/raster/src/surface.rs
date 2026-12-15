@@ -206,10 +206,7 @@ impl Rasterizer {
                             last_error = err;
                         }
                     },
-                    #[cfg(not(target_os = "android"))]
-                    _ => {}
-                    #[cfg(target_os = "android")]
-                    RasterBackend::Metal => {}
+                    RasterBackend::Metal | RasterBackend::Dx12 => {}
                 }
             }
             Err(last_error)
