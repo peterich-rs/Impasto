@@ -20,13 +20,13 @@ mod motion_graph;
 mod node;
 #[doc(hidden)]
 pub mod ops;
+mod paint_props;
 pub(crate) mod picture_id;
 #[doc(hidden)]
 pub mod platform_view;
 mod record;
 mod repaint;
 mod scroll;
-mod scroll_rules;
 mod semantics;
 mod shader;
 mod store;

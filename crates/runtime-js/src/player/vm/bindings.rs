@@ -5,64 +5,165 @@ use engine::tree::ops::Op;
 mod scene;
 
 use super::js::{self, Array, Coerced, FromJs, Rest};
+use engine::input::{EventKind, EventPhase};
 use engine::tree::{DragClaim, NodeId};
 
-pub(super) const POINTER_ENTER: i32 = 75;
-pub(super) const POINTER_LEAVE: i32 = 76;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::player::vm) enum RouteVariant {
+    Bubble,
+    Capture,
+    /// `onPointerEnter` / `onPointerLeave` alias sharing `Hover` / `Leave` in the engine.
+    PointerAlias,
+}
 
-pub(super) fn pointer_alias(kind: i32) -> Option<i32> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::player::vm) struct EventRoute {
+    pub(in crate::player::vm) kind: EventKind,
+    pub(in crate::player::vm) variant: RouteVariant,
+}
+
+impl EventRoute {
+    pub(in crate::player::vm) const fn bubble(kind: EventKind) -> Self {
+        Self {
+            kind,
+            variant: RouteVariant::Bubble,
+        }
+    }
+
+    pub(in crate::player::vm) const fn capture(kind: EventKind) -> Self {
+        Self {
+            kind,
+            variant: RouteVariant::Capture,
+        }
+    }
+
+    pub(in crate::player::vm) const fn pointer_alias(kind: EventKind) -> Self {
+        Self {
+            kind,
+            variant: RouteVariant::PointerAlias,
+        }
+    }
+
+    pub(in crate::player::vm) const fn engine_phase(self) -> EventPhase {
+        match self.variant {
+            RouteVariant::Capture => EventPhase::Capture,
+            RouteVariant::Bubble | RouteVariant::PointerAlias => EventPhase::Bubble,
+        }
+    }
+
+    pub(in crate::player::vm) const fn bit(self) -> u128 {
+        let offset = match self.variant {
+            RouteVariant::Bubble => 0,
+            RouteVariant::Capture => 32,
+            RouteVariant::PointerAlias => 64,
+        };
+        1_u128 << (offset + self.kind as u32)
+    }
+
+    pub(in crate::player::vm) const fn alternate_pointer_route(self) -> Option<Self> {
+        match (self.kind, self.variant) {
+            (EventKind::Hover | EventKind::Leave, RouteVariant::Bubble) => {
+                Some(Self::pointer_alias(self.kind))
+            }
+            (EventKind::Hover | EventKind::Leave, RouteVariant::PointerAlias) => {
+                Some(Self::bubble(self.kind))
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(super) const fn pointer_alias(kind: EventKind) -> Option<EventRoute> {
     match kind {
-        11 => Some(POINTER_ENTER),
-        12 => Some(POINTER_LEAVE),
+        EventKind::Hover | EventKind::Leave => Some(EventRoute::pointer_alias(kind)),
         _ => None,
     }
 }
 
-pub(super) const GESTURES: &[(&str, i32)] = &[
-    ("onClick", 0),
-    ("onPress", 1),
-    ("onRelease", 2),
-    ("onDragBegin", 3),
-    ("onDragBy", 4),
-    ("onDragEnd", 5),
-    ("onFocus", 6),
-    ("onBlur", 7),
-    ("onKey", 8),
-    ("onText", 9),
-    ("onComposing", 10),
-    ("onHover", 11),
-    ("onPointerEnter", POINTER_ENTER),
-    ("onPointerLeave", POINTER_LEAVE),
-    ("onPointerDown", 24),
-    ("onPointerMove", 25),
-    ("onPointerUp", 26),
-    ("onPointerCancel", 27),
-    ("onKeyDown", 28),
-    ("onClickCapture", 32),
-    ("onPointerEnterCapture", 43),
-    ("onPointerLeaveCapture", 44),
-    ("onSecondaryClickCapture", 46),
-    ("onWheelCapture", 45),
-    ("onPointerDownCapture", 56),
-    ("onPointerMoveCapture", 57),
-    ("onPointerUpCapture", 58),
-    ("onPointerCancelCapture", 59),
-    ("onKeyDownCapture", 60),
-    ("onKeyUpCapture", 55),
-    ("onLeave", 12),
-    ("onWheel", 13),
-    ("onSecondaryClick", 14),
-    ("onScroll", 15),
-    ("onTextReplaced", 16),
-    ("onLink", 17),
-    ("onLongPress", 18),
-    ("onDoubleTap", 19),
-    ("onZoom", 20),
-    ("observeScrollOffset", 22),
-    ("onKeyUp", 23),
-    ("onSwipe", 29),
-    ("onRotate", 30),
-    ("onImeAction", 31),
+pub(super) const GESTURES: &[(&str, EventRoute)] = &[
+    ("onClick", EventRoute::bubble(EventKind::Click)),
+    ("onPress", EventRoute::bubble(EventKind::Press)),
+    ("onRelease", EventRoute::bubble(EventKind::Release)),
+    ("onDragBegin", EventRoute::bubble(EventKind::DragBegin)),
+    ("onDragBy", EventRoute::bubble(EventKind::DragBy)),
+    ("onDragEnd", EventRoute::bubble(EventKind::DragEnd)),
+    ("onFocus", EventRoute::bubble(EventKind::Focus)),
+    ("onBlur", EventRoute::bubble(EventKind::Blur)),
+    ("onKey", EventRoute::bubble(EventKind::Key)),
+    ("onText", EventRoute::bubble(EventKind::Text)),
+    ("onComposing", EventRoute::bubble(EventKind::Composing)),
+    ("onHover", EventRoute::bubble(EventKind::Hover)),
+    (
+        "onPointerEnter",
+        EventRoute::pointer_alias(EventKind::Hover),
+    ),
+    (
+        "onPointerLeave",
+        EventRoute::pointer_alias(EventKind::Leave),
+    ),
+    ("onPointerDown", EventRoute::bubble(EventKind::PointerDown)),
+    ("onPointerMove", EventRoute::bubble(EventKind::PointerMove)),
+    ("onPointerUp", EventRoute::bubble(EventKind::PointerUp)),
+    (
+        "onPointerCancel",
+        EventRoute::bubble(EventKind::PointerCancel),
+    ),
+    ("onKeyDown", EventRoute::bubble(EventKind::KeyDown)),
+    ("onClickCapture", EventRoute::capture(EventKind::Click)),
+    (
+        "onPointerEnterCapture",
+        EventRoute::capture(EventKind::Hover),
+    ),
+    (
+        "onPointerLeaveCapture",
+        EventRoute::capture(EventKind::Leave),
+    ),
+    (
+        "onSecondaryClickCapture",
+        EventRoute::capture(EventKind::SecondaryClick),
+    ),
+    ("onWheelCapture", EventRoute::capture(EventKind::Wheel)),
+    (
+        "onPointerDownCapture",
+        EventRoute::capture(EventKind::PointerDown),
+    ),
+    (
+        "onPointerMoveCapture",
+        EventRoute::capture(EventKind::PointerMove),
+    ),
+    (
+        "onPointerUpCapture",
+        EventRoute::capture(EventKind::PointerUp),
+    ),
+    (
+        "onPointerCancelCapture",
+        EventRoute::capture(EventKind::PointerCancel),
+    ),
+    ("onKeyDownCapture", EventRoute::capture(EventKind::KeyDown)),
+    ("onKeyUpCapture", EventRoute::capture(EventKind::KeyUp)),
+    ("onLeave", EventRoute::bubble(EventKind::Leave)),
+    ("onWheel", EventRoute::bubble(EventKind::Wheel)),
+    (
+        "onSecondaryClick",
+        EventRoute::bubble(EventKind::SecondaryClick),
+    ),
+    ("onScroll", EventRoute::bubble(EventKind::Scroll)),
+    (
+        "onTextReplaced",
+        EventRoute::bubble(EventKind::TextReplaced),
+    ),
+    ("onLink", EventRoute::bubble(EventKind::Link)),
+    ("onLongPress", EventRoute::bubble(EventKind::LongPress)),
+    ("onDoubleTap", EventRoute::bubble(EventKind::DoubleTap)),
+    ("onZoom", EventRoute::bubble(EventKind::Zoom)),
+    (
+        "observeScrollOffset",
+        EventRoute::bubble(EventKind::ScrollOffset),
+    ),
+    ("onKeyUp", EventRoute::bubble(EventKind::KeyUp)),
+    ("onSwipe", EventRoute::bubble(EventKind::Swipe)),
+    ("onRotate", EventRoute::bubble(EventKind::Rotate)),
+    ("onImeAction", EventRoute::bubble(EventKind::ImeAction)),
 ];
 pub(super) fn value<'js>(ctx: &Ctx<'js>, args: &[Value<'js>], index: usize) -> Value<'js> {
     args.get(index)
@@ -227,7 +328,7 @@ pub(super) fn set_route<'js>(
     ctx: &Ctx<'js>,
     node: &Value<'js>,
     id: NodeId,
-    kind: i32,
+    route: EventRoute,
     value: &Value<'js>,
 ) -> js::Result<()> {
     let enabled = !value.is_null() && !value.is_undefined();
@@ -241,39 +342,38 @@ pub(super) fn set_route<'js>(
             Ok(())
         };
     }
-    let event = match kind {
-        POINTER_ENTER => 11,
-        POINTER_LEAVE => 12,
-        kind => kind,
-    };
-    if kind == 20 {
+    if route == EventRoute::bubble(EventKind::Zoom) {
         host.enqueue(Op::ZoomTarget { id, enabled });
     }
-    let alternate_enabled = pointer_alias(event).is_some_and(|alias| {
-        let alternate = if kind == alias { event } else { alias };
-        has_route(host, id.to_raw(), alternate)
-    });
-    if !matches!(kind, 20 | 22)
+    let alternate_enabled = route
+        .alternate_pointer_route()
+        .is_some_and(|alternate| has_route(host, id.to_raw(), alternate));
+    if !matches!(route.kind, EventKind::Zoom | EventKind::ScrollOffset)
         && (enabled || !alternate_enabled)
         && dom::node::lookup_tag(host, id).is_some()
     {
-        host.enqueue(Op::EventListener(id, event as u32, enabled));
+        host.enqueue(Op::EventListener(
+            id,
+            route.kind,
+            route.engine_phase(),
+            enabled,
+        ));
     }
-    dom::node::replace_handler(host, ctx, node, dom::node::HandlerId::Route(kind), value)?;
-    let mut refs = host.refs.borrow_mut();
-    let mask = refs.routes.entry(id.to_raw()).or_default();
-    let bit = 1_u128 << kind;
+    dom::node::replace_handler(host, ctx, node, dom::node::HandlerId::Route(route), value)?;
+    let mut events = host.events.borrow_mut();
+    let mask = events.routes.entry(id.to_raw()).or_default();
+    let bit = route.bit();
     let previous = *mask & bit != 0;
     if enabled {
         *mask |= bit;
     } else {
         *mask &= !bit;
         if *mask == 0 {
-            refs.routes.remove(&id.to_raw());
+            events.routes.remove(&id.to_raw());
         }
     }
     if enabled != previous {
-        let count = &mut refs.routed_counts[(kind % 32) as usize];
+        let count = &mut events.routed_counts[route.kind.as_index()];
         if enabled {
             *count += 1;
         } else {
@@ -283,12 +383,12 @@ pub(super) fn set_route<'js>(
     Ok(())
 }
 
-pub(super) fn has_route(host: &Host, id: u64, kind: i32) -> bool {
-    host.refs
+pub(super) fn has_route(host: &Host, id: u64, route: EventRoute) -> bool {
+    host.events
         .borrow()
         .routes
         .get(&id)
-        .is_some_and(|mask| mask & (1_u128 << kind) != 0)
+        .is_some_and(|mask| mask & route.bit() != 0)
 }
 
 #[expect(
@@ -317,11 +417,11 @@ fn native<'js>(
             }
             let token = handle(ctx, args, 1)?;
             let callback = saved_function(ctx, args, 2)?;
-            let mut refs = host.refs.borrow_mut();
-            let list = refs.prefetches.entry(Arc::clone(&source)).or_default();
+            let mut images = host.images.borrow_mut();
+            let list = images.prefetches.entry(Arc::clone(&source)).or_default();
             let first = list.is_empty();
             list.push((token, callback));
-            drop(refs);
+            drop(images);
             if first {
                 host.inner()
                     .prefetches
@@ -338,7 +438,10 @@ fn native<'js>(
                 _ => return Err(type_error(ctx, "unknown image cache scope")),
             };
             let callback = saved_function(ctx, args, 1)?;
-            host.refs.borrow_mut().cache_clears.push((scope, callback));
+            host.images
+                .borrow_mut()
+                .cache_clears
+                .push((scope, callback));
             host.inner().cache_clears.borrow_mut().push(scope);
             host.wants_frame.set(true);
         }
@@ -370,7 +473,7 @@ fn native<'js>(
                 _ => "backGesture",
             };
             let callback = saved_function(ctx, args, 0)?;
-            host.refs.borrow_mut().hooks.insert(key, callback);
+            host.nav.borrow_mut().hooks.insert(key, callback);
         }
         "requestFrame" => {
             host.wants_frame.set(true);
@@ -407,18 +510,18 @@ fn native<'js>(
                 .runtime
                 .allocate_timer_id()
                 .ok_or_else(|| Exception::throw_range(ctx, "callback IDs exhausted"))?;
-            let mut refs = host.refs.borrow_mut();
-            if !refs.hooks.contains_key("backGesture") {
+            let mut nav = host.nav.borrow_mut();
+            if !nav.hooks.contains_key("backGesture") {
                 host.back_enabled.set(Some(true));
             }
-            refs.backs.push((id, callback));
+            nav.backs.push((id, callback));
             return (id as f64).into_js(ctx);
         }
         "offBack" => {
             let id = num(ctx, args, 0)? as u64;
-            let mut refs = host.refs.borrow_mut();
-            refs.backs.retain(|(i, _)| *i != id);
-            if refs.backs.is_empty() && !refs.hooks.contains_key("backGesture") {
+            let mut nav = host.nav.borrow_mut();
+            nav.backs.retain(|(i, _)| *i != id);
+            if nav.backs.is_empty() && !nav.hooks.contains_key("backGesture") {
                 host.back_enabled.set(Some(false));
             }
         }
@@ -451,7 +554,7 @@ fn native<'js>(
                 dom::node::HandlerId::Keymap(id),
                 &callback,
             )?;
-            host.refs
+            host.events
                 .borrow_mut()
                 .keymaps
                 .push(Keymap { id, node, bindings });
@@ -460,11 +563,12 @@ fn native<'js>(
         "unbindKeymap" => {
             let id = handle(ctx, args, 0)?;
             let removed = {
-                let mut refs = host.refs.borrow_mut();
-                refs.keymaps
+                let mut events = host.events.borrow_mut();
+                events
+                    .keymaps
                     .iter()
                     .position(|map| map.id == id)
-                    .map(|index| refs.keymaps.remove(index))
+                    .map(|index| events.keymaps.remove(index))
             };
             if let Some(map) = removed {
                 let node = dom::lookup(host, ctx, map.node)?;

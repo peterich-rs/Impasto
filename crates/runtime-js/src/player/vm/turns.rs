@@ -1,52 +1,12 @@
 //! UI callback turns and animation frames.
+use super::bindings::EventRoute;
 use super::dom::node::{self, HandlerId};
 use super::js::{self, Coerced, FromJs};
 use super::*;
+use engine::input::EventKind;
 
 fn number<'js>(ctx: &Ctx<'js>, number: impl Into<f64>) -> Value<'js> {
     Value::new_float(ctx.clone(), number.into())
-}
-
-const KINDS: [&str; 32] = [
-    "click",
-    "press",
-    "release",
-    "dragBegin",
-    "dragBy",
-    "dragEnd",
-    "focus",
-    "blur",
-    "key",
-    "text",
-    "composing",
-    "hover",
-    "leave",
-    "wheel",
-    "secondaryClick",
-    "scroll",
-    "textReplaced",
-    "link",
-    "longPress",
-    "doubleTap",
-    "zoom",
-    "scrollPhase",
-    "scrollOffset",
-    "keyUp",
-    "pointerDown",
-    "pointerMove",
-    "pointerUp",
-    "pointerCancel",
-    "keyDown",
-    "swipe",
-    "rotate",
-    "imeAction",
-];
-fn dispatch_kind(kind: i32) -> &'static str {
-    usize::try_from(kind)
-        .ok()
-        .and_then(|k| KINDS.get(k))
-        .copied()
-        .unwrap_or("tap")
 }
 
 impl Host {
@@ -57,12 +17,12 @@ impl Host {
         use engine::input::Phase;
         self.check_exhausted()?;
         self.commit_pending().map_err(|e| e.to_string())?;
-        let kind: u8 = match event.phase {
-            Phase::Down => 24,
-            Phase::Move => 25,
-            Phase::Up => 26,
-            Phase::Cancel => 27,
-            Phase::Wheel => 13,
+        let kind = match event.phase {
+            Phase::Down => EventKind::PointerDown,
+            Phase::Move => EventKind::PointerMove,
+            Phase::Up => EventKind::PointerUp,
+            Phase::Cancel => EventKind::PointerCancel,
+            Phase::Wheel => EventKind::Wheel,
             _ => return Ok(false),
         };
         if event.phase == Phase::Down
@@ -70,7 +30,7 @@ impl Host {
         {
             return Ok(true);
         }
-        if self.refs.borrow().routed_counts[usize::from(kind)] == 0 {
+        if self.events.borrow().routed_counts[kind.as_index()] == 0 {
             return Ok(false);
         }
         let tree = self.inner().tree.borrow();
@@ -91,7 +51,7 @@ impl Host {
         if let Some(id) = target {
             return self.route_event(
                 id,
-                i32::from(kind),
+                kind,
                 Some(event),
                 None,
                 [event.dx.into(), event.dy.into()],
@@ -103,7 +63,7 @@ impl Host {
     pub(in crate::player) fn route_event(
         &self,
         target: engine::tree::NodeId,
-        kind: i32,
+        kind: EventKind,
         pointer: Option<engine::input::PointerEvent>,
         key: Option<&str>,
         delta: [f64; 2],
@@ -111,11 +71,20 @@ impl Host {
         use engine::input::{Button, Modifiers, PointerKind};
         self.check_exhausted()?;
         self.commit_pending().map_err(|e| e.to_string())?;
-        if self.refs.borrow().routed_counts[kind as usize] == 0 {
+        if self.events.borrow().routed_counts[kind.as_index()] == 0 {
             return Ok(false);
         }
-        let direct = matches!(kind, 3..=5 | 11 | 12 | 18 | 19);
-        let _budget = self.budget(dispatch_kind(kind), target.to_raw());
+        let direct = matches!(
+            kind,
+            EventKind::DragBegin
+                | EventKind::DragBy
+                | EventKind::DragEnd
+                | EventKind::Hover
+                | EventKind::Leave
+                | EventKind::LongPress
+                | EventKind::DoubleTap
+        );
+        let _budget = self.budget(kind.name(), target.to_raw());
         self.with_turn(|ctx| {
             let (capture, bubble) = {
                 let tree = self.inner().tree.borrow();
@@ -125,13 +94,13 @@ impl Host {
                 while let Some(id) = current {
                     let mut local = None;
                     let phases = [
-                        (Some(kind + 32), true),
-                        (Some(kind), false),
+                        (Some(EventRoute::capture(kind)), true),
+                        (Some(EventRoute::bubble(kind)), false),
                         (bindings::pointer_alias(kind), false),
                     ];
-                    for (phase, capturing) in phases {
-                        let Some(callback) = phase.and_then(|phase| {
-                            node::handler(self, &ctx, id, HandlerId::Route(phase))
+                    for (route, capturing) in phases {
+                        let Some(callback) = route.and_then(|route| {
+                            node::handler(self, &ctx, id, HandlerId::Route(route))
                         }) else {
                             continue;
                         };
@@ -234,8 +203,10 @@ impl Host {
                     event.set("localX", x)?;
                     event.set("localY", y)?;
                     let mut args = match kind {
-                        4 | 5 | 13 => vec![number(&ctx, delta[0]), number(&ctx, delta[1])],
-                        23 => vec![key.unwrap_or_default().into_js(&ctx)?],
+                        EventKind::DragBy | EventKind::DragEnd | EventKind::Wheel => {
+                            vec![number(&ctx, delta[0]), number(&ctx, delta[1])]
+                        }
+                        EventKind::KeyUp => vec![key.unwrap_or_default().into_js(&ctx)?],
                         _ => vec![],
                     };
                     args.push(event.clone().into_value());
@@ -258,7 +229,7 @@ impl Host {
     }
 
     pub(in crate::player) fn observes_frame(&self) -> bool {
-        self.refs.borrow().hooks.contains_key("frame")
+        self.nav.borrow().hooks.contains_key("frame")
     }
 
     pub(in crate::player) fn focus_changed(&self) -> Result<(), String> {
@@ -268,24 +239,39 @@ impl Host {
     }
 
     pub(in crate::player) fn observes_scroll(&self, id: u64) -> bool {
-        bindings::has_route(self, id, 15) || bindings::has_route(self, id, 22)
+        bindings::has_route(self, id, EventRoute::bubble(EventKind::Scroll))
+            || bindings::has_route(self, id, EventRoute::bubble(EventKind::ScrollOffset))
     }
 
     pub(in crate::player) fn dispatch(
         &self,
         id: u64,
-        kind: i32,
+        kind: EventKind,
         a: f64,
         b: f64,
     ) -> Result<(), String> {
         self.check_exhausted()?;
-        if matches!(kind, 3..=5 | 18 | 19) {
+        if matches!(
+            kind,
+            EventKind::DragBegin
+                | EventKind::DragBy
+                | EventKind::DragEnd
+                | EventKind::LongPress
+                | EventKind::DoubleTap
+        ) {
             let sample = self.inner().tree.borrow().pointer_sample();
             return self
                 .route_event(engine::NodeId::from_raw(id), kind, sample, None, [a, b])
                 .map(|_| ());
         }
-        if matches!(kind, 0 | 11 | 12 | 13 | 14) {
+        if matches!(
+            kind,
+            EventKind::Click
+                | EventKind::Hover
+                | EventKind::Leave
+                | EventKind::Wheel
+                | EventKind::SecondaryClick
+        ) {
             return self
                 .route_event(
                     engine::tree::NodeId::from_raw(id),
@@ -296,22 +282,24 @@ impl Host {
                 )
                 .map(|_| ());
         }
-        if kind == 15 {
-            self.dispatch(id, 22, a, b)?;
+        if kind == EventKind::Scroll {
+            self.dispatch(id, EventKind::ScrollOffset, a, b)?;
         }
-        let _budget = self.budget(dispatch_kind(kind), id);
+        let _budget = self.budget(kind.name(), id);
         self.with_turn(|ctx| {
             let Some(callback) = node::handler(
                 self,
                 &ctx,
                 engine::NodeId::from_raw(id),
-                HandlerId::Route(kind),
+                HandlerId::Route(EventRoute::bubble(kind)),
             ) else {
                 return Ok(());
             };
             let args = match kind {
-                15 | 22 => vec![number(&ctx, a), number(&ctx, b)],
-                17 | 20 => vec![number(&ctx, a)],
+                EventKind::Scroll | EventKind::ScrollOffset => {
+                    vec![number(&ctx, a), number(&ctx, b)]
+                }
+                EventKind::Link | EventKind::Zoom => vec![number(&ctx, a)],
                 _ => vec![],
             };
             self.listener_result(
@@ -335,7 +323,7 @@ impl Host {
                 self,
                 &ctx,
                 engine::NodeId::from_raw(id),
-                HandlerId::Route(20),
+                HandlerId::Route(EventRoute::bubble(EventKind::Zoom)),
             ) else {
                 return Ok(());
             };
@@ -368,7 +356,7 @@ impl Host {
                 self,
                 &ctx,
                 engine::NodeId::from_raw(id),
-                HandlerId::Route(29),
+                HandlerId::Route(EventRoute::bubble(EventKind::Swipe)),
             ) else {
                 return Ok(());
             };
@@ -423,7 +411,7 @@ impl Host {
                 self,
                 &ctx,
                 engine::NodeId::from_raw(id),
-                HandlerId::Route(30),
+                HandlerId::Route(EventRoute::bubble(EventKind::Rotate)),
             ) else {
                 return Ok(());
             };
@@ -469,7 +457,7 @@ impl Host {
                     self,
                     &ctx,
                     engine::NodeId::from_raw(id),
-                    HandlerId::Route(8),
+                    HandlerId::Route(EventRoute::bubble(EventKind::Key)),
                 ) else {
                     return Ok(false);
                 };
@@ -499,7 +487,12 @@ impl Host {
         self.with_turn(|ctx| {
             let node = engine::NodeId::from_raw(node);
             let result = (|| {
-                let route = node::handler(self, &ctx, node, HandlerId::Route(31));
+                let route = node::handler(
+                    self,
+                    &ctx,
+                    node,
+                    HandlerId::Route(EventRoute::bubble(EventKind::ImeAction)),
+                );
                 if let Some(route) = route {
                     let value = action.name().into_js(&ctx)?;
                     return self.call_node_listener(&ctx, &route, vec![value]);
@@ -546,15 +539,16 @@ impl Host {
     pub(in crate::player) fn dispatch_input(
         &self,
         id: u64,
-        kind: i32,
+        kind: EventKind,
         text: Option<&str>,
         span: Option<(i32, i32, i32, i32)>,
     ) -> Result<(), String> {
-        let _budget = self.budget(dispatch_kind(kind), id);
+        let _budget = self.budget(kind.name(), id);
         self.with_turn(|ctx| {
             let id = engine::NodeId::from_raw(id);
-            let callback = node::handler(self, &ctx, id, HandlerId::Route(kind));
-            let updated = if kind == 16 {
+            let callback =
+                node::handler(self, &ctx, id, HandlerId::Route(EventRoute::bubble(kind)));
+            let updated = if kind == EventKind::TextReplaced {
                 let result = self.deliver_input_update(&ctx, id);
                 self.listener_result(&ctx, result, "input")
             } else {
@@ -630,7 +624,7 @@ impl Host {
     ) -> Result<(), String> {
         self.check_exhausted()?;
         let _budget = self.budget(name, 0);
-        let hook = self.refs.borrow().hooks.get(name).cloned();
+        let hook = self.nav.borrow().hooks.get(name).cloned();
         let Some(hook) = hook else {
             return Ok(());
         };
@@ -647,7 +641,7 @@ impl Host {
     }
 
     pub(in crate::player) fn observes_layout(&self) -> bool {
-        self.refs.borrow().hooks.contains_key("layout")
+        self.nav.borrow().hooks.contains_key("layout")
     }
 
     pub(in crate::player) fn rect_changes(
@@ -704,7 +698,7 @@ impl Host {
     }
 
     pub(in crate::player) fn scroll_threshold(&self, id: u32, active: bool) -> Result<(), String> {
-        let node = self.refs.borrow().scroll_thresholds.get(&id).copied();
+        let node = self.events.borrow().scroll_thresholds.get(&id).copied();
         let Some(node) = node else { return Ok(()) };
         let _budget = self.budget("scroll threshold", u64::from(id));
         self.with_turn(|ctx| {
@@ -764,7 +758,7 @@ impl Host {
     }
 
     pub(in crate::player) fn tap_count(&self) -> usize {
-        self.refs.borrow().routes.len()
+        self.events.borrow().routes.len()
     }
 
     pub(in crate::player) fn forget_ids(&self, ids: &[u64]) {
@@ -772,27 +766,36 @@ impl Host {
             drivers::forget_node(self, engine::NodeId::from_raw(id));
         }
         {
-            let mut refs = self.refs.borrow_mut();
+            let mut events = self.events.borrow_mut();
+            let mut images = self.images.borrow_mut();
             for &id in ids {
                 self.dom.forget(engine::NodeId::from_raw(id));
-                refs.images.remove(&engine::NodeId::from_raw(id));
-                if let Some(mask) = refs.routes.remove(&id) {
-                    for &(_, kind) in bindings::GESTURES {
-                        if mask & (1_u128 << kind) != 0 {
-                            refs.routed_counts[(kind % 32) as usize] -= 1;
+                images.observations.remove(&engine::NodeId::from_raw(id));
+                if let Some(mask) = events.routes.remove(&id) {
+                    for &(_, route) in bindings::GESTURES {
+                        if mask & route.bit() != 0 {
+                            events.routed_counts[route.kind.as_index()] -= 1;
                         }
                     }
                 }
             }
-            refs.keymaps.retain(|map| !ids.contains(&map.node.to_raw()));
-            refs.scroll_thresholds
+            events
+                .keymaps
+                .retain(|map| !ids.contains(&map.node.to_raw()));
+            events
+                .scroll_thresholds
                 .retain(|_, node| !ids.contains(&node.to_raw()));
         }
         canvas::forget_nodes(self, ids);
     }
 
     pub(in crate::player) fn image_observations(&self) -> Vec<engine::session::ImageObservation> {
-        self.refs.borrow().images.values().cloned().collect()
+        self.images
+            .borrow()
+            .observations
+            .values()
+            .cloned()
+            .collect()
     }
 
     pub(in crate::player) fn image_status(
@@ -801,15 +804,15 @@ impl Host {
         status: engine::session::ImageLoadStatus,
     ) -> Result<(), String> {
         use engine::session::ImageLoadStatus;
-        let mut refs = self.refs.borrow_mut();
-        let Some(current) = refs.images.get(&observation.node) else {
+        let mut images = self.images.borrow_mut();
+        let Some(current) = images.observations.get(&observation.node) else {
             return Ok(());
         };
         if current.generation != observation.generation || current.source != observation.source {
             return Ok(());
         }
-        refs.images.remove(&observation.node);
-        drop(refs);
+        images.observations.remove(&observation.node);
+        drop(images);
         let _budget = self.budget("image", observation.node.to_raw());
         self.with_turn(|ctx| {
             let result = (|| {
@@ -853,7 +856,7 @@ impl Host {
         source: &str,
         status: Result<(), (engine::session::ImageErrorCode, String)>,
     ) -> Result<(), String> {
-        let Some(callbacks) = self.refs.borrow_mut().prefetches.remove(source) else {
+        let Some(callbacks) = self.images.borrow_mut().prefetches.remove(source) else {
             return Ok(());
         };
         let _budget = self.budget("prefetchImage", 0);
@@ -892,11 +895,12 @@ impl Host {
         scope: engine::session::ImageCacheScope,
     ) -> Result<(), String> {
         let callback = {
-            let mut refs = self.refs.borrow_mut();
-            refs.cache_clears
+            let mut images = self.images.borrow_mut();
+            images
+                .cache_clears
                 .iter()
                 .position(|(item, _)| *item == scope)
-                .map(|index| refs.cache_clears.remove(index).1)
+                .map(|index| images.cache_clears.remove(index).1)
         };
         let Some(callback) = callback else {
             return Ok(());
@@ -970,7 +974,7 @@ impl Host {
         event: engine::session::BackGesture,
     ) -> Result<bool, String> {
         use engine::session::BackGesture;
-        let hook = self.refs.borrow().hooks.get("backGesture").cloned();
+        let hook = self.nav.borrow().hooks.get("backGesture").cloned();
         let Some(hook) = hook else {
             return if event == BackGesture::Committed {
                 self.dispatch_back("backGesture")
@@ -1000,7 +1004,7 @@ impl Host {
             return Ok(true);
         }
         let _budget = self.budget("back", 0);
-        let callbacks = self.refs.borrow().backs.clone();
+        let callbacks = self.nav.borrow().backs.clone();
         self.with_turn(|ctx| {
             for (_, callback) in callbacks.iter().rev() {
                 let result = self
@@ -1020,14 +1024,14 @@ impl Host {
         self.with_turn(|ctx| {
             let mut matches = Vec::new();
             {
-                let refs = self.refs.borrow();
+                let events = self.events.borrow();
                 let tree = self.inner().tree.borrow();
                 let scope = tree.active_focus_scope();
                 let mut current = tree.focused().or(scope);
-                while !refs.keymaps.is_empty()
+                while !events.keymaps.is_empty()
                     && let Some(node) = current
                 {
-                    for map in refs.keymaps.iter().rev().filter(|map| map.node == node) {
+                    for map in events.keymaps.iter().rev().filter(|map| map.node == node) {
                         if let Some(action) = map.bindings.get(spec)
                             && let Some(callback) =
                                 node::handler(self, &ctx, node, HandlerId::Keymap(map.id))

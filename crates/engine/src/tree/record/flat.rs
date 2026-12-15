@@ -7,178 +7,175 @@ use super::pass::{self, RecordFrame, emit_image, emit_rect, emit_text};
 use super::{FlatList, NodeId, PaintClip, RecordAt, Tree, intersect, outside, paint_kind};
 use crate::scene::{Command, ScrollTargetProp};
 
-impl Tree {
-    pub(super) fn record_node(
-        &mut self,
-        id: NodeId,
-        commands: &mut Vec<Command>,
-        at: RecordAt,
-    ) -> usize {
-        let marks = self.editor_mark_rects(id);
-        let Some(node) = self.get(id) else {
-            return 0;
-        };
-        if node.paint_flags().contains(PaintFlags::CULL_PAINT)
-            || node.layout_flags().intersects(
-                LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN | LayoutFlags::LIST_SPARE,
-            )
-            || node.alpha() == Some(0)
-                && !self
-                    .scene
-                    .motion_layers
-                    .get(&id)
-                    .is_some_and(|layers| layers.transition_opacity)
-        {
-            return 1;
-        }
-        let abs_x = at.parent.0 + node.x();
-        let abs_y = at.parent.1 + node.y();
-        let x = abs_x - at.offset.0 - at.space.0;
-        let y = abs_y - at.offset.1 - at.space.1;
-        let paint = paint_kind(node);
-        if !paint.transform
-            && outside(at.clip, x, y, node.w(), node.h())
-            && pass::outline_bounds(node, x, y)
-                .is_none_or(|([ox, oy, ow, oh], _)| outside(at.clip, ox, oy, ow, oh))
-        {
-            return 1;
-        }
-        let frame = RecordFrame::capture(node, x, y);
-        if at.descend {
-            frame.push_outer(commands);
-        }
-        let replace_background = self.motion.scroll_bindings.get(&id).is_some_and(|rules| {
-            rules
-                .values()
-                .any(|rule| rule.prop == ScrollTargetProp::BackgroundColor)
+pub(super) fn record_node(
+    tree: &mut Tree,
+    id: NodeId,
+    commands: &mut Vec<Command>,
+    at: RecordAt,
+) -> usize {
+    let marks = tree.editor_mark_rects(id);
+    let Some(node) = tree.get(id) else {
+        return 0;
+    };
+    if node.paint_flags().contains(PaintFlags::CULL_PAINT)
+        || node
+            .layout_flags()
+            .intersects(LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN | LayoutFlags::LIST_SPARE)
+        || node.alpha() == Some(0)
+            && !tree
+                .scene
+                .motion_layers
+                .get(&id)
+                .is_some_and(|layers| layers.transition_opacity)
+    {
+        return 1;
+    }
+    let abs_x = at.parent.0 + node.x();
+    let abs_y = at.parent.1 + node.y();
+    let x = abs_x - at.offset.0 - at.space.0;
+    let y = abs_y - at.offset.1 - at.space.1;
+    let paint = paint_kind(node);
+    if !paint.transform
+        && outside(at.clip, x, y, node.w(), node.h())
+        && pass::outline_bounds(node, x, y)
+            .is_none_or(|([ox, oy, ow, oh], _)| outside(at.clip, ox, oy, ow, oh))
+    {
+        return 1;
+    }
+    let frame = RecordFrame::capture(node, x, y);
+    if at.descend {
+        frame.push_outer(commands);
+    }
+    let replace_background = tree.motion.scroll_bindings.get(&id).is_some_and(|rules| {
+        rules
+            .values()
+            .any(|rule| rule.prop == ScrollTargetProp::BackgroundColor)
+    });
+    if at.descend || !super::retained::uses_paint_slot(tree, id) {
+        emit_rect(commands, node, x, y, replace_background);
+    }
+    pass::emit_outline(commands, node, x, y);
+    if at.descend {
+        frame.push_content(commands);
+    }
+    if node.content_w() > 0.0
+        && node.content_h() > 0.0
+        && let Some(list) = node.canvas().cloned()
+    {
+        commands.push(Command::Canvas {
+            x: x + node.content_x(),
+            y: y + node.content_y(),
+            width: node.content_w(),
+            height: node.content_h(),
+            list,
         });
-        if at.descend || !self.uses_paint_slot(id) {
-            emit_rect(commands, node, x, y, replace_background);
-        }
-        pass::emit_outline(commands, node, x, y);
-        if at.descend {
-            frame.push_content(commands);
-        }
-        if node.content_w() > 0.0
-            && node.content_h() > 0.0
-            && let Some(list) = node.canvas().cloned()
-        {
-            commands.push(Command::Canvas {
-                x: x + node.content_x(),
-                y: y + node.content_y(),
-                width: node.content_w(),
-                height: node.content_h(),
-                list,
-            });
-        }
-        if node.content_w() > 0.0
-            && node.content_h() > 0.0
-            && let Some(effect) = self.scene.shader_effects.get(&id)
-        {
-            commands.push(Command::ShaderEffect {
-                bounds: [
-                    x + node.content_x(),
-                    y + node.content_y(),
-                    node.content_w(),
-                    node.content_h(),
-                ],
-                shader: effect.shader,
-                uniforms: Arc::clone(&effect.uniforms),
-                textures: Arc::clone(&effect.textures),
-            });
-        }
-        emit_text(commands, node, x, y, &marks);
-        emit_image(commands, node, x, y);
-        if !at.descend {
-            return 1;
-        }
-        let scroll = node.scroll_paint();
-        let child_offset = if paint.scroll {
-            (at.offset.0 + scroll.0, at.offset.1 + scroll.1)
-        } else {
-            at.offset
-        };
-        let child_clip = if paint.scroll || paint.clip {
-            intersect(at.clip, x, y, node.w(), node.h())
-        } else if paint.transform {
-            None
-        } else {
-            at.clip
-        };
-        let child_at = RecordAt {
-            parent: (abs_x, abs_y),
-            offset: child_offset,
-            space: at.space,
-            clip: child_clip,
-            descend: true,
-        };
-        let mut visits = 1;
-        if let Some(children) = self.ordered_children(id, false) {
-            for child in children {
-                visits += self.record_node(child, commands, child_at);
-            }
-        } else {
-            self.for_each_logical_child_mut(id, |tree, child| {
-                visits += tree.record_node(child, commands, child_at);
-            });
-        }
-        if let Some(seps) = self.store.list_separators.get(&id) {
-            for &[sx, sy, sw, sh] in &seps.rects {
-                let rx = x + sx;
-                let ry = y + sy;
-                if !outside(child_clip, rx, ry, sw, sh) {
-                    commands.push(Command::Rect {
-                        x: rx,
-                        y: ry,
-                        w: sw,
-                        h: sh,
-                        corner_radius: 0.0,
-                        color: seps.color,
-                        stroke_width: 0.0,
-                        stroke_color: [0; 4],
-                        stroke_style: crate::scene::StrokeLineStyle::Solid,
-                        gradient: None,
-                        shadow: None,
-                        box_shadows: Arc::default(),
-                    });
-                }
-            }
-        }
-        frame.pop_content(commands);
-        frame.pop_outer(commands);
-        visits
     }
-
-    pub(super) fn blit(
-        &self,
-        id: NodeId,
-        out: &mut FlatList<'_>,
-        dx: f32,
-        dy: f32,
-        clip: Option<PaintClip>,
-    ) {
-        let (Some(out), Some(picture)) = (out.0.as_deref_mut(), self.scene.pictures.get(&id))
-        else {
-            return;
-        };
-        self.replay_commands(picture.commands().as_ref(), dx, dy, clip, out);
+    if node.content_w() > 0.0
+        && node.content_h() > 0.0
+        && let Some(effect) = tree.scene.shader_effects.get(&id)
+    {
+        commands.push(Command::ShaderEffect {
+            bounds: [
+                x + node.content_x(),
+                y + node.content_y(),
+                node.content_w(),
+                node.content_h(),
+            ],
+            shader: effect.shader,
+            uniforms: Arc::clone(&effect.uniforms),
+            textures: Arc::clone(&effect.textures),
+        });
     }
-
-    pub(super) fn replay_commands(
-        &self,
-        commands: &[Command],
-        dx: f32,
-        dy: f32,
-        clip: Option<PaintClip>,
-        out: &mut Vec<Command>,
-    ) {
-        for command in commands {
-            let moved = translate_command(command, dx, dy);
-            if is_leaf_paint(&moved) && command_outside(&moved, clip) {
-                continue;
-            }
-            out.push(moved);
+    emit_text(commands, node, x, y, &marks);
+    emit_image(commands, node, x, y);
+    if !at.descend {
+        return 1;
+    }
+    let scroll = node.scroll_paint();
+    let child_offset = if paint.scroll {
+        (at.offset.0 + scroll.0, at.offset.1 + scroll.1)
+    } else {
+        at.offset
+    };
+    let child_clip = if paint.scroll || paint.clip {
+        intersect(at.clip, x, y, node.w(), node.h())
+    } else if paint.transform {
+        None
+    } else {
+        at.clip
+    };
+    let child_at = RecordAt {
+        parent: (abs_x, abs_y),
+        offset: child_offset,
+        space: at.space,
+        clip: child_clip,
+        descend: true,
+    };
+    let mut visits = 1;
+    if let Some(children) = tree.ordered_children(id, false) {
+        for child in children {
+            visits += record_node(tree, child, commands, child_at);
         }
+    } else {
+        tree.for_each_logical_child_mut(id, |tree, child| {
+            visits += record_node(tree, child, commands, child_at);
+        });
+    }
+    if let Some(seps) = tree.store.list_separators.get(&id) {
+        for &[sx, sy, sw, sh] in &seps.rects {
+            let rx = x + sx;
+            let ry = y + sy;
+            if !outside(child_clip, rx, ry, sw, sh) {
+                commands.push(Command::Rect {
+                    x: rx,
+                    y: ry,
+                    w: sw,
+                    h: sh,
+                    corner_radius: 0.0,
+                    color: seps.color,
+                    stroke_width: 0.0,
+                    stroke_color: [0; 4],
+                    stroke_style: crate::scene::StrokeLineStyle::Solid,
+                    gradient: None,
+                    shadow: None,
+                    box_shadows: Arc::default(),
+                });
+            }
+        }
+    }
+    frame.pop_content(commands);
+    frame.pop_outer(commands);
+    visits
+}
+
+pub(super) fn blit(
+    tree: &Tree,
+    id: NodeId,
+    out: &mut FlatList<'_>,
+    dx: f32,
+    dy: f32,
+    clip: Option<PaintClip>,
+) {
+    let (Some(out), Some(picture)) = (out.0.as_deref_mut(), tree.scene.pictures.get(&id)) else {
+        return;
+    };
+    replay_commands(tree, picture.commands().as_ref(), dx, dy, clip, out);
+}
+
+pub(super) fn replay_commands(
+    _tree: &Tree,
+    commands: &[Command],
+    dx: f32,
+    dy: f32,
+    clip: Option<PaintClip>,
+    out: &mut Vec<Command>,
+) {
+    for command in commands {
+        let moved = translate_command(command, dx, dy);
+        if is_leaf_paint(&moved) && command_outside(&moved, clip) {
+            continue;
+        }
+        out.push(moved);
     }
 }
 

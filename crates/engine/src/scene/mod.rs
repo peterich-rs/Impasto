@@ -14,6 +14,7 @@ mod corners;
 pub mod image;
 mod layer;
 mod paint;
+mod platform_view;
 pub mod shader;
 pub mod text;
 
@@ -43,6 +44,7 @@ pub use paint::{
     BackdropMaterial, BlendMode, BoxShadow, ColorMatrix, ColorSpace, ColorStop, DropShadow,
     EdgeBorders, Gradient, Shadow, StrokeLineStyle,
 };
+pub use platform_view::{PlatformViewClip, PlatformViewGeometry, PlatformViewPlacement};
 pub use shader::{
     BACKDROP_TEXTURE, MAX_SHADER_SOURCE_BYTES, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES,
     ShaderClock, ShaderEffect, ShaderError, ShaderProgram, ShaderProgramId,

@@ -50,17 +50,29 @@ struct Keymap {
 }
 
 #[derive(Default)]
-struct References {
-    routed_counts: [usize; 32],
+struct EventRouter {
+    routed_counts: [usize; engine::input::EventKind::COUNT],
     routes: HashMap<u64, u128>,
     scroll_thresholds: HashMap<u32, engine::NodeId>,
-    shader_ids: std::collections::HashSet<engine::scene::ShaderProgramId>,
-    hooks: HashMap<&'static str, Saved>,
-    backs: Vec<(u64, Saved)>,
     keymaps: Vec<Keymap>,
-    images: HashMap<engine::NodeId, engine::session::ImageObservation>,
+}
+
+#[derive(Default)]
+struct ImagePipeline {
+    observations: HashMap<engine::NodeId, engine::session::ImageObservation>,
     prefetches: HashMap<Arc<str>, Vec<(u64, Saved)>>,
     cache_clears: Vec<(engine::session::ImageCacheScope, Saved)>,
+}
+
+#[derive(Default)]
+struct NavigationHooks {
+    hooks: HashMap<&'static str, Saved>,
+    backs: Vec<(u64, Saved)>,
+}
+
+#[derive(Default)]
+struct ShaderRegistry {
+    ids: std::collections::HashSet<engine::scene::ShaderProgramId>,
 }
 
 pub(in crate::player) struct Host {
@@ -72,7 +84,10 @@ pub(in crate::player) struct Host {
     scene_fault: RefCell<Option<String>>,
     turn_depth: Cell<u32>,
     weak: Weak<Host>,
-    refs: RefCell<References>,
+    events: RefCell<EventRouter>,
+    images: RefCell<ImagePipeline>,
+    nav: RefCell<NavigationHooks>,
+    shaders: RefCell<ShaderRegistry>,
     roots: RefCell<Vec<(u64, reactive::Owner)>>,
     dom: dom::Dom,
     raf: RefCell<Vec<RafTimer>>,
@@ -154,7 +169,12 @@ impl Host {
     }
 
     pub(super) fn notify_native_edit(&self, id: engine::NodeId, text: &str) {
-        if let Err(error) = self.dispatch_input(id.to_raw(), 16, Some(text), None) {
+        if let Err(error) = self.dispatch_input(
+            id.to_raw(),
+            engine::input::EventKind::TextReplaced,
+            Some(text),
+            None,
+        ) {
             (self.inner().log)(3, &error);
         }
     }
@@ -617,7 +637,10 @@ impl JsVm {
             scene_fault: RefCell::default(),
             turn_depth: Cell::new(0),
             weak: Weak::clone(weak),
-            refs: RefCell::new(References::default()),
+            events: RefCell::default(),
+            images: RefCell::default(),
+            nav: RefCell::default(),
+            shaders: RefCell::default(),
             roots: RefCell::default(),
             dom: dom::Dom::default(),
             raf: RefCell::new(Vec::new()),
@@ -776,7 +799,10 @@ impl JsVm {
             finish_shutdown(&self.host);
             self.host.dom.clear(&ctx);
             self.host.raf.borrow_mut().clear();
-            *self.host.refs.borrow_mut() = References::default();
+            *self.host.events.borrow_mut() = EventRouter::default();
+            *self.host.images.borrow_mut() = ImagePipeline::default();
+            *self.host.nav.borrow_mut() = NavigationHooks::default();
+            *self.host.shaders.borrow_mut() = ShaderRegistry::default();
             let _ = kernel::clear_host(&ctx);
         });
     }
