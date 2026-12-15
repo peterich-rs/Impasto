@@ -15,8 +15,9 @@ pub(crate) type Wakeup = Arc<dyn Fn() + Send + Sync>;
 
 /// Completion contract for one submitted GPU frame.
 pub(crate) enum FrameCompletion {
-    /// No asynchronous GPU work is still referencing external leases (for
-    /// example, headless CPU targets or frames with no external textures).
+    /// No asynchronous GPU work is still referencing external leases, so this
+    /// frame can retire once earlier in-flight fences have completed.
+    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android", test))]
     Immediate,
     /// GPU work finishes asynchronously; the flag becomes `true` once all
     /// commands up through this frame have completed on the GPU.
@@ -150,6 +151,7 @@ impl RetirementQueue {
         self.submitted_seq = self.submitted_seq.saturating_add(1);
         let seq = self.submitted_seq;
         match completion {
+            #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android", test))]
             FrameCompletion::Immediate => {
                 if self.pending_fences.is_empty() {
                     self.completed_seq = self.completed_seq.max(seq);
