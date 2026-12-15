@@ -84,6 +84,8 @@ pub fn run(options: RunOptions, flavor: Option<&str>) -> Result<()> {
     if !std::io::stderr().is_terminal() {
         command.stderr(Stdio::null());
     }
+    eprintln!("impasto: Launching {} (macOS)...", app.name);
+    toolchain::log_command(&command, options.verbose);
     let child = command.spawn()?;
     if options.devtools {
         crate::diagnostics::devtools::launch_native(Some(&child.id().to_string()))?;
@@ -136,15 +138,18 @@ impl Target for Macos {
             app_id.clone(),
             events.clone(),
         )?;
-        let child = macos_command(app, &artifact.path, options.trace)?
+        let mut command = macos_command(app, &artifact.path, options.trace)?;
+        command
             .env("IMPASTO_DEV_SOCKET", path)
             .env("IMPASTO_DEV_SESSION", token)
             .env("IMPASTO_DEV_APP_ID", app_id)
             .env(
                 "IMPASTO_DEV_VERBOSE",
                 if options.verbose { "1" } else { "0" },
-            )
-            .spawn()?;
+            );
+        eprintln!("impasto: Launching {} (macOS)...", app.name);
+        toolchain::log_command(&command, options.verbose);
+        let child = command.spawn()?;
         let pid = child.id();
         let child = dev::Child::wait(child, events.clone())?;
         if attach {
@@ -195,7 +200,9 @@ impl Android {
         let package = app.android_id();
         let mut install = self.command();
         install.args(["install", "-r"]).arg(&artifact.path);
-        toolchain::run(install, "Install APK")?;
+        let step = toolchain::Step::start(format!("Installing Android APK on {}", self.serial));
+        toolchain::run_verbose(install, "Install APK", options.verbose)?;
+        step.finish();
         let resolved = self
             .command()
             .args([
@@ -242,7 +249,10 @@ impl Android {
         }
         let mut start = self.command();
         start.args(["shell", "am", "start", "-S", "-n", activity]);
-        toolchain::run(start, "Launch the Android application")?;
+        let step =
+            toolchain::Step::start(format!("Launching Android application on {}", self.serial));
+        toolchain::run_verbose(start, "Launch the Android application", options.verbose)?;
+        step.finish();
         if let Some(config) = config {
             let id = crate::diagnostics::devtools::register_device(
                 devtools_protocol::DeviceKind::Android,

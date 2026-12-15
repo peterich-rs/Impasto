@@ -1149,4 +1149,53 @@ fn builds_dependency_first() {
             &["analyze", "--all-targets", "--deny-warnings"],
         ));
     }
+
+    #[test]
+    fn build_bundle_reports_stage_progress_and_verbose_output_on_stderr() {
+        let sandbox = Sandbox::new();
+        fs::create_dir(sandbox.0.join("src")).expect("src");
+        fs::create_dir(sandbox.0.join("assets")).expect("assets");
+        fs::write(
+            sandbox.0.join("src/main.tsx"),
+            "export const value = 'progress-fixture';",
+        )
+        .expect("entry");
+        fs::write(
+            sandbox.0.join("app.toml"),
+            "name = 'progress-fixture'\nversion = '1.0.0'\ntargets = ['macos']\n",
+        )
+        .expect("manifest");
+
+        let normal = sandbox.cli(&["build", "bundle", "--debug"]);
+        assert!(
+            normal.status.success(),
+            "{}",
+            String::from_utf8_lossy(&normal.stderr)
+        );
+        assert!(
+            normal.stdout.is_empty(),
+            "stdout must stay clean: {}",
+            String::from_utf8_lossy(&normal.stdout)
+        );
+        let normal_err = String::from_utf8_lossy(&normal.stderr);
+        assert!(
+            normal_err.contains("impasto: Preparing macos plugins...")
+                && normal_err.contains("impasto: Bundling application (debug)..."),
+            "{normal_err}"
+        );
+        assert!(!normal_err.contains("impasto: + "), "{normal_err}");
+
+        let verbose = sandbox.cli(&["build", "bundle", "--debug", "-v"]);
+        assert!(
+            verbose.status.success(),
+            "{}",
+            String::from_utf8_lossy(&verbose.stderr)
+        );
+        let verbose_err = String::from_utf8_lossy(&verbose.stderr);
+        assert!(
+            verbose_err.contains("impasto: Oxc + Rolldown")
+                && verbose_err.contains("impasto: + cargo run"),
+            "{verbose_err}"
+        );
+    }
 }

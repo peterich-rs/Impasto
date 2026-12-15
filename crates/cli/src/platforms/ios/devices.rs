@@ -224,17 +224,23 @@ impl RunDevice {
             }
         }
         install.arg(application);
-        toolchain::run(install, "Install the iOS application")?;
+        let verbose = development.is_some_and(|session| session.verbose);
+        let step = toolchain::Step::start("Installing iOS application");
+        toolchain::run_verbose(install, "Install the iOS application", verbose)?;
+        step.finish();
         let needs_output = attach && matches!(self, Self::Simulator(_));
+        let step = toolchain::Step::start("Launching iOS application");
         let output = if needs_output {
+            toolchain::log_command(&launch, verbose);
             Some(require_output(
                 launch.output()?,
                 "Launch the iOS application",
             )?)
         } else {
-            toolchain::run(launch, "Launch the iOS application")?;
+            toolchain::run_verbose(launch, "Launch the iOS application", verbose)?;
             None
         };
+        step.finish();
         let target = match self {
             Self::Physical(udid) => device_config
                 .map(|config| {

@@ -63,8 +63,8 @@ enum Command {
         /// Pack release bytecode instead of the debug default.
         #[arg(long)]
         release: bool,
-        /// Print the packer path and frame counters.
-        #[arg(long)]
+        /// Stream detailed build tool output and frame counters.
+        #[arg(short = 'v', long)]
         verbose: bool,
         /// Print one frame's script time, run_updates count, and set_* count.
         #[arg(long)]
@@ -111,7 +111,8 @@ enum Command {
         debug: bool,
         #[arg(long)]
         release: bool,
-        #[arg(long)]
+        /// Stream detailed build tool output.
+        #[arg(short = 'v', long)]
         verbose: bool,
         #[arg(long = "define", value_name = "KEY=JS_EXPR")]
         defines: Vec<String>,
@@ -570,5 +571,17 @@ mod cli_args_tests {
     fn parses_direct_cargo_impasto_without_extra_subcommand() {
         let cli = parse(&["cargo-impasto", "doctor"]).unwrap_or_else(|err| panic!("{err}"));
         assert!(matches!(cli.command, Command::Doctor));
+    }
+
+    #[test]
+    fn parses_short_verbose_flag_on_run_and_build() {
+        let run = parse(&["impasto", "run", "-v"]).unwrap_or_else(|err| panic!("{err}"));
+        assert!(matches!(run.command, Command::Run { verbose: true, .. }));
+        let build =
+            parse(&["impasto", "build", "macos", "-v"]).unwrap_or_else(|err| panic!("{err}"));
+        assert!(matches!(
+            build.command,
+            Command::Build { verbose: true, .. }
+        ));
     }
 }

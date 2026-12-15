@@ -59,7 +59,13 @@ fn build_artifact(
     crate::project::branding::clean_product(&application)?;
     let mut command = prepared.xcodebuild();
     command.arg("build");
-    toolchain::run(command, "Build iOS application")?;
+    let step = toolchain::Step::start(format!(
+        "Building iOS app with Xcode ({}, {})",
+        platform.sdk(),
+        prepared.configuration
+    ));
+    toolchain::run_verbose(command, "Build iOS application", prepared.verbose)?;
+    step.finish();
     verify_application(&application, !options.debug)?;
     crate::project::branding::verify_bundle_id(
         app,
@@ -139,11 +145,16 @@ fn prepare_application(
     let base = app.build_dir().join("ios");
     let path = base.join(platform.sdk()).join(profile);
     let lock = lock_directory(&path)?;
+    let step = toolchain::Step::start("Preparing iOS plugins");
     let mut native = plugins::prepare(app, "ios", options.verbose)?;
+    step.finish();
     let minimum = "15.0";
+    let step = toolchain::Step::start(format!("Bundling iOS application ({profile})"));
     let bundle = bundle_for_host(app, options, "ios", &path.join("bundle"), &mut native)?;
+    step.finish();
     let rust_target_dir = toolchain::target_dir(&app.root.join("build/ios/target"))?;
     let archive_lock = lock_directory(&rust_target_dir.join(".impasto-ios"))?;
+    let step = toolchain::Step::start(format!("Compiling iOS Rust host ({target}, {profile})"));
     let flags = build_rust(
         &native.workspace,
         &rust_target_dir,
@@ -153,6 +164,7 @@ fn prepare_application(
         minimum,
         native.native_exports(),
     )?;
+    step.finish();
     let library = path.join("libimpasto_app.a");
     fs::copy(
         rust_target_dir
@@ -367,16 +379,28 @@ pub(crate) fn build_rust(
         ]);
     }
     command.args(["--", "--print", "native-static-libs"]);
-    let output = command.output().context("Start the iOS host Cargo build")?;
+    let host_label = if target.ends_with("apple-darwin") {
+        "macOS"
+    } else {
+        "iOS"
+    };
+    let output = toolchain::run_capture(
+        command,
+        &format!("Build the {host_label} Rust host"),
+        options.verbose,
+    )?;
     let diagnostics = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
+        if options.verbose {
+            bail!(
+                "Building the {host_label} Rust host failed ({})",
+                output.status
+            );
+        }
         bail!(
-            "Building the iOS Rust host failed ({})\n{diagnostics}",
+            "Building the {host_label} Rust host failed ({})\n{diagnostics}",
             output.status
         );
-    }
-    if options.verbose {
-        eprint!("{diagnostics}");
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let flags = diagnostics
