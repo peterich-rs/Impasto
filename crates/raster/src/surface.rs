@@ -142,6 +142,84 @@ fn read_surface_rgba(surface: &mut Surface, pixels: PixelSize) -> Result<Vec<u8>
 }
 
 impl Rasterizer {
+    /// Eagerly initializes the surface-independent GPU device and Skia `DirectContext`
+    /// on the owning raster thread so driver setup overlaps with JS/session boot.
+    ///
+    /// Keeps [`Rasterizer::create`] lazy for headless tests and callers that do not want
+    /// GPU allocation until a surface attaches.
+    pub fn init_gpu(&mut self) -> Result<(), Status> {
+        let _ = self.ensure_device();
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        {
+            let cache_dir = self.pipeline_cache_dir.as_deref();
+            let device = self.device.as_ref().ok_or(Status::NotReady)?;
+            let mut gpu_ref = device.gpu.borrow_mut();
+            if gpu_ref.is_none() {
+                let metal = crate::metal::MetalContext::new(cache_dir)?;
+                *gpu_ref = Some(crate::GpuBackend::Metal(metal));
+            }
+            Ok(())
+        }
+        #[cfg(target_os = "android")]
+        {
+            let cache_dir = self.pipeline_cache_dir.as_deref();
+            let device = self.device.as_ref().ok_or(Status::NotReady)?;
+            let mut gpu_ref = device.gpu.borrow_mut();
+            if gpu_ref.is_some() {
+                return Ok(());
+            }
+            let single = self.options.backend.map(|b| [b]);
+            let candidates: &[RasterBackend] = match single.as_ref() {
+                Some(list) => list.as_slice(),
+                None => RasterBackend::candidates(),
+            };
+            let mut last_error = Status::NoDevice(RasterBackend::Vulkan);
+            for &candidate in candidates {
+                match candidate {
+                    RasterBackend::Vulkan => {
+                        match crate::android_vulkan::VulkanContext::new(cache_dir) {
+                            Ok(vk_ctx) => {
+                                *gpu_ref = Some(crate::GpuBackend::Vulkan(vk_ctx));
+                                return Ok(());
+                            }
+                            Err(err) => {
+                                tracing::info!(
+                                    target: "impasto::gpu",
+                                    %err,
+                                    "eager Android Vulkan init unavailable, checking fallback"
+                                );
+                                last_error = err;
+                            }
+                        }
+                    }
+                    RasterBackend::Gles => match crate::android_egl::EglContext::new(cache_dir) {
+                        Ok(egl_ctx) => {
+                            *gpu_ref = Some(crate::GpuBackend::Gles(egl_ctx));
+                            return Ok(());
+                        }
+                        Err(err) => {
+                            tracing::info!(
+                                target: "impasto::gpu",
+                                %err,
+                                "eager Android EGL init unavailable; will retry on surface attach"
+                            );
+                            last_error = err;
+                        }
+                    },
+                    #[cfg(not(target_os = "android"))]
+                    _ => {}
+                    #[cfg(target_os = "android")]
+                    RasterBackend::Metal => {}
+                }
+            }
+            Err(last_error)
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+        {
+            Ok(())
+        }
+    }
+
     /// Opens a surface and selects its device on the first attachment.
     ///
     /// # Safety
@@ -161,10 +239,14 @@ impl Rasterizer {
         #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
         {
             let backend = self.open_surface_backend(handle, pixels)?;
+            let device = self
+                .device
+                .as_ref()
+                .map_or(generation, |state| state.generation);
             Ok(RenderSurface {
                 handle,
                 pixels,
-                device: generation,
+                device,
                 backend,
             })
         }
@@ -184,10 +266,11 @@ impl Rasterizer {
         let RawSurfaceHandle::CoreAnimationLayer(layer) = handle else {
             return Err(Status::SurfaceLost);
         };
+        let cache_dir = self.pipeline_cache_dir.as_deref();
         let device = self.device.as_ref().ok_or(Status::NotReady)?;
         let mut gpu_ref = device.gpu.borrow_mut();
         if gpu_ref.is_none() {
-            let metal = crate::metal::MetalContext::new()?;
+            let metal = crate::metal::MetalContext::new(cache_dir)?;
             *gpu_ref = Some(crate::GpuBackend::Metal(metal));
         }
         let Some(crate::GpuBackend::Metal(metal)) = gpu_ref.as_ref() else {
@@ -216,34 +299,58 @@ impl Rasterizer {
             return Err(Status::SurfaceLost);
         };
         let window = ndk.a_native_window;
+        let retry_fallback = {
+            let device = self.device.as_ref().ok_or(Status::NotReady)?;
+            let mut gpu_ref = device.gpu.borrow_mut();
+
+            if let Some(existing) = gpu_ref.as_mut() {
+                match existing {
+                    crate::GpuBackend::Vulkan(vk_ctx) => {
+                        #[expect(
+                            unsafe_code,
+                            reason = "host retains ANativeWindow through surface drop"
+                        )]
+                        // SAFETY: `window` is a valid live `ANativeWindow` retained by the caller.
+                        match unsafe {
+                            crate::android_vulkan::VulkanWindowSurface::new(vk_ctx, window, pixels)
+                        } {
+                            Ok(surface) => return Ok(SurfaceBackend::Vulkan(surface)),
+                            Err(err)
+                                if !vk_ctx.surface_verified && self.options.backend.is_none() =>
+                            {
+                                tracing::warn!(
+                                    target: "impasto::gpu",
+                                    %err,
+                                    "eager Vulkan context failed first surface attach; discarding device for fallback"
+                                );
+                                true
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    crate::GpuBackend::Gles(egl_ctx) => {
+                        #[expect(
+                            unsafe_code,
+                            reason = "host retains ANativeWindow through surface drop"
+                        )]
+                        // SAFETY: `window` is a valid live `ANativeWindow` retained by the caller.
+                        let surface =
+                            unsafe { crate::android_egl::EglWindowSurface::new(egl_ctx, window)? };
+                        return Ok(SurfaceBackend::Gles(surface));
+                    }
+                }
+            } else {
+                false
+            }
+        };
+        if retry_fallback {
+            // Bump device generation and wipe all GPU caches cleanly before falling back.
+            self.discard_device();
+            let _ = self.ensure_device();
+        }
+        let cache_dir = self.pipeline_cache_dir.as_deref();
         let device = self.device.as_ref().ok_or(Status::NotReady)?;
         let mut gpu_ref = device.gpu.borrow_mut();
-
-        if let Some(existing) = gpu_ref.as_ref() {
-            return match existing {
-                crate::GpuBackend::Vulkan(vk_ctx) => {
-                    #[expect(
-                        unsafe_code,
-                        reason = "host retains ANativeWindow through surface drop"
-                    )]
-                    // SAFETY: `window` is a valid live `ANativeWindow` retained by the caller.
-                    let surface = unsafe {
-                        crate::android_vulkan::VulkanWindowSurface::new(vk_ctx, window, pixels)?
-                    };
-                    Ok(SurfaceBackend::Vulkan(surface))
-                }
-                crate::GpuBackend::Gles(egl_ctx) => {
-                    #[expect(
-                        unsafe_code,
-                        reason = "host retains ANativeWindow through surface drop"
-                    )]
-                    // SAFETY: `window` is a valid live `ANativeWindow` retained by the caller.
-                    let surface =
-                        unsafe { crate::android_egl::EglWindowSurface::new(egl_ctx, window)? };
-                    Ok(SurfaceBackend::Gles(surface))
-                }
-            };
-        }
 
         let single = self.options.backend.map(|b| [b]);
         let candidates: &[RasterBackend] = match single.as_ref() {
@@ -261,7 +368,7 @@ impl Rasterizer {
                     // SAFETY: `window` points to a retained live `ANativeWindow`.
                     match unsafe {
                         crate::android_vulkan::VulkanWindowSurface::open_with_context(
-                            window, pixels,
+                            window, pixels, cache_dir,
                         )
                     } {
                         Ok((vk_ctx, surface)) => {
@@ -285,7 +392,9 @@ impl Rasterizer {
                     )]
                     // SAFETY: `window` points to a retained live `ANativeWindow`.
                     match unsafe {
-                        crate::android_egl::EglWindowSurface::open_with_context(window, pixels)
+                        crate::android_egl::EglWindowSurface::open_with_context(
+                            window, pixels, cache_dir,
+                        )
                     } {
                         Ok((egl_ctx, surface)) => {
                             *gpu_ref = Some(crate::GpuBackend::Gles(egl_ctx));

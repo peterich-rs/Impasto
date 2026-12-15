@@ -210,7 +210,10 @@ impl Link {
         }
         tracing::event!(name: "surface_retire_requested", target: "impasto::render::surface",
             tracing::Level::DEBUG, trace_event = true, surface = id.0);
-        self.inbox.discard_surface(id);
+        if self.inbox.discard_surface(id) {
+            self.acks.signal(id);
+            return;
+        }
         let shell = lock(&self.shell).clone();
         if let Some(shell) = shell
             && shell.retire_surface_on_raster(id)
@@ -662,6 +665,20 @@ impl DiagnosticsBridge {
     }
 }
 
+pub(super) struct StartupTimings {
+    pub(super) emit_stderr: bool,
+    pub(super) prepare_ms: f64,
+    pub(super) collect_fonts_ms: f64,
+    pub(super) shaper_init_ms: f64,
+    pub(super) raster_open_ms: f64,
+    pub(super) plugins_attach_ms: f64,
+    pub(super) js_open_ms: f64,
+    pub(super) raster_wait_ms: f64,
+    pub(super) boot_ready_ms: f64,
+    pub(super) surface_open_ms: Option<f64>,
+    pub(super) surface_ready_at_ms: Option<f64>,
+}
+
 pub(crate) struct UiHost {
     shaper: Rc<RefCell<raster::SkiaShaper>>,
     graphics: RasterPort,
@@ -691,6 +708,7 @@ pub(crate) struct UiHost {
     accessibility: AccessibilityState,
     diagnostics: DiagnosticsBridge,
     performance_hint: Option<Arc<dyn crate::FramePerformanceHint>>,
+    startup: Option<StartupTimings>,
 }
 
 impl UiHost {

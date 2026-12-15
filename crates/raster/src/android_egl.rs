@@ -1,6 +1,7 @@
 //! Dynamic EGL + OpenGL ES 3.0 fallback backend for Android API 24+ via Skia Ganesh GL.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::path::Path;
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::Arc;
 use std::time::Instant;
@@ -9,6 +10,7 @@ use libloading::Library;
 use skia_safe::gpu::{self, DirectContext, SurfaceOrigin, ganesh};
 use skia_safe::{Color, ColorSpace, ColorType};
 
+use crate::pipeline_cache::{PersistentCacheHandle, PipelineCacheStats};
 use crate::playback::{self, PlaybackOutput};
 use crate::{PixelSize, RasterBackend, Rasterizer, RenderSurface, Status};
 
@@ -33,10 +35,14 @@ const EGL_BLUE_SIZE: c_int = 0x3022;
 const EGL_ALPHA_SIZE: c_int = 0x3021;
 const EGL_STENCIL_SIZE: c_int = 0x3026;
 const EGL_SURFACE_TYPE: c_int = 0x3033;
+const EGL_PBUFFER_BIT: c_int = 0x0001;
 const EGL_WINDOW_BIT: c_int = 0x0004;
 const EGL_RENDERABLE_TYPE: c_int = 0x3040;
 const EGL_OPENGL_ES2_BIT: c_int = 0x0004;
 const EGL_OPENGL_ES3_BIT: c_int = 0x0040;
+const EGL_EXTENSIONS: c_int = 0x3055;
+const EGL_HEIGHT: c_int = 0x3056;
+const EGL_WIDTH: c_int = 0x3057;
 const EGL_CONTEXT_CLIENT_VERSION: c_int = 0x3098;
 
 const EGL_BAD_NATIVE_WINDOW: c_int = 0x300B;
@@ -44,6 +50,9 @@ const EGL_BAD_SURFACE: c_int = 0x300D;
 const EGL_CONTEXT_LOST: c_int = 0x300E;
 
 const GL_RGBA8: c_uint = 0x8058;
+const GL_VENDOR: c_uint = 0x1F00;
+const GL_RENDERER: c_uint = 0x1F01;
+const GL_VERSION: c_uint = 0x1F02;
 
 struct EglApi {
     _lib: Library,
@@ -69,6 +78,8 @@ struct EglApi {
         EglNativeWindowType,
         *const c_int,
     ) -> EglSurface,
+    create_pbuffer_surface: unsafe extern "C" fn(EglDisplay, EglConfig, *const c_int) -> EglSurface,
+    query_string: unsafe extern "C" fn(EglDisplay, c_int) -> *const c_char,
     make_current:
         unsafe extern "C" fn(EglDisplay, EglSurface, EglSurface, EglContextHandle) -> EglBool,
     swap_buffers: unsafe extern "C" fn(EglDisplay, EglSurface) -> EglBool,
@@ -140,6 +151,14 @@ impl EglApi {
                         *const c_int,
                     ) -> EglSurface
                 ),
+                create_pbuffer_surface: load_fn!(
+                    "eglCreatePbufferSurface",
+                    unsafe extern "C" fn(EglDisplay, EglConfig, *const c_int) -> EglSurface
+                ),
+                query_string: load_fn!(
+                    "eglQueryString",
+                    unsafe extern "C" fn(EglDisplay, c_int) -> *const c_char
+                ),
                 make_current: load_fn!(
                     "eglMakeCurrent",
                     unsafe extern "C" fn(
@@ -177,6 +196,7 @@ struct EglCore {
     display: EglDisplay,
     config: EglConfig,
     context: EglContextHandle,
+    pbuffer: EglSurface,
 }
 
 #[expect(unsafe_code, reason = "EGL handles are only released cleanly on drop")]
@@ -199,6 +219,9 @@ impl Drop for EglCore {
         // SAFETY: Skia DirectContext and owned EGLSurfaces are already dropped before EglCore.
         unsafe {
             (self.api.make_current)(self.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            if !self.pbuffer.is_null() {
+                (self.api.destroy_surface)(self.display, self.pbuffer);
+            }
             if !self.context.is_null() {
                 (self.api.destroy_context)(self.display, self.context);
             }
@@ -211,8 +234,10 @@ impl Drop for EglCore {
 
 /// Shared Skia Ganesh GL/EGL context for Android fallback.
 pub(crate) struct EglContext {
-    // Drop `direct_context` before `core` so Skia GL state tears down while context is alive.
+    // Drop `direct_context` before `_pipeline_cache` and `core` so Skia GL state tears down
+    // while both the C++ PersistentCache bridge and EGL context are still alive.
     pub(crate) direct_context: DirectContext,
+    _pipeline_cache: Option<PersistentCacheHandle>,
     core: Arc<EglCore>,
     lost: bool,
 }
@@ -228,10 +253,27 @@ impl Drop for EglWindowSurface {
         if !self.surface.is_null() {
             #[expect(
                 unsafe_code,
-                reason = "destroying owned EGLSurface before EglCore teardown"
+                reason = "unbinding and destroying owned EGLSurface before ANativeWindow release"
             )]
-            // SAFETY: `self.core` keeps `display` alive until this surface is destroyed.
+            // SAFETY: `self.core` keeps `display` and `context` alive until this surface is destroyed.
+            // Unbinding before `eglDestroySurface` ensures the driver disconnects the ANativeWindow
+            // producer immediately rather than deferring until a future `eglMakeCurrent`.
             unsafe {
+                if !self.core.pbuffer.is_null() {
+                    let _ = (self.core.api.make_current)(
+                        self.core.display,
+                        self.core.pbuffer,
+                        self.core.pbuffer,
+                        self.core.context,
+                    );
+                } else {
+                    let _ = (self.core.api.make_current)(
+                        self.core.display,
+                        EGL_NO_SURFACE,
+                        EGL_NO_SURFACE,
+                        EGL_NO_CONTEXT,
+                    );
+                }
                 (self.core.api.destroy_surface)(self.core.display, self.surface);
             }
             self.surface = EGL_NO_SURFACE;
@@ -239,10 +281,15 @@ impl Drop for EglWindowSurface {
     }
 }
 
-fn choose_config(api: &EglApi, display: EglDisplay, renderable_bit: c_int) -> Option<EglConfig> {
+fn choose_config_with_surface_type(
+    api: &EglApi,
+    display: EglDisplay,
+    surface_type: c_int,
+    renderable_bit: c_int,
+) -> Option<EglConfig> {
     let attrs = [
         EGL_SURFACE_TYPE,
-        EGL_WINDOW_BIT,
+        surface_type,
         EGL_RENDERABLE_TYPE,
         renderable_bit,
         EGL_RED_SIZE,
@@ -268,7 +315,240 @@ fn choose_config(api: &EglApi, display: EglDisplay, renderable_bit: c_int) -> Op
     (ok != EGL_FALSE && count > 0 && !config.is_null()).then_some(config)
 }
 
+fn choose_config(api: &EglApi, display: EglDisplay, renderable_bit: c_int) -> Option<EglConfig> {
+    choose_config_with_surface_type(api, display, EGL_WINDOW_BIT, renderable_bit)
+}
+
+fn supports_surfaceless_context(
+    api: &EglApi,
+    display: EglDisplay,
+    major: c_int,
+    minor: c_int,
+) -> bool {
+    if major > 1 || (major == 1 && minor >= 5) {
+        return true;
+    }
+    #[expect(
+        unsafe_code,
+        reason = "querying static EGL extension string from initialized display"
+    )]
+    // SAFETY: `display` is initialized; `eglQueryString` returns a static NUL-terminated string or null.
+    let raw = unsafe { (api.query_string)(display, EGL_EXTENSIONS) };
+    if raw.is_null() {
+        return false;
+    }
+    #[expect(
+        unsafe_code,
+        reason = "reading NUL-terminated static C string from eglQueryString"
+    )]
+    // SAFETY: `raw` is non-null and NUL-terminated per EGL spec.
+    let exts = unsafe { CStr::from_ptr(raw) }.to_str().unwrap_or("");
+    exts.split_ascii_whitespace()
+        .any(|ext| ext == "EGL_KHR_surfaceless_context")
+}
+
+fn create_es_context(
+    api: &EglApi,
+    display: EglDisplay,
+    surface_type: c_int,
+) -> Option<(EglConfig, EglContextHandle)> {
+    #[expect(
+        unsafe_code,
+        reason = "creating EGL context with stack-allocated attribute list"
+    )]
+    // SAFETY: `display` is initialized and `ctx_attrs`/`ctx_attrs2` are `EGL_NONE`-terminated.
+    unsafe {
+        if let Some(cfg) =
+            choose_config_with_surface_type(api, display, surface_type, EGL_OPENGL_ES3_BIT)
+        {
+            let ctx_attrs = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
+            let ctx = (api.create_context)(display, cfg, EGL_NO_CONTEXT, ctx_attrs.as_ptr());
+            if !ctx.is_null() {
+                return Some((cfg, ctx));
+            }
+        }
+        let cfg2 = choose_config_with_surface_type(api, display, surface_type, EGL_OPENGL_ES2_BIT)?;
+        let ctx_attrs2 = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
+        let ctx2 = (api.create_context)(display, cfg2, EGL_NO_CONTEXT, ctx_attrs2.as_ptr());
+        (!ctx2.is_null()).then_some((cfg2, ctx2))
+    }
+}
+
+fn gl_fingerprint(api: &EglApi, major: c_int, minor: c_int) -> String {
+    type GlGetStringFn = unsafe extern "C" fn(c_uint) -> *const c_char;
+    #[expect(
+        unsafe_code,
+        reason = "querying static GL_VENDOR, GL_RENDERER, and GL_VERSION strings while EGL context is current"
+    )]
+    // SAFETY: EGL context is current on this thread; `glGetString` returns static NUL-terminated strings or null.
+    let (vendor, renderer, version) = unsafe {
+        let lib_gles = Library::new("libGLESv2.so").ok();
+        let get_string: Option<GlGetStringFn> = lib_gles
+            .as_ref()
+            .and_then(|lib| {
+                lib.get::<GlGetStringFn>(b"glGetString\0")
+                    .ok()
+                    .map(|sym| *sym)
+            })
+            .or_else(|| {
+                let ptr = (api.get_proc_address)(c"glGetString".as_ptr());
+                (!ptr.is_null()).then(|| std::mem::transmute::<*const c_void, GlGetStringFn>(ptr))
+            });
+        let read_str = |name: c_uint| -> String {
+            let Some(f) = get_string else {
+                return String::from("unknown");
+            };
+            let raw = f(name);
+            if raw.is_null() {
+                return String::from("unknown");
+            }
+            CStr::from_ptr(raw).to_string_lossy().into_owned()
+        };
+        (
+            read_str(GL_VENDOR),
+            read_str(GL_RENDERER),
+            read_str(GL_VERSION),
+        )
+    };
+    format!(
+        "{}:{}:egl{major}.{minor}:{vendor}:{renderer}:{version}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
 impl EglContext {
+    /// Eagerly initializes an Android EGL/GLES context and Skia `DirectContext` without a window.
+    #[expect(
+        unsafe_code,
+        reason = "initializing surface-less EGL display, context, optional 1x1 pbuffer, and Skia GL DirectContext"
+    )]
+    pub(crate) fn new(cache_dir: Option<&Path>) -> Result<Self, Status> {
+        let api = EglApi::load().ok_or(Status::NoDevice(RasterBackend::Gles))?;
+        // SAFETY: `EGL_DEFAULT_DISPLAY` is standard on Android.
+        let display = unsafe { (api.get_display)(EGL_DEFAULT_DISPLAY) };
+        if display == EGL_NO_DISPLAY {
+            return Err(Status::NoDevice(RasterBackend::Gles));
+        }
+        let mut major = 0;
+        let mut minor = 0;
+        // SAFETY: `major` and `minor` point to writable locals for `eglInitialize`.
+        if unsafe { (api.initialize)(display, &mut major, &mut minor) } == EGL_FALSE {
+            return Err(Status::NoDevice(RasterBackend::Gles));
+        }
+        let surfaceless = supports_surfaceless_context(&api, display, major, minor);
+        let (config, context, pbuffer_capable) = if let Some((cfg, ctx)) =
+            create_es_context(&api, display, EGL_WINDOW_BIT | EGL_PBUFFER_BIT)
+        {
+            (cfg, ctx, true)
+        } else if surfaceless
+            && let Some((cfg, ctx)) = create_es_context(&api, display, EGL_WINDOW_BIT)
+        {
+            (cfg, ctx, false)
+        } else {
+            // SAFETY: `display` was initialized above; terminate on setup failure.
+            let _ = unsafe { (api.terminate)(display) };
+            return Err(Status::NoDevice(RasterBackend::Gles));
+        };
+
+        let mut pbuffer = EGL_NO_SURFACE;
+        let bound_surfaceless = surfaceless && {
+            // SAFETY: `display` and `context` are initialized and `surfaceless` support was verified above.
+            let ok =
+                unsafe { (api.make_current)(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context) };
+            ok != EGL_FALSE
+        };
+        if !bound_surfaceless {
+            if !pbuffer_capable {
+                // SAFETY: `context` and `display` were created above and are unbound on failure.
+                unsafe {
+                    (api.destroy_context)(display, context);
+                    (api.terminate)(display);
+                }
+                return Err(Status::NoDevice(RasterBackend::Gles));
+            }
+            let pb_attrs = [EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE];
+            // SAFETY: `pb_attrs` is terminated by `EGL_NONE` and `config` has `EGL_PBUFFER_BIT`.
+            pbuffer = unsafe { (api.create_pbuffer_surface)(display, config, pb_attrs.as_ptr()) };
+            let bound_pbuffer = pbuffer != EGL_NO_SURFACE && {
+                // SAFETY: `display`, `pbuffer`, and `context` are live EGL handles.
+                let ok = unsafe { (api.make_current)(display, pbuffer, pbuffer, context) };
+                ok != EGL_FALSE
+            };
+            if !bound_pbuffer {
+                // SAFETY: clean up newly created EGL handles before returning error.
+                unsafe {
+                    if !pbuffer.is_null() {
+                        (api.destroy_surface)(display, pbuffer);
+                    }
+                    (api.destroy_context)(display, context);
+                    (api.terminate)(display);
+                }
+                return Err(Status::NoDevice(RasterBackend::Gles));
+            }
+        }
+
+        let core = Arc::new(EglCore {
+            api,
+            display,
+            config,
+            context,
+            pbuffer,
+        });
+        let interface = gpu::gl::Interface::new_native().or_else(|| {
+            gpu::gl::Interface::new_load_with_cstr(|name: &CStr| {
+                // SAFETY: `name` is a valid NUL-terminated ASCII GL function name while EGL is current.
+                unsafe { (core.api.get_proc_address)(name.as_ptr()) }
+            })
+        });
+        let Some(interface) = interface else {
+            return Err(Status::NoDevice(RasterBackend::Gles));
+        };
+        let pipeline_cache = cache_dir.and_then(|dir| {
+            let fp = gl_fingerprint(&core.api, major, minor);
+            PersistentCacheHandle::open(dir, "gles", &fp)
+        });
+        let mut options = gpu::ContextOptions::new();
+        let direct_context = if let Some(cache) = pipeline_cache.as_ref() {
+            cache.attach_to(&mut options);
+            ganesh::gl::direct_contexts::make_gl(interface, Some(&options))
+        } else {
+            ganesh::gl::direct_contexts::make_gl(interface, None)
+        };
+        let Some(direct_context) = direct_context else {
+            return Err(Status::NoDevice(RasterBackend::Gles));
+        };
+        tracing::info!(
+            target: "impasto::gpu",
+            egl_major = major,
+            egl_minor = minor,
+            surfaceless = bound_surfaceless,
+            "initialized Android Ganesh EGL/GLES backend eagerly"
+        );
+        Ok(EglContext {
+            direct_context,
+            _pipeline_cache: pipeline_cache,
+            core,
+            lost: false,
+        })
+    }
+
+    pub(crate) fn persist_pipeline_cache(&mut self) {
+        // Ganesh GL writes compiled program binaries into `PersistentCache::store()` eagerly.
+    }
+
+    pub(crate) fn pipeline_cache_stats(&self) -> Option<PipelineCacheStats> {
+        self._pipeline_cache
+            .as_ref()
+            .map(PersistentCacheHandle::stats)
+    }
+
+    pub(crate) fn flush_pipeline_cache_writes(&self) {
+        if let Some(cache) = self._pipeline_cache.as_ref() {
+            cache.flush_writes();
+        }
+    }
+
     fn make_current(&self, surface: EglSurface) -> Result<(), Status> {
         #[expect(
             unsafe_code,
@@ -306,6 +586,7 @@ impl EglWindowSurface {
     pub(crate) unsafe fn open_with_context(
         window: NonNull<c_void>,
         _pixels: PixelSize,
+        cache_dir: Option<&Path>,
     ) -> Result<(EglContext, Self), Status> {
         let api = EglApi::load().ok_or(Status::NoDevice(RasterBackend::Gles))?;
         // SAFETY: `EGL_DEFAULT_DISPLAY` is standard on Android.
@@ -366,6 +647,7 @@ impl EglWindowSurface {
             display,
             config,
             context,
+            pbuffer: EGL_NO_SURFACE,
         });
         // SAFETY: `window` is a valid `ANativeWindow` and `core` holds an initialized display.
         let win_surface = unsafe { Self::new_with_core(&core, window)? };
@@ -397,7 +679,18 @@ impl EglWindowSurface {
         let Some(interface) = interface else {
             return Err(Status::NoDevice(RasterBackend::Gles));
         };
-        let Some(direct_context) = ganesh::gl::direct_contexts::make_gl(interface, None) else {
+        let pipeline_cache = cache_dir.and_then(|dir| {
+            let fp = gl_fingerprint(&core.api, major, minor);
+            PersistentCacheHandle::open(dir, "gles", &fp)
+        });
+        let mut options = gpu::ContextOptions::new();
+        let direct_context = if let Some(cache) = pipeline_cache.as_ref() {
+            cache.attach_to(&mut options);
+            ganesh::gl::direct_contexts::make_gl(interface, Some(&options))
+        } else {
+            ganesh::gl::direct_contexts::make_gl(interface, None)
+        };
+        let Some(direct_context) = direct_context else {
             return Err(Status::NoDevice(RasterBackend::Gles));
         };
         tracing::info!(
@@ -409,6 +702,7 @@ impl EglWindowSurface {
         Ok((
             EglContext {
                 direct_context,
+                _pipeline_cache: pipeline_cache,
                 core,
                 lost: false,
             },

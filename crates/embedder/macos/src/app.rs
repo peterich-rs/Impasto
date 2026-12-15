@@ -379,7 +379,7 @@ struct MacServices {
     shutdown: Arc<OnceLock<Weak<Link>>>,
     platform_views: bool,
     app_display_name: Option<String>,
-    font: Vec<u8>,
+    font: Arc<[u8]>,
     ime_view: Arc<AtomicPtr<c_void>>,
 }
 
@@ -419,7 +419,11 @@ impl Services for MacServices {
     }
 
     fn font(&self, family: &str) -> Option<&[u8]> {
-        (family == FONT_FAMILY).then_some(self.font.as_slice())
+        (family == FONT_FAMILY).then_some(&self.font)
+    }
+
+    fn shared_font(&self, family: &str) -> Option<Arc<[u8]>> {
+        (family == FONT_FAMILY).then(|| Arc::clone(&self.font))
     }
 
     fn semantics(&self, nodes: &[embedder::ProjectedNode]) {
@@ -481,35 +485,12 @@ impl Services for MacServices {
         }));
     }
 
-    fn extra_fonts(&self) -> Vec<(String, Vec<u8>)> {
-        let candidates: &[(&str, &[&str])] = &[
-            (
-                "SansCJK",
-                &[
-                    "/System/Library/Fonts/Hiragino Sans GB.ttc",
-                    "/System/Library/Fonts/STHeiti Medium.ttc",
-                    "/System/Library/Fonts/Supplemental/Songti.ttc",
-                ],
-            ),
-            (
-                "Monospace",
-                &[
-                    "/System/Library/Fonts/SFNSMono.ttf",
-                    "/System/Library/Fonts/Menlo.ttc",
-                    "/System/Library/Fonts/Monaco.ttf",
-                    "/System/Library/Fonts/Supplemental/Andale Mono.ttf",
-                ],
-            ),
-        ];
-        candidates
-            .iter()
-            .filter_map(|(family, paths)| {
-                paths
-                    .iter()
-                    .find_map(|path| std::fs::read(path).ok().filter(|font| !font.is_empty()))
-                    .map(|bytes| ((*family).to_owned(), bytes))
-            })
-            .collect()
+    fn system_font_aliases(&self) -> &'static [(&'static str, &'static [&'static str])] {
+        &[
+            ("SansCJK", &["Hiragino Sans GB", "PingFang SC"]),
+            ("Monospace", &[".SF NS Mono", "SF Mono", "Menlo", "Courier"]),
+            ("monospace", &[".SF NS Mono", "SF Mono", "Menlo", "Courier"]),
+        ]
     }
 
     fn apply_ime(&self, update: &engine::session::ImeUpdate) {
@@ -661,6 +642,19 @@ pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
     let compositor = native.compositor();
     let render_compositor = compositor.clone();
     let shutdown_slot = Arc::new(OnceLock::new());
+    let pipeline_cache_dir = std::env::var_os("IMPASTO_PIPELINE_CACHE_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let caches =
+                sandbox_directory(objc2_foundation::NSSearchPathDirectory::CachesDirectory)?;
+            let scope = std::env::var("IMPASTO_DEV_APP_ID")
+                .ok()
+                .filter(|id| !id.is_empty())
+                .or_else(|| crate::window::bundled_app_name().filter(|display| !display.is_empty()))
+                .unwrap_or_else(|| "default".to_string())
+                .replace(['/', '\\'], "_");
+            Some(caches.join("Impasto").join(scope).join("pipeline-cache"))
+        });
     let boot = Boot {
         font_family: FONT_FAMILY.to_string(),
         launch: embedder_launch,
@@ -669,7 +663,7 @@ pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
             shutdown: Arc::clone(&shutdown_slot),
             platform_views: compositor.is_some(),
             app_display_name: crate::window::bundled_app_name(),
-            font: font.to_vec(),
+            font: Arc::from(font),
             ime_view: Arc::clone(&ime_view),
         }),
         vsync: Arc::clone(&vsync) as Arc<dyn embedder::Vsync>,
@@ -698,8 +692,19 @@ pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
             || MainThreadMarker::new().is_some(),
         )),
         launch_url: Arc::clone(&launch_url),
-        open_raster: Box::new(|fonts| {
-            raster::Rasterizer::create(raster::RasterOptions::default(), fonts)
+        open_raster: Box::new(move |fonts| {
+            let mut raster = raster::Rasterizer::create(raster::RasterOptions::default(), fonts)?;
+            if let Some(directory) = &pipeline_cache_dir {
+                // SAFETY: `pipeline_cache_dir` is derived from macOS CachesDirectory (or explicit
+                // test override `IMPASTO_PIPELINE_CACHE_DIR`) scoped to this app.
+                unsafe {
+                    raster.set_pipeline_cache_directory(directory.clone());
+                }
+            }
+            if let Err(status) = raster.init_gpu() {
+                tracing::warn!(target: "impasto::gpu", ?status, "eager Metal context init failed; deferring to surface attach");
+            }
+            Ok(raster)
         }),
         open_surface: Box::new(move |raster, target| {
             Ok(Box::new(MetalSurface::open(

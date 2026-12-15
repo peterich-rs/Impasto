@@ -186,6 +186,9 @@ fn lifecycle(runtime: &mut UiHost, state: engine::session::Lifecycle) {
             if let Some(service) = runtime.images.service.as_ref() {
                 service.pause_animations();
             }
+            runtime.graphics.post(|graphics| {
+                graphics.raster.borrow_mut().persist_pipeline_cache();
+            });
             flush_gpu(runtime, "trim");
             runtime.idle_gc.cancel();
             runtime.input.pause()

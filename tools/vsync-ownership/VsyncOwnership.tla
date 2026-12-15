@@ -51,7 +51,8 @@ VARIABLES
     inboxRetire,       \* BOOLEAN: surface_cmds::did_retire closure in Inbox::completions
     inboxOpen,         \* BOOLEAN: surface_cmds::apply(Opened) closure in Inbox::completions
     rasterUiFrames,    \* 0..1: raster_frame closures queued on Raster runner
-    rasterCompQueue    \* SUBSET RasterToks: CompositorMode::frame closures queued on Raster runner
+    rasterCompQueue,   \* SUBSET RasterToks: CompositorMode::frame closures queued on Raster runner
+    bootState          \* Boot-phase Inbox binding, queued SurfaceReady, and DropWait fast-ack
 
 coreVars == <<
     vsyncPending, vsyncInFlight,
@@ -64,7 +65,7 @@ coreVars == <<
     rasterUiFrames, rasterCompQueue
 >>
 
-vars == << coreVars, prefetch, motionDeadline >>
+vars == << coreVars, prefetch, motionDeadline, bootState >>
 
 TypeOK ==
     /\ vsyncPending \in AllToks
@@ -96,8 +97,10 @@ TypeOK ==
     /\ inboxOpen \in BOOLEAN
     /\ rasterUiFrames \in 0..1
     /\ rasterCompQueue \subseteq RasterToks
+    /\ bootState \in [bound: BOOLEAN, queuedReady: BOOLEAN, pendingAck: BOOLEAN]
 
 EmptyPrefetch == [window |-> "idle", pending |-> FALSE, lastToken |-> NONE]
+InitialBoot == [bound |-> FALSE, queuedReady |-> FALSE, pendingAck |-> FALSE]
 
 Init ==
     /\ vsyncPending = NONE
@@ -128,6 +131,7 @@ Init ==
     /\ inboxOpen = FALSE
     /\ rasterUiFrames = 0
     /\ rasterCompQueue = {}
+    /\ bootState = InitialBoot
 
 \* ---------------------------------------------------------------------------
 \* Helper predicates for the two-step UI actions (on_command -> stop -> arm)
@@ -783,6 +787,7 @@ BoundReached ==
     /\ rasterPc = "idle"
     /\ rasterUiFrames = 0
     /\ rasterCompQueue = {}
+    /\ bootState = InitialBoot
     /\ InboxEmpty(inboxFrames, inboxCommits, inboxWakes, inboxInterrupt, inboxCompletions, inboxRetire, inboxOpen)
     /\ UNCHANGED coreVars
 
@@ -861,18 +866,63 @@ UiSettleMotionDeadline ==
     /\ motionDeadline' = "idle"
     /\ UNCHANGED << coreVars, prefetch >>
 
+\* ---------------------------------------------------------------------------
+\* 19. Boot-phase SurfaceReady queueing, DropWait fast-ack, and Inbox::bind
+\*     (queue.rs:179-197, host.rs:207-226, boot.rs:267-271)
+\* ---------------------------------------------------------------------------
+
+BootQueueSurfaceReady ==
+    /\ ~bootState.bound
+    /\ ~bootState.queuedReady
+    /\ ~bootState.pendingAck
+    /\ bootState' = [bootState EXCEPT !.queuedReady = TRUE]
+    /\ UNCHANGED << coreVars, prefetch, motionDeadline >>
+
+\* Link::begin_destroy before Inbox::bind removes the undelivered SurfaceReady
+\* and resolves DropWait immediately without blocking on open_ui.
+BootFastAckRetire ==
+    /\ ~bootState.bound
+    /\ bootState.queuedReady
+    /\ ~bootState.pendingAck
+    /\ bootState' = [bootState EXCEPT !.queuedReady = FALSE]
+    /\ UNCHANGED << coreVars, prefetch, motionDeadline >>
+
+\* Shell::initialize binds Inbox; any queued SurfaceReady becomes eligible for RasterOpenSurface.
+BootBindInbox ==
+    /\ ~bootState.bound
+    /\ bootState' = [bootState EXCEPT !.bound = TRUE]
+    /\ UNCHANGED << coreVars, prefetch, motionDeadline >>
+
+\* After Inbox::bind, platform requests surface destruction (arms DropWait) and waits for Raster.
+PostBindRequestRetire ==
+    /\ bootState.bound
+    /\ rasterSurfaceOpen
+    /\ ~bootState.pendingAck
+    /\ bootState' = [bootState EXCEPT !.pendingAck = TRUE]
+    /\ UNCHANGED << coreVars, prefetch, motionDeadline >>
+
 Next ==
-    \/ /\ CoreNext
+    \/ BootQueueSurfaceReady
+    \/ BootFastAckRetire
+    \/ BootBindInbox
+    \/ PostBindRequestRetire
+    \/ /\ bootState.bound
+       /\ CoreNext
+       /\ bootState' = [
+              bootState EXCEPT
+                  !.queuedReady = IF rasterSurfaceOpen' THEN FALSE ELSE @,
+                  !.pendingAck = IF rasterSurfaceOpen /\ ~rasterSurfaceOpen' THEN FALSE ELSE @
+          ]
        /\ prefetch' = IF compExpected' = NONE \/ compActiveGen' /= compActiveGen
                       THEN EmptyPrefetch ELSE prefetch
        /\ motionDeadline' = IF uiPaused' \/ schedArmed' /= NONE \/ compExpected' /= NONE \/ uiCompGen' /= NONE
                             THEN "idle" ELSE motionDeadline
-    \/ /\ UiPrepareContent /\ UNCHANGED motionDeadline
-    \/ /\ UiAbortPrefetch /\ UNCHANGED motionDeadline
-    \/ /\ UiPublishPrefetch /\ UNCHANGED motionDeadline
-    \/ /\ RasterInstallPrefetch /\ UNCHANGED motionDeadline
-    \/ UiArmMotionDeadline
-    \/ UiSettleMotionDeadline
+    \/ /\ bootState.bound /\ UiPrepareContent /\ UNCHANGED << motionDeadline, bootState >>
+    \/ /\ bootState.bound /\ UiAbortPrefetch /\ UNCHANGED << motionDeadline, bootState >>
+    \/ /\ bootState.bound /\ UiPublishPrefetch /\ UNCHANGED << motionDeadline, bootState >>
+    \/ /\ bootState.bound /\ RasterInstallPrefetch /\ UNCHANGED << motionDeadline, bootState >>
+    \/ /\ bootState.bound /\ UiArmMotionDeadline /\ UNCHANGED bootState
+    \/ /\ bootState.bound /\ UiSettleMotionDeadline /\ UNCHANGED bootState
 
 Spec == Init /\ [][Next]_vars
 
@@ -914,5 +964,13 @@ NoOrphanedPrefetch ==
 MotionDeadlineSingleOwner ==
     motionDeadline = "armed" =>
         (~uiPaused /\ schedArmed = NONE /\ compExpected = NONE /\ uiCompGen = NONE)
+
+\* Before Inbox::bind, no surface can be opened or awaiting Raster retirement; once a surface
+\* is open/opening on Raster or UI, Inbox::bind must have occurred and queuedReady is drained.
+BootSurfaceAckSafe ==
+    /\ (~bootState.bound =>
+            (~rasterSurfaceOpen /\ ~uiSurfaceOpen /\ ~inboxOpen /\ ~inboxRetire /\ ~bootState.pendingAck))
+    /\ ((rasterSurfaceOpen \/ uiSurfaceOpen \/ inboxOpen) =>
+            (bootState.bound /\ ~bootState.queuedReady))
 
 ====

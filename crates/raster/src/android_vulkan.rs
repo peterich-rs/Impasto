@@ -2,6 +2,7 @@
 
 use std::any::Any;
 use std::ffi::{CStr, c_void};
+use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -13,10 +14,15 @@ use ash::vk::{self, Handle};
 use skia_safe::gpu::{self, DirectContext, SurfaceOrigin, ganesh};
 use skia_safe::{AlphaType, Color, ColorSpace, ColorType};
 
+use crate::pipeline_cache::{
+    MAX_VK_PIPELINE_CACHE_BYTES, PersistentCacheHandle, PipelineCacheStats,
+};
 use crate::playback::{self, PlaybackOutput};
 use crate::{GpuImage, PixelSize, RasterBackend, Rasterizer, RenderSurface, Status};
 
 const MAX_FRAMES_IN_FLIGHT: usize = 2;
+const VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_NAME: &CStr =
+    c"VK_EXT_pipeline_creation_cache_control";
 
 #[cfg(target_pointer_width = "64")]
 #[expect(
@@ -141,13 +147,72 @@ impl Drop for VulkanCore {
 
 /// Shared Skia Ganesh Vulkan 1.1+ context for Android.
 pub(crate) struct VulkanContext {
-    // Drop `direct_context` before `core` so Skia releases Vulkan state before `vkDestroyDevice`.
+    // Drop `direct_context` before `_pipeline_cache` and `core` so Skia releases Vulkan
+    // state while both the C++ PersistentCache bridge and `vk::Device` are still alive.
     pub(crate) direct_context: DirectContext,
+    _pipeline_cache: Option<PersistentCacheHandle>,
     core: Arc<VulkanCore>,
     lost: bool,
+    pub(crate) surface_verified: bool,
 }
 
 impl VulkanContext {
+    /// Initializes an Android Vulkan 1.1+ device and Skia `DirectContext` without a window surface.
+    #[expect(
+        unsafe_code,
+        reason = "initializing surface-less Vulkan 1.1+ instance, device, and Skia DirectContext"
+    )]
+    pub(crate) fn new(cache_dir: Option<&Path>) -> Result<Self, Status> {
+        // SAFETY: loads standard system `libvulkan.so` and queries instance version safely.
+        let entry =
+            unsafe { ash::Entry::load() }.map_err(|_| Status::NoDevice(RasterBackend::Vulkan))?;
+        // SAFETY: `entry` is a valid loaded Vulkan loader.
+        let (api_version, instance, surface_loader, android_surface_loader) =
+            unsafe { create_android_instance(&entry) }?;
+        // SAFETY: `instance` is a valid live Vulkan 1.1+ instance.
+        let Some(selected) = (unsafe { select_physical_device(&instance, None) }) else {
+            // SAFETY: destroy created instance when no Vulkan 1.1+ GPU matches.
+            unsafe { instance.destroy_instance(None) };
+            return Err(Status::NoDevice(RasterBackend::Vulkan));
+        };
+        // SAFETY: `entry`, `instance`, loaders, and `selected` are valid live Vulkan objects.
+        unsafe {
+            build_vulkan_context(
+                entry,
+                api_version,
+                instance,
+                surface_loader,
+                android_surface_loader,
+                selected,
+                None,
+                cache_dir,
+            )
+        }
+    }
+
+    /// Persists updated Vulkan pipeline cache data to the persistent store when the device is healthy.
+    pub(crate) fn persist_pipeline_cache(&mut self) {
+        if self._pipeline_cache.is_none() || self.is_lost() {
+            return;
+        }
+        if self.direct_context.has_new_vk_pipeline_cache_data() {
+            let _ = self
+                .direct_context
+                .store_vk_pipeline_cache_data_with_max_size(MAX_VK_PIPELINE_CACHE_BYTES);
+        }
+    }
+
+    pub(crate) fn pipeline_cache_stats(&self) -> Option<PipelineCacheStats> {
+        self._pipeline_cache
+            .as_ref()
+            .map(PersistentCacheHandle::stats)
+    }
+
+    pub(crate) fn flush_pipeline_cache_writes(&self) {
+        if let Some(cache) = self._pipeline_cache.as_ref() {
+            cache.flush_writes();
+        }
+    }
     pub(crate) fn sync_idle(&mut self) {
         let _ = self.direct_context.flush_submit_and_sync_cpu();
         let _guard = self
@@ -242,6 +307,13 @@ struct SelectedDevice {
     max_image_dim: u32,
     ahb_supported: bool,
     ycbcr_supported: bool,
+    pipeline_cache_control_supported: bool,
+    pipeline_cache_control_via_ext: bool,
+    vendor_id: u32,
+    device_id: u32,
+    driver_version: u32,
+    device_api_version: u32,
+    pipeline_cache_uuid: [u8; vk::UUID_SIZE],
 }
 
 #[expect(
@@ -250,10 +322,9 @@ struct SelectedDevice {
 )]
 unsafe fn select_physical_device(
     instance: &ash::Instance,
-    surface_loader: &khr_surface::Instance,
-    vk_surface: vk::SurfaceKHR,
+    surface_check: Option<(&khr_surface::Instance, vk::SurfaceKHR)>,
 ) -> Option<SelectedDevice> {
-    // SAFETY: `instance` and `vk_surface` are valid live Vulkan objects.
+    // SAFETY: `instance` and any provided `vk_surface` are valid live Vulkan objects.
     let pdevices = unsafe { instance.enumerate_physical_devices() }.ok()?;
     let mut fallback: Option<SelectedDevice> = None;
 
@@ -268,11 +339,19 @@ unsafe fn select_physical_device(
         let Some(family_index) = qfams.iter().enumerate().find_map(|(idx, q)| {
             let idx_u32 = u32::try_from(idx).ok()?;
             let graphics = q.queue_flags.contains(vk::QueueFlags::GRAPHICS);
-            // SAFETY: `pdevice`, `idx_u32`, and `vk_surface` are valid on `instance`.
-            let present = unsafe {
-                surface_loader.get_physical_device_surface_support(pdevice, idx_u32, vk_surface)
-            }
-            .unwrap_or(false);
+            // Per `VK_KHR_android_surface`, all Android graphics queue families support presentation;
+            // when a concrete `VkSurfaceKHR` is available, verify explicitly as required by the spec.
+            let present = match surface_check {
+                Some((surface_loader, vk_surface)) => {
+                    // SAFETY: `pdevice`, `idx_u32`, and `vk_surface` belong to the live `instance`.
+                    unsafe {
+                        surface_loader
+                            .get_physical_device_surface_support(pdevice, idx_u32, vk_surface)
+                    }
+                    .unwrap_or(false)
+                }
+                None => true,
+            };
             (graphics && present).then_some(idx_u32)
         }) else {
             continue;
@@ -292,11 +371,22 @@ unsafe fn select_physical_device(
         }
         let ahb_supported = has_ext(ahb::NAME) && has_ext(queue_family_foreign::NAME);
 
+        let pcc_available = props.api_version >= vk::API_VERSION_1_3
+            || has_ext(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_NAME);
         let mut ycbcr_feat = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default();
+        let mut pcc_feat = vk::PhysicalDevicePipelineCreationCacheControlFeatures::default();
         let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut ycbcr_feat);
+        if pcc_available {
+            features2 = features2.push_next(&mut pcc_feat);
+        }
         // SAFETY: `props.api_version >= 1.1`, `instance` is 1.1+, and `features2` is writable.
         unsafe { instance.get_physical_device_features2(pdevice, &mut features2) };
         let ycbcr_supported = ahb_supported && ycbcr_feat.sampler_ycbcr_conversion == vk::TRUE;
+        let pipeline_cache_control_supported =
+            pcc_available && pcc_feat.pipeline_creation_cache_control == vk::TRUE;
+        let pipeline_cache_control_via_ext = pipeline_cache_control_supported
+            && props.api_version < vk::API_VERSION_1_3
+            && has_ext(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_NAME);
 
         let candidate = SelectedDevice {
             physical_device: pdevice,
@@ -304,6 +394,13 @@ unsafe fn select_physical_device(
             max_image_dim: props.limits.max_image_dimension2_d.max(1),
             ahb_supported,
             ycbcr_supported,
+            pipeline_cache_control_supported,
+            pipeline_cache_control_via_ext,
+            vendor_id: props.vendor_id,
+            device_id: props.device_id,
+            driver_version: props.driver_version,
+            device_api_version: props.api_version,
+            pipeline_cache_uuid: props.pipeline_cache_uuid,
         };
         if ahb_supported {
             return Some(candidate);
@@ -489,6 +586,237 @@ unsafe fn create_swapchain(
     })
 }
 
+#[expect(
+    unsafe_code,
+    reason = "creating Android Vulkan 1.1+ instance and surface extension loaders"
+)]
+unsafe fn create_android_instance(
+    entry: &ash::Entry,
+) -> Result<
+    (
+        u32,
+        ash::Instance,
+        khr_surface::Instance,
+        android_surface::Instance,
+    ),
+    Status,
+> {
+    // SAFETY: `entry` is a valid loaded Vulkan loader.
+    let loader_version = unsafe { entry.try_enumerate_instance_version() }
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    if loader_version < vk::API_VERSION_1_1 {
+        return Err(Status::NoDevice(RasterBackend::Vulkan));
+    }
+    let api_version = loader_version.min(vk::API_VERSION_1_3);
+    let app_info = vk::ApplicationInfo::default().api_version(api_version);
+    let inst_exts = [khr_surface::NAME.as_ptr(), android_surface::NAME.as_ptr()];
+    let inst_ci = vk::InstanceCreateInfo::default()
+        .application_info(&app_info)
+        .enabled_extension_names(&inst_exts);
+    // SAFETY: `inst_exts` are valid static ASCII extension names and `inst_ci` is valid.
+    let instance = unsafe { entry.create_instance(&inst_ci, None) }
+        .map_err(|_| Status::NoDevice(RasterBackend::Vulkan))?;
+    let surface_loader = khr_surface::Instance::new(entry, &instance);
+    let android_surface_loader = android_surface::Instance::new(entry, &instance);
+    Ok((
+        api_version,
+        instance,
+        surface_loader,
+        android_surface_loader,
+    ))
+}
+
+#[expect(
+    unsafe_code,
+    reason = "initializing Vulkan logical device, queue, and Skia DirectContext"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper transferring ownership of Vulkan startup handles"
+)]
+unsafe fn build_vulkan_context(
+    entry: ash::Entry,
+    api_version: u32,
+    instance: ash::Instance,
+    surface_loader: khr_surface::Instance,
+    android_surface_loader: android_surface::Instance,
+    selected: SelectedDevice,
+    pending_surface: Option<vk::SurfaceKHR>,
+    cache_dir: Option<&Path>,
+) -> Result<VulkanContext, Status> {
+    let surface_verified = pending_surface.is_some();
+    let mut ext_names: Vec<&CStr> = vec![khr_swapchain::NAME];
+    if selected.ahb_supported {
+        ext_names.push(ahb::NAME);
+        ext_names.push(queue_family_foreign::NAME);
+    }
+    if selected.pipeline_cache_control_via_ext {
+        ext_names.push(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_NAME);
+    }
+    let ext_ptrs: Vec<*const std::ffi::c_char> = ext_names.iter().map(|c| c.as_ptr()).collect();
+
+    let priorities = [1.0f32];
+    let queue_ci = [vk::DeviceQueueCreateInfo::default()
+        .queue_family_index(selected.queue_family_index)
+        .queue_priorities(&priorities)];
+
+    let mut ycbcr_feat = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default()
+        .sampler_ycbcr_conversion(selected.ycbcr_supported);
+    let mut pcc_feat = vk::PhysicalDevicePipelineCreationCacheControlFeatures::default()
+        .pipeline_creation_cache_control(selected.pipeline_cache_control_supported);
+    let mut features2 = vk::PhysicalDeviceFeatures2::default();
+    if selected.ycbcr_supported {
+        features2 = features2.push_next(&mut ycbcr_feat);
+    }
+    if selected.pipeline_cache_control_supported {
+        features2 = features2.push_next(&mut pcc_feat);
+    }
+    let has_feature_chain = selected.ycbcr_supported || selected.pipeline_cache_control_supported;
+    let mut device_ci = vk::DeviceCreateInfo::default()
+        .queue_create_infos(&queue_ci)
+        .enabled_extension_names(&ext_ptrs);
+    if has_feature_chain {
+        device_ci = device_ci.push_next(&mut features2);
+    }
+
+    // SAFETY: selected queue family and device extensions were verified on `selected.physical_device`.
+    let device = unsafe { instance.create_device(selected.physical_device, &device_ci, None) }
+        .map_err(|_| {
+            // SAFETY: destroy any pending `VkSurfaceKHR` before destroying `VkInstance`.
+            unsafe {
+                if let Some(surface) = pending_surface {
+                    surface_loader.destroy_surface(surface, None);
+                }
+                instance.destroy_instance(None);
+            }
+            Status::NoDevice(RasterBackend::Vulkan)
+        })?;
+
+    // SAFETY: queue index 0 of `selected.queue_family_index` was requested in `queue_ci`.
+    let queue = unsafe { device.get_device_queue(selected.queue_family_index, 0) };
+    let swapchain_loader = khr_swapchain::Device::new(&instance, &device);
+    let pool_ci = vk::CommandPoolCreateInfo::default()
+        .queue_family_index(selected.queue_family_index)
+        .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+    // SAFETY: `pool_ci` targets our created queue family on `device`.
+    let transfer_pool =
+        unsafe { device.create_command_pool(&pool_ci, None) }.unwrap_or(vk::CommandPool::null());
+
+    let core = Arc::new(VulkanCore {
+        _entry: entry,
+        instance,
+        physical_device: selected.physical_device,
+        device,
+        surface_loader,
+        android_surface_loader,
+        swapchain_loader,
+        queue,
+        queue_family_index: selected.queue_family_index,
+        queue_gate: Mutex::new(()),
+        transfer_pool,
+        max_image_dim: selected.max_image_dim,
+        ahb_supported: selected.ahb_supported && transfer_pool != vk::CommandPool::null(),
+        ycbcr_supported: selected.ycbcr_supported && transfer_pool != vk::CommandPool::null(),
+    });
+
+    let proc_core = Arc::clone(&core);
+    let get_proc = |of: gpu::vk::GetProcOf| -> *const c_void {
+        // SAFETY: `proc_core` keeps Vulkan entry/instance live across Skia proc lookups.
+        unsafe {
+            match of {
+                gpu::vk::GetProcOf::Instance(inst, name) => proc_core
+                    ._entry
+                    .get_instance_proc_addr(vk::Instance::from_raw(inst as u64), name)
+                    .map_or(std::ptr::null(), |fp| fp as *const _),
+                gpu::vk::GetProcOf::Device(dev, name) => proc_core
+                    .instance
+                    .get_device_proc_addr(vk::Device::from_raw(dev as u64), name)
+                    .map_or(std::ptr::null(), |fp| fp as *const _),
+            }
+        }
+    };
+
+    let ext_strs: Vec<&str> = ext_names.iter().filter_map(|c| c.to_str().ok()).collect();
+    let max_api_ver = gpu::vk::Version::new(
+        vk::api_version_major(api_version) as usize,
+        vk::api_version_minor(api_version) as usize,
+        vk::api_version_patch(api_version) as usize,
+    );
+    let mut builder = gpu::vk::BackendContext::new_builder(
+        vk_handle_ptr(core.instance.handle().as_raw()),
+        vk_handle_ptr(core.physical_device.as_raw()),
+        vk_handle_ptr(core.device.handle().as_raw()),
+        (
+            vk_handle_ptr(core.queue.as_raw()),
+            core.queue_family_index as usize,
+        ),
+        &get_proc,
+        Some(max_api_ver),
+    )
+    .with_extensions(&["VK_KHR_surface", "VK_KHR_android_surface"], &ext_strs);
+    if has_feature_chain {
+        // SAFETY: `features2` layout matches `VkPhysicalDeviceFeatures2` and outlives `.build()`.
+        let skia_features: &gpu::vk::PhysicalDeviceFeatures2 =
+            unsafe { &*std::ptr::from_ref(&features2).cast() };
+        builder = builder.with_device_features(skia_features);
+    }
+    // SAFETY: `core` keeps instance, physical_device, device, and queue live, and `features2` is on stack.
+    let backend_ctx = unsafe { builder.build() };
+    let pipeline_cache = cache_dir.and_then(|dir| {
+        let mut uuid_hex = String::with_capacity(selected.pipeline_cache_uuid.len() * 2);
+        for byte in selected.pipeline_cache_uuid {
+            use std::fmt::Write as _;
+            let _ = write!(&mut uuid_hex, "{byte:02x}");
+        }
+        let fp = format!(
+            "{}:{}:{:08x}:{:08x}:{:08x}:{:08x}:{:08x}:{uuid_hex}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            selected.vendor_id,
+            selected.device_id,
+            selected.driver_version,
+            api_version,
+            selected.device_api_version,
+        );
+        PersistentCacheHandle::open(dir, "vk", &fp)
+    });
+    let mut options = gpu::ContextOptions::new();
+    let direct_context = if let Some(cache) = pipeline_cache.as_ref() {
+        cache.attach_to(&mut options);
+        ganesh::vk::direct_contexts::make_vulkan(&backend_ctx, Some(&options))
+    } else {
+        ganesh::vk::direct_contexts::make_vulkan(&backend_ctx, None)
+    };
+    drop(backend_ctx);
+    let Some(direct_context) = direct_context else {
+        if let Some(surface) = pending_surface {
+            // SAFETY: `surface` is destroyed before `core` drops `instance`.
+            unsafe { core.surface_loader.destroy_surface(surface, None) };
+        }
+        return Err(Status::NoDevice(RasterBackend::Vulkan));
+    };
+
+    tracing::info!(
+        target: "impasto::gpu",
+        api_major = vk::api_version_major(api_version),
+        api_minor = vk::api_version_minor(api_version),
+        ahb = core.ahb_supported,
+        ycbcr = core.ycbcr_supported,
+        pipeline_cache_control = selected.pipeline_cache_control_supported,
+        surfaceless = !surface_verified,
+        "initialized Android Ganesh Vulkan 1.1+ backend"
+    );
+    Ok(VulkanContext {
+        direct_context,
+        _pipeline_cache: pipeline_cache,
+        core,
+        lost: false,
+        surface_verified,
+    })
+}
+
 impl VulkanWindowSurface {
     /// Initializes an Android Vulkan 1.1+ context and opens the first window swapchain.
     ///
@@ -502,31 +830,14 @@ impl VulkanWindowSurface {
     pub(crate) unsafe fn open_with_context(
         window: NonNull<c_void>,
         pixels: PixelSize,
+        cache_dir: Option<&Path>,
     ) -> Result<(VulkanContext, Self), Status> {
         // SAFETY: loads standard system `libvulkan.so` and queries instance version safely.
         let entry =
             unsafe { ash::Entry::load() }.map_err(|_| Status::NoDevice(RasterBackend::Vulkan))?;
         // SAFETY: `entry` is a valid loaded Vulkan loader.
-        let loader_version = unsafe { entry.try_enumerate_instance_version() }
-            .ok()
-            .flatten()
-            .unwrap_or(0);
-        if loader_version < vk::API_VERSION_1_1 {
-            return Err(Status::NoDevice(RasterBackend::Vulkan));
-        }
-        let api_version = loader_version.min(vk::API_VERSION_1_3);
-
-        let app_info = vk::ApplicationInfo::default().api_version(api_version);
-        let inst_exts = [khr_surface::NAME.as_ptr(), android_surface::NAME.as_ptr()];
-        let inst_ci = vk::InstanceCreateInfo::default()
-            .application_info(&app_info)
-            .enabled_extension_names(&inst_exts);
-        // SAFETY: `inst_exts` are valid static ASCII extension names and `inst_ci` is valid.
-        let instance = unsafe { entry.create_instance(&inst_ci, None) }
-            .map_err(|_| Status::NoDevice(RasterBackend::Vulkan))?;
-
-        let surface_loader = khr_surface::Instance::new(&entry, &instance);
-        let android_surface_loader = android_surface::Instance::new(&entry, &instance);
+        let (api_version, instance, surface_loader, android_surface_loader) =
+            unsafe { create_android_instance(&entry) }?;
         let surface_ci = vk::AndroidSurfaceCreateInfoKHR::default().window(window.as_ptr().cast());
         // SAFETY: `window` is a live `ANativeWindow` retained by the host across setup.
         let vk_surface =
@@ -540,7 +851,7 @@ impl VulkanWindowSurface {
 
         // SAFETY: `instance`, `surface_loader`, and `vk_surface` are valid live Vulkan handles.
         let Some(selected) =
-            (unsafe { select_physical_device(&instance, &surface_loader, vk_surface) })
+            (unsafe { select_physical_device(&instance, Some((&surface_loader, vk_surface))) })
         else {
             // SAFETY: destroy temporary surface and instance when no Vulkan 1.1+ GPU matches.
             unsafe {
@@ -550,147 +861,30 @@ impl VulkanWindowSurface {
             return Err(Status::NoDevice(RasterBackend::Vulkan));
         };
 
-        let mut ext_names: Vec<&CStr> = vec![khr_swapchain::NAME];
-        if selected.ahb_supported {
-            ext_names.push(ahb::NAME);
-            ext_names.push(queue_family_foreign::NAME);
-        }
-        let ext_ptrs: Vec<*const std::ffi::c_char> = ext_names.iter().map(|c| c.as_ptr()).collect();
+        // SAFETY: `entry`, `instance`, loaders, `selected`, and `vk_surface` are valid live handles.
+        let ctx = unsafe {
+            build_vulkan_context(
+                entry,
+                api_version,
+                instance,
+                surface_loader,
+                android_surface_loader,
+                selected,
+                Some(vk_surface),
+                cache_dir,
+            )
+        }?;
 
-        let priorities = [1.0f32];
-        let queue_ci = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(selected.queue_family_index)
-            .queue_priorities(&priorities)];
-
-        let mut ycbcr_feat = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default()
-            .sampler_ycbcr_conversion(selected.ycbcr_supported);
-        let mut features2 = vk::PhysicalDeviceFeatures2::default();
-        if selected.ycbcr_supported {
-            features2 = features2.push_next(&mut ycbcr_feat);
-        }
-        let mut device_ci = vk::DeviceCreateInfo::default()
-            .queue_create_infos(&queue_ci)
-            .enabled_extension_names(&ext_ptrs);
-        if selected.ycbcr_supported {
-            device_ci = device_ci.push_next(&mut features2);
-        }
-
-        // SAFETY: selected queue family and device extensions were verified on `selected.physical_device`.
-        let device = unsafe { instance.create_device(selected.physical_device, &device_ci, None) }
-            .map_err(|_| {
-                // SAFETY: clean up surface and instance on device creation failure.
-                unsafe {
-                    surface_loader.destroy_surface(vk_surface, None);
-                    instance.destroy_instance(None);
-                }
-                Status::NoDevice(RasterBackend::Vulkan)
-            })?;
-
-        // SAFETY: queue index 0 of `selected.queue_family_index` was requested in `queue_ci`.
-        let queue = unsafe { device.get_device_queue(selected.queue_family_index, 0) };
-        let swapchain_loader = khr_swapchain::Device::new(&instance, &device);
-        let pool_ci = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(selected.queue_family_index)
-            .flags(vk::CommandPoolCreateFlags::TRANSIENT);
-        // SAFETY: `pool_ci` targets our created queue family on `device`.
-        let transfer_pool = unsafe { device.create_command_pool(&pool_ci, None) }
-            .unwrap_or(vk::CommandPool::null());
-
-        let core = Arc::new(VulkanCore {
-            _entry: entry,
-            instance,
-            physical_device: selected.physical_device,
-            device,
-            surface_loader,
-            android_surface_loader,
-            swapchain_loader,
-            queue,
-            queue_family_index: selected.queue_family_index,
-            queue_gate: Mutex::new(()),
-            transfer_pool,
-            max_image_dim: selected.max_image_dim,
-            ahb_supported: selected.ahb_supported && transfer_pool != vk::CommandPool::null(),
-            ycbcr_supported: selected.ycbcr_supported && transfer_pool != vk::CommandPool::null(),
-        });
-
-        let proc_core = Arc::clone(&core);
-        let get_proc = |of: gpu::vk::GetProcOf| -> *const c_void {
-            // SAFETY: `proc_core` keeps Vulkan entry/instance live across Skia proc lookups.
-            unsafe {
-                match of {
-                    gpu::vk::GetProcOf::Instance(inst, name) => proc_core
-                        ._entry
-                        .get_instance_proc_addr(vk::Instance::from_raw(inst as u64), name)
-                        .map_or(std::ptr::null(), |fp| fp as *const _),
-                    gpu::vk::GetProcOf::Device(dev, name) => proc_core
-                        .instance
-                        .get_device_proc_addr(vk::Device::from_raw(dev as u64), name)
-                        .map_or(std::ptr::null(), |fp| fp as *const _),
-                }
-            }
-        };
-
-        let ext_strs: Vec<&str> = ext_names.iter().filter_map(|c| c.to_str().ok()).collect();
-        let max_api_ver = gpu::vk::Version::new(
-            vk::api_version_major(api_version) as usize,
-            vk::api_version_minor(api_version) as usize,
-            vk::api_version_patch(api_version) as usize,
-        );
-        let mut builder = gpu::vk::BackendContext::new_builder(
-            vk_handle_ptr(core.instance.handle().as_raw()),
-            vk_handle_ptr(core.physical_device.as_raw()),
-            vk_handle_ptr(core.device.handle().as_raw()),
-            (
-                vk_handle_ptr(core.queue.as_raw()),
-                core.queue_family_index as usize,
-            ),
-            &get_proc,
-            Some(max_api_ver),
-        )
-        .with_extensions(&["VK_KHR_surface", "VK_KHR_android_surface"], &ext_strs);
-        if selected.ycbcr_supported {
-            // SAFETY: `features2` layout matches `VkPhysicalDeviceFeatures2` and outlives `.build()`.
-            let skia_features: &gpu::vk::PhysicalDeviceFeatures2 =
-                unsafe { &*std::ptr::from_ref(&features2).cast() };
-            builder = builder.with_device_features(skia_features);
-        }
-        // SAFETY: `core` keeps instance, physical_device, device, and queue live, and `features2` is on stack.
-        let backend_ctx = unsafe { builder.build() };
-        let direct_context = ganesh::vk::direct_contexts::make_vulkan(&backend_ctx, None);
-        drop(backend_ctx);
-        let Some(direct_context) = direct_context else {
-            // SAFETY: `vk_surface` is destroyed before `core` drops `instance`.
-            unsafe { core.surface_loader.destroy_surface(vk_surface, None) };
-            return Err(Status::NoDevice(RasterBackend::Vulkan));
-        };
-
-        // SAFETY: `core` and `vk_surface` are valid live Vulkan handles.
-        let win_surface = match unsafe { Self::finish_surface(&core, vk_surface, pixels) } {
+        // SAFETY: `ctx.core` and `vk_surface` are valid live Vulkan handles.
+        let win_surface = match unsafe { Self::finish_surface(&ctx.core, vk_surface, pixels) } {
             Ok(surface) => surface,
             Err(err) => {
-                drop(direct_context);
-                // SAFETY: `vk_surface` is destroyed before `core` drops `instance`.
-                unsafe { core.surface_loader.destroy_surface(vk_surface, None) };
+                // SAFETY: `vk_surface` is destroyed before `ctx` drops `core`.
+                unsafe { ctx.core.surface_loader.destroy_surface(vk_surface, None) };
                 return Err(err);
             }
         };
-
-        tracing::info!(
-            target: "impasto::gpu",
-            api_major = vk::api_version_major(api_version),
-            api_minor = vk::api_version_minor(api_version),
-            ahb = core.ahb_supported,
-            ycbcr = core.ycbcr_supported,
-            "initialized Android Ganesh Vulkan 1.1+ backend"
-        );
-        Ok((
-            VulkanContext {
-                direct_context,
-                core,
-                lost: false,
-            },
-            win_surface,
-        ))
+        Ok((ctx, win_surface))
     }
 
     /// Opens an additional `VkSurfaceKHR` + swapchain on an existing [`VulkanContext`].
@@ -703,7 +897,7 @@ impl VulkanWindowSurface {
         reason = "creating VkSurfaceKHR and swapchain for ANativeWindow"
     )]
     pub(crate) unsafe fn new(
-        vk_ctx: &VulkanContext,
+        vk_ctx: &mut VulkanContext,
         window: NonNull<c_void>,
         pixels: PixelSize,
     ) -> Result<Self, Status> {
@@ -715,9 +909,27 @@ impl VulkanWindowSurface {
                 .create_android_surface(&surface_ci, None)
         }
         .map_err(|_| Status::SurfaceLost)?;
+        // SAFETY: `VUID-vkCreateSwapchainKHR-surface-01270` requires verifying surface support
+        // for the selected physical device and queue family before creating a swapchain.
+        let supported = unsafe {
+            core.surface_loader.get_physical_device_surface_support(
+                core.physical_device,
+                core.queue_family_index,
+                vk_surface,
+            )
+        }
+        .unwrap_or(false);
+        if !supported {
+            // SAFETY: clean up unsupported surface before returning.
+            unsafe { core.surface_loader.destroy_surface(vk_surface, None) };
+            return Err(Status::NoDevice(RasterBackend::Vulkan));
+        }
         // SAFETY: `core` and `vk_surface` are valid live Vulkan handles.
         match unsafe { Self::finish_surface(core, vk_surface, pixels) } {
-            Ok(surface) => Ok(surface),
+            Ok(surface) => {
+                vk_ctx.surface_verified = true;
+                Ok(surface)
+            }
             Err(err) => {
                 // SAFETY: clean up newly created surface on setup failure.
                 unsafe { core.surface_loader.destroy_surface(vk_surface, None) };

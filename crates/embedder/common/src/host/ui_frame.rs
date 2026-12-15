@@ -377,6 +377,69 @@ fn finish_raster_frame(
         retry_at,
         image_results,
     } = completion;
+    let first_frame_timing = output.timing.as_ref().map(|timing| {
+        (
+            timing.layout_ms,
+            timing.record_ms,
+            timing.submit_ms,
+            timing.present_ms,
+        )
+    });
+    if output.shown
+        && let Some(startup) = runtime.startup.take()
+    {
+        let ttff_proxy_ms = mono_ns() as f64 / 1_000_000.0;
+        let first_frame_ui_ms = submission.ui_work.as_secs_f64() * 1_000.0;
+        let (layout_ms, record_ms, submit_ms, present_proxy_ms) =
+            first_frame_timing.unwrap_or((0.0, 0.0, 0.0, 0.0));
+        let surface_open_ms = startup.surface_open_ms.unwrap_or(0.0);
+        let surface_ready_at_ms = startup.surface_ready_at_ms.unwrap_or(0.0);
+        tracing::info!(
+            target: "impasto::startup",
+            prepare_ms = startup.prepare_ms,
+            collect_fonts_ms = startup.collect_fonts_ms,
+            shaper_init_ms = startup.shaper_init_ms,
+            raster_open_ms = startup.raster_open_ms,
+            plugins_attach_ms = startup.plugins_attach_ms,
+            js_open_ms = startup.js_open_ms,
+            raster_wait_ms = startup.raster_wait_ms,
+            boot_ready_ms = startup.boot_ready_ms,
+            surface_open_ms,
+            surface_ready_at_ms,
+            first_frame_ui_ms,
+            first_frame_layout_ms = layout_ms,
+            first_frame_record_ms = record_ms,
+            first_frame_submit_ms = submit_ms,
+            first_frame_present_proxy_ms = present_proxy_ms,
+            ttff_proxy_ms,
+            "first_frame_presented_proxy"
+        );
+        if startup.emit_stderr {
+            eprintln!(
+                "IMPASTO_STARTUP prepare_ms={:.3} collect_fonts_ms={:.3} shaper_init_ms={:.3} \
+                 raster_open_ms={:.3} plugins_attach_ms={:.3} js_open_ms={:.3} \
+                 raster_wait_ms={:.3} boot_ready_ms={:.3} surface_open_ms={:.3} \
+                 surface_ready_at_ms={:.3} first_frame_ui_ms={:.3} layout_ms={:.3} \
+                 record_ms={:.3} submit_ms={:.3} present_proxy_ms={:.3} ttff_proxy_ms={:.3}",
+                startup.prepare_ms,
+                startup.collect_fonts_ms,
+                startup.shaper_init_ms,
+                startup.raster_open_ms,
+                startup.plugins_attach_ms,
+                startup.js_open_ms,
+                startup.raster_wait_ms,
+                startup.boot_ready_ms,
+                surface_open_ms,
+                surface_ready_at_ms,
+                first_frame_ui_ms,
+                layout_ms,
+                record_ms,
+                submit_ms,
+                present_proxy_ms,
+                ttff_proxy_ms,
+            );
+        }
+    }
     if let Some(timing) = output.timing {
         for listener in &mut runtime.diagnostics.listeners {
             listener.on_frame(&timing, &submission.phases);

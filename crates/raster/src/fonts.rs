@@ -4,13 +4,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use engine::scene::FontFaceId;
 use rustc_hash::FxHashMap;
-use skia_safe::Typeface;
+use skia_safe::{Data, FontMgr, Typeface};
 
-/// Registered font bytes kept readable for thread-local Skia font managers.
-#[derive(Clone, Debug)]
+/// Registered font family and parsed typeface kept readable across UI and raster queues.
+#[derive(Clone)]
 pub(crate) struct RegisteredFont {
     pub(crate) family: String,
-    pub(crate) bytes: Arc<[u8]>,
+    pub(crate) typeface: Typeface,
 }
 
 #[derive(Clone)]
@@ -41,6 +41,40 @@ impl Default for Inner {
     }
 }
 
+impl Inner {
+    fn intern_typeface(
+        &mut self,
+        typeface: &Typeface,
+        bytes: Option<Arc<[u8]>>,
+        index: u32,
+    ) -> Arc<FontFaceId> {
+        let unique_id = typeface.unique_id();
+        if let Some(&existing_id) = self.by_unique_id.get(&unique_id)
+            && let Some(entry) = self.faces.get_mut(&existing_id)
+        {
+            if entry.bytes.is_none() && bytes.is_some() {
+                entry.bytes = bytes;
+                entry.index = index;
+            }
+            return Arc::clone(&entry.id);
+        }
+        let id = FontFaceId(self.next_face_id);
+        self.next_face_id = self.next_face_id.wrapping_add(1).max(1);
+        let arc_id = Arc::new(id);
+        self.by_unique_id.insert(unique_id, id);
+        self.faces.insert(
+            id,
+            StoredFace {
+                id: Arc::clone(&arc_id),
+                typeface: typeface.clone(),
+                bytes,
+                index,
+            },
+        );
+        arc_id
+    }
+}
+
 /// Shared font registry owned by a window and cloned across UI and raster queues.
 #[derive(Clone, Default)]
 pub struct FontLibrary {
@@ -63,10 +97,41 @@ impl FontLibrary {
         if family.is_empty() || bytes.is_empty() {
             return false;
         }
+        let data = Data::new_with_owner(Arc::clone(&bytes));
+        let Some(typeface) = FontMgr::new().new_from_data(data, None) else {
+            return false;
+        };
+        self.register_typeface(family, bytes, typeface)
+    }
+
+    pub(crate) fn register_typeface(
+        &self,
+        family: &str,
+        bytes: Arc<[u8]>,
+        typeface: Typeface,
+    ) -> bool {
+        if family.is_empty() || bytes.is_empty() {
+            return false;
+        }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = inner.intern_typeface(&typeface, Some(bytes), 0);
         inner.fonts.push(RegisteredFont {
             family: family.to_owned(),
-            bytes,
+            typeface,
+        });
+        inner.revision = inner.revision.wrapping_add(1);
+        true
+    }
+
+    pub(crate) fn register_system_typeface(&self, family: &str, typeface: Typeface) -> bool {
+        if family.is_empty() {
+            return false;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = inner.intern_typeface(&typeface, None, 0);
+        inner.fonts.push(RegisteredFont {
+            family: family.to_owned(),
+            typeface,
         });
         inner.revision = inner.revision.wrapping_add(1);
         true
@@ -109,9 +174,15 @@ impl FontLibrary {
         0
     }
 
-    pub(crate) fn snapshot(&self) -> (u64, Vec<RegisteredFont>) {
+    pub(crate) fn snapshot_if_changed(
+        &self,
+        synced_revision: u64,
+    ) -> Option<(u64, Vec<RegisteredFont>)> {
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        (inner.revision, inner.fonts.clone())
+        if inner.revision == synced_revision {
+            return None;
+        }
+        Some((inner.revision, inner.fonts.clone()))
     }
 
     /// Associates a resolved Skia typeface with a stable cross-thread [`FontFaceId`].
@@ -121,31 +192,8 @@ impl FontLibrary {
         bytes: Option<Arc<[u8]>>,
         index: u32,
     ) -> Arc<FontFaceId> {
-        let unique_id = typeface.unique_id();
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(&existing_id) = inner.by_unique_id.get(&unique_id)
-            && let Some(entry) = inner.faces.get_mut(&existing_id)
-        {
-            if entry.bytes.is_none() && bytes.is_some() {
-                entry.bytes = bytes;
-                entry.index = index;
-            }
-            return Arc::clone(&entry.id);
-        }
-        let id = FontFaceId(inner.next_face_id);
-        inner.next_face_id = inner.next_face_id.wrapping_add(1).max(1);
-        let arc_id = Arc::new(id);
-        inner.by_unique_id.insert(unique_id, id);
-        inner.faces.insert(
-            id,
-            StoredFace {
-                id: Arc::clone(&arc_id),
-                typeface: typeface.clone(),
-                bytes,
-                index,
-            },
-        );
-        arc_id
+        inner.intern_typeface(typeface, bytes, index)
     }
 
     /// Resolves a Skia [`Typeface`] by its [`FontFaceId`] on the raster thread.

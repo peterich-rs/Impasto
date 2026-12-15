@@ -55,7 +55,7 @@ struct Bridge {
     assets: Arc<AndroidAssets>,
     document_dir: Option<String>,
     downloads_dir: Option<std::path::PathBuf>,
-    font: OnceLock<Vec<u8>>,
+    font: OnceLock<Arc<[u8]>>,
     semantics: Mutex<Vec<embedder::ProjectedNode>>,
     semantics_revision: AtomicI64,
     native_channel: impasto::os::NativeChannel,
@@ -68,14 +68,25 @@ struct Bridge {
 }
 
 impl Bridge {
-    fn font_bytes(&self) -> Option<&[u8]> {
-        let bytes = self
-            .font
-            .get_or_init(|| decode::read_bytes(&self.assets, FONT_PATH).unwrap_or_default());
+    fn font_shared(&self) -> Option<Arc<[u8]>> {
+        let bytes = self.font.get_or_init(|| {
+            Arc::from(decode::read_bytes(&self.assets, FONT_PATH).unwrap_or_default())
+        });
         if bytes.is_empty() {
             None
         } else {
-            Some(bytes.as_slice())
+            Some(Arc::clone(bytes))
+        }
+    }
+
+    fn font_bytes(&self) -> Option<&[u8]> {
+        let bytes = self.font.get_or_init(|| {
+            Arc::from(decode::read_bytes(&self.assets, FONT_PATH).unwrap_or_default())
+        });
+        if bytes.is_empty() {
+            None
+        } else {
+            Some(bytes.as_ref())
         }
     }
 
@@ -514,6 +525,13 @@ impl Services for Shared {
         self.0.font_bytes()
     }
 
+    fn shared_font(&self, family: &str) -> Option<Arc<[u8]>> {
+        if family != FONT_FAMILY {
+            return None;
+        }
+        self.0.font_shared()
+    }
+
     fn semantics(&self, update: &[embedder::ProjectedNode]) {
         let (reset, changed) = {
             let mut previous = self
@@ -594,20 +612,8 @@ impl Services for Shared {
         self.0.finish();
     }
 
-    fn extra_fonts(&self) -> Vec<(String, Vec<u8>)> {
-        const PATHS: &[&str] = &[
-            "/system/fonts/NotoSansCJK-Regular.ttc",
-            "/system/fonts/NotoSansSC-Regular.otf",
-            "/system/fonts/NotoSerifCJK-Regular.ttc",
-        ];
-        for path in PATHS {
-            if let Ok(bytes) = std::fs::read(path)
-                && !bytes.is_empty()
-            {
-                return vec![("SansCJK".to_string(), bytes)];
-            }
-        }
-        Vec::new()
+    fn system_font_aliases(&self) -> &'static [(&'static str, &'static [&'static str])] {
+        &[("Monospace", &["monospace"])]
     }
 
     fn apply_ime(&self, update: &engine::session::ImeUpdate) {
@@ -880,6 +886,7 @@ fn cache_log_dir(env: &mut Env, view: &JObject<'_>) -> Option<std::path::PathBuf
 }
 
 fn attach(env: &mut Env, request: Attach) -> Result<jlong, String> {
+    let _ = embedder::mono_ns();
     let log_dir = cache_log_dir(env, request.view.as_obj());
     let downloads_dir = env
         .call_method(
@@ -1126,7 +1133,16 @@ fn android_boot(
             let mut raster = renderer.create_raster(fonts)?;
             if let Some(directory) = &pipeline_cache {
                 // SAFETY: cache_log_dir derives this directory from Context.getCacheDir().
-                unsafe { raster.set_pipeline_cache_directory(directory.clone()) };
+                unsafe {
+                    raster.set_pipeline_cache_directory(directory.join("impasto-pipeline-cache"));
+                }
+            }
+            if let Err(status) = raster.init_gpu() {
+                tracing::warn!(
+                    target: "impasto::gpu",
+                    ?status,
+                    "eager Android GPU context init failed; deferring to surface attach"
+                );
             }
             Ok(raster)
         }),
@@ -1246,12 +1262,9 @@ fn open_surface(host: &Host, window: NativeWindow) {
     publish_metrics(host);
 }
 
-/// Opens a drawable only once its window and logical viewport are both ready.
+/// Opens a drawable as soon as both its native window and logical viewport are ready.
 fn post_ready(host: &Host) -> bool {
     let ready = host.ui(|ui| {
-        if !ui.session_ready {
-            return None;
-        }
         let window = ui.window.as_mut()?;
         if window.id.is_some() || !window.pixels.is_usable() {
             return None;
