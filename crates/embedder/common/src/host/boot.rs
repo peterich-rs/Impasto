@@ -1,12 +1,12 @@
 use super::{
     AccessibilityState, Acks, Arc, AtomicBool, Boot, BootError, Command, CompositorCoordinator,
     DiagnosticsBridge, Duration, ExitGuard, FramePipeline, FrameScheduler, Gpu, ImageCache,
-    ImageCoordinator, ImageDecoder, ImageLoader, Inbox, Input, Launch, Link, Mutex, Ordering,
-    Poster, RasterHost, RasterPort, Rc, RefCell, RunnerSlot, SurfaceCoordinator, SurfaceHost,
-    SurfaceId, SwitchableTaskRunner, TaskRunner, TaskRunners, TelemetryHub, TelemetryProfile,
-    ThreadRole, ThreadTaskRunner, UiHost, WakeTimer, WorkerTaskRunner, compositor_animation,
-    console_log, frame_listeners, idle_gc, images, lock, mono_ns, mpsc, on_command,
-    publish_back_ownership, surface_cmds,
+    ImageCoordinator, ImageDecoder, ImageLoader, Inbox, Input, Instant, Launch, Link, Mutex,
+    Ordering, Poster, RasterHost, RasterPort, Rc, RefCell, RunnerSlot, StartupTimings,
+    SurfaceCoordinator, SurfaceHost, SurfaceId, SwitchableTaskRunner, TaskRunner, TaskRunners,
+    TelemetryHub, TelemetryProfile, ThreadRole, ThreadTaskRunner, UiHost, WakeTimer,
+    WorkerTaskRunner, compositor_animation, console_log, elapsed_ms, frame_listeners, idle_gc,
+    images, lock, mono_ns, mpsc, on_command, publish_back_ownership, surface_cmds,
 };
 
 static PANIC_HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
@@ -115,6 +115,7 @@ pub(super) type StartupCallback = Box<dyn FnOnce(Result<(), BootError>) + Send>;
 
 pub(super) struct Startup {
     pub(super) cancelled: Arc<AtomicBool>,
+    pub(super) prepare_ms: f64,
     notify: Option<StartupCallback>,
 }
 
@@ -150,6 +151,7 @@ pub(super) fn new_link(on_started: StartupCallback) -> (Link, Startup, ExitGuard
         link,
         Startup {
             cancelled,
+            prepare_ms: 0.0,
             notify: Some(on_started),
         },
         ExitGuard {
@@ -177,9 +179,10 @@ pub fn start_async_with_exit(
     on_exit: impl FnOnce(Result<(), BootError>) + Send + 'static,
 ) -> Result<Link, BootError> {
     let worker = WorkerTaskRunner::new(runtime.handle());
-    let (link, startup, guard) = new_link(Box::new(on_started));
+    let (link, mut startup, guard) = new_link(Box::new(on_started));
     let slot = Arc::clone(&link.shell);
     worker.post(Box::new(move || {
+        let prepare_started = Instant::now();
         let boot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             startup.checkpoint()?;
             let boot = prepare();
@@ -187,6 +190,7 @@ pub fn start_async_with_exit(
             boot
         }))
         .unwrap_or(Err(BootError::Panicked));
+        startup.prepare_ms = elapsed_ms(prepare_started);
         launch_boot(
             boot,
             runtime,
@@ -247,8 +251,19 @@ fn launch_boot(
     let initialize = move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             startup.checkpoint()?;
+            let _ = mono_ns();
+            let fonts_started = Instant::now();
             let fonts = collect_fonts(&boot)?;
-            let mut runtime = run_boot(boot, fonts, &host_runtime, &shell, runners, &startup)?;
+            let collect_fonts_ms = elapsed_ms(fonts_started);
+            let mut runtime = run_boot(
+                boot,
+                fonts,
+                collect_fonts_ms,
+                &host_runtime,
+                &shell,
+                runners,
+                &startup,
+            )?;
             startup.checkpoint()?;
             publish_back_ownership(&mut runtime);
             if let RasterPort::Remote(slot) = &runtime.graphics {
@@ -555,6 +570,7 @@ impl Shell {
 fn run_boot(
     boot: Boot,
     fonts: StartupFonts,
+    collect_fonts_ms: f64,
     host_runtime: &crate::HostRuntime,
     shell: &Arc<Shell>,
     runners: TaskRunners,
@@ -643,6 +659,7 @@ fn run_boot(
     let runtime = open_ui(
         boot,
         fonts,
+        collect_fonts_ms,
         host_runtime,
         shell,
         startup,
@@ -688,13 +705,14 @@ struct StartupFonts {
     family: String,
     primary: Arc<[u8]>,
     extras: Vec<(String, Arc<[u8]>)>,
+    system_aliases: &'static [(&'static str, &'static [&'static str])],
 }
 
 fn collect_fonts(boot: &Boot) -> Result<StartupFonts, BootError> {
     let family = boot.font_family.clone();
-    let font = boot
+    let primary = boot
         .services
-        .font(&family)
+        .shared_font(&family)
         .ok_or_else(|| BootError::Font(family.clone()))?;
     let extras = boot
         .services
@@ -702,10 +720,12 @@ fn collect_fonts(boot: &Boot) -> Result<StartupFonts, BootError> {
         .into_iter()
         .map(|(name, bytes)| (name, Arc::from(bytes)))
         .collect();
+    let system_aliases = boot.services.system_font_aliases();
     Ok(StartupFonts {
         family,
-        primary: Arc::from(font),
+        primary,
         extras,
+        system_aliases,
     })
 }
 
@@ -716,6 +736,7 @@ fn init_startup_shaper(
         family,
         primary,
         extras,
+        system_aliases,
     } = fonts;
     let library = raster::FontLibrary::new();
     let mut shaper = raster::SkiaShaper::new(library.clone());
@@ -725,10 +746,13 @@ fn init_startup_shaper(
     for (family, bytes) in extras {
         shaper.register_shared(&family, bytes);
     }
+    for &(alias, candidates) in system_aliases {
+        shaper.register_system_alias(alias, candidates);
+    }
     Ok((library, Rc::new(RefCell::new(shaper))))
 }
 
-type ReadySignal = mpsc::Receiver<Result<(), BootError>>;
+type ReadySignal = mpsc::Receiver<Result<f64, BootError>>;
 
 struct RasterSpawnConfig<'a> {
     runtime: tokio::runtime::Handle,
@@ -746,7 +770,7 @@ struct RasterSpawnConfig<'a> {
 
 fn spawn_raster_port(
     config: RasterSpawnConfig<'_>,
-) -> Result<(RasterPort, Option<ReadySignal>), BootError> {
+) -> Result<(RasterPort, Option<ReadySignal>, Option<f64>), BootError> {
     let RasterSpawnConfig {
         runtime,
         open,
@@ -771,44 +795,53 @@ fn spawn_raster_port(
     let load_image = Arc::clone(&links.load_image);
     let upload = Arc::clone(&links.upload);
     let create = move || {
+        let started = Instant::now();
         let mut raster = open(library).map_err(BootError::Engine)?;
         if enable_gpu_timing {
             raster.enable_gpu_timing();
         }
-        Ok::<_, BootError>(RasterHost {
-            raster: Rc::new(RefCell::new(raster)),
-            surfaces: SurfaceHost::with_gate(surface_gate),
-            open_surface,
-            aliases: raster_aliases,
-            alias_guards: Default::default(),
-            external_gpu: Default::default(),
-            installed: None,
-            needs_present: false,
-            images: ImageCache::new(),
-            load_image,
-            upload,
-            present_failures: 0,
-            device_recoveries: 0,
-            frame_retry_at: None,
-            resource_retry_delay_ms: None,
-            clock: raster_clock,
-            gpu: Gpu::Live,
-            last_step: None,
-            busy: raster_busy,
-            performance_hint,
-        })
+        let open_ms = elapsed_ms(started);
+        Ok::<_, BootError>((
+            RasterHost {
+                raster: Rc::new(RefCell::new(raster)),
+                surfaces: SurfaceHost::with_gate(surface_gate),
+                open_surface,
+                aliases: raster_aliases,
+                alias_guards: Default::default(),
+                external_gpu: Default::default(),
+                installed: None,
+                needs_present: false,
+                images: ImageCache::new(),
+                load_image,
+                upload,
+                present_failures: 0,
+                device_recoveries: 0,
+                frame_retry_at: None,
+                resource_retry_delay_ms: None,
+                clock: raster_clock,
+                gpu: Gpu::Live,
+                last_step: None,
+                busy: raster_busy,
+                performance_hint,
+            },
+            open_ms,
+        ))
     };
     if split {
         let slot = Arc::new(RunnerSlot::new(Arc::clone(&runners.raster)));
         let target = Arc::clone(&slot);
         let (ready, response) = mpsc::sync_channel(1);
         runners.raster.post(Box::new(move || {
-            let result = create().map(|raster| target.install(raster));
+            let result = create().map(|(raster, open_ms)| {
+                target.install(raster);
+                open_ms
+            });
             let _ = ready.send(result);
         }));
-        Ok((RasterPort::Remote(slot), Some(response)))
+        Ok((RasterPort::Remote(slot), Some(response), None))
     } else {
-        Ok((RasterPort::Local(Box::new(create()?)), None))
+        let (raster, open_ms) = create()?;
+        Ok((RasterPort::Local(Box::new(raster)), None, Some(open_ms)))
     }
 }
 
@@ -893,9 +926,14 @@ fn bind_vsync_routing(
     }));
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal boot helper threading measured startup phase durations"
+)]
 fn open_ui(
     boot: Boot,
     fonts: StartupFonts,
+    collect_fonts_ms: f64,
     host_runtime: &crate::HostRuntime,
     shell: &Arc<Shell>,
     startup: &Startup,
@@ -906,10 +944,12 @@ fn open_ui(
     let inbox = &shell.inbox;
     let services = boot.services;
     let split = runners.ui.queue_id() != runners.raster.queue_id();
+    let shaper_started = Instant::now();
     let (library, shaper) = init_startup_shaper(fonts)?;
+    let shaper_init_ms = elapsed_ms(shaper_started);
     let aliases = Arc::new(Mutex::new(images::AliasIndex::default()));
     let performance_hint = services.performance_hint();
-    let (graphics, raster_ready) = spawn_raster_port(RasterSpawnConfig {
+    let (graphics, raster_ready, local_raster_open_ms) = spawn_raster_port(RasterSpawnConfig {
         runtime: host_runtime.handle(),
         open: boot.open_raster,
         open_surface: boot.open_surface,
@@ -956,6 +996,7 @@ fn open_ui(
         },
     };
     let has_platform_runner = boot.platform_runner.is_some();
+    let plugins_started = Instant::now();
     let (registry, plugins) = crate::plugins::attach(crate::plugins::AttachPlugins {
         plugins: boot.plugins,
         modules: boot.modules,
@@ -966,6 +1007,7 @@ fn open_ui(
         io: Arc::clone(&runners.io),
         main: has_platform_runner.then(|| Arc::clone(&runners.platform)),
     })?;
+    let plugins_attach_ms = elapsed_ms(plugins_started);
     let registry = Arc::new(registry);
     let host = build_module_config(
         host_runtime.handle(),
@@ -977,7 +1019,9 @@ fn open_ui(
         has_platform_runner,
     );
     startup.checkpoint()?;
+    let js_started = Instant::now();
     let session = open(parts, host);
+    let js_open_ms = elapsed_ms(js_started);
     startup.checkpoint()?;
     let session = match session {
         Ok(opened) => Some(opened),
@@ -987,9 +1031,27 @@ fn open_ui(
             return Err(error);
         }
     };
-    if let Some(ready) = raster_ready {
-        ready.recv().map_err(|_| BootError::Panicked)??;
-    }
+    let raster_wait_started = Instant::now();
+    let raster_open_ms = if let Some(ready) = raster_ready {
+        ready.recv().map_err(|_| BootError::Panicked)??
+    } else {
+        local_raster_open_ms.unwrap_or(0.0)
+    };
+    let raster_wait_ms = elapsed_ms(raster_wait_started);
+    let boot_ready_ms = mono_ns() as f64 / 1_000_000.0;
+    let emit_stderr = boot.config.startup_timing;
+    tracing::info!(
+        target: "impasto::startup",
+        prepare_ms = startup.prepare_ms,
+        collect_fonts_ms,
+        shaper_init_ms,
+        raster_open_ms,
+        plugins_attach_ms,
+        js_open_ms,
+        raster_wait_ms,
+        boot_ready_ms,
+        "boot_ready"
+    );
     let compositor_mode = Arc::new(compositor_animation::CompositorMode::default());
     bind_vsync_routing(&boot.vsync, shell, &runners, &graphics, &compositor_mode);
     let busy = Arc::new(crate::watchdog::Busy::new());
@@ -1052,6 +1114,19 @@ fn open_ui(
         accessibility: AccessibilityState::new(false),
         diagnostics,
         performance_hint,
+        startup: Some(StartupTimings {
+            emit_stderr,
+            prepare_ms: startup.prepare_ms,
+            collect_fonts_ms,
+            shaper_init_ms,
+            raster_open_ms,
+            plugins_attach_ms,
+            js_open_ms,
+            raster_wait_ms,
+            boot_ready_ms,
+            surface_open_ms: None,
+            surface_ready_at_ms: None,
+        }),
     })
 }
 

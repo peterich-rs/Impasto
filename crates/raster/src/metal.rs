@@ -2,6 +2,7 @@
 
 use std::any::Any;
 use std::ffi::c_void;
+use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,6 +23,7 @@ use skia_safe::{
     AlphaType, ClipOp, Color, ColorSpace, ColorType, Surface, YUVAInfo, YUVColorSpace,
 };
 
+use crate::pipeline_cache::{PersistentCacheHandle, PipelineCacheStats};
 use crate::playback::{self, PlaybackOutput};
 use crate::runtime_effect::EffectFailure;
 use crate::{
@@ -34,40 +36,76 @@ type Drawable = ProtocolObject<dyn CAMetalDrawable>;
 
 /// Shared Skia Ganesh Metal context for macOS and iOS.
 pub(crate) struct MetalContext {
-    // Drop `direct_context` before `queue` and `device` so Skia releases Metal resources first.
+    // Drop `direct_context` before `_pipeline_cache`, `queue`, and `device` so Skia tears down
+    // while both Metal handles and the C++ PersistentCache bridge are still alive.
     pub(crate) direct_context: DirectContext,
+    _pipeline_cache: Option<PersistentCacheHandle>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     max_texture_size: u32,
 }
 
 impl MetalContext {
-    pub(crate) fn new() -> Result<Self, Status> {
-        let device =
-            MTLCreateSystemDefaultDevice().ok_or(Status::NoDevice(RasterBackend::Metal))?;
-        let queue = device
-            .newCommandQueue()
+    pub(crate) fn new(cache_dir: Option<&Path>) -> Result<Self, Status> {
+        objc2::rc::autoreleasepool(|_| {
+            let device =
+                MTLCreateSystemDefaultDevice().ok_or(Status::NoDevice(RasterBackend::Metal))?;
+            let queue = device
+                .newCommandQueue()
+                .ok_or(Status::NoDevice(RasterBackend::Metal))?;
+            #[expect(
+                unsafe_code,
+                reason = "Skia retains the non-null MTLDevice and MTLCommandQueue pointers"
+            )]
+            // SAFETY: `device` and `queue` are live retained Objective-C objects that outlive `backend`.
+            let backend = unsafe {
+                mtl::BackendContext::new(
+                    Retained::as_ptr(&device).cast_mut().cast(),
+                    Retained::as_ptr(&queue).cast_mut().cast(),
+                )
+            };
+            let pipeline_cache = cache_dir.and_then(|dir| {
+                let fp = format!(
+                    "{}:{}:{:?}:{}",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                    device.name(),
+                    device.registryID(),
+                );
+                PersistentCacheHandle::open(dir, "mtl", &fp)
+            });
+            let mut options = gpu::ContextOptions::new();
+            let direct_context = if let Some(cache) = pipeline_cache.as_ref() {
+                cache.attach_to(&mut options);
+                ganesh::mtl::direct_contexts::make_metal(&backend, Some(&options))
+            } else {
+                ganesh::mtl::direct_contexts::make_metal(&backend, None)
+            }
             .ok_or(Status::NoDevice(RasterBackend::Metal))?;
-        #[expect(
-            unsafe_code,
-            reason = "Skia retains the non-null MTLDevice and MTLCommandQueue pointers"
-        )]
-        // SAFETY: `device` and `queue` are live retained Objective-C objects that outlive `backend`.
-        let backend = unsafe {
-            mtl::BackendContext::new(
-                Retained::as_ptr(&device).cast_mut().cast(),
-                Retained::as_ptr(&queue).cast_mut().cast(),
-            )
-        };
-        let direct_context = ganesh::mtl::direct_contexts::make_metal(&backend, None)
-            .ok_or(Status::NoDevice(RasterBackend::Metal))?;
-        let max_texture_size = u32::try_from(direct_context.max_texture_size().max(1)).unwrap_or(1);
-        Ok(Self {
-            direct_context,
-            queue,
-            device,
-            max_texture_size,
+            let max_texture_size =
+                u32::try_from(direct_context.max_texture_size().max(1)).unwrap_or(1);
+            Ok(Self {
+                direct_context,
+                _pipeline_cache: pipeline_cache,
+                queue,
+                device,
+                max_texture_size,
+            })
         })
+    }
+
+    pub(crate) fn persist_pipeline_cache(&mut self) {}
+
+    pub(crate) fn pipeline_cache_stats(&self) -> Option<PipelineCacheStats> {
+        self._pipeline_cache
+            .as_ref()
+            .map(PersistentCacheHandle::stats)
+    }
+
+    pub(crate) fn flush_pipeline_cache_writes(&self) {
+        if let Some(cache) = self._pipeline_cache.as_ref() {
+            cache.flush_writes();
+        }
     }
 
     pub(crate) fn sync_idle(&mut self) {
@@ -221,17 +259,19 @@ impl MetalWindowSurface {
         raw_layer: NonNull<c_void>,
         pixels: PixelSize,
     ) -> Result<Self, Status> {
-        metal.check_size(pixels)?;
-        // SAFETY: the caller guarantees `raw_layer` points to a valid live `CAMetalLayer`.
-        let layer = unsafe { Retained::retain(raw_layer.as_ptr().cast::<CAMetalLayer>()) }
-            .ok_or(Status::SurfaceLost)?;
-        let mut surface = Self {
-            layer,
-            configured_size: PixelSize::default(),
-            backing: None,
-        };
-        surface.configure(metal, pixels)?;
-        Ok(surface)
+        objc2::rc::autoreleasepool(|_| {
+            metal.check_size(pixels)?;
+            // SAFETY: the caller guarantees `raw_layer` points to a valid live `CAMetalLayer`.
+            let layer = unsafe { Retained::retain(raw_layer.as_ptr().cast::<CAMetalLayer>()) }
+                .ok_or(Status::SurfaceLost)?;
+            let mut surface = Self {
+                layer,
+                configured_size: PixelSize::default(),
+                backing: None,
+            };
+            surface.configure(metal, pixels)?;
+            Ok(surface)
+        })
     }
 
     pub(crate) fn configure(
@@ -1092,7 +1132,7 @@ mod tests {
         )
         .expect("create headless rasterizer");
 
-        let metal = MetalContext::new().expect("create MetalContext on macOS");
+        let metal = MetalContext::new(None).expect("create MetalContext on macOS");
         let generation = raster.ensure_device();
         {
             let device = raster.device.as_ref().expect("device state initialized");
@@ -1300,7 +1340,7 @@ mod tests {
 
     #[test]
     fn metal_backing_partial_redraw_and_blit_match_full() {
-        let Ok(mut metal) = MetalContext::new() else {
+        let Ok(mut metal) = MetalContext::new(None) else {
             return;
         };
         let pixels = PixelSize::new(64, 64);
@@ -1423,7 +1463,7 @@ mod tests {
     fn metal_watchlist_direct_vs_backing_partial_blit_benchmark() {
         use engine::scene::{BackdropMaterial, LayerId, LayerKind, RectPaint};
 
-        let Ok(mut metal) = MetalContext::new() else {
+        let Ok(mut metal) = MetalContext::new(None) else {
             return;
         };
         // 420x860 @ 2x Retina (840x1720) Watchlist with 12 rows + bottom BackdropMaterial(sigma=20).
@@ -1759,6 +1799,140 @@ mod tests {
             p95(&mut partial_blit_ms),
             p50(&mut blit_only_ms),
             p95(&mut blit_only_ms),
+        );
+    }
+
+    #[test]
+    fn init_gpu_warms_metal_context_while_headless_stays_cpu_only() {
+        let Ok(headless) =
+            Rasterizer::headless(crate::RasterOptions::default(), FontLibrary::new())
+        else {
+            panic!("headless rasterizer failed");
+        };
+        assert!(
+            headless
+                .device
+                .as_ref()
+                .is_some_and(|dev| dev.gpu.borrow().is_none())
+        );
+
+        let Ok(mut raster) =
+            Rasterizer::create(crate::RasterOptions::default(), FontLibrary::new())
+        else {
+            panic!("create rasterizer failed");
+        };
+        assert!(raster.device.is_none());
+        if let Err(status) = raster.init_gpu() {
+            panic!("init_gpu failed: {status:?}");
+        }
+        assert!(
+            raster
+                .device
+                .as_ref()
+                .is_some_and(|dev| dev.gpu.borrow().is_some())
+        );
+        // Calling init_gpu a second time is idempotent.
+        assert!(raster.init_gpu().is_ok());
+    }
+
+    fn render_pipeline_cache_probe_scene(cache_dir: &Path) -> PipelineCacheStats {
+        let Ok(mut metal) = MetalContext::new(Some(cache_dir)) else {
+            panic!("failed to create MetalContext with persistent cache");
+        };
+        let pixels = PixelSize::new(128, 128);
+        let Ok(backing) = metal.create_backing_texture(pixels) else {
+            panic!("failed to allocate Metal backing texture");
+        };
+        let Ok(mut surface) = metal.wrap_render_target(&backing, pixels, ColorType::BGRA8888)
+        else {
+            panic!("failed to wrap Ganesh Metal render target");
+        };
+        let canvas = surface.canvas();
+        canvas.clear(Color::from_argb(255, 24, 28, 36));
+
+        let mut rrect_paint = Paint::default();
+        rrect_paint.set_anti_alias(true);
+        rrect_paint.set_color(Color::from_argb(255, 59, 130, 246));
+        let rrect =
+            skia_safe::RRect::new_rect_xy(Rect::from_xywh(12.0, 12.0, 104.0, 104.0), 18.0, 18.0);
+        canvas.draw_rrect(rrect, &rrect_paint);
+
+        let mut blur_paint = Paint::default();
+        blur_paint.set_anti_alias(true);
+        blur_paint.set_color(Color::from_argb(180, 255, 255, 255));
+        if let Some(filter) = skia_safe::image_filters::blur((4.0, 4.0), None, None, None) {
+            blur_paint.set_image_filter(filter);
+        }
+        canvas.draw_circle((64.0, 64.0), 28.0, &blur_paint);
+
+        let sksl = r#"
+            half4 main(float2 p) {
+                float2 uv = p / 128.0;
+                return half4(uv.x, uv.y, 0.5, 1.0);
+            }
+        "#;
+        if let Ok(effect) = skia_safe::RuntimeEffect::make_for_shader(sksl, None)
+            && let Some(shader) = effect.make_shader(skia_safe::Data::new_empty(), &[], None)
+        {
+            let mut fx_paint = Paint::default();
+            fx_paint.set_shader(shader);
+            canvas.draw_rect(Rect::from_xywh(20.0, 72.0, 88.0, 36.0), &fx_paint);
+        }
+
+        let _ = metal.direct_context.flush_submit_and_sync_cpu();
+        drop(surface);
+        metal.flush_pipeline_cache_writes();
+        let Some(stats) = metal.pipeline_cache_stats() else {
+            panic!("expected MetalContext persistent cache stats");
+        };
+        drop(metal);
+        stats
+    }
+
+    #[test]
+    #[ignore = "child process helper invoked by metal_persistent_cache_survives_process_restart"]
+    fn metal_persistent_cache_child_process_helper() {
+        let Some(dir) = std::env::var_os("TEST_METAL_PCACHE_DIR") else {
+            panic!("TEST_METAL_PCACHE_DIR must be set");
+        };
+        let stats = render_pipeline_cache_probe_scene(Path::new(&dir));
+        assert!(
+            stats.loads > 0 && stats.hits > 0 && stats.disk_hits > 0,
+            "expected cross-process Metal PersistentCache disk hits, got {stats:?}"
+        );
+    }
+
+    #[test]
+    fn metal_persistent_cache_survives_process_restart() {
+        let dir =
+            std::env::temp_dir().join(format!("impasto-metal-pcache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = render_pipeline_cache_probe_scene(&dir);
+        assert!(
+            first.stores > 0,
+            "expected first Ganesh Metal render to store shader entries, got {first:?}"
+        );
+
+        let Ok(exe) = std::env::current_exe() else {
+            panic!("current_exe failed");
+        };
+        let Ok(output) = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("metal::tests::metal_persistent_cache_child_process_helper")
+            .arg("--ignored")
+            .arg("--nocapture")
+            .env("TEST_METAL_PCACHE_DIR", &dir)
+            .output()
+        else {
+            panic!("failed to spawn child process");
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            output.status.success(),
+            "child process failed: status={:?}\nstdout={}\nstderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
         );
     }
 }

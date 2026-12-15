@@ -176,13 +176,25 @@ impl Inbox {
         id.0 > self.retired_surface.load(Ordering::Acquire)
     }
 
-    pub fn discard_surface(&self, id: crate::SurfaceId) {
-        self.retired_surface.fetch_max(id.0, Ordering::AcqRel);
-        lock(&self.state).commands.retain(|command| match command {
-            Command::SurfaceReady(target) => target.id != id,
-            Command::SurfaceChanged { id: queued, .. } => *queued != id,
+    /// Marks `id` retired and drops any queued open/resize commands for it.
+    ///
+    /// Returns `true` only when `Inbox::bind` has not yet attached a UI consumer
+    /// and either an undelivered `Command::SurfaceReady(id)` was removed from the
+    /// queue or `id` was already retired before bind, proving that neither `UiHost`
+    /// nor `RasterHost` has ever observed `id`.
+    pub fn discard_surface(&self, id: crate::SurfaceId) -> bool {
+        let already_retired = self.retired_surface.fetch_max(id.0, Ordering::AcqRel) >= id.0;
+        let mut state = lock(&self.state);
+        let mut removed_ready = false;
+        state.commands.retain(|command| match command {
+            Command::SurfaceReady(target) if target.id == id => {
+                removed_ready = true;
+                false
+            }
+            Command::SurfaceChanged { id: queued, .. } if *queued == id => false,
             _ => true,
         });
+        state.notify.is_none() && (removed_ready || already_retired)
     }
 
     #[cfg(test)]

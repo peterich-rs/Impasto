@@ -18,7 +18,7 @@ const FONT: &[u8] = raster::DEFAULT_SANS_FONT;
 pub(crate) struct Bundle {
     pub launch: Launch,
     pub font_family: String,
-    pub font: Vec<u8>,
+    pub font: Arc<[u8]>,
     pub decoder: Arc<dyn ImageDecoder>,
     pub modules: Vec<Module>,
     pub plugins: Option<embedder::PluginBundle>,
@@ -83,7 +83,7 @@ pub(crate) fn prepare(
         Ok(Bundle {
             launch,
             font_family: FONT_FAMILY.into(),
-            font: FONT.to_vec(),
+            font: Arc::from(FONT),
             decoder: Arc::new(decode::Decoder::new(root.join("assets"))),
             modules: Vec::new(),
             plugins,

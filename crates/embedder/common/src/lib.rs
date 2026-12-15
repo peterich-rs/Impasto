@@ -149,6 +149,10 @@ pub trait FramePerformanceHint: Send + Sync {
 
 pub trait Services: Send {
     fn font(&self, family: &str) -> Option<&[u8]>;
+    /// Shared ownership view of the primary font bytes to avoid a second copy during boot.
+    fn shared_font(&self, family: &str) -> Option<Arc<[u8]>> {
+        self.font(family).map(Arc::from)
+    }
     /// Application name supplied by the platform bundle, when available.
     fn app_display_name(&self) -> Option<&str> {
         None
@@ -194,6 +198,10 @@ pub trait Services: Send {
     /// Extra font files registered after the primary family. The default is empty.
     fn extra_fonts(&self) -> Vec<(String, Vec<u8>)> {
         Vec::new()
+    }
+    /// OS-installed font family aliases resolved through the platform font manager without file I/O.
+    fn system_font_aliases(&self) -> &'static [(&'static str, &'static [&'static str])] {
+        &[]
     }
     /// Optional platform scheduler hint sink (for example, Android ADPF).
     fn performance_hint(&self) -> Option<Arc<dyn FramePerformanceHint>> {

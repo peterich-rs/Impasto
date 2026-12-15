@@ -14,6 +14,7 @@ mod inline_image;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 mod metal;
 mod picture_cache;
+mod pipeline_cache;
 mod playback;
 mod profiler;
 mod runtime_effect;
@@ -51,6 +52,7 @@ pub use fonts::{FontLibrary, ShapeStats};
 pub use gpu_view::{GpuContext, GpuViewError, GpuViewFormat, GpuViewId, GpuViewProducer};
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 pub use metal::MetalSliceBatch;
+pub use pipeline_cache::PipelineCacheStats;
 pub use profiler::{
     GpuFrameTiming, GpuPassKind, GpuPassSource, GpuPassTiming, GpuSample, GpuTimingStatus,
     GpuTimingUpdate,
@@ -267,6 +269,45 @@ impl GpuBackend {
             Self::Unsupported => {}
         }
     }
+
+    fn persist_pipeline_cache(&mut self) {
+        match self {
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            Self::Metal(metal) => metal.persist_pipeline_cache(),
+            #[cfg(target_os = "android")]
+            Self::Vulkan(vk) => vk.persist_pipeline_cache(),
+            #[cfg(target_os = "android")]
+            Self::Gles(egl) => egl.persist_pipeline_cache(),
+            #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+            Self::Unsupported => {}
+        }
+    }
+
+    fn pipeline_cache_stats(&self) -> Option<PipelineCacheStats> {
+        match self {
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            Self::Metal(metal) => metal.pipeline_cache_stats(),
+            #[cfg(target_os = "android")]
+            Self::Vulkan(vk) => vk.pipeline_cache_stats(),
+            #[cfg(target_os = "android")]
+            Self::Gles(egl) => egl.pipeline_cache_stats(),
+            #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+            Self::Unsupported => None,
+        }
+    }
+
+    fn flush_pipeline_cache_writes(&self) {
+        match self {
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            Self::Metal(metal) => metal.flush_pipeline_cache_writes(),
+            #[cfg(target_os = "android")]
+            Self::Vulkan(vk) => vk.flush_pipeline_cache_writes(),
+            #[cfg(target_os = "android")]
+            Self::Gles(egl) => egl.flush_pipeline_cache_writes(),
+            #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+            Self::Unsupported => {}
+        }
+    }
 }
 
 struct DeviceState {
@@ -296,6 +337,7 @@ impl DeviceState {
 impl Drop for DeviceState {
     fn drop(&mut self) {
         if let Some(gpu) = self.gpu.get_mut().as_mut() {
+            gpu.persist_pipeline_cache();
             gpu.sync_idle();
         }
         self.textures.clear();
@@ -352,6 +394,7 @@ pub struct Rasterizer {
     gpu_sample: GpuSample,
     render_time_ms: f64,
     first_render_ms: Option<f64>,
+    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
     pipeline_cache_dir: Option<std::path::PathBuf>,
 }
 
@@ -381,6 +424,7 @@ impl Rasterizer {
             gpu_sample: GpuSample::default(),
             render_time_ms: 0.0,
             first_render_ms: None,
+            #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
             pipeline_cache_dir: None,
         })
     }
@@ -424,7 +468,14 @@ impl Rasterizer {
         reason = "retains the public cache-directory contract for embedders"
     )]
     pub unsafe fn set_pipeline_cache_directory(&mut self, directory: std::path::PathBuf) {
-        self.pipeline_cache_dir = Some(directory);
+        #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+        {
+            self.pipeline_cache_dir = Some(directory);
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+        {
+            let _ = directory;
+        }
     }
 
     pub fn enable_gpu_timing(&mut self) {
@@ -566,6 +617,32 @@ impl Rasterizer {
         self.fonts.sweep();
         if let Some(device) = self.device.as_ref() {
             device.picture_cache.borrow_mut().trim(120);
+        }
+    }
+
+    /// Persists dirty GPU pipeline cache blobs on healthy devices (normal backgrounding,
+    /// idle window, or clean shutdown). Never called during OOM or memory-warning trim.
+    pub fn persist_pipeline_cache(&mut self) {
+        if let Some(device) = self.device.as_ref()
+            && let Some(gpu) = device.gpu.borrow_mut().as_mut()
+        {
+            gpu.persist_pipeline_cache();
+        }
+    }
+
+    /// Returns persistent GPU cache hit/store counters when a cache directory is active.
+    pub fn pipeline_cache_stats(&self) -> Option<PipelineCacheStats> {
+        self.device
+            .as_ref()
+            .and_then(|device| device.gpu.borrow().as_ref()?.pipeline_cache_stats())
+    }
+
+    /// Blocks until any queued asynchronous pipeline cache writes finish on disk.
+    pub fn flush_pipeline_cache_writes(&self) {
+        if let Some(device) = self.device.as_ref()
+            && let Some(gpu) = device.gpu.borrow().as_ref()
+        {
+            gpu.flush_pipeline_cache_writes();
         }
     }
 

@@ -276,6 +276,7 @@ impl TestHarness {
             accessibility: AccessibilityState::new(true),
             diagnostics: DiagnosticsBridge::new(None, None, None, None, false, Vec::new(), None),
             performance_hint: None,
+            startup: None,
         };
         Self {
             runtime,
@@ -1541,6 +1542,147 @@ fn performance_hint_receives_presented_frames_interactions_and_lifecycle() {
     harness.command(Command::Lifecycle(engine::session::Lifecycle::Hidden));
     harness.command(Command::Lifecycle(engine::session::Lifecycle::Resumed));
     assert_eq!(*spy.active_transitions.lock().unwrap(), vec![false, true]);
+}
+
+fn wait_with_timeout(wait: DropWait, id: SurfaceId, timeout: std::time::Duration) -> bool {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        wait.wait(id);
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(timeout).is_ok()
+}
+
+fn dummy_surface_target(id: SurfaceId) -> SurfaceTarget {
+    SurfaceTarget {
+        id,
+        layer: NativePtr(std::ptr::null_mut()),
+        metrics: Metrics::new(320.0, 240.0, 1.0),
+        pixels: raster::PixelSize::new(320, 240),
+    }
+}
+
+#[test]
+fn early_surface_destroy_before_inbox_bind_fast_acks_without_blocking_on_boot() {
+    let Ok(runtime) = crate::HostRuntime::new() else {
+        panic!("HostRuntime::new failed");
+    };
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let Ok(link) = start_async(
+        runtime,
+        move || {
+            let _ = release_rx.recv();
+            Err(crate::BootError::Cancelled)
+        },
+        |_| {},
+    ) else {
+        panic!("start_async failed");
+    };
+
+    let id = SurfaceId::fresh();
+    link.post(Command::SurfaceReady(dummy_surface_target(id)));
+    link.begin_destroy(id);
+    assert!(
+        wait_with_timeout(link.drop_wait(), id, std::time::Duration::from_secs(2)),
+        "DropWait must resolve immediately when SurfaceReady was discarded before Inbox::bind"
+    );
+    // Duplicate destroy on the same surface ID stays idempotent and non-blocking.
+    link.begin_destroy(id);
+    assert!(wait_with_timeout(
+        link.drop_wait(),
+        id,
+        std::time::Duration::from_secs(2),
+    ));
+
+    let _ = release_tx.send(());
+    let _ = link.shutdown_and_join();
+}
+
+#[test]
+fn rapid_surface_recreate_during_boot_discards_first_and_keeps_second() {
+    let inbox = Inbox::new();
+    let first = SurfaceId::fresh();
+    let second = SurfaceId::fresh();
+    inbox.post(Command::SurfaceReady(dummy_surface_target(first)));
+    assert!(inbox.discard_surface(first));
+    inbox.post(Command::SurfaceReady(dummy_surface_target(second)));
+    assert!(!inbox.admits_surface(first));
+    assert!(inbox.admits_surface(second));
+    assert!(matches!(
+        inbox.pop(),
+        Some(Command::SurfaceReady(target)) if target.id == second
+    ));
+}
+
+#[test]
+fn discard_surface_after_inbox_bind_never_fast_acks_even_if_queued() {
+    let inbox = Inbox::new();
+    inbox.bind(Arc::new(|| {}));
+    let id = SurfaceId::fresh();
+    inbox.post(Command::SurfaceReady(dummy_surface_target(id)));
+    assert!(
+        !inbox.discard_surface(id),
+        "fast-ack must only apply while Inbox is unbound"
+    );
+}
+
+#[test]
+fn destroy_after_surface_dequeued_waits_for_raster_retirement_ack() {
+    let mut harness = TestHarness::new();
+    let id = SurfaceId::fresh();
+    harness.runtime.inbox.bind(Arc::new(|| {}));
+    harness.command(Command::SurfaceReady(dummy_surface_target(id)));
+    assert_eq!(harness.runtime.surface.active, Some(id));
+
+    assert!(harness.acks.arm(id));
+    assert!(!harness.runtime.inbox.discard_surface(id));
+    assert!(!harness.acks.poll(id));
+
+    harness.command(Command::SurfaceDestroyed { id });
+    assert!(wait_with_timeout(
+        DropWait {
+            acks: Arc::clone(&harness.acks),
+        },
+        id,
+        std::time::Duration::from_secs(2),
+    ));
+    assert_eq!(harness.runtime.surface.active, None);
+}
+
+#[test]
+fn startup_failure_unblocks_pending_drop_wait() {
+    let Ok(runtime) = crate::HostRuntime::new() else {
+        panic!("HostRuntime::new failed");
+    };
+    let (fail_tx, fail_rx) = mpsc::channel::<()>();
+    let (started_tx, started_rx) = mpsc::channel();
+    let Ok(link) = start_async(
+        runtime,
+        move || {
+            let _ = fail_rx.recv();
+            Err(crate::BootError::Platform("injected boot failure".into()))
+        },
+        move |res| {
+            let _ = started_tx.send(res);
+        },
+    ) else {
+        panic!("start_async failed");
+    };
+
+    // Arm DropWait for a surface id that was never in Inbox (so fast-ack does not fire).
+    let id = SurfaceId::fresh();
+    link.begin_destroy(id);
+    let _ = fail_tx.send(());
+    assert!(
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok()
+    );
+    assert!(
+        wait_with_timeout(link.drop_wait(), id, std::time::Duration::from_secs(2)),
+        "startup failure must close Acks and unblock DropWait"
+    );
+    let _ = link.shutdown_and_join();
 }
 
 mod external_images;

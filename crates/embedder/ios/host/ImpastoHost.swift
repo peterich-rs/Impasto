@@ -343,7 +343,12 @@ public final class ImpastoHost {
         }
 
         prepare()
-        guard state == .ready, let handle = connection.handle else { return }
+        // If `prepare()` just opened `connection.handle`, synchronize Lifecycle and Focus
+        // before enqueueing `SurfaceReady` so `SurfaceGate.visible` is accurate on first frame.
+        setLifecycle(presentation, focused: candidate.hasWindowFocus)
+        guard controller === candidate, state == .preparing || state == .ready,
+              let handle = connection.handle
+        else { return }
         guard retiring == nil else { return }
         if display !== scene.screen {
             retireSurface()
@@ -398,7 +403,9 @@ public final class ImpastoHost {
         }
 
         surface = Surface(id: id, layer: view.metalLayer, metrics: metrics)
-        externalTextures.setActive(true)
+        if state == .ready {
+            externalTextures.setActive(true)
+        }
         platformViews.attach(over: view)
         candidate.showWaitingForFrame()
         updateSemanticsDemand(candidate)
@@ -408,7 +415,7 @@ public final class ImpastoHost {
     }
 
     func updatePowerSource() {
-        guard state == .ready, let handle = connection.handle else { return }
+        guard state == .preparing || state == .ready, let handle = connection.handle else { return }
         let external = UIDevice.current.batteryState != .unplugged
         if onExternalPower != external {
             onExternalPower = external
@@ -449,9 +456,14 @@ public final class ImpastoHost {
         switch Int(kind) {
         case IMPASTO_IOS_EVENT_READY:
             guard state == .preparing else { return }
-            onExternalPower = nil
-            refreshRate = nil
+            if surface == nil {
+                onExternalPower = nil
+                refreshRate = nil
+            }
             transition(.ready)
+            if surface != nil {
+                externalTextures.setActive(true)
+            }
             updatePowerSource()
 #if DEBUG
             ImpastoDevelopmentSession.current?.attach(owner: self) { [weak self] revision in
@@ -630,7 +642,7 @@ public final class ImpastoHost {
         _ candidate: ImpastoViewController, _ sample: PointerSample,
         history: [ImpastoIOSPointerPoint] = []
     ) -> Bool {
-        guard controller === candidate, let handle = connection.handle, let surface else { return false }
+        guard controller === candidate, state == .ready, let handle = connection.handle, let surface else { return false }
         if sample.phase != .cancel && lifecycle != .resumed { return false }
         if sample.phase == .down {
             frameClock.notePointerDown()

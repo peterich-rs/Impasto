@@ -144,7 +144,7 @@ impl Vsync for DisplayLink {
 
 struct HostServices {
     font_family: String,
-    font: Vec<u8>,
+    font: Arc<[u8]>,
     events: Arc<Events>,
     surface: Cell<u64>,
     ime: RefCell<Option<String>>,
@@ -158,6 +158,10 @@ struct HostServices {
 impl Services for HostServices {
     fn font(&self, family: &str) -> Option<&[u8]> {
         (family == self.font_family).then_some(&self.font)
+    }
+
+    fn shared_font(&self, family: &str) -> Option<Arc<[u8]>> {
+        (family == self.font_family).then(|| Arc::clone(&self.font))
     }
 
     fn restoration(&self) -> Option<Restoration> {
@@ -268,6 +272,7 @@ impl ImpastoIOSHost {
         host_runtime: embedder::HostRuntime,
         events: Arc<Events>,
     ) -> Result<Self, BootError> {
+        let _ = embedder::mono_ns();
         #[cfg(debug_assertions)]
         let development =
             DevelopmentConfig::read().map_err(|error| BootError::Platform(error.to_string()))?;
@@ -309,6 +314,12 @@ impl ImpastoIOSHost {
             host_runtime,
             move || {
                 let app = bundle::prepare(root, boot_platform, boot_native_events)?;
+                let pipeline_cache_dir = app
+                    .plugin_services
+                    .paths
+                    .cache_dir()
+                    .ok()
+                    .map(|dir| dir.join("impasto-pipeline-cache"));
                 Ok(Boot {
                     font_family: app.font_family.clone(),
                     launch: app.launch,
@@ -339,8 +350,24 @@ impl ImpastoIOSHost {
                         || MainThreadMarker::new().is_some(),
                     )),
                     launch_url,
-                    open_raster: Box::new(|fonts| {
-                        Rasterizer::create(raster::RasterOptions::default(), fonts)
+                    open_raster: Box::new(move |fonts| {
+                        let mut raster =
+                            Rasterizer::create(raster::RasterOptions::default(), fonts)?;
+                        if let Some(directory) = &pipeline_cache_dir {
+                            #[expect(
+                                unsafe_code,
+                                reason = "directory comes from iOS app sandbox CachesDirectory"
+                            )]
+                            // SAFETY: `pipeline_cache_dir` is an app-private subdirectory under
+                            // iOS `NSSearchPathDirectory::CachesDirectory`.
+                            unsafe {
+                                raster.set_pipeline_cache_directory(directory.clone());
+                            }
+                        }
+                        if let Err(status) = raster.init_gpu() {
+                            tracing::warn!(target: "impasto::gpu", ?status, "eager Metal context init failed; deferring to surface attach");
+                        }
+                        Ok(raster)
                     }),
                     open_surface: Box::new(move |raster, target| {
                         Ok(Box::new(MetalSurface::open(

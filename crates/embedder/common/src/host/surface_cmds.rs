@@ -1,8 +1,9 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use engine::session::Metrics;
 
-use super::{Acks, RasterHost, UiHost, arm, note_scale};
+use super::{Acks, RasterHost, UiHost, arm, elapsed_ms, mono_ns, note_scale};
 use crate::command::{Command, SurfaceId, SurfaceTarget};
 use crate::error::BootError;
 use crate::surface::{Changed, Destroyed, OpenRetry, PendingMetrics, Ready};
@@ -68,6 +69,7 @@ enum OpenOutcome {
         id: SurfaceId,
         metrics: Metrics,
         replaced: Option<SurfaceId>,
+        open_ms: f64,
     },
     Retry {
         id: SurfaceId,
@@ -125,11 +127,13 @@ fn open(graphics: &mut RasterHost, target: SurfaceTarget, attempts: u32) -> Open
     let _span = tracing::info_span!(target: "impasto::render::surface", "surface_open",
         surface = id.0, attempts)
     .entered();
+    let open_started = Instant::now();
     match graphics
         .surfaces
         .ready(target, &mut raster, graphics.open_surface.as_mut())
     {
         Ready::Opened { replaced, .. } => {
+            let open_ms = elapsed_ms(open_started);
             for frame in graphics.external_gpu.values_mut() {
                 if frame.image.is_none() {
                     frame.import(&mut raster);
@@ -142,6 +146,7 @@ fn open(graphics: &mut RasterHost, target: SurfaceTarget, attempts: u32) -> Open
                 id,
                 metrics,
                 replaced,
+                open_ms,
             }
         }
         Ready::Failed(
@@ -173,10 +178,19 @@ fn apply(runtime: &mut UiHost, result: OpenOutcome, acks: &Arc<Acks>) -> Result<
     }
     match result {
         OpenOutcome::Opened {
-            metrics, replaced, ..
+            metrics,
+            replaced,
+            open_ms,
+            ..
         } => {
             if let Some(old) = replaced {
                 acks.signal(old);
+            }
+            if let Some(startup) = runtime.startup.as_mut()
+                && startup.surface_open_ms.is_none()
+            {
+                startup.surface_open_ms = Some(open_ms);
+                startup.surface_ready_at_ms = Some(mono_ns() as f64 / 1_000_000.0);
             }
             runtime.services.surface_attached(id);
             runtime.surface.active = Some(id);

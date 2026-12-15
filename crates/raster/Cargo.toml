@@ -15,8 +15,12 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 raw-window-handle = "0.6"
 rustc-hash = "2"
 base64 = "0.22"
+blake3 = "1"
 image-webp = "0.2"
 skia-safe = { version = "0.158.0", features = ["textlayout"] }
+
+[build-dependencies]
+cc = "1"
 
 [target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies]
 skia-safe = { version = "0.158.0", features = ["ganesh", "metal", "textlayout"] }

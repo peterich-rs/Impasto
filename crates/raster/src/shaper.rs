@@ -53,11 +53,13 @@ pub struct SkiaShaper {
     metrics_cache: FxHashMap<u64, CachedParagraph>,
     canvas_cache: FxHashMap<u64, CachedCanvas>,
     stats: ShapeStats,
+    #[cfg(test)]
+    sync_count: u32,
 }
 
 impl SkiaShaper {
     pub fn new(library: FontLibrary) -> Self {
-        let mut shaper = Self {
+        Self {
             library,
             synced_revision: u64::MAX,
             registered_families: Vec::new(),
@@ -66,9 +68,9 @@ impl SkiaShaper {
             metrics_cache: FxHashMap::default(),
             canvas_cache: FxHashMap::default(),
             stats: ShapeStats::default(),
-        };
-        shaper.sync_fonts();
-        shaper
+            #[cfg(test)]
+            sync_count: 0,
+        }
     }
 
     pub fn library(&self) -> FontLibrary {
@@ -92,12 +94,12 @@ impl SkiaShaper {
             tracing::warn!(target: "impasto::text", family, "rejected empty font registration");
             return false;
         }
-        let data = Data::new_copy(&bytes);
-        if self.font_mgr.new_from_data(data, None).is_none() {
+        let data = Data::new_with_owner(Arc::clone(&bytes));
+        let Some(typeface) = self.font_mgr.new_from_data(data, None) else {
             tracing::warn!(target: "impasto::text", family, "rejected invalid font face");
             return false;
-        }
-        if !self.library.register(family, bytes) {
+        };
+        if !self.library.register_typeface(family, bytes, typeface) {
             return false;
         }
         let invalidated = u32::try_from(self.metrics_cache.len() + self.canvas_cache.len())
@@ -109,7 +111,6 @@ impl SkiaShaper {
             .stats
             .registration_invalidated
             .saturating_add(invalidated);
-        self.sync_fonts();
         true
     }
 
@@ -117,23 +118,42 @@ impl SkiaShaper {
         self.register_shared(family, Arc::from(bytes))
     }
 
-    fn sync_fonts(&mut self) {
-        let (revision, fonts) = self.library.snapshot();
-        if self.synced_revision == revision {
-            return;
+    /// Registers an OS-installed typeface under `alias` without reading font files into memory.
+    pub fn register_system_alias(&mut self, alias: &str, candidates: &[&str]) -> bool {
+        if alias.is_empty() {
+            return false;
         }
+        let Some(typeface) = candidates
+            .iter()
+            .find_map(|name| self.font_mgr.match_family_style(name, FontStyle::normal()))
+        else {
+            return false;
+        };
+        if !self.library.register_system_typeface(alias, typeface) {
+            return false;
+        }
+        let invalidated = u32::try_from(self.metrics_cache.len() + self.canvas_cache.len())
+            .unwrap_or(u32::MAX)
+            .max(1);
+        self.metrics_cache.clear();
+        self.canvas_cache.clear();
+        self.stats.registration_invalidated = self
+            .stats
+            .registration_invalidated
+            .saturating_add(invalidated);
+        true
+    }
+
+    fn sync_fonts(&mut self) {
+        let Some((revision, fonts)) = self.library.snapshot_if_changed(self.synced_revision) else {
+            return;
+        };
         let mut provider = TypefaceFontProvider::new();
         let mut families = Vec::with_capacity(fonts.len());
         for entry in &fonts {
-            let data = Data::new_copy(&entry.bytes);
-            if let Some(typeface) = self.font_mgr.new_from_data(data, None) {
-                let _ = self
-                    .library
-                    .intern_typeface(&typeface, Some(Arc::clone(&entry.bytes)), 0);
-                provider.register_typeface(typeface, Some(entry.family.as_str()));
-                if !families.contains(&entry.family) {
-                    families.push(entry.family.clone());
-                }
+            provider.register_typeface(entry.typeface.clone(), Some(entry.family.as_str()));
+            if !families.contains(&entry.family) {
+                families.push(entry.family.clone());
             }
         }
         let mut collection = FontCollection::new();
@@ -142,6 +162,10 @@ impl SkiaShaper {
         self.font_collection = collection;
         self.registered_families = families;
         self.synced_revision = revision;
+        #[cfg(test)]
+        {
+            self.sync_count = self.sync_count.saturating_add(1);
+        }
     }
 
     fn build_paragraph(
@@ -902,7 +926,6 @@ impl Shaper for SkiaShaper {
             .stats
             .registration_invalidated
             .saturating_add(invalidated);
-        self.sync_fonts();
     }
 
     fn register_shared_font(&mut self, family: &str, bytes: Arc<[u8]>) -> bool {
@@ -1370,5 +1393,112 @@ mod tests {
         assert_eq!(metrics.inline_placements.len(), 2);
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].id, 1);
+    }
+
+    #[test]
+    fn lazy_sync_batches_registrations_and_skips_unchanged_revisions() {
+        let library = FontLibrary::new();
+        let mut shaper = SkiaShaper::new(library.clone());
+        assert_eq!(shaper.sync_count, 0);
+        assert!(shaper.register("Sans", DEFAULT_SANS_FONT));
+        assert!(shaper.register("Display", DEFAULT_SANS_FONT));
+        assert_eq!(shaper.sync_count, 0);
+
+        let key = metrics_key(
+            Arc::from("Hello"),
+            Arc::new(TextStyle::default()),
+            &[],
+            16.0,
+            200.0,
+        );
+        let first = shaper.metrics(&key);
+        assert!(first.size.width > 0.0);
+        assert_eq!(shaper.sync_count, 1);
+        assert!(
+            library
+                .snapshot_if_changed(shaper.synced_revision)
+                .is_none()
+        );
+
+        // Subsequent shaping calls must not trigger another FontCollection rebuild.
+        let second = shaper.metrics(&key);
+        assert_eq!(first.size, second.size);
+        assert_eq!(shaper.sync_count, 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_system_aliases_preserve_cjk_and_monospace_metrics() {
+        let Ok(arial) = std::fs::read("/System/Library/Fonts/Supplemental/Arial.ttf") else {
+            panic!("macOS system Arial.ttf missing");
+        };
+        let Ok(hiragino) = std::fs::read("/System/Library/Fonts/Hiragino Sans GB.ttc") else {
+            panic!("macOS system Hiragino Sans GB.ttc missing");
+        };
+        let Ok(sf_mono) = std::fs::read("/System/Library/Fonts/SFNSMono.ttf") else {
+            panic!("macOS system SFNSMono.ttf missing");
+        };
+
+        let mut file_shaper = SkiaShaper::new(FontLibrary::new());
+        assert!(file_shaper.register("Sans", &arial));
+        assert!(file_shaper.register("SansCJK", &hiragino));
+        assert!(file_shaper.register("Monospace", &sf_mono));
+
+        let mut alias_shaper = SkiaShaper::new(FontLibrary::new());
+        assert!(alias_shaper.register("Sans", &arial));
+        assert!(
+            alias_shaper.register_system_alias("SansCJK", &["Hiragino Sans GB", "PingFang SC"])
+        );
+        assert!(
+            alias_shaper.register_system_alias(
+                "Monospace",
+                &[".SF NS Mono", "SF Mono", "Menlo", "Courier"]
+            )
+        );
+        assert!(
+            alias_shaper.register_system_alias(
+                "monospace",
+                &[".SF NS Mono", "SF Mono", "Menlo", "Courier"]
+            )
+        );
+
+        let cjk_key = metrics_key(
+            Arc::from("中文测试排版布局"),
+            Arc::new(TextStyle::default()),
+            &[],
+            16.0,
+            400.0,
+        );
+        let file_cjk = file_shaper.metrics(&cjk_key);
+        let alias_cjk = alias_shaper.metrics(&cjk_key);
+        assert_eq!(file_cjk.size.width, alias_cjk.size.width);
+        assert_eq!(file_cjk.size.height, alias_cjk.size.height);
+        assert_eq!(file_cjk.lines[0].baseline, alias_cjk.lines[0].baseline);
+
+        let mono_upper = metrics_key(
+            Arc::from("iiiiWWWW"),
+            Arc::new(TextStyle {
+                family: Some("Monospace".to_owned()),
+                ..TextStyle::default()
+            }),
+            &[],
+            16.0,
+            400.0,
+        );
+        let mono_lower = metrics_key(
+            Arc::from("iiiiWWWW"),
+            Arc::new(TextStyle {
+                family: Some("monospace".to_owned()),
+                ..TextStyle::default()
+            }),
+            &[],
+            16.0,
+            400.0,
+        );
+        let file_mono = file_shaper.metrics(&mono_upper);
+        let alias_mono_upper = alias_shaper.metrics(&mono_upper);
+        let alias_mono_lower = alias_shaper.metrics(&mono_lower);
+        assert_eq!(file_mono.size.width, alias_mono_upper.size.width);
+        assert_eq!(alias_mono_upper.size.width, alias_mono_lower.size.width);
     }
 }

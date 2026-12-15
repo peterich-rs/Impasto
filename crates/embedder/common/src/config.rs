@@ -18,6 +18,8 @@ pub struct HostConfig {
     pub compositor_enabled: bool,
     /// Emit periodic FPS summary logs from the presentation thread.
     pub fps_reporter: bool,
+    /// Emit a single structured startup-to-first-frame timing summary line to stderr.
+    pub startup_timing: bool,
     /// Optional startup Perfetto trace export path (runs a 5-second startup capture).
     pub trace_output_path: Option<PathBuf>,
     /// Capture detail and GPU timing options for startup and on-demand traces.
@@ -39,6 +41,7 @@ impl Default for HostConfig {
         Self {
             compositor_enabled: true,
             fps_reporter: false,
+            startup_timing: false,
             trace_output_path: None,
             trace_capture: TraceCaptureConfig::default(),
             telemetry_profile: None,
@@ -137,6 +140,9 @@ impl HostConfig {
         let fps_reporter = get_str("IMPASTO_FPS")
             .as_deref()
             .is_some_and(|value| !value.is_empty() && value != "0");
+        let startup_timing = get_str("IMPASTO_STARTUP_TIMING")
+            .as_deref()
+            .is_some_and(|value| !value.is_empty() && value != "0");
         let trace_output_path = get("IMPASTO_TRACE")
             .filter(|value| !value.is_empty() && value != "1")
             .map(PathBuf::from);
@@ -174,6 +180,7 @@ impl HostConfig {
         Self {
             compositor_enabled,
             fps_reporter,
+            startup_timing,
             trace_output_path,
             trace_capture: TraceCaptureConfig { detail, gpu },
             telemetry_profile,
@@ -226,6 +233,7 @@ mod tests {
         let cfg = parse(&[
             ("IMPASTO_COMPOSITOR", "0"),
             ("IMPASTO_FPS", "1"),
+            ("IMPASTO_STARTUP_TIMING", "1"),
             ("IMPASTO_TRACE", "/tmp/boot.pftrace"),
             ("IMPASTO_TRACE_DETAIL", "detailed"),
             ("IMPASTO_TRACE_GPU", "0"),
@@ -246,6 +254,7 @@ mod tests {
         ]);
         assert!(!cfg.compositor_enabled);
         assert!(cfg.fps_reporter);
+        assert!(cfg.startup_timing);
         assert_eq!(
             cfg.trace_output_path,
             Some(PathBuf::from("/tmp/boot.pftrace"))
