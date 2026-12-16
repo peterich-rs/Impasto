@@ -78,6 +78,15 @@ def stat3(text: str) -> list[float]:
     return [float(part) for part in text.split("/")]
 
 
+def percentile(values: list[float], p: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    last = len(ordered) - 1
+    idx = min(last, max(0, round(p * last)))
+    return ordered[idx]
+
+
 def terminate_process(proc: subprocess.Popen[str]) -> None:
     if proc.poll() is not None:
         return
@@ -99,7 +108,7 @@ def pack_bundle(impasto_bin: Path, bundle_path: Path, stall_ms: int, verbose: bo
     subprocess.run(cmd, cwd=REPO, check=True)
 
 
-def run_once(host_bin: Path, bundle_path: Path, verbose: bool) -> dict:
+def run_once(host_bin: Path, bundle_path: Path, verbose: bool, series_path: Path) -> dict:
     cmd = [
         str(host_bin),
         "--title",
@@ -113,10 +122,15 @@ def run_once(host_bin: Path, bundle_path: Path, verbose: bool) -> dict:
         str(DEFAULT_ASSETS),
     ]
     if verbose:
-        print("$ IMPASTO_FPS=1 IMPASTO_DEVTOOLS=0", " ".join(cmd), file=sys.stderr)
+        print(
+            f"$ IMPASTO_FPS=1 IMPASTO_FPS_OUT={series_path} IMPASTO_DEVTOOLS=0",
+            " ".join(cmd),
+            file=sys.stderr,
+        )
     env = {
         **os.environ,
         "IMPASTO_FPS": "1",
+        "IMPASTO_FPS_OUT": str(series_path),
         "IMPASTO_DEVTOOLS": "0",
     }
     proc = subprocess.Popen(
@@ -131,8 +145,10 @@ def run_once(host_bin: Path, bundle_path: Path, verbose: bool) -> dict:
     assert proc.stdout is not None
 
     log: list[str] = []
-    result: dict = {"seconds": {}}
+    result: dict = {"seconds": {}, "frames": {}}
     scenario: str | None = None
+    windows: list[tuple[str, float, float]] = []
+    window_start_ms: float | None = None
     skip = 0
     done_at: float | None = None
 
@@ -153,15 +169,20 @@ def run_once(host_bin: Path, bundle_path: Path, verbose: bool) -> dict:
                 result.setdefault("startup", int(m["ms"]))
                 continue
             if m := MARK_RE.search(raw):
+                now_ms = time.time() * 1000.0
+                if scenario is not None and window_start_ms is not None:
+                    windows.append((scenario, window_start_ms, now_ms))
                 name = m["name"]
                 if name == "done":
                     scenario = None
+                    window_start_ms = None
                     if done_at is None:
                         done_at = time.monotonic()
                         t = threading.Thread(target=stop_later, daemon=True)
                         t.start()
                 else:
                     scenario = name
+                    window_start_ms = now_ms
                     skip = 1
                 continue
             if scenario and (m := FPS_RE.search(raw)):
@@ -183,6 +204,24 @@ def run_once(host_bin: Path, bundle_path: Path, verbose: bool) -> dict:
         watchdog.cancel()
         terminate_process(proc)
 
+    if series_path.is_file():
+        warmup_ms = 1000.0
+        for line in series_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            wall_ms = row.get("wall_ms")
+            if not isinstance(wall_ms, (int, float)):
+                continue
+            for name, start_ms, end_ms in windows:
+                if start_ms + warmup_ms <= wall_ms <= end_ms:
+                    result["frames"].setdefault(name, []).append(row)
+                    break
+
     if "startup" not in result:
         sys.stderr.write("".join(log[-50:]))
         raise SystemExit("jank run failed to emit impasto::startup first_frame")
@@ -197,24 +236,56 @@ def summarize(runs: list[dict], budget_ms: float) -> dict:
     }
     for name in ("animation", "scroll"):
         seconds = [s for r in runs for s in r["seconds"].get(name, [])]
-        if not seconds:
+        frames = [f for r in runs for f in r.get("frames", {}).get(name, [])]
+        if not seconds and not frames:
             continue
-        hz = statistics.median(s["hz"] for s in seconds)
+        if seconds:
+            hz = statistics.median(s["hz"] for s in seconds)
+            fps_p50 = round(statistics.median(s["fps"] for s in seconds), 1)
+        else:
+            intervals = [f["interval_ms"] for f in frames if f.get("interval_ms", 0) > 0]
+            hz = round(1000.0 / statistics.median(intervals)) if intervals else 60.0
+            gaps_only = [f["gap_ms"] for f in frames if isinstance(f.get("gap_ms"), (int, float)) and f["gap_ms"] > 0]
+            fps_p50 = round(1000.0 / statistics.median(gaps_only), 1) if gaps_only else 0.0
         if hz <= 0:
             continue
-        out[name] = {
-            "hz": hz,
-            "refresh_ms": round(1000.0 / hz, 2),
-            "fps_p50": round(statistics.median(s["fps"] for s in seconds), 1),
-            "frame_p50_ms": round(statistics.median(s["frame"][0] for s in seconds), 2),
-            "frame_p95_ms": round(max(s["frame"][1] for s in seconds), 2),
-            "frame_max_ms": round(max(s["frame"][2] for s in seconds), 2),
-            "gap_p50_ms": round(statistics.median(s["gap"][0] for s in seconds), 2),
-            "gap_p95_ms": round(max(s["gap"][1] for s in seconds), 2),
-            "gap_max_ms": round(max(s["gap"][2] for s in seconds), 2),
-            "over_pct": max(s["over"] for s in seconds),
-            "seconds": len(seconds),
-        }
+        if frames:
+            work_vals = [float(f["work_ms"]) for f in frames]
+            gap_vals = [float(f["gap_ms"]) for f in frames if isinstance(f.get("gap_ms"), (int, float))]
+            encode_vals = [float(f["encode_ms"]) for f in frames if isinstance(f.get("encode_ms"), (int, float))]
+            over_frames = sum(1 for f in frames if f.get("over"))
+            out[name] = {
+                "hz": hz,
+                "refresh_ms": round(1000.0 / hz, 2),
+                "fps_p50": fps_p50,
+                "frame_p50_ms": round(percentile(work_vals, 0.50), 2),
+                "frame_p95_ms": round(percentile(work_vals, 0.95), 2),
+                "frame_p99_ms": round(percentile(work_vals, 0.99), 2),
+                "frame_max_ms": round(max(work_vals), 2),
+                "gap_p50_ms": round(percentile(gap_vals, 0.50), 2) if gap_vals else 0.0,
+                "gap_p95_ms": round(percentile(gap_vals, 0.95), 2) if gap_vals else 0.0,
+                "gap_p99_ms": round(percentile(gap_vals, 0.99), 2) if gap_vals else 0.0,
+                "gap_max_ms": round(max(gap_vals), 2) if gap_vals else 0.0,
+                "encode_p50_ms": round(percentile(encode_vals, 0.50), 2) if encode_vals else 0.0,
+                "encode_p95_ms": round(percentile(encode_vals, 0.95), 2) if encode_vals else 0.0,
+                "over_pct": round((over_frames * 100.0) / len(frames), 1),
+                "frames": len(frames),
+                "seconds": len(seconds),
+            }
+        else:
+            out[name] = {
+                "hz": hz,
+                "refresh_ms": round(1000.0 / hz, 2),
+                "fps_p50": fps_p50,
+                "frame_p50_ms": round(statistics.median(s["frame"][0] for s in seconds), 2),
+                "frame_p95_ms": round(max(s["frame"][1] for s in seconds), 2),
+                "frame_max_ms": round(max(s["frame"][2] for s in seconds), 2),
+                "gap_p50_ms": round(statistics.median(s["gap"][0] for s in seconds), 2),
+                "gap_p95_ms": round(max(s["gap"][1] for s in seconds), 2),
+                "gap_max_ms": round(max(s["gap"][2] for s in seconds), 2),
+                "over_pct": max(s["over"] for s in seconds),
+                "seconds": len(seconds),
+            }
     return out
 
 
@@ -245,11 +316,14 @@ def print_summary(now: dict) -> None:
         if not s:
             print(f"{name}: no samples", file=sys.stderr)
             continue
+        p99 = f"/{s['frame_p99_ms']}" if "frame_p99_ms" in s else ""
+        gap_p99 = f"/{s['gap_p99_ms']}" if "gap_p99_ms" in s else ""
+        count_tag = f"{s['frames']}f/{s['seconds']}s" if "frames" in s else f"{s['seconds']}s"
         print(
             f"{name}: fps={s['fps_p50']}@{s['hz']:.0f}Hz "
-            f"frame p50/p95/max={s['frame_p50_ms']}/{s['frame_p95_ms']}/{s['frame_max_ms']} ms "
-            f"gap p50/p95/max={s['gap_p50_ms']}/{s['gap_p95_ms']}/{s['gap_max_ms']} ms "
-            f"over={s['over_pct']}% ({s['seconds']}s)",
+            f"frame p50/p95{'/p99' if p99 else ''}/max={s['frame_p50_ms']}/{s['frame_p95_ms']}{p99}/{s['frame_max_ms']} ms "
+            f"gap p50/p95{'/p99' if gap_p99 else ''}/max={s['gap_p50_ms']}/{s['gap_p95_ms']}{gap_p99}/{s['gap_max_ms']} ms "
+            f"over={s['over_pct']}% ({count_tag})",
             file=sys.stderr,
         )
 
@@ -275,7 +349,10 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="impasto-jank-") as tmpdir:
         bundle = Path(tmpdir) / "jank.js"
         pack_bundle(impasto_bin, bundle, args.stall, args.verbose)
-        runs = [run_once(host_bin, bundle, args.verbose) for _ in range(args.runs)]
+        runs = [
+            run_once(host_bin, bundle, args.verbose, Path(tmpdir) / f"frames-{idx}.jsonl")
+            for idx in range(args.runs)
+        ]
 
     now = summarize(runs, args.budget_ms)
     print(json.dumps(now, indent=2))

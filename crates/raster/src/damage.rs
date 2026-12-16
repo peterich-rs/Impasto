@@ -37,6 +37,20 @@ pub const PARTIAL_REDRAW_MAX_FRACTION: f64 = 0.55;
 /// Extra safety margin (scene points) added to filter kernels and clips for AA coverage.
 const FILTER_AA_PAD: f32 = 2.0;
 
+/// Returns the conservative viewport bounds in logical scene points for frustum culling.
+pub(crate) fn viewport_logical_rect(pixels: PixelSize, scale: f32) -> Option<Rect> {
+    if !pixels.is_usable() || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let inv = 1.0 / scale;
+    Some(Rect::from_ltrb(
+        -FILTER_AA_PAD,
+        -FILTER_AA_PAD,
+        pixels.width as f32 * inv + FILTER_AA_PAD,
+        pixels.height as f32 * inv + FILTER_AA_PAD,
+    ))
+}
+
 impl DamageRect {
     /// Clips to the target and returns a physical-pixel scissor `[x, y, w, h]`.
     pub fn to_u32_clamped(self, pixels: PixelSize) -> Option<[u32; 4]> {

@@ -871,6 +871,7 @@ fn freeze_paragraph(
     let ink_bounds = ink_bounds.expand(1.5);
 
     Some(Arc::new(ShapedParagraph {
+        id: ShapedParagraph::next_id(),
         size,
         ink_bounds,
         runs: runs.into_boxed_slice(),

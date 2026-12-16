@@ -16,7 +16,7 @@ use skia_safe::{
 use crate::color::{build_gradient_stops, srgb_u8_with_alpha};
 use crate::fonts::FontLibrary;
 use crate::geometry::{RectShape, matrix_from_affine, rect_from_array};
-use crate::playback::draw_shaped_paragraph_with_paint;
+use crate::playback::{TextPlaybackCache, draw_shaped_paragraph_with_paint};
 use crate::{GpuImage, RenderStats};
 
 pub(crate) fn canvas_composite_to_blend(mode: CanvasComposite) -> BlendMode {
@@ -247,6 +247,7 @@ pub(crate) fn draw_canvas(
     fonts: &FontLibrary,
     textures: &FxHashMap<std::sync::Arc<str>, GpuImage>,
     path_cache: &mut SkPathCache,
+    text_cache: &mut TextPlaybackCache,
     stats: &mut RenderStats,
     point_scale: f32,
 ) {
@@ -427,7 +428,15 @@ pub(crate) fn draw_canvas(
                 stats.draws = stats.draws.saturating_add(1);
             }
             CanvasOp::Text(text) => {
-                draw_canvas_text(canvas, text, fonts, textures, stats, point_scale);
+                draw_canvas_text(
+                    canvas,
+                    text,
+                    fonts,
+                    text_cache,
+                    textures,
+                    stats,
+                    point_scale,
+                );
             }
             CanvasOp::Image(img) => {
                 draw_canvas_image(canvas, img, textures, stats);
@@ -460,6 +469,7 @@ fn draw_canvas_text(
     canvas: &Canvas,
     text: &CanvasTextOp,
     fonts: &FontLibrary,
+    text_cache: &mut TextPlaybackCache,
     textures: &FxHashMap<std::sync::Arc<str>, GpuImage>,
     stats: &mut RenderStats,
     point_scale: f32,
@@ -505,7 +515,15 @@ fn draw_canvas_text(
     canvas.concat(&matrix_from_affine(text.ctm));
     canvas.concat(&matrix_from_affine(squeeze));
     canvas.translate((text.x, text.y));
-    draw_shaped_paragraph_with_paint(canvas, shaped, fonts, &paint, stats, point_scale);
+    draw_shaped_paragraph_with_paint(
+        canvas,
+        shaped,
+        fonts,
+        text_cache,
+        &paint,
+        stats,
+        point_scale,
+    );
     canvas.restore();
 }
 

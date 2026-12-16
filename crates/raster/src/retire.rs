@@ -146,6 +146,19 @@ impl RetirementQueue {
         done
     }
 
+    /// Runs `task` on the lazy background completion thread without tracking a
+    /// lease fence (used for asynchronous GPU timestamp readbacks).
+    #[cfg_attr(
+        not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
+        expect(
+            dead_code,
+            reason = "background GPU timing readback is scheduled by Apple, Android, and tests"
+        )
+    )]
+    pub(crate) fn schedule_detached(&mut self, task: impl FnOnce() + Send + 'static) {
+        self.waiter.schedule(Box::new(task));
+    }
+
     /// Records a newly submitted frame and returns leases ready to drop now.
     pub(crate) fn on_frame_submitted(&mut self, completion: FrameCompletion) -> Vec<Lease> {
         self.submitted_seq = self.submitted_seq.saturating_add(1);

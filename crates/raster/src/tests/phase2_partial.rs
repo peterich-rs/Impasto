@@ -1038,3 +1038,85 @@ fn t13_compositor_program_executes_multistage_sequence_and_loop_autonomously_on_
     tree.commit_compositor_state(&snap3);
     assert!((tree.motion_value_get(x).unwrap() - 80.0).abs() < 1e-3);
 }
+
+#[test]
+fn reinstall_identical_uploaded_texture_preserves_partial_redraw() {
+    let mut builder = SceneBuilder::new(1);
+    builder.picture(
+        LayerId(0),
+        [rect([10.0, 10.0, 20.0, 20.0], [200, 60, 60, 255])],
+    );
+    builder.picture(
+        LayerId(0),
+        [rect([10.0, 100.0, 180.0, 20.0], [60, 120, 200, 255])],
+    );
+    let tree = Arc::new(builder.tree);
+    let size = PixelSize::new(200, 200);
+    let mut raster = headless(FontLibrary::new());
+    let mut target = None;
+
+    let rgba = [255u8; 4 * 4 * 4];
+    let Some(img) = GpuImage::from_rgba(1, 4, 4, &rgba) else {
+        panic!("GpuImage::from_rgba failed");
+    };
+    raster.install_uploaded("asset://logo.png", &img);
+    assert!(
+        raster
+            .submit_shared_layers(Arc::clone(&tree), 1.0, |_| None)
+            .is_ok()
+    );
+    let _ = render_persistent(&mut raster, &mut target, size);
+
+    // Re-installing the exact same revision must NOT bump texture_mutation_epoch.
+    raster.install_uploaded("asset://logo.png", &img);
+    let mut next = (*tree).clone();
+    next.epoch = 2;
+    let delta = patch(
+        &mut next,
+        0,
+        [rect([10.0, 10.0, 20.0, 20.0], [60, 200, 90, 255])],
+    );
+    assert!(
+        raster
+            .submit_scene(Arc::new(next), 1.0, Some(&delta), |_| None)
+            .is_ok()
+    );
+    let _ = render_persistent(&mut raster, &mut target, size);
+    let stats = raster.submit_stats().render;
+    assert!(
+        stats.partial_redraw,
+        "re-installing unchanged uploaded image must keep partial redraw active (full_reason={:?})",
+        stats.full_redraw_reason
+    );
+}
+
+#[test]
+fn full_redraw_culls_offscreen_layers_outside_viewport() {
+    let mut builder = SceneBuilder::new(1);
+    // Visible layer inside 200x200 viewport.
+    builder.picture(
+        LayerId(0),
+        [rect([10.0, 10.0, 40.0, 40.0], [220, 80, 80, 255])],
+    );
+    // Offscreen layers well below viewport bottom (y = 400..700).
+    for i in 0..5u16 {
+        let y = 400.0 + f32::from(i) * 50.0;
+        builder.picture(
+            LayerId(0),
+            [rect([10.0, y, 100.0, 30.0], [80, 160, 220, 255])],
+        );
+    }
+    let tree = Arc::new(builder.tree);
+    let size = PixelSize::new(200, 200);
+    let mut raster = headless(FontLibrary::new());
+    let mut target = None;
+    assert!(raster.submit_shared_layers(tree, 1.0, |_| None).is_ok());
+    let _ = render_persistent(&mut raster, &mut target, size);
+    let stats = raster.submit_stats().render;
+    assert!(!stats.partial_redraw);
+    assert!(
+        stats.layers_culled >= 5,
+        "expected full redraw to frustum-cull 5 offscreen layers, got {}",
+        stats.layers_culled
+    );
+}

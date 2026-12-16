@@ -16,8 +16,9 @@ def samples(root, rounds):
     for _ in range(rounds):
         result = subprocess.run(
             [
-                "cargo", "test", "--locked", "-p", "impasto-raster",
-                "bench_partial_redraw", "--", "--ignored", "--nocapture",
+                "cargo", "test", "--release", "--locked", "-p", "impasto-raster",
+                "--test", "bench", "bench_partial_redraw", "--",
+                "--ignored", "--nocapture", "--test-threads=1",
             ],
             cwd=root, env=env, check=True, text=True, stdout=subprocess.PIPE,
         )
@@ -63,7 +64,7 @@ def main():
     for root in roots:
         data = samples(root, args.rounds)
         results[str(root.resolve())] = {"paired": compare(data), "samples": data}
-    report = json.dumps({"host": platform.platform(), "profile": "test", "checkouts": results}, indent=2)
+    report = json.dumps({"host": platform.platform(), "profile": "release", "checkouts": results}, indent=2)
     if args.out:
         args.out.write_text(report + "\n", encoding="utf-8")
     else:

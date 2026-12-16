@@ -792,6 +792,7 @@ fn spawn_raster_port(
     let surface_gate = inbox.surface_gate();
     let raster_aliases = Arc::clone(aliases);
     let enable_gpu_timing = links.enable_gpu_timing;
+    let telemetry = links.telemetry.clone();
     let load_image = Arc::clone(&links.load_image);
     let upload = Arc::clone(&links.upload);
     let create = move || {
@@ -799,6 +800,11 @@ fn spawn_raster_port(
         let mut raster = open(library).map_err(BootError::Engine)?;
         if enable_gpu_timing {
             raster.enable_gpu_timing();
+        }
+        if let Some(hub) = telemetry {
+            raster.set_gpu_timing_sink(Some(Arc::new(move |update| {
+                hub.patch_gpu_timing(update);
+            })));
         }
         let open_ms = elapsed_ms(started);
         Ok::<_, BootError>((
@@ -1111,9 +1117,11 @@ fn open_ui(
         boot.inspect_dir,
         boot.dump_list,
         frame_listeners(),
-        boot.config
-            .fps_reporter
-            .then(|| Arc::new(Mutex::new(crate::timing::FpsReporter::new()))),
+        (boot.config.fps_reporter || boot.config.fps_output_path.is_some()).then(|| {
+            Arc::new(Mutex::new(crate::timing::FpsReporter::with_output(
+                boot.config.fps_output_path.as_deref(),
+            )))
+        }),
     );
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     diagnostics.attach_remote(links.remote, boot.config.devtools.console_eval);
