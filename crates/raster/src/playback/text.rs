@@ -53,6 +53,13 @@ pub(crate) struct TextPlaybackCache {
     pub(crate) blob_misses: u64,
 }
 
+/// Identity of one shaped run drawn through the playback text cache.
+struct DrawnRun<'a> {
+    paragraph_id: u64,
+    index: usize,
+    run: &'a ShapedRun,
+}
+
 impl TextPlaybackCache {
     /// Clears cached `TextBlob`s (e.g., on `trim()` or device loss) while keeping small
     /// device-independent `Typeface` handles warm.
@@ -154,12 +161,15 @@ impl TextPlaybackCache {
         &mut self,
         canvas: &Canvas,
         fonts: &FontLibrary,
-        paragraph_id: u64,
-        run_index: usize,
-        run: &ShapedRun,
+        drawn: DrawnRun<'_>,
         paint: &Paint,
         grid: GlyphGrid,
     ) -> bool {
+        let DrawnRun {
+            paragraph_id,
+            index: run_index,
+            run,
+        } = drawn;
         if run.glyphs.is_empty() {
             return false;
         }
@@ -382,9 +392,11 @@ fn emit_shaped(
             if text_cache.draw_run(
                 canvas,
                 fonts,
-                shaped.id,
-                run_index,
-                run,
+                DrawnRun {
+                    paragraph_id: shaped.id,
+                    index: run_index,
+                    run,
+                },
                 &sh_paint,
                 GlyphGrid::Local,
             ) {
@@ -396,7 +408,17 @@ fn emit_shaped(
     for (run_index, run) in shaped.runs.iter().enumerate() {
         match ink {
             ParagraphInk::Paint(paint) => {
-                if text_cache.draw_run(canvas, fonts, shaped.id, run_index, run, paint, grid) {
+                if text_cache.draw_run(
+                    canvas,
+                    fonts,
+                    DrawnRun {
+                        paragraph_id: shaped.id,
+                        index: run_index,
+                        run,
+                    },
+                    paint,
+                    grid,
+                ) {
                     stats.draws = stats.draws.saturating_add(1);
                 }
             }
@@ -413,7 +435,17 @@ fn emit_shaped(
                 if paint.alpha() == 0 && paint.shader().is_none() {
                     continue;
                 }
-                if text_cache.draw_run(canvas, fonts, shaped.id, run_index, run, &paint, grid) {
+                if text_cache.draw_run(
+                    canvas,
+                    fonts,
+                    DrawnRun {
+                        paragraph_id: shaped.id,
+                        index: run_index,
+                        run,
+                    },
+                    &paint,
+                    grid,
+                ) {
                     stats.draws = stats.draws.saturating_add(1);
                 }
             }
@@ -590,7 +622,7 @@ mod tests {
         let mut shaper = SkiaShaper::new(fonts.clone());
         assert!(shaper.register_shared("Sans", Arc::from(DEFAULT_SANS_FONT)));
         let style = TextStyle {
-            font_family: Arc::from("Sans"),
+            family: Some("Sans".to_owned()),
             ..TextStyle::default()
         };
         let key = metrics_key(
@@ -600,7 +632,7 @@ mod tests {
             14.0,
             200.0,
         );
-        let Some(shaped) = shaper.metrics(&key).shaped else {
+        let Some(shaped) = shaper.metrics(&key).shaped.clone() else {
             panic!("expected shaped paragraph");
         };
 

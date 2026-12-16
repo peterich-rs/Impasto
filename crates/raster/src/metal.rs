@@ -145,7 +145,7 @@ mod observed_queue {
         unsafe impl NSObjectProtocol for ObservedCommandQueue {}
 
         impl ObservedCommandQueue {
-            #[unsafe(method(commandBuffer))]
+            #[unsafe(method_id(commandBuffer))]
             fn command_buffer(&self) -> Option<Retained<CommandBuffer>> {
                 let ivars = self.ivars();
                 let buffer = ivars.inner.commandBuffer();
@@ -155,7 +155,7 @@ mod observed_queue {
                 buffer
             }
 
-            #[unsafe(method(commandBufferWithDescriptor:))]
+            #[unsafe(method_id(commandBufferWithDescriptor:))]
             fn command_buffer_with_descriptor(
                 &self,
                 descriptor: &MTLCommandBufferDescriptor,
@@ -168,7 +168,7 @@ mod observed_queue {
                 buffer
             }
 
-            #[unsafe(method(commandBufferWithUnretainedReferences))]
+            #[unsafe(method_id(commandBufferWithUnretainedReferences))]
             fn command_buffer_with_unretained_references(&self) -> Option<Retained<CommandBuffer>> {
                 let ivars = self.ivars();
                 let buffer = ivars.inner.commandBufferWithUnretainedReferences();
@@ -178,7 +178,7 @@ mod observed_queue {
                 buffer
             }
 
-            #[unsafe(method(device))]
+            #[unsafe(method_id(device))]
             fn device(&self) -> Retained<ProtocolObject<dyn MTLDevice>> {
                 self.ivars().inner.device()
             }
@@ -991,7 +991,7 @@ impl Rasterizer {
                                 &frame.shader_uniform_overrides,
                                 None,
                                 resolved_damage.to_logical_rect(frame.scale),
-                                Some(&frame.bounds.world_bounds),
+                                Some(&frame.bounds),
                                 frame.scale,
                                 pixels,
                                 elapsed_secs,
@@ -1066,7 +1066,7 @@ impl Rasterizer {
                             &frame.shader_uniform_overrides,
                             None,
                             crate::damage::viewport_logical_rect(pixels, frame.scale),
-                            Some(&frame.bounds.world_bounds),
+                            Some(&frame.bounds),
                             frame.scale,
                             pixels,
                             elapsed_secs,
@@ -1292,7 +1292,7 @@ impl Rasterizer {
                             &frame.shader_uniform_overrides,
                             None,
                             resolved_damage.to_logical_rect(frame.scale),
-                            Some(&frame.bounds.world_bounds),
+                            Some(&frame.bounds),
                             frame.scale,
                             pixels,
                             elapsed_secs,
@@ -1364,7 +1364,7 @@ impl Rasterizer {
                         &frame.shader_uniform_overrides,
                         None,
                         crate::damage::viewport_logical_rect(pixels, frame.scale),
-                        Some(&frame.bounds.world_bounds),
+                        Some(&frame.bounds),
                         frame.scale,
                         pixels,
                         elapsed_secs,
@@ -1570,7 +1570,7 @@ impl Rasterizer {
             &frame.shader_uniform_overrides,
             subset,
             crate::damage::viewport_logical_rect(pixels, frame.scale),
-            Some(&frame.bounds.world_bounds),
+            Some(&frame.bounds),
             frame.scale,
             pixels,
             elapsed_secs,
@@ -2490,7 +2490,7 @@ mod tests {
                 &empty_uniforms,
                 None,
                 header_logical,
-                Some(&bounds_a.world_bounds),
+                Some(&bounds_a),
                 scale,
                 pixels,
                 0.0,

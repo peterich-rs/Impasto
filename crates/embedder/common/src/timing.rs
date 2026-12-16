@@ -654,7 +654,7 @@ pub(crate) fn record_frame(
 /// Writes `frame.json` for `IMPASTO_INSPECT`. Uses the timing already recorded
 /// for the frame. Does not start another clock.
 pub fn write_inspect(
-    dir: &std::path::Path,
+    dir: &Path,
     timing: &FrameTiming,
     tree: Option<&engine::scene::LayerTree>,
 ) -> std::io::Result<()> {
@@ -949,6 +949,8 @@ mod tests {
 
     #[test]
     fn fps_reporter_writes_per_frame_jsonl_and_flushes_on_drop() {
+        use std::time::Duration;
+
         let dir = std::env::temp_dir().join(format!("impasto-fps-jsonl-{}", std::process::id()));
         let path = dir.join("frames.jsonl");
         let _ = std::fs::remove_dir_all(&dir);

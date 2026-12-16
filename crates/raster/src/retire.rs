@@ -147,14 +147,8 @@ impl RetirementQueue {
     }
 
     /// Runs `task` on the lazy background completion thread without tracking a
-    /// lease fence (used for asynchronous GPU timestamp readbacks).
-    #[cfg_attr(
-        not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
-        expect(
-            dead_code,
-            reason = "background GPU timing readback is scheduled by Apple, Android, and tests"
-        )
-    )]
+    /// lease fence. Metal timestamp readback is the only caller.
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
     pub(crate) fn schedule_detached(&mut self, task: impl FnOnce() + Send + 'static) {
         self.waiter.schedule(Box::new(task));
     }

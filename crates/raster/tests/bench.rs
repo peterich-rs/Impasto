@@ -50,7 +50,7 @@ fn shaped_text(
     color: [u8; 4],
 ) -> Command {
     let style = TextStyle {
-        font_family: Arc::from("Sans"),
+        family: Some("Sans".to_owned()),
         ..TextStyle::default()
     };
     let key = metrics_key(Arc::from(text), Arc::new(style), &[], font_size, max_width);

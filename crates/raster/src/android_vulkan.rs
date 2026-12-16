@@ -1362,7 +1362,7 @@ impl Rasterizer {
                     &frame.shader_uniform_overrides,
                     None,
                     crate::damage::viewport_logical_rect(render_pixels, frame.scale),
-                    Some(&frame.bounds.world_bounds),
+                    Some(&frame.bounds),
                     frame.scale,
                     render_pixels,
                     elapsed_secs,

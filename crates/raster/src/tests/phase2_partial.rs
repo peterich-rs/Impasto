@@ -1042,7 +1042,7 @@ fn t13_compositor_program_executes_multistage_sequence_and_loop_autonomously_on_
 #[test]
 fn reinstall_identical_uploaded_texture_preserves_partial_redraw() {
     let mut builder = SceneBuilder::new(1);
-    builder.picture(
+    let changed = builder.picture(
         LayerId(0),
         [rect([10.0, 10.0, 20.0, 20.0], [200, 60, 60, 255])],
     );
@@ -1070,11 +1070,13 @@ fn reinstall_identical_uploaded_texture_preserves_partial_redraw() {
     // Re-installing the exact same revision must NOT bump texture_mutation_epoch.
     raster.install_uploaded("asset://logo.png", &img);
     let mut next = (*tree).clone();
-    next.epoch = 2;
     let delta = patch(
         &mut next,
-        0,
-        [rect([10.0, 10.0, 20.0, 20.0], [60, 200, 90, 255])],
+        vec![changed],
+        [(
+            0,
+            Arc::from([rect([10.0, 10.0, 20.0, 20.0], [60, 200, 90, 255])]),
+        )],
     );
     assert!(
         raster
