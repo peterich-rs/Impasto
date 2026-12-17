@@ -42,3 +42,29 @@ Impasto currently targets macOS 13+ (Metal), iOS 15+ (UIKit / Metal), and Androi
   just android-build-check
   just android-device-test
   ```
+
+## Cross-Compilation (CLI & Release Targets)
+
+Impasto uses `zig` + `cargo-zigbuild` for Linux cross-compilation (pinned glibc 2.28 and static musl binaries), native Apple SDK cross-architecture compilation for macOS (`aarch64-apple-darwin` + `x86_64-apple-darwin` on Apple Silicon), and `cargo-xwin` (or native MSVC) for Windows.
+
+- **Inspect local toolchain and targets**:
+  ```sh
+  just cross-doctor
+  just cross-setup --all
+  ```
+- **Build and verify Linux CLI binaries from macOS or Linux**:
+  ```sh
+  just cross-cli x86_64-unknown-linux-gnu --release --verify
+  just cross-cli aarch64-unknown-linux-gnu --release --verify
+  just cross-cli x86_64-unknown-linux-musl --release --verify
+  just cross-cli aarch64-unknown-linux-musl --release --verify
+  ```
+- **Build all Linux targets in one command**:
+  ```sh
+  just cross-linux-all --release
+  ```
+- **Verify and package a release archive locally**:
+  ```sh
+  tools/cross-build.sh build aarch64-unknown-linux-gnu --release --glibc 2.28 --verify --package-archive 0.1.0 --output-dir target/dist
+  ```
+- **Artifact contract**: `tools/verify-cross-artifact.py` checks ELF/Mach-O/PE architecture headers, enforces the Linux `GLIBC` version ceiling (default `2.28`) with no `libstdc++`/`libfontconfig` dynamic dependencies, and confirms `*-musl` binaries are statically linked.

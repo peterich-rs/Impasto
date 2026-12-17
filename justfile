@@ -2,6 +2,7 @@ set shell := ["bash", "-euc"]
 
 root := justfile_directory()
 logo := root / "crates/embedder/macos/assets"
+cli := root / "tools/impasto-cli.sh"
 
 default:
     @just --list
@@ -29,10 +30,10 @@ vsync-check:
 
 standard-check:
     cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-javascript --test standard_contract
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- analyze --standard
+    "{{cli}}" analyze --standard
 
 typecheck:
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- analyze --framework
+    "{{cli}}" analyze --framework
 
 check: fmt-check declarations-check boundaries clippy test test-ts standard-check typecheck
     @echo "check ok"
@@ -44,10 +45,10 @@ test:
 
 # Framework TypeScript suite in headless QuickJS.
 test-ts:
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- test --framework
+    "{{cli}}" test --framework
 
 gallery-test: gallery-dist
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- --project "{{root}}/examples/gallery" test
+    "{{cli}}" --project "{{root}}/examples/gallery" test
 
 gallery-tests: gallery-dist
     cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-runtime-js --features gallery-tests tests::gallery_tests
@@ -66,52 +67,52 @@ coverage:
 
 # Build the standalone Gallery ESM for the example workflow.
 gallery-dist:
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- --project "{{root}}/examples/gallery" pack src/quotes.tsx dist/quotes.js
+    "{{cli}}" --project "{{root}}/examples/gallery" pack src/quotes.tsx dist/quotes.js
 
 host: gallery-dist
     cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-embedder-macos -- --title "Impasto Gallery" --js "{{root}}/examples/gallery/dist/quotes.js" "{{logo}}"
 
 # Build and run the unified Impasto Showcase app and tests.
 showcase-dist:
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- --project "{{root}}/examples/showcase" pack src/main.tsx dist/showcase.js
+    "{{cli}}" --project "{{root}}/examples/showcase" pack src/main.tsx dist/showcase.js
 
 showcase: showcase-dist
     cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-embedder-macos -- --title "Impasto Showcase" --width 1120 --height 760 --js "{{root}}/examples/showcase/dist/showcase.js" "{{root}}/examples/showcase/assets"
 
 showcase-test:
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- --project "{{root}}/examples/showcase" sync --platform macos
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- --project "{{root}}/examples/showcase" analyze --platform macos --deny-warnings
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- --project "{{root}}/examples/showcase" test
+    "{{cli}}" --project "{{root}}/examples/showcase" sync --platform macos
+    "{{cli}}" --project "{{root}}/examples/showcase" analyze --platform macos --deny-warnings
+    "{{cli}}" --project "{{root}}/examples/showcase" test
 
 # Build and run the Glisse Liquid Glass component library showcase and tests.
 glisse-dist:
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- --project "{{root}}/examples/glisse" pack src/main.tsx dist/glisse.js
+    "{{cli}}" --project "{{root}}/examples/glisse" pack src/main.tsx dist/glisse.js
 
 glisse: glisse-dist
     cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-embedder-macos -- --title "Glisse — Liquid Glass for Impasto" --width 1240 --height 820 --js "{{root}}/examples/glisse/dist/glisse.js"
 
 glisse-test:
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- --project "{{root}}/examples/glisse" sync --platform macos
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- --project "{{root}}/examples/glisse" analyze --platform macos --deny-warnings
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- --project "{{root}}/examples/glisse" test
+    "{{cli}}" --project "{{root}}/examples/glisse" sync --platform macos
+    "{{cli}}" --project "{{root}}/examples/glisse" analyze --platform macos --deny-warnings
+    "{{cli}}" --project "{{root}}/examples/glisse" test
 
 # Build and run the Sakuga VFX anime-reactive component library showcase and tests.
 sakuga-dist:
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- --project "{{root}}/examples/sakuga" pack src/main.tsx dist/sakuga.js
+    "{{cli}}" --project "{{root}}/examples/sakuga" pack src/main.tsx dist/sakuga.js
 
 sakuga: sakuga-dist
     cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-embedder-macos -- --title "Sakuga VFX — Anime-Reactive UI for Impasto" --width 1280 --height 860 --js "{{root}}/examples/sakuga/dist/sakuga.js"
 
 sakuga-test:
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- --project "{{root}}/examples/sakuga" sync --platform macos
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- --project "{{root}}/examples/sakuga" analyze --platform macos --deny-warnings
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- --project "{{root}}/examples/sakuga" test
+    "{{cli}}" --project "{{root}}/examples/sakuga" sync --platform macos
+    "{{cli}}" --project "{{root}}/examples/sakuga" analyze --platform macos --deny-warnings
+    "{{cli}}" --project "{{root}}/examples/sakuga" test
 
 # Unified benchmark suite and release microbenchmarks.
 bench-test:
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- --project "{{root}}/examples/bench" sync --platform macos
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- --project "{{root}}/examples/bench" analyze --platform macos --deny-warnings
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- --project "{{root}}/examples/bench" test
+    "{{cli}}" --project "{{root}}/examples/bench" sync --platform macos
+    "{{cli}}" --project "{{root}}/examples/bench" analyze --platform macos --deny-warnings
+    "{{cli}}" --project "{{root}}/examples/bench" test
 
 bench-rust:
     cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-runtime-js --test bench -- --ignored --nocapture --test-threads=1
@@ -131,20 +132,49 @@ devtools-desktop:
     #!/usr/bin/env bash
     set -euo pipefail
     app="{{root}}/examples/devtools-desktop"
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- --project "$app" sync --platform macos
+    "{{cli}}" --project "$app" sync --platform macos
     CARGO_TARGET_DIR="{{root}}/target/devtools-core" cargo clippy --manifest-path "$app/rust/Cargo.toml" --config "$app/.impasto/cargo/.cargo/config.toml" --config "$app/.impasto/cargo/Cargo.toml" --all-targets -- -D warnings
     CARGO_TARGET_DIR="{{root}}/target/devtools-core" cargo test --manifest-path "$app/rust/Cargo.toml" --config "$app/.impasto/cargo/.cargo/config.toml" --config "$app/.impasto/cargo/Cargo.toml"
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- --project "$app" analyze --platform macos --deny-warnings
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- --project "$app" test
+    "{{cli}}" --project "$app" analyze --platform macos --deny-warnings
+    "{{cli}}" --project "$app" test
 
 # Relocatable CLI, framework sources and pinned native TypeScript.
 cli-dist:
     cargo run --locked --release --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- sdk-dist "{{root}}/target/cli-dist"
 
+# ---- Cross-Compilation (Zig / cargo-zigbuild / cargo-xwin) ----
+
+# Diagnose local cross-compilation tools and installed Rust targets.
+cross-doctor:
+    "{{root}}/tools/cross-build.sh" doctor
+
+# Install Rust cross-compilation targets (pass --all or explicit triples).
+[positional-arguments]
+cross-setup *args:
+    "{{root}}/tools/cross-build.sh" setup "$@"
+
+# Cross-check a target without linking (e.g. `just cross-check aarch64-unknown-linux-gnu`).
+[positional-arguments]
+cross-check target *args:
+    "{{root}}/tools/cross-build.sh" check "$@"
+
+# Cross-compile impasto-cli for a target (e.g. `just cross-cli x86_64-unknown-linux-gnu --release --verify`).
+[positional-arguments]
+cross-cli target *args:
+    "{{root}}/tools/cross-build.sh" build "$@"
+
+# Cross-compile and verify all Linux CLI targets (GNU glibc 2.28 + static musl).
+[positional-arguments]
+cross-linux-all *args:
+    "{{root}}/tools/cross-build.sh" build x86_64-unknown-linux-gnu --verify "$@"
+    "{{root}}/tools/cross-build.sh" build aarch64-unknown-linux-gnu --verify "$@"
+    "{{root}}/tools/cross-build.sh" build x86_64-unknown-linux-musl --verify "$@"
+    "{{root}}/tools/cross-build.sh" build aarch64-unknown-linux-musl --verify "$@"
+
 # ---- Mobile ----
 
 ios-build-check:
-    cargo run --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli -- --project "{{root}}/examples/gallery" build ios --ios-simulator --debug
+    "{{cli}}" --project "{{root}}/examples/gallery" build ios --ios-simulator --debug
 
 [positional-arguments]
 ios-sim-test *args:
@@ -205,7 +235,7 @@ media-build-check platform:
       *) echo "Expected macos, ios, or android" >&2; exit 2 ;;
     esac
     for app in media-webview-acceptance native-camera; do
-      cli=(cargo run --locked -p impasto-cli -- --project "{{root}}/examples/$app")
+      cli=("{{cli}}" --project "{{root}}/examples/$app")
       "${cli[@]}" sync --platform "{{platform}}"
       "${cli[@]}" analyze --platform "{{platform}}" --deny-warnings
       "${cli[@]}" "${build[@]}"
