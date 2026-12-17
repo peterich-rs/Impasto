@@ -37,6 +37,20 @@ pub const PARTIAL_REDRAW_MAX_FRACTION: f64 = 0.55;
 /// Extra safety margin (scene points) added to filter kernels and clips for AA coverage.
 const FILTER_AA_PAD: f32 = 2.0;
 
+/// Returns the conservative viewport bounds in logical scene points for frustum culling.
+pub(crate) fn viewport_logical_rect(pixels: PixelSize, scale: f32) -> Option<Rect> {
+    if !pixels.is_usable() || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let inv = 1.0 / scale;
+    Some(Rect::from_ltrb(
+        -FILTER_AA_PAD,
+        -FILTER_AA_PAD,
+        pixels.width as f32 * inv + FILTER_AA_PAD,
+        pixels.height as f32 * inv + FILTER_AA_PAD,
+    ))
+}
+
 impl DamageRect {
     /// Clips to the target and returns a physical-pixel scissor `[x, y, w, h]`.
     pub fn to_u32_clamped(self, pixels: PixelSize) -> Option<[u32; 4]> {
@@ -209,6 +223,10 @@ pub(crate) struct BackdropRegion {
 pub(crate) struct LayerBoundsCache {
     /// Conservative world-space subtree output bounds per `LayerId` (in scene points).
     pub(crate) world_bounds: Vec<PaintBounds>,
+    /// Rejecting clips in this subtree that playback would count in `occluded_siblings`.
+    ///
+    /// A rejecting clip hides its children, so nested clips are not included.
+    pub(crate) occluded_clips: Vec<u32>,
     /// Backdrop-reading layers/commands in paint order with fixed output & input sample rects.
     pub(crate) backdrops: Vec<BackdropRegion>,
     /// True if any backdrop-reading effect cannot be bounded reliably.
@@ -364,6 +382,7 @@ pub(crate) fn compute_layer_bounds(
 ) -> LayerBoundsCache {
     let mut cache = LayerBoundsCache {
         world_bounds: vec![PaintBounds::Empty; tree.layers.len()],
+        occluded_clips: vec![0; tree.layers.len()],
         backdrops: Vec::new(),
         has_unbounded_backdrop: false,
     };
@@ -622,7 +641,55 @@ fn compute_subtree_bounds(
     if let Some(slot) = cache.world_bounds.get_mut(id.0 as usize) {
         *slot = final_world;
     }
+    let occluded = occluded_clips_in_subtree(tree, overrides, layer, cache);
+    if let Some(slot) = cache.occluded_clips.get_mut(id.0 as usize) {
+        *slot = occluded;
+    }
     final_world
+}
+
+/// Clips whose rectangle is empty. Playback counts each one as an occluded sibling
+/// and does not visit its children. Non-finite clips stay unbounded and are counted
+/// when the clip layer itself is visited.
+fn clip_rect_is_empty(kind: &LayerKind) -> bool {
+    match kind {
+        LayerKind::Clip { x, y, w, h, .. } => {
+            matches!(PaintBounds::from_rect([*x, *y, *w, *h]), PaintBounds::Empty)
+        }
+        LayerKind::CornerClip { bounds, .. } | LayerKind::ClipPath { bounds, .. } => {
+            matches!(PaintBounds::from_rect(*bounds), PaintBounds::Empty)
+        }
+        _ => false,
+    }
+}
+
+fn occluded_clips_in_subtree(
+    tree: &LayerTree,
+    overrides: &HashMap<LayerId, Layer>,
+    layer: &Layer,
+    cache: &LayerBoundsCache,
+) -> u32 {
+    if clip_rect_is_empty(&layer.kind) {
+        return 1;
+    }
+    let mut sum = 0u32;
+    let mut child = layer.first_child;
+    let mut count = 0usize;
+    while let Some(child_id) = child {
+        if count >= tree.layers.len() {
+            break;
+        }
+        count += 1;
+        sum = sum.saturating_add(
+            cache
+                .occluded_clips
+                .get(child_id.0 as usize)
+                .copied()
+                .unwrap_or(0),
+        );
+        child = layer_ref(tree, overrides, child_id).and_then(|node| node.next);
+    }
+    sum
 }
 
 fn expand_world_bounds_by_blur(bounds: PaintBounds, sigma: f32, ctm: Affine2D) -> PaintBounds {

@@ -146,6 +146,13 @@ impl RetirementQueue {
         done
     }
 
+    /// Runs `task` on the lazy background completion thread without tracking a
+    /// lease fence. Metal timestamp readback is the only caller.
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    pub(crate) fn schedule_detached(&mut self, task: impl FnOnce() + Send + 'static) {
+        self.waiter.schedule(Box::new(task));
+    }
+
     /// Records a newly submitted frame and returns leases ready to drop now.
     pub(crate) fn on_frame_submitted(&mut self, completion: FrameCompletion) -> Vec<Lease> {
         self.submitted_seq = self.submitted_seq.saturating_add(1);

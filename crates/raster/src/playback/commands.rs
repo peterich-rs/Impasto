@@ -371,6 +371,7 @@ impl<'a> Playback<'a> {
                         *y,
                         shaped,
                         self.fonts,
+                        self.text_cache,
                         *color,
                         span_paints,
                         *shadow,
@@ -612,6 +613,7 @@ impl<'a> Playback<'a> {
                     self.fonts,
                     self.textures,
                     self.path_cache,
+                    self.text_cache,
                     &mut self.stats,
                     self.point_scale,
                 );

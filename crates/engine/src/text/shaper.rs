@@ -621,6 +621,7 @@ impl Shaper for MonoShaper {
                 })
                 .collect();
             Arc::new(crate::scene::ShapedParagraph {
+                id: crate::scene::ShapedParagraph::next_id(),
                 size: [laid.size.width, laid.size.height],
                 ink_bounds: crate::scene::PaintBounds::from_rect([
                     0.0,

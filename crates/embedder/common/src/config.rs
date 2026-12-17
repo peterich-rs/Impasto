@@ -18,6 +18,8 @@ pub struct HostConfig {
     pub compositor_enabled: bool,
     /// Emit periodic FPS summary logs from the presentation thread.
     pub fps_reporter: bool,
+    /// Optional JSONL file path for per-frame FPS telemetry series (`IMPASTO_FPS_OUT`).
+    pub fps_output_path: Option<PathBuf>,
     /// Emit a single structured startup-to-first-frame timing summary line to stderr.
     pub startup_timing: bool,
     /// Optional startup Perfetto trace export path (runs a 5-second startup capture).
@@ -41,6 +43,7 @@ impl Default for HostConfig {
         Self {
             compositor_enabled: true,
             fps_reporter: false,
+            fps_output_path: None,
             startup_timing: false,
             trace_output_path: None,
             trace_capture: TraceCaptureConfig::default(),
@@ -137,9 +140,13 @@ impl HostConfig {
         let get_str = |key: &str| get(key).and_then(|value| value.into_string().ok());
 
         let compositor_enabled = get_str("IMPASTO_COMPOSITOR").as_deref() != Some("0");
-        let fps_reporter = get_str("IMPASTO_FPS")
-            .as_deref()
-            .is_some_and(|value| !value.is_empty() && value != "0");
+        let fps_output_path = get("IMPASTO_FPS_OUT")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let fps_reporter = fps_output_path.is_some()
+            || get_str("IMPASTO_FPS")
+                .as_deref()
+                .is_some_and(|value| !value.is_empty() && value != "0");
         let startup_timing = get_str("IMPASTO_STARTUP_TIMING")
             .as_deref()
             .is_some_and(|value| !value.is_empty() && value != "0");
@@ -180,6 +187,7 @@ impl HostConfig {
         Self {
             compositor_enabled,
             fps_reporter,
+            fps_output_path,
             startup_timing,
             trace_output_path,
             trace_capture: TraceCaptureConfig { detail, gpu },
@@ -233,6 +241,7 @@ mod tests {
         let cfg = parse(&[
             ("IMPASTO_COMPOSITOR", "0"),
             ("IMPASTO_FPS", "1"),
+            ("IMPASTO_FPS_OUT", "/tmp/frames.jsonl"),
             ("IMPASTO_STARTUP_TIMING", "1"),
             ("IMPASTO_TRACE", "/tmp/boot.pftrace"),
             ("IMPASTO_TRACE_DETAIL", "detailed"),
@@ -254,6 +263,10 @@ mod tests {
         ]);
         assert!(!cfg.compositor_enabled);
         assert!(cfg.fps_reporter);
+        assert_eq!(
+            cfg.fps_output_path,
+            Some(PathBuf::from("/tmp/frames.jsonl"))
+        );
         assert!(cfg.startup_timing);
         assert_eq!(
             cfg.trace_output_path,

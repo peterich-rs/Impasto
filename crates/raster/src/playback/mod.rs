@@ -23,6 +23,7 @@ use skia_safe::{
 };
 
 use crate::color::premul_linear_to_color4f;
+use crate::damage::LayerBoundsCache;
 use crate::fonts::FontLibrary;
 use crate::geometry::{RectShape, rect_from_array};
 use crate::picture_cache::{CachedPicture, PictureCache, PictureCacheKey, PromotionSpec};
@@ -34,7 +35,7 @@ use self::filters::{
     build_drop_shadow_filter, linear_color_matrix_filter,
 };
 pub(crate) use self::shadow_cache::ShadowCache;
-pub(crate) use self::text::draw_shaped_paragraph_with_paint;
+pub(crate) use self::text::{TextPlaybackCache, draw_shaped_paragraph_with_paint};
 
 const LAYER_FLAG_MASK: u32 = 0;
 
@@ -46,13 +47,14 @@ struct Playback<'a> {
     textures: &'a FxHashMap<Arc<str>, GpuImage>,
     effects: &'a mut RuntimeEffectCache,
     path_cache: &'a mut crate::canvas2d::SkPathCache,
+    text_cache: &'a mut TextPlaybackCache,
     shadows: &'a mut ShadowCache,
     picture_cache: Option<&'a mut PictureCache>,
     overrides: &'a HashMap<LayerId, Layer>,
     shader_uniform_overrides: &'a HashMap<LayerId, Vec<(u8, f32)>>,
     subset: Option<&'a FxHashSet<LayerId>>,
     damage_logical: Option<Rect>,
-    layer_bounds: Option<&'a [PaintBounds]>,
+    layer_bounds: Option<&'a LayerBoundsCache>,
     point_scale: f32,
     pixels: PixelSize,
     elapsed_secs: f32,
@@ -158,12 +160,13 @@ pub(crate) fn render_tree(
     textures: &FxHashMap<Arc<str>, GpuImage>,
     effects: &mut RuntimeEffectCache,
     path_cache: &mut crate::canvas2d::SkPathCache,
+    text_cache: &mut TextPlaybackCache,
     shadows: &mut ShadowCache,
     picture_cache: Option<&mut PictureCache>,
     overrides: &HashMap<LayerId, Layer>,
     shader_uniform_overrides: &HashMap<LayerId, Vec<(u8, f32)>>,
     damage_logical: Option<Rect>,
-    layer_bounds: Option<&[PaintBounds]>,
+    layer_bounds: Option<&LayerBoundsCache>,
     point_scale: f32,
     pixels: PixelSize,
     elapsed_secs: f32,
@@ -176,6 +179,7 @@ pub(crate) fn render_tree(
         textures,
         effects,
         path_cache,
+        text_cache,
         shadows,
         picture_cache,
         overrides,
@@ -202,13 +206,14 @@ pub(crate) fn render_tree_slice(
     textures: &FxHashMap<Arc<str>, GpuImage>,
     effects: &mut RuntimeEffectCache,
     path_cache: &mut crate::canvas2d::SkPathCache,
+    text_cache: &mut TextPlaybackCache,
     shadows: &mut ShadowCache,
     picture_cache: Option<&mut PictureCache>,
     overrides: &HashMap<LayerId, Layer>,
     shader_uniform_overrides: &HashMap<LayerId, Vec<(u8, f32)>>,
     subset: Option<&FxHashSet<LayerId>>,
     damage_logical: Option<Rect>,
-    layer_bounds: Option<&[PaintBounds]>,
+    layer_bounds: Option<&LayerBoundsCache>,
     point_scale: f32,
     pixels: PixelSize,
     elapsed_secs: f32,
@@ -224,6 +229,7 @@ pub(crate) fn render_tree_slice(
         textures,
         effects,
         path_cache,
+        text_cache,
         shadows,
         picture_cache,
         overrides,
@@ -310,20 +316,23 @@ impl<'a> Playback<'a> {
         if self.subset.is_some_and(|set| !set.contains(&id)) {
             return;
         }
-        if let (Some(dmg), Some(bounds_slice)) = (self.damage_logical, self.layer_bounds)
-            && let Some(wb) = bounds_slice.get(id.0 as usize)
+        if let (Some(dmg), Some(cache)) = (self.damage_logical, self.layer_bounds)
+            && let Some(wb) = cache.world_bounds.get(id.0 as usize).copied()
         {
             match wb {
                 PaintBounds::Empty => {
                     self.stats.layers_culled = self.stats.layers_culled.saturating_add(1);
+                    let occluded = cache
+                        .occluded_clips
+                        .get(id.0 as usize)
+                        .copied()
+                        .unwrap_or(0);
+                    self.stats.occluded_siblings =
+                        self.stats.occluded_siblings.saturating_add(occluded);
                     return;
                 }
                 PaintBounds::Finite([x, y, w, h]) => {
-                    if *x + *w <= dmg.left
-                        || *x >= dmg.right
-                        || *y + *h <= dmg.top
-                        || *y >= dmg.bottom
-                    {
+                    if x + w <= dmg.left || x >= dmg.right || y + h <= dmg.top || y >= dmg.bottom {
                         self.stats.layers_culled = self.stats.layers_culled.saturating_add(1);
                         return;
                     }
@@ -713,6 +722,7 @@ impl<'a> Playback<'a> {
                 textures: self.textures,
                 effects: self.effects,
                 path_cache: self.path_cache,
+                text_cache: self.text_cache,
                 shadows: self.shadows,
                 picture_cache: None,
                 overrides: self.overrides,

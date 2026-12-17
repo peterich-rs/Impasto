@@ -1,6 +1,9 @@
 //! Per-frame durations. Recording them does not change the frame.
 
-use std::time::{Duration, Instant};
+use std::fs::File;
+use std::io::{BufWriter, Write as _};
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameTiming {
@@ -218,8 +221,8 @@ fn script_dominates(timing: &FrameTiming) -> bool {
         && script > timing.present_ms
 }
 
-/// Emits startup first-frame timing and 1-second FPS summaries when
-/// `IMPASTO_FPS` is enabled (`!= ""` and `!= "0"`).
+/// Emits startup first-frame timing, 1-second FPS summaries, and optional per-frame
+/// JSONL series (`IMPASTO_FPS_OUT`) when `IMPASTO_FPS` or `IMPASTO_FPS_OUT` is enabled.
 pub struct FpsReporter {
     started: Instant,
     first_frame_logged: bool,
@@ -233,6 +236,8 @@ pub struct FpsReporter {
     draws_sum: u64,
     over_count: u32,
     interval_ms: f64,
+    series_writer: Option<BufWriter<File>>,
+    unflushed_rows: u8,
 }
 
 impl Default for FpsReporter {
@@ -244,6 +249,30 @@ impl Default for FpsReporter {
 impl FpsReporter {
     /// Creates a reporter starting its clock at construction time.
     pub fn new() -> Self {
+        Self::with_output(None)
+    }
+
+    /// Creates a reporter that also writes one JSONL record per presented frame to `output_path`.
+    pub fn with_output(output_path: Option<&Path>) -> Self {
+        let series_writer = output_path.and_then(|path| {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match File::create(path) {
+                Ok(file) => Some(BufWriter::new(file)),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "impasto::fps",
+                        path = %path.display(),
+                        %error,
+                        "failed to open IMPASTO_FPS_OUT series file"
+                    );
+                    None
+                }
+            }
+        });
         let now = Instant::now();
         Self {
             started: now,
@@ -258,6 +287,44 @@ impl FpsReporter {
             draws_sum: 0,
             over_count: 0,
             interval_ms: 0.0,
+            series_writer,
+            unflushed_rows: 0,
+        }
+    }
+
+    fn write_frame_row(&mut self, timing: &FrameTiming, work_ms: f64, gap_ms: Option<f64>) {
+        let Some(writer) = self.series_writer.as_mut() else {
+            return;
+        };
+        let wall_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+        let ui_ms = timing.schedule.ui_ms();
+        let raster_ms = timing.schedule.raster_ms();
+        let encode_ms = timing.raster.encode.as_secs_f64() * 1000.0;
+        let flush_ms = timing.raster.flush.as_secs_f64() * 1000.0;
+        let present_ms = timing.present_ms;
+        let draws = timing.raster.render.draws;
+        let partial = timing.raster.render.partial_redraw;
+        let over = timing.over_budget();
+        let write_res = match gap_ms {
+            Some(gap) => writeln!(
+                writer,
+                "{{\"frame\":{},\"wall_ms\":{wall_ms:.3},\"present_ns\":{},\"work_ms\":{work_ms:.3},\"gap_ms\":{gap:.3},\"ui_ms\":{ui_ms:.3},\"raster_ms\":{raster_ms:.3},\"encode_ms\":{encode_ms:.3},\"flush_ms\":{flush_ms:.3},\"present_ms\":{present_ms:.3},\"draws\":{draws},\"partial\":{partial},\"over\":{over},\"interval_ms\":{:.3}}}",
+                timing.number, timing.schedule.present_done_ns, timing.interval_ms,
+            ),
+            None => writeln!(
+                writer,
+                "{{\"frame\":{},\"wall_ms\":{wall_ms:.3},\"present_ns\":{},\"work_ms\":{work_ms:.3},\"gap_ms\":null,\"ui_ms\":{ui_ms:.3},\"raster_ms\":{raster_ms:.3},\"encode_ms\":{encode_ms:.3},\"flush_ms\":{flush_ms:.3},\"present_ms\":{present_ms:.3},\"draws\":{draws},\"partial\":{partial},\"over\":{over},\"interval_ms\":{:.3}}}",
+                timing.number, timing.schedule.present_done_ns, timing.interval_ms,
+            ),
+        };
+        if write_res.is_ok() {
+            self.unflushed_rows = self.unflushed_rows.saturating_add(1);
+            if self.unflushed_rows >= 8 {
+                let _ = writer.flush();
+                self.unflushed_rows = 0;
+            }
         }
     }
 
@@ -279,21 +346,25 @@ impl FpsReporter {
         }
 
         let present_ns = timing.schedule.present_done_ns;
-        if present_ns > 0
+        let gap_ms = if present_ns > 0
             && let Some(prev) = self.last_present_ns
             && present_ns > prev
         {
-            self.gaps_ms.push((present_ns - prev) as f64 / 1_000_000.0);
-        } else if let Some(prev_at) = self.last_present_at {
-            self.gaps_ms
-                .push(now.saturating_duration_since(prev_at).as_secs_f64() * 1_000.0);
+            Some((present_ns - prev) as f64 / 1_000_000.0)
+        } else {
+            self.last_present_at
+                .map(|prev_at| now.saturating_duration_since(prev_at).as_secs_f64() * 1_000.0)
+        };
+        if let Some(gap) = gap_ms {
+            self.gaps_ms.push(gap);
         }
         if present_ns > 0 {
             self.last_present_ns = Some(present_ns);
         }
         self.last_present_at = Some(now);
 
-        self.frames_ms.push(frame_work_ms(timing));
+        let work_ms = frame_work_ms(timing);
+        self.frames_ms.push(work_ms);
         self.ui_ms_sum += timing.schedule.ui_ms();
         self.raster_ms_sum += timing.schedule.raster_ms();
         self.draws_sum += u64::from(timing.raster.render.draws);
@@ -303,6 +374,7 @@ impl FpsReporter {
         if timing.interval_ms > 0.0 {
             self.interval_ms = timing.interval_ms;
         }
+        self.write_frame_row(timing, work_ms, gap_ms);
 
         let elapsed = now.saturating_duration_since(self.window_start);
         if elapsed < Duration::from_secs(1) || self.frames_ms.is_empty() {
@@ -347,10 +419,27 @@ impl FpsReporter {
         self.draws_sum = 0;
         self.over_count = 0;
         self.window_start = now;
+        if let Some(writer) = self.series_writer.as_mut() {
+            let _ = writer.flush();
+            self.unflushed_rows = 0;
+        }
 
         format!(
             "fps {fps}/{hz} frame {fp50:.2}/{fp95:.2}/{fmax:.2} gap {gp50:.2}/{gp95:.2}/{gmax:.2} over {over_pct}% ui {ui_mean:.2} raster {raster_mean:.2} draws {draws_mean:.1}"
         )
+    }
+}
+
+impl Drop for FpsReporter {
+    fn drop(&mut self) {
+        if !self.frames_ms.is_empty() {
+            let now = Instant::now();
+            let elapsed = now.saturating_duration_since(self.window_start);
+            let line = self.flush_summary(elapsed, now);
+            tracing::info!(target: "impasto::fps", "{line}");
+        } else if let Some(writer) = self.series_writer.as_mut() {
+            let _ = writer.flush();
+        }
     }
 }
 
@@ -565,7 +654,7 @@ pub(crate) fn record_frame(
 /// Writes `frame.json` for `IMPASTO_INSPECT`. Uses the timing already recorded
 /// for the frame. Does not start another clock.
 pub fn write_inspect(
-    dir: &std::path::Path,
+    dir: &Path,
     timing: &FrameTiming,
     tree: Option<&engine::scene::LayerTree>,
 ) -> std::io::Result<()> {
@@ -856,5 +945,43 @@ mod tests {
                 assert!(line.contains("draws 10.0"), "{line}");
             }
         }
+    }
+
+    #[test]
+    fn fps_reporter_writes_per_frame_jsonl_and_flushes_on_drop() {
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("impasto-fps-jsonl-{}", std::process::id()));
+        let path = dir.join("frames.jsonl");
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let mut reporter = super::FpsReporter::with_output(Some(&path));
+            let t0 = reporter.window_start;
+            for idx in 0..3u64 {
+                let mut sample = FrameTiming {
+                    number: idx + 1,
+                    presented: true,
+                    interval_ms: 1000.0 / 60.0,
+                    work_ms: 2.5 + idx as f64,
+                    present_ms: 0.4,
+                    ..FrameTiming::default()
+                };
+                sample.schedule.present_done_ns = (idx + 1) * 16_666_667;
+                sample.raster.render.draws = 7;
+                sample.raster.render.partial_redraw = idx > 0;
+                let _ = reporter.observe_at(&sample, t0 + Duration::from_millis(idx * 16));
+            }
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            panic!("frames.jsonl written");
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("\"frame\":1"));
+        assert!(lines[0].contains("\"gap_ms\":null"));
+        assert!(lines[1].contains("\"frame\":2"));
+        assert!(lines[1].contains("\"partial\":true"));
+        assert!(lines[2].contains("\"draws\":7"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

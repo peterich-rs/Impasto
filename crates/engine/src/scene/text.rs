@@ -1,8 +1,11 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::layer::PaintBounds;
 use super::paint::{ColorStop, Gradient};
+
+static NEXT_SHAPED_PARAGRAPH_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Identity of one font face inside a window's shared font library.
 ///
@@ -17,8 +20,10 @@ pub struct FontFaceId(pub u64);
 /// Coordinates are scene points relative to the paragraph's top-left, Y
 /// down. They already include visual order, line alignment, baseline and
 /// glyph offsets, so the raster only places and samples them.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct ShapedParagraph {
+    /// Monotonic identity token assigned at freeze time for raster-side `TextBlob` caching.
+    pub id: u64,
     pub size: [f32; 2],
     /// Conservative ink bounds in paragraph-local space, including glyph bearings,
     /// italic/bold overhang, fallback/emoji bounds, and text decorations.
@@ -27,7 +32,26 @@ pub struct ShapedParagraph {
     pub decorations: Box<[DecorationLine]>,
 }
 
+impl PartialEq for ShapedParagraph {
+    fn eq(&self, other: &Self) -> bool {
+        self.size == other.size
+            && self.ink_bounds == other.ink_bounds
+            && self.runs == other.runs
+            && self.decorations == other.decorations
+    }
+}
+
 impl ShapedParagraph {
+    /// Allocates a monotonic non-zero cache identity for a newly frozen paragraph.
+    pub fn next_id() -> u64 {
+        let id = NEXT_SHAPED_PARAGRAPH_ID.fetch_add(1, Ordering::Relaxed);
+        if id == 0 {
+            NEXT_SHAPED_PARAGRAPH_ID.fetch_add(1, Ordering::Relaxed)
+        } else {
+            id
+        }
+    }
+
     /// False when there is nothing to draw.
     pub fn is_empty(&self) -> bool {
         self.runs.iter().all(|run| run.glyphs.is_empty())

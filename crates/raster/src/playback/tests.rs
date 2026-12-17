@@ -122,6 +122,7 @@ fn gaussian_shadow_cache_reuses_blurred_image_and_tracks_passes() {
     let textures = FxHashMap::default();
     let mut effects = RuntimeEffectCache::default();
     let mut path_cache = crate::canvas2d::SkPathCache::default();
+    let mut text_cache = TextPlaybackCache::default();
     let mut shadows = ShadowCache::default();
     let overrides = HashMap::new();
     let uniforms = HashMap::new();
@@ -173,6 +174,7 @@ fn gaussian_shadow_cache_reuses_blurred_image_and_tracks_passes() {
         &textures,
         &mut effects,
         &mut path_cache,
+        &mut text_cache,
         &mut shadows,
         None,
         &overrides,
@@ -195,6 +197,7 @@ fn gaussian_shadow_cache_reuses_blurred_image_and_tracks_passes() {
         &textures,
         &mut effects,
         &mut path_cache,
+        &mut text_cache,
         &mut shadows,
         None,
         &overrides,

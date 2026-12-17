@@ -796,20 +796,20 @@ unsafe fn build_vulkan_context(
         PersistentCacheHandle::open(dir, "vk", &fp)
     });
     let mut options = gpu::ContextOptions::new();
-    let direct_context = if let Some(cache) = pipeline_cache.as_ref() {
+    crate::configure_context_options(&mut options);
+    if let Some(cache) = pipeline_cache.as_ref() {
         cache.attach_to(&mut options);
-        ganesh::vk::direct_contexts::make_vulkan(&backend_ctx, Some(&options))
-    } else {
-        ganesh::vk::direct_contexts::make_vulkan(&backend_ctx, None)
-    };
+    }
+    let direct_context = ganesh::vk::direct_contexts::make_vulkan(&backend_ctx, Some(&options));
     drop(backend_ctx);
-    let Some(direct_context) = direct_context else {
+    let Some(mut direct_context) = direct_context else {
         if let Some(surface) = pending_surface {
             // SAFETY: `surface` is destroyed before `core` drops `instance`.
             unsafe { core.surface_loader.destroy_surface(surface, None) };
         }
         return Err(Status::NoDevice(RasterBackend::Vulkan));
     };
+    crate::configure_direct_context(&mut direct_context);
 
     tracing::info!(
         target: "impasto::gpu",
@@ -1355,13 +1355,14 @@ impl Rasterizer {
                     &device.textures.entries,
                     &mut self.effects,
                     &mut self.path_cache,
+                    &mut self.text_cache,
                     &mut device.shadow_cache.borrow_mut(),
                     Some(&mut pic_cache),
                     &frame.compositor_overrides,
                     &frame.shader_uniform_overrides,
                     None,
-                    None,
-                    None,
+                    crate::damage::viewport_logical_rect(render_pixels, frame.scale),
+                    Some(&frame.bounds),
                     frame.scale,
                     render_pixels,
                     elapsed_secs,

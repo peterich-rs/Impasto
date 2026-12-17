@@ -27,7 +27,7 @@ skia-safe = { version = "0.158.0", features = ["ganesh", "metal", "textlayout"] 
 objc2 = "0.6.5"
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-core-foundation", "objc2-metal"] }
-objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "bitflags", "MTLBlitCommandEncoder", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLDevice", "MTLDrawable", "MTLPixelFormat", "MTLResource", "MTLTexture", "MTLTypes"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "bitflags", "MTLBlitCommandEncoder", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLDevice", "MTLDrawable", "MTLPixelFormat", "MTLResource", "MTLTexture", "MTLTypes", "objc2-core-foundation"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 skia-safe = { version = "0.158.0", features = ["ganesh", "gl", "vulkan", "textlayout"] }

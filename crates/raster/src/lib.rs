@@ -48,7 +48,7 @@ pub use damage::{DamageRect, PARTIAL_REDRAW_MAX_FRACTION};
 pub use fonts::{FontLibrary, ShapeStats};
 pub use gpu_view::{GpuContext, GpuViewError, GpuViewFormat, GpuViewId, GpuViewProducer};
 #[cfg(any(target_os = "ios", target_os = "macos"))]
-pub use metal::MetalSliceBatch;
+pub use metal::{MetalOffscreenTarget, MetalSliceBatch};
 pub use pipeline_cache::PipelineCacheStats;
 pub use profiler::{
     GpuFrameTiming, GpuPassKind, GpuPassSource, GpuPassTiming, GpuSample, GpuTimingStatus,
@@ -240,6 +240,28 @@ pub(crate) enum GpuBackend {
     Unsupported,
 }
 
+#[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+pub(crate) fn configure_context_options(options: &mut skia_safe::gpu::ContextOptions) {
+    // Explicit glyph atlas and runtime shader cache budgets aligned with platform memory tiers.
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    const GLYPH_ATLAS_MAX_BYTES: usize = 8 * 1024 * 1024;
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    const GLYPH_ATLAS_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+    options.glyph_cache_texture_maximum_bytes = GLYPH_ATLAS_MAX_BYTES;
+    options.runtime_program_cache_size = 512;
+}
+
+#[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+pub(crate) fn configure_direct_context(ctx: &mut skia_safe::gpu::DirectContext) {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    const RESOURCE_CACHE_LIMIT_BYTES: usize = 48 * 1024 * 1024;
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    const RESOURCE_CACHE_LIMIT_BYTES: usize = 128 * 1024 * 1024;
+
+    ctx.set_resource_cache_limit(RESOURCE_CACHE_LIMIT_BYTES);
+}
+
 impl GpuBackend {
     fn direct_context(&mut self) -> Option<&mut skia_safe::gpu::DirectContext> {
         match self {
@@ -251,6 +273,23 @@ impl GpuBackend {
             Self::Gles(egl) => Some(&mut egl.direct_context),
             #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
             Self::Unsupported => None,
+        }
+    }
+
+    fn trim_gpu(&mut self) {
+        match self {
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            Self::Metal(metal) => {
+                metal.direct_context.free_gpu_resources();
+            }
+            #[cfg(target_os = "android")]
+            Self::Vulkan(vk) => {
+                vk.direct_context.free_gpu_resources();
+            }
+            #[cfg(target_os = "android")]
+            Self::Gles(egl) => egl.trim_gpu(),
+            #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+            Self::Unsupported => {}
         }
     }
 
@@ -426,6 +465,7 @@ pub struct Rasterizer {
     gpu_views: gpu_view::GpuViews,
     effects: runtime_effect::RuntimeEffectCache,
     path_cache: canvas2d::SkPathCache,
+    text_cache: playback::TextPlaybackCache,
     device: Option<DeviceState>,
     frame: Option<Frame>,
     stats: SubmitStats,
@@ -434,6 +474,8 @@ pub struct Rasterizer {
     texture_mutation_epoch: u64,
     gpu_frame: Option<u64>,
     gpu_sample: GpuSample,
+    gpu_timing_sink: Option<Arc<dyn Fn(GpuTimingUpdate) + Send + Sync>>,
+    gpu_timing_updates: Arc<std::sync::Mutex<std::collections::VecDeque<GpuTimingUpdate>>>,
     render_time_ms: f64,
     first_render_ms: Option<f64>,
     retirement_wakeup: Option<retire::Wakeup>,
@@ -457,6 +499,7 @@ impl Rasterizer {
             gpu_views: gpu_view::GpuViews::default(),
             effects: runtime_effect::RuntimeEffectCache::default(),
             path_cache: canvas2d::SkPathCache::default(),
+            text_cache: playback::TextPlaybackCache::default(),
             device: None,
             frame: None,
             stats: SubmitStats::default(),
@@ -465,6 +508,8 @@ impl Rasterizer {
             texture_mutation_epoch: 1,
             gpu_frame: None,
             gpu_sample: GpuSample::default(),
+            gpu_timing_sink: None,
+            gpu_timing_updates: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             render_time_ms: 0.0,
             first_render_ms: None,
             retirement_wakeup: None,
@@ -547,6 +592,44 @@ impl Rasterizer {
         self.options.enable_gpu_timing = true;
     }
 
+    /// Installs a sink notified asynchronously from the GPU retirement thread
+    /// whenever a frame's GPU timestamp sample finishes.
+    pub fn set_gpu_timing_sink(
+        &mut self,
+        sink: Option<Arc<dyn Fn(GpuTimingUpdate) + Send + Sync>>,
+    ) {
+        self.gpu_timing_sink = sink;
+    }
+
+    /// Drains completed GPU timing updates queued when no sink is installed.
+    pub fn drain_gpu_timings(&mut self) -> Vec<GpuTimingUpdate> {
+        let mut queue = self
+            .gpu_timing_updates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.drain(..).collect()
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    pub(crate) fn gpu_timing_emitter(&self) -> impl Fn(GpuTimingUpdate) + Send + Sync + 'static {
+        const MAX_BUFFERED_UPDATES: usize = 256;
+        let sink = self.gpu_timing_sink.as_ref().map(Arc::clone);
+        let queue = Arc::clone(&self.gpu_timing_updates);
+        move |update| {
+            if let Some(sink) = &sink {
+                sink(update);
+            } else {
+                let mut guard = queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.len() >= MAX_BUFFERED_UPDATES {
+                    let _ = guard.pop_front();
+                }
+                guard.push_back(update);
+            }
+        }
+    }
+
     pub fn register_gpu_view(
         &mut self,
         id: GpuViewId,
@@ -582,16 +665,26 @@ impl Rasterizer {
 
     fn discard_device(&mut self) {
         self.gpu_views.device_lost();
+        self.text_cache.clear_blobs();
         self.device = None;
         self.frame = None;
     }
 
     pub fn begin_gpu_frame(&mut self, frame_id: Option<u64>) {
-        self.gpu_frame = frame_id;
+        let active_frame = if self.options.enable_gpu_timing {
+            frame_id
+        } else {
+            None
+        };
+        self.gpu_frame = active_frame;
         self.gpu_sample = GpuSample {
-            frame_id: frame_id.unwrap_or(0),
+            frame_id: active_frame.unwrap_or(0),
             device_generation: self.device.as_ref().map_or(0, |d| d.generation),
-            status: GpuTimingStatus::Disabled,
+            status: if active_frame.is_some() {
+                GpuTimingStatus::Unsupported
+            } else {
+                GpuTimingStatus::Disabled
+            },
         };
         self.stats.acquire = Duration::ZERO;
         self.stats.surface_present = Duration::ZERO;
@@ -632,6 +725,13 @@ impl Rasterizer {
 
     pub fn install_texture_alias(&mut self, source: &str, image: &GpuImage) {
         if let Some(device) = self.device.as_mut() {
+            if let Some(existing) = device.textures.entries.get(source)
+                && existing.device == image.device
+                && existing.revision == image.revision
+                && existing.geometry == image.geometry
+            {
+                return;
+            }
             let mut shared = image.clone();
             shared.upload = ImageUploadStats::default();
             device.install_texture(source, shared);
@@ -653,6 +753,13 @@ impl Rasterizer {
 
     pub fn install_uploaded(&mut self, source: &str, image: &GpuImage) {
         if let Some(device) = self.device.as_mut() {
+            if let Some(existing) = device.textures.entries.get(source)
+                && existing.device == image.device
+                && existing.revision == image.revision
+                && existing.geometry == image.geometry
+            {
+                return;
+            }
             device.install_texture(source, image.clone());
             self.bump_texture_epoch();
         }
@@ -680,8 +787,13 @@ impl Rasterizer {
 
     pub fn trim(&mut self) {
         self.fonts.sweep();
+        self.text_cache.clear_blobs();
         if let Some(device) = self.device.as_ref() {
             device.picture_cache.borrow_mut().trim(120);
+            device.shadow_cache.borrow_mut().clear();
+            if let Some(gpu) = device.gpu.borrow_mut().as_mut() {
+                gpu.trim_gpu();
+            }
         }
     }
 
@@ -1253,6 +1365,7 @@ impl Rasterizer {
                 &self.fonts,
                 &device.textures.entries,
                 &mut self.path_cache,
+                &mut self.text_cache,
                 &mut stats,
                 1.0,
             );

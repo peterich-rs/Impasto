@@ -536,15 +536,16 @@ impl EglContext {
             PersistentCacheHandle::open(dir, "gles", &fp)
         });
         let mut options = gpu::ContextOptions::new();
-        let direct_context = if let Some(cache) = pipeline_cache.as_ref() {
+        crate::configure_context_options(&mut options);
+        if let Some(cache) = pipeline_cache.as_ref() {
             cache.attach_to(&mut options);
+        }
+        let Some(mut direct_context) =
             ganesh::gl::direct_contexts::make_gl(interface, Some(&options))
-        } else {
-            ganesh::gl::direct_contexts::make_gl(interface, None)
-        };
-        let Some(direct_context) = direct_context else {
+        else {
             return Err(Status::NoDevice(RasterBackend::Gles));
         };
+        crate::configure_direct_context(&mut direct_context);
         tracing::info!(
             target: "impasto::gpu",
             egl_major = major,
@@ -593,6 +594,12 @@ impl EglContext {
 
     pub(crate) fn sync_idle(&mut self) {
         let _ = self.direct_context.flush_submit_and_sync_cpu();
+    }
+
+    pub(crate) fn trim_gpu(&mut self) {
+        if self.make_current(self.core.pbuffer).is_ok() {
+            self.direct_context.free_gpu_resources();
+        }
     }
 
     pub(crate) fn is_lost(&mut self) -> bool {
@@ -711,15 +718,16 @@ impl EglWindowSurface {
             PersistentCacheHandle::open(dir, "gles", &fp)
         });
         let mut options = gpu::ContextOptions::new();
-        let direct_context = if let Some(cache) = pipeline_cache.as_ref() {
+        crate::configure_context_options(&mut options);
+        if let Some(cache) = pipeline_cache.as_ref() {
             cache.attach_to(&mut options);
+        }
+        let Some(mut direct_context) =
             ganesh::gl::direct_contexts::make_gl(interface, Some(&options))
-        } else {
-            ganesh::gl::direct_contexts::make_gl(interface, None)
-        };
-        let Some(direct_context) = direct_context else {
+        else {
             return Err(Status::NoDevice(RasterBackend::Gles));
         };
+        crate::configure_direct_context(&mut direct_context);
         tracing::info!(
             target: "impasto::gpu",
             egl_major = major,
@@ -856,13 +864,14 @@ impl Rasterizer {
                     &device.textures.entries,
                     &mut self.effects,
                     &mut self.path_cache,
+                    &mut self.text_cache,
                     &mut device.shadow_cache.borrow_mut(),
                     Some(&mut pic_cache),
                     &frame.compositor_overrides,
                     &frame.shader_uniform_overrides,
                     None,
-                    None,
-                    None,
+                    crate::damage::viewport_logical_rect(pixels, frame.scale),
+                    Some(&frame.bounds),
                     frame.scale,
                     pixels,
                     elapsed_secs,

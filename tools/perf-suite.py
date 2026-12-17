@@ -48,7 +48,10 @@ def build_test_binaries(repo: Path, include_raster: bool = True) -> dict[str, Pa
         ("style_bench", ["cargo", "test", "--release", "-p", "impasto-style", "--test", "bench", "--no-run", "--message-format=json"]),
         ("reactive_lib", ["cargo", "test", "--release", "-p", "impasto-reactive", "--lib", "--no-run", "--message-format=json"]),
     ]
-    _ = include_raster
+    if include_raster:
+        specs.append(
+            ("raster_bench", ["cargo", "test", "--release", "-p", "impasto-raster", "--test", "bench", "--no-run", "--message-format=json"]),
+        )
 
     binaries: dict[str, Path] = {}
     for key, cmd in specs:
@@ -94,7 +97,14 @@ def parse_metrics(output: str) -> dict[str, float]:
             if "suite" in payload and "case" in payload and "median_ns" in payload:
                 metrics[f"{payload['suite']}.{payload['case']}"] = float(payload["median_ns"])
             elif "scene" in payload and "mode" in payload and "encode_p50_ns" in payload:
-                metrics[f"raster_partial.{payload['scene']}_{payload['mode']}_p50"] = float(payload["encode_p50_ns"])
+                prefix = f"raster_partial.{payload['scene']}_{payload['mode']}"
+                metrics[f"{prefix}_p50"] = float(payload["encode_p50_ns"])
+                if "encode_p95_ns" in payload:
+                    metrics[f"{prefix}_p95"] = float(payload["encode_p95_ns"])
+                if payload.get("gpu_p50_us") is not None:
+                    metrics[f"{prefix}_gpu_p50"] = float(payload["gpu_p50_us"]) * 1_000.0
+                if payload.get("gpu_p95_us") is not None:
+                    metrics[f"{prefix}_gpu_p95"] = float(payload["gpu_p95_us"]) * 1_000.0
             continue
 
         if line in ("GridTs.tsx", "RowsTs.tsx", "GridTs.tsx (bytecode):", "RowsTs.tsx (bytecode):", "PositionalClasses.tsx"):
@@ -145,6 +155,13 @@ def run_once(binaries: dict[str, Path], repo: Path) -> dict[str, float]:
         ("reactive_lib", ["bench_reactive_updates", "--ignored", "--nocapture"]),
         ("style_bench", ["--ignored", "--nocapture"]),
     ]
+    if "raster_bench" in binaries:
+        invocations.extend(
+            [
+                ("raster_bench", ["bench_partial_redraw", "--exact", "--ignored", "--nocapture", "--test-threads=1"]),
+                ("raster_bench", ["bench_text_playback", "--exact", "--ignored", "--nocapture", "--test-threads=1"]),
+            ]
+        )
 
     combined: dict[str, float] = {}
     for bin_key, args in invocations:
