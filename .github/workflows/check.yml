@@ -22,22 +22,37 @@ concurrency:
   group: check-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Keep CI dev artifacts compact (avoids GitHub's 10 GiB cache eviction cliff)
+# and avoid fat-LTO bottlenecks on PR verification builds (release.yml keeps full fat LTO).
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+
 jobs:
   lint:
     name: lint (linux)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "linux-lint"
+          cache-on-failure: true
       - uses: extractions/setup-just@v2
-      - name: Install Fontconfig
+      - name: Install Fontconfig and mold linker
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfontconfig-dev
+          sudo apt-get install -y --no-install-recommends libfontconfig-dev clang mold
       - name: rustfmt
         run: just fmt-check
       - name: dependency and architecture boundaries
@@ -47,28 +62,111 @@ jobs:
       - name: Clippy for workspace and Gallery tests
         run: just clippy
 
-  test-linux:
-    name: test (linux)
-    runs-on: ubuntu-latest
-    # A green logic-test path still runs QuickJS, examples, and DevTools
-    # before lavapipe. 45 minutes cancelled that GPU step during raster compile.
-    timeout-minutes: 75
+  build-cli-linux:
+    name: build cli (linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: extractions/setup-just@v2
-      - name: Install Fontconfig and headless Vulkan driver
+        with:
+          shared-key: "linux-cli"
+          cache-on-failure: true
+      - name: Install mold linker
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfontconfig-dev mesa-vulkan-drivers
+          sudo apt-get install -y --no-install-recommends clang mold
+      - name: Build impasto CLI
+        run: cargo build --locked -p impasto-cli --bin impasto
+      - uses: actions/upload-artifact@v4
+        with:
+          name: impasto-cli-linux
+          path: target/debug/impasto
+          retention-days: 1
+
+  build-cli-macos:
+    name: build cli (macos)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "macos-cli"
+          cache-on-failure: true
+      - name: Build impasto CLI
+        run: cargo build --locked -p impasto-cli --bin impasto
+      - uses: actions/upload-artifact@v4
+        with:
+          name: impasto-cli-macos
+          path: target/debug/impasto
+          retention-days: 1
+
+  test-linux-logic:
+    name: test logic (linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "linux-logic"
+          cache-on-failure: true
+      - uses: taiki-e/install-action@nextest
+      - name: Install Fontconfig and mold linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig-dev clang mold
+      - name: Rust logic tests
+        run: cargo nextest run --locked --workspace --exclude impasto-embedder-macos --exclude impasto-raster
+      - name: Rust doctests
+        run: cargo test --locked --doc --workspace --exclude impasto-embedder-macos --exclude impasto-raster
+
+  test-linux-examples:
+    name: test examples & TS (linux)
+    needs: [build-cli-linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      IMPASTO_CLI: ${{ github.workspace }}/.ci-bin/impasto
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "linux-examples"
+          cache-on-failure: true
+      - uses: extractions/setup-just@v2
+      - uses: actions/cache@v4
+        with:
+          path: ~/.impasto/cache
+          key: impasto-ts-linux-${{ hashFiles('crates/cli/src/quality/typescript.rs') }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: impasto-cli-linux
+          path: .ci-bin
+      - name: Prepare prebuilt CLI and mold linker
+        run: |
+          chmod +x .ci-bin/impasto
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang mold
       - name: Standard library contract
         run: just standard-check
       - name: Framework TypeScript contracts
         run: just typecheck
-      - name: Rust logic tests
-        id: logic-tests
-        run: cargo test --locked --workspace --exclude impasto-embedder-macos --exclude impasto-raster
       - name: QuickJS framework and Gallery tests
         run: just test-ts gallery-test gallery-tests
       - name: Showcase and benchmark examples
@@ -76,17 +174,34 @@ jobs:
       - name: Native Order example
         run: |
           app="examples/native-order"
-          cargo run --locked -p impasto-cli -- --project "$app" test
+          "$IMPASTO_CLI" --project "$app" test
           config="$app/.impasto/cargo"
           export CARGO_TARGET_DIR="$PWD/target/native-order"
           cargo clippy --manifest-path "$app/rust/Cargo.toml" --config "$config/.cargo/config.toml" --config "$config/Cargo.toml" --all-targets -- -D warnings
           cargo test --manifest-path "$app/rust/Cargo.toml" --config "$config/.cargo/config.toml" --config "$config/Cargo.toml"
       - name: DevTools desktop app
         run: just devtools-desktop
+
+  test-linux-gpu:
+    name: test gpu (linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      IMPASTO_TEST_GPU: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "linux-gpu"
+          cache-on-failure: true
+      - name: Install Fontconfig, mold linker, and headless Vulkan driver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig-dev mesa-vulkan-drivers clang mold
       - name: Headless GPU tests (software Vulkan)
-        if: ${{ !cancelled() && (steps.logic-tests.outcome == 'success' || steps.logic-tests.outcome == 'failure') }}
-        env:
-          IMPASTO_TEST_GPU: "1"
         run: |
           shopt -s nullglob
           icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
@@ -107,8 +222,11 @@ jobs:
 
   macos:
     name: macOS host
+    needs: [build-cli-macos]
     runs-on: macos-latest
-    timeout-minutes: 75
+    timeout-minutes: 45
+    env:
+      IMPASTO_CLI: ${{ github.workspace }}/.ci-bin/impasto
     steps:
       - uses: actions/checkout@v4
       - uses: extractions/setup-just@v2
@@ -116,6 +234,19 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "macos-host"
+          cache-on-failure: true
+      - uses: actions/cache@v4
+        with:
+          path: ~/.impasto/cache
+          key: impasto-ts-macos-${{ hashFiles('crates/cli/src/quality/typescript.rs') }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: impasto-cli-macos
+          path: .ci-bin
+      - name: Prepare prebuilt CLI
+        run: chmod +x .ci-bin/impasto
       - name: clippy macOS host
         run: cargo clippy --locked -p impasto-embedder-macos --all-targets -- -D warnings
       - name: test macOS host
@@ -129,21 +260,37 @@ jobs:
 
   ios:
     name: iOS simulator build
+    needs: [build-cli-macos]
     runs-on: macos-latest
-    timeout-minutes: 75
+    timeout-minutes: 45
+    env:
+      IMPASTO_CLI: ${{ github.workspace }}/.ci-bin/impasto
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ios-sim"
+          cache-on-failure: true
       - uses: extractions/setup-just@v2
+      - uses: actions/cache@v4
+        with:
+          path: ~/.impasto/cache
+          key: impasto-ts-macos-${{ hashFiles('crates/cli/src/quality/typescript.rs') }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: impasto-cli-macos
+          path: .ci-bin
+      - name: Prepare prebuilt CLI
+        run: chmod +x .ci-bin/impasto
       - name: Build gallery and camera debug simulator examples
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           just ios-build-check
-          cargo run --locked -p impasto-cli -- --project examples/native-camera build ios --ios-simulator --debug
+          "$IMPASTO_CLI" --project examples/native-camera build ios --ios-simulator --debug
       - name: Analyze and link media acceptance apps in Release
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -152,15 +299,20 @@ jobs:
   android:
     name: Android APK build and lint
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 60
     env:
       ANDROID_NDK_VERSION: 28.2.13676358
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "android-apk"
+          cache-on-failure: true
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -168,6 +320,14 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - uses: extractions/setup-just@v2
       - uses: android-actions/setup-android@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.impasto/cache
+          key: impasto-ts-linux-${{ hashFiles('crates/cli/src/quality/typescript.rs') }}
+      - name: Install mold linker for host CLI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang mold
       - name: Prepare Android SDK and NDK
         run: |
           if [[ ! -d "$ANDROID_HOME/platforms/android-35" || ! -d "$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" ]]; then
@@ -179,10 +339,6 @@ jobs:
           just android-build-check
           crates/embedder/android/apk/gradlew -p packages/camera/android :assembleDebug
           crates/embedder/android/apk/gradlew -p packages/storage/android :assembleDebug
-      - name: Install Fontconfig for the host CLI
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libfontconfig-dev
       - name: Link media acceptance apps and verify audio-only release pruning
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target

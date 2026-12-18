@@ -22,6 +22,7 @@ def load_module(name: str, filename: str):
 
 boundaries = load_module("check_javascript_boundaries", "check-javascript-boundaries.py")
 commit_msg = load_module("check_commit_msg", "check-commit-msg.py")
+verify_cross = load_module("verify_cross_artifact", "verify-cross-artifact.py")
 
 
 class RepoInvariantChecksTest(unittest.TestCase):
@@ -381,6 +382,51 @@ class RepoInvariantChecksTest(unittest.TestCase):
             )
         with self.assertRaises(ValueError):
             commit_msg.validate_commit_message("fix(engine): valid summary\n\nGenerated-by: Cursor\n")
+
+    def test_verify_cross_artifact_headers(self):
+        import struct
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Minimal Mach-O 64-bit arm64 and x86_64 headers.
+            macho_arm64 = root / "impasto-arm64"
+            macho_arm64.write_bytes(struct.pack("<II", 0xFEEDFACF, 0x0100000C) + b"\x00" * 16)
+            self.assertIn("Mach-O aarch64 OK", verify_cross.verify_binary(macho_arm64, "aarch64-apple-darwin"))
+            with self.assertRaises(ValueError):
+                verify_cross.verify_binary(macho_arm64, "x86_64-apple-darwin")
+
+            # Minimal PE amd64 header.
+            pe_x64 = root / "impasto.exe"
+            dos = bytearray(64)
+            dos[0:2] = b"MZ"
+            struct.pack_into("<I", dos, 60, 64)
+            pe = b"PE\x00\x00" + struct.pack("<H", 0x8664)
+            pe_x64.write_bytes(bytes(dos) + pe)
+            self.assertIn("PE x86_64 OK", verify_cross.verify_binary(pe_x64, "x86_64-pc-windows-msvc"))
+            with self.assertRaises(ValueError):
+                verify_cross.verify_binary(pe_x64, "aarch64-pc-windows-msvc")
+
+            # Minimal static ELF64 aarch64 binary (musl).
+            elf_musl = root / "impasto-musl"
+            ehdr = bytearray(64)
+            ehdr[0:4] = b"\x7fELF"
+            ehdr[4] = 2  # 64-bit
+            ehdr[5] = 1  # little-endian
+            struct.pack_into("<H", ehdr, 18, 183)  # EM_AARCH64
+            elf_musl.write_bytes(bytes(ehdr))
+            self.assertIn(
+                "ELF aarch64 static (musl) OK",
+                verify_cross.verify_binary(elf_musl, "aarch64-unknown-linux-musl"),
+            )
+            with self.assertRaises(ValueError):
+                verify_cross.verify_binary(elf_musl, "aarch64-unknown-linux-gnu")
+
+            # Version comparison helper.
+            self.assertLess(
+                verify_cross.parse_version_tuple("2.28"),
+                verify_cross.parse_version_tuple("2.39"),
+            )
 
 
 if __name__ == "__main__":
