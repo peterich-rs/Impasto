@@ -87,7 +87,7 @@ pub(super) fn render_layers(
         || (submission.gpu_views && graphics.raster.borrow().has_registered_gpu_views_in_scene());
     again |= renderer_work;
     graphics.needs_present |= renderer_work;
-    graphics.needs_present |= submission.placements_changed;
+    graphics.needs_present |= submission.placements_changed || submission.drag_regions_changed;
     if graphics
         .frame_retry_at
         .is_some_and(|deadline| crate::timing::ms_i64(graphics.clock.monotonic_ms()) < deadline)

@@ -150,7 +150,7 @@ impl Tree {
         }
     }
 
-    fn platform_hit_bounds(&self, id: NodeId) -> Option<Rect> {
+    pub(super) fn platform_hit_bounds(&self, id: NodeId) -> Option<Rect> {
         let [top, right, bottom, left] = *self.interaction.hit_slop.get(&id)?;
         let node = self.get(id)?;
         if node.is_scroll() || node.paint_flags().contains(PaintFlags::CLIP) {

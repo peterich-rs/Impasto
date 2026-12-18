@@ -222,6 +222,7 @@ pub struct FrameOutput {
     pub ime: Option<ImeUpdate>,
     pub semantics: Option<crate::semantics::SemanticsPatch>,
     pub platform_views: Option<Arc<[crate::scene::PlatformViewPlacement]>>,
+    pub window_drag_regions: Option<Arc<[crate::scene::WindowDragRegion]>>,
     pub reloads: Vec<String>,
     pub clipboard: Option<String>,
     pub exit: bool,
@@ -299,6 +300,7 @@ impl FrameOutput {
             ime: None,
             semantics: None,
             platform_views: None,
+            window_drag_regions: None,
             reloads: Vec::new(),
             clipboard: None,
             exit: false,
@@ -537,6 +539,7 @@ pub trait Session {
     }
     /// Whether the host currently needs semantics. Re-enabling must publish a fresh snapshot.
     fn set_semantics_enabled(&mut self, _enabled: bool) {}
+    fn set_window_drag_regions_enabled(&mut self, _enabled: bool) {}
     fn set_autofill_enabled(&mut self, _enabled: bool) {}
     /// Image sources the session asked to fetch again. The host drops those cache
     /// keys on the render thread before it reads the cache. The default is empty.

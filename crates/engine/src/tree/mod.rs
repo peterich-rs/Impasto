@@ -37,6 +37,7 @@ mod text;
 #[doc(hidden)]
 pub mod topology;
 mod viewport;
+mod window_drag;
 
 pub use crate::geometry::{NodeId, Rect};
 pub use crate::style::PointerEvents;
@@ -80,6 +81,7 @@ pub use repaint::{
 };
 pub use scroll::ScrollSample;
 pub use text::{InlineAnchor, TextLink};
+pub use window_drag::{DragRegionKind, WindowDragRegion};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MotionOrigin {

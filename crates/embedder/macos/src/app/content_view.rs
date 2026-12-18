@@ -1,18 +1,21 @@
 use std::cell::{Cell, RefCell};
 
 use embedder::{Command, Poster};
+use engine::Rect;
 use engine::input::{Button, Modifiers, Phase, PointerEvent, ScrollPhase};
+use engine::scene::{DragRegionKind, WindowDragRegion};
 use engine::session::{InputEvent, Key};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSCursor, NSEvent, NSEventModifierFlags, NSEventPhase, NSTextInputClient, NSTrackingArea,
-    NSTrackingAreaOptions, NSView,
+    NSTrackingAreaOptions, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_core_foundation::CGRect;
 use objc2_foundation::{
     NSArray, NSAttributedString, NSNotFound, NSPoint, NSRange, NSRect, NSString, NSUInteger,
+    NSUserDefaults,
 };
 
 use super::accessibility::AccessibilitySubscription;
@@ -85,6 +88,9 @@ pub(super) struct ContentIvars {
     tracking: RefCell<Option<Retained<NSTrackingArea>>>,
     a11y: crate::a11y::A11yHost,
     accessibility: AccessibilitySubscription,
+    drag_regions: RefCell<Option<Vec<WindowDragRegion>>>,
+    default_titlebar_rect: Cell<Rect>,
+    primary_mouse_consumed: Cell<bool>,
 }
 
 define_class!(
@@ -219,6 +225,11 @@ define_class!(
             self.window().is_some()
         }
 
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, event: Option<&NSEvent>) -> bool {
+            event.is_some_and(|event| self.is_in_drag_region(event))
+        }
+
         #[unsafe(method(isAccessibilityElement))]
         fn is_accessibility_element(&self) -> bool {
             false
@@ -303,17 +314,35 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            if let Some(window) = self.window() { window.makeFirstResponder(Some(self)); }
+            self.ivars().primary_mouse_consumed.set(false);
+            if let Some(window) = self.window() {
+                if self.is_in_drag_region(event) {
+                    self.ivars().primary_mouse_consumed.set(true);
+                    if event.clickCount() == 2 {
+                        perform_titlebar_double_click(&window);
+                    } else {
+                        window.performWindowDragWithEvent(event);
+                    }
+                    return;
+                }
+                window.makeFirstResponder(Some(self));
+            }
             self.enqueue(Phase::Down, event, Button::Primary);
         }
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
+            if self.ivars().primary_mouse_consumed.get() {
+                return;
+            }
             self.enqueue(Phase::Move, event, Button::Primary);
         }
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
+            if self.ivars().primary_mouse_consumed.replace(false) {
+                return;
+            }
             self.enqueue(Phase::Up, event, Button::Primary);
         }
 
@@ -374,9 +403,38 @@ impl ContentView {
             marked: RefCell::new(Marked::default()),
             tracking: RefCell::new(None),
             a11y: crate::a11y::A11yHost::new(),
+            drag_regions: RefCell::new(None),
+            default_titlebar_rect: Cell::new(Rect::ZERO),
+            primary_mouse_consumed: Cell::new(false),
         });
         // SAFETY: initWithFrame: is NSView's designated initializer and the ivars are already installed.
         unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    pub(super) fn set_default_titlebar_rect(&self, rect: Rect) {
+        self.ivars().default_titlebar_rect.set(rect);
+    }
+
+    pub(super) fn apply_drag_regions(&self, regions: Vec<WindowDragRegion>) {
+        *self.ivars().drag_regions.borrow_mut() = Some(regions);
+    }
+
+    fn is_in_drag_region(&self, event: &NSEvent) -> bool {
+        if self
+            .window()
+            .is_some_and(|window| window.styleMask().contains(NSWindowStyleMask::FullScreen))
+        {
+            return false;
+        }
+        let local = self.convertPoint_fromView(event.locationInWindow(), None);
+        let (x, y) = crate::pointer::scene_point(local.x, local.y, self.bounds().size.height);
+        let regions = self.ivars().drag_regions.borrow();
+        hit_test_drag_regions(
+            regions.as_deref(),
+            self.ivars().default_titlebar_rect.get(),
+            x,
+            y,
+        )
     }
 
     pub(super) fn accessibility(&self) -> AccessibilitySubscription {
@@ -646,5 +704,140 @@ mod command_tests {
         assert_eq!(back.key, Key::Tab);
         assert!(back.shift);
         assert!(command_key("copy:").is_none());
+    }
+}
+
+fn hit_test_drag_regions(
+    regions: Option<&[WindowDragRegion]>,
+    default_rect: Rect,
+    x: f32,
+    y: f32,
+) -> bool {
+    let Some(regions) = regions else {
+        return default_rect.contains(x, y);
+    };
+    for region in regions.iter().rev() {
+        if region.bounds.contains(x, y) {
+            return region.kind == DragRegionKind::Drag;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DoubleClickAction {
+    Maximize,
+    Minimize,
+    Fill,
+    None,
+}
+
+impl DoubleClickAction {
+    fn from_pref(pref: Option<&str>) -> Self {
+        match pref {
+            Some("Minimize") => Self::Minimize,
+            Some("None") => Self::None,
+            Some("Fill") => Self::Fill,
+            _ => Self::Maximize,
+        }
+    }
+}
+
+fn perform_titlebar_double_click(window: &NSWindow) {
+    let key = NSString::from_str("AppleActionOnDoubleClick");
+    let pref = NSUserDefaults::standardUserDefaults()
+        .stringForKey(&key)
+        .map(|value| value.to_string());
+    match DoubleClickAction::from_pref(pref.as_deref()) {
+        DoubleClickAction::Minimize => window.miniaturize(None),
+        DoubleClickAction::None => {}
+        DoubleClickAction::Fill => {
+            if let Some(screen) = window.screen() {
+                window.setFrame_display_animate(screen.visibleFrame(), true, true);
+            } else {
+                window.zoom(None);
+            }
+        }
+        DoubleClickAction::Maximize => window.zoom(None),
+    }
+}
+
+#[cfg(test)]
+mod drag_region_tests {
+    use super::{DoubleClickAction, DragRegionKind, Rect, WindowDragRegion, hit_test_drag_regions};
+
+    #[test]
+    fn cold_start_uses_default_titlebar_rect_until_engine_publishes() {
+        let default = Rect {
+            x: 69.0,
+            y: 0.0,
+            w: 731.0,
+            h: 32.0,
+        };
+        assert!(hit_test_drag_regions(None, default, 120.0, 16.0));
+        assert!(!hit_test_drag_regions(None, default, 20.0, 16.0));
+        assert!(!hit_test_drag_regions(None, default, 120.0, 32.0));
+        // Empty authoritative slice overrides cold-start default (e.g. fullscreen).
+        assert!(!hit_test_drag_regions(Some(&[]), default, 120.0, 16.0));
+    }
+
+    #[test]
+    fn reverse_paint_order_lets_topmost_no_drag_win() {
+        let regions = [
+            WindowDragRegion {
+                bounds: Rect {
+                    x: 69.0,
+                    y: 0.0,
+                    w: 731.0,
+                    h: 32.0,
+                },
+                kind: DragRegionKind::Drag,
+            },
+            WindowDragRegion {
+                bounds: Rect {
+                    x: 100.0,
+                    y: 4.0,
+                    w: 80.0,
+                    h: 24.0,
+                },
+                kind: DragRegionKind::NoDrag,
+            },
+        ];
+        assert!(hit_test_drag_regions(
+            Some(&regions),
+            Rect::ZERO,
+            80.0,
+            16.0
+        ));
+        assert!(!hit_test_drag_regions(
+            Some(&regions),
+            Rect::ZERO,
+            120.0,
+            16.0
+        ));
+    }
+
+    #[test]
+    fn double_click_action_parses_all_macos_preferences() {
+        assert_eq!(
+            DoubleClickAction::from_pref(None),
+            DoubleClickAction::Maximize
+        );
+        assert_eq!(
+            DoubleClickAction::from_pref(Some("Maximize")),
+            DoubleClickAction::Maximize
+        );
+        assert_eq!(
+            DoubleClickAction::from_pref(Some("Minimize")),
+            DoubleClickAction::Minimize
+        );
+        assert_eq!(
+            DoubleClickAction::from_pref(Some("Fill")),
+            DoubleClickAction::Fill
+        );
+        assert_eq!(
+            DoubleClickAction::from_pref(Some("None")),
+            DoubleClickAction::None
+        );
     }
 }

@@ -1,24 +1,87 @@
 use embedder::Command;
+use engine::Rect;
 use engine::session::{Insets, Metrics};
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSScreen, NSWindow};
+use objc2_app_kit::{NSScreen, NSView, NSWindow, NSWindowButton, NSWindowStyleMask};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_quartz_core::CAMetalLayer;
 
 use super::Host;
 use crate::pointer::scene_f32;
 
-pub(super) fn window_metrics(window: &NSWindow, size: CGSize, scale: f64) -> Metrics {
-    let padding = window.contentView().map_or_else(Insets::default, |view| {
-        let insets = view.safeAreaInsets();
-        Insets {
-            top: scene_f32(insets.top),
-            right: scene_f32(insets.right),
-            bottom: scene_f32(insets.bottom),
-            left: scene_f32(insets.left),
+fn measure_window_chrome(window: &NSWindow, view: &NSView) -> (Insets, Rect, bool) {
+    let fullscreen = window.styleMask().contains(NSWindowStyleMask::FullScreen);
+    let raw = view.safeAreaInsets();
+    let bounds = view.bounds();
+    let mut padding = Insets {
+        top: scene_f32(raw.top),
+        right: scene_f32(raw.right),
+        bottom: scene_f32(raw.bottom),
+        left: scene_f32(raw.left),
+    };
+    if fullscreen {
+        return (padding, Rect::ZERO, true);
+    }
+    let layout_h = window.contentLayoutRect().size.height;
+    let bar_h = scene_f32(raw.top.max((bounds.size.height - layout_h).max(0.0)));
+    padding.top = bar_h;
+    if bar_h <= 0.0 || bounds.size.width <= 0.0 {
+        return (padding, Rect::ZERO, false);
+    }
+
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    for kind in [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ] {
+        let Some(button) = window.standardWindowButton(kind) else {
+            continue;
+        };
+        if button.isHidden() {
+            continue;
         }
-    });
+        // SAFETY: Called on the main thread while `window` and its standard titlebar buttons are live.
+        let superview = unsafe { button.superview() };
+        let rect = view.convertRect_fromView(button.frame(), superview.as_deref());
+        if rect.size.width > 0.0 && rect.size.height > 0.0 {
+            min_x = min_x.min(rect.origin.x);
+            max_x = max_x.max(rect.origin.x + rect.size.width);
+        }
+    }
+
+    let width = bounds.size.width;
+    let (x, w) = if min_x.is_finite() && max_x.is_finite() && max_x > min_x {
+        if min_x < width * 0.5 {
+            let start = max_x.clamp(0.0, width);
+            (scene_f32(start), scene_f32((width - start).max(0.0)))
+        } else {
+            (0.0, scene_f32(min_x.clamp(0.0, width)))
+        }
+    } else {
+        (0.0, scene_f32(width))
+    };
+    let titlebar_area = if w > 0.0 {
+        Rect {
+            x,
+            y: 0.0,
+            w,
+            h: bar_h,
+        }
+    } else {
+        Rect::ZERO
+    };
+    (padding, titlebar_area, false)
+}
+
+pub(super) fn window_metrics(window: &NSWindow, size: CGSize, scale: f64) -> Metrics {
+    let (padding, titlebar_area, fullscreen) = window
+        .contentView()
+        .map_or((Insets::default(), Rect::ZERO, false), |view| {
+            measure_window_chrome(window, &view)
+        });
     Metrics::from_insets(
         scene_f32(size.width),
         scene_f32(size.height),
@@ -26,6 +89,7 @@ pub(super) fn window_metrics(window: &NSWindow, size: CGSize, scale: f64) -> Met
         padding,
         Insets::default(),
     )
+    .with_titlebar(titlebar_area, fullscreen)
 }
 
 fn resize_command(surface: Option<embedder::SurfaceId>, metrics: Metrics) -> Command {
@@ -85,14 +149,20 @@ impl Host {
         size
     }
 
-    pub(super) fn post_metrics(&self) {
+    pub(super) fn measure_and_update_metrics(&self, scale: f64) -> Metrics {
         let window = &self.ivars().window;
-        let scale = point_scale(window, self.mtm());
         let size = self.update_drawable(scale);
-        let command = resize_command(
-            self.ivars().surface.get(),
-            window_metrics(window, size, scale),
-        );
+        let metrics = window_metrics(window, size, scale);
+        self.ivars()
+            .content_view
+            .set_default_titlebar_rect(metrics.titlebar_area);
+        metrics
+    }
+
+    pub(super) fn post_metrics(&self) {
+        let scale = point_scale(&self.ivars().window, self.mtm());
+        let metrics = self.measure_and_update_metrics(scale);
+        let command = resize_command(self.ivars().surface.get(), metrics);
         self.ivars().link.post(command);
     }
 }

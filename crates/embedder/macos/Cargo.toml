@@ -38,6 +38,8 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSAccessibilityProtocols",
     "NSAppearance",
     "NSApplication",
+    "NSButton",
+    "NSControl",
     "NSCursor",
     "NSEvent",
     "NSMenu",
@@ -95,6 +97,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSObject",
     "NSString",
     "NSURL",
+    "NSUserDefaults",
     "NSValue",
     "objc2-core-foundation",
 ] }

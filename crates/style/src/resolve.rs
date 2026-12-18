@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
-use taffy::{LengthPercentage, LengthPercentageAuto, Overflow};
+use taffy::{Dimension, LengthPercentage, LengthPercentageAuto, Overflow};
 
 use crate::{
     Color, ResizeMode, Style, StylePatch, TextStyle, ViewStyle,
@@ -21,6 +21,7 @@ pub struct ResolveContext<'a> {
     pub inherited_color: Option<Color>,
     pub ch: f32,
     pub safe_area: [f32; 4],
+    pub titlebar_area: [f32; 4],
     pub keyboard_height: f32,
 }
 
@@ -265,6 +266,10 @@ fn apply_environment(style: &mut Style, cx: &ResolveContext<'_>) {
         EnvVar::SafeAreaInsetBottom => cx.safe_area[2],
         EnvVar::SafeAreaInsetLeft => cx.safe_area[3],
         EnvVar::KeyboardInsetHeight => cx.keyboard_height,
+        EnvVar::TitlebarAreaX => cx.titlebar_area[0],
+        EnvVar::TitlebarAreaY => cx.titlebar_area[1],
+        EnvVar::TitlebarAreaWidth => cx.titlebar_area[2],
+        EnvVar::TitlebarAreaHeight => cx.titlebar_area[3],
     };
     let padding = &mut style.layout.padding;
     for (length, var) in [
@@ -277,7 +282,7 @@ fn apply_environment(style: &mut Style, cx: &ResolveContext<'_>) {
     .zip(style.pending.env.padding)
     {
         if let Some(var) = var {
-            *length = LengthPercentage::length(length.into_raw().value() + value(var));
+            *length = LengthPercentage::length((length.into_raw().value() + value(var)).max(0.0));
         }
     }
     let margin = &mut style.layout.margin;
@@ -292,6 +297,39 @@ fn apply_environment(style: &mut Style, cx: &ResolveContext<'_>) {
     {
         if let Some(var) = var {
             *length = LengthPercentageAuto::length(length.into_raw().value() + value(var));
+        }
+    }
+    let inset = &mut style.layout.inset;
+    for (length, var) in [
+        &mut inset.top,
+        &mut inset.right,
+        &mut inset.bottom,
+        &mut inset.left,
+    ]
+    .into_iter()
+    .zip(style.pending.env.inset)
+    {
+        if let Some(var) = var {
+            *length = LengthPercentageAuto::length(length.into_raw().value() + value(var));
+        }
+    }
+    let size = &mut style.layout.size;
+    for (length, var) in [&mut size.width, &mut size.height]
+        .into_iter()
+        .zip(style.pending.env.size)
+    {
+        if let Some(var) = var {
+            *length = Dimension::length((length.into_raw().value() + value(var)).max(0.0));
+        }
+    }
+    let min_size = &mut style.layout.min_size;
+    for (length, var) in [&mut min_size.width, &mut min_size.height]
+        .into_iter()
+        .zip(style.pending.env.min_size)
+    {
+        if let Some(var) = var {
+            *length =
+                LengthPercentageAuto::length((length.into_raw().value() + value(var)).max(0.0));
         }
     }
 }
@@ -320,6 +358,7 @@ mod tests {
             inherited_color: None,
             ch: tailwind::DEFAULT_CH,
             safe_area: [0.0; 4],
+            titlebar_area: [0.0; 4],
             keyboard_height: 0.0,
         }
     }
@@ -370,7 +409,7 @@ mod tests {
         cx.classes.window.width.0 = 800.0;
         cx.inherited_color = Some(Color(0x9030_a0ff));
         let wide = cache.resolve(input(&column, 1, 1), &cx);
-        assert_eq!(wide.layout.size.width, taffy::Dimension::length(80.0));
+        assert_eq!(wide.layout.size.width, Dimension::length(80.0));
         assert_eq!(
             wide.view.as_ref().unwrap().background_color,
             Color(0x9030_a0ff)
@@ -391,6 +430,8 @@ mod tests {
             ("data-active:bg-red-500", false, &[][..]),
             ("w-[12ch]", false, &[][..]),
             ("pt-[env(safe-area-inset-top)]", false, &[][..]),
+            ("h-[env(titlebar-area-height)]", false, &[][..]),
+            ("top-[env(titlebar-area-y)]", false, &[][..]),
         ] {
             let classes = Rc::new(tailwind::parse(&theme, text));
             assert!(classes.unknown().is_empty(), "{text}");
@@ -408,5 +449,93 @@ mod tests {
             let two = cache.resolve(input(), &cx);
             assert!(!Rc::ptr_eq(&one, &two), "{text}");
         }
+    }
+
+    #[test]
+    fn titlebar_area_env_resolves_and_clears_on_override() {
+        let mut cache = ResolvedStyleCache::default();
+        let theme = Theme::default();
+        let preset = Rc::new(Style::default().layout);
+        let env_patch = StylePatch::parse([
+            ("height", StyleValue::Str("env(titlebar-area-height)")),
+            ("minHeight", StyleValue::Number(44.0)),
+            (
+                "paddingLeft",
+                StyleValue::Str("calc(env(titlebar-area-x) + 12px)"),
+            ),
+            ("left", StyleValue::Str("env(titlebar-area-x)")),
+            ("width", StyleValue::Str("env(titlebar-area-width)")),
+            ("top", StyleValue::Str("env(titlebar-area-y)")),
+        ])
+        .unwrap();
+        let override_patch = StylePatch::parse([
+            ("height", StyleValue::Number(52.0)),
+            ("left", StyleValue::Null),
+        ])
+        .unwrap();
+
+        let mut cx = context();
+        cx.titlebar_area = [69.0, 0.0, 731.0, 32.0];
+        let resolved = cache.resolve(
+            ResolveInput {
+                preset: &preset,
+                preset_tag: 1,
+                classes: None,
+                theme: &theme,
+                theme_rev: 0,
+                patches: &[&env_patch],
+                spacing: None,
+                bypass_cache: false,
+            },
+            &cx,
+        );
+        assert!(resolved.uses_environment);
+        assert_eq!(resolved.layout.size.height, Dimension::length(32.0));
+        assert_eq!(resolved.layout.size.width, Dimension::length(731.0));
+        assert_eq!(
+            resolved.layout.min_size.height,
+            LengthPercentageAuto::length(44.0)
+        );
+        assert_eq!(resolved.layout.padding.left, LengthPercentage::length(81.0));
+        assert_eq!(
+            resolved.layout.inset.left,
+            LengthPercentageAuto::length(69.0)
+        );
+
+        // Mobile / fullscreen zero titlebar contract.
+        cx.titlebar_area = [0.0; 4];
+        let zeroed = cache.resolve(
+            ResolveInput {
+                preset: &preset,
+                preset_tag: 1,
+                classes: None,
+                theme: &theme,
+                theme_rev: 0,
+                patches: &[&env_patch],
+                spacing: None,
+                bypass_cache: false,
+            },
+            &cx,
+        );
+        assert_eq!(zeroed.layout.size.height, Dimension::length(0.0));
+        assert_eq!(zeroed.layout.padding.left, LengthPercentage::length(12.0));
+
+        // Dynamic override clears old env slots so future titlebar updates don't overwrite plain styles.
+        cx.titlebar_area = [80.0, 0.0, 720.0, 38.0];
+        let overridden = cache.resolve(
+            ResolveInput {
+                preset: &preset,
+                preset_tag: 1,
+                classes: None,
+                theme: &theme,
+                theme_rev: 0,
+                patches: &[&env_patch, &override_patch],
+                spacing: None,
+                bypass_cache: false,
+            },
+            &cx,
+        );
+        assert_eq!(overridden.layout.size.height, Dimension::length(52.0));
+        assert_eq!(overridden.layout.inset.left, LengthPercentageAuto::auto());
     }
 }

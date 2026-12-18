@@ -54,6 +54,7 @@ enum ListWindow {
 
 struct Plan {
     platform_views: Arc<[engine::scene::PlatformViewPlacement]>,
+    window_drag_regions: Arc<[engine::scene::WindowDragRegion]>,
     tree: Arc<engine::scene::LayerTree>,
     revision: u64,
     requirements: Arc<[(Arc<str>, bool)]>,
@@ -435,6 +436,7 @@ impl CompositorMode {
         if submission.compositor_epoch != Some(epoch)
             || submission.revision != run.plan.revision
             || submission.placements_changed
+            || submission.drag_regions_changed
             || !submission.reloads.is_empty()
             || !self.running()
             || submission.tree.as_ref().is_none_or(|tree| {
@@ -514,6 +516,7 @@ impl CompositorMode {
         }
         let plan = Arc::new(Plan {
             platform_views: submission.platform_views,
+            window_drag_regions: submission.window_drag_regions,
             tree,
             revision: submission.revision,
             scale: submission.scale,
@@ -619,6 +622,8 @@ impl Plan {
             image_observations: Vec::new(),
             platform_views: Arc::clone(&self.platform_views),
             placements_changed: false,
+            window_drag_regions: Arc::clone(&self.window_drag_regions),
+            drag_regions_changed: false,
             layers_changed: false,
             reloads: Vec::new(),
             census: None,
@@ -674,6 +679,7 @@ pub(super) fn activate(runtime: &mut UiHost, completion: &RasterCompletion) -> b
     let token = runtime.compositor.mode.begin(
         Plan {
             platform_views: Arc::clone(&submission.platform_views),
+            window_drag_regions: Arc::clone(&submission.window_drag_regions),
             tree,
             revision: submission.revision,
             requirements: Arc::clone(&submission.requirements),
@@ -742,6 +748,7 @@ mod tests {
     fn plan() -> Plan {
         Plan {
             platform_views: Arc::default(),
+            window_drag_regions: Arc::default(),
             tree: Arc::new(LayerTree::empty()),
             revision: 0,
             requirements: Arc::default(),

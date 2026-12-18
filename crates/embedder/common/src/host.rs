@@ -410,6 +410,8 @@ pub(super) struct AccessibilityState {
     autofill_enabled: bool,
     platform_views: Arc<[engine::scene::PlatformViewPlacement]>,
     published_views: Option<(SurfaceId, Arc<[engine::scene::PlatformViewPlacement]>)>,
+    window_drag_regions: Arc<[engine::scene::WindowDragRegion]>,
+    published_drag_regions: Option<(SurfaceId, Arc<[engine::scene::WindowDragRegion]>)>,
 }
 
 impl AccessibilityState {
@@ -420,6 +422,8 @@ impl AccessibilityState {
             autofill_enabled: false,
             platform_views: Arc::default(),
             published_views: None,
+            window_drag_regions: Arc::default(),
+            published_drag_regions: None,
         }
     }
 }

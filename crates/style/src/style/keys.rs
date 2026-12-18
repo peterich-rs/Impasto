@@ -45,6 +45,7 @@ macro_rules! style_keys {
             pub fn parse(name: &str) -> Option<StyleKey> {
                 Some(match name {
                     $($name => StyleKey::$key,)*
+                    "-webkit-app-region" => StyleKey::AppRegion,
                     _ => return None,
                 })
             }
@@ -76,17 +77,17 @@ style_keys! {
     AlignItems = "alignItems": Layout "ItemAlign",
     AlignSelf = "alignSelf": Layout "ItemAlign | \"auto\"",
     AlignContent = "alignContent": Layout "Distribute",
-    Width = "width": Layout "DimensionValue | \"min-content\" | \"max-content\" | \"fit-content\"",
-    Height = "height": Layout "DimensionValue | \"min-content\" | \"max-content\" | \"fit-content\"",
-    MinWidth = "minWidth": Layout "LengthValue",
-    MinHeight = "minHeight": Layout "LengthValue",
+    Width = "width": Layout "DimensionValue | EnvValue | \"min-content\" | \"max-content\" | \"fit-content\"",
+    Height = "height": Layout "DimensionValue | EnvValue | \"min-content\" | \"max-content\" | \"fit-content\"",
+    MinWidth = "minWidth": Layout "LengthValue | EnvValue",
+    MinHeight = "minHeight": Layout "LengthValue | EnvValue",
     MaxWidth = "maxWidth": Layout "LengthValue",
     MaxHeight = "maxHeight": Layout "LengthValue",
     AspectRatio = "aspectRatio": Layout "number | \"auto\" | `${number}/${number}` | `${number} / ${number}`" "Width over height: a number (`1.5`) or CSS's ratio (`\"16 / 9\"`); `\"auto\"` is none.",
-    Top = "top": Layout "DimensionValue | AnimatedNode" "An animated value only for a `position: \"sticky\"` view: how far from the top of the scroll view's viewport it sticks, following the value (below a header that moves).",
-    Right = "right": Layout "DimensionValue",
-    Bottom = "bottom": Layout "DimensionValue",
-    Left = "left": Layout "DimensionValue | AnimatedNode" "An animated value only for a `position: \"sticky\"` view in a horizontal scroll view, as `top`.",
+    Top = "top": Layout "DimensionValue | EnvValue | AnimatedNode" "An animated value only for a `position: \"sticky\"` view: how far from the top of the scroll view's viewport it sticks, following the value (below a header that moves).",
+    Right = "right": Layout "DimensionValue | EnvValue",
+    Bottom = "bottom": Layout "DimensionValue | EnvValue",
+    Left = "left": Layout "DimensionValue | EnvValue | AnimatedNode" "An animated value only for a `position: \"sticky\"` view in a horizontal scroll view, as `top`.",
     Margin = "margin": Layout "DimensionValue | EnvValue",
     MarginHorizontal = "marginHorizontal": Layout "DimensionValue | EnvValue",
     MarginVertical = "marginVertical": Layout "DimensionValue | EnvValue",
@@ -125,6 +126,7 @@ style_keys! {
     OutlineOffset = "outlineOffset": View "number" "Distance from the border edge (negative: inside).",
     Visibility = "visibility": View "\"visible\" | \"hidden\" | \"collapse\"" "Hidden views keep their space. On a nested text (a span), its characters keep their place, are not drawn, and are left out of copies and screen readers.",
     Cursor = "cursor": View "\"auto\" | \"default\" | \"context-menu\" | \"alias\" | \"copy\" | \"cell\" | \"pointer\" | \"text\" | \"vertical-text\" | \"wait\" | \"progress\" | \"help\" | \"crosshair\" | \"move\" | \"all-scroll\" | \"grab\" | \"grabbing\" | \"not-allowed\" | \"no-drop\" | \"zoom-in\" | \"zoom-out\" | \"col-resize\" | \"e-resize\" | \"w-resize\" | \"ew-resize\" | \"row-resize\" | \"n-resize\" | \"s-resize\" | \"ns-resize\" | \"ne-resize\" | \"nw-resize\" | \"se-resize\" | \"sw-resize\" | \"nesw-resize\" | \"nwse-resize\" | \"none\"" "The pointer over the view (pointers and desktops).",
+    AppRegion = "appRegion": View "\"none\" | \"drag\" | \"no-drag\"" "Whether pointer dragging on this view moves the desktop window (`\"drag\"`) or blocks dragging (`\"no-drag\"`).",
     TransitionProperty = "transitionProperty": View "string" "The properties that animate when they change (`\"opacity, transform\"`, `\"all\"`, `\"colors\"`, `\"clip-path\"`, `\"mask-image\"`).",
     TransitionDuration = "transitionDuration": View "number | `${number}ms` | `${number}s`" "Milliseconds as a number, or `\"150ms\"` / `\"0.2s\"`.",
     TransitionDelay = "transitionDelay": View "number | `${number}ms` | `${number}s`",

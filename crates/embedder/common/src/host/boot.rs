@@ -1061,7 +1061,10 @@ fn open_ui(
     let js_open_ms = elapsed_ms(js_started);
     startup.checkpoint()?;
     let session = match session {
-        Ok(opened) => Some(opened),
+        Ok(mut opened) => {
+            opened.set_window_drag_regions_enabled(services.supports_window_drag_regions());
+            Some(opened)
+        }
         Err(error) => {
             let error = BootError::Session(error);
             tracing::error!(target: "impasto::session", %error, "session did not open");

@@ -126,7 +126,14 @@ export function Workbench() {
       if (ws.page() === "frame" && key === "Left") ws.stepFrame(-1);
       if (ws.page() === "frame" && key === "Right") ws.stepFrame(1);
     }}>
-    <View class="flex-row h-[44px] px-3 shrink-0 bg-sidebar items-center gap-2">
+    <View
+      class="flex-row pr-3 shrink-0 bg-sidebar items-center gap-2 app-drag"
+      style={{
+        minHeight: 44,
+        height: "env(titlebar-area-height)",
+        paddingLeft: "calc(env(titlebar-area-x) + 12px)",
+      }}
+    >
       <View class="flex-row items-center gap-2 shrink-0">
         <Image source={logo} class="w-6 h-6 shrink-0" />
         <View class="flex-row items-baseline gap-1.5">

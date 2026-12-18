@@ -31,6 +31,6 @@ use gradient::repeat_stops;
 pub use gradient::{ColorStop, Gradient, GradientKind, GradientSize, radial_radii};
 pub(crate) use motion::shared;
 pub use motion::{
-    Cursor, Effects, KeyframeAnimation, Keyframes, Spring, TimingFunction, Transition,
+    AppRegion, Cursor, Effects, KeyframeAnimation, Keyframes, Spring, TimingFunction, Transition,
     TransitionProps,
 };

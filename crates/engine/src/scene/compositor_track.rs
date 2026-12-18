@@ -13,6 +13,7 @@ pub enum CompositorBlockReason {
     CanvasVisibilityObserver { node: u64 },
     GeometryObserver { node: u64 },
     PlatformViewPresent { node: u64, motion_node: u64 },
+    WindowDragRegionConflict { motion_node: u64 },
     PendingUiWork,
     ListWindowNotSettled { node: u64 },
     UnsupportedTrack { node: u64 },
@@ -28,6 +29,7 @@ impl CompositorBlockReason {
             Self::CanvasVisibilityObserver { .. } => "canvas_visibility_observer",
             Self::GeometryObserver { .. } => "geometry_observer",
             Self::PlatformViewPresent { .. } => "platform_view_present",
+            Self::WindowDragRegionConflict { .. } => "window_drag_region_conflict",
             Self::PendingUiWork => "pending_ui_work",
             Self::ListWindowNotSettled { .. } => "list_window_not_settled",
             Self::UnsupportedTrack { .. } => "unsupported_track",
@@ -42,6 +44,7 @@ impl CompositorBlockReason {
             | Self::CanvasVisibilityObserver { node }
             | Self::GeometryObserver { node }
             | Self::PlatformViewPresent { node, .. }
+            | Self::WindowDragRegionConflict { motion_node: node }
             | Self::ListWindowNotSettled { node }
             | Self::UnsupportedTrack { node } => Some(node),
             _ => None,

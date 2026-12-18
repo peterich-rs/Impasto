@@ -2,11 +2,11 @@ use super::{
     Arc, Color, ColorSlot, Decl, Filter, GradientKind, Handler, K, Length, Part, PropDecl,
     PropertyValue, StyleDecl, StyleValue, TextShadow, alpha_of, arb, arbitrary, arbitrary_hinted,
     arbitrary_num, arbitrary_points, auto_tracks, blur, border, clamp, class_length, color, count,
-    css, current, deg, degrees, drop_shadows, filter, fraction, grid_template, int, legacy_color,
-    length_value, line_height, line_index, millis, mixes_current, num, one, opacity_factor,
-    outline_width, part, percent_factor, percentage, px, radius, ring_length, scale_factor, set,
-    setc, setn, sets, shadow_layers, signed, size, sized, spacing, spacing_value, stop_position,
-    svg_paint, text, translate, unhinted,
+    css, current, deg, degrees, drop_shadows, env_value, filter, fraction, grid_template, int,
+    legacy_color, length_value, line_height, line_index, millis, mixes_current, num, one,
+    opacity_factor, outline_width, part, percent_factor, percentage, px, radius, ring_length,
+    scale_factor, set, setc, setn, sets, shadow_layers, signed, size, sized, spacing,
+    spacing_value, stop_position, svg_paint, text, translate, unhinted,
 };
 
 /// Prefixed utilities, longest prefixes first where they overlap.
@@ -86,15 +86,27 @@ pub(super) static PREFIXES: &[(&str, Handler)] = &[
         ])
     }),
     ("top", |t, v, n| {
+        if let Some(env) = env_value(v) {
+            return if n { None } else { one(arb(K::Top, &env?)?) };
+        }
         one(set(K::Top, length_value(t, v, n, true)?))
     }),
     ("right", |t, v, n| {
+        if let Some(env) = env_value(v) {
+            return if n { None } else { one(arb(K::Right, &env?)?) };
+        }
         one(set(K::Right, length_value(t, v, n, true)?))
     }),
     ("bottom", |t, v, n| {
+        if let Some(env) = env_value(v) {
+            return if n { None } else { one(arb(K::Bottom, &env?)?) };
+        }
         one(set(K::Bottom, length_value(t, v, n, true)?))
     }),
     ("left", |t, v, n| {
+        if let Some(env) = env_value(v) {
+            return if n { None } else { one(arb(K::Left, &env?)?) };
+        }
         one(set(K::Left, length_value(t, v, n, true)?))
     }),
     ("inset-s", |t, v, n| {

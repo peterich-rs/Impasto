@@ -53,6 +53,7 @@ fn bench_tailwind_class_mount() {
         inherited_color: None,
         ch: tailwind::DEFAULT_CH,
         safe_area: [0.0; 4],
+        titlebar_area: [0.0; 4],
         keyboard_height: 0.0,
     };
 

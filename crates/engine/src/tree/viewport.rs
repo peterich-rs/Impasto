@@ -38,6 +38,8 @@ pub(super) struct ViewportState {
     window: Option<(f32, f32)>,
     /// Always-on safe area. Keyboard insets stay out of this rect.
     safe: SafeArea,
+    /// Usable titlebar area excluding system window controls, in scene points.
+    titlebar_area: Rect,
 }
 
 impl ViewportState {
@@ -49,6 +51,7 @@ impl ViewportState {
             viewport: None,
             window: None,
             safe: SafeArea::ZERO,
+            titlebar_area: Rect::ZERO,
         }
     }
 
@@ -76,6 +79,25 @@ impl ViewportState {
         }
         self.safe = safe;
         self.window = window;
+        true
+    }
+
+    pub(super) fn set_titlebar_area(&mut self, area: Rect) -> bool {
+        let clamped = Rect {
+            x: area.x.max(0.0),
+            y: area.y.max(0.0),
+            w: area.w.max(0.0),
+            h: area.h.max(0.0),
+        };
+        let next = if clamped.is_empty() {
+            Rect::ZERO
+        } else {
+            clamped
+        };
+        if self.titlebar_area == next {
+            return false;
+        }
+        self.titlebar_area = next;
         true
     }
 
@@ -121,6 +143,10 @@ impl ViewportState {
 
     pub(super) fn safe_area(&self) -> SafeArea {
         self.safe
+    }
+
+    pub(super) fn titlebar_area(&self) -> Rect {
+        self.titlebar_area
     }
 
     pub(super) fn available_space(&self) -> Size<AvailableSpace> {

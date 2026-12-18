@@ -145,6 +145,7 @@ impl Session for JsSession {
             metrics.padding.right,
             metrics.padding.bottom,
         );
+        let _ = tree.set_titlebar_area(metrics.titlebar_area);
         let keyboard_height = metrics
             .keyboard_occlusion
             .map_or(metrics.view_insets.bottom, |rect| rect.h);
@@ -400,6 +401,8 @@ impl Session for JsSession {
         candidate.settings(&prior.platform.borrow());
         candidate.window_display(prior.window_display.borrow().clone());
         candidate.set_semantics_enabled(prior.tree.borrow().semantics_enabled());
+        candidate
+            .set_window_drag_regions_enabled(prior.tree.borrow().window_drag_regions_enabled());
         candidate.set_autofill_enabled(prior.tree.borrow().autofill_enabled());
         candidate.set_trace(prior.trace.get());
         let mut output = candidate.frame(time);
@@ -418,6 +421,14 @@ impl Session for JsSession {
             // The previous runtime may have placed views with overlapping node IDs.
             output.platform_views = Some(Arc::default());
         }
+        if output.window_drag_regions.is_none()
+            && candidate.inner.tree.borrow().window_drag_regions_enabled()
+        {
+            let regions: Arc<[engine::tree::WindowDragRegion]> =
+                candidate.inner.tree.borrow().window_drag_regions().into();
+            candidate.window_drag_regions = Arc::clone(&regions);
+            output.window_drag_regions = Some(regions);
+        }
         if prior.paused.get() {
             candidate.inner.paused.set(true);
             candidate.last_frame_mono_ms = None;
@@ -431,6 +442,14 @@ impl Session for JsSession {
     fn set_semantics_enabled(&mut self, enabled: bool) {
         let inner = &self.inner;
         inner.tree.borrow_mut().set_semantics_enabled(enabled);
+    }
+
+    fn set_window_drag_regions_enabled(&mut self, enabled: bool) {
+        let inner = &self.inner;
+        inner
+            .tree
+            .borrow_mut()
+            .set_window_drag_regions_enabled(enabled);
     }
 
     fn set_autofill_enabled(&mut self, enabled: bool) {

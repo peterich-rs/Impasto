@@ -468,6 +468,17 @@ impl JsSession {
             Some(Arc::clone(&self.platform_views))
         };
         let platform_views_ms = elapsed_ms(platform_views_started);
+        let window_drag_regions = if tree.window_drag_regions_enabled() {
+            let regions = tree.window_drag_regions();
+            if self.window_drag_regions.as_ref() == regions.as_slice() {
+                None
+            } else {
+                self.window_drag_regions = regions.into();
+                Some(Arc::clone(&self.window_drag_regions))
+            }
+        } else {
+            None
+        };
         let semantics_mode = tree.semantics_mode();
         let semantics_nodes = tree.semantics_count();
         let (layout_ms, sync_ms) = tree.layout_timing();
@@ -509,6 +520,7 @@ impl JsSession {
             layout_report,
             semantics,
             platform_views,
+            window_drag_regions,
             record_ms,
             semantics_ms,
             platform_views_ms,
@@ -659,6 +671,7 @@ impl JsSession {
             ime: self.take_ime(),
             semantics: snapshot.semantics,
             platform_views: snapshot.platform_views,
+            window_drag_regions: snapshot.window_drag_regions,
             reloads: self.take_reloads(),
             clipboard: self.take_clipboard(),
             exit: self.take_exit(),
@@ -734,6 +747,7 @@ pub(super) struct RecordSnapshot {
     layout_report: Option<String>,
     semantics: Option<engine::semantics::SemanticsPatch>,
     platform_views: Option<Arc<[engine::tree::PlatformViewPlacement]>>,
+    window_drag_regions: Option<Arc<[engine::tree::WindowDragRegion]>>,
     record_ms: f64,
     semantics_ms: f64,
     platform_views_ms: f64,

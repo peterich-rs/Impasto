@@ -16,7 +16,7 @@ pub mod transform;
 pub mod ts_types;
 
 pub use color::Hsla;
-pub use effects::Cursor;
+pub use effects::{AppRegion, Cursor};
 pub use resolve::{ResolveContext, ResolveInput, ResolvedClassStyle, ResolvedStyleCache};
 pub use style::{
     BorderStyle, Borders, Color, CornerRadii, DecorationStyle, EllipsizeMode, FontFamily,

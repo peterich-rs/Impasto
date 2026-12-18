@@ -153,6 +153,8 @@ pub(super) struct FrameSubmission {
     pub(super) image_observations: Vec<engine::session::ImageObservation>,
     pub(super) platform_views: Arc<[engine::scene::PlatformViewPlacement]>,
     pub(super) placements_changed: bool,
+    pub(super) window_drag_regions: Arc<[engine::scene::WindowDragRegion]>,
+    pub(super) drag_regions_changed: bool,
     pub(super) layers_changed: bool,
     pub(super) reloads: Vec<String>,
     pub(super) census: Option<Arc<engine::semantics::ImageCensus>>,

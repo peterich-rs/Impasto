@@ -84,6 +84,36 @@ impl Cursor {
     }
 }
 
+/// Whether a view participates in desktop window dragging (`appRegion`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppRegion {
+    #[default]
+    None,
+    Drag,
+    NoDrag,
+}
+
+impl AppRegion {
+    /// Its CSS name ([`AppRegion::parse`]'s input).
+    pub fn name(self) -> &'static str {
+        match self {
+            AppRegion::None => "none",
+            AppRegion::Drag => "drag",
+            AppRegion::NoDrag => "no-drag",
+        }
+    }
+
+    /// Parses an `appRegion` keyword (`"none"`, `"drag"`, or `"no-drag"`).
+    pub fn parse(s: &str) -> Option<AppRegion> {
+        Some(match s {
+            "none" => AppRegion::None,
+            "drag" => AppRegion::Drag,
+            "no-drag" => AppRegion::NoDrag,
+            _ => return None,
+        })
+    }
+}
+
 /// Which property groups a [`Transition`] animates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TransitionProps(pub u8);
