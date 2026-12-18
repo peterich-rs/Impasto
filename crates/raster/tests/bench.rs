@@ -350,7 +350,7 @@ impl BenchTarget {
 fn new_bench_rasterizer(fonts: FontLibrary, gpu: bool) -> (Rasterizer, BenchTarget) {
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     if gpu {
-        let mut raster = Rasterizer::create(RasterOptions::default(), fonts)
+        let mut raster = Rasterizer::create(RasterOptions::default(), fonts.clone())
             .unwrap_or_else(|err| panic!("Rasterizer::create failed: {err:?}"));
         raster.enable_gpu_timing();
         if raster.init_gpu().is_ok() {
